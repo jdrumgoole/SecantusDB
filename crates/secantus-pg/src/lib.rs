@@ -49844,6 +49844,8 @@ impl PgHandler {
                             if let Statement::SelectConstant(sc) = ip.plan.as_ref() {
                                 n.estimate = scan_estimate::result_estimate(sc);
                             }
+                            // Numbered after the select list's (RP-1332).
+                            let i = i + options.target_init_plans.len();
                             n.subplan_name = Some(format!("InitPlan {} (returns ${i})", i + 1));
                             n
                         })
@@ -52073,6 +52075,49 @@ impl PgHandler {
                     ctes.iter_mut().for_each(explain::qualify_keys_by_scan);
                     ctes.append(&mut tree.init_plans);
                     tree.init_plans = ctes;
+                }
+                // Each uncorrelated scalar subquery of the select list is an
+                // InitPlan of the top node (`SS_attach_initplans`), after
+                // the CTEs' and ahead of the quals', and the top node pays
+                // for it in its startup cost too (`SS_charge_for_initplans`;
+                // RP-1332).
+                if !options.target_init_plans.is_empty() {
+                    let ctes = tree
+                        .init_plans
+                        .iter()
+                        .take_while(|n| {
+                            n.subplan_name
+                                .as_deref()
+                                .is_some_and(|s| s.starts_with("CTE "))
+                        })
+                        .count();
+                    let inits: Vec<explain::PlanNode> = options
+                        .target_init_plans
+                        .iter()
+                        .enumerate()
+                        .map(|(i, plan)| {
+                            let mut n = explain::plan_tree(plan, &chooser);
+                            if let Statement::SelectConstant(sc) = plan {
+                                n.estimate = scan_estimate::result_estimate(sc);
+                            }
+                            // A CTE's plan takes a number and a parameter.
+                            let i = i + ctes;
+                            n.subplan_name = Some(format!("InitPlan {} (returns ${i})", i + 1));
+                            n
+                        })
+                        .collect();
+                    let cost: Option<f64> = inits.iter().map(|n| n.estimate.map(|e| e.1)).sum();
+                    match (cost, tree.estimate.as_mut()) {
+                        (Some(cost), Some(e)) => {
+                            e.0 += cost;
+                            e.1 += cost;
+                        }
+                        _ => tree.estimate = None,
+                    }
+                    // Its range table entry makes the range table longer
+                    // than one: every Sort Key and Group Key is prefixed.
+                    explain::qualify_keys_by_scan(&mut tree);
+                    tree.init_plans.splice(ctes..ctes, inits);
                 }
                 if let Some((side, scan)) = scan_estimate::priced_barrier_side() {
                     explain::draw_barrier_scan(&mut tree, &side, scan);

@@ -45,6 +45,20 @@ fn note_var_level(scope: usize) {
     });
 }
 
+thread_local! {
+    /// The InitPlans numbered ahead of [`INIT_PLANS`]: the select list's
+    /// (RP-1332).
+    static PARAM_OFFSET: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Run `f` with the quals' InitPlans numbered after `n` others.
+pub(crate) fn with_param_offset<T>(n: usize, f: impl FnOnce() -> T) -> T {
+    let saved = PARAM_OFFSET.with(|o| o.replace(n));
+    let out = f();
+    PARAM_OFFSET.with(|o| o.set(saved));
+    out
+}
+
 /// Run `f` with `plans` printing as their InitPlans' parameters.
 pub fn with_init_plans<T>(plans: &[pg_query::protobuf::SubLink], f: impl FnOnce() -> T) -> T {
     let saved = INIT_PLANS.with(|i| std::mem::replace(&mut *i.borrow_mut(), plans.to_vec()));
@@ -1777,6 +1791,12 @@ impl<'a> Printer<'a> {
                     .push_str(&format!("{}::text", simple_quote_literal(&s.sval))),
                 Some(Val::Bsval(_)) => return None,
             },
+            // A select list's InitPlan output prints as its parameter
+            // (RP-1332).
+            N::TypeCast(_) if crate::init_plan_param(n).is_some() => {
+                let p = crate::init_plan_param(n)?;
+                self.buf.push_str(&format!("${p}"));
+            }
             N::TypeCast(tc) => {
                 let tn = tc.type_name.as_ref()?;
                 let target = base_type(&crate::type_name_of(tn));
@@ -3405,7 +3425,8 @@ impl<'a> Printer<'a> {
             // A sublink the planner made an InitPlan prints as its
             // output parameter (RP-440).
             SubLinkType::ExprSublink if INIT_PLANS.with(|i| i.borrow().contains(s)) => {
-                let n = INIT_PLANS.with(|i| i.borrow().iter().position(|x| x == s))?;
+                let n = INIT_PLANS.with(|i| i.borrow().iter().position(|x| x == s))?
+                    + PARAM_OFFSET.with(std::cell::Cell::get);
                 self.buf.push_str(&format!("${n}"));
             }
             SubLinkType::ExprSublink => {

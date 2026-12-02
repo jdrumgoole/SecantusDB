@@ -2878,16 +2878,144 @@ a regression test.
       Verify: tests/backlog/test_rp_cte_scan.py::test_a_merge_join_of_cte_scans_returns_rows_in_key_order
       Backlog-ID: RP-1738
 
-- [ ] **EXPLAIN of a scalar subquery in the select list leaves out its
-      InitPlan.** `explain (costs off) select (select 1)` answers 0A000
-      `SubLink is not supported yet`, and `explain (costs off) select a,
-      (select 1) from e` prints `Seq Scan on e` alone; PostgreSQL (a
-      private 15.20 cluster) prints `InitPlan 1 (returns $0)` over a
-      `Result` under each (a `Result` for the FROM-less one). The queries
-      themselves return the right rows; RP-440 draws an InitPlan only for
-      one a WHERE compares with. Found while working RP-1158.
-      Verify: tests/backlog/test_rp_cte_scan.py::test_a_select_list_scalar_subquery_is_an_initplan
-      Backlog-ID: RP-1332
+- [ ] **EXPLAIN ANALYZE of a statement with a scalar subquery in its
+      select list is refused.** `explain (analyze, costs off, timing off,
+      summary off) select (select 1)` answers 0A000 `SubLink is not
+      supported yet`, as does `select a, (select 1) from e where a < 3`;
+      PostgreSQL (a private 15.20 cluster) prints `Result (actual rows=1
+      loops=1)` over `InitPlan 1 (returns $0)` and its `Result (actual
+      rows=1 loops=1)`. Without ANALYZE the InitPlan is drawn (RP-1332,
+      `initplan::target_init_plans`), by planning the statement with the
+      subquery's output parameter in its place; under ANALYZE the
+      statement runs as written, and EXPLAIN's path does not resolve its
+      subqueries as the statement's own does. Found while working RP-1332.
+      Verify: tests/backlog/test_rp_target_initplans.py::test_analyze_draws_a_select_list_initplan
+      Backlog-ID: RP-1742
+
+- [ ] **EXPLAIN draws no InitPlan for a scalar subquery that reads a
+      table, holds a subquery, or is in a write, a VALUES list or a UNION's
+      arm.** `explain (costs off) select (select max(a) from e)`, `select
+      (select (select 1))`, `select (select 1) union select 2`, `values
+      ((select 1))`, `insert into e select 1, (select 'x'::text)` and
+      `update e set b = (select 'x'::text)` each answer 0A000 `SubLink is
+      not supported yet`, and `delete from e where a = (select 1)` prints
+      `Filter: (a = ( SELECT 1))` with no InitPlan. PostgreSQL (a private
+      15.20 cluster) draws each subquery's own plan under `InitPlan n
+      (returns $m)`: an `Aggregate` over the scan; `InitPlan 2` over a
+      `Result` that holds `InitPlan 1`; the InitPlan on the UNION arm's
+      `Result`, not the top node (only a UNION ALL's arms are the
+      statement's own, `flatten_simple_union_all`); on `Insert on e`,
+      `Update on e` and `Delete on e`. RP-1332 and RP-440 draw one only
+      for a FROM-less one-target SELECT in a SELECT's own target list or
+      WHERE (`initplan::sub`), whose plan is a `Result` priced by
+      `result_estimate`; any other needs its plan drawn and priced as a
+      statement's is. Found while working RP-1332.
+      Verify: tests/backlog/test_rp_target_initplans.py::test_an_initplan_of_another_shape_is_drawn
+      Backlog-ID: RP-1743
+
+- [ ] **EXPLAIN VERBOSE over an InitPlan does not prefix the columns, and
+      leaves out the InitPlan's Output.** `explain (verbose, costs off)
+      select a, (select 1) from e` prints `Output: a, $0` and no Output
+      under the InitPlan's `Result`; PostgreSQL (a private 15.20 cluster)
+      prints `Output: e.a, $0` and, under the InitPlan, `Output: 1`: the
+      InitPlan's range table entry makes the range table longer than one,
+      so every Var is prefixed (`useprefix`). `select a from e where b =
+      (select 'v3'::text)` (RP-440) prints `Output: a` and `Filter: (b =
+      $0)` for `Output: e.a`, `Filter: (e.b = $0)` and the InitPlan's
+      `Output: 'v3'::text`. A FROM-less `explain (verbose, costs off)
+      select 1` prints `Result` alone for PostgreSQL's `Output: 1` under
+      it. Found while working RP-1332.
+      Verify: tests/backlog/test_rp_target_initplans.py::test_verbose_over_an_initplan
+      Backlog-ID: RP-1744
+
+- [ ] **EXPLAIN draws a `Subquery Scan on __grp` over an aggregate with a
+      constant in its select list.** `explain (costs off) select count(*),
+      1 from e` prints `Subquery Scan on __grp` over the `Aggregate`, and
+      `select 1 x from e group by a` one over the `HashAggregate`;
+      PostgreSQL (a private 15.20 cluster) prints the `Aggregate` and the
+      `HashAggregate` with `Group Key: a` as the top node: a constant is
+      an entry of the Agg's own target list. `__grp` is this server's
+      rewrite of the statement, which no plan of PostgreSQL's holds. Found
+      while working RP-1332.
+      Verify: tests/backlog/test_rp_target_initplans.py::test_a_constant_beside_an_aggregate
+      Backlog-ID: RP-1745
+
+- [ ] **EXPLAIN draws no semi join when the select list holds a
+      constant.** `explain (costs off) select a, 1 from e where exists
+      (select 1 from k where k.a = e.a)` prints `Seq Scan on e` with
+      `Filter: (...)`; PostgreSQL (a private 15.20 cluster) prints the
+      `Hash Join` on `(e.a = k.a)` it prints without the constant (RP-411
+      draws that one). The same with `a in (select a from k)`. Found while
+      working RP-1332.
+      Verify: tests/backlog/test_rp_target_initplans.py::test_a_semi_join_beside_a_constant_target
+      Backlog-ID: RP-1746
+
+- [ ] **EXPLAIN draws a Sort for an ORDER BY of a constant.** `explain
+      (costs off) select a, 1 from e order by 2` prints `Sort` with `Sort
+      Key: (1)` over the scan; PostgreSQL (a private 15.20 cluster) prints
+      `Seq Scan on e` alone: a constant's pathkey is redundant
+      (`pathkey_is_redundant`, `ec_has_const`), so no order is asked for.
+      The same for `select 1 as x from e order by x`, and for an
+      InitPlan's output (`select (select 1) as x from e order by x`,
+      RP-1332), which is as constant. Found while working RP-1332.
+      Verify: tests/backlog/test_rp_target_initplans.py::test_an_order_by_of_a_constant_sorts_nothing
+      Backlog-ID: RP-1747
+
+- [ ] **EXPLAIN of `SELECT ... FOR UPDATE` draws no LockRows.** `explain
+      (costs off) select a from e for update` prints `Seq Scan on e`;
+      PostgreSQL (a private 15.20 cluster) prints `LockRows` over it. Found
+      while working RP-1332.
+      Verify: tests/backlog/test_rp_target_initplans.py::test_for_update_is_a_lockrows
+      Backlog-ID: RP-1748
+
+- [ ] **EXPLAIN does not number a UNION ALL arm's second scan of one
+      table.** `explain (costs off) select a, 1 from e union all select a,
+      2 from e` prints `Seq Scan on e` twice under the `Append`;
+      PostgreSQL (a private 15.20 cluster) prints `Seq Scan on e e_1` for
+      the second (`select_rtable_names_for_explain`, as RP-1737 for a
+      CTE's). Found while working RP-1332.
+      Verify: tests/backlog/test_rp_target_initplans.py::test_a_union_alls_second_scan_is_numbered
+      Backlog-ID: RP-1749
+
+- [ ] **EXPLAIN does not pull up a view read for a constant.** `explain
+      (costs off) select 1 from kv` (`kv` is `select * from k`) prints
+      `Subquery Scan on kv` over `Seq Scan on k`; PostgreSQL (a private
+      15.20 cluster) prints `Seq Scan on k`, the view pulled up as it is
+      when a column is read. Found while working RP-1332.
+      Verify: tests/backlog/test_rp_target_initplans.py::test_a_view_read_for_a_constant_is_pulled_up
+      Backlog-ID: RP-1750
+
+- [ ] **Four plans with a constant in the select list are unpriced.**
+      `explain select a, 1 from e limit 3`, `select distinct 1 from e`,
+      `select 1 from generate_series(1, 3)` and `select 1::int4 from e, k
+      where e.a = k.a` print `cost=0.00..0.00 rows=0 width=0` on every
+      node. PostgreSQL (a private 15.20 cluster) prints `Limit
+      (cost=0.00..0.04 rows=3 width=8)`, `Unique (cost=0.00..15.00 rows=1
+      width=4)`, `Function Scan on generate_series (cost=0.00..0.03 rows=3
+      width=4)` and `Hash Join (cost=27.50..45.14 rows=1000 width=4)`. The
+      same plans are priced without the constant, or (the join) with an
+      uncast `1` or written `e join k on`. An InitPlan's output in that
+      place (RP-1332) is unpriced with them. Found while working RP-1332.
+      Verify: tests/backlog/test_rp_target_initplans.py::test_a_plan_with_a_constant_target_is_priced
+      Backlog-ID: RP-1751
+
+- [ ] **A graceful stop after many CREATE / DROP DATABASE cycles takes
+      seconds, and under load past the harness's 30 s.** In a 3-worker run
+      of the `backlog_fixed` tests of 27 backlog files (2,735 tests,
+      2026-12-02, the M1, load average 4-5), one module server of
+      `tests/backlog/test_rp_explain_costs.py` did not exit within
+      `_Server.__exit__`'s 30 s after SIGTERM: 1 teardown error beside
+      2,734 passes, no crash report. Each of that file's tests drops and
+      creates a database and builds its tables (`fresh_db`). Alone
+      (`.scratch` probe, one server, the same cycle run n times, an idle
+      machine) the stop takes 1.1 s after 5 cycles, 11.4 s after 100 and
+      6.1 s after 300, exit code 0 each time. Where the close spends it is
+      not known: time the shutdown's phases (the final checkpoint, the
+      dropped databases' tables) on a store that has seen a few hundred
+      cycles. Found while working RP-1332, whose change is to EXPLAIN's
+      planning and touches no storage or shutdown path.
+      Verify: none -- a stop time under load; no test can hold a budget on a shared machine
+      Backlog-ID: RP-1756
 
 - [ ] **A server start under load can take past the harness's 30 s.**
       In a 3-worker run of 41 PG test files (4,138 tests, 2026-11-29, the

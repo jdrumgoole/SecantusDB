@@ -39,7 +39,7 @@ mod subquery_pullup;
 mod using_on;
 pub use barrier_view::{BarrierJoin, BarrierSide};
 pub use domain_scope::{select_output_domains, select_target_domain};
-pub use initplan::{Coercion, InitPlan};
+pub use initplan::{init_plan_param, Coercion, InitPlan};
 pub use join_removal::JoinRemoval;
 pub use sublink_join::{KeyExpr, SemiJoin};
 mod targetlist_size;
@@ -4061,6 +4061,10 @@ pub struct ExplainOptions {
     /// The uncorrelated scalar subqueries the scan's quals compare with,
     /// each an InitPlan run once (RP-440).
     pub init_plans: Vec<InitPlan>,
+    /// The uncorrelated scalar subqueries of the select list, each an
+    /// InitPlan run once and numbered ahead of [`Self::init_plans`]
+    /// (RP-1332): the subquery planned as EXPLAIN plans it on its own.
+    pub target_init_plans: Vec<Statement>,
 }
 
 impl ExplainOptions {
@@ -13155,6 +13159,30 @@ fn plan_explain(
     Ok(planned)
 }
 
+/// Whether an EXPLAIN's options ask for ANALYZE, as far as they can be
+/// read: one `ExplainQuery` refuses is refused where they are parsed.
+fn explain_analyzes(e: &pg_query::protobuf::ExplainStmt) -> bool {
+    let mut analyze = false;
+    for o in &e.options {
+        let Some(N::DefElem(d)) = o.node.as_ref() else {
+            continue;
+        };
+        if d.defname != "analyze" {
+            continue;
+        }
+        analyze = match d.arg.as_deref().and_then(|a| a.node.as_ref()) {
+            None => true,
+            Some(N::String(s)) => {
+                matches!(s.sval.to_ascii_lowercase().as_str(), "true" | "on" | "1")
+            }
+            Some(N::Boolean(b)) => b.boolval,
+            Some(N::Integer(i)) => i.ival == 1,
+            _ => false,
+        };
+    }
+    analyze
+}
+
 /// [`plan_explain`], its `char(n)` range bounds not yet in its options.
 fn plan_explain_statement(
     e: &pg_query::protobuf::ExplainStmt,
@@ -13168,6 +13196,26 @@ fn plan_explain_statement(
     let mut analysed = e.query.as_deref().and_then(|q| q.node.clone());
     if let Some(q) = analysed.as_mut() {
         analysis_refusals(q, lookup, params)?;
+    }
+    // An uncorrelated scalar subquery of the select list is an InitPlan,
+    // numbered ahead of the quals' (RP-1332): the statement is planned with
+    // each one's output parameter in its place. Under ANALYZE the statement
+    // runs as written.
+    if !explain_analyzes(e) {
+        if let Some(mut lifted) = analysed.clone() {
+            let targets = initplan::target_init_plans(&mut lifted, lookup, params)?;
+            if !targets.is_empty() {
+                let mut alt = e.clone();
+                alt.query = Some(Box::new(pg_query::protobuf::Node { node: Some(lifted) }));
+                let mut planned = ruleutils::with_param_offset(targets.len(), || {
+                    plan_explain_statement(&alt, lookup, params)
+                })?;
+                if let Statement::Explain { options, .. } = &mut planned {
+                    options.target_init_plans = targets;
+                }
+                return Ok(planned);
+            }
+        }
     }
     let mut options = ExplainOptions {
         analyze: false,
@@ -13212,6 +13260,7 @@ fn plan_explain_statement(
         joins_removed: join_removal::joins_removed(),
         removed_reads: join_removal::removed_reads(),
         init_plans: Vec::new(),
+        target_init_plans: Vec::new(),
     };
     let (mut timing, mut summary) = (None, None);
     // `transformExplainStmt` resolves the statement's names and literals

@@ -9950,6 +9950,10 @@ fn expr_ops(n: &pg_query::protobuf::Node, nparams: usize, calls: bool) -> Option
             Some((if reads { ops + procost } else { 0.0 }, reads))
         }
         N::AConst(_) => Some((0.0, false)),
+        // An InitPlan's output parameter costs nothing to read, and is not
+        // a constant `eval_const_expressions` folds: an operator over it
+        // is evaluated for every row, as one over a column is (RP-1332).
+        N::TypeCast(_) if secantus_pgplan::init_plan_param(n).is_some() => Some((0.0, true)),
         N::ParamRef(p) => Some((0.0, usize::try_from(p.number).ok()? > nparams)),
         N::AExpr(e) if e.kind == pg_query::protobuf::AExprKind::AexprOp as i32 => {
             let op = match e.name.last()?.node.as_ref()? {
