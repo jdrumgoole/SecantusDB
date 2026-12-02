@@ -349,6 +349,11 @@ impl PgHandler {
     }
 
     fn btree_shape(&self, ix: &crate::IndexRelation) -> Option<IndexShape> {
+        // One a failed CONCURRENTLY build left takes no tuples and serves no
+        // scan (`indisready` / `indisvalid` false, RP-1454).
+        if !ix.ready {
+            return None;
+        }
         let def = &ix.table;
         let column_type = |field: &str| -> Option<crate::heap::Laid> {
             def.columns

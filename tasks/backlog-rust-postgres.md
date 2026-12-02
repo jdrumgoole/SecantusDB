@@ -1452,7 +1452,28 @@ one beside it.
       `inet-analyze` case 40 times beside RP-848's (see there), every
       result PostgreSQL's. Still not tried: an autovacuum worker running
       while a round's scan is planned.
-      Verify: none -- one failure on a Linux runner, not reproduced; RP-1514's regression test stays in CI
+      **Second sighting (2026-12-02):** snapshot PR #3434 (run 46808613488,
+      job 143212971869, `fe2ede83`, RP-1454's unready indexes; its new
+      `ready` filter cannot drop this index, since `index_ready` is false
+      only for a failed CONCURRENTLY build). The test was
+      `test_rp_btree_gin_types.py::test_a_scan_of_an_array_of_each_type_locks_its_gin_pages[bit]`
+      (RP-287), and ALL six rounds were 40001 against `ok 40001 40001 40001
+      ok ok`. That test runs no ANALYZE, and in the first sighting the
+      rounds after the test's ANALYZE came right. ANALYZE and VACUUM bump
+      the catalog version (`put_comment_doc`), so the shape fits a stale
+      `am_shapes` memo (am_ssi.rs: stamped with the version loaded BEFORE
+      the index list is read) lacking the new GIN index until the next
+      bump. One way in is the window the DDL path documents, where the
+      version moves when the DDL runs, before its commit (the second bump
+      is under `marks.end()`). Probed with a debug build of tree
+      `006b78ec` (it has the memo): two connections planning `@>` scans
+      of the table through every drop / create / GIN build / 3,000-row
+      insert, 25 rounds, every one `ok`. So a concurrent planner alone
+      does not trigger it. Next: an autovacuum worker mid-run during the
+      CREATE INDEX (it reaches `am_built`/`am_shapes` from its own
+      handler), and whether CREATE INDEX in autocommit takes the
+      post-commit bump.
+      Verify: none -- two failures on Linux runners, not reproduced; RP-287's and RP-1514's regression tests stay in CI
       Backlog-ID: RP-1652
 
 ## Found by a CI run (2026-11-28)
@@ -3287,33 +3308,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an order by a join key keeps a dearer merge already in its order], tests/backlog/test_rp_explain_costs.py::test_plan[a descending order by a join key sorts beside a merge in its order]
       Backlog-ID: RP-1119
 
-- [ ] **EXPLAIN keeps a Sort, or a Sort Key, for an ORDER BY column a
-      WHERE constant fixes over one table or beside another key.**
-      `explain select e.b from e where e.b = 'v1' order by e.b` (`e`, `k`
-      analysed, 1000 rows, `k.a` the primary key) prints a priced `Sort`
-      (`Sort Key: b`, cost=20.82..21.07) over the Seq Scan; PostgreSQL
-      15.20 prints the Seq Scan alone (cost=0.00..17.50 rows=100 width=3):
-      the constant is in the column's equivalence class, so the pathkey is
-      redundant (`pathkey_is_redundant`). `select * from k where a = 5
-      order by a` is an unpriced Sort over the Index Scan (PostgreSQL's
-      Index Scan alone, cost=0.28..8.29). A redundant key beside another
-      is printed too: `... e join k on e.a = k.a where e.b = 'v1' order by
-      e.b, k.b` is an unpriced `Sort Key: e.b, k.b` where PostgreSQL sorts
-      by `k.b` alone over the Hash Join (cost=41.82..42.07 rows=100
-      width=6), and `select a from e where b = 'v1' and a > 5 order by b,
-      a` prints `Sort Key: b, a` for PostgreSQL's `Sort Key: a` (the costs
-      already match). Since RP-1172 a two-table join whose ONE ORDER BY
-      column is fixed prints no Sort (`narrow_order_redundant`,
-      `joined_redundant_order_select`); one table's Sort is drawn by
-      `explain::plan_tree` from every `sel.order` key, and the scan's
-      width must keep the ORDER BY column as its resjunk entry when the
-      Sort goes (`select a from e where b = 'v1' order by b` is width 7).
-      The type check is `constant_in_class` (scan_estimate.rs): a cast
-      column (`a = 5.0` over an integer) keeps its Sort. Found while
-      working RP-1172.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a single table's order by a column a where fixes sorts nothing], tests/backlog/test_rp_explain_costs.py::test_plan[an index scan's order by the key a where fixes sorts nothing], tests/backlog/test_rp_explain_costs.py::test_plan[a join's sort keys only the order by columns no where fixes], tests/backlog/test_rp_explain_costs.py::test_plan[a single table's sort keys only the order by columns no where fixes]
-      Backlog-ID: RP-1348
-
 - [ ] **EXPLAIN ANALYZE of a two-table join whose WHERE filters one side
       counts no rows below the join.** `explain (analyze, timing off,
       summary off, costs off) select e.b, k.b from e join k on e.a = k.a
@@ -4926,19 +4920,6 @@ test is in `tests/backlog/test_rp_found_rp860.py`.
 Measured on PostgreSQL 15.19 (the shared reference on port 5415). The gap
 test is in `tests/backlog/test_rp_found_rp860.py`.
 
-- [ ] **A failed CREATE INDEX CONCURRENTLY leaves no invalid index.** On
-      PostgreSQL 15.20 (a private cluster) the build commits the catalog row
-      first, and one that fails (22012 from a key, 23505 from a duplicate)
-      leaves the index INVALID: `indisvalid` and `indisready` false,
-      `indislive` true, its name taken (42P07) until DROP INDEX, and writes
-      neither maintain it nor are checked by it. Here `CONCURRENTLY` is
-      planned as the plain form (only its table lock differs), so a build
-      that fails leaves no index and its name is free. The fix needs the two
-      flags kept per index, and the writes, the planner and REINDEX to heed
-      them.
-      Found while working RP-1232.
-      Verify: tests/backlog/test_rp_found_rp860.py::test_a_failed_concurrent_build_leaves_an_invalid_index
-      Backlog-ID: RP-1454
 - [ ] **A partial index over plain columns ignores an error in its
       predicate.** With rows 3 and 1, `create index dz on d (a) where 10 /
       (a - 1) > 0` is 22012 `division by zero` on PostgreSQL 15.20 (a
@@ -5511,6 +5492,20 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       one, and joins the key's equivalence class.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a numeric equality], tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a timestamp range], tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a float8 range]
       Backlog-ID: RP-1416
+
+- [ ] **A scan filtered by a comparison over a cast column is unpriced.**
+      `explain select a from e where a = 5.0` (`e (a int, b text)`
+      analysed, 1000 rows) prints `Seq Scan on e (cost=0.00..0.00 rows=0
+      width=0)` over its `Filter: ((a)::numeric = 5.0)`; a private
+      PostgreSQL 15.20 cluster prints `cost=0.00..20.00 rows=5 width=4` (no
+      statistics on the cast expression: `eqsel`'s default 0.005), and a
+      Sort over it (`order by b`) is unpriced too where PostgreSQL's is
+      `cost=20.06..20.07 rows=5 width=7`. The cast keeps the column out of
+      the constant's equivalence class (`constant_in_class`), so an ORDER
+      BY of the column keeps its Sort: only the estimate is missing. Found
+      while working RP-1348.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a comparison over a cast column]
+      Backlog-ID: RP-1769
 
 ## Found while working RP-1027 (2026-11-26)
 
@@ -7044,3 +7039,35 @@ tests are in `tests/backlog/test_rp_found_rp1435.py`.
       there.
       Verify: tests/backlog/test_rp_found_rp1435.py::test_explicit_collations_conflict_below_an_operator, tests/backlog/test_rp_found_rp1435.py::test_a_stored_expressions_explicit_collations_conflict
       Backlog-ID: RP-1755
+
+## Found while working RP-1454 (2026-12-02)
+
+Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster. The gap
+tests are in `tests/backlog/test_rp_found_rp1454.py`.
+
+- [ ] **ADD CONSTRAINT UNIQUE USING INDEX ignores the index it names.**
+      On PostgreSQL 15.20 `alter table x add constraint k unique using
+      index i` makes `i` the constraint's index, renamed to `k` with the
+      NOTICE `ALTER TABLE / ADD CONSTRAINT USING INDEX will rename index
+      "i" to "k"`, and refuses an index that is not unique (42809 `"i" is
+      not a unique index`, DETAIL `Cannot create a primary key or unique
+      constraint using such an index.`) or not valid (55000 `index "i" is
+      not valid`), both at the constraint (position 23 in the test). Here
+      the planner reads `ConstrUnique` without its `indexname`: the
+      constraint is built over no columns, so over a unique index it is
+      23505 `could not create unique index "k"`, `Key ()=() is
+      duplicated.`, and over a plain one it answers ALTER TABLE. ADD
+      PRIMARY KEY USING INDEX, which does take the index, raises the same
+      two refusals with no position and the 42809 with no DETAIL.
+      Verify: tests/backlog/test_rp_found_rp1454.py::test_add_unique_using_index_takes_the_index_over
+      Backlog-ID: RP-1766
+
+- [ ] **`pg_get_indexdef(oid, 0, true)` keeps an operator key's extra
+      parentheses.** psql's `\d` lists an index by the pretty form, which
+      on PostgreSQL 15.20 prints `((10 / (a - 1)))` for the key that the
+      plain form prints `(((10 / (a - 1))))`. Here both print the plain
+      form's, so `\d` shows `"dz" btree (((10 / (a - 1))))`. A function
+      key (`lower(b)`) prints the same in both. RP-1560 is the same
+      mechanism in a unique violation's DETAIL.
+      Verify: tests/backlog/test_rp_found_rp1454.py::test_pretty_indexdef_prints_an_operator_key_once_parenthesised
+      Backlog-ID: RP-1767

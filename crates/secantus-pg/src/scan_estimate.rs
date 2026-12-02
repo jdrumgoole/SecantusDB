@@ -550,7 +550,7 @@ impl PgHandler {
     /// and keys only plain columns, every one in `fixed`
     /// (`relation_has_unique_index_for`; RP-353).
     pub(crate) fn unique_index_fixed(&self, table: &str, fixed: &[String]) -> bool {
-        let relations = self.index_relations();
+        let relations = self.planner_index_relations();
         let defs = self.index_defs();
         relations.iter().any(|ix| {
             let t = &ix.table;
@@ -951,7 +951,7 @@ impl PgHandler {
         // An operand that is not a bare key, which an index over an
         // expression could match.
         let opaque_inequality = inequalities().any(|f| f.bounds.len() < 2);
-        let indexes = self.index_relations();
+        let indexes = self.planner_index_relations();
         let project = j.project.as_deref();
         let mut filter_reads = std::collections::HashSet::new();
         for f in &filters {
@@ -1592,7 +1592,7 @@ impl PgHandler {
         if !(3..=8).contains(&n) {
             return None;
         }
-        let indexes = self.index_relations();
+        let indexes = self.planner_index_relations();
         let project = j.project.as_deref();
         // Each table: its alias, the stored table, its keys with their
         // stored fields, and the fields its scan reads.
@@ -2073,7 +2073,7 @@ impl PgHandler {
                     .all(|k| leaf.keys.iter().any(|(lk, ..)| lk == k))
         };
         let expression_index = self
-            .index_relations()
+            .planner_index_relations()
             .iter()
             .any(|ix| ix.table.name == outer.table && ix.keys.contains(&0));
         let mut vars: Vec<String> = Vec::new();
@@ -2144,7 +2144,7 @@ impl PgHandler {
         param_rows: f64,
         inner_rows: f64,
     ) -> ParamFound {
-        let relations = self.index_relations();
+        let relations = self.planner_index_relations();
         let table_indexes: Vec<_> = relations
             .iter()
             .filter(|ix| ix.table.name == leaf.table)
@@ -2972,7 +2972,7 @@ impl PgHandler {
         b: &JoinedSide,
         more: &[(JoinedSide, JoinedSide)],
     ) -> bool {
-        let indexes = self.index_relations();
+        let indexes = self.planner_index_relations();
         let reads = |table: &str, field: &str| {
             indexes.iter().any(|ix| {
                 ix.table.name == table
@@ -4269,7 +4269,7 @@ impl PgHandler {
     /// its columns stored as `fields` (`match_index_to_operand`): one of
     /// them where the operand may be a `column`, else any expression.
     fn index_could_match(&self, table: &str, fields: &[String], column: bool) -> bool {
-        self.index_relations()
+        self.planner_index_relations()
             .iter()
             .filter(|ix| ix.table.name == table)
             .any(|ix| {
@@ -4793,7 +4793,7 @@ impl PgHandler {
                 return Some((est, index));
             }
             for ix in self
-                .index_relations()
+                .planner_index_relations()
                 .iter()
                 .filter(|ix| ix.table.name == table)
             {
@@ -4913,7 +4913,7 @@ impl PgHandler {
         };
         let attnum = i32::from(self.lookup(table)?.attnum_of(column)?);
         if self
-            .index_relations()
+            .planner_index_relations()
             .iter()
             .any(|ix| ix.table.name == *table && ix.keys.first() == Some(&attnum))
         {
@@ -5096,33 +5096,88 @@ impl PgHandler {
         )
     }
 
+    /// Per ORDER BY key of a one-table select, whether a WHERE equality to
+    /// a constant fixes it (RP-1348): a bare stored column the WHERE sets
+    /// equal to a non-NULL value of its type's operator family puts the
+    /// constant in the key's equivalence class, so the pathkey is redundant
+    /// (`pathkey_is_redundant`) and PostgreSQL sorts by the other keys
+    /// alone, or not at all. A computed key, a `jsonb` one and a column
+    /// cast first (`a = 5.0` over an integer, `constant_in_class`) stay.
+    pub(crate) fn order_keys_fixed(&self, sel: &secantus_pgplan::Select) -> Vec<bool> {
+        let def = self.lookup(&sel.table);
+        sel.order
+            .iter()
+            .map(|k| {
+                if k.expr.is_some() || k.jsonb {
+                    return false;
+                }
+                let Some(col) = def
+                    .as_ref()
+                    .and_then(|d| d.columns.iter().find(|c| c.field() == k.field))
+                else {
+                    return false;
+                };
+                matches!(
+                    key_constant(&sel.filter, &k.field),
+                    Some(Some(v)) if constant_in_class(&col.pg_type, &v)
+                )
+            })
+            .collect()
+    }
+
     /// [`Self::narrow_order_redundant`] for a join planned as joined rows:
-    /// the select with its ORDER BY cleared where that ORDER BY is one bare
-    /// column a WHERE equality to a constant fixes -- written on it, or, in
-    /// an inner join, on a column a join clause equates it with -- so the
-    /// constant is in its equivalence class and the pathkey is redundant.
-    /// The column stays among the keys the rows above the join read
-    /// (`JoinRows::needed`), so the join's width counts it as PostgreSQL's
-    /// resjunk entry. `None` for any other ORDER BY.
+    /// the select with its ORDER BY cleared where every key of that ORDER
+    /// BY is one a WHERE constant fixes ([`Self::joined_order_keys_fixed`]),
+    /// so each pathkey is redundant. The columns stay among the keys the
+    /// rows above the join read (`JoinRows::needed`), so the join's width
+    /// counts them as PostgreSQL's resjunk entries. `None` for any other
+    /// ORDER BY.
     pub(crate) fn joined_redundant_order_select(
         &self,
         sel: &secantus_pgplan::Select,
     ) -> Option<secantus_pgplan::Select> {
+        let fixed = self.joined_order_keys_fixed(sel)?;
+        if !fixed.iter().all(|f| *f) {
+            return None;
+        }
+        let mut cleared = sel.clone();
+        cleared.order.clear();
+        Some(cleared)
+    }
+
+    /// The select with only the ORDER BY keys of a join planned as joined
+    /// rows that no WHERE constant fixes (RP-1348): PostgreSQL's Sort is by
+    /// those alone (`pathkey_is_redundant`), priced as an ORDER BY of them.
+    /// With it, the positions of the keys kept. `None` where no key, or
+    /// every key, is fixed.
+    pub(crate) fn joined_reduced_order_select(
+        &self,
+        sel: &secantus_pgplan::Select,
+    ) -> Option<(secantus_pgplan::Select, Vec<usize>)> {
+        let fixed = self.joined_order_keys_fixed(sel)?;
+        if !fixed.iter().any(|f| *f) || fixed.iter().all(|f| *f) {
+            return None;
+        }
+        let at: Vec<usize> = (0..fixed.len()).filter(|i| !fixed[*i]).collect();
+        let mut reduced = sel.clone();
+        reduced.order = at.iter().map(|i| sel.order[*i].clone()).collect();
+        Some((reduced, at))
+    }
+
+    /// Per ORDER BY key of a join planned as joined rows, whether it is a
+    /// bare column a WHERE equality to a constant fixes -- written on it,
+    /// or, in an inner join, on a column a join clause equates it with --
+    /// so the constant is in its equivalence class and the pathkey is
+    /// redundant (RP-1172, RP-1348). `None` for a select that is no such
+    /// join, or has no ORDER BY.
+    fn joined_order_keys_fixed(&self, sel: &secantus_pgplan::Select) -> Option<Vec<bool>> {
         use secantus_pgplan::joins::{JoinKind, JoinNode};
         use secantus_pgplan::Statement;
         let sub = sel.sub.as_ref()?;
         let Statement::JoinRows(j) = sub.plan.as_ref() else {
             return None;
         };
-        let [k] = sel.order.as_slice() else {
-            return None;
-        };
-        if sel.join.is_some()
-            || k.expr.is_some()
-            || k.jsonb
-            || k.bpchar
-            || !j.needed.contains(&k.field)
-        {
+        if sel.join.is_some() || sel.order.is_empty() {
             return None;
         }
         let JoinNode::Join {
@@ -5155,19 +5210,25 @@ impl PgHandler {
             Some(Some(v)) => pg_type(key).is_some_and(|t| constant_in_class(&t, &v)),
             _ => false,
         };
-        let through_class = || {
+        let through_class = |key: &str| {
             *kind == JoinKind::Inner
                 && equi
                     .iter()
                     .chain(&j.where_equalities)
-                    .any(|(l, r)| (*l == k.field && fixed(r)) || (*r == k.field && fixed(l)))
+                    .any(|(l, r)| (*l == key && fixed(r)) || (*r == key && fixed(l)))
         };
-        if !fixed(&k.field) && !through_class() {
-            return None;
-        }
-        let mut cleared = sel.clone();
-        cleared.order.clear();
-        Some(cleared)
+        Some(
+            sel.order
+                .iter()
+                .map(|k| {
+                    k.expr.is_none()
+                        && !k.jsonb
+                        && !k.bpchar
+                        && j.needed.contains(&k.field)
+                        && (fixed(&k.field) || through_class(&k.field))
+                })
+                .collect(),
+        )
     }
 
     /// [`Self::narrow_sort_column`] for a join planned as joined rows
@@ -5321,7 +5382,7 @@ impl PgHandler {
         let column = def.columns.iter().find(|c| c.field() == field)?;
         let attnum = i32::from(def.attnum_of(&column.name)?);
         if self
-            .index_relations()
+            .planner_index_relations()
             .iter()
             .any(|ix| ix.table.name == table && ix.keys.first() == Some(&attnum))
         {
@@ -5613,7 +5674,7 @@ impl PgHandler {
         // too where the select list does not take it, a resjunk entry the
         // Sort above keys on.
         let order = self.narrow_sort_column(sel)?;
-        let indexes = self.index_relations();
+        let indexes = self.planner_index_relations();
         let side = |(table, alias): &(String, String)| -> Option<(Estimate, i64)> {
             if indexes.iter().any(|ix| &ix.table.name == table) {
                 return None;
@@ -5666,7 +5727,7 @@ impl PgHandler {
         if !indexed
             && filter.iter().any(|p| p.alias == alias)
             && self
-                .index_relations()
+                .planner_index_relations()
                 .iter()
                 .any(|ix| ix.table.name == table)
         {
@@ -6002,7 +6063,7 @@ impl PgHandler {
             let i = usize::try_from(*k).ok()?.checked_sub(1)?;
             Some(def.columns.get(i)?.field())
         };
-        let indexes = self.index_relations();
+        let indexes = self.planner_index_relations();
         let mut leading = indexes.iter().filter(|ix| {
             ix.table.name == table && ix.keys.first().and_then(column).as_ref() == Some(&field)
         });
@@ -6040,7 +6101,7 @@ impl PgHandler {
         read: &[String],
         above: &[String],
     ) -> Option<HashSide> {
-        let indexes = self.index_relations();
+        let indexes = self.planner_index_relations();
         let indexed = indexes.iter().any(|ix| ix.table.name == table);
         // A filtered side over a table with an index is read through the
         // index where `set_cheapest` keeps that path (RP-369): `cost_index`
@@ -6150,7 +6211,7 @@ impl PgHandler {
         field: &str,
         above: &[String],
     ) -> Option<HashSide> {
-        let indexes = self.index_relations();
+        let indexes = self.planner_index_relations();
         let (width, None) = self.scan_estimate(table, &Document::new(), above)? else {
             return None;
         };
@@ -6326,7 +6387,11 @@ impl PgHandler {
     /// indexes cannot be read.
     fn has_partial_index(&self, table: &str) -> Option<bool> {
         let indexes = self.storage.list_indexes(self.db(), table).ok()?;
-        Some(indexes.iter().any(crate::has_sql_predicate))
+        Some(
+            indexes
+                .iter()
+                .any(|ix| secantus_storage::index_ready(ix) && crate::has_sql_predicate(ix)),
+        )
     }
 
     /// The one plain B-tree `pick` says `(is the one, rules the estimate
@@ -6484,7 +6549,7 @@ impl PgHandler {
         want: &PathWant,
     ) -> Option<UpperScan> {
         let indexed = self
-            .index_relations()
+            .planner_index_relations()
             .iter()
             .any(|ix| ix.table.name == table);
         if !indexed || (filter.is_empty() && want.order.is_empty()) {
@@ -6631,7 +6696,7 @@ impl PgHandler {
         let scan = |table: &str, filter: &Document, width: i64| -> Option<Estimate> {
             if !filter.is_empty()
                 && self
-                    .index_relations()
+                    .planner_index_relations()
                     .iter()
                     .any(|ix| ix.table.name == table)
             {
@@ -7064,7 +7129,7 @@ impl PgHandler {
             }
         }
         // Each index's name, by its key fields.
-        let relations = self.index_relations();
+        let relations = self.planner_index_relations();
         let name_of = |columns: &[String]| -> Option<String> {
             relations
                 .iter()
@@ -7676,7 +7741,7 @@ impl PgHandler {
                 .iter()
                 .any(|d| d.name == table)
             || self
-                .index_relations()
+                .planner_index_relations()
                 .iter()
                 .any(|r| r.table.name == table && r.keys.contains(&0))
         {
@@ -7723,7 +7788,7 @@ impl PgHandler {
         {
             return None;
         }
-        let relations = self.index_relations();
+        let relations = self.planner_index_relations();
         let mut read: Vec<String> = fields.iter().chain(reads).cloned().collect();
         for q in exprs {
             read.extend(q.fields.iter().cloned());
@@ -7900,7 +7965,7 @@ impl PgHandler {
                 == 1
         };
         let indexed = self
-            .index_relations()
+            .planner_index_relations()
             .iter()
             .any(|ix| ix.table.name == sel.table);
         let keys = &agg.group_by;
@@ -8110,7 +8175,7 @@ impl PgHandler {
         reads: &[String],
         want: &PathWant,
     ) -> Option<(UpperScan, bool)> {
-        let relations = self.index_relations();
+        let relations = self.planner_index_relations();
         let mut own = relations
             .iter()
             .filter(|ix| ix.table.name == table)
@@ -8146,7 +8211,7 @@ impl PgHandler {
 
     /// Whether an index of `table` leads with stored field `field`.
     pub(crate) fn index_leads_with(&self, table: &str, field: &str) -> bool {
-        self.index_relations().iter().any(|ix| {
+        self.planner_index_relations().iter().any(|ix| {
             ix.table.name == table
                 && ix
                     .keys
@@ -8334,7 +8399,7 @@ impl PgHandler {
             return false;
         };
         let mut indexed: Vec<String> = Vec::new();
-        for ix in self.index_relations() {
+        for ix in self.planner_index_relations() {
             if ix.table.name != table {
                 continue;
             }

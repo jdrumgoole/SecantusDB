@@ -1226,6 +1226,10 @@ pub enum Statement {
         process_toast: bool,
         /// `REINDEX SCHEMA s`: the schema whose tables are rebuilt.
         schema: Option<String>,
+        /// `REINDEX (CONCURRENTLY)` / `REINDEX ... CONCURRENTLY`, which
+        /// passes over an index a failed CONCURRENTLY build left, or builds
+        /// a new one beside it (RP-1454).
+        concurrent: bool,
     },
     /// `CLUSTER [table [USING index]]`: the table's rows rewritten in the
     /// index's order, which an unordered scan then shows.
@@ -3828,6 +3832,9 @@ pub struct CreateIndex {
     /// parameters, checked, as `pg_class.reloptions` keeps them
     /// (`name=value`).
     pub options: Vec<String>,
+    /// `CREATE INDEX CONCURRENTLY`: the index is committed before it is
+    /// built, so a build that fails leaves it invalid (RP-1454).
+    pub concurrent: bool,
 }
 
 /// A user-defined function as CREATE FUNCTION declares it.
@@ -7567,6 +7574,7 @@ fn plan_node(
                 full,
                 process_toast,
                 schema: None,
+                concurrent: false,
             })
         }
         N::CheckPointStmt(_) => Ok(Statement::Maintenance {
@@ -7578,6 +7586,7 @@ fn plan_node(
             full: false,
             process_toast: true,
             schema: None,
+            concurrent: false,
         }),
         N::ReindexStmt(r) => {
             use pg_query::protobuf::ReindexObjectType as R;
@@ -7605,6 +7614,26 @@ fn plan_node(
                 full: false,
                 process_toast: true,
                 schema: (whole == Some("SCHEMA")).then(|| r.name.clone()),
+                // `defGetBoolean`: bare is on, the last word wins.
+                concurrent: r
+                    .params
+                    .iter()
+                    .filter_map(|o| match o.node.as_ref() {
+                        Some(N::DefElem(d)) if d.defname == "concurrently" => {
+                            Some(match d.arg.as_ref().and_then(|a| a.node.as_ref()) {
+                                None => true,
+                                Some(N::Integer(i)) => i.ival != 0,
+                                Some(N::String(s)) => {
+                                    matches!(s.sval.to_ascii_lowercase().as_str(), "true" | "on")
+                                }
+                                Some(N::Boolean(b)) => b.boolval,
+                                Some(_) => false,
+                            })
+                        }
+                        _ => None,
+                    })
+                    .next_back()
+                    .unwrap_or(false),
             })
         }
         N::ClusterStmt(c) => Ok(Statement::Cluster {
@@ -12408,6 +12437,7 @@ fn plan_create_index(
         opclasses,
         expressions,
         options,
+        concurrent: i.concurrent,
     }))
 }
 
