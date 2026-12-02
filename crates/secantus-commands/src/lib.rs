@@ -347,6 +347,9 @@ pub struct CommandContext {
     /// How the operation's read chose its plan (`fromMultiPlanner`,
     /// `fromPlanCache`), when it consulted the plan cache.
     pub planned: Option<opdebug::Planned>,
+    /// An `aggregate` whose pipeline parsed and was optimized, so that its
+    /// profile entry names its plan even when it then fails (RM-986).
+    pub pipeline_optimized: bool,
     /// The raw BSON byte slices of an `insert`'s kind-1 `documents` sequence,
     /// handed in by the server **un-decoded** so the insert handler can store the
     /// client's bytes verbatim (the raw-BSON write path) instead of paying a
@@ -455,6 +458,7 @@ impl CommandContext {
             op_locks: None,
             flow_control_tickets: 0,
             planning_micros: None,
+            pipeline_optimized: false,
             resolved_views: None,
             refused_out_view: None,
             unacquired: false,
@@ -1009,6 +1013,7 @@ fn dispatch_named(doc: &Document, ctx: &mut CommandContext) -> Document {
     opdebug::take_planned();
     explain::order::forget_ran();
     opdebug::take_resolved_views();
+    opdebug::take_pipeline_optimized();
     ctx.op_counts = None;
     ctx.op_locks = None;
     ctx.flow_control_tickets = 0;
@@ -1162,6 +1167,7 @@ fn dispatch_named(doc: &Document, ctx: &mut CommandContext) -> Document {
         ctx.exec_stats = Some(examined);
     }
     ctx.planned = opdebug::take_planned();
+    ctx.pipeline_optimized = opdebug::take_pipeline_optimized();
     ctx.op_counts = ctx.storage.as_ref().and_then(|s| s.operation_counts());
     ctx.op_locks = Some(lock_manager::operation_locks(false));
     ctx.flow_control_tickets = lock_manager::flow_control_tickets();

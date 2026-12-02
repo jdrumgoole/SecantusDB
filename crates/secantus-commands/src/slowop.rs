@@ -527,6 +527,17 @@ pub fn read_attributes(request: &Document, reply: &Document, ctx: &CommandContex
         if let Some(n) = returned {
             out.insert("nreturned", n);
         }
+    } else if name.eq_ignore_ascii_case("aggregate") && ctx.pipeline_optimized {
+        // An `aggregate` that planned and then failed as it ran still names
+        // its plan and engine (measured 8.2.11, RM-986).
+        let shaped = crate::opdebug::planned_request(request);
+        let info = crate::explain::summary::plan_info(shaped.as_ref(), ctx);
+        if let Some(summary) = info.summary {
+            out.insert("planSummary", summary);
+        }
+        if let Some(framework) = info.framework {
+            out.insert("queryFramework", framework);
+        }
     }
     // The index keys the operation's writes inserted and deleted; an
     // `update` or `delete` reports them on each statement's line.

@@ -214,6 +214,23 @@ pub(crate) fn take_planned() -> Option<Planned> {
 }
 
 thread_local! {
+    /// The `aggregate` running on this thread has parsed and optimized its
+    /// pipeline (RM-986); `dispatch` takes it.
+    static PIPELINE_OPTIMIZED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The running `aggregate`'s pipeline has parsed and been optimized: from
+/// here mongod has a plan, and names it even when the command fails.
+pub(crate) fn note_pipeline_optimized() {
+    PIPELINE_OPTIMIZED.with(|p| p.set(true));
+}
+
+/// What [`note_pipeline_optimized`] noted, taken.
+pub(crate) fn take_pipeline_optimized() -> bool {
+    PIPELINE_OPTIMIZED.with(std::cell::Cell::take)
+}
+
+thread_local! {
     /// The views the command running on this thread resolved, by name
     /// (RM-362); `dispatch` takes them.
     static RESOLVED_VIEWS: std::cell::RefCell<std::collections::BTreeMap<String, Document>> =

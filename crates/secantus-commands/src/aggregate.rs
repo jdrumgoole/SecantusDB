@@ -494,6 +494,9 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             ));
         }
     }
+    // The pipeline has parsed and been optimized: mongod has its plan now,
+    // and its profile entry names it if the command fails as it runs (RM-986).
+    crate::opdebug::note_pipeline_optimized();
 
     // Inline `explain: true` on the aggregate command (the legacy flag, distinct
     // from the top-level `explain` wrapper): return the plan instead of running

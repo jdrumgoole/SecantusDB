@@ -962,12 +962,6 @@ These are explicit non-goals. Don't add them without a reason.
       the read itself uses). Measured 2026-12-01 (RM-938).
       Verify: tests/backlog/test_rm_found_2026_12_01_rm938.py::test_a_time_series_filter_beside_an_index_names_the_buckets_plan
       Backlog-ID: RM-985
-- [ ] **A failed `aggregate`'s profile entry names no plan.** mongod 8.2.11's
-      entry for one that fails as it runs (`$mergeObjects` of a number)
-      names its `planSummary` and `queryFramework`; this server adds them
-      only when the command succeeds. Measured 2026-12-01 (RM-938).
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm938.py::test_a_failed_aggregates_entry_names_its_plan
-      Backlog-ID: RM-986
 - [ ] **A sorted `find` of an `$or` with an `$expr` can read the wrong index.** For
       `{$or: [{a: 2, b: {$lt: 5}, $expr: {$gt: ["$b", 0]}}, {a: 1, b: 5}]}`
       sorted by an unindexed `c`, over `a_1` and `b_1`, mongod 8.2.11 reads
