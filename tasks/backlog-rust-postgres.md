@@ -4953,12 +4953,6 @@ test is in `tests/backlog/test_rp_found_rp1234.py`.
 
 Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster.
 
-- [ ] **`pg_typeof` of an array of a quoted type prints it unquoted.**
-      `pg_typeof(null::"T1233"[])` is `"T1233"[]` on PostgreSQL (`format_type`
-      quotes the element's name); here `T1233[]`. The element's own
-      `pg_typeof` is right.
-      Verify: tests/backlog/test_rp_found_rp1233.py::test_pg_typeof_quotes_an_array_element
-      Backlog-ID: RP-1470
 - [ ] **A cast to `"bit"` cuts the string to one bit.** `"bit"`, and
       `pg_catalog."bit"`, name the type with no modifier, so `'101'::"bit"`
       is `101` on PostgreSQL; here it is `1`, as `::bit` (the grammar's
@@ -5754,6 +5748,12 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       `test_constant_select_columns_are_named_as_postgresql_names_them`
       printed nothing in 30 s, 1 failure beside 1,235 passes, and `sample`
       timed out after 60 s. It passed alone 3 of 3 (2.8-3.3 s).
+      And while working RP-1470 (2026-12-02, the M1, 16 slice,
+      differential and backlog files at `-n 3` beside another lane, load
+      average about 4): pid 14519 of
+      `test_rust_pgserver_differential.py::test_query_matches_postgres[SELECT
+      repeat('ab',3)]` printed nothing in 30 s, 1 error beside 2,290
+      passes, and `sample` timed out after 60 s. It passed alone.
       Verify: none -- an intermittent start stall under load, not reproduced; tests/test_rust_pgserver_slice.py::_Server's start deadline is the check
       Backlog-ID: RP-1136
 

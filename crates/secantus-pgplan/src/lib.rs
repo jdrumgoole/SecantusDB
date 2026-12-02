@@ -36479,9 +36479,11 @@ fn pg_typeof(f: &pg_query::protobuf::FuncCall, params: &[Bson]) -> Result<Bson> 
     // A REGTYPE value, not its display text: `pg_typeof(x)::oid` reads the
     // oid and `::text` the name, and a bare read renders the name -- the
     // string alone could only do the last. A type the catalog cannot number
-    // (`unknown`, mostly) still answers its name as text.
+    // (`unknown`, mostly) still answers its name as text. A user type's
+    // array is numbered too, so it renders as `format_type` prints it:
+    // `"S"."Arr"[]`, each part quoted, not the bare internal key (RP-1470).
     Ok(
-        match pgtypes::oid_of_name(&internal).or_else(|| user_type_oid(&internal)) {
+        match pgtypes::oid_of_name(&internal).or_else(|| user_type_or_array_oid(&internal)) {
             Some(oid) => regtype_value(oid),
             None => Bson::String(display_type(&internal)),
         },
