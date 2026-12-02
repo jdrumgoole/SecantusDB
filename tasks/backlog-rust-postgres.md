@@ -447,7 +447,10 @@ one beside it.
   then limit of a tenth more plus 2 ms (13.1 ms), so the gap test flipped
   either way on CI (main's run 46916864555 passed it). The bound is now
   a twentieth more plus 0.5 ms (11.1 ms there), which PostgreSQL's
-  3.0 / 3.2 ms meets. What still grows is not yet traced. A WT
+  3.0 / 3.2 ms meets. Its first CI run (PR #3472, pg-oracle
+  backlog lane) measured 7.4 ms against 8.7 ms with a limit of 8.27 ms.
+  The test fails as it should, but by only 0.4 ms. It may still flip
+  until the growth itself is fixed. What still grows is not yet traced. A WT
   lookup count per statement, the method the earlier growth was found
   with (`secantus_collections`, `secantus_indexes`, `secantus_idents`
   lookups at 0 and 400 tables), is the next step. Migration tools

@@ -43,7 +43,18 @@ shapes match PostgreSQL 15.20). RP-1765 improved by #3462 and still open. In a b
 `CREATE TABLE` now reads what it did not write from the shared caches,
 `secantus-storage` included. A debug build measured 32.8 ms with no other
 table and 35.8 ms with 400, against 41 and 142 before. Linux CI still
-measured 10.1 against 13.6 ms, over the gap test's limit.
+measured 10.1 against 13.6 ms, over the gap test's limit. #3472 then set the
+gap test's bound to one PostgreSQL meets (1.05 x + 0.5 ms), because the old
+one flipped on CI.
+
+Status at the session's close (2026-12-02): RP-1768 fixed (#3460), and
+RP-1765 improved and still open (#3462, #3472). RP-1546's oid renumbering
+is built on `rp-1546-initdb-oid-shift`, with no PR yet: an independent review
+found a non-atomic store creation, discarded insert errors and an ICU
+library search that stops early. Those fixes are being made on the branch,
+and three scope points (`SECANTUS_PG_REFERENCE_INITDB`, older stores, one
+numbering per process) await Joe. RP-312 waits by Joe's decision, and the
+rest of RP-007's list (Phase 4) has not been started.
 
 What is left: RP-1765's remaining growth, the rest of RP-007's list and RP-1546's renumbering. The renumbering is built on branch `rp-1546-initdb-oid-shift`, with no PR yet: it is being fixed after a review, and three scope points await Joe. The
 renumbering's size, from an inventory (2026-12-02): every `initdb` oid from
