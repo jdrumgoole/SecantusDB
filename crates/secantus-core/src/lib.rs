@@ -76,6 +76,7 @@ mod group_spill;
 pub mod hashed;
 mod jsonschema;
 mod numeric;
+pub mod oplog_scan;
 pub mod order;
 mod paths;
 mod regexutil;
@@ -92,8 +93,9 @@ pub use windowfields::{set_window_fields_spec_refusal, NO_SORT_KEY_FIELD, SORT_K
 // private — its `set_path` / `unset_path` use deliberate `Result<_, ()>` "defer"
 // signals that shouldn't become public API (clippy::result_unit_err).
 pub use paths::{
-    ambiguous_sort_message, get_path, get_path_values, has_path, sort_key_refusal,
-    sort_path_values, sort_paths_meeting_arrays, SortKeyRefusal, PARALLEL_ARRAYS_MESSAGE,
+    all_values_at_path, ambiguous_sort_message, get_path, get_path_values, has_path,
+    sort_key_refusal, sort_path_values, sort_paths_meeting_arrays, SortKeyRefusal,
+    PARALLEL_ARRAYS_MESSAGE,
 };
 // mongod's two double renderings, needed by the command layer's stage
 // echo as well as by this crate's value messages. The module stays

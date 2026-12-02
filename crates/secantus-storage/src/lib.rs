@@ -26,6 +26,7 @@
 //! * a global lock serialises DDL; reads and writes take per-collection
 //!   locks.
 
+pub use op_observer::{ObservedOp, OpObserverFn};
 use secantus_core::vars::Vars;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -61,6 +62,7 @@ mod auto_compact;
 mod catalog_changes;
 pub mod changestreams;
 pub mod compact;
+mod op_observer;
 pub mod oplog_entry;
 pub mod pitr_archive;
 pub mod repair;
@@ -1387,14 +1389,14 @@ fn record_index_ident(
     Ok(())
 }
 
-/// The WiredTiger table that holds `(db, coll)`'s documents (`$listCatalog`'s
-/// `ident`, `pg_relation_filepath`), if it has one.
+/// The WiredTiger table that holds `(db, coll)`'s documents
+/// (`pg_relation_filepath`), if it has one.
 pub(crate) fn collection_table(session: &Session, db: &str, coll: &str) -> Result<Option<String>> {
     Ok(placement_ident(session, db, coll)?.map(|(i, _)| mdb_catalog::table_uri(&i)))
 }
 
 /// The WiredTiger table that holds index `name`'s entries on `(db, coll)`
-/// (`$listCatalog`'s `idxIdent`, `pg_relation_filepath`): an `index-<UUID>`
+/// (`pg_relation_filepath`): an `index-<UUID>`
 /// table, the `_id` index's included.
 pub(crate) fn index_table_of(
     session: &Session,
@@ -5898,6 +5900,8 @@ pub struct BatchedDeleteTargets {
     /// `batchedDeletesTargetStagedDocBytes`: what the staged documents
     /// hold in memory, [`STAGED_DOC_OVERHEAD_BYTES`] each included.
     pub staged_doc_bytes: i64,
+    /// `batchUserMultiDeletes`: whether a deleteMany is batched at all.
+    pub user_multi_deletes: bool,
 }
 
 impl Default for BatchedDeleteTargets {
@@ -5906,6 +5910,7 @@ impl Default for BatchedDeleteTargets {
             batch_time_ms: 5,
             batch_docs: 10,
             staged_doc_bytes: 2 * 1024 * 1024,
+            user_multi_deletes: true,
         }
     }
 }
@@ -6204,6 +6209,9 @@ pub struct Storage {
     /// Ids for the groups of inserts mongod logs as one `applyOps`
     /// (`local.oplog.rs` presents each group as that one entry).
     insert_groups: AtomicI64,
+    /// What committed writes to one collection are reported to
+    /// ([`Self::set_op_observer`]).
+    op_observer: OnceLock<op_observer::OpObserver>,
     /// The counters of mongod's `serverStatus.batchedDeletes`, which the
     /// batched deleteMany keeps (`BatchedDeleteStage`).
     batched_deletes: BatchedDeletes,
@@ -8463,6 +8471,7 @@ fn ensure_oplog_table(session: &Session, nonlogged: bool, size_if_new: i64) -> R
         "autoIndexId": false,
     };
     let entry = mdb_catalog::entry_doc(OPLOG_NS, options, &[], &ident, &[]);
+    let entry = mdb_catalog::laid_out(&entry, None)?.unwrap_or(entry);
     let id = NEXT_CATALOG_ID.fetch_add(1, Ordering::SeqCst);
     mdb_catalog::write_entry(session, id, &entry)?;
     Ok(OplogTable {
@@ -9320,6 +9329,7 @@ impl Storage {
             compaction: compact::Compaction::default(),
             user_write_block: std::sync::RwLock::new(None),
             insert_groups: AtomicI64::new(0),
+            op_observer: OnceLock::new(),
             batched_deletes: BatchedDeletes::default(),
             batched_delete_targets: Mutex::new(BatchedDeleteTargets::default()),
             term: AtomicI64::new(1),
@@ -9791,6 +9801,7 @@ impl Storage {
             STMT_UNATTRIBUTED.with(|u| u.replace(false)),
             STMT_CATALOG_DOCS.with(|c| std::mem::take(&mut *c.borrow_mut())),
         );
+        let _noted = op_observer::NotedScope::new();
         let begin = self.statement_begin_config();
         session.begin_transaction(begin)?;
         match f() {
@@ -9850,6 +9861,7 @@ impl Storage {
                         self.enable_oplog,
                         &STMT_WRITTEN.with(|w| w.borrow().clone()),
                     );
+                self.report_observed();
                 if let Some(scope) = sync_scope.as_mut() {
                     scope.1 = true;
                 }
@@ -10801,13 +10813,102 @@ impl Storage {
         self.enable_oplog && db == "local" && coll == "oplog.rs"
     }
 
-    /// Read path for the synthetic `local.oplog.rs` view: every persisted oplog
-    /// entry, filtered by `filter` and ordered by `$natural` (the oplog's only
-    /// meaningful order — entries are scanned in seq == insertion == ts order,
-    /// so `$natural: 1` is the identity and `$natural: -1` reverses). A
-    /// non-`$natural` sort falls through to the generic compound-key post-sort.
-    /// skip / limit / projection are the caller's job. Mirrors
-    /// `storage._find_oplog_rs`.
+    /// Wait for the writes in flight, so that a scan of `local.oplog.rs`
+    /// that starts now reads every entry acknowledged before it: what a
+    /// scan does once, as it starts, and not for each batch it goes on to
+    /// read (a steady stream of writes would hold up every one). Skipped
+    /// inside a user transaction: this thread's own un-resolved entries
+    /// would make it wait on itself (mongod forbids reading `local` in a
+    /// transaction anyway).
+    pub fn wait_for_oplog_visibility(&self) {
+        if !self.in_user_txn() {
+            self.flush_oplog();
+        }
+    }
+
+    /// Visit the oplog's entries from position `min` to `max` (both
+    /// included; open when `None`) in position order, or from `max` down to
+    /// `min`, until `visit` returns `false`. It seeks to where it starts and
+    /// reads one entry at a time. Nothing past the visible tail is visited
+    /// (see [`Self::read_oplog`], whose order of reading the tail and then
+    /// opening the session this keeps).
+    fn visit_oplog(
+        &self,
+        min: Option<i64>,
+        max: Option<i64>,
+        backward: bool,
+        mut visit: impl FnMut(i64, &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        let tail = self.oplog_visible_tail_seq();
+        let max = max.map_or(tail, |m| m.min(tail));
+        let min = min.unwrap_or(0);
+        if min > max {
+            return Ok(());
+        }
+        let session = self.conn.open_session()?;
+        let cur = session.open_cursor(&self.oplog_uri, None)?;
+        cur.set_key_q(if backward { max } else { min });
+        let mut more = match cur.search_near() {
+            Ok(cmp) if backward && cmp > 0 => cur.prev()?,
+            Ok(cmp) if !backward && cmp < 0 => cur.next()?,
+            Ok(_) => true,
+            Err(e) if e.is_not_found() => false,
+            Err(e) => return Err(e.into()),
+        };
+        while more {
+            // Polled where every other scan polls the `maxTimeMS` budget
+            // and `killOp`.
+            if deadline::check().is_err() {
+                return Err(StorageError::MaxTimeExpired);
+            }
+            let at = cur.get_key_q()?;
+            if at < min || at > max {
+                break;
+            }
+            let go_on =
+                cur.with_value_u(|v| if v.is_empty() { Ok(true) } else { visit(at, v) })??;
+            if !go_on {
+                break;
+            }
+            more = if backward { cur.prev()? } else { cur.next()? };
+        }
+        Ok(())
+    }
+
+    /// Visit the entries of `local.oplog.rs` that match `filter`, oldest
+    /// first or newest first. A forward scan starts and stops where the
+    /// filter's `ts` comparisons bound it; a backward one has no bounds, as
+    /// mongod's has none (measured 8.2.11, RM-1048).
+    fn visit_oplog_matching(
+        &self,
+        filter: &Document,
+        backward: bool,
+        coll_opt: Option<&Collation>,
+        vars: &Vars,
+        mut visit: impl FnMut(Document, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.wait_for_oplog_visibility();
+        let (min, max) = if backward {
+            (None, None)
+        } else {
+            secantus_core::oplog_scan::ts_bounds(filter)
+        };
+        // What is stored is mongod's entry: no view over it.
+        self.visit_oplog(min, max, backward, |_, blob| {
+            let d = decode_doc(blob)?;
+            if filter.is_empty()
+                || query_matches(&d, filter, vars, coll_opt).map_err(query_fault)?
+            {
+                visit(d, blob)?;
+            }
+            Ok(true)
+        })
+    }
+
+    /// A whole read of `local.oplog.rs` (one the command layer does not
+    /// stream): the entries `filter` matches, ordered by `$natural` (the
+    /// order they are scanned in) or by any other sort after the scan.
+    /// skip / limit / projection are the caller's job.
     fn find_oplog_rs(
         &self,
         filter: &Document,
@@ -10815,48 +10916,32 @@ impl Storage {
         coll_opt: Option<&Collation>,
         vars: &Vars,
     ) -> Result<Vec<Vec<u8>>> {
-        // Async oplog: an acknowledged write's entry may still be queued at
-        // the drainer; a mongod client that just got its ack and reads
-        // `local.oplog.rs` must see the entry (the oplog write is part of the
-        // acknowledged write there). Drain read-after-write lag before the
-        // scan. Sync mode: waits out any in-flight mints — same contract.
-        // Skipped inside a user transaction: this thread's own un-resolved
-        // emits would make `flush_oplog` wait on itself (mongod forbids
-        // reading `local` in a transaction anyway).
-        if !self.in_user_txn() {
-            self.flush_oplog();
-        }
-        let rows = self.read_oplog(0, usize::MAX)?;
-        let mut out: Vec<(Document, Vec<u8>)> = Vec::with_capacity(rows.len());
-        // What is stored is mongod's entry: no view over it.
-        for (_seq, blob) in rows {
-            let d = decode_doc(&blob)?;
-            if filter.is_empty()
-                || query_matches(&d, filter, vars, coll_opt).map_err(query_fault)?
-            {
-                out.push((d, blob));
-            }
-        }
-        if let Some(s) = sort {
-            if let Some(nat) = s.get("$natural") {
-                let dir = nat
-                    .as_i32()
-                    .or_else(|| nat.as_i64().map(|v| v as i32))
-                    .or_else(|| nat.as_f64().map(|v| v as i32))
-                    .unwrap_or(1);
-                if dir < 0 {
-                    out.reverse();
-                }
-            } else if let Some(spec) = multi_sort_spec(sort) {
-                let mut keyed: Vec<(Vec<SortPart>, Vec<u8>)> = Vec::with_capacity(out.len());
-                for (d, blob) in out {
-                    keyed.push((sort_key(&d, &spec, coll_opt)?, blob));
-                }
-                keyed.sort_by(|a, b| compare_sort_keys(&a.0, &b.0, &spec));
-                return Ok(keyed.into_iter().map(|(_, b)| b).collect());
-            }
-        }
-        Ok(out.into_iter().map(|(_, b)| b).collect())
+        let natural = sort.and_then(|s| s.get("$natural"));
+        let backward = natural.is_some_and(|nat| {
+            nat.as_i32()
+                .or_else(|| nat.as_i64().map(|v| v as i32))
+                .or_else(|| nat.as_f64().map(|v| v as i32))
+                .is_some_and(|dir| dir < 0)
+        });
+        let spec = match natural {
+            Some(_) => None,
+            None => multi_sort_spec(sort),
+        };
+        let Some(spec) = spec else {
+            let mut out = Vec::new();
+            self.visit_oplog_matching(filter, backward, coll_opt, vars, |_, blob| {
+                out.push(blob.to_vec());
+                Ok(())
+            })?;
+            return Ok(out);
+        };
+        let mut keyed: Vec<(Vec<SortPart>, Vec<u8>)> = Vec::new();
+        self.visit_oplog_matching(filter, false, coll_opt, vars, |d, blob| {
+            keyed.push((sort_key(&d, &spec, coll_opt)?, blob.to_vec()));
+            Ok(())
+        })?;
+        keyed.sort_by(|a, b| compare_sort_keys(&a.0, &b.0, &spec));
+        Ok(keyed.into_iter().map(|(_, b)| b).collect())
     }
 
     /// The WiredTiger URI of `local.oplog.rs`'s table (`table:collection-<UUID>`).
@@ -11256,7 +11341,7 @@ impl Storage {
     }
 
     /// The WiredTiger table holding `(db, coll)`'s documents, if it has one
-    /// (`$listCatalog`'s `ident`, `pg_relation_filepath`). Read through the
+    /// (`pg_relation_filepath`). Read through the
     /// open user transaction when one is bound, so a collection it created
     /// has its table (RP-1135).
     pub fn collection_table_name(&self, db: &str, coll: &str) -> Result<Option<String>> {
@@ -11391,8 +11476,15 @@ impl Storage {
         index_table_of(&session, db, coll, name)
     }
 
+    /// Every `_mdb_catalog` row, in creation order: what mongod's
+    /// `$listCatalog` reads (RM-928).
+    pub fn catalog_entries(&self) -> Result<Vec<Document>> {
+        let session = self.op_session()?;
+        mdb_catalog::all_entries(&session)
+    }
+
     /// The spec of index `name` as `_mdb_catalog` lists it, its fields in
-    /// the order mongod keeps (RM-734): `$listCatalog`'s `spec`.
+    /// the order mongod keeps (RM-734). For tests of the registry.
     pub fn index_catalog_spec(&self, db: &str, coll: &str, name: &str) -> Result<Option<Document>> {
         let session = self.conn.open_session()?;
         let cur = session.open_cursor(IDX_TABLE, None)?;
@@ -12807,9 +12899,9 @@ impl Storage {
                 // mongod's key order.
                 let mut old_opts = Document::new();
                 old_opts.insert("uuid", uuid_binary(&ui));
-                for (k, v) in &state_before {
+                for (k, v) in secantus_core::viewdefs::listed_options(&state_before) {
                     if k != "uuid" {
-                        old_opts.insert(k.clone(), v.clone());
+                        old_opts.insert(k, v);
                     }
                 }
                 let mut o2 = Document::new();
@@ -15415,6 +15507,7 @@ impl Storage {
                 cur.insert()?;
                 self.sizes
                     .adjust(&session, db, coll, Delta::insert(cur.stored_len(blob)));
+                self.observe(db, coll, || ObservedOp::Put(blob.to_vec()));
                 // Maintain secondary indexes: write this doc's entries (each
                 // carries the RecordId an IXSCAN fetches by), and lazily flag
                 // any index this doc makes multikey.
@@ -15814,6 +15907,7 @@ impl Storage {
                     doc_cur.insert()?;
                     self.sizes
                         .adjust(&session, db, coll, Delta::insert(doc_cur.stored_len(blob)));
+                    self.observe(db, coll, || ObservedOp::Put(blob.to_vec()));
                     self.write_index_entries(&session, db, coll, doc, &descs, &recordid)?;
                     self.count_index_keys(&session, db, coll, None, Some(doc), &descs)?;
                     self.maybe_mark_multikey(&session, db, coll, doc, &descs)?;
@@ -16087,6 +16181,7 @@ impl Storage {
                     coll,
                     Delta::replace(cur.stored_len(&old_blob), cur.stored_len(&blob)),
                 );
+                self.observe(db, coll, || ObservedOp::Put(blob.to_vec()));
 
                 // Maintain secondary indexes as a set diff (additions first, removals
                 // last — see `index_entry_diff` for why lock-free readers need that
@@ -16168,6 +16263,7 @@ impl Storage {
                 cur.remove()?;
                 self.sizes
                     .adjust(&session, db, coll, Delta::remove(cur.stored_len(&old_blob)));
+                self.observe(db, coll, || ObservedOp::Delete(old_blob.to_vec()));
                 note_deleted(db, coll, &old_blob);
                 let old_doc = decode_doc(&old_blob)?;
                 let descs = self.index_descs(&session, db, coll)?;
@@ -16438,6 +16534,15 @@ impl Storage {
             .batched_delete_targets
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether a deleteMany from `db.coll` is batched, as mongod decides it:
+    /// `batchUserMultiDeletes` is on, the collection records no pre-images,
+    /// and it is in no transaction (RM-914).
+    pub fn batches_deletes(&self, db: &str, coll: &str) -> Result<bool> {
+        Ok(self.batched_delete_targets().user_multi_deletes
+            && !self.in_user_txn()
+            && !pre_post_images_enabled(&*self.op_session()?, db, coll)?)
     }
 
     /// Change what ends a batch of the batched deletes that start from now.
@@ -16881,6 +16986,7 @@ impl Storage {
                     0
                 };
                 self.unplace_collection(&session, db, coll)?;
+                self.observe(db, coll, || ObservedOp::Drop);
                 if let Some(owner) = owner {
                     self.remove_time_series_rows(&session, db, owner)?;
                 }
@@ -17062,6 +17168,7 @@ impl Storage {
                         0
                     };
                     self.unplace_collection(&session, db, c)?;
+                    self.observe(db, c, || ObservedOp::Drop);
                     if let Some(ui) = &ui {
                         self.emit_drop_oplog(&session, db, c, ui, records)?;
                     }
@@ -17213,6 +17320,7 @@ impl Storage {
                     }
                     self.remove_index_registry_rows(&session, dst_db, dst_coll)?;
                     self.unplace_collection(&session, dst_db, dst_coll)?;
+                    self.observe(dst_db, dst_coll, || ObservedOp::Drop);
                 }
                 // The index registry rows follow the collection.
                 let idx_rows = self.collect_idx_rows(&session, src_db, src_coll)?;
@@ -19978,6 +20086,7 @@ impl Storage {
                     doc_cur.remove()?;
                     self.sizes
                         .adjust(session, db, coll, Delta::remove(doc_cur.stored_len(&blob)));
+                    self.observe(db, coll, || ObservedOp::Delete(blob.to_vec()));
                     self.delete_index_entries(session, db, coll, &doc, descs, &recordid)?;
                     self.count_index_keys(session, db, coll, Some(&doc), None, descs)?;
                     self.delete_nat_entry(
@@ -21464,11 +21573,15 @@ impl Storage {
 
     /// Whether a read of `db.coll` can stream: an ordinary collection's
     /// documents in RecordId order and its indexes' entries, the rows
-    /// `records_after` / `index_entries_from` read. Not the oplog, a table a
-    /// read overlay covers or a time-series collection. A clustered
-    /// collection streams by its `_id` KeyString RecordIds (RM-819).
+    /// `records_after` / `index_entries_from` read. Not a table a read
+    /// overlay covers or a time-series collection. A clustered collection
+    /// streams by its `_id` KeyString RecordIds (RM-819), and the oplog by
+    /// its entries' `ts` (RM-1048).
     pub fn can_stream(&self, db: &str, coll: &str) -> Result<bool> {
-        if self.is_oplog_rs(db, coll) || overlay_for(db, coll).is_some() {
+        if self.is_oplog_rs(db, coll) {
+            return Ok(true);
+        }
+        if overlay_for(db, coll).is_some() {
             return Ok(false);
         }
         let session = self.op_session()?;
@@ -21503,6 +21616,23 @@ impl Storage {
         max: usize,
         backward: bool,
     ) -> Result<Vec<(RecordId, Vec<u8>)>> {
+        if self.is_oplog_rs(db, coll) {
+            let mut out = Vec::new();
+            if max == 0 {
+                return Ok(out);
+            }
+            let after = after.as_ref().and_then(RecordId::as_long);
+            let (from, to) = if backward {
+                (None, after.map(|a| a - 1))
+            } else {
+                (after.map(|a| a + 1), None)
+            };
+            self.visit_oplog(from, to, backward, |at, blob| {
+                out.push((RecordId::Long(at), blob.to_vec()));
+                Ok(out.len() < max)
+            })?;
+            return Ok(out);
+        }
         let session = self.op_session()?;
         let cur = match open_doc_cursor(&session, db, coll, None) {
             Ok(c) => c,
@@ -21548,6 +21678,20 @@ impl Storage {
         coll: &str,
         recordids: &[RecordId],
     ) -> Result<Vec<Option<Vec<u8>>>> {
+        if self.is_oplog_rs(db, coll) {
+            let mut out = Vec::with_capacity(recordids.len());
+            for rid in recordids {
+                let mut found = None;
+                if let Some(at) = rid.as_long() {
+                    self.visit_oplog(Some(at), Some(at), false, |_, blob| {
+                        found = Some(blob.to_vec());
+                        Ok(false)
+                    })?;
+                }
+                out.push(found);
+            }
+            return Ok(out);
+        }
         let session = self.op_session()?;
         let cur = match open_doc_cursor(&session, db, coll, None) {
             Ok(c) => c,
@@ -23213,9 +23357,12 @@ impl Storage {
         let in_sets = secantus_core::query::InSets::prepare(filter);
         let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
         if self.is_oplog_rs(db, coll) {
-            return Ok(self
-                .find_oplog_rs(filter, None, coll_opt, &Vars::new())?
-                .len());
+            let mut n = 0usize;
+            self.visit_oplog_matching(filter, false, coll_opt, &Vars::new(), |_, _| {
+                n += 1;
+                Ok(())
+            })?;
+            return Ok(n);
         }
         if overlay_for(db, coll).is_some() {
             return Ok(self
@@ -24035,6 +24182,7 @@ impl Storage {
                 coll,
                 Delta::replace(cur.stored_len(&blob), cur.stored_len(&new_blob)),
             );
+            self.observe(db, coll, || ObservedOp::Put(new_blob.to_vec()));
             self.remove_index_entries(session, db, coll, &removals)?;
             self.maybe_mark_multikey(session, db, coll, &new, &descs)?;
             self.index_build_side_write(session, db, coll, Some(&doc), Some(&new), &recordid)?;
@@ -24209,6 +24357,7 @@ impl Storage {
                             coll,
                             Delta::replace(cur.stored_len(&blob), cur.stored_len(&new_blob)),
                         );
+                        self.observe(db, coll, || ObservedOp::Put(new_blob.to_vec()));
                         self.remove_index_entries(&session, db, coll, &removals)?;
                         self.maybe_mark_multikey(&session, db, coll, &new, &descs)?;
                         self.index_build_side_write(
@@ -24445,6 +24594,7 @@ impl Storage {
                     cur.insert()?;
                     self.sizes
                         .adjust(&session, db, coll, Delta::insert(cur.stored_len(&new_blob)));
+                    self.observe(db, coll, || ObservedOp::Put(new_blob.to_vec()));
                     self.write_index_entries(&session, db, coll, &new, &descs, &recordid)?;
                     self.count_index_keys(&session, db, coll, None, Some(&new), &descs)?;
                     self.maybe_mark_multikey(&session, db, coll, &new, &descs)?;
@@ -24632,15 +24782,15 @@ impl Storage {
         // RM-323). (Killed after 0.5 s it had deleted 4, which no documented
         // target explains.)
         //
-        // A collection that records pre-images mongod does not batch: it
-        // deletes its matches one at a time, in its plan's order, each with
+        // A collection that records pre-images mongod does not batch, nor
+        // any while `batchUserMultiDeletes` is off (RM-914): it deletes its matches one at a time, in its plan's order, each with
         // its own `d` entry and pre-image, so a failure part-way leaves every
         // document before it deleted (measured 8.2.11, 2026-11-10, RM-389).
-        let per_document = {
+        let targets = self.batched_delete_targets();
+        let per_document = !targets.user_multi_deletes || {
             let session = self.op_session()?;
             pre_post_images_enabled(&session, db, coll)?
         };
-        let targets = self.batched_delete_targets();
         // As a read takes them: no document limit is 0, no byte limit the
         // largest there is.
         let (batch_docs, batch_bytes) = if per_document {
@@ -24660,8 +24810,8 @@ impl Storage {
         // again when the batch is deleted (`BatchedDeleteStage::_deleteBatch`,
         // `ensureStillMatches`): a deleteMany of one slow document takes
         // twice a `find` of it, of 20,000 documents a fifth of a millisecond
-        // each 6% longer (measured 8.2.11, 2026-11-13, RM-501). A collection that
-        // records pre-images deletes each document in the call that staged
+        // each 6% longer (measured 8.2.11, 2026-11-13, RM-501). A delete that
+        // is not batched deletes each document in the call that staged
         // it, and tests it once.
         let batched = !per_document;
         let batch_time = (batched && targets.batch_time_ms > 0)
@@ -24963,6 +25113,7 @@ impl Storage {
             cur.remove()?;
             self.sizes
                 .adjust(session, db, coll, Delta::remove(cur.stored_len(&blob)));
+            self.observe(db, coll, || ObservedOp::Delete(blob.to_vec()));
             note_deleted(db, coll, &blob);
             self.delete_index_entries(session, db, coll, &doc, &descs, &recordid)?;
             self.count_index_keys(session, db, coll, Some(&doc), None, &descs)?;
@@ -25063,6 +25214,7 @@ impl Storage {
                     cur.remove()?;
                     self.sizes
                         .adjust(&session, db, coll, Delta::remove(cur.stored_len(&blob)));
+                    self.observe(db, coll, || ObservedOp::Delete(blob.to_vec()));
                     note_deleted(db, coll, &blob);
                     self.delete_index_entries(&session, db, coll, &doc, &descs, &recordid)?;
                     self.count_index_keys(&session, db, coll, Some(&doc), None, &descs)?;
@@ -27470,7 +27622,7 @@ fn sync_catalog_entry(session: &Session, db: &str, coll: &str) -> Result<()> {
         let cur = session.open_cursor(COLL_TABLE, None)?;
         cur.set_key_ss(db, coll);
         match cur.search() {
-            Ok(()) => decode_doc(&cur.get_value_u()?)?,
+            Ok(()) => secantus_core::viewdefs::listed_options(&decode_doc(&cur.get_value_u()?)?),
             Err(e) if e.is_not_found() => {
                 return mdb_catalog::remove_entry(session, placement.catalog_id);
             }
@@ -27482,8 +27634,13 @@ fn sync_catalog_entry(session: &Session, db: &str, coll: &str) -> Result<()> {
     // `system.profile`, nor a time-series collection).
     if placement.indexes.contains_key(ID_INDEX_NAME) {
         let id_key = bson::doc! {"_id": 1i32};
+        let mut id_spec = bson::doc! {"v": 2i32, "key": id_key.clone(), "name": ID_INDEX_NAME};
+        // The `_id` index has its collection's default collation.
+        if let Some(collation) = options.get("collation") {
+            id_spec.insert("collation", collation.clone());
+        }
         indexes.push(mdb_catalog::CatalogIndex {
-            spec: bson::doc! {"v": 2i32, "key": id_key.clone(), "name": ID_INDEX_NAME},
+            spec: id_spec,
             ready: true,
             multikey: false,
             multikey_paths: Some(mdb_catalog::multikey_paths(&id_key, &[])),
@@ -27589,14 +27746,11 @@ fn sync_catalog_entry(session: &Session, db: &str, coll: &str) -> Result<()> {
         }
     }
     // A row that already says this is left alone: no write, no conflict.
-    // Compared as bytes: `Document`'s equality ignores field order, and the
-    // order of an index's spec is part of what is kept (RM-734).
-    if let Some(have) = mdb_catalog::read_entry(session, placement.catalog_id)? {
-        if encode_doc(&have)? == encode_doc(&entry)? {
-            return Ok(());
-        }
+    let have = mdb_catalog::read_entry(session, placement.catalog_id)?;
+    match mdb_catalog::laid_out(&entry, have.as_ref())? {
+        Some(entry) => mdb_catalog::write_entry(session, placement.catalog_id, &entry),
+        None => Ok(()),
     }
-    mdb_catalog::write_entry(session, placement.catalog_id, &entry)
 }
 
 fn collection_registered(session: &Session, db: &str, coll: &str) -> Result<bool> {

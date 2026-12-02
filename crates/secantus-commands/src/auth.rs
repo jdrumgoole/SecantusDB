@@ -22,8 +22,7 @@
 //! [`crate::rbac`] and `dispatch`'s `authorize`): under `--auth` a non-handshake
 //! command requires an authenticated principal holding the command's action
 //! grant. `createUser` validates each role against the built-in catalogue
-//! (`RoleNotFound`), and a successful `saslContinue` loads the principal's role
-//! bindings into `ConnectionAuth::effective_roles`.
+//! (`RoleNotFound`).
 //!
 //! User mutation: `updateUser` (rotate password / replace roles) and
 //! `dropAllUsersFromDatabase` (R5b-4). Custom user-defined roles land in
@@ -82,9 +81,6 @@ pub struct ConnectionAuth {
     next_conversation_id: i32,
     /// Principals (`(db, username)`) authenticated on this connection.
     pub authenticated: Vec<(String, String)>,
-    /// The union of role bindings (`(role, db)`) the authenticated principals
-    /// hold, used by the dispatcher's RBAC check.
-    pub effective_roles: Vec<(String, String)>,
     /// The driver `client` metadata document sent in the handshake (`hello`'s
     /// `client` field), surfaced by `currentOp` as `clientMetadata`.
     pub client_metadata: Option<Document>,
@@ -127,7 +123,6 @@ impl ConnectionAuth {
             scram: None,
             next_conversation_id: 0,
             authenticated: Vec::new(),
-            effective_roles: Vec::new(),
             client_metadata: None,
             hello_seen: false,
             compressors: Vec::new(),
@@ -150,21 +145,6 @@ impl ConnectionAuth {
     /// Whether any principal has authenticated on this connection.
     pub fn is_authenticated(&self) -> bool {
         !self.authenticated.is_empty()
-    }
-
-    /// Merge a user record's `roles` (`[{role, db}, ...]`) into the effective
-    /// role set, de-duplicating.
-    pub fn add_principal_roles(&mut self, roles: &[Bson]) {
-        for r in roles {
-            if let Bson::Document(d) = r {
-                if let (Ok(role), Ok(db)) = (d.get_str("role"), d.get_str("db")) {
-                    let binding = (role.to_string(), db.to_string());
-                    if !self.effective_roles.contains(&binding) {
-                        self.effective_roles.push(binding);
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -427,10 +407,6 @@ pub fn sasl_continue(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
     if !auth.authenticated.contains(&principal) {
         auth.authenticated.push(principal);
     }
-    // Capture the principal's role bindings for the dispatcher's RBAC check.
-    if let Some(roles) = lookup_roles(ctx, &state.db_name, &state.username) {
-        auth.add_principal_roles(&roles);
-    }
     let conversation_id = state.conversation_id;
 
     Ok(doc! {
@@ -509,9 +485,6 @@ fn verify_x509(
         let principal = (db_name.clone(), dn.clone());
         if !auth.authenticated.contains(&principal) {
             auth.authenticated.push(principal);
-        }
-        if let Ok(roles) = record.get_array("roles") {
-            auth.add_principal_roles(roles);
         }
     }
     Ok((db_name, dn))
@@ -843,22 +816,15 @@ pub(crate) fn forget_database(ctx: &CommandContext) {
             auth.authenticated.retain(|(db, _)| db != &ctx.db_name);
         }
     }
-    refresh_effective_roles(ctx);
+    forget_privileges(ctx);
 }
 
-/// Rebuild the calling connection's effective roles from its authenticated
-/// principals' current records (after a role change).
-pub(crate) fn refresh_effective_roles(ctx: &CommandContext) {
+/// Drop the privileges cached for the calling connection (after a role
+/// change); [`crate::rbac::effective`] computes them again when asked.
+pub(crate) fn forget_privileges(ctx: &CommandContext) {
     let Some(auth) = &ctx.conn_auth else { return };
     let Ok(mut auth) = auth.lock() else { return };
-    let principals = auth.authenticated.clone();
-    auth.effective_roles.clear();
     auth.privileges = None;
-    for (db, user) in principals {
-        if let Some(roles) = lookup_roles(ctx, &db, &user) {
-            auth.add_principal_roles(&roles);
-        }
-    }
 }
 
 const UPDATE_USER_FIELDS: &[(&str, Field, bool)] = &[
@@ -995,7 +961,7 @@ pub fn update_user(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     strip_mechanisms(&mut record);
     save_user_record(ctx, &db_name, &username, &record)?;
     if roles.is_some() {
-        refresh_effective_roles(ctx);
+        forget_privileges(ctx);
     }
     Ok(doc! { "ok": 1.0 })
 }
@@ -1101,7 +1067,7 @@ fn change_user_roles(
         pairs.iter().map(umc::role_name_doc).collect::<Vec<_>>(),
     );
     save_user_record(ctx, &db_name, &username, &record)?;
-    refresh_effective_roles(ctx);
+    forget_privileges(ctx);
     Ok(doc! { "ok": 1.0 })
 }
 
@@ -1154,7 +1120,7 @@ pub fn drop_all_users_from_database(doc: &Document, ctx: &mut CommandContext) ->
         })?;
         auth.authenticated.retain(|(d, _)| d != &db_name);
     }
-    refresh_effective_roles(ctx);
+    forget_privileges(ctx);
     Ok(doc! { "n": removed, "ok": 1.0 })
 }
 

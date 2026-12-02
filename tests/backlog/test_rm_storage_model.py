@@ -1953,8 +1953,10 @@ def _mongod_store_at(
     store is as mongod leaves it by default, `diagnostic.data` included."""
     store = tmp_path / "store"
     store.mkdir()
-    port = _free_port()
-    proc, client = _mongod_on(store, port, "rs0", *extra, diagnostics=True)
+    # The port is `_mongod_on`'s to choose, so that it can take another one
+    # when it loses this one to another process; the one its member is
+    # configured at is read back from the client.
+    proc, client = _mongod_on(store, None, "rs0", *extra, diagnostics=True)
     assert client is not None, "mongod did not start on an empty directory"
     try:
         host, port = client.address or ("127.0.0.1", 0)
@@ -3009,3 +3011,34 @@ def test_secantus_serves_the_config_string_indexes_mongod_wrote(tmp_path: Path) 
         tables = _config_string_state(rust)[0]
         assert tables["c_1"]["block_compressor"] == "zstd", tables
         assert rust["cfg"].command("validate", "c", full=True)["valid"] is True
+
+
+@pytest.mark.backlog("RM-1063")
+def test_mongod_opens_a_version_1_index_as_one(tmp_path: Path) -> None:
+    """A `v: 1` index is version 1 in the store: mongod 8.2.11 lists it so
+    from a store mongod wrote, and from one `secantusd-mdb` wrote."""
+
+    def setup(client: Any) -> None:
+        client["app"]["c"].insert_one({"a": 1})
+        client["app"].command(
+            "createIndexes", "c", indexes=[{"key": {"a": 1}, "name": "a_1", "v": 1}]
+        )
+
+    def versions(store: Path, port: int | None, name: str) -> list[int]:
+        proc, client = _mongod_on(store, port, name)
+        try:
+            assert client is not None, "mongod refused the store (see its log beside the store)"
+            with _mongod_answers(store):
+                _until_primary(client)
+                return [spec["v"] for spec in map(dict, _catalog_specs(client))]
+        finally:
+            _stop_mongod(proc, client)
+
+    store = tmp_path / "ours"
+    with rust_mongo_server(store) as client:
+        setup(client)
+        port = client.address[1]
+    reference, reference_port = _mongod_store_at(tmp_path, setup)
+    want = versions(reference, reference_port, "rs0")
+    assert want == [2, 1]
+    assert versions(store, port, SECANTUS_SET) == want

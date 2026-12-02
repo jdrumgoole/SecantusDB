@@ -121,6 +121,70 @@ pub fn buckets_catalog_options(own: &Document, ts_options: &Document) -> Option<
     Some(out)
 }
 
+/// Collection options as mongod 8.2.11 keeps them in its catalog and lists
+/// them: its order (`uuid` first), whatever order they were given or set
+/// in, and none that is at its default. `own` is the options as the
+/// registry keeps them, where an option switched off may be kept as null,
+/// `{}` or `{enabled: false}`. An option not named here keeps its place
+/// after those that are.
+pub fn listed_options(own: &Document) -> Document {
+    const ORDER: [&str; 17] = [
+        "uuid",
+        "capped",
+        "size",
+        "max",
+        "autoIndexId",
+        "changeStreamPreAndPostImages",
+        "storageEngine",
+        "indexOptionDefaults",
+        "validator",
+        "validationLevel",
+        "validationAction",
+        "viewOn",
+        "pipeline",
+        "collation",
+        "clusteredIndex",
+        "expireAfterSeconds",
+        "timeseries",
+    ];
+    let listed = |k: &str, v: &Bson| match (k, v) {
+        (_, Bson::Null) => false,
+        // An empty validator is how a removed one is kept.
+        ("validator" | "storageEngine", Bson::Document(d)) => !d.is_empty(),
+        // `indexOptionDefaults: {storageEngine: {}}` is listed; one with no
+        // `storageEngine` in it is not (measured 8.2.11, 2026-11-25).
+        ("indexOptionDefaults", Bson::Document(d)) => {
+            matches!(d.get("storageEngine"), Some(Bson::Document(_)))
+        }
+        ("changeStreamPreAndPostImages", Bson::Document(d)) => {
+            d.get("enabled") != Some(&Bson::Boolean(false))
+        }
+        ("collation", Bson::Document(d)) => d.get_str("locale") != Ok("simple"),
+        _ => true,
+    };
+    let known = ORDER.iter().filter_map(|k| own.get(k).map(|v| (*k, v)));
+    let rest = own
+        .iter()
+        .map(|(k, v)| (k.as_str(), v))
+        .filter(|(k, _)| !ORDER.contains(k));
+    let mut out = Document::new();
+    for (k, v) in known.chain(rest) {
+        if !listed(k, v) {
+            continue;
+        }
+        // mongod keeps `size` and `max` as int32 where they fit; a driver
+        // may have sent an int64.
+        let v = match (k, v) {
+            ("size" | "max", Bson::Int64(n)) => {
+                i32::try_from(*n).map_or(Bson::Int64(*n), Bson::Int32)
+            }
+            _ => v.clone(),
+        };
+        out.insert(k, v);
+    }
+    out
+}
+
 /// The time-series collection's own options from the catalog options
 /// mongod keeps for its `system.buckets.<name>` (the inverse of
 /// [`buckets_catalog_options`]): `(collection, buckets)`, the collection's

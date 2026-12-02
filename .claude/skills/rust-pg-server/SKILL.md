@@ -63,6 +63,10 @@ either line.
 | PostgreSQL 15.19 | port 5415 (`brew install postgresql@15`), `SECANTUS_PG_ORACLE_DSN_15` | the version this server reports (15.0); gap tests, `pg_builtin_coverage.py` |
 | PostgreSQL 14 | the live default cluster | older corpora |
 
+On the Linux box the 5415 reference is a private 15.20 cluster, and 14 is on
+port 5433; `SECANTUS_PG15_BIN` has its own build there
+(`differential-probe`, "On the Linux box").
+
 - A corpus asks for 15 with `# reference-version: 15` and for a UTF-8
   locale with `# reference-locale: C.UTF-8` (`tools/probes/pg_differential.py`).
   The box's 14 cluster runs locale `C`, which maps no non-ASCII letter; the

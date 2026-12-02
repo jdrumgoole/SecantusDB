@@ -126,6 +126,10 @@ pub(crate) fn refusal(
             "could not force a collection scan with a $natural hint :: caused by :: not allowed \
              to output a collection scan because 'notablescan' is enabled"
         }
+        TableScan::Tailable => {
+            "query is tailable so must do a collection scan :: caused by :: not allowed to \
+             output a collection scan because 'notablescan' is enabled"
+        }
     };
     let query = crate::explain::CanonicalQuery {
         ns: format!("{db}.{coll}"),
@@ -310,6 +314,30 @@ pub(crate) fn check(ctx: &CommandContext, read: &Read) -> Result<(), CommandErro
         return Ok(());
     }
     check_in(ctx.storage()?, &ctx.db_name, read)
+}
+
+/// [`check`] of a tailable `read`, whose hint is its scan's
+/// (`explain::tailable_hint`).
+pub(crate) fn check_tailable(ctx: &CommandContext, read: &Read) -> Result<(), CommandError> {
+    if !enabled(ctx) {
+        return Ok(());
+    }
+    let storage = ctx.storage()?;
+    let why = crate::explain::plans_table_scan(
+        storage,
+        &ctx.db_name,
+        read.coll,
+        read.filter,
+        read.sort,
+        read.hint,
+        read.collation,
+    )?;
+    refuse_planned(
+        storage,
+        &ctx.db_name,
+        read,
+        why.map(|_| TableScan::Tailable),
+    )
 }
 
 /// [`check`] of a read of `db`, for a caller that has read the parameter

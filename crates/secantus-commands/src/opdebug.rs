@@ -214,6 +214,23 @@ pub(crate) fn take_planned() -> Option<Planned> {
 }
 
 thread_local! {
+    /// The `aggregate` running on this thread has parsed and optimized its
+    /// pipeline (RM-986); `dispatch` takes it.
+    static PIPELINE_OPTIMIZED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The running `aggregate`'s pipeline has parsed and been optimized: from
+/// here mongod has a plan, and names it even when the command fails.
+pub(crate) fn note_pipeline_optimized() {
+    PIPELINE_OPTIMIZED.with(|p| p.set(true));
+}
+
+/// What [`note_pipeline_optimized`] noted, taken.
+pub(crate) fn take_pipeline_optimized() -> bool {
+    PIPELINE_OPTIMIZED.with(std::cell::Cell::take)
+}
+
+thread_local! {
     /// The views the command running on this thread resolved, by name
     /// (RM-362); `dispatch` takes them.
     static RESOLVED_VIEWS: std::cell::RefCell<std::collections::BTreeMap<String, Document>> =
@@ -259,6 +276,49 @@ pub(crate) fn beneath_view(ctx: &CommandContext, ns: &str) -> Option<String> {
         .find(|v| v.get_str("viewNamespace") == Ok(ns))
         .and_then(|v| v.get_array("dependencyChain").ok()?.last()?.as_str())
         .map(|base| format!("{db}.{base}"))
+}
+
+/// The namespaces an aggregate takes to read, each once, as mongod 8.2.11
+/// counts them for `top`: `own` and those `pipeline` reads, and for each
+/// view among them the collection beneath its chain and what its pipeline
+/// reads. Not a `$graphLookup`'s, which is read a search at a time, nor the
+/// target of an `$out` or `$merge`.
+pub(crate) fn read_namespaces(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    own: Option<&str>,
+    pipeline: &[Bson],
+) -> Vec<String> {
+    fn involved(pipeline: &[Bson], db: &str, out: &mut Vec<String>) {
+        for stage in pipeline {
+            let name = stage.as_document().and_then(|d| d.keys().next());
+            if !matches!(
+                name.map(String::as_str),
+                Some("$graphLookup" | "$out" | "$merge")
+            ) {
+                let mut found = Vec::new();
+                crate::views::involved_namespaces(std::slice::from_ref(stage), db, &mut found);
+                out.extend(found.into_iter().map(|(_, coll)| coll));
+            }
+        }
+    }
+    let mut pending: Vec<String> = own.map(str::to_string).into_iter().collect();
+    involved(pipeline, db, &mut pending);
+    // A `$collStats` of a view reads the view alone.
+    let of_view = !crate::aggregate::first_stage_has(pipeline, "$collStats");
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(coll) = pending.pop() {
+        if !seen.insert(coll.clone()) || !of_view {
+            continue;
+        }
+        if let Some((chain, resolved)) = view_chain(storage, db, &coll) {
+            seen.extend(chain.last().cloned());
+            involved(&resolved, db, &mut pending);
+        }
+    }
+    seen.into_iter()
+        .map(|coll| format!("{db}.{coll}"))
+        .collect()
 }
 
 /// Every view among `own` and the namespaces `pipeline` involves, and among

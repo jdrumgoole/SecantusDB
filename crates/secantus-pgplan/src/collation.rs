@@ -82,6 +82,12 @@ pub enum Resolved {
         locale: String,
         deterministic: bool,
     },
+    /// A libc collation the store imported from its host (RP-1546):
+    /// ordered by the host C library's `strcoll_l` under `locale`, ties
+    /// broken by byte order, as PostgreSQL's `varstr_cmp` does.
+    Libc {
+        locale: String,
+    },
     /// citext's comparison: `lower(a)` against `lower(b)` in byte order,
     /// nondeterministic (`Apple` and `apple` are equal). Reached only by
     /// [`CITEXT`], the collation a citext value carries implicitly.
@@ -230,7 +236,10 @@ pub fn is_citext_type(ty: &str) -> bool {
 impl Resolved {
     /// Does ordering under it differ from byte order?
     pub fn is_locale(&self) -> bool {
-        matches!(self, Resolved::Icu { .. } | Resolved::Lower)
+        matches!(
+            self,
+            Resolved::Icu { .. } | Resolved::Libc { .. } | Resolved::Lower
+        )
     }
 
     pub fn deterministic(&self) -> bool {
@@ -294,6 +303,9 @@ pub fn resolve(name: &str) -> Result<Resolved> {
             }
         });
     }
+    if let Some(locale) = system_libc_locale(name) {
+        return Ok(Resolved::Libc { locale });
+    }
     if let Some(locale) = icu_builtin(name) {
         if posix_variant(locale) {
             return Ok(Resolved::Bytes);
@@ -306,6 +318,133 @@ pub fn resolve(name: &str) -> Result<Resolved> {
     Err(does_not_exist(name))
 }
 
+/// One libc collation the store imported from its host when it was
+/// created (`pg_import_system_collations`, RP-1546).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemCollation {
+    pub oid: i64,
+    pub name: String,
+    /// `collcollate` / `collctype`.
+    pub locale: String,
+    pub encoding: i32,
+    pub version: Option<String>,
+}
+
+/// The store's imported libc collations: one list for the process, since
+/// every database of a store is made from `template1`, which holds them.
+static SYSTEM_LIBC: std::sync::RwLock<Vec<SystemCollation>> = std::sync::RwLock::new(Vec::new());
+
+/// The oid PostgreSQL 15's `initdb` gives `ucs_basic`, the first
+/// `setup_collation` makes; the imports follow it, then the ICU ones.
+pub const UCS_BASIC_OID: i64 = 12340;
+
+/// Install the store's imported libc collations (the server does it once,
+/// when it opens the store).
+pub fn set_system_libc_collations(list: Vec<SystemCollation>) {
+    *SYSTEM_LIBC.write().unwrap_or_else(|e| e.into_inner()) = list;
+}
+
+/// The store's imported libc collations, in oid order.
+pub fn system_libc_collations() -> Vec<SystemCollation> {
+    SYSTEM_LIBC
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// `PG_UTF8`: the only database encoding this server has, so the only
+/// imported collations a name reaches (PostgreSQL looks a name up for the
+/// database's encoding or -1, `get_collation_oid`).
+const PG_UTF8: i32 = 6;
+
+fn system_libc_locale(name: &str) -> Option<String> {
+    SYSTEM_LIBC
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|c| c.name == name && c.encoding == PG_UTF8)
+        .map(|c| c.locale.clone())
+}
+
+extern "C" {
+    // Both in glibc and in macOS's libc; the `libc` crate binds neither
+    // for these targets.
+    fn strxfrm_l(
+        dest: *mut libc::c_char,
+        src: *const libc::c_char,
+        n: libc::size_t,
+        loc: libc::locale_t,
+    ) -> libc::size_t;
+}
+
+/// A `locale_t` per locale, opened once a thread, as PostgreSQL caches a
+/// `pg_locale_t` per collation for the backend's life.
+struct LocaleHandle(libc::locale_t);
+
+impl Drop for LocaleHandle {
+    fn drop(&mut self) {
+        // SAFETY: opened by `newlocale` and freed only here.
+        unsafe {
+            libc::freelocale(self.0);
+        }
+    }
+}
+
+thread_local! {
+    static LIBC_LOCALES: std::cell::RefCell<std::collections::HashMap<String, std::rc::Rc<LocaleHandle>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// `pg_newlocale_from_collation`'s libc branch: the locale, or
+/// `could not create locale` when the host no longer has it.
+fn libc_locale(locale: &str) -> Result<std::rc::Rc<LocaleHandle>> {
+    if let Some(h) = LIBC_LOCALES.with(|m| m.borrow().get(locale).cloned()) {
+        return Ok(h);
+    }
+    let name = std::ffi::CString::new(locale)
+        .map_err(|_| Error::Sqlstate("22023", format!("could not create locale \"{locale}\"")))?;
+    // SAFETY: `name` is a valid C string; a null base makes a new object.
+    let loc = unsafe {
+        libc::newlocale(
+            libc::LC_COLLATE_MASK | libc::LC_CTYPE_MASK,
+            name.as_ptr(),
+            std::ptr::null_mut(),
+        )
+    };
+    if loc.is_null() {
+        return Err(Error::Sqlstate(
+            "22023",
+            format!("could not create locale \"{locale}\": No such file or directory"),
+        ));
+    }
+    let h = std::rc::Rc::new(LocaleHandle(loc));
+    LIBC_LOCALES.with(|m| m.borrow_mut().insert(locale.to_string(), h.clone()));
+    Ok(h)
+}
+
+/// `strxfrm_l(text)` under `locale`: bytes whose order is `strcoll_l`'s.
+fn libc_key(locale: &str, text: &str) -> Result<Vec<u8>> {
+    let h = libc_locale(locale)?;
+    // A text value never holds a NUL byte (PostgreSQL refuses one).
+    let src = std::ffi::CString::new(text).map_err(|_| {
+        Error::Sqlstate(
+            "22021",
+            "invalid byte sequence for encoding \"UTF8\": 0x00".into(),
+        )
+    })?;
+    let mut buf = vec![0u8; text.len() * 4 + 16];
+    loop {
+        // SAFETY: `buf` holds `buf.len()` bytes; `strxfrm_l` writes at most
+        // that many and answers the length it needs.
+        let need = unsafe { strxfrm_l(buf.as_mut_ptr().cast(), src.as_ptr(), buf.len(), h.0) };
+        if need < buf.len() {
+            buf.truncate(need);
+            return Ok(buf);
+        }
+        buf.resize(need + 1, 0);
+    }
+}
+
 /// PostgreSQL 15.19's ICU collations, as `pg_collation` lists them there:
 /// see the file's header for the ones left out.
 const ICU_COLLATIONS: &str = include_str!("pg_icu_collations.tsv");
@@ -314,6 +453,11 @@ const ICU_COLLATIONS: &str = include_str!("pg_icu_collations.tsv");
 /// A `<tag>-x-icu` name is a collation only when it is one of these, as in
 /// PostgreSQL, where `initdb` creates one per locale its ICU knows.
 pub fn icu_collations() -> impl Iterator<Item = (i64, &'static str, &'static str)> {
+    // At the oids the reference cluster gave them. PostgreSQL's own follow
+    // its host's libc imports (12341 + the number imported); every recorded
+    // initdb oid from 12341 up would move with them, which is not modelled
+    // (RP-1546's follow-on). The imports take the reference's 372 slots
+    // before these, then oids above every recorded one.
     ICU_COLLATIONS
         .lines()
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
@@ -323,11 +467,39 @@ pub fn icu_collations() -> impl Iterator<Item = (i64, &'static str, &'static str
         })
 }
 
+/// The recorded ICU collations by name: `(locale, collversion)`. Read once:
+/// `pg_collation`'s rows ask for every built-in's version, and a scan of the
+/// table per name made each read of the catalog quadratic in it (RP-1768).
+fn icu_by_name(
+) -> &'static std::collections::HashMap<&'static str, (&'static str, Option<&'static str>)> {
+    static BY_NAME: std::sync::OnceLock<
+        std::collections::HashMap<&'static str, (&'static str, Option<&'static str>)>,
+    > = std::sync::OnceLock::new();
+    BY_NAME.get_or_init(|| {
+        let mut by_name = std::collections::HashMap::new();
+        for l in ICU_COLLATIONS.lines() {
+            if l.is_empty() || l.starts_with('#') {
+                continue;
+            }
+            let mut p = l.split('\t');
+            let (Some(_oid), Some(name), Some(locale)) = (p.next(), p.next(), p.next()) else {
+                continue;
+            };
+            // The first line of a name, as the scans this replaces found.
+            by_name.entry(name).or_insert((locale, p.next()));
+        }
+        by_name
+    })
+}
+
+/// The `collversion` the recorded ICU collation `name` has.
+pub fn icu_collation_version(name: &str) -> Option<&'static str> {
+    icu_by_name().get(name).and_then(|(_, v)| *v)
+}
+
 /// The ICU locale of a built-in ICU collation.
 fn icu_builtin(name: &str) -> Option<&'static str> {
-    icu_collations()
-        .find(|(_, n, _)| *n == name)
-        .map(|(_, _, l)| l)
+    icu_by_name().get(name).map(|(l, _)| *l)
 }
 
 /// Is `locale` one ICU can build a collator for? (`CREATE COLLATION`'s
@@ -510,6 +682,15 @@ pub fn sort_key(collation: &str, text: &str) -> Result<String> {
         // Byte order: the text's own bytes, hex, keep that order.
         Resolved::Bytes => hex(text.as_bytes()),
         Resolved::Lower => hex(lower(text).as_bytes()),
+        // Deterministic, as every libc collation is: equal under
+        // `strcoll_l`, then byte order (`varstr_cmp`'s `strcmp`).
+        Resolved::Libc { locale } => {
+            format!(
+                "{}!{}",
+                hex(&libc_key(&locale, text)?),
+                hex(text.as_bytes())
+            )
+        }
         Resolved::Icu {
             locale,
             deterministic,

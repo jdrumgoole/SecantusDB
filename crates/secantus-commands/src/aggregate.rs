@@ -324,6 +324,14 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     if let Ok(storage) = ctx.storage() {
         crate::opdebug::note_resolved_views(storage, &ctx.db_name, coll.as_deref(), &pipeline);
     }
+    // Its accesses end before it runs (`topstats`); its `explain` counts
+    // them itself.
+    let accesses = match ctx.storage() {
+        Ok(storage) => crate::topstats::reads(|| {
+            crate::opdebug::read_namespaces(storage, &ctx.db_name, coll.as_deref(), &pipeline)
+        }),
+        Err(_) => crate::topstats::reads(Vec::new),
+    };
     // `$score`, `$rankFusion` and `$scoreFusion`, as the stages that run them.
     let pipeline = if crate::hybrid::mentions_hybrid(&pipeline) {
         match crate::hybrid::prepare(pipeline, coll.as_deref()) {
@@ -350,6 +358,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         .unwrap_or_default();
     let caller = crate::session::user_digest(&crate::session::authenticated(ctx));
     SESSIONS.with(|sessions| *sessions.borrow_mut() = (seen, caller));
+    crate::cluster_params::set_current(ctx.cluster_params.clone());
     crate::query_stats::set_current(ctx.server_params.as_ref().map(|p| p.query_stats().clone()));
     // `$where` in a `$match` is refused with the aggregation-context code on
     // every mongod, script engine or not -- and it must be refused before the
@@ -437,20 +446,31 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     if let (Ok(storage), Some(c)) = (ctx.storage(), coll.as_deref()) {
         crate::agg_stream::count_bucket_controls(storage, &ctx.db_name, c, &mut pipeline);
     }
+    // A `$geoNear` over a time-series collection must name its `key`:
+    // mongod refuses it while it optimizes, 5892921 (RM-1045).
+    if let (Ok(storage), Some(c)) = (ctx.storage(), coll.as_deref()) {
+        let no_key = pipeline.iter().filter_map(Bson::as_document).any(
+            |s| matches!(s.get("$geoNear"), Some(Bson::Document(g)) if !g.contains_key("key")),
+        );
+        if no_key
+            && storage
+                .get_collection_options(&ctx.db_name, c)
+                .is_ok_and(|o| o.contains_key("timeseries"))
+        {
+            return Err(CommandError::new(
+                5892921,
+                crate::util::error_code_name(5892921),
+                "Failed to optimize pipeline :: caused by :: Must specify 'key' option for \
+                 $geoNear on a time-series collection",
+            ));
+        }
+    }
     // The command's `let`, which mongod substitutes before it folds.
     let fold_vars = crate::util::command_let_vars(doc.get("let"), ctx);
-    // An operator the query language does not have is a parse error, whether
-    // or not the collection has a document to test it on.
     for stage in pipeline.iter().filter_map(Bson::as_document) {
         if let Some(Bson::Document(filter)) = stage.get("$match") {
-            if let Some((code, msg)) = argtypes::unknown_operator_in_filter(filter) {
-                return Err(CommandError::new(
-                    code,
-                    crate::util::error_code_name(code),
-                    msg,
-                ));
-            }
-            // So is a constant `$expr` sub-expression that fails (RM-176).
+            // A constant `$expr` sub-expression that fails is refused before
+            // a document is read (RM-176).
             if let Some((code, msg)) =
                 secantus_core::expr_rewrite::constant_expr_error_in_filter_with(filter, &fold_vars)
             {
@@ -474,6 +494,9 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             ));
         }
     }
+    // The pipeline has parsed and been optimized: mongod has its plan now,
+    // and its profile entry names it if the command fails as it runs (RM-986).
+    crate::opdebug::note_pipeline_optimized();
 
     // Inline `explain: true` on the aggregate command (the legacy flag, distinct
     // from the top-level `explain` wrapper): return the plan instead of running
@@ -655,16 +678,8 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     {
         return Err(e);
     }
-    // A leading `$match` on `$text` needs a text index, which this server
-    // cannot search: mongod's 27 (measured 8.2.11).
-    if let (Some(c), Some(Bson::Document(m))) = (
-        &coll,
-        pipeline
-            .first()
-            .and_then(Bson::as_document)
-            .and_then(|d| d.get("$match")),
-    ) {
-        if let Some((code, errmsg)) = crate::crud::text_query_problem(storage, &ctx.db_name, c, m) {
+    if let Some(c) = &coll {
+        if let Some((code, errmsg)) = text_match_problem(storage, &ctx.db_name, c, &pipeline)? {
             return Err(CommandError::new(
                 code,
                 crate::util::error_code_name(code),
@@ -700,6 +715,8 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // The pipeline's first read of its collection itself (not through a
     // view): its filter, sort and limit, for the indexes its plan uses.
     let mut first_read_of_coll: Option<(Document, Option<Document>, i64)> = None;
+    // The indexes of the plan that read ran, where several were contested.
+    let mut first_read_ran: Option<Vec<String>> = None;
     // The stages of the pipeline, a view's in front.
     let mut read_pipeline: Vec<Bson> = Vec::new();
     // Whether the leading `$sort` blocks, for the pipeline run below.
@@ -709,6 +726,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // `$sort` or `$project` of a `$bucket`, `$sortByCount` or `$count`
     // (RM-360).
     let mut sorted_after_sbe: Option<AfterCursorStage> = None;
+    drop(accesses);
     // Fetch the input documents + decide the remaining pipeline.
     let (ns, input, working_pipeline): (String, Vec<Document>, Vec<Bson>) = match &coll {
         Some(c) => {
@@ -811,6 +829,11 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 let entries = crate::list_catalog::entries(storage, &ctx.db_name, Some(c))?;
                 (ns, entries, pipeline[1..].to_vec())
             } else {
+                // A `$natural` hint's direction, which a `$geoNear` refuses
+                // with its own words and its own checks first (RM-918).
+                if !first_stage_has(&pipeline, "$geoNear") {
+                    argtypes::require_natural_hint(hint)?;
+                }
                 if hint.is_some() || crate::notablescan::enabled(ctx) {
                     let q = crate::explain::pipeline_canonical(c, &pipeline);
                     let read = crate::notablescan::Read {
@@ -841,7 +864,8 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         .first()
                         .and_then(Bson::as_document)
                         .and_then(|d| d.get("$geoNear")),
-                    hint,
+                    // A collection that is not there has no index to check.
+                    hint.filter(|_| storage.collection_exists(&ctx.db_name, c).unwrap_or(true)),
                 ) {
                     check_geo_near_hint(spec, hint, &ctx.db_name, c, storage)?;
                 } else if let Some(spec) = pipeline
@@ -923,7 +947,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 // A collection that is not there is read by mongod's EOF
                 // plan, which it builds without its planner's checks
                 // (RM-360), as a `find`'s.
-                if !storage.collection_exists(&ctx.db_name, c).unwrap_or(false) {
+                if !crate::stats_admin::has_stats(storage, &ctx.db_name, c) {
                     crate::explain::plans_nothing();
                 } else if let Some(e) = pushed_meta_sort_projection_problem(c, &read_pipeline) {
                     return Err(e);
@@ -1088,7 +1112,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         crate::opdebug::note_examined(
                             counted.keys_examined,
                             counted.docs_examined,
-                            None,
+                            counted.summary,
                         );
                         sort_input = counted.sort_input;
                         return Ok(counted.docs);
@@ -1120,7 +1144,11 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 let bytes = match lead.sort.as_ref() {
                     // A sort or filter the read refuses is the pipeline's
                     // to report: read as if neither had been moved.
-                    Some(sort) => read(Some(sort), lead.limit).or_else(|_| read(None, 0)),
+                    // One that failed as its plan was chosen is mongod's answer.
+                    Some(sort) => read(Some(sort), lead.limit).or_else(|e| match e {
+                        crate::storage::StorageError::Planner { .. } => Err(e),
+                        _ => read(None, 0),
+                    }),
                     // A front that limits what an unsorted read hands on
                     // bounds the read, as mongod's plan stops at its LIMIT
                     // (RM-363); the pipeline's own stages still skip and
@@ -1162,7 +1190,8 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     );
                 }
                 // The plan the pipeline's first read runs uses its indexes
-                // once (a `$lookup`'s reads count none: measured 8.2.11).
+                // once. A `$lookup`'s own reads, which mongod counts, are not
+                // counted here yet (RM-966).
                 let first_read = crate::explain::order::Ask {
                     db: &ctx.db_name,
                     coll: c,
@@ -1178,7 +1207,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     limit: lead.limit,
                     asked: Default::default(),
                 };
-                crate::explain::order::count_index_use(
+                first_read_ran = crate::explain::order::count_index_use(
                     storage,
                     &first_read,
                     crate::explain::order::Uses::Find,
@@ -1567,20 +1596,23 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     if let (true, Some((filter, sort, limit)), Some(c)) =
         (cursor_id != 0, first_read_of_coll.as_ref(), coll.as_deref())
     {
-        let plan_indexes = crate::explain::order::plan_indexes(
-            storage,
-            &crate::explain::order::Ask {
-                db: &ctx.db_name,
-                coll: c,
-                filter,
-                sort: sort.as_ref(),
-                hint,
-                collation: collation.as_ref(),
-                vars: &vars,
-                limit: *limit,
-                asked: Default::default(),
-            },
-        );
+        let untried = || {
+            crate::explain::order::plan_indexes(
+                storage,
+                &crate::explain::order::Ask {
+                    db: &ctx.db_name,
+                    coll: c,
+                    filter,
+                    sort: sort.as_ref(),
+                    hint,
+                    collation: collation.as_ref(),
+                    vars: &vars,
+                    limit: *limit,
+                    asked: Default::default(),
+                },
+            )
+        };
+        let plan_indexes = first_read_ran.unwrap_or_else(untried);
         if !plan_indexes.is_empty()
             && crate::agg_executor::holds_executor(ctx, doc, c, &read_pipeline)
         {
@@ -2361,7 +2393,10 @@ pub(crate) fn validate_parse(pipeline: &[Bson]) -> Result<(), CommandError> {
             ("$replaceRoot", Bson::Document(s)) => {
                 (false, s.get("newRoot").map_or(Ok(()), expr_parse::operand))
             }
-            ("$match", Bson::Document(filter)) => (false, filter_expr_parse(filter)),
+            ("$match", Bson::Document(filter)) => (false, filter_parse(filter)),
+            ("$geoNear", Bson::Document(s)) => {
+                (false, s.get_document("query").map_or(Ok(()), filter_parse))
+            }
             ("$lookup", Bson::Document(s)) => {
                 if let Some(Bson::Document(vars)) = s.get("let") {
                     if let Err(f) = vars.values().try_for_each(expr_parse::operand) {
@@ -2407,6 +2442,13 @@ pub(crate) fn validate_parse(pipeline: &[Bson]) -> Result<(), CommandError> {
         }
     }
     Ok(())
+}
+
+/// A stage's filter, each `$expr` in its place: an operator the query
+/// language does not have and a bad argument are parse errors, whether or
+/// not there is a document to test them on (RM-911).
+fn filter_parse(filter: &Document) -> Result<(), Fallback> {
+    secantus_core::query::filter_parses(filter, &secantus_core::expr_parse::operand)
 }
 
 /// Every `$expr` in a query filter, through `$and` / `$or` / `$nor`.
@@ -3909,14 +3951,13 @@ fn apply_storage_stage(
 /// does.
 pub(crate) const COLLECTIONLESS_COLL: &str = "$cmd.aggregate";
 
-/// `$lookup` — join a foreign collection in. Mirrors `aggregate._stage_lookup`:
-/// simple `localField`/`foreignField` equality join (array-aware), or the
-/// `let` + `pipeline` form (each outer doc binds `let` vars, then runs the
-/// sub-pipeline over the candidate foreign docs). The simple form drives a
-/// per-outer-doc index probe (`Storage::find`) when the foreign collection has a
-/// leading-field index on `foreignField` — matching the Python server's result
-/// *and order* — and otherwise materialises the foreign collection and hash-joins
-/// (also the pipeline-form path).
+/// `$lookup` — join a foreign collection in: the `localField` /
+/// `foreignField` form, whose query for each outer document is
+/// [`lookup_filter`], or the `let` + `pipeline` form (each outer doc binds
+/// `let` vars, then runs the sub-pipeline over the candidate foreign docs).
+/// With an index that leads with `foreignField`, the first form runs its
+/// query on the foreign collection for each outer document, so `as` is in
+/// index order. Otherwise the collection is read once and matched in memory.
 fn apply_lookup(
     spec: Option<&Bson>,
     docs: Vec<Document>,
@@ -4045,8 +4086,7 @@ fn apply_lookup(
             };
             let mut made = run(Vec::new(), source)?;
             if let (Some(lf), Some(ff)) = (local_field, foreign_field) {
-                let lv = lookup_local_value(&doc, lf);
-                made.retain(|fd| lookup_match(lv.as_ref(), secantus_core::get_path(fd, ff)));
+                made = lookup_joined(&made, &lookup_filter(&doc, lf, ff), collation)?;
             }
             let joined = run(made, rest)?;
             lookup_budget(&joined, COLLECTIONLESS_COLL)?;
@@ -4077,20 +4117,16 @@ fn apply_lookup(
         }
     }
 
-    // Index-driven simple form: when there's no sub-pipeline, both fields are
-    // present, and the foreign collection has a leading-field index on
-    // `foreignField`, probe that index per outer doc via `Storage::find` (the
-    // picker lands it as an IXSCAN) instead of materialising the whole foreign
-    // collection and hash-joining. This mirrors the Python `_stage_lookup` path —
-    // and, crucially, makes the `as` array order match the Python server's (index
-    // order, not foreign-scan order), fixing a two-server divergence.
+    // Index-driven simple form: with no sub-pipeline and an index that leads
+    // with `foreignField`, each outer document's query runs on the foreign
+    // collection, and `as` is in the order it returns (index order).
     if sub_pipeline.is_none() {
         if let (Some(lf), Some(ff)) = (local_field, foreign_field) {
             if foreign_field_has_leading_index(storage, db, from, ff)? {
                 let mut out = Vec::with_capacity(docs.len());
                 for doc in docs {
-                    let lv = lookup_local_value(&doc, lf);
-                    let joined = index_join_lookup(storage, db, from, ff, lv.as_ref())?;
+                    let filter = lookup_filter(&doc, lf, ff);
+                    let joined = collection_documents(storage, db, from, &filter, collation)?;
                     lookup_budget(&joined, from)?;
                     let mut new = doc;
                     set_field_path(
@@ -4142,12 +4178,7 @@ fn apply_lookup(
             let sub_vars = bind(&doc)?;
             let candidates: Vec<Document> = match (local_field, foreign_field) {
                 (Some(lf), Some(ff)) => {
-                    let lv = lookup_local_value(&doc, lf);
-                    foreign
-                        .iter()
-                        .filter(|fd| lookup_match(lv.as_ref(), secantus_core::get_path(fd, ff)))
-                        .cloned()
-                        .collect()
+                    lookup_joined(&foreign, &lookup_filter(&doc, lf, ff), collation)?
                 }
                 _ => foreign.clone(),
             };
@@ -4169,12 +4200,7 @@ fn apply_lookup(
                 .ok_or_else(|| bad_value("$lookup requires localField+foreignField or pipeline"))?;
             let ff = foreign_field
                 .ok_or_else(|| bad_value("$lookup requires localField+foreignField or pipeline"))?;
-            let lv = lookup_local_value(&doc, lf);
-            foreign
-                .iter()
-                .filter(|fd| lookup_match(lv.as_ref(), secantus_core::get_path(fd, ff)))
-                .cloned()
-                .collect()
+            lookup_joined(&foreign, &lookup_filter(&doc, lf, ff), collation)?
         };
         lookup_budget(&joined, from)?;
         let mut new = doc;
@@ -4209,25 +4235,6 @@ fn foreign_field_has_leading_index(
         }
     }
     Ok(false)
-}
-
-/// The foreign docs whose `foreign_field` matches `local_value`, via
-/// `Storage::find` (so the index picker decides IXSCAN vs COLLSCAN and returns
-/// them in index order — matching the Python `_index_join_lookup`). An array
-/// local value uses `$in` (empty array → no matches, short-circuited).
-fn index_join_lookup(
-    storage: &dyn crate::storage::Storage,
-    db: &str,
-    coll: &str,
-    foreign_field: &str,
-    local_value: Option<&Bson>,
-) -> Result<Vec<Document>, CommandError> {
-    let filter = match local_value {
-        // `lookup_local_value` has already read an empty array as null.
-        Some(Bson::Array(a)) => doc! { foreign_field: { "$in": a.clone() } },
-        other => doc! { foreign_field: other.cloned().unwrap_or(Bson::Null) },
-    };
-    collection_documents(storage, db, coll, &filter, None)
 }
 
 /// `$graphLookup` — recursive graph traversal of a foreign collection. Mirrors
@@ -4602,47 +4609,57 @@ pub(crate) fn set_field_path(doc: &mut Document, path: &str, value: Bson) {
     }
 }
 
-/// The value of `localField` a `$lookup` joins on. mongod builds its match
-/// from the values at the path, and when there are none -- the field is
-/// missing, or it is an empty array -- it matches null instead, so `[]` joins
-/// the foreign documents whose `foreignField` is missing, null or `[null]`
-/// (measured on 8.2.11, RM-529).
-pub(crate) fn lookup_local_value(doc: &Document, local_field: &str) -> Option<Bson> {
-    match secantus_core::get_path(doc, local_field) {
-        Some(Bson::Array(a)) if a.is_empty() => Some(Bson::Null),
-        other => other.cloned(),
-    }
-}
-
-/// `$lookup` equality with mongod's array-aware semantics: array↔array → any
-/// element equal; one side array → membership; else equality. A missing field
-/// is `Null`.
-fn lookup_match(local: Option<&Bson>, foreign: Option<&Bson>) -> bool {
-    let local = local.unwrap_or(&Bson::Null);
-    let foreign = foreign.unwrap_or(&Bson::Null);
-    match (local, foreign) {
-        (Bson::Array(la), Bson::Array(fa)) => {
-            la.iter().any(|le| fa.iter().any(|fe| lookup_eq(le, fe)))
-        }
-        (Bson::Array(la), f) => la.iter().any(|le| lookup_eq(le, f)),
-        (l, Bson::Array(fa)) => fa.iter().any(|fe| lookup_eq(l, fe)),
-        (l, f) => lookup_eq(l, f),
-    }
-}
-
-/// One pair under mongod's BSON equality. The derived `Bson ==` is
-/// structural, so `Int32(2)` and `Double(2.0)` differed, and so did
-/// `Decimal128("1.5")` and `Decimal128("1.500")`: a `localField` /
-/// `foreignField` join with no index on the foreign field matched none of
-/// them, where mongod 8.2.11 joins all three (measured 2026-09-19). The
-/// canonical order compares numerics by value and ranks NaN equal to NaN.
-fn lookup_eq(a: &Bson, b: &Bson) -> bool {
-    use secantus_core::order;
-    if order::is_comparable(a) && order::is_comparable(b) {
-        order::cmp(a, b) == std::cmp::Ordering::Equal
+/// The query a `$lookup` runs on its foreign collection for `doc`: mongod's
+/// `makeMatchStageFromInput`. `foreignField` is matched as any query matches
+/// a path, so it goes through arrays too. With no value at `localField` the
+/// join is on null, so an empty array joins what null joins (RM-529).
+///
+/// A regex joins an equal regex and a document with a `$`-prefixed key an
+/// equal document. `$in` would read the first as a pattern and refuse the
+/// second, so each value is then an `$eq` of its own (measured 8.2.11,
+/// RM-904).
+pub(crate) fn lookup_filter(doc: &Document, local_field: &str, foreign_field: &str) -> Document {
+    let mut values: Vec<Bson> = secantus_core::all_values_at_path(doc, local_field)
+        .into_iter()
+        .cloned()
+        .collect();
+    let literal = |v: &Bson| match v {
+        Bson::RegularExpression(_) => true,
+        Bson::Document(d) => d.keys().next().is_some_and(|k| k.starts_with('$')),
+        _ => false,
+    };
+    if values.len() <= 1 {
+        doc! { foreign_field: { "$eq": values.pop().unwrap_or(Bson::Null) } }
+    } else if values.iter().any(literal) {
+        let each: Vec<Bson> = values
+            .into_iter()
+            .map(|v| Bson::Document(doc! { foreign_field: { "$eq": v } }))
+            .collect();
+        doc! { "$or": each }
     } else {
-        a == b
+        doc! { foreign_field: { "$in": values } }
     }
+}
+
+/// The documents of `foreign` that `filter` (a [`lookup_filter`]) matches.
+fn lookup_joined(
+    foreign: &[Document],
+    filter: &Document,
+    collation: Option<&Collation>,
+) -> Result<Vec<Document>, CommandError> {
+    use secantus_core::query;
+    let in_sets = query::InSets::prepare(filter);
+    let _in_sets = query::InSetsGuard::install(&in_sets);
+    let vars = Vars::new();
+    let mut joined = Vec::new();
+    for doc in foreign {
+        let matched =
+            query::matches(doc, filter, &vars, collation).map_err(crate::ts_store::match_error)?;
+        if matched {
+            joined.push(doc.clone());
+        }
+    }
+    Ok(joined)
 }
 
 /// `$sample` — `{size: N}`. Random N-doc subset (whole set when N ≥ len).
@@ -4744,6 +4761,40 @@ pub(crate) fn resolve_view(
     Ok((coll, combined))
 }
 
+/// mongod's refusal of a leading `$match` on `$text`, which needs a text
+/// index this server cannot search: 27, naming the collection a view
+/// resolves to when there is none, and 17313 when the view's own stages, or
+/// a time-series collection's unpacking, come first (measured 8.2.11,
+/// 2026-12-01).
+pub(crate) fn text_match_problem(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    coll: &str,
+    pipeline: &[Bson],
+) -> Result<Option<(i32, String)>, CommandError> {
+    let Some(filter) = pipeline
+        .first()
+        .and_then(Bson::as_document)
+        .and_then(|stage| stage.get_document("$match").ok())
+        .filter(|filter| filter_has_text(filter))
+    else {
+        return Ok(None);
+    };
+    let (base, whole) = resolve_view(storage, db, coll, pipeline.to_vec())?;
+    let series = storage
+        .get_collection_options(db, &base)
+        .is_ok_and(|o| o.contains_key("timeseries"));
+    // A namespace this server derives is a view of itself, and a collection
+    // of mongod's.
+    if series || (base != coll && whole.len() > pipeline.len()) {
+        return Ok(Some((
+            17313,
+            "$match with $text is only allowed as the first pipeline stage".to_string(),
+        )));
+    }
+    Ok(crate::crud::text_query_problem(storage, db, &base, filter))
+}
+
 /// The documents of `db.coll` matching `filter` -- a collection's own, or a
 /// view's: its pipeline's output over the collection it is defined on. Every
 /// stage that reads ANOTHER namespace (`$lookup`, `$graphLookup`,
@@ -4757,11 +4808,21 @@ pub(crate) fn collection_documents(
     collation: Option<&Collation>,
 ) -> Result<Vec<Document>, CommandError> {
     if crate::ts_store::layout_of(storage, db, coll).is_some() {
-        return crate::ts_store::measurements(storage, db, coll, filter, &Vars::new(), collation);
+        return crate::ts_store::measurements(
+            storage,
+            db,
+            coll,
+            filter,
+            &Vars::new(),
+            collation,
+            false,
+        );
     }
     if !crate::views::is_view(storage, db, coll) {
+        // A collation decides only what a filter matches.
+        let comparing = collation.filter(|_| !filter.is_empty());
         let found = storage
-            .find(db, coll, filter, None, None)
+            .find_collated(db, coll, filter, None, None, comparing, &Vars::new())
             .map_err(command_error)?;
         return decode_docs(crate::explain::order::in_clustered_order(
             storage, db, coll, collation, found,
@@ -5826,14 +5887,11 @@ fn apply_coll_stats(
         let storage_stats = crate::stats_admin::storage_stats(storage, db, coll, scale)?;
         out.insert("storageStats", storage_stats);
     }
-    if spec.is_some_and(|s| s.contains_key("latencyStats")) {
+    if let Some(Bson::Document(options)) = spec.and_then(|s| s.get("latencyStats")) {
+        let histograms = options.get_bool("histograms").unwrap_or(false);
         out.insert(
             "latencyStats",
-            doc! {
-                "reads": {"latency": 0_i64, "ops": 0_i64},
-                "writes": {"latency": 0_i64, "ops": 0_i64},
-                "commands": {"latency": 0_i64, "ops": 0_i64},
-            },
+            crate::topstats::latency_stats(&ns_text, histograms),
         );
     }
     if spec.is_some_and(|s| s.contains_key("count")) {
@@ -6205,6 +6263,18 @@ fn apply_out(
             )
             .map_err(command_error)?;
     }
+    // mongod reads its target and counts its insert into it before it puts
+    // the new collection in the target's place (8.2.11), which ends the
+    // record of one that was there.
+    let replaces = storage
+        .collection_exists(&out_db, &out_coll)
+        .map_err(command_error)?;
+    drop(crate::topstats::read(&out_db, &out_coll));
+    drop(crate::topstats::access(
+        &out_db,
+        &out_coll,
+        ("insert", Some("readLock")),
+    ));
     let (renamed, why) = storage
         .rename_collection(&out_db, &tmp, &out_db, &out_coll, true)
         .map_err(command_error)?;
@@ -6221,6 +6291,9 @@ fn apply_out(
                 why.unwrap_or_default()
             ),
         ));
+    }
+    if replaces {
+        crate::topstats::dropped(&out_db, &out_coll);
     }
     Ok(Vec::new())
 }
@@ -6309,6 +6382,13 @@ fn out_name(db: String, coll: String) -> Result<(String, String), CommandError> 
             format!("Can't $out to special collection: {coll}"),
         ));
     }
+    if is_internal_db(&db) {
+        return Err(CommandError::new(
+            31321,
+            "Location31321",
+            format!("Can't $out to internal database: {db}"),
+        ));
+    }
     let refused = if coll.contains('$') {
         Some(format!("Invalid collection name: {coll}"))
     } else {
@@ -6322,6 +6402,12 @@ fn out_name(db: String, coll: String) -> Result<(String, String), CommandError> 
         )),
         None => Ok((db, coll)),
     }
+}
+
+/// mongod's `NamespaceString::isOnInternalDb`: `$out` and `$merge` refuse
+/// to write to these databases (31321 / 31320, measured 8.2.11).
+fn is_internal_db(db: &str) -> bool {
+    matches!(db, "admin" | "local" | "config")
 }
 
 /// `$merge` — write the pipeline's documents into the target collection.
@@ -6360,6 +6446,22 @@ fn apply_merge(
     bypass_validation: bool,
 ) -> Result<Vec<Document>, CommandError> {
     let merge = merge_spec(spec, db)?;
+    // mongod checks the target's namespace as it parses the stage, so these
+    // refuse a pipeline that produces no document (measured 8.2.11).
+    if merge.coll.starts_with("system.") {
+        return Err(CommandError::new(
+            31319,
+            "Location31319",
+            format!("Cannot $merge to special collection: {}", merge.coll),
+        ));
+    }
+    if is_internal_db(&merge.db) {
+        return Err(CommandError::new(
+            31320,
+            "Location31320",
+            format!("Cannot $merge to internal database: {}", merge.db),
+        ));
+    }
     // A `let` that names a variable nobody defined.
     if let Some(bindings) = &merge.let_vars {
         let bound: Vec<String> = vars.keys().cloned().collect();
@@ -6397,13 +6499,6 @@ fn apply_merge(
             73,
             "InvalidNamespace",
             format!("Collection names cannot start with '.': {}", merge.coll),
-        ));
-    }
-    if merge.coll.starts_with("system.") {
-        return Err(CommandError::new(
-            31319,
-            "Location31319",
-            format!("Cannot $merge to special collection: {}", merge.coll),
         ));
     }
     if docs.is_empty() {
@@ -6493,6 +6588,7 @@ fn apply_merge(
             }
             let batch = encoded.len();
             let round = crate::lock_manager::write_rounds(&merge.db, &merge.coll, 1);
+            let _access = crate::topstats::access(&merge.db, &merge.coll, crate::topstats::INSERT);
             let (_, errors) = storage
                 .insert(&merge.db, &merge.coll, encoded, false)
                 .map_err(command_error)?;
@@ -7105,7 +7201,7 @@ fn merge_validate_on(
 }
 
 /// Whether the first pipeline stage has `key`.
-fn first_stage_has(pipeline: &[Bson], key: &str) -> bool {
+pub(crate) fn first_stage_has(pipeline: &[Bson], key: &str) -> bool {
     matches!(pipeline.first(), Some(Bson::Document(d)) if d.contains_key(key))
 }
 
@@ -7425,23 +7521,42 @@ mod malformed_pipeline_tests {
         .expect("a valid pipeline must not be rejected");
     }
 
+    fn joins(local: Document, path: &str, foreign: Document) -> bool {
+        let filter = lookup_filter(&local, path, "b");
+        !lookup_joined(&[foreign], &filter, None).unwrap().is_empty()
+    }
+
     /// An empty `localField` array joins what null joins -- a missing, null or
     /// `[null]` foreign field, never `[]` or a value -- as on mongod 8.2.11
     /// (RM-529).
     #[test]
     fn an_empty_local_array_joins_what_null_joins() {
-        let lv = lookup_local_value(&doc! {"arr": []}, "arr");
-        assert_eq!(lv, Some(Bson::Null));
-        let joins = |f: Option<Bson>| lookup_match(lv.as_ref(), f.as_ref());
-        assert!(joins(None));
-        assert!(joins(Some(Bson::Null)));
-        assert!(joins(Some(Bson::Array(vec![Bson::Null]))));
-        assert!(!joins(Some(Bson::Array(vec![]))));
-        assert!(!joins(Some(Bson::Int32(1))));
+        let empty = || doc! {"arr": []};
+        assert!(joins(empty(), "arr", doc! {}));
+        assert!(joins(empty(), "arr", doc! {"b": Bson::Null}));
+        assert!(joins(empty(), "arr", doc! {"b": [Bson::Null]}));
+        assert!(!joins(empty(), "arr", doc! {"b": []}));
+        assert!(!joins(empty(), "arr", doc! {"b": 1}));
         // A non-empty array still joins element by element.
-        let lv = lookup_local_value(&doc! {"arr": [1]}, "arr");
-        assert!(lookup_match(lv.as_ref(), Some(&Bson::Int32(1))));
-        assert!(!lookup_match(lv.as_ref(), Some(&Bson::Null)));
+        assert!(joins(doc! {"arr": [1]}, "arr", doc! {"b": 1}));
+        assert!(!joins(doc! {"arr": [1]}, "arr", doc! {"b": Bson::Null}));
+    }
+
+    /// A value `$in` would read as a pattern or an operator joins its equal,
+    /// alone or among others, as on mongod 8.2.11 (RM-904).
+    #[test]
+    fn a_regex_or_dollar_document_joins_its_equal() {
+        let regex = Bson::RegularExpression(bson::Regex {
+            pattern: "^a".into(),
+            options: String::new(),
+        });
+        for value in [regex, bson::bson!({"$x": 1})] {
+            for local in [value.clone(), Bson::Array(vec![value.clone(), 1.into()])] {
+                let local = doc! {"a": local};
+                assert!(joins(local.clone(), "a", doc! {"b": value.clone()}));
+                assert!(!joins(local, "a", doc! {"b": "abc"}));
+            }
+        }
     }
 
     /// `$lookup` is read before its fields are checked, in mongod 8.2.11's
@@ -7644,7 +7759,7 @@ fn pipeline_fold_error(pipeline: &Bson, vars: &Vars) -> Option<(i32, String)> {
 
 /// Whether a filter holds `$text`, at the top or inside `$and` / `$or` /
 /// `$nor`.
-fn filter_has_text(filter: &Document) -> bool {
+pub(crate) fn filter_has_text(filter: &Document) -> bool {
     filter.iter().any(|(k, v)| match (k.as_str(), v) {
         ("$text", _) => true,
         ("$and" | "$or" | "$nor", Bson::Array(a)) => a
@@ -8391,15 +8506,9 @@ fn sort_after_cursor_stage(
                 matches!(name(s).as_str(), "$redact" | "$unwind")
                     && !crate::agg_stream::mentions_meta(s)
             };
-            // One it does not move there, behind a `$redact`, mongod does:
-            // the stages would run in another order (RM-912).
-            let unmoved = after[..held]
-                .windows(2)
-                .any(|w| crate::explain::hoist::sort_passes_unwind(&w[0], &w[1]));
-            if !unmoved
-                && after[..held]
-                    .iter()
-                    .all(|s| one_for_one(s) || sortable(s) || remade(s) || regroups(s))
+            if after[..held]
+                .iter()
+                .all(|s| one_for_one(s) || sortable(s) || remade(s) || regroups(s))
             {
                 // After them, a `$skip` or `$limit` (not one a `$sort`
                 // takes in, nor one beside another, which mongod's
@@ -8508,11 +8617,6 @@ fn sort_after_cursor_stage(
         }
     }
     let (sort, between) = rest.split_last()?;
-    // One mongod moves the `$sort` ahead of, and this server does not, runs
-    // in another order (RM-912).
-    let unmoved = rest
-        .windows(2)
-        .any(|w| crate::explain::hoist::sort_passes_unwind(&w[0], &w[1]));
     let front = front_names(between);
     (query.skip == 0
         && query.limit == 0
@@ -8520,7 +8624,6 @@ fn sort_after_cursor_stage(
         && name(sort) == "$sort"
         && !crate::agg_meta::reads_sort_key(sort)
         && !crate::agg_stream::mentions_meta(sort)
-        && !unmoved
         && between.iter().all(|s| one_for_one(s) || refiltered(s)))
     .then(|| AfterCursorStage {
         // The `$sort` pulls what those stages pass on, which the run keeps

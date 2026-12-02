@@ -304,7 +304,9 @@ pub(crate) fn hint_is_known(
     // a hint: `ok` on a missing namespace, BadValue the moment the collection
     // exists, empty or not. The storage layer's `resolve_hint` has the same
     // guard.
-    if !storage.collection_exists(db, coll).unwrap_or(true) {
+    if !storage.collection_exists(db, coll).unwrap_or(true)
+        && !crate::stats_admin::has_stats(storage, db, coll)
+    {
         return true;
     }
     // A hidden index is no index to a hint, on a write as on a read.
@@ -526,6 +528,9 @@ pub(crate) fn write_error(index: usize, err: StorageError, command: &str) -> Doc
             let errmsg = exec_wrapped(errmsg, exec, command);
             doc! { "index": index as i32, "code": code, "errmsg": errmsg }
         }
+        StorageError::Planner { code, errmsg } => {
+            doc! { "index": index as i32, "code": code, "errmsg": errmsg }
+        }
         // Internal is handled by callers (command-level error); shouldn't reach
         // here, but degrade gracefully to a generic write error if it does.
         // The handler attaches `errInfo` (it holds the validator).
@@ -670,6 +675,9 @@ pub(crate) fn command_error_during(err: StorageError, command: &str) -> CommandE
             error_code_name(code),
             exec_wrapped(errmsg, exec, command),
         ),
+        StorageError::Planner { code, errmsg } => {
+            CommandError::new(code, error_code_name(code), errmsg)
+        }
         // With the key it collided on, as mongod's reply has it.
         StorageError::DuplicateKey(info) => {
             let mut extra = Document::new();
@@ -780,6 +788,11 @@ pub(crate) fn truthy_number_or_bool(v: &Bson) -> Option<bool> {
 /// A numeric field of a reply, 0 when absent.
 pub(crate) fn as_i64_field(doc: &Document, field: &str) -> i64 {
     doc.get(field).and_then(as_i64).unwrap_or(0)
+}
+
+/// Whether `db.coll` is the oplog.
+pub(crate) fn is_oplog(db: &str, coll: &str) -> bool {
+    (db, coll) == ("local", "oplog.rs")
 }
 
 #[cfg(test)]

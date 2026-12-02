@@ -245,12 +245,8 @@ fn lookup(
         let mut lets = Document::new();
         if let Some(doc) = &run {
             if let Some((lf, ff)) = join {
-                let value = crate::aggregate::lookup_local_value(doc, lf).unwrap_or(Bson::Null);
-                let test = match value {
-                    Bson::Array(items) => doc! { "$in": items },
-                    v => doc! { "$eq": v },
-                };
-                stages.insert(0, Bson::Document(doc! { "$match": { ff: test } }));
+                let filter = crate::aggregate::lookup_filter(doc, lf, ff);
+                stages.insert(0, Bson::Document(doc! { "$match": filter }));
             }
             for (name, expr) in let_spec.into_iter().flatten() {
                 let bound = match secantus_core::expressions::evaluate_field(

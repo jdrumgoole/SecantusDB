@@ -2,6 +2,7 @@
 """Thin wrapper to run this project's invoke tasks without manual PATH setup.
 
 `uv` (and the project's pinned Python) usually live in Homebrew / ~/.local/bin,
+and `cargo` in ~/.cargo/bin on Linux,
 which a bare shell may not have on PATH — so every invoke call otherwise needs an
 `export PATH=...` prefix. This script prepends those dirs (only if they exist and
 aren't already present) and runs the canonical runner.
@@ -31,7 +32,12 @@ import importlib.util
 import os
 import sys
 
-_EXTRA_PATH = ["/opt/homebrew/bin", os.path.expanduser("~/.local/bin")]
+_EXTRA_PATH = [
+    "/opt/homebrew/bin",
+    os.path.expanduser("~/.local/bin"),
+    # rustup's default on Linux, which a bare shell there may not have.
+    os.path.expanduser("~/.cargo/bin"),
+]
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _JOBKIT_CORE = os.path.join(_HERE, "src", "secantus", "jobkit", "_core.py")
 

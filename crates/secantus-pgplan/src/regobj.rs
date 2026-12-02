@@ -648,18 +648,23 @@ pub fn cast(value: &Bson, target: &str) -> Option<Result<Bson>> {
     })
 }
 
-/// Every collation by name and oid: PostgreSQL's fixed ones, then the
+/// Every collation by name and oid: PostgreSQL's fixed ones, the libc
+/// ones the store imported (the database's encoding's first, so a name
+/// finds the one `get_collation_oid` would), the ICU ones, then the
 /// database's own.
 pub fn collation_names() -> Vec<(String, i64)> {
     let mut out: Vec<(String, i64)> = [
         ("default", 100),
         ("C", 950),
         ("POSIX", 951),
-        ("ucs_basic", 962),
+        ("ucs_basic", crate::collation::UCS_BASIC_OID),
     ]
     .into_iter()
     .map(|(n, o)| (n.to_string(), o))
     .collect();
+    let mut libc = crate::collation::system_libc_collations();
+    libc.sort_by_key(|c| c.encoding != 6);
+    out.extend(libc.into_iter().map(|c| (c.name, c.oid)));
     out.extend(crate::collation::icu_collations().map(|(o, n, _)| (n.to_string(), o)));
     out.extend(
         crate::collation::user_collations()

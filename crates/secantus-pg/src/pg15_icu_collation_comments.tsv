@@ -1,0 +1,852 @@
+# PostgreSQL 15's comment on each built-in ICU collation (`initdb`'s
+# `get_icu_locale_comment`: ICU's English display name of the locale, none
+# when it is not all ASCII), by collation NAME. 2026-12-02 (RP-1546): these
+# were recorded in `pg15_other_descriptions.tsv` keyed by oid, from a cluster
+# whose ICU collations had other oids than `pg_icu_collations.tsv`'s, so the
+# server served every one of them on the wrong collation (`und-x-icu` was
+# "Danish (Denmark)"). Third column, the source:
+#   recorded     792: the recorded text, re-keyed by aligning the recorded
+#                sequence with the collation names (all 789 of them that
+#                PostgreSQL 15.20 on Ubuntu, ICU 74, also names agree with it);
+#   linux-icu74  45: PostgreSQL 15.20 on Ubuntu 24.04 (ICU 74), for names
+#                the recording lacked.
+# 70 collations have no row: ~15 whose display name is not ASCII, as on
+# PostgreSQL, and the rest locales newer than ICU 74 that the recording also
+# lacked (a dump of the reference by name fills them; RP-1546's follow-on).
+und-x-icu	Unknown language	recorded
+af-x-icu	Afrikaans	recorded
+af-NA-x-icu	Afrikaans (Namibia)	recorded
+af-ZA-x-icu	Afrikaans (South Africa)	recorded
+agq-x-icu	Aghem	recorded
+agq-CM-x-icu	Aghem (Cameroon)	recorded
+ak-x-icu	Akan	recorded
+ak-GH-x-icu	Akan (Ghana)	recorded
+am-x-icu	Amharic	recorded
+am-ET-x-icu	Amharic (Ethiopia)	recorded
+ar-x-icu	Arabic	recorded
+ar-001-x-icu	Arabic (world)	recorded
+ar-AE-x-icu	Arabic (United Arab Emirates)	recorded
+ar-BH-x-icu	Arabic (Bahrain)	recorded
+ar-DJ-x-icu	Arabic (Djibouti)	recorded
+ar-DZ-x-icu	Arabic (Algeria)	recorded
+ar-EG-x-icu	Arabic (Egypt)	recorded
+ar-EH-x-icu	Arabic (Western Sahara)	recorded
+ar-ER-x-icu	Arabic (Eritrea)	recorded
+ar-IL-x-icu	Arabic (Israel)	recorded
+ar-IQ-x-icu	Arabic (Iraq)	recorded
+ar-JO-x-icu	Arabic (Jordan)	recorded
+ar-KM-x-icu	Arabic (Comoros)	recorded
+ar-KW-x-icu	Arabic (Kuwait)	recorded
+ar-LB-x-icu	Arabic (Lebanon)	recorded
+ar-LY-x-icu	Arabic (Libya)	recorded
+ar-MA-x-icu	Arabic (Morocco)	recorded
+ar-MR-x-icu	Arabic (Mauritania)	recorded
+ar-OM-x-icu	Arabic (Oman)	recorded
+ar-PS-x-icu	Arabic (Palestinian Territories)	recorded
+ar-QA-x-icu	Arabic (Qatar)	recorded
+ar-SA-x-icu	Arabic (Saudi Arabia)	recorded
+ar-SD-x-icu	Arabic (Sudan)	recorded
+ar-SO-x-icu	Arabic (Somalia)	recorded
+ar-SS-x-icu	Arabic (South Sudan)	recorded
+ar-SY-x-icu	Arabic (Syria)	recorded
+ar-TD-x-icu	Arabic (Chad)	recorded
+ar-TN-x-icu	Arabic (Tunisia)	recorded
+ar-YE-x-icu	Arabic (Yemen)	recorded
+as-x-icu	Assamese	recorded
+as-IN-x-icu	Assamese (India)	recorded
+asa-x-icu	Asu	recorded
+asa-TZ-x-icu	Asu (Tanzania)	recorded
+ast-x-icu	Asturian	recorded
+ast-ES-x-icu	Asturian (Spain)	recorded
+az-x-icu	Azerbaijani	recorded
+az-Cyrl-x-icu	Azerbaijani (Cyrillic)	recorded
+az-Cyrl-AZ-x-icu	Azerbaijani (Cyrillic, Azerbaijan)	recorded
+az-Latn-x-icu	Azerbaijani (Latin)	recorded
+az-Latn-AZ-x-icu	Azerbaijani (Latin, Azerbaijan)	recorded
+bas-x-icu	Basaa	recorded
+bas-CM-x-icu	Basaa (Cameroon)	recorded
+be-x-icu	Belarusian	recorded
+be-BY-x-icu	Belarusian (Belarus)	recorded
+bem-x-icu	Bemba	recorded
+bem-ZM-x-icu	Bemba (Zambia)	recorded
+bez-x-icu	Bena	recorded
+bez-TZ-x-icu	Bena (Tanzania)	recorded
+bg-x-icu	Bulgarian	recorded
+bg-BG-x-icu	Bulgarian (Bulgaria)	recorded
+bgc-x-icu	Haryanvi	recorded
+bgc-IN-x-icu	Haryanvi (India)	recorded
+bho-x-icu	Bhojpuri	recorded
+bho-IN-x-icu	Bhojpuri (India)	recorded
+blo-x-icu	Anii	linux-icu74
+blo-BJ-x-icu	Anii (Benin)	linux-icu74
+bm-x-icu	Bambara	recorded
+bm-ML-x-icu	Bambara (Mali)	recorded
+bn-x-icu	Bangla	recorded
+bn-BD-x-icu	Bangla (Bangladesh)	recorded
+bn-IN-x-icu	Bangla (India)	recorded
+bo-x-icu	Tibetan	recorded
+bo-CN-x-icu	Tibetan (China)	recorded
+bo-IN-x-icu	Tibetan (India)	recorded
+br-x-icu	Breton	recorded
+br-FR-x-icu	Breton (France)	recorded
+brx-x-icu	Bodo	recorded
+brx-IN-x-icu	Bodo (India)	recorded
+bs-x-icu	Bosnian	recorded
+bs-Cyrl-x-icu	Bosnian (Cyrillic)	recorded
+bs-Cyrl-BA-x-icu	Bosnian (Cyrillic, Bosnia & Herzegovina)	recorded
+bs-Latn-x-icu	Bosnian (Latin)	recorded
+bs-Latn-BA-x-icu	Bosnian (Latin, Bosnia & Herzegovina)	recorded
+ca-x-icu	Catalan	recorded
+ca-AD-x-icu	Catalan (Andorra)	recorded
+ca-ES-x-icu	Catalan (Spain)	recorded
+ca-FR-x-icu	Catalan (France)	recorded
+ca-IT-x-icu	Catalan (Italy)	recorded
+ccp-x-icu	Chakma	recorded
+ccp-BD-x-icu	Chakma (Bangladesh)	recorded
+ccp-IN-x-icu	Chakma (India)	recorded
+ce-x-icu	Chechen	recorded
+ce-RU-x-icu	Chechen (Russia)	recorded
+ceb-x-icu	Cebuano	recorded
+ceb-PH-x-icu	Cebuano (Philippines)	recorded
+cgg-x-icu	Chiga	recorded
+cgg-UG-x-icu	Chiga (Uganda)	recorded
+chr-x-icu	Cherokee	recorded
+chr-US-x-icu	Cherokee (United States)	recorded
+ckb-x-icu	Central Kurdish	recorded
+ckb-IQ-x-icu	Central Kurdish (Iraq)	recorded
+ckb-IR-x-icu	Central Kurdish (Iran)	recorded
+cs-x-icu	Czech	recorded
+cs-CZ-x-icu	Czech (Czechia)	recorded
+csw-x-icu	Swampy Cree	linux-icu74
+csw-CA-x-icu	Swampy Cree (Canada)	linux-icu74
+cv-x-icu	Chuvash	recorded
+cv-RU-x-icu	Chuvash (Russia)	recorded
+cy-x-icu	Welsh	recorded
+cy-GB-x-icu	Welsh (United Kingdom)	recorded
+da-x-icu	Danish	recorded
+da-DK-x-icu	Danish (Denmark)	recorded
+da-GL-x-icu	Danish (Greenland)	recorded
+dav-x-icu	Taita	recorded
+dav-KE-x-icu	Taita (Kenya)	recorded
+de-x-icu	German	recorded
+de-AT-x-icu	German (Austria)	recorded
+de-BE-x-icu	German (Belgium)	recorded
+de-CH-x-icu	German (Switzerland)	recorded
+de-DE-x-icu	German (Germany)	recorded
+de-IT-x-icu	German (Italy)	recorded
+de-LI-x-icu	German (Liechtenstein)	recorded
+de-LU-x-icu	German (Luxembourg)	recorded
+dje-x-icu	Zarma	recorded
+dje-NE-x-icu	Zarma (Niger)	recorded
+doi-x-icu	Dogri	recorded
+doi-IN-x-icu	Dogri (India)	recorded
+dsb-x-icu	Lower Sorbian	recorded
+dsb-DE-x-icu	Lower Sorbian (Germany)	recorded
+dua-x-icu	Duala	recorded
+dua-CM-x-icu	Duala (Cameroon)	recorded
+dyo-x-icu	Jola-Fonyi	recorded
+dyo-SN-x-icu	Jola-Fonyi (Senegal)	recorded
+dz-x-icu	Dzongkha	recorded
+dz-BT-x-icu	Dzongkha (Bhutan)	recorded
+ebu-x-icu	Embu	recorded
+ebu-KE-x-icu	Embu (Kenya)	recorded
+ee-x-icu	Ewe	recorded
+ee-GH-x-icu	Ewe (Ghana)	recorded
+ee-TG-x-icu	Ewe (Togo)	recorded
+el-x-icu	Greek	recorded
+el-CY-x-icu	Greek (Cyprus)	recorded
+el-GR-x-icu	Greek (Greece)	recorded
+en-x-icu	English	recorded
+en-001-x-icu	English (world)	recorded
+en-150-x-icu	English (Europe)	recorded
+en-AE-x-icu	English (United Arab Emirates)	recorded
+en-AG-x-icu	English (Antigua & Barbuda)	recorded
+en-AI-x-icu	English (Anguilla)	recorded
+en-AS-x-icu	English (American Samoa)	recorded
+en-AT-x-icu	English (Austria)	recorded
+en-AU-x-icu	English (Australia)	recorded
+en-BB-x-icu	English (Barbados)	recorded
+en-BE-x-icu	English (Belgium)	recorded
+en-BI-x-icu	English (Burundi)	recorded
+en-BM-x-icu	English (Bermuda)	recorded
+en-BS-x-icu	English (Bahamas)	recorded
+en-BW-x-icu	English (Botswana)	recorded
+en-BZ-x-icu	English (Belize)	recorded
+en-CA-x-icu	English (Canada)	recorded
+en-CC-x-icu	English (Cocos [Keeling] Islands)	recorded
+en-CH-x-icu	English (Switzerland)	recorded
+en-CK-x-icu	English (Cook Islands)	recorded
+en-CM-x-icu	English (Cameroon)	recorded
+en-CX-x-icu	English (Christmas Island)	recorded
+en-CY-x-icu	English (Cyprus)	recorded
+en-DE-x-icu	English (Germany)	recorded
+en-DG-x-icu	English (Diego Garcia)	recorded
+en-DK-x-icu	English (Denmark)	recorded
+en-DM-x-icu	English (Dominica)	recorded
+en-ER-x-icu	English (Eritrea)	recorded
+en-FI-x-icu	English (Finland)	recorded
+en-FJ-x-icu	English (Fiji)	recorded
+en-FK-x-icu	English (Falkland Islands)	recorded
+en-FM-x-icu	English (Micronesia)	recorded
+en-GB-x-icu	English (United Kingdom)	recorded
+en-GD-x-icu	English (Grenada)	recorded
+en-GG-x-icu	English (Guernsey)	recorded
+en-GH-x-icu	English (Ghana)	recorded
+en-GI-x-icu	English (Gibraltar)	recorded
+en-GM-x-icu	English (Gambia)	recorded
+en-GU-x-icu	English (Guam)	recorded
+en-GY-x-icu	English (Guyana)	recorded
+en-HK-x-icu	English (Hong Kong SAR China)	recorded
+en-ID-x-icu	English (Indonesia)	linux-icu74
+en-IE-x-icu	English (Ireland)	recorded
+en-IL-x-icu	English (Israel)	recorded
+en-IM-x-icu	English (Isle of Man)	recorded
+en-IN-x-icu	English (India)	recorded
+en-IO-x-icu	English (British Indian Ocean Territory)	recorded
+en-JE-x-icu	English (Jersey)	recorded
+en-JM-x-icu	English (Jamaica)	recorded
+en-KE-x-icu	English (Kenya)	recorded
+en-KI-x-icu	English (Kiribati)	recorded
+en-KN-x-icu	English (St. Kitts & Nevis)	recorded
+en-KY-x-icu	English (Cayman Islands)	recorded
+en-LC-x-icu	English (St. Lucia)	recorded
+en-LR-x-icu	English (Liberia)	recorded
+en-LS-x-icu	English (Lesotho)	recorded
+en-MG-x-icu	English (Madagascar)	recorded
+en-MH-x-icu	English (Marshall Islands)	recorded
+en-MO-x-icu	English (Macao SAR China)	recorded
+en-MP-x-icu	English (Northern Mariana Islands)	recorded
+en-MS-x-icu	English (Montserrat)	recorded
+en-MT-x-icu	English (Malta)	recorded
+en-MU-x-icu	English (Mauritius)	recorded
+en-MV-x-icu	English (Maldives)	recorded
+en-MW-x-icu	English (Malawi)	recorded
+en-MY-x-icu	English (Malaysia)	recorded
+en-NA-x-icu	English (Namibia)	recorded
+en-NF-x-icu	English (Norfolk Island)	recorded
+en-NG-x-icu	English (Nigeria)	recorded
+en-NL-x-icu	English (Netherlands)	recorded
+en-NR-x-icu	English (Nauru)	recorded
+en-NU-x-icu	English (Niue)	recorded
+en-NZ-x-icu	English (New Zealand)	recorded
+en-PG-x-icu	English (Papua New Guinea)	recorded
+en-PH-x-icu	English (Philippines)	recorded
+en-PK-x-icu	English (Pakistan)	recorded
+en-PN-x-icu	English (Pitcairn Islands)	recorded
+en-PR-x-icu	English (Puerto Rico)	recorded
+en-PW-x-icu	English (Palau)	recorded
+en-RW-x-icu	English (Rwanda)	recorded
+en-SB-x-icu	English (Solomon Islands)	recorded
+en-SC-x-icu	English (Seychelles)	recorded
+en-SD-x-icu	English (Sudan)	recorded
+en-SE-x-icu	English (Sweden)	recorded
+en-SG-x-icu	English (Singapore)	recorded
+en-SH-x-icu	English (St. Helena)	recorded
+en-SI-x-icu	English (Slovenia)	recorded
+en-SL-x-icu	English (Sierra Leone)	recorded
+en-SS-x-icu	English (South Sudan)	recorded
+en-SX-x-icu	English (Sint Maarten)	recorded
+en-SZ-x-icu	English (Eswatini)	recorded
+en-TC-x-icu	English (Turks & Caicos Islands)	recorded
+en-TK-x-icu	English (Tokelau)	recorded
+en-TO-x-icu	English (Tonga)	recorded
+en-TT-x-icu	English (Trinidad & Tobago)	recorded
+en-TV-x-icu	English (Tuvalu)	recorded
+en-TZ-x-icu	English (Tanzania)	recorded
+en-UG-x-icu	English (Uganda)	recorded
+en-UM-x-icu	English (U.S. Outlying Islands)	recorded
+en-US-x-icu	English (United States)	recorded
+en-US-u-va-posix-x-icu	English (United States, Computer)	recorded
+en-VC-x-icu	English (St. Vincent & Grenadines)	recorded
+en-VG-x-icu	English (British Virgin Islands)	recorded
+en-VI-x-icu	English (U.S. Virgin Islands)	recorded
+en-VU-x-icu	English (Vanuatu)	recorded
+en-WS-x-icu	English (Samoa)	recorded
+en-ZA-x-icu	English (South Africa)	recorded
+en-ZM-x-icu	English (Zambia)	recorded
+en-ZW-x-icu	English (Zimbabwe)	recorded
+eo-x-icu	Esperanto	recorded
+eo-001-x-icu	Esperanto (world)	recorded
+es-x-icu	Spanish	recorded
+es-419-x-icu	Spanish (Latin America)	recorded
+es-AR-x-icu	Spanish (Argentina)	recorded
+es-BO-x-icu	Spanish (Bolivia)	recorded
+es-BR-x-icu	Spanish (Brazil)	recorded
+es-BZ-x-icu	Spanish (Belize)	recorded
+es-CL-x-icu	Spanish (Chile)	recorded
+es-CO-x-icu	Spanish (Colombia)	recorded
+es-CR-x-icu	Spanish (Costa Rica)	recorded
+es-CU-x-icu	Spanish (Cuba)	recorded
+es-DO-x-icu	Spanish (Dominican Republic)	recorded
+es-EA-x-icu	Spanish (Ceuta & Melilla)	recorded
+es-EC-x-icu	Spanish (Ecuador)	recorded
+es-ES-x-icu	Spanish (Spain)	recorded
+es-GQ-x-icu	Spanish (Equatorial Guinea)	recorded
+es-GT-x-icu	Spanish (Guatemala)	recorded
+es-HN-x-icu	Spanish (Honduras)	recorded
+es-IC-x-icu	Spanish (Canary Islands)	recorded
+es-MX-x-icu	Spanish (Mexico)	recorded
+es-NI-x-icu	Spanish (Nicaragua)	recorded
+es-PA-x-icu	Spanish (Panama)	recorded
+es-PE-x-icu	Spanish (Peru)	recorded
+es-PH-x-icu	Spanish (Philippines)	recorded
+es-PR-x-icu	Spanish (Puerto Rico)	recorded
+es-PY-x-icu	Spanish (Paraguay)	recorded
+es-SV-x-icu	Spanish (El Salvador)	recorded
+es-US-x-icu	Spanish (United States)	recorded
+es-UY-x-icu	Spanish (Uruguay)	recorded
+es-VE-x-icu	Spanish (Venezuela)	recorded
+et-x-icu	Estonian	recorded
+et-EE-x-icu	Estonian (Estonia)	recorded
+eu-x-icu	Basque	recorded
+eu-ES-x-icu	Basque (Spain)	recorded
+ewo-x-icu	Ewondo	recorded
+ewo-CM-x-icu	Ewondo (Cameroon)	recorded
+fa-x-icu	Persian	recorded
+fa-AF-x-icu	Persian (Afghanistan)	recorded
+fa-IR-x-icu	Persian (Iran)	recorded
+ff-x-icu	Fula	recorded
+ff-Adlm-x-icu	Fula (Adlam)	recorded
+ff-Adlm-BF-x-icu	Fula (Adlam, Burkina Faso)	recorded
+ff-Adlm-CM-x-icu	Fula (Adlam, Cameroon)	recorded
+ff-Adlm-GH-x-icu	Fula (Adlam, Ghana)	recorded
+ff-Adlm-GM-x-icu	Fula (Adlam, Gambia)	recorded
+ff-Adlm-GN-x-icu	Fula (Adlam, Guinea)	recorded
+ff-Adlm-GW-x-icu	Fula (Adlam, Guinea-Bissau)	recorded
+ff-Adlm-LR-x-icu	Fula (Adlam, Liberia)	recorded
+ff-Adlm-MR-x-icu	Fula (Adlam, Mauritania)	recorded
+ff-Adlm-NE-x-icu	Fula (Adlam, Niger)	recorded
+ff-Adlm-NG-x-icu	Fula (Adlam, Nigeria)	recorded
+ff-Adlm-SL-x-icu	Fula (Adlam, Sierra Leone)	recorded
+ff-Adlm-SN-x-icu	Fula (Adlam, Senegal)	recorded
+ff-Latn-x-icu	Fula (Latin)	recorded
+ff-Latn-BF-x-icu	Fula (Latin, Burkina Faso)	recorded
+ff-Latn-CM-x-icu	Fula (Latin, Cameroon)	recorded
+ff-Latn-GH-x-icu	Fula (Latin, Ghana)	recorded
+ff-Latn-GM-x-icu	Fula (Latin, Gambia)	recorded
+ff-Latn-GN-x-icu	Fula (Latin, Guinea)	recorded
+ff-Latn-GW-x-icu	Fula (Latin, Guinea-Bissau)	recorded
+ff-Latn-LR-x-icu	Fula (Latin, Liberia)	recorded
+ff-Latn-MR-x-icu	Fula (Latin, Mauritania)	recorded
+ff-Latn-NE-x-icu	Fula (Latin, Niger)	recorded
+ff-Latn-NG-x-icu	Fula (Latin, Nigeria)	recorded
+ff-Latn-SL-x-icu	Fula (Latin, Sierra Leone)	recorded
+ff-Latn-SN-x-icu	Fula (Latin, Senegal)	recorded
+fi-x-icu	Finnish	recorded
+fi-FI-x-icu	Finnish (Finland)	recorded
+fil-x-icu	Filipino	recorded
+fil-PH-x-icu	Filipino (Philippines)	recorded
+fo-x-icu	Faroese	recorded
+fo-DK-x-icu	Faroese (Denmark)	recorded
+fo-FO-x-icu	Faroese (Faroe Islands)	recorded
+fr-x-icu	French	recorded
+fr-BE-x-icu	French (Belgium)	recorded
+fr-BF-x-icu	French (Burkina Faso)	recorded
+fr-BI-x-icu	French (Burundi)	recorded
+fr-BJ-x-icu	French (Benin)	recorded
+fr-CA-x-icu	French (Canada)	recorded
+fr-CD-x-icu	French (Congo - Kinshasa)	recorded
+fr-CF-x-icu	French (Central African Republic)	recorded
+fr-CG-x-icu	French (Congo - Brazzaville)	recorded
+fr-CH-x-icu	French (Switzerland)	recorded
+fr-CM-x-icu	French (Cameroon)	recorded
+fr-DJ-x-icu	French (Djibouti)	recorded
+fr-DZ-x-icu	French (Algeria)	recorded
+fr-FR-x-icu	French (France)	recorded
+fr-GA-x-icu	French (Gabon)	recorded
+fr-GF-x-icu	French (French Guiana)	recorded
+fr-GN-x-icu	French (Guinea)	recorded
+fr-GP-x-icu	French (Guadeloupe)	recorded
+fr-GQ-x-icu	French (Equatorial Guinea)	recorded
+fr-HT-x-icu	French (Haiti)	recorded
+fr-KM-x-icu	French (Comoros)	recorded
+fr-LU-x-icu	French (Luxembourg)	recorded
+fr-MA-x-icu	French (Morocco)	recorded
+fr-MC-x-icu	French (Monaco)	recorded
+fr-MF-x-icu	French (St. Martin)	recorded
+fr-MG-x-icu	French (Madagascar)	recorded
+fr-ML-x-icu	French (Mali)	recorded
+fr-MQ-x-icu	French (Martinique)	recorded
+fr-MR-x-icu	French (Mauritania)	recorded
+fr-MU-x-icu	French (Mauritius)	recorded
+fr-NC-x-icu	French (New Caledonia)	recorded
+fr-NE-x-icu	French (Niger)	recorded
+fr-PF-x-icu	French (French Polynesia)	recorded
+fr-PM-x-icu	French (St. Pierre & Miquelon)	recorded
+fr-RW-x-icu	French (Rwanda)	recorded
+fr-SC-x-icu	French (Seychelles)	recorded
+fr-SN-x-icu	French (Senegal)	recorded
+fr-SY-x-icu	French (Syria)	recorded
+fr-TD-x-icu	French (Chad)	recorded
+fr-TG-x-icu	French (Togo)	recorded
+fr-TN-x-icu	French (Tunisia)	recorded
+fr-VU-x-icu	French (Vanuatu)	recorded
+fr-WF-x-icu	French (Wallis & Futuna)	recorded
+fr-YT-x-icu	French (Mayotte)	recorded
+fur-x-icu	Friulian	recorded
+fur-IT-x-icu	Friulian (Italy)	recorded
+fy-x-icu	Western Frisian	recorded
+fy-NL-x-icu	Western Frisian (Netherlands)	recorded
+ga-x-icu	Irish	recorded
+ga-GB-x-icu	Irish (United Kingdom)	recorded
+ga-IE-x-icu	Irish (Ireland)	recorded
+gd-x-icu	Scottish Gaelic	recorded
+gd-GB-x-icu	Scottish Gaelic (United Kingdom)	recorded
+gl-x-icu	Galician	recorded
+gl-ES-x-icu	Galician (Spain)	recorded
+gsw-x-icu	Swiss German	recorded
+gsw-CH-x-icu	Swiss German (Switzerland)	recorded
+gsw-FR-x-icu	Swiss German (France)	recorded
+gsw-LI-x-icu	Swiss German (Liechtenstein)	recorded
+gu-x-icu	Gujarati	recorded
+gu-IN-x-icu	Gujarati (India)	recorded
+guz-x-icu	Gusii	recorded
+guz-KE-x-icu	Gusii (Kenya)	recorded
+gv-x-icu	Manx	recorded
+gv-IM-x-icu	Manx (Isle of Man)	recorded
+ha-x-icu	Hausa	recorded
+ha-GH-x-icu	Hausa (Ghana)	recorded
+ha-NE-x-icu	Hausa (Niger)	recorded
+ha-NG-x-icu	Hausa (Nigeria)	recorded
+haw-x-icu	Hawaiian	recorded
+haw-US-x-icu	Hawaiian (United States)	recorded
+he-x-icu	Hebrew	recorded
+he-IL-x-icu	Hebrew (Israel)	recorded
+hi-x-icu	Hindi	recorded
+hi-IN-x-icu	Hindi (India)	recorded
+hi-Latn-x-icu	Hindi (Latin)	recorded
+hi-Latn-IN-x-icu	Hindi (Latin, India)	recorded
+hr-x-icu	Croatian	recorded
+hr-BA-x-icu	Croatian (Bosnia & Herzegovina)	recorded
+hr-HR-x-icu	Croatian (Croatia)	recorded
+hsb-x-icu	Upper Sorbian	recorded
+hsb-DE-x-icu	Upper Sorbian (Germany)	recorded
+hu-x-icu	Hungarian	recorded
+hu-HU-x-icu	Hungarian (Hungary)	recorded
+hy-x-icu	Armenian	recorded
+hy-AM-x-icu	Armenian (Armenia)	recorded
+ia-x-icu	Interlingua	recorded
+ia-001-x-icu	Interlingua (world)	recorded
+id-x-icu	Indonesian	recorded
+id-ID-x-icu	Indonesian (Indonesia)	recorded
+ie-x-icu	Interlingue	linux-icu74
+ie-EE-x-icu	Interlingue (Estonia)	linux-icu74
+ig-x-icu	Igbo	recorded
+ig-NG-x-icu	Igbo (Nigeria)	recorded
+ii-x-icu	Sichuan Yi	recorded
+ii-CN-x-icu	Sichuan Yi (China)	recorded
+is-x-icu	Icelandic	recorded
+is-IS-x-icu	Icelandic (Iceland)	recorded
+it-x-icu	Italian	recorded
+it-CH-x-icu	Italian (Switzerland)	recorded
+it-IT-x-icu	Italian (Italy)	recorded
+it-SM-x-icu	Italian (San Marino)	recorded
+it-VA-x-icu	Italian (Vatican City)	recorded
+ja-x-icu	Japanese	recorded
+ja-JP-x-icu	Japanese (Japan)	recorded
+jgo-x-icu	Ngomba	recorded
+jgo-CM-x-icu	Ngomba (Cameroon)	recorded
+jmc-x-icu	Machame	recorded
+jmc-TZ-x-icu	Machame (Tanzania)	recorded
+jv-x-icu	Javanese	recorded
+jv-ID-x-icu	Javanese (Indonesia)	recorded
+ka-x-icu	Georgian	recorded
+ka-GE-x-icu	Georgian (Georgia)	recorded
+kab-x-icu	Kabyle	recorded
+kab-DZ-x-icu	Kabyle (Algeria)	recorded
+kam-x-icu	Kamba	recorded
+kam-KE-x-icu	Kamba (Kenya)	recorded
+kde-x-icu	Makonde	recorded
+kde-TZ-x-icu	Makonde (Tanzania)	recorded
+kea-x-icu	Kabuverdianu	recorded
+kea-CV-x-icu	Kabuverdianu (Cape Verde)	recorded
+kgp-x-icu	Kaingang	recorded
+kgp-BR-x-icu	Kaingang (Brazil)	recorded
+khq-x-icu	Koyra Chiini	recorded
+khq-ML-x-icu	Koyra Chiini (Mali)	recorded
+ki-x-icu	Kikuyu	recorded
+ki-KE-x-icu	Kikuyu (Kenya)	recorded
+kk-x-icu	Kazakh	recorded
+kk-KZ-x-icu	Kazakh (Kazakhstan)	recorded
+kkj-x-icu	Kako	recorded
+kkj-CM-x-icu	Kako (Cameroon)	recorded
+kl-x-icu	Kalaallisut	recorded
+kl-GL-x-icu	Kalaallisut (Greenland)	recorded
+kln-x-icu	Kalenjin	recorded
+kln-KE-x-icu	Kalenjin (Kenya)	recorded
+km-x-icu	Khmer	recorded
+km-KH-x-icu	Khmer (Cambodia)	recorded
+kn-x-icu	Kannada	recorded
+kn-IN-x-icu	Kannada (India)	recorded
+ko-x-icu	Korean	recorded
+ko-CN-x-icu	Korean (China)	linux-icu74
+ko-KP-x-icu	Korean (North Korea)	recorded
+ko-KR-x-icu	Korean (South Korea)	recorded
+kok-x-icu	Konkani	recorded
+kok-Latn-IN-x-icu	Konkani (India)	recorded
+ks-x-icu	Kashmiri	recorded
+ks-Arab-x-icu	Kashmiri (Arabic)	recorded
+ks-Arab-IN-x-icu	Kashmiri (Arabic, India)	recorded
+ks-Deva-x-icu	Kashmiri (Devanagari)	recorded
+ks-Deva-IN-x-icu	Kashmiri (Devanagari, India)	recorded
+ksb-x-icu	Shambala	recorded
+ksb-TZ-x-icu	Shambala (Tanzania)	recorded
+ksf-x-icu	Bafia	recorded
+ksf-CM-x-icu	Bafia (Cameroon)	recorded
+ksh-x-icu	Colognian	recorded
+ksh-DE-x-icu	Colognian (Germany)	recorded
+ku-x-icu	Kurdish	recorded
+ku-TR-x-icu	Kurdish (Turkey)	recorded
+kw-x-icu	Cornish	recorded
+kw-GB-x-icu	Cornish (United Kingdom)	recorded
+kxv-x-icu	Kuvi	linux-icu74
+kxv-Deva-x-icu	Kuvi (Devanagari)	linux-icu74
+kxv-Deva-IN-x-icu	Kuvi (Devanagari, India)	linux-icu74
+kxv-Latn-x-icu	Kuvi (Latin)	linux-icu74
+kxv-Latn-IN-x-icu	Kuvi (Latin, India)	linux-icu74
+kxv-Orya-x-icu	Kuvi (Odia)	linux-icu74
+kxv-Orya-IN-x-icu	Kuvi (Odia, India)	linux-icu74
+kxv-Telu-x-icu	Kuvi (Telugu)	linux-icu74
+kxv-Telu-IN-x-icu	Kuvi (Telugu, India)	linux-icu74
+ky-x-icu	Kyrgyz	recorded
+ky-KG-x-icu	Kyrgyz (Kyrgyzstan)	recorded
+lag-x-icu	Langi	recorded
+lag-TZ-x-icu	Langi (Tanzania)	recorded
+lb-x-icu	Luxembourgish	recorded
+lb-LU-x-icu	Luxembourgish (Luxembourg)	recorded
+lg-x-icu	Ganda	recorded
+lg-UG-x-icu	Ganda (Uganda)	recorded
+lij-x-icu	Ligurian	linux-icu74
+lij-IT-x-icu	Ligurian (Italy)	linux-icu74
+lkt-x-icu	Lakota	recorded
+lkt-US-x-icu	Lakota (United States)	recorded
+lmo-x-icu	Lombard	linux-icu74
+lmo-IT-x-icu	Lombard (Italy)	linux-icu74
+ln-x-icu	Lingala	recorded
+ln-AO-x-icu	Lingala (Angola)	recorded
+ln-CD-x-icu	Lingala (Congo - Kinshasa)	recorded
+ln-CF-x-icu	Lingala (Central African Republic)	recorded
+ln-CG-x-icu	Lingala (Congo - Brazzaville)	recorded
+lo-x-icu	Lao	recorded
+lo-LA-x-icu	Lao (Laos)	recorded
+lrc-x-icu	Northern Luri	recorded
+lrc-IQ-x-icu	Northern Luri (Iraq)	recorded
+lrc-IR-x-icu	Northern Luri (Iran)	recorded
+lt-x-icu	Lithuanian	recorded
+lt-LT-x-icu	Lithuanian (Lithuania)	recorded
+lu-x-icu	Luba-Katanga	recorded
+lu-CD-x-icu	Luba-Katanga (Congo - Kinshasa)	recorded
+luo-x-icu	Luo	recorded
+luo-KE-x-icu	Luo (Kenya)	recorded
+luy-x-icu	Luyia	recorded
+luy-KE-x-icu	Luyia (Kenya)	recorded
+lv-x-icu	Latvian	recorded
+lv-LV-x-icu	Latvian (Latvia)	recorded
+mai-x-icu	Maithili	recorded
+mai-IN-x-icu	Maithili (India)	recorded
+mas-x-icu	Masai	recorded
+mas-KE-x-icu	Masai (Kenya)	recorded
+mas-TZ-x-icu	Masai (Tanzania)	recorded
+mer-x-icu	Meru	recorded
+mer-KE-x-icu	Meru (Kenya)	recorded
+mfe-x-icu	Morisyen	recorded
+mfe-MU-x-icu	Morisyen (Mauritius)	recorded
+mg-x-icu	Malagasy	recorded
+mg-MG-x-icu	Malagasy (Madagascar)	recorded
+mgh-x-icu	Makhuwa-Meetto	recorded
+mgh-MZ-x-icu	Makhuwa-Meetto (Mozambique)	recorded
+mk-x-icu	Macedonian	recorded
+mk-MK-x-icu	Macedonian (North Macedonia)	recorded
+ml-x-icu	Malayalam	recorded
+ml-IN-x-icu	Malayalam (India)	recorded
+mn-x-icu	Mongolian	recorded
+mn-MN-x-icu	Mongolian (Mongolia)	recorded
+mni-x-icu	Manipuri	recorded
+mni-Beng-x-icu	Manipuri (Bangla)	recorded
+mni-Beng-IN-x-icu	Manipuri (Bangla, India)	recorded
+mr-x-icu	Marathi	recorded
+mr-IN-x-icu	Marathi (India)	recorded
+ms-x-icu	Malay	recorded
+ms-BN-x-icu	Malay (Brunei)	recorded
+ms-ID-x-icu	Malay (Indonesia)	recorded
+ms-MY-x-icu	Malay (Malaysia)	recorded
+ms-SG-x-icu	Malay (Singapore)	recorded
+mt-x-icu	Maltese	recorded
+mt-MT-x-icu	Maltese (Malta)	recorded
+mua-x-icu	Mundang	recorded
+mua-CM-x-icu	Mundang (Cameroon)	recorded
+my-x-icu	Burmese	recorded
+my-MM-x-icu	Burmese (Myanmar [Burma])	recorded
+mzn-x-icu	Mazanderani	recorded
+mzn-IR-x-icu	Mazanderani (Iran)	recorded
+naq-x-icu	Nama	recorded
+naq-NA-x-icu	Nama (Namibia)	recorded
+nd-x-icu	North Ndebele	recorded
+nd-ZW-x-icu	North Ndebele (Zimbabwe)	recorded
+nds-x-icu	Low German	linux-icu74
+nds-DE-x-icu	Low German (Germany)	linux-icu74
+nds-NL-x-icu	Low German (Netherlands)	linux-icu74
+ne-x-icu	Nepali	recorded
+ne-IN-x-icu	Nepali (India)	recorded
+ne-NP-x-icu	Nepali (Nepal)	recorded
+nl-x-icu	Dutch	recorded
+nl-AW-x-icu	Dutch (Aruba)	recorded
+nl-BE-x-icu	Dutch (Belgium)	recorded
+nl-BQ-x-icu	Dutch (Caribbean Netherlands)	recorded
+nl-NL-x-icu	Dutch (Netherlands)	recorded
+nl-SR-x-icu	Dutch (Suriname)	recorded
+nl-SX-x-icu	Dutch (Sint Maarten)	recorded
+nmg-x-icu	Kwasio	recorded
+nmg-CM-x-icu	Kwasio (Cameroon)	recorded
+nn-x-icu	Norwegian Nynorsk	recorded
+nn-NO-x-icu	Norwegian Nynorsk (Norway)	recorded
+nnh-x-icu	Ngiemboon	recorded
+nnh-CM-x-icu	Ngiemboon (Cameroon)	recorded
+no-x-icu	Norwegian	recorded
+nus-x-icu	Nuer	recorded
+nus-SS-x-icu	Nuer (South Sudan)	recorded
+nyn-x-icu	Nyankole	recorded
+nyn-UG-x-icu	Nyankole (Uganda)	recorded
+oc-x-icu	Occitan	linux-icu74
+oc-ES-x-icu	Occitan (Spain)	linux-icu74
+oc-FR-x-icu	Occitan (France)	linux-icu74
+om-x-icu	Oromo	recorded
+om-ET-x-icu	Oromo (Ethiopia)	recorded
+om-KE-x-icu	Oromo (Kenya)	recorded
+or-x-icu	Odia	recorded
+or-IN-x-icu	Odia (India)	recorded
+os-x-icu	Ossetic	recorded
+os-GE-x-icu	Ossetic (Georgia)	recorded
+os-RU-x-icu	Ossetic (Russia)	recorded
+pa-x-icu	Punjabi	recorded
+pa-Arab-x-icu	Punjabi (Arabic)	recorded
+pa-Arab-PK-x-icu	Punjabi (Arabic, Pakistan)	recorded
+pa-Guru-x-icu	Punjabi (Gurmukhi)	recorded
+pa-Guru-IN-x-icu	Punjabi (Gurmukhi, India)	recorded
+pcm-x-icu	Nigerian Pidgin	recorded
+pcm-NG-x-icu	Nigerian Pidgin (Nigeria)	recorded
+pl-x-icu	Polish	recorded
+pl-PL-x-icu	Polish (Poland)	recorded
+prg-x-icu	Prussian	linux-icu74
+prg-PL-x-icu	Prussian (Poland)	linux-icu74
+ps-x-icu	Pashto	recorded
+ps-AF-x-icu	Pashto (Afghanistan)	recorded
+ps-PK-x-icu	Pashto (Pakistan)	recorded
+pt-x-icu	Portuguese	recorded
+pt-AO-x-icu	Portuguese (Angola)	recorded
+pt-BR-x-icu	Portuguese (Brazil)	recorded
+pt-CH-x-icu	Portuguese (Switzerland)	recorded
+pt-CV-x-icu	Portuguese (Cape Verde)	recorded
+pt-GQ-x-icu	Portuguese (Equatorial Guinea)	recorded
+pt-GW-x-icu	Portuguese (Guinea-Bissau)	recorded
+pt-LU-x-icu	Portuguese (Luxembourg)	recorded
+pt-MO-x-icu	Portuguese (Macao SAR China)	recorded
+pt-MZ-x-icu	Portuguese (Mozambique)	recorded
+pt-PT-x-icu	Portuguese (Portugal)	recorded
+pt-TL-x-icu	Portuguese (Timor-Leste)	recorded
+qu-x-icu	Quechua	recorded
+qu-BO-x-icu	Quechua (Bolivia)	recorded
+qu-EC-x-icu	Quechua (Ecuador)	recorded
+qu-PE-x-icu	Quechua (Peru)	recorded
+raj-x-icu	Rajasthani	recorded
+raj-IN-x-icu	Rajasthani (India)	recorded
+rm-x-icu	Romansh	recorded
+rm-CH-x-icu	Romansh (Switzerland)	recorded
+rn-x-icu	Rundi	recorded
+rn-BI-x-icu	Rundi (Burundi)	recorded
+ro-x-icu	Romanian	recorded
+ro-MD-x-icu	Romanian (Moldova)	recorded
+ro-RO-x-icu	Romanian (Romania)	recorded
+rof-x-icu	Rombo	recorded
+rof-TZ-x-icu	Rombo (Tanzania)	recorded
+ru-x-icu	Russian	recorded
+ru-BY-x-icu	Russian (Belarus)	recorded
+ru-KG-x-icu	Russian (Kyrgyzstan)	recorded
+ru-KZ-x-icu	Russian (Kazakhstan)	recorded
+ru-MD-x-icu	Russian (Moldova)	recorded
+ru-RU-x-icu	Russian (Russia)	recorded
+ru-UA-x-icu	Russian (Ukraine)	recorded
+rw-x-icu	Kinyarwanda	recorded
+rw-RW-x-icu	Kinyarwanda (Rwanda)	recorded
+rwk-x-icu	Rwa	recorded
+rwk-TZ-x-icu	Rwa (Tanzania)	recorded
+sa-x-icu	Sanskrit	recorded
+sa-IN-x-icu	Sanskrit (India)	recorded
+sah-x-icu	Yakut	recorded
+sah-RU-x-icu	Yakut (Russia)	recorded
+saq-x-icu	Samburu	recorded
+saq-KE-x-icu	Samburu (Kenya)	recorded
+sat-x-icu	Santali	recorded
+sat-Olck-x-icu	Santali (Ol Chiki)	recorded
+sat-Olck-IN-x-icu	Santali (Ol Chiki, India)	recorded
+sbp-x-icu	Sangu	recorded
+sbp-TZ-x-icu	Sangu (Tanzania)	recorded
+sc-x-icu	Sardinian	recorded
+sc-IT-x-icu	Sardinian (Italy)	recorded
+sd-x-icu	Sindhi	recorded
+sd-Arab-x-icu	Sindhi (Arabic)	recorded
+sd-Arab-PK-x-icu	Sindhi (Arabic, Pakistan)	recorded
+sd-Deva-x-icu	Sindhi (Devanagari)	recorded
+sd-Deva-IN-x-icu	Sindhi (Devanagari, India)	recorded
+se-x-icu	Northern Sami	recorded
+se-FI-x-icu	Northern Sami (Finland)	recorded
+se-NO-x-icu	Northern Sami (Norway)	recorded
+se-SE-x-icu	Northern Sami (Sweden)	recorded
+seh-x-icu	Sena	recorded
+seh-MZ-x-icu	Sena (Mozambique)	recorded
+ses-x-icu	Koyraboro Senni	recorded
+ses-ML-x-icu	Koyraboro Senni (Mali)	recorded
+sg-x-icu	Sango	recorded
+sg-CF-x-icu	Sango (Central African Republic)	recorded
+shi-x-icu	Tachelhit	recorded
+shi-Latn-x-icu	Tachelhit (Latin)	recorded
+shi-Latn-MA-x-icu	Tachelhit (Latin, Morocco)	recorded
+shi-Tfng-x-icu	Tachelhit (Tifinagh)	recorded
+shi-Tfng-MA-x-icu	Tachelhit (Tifinagh, Morocco)	recorded
+si-x-icu	Sinhala	recorded
+si-LK-x-icu	Sinhala (Sri Lanka)	recorded
+sk-x-icu	Slovak	recorded
+sk-SK-x-icu	Slovak (Slovakia)	recorded
+sl-x-icu	Slovenian	recorded
+sl-SI-x-icu	Slovenian (Slovenia)	recorded
+smn-x-icu	Inari Sami	recorded
+smn-FI-x-icu	Inari Sami (Finland)	recorded
+sn-x-icu	Shona	recorded
+sn-ZW-x-icu	Shona (Zimbabwe)	recorded
+so-x-icu	Somali	recorded
+so-DJ-x-icu	Somali (Djibouti)	recorded
+so-ET-x-icu	Somali (Ethiopia)	recorded
+so-KE-x-icu	Somali (Kenya)	recorded
+so-SO-x-icu	Somali (Somalia)	recorded
+sq-x-icu	Albanian	recorded
+sq-AL-x-icu	Albanian (Albania)	recorded
+sq-MK-x-icu	Albanian (North Macedonia)	recorded
+sq-XK-x-icu	Albanian (Kosovo)	recorded
+sr-x-icu	Serbian	recorded
+sr-Cyrl-x-icu	Serbian (Cyrillic)	recorded
+sr-Cyrl-BA-x-icu	Serbian (Cyrillic, Bosnia & Herzegovina)	recorded
+sr-Cyrl-ME-x-icu	Serbian (Cyrillic, Montenegro)	recorded
+sr-Cyrl-RS-x-icu	Serbian (Cyrillic, Serbia)	recorded
+sr-Cyrl-XK-x-icu	Serbian (Cyrillic, Kosovo)	recorded
+sr-Latn-x-icu	Serbian (Latin)	recorded
+sr-Latn-BA-x-icu	Serbian (Latin, Bosnia & Herzegovina)	recorded
+sr-Latn-ME-x-icu	Serbian (Latin, Montenegro)	recorded
+sr-Latn-RS-x-icu	Serbian (Latin, Serbia)	recorded
+sr-Latn-XK-x-icu	Serbian (Latin, Kosovo)	recorded
+su-x-icu	Sundanese	recorded
+su-Latn-x-icu	Sundanese (Latin)	recorded
+su-Latn-ID-x-icu	Sundanese (Latin, Indonesia)	recorded
+sv-x-icu	Swedish	recorded
+sv-FI-x-icu	Swedish (Finland)	recorded
+sv-SE-x-icu	Swedish (Sweden)	recorded
+sw-x-icu	Swahili	recorded
+sw-CD-x-icu	Swahili (Congo - Kinshasa)	recorded
+sw-KE-x-icu	Swahili (Kenya)	recorded
+sw-TZ-x-icu	Swahili (Tanzania)	recorded
+sw-UG-x-icu	Swahili (Uganda)	recorded
+syr-x-icu	Syriac	linux-icu74
+syr-IQ-x-icu	Syriac (Iraq)	linux-icu74
+syr-SY-x-icu	Syriac (Syria)	linux-icu74
+szl-x-icu	Silesian	linux-icu74
+szl-PL-x-icu	Silesian (Poland)	linux-icu74
+ta-x-icu	Tamil	recorded
+ta-IN-x-icu	Tamil (India)	recorded
+ta-LK-x-icu	Tamil (Sri Lanka)	recorded
+ta-MY-x-icu	Tamil (Malaysia)	recorded
+ta-SG-x-icu	Tamil (Singapore)	recorded
+te-x-icu	Telugu	recorded
+te-IN-x-icu	Telugu (India)	recorded
+teo-x-icu	Teso	recorded
+teo-KE-x-icu	Teso (Kenya)	recorded
+teo-UG-x-icu	Teso (Uganda)	recorded
+tg-x-icu	Tajik	recorded
+tg-TJ-x-icu	Tajik (Tajikistan)	recorded
+th-x-icu	Thai	recorded
+th-TH-x-icu	Thai (Thailand)	recorded
+ti-x-icu	Tigrinya	recorded
+ti-ER-x-icu	Tigrinya (Eritrea)	recorded
+ti-ET-x-icu	Tigrinya (Ethiopia)	recorded
+tk-x-icu	Turkmen	recorded
+tk-TM-x-icu	Turkmen (Turkmenistan)	recorded
+to-x-icu	Tongan	recorded
+to-TO-x-icu	Tongan (Tonga)	recorded
+tok-x-icu	Toki Pona	linux-icu74
+tok-001-x-icu	Toki Pona (world)	linux-icu74
+tr-x-icu	Turkish	recorded
+tr-CY-x-icu	Turkish (Cyprus)	recorded
+tr-TR-x-icu	Turkish (Turkey)	recorded
+tt-x-icu	Tatar	recorded
+tt-RU-x-icu	Tatar (Russia)	recorded
+twq-x-icu	Tasawaq	recorded
+twq-NE-x-icu	Tasawaq (Niger)	recorded
+tzm-x-icu	Central Atlas Tamazight	recorded
+tzm-MA-x-icu	Central Atlas Tamazight (Morocco)	recorded
+ug-x-icu	Uyghur	recorded
+ug-CN-x-icu	Uyghur (China)	recorded
+uk-x-icu	Ukrainian	recorded
+uk-UA-x-icu	Ukrainian (Ukraine)	recorded
+ur-x-icu	Urdu	recorded
+ur-IN-x-icu	Urdu (India)	recorded
+ur-PK-x-icu	Urdu (Pakistan)	recorded
+uz-x-icu	Uzbek	recorded
+uz-Arab-x-icu	Uzbek (Arabic)	recorded
+uz-Arab-AF-x-icu	Uzbek (Arabic, Afghanistan)	recorded
+uz-Cyrl-x-icu	Uzbek (Cyrillic)	recorded
+uz-Cyrl-UZ-x-icu	Uzbek (Cyrillic, Uzbekistan)	recorded
+uz-Latn-x-icu	Uzbek (Latin)	recorded
+uz-Latn-UZ-x-icu	Uzbek (Latin, Uzbekistan)	recorded
+vai-x-icu	Vai	recorded
+vai-Latn-x-icu	Vai (Latin)	recorded
+vai-Latn-LR-x-icu	Vai (Latin, Liberia)	recorded
+vai-Vaii-x-icu	Vai (Vai)	recorded
+vai-Vaii-LR-x-icu	Vai (Vai, Liberia)	recorded
+vec-x-icu	Venetian	linux-icu74
+vec-IT-x-icu	Venetian (Italy)	linux-icu74
+vi-x-icu	Vietnamese	recorded
+vi-VN-x-icu	Vietnamese (Vietnam)	recorded
+vmw-x-icu	Makhuwa	linux-icu74
+vmw-MZ-x-icu	Makhuwa (Mozambique)	linux-icu74
+vun-x-icu	Vunjo	recorded
+vun-TZ-x-icu	Vunjo (Tanzania)	recorded
+wae-x-icu	Walser	recorded
+wae-CH-x-icu	Walser (Switzerland)	recorded
+wo-x-icu	Wolof	recorded
+wo-SN-x-icu	Wolof (Senegal)	recorded
+xh-x-icu	Xhosa	recorded
+xh-ZA-x-icu	Xhosa (South Africa)	recorded
+xnr-x-icu	Kangri	linux-icu74
+xnr-IN-x-icu	Kangri (India)	linux-icu74
+xog-x-icu	Soga	recorded
+xog-UG-x-icu	Soga (Uganda)	recorded
+yav-x-icu	Yangben	recorded
+yav-CM-x-icu	Yangben (Cameroon)	recorded
+yi-x-icu	Yiddish	recorded
+yi-UA-x-icu	Yiddish (Ukraine)	linux-icu74
+yo-x-icu	Yoruba	recorded
+yo-BJ-x-icu	Yoruba (Benin)	recorded
+yo-NG-x-icu	Yoruba (Nigeria)	recorded
+yrl-x-icu	Nheengatu	recorded
+yrl-BR-x-icu	Nheengatu (Brazil)	recorded
+yrl-CO-x-icu	Nheengatu (Colombia)	recorded
+yrl-VE-x-icu	Nheengatu (Venezuela)	recorded
+yue-x-icu	Cantonese	recorded
+yue-Hans-x-icu	Cantonese (Simplified)	recorded
+yue-Hans-CN-x-icu	Cantonese (Simplified, China)	recorded
+yue-Hant-x-icu	Cantonese (Traditional)	recorded
+yue-Hant-HK-x-icu	Cantonese (Traditional, Hong Kong SAR China)	recorded
+za-x-icu	Zhuang	linux-icu74
+za-CN-x-icu	Zhuang (China)	linux-icu74
+zgh-x-icu	Standard Moroccan Tamazight	recorded
+zgh-MA-x-icu	Standard Moroccan Tamazight (Morocco)	recorded
+zh-x-icu	Chinese	recorded
+zh-Hans-x-icu	Chinese (Simplified)	recorded
+zh-Hans-CN-x-icu	Chinese (Simplified, China)	recorded
+zh-Hans-HK-x-icu	Chinese (Simplified, Hong Kong SAR China)	recorded
+zh-Hans-MO-x-icu	Chinese (Simplified, Macao SAR China)	recorded
+zh-Hans-SG-x-icu	Chinese (Simplified, Singapore)	recorded
+zh-Hant-x-icu	Chinese (Traditional)	recorded
+zh-Hant-HK-x-icu	Chinese (Traditional, Hong Kong SAR China)	recorded
+zh-Hant-MO-x-icu	Chinese (Traditional, Macao SAR China)	recorded
+zh-Hant-TW-x-icu	Chinese (Traditional, Taiwan)	recorded
+zu-x-icu	Zulu	recorded
+zu-ZA-x-icu	Zulu (South Africa)	recorded

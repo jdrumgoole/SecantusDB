@@ -357,7 +357,7 @@ fn build(
     // What the trial's winner returned in it is buffered when the command
     // runs, and the read goes on from there; the first buffer counts what
     // the trial examined.
-    let tried = trial.is_some();
+    let tried = trial.is_some() || crate::explain::order::subplanned(&plan);
     if let Some(trial) = trial {
         let _active = secantus_core::collation::activate(ask.collation);
         source
@@ -369,11 +369,14 @@ fn build(
             )
             .map_err(read_error)?;
     }
-    // A `$unionWith`'s read counts none, as when the pipeline is read whole.
-    if !buffered {
-        crate::explain::order::count_index_use(storage, &order, crate::explain::order::Uses::Find);
-    }
-    let indexes = crate::explain::order::plan_indexes(storage, &order);
+    // A `$unionWith`'s read, which mongod counts, is not counted here yet,
+    // as when the pipeline is read whole (RM-966).
+    let ran = if buffered {
+        None
+    } else {
+        crate::explain::order::count_index_use(storage, &order, crate::explain::order::Uses::Find)
+    };
+    let indexes = ran.unwrap_or_else(|| crate::explain::order::plan_indexes(storage, &order));
     if sbe && !stages.is_empty() {
         let end = stages.len();
         stages = secantus_core::sbe::mark(stages, 0, end);
@@ -402,7 +405,8 @@ fn build(
     cursor.counted = cursor.modelled;
     cursor.in_plan = in_plan;
     // A plan chosen by trial is named as it ran (RM-598: mongod 8.2.11's
-    // line and plan cache entry both name the trial's winner).
+    // line and plan cache entry both name the trial's winner), a rooted
+    // `$or`'s by its branches' winners, whose trials buffer nothing (RM-939).
     if tried {
         cursor.summary = crate::explain::summary::summary_of_plan(&plan, storage, ask.db, ask.coll);
     }
@@ -989,20 +993,8 @@ fn time_series(
     // scan of it (measured 8.2.11: 1,279 after the delete for the default
     // one, as the meta filter of RM-457). Any other hint reads at the
     // command. `{$natural: 1}` reads the buckets in order, as no hint does
-    // (2,303).
-    let natural = |h: &Bson| {
-        h.as_document().is_some_and(|d| {
-            d.len() == 1
-                && d.get("$natural")
-                    .and_then(|n| match n {
-                        Bson::Int32(n) => Some(f64::from(*n)),
-                        Bson::Int64(n) => Some(*n as f64),
-                        Bson::Double(n) => Some(*n),
-                        _ => None,
-                    })
-                    .is_some_and(|n| n == 1.0)
-        })
-    };
+    // (2,303), and `{$natural: -1}` last to first (RM-918).
+    let natural = crate::argtypes::natural_direction(ask.hint);
     // The index a hint names, among those the buckets keep.
     let hinted_index = |hint: &Bson| -> Option<String> {
         if let Some((name, key)) = &default_index {
@@ -1018,7 +1010,7 @@ fn time_series(
     };
     let hinted = match ask.hint {
         None => None,
-        Some(hint) if natural(hint) => None,
+        Some(_) if natural.is_some() => None,
         Some(hint) => match hinted_index(hint) {
             Some(name) => Some(name),
             None => return Ok(None),
@@ -1039,10 +1031,12 @@ fn time_series(
     else {
         return Ok(None);
     };
-    scan.run_in_sbe(sbe);
+    scan.run_in_sbe(crate::explain::time_series_in_sbe(
+        storage, ask.db, ask.coll, &hoisted, sbe,
+    ));
     // A filter on the meta field is mongod's scan of the default index
     // over the buckets (RM-457).
-    // (a hint, `{$natural: 1}` among them, settles the access: RM-363)
+    // (a hint, a `$natural` one among them, settles the access: RM-363)
     if ask.collation.is_some() && ask.hint.is_none() && scan.filters_meta() {
         return Ok(None);
     }
@@ -1060,9 +1054,10 @@ fn time_series(
         ask.hint.is_none() && default_index.is_some() && scan.filters_meta() && !planned_own;
     // A hint to an index is the planner's scan of it, within the bounds the
     // filter gives (measured 8.2.11, 2026-11-30: one of five buckets for
-    // `m: 1` under `m_1_t_1`), and `{$natural: 1}` reads every bucket and
+    // `m: 1` under `m_1_t_1`), and a `$natural` one reads every bucket and
     // no key, whatever index the filter could use (RM-363).
-    let natural_hint = ask.hint.is_some() && hinted.is_none();
+    let natural_hint = natural.is_some();
+    scan.read_backward(natural == Some(-1));
     let scan = if natural_hint {
         scan
     } else if planned_own || planned_default || hinted.is_some() {
@@ -1157,14 +1152,14 @@ fn time_series(
 }
 
 /// The first segment of dotted path `p`.
-fn root(p: &str) -> &str {
+pub(crate) fn root(p: &str) -> &str {
     p.split('.').next().unwrap_or(p)
 }
 
 /// Push the field paths `filter` names onto `out`, through `$and`, `$or`
 /// and `$nor`. False when it holds an operator that names fields some
 /// other way (`$expr`, `$where`, `$text`, ...), so no path list is sure.
-fn filter_paths(filter: &Document, out: &mut Vec<String>) -> bool {
+pub(crate) fn filter_paths(filter: &Document, out: &mut Vec<String>) -> bool {
     for (k, v) in filter {
         match k.as_str() {
             "$and" | "$or" | "$nor" => {
@@ -1463,7 +1458,7 @@ struct AggStream {
     per_bucket: bool,
 }
 
-fn stage_name(s: &Bson) -> &str {
+pub(crate) fn stage_name(s: &Bson) -> &str {
     s.as_document()
         .and_then(|d| d.keys().next())
         .map_or("", String::as_str)

@@ -301,6 +301,17 @@ fn parse_problem(doc: &Document, ctx: &CommandContext) -> Result<Option<Document
     if let Some((code, name, msg)) = json_schema_error_in_filter(&filter) {
         return Ok(Some(CommandError::new(code, name, msg).into_reply()));
     }
+    // `$text` needs a text index, which this server cannot search: mongod's
+    // 27, as the filter is parsed, so before the projection, the sort and
+    // what an aggregation does not take (measured 8.2.11, 2026-12-01).
+    let coll = coll_arg(doc, "find")?;
+    if let Some((code, errmsg)) =
+        crate::crud::parsed_text_problem(ctx.storage()?, &ctx.db_name, &coll, &filter)
+    {
+        return Ok(Some(
+            CommandError::new(code, crate::util::error_code_name(code), errmsg).into_reply(),
+        ));
+    }
     // Before the projection is parsed, and whatever the collection is: a
     // view, one that is not capped, or none (measured 8.2.11, 2026-12-01).
     if bool_field(doc, "tailable", false) && matches!(crate::near::find_near(&filter), Ok(Some(_)))
@@ -476,9 +487,13 @@ pub fn find(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             asked: Default::default(),
         };
         // The plan ran once: each index it read is used once more.
-        crate::explain::order::count_index_use(storage, &ask, crate::explain::order::Uses::Find);
+        let ran = crate::explain::order::count_index_use(
+            storage,
+            &ask,
+            crate::explain::order::Uses::Find,
+        );
         if let Some(id) = open {
-            let indexes = crate::explain::order::plan_indexes(storage, &ask);
+            let indexes = ran.unwrap_or_else(|| crate::explain::order::plan_indexes(storage, &ask));
             if !indexes.is_empty() {
                 if let Ok(cursors) = ctx.cursors() {
                     cursors.set_plan_indexes(id, indexes);
@@ -562,6 +577,7 @@ pub(crate) fn parse(doc: &Document, db: &str) -> Result<(), CommandError> {
     ] {
         argtypes::require_bool_value(doc, field)?;
     }
+    require_same_bounds(doc)?;
     let tailable_asked = bool_field(doc, "tailable", false);
     if bool_field(doc, "awaitData", false) && !tailable_asked {
         return Err(CommandError::new(
@@ -600,20 +616,31 @@ pub(crate) fn parse(doc: &Document, db: &str) -> Result<(), CommandError> {
     argtypes::require_hint(doc, "hint")
 }
 
+/// `min` and `max` name the same fields in the same order, whatever index
+/// (if any) they bound (`validateFindCommandRequest`; measured 8.2.11).
+pub(crate) fn require_same_bounds(doc: &Document) -> Result<(), CommandError> {
+    let bound = |field: &str| doc.get_document(field).ok().filter(|d| !d.is_empty());
+    match (bound("min"), bound("max")) {
+        (Some(min), Some(max)) if !min.keys().eq(max.keys()) => Err(CommandError::new(
+            51176,
+            "Location51176",
+            "min and max must have the same field names",
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     parse(doc, &ctx.db_name)?;
     let coll = coll_arg(doc, "find")?;
     // `{$natural: ±1}` is storage order, which `find` runs as the `$natural`
     // hint; any other spec is an ordinary sort, checked as the query is
-    // canonicalised (measured 8.2.11: `sort: {a: "x"}` runs, and counts).
+    // canonicalised (measured 8.2.11: `sort: {a: "x"}` runs, and counts),
+    // after the filter and the projection. A `$natural` hint is checked
+    // before all three (2026-12-01).
+    argtypes::require_natural_hint(argtypes::given_hint(doc))?;
     let natural_hint = match doc.get("sort") {
-        Some(Bson::Document(sort)) => {
-            let natural = argtypes::natural_sort(sort, doc.get("hint"))?;
-            if natural.is_none() {
-                argtypes::require_sort_spec(sort)?;
-            }
-            natural
-        }
+        Some(Bson::Document(sort)) => argtypes::natural_sort(sort, doc.get("hint"))?,
         _ => None,
     };
     argtypes::require_let_names(doc)?;
@@ -643,6 +670,9 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // (measured 8.2.11, RM-483).
     if let Some(refused) = parse_problem(doc, ctx)? {
         return Ok(refused);
+    }
+    if let (None, Some(Bson::Document(sort))) = (&natural_hint, doc.get("sort")) {
+        argtypes::require_sort_spec(sort)?;
     }
     // A view: translate the find into the equivalent aggregate over the base
     // collection (the find options become pipeline stages after the view's own
@@ -693,15 +723,6 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     }
 
     let filter = doc_field(doc, "filter");
-    // `$text` needs a text index, which this server cannot search: mongod's
-    // 27 (measured 8.2.11).
-    if let Some((code, errmsg)) =
-        crate::crud::text_query_problem(ctx.storage()?, &ctx.db_name, &coll, &filter)
-    {
-        return Ok(
-            CommandError::new(code, crate::util::error_code_name(code), errmsg).into_reply(),
-        );
-    }
     let skip = doc.get("skip").and_then(as_i64).unwrap_or(0).max(0) as usize;
     let limit = doc.get("limit").and_then(as_i64).unwrap_or(0).max(0) as usize; // 0 ⇒ no limit
                                                                                 // Validated above; normalised so a decimal or fractional direction reaches
@@ -787,6 +808,10 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         });
     }
 
+    // A tailable read is a scan of the collection whatever its hint, `min`
+    // and `max` (of a capped one: any other is refused below).
+    let tailable_hint = tailable.then(|| crate::explain::tailable_hint(hint));
+    let hint = tailable_hint.as_ref().or(hint);
     let read = crate::notablescan::Read {
         coll: &coll,
         filter: &filter,
@@ -816,8 +841,12 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         )
         .into_reply());
     }
-    read.check_hint(storage, &ctx.db_name)?;
-    crate::notablescan::check(ctx, &read)?;
+    if tailable {
+        crate::notablescan::check_tailable(ctx, &read)?;
+    } else {
+        read.check_hint(storage, &ctx.db_name)?;
+        crate::notablescan::check(ctx, &read)?;
+    }
 
     // A read that streams: its cursor reads on as `getMore` asks, from where
     // the last batch stopped (RM-080). The rest read whole, as before.
@@ -826,11 +855,11 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let min_doc = doc
         .get("min")
         .and_then(Bson::as_document)
-        .filter(|d| !d.is_empty());
+        .filter(|d| !d.is_empty() && !tailable);
     let max_doc = doc
         .get("max")
         .and_then(Bson::as_document)
-        .filter(|d| !d.is_empty());
+        .filter(|d| !d.is_empty() && !tailable);
     let min_max_key = if min_doc.is_some() || max_doc.is_some() {
         Some(check_min_max(
             min_doc,
@@ -903,7 +932,7 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // direction: that read keeps the order the store gives it. So does a
     // sort by a value that is not 1 or -1 (`-1.5`): mongod sorts by it and
     // does not read it from an index, and by here it has been made -1.
-    let bounded = doc.contains_key("min") || doc.contains_key("max");
+    let bounded = !tailable && (doc.contains_key("min") || doc.contains_key("max"));
     let inexact = matches!(doc.get("sort"), Some(Bson::Document(given))
         if !given.is_empty() && !crate::explain::order::plain_sort(given));
     let mut docs = if bounded || inexact {
@@ -1478,6 +1507,13 @@ fn validate_empty_result(
                     code,
                     crate::util::error_code_name(code),
                     format!("Failed to optimize expression :: caused by :: {errmsg}"),
+                ))
+            }
+            (None, Some((code, errmsg))) => {
+                return Err(CommandError::new(
+                    code,
+                    crate::util::error_code_name(code),
+                    errmsg,
                 ))
             }
             _ => return Err(query_filter_error(filter)),

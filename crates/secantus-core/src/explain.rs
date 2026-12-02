@@ -48,7 +48,7 @@ fn match_type_rank(op: &str) -> i32 {
         // GEO_NEAR follows `$expr` and precedes the twins it derives
         // (8.2.11, 2026-11-24: `$expr`, GEONEAR, `$_internalExprEq`).
         "$geoWithin" | "$within" | "$geoIntersects" => 21,
-        "$near" | "$nearSphere" => 22,
+        "$near" | "$nearSphere" | "$geoNear" => 22,
         // mongod's enum order for the twins `$expr` derives (8.2.11): only
         // `$_internalExprEq` beside `$_internalExprLt` was measured.
         "$_internalExprEq" => 23,
@@ -273,7 +273,7 @@ fn field_clauses(path: &str, value: &Bson) -> Vec<Document> {
     // A `$near` is one node with its `$maxDistance` / `$minDistance`
     // (measured 8.2.11: `{loc: {$nearSphere: [0, 0], $maxDistance: 0.25}}`
     // is its own `parsedQuery`), not a clause per operator.
-    if spec.contains_key("$near") || spec.contains_key("$nearSphere") {
+    if is_near(spec) {
         return vec![one(path, value.clone())];
     }
     let mut out: Vec<Document> = Vec::new();
@@ -327,28 +327,14 @@ fn field_clauses(path: &str, value: &Bson) -> Vec<Document> {
                     match member {
                         Bson::Document(d) if d.len() == 1 && d.contains_key("$elemMatch") => {
                             let inner = d.get("$elemMatch").cloned().unwrap_or(Bson::Null);
-                            out.push(one(
-                                path,
-                                wrap("$elemMatch", Bson::Document(canonical_match(&inner))),
-                            ));
+                            out.push(canonical_elem_match(path, &inner));
                         }
                         other => out.push(equal_to(path, other)),
                     }
                 }
             }
-            "$elemMatch" => {
-                if !matches!(arg, Bson::Document(d) if !elem_match_is_value(d)) {
-                    // The VALUE form (`{$elemMatch: {$gt: 1}}`) applies the
-                    // operators to the elements themselves, so it is not a
-                    // sub-document query.
-                    out.push(one(path, wrap("$elemMatch", arg.clone())));
-                } else {
-                    out.push(one(
-                        path,
-                        wrap("$elemMatch", Bson::Document(canonical_match(arg))),
-                    ));
-                }
-            }
+            "$elemMatch" => out.push(canonical_elem_match(path, arg)),
+            "$exists" | "$not" => out.push(one(path, wrap(op, exists_as_bool(op, arg)))),
             "$type" => out.push(one(path, wrap("$type", type_codes(arg)))),
             "$regex" => {
                 // `$options` belongs to the same clause as the `$regex` it
@@ -369,6 +355,74 @@ fn field_clauses(path: &str, value: &Bson) -> Vec<Document> {
         }
     }
     out
+}
+
+/// `path`'s `$elemMatch`, its sub-query canonical.
+fn canonical_elem_match(path: &str, arg: &Bson) -> Document {
+    match arg {
+        Bson::Document(d) if !elem_match_is_value(d) => one(
+            path,
+            wrap("$elemMatch", Bson::Document(canonical_match(arg))),
+        ),
+        // The VALUE form (`{$elemMatch: {$gt: 1}}`) applies the operators to
+        // the elements themselves, so it is not a sub-document query.
+        other => one(
+            path,
+            wrap("$elemMatch", exists_as_bool("$elemMatch", other)),
+        ),
+    }
+}
+
+/// `op`'s argument with each `$exists` in it given the boolean mongod reads
+/// its own argument as (`BSONElement::trueValue`). Only where `$exists` is
+/// an operator: in `{$eq: {$exists: 1}}` it is a field of a value.
+fn exists_as_bool(op: &str, arg: &Bson) -> Bson {
+    fn filter(d: &Document) -> Document {
+        d.iter()
+            .map(|(key, value)| {
+                let value = match (key.as_str(), value) {
+                    ("$and" | "$or" | "$nor", Bson::Array(items)) => Bson::Array(
+                        items
+                            .iter()
+                            .map(|item| match item {
+                                Bson::Document(d) => Bson::Document(filter(d)),
+                                other => other.clone(),
+                            })
+                            .collect(),
+                    ),
+                    (path, Bson::Document(ops))
+                        if !path.starts_with('$') && is_operator_doc(value) =>
+                    {
+                        Bson::Document(operators(ops))
+                    }
+                    _ => value.clone(),
+                };
+                (key.clone(), value)
+            })
+            .collect()
+    }
+    fn operators(d: &Document) -> Document {
+        d.iter()
+            .map(|(op, arg)| (op.clone(), exists_as_bool(op, arg)))
+            .collect()
+    }
+    match (op, arg) {
+        ("$exists", _) => Bson::Boolean(crate::query::true_value(arg)),
+        ("$elemMatch", Bson::Document(d)) if !elem_match_is_value(d) => Bson::Document(filter(d)),
+        ("$not" | "$elemMatch", Bson::Document(d)) => Bson::Document(operators(d)),
+        ("$all", Bson::Array(items)) => Bson::Array(
+            items
+                .iter()
+                .map(|item| match item {
+                    Bson::Document(d) if d.len() == 1 && d.contains_key("$elemMatch") => {
+                        Bson::Document(operators(d))
+                    }
+                    other => other.clone(),
+                })
+                .collect(),
+        ),
+        _ => arg.clone(),
+    }
 }
 
 /// What `{a: {$nin: []}}` parses to: the `$not` of an `$alwaysFalse`.
@@ -669,12 +723,19 @@ fn elem_match_is_value(arg: &Document) -> bool {
     })
 }
 
+/// Whether a field's condition is a near query.
+fn is_near(spec: &Document) -> bool {
+    ["$near", "$nearSphere", "$geoNear"]
+        .iter()
+        .any(|op| spec.contains_key(op))
+}
+
 /// The clauses one `field: <value>` entry parses to, in the order written.
 fn field_written(path: &str, value: &Bson) -> Vec<Document> {
     let Bson::Document(spec) = value else {
         return field_clauses(path, value);
     };
-    if !is_operator_doc(value) || spec.contains_key("$near") || spec.contains_key("$nearSphere") {
+    if !is_operator_doc(value) || is_near(spec) {
         return field_clauses(path, value);
     }
     let mut out = Vec::new();
@@ -732,7 +793,10 @@ fn elem_match(path: &str, arg: &Bson) -> Document {
         Bson::Document(d) if !elem_match_is_value(d) => {
             one(path, wrap("$elemMatch", Bson::Document(written(d))))
         }
-        other => one(path, wrap("$elemMatch", other.clone())),
+        other => one(
+            path,
+            wrap("$elemMatch", exists_as_bool("$elemMatch", other)),
+        ),
     }
 }
 

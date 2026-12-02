@@ -194,8 +194,13 @@ fn untested(node: &Node) -> Node {
             keeps_metadata: *keeps_metadata,
             input: Box::new(untested(input)),
         },
-        Node::SortMerge { pattern, inputs } => Node::SortMerge {
+        Node::SortMerge {
+            pattern,
+            dedup,
+            inputs,
+        } => Node::SortMerge {
             pattern: pattern.clone(),
+            dedup: *dedup,
             inputs: inputs.iter().map(untested).collect(),
         },
         other => other.clone(),
@@ -293,6 +298,7 @@ fn merge_ranks(
         return Ok(None);
     };
     let env = Env {
+        failed: None,
         vars: Some(ask.vars),
         docs: &docs,
         collation: ask.collation,
@@ -301,6 +307,7 @@ fn merge_ranks(
         multi: true,
         upsert: false,
         returns: false,
+        upsert_returns: false,
         known: None,
         query: None,
         clustered: exec::is_clustered(storage, ask.db, ask.coll),
@@ -627,7 +634,7 @@ impl<'a> Reaching<'a> {
         canonical: &Document,
         fallback: &'a dyn plan::Whole,
     ) -> Option<Reaching<'a>> {
-        trial_runs_filters(ask, query, catalog).then(|| Reaching {
+        (can_fail(ask.filter) || trial_runs_filters(ask, query, catalog)).then(|| Reaching {
             lazy: Lazy::new(storage, ask, None, catalog, canonical),
             fallback,
         })
@@ -737,12 +744,13 @@ impl<'a> ReadCache<'a> {
 /// A read's consultation of mongod's plan cache: the query mongod plans --
 /// its skip, limit and projection as the command gave them -- through the
 /// cache, as mongod plans it before reading anything, whatever the read
-/// then finds. `rows`: what the query matches. The hook it hands back reads
+/// then finds. `rows`: what the query matches, `None` when it is not read
+/// yet, for a filter that can fail as it is read ([`can_fail`]). The hook it hands back reads
 /// the plans it chose: the order is then worked out with them.
 fn consult<'a>(
     storage: &'a dyn Storage,
     ask: &'a Ask<'a>,
-    rows: &Rows,
+    rows: Option<&Rows>,
 ) -> Result<Option<ReadCache<'a>>, StorageError> {
     if !ask.asked.cached || ask.hint.is_some() {
         return Ok(None);
@@ -764,9 +772,11 @@ fn consult<'a>(
         show_record_id: false,
         batch_size: false,
         keys_only: false,
+        no_fields: false,
         wanted: None,
         sbe: ask.asked.sbe,
         implies: &implied,
+        oplog: plan::OplogRead::of(ask.db, ask.coll, false),
         trial,
     };
     // One plan is all mongod has: it caches nothing.
@@ -777,16 +787,19 @@ fn consult<'a>(
     let Some(hook) = ReadCache::new(storage, ask, canonical.clone(), full)? else {
         return Ok(None);
     };
-    let whole = Lazy::new(storage, ask, Some(rows), &catalog, &canonical);
+    let whole = Lazy::new(storage, ask, rows, &catalog, &canonical);
     let trial = plan::Trial {
         total: None,
-        matched: Some(rows.len()),
+        matched: rows.map(Vec::len),
         whole: &whole,
         ranked: Default::default(),
         cache: Some(&hook),
         cached_ran: Default::default(),
+        failure: plan::Failure::watching(rows.is_none()),
     };
-    let _chosen = plan::plan(&query(Some(&trial)), &catalog);
+    let chosen = plan::plan(&query(Some(&trial)), &catalog);
+    trial.failure.check()?;
+    note_ran(ask, &chosen);
     // A contested read ran the cache's active plan, or a trial's winner.
     let from_plan_cache = trial.cached_ran.get();
     crate::opdebug::note_planned(crate::opdebug::Planned {
@@ -843,6 +856,12 @@ fn cacheable(q: &Query) -> bool {
 
 impl plan::CacheHook for ReadCache<'_> {
     fn lookup(&self, q: &Query) -> Option<plan::Lookup> {
+        // An explained query is not one mongod caches (`shouldCacheQuery`):
+        // what `explain` runs neither follows an active plan nor leaves an
+        // entry. Its trial still runs, for the plan and for its errors.
+        if is_uncounted() {
+            return None;
+        }
         let top = *q.canonical == self.canonical;
         // A rooted `$or`'s branch, which the subplanner plans and caches
         // as a query of its own.
@@ -1096,9 +1115,11 @@ pub(crate) fn through_cache(
         show_record_id: false,
         batch_size: false,
         keys_only: false,
+        no_fields: false,
         wanted: None,
         sbe: ask.asked.sbe,
         implies: &implied,
+        oplog: plan::OplogRead::of(ask.db, ask.coll, false),
         trial: None,
     };
     if !plan::contested(&query, &catalog) {
@@ -1290,9 +1311,11 @@ fn planned_stream(
         show_record_id: flags.show_record_id,
         batch_size,
         keys_only: false,
+        no_fields: false,
         wanted: None,
         sbe: ask.asked.sbe,
         implies: &implied,
+        oplog: plan::OplogRead::of(ask.db, ask.coll, false),
         trial: None,
     };
     let (plan, buffer) = if !flags.min_max && plan::contested(&query, &catalog) {
@@ -1351,14 +1374,15 @@ pub(super) fn tried(
     // reach, as mongod's does (RM-610); otherwise it is given every match.
     // (`lazy`: the collection offers no matched set, as a time-series
     // collection's buckets, and its trial runs the filters itself.)
-    let lazy = lazy || trial_runs_filters(ask, query, catalog);
+    let fails = can_fail(ask.filter);
+    let lazy = lazy || fails || trial_runs_filters(ask, query, catalog);
     let rows = if lazy {
         None
     } else {
         let Some(matched) = storage.matching_rows(
             ask.db,
             ask.coll,
-            ask.filter,
+            &super::stream::expr_last(ask.filter),
             ask.hint,
             ask.collation,
             ask.vars,
@@ -1381,6 +1405,7 @@ pub(super) fn tried(
         ranked: Default::default(),
         cache: hook.as_ref().map(|h| h as &dyn plan::CacheHook),
         cached_ran: Default::default(),
+        failure: plan::Failure::watching(fails),
     };
     let plan = plan::plan(
         &Query {
@@ -1389,6 +1414,8 @@ pub(super) fn tried(
         },
         catalog,
     );
+    trial.failure.check()?;
+    note_ran(ask, &plan);
     if subplanned(&plan) {
         return Ok(Some((plan, None)));
     }
@@ -1426,7 +1453,7 @@ fn trial_buffer(trial: &plan::Trial, need: i64) -> TrialBuffer {
 
 /// A plan the subplanner made of a rooted `$or`, under the stages that
 /// pass its documents along.
-fn subplanned(node: &Node) -> bool {
+pub(crate) fn subplanned(node: &Node) -> bool {
     match node {
         Node::Subplan(_) => true,
         Node::Projection { input, .. }
@@ -1534,10 +1561,19 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
     } else {
         ask.hint
     };
+    // mongod plans the query, through its plan cache, before it reads: a
+    // filter that can fail as it is read is planned before its matches are
+    // found, and fails as its plans meet the document (RM-937).
+    let first = can_fail(ask.filter);
+    let planned_first = if first {
+        consult(storage, ask, None)?
+    } else {
+        None
+    };
     let Some(matched) = storage.matching_rows(
         ask.db,
         ask.coll,
-        ask.filter,
+        &super::stream::expr_last(ask.filter),
         store_hint,
         ask.collation,
         ask.vars,
@@ -1546,8 +1582,11 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
         return Ok(None);
     };
     let (mut rows, mut via) = (matched.rows, matched.via);
-    // mongod plans the query, through its plan cache, before it reads.
-    let hook = consult(storage, ask, &rows)?;
+    let hook = if first {
+        planned_first
+    } else {
+        consult(storage, ask, Some(&rows))?
+    };
     // A `$near` is the order: mongod's ring search, nearest first, and a
     // sort over what it returns.
     if let Some(near) = &near {
@@ -1643,9 +1682,11 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
         show_record_id: false,
         batch_size: false,
         keys_only: false,
+        no_fields: false,
         wanted: None,
         sbe: ask.asked.sbe,
         implies: &implied,
+        oplog: plan::OplogRead::of(ask.db, ask.coll, false),
         trial,
     };
     let mut plan = plan::plan(&query(None), &catalog);
@@ -1691,6 +1732,8 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
             ranked: Default::default(),
             cache: hook.as_ref().map(|h| h as &dyn plan::CacheHook),
             cached_ran: Default::default(),
+            // The read is made: this only says in what order.
+            failure: Default::default(),
         };
         plan = plan::plan(&query(Some(&trial)), &catalog);
     }
@@ -1784,6 +1827,7 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
             }
         }
         let env = Env {
+            failed: None,
             vars: Some(ask.vars),
             docs: &docs,
             collation: ask.collation,
@@ -1792,6 +1836,7 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
             multi: true,
             upsert: false,
             returns: false,
+            upsert_returns: false,
             known: None,
             query: None,
             clustered: super::exec::is_clustered(storage, ask.db, ask.coll),
@@ -1966,9 +2011,11 @@ fn untried_plan(storage: &dyn Storage, ask: &Ask) -> Option<Node> {
         show_record_id: false,
         batch_size: false,
         keys_only: false,
+        no_fields: false,
         wanted: None,
         sbe: ask.asked.sbe,
         implies: &implied,
+        oplog: plan::OplogRead::of(ask.db, ask.coll, false),
         trial: None,
     };
     Some(plan::plan(&query, &catalog))
@@ -2080,7 +2127,8 @@ thread_local! {
     static UNCOUNTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Run `f` without counting the indexes its plans read.
+/// Run `f` without counting the indexes its plans read, and without
+/// consulting or writing the plan cache.
 pub(crate) fn uncounted<T>(f: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {
@@ -2096,6 +2144,48 @@ pub(crate) fn uncounted<T>(f: impl FnOnce() -> T) -> T {
 /// what it says of itself, not the operation the client sent.
 pub(crate) fn is_uncounted() -> bool {
     UNCOUNTED.with(std::cell::Cell::get)
+}
+
+/// The indexes of the plan a contested read ran, and which read that was.
+struct Ran {
+    db: String,
+    coll: String,
+    filter: Document,
+    indexes: Vec<String>,
+}
+
+thread_local! {
+    /// The plan the running command's last contested read kept, a trial's
+    /// winner or the plan cache's, until [`count_index_use`] counts it.
+    static RAN: std::cell::RefCell<Option<Ran>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The contested read `ask` ran `plan`. A read replaces what one before it
+/// noted: an aggregate that reads again without its sort ran the second.
+fn note_ran(ask: &Ask, plan: &Node) {
+    if is_uncounted() {
+        return;
+    }
+    let mut indexes = Vec::new();
+    used_indexes(plan, &mut indexes);
+    let ran = Ran {
+        db: ask.db.to_string(),
+        coll: ask.coll.to_string(),
+        filter: ask.filter.clone(),
+        indexes,
+    };
+    RAN.with(|r| r.replace(Some(ran)));
+}
+
+/// What [`note_ran`] noted last, taken: a command starts with nothing
+/// noted, and one read's plan is counted once.
+fn take_ran() -> Option<Ran> {
+    RAN.with(std::cell::RefCell::take)
+}
+
+/// Forget the plan an earlier command noted and, having failed, did not count.
+pub(crate) fn forget_ran() {
+    take_ran();
 }
 
 /// What a command does with the documents a plan reads, for counting the
@@ -2117,10 +2207,20 @@ pub(crate) enum Uses<'a> {
 /// Count one use of each index the plan for `ask` reads, as mongod counts
 /// one per plan it runs, however many documents or batches it returns
 /// (`$indexStats`' `accesses.ops`; measured 8.2.11: two finds through
-/// `a_1` are 2, a `getMore` and an `explain` count nothing).
-pub(crate) fn count_index_use(storage: &dyn Storage, ask: &Ask, uses: Uses) {
+/// `a_1` are 2, a `getMore` and an `explain` count nothing). Where several
+/// plans could serve, that is the one the read ran ([`note_ran`]), so it is
+/// called once the read has chosen it. Returns that plan's indexes, for
+/// the cursor left open over it; `None` where nothing was contested, and
+/// the plan is [`plan_indexes`]'.
+pub(crate) fn count_index_use(storage: &dyn Storage, ask: &Ask, uses: Uses) -> Option<Vec<String>> {
     if UNCOUNTED.with(std::cell::Cell::get) {
-        return;
+        return None;
+    }
+    if let Some(ran) = take_ran() {
+        if ran.db == ask.db && ran.coll == ask.coll && ran.filter == *ask.filter {
+            record_use(storage, ask, ran.indexes.clone());
+            return Some(ran.indexes);
+        }
     }
     // A read of everything in storage order reads no index.
     if ask.filter.is_empty()
@@ -2128,13 +2228,13 @@ pub(crate) fn count_index_use(storage: &dyn Storage, ask: &Ask, uses: Uses) {
         && ask.hint.is_none()
         && !matches!(uses, Uses::Distinct(_))
     {
-        return;
+        return None;
     }
     let Ok(catalog) = ask_catalog(storage, ask) else {
-        return;
+        return None;
     };
     if catalog.is_empty() {
-        return;
+        return None;
     }
     // `{_id: <value>}` with no hint or sort is a lookup in the `_id` index
     // for every command (mongod's express and IDHACK plans), when the value
@@ -2155,12 +2255,12 @@ pub(crate) fn count_index_use(storage: &dyn Storage, ask: &Ask, uses: Uses) {
         && catalog.iter().any(|ix| ix.name == "_id_")
     {
         storage.record_index_use(ask.db, ask.coll, &["_id_".to_string()]);
-        return;
+        return None;
     }
     let canonical = parsed::parsed_query(ask.filter);
     let implied = |partial: &Document| storage.query_implies_partial(ask.filter, partial);
     let Ok(hint) = resolve_hint(ask.hint, &catalog) else {
-        return;
+        return None;
     };
     let query = Query {
         canonical: &canonical,
@@ -2176,9 +2276,11 @@ pub(crate) fn count_index_use(storage: &dyn Storage, ask: &Ask, uses: Uses) {
         show_record_id: false,
         batch_size: false,
         keys_only: false,
+        no_fields: false,
         wanted: None,
         sbe: ask.asked.sbe,
         implies: &implied,
+        oplog: plan::OplogRead::of(ask.db, ask.coll, false),
         trial: None,
     };
     let node = match uses {
@@ -2194,6 +2296,13 @@ pub(crate) fn count_index_use(storage: &dyn Storage, ask: &Ask, uses: Uses) {
     };
     let mut names = Vec::new();
     used_indexes(&node, &mut names);
+    record_use(storage, ask, names);
+    None
+}
+
+/// One use of each of `names`, however many of the plan's scans read it.
+fn record_use(storage: &dyn Storage, ask: &Ask, mut names: Vec<String>) {
+    names.sort();
     names.dedup();
     storage.record_index_use(ask.db, ask.coll, &names);
 }
@@ -2230,15 +2339,7 @@ fn used_indexes(node: &Node, out: &mut Vec<String>) {
 /// `Storage::find_collated`, in mongod's order.
 pub(crate) fn find(storage: &dyn Storage, ask: &Ask) -> Result<Vec<Vec<u8>>, StorageError> {
     // A time-series collection's measurements are in its buckets.
-    if let Some(found) = crate::ts_store::find(
-        storage,
-        ask.db,
-        ask.coll,
-        ask.filter,
-        ask.sort,
-        ask.collation,
-        ask.vars,
-    )? {
+    if let Some(found) = crate::ts_store::find(storage, ask)? {
         return Ok(found);
     }
     match ordered_rows(storage, ask)? {
@@ -2666,9 +2767,11 @@ fn counted_tried(
         show_record_id: false,
         batch_size: false,
         keys_only: false,
+        no_fields: false,
         wanted: None,
         sbe: ask.asked.sbe,
         implies: &implied,
+        oplog: plan::OplogRead::of(ask.db, ask.coll, false),
         trial: None,
     };
     let contested = plan::contested(&query, &catalog);
@@ -2688,7 +2791,12 @@ fn counted_tried(
                 &query,
                 &catalog,
                 &canonical,
-                (delete, multi, upsert, returns),
+                (
+                    delete,
+                    batches(storage, ask, delete, multi)?,
+                    upsert,
+                    returns,
+                ),
             )?
             else {
                 return Ok(None);
@@ -2727,7 +2835,14 @@ fn counted_tried(
             upsert,
             returns,
         } => (
-            plan::write(&query, &catalog, delete, multi, upsert, returns),
+            plan::write(
+                &query,
+                &catalog,
+                delete,
+                batches(storage, ask, delete, multi)?,
+                upsert,
+                returns,
+            ),
             None,
         ),
     };
@@ -2770,6 +2885,15 @@ fn tries_write(ask: &Ask, planned: Planned) -> bool {
     }
 }
 
+/// Whether `filter` can fail on a document it is run on (it holds an
+/// `$expr`): its trial then runs the filters itself, over only what its
+/// plans reach, whatever its candidates and its sort, since mongod's fails
+/// with what it meets there and with nothing past it (RM-937). Not beside a
+/// geo predicate, which is read with its own scan.
+pub(super) fn can_fail(filter: &Document) -> bool {
+    super::stream::runs_expr(filter) && !mentions_geo(filter)
+}
+
 /// Whether mongod's trial of a contested read can be run here over only
 /// what its candidates' scans reach, the filters run by the trial itself
 /// (RM-390, RM-610), rather than over every match read first: no hint, no
@@ -2786,6 +2910,16 @@ fn trial_can_run_filters(ask: &Ask) -> bool {
     ask.hint.is_none() && ask.sort.is_none_or(|s| s.is_empty()) && !mentions_geo(ask.filter)
 }
 
+/// Whether a write is a delete mongod batches.
+fn batches(
+    storage: &dyn Storage,
+    ask: &Ask,
+    delete: bool,
+    multi: bool,
+) -> Result<bool, StorageError> {
+    Ok(delete && multi && storage.batches_deletes(ask.db, ask.coll)?)
+}
+
 /// The plan mongod runs for a contested write of many ([`tries_write`]):
 /// its candidates tried through the plan cache, as the command's own read
 /// consults and writes it, over only what each candidate's scan reaches
@@ -2797,10 +2931,10 @@ fn tried_write(
     query: &Query,
     catalog: &[Arc<super::IndexInfo>],
     canonical: &Document,
-    (delete, multi, upsert, returns): (bool, bool, bool, bool),
+    (delete, batched, upsert, returns): (bool, bool, bool, bool),
 ) -> Result<Option<(Node, Option<TrialBuffer>)>, StorageError> {
     tried_by_cache(storage, ask, query, catalog, canonical, true, |q| {
-        plan::write(q, catalog, delete, multi, upsert, returns)
+        plan::write(q, catalog, delete, batched, upsert, returns)
     })
 }
 
@@ -2836,13 +2970,14 @@ fn tried_by_cache(
     // `find`'s is ([`tried`]); a write's runs them, an intersection
     // included, but for one under a sort ([`tries_write`]).
     let runs_filters = write && trial_can_run_filters(&ask);
-    let rows = if runs_filters || trial_runs_filters(&ask, query, catalog) {
+    let fails = can_fail(ask.filter);
+    let rows = if runs_filters || fails || trial_runs_filters(&ask, query, catalog) {
         None
     } else {
         match storage.matching_rows(
             ask.db,
             ask.coll,
-            ask.filter,
+            &super::stream::expr_last(ask.filter),
             ask.hint,
             ask.collation,
             ask.vars,
@@ -2860,11 +2995,14 @@ fn tried_by_cache(
         ranked: Default::default(),
         cache: hook.as_ref().map(|h| h as &dyn plan::CacheHook),
         cached_ran: Default::default(),
+        failure: plan::Failure::watching(fails),
     };
     let plan = build(&Query {
         trial: Some(&trial),
         ..query.clone()
     });
+    trial.failure.check()?;
+    note_ran(&ask, &plan);
     // The write ran the plan cache's active plan, or a trial's winner.
     if hook.is_some() {
         let from_plan_cache = trial.cached_ran.get();
@@ -3143,9 +3281,16 @@ pub(crate) fn write_selection(
         // Should the first no longer match when the write runs, the write
         // takes the next: read, and not counted, as the store's own read
         // of its candidates was.
-        let more = stream.next_batch(storage, WRITE_CANDIDATES - 1, usize::MAX)?;
-        rids.extend(more.rids.iter().cloned());
-        matched.extend(more.rids.into_iter().zip(more.docs));
+        // mongod reads none of them, so a filter that fails on one ends the
+        // candidates there and is no error of the write's (RM-937).
+        match stream.next_batch(storage, WRITE_CANDIDATES - 1, usize::MAX) {
+            Ok(more) => {
+                rids.extend(more.rids.iter().cloned());
+                matched.extend(more.rids.into_iter().zip(more.docs));
+            }
+            Err(StorageError::WriteError { exec: true, .. }) if can_fail(ask.filter) => {}
+            Err(e) => return Err(e),
+        }
     }
     Ok(Some(Selection {
         rids,
@@ -3164,6 +3309,9 @@ pub(crate) struct Counted {
     pub docs: Vec<Vec<u8>>,
     pub keys_examined: i64,
     pub docs_examined: i64,
+    /// The plan's summary, where a trial chose the plan or its branches',
+    /// which the catalog alone cannot name (RM-939).
+    pub summary: Option<String>,
     /// What the plan's blocking sort of documents took in, in the order it
     /// took it, when `keep_sort_input` asked and the plan has one.
     pub sort_input: Option<Vec<Vec<u8>>>,
@@ -3217,6 +3365,7 @@ pub(crate) fn count_scanned(
             docs: vec![empty; all.docs.len()],
             keys_examined: all.keys_examined,
             docs_examined: all.docs_examined,
+            summary: None,
             sort_input: None,
         },
         summary.join(", "),
@@ -3252,6 +3401,9 @@ pub(crate) fn find_counted(
     let Some((plan, trial)) = planned else {
         return Ok(None);
     };
+    let summary = (trial.is_some() || subplanned(&plan))
+        .then(|| super::summary::summary_of_plan(&plan, storage, ask.db, ask.coll))
+        .flatten();
     // No budget here: the pipeline's leading `$sort` holds the sort to its
     // budget and counts its spills, once (a second count doubled them).
     let opts = super::stream::Options {
@@ -3278,6 +3430,7 @@ pub(crate) fn find_counted(
         docs: all.docs,
         keys_examined: all.keys_examined,
         docs_examined: all.docs_examined,
+        summary,
         sort_input: stream.take_sort_input(),
     }))
 }

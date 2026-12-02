@@ -9,7 +9,8 @@
 //! default framework control, `trySbeRestricted`:
 //!
 //! - the find layer takes the leading `$match`es, a `$sort`, `$skip` /
-//!   `$limit`, and one inclusion or computed `$project`;
+//!   `$limit`, and one inclusion `$project`, or a computed one when there
+//!   is no `$sort`, `$skip` or `$limit`;
 //! - after it, only `$group` and `$lookup` are pushed down, one after
 //!   another while each is compatible;
 //! - nothing is pushed unless at least one of those is, and then the find
@@ -241,7 +242,7 @@ fn projection_compatible(spec: &Document) -> bool {
 
 /// A projection value that is an inclusion or exclusion flag, or a
 /// sub-projection of flags.
-fn is_flag(v: &Bson) -> bool {
+pub fn is_flag(v: &Bson) -> bool {
     match v {
         Bson::Boolean(_)
         | Bson::Int32(_)
@@ -255,7 +256,8 @@ fn is_flag(v: &Bson) -> bool {
     }
 }
 
-fn falsy(v: &Bson) -> bool {
+/// Whether a projection value turns its field off.
+pub fn falsy(v: &Bson) -> bool {
     match v {
         Bson::Boolean(b) => !b,
         Bson::Int32(n) => *n == 0,
@@ -279,11 +281,21 @@ pub fn is_exclusion(spec: &Document) -> bool {
     excludes(spec, true) || (spec.len() == 1 && spec.get("_id").is_some_and(falsy))
 }
 
-/// An inclusion or computed `$project` the find layer takes: behind a
-/// `$sort`, one that computes nothing.
-fn absorbable_projection(spec: &Document, after_sort: bool) -> bool {
-    let computed = spec.values().any(|v| !is_flag(v));
-    !is_exclusion(spec) && !(after_sort && computed)
+/// Whether a `$project` computes a field (a rename and a constant too)
+/// rather than only including or excluding some, a path's included. One
+/// that does is left to the pipeline when the query sorts, skips or limits
+/// (measured 8.2.11, 2026-12-01; RM-920).
+pub fn computes(spec: &Document) -> bool {
+    spec.values().any(|v| !is_flag(v))
+}
+
+/// A `$skip` or `$limit` mongod keeps: it erases a `$skip` of 0.
+fn pages(s: &Bson) -> bool {
+    match stage(s) {
+        Some(("$limit", _)) => true,
+        Some(("$skip", n)) => !falsy(n),
+        _ => false,
+    }
 }
 
 fn accumulator_compatible(acc: &Bson) -> bool {
@@ -426,12 +438,25 @@ pub fn pushdown_under(
             *at += 1;
         }
     };
+    let front = at;
     skip_limit(&mut at);
+    // Paging right behind the `$project` goes ahead of it.
+    let paged = pipeline[front..at].iter().any(pages)
+        || pipeline
+            .iter()
+            .skip(at + 1)
+            .take_while(|s| matches!(stage(s), Some(("$skip" | "$limit", _))))
+            .any(pages);
     let absorbed = match name_at(at) {
         Some(("$project", Bson::Document(p))) if is_exclusion(p) => {
             try_sbe_engine || takes_exclusion
         }
-        Some(("$project", Bson::Document(p))) if absorbable_projection(p, sorted) => {
+        Some(("$project", Bson::Document(p))) if (sorted || paged) && computes(p) => {
+            // Not the query's, but under `trySbeEngine` a stage pushed
+            // down after it, when SBE compiles it.
+            try_sbe_engine && projection_compatible(p)
+        }
+        Some(("$project", Bson::Document(p))) => {
             layer_ok &= projection_compatible(p);
             true
         }
@@ -883,6 +908,33 @@ mod tests {
             pushdown(&p(vec![doc! {"$match": {"x": 1}}]), &no_view),
             None
         );
+    }
+
+    /// A computed `$project` is in the find layer only when the query has
+    /// no sort and no paging, on either side of it; a path's always is
+    /// (measured 8.2.11, 2026-12-01; RM-920).
+    #[test]
+    fn a_computed_project_behind_paging_keeps_a_group_classic() {
+        let g = doc! {"$group": {"_id": "$k"}};
+        let computed = doc! {"$project": {"k": "$a"}};
+        for page in [doc! {"$limit": 2}, doc! {"$skip": 1}] {
+            for stages in [
+                vec![page.clone(), computed.clone(), g.clone()],
+                vec![computed.clone(), page.clone(), g.clone()],
+            ] {
+                assert_eq!(pushdown(&p(stages.clone()), &no_view), None, "{stages:?}");
+                assert_eq!(
+                    pushdown_under(&p(stages.clone()), &no_view, true, false),
+                    Some(3),
+                    "{stages:?}"
+                );
+            }
+            let path = doc! {"$project": {"b.c": 1}};
+            let stages = p(vec![page, path, g.clone()]);
+            assert_eq!(pushdown(&stages, &no_view), Some(3));
+        }
+        let unpaged = p(vec![doc! {"$skip": 0}, computed, g]);
+        assert_eq!(pushdown(&unpaged, &no_view), Some(3));
     }
 
     /// An exclusion is in the find layer only when what follows reads the

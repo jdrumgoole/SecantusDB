@@ -9,13 +9,16 @@
 //! the reported plan would touch and never a measurement of this server.
 
 use super::bounds::{sort_key, Interval};
+use super::geo::{trailing_intervals, trailing_keys, Trailing};
 use super::node::{num, IndexInfo, IxScan, Node, Stats, WorkCounts};
 use crate::storage::RecordId;
 use bson::{Bson, Document};
 use secantus_core::collation::Collation;
+use secantus_core::fallback::Fallback;
 use secantus_core::geoorder::near::{Candidate, IntervalCounts, NearSearch, Source};
 use secantus_core::geoorder::FieldBounds;
 use secantus_core::heap::Heap;
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
 /// What the stages read: the documents, in storage order.
@@ -30,6 +33,8 @@ pub(crate) struct Env<'a> {
     pub upsert: bool,
     /// `findAndModify`: the write hands its document back.
     pub returns: bool,
+    /// `findAndModify` with `new`: an upsert hands back what it inserts.
+    pub upsert_returns: bool,
     /// Per document, whether it matches the QUERY, when the caller already
     /// knows: a stage's filter is then answered from this and not run, so
     /// the documents need only hold the fields the indexes are keyed on.
@@ -46,6 +51,10 @@ pub(crate) struct Env<'a> {
     /// The command's variables, which an `$expr` in a filter reads; `None`
     /// where the filters are known or the caller has none to give.
     pub vars: Option<&'a secantus_core::vars::Vars>,
+    /// Where the first error a filter met on a document is kept, in a trial
+    /// that fails with it (`plan::Trial::fails`). `None`: a filter that
+    /// fails is taken for one that does not match.
+    pub failed: Option<&'a RefCell<Option<Fallback>>>,
 }
 
 impl Env<'_> {
@@ -70,10 +79,27 @@ impl Env<'_> {
                 let none = secantus_core::vars::Vars::new();
                 let vars = self.vars.unwrap_or(&none);
                 secantus_core::query::matches(&self.docs[row], f, vars, self.collation)
-                    .unwrap_or(false)
+                    .unwrap_or_else(|e| {
+                        if let Some(failed) = self.failed.filter(|_| on_document(&e)) {
+                            failed.borrow_mut().get_or_insert(e);
+                        }
+                        false
+                    })
             }
         }
     }
+
+    /// Whether a filter has failed on a document in a trial that fails
+    /// with it.
+    pub(crate) fn has_failed(&self) -> bool {
+        self.failed.is_some_and(|f| f.borrow().is_some())
+    }
+}
+
+/// Whether `e` was raised by a document a filter was run on: not by the
+/// filter itself, nor by an interruption, which the command reports.
+fn on_document(e: &Fallback) -> bool {
+    !e.is_interruption() && e.folded_verdict() == Some(false) && !e.is_bare()
 }
 
 /// The key a hashed index holds for `doc` at `field`: the hash of the
@@ -529,6 +555,10 @@ impl Scan {
             all.to_vec()
         };
         sort_entries(&mut all, ix.backward);
+        // `IndexBoundsChecker::getStartSeekPoint` finds no start when a
+        // field has no interval, and `IndexScan` is at EOF before it reads a
+        // key (measured 8.2.11: `{a: {$gte: 99, $lt: 5}}` examines 0). RM-995.
+        let done = ranges.iter().any(Vec::is_empty);
         Scan {
             entries: all,
             after_run,
@@ -539,7 +569,7 @@ impl Scan {
             filter: ix.filter.clone(),
             pos: 0,
             started: false,
-            done: false,
+            done,
             seen: BTreeSet::new(),
             keys: 0,
             returned: 0,
@@ -923,11 +953,15 @@ struct Run<'a> {
     docs: i64,
     extra: Document,
     /// A GEO_NEAR stage's ring search, over the documents it reads.
-    near: Option<Box<(NearSearch<()>, Docs)>>,
+    near: Option<Box<Near>>,
     /// A scan of a clustered collection between two `_id`s: the rows it
     /// reads and how many of them are within its range.
     clustered: Option<(Vec<usize>, usize)>,
 }
+
+/// A `$near`'s search, what it reads, and the bounds its scans have on the
+/// index's other fields, as explain prints them.
+struct Near(NearSearch<()>, Docs, Vec<Trailing>);
 
 /// The collection as a `$near` search reads it, unchanging.
 struct Docs(Vec<Candidate<()>>);
@@ -941,7 +975,7 @@ impl Source<()> for Docs {
 
 /// The ring search mongod's GEO_NEAR stage runs for `clause` over `index`,
 /// or `None` when the search is not one this replays.
-fn near_search(index: &IndexInfo, clause: &Document, env: &Env) -> Option<(NearSearch<()>, Docs)> {
+fn near_search(index: &IndexInfo, clause: &Document, env: &Env) -> Option<Near> {
     let geo = index.geo.as_ref()?;
     let found = crate::near::find_near(clause).ok()??;
     // Multikey as the documents make it (the catalog's record is not here).
@@ -954,7 +988,8 @@ fn near_search(index: &IndexInfo, clause: &Document, env: &Env) -> Option<(NearS
         .iter()
         .map(|p| !p.is_empty())
         .collect();
-    let base = super::geo::trailing_bounds(geo, env.query.unwrap_or(clause), &multikey)?;
+    let others = trailing_intervals(geo, env.query.unwrap_or(clause), &multikey)?;
+    let base = trailing_keys(&others)?;
     let measure = secantus_core::geoorder::near::Measure::new(geo, &found.near)?;
     let docs = env
         .docs
@@ -962,7 +997,7 @@ fn near_search(index: &IndexInfo, clause: &Document, env: &Env) -> Option<(NearS
         .enumerate()
         .map(|(i, d)| measure.candidate(i as i64, d, true, ()))
         .collect();
-    Some((NearSearch::new(measure, base), Docs(docs)))
+    Some(Near(NearSearch::new(measure, base), Docs(docs), others))
 }
 
 impl<'a> Run<'a> {
@@ -1112,7 +1147,7 @@ impl<'a> Run<'a> {
             // mongod's ring search, ring by ring (RM-707).
             Node::GeoNear { .. } if self.near.is_some() => {
                 let near = self.near.as_mut()?;
-                let (search, docs) = &mut **near;
+                let Near(search, docs, _) = &mut **near;
                 let row = search.next(docs).unwrap_or_else(|e| match e {});
                 self.keys = search.keys_examined;
                 self.docs = search.docs_examined;
@@ -1165,7 +1200,7 @@ impl<'a> Run<'a> {
                     return Some(row);
                 }
             },
-            Node::SortMerge { pattern, .. } => {
+            Node::SortMerge { pattern, dedup, .. } => {
                 // Every child with no head is worked to its next document
                 // (a repeat is dropped), in turn; then the least head goes.
                 let mut queue = self
@@ -1175,9 +1210,14 @@ impl<'a> Run<'a> {
                 while let Some(&child) = queue.front() {
                     match self.inputs[child].pull(env) {
                         Some(row) => {
+                            if *dedup {
+                                super::trial::bump(&mut self.extra, "dupsTested");
+                            }
                             if self.seen.insert(row) {
                                 queue.pop_front();
                                 self.heads.push(merge_head(pattern, env, row, child));
+                            } else if *dedup {
+                                super::trial::bump(&mut self.extra, "dupsDropped");
                             }
                         }
                         None => {
@@ -1214,9 +1254,11 @@ impl<'a> Run<'a> {
                 while self.pos < self.inputs.len() {
                     match self.inputs[self.pos].pull(env) {
                         Some(row) => {
+                            super::trial::bump(&mut self.extra, "dupsTested");
                             if self.seen.insert(row) {
                                 return Some(row);
                             }
+                            super::trial::bump(&mut self.extra, "dupsDropped");
                         }
                         None => self.pos += 1,
                     }
@@ -1293,11 +1335,7 @@ impl<'a> Run<'a> {
                     return None;
                 }
                 self.pos = 1;
-                let want = sort_key(value);
-                let row = env
-                    .docs
-                    .iter()
-                    .position(|d| d.get("_id").is_some_and(|v| sort_key(v) == want))?;
+                let row = id_row(value, env)?;
                 self.keys = 1;
                 self.docs = 1;
                 Some(row)
@@ -1309,7 +1347,7 @@ impl<'a> Run<'a> {
                 self.pos = 1;
                 let (mut counted, mut skipped) = (0i64, 0i64);
                 if matches!(**input, Node::FastCount) {
-                    (counted, skipped) = fast_count(env);
+                    (counted, skipped) = fast_count(env.docs.len() as i64, env.skip, env.limit);
                 } else {
                     while env.limit == 0 || counted < env.limit {
                         if self.inputs[0].pull(env).is_none() {
@@ -1428,7 +1466,14 @@ impl<'a> Run<'a> {
                 eof: c.eof,
                 ..WorkCounts::default()
             });
-            near_extra(index, *sphere, scan_filter.as_ref(), search, &mut extra);
+            near_extra(
+                index,
+                *sphere,
+                scan_filter.as_ref(),
+                search,
+                &near.2,
+                &mut extra,
+            );
         }
         let children: Vec<Stats> = self.inputs.iter().map(Run::stats).collect();
         // mongod's LimitStage passes each work of its input through and
@@ -1466,6 +1511,7 @@ fn near_extra(
     sphere: bool,
     scan_filter: Option<&Document>,
     search: &NearSearch<()>,
+    others: &[Trailing],
     extra: &mut Document,
 ) {
     let rings = &search.counts.intervals;
@@ -1483,7 +1529,7 @@ fn near_extra(
             })
         })
         .collect();
-    let stages: Vec<Bson> = rings
+    let mut stages: Vec<Bson> = rings
         .iter()
         .map(|i| {
             Bson::Document(ring_stages(
@@ -1491,12 +1537,23 @@ fn near_extra(
                 sphere,
                 scan_filter,
                 search.counts.multikey,
+                others,
                 i,
             ))
         })
         .collect();
     extra.insert("searchIntervals", intervals);
-    extra.insert("inputStages", stages);
+    // mongod lists a stage's children as an array only when it has several:
+    // a search of one ring has an `inputStage`.
+    match stages.len() {
+        0 => {}
+        1 => {
+            extra.insert("inputStage", stages.remove(0));
+        }
+        _ => {
+            extra.insert("inputStages", stages);
+        }
+    }
 }
 
 fn common(out: &mut Document, n: i64, works: i64, advanced: i64, need_time: i64) {
@@ -1517,6 +1574,7 @@ fn ring_stages(
     sphere: bool,
     scan_filter: Option<&Document>,
     multikey: bool,
+    others: &[Trailing],
     ring: &IntervalCounts,
 ) -> Document {
     let s = &ring.scan;
@@ -1556,13 +1614,18 @@ fn ring_stages(
     scan.insert("direction", "forward");
     let geo_at = index.geo.as_ref().map_or(0, |g| g.geo_at);
     let mut bounds = Document::new();
-    for (at, field) in index.key.keys().enumerate() {
+    for (at, (field, direction)) in index.fields().into_iter().enumerate() {
         let list: Vec<Bson> = if at == geo_at {
             geo_bounds(&ring.bounds)
         } else {
-            vec![Bson::String("[MinKey, MaxKey]".into())]
+            // A `2d` ring scans every key of them and filters instead.
+            let descending = direction < 0;
+            match others.get(at) {
+                Some(bound) if sphere => bound.render(descending),
+                _ => Trailing::Full.render(descending),
+            }
         };
-        bounds.insert(field.clone(), list);
+        bounds.insert(field, list);
     }
     scan.insert("indexBounds", bounds);
     scan.insert("keysExamined", num(s.keys_examined));
@@ -1903,8 +1966,8 @@ pub(crate) fn fixed_extra(node: &Node, extra: &mut Document) {
                 extra.insert("spilledDataStorageSize", 0_i32);
             }
         }
-        // `MergeSortStats`: zero when no child is multikey.
-        Node::SortMerge { .. } => {
+        // `OrStats`, and `MergeSortStats`: zero when it tests for none.
+        Node::Or(_) | Node::SortMerge { .. } => {
             for key in ["dupsTested", "dupsDropped"] {
                 if !extra.contains_key(key) {
                     extra.insert(key, 0_i32);
@@ -1920,15 +1983,41 @@ pub(crate) fn fixed_extra(node: &Node, extra: &mut Document) {
     }
 }
 
+/// The document whose `_id` is `value`.
+pub(crate) fn id_row(value: &Bson, env: &Env) -> Option<usize> {
+    let want = sort_key(value);
+    env.docs
+        .iter()
+        .position(|d| d.get("_id").is_some_and(|v| sort_key(v) == want))
+}
+
 /// What a count that reads no documents reports: `(counted, skipped)`.
-fn fast_count(env: &Env) -> (i64, i64) {
-    let total = env.docs.len() as i64;
-    let skipped = env.skip.min(total);
-    let mut counted = total - skipped;
-    if env.limit > 0 {
-        counted = counted.min(env.limit);
+fn fast_count(total: i64, skip: i64, limit: i64) -> (i64, i64) {
+    // The skip asked for, past the collection's end or not
+    // (`RecordStoreFastCountStage`; measured 8.2.11).
+    let skipped = skip;
+    let mut counted = (total - skipped).max(0);
+    if limit > 0 {
+        counted = counted.min(limit);
     }
     (counted, skipped)
+}
+
+/// What a count of a collection of `total` documents ran, reading none.
+pub(crate) fn fast_count_run(total: i64, skip: i64, limit: i64) -> Stats {
+    let (counted, skipped) = fast_count(total, skip, limit);
+    let mut extra = Document::new();
+    extra.insert("nCounted", num(counted));
+    extra.insert("nSkipped", num(skipped));
+    Stats {
+        extra,
+        work: Some(WorkCounts {
+            works: 1,
+            eof: true,
+            ..WorkCounts::default()
+        }),
+        ..Stats::default()
+    }
 }
 
 /// The documents a plan returns, in the order it returns them.
@@ -1937,17 +2026,28 @@ pub(crate) fn rows(plan: &Node, env: &Env) -> Vec<usize> {
     std::iter::from_fn(|| root.pull(env)).collect()
 }
 
-/// Run the plan to completion and report what each stage counted.
-pub(crate) fn run(plan: &Node, env: &Env) -> Stats {
+/// Run the plan to completion and report what each stage counted. `tried`:
+/// the works the plan's trial took, 0 where it had none.
+pub(crate) fn run(plan: &Node, env: &Env, tried: i64) -> Stats {
+    if let Some(stats) = super::trial::commanded(plan, env, tried) {
+        return stats;
+    }
     let mut root = Run::new(plan, env);
     if matches!(plan, Node::FastCount) {
-        let (counted, skipped) = fast_count(env);
+        let (counted, skipped) = fast_count(env.docs.len() as i64, env.skip, env.limit);
         root.extra.insert("nCounted", num(counted));
         root.extra.insert("nSkipped", num(skipped));
     }
     while root.pull(env).is_some() {}
     let mut stats = root.stats();
-    if let Some(worked) = super::trial::worked_through(plan, env) {
+    if matches!(plan, Node::FastCount) {
+        stats.work = Some(WorkCounts {
+            works: 1,
+            eof: true,
+            ..WorkCounts::default()
+        });
+    }
+    if let Some(worked) = super::trial::worked_through(plan, env, tried) {
         graft_work(&mut stats, &worked);
     }
     stats
@@ -1986,6 +2086,7 @@ mod clustered_tests {
 
     fn env(docs: &[Document]) -> Env<'_> {
         Env {
+            failed: None,
             docs,
             collation: None,
             skip: 0,
@@ -1993,6 +2094,7 @@ mod clustered_tests {
             multi: true,
             upsert: false,
             returns: false,
+            upsert_returns: false,
             known: None,
             query: None,
             clustered: true,

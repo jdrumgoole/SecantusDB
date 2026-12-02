@@ -27,12 +27,11 @@
 //!   and under `"sbe"` (`trySbeEngine`) a `find`, a `distinct` and an
 //!   `aggregate`'s query SBE compiles run there (RM-542).
 //!
-//! Not yet: a write made to `config.clusterParameters`
-//! directly is read only by the next server start (RM-418).
+//! A write made to `config.clusterParameters` directly takes effect as it
+//! commits, as mongod's op observer makes it (`cluster_params`, RM-418).
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Mutex;
 
 use bson::{doc, Bson, Document};
 
@@ -40,20 +39,7 @@ use crate::{CommandContext, CommandError, HandlerResult};
 
 const PARAMS_DB: &str = "config";
 const PARAMS_COLL: &str = "clusterParameters";
-const PARAM: &str = "querySettings";
-
-/// The server's settings, as last read from or written to
-/// `config.clusterParameters`: `None` until first read.
-#[derive(Default)]
-pub struct QuerySettingsStore {
-    entries: Mutex<Option<Vec<Document>>>,
-}
-
-impl QuerySettingsStore {
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
+const PARAM: &str = crate::cluster_params::QUERY_SETTINGS;
 
 fn error(code: i32, msg: impl Into<String>) -> CommandError {
     CommandError::new(code, crate::util::error_code_name(code), msg)
@@ -69,14 +55,20 @@ fn repr(d: &Document) -> String {
 
 // ------------------------------------------------------------- storage --
 
-/// The stored parameter document, if one was ever written.
-fn stored(storage: &dyn crate::storage::Storage) -> Result<Option<Document>, CommandError> {
-    let rows = storage
-        .find(PARAMS_DB, PARAMS_COLL, &doc! {"_id": PARAM}, None, None)
-        .map_err(crate::util::command_error)?;
-    Ok(rows
-        .first()
-        .and_then(|raw| crate::bsondoc::from_bytes(raw).ok()))
+/// Whether `row` parses as the parameter's document (mongod's IDL: no other
+/// field, and each setting with its hash and settings).
+pub(crate) fn is_parameter(row: &Document) -> bool {
+    row.keys()
+        .all(|k| matches!(k.as_str(), "_id" | "clusterParameterTime" | "settingsArray"))
+        && row.get_array("settingsArray").is_ok_and(|settings| {
+            settings.iter().all(|e| {
+                e.as_document().is_some_and(|e| {
+                    e.get_str("queryShapeHash")
+                        .is_ok_and(|h| parse_hash(h).is_ok())
+                        && e.get_document("settings").is_ok()
+                })
+            })
+        })
 }
 
 fn entries_of(row: Option<&Document>) -> Vec<Document> {
@@ -85,23 +77,16 @@ fn entries_of(row: Option<&Document>) -> Vec<Document> {
         .unwrap_or_default()
 }
 
-/// Every setting, read from the store once and kept in memory after.
-fn entries(ctx: &mut CommandContext) -> Result<Vec<Document>, CommandError> {
-    let store = ctx
-        .query_settings
-        .get_or_insert_with(|| std::sync::Arc::new(QuerySettingsStore::new()))
-        .clone();
-    let mut guard = store.entries.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(entries) = guard.as_ref() {
-        return Ok(entries.clone());
-    }
-    let loaded = entries_of(stored(ctx.storage()?)?.as_ref());
-    *guard = Some(loaded.clone());
-    Ok(loaded)
+/// Every setting, as the server's cluster parameters have them.
+fn entries(ctx: &CommandContext) -> Result<Vec<Document>, CommandError> {
+    Ok(entries_of(
+        crate::cluster_params::current(ctx, PARAM)?.as_deref(),
+    ))
 }
 
-/// Write `entries` as the parameter document and keep them in memory.
-fn save(ctx: &mut CommandContext, entries: Vec<Document>) -> Result<(), CommandError> {
+/// Write `entries` as the parameter document. The server's copy follows from
+/// the write's commit (`cluster_params::ClusterParameters`).
+fn save(ctx: &CommandContext, entries: Vec<Document>) -> Result<(), CommandError> {
     let storage = ctx.storage()?;
     let row = doc! {
         "_id": PARAM,
@@ -118,23 +103,16 @@ fn save(ctx: &mut CommandContext, entries: Vec<Document>) -> Result<(), CommandE
             true,
         )
         .map_err(crate::util::command_error)?;
-    let store = ctx
-        .query_settings
-        .get_or_insert_with(|| std::sync::Arc::new(QuerySettingsStore::new()))
-        .clone();
-    *store.entries.lock().unwrap_or_else(|e| e.into_inner()) = Some(entries);
     Ok(())
 }
 
 /// `serverStatus.querySettings`: how many settings there are, how many
 /// reject, and the size of the parameter document that keeps them (0 before
-/// the first is set).
+/// the first is set), as of the last time the parameter was set: clearing it
+/// leaves them (mongod 8.2.11).
 pub(crate) fn server_status_section(ctx: &CommandContext) -> Document {
-    let Ok(storage) = ctx.storage() else {
-        return doc! {"count": 0_i32, "size": 0_i32, "rejectCount": 0_i32};
-    };
-    let row = stored(storage).ok().flatten();
-    let entries = entries_of(row.as_ref());
+    let row = crate::cluster_params::last_query_settings(ctx);
+    let entries = entries_of(row.as_deref());
     let size = row.as_ref().map_or(0, |r| {
         let kept = doc! {
             "_id": PARAM,
@@ -718,7 +696,8 @@ pub(crate) fn stage_rows(
     spec: Option<&Bson>,
 ) -> Result<Vec<Document>, CommandError> {
     let show = validate_stage(spec)?;
-    let mut rows = entries_of(stored(storage)?.as_ref());
+    let row = crate::cluster_params::current_of_aggregate(storage, PARAM)?;
+    let mut rows = entries_of(row.as_deref());
     if show {
         for row in &mut rows {
             if let Some(shape) = debug_query_shape(row) {
@@ -825,15 +804,11 @@ pub(crate) fn enter(
 /// The settings `request`'s shape has, put in place again for what is
 /// reported of the read after its own scope ended: its `Slow query` line
 /// and profile entry, and a `getMore`'s, which report the plan of the
-/// command that opened the cursor. Reads only what the command loaded.
+/// command that opened the cursor.
 pub(crate) fn reenter(request: &Document, ctx: &CommandContext) -> Option<Scope> {
     let (read, _) = read_of(request)?;
-    let store = ctx.query_settings.as_ref()?;
-    let entries = store
-        .entries
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()?;
+    ctx.storage.as_ref()?;
+    let entries = entries(ctx).ok()?;
     if entries.is_empty() {
         return None;
     }

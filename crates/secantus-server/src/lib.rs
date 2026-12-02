@@ -21,17 +21,21 @@
 pub mod args;
 pub mod config;
 pub mod service;
+mod transport;
 
 pub use config::{ConfigOverrides, ResolvedConfig};
 
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+use transport::{Conn, Listener, SocketFile};
+pub use transport::{UnixSocketError, UnixSocketOptions};
 
 use bson::{doc, Bson, Document};
 use secantus_commands::logbuf::{LogBuffer, LogEntry};
@@ -166,6 +170,10 @@ pub struct ServerConfig {
     /// What the `shutdown` command calls to stop the process cleanly (the
     /// binary's SIGTERM path). `None` leaves `shutdown` unregistered.
     pub shutdown_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// The Unix domain socket to listen on beside TCP, on by default as
+    /// mongod's is, an embedded server's included (Joe, 2026-12-01).
+    /// `None` (`--nounixsocket`) listens on none. Ignored off Unix.
+    pub unix_socket: Option<UnixSocketOptions>,
 }
 
 impl Default for ServerConfig {
@@ -180,6 +188,7 @@ impl Default for ServerConfig {
             enable_test_commands: false,
             tls: None,
             message_read_timeout: Some(DEFAULT_MESSAGE_READ_TIMEOUT),
+            unix_socket: Some(UnixSocketOptions::default()),
         }
     }
 }
@@ -207,8 +216,11 @@ struct Shared {
     /// The latest FTDC sample, taken by `ftdc_loop`.
     ftdc: Arc<secantus_commands::ftdc::Ftdc>,
     /// The query settings, as last read or written.
-    query_settings: Arc<secantus_commands::query_settings::QuerySettingsStore>,
+    cluster_params: Option<Arc<secantus_commands::cluster_params::ClusterParameters>>,
     address: SocketAddr,
+    /// The Unix socket's file while the server listens on it; `stop`
+    /// removes it.
+    socket_file: Mutex<Option<SocketFile>>,
     next_conn_id: AtomicI64,
     next_reply_id: AtomicI64,
     stop: AtomicBool,
@@ -227,7 +239,7 @@ struct Shared {
     /// Live-connection registry: `conn_id → a clone of the connection's socket`,
     /// so `killOp` can close a connection by its id. Each connection registers
     /// on accept and unregisters on exit (`ConnEntryGuard`). Poison-tolerant.
-    conns: Arc<Mutex<HashMap<i64, TcpStream>>>,
+    conns: Arc<Mutex<HashMap<i64, Conn>>>,
     /// The `ConnectionKiller` handed to each request's `CommandContext` so the
     /// `killOp` handler can reach `conns` without depending on server internals.
     conn_killer: Arc<dyn ConnectionKiller>,
@@ -241,7 +253,7 @@ struct Shared {
 /// Closes a connection by `conn_id` on behalf of `killOp`, by shutting down the
 /// registered socket clone. Backs [`ConnectionKiller`].
 struct ConnRegistry {
-    conns: Arc<Mutex<HashMap<i64, TcpStream>>>,
+    conns: Arc<Mutex<HashMap<i64, Conn>>>,
 }
 
 impl ConnectionKiller for ConnRegistry {
@@ -262,7 +274,7 @@ impl ConnectionKiller for ConnRegistry {
 
 /// RAII: removes a connection's entry from the registry when its thread exits.
 struct ConnEntryGuard {
-    conns: Arc<Mutex<HashMap<i64, TcpStream>>>,
+    conns: Arc<Mutex<HashMap<i64, Conn>>>,
     conn_id: i64,
     logs: Arc<LogBuffer>,
     /// The connection's attributes for its `Connection ended` line.
@@ -331,6 +343,14 @@ impl RunningServer {
         if let Some(handle) = self.accept.take() {
             let _ = handle.join();
         }
+        // Nothing listens now: the Unix socket's file goes, as mongod's does.
+        drop(
+            self.shared
+                .socket_file
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take(),
+        );
         // A `dbCheck` in progress reads and writes the store: each ends
         // between two documents, and none starts after this.
         self.shared.server_params.db_checks().shutdown();
@@ -409,8 +429,28 @@ pub fn bind(
             }
         }
     }
-    let (listeners, skipped) = bind_listeners(addr)?;
-    let address = listeners[0].local_addr()?;
+    let (tcp_listeners, skipped) = bind_listeners(addr)?;
+    let address = tcp_listeners[0].local_addr()?;
+    // Every address listened on, as mongod lists them: the Unix socket
+    // first. It is bound after TCP (see `bind_unix`).
+    let mut listening: Vec<String> = Vec::new();
+    let mut listeners: Vec<Listener> = Vec::new();
+    #[cfg(unix)]
+    let socket_file = match &config.unix_socket {
+        Some(options) => {
+            let (listener, file) = transport::bind_unix(options, address.port())?;
+            listening.push(file.path().display().to_string());
+            listeners.push(listener);
+            Some(file)
+        }
+        None => None,
+    };
+    #[cfg(not(unix))]
+    let socket_file: Option<SocketFile> = None;
+    for listener in tcp_listeners {
+        listening.push(listener.local_addr()?.to_string());
+        listeners.push(Listener::Tcp(listener));
+    }
     // How long each step of the start took, for `mongod startup complete`.
     let opening = storage.opening();
     // mongod opens its spill engine as it creates the storage engine.
@@ -451,6 +491,9 @@ pub fn bind(
         .map_err(|e| io::Error::other(format!("recording the FCV: {e:?}")))?;
     times.initialize_fcv = step.elapsed();
     let server_params = Arc::new(secantus_commands::params::ServerParams::new());
+    if let Some(file) = &socket_file {
+        server_params.set_unix_socket(file.path().display().to_string());
+    }
     for (name, value) in &config.startup_parameters {
         server_params.set_startup(name, value.clone());
     }
@@ -476,10 +519,11 @@ pub fn bind(
             .map_err(|e| io::Error::other(format!("creating the session collections: {e:?}")))?;
     }
     times.start_up_repl_coord = step.elapsed();
-    // How long pre-images are kept, as `changeStreamOptions` last set it.
+    // The cluster parameters, and how long pre-images are kept, which
+    // `changeStreamOptions` sets.
     let step = Instant::now();
-    secantus_commands::cluster_params::apply_change_stream_options(storage.as_ref())
-        .map_err(|e| io::Error::other(format!("reading changeStreamOptions: {e:?}")))?;
+    let cluster_params = secantus_commands::cluster_params::ClusterParameters::open(&storage)
+        .map_err(|e| io::Error::other(format!("reading the cluster parameters: {e:?}")))?;
     times.standalone_cluster_params = step.elapsed();
     // A set member keeps its configuration in `local.system.replset`, as
     // mongod does, so its `replicaSetId` outlives the process.
@@ -537,7 +581,7 @@ pub fn bind(
         ))
     };
 
-    let conns: Arc<Mutex<HashMap<i64, TcpStream>>> = Arc::new(Mutex::new(HashMap::new()));
+    let conns: Arc<Mutex<HashMap<i64, Conn>>> = Arc::new(Mutex::new(HashMap::new()));
     let conn_killer: Arc<dyn ConnectionKiller> = Arc::new(ConnRegistry {
         conns: conns.clone(),
     });
@@ -661,6 +705,12 @@ pub fn bind(
         logs.log(line);
     }
     logs.log(secantus_commands::diagnostics::mirroring_host_list_deferred_line());
+    for address in &listening {
+        logs.log(
+            LogEntry::new("I", "NETWORK", 23015, "listener", "Listening on")
+                .attr(doc! {"address": address.as_str()}),
+        );
+    }
     logs.log(
         LogEntry::new("I", "NETWORK", 23016, "listener", "Waiting for connections").attr(doc! {
             "port": i32::from(address.port()),
@@ -688,8 +738,9 @@ pub fn bind(
         slow_ops: Arc::new(secantus_commands::slowop::SlowOpSettings::new()),
         profiler: Arc::new(secantus_commands::profiler::Profiler::new()),
         ftdc: Arc::new(secantus_commands::ftdc::Ftdc::new()),
-        query_settings: Arc::new(secantus_commands::query_settings::QuerySettingsStore::new()),
+        cluster_params,
         address,
+        socket_file: Mutex::new(socket_file),
         next_conn_id: AtomicI64::new(1),
         next_reply_id: AtomicI64::new(1),
         stop: AtomicBool::new(false),
@@ -870,7 +921,7 @@ impl Housekeeping {
     }
 }
 
-fn accept_loop(listeners: Vec<TcpListener>, shared: Arc<Shared>) {
+fn accept_loop(listeners: Vec<Listener>, shared: Arc<Shared>) {
     use secantus_commands::failpoints::{HANG_BEFORE_ACCEPT, HANG_DURING_ACCEPT};
     let housekeeping = Housekeeping::new();
     let pause = |name: &str| {
@@ -883,6 +934,8 @@ fn accept_loop(listeners: Vec<TcpListener>, shared: Arc<Shared>) {
     };
     // Whether each listener's accept has started and has no connection yet.
     let mut started = vec![false; listeners.len()];
+    #[cfg(target_os = "linux")]
+    let first_tcp = listeners.iter().position(|l| l.tcp().is_some());
     while !shared.stop.load(Ordering::SeqCst) {
         housekeeping.run_if_due(&shared);
         // Every listener is polled in turn; the loop sleeps only when none
@@ -891,14 +944,13 @@ fn accept_loop(listeners: Vec<TcpListener>, shared: Arc<Shared>) {
         for (i, listener) in listeners.iter().enumerate() {
             // mongod starts an accept once and waits in it; polling it again
             // is the same accept, so it measures nothing again. FTDC lists
-            // the first listener.
+            // the first TCP listener.
             if !started[i] {
                 pause(HANG_BEFORE_ACCEPT);
                 #[cfg(target_os = "linux")]
-                if i == 0 {
-                    match secantus_commands::accepted::backlog_depth(std::os::fd::AsFd::as_fd(
-                        listener,
-                    )) {
+                if let Some(tcp) = listener.tcp().filter(|_| Some(i) == first_tcp) {
+                    match secantus_commands::accepted::backlog_depth(std::os::fd::AsFd::as_fd(tcp))
+                    {
                         Ok(depth) => shared.server_params.set_backlog_depth(depth),
                         Err(e) => eprintln!("cannot read the listener's backlog depth: {e}"),
                     }
@@ -906,7 +958,7 @@ fn accept_loop(listeners: Vec<TcpListener>, shared: Arc<Shared>) {
                 started[i] = true;
             }
             match listener.accept() {
-                Ok((stream, peer)) => {
+                Ok(stream) => {
                     idle = false;
                     started[i] = false;
                     pause(HANG_DURING_ACCEPT);
@@ -932,7 +984,7 @@ fn accept_loop(listeners: Vec<TcpListener>, shared: Arc<Shared>) {
                     // each; mongod and PostgreSQL both set TCP_NODELAY
                     // unconditionally. Best-effort: a failed setsockopt on an
                     // already-dying socket must not kill the accept loop.
-                    let _ = stream.set_nodelay(true);
+                    let _ = stream.set_nodelay();
                     let conn_shared = shared.clone();
                     // Counter Arc is independent of `Shared`, so the guard can outlive
                     // `conn_shared`'s drop (which releases this thread's storage ref).
@@ -948,7 +1000,9 @@ fn accept_loop(listeners: Vec<TcpListener>, shared: Arc<Shared>) {
                         // whose client goes while it waits is let go.
                         if !conn_shared
                             .server_params
-                            .admit_connection(Some(peer.ip()), &mut || client_disconnected(&stream))
+                            .admit_connection(stream.peer_ip(), &mut || {
+                                client_disconnected(&stream)
+                            })
                         {
                             refuse_unanswered(stream);
                             drop(conn_shared);
@@ -978,7 +1032,7 @@ fn accept_loop(listeners: Vec<TcpListener>, shared: Arc<Shared>) {
 /// gone, as mongod's `isConnected` asks of a session: a socket that reads
 /// end-of-file, or fails, has; one with nothing to read, or with bytes
 /// waiting, has not. Nothing is consumed.
-fn client_disconnected(stream: &TcpStream) -> bool {
+fn client_disconnected(stream: &Conn) -> bool {
     if stream.set_nonblocking(true).is_err() {
         return true;
     }
@@ -997,7 +1051,7 @@ fn client_disconnected(stream: &TcpStream) -> bool {
 /// reply, and a FIN rather than a reset. What the client already sent is
 /// read and discarded first, because closing a socket with unread data in
 /// it resets the connection.
-fn refuse_unanswered(stream: TcpStream) {
+fn refuse_unanswered(stream: Conn) {
     use std::io::Read;
     let mut stream = stream;
     if stream.set_nonblocking(true).is_ok() {
@@ -1010,7 +1064,7 @@ fn refuse_unanswered(stream: TcpStream) {
 /// Per-connection setup: read-timeout (for shutdown polling), then either the
 /// TLS handshake (extracting the client cert DN) or plaintext, before driving
 /// the request loop in [`serve`].
-fn handle_connection(tcp: TcpStream, shared: Arc<Shared>) -> io::Result<()> {
+fn handle_connection(tcp: Conn, shared: Arc<Shared>) -> io::Result<()> {
     // The listener is non-blocking and (on macOS/BSD) the accepted socket
     // inherits O_NONBLOCK. Put it back to blocking so a large `write_all` (a
     // reply bigger than the kernel send buffer, ~1 MB) blocks until drained
@@ -1035,10 +1089,7 @@ fn handle_connection(tcp: TcpStream, shared: Arc<Shared>) -> io::Result<()> {
     // The accept, and on the way out the end, as mongod logs them (measured
     // 8.2.11, 2026-10-24): the peer, a UUID for the connection, its id and
     // how many are open.
-    let peer = tcp
-        .peer_addr()
-        .map(|a| a.to_string())
-        .unwrap_or_else(|_| "unknown".to_string());
+    let peer = tcp.peer().unwrap_or_else(|| "unknown".to_string());
     let connection = doc! {
         "remote": peer,
         "isLoadBalanced": false,
@@ -1049,7 +1100,7 @@ fn handle_connection(tcp: TcpStream, shared: Arc<Shared>) -> io::Result<()> {
         "connectionId": conn_id,
     };
     let open =
-        |conns: &Mutex<HashMap<i64, TcpStream>>| conns.lock().map(|c| c.len() as i64).unwrap_or(0);
+        |conns: &Mutex<HashMap<i64, Conn>>| conns.lock().map(|c| c.len() as i64).unwrap_or(0);
     let mut accepted = connection.clone();
     accepted.insert("connectionCount", open(&shared.conns));
     shared.logs.log(
@@ -1065,8 +1116,8 @@ fn handle_connection(tcp: TcpStream, shared: Arc<Shared>) -> io::Result<()> {
     // SCRAM conversation (saslStart → saslContinue) and the authenticated
     // principals persist for the connection's lifetime.
     let mut auth_state = ConnectionAuth::new();
-    auth_state.peer_loopback = tcp.peer_addr().is_ok_and(|a| a.ip().is_loopback());
-    auth_state.peer_address = tcp.peer_addr().ok().map(|a| a.to_string());
+    auth_state.peer_loopback = tcp.is_local();
+    auth_state.peer_address = tcp.peer();
     let conn_auth = Arc::new(Mutex::new(auth_state));
 
     match shared.tls.as_ref().map(|t| t.current()) {
@@ -1102,7 +1153,7 @@ fn handle_connection(tcp: TcpStream, shared: Arc<Shared>) -> io::Result<()> {
     }
 }
 
-/// The request loop, generic over the transport (`TcpStream` or a rustls
+/// The request loop, generic over the transport (a `Conn` or a rustls
 /// `StreamOwned`). Reads framed wire messages, dispatches, writes replies.
 fn serve<S: Read + Write>(
     stream: &mut S,
@@ -1613,22 +1664,6 @@ fn run_dispatch(
                 d.insert("codeName", "InternalError");
                 d
             });
-    // `top` accounting. Only commands that name a collection are attributed to
-    // a namespace -- `ping` / `hello` / `serverStatus` / `listCollections`
-    // never appear in mongod's `top` output either.
-    if let Some(name) = request.keys().next() {
-        if let Some(coll) = secantus_commands::topstats::namespace_target(name, request) {
-            let ns = format!("{}.{}", ctx.db_name, coll);
-            let micros = started.elapsed().as_micros().min(i64::MAX as u128) as i64;
-            shared.top_stats.record(&ns, name, micros);
-            // A successful drop resets the namespace's counters -- probed on
-            // mongod 8.3.4, where a dropped-and-recreated collection restarts
-            // from zero rather than carrying its history forward.
-            if name == "drop" && reply_ok(&reply) {
-                shared.top_stats.forget(&ns);
-            }
-        }
-    }
     // The slow-operation log: mongod writes one `Slow query` line for every
     // operation that ran for `slowms` or longer, at any profiling level. It is
     // the only record of WHERE a stall was -- a client sees one slow call and
@@ -1718,7 +1753,7 @@ fn make_context(
         .with_slow_ops(shared.slow_ops.clone())
         .with_profiler(shared.profiler.clone())
         .with_ftdc(shared.ftdc.clone())
-        .with_query_settings(shared.query_settings.clone())
+        .with_cluster_params(shared.cluster_params.clone())
         // `next_conn_id` starts at 1 and is bumped per accepted connection, so
         // it is the lifetime total plus one; `conns` holds the live sockets.
         .with_conn_stats(secantus_commands::ConnStats {

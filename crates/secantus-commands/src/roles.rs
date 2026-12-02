@@ -292,7 +292,7 @@ pub fn update_role(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         record.insert("authenticationRestrictions", r);
     }
     umc::save_role(ctx, &db_name, &name, &record)?;
-    crate::auth::refresh_effective_roles(ctx);
+    crate::auth::forget_privileges(ctx);
     Ok(doc! { "ok": 1.0 })
 }
 
@@ -335,7 +335,7 @@ pub fn drop_role(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             umc::save_role(ctx, &db, &role, &record)?;
         }
     }
-    crate::auth::refresh_effective_roles(ctx);
+    crate::auth::forget_privileges(ctx);
     Ok(doc! { "ok": 1.0 })
 }
 
@@ -453,7 +453,7 @@ fn change_roles(
     }
     record.insert("roles", role_docs(&held));
     umc::save_role(ctx, &db_name, &name, &record)?;
-    crate::auth::refresh_effective_roles(ctx);
+    crate::auth::forget_privileges(ctx);
     Ok(doc! { "ok": 1.0 })
 }
 
@@ -847,6 +847,7 @@ mod tests {
             crate::rbac::Authz {
                 principals: Vec::new(),
                 roles: Vec::new(),
+                all_roles: Default::default(),
                 privileges: inherited.privileges,
             }
         };

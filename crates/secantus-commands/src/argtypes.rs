@@ -536,18 +536,43 @@ pub fn given_hint(doc: &Document) -> Option<&Bson> {
     }
 }
 
+/// `v` as a `$natural` direction, 1 or -1: a number equal to one of them,
+/// of any numeric type. 1.5 is neither (mongod 8.2.11, 2026-12-01).
+fn direction_of(v: &Bson) -> Option<i32> {
+    let n: f64 = match v {
+        Bson::Int32(n) => f64::from(*n),
+        Bson::Int64(n) => *n as f64,
+        Bson::Double(d) => *d,
+        Bson::Decimal128(d) => d.to_string().parse().ok()?,
+        _ => return None,
+    };
+    if n == 1.0 {
+        Some(1)
+    } else if n == -1.0 {
+        Some(-1)
+    } else {
+        None
+    }
+}
+
+/// The direction a `{$natural: 1}` or `{$natural: -1}` hint gives; `None`
+/// for any other hint.
+pub(crate) fn natural_direction(hint: Option<&Bson>) -> Option<i32> {
+    match hint {
+        Some(Bson::Document(spec)) if spec.len() == 1 => {
+            spec.get("$natural").and_then(direction_of)
+        }
+        _ => None,
+    }
+}
+
 /// A `$natural` hint names storage order and nothing else: its value is 1 or
 /// -1 and it has no other key.
 pub fn require_natural_hint(hint: Option<&Bson>) -> Result<(), CommandError> {
     let Some(Bson::Document(spec)) = hint else {
         return Ok(());
     };
-    let Some(direction) = spec.get("$natural") else {
-        return Ok(());
-    };
-    let unit = matches!(crate::util::as_i64(direction), Some(1 | -1))
-        && !matches!(direction, Bson::Boolean(_));
-    if spec.len() != 1 || !unit {
+    if spec.contains_key("$natural") && natural_direction(hint).is_none() {
         return Err(CommandError::new(
             2,
             "BadValue",
@@ -1321,30 +1346,14 @@ pub(crate) fn natural_sort(
             "$natural sort cannot be set to a value other than -1 or 1.",
         )
     };
-    let exact = |v: &Bson| -> Option<i32> {
-        let n: f64 = match v {
-            Bson::Int32(n) => *n as f64,
-            Bson::Int64(n) => *n as f64,
-            Bson::Double(d) => *d,
-            Bson::Decimal128(d) => d.to_string().parse::<f64>().ok()?,
-            _ => return None,
-        };
-        if n == 1.0 {
-            Some(1)
-        } else if n == -1.0 {
-            Some(-1)
-        } else {
-            None
-        }
-    };
-    let direction = match exact(value) {
+    let direction = match direction_of(value) {
         Some(d) if sort.len() == 1 => d,
         _ => return Err(bad_value()),
     };
     match hint {
         None | Some(Bson::Null) => {}
         Some(Bson::Document(h)) if h.len() == 1 && h.contains_key("$natural") => {
-            if h.get("$natural").and_then(exact) != Some(direction) {
+            if h.get("$natural").and_then(direction_of) != Some(direction) {
                 return Err(CommandError::new(
                     2,
                     "BadValue",
@@ -1740,48 +1749,6 @@ fn problem_in_reduce(arg: &Bson, bound: &[String]) -> Option<(i32, String)> {
 /// filter, and an undefined variable in one answered the storage layer's
 /// generic `BadValue` (2) `query uses a construct the Rust server does not
 /// support` instead of mongod's 17276.
-/// The matcher's own refusal of an operator it does not know, found without
-/// a document: each clause is tried alone against an empty one, so no clause
-/// is skipped because an earlier one already decided the match.
-pub fn unknown_operator_in_filter(filter: &Document) -> Option<(i32, String)> {
-    for (key, value) in filter {
-        if matches!(key.as_str(), "$and" | "$or" | "$nor") {
-            if let Bson::Array(subs) = value {
-                for sub in subs.iter().filter_map(Bson::as_document) {
-                    if let Some(found) = unknown_operator_in_filter(sub) {
-                        return Some(found);
-                    }
-                }
-            }
-            continue;
-        }
-        // mongod translates a `$jsonSchema` while it parses the filter, so a
-        // malformed one is refused before any document is read.
-        if key == "$jsonSchema" {
-            if let Some((code, _, msg)) = secantus_core::query::json_schema_keyword_error(value) {
-                return Some((code, msg));
-            }
-            continue;
-        }
-        let mut clause = Document::new();
-        clause.insert(key.clone(), value.clone());
-        let tried = secantus_core::query::matches(&Document::new(), &clause, &Vars::new(), None);
-        if let Err(refusal) = tried {
-            if let Some((2, msg)) = refusal.as_mongo() {
-                if msg.starts_with("unknown operator") || msg.starts_with("unknown top level") {
-                    return Some((2, msg.to_string()));
-                }
-            }
-        }
-        // A `$`-prefixed document in a `$in` / `$nin`, wherever it sits: the
-        // empty document above reaches only the clauses it evaluates (RM-420).
-        if let Some(found) = secantus_core::query::nested_in_error(&clause) {
-            return Some(found);
-        }
-    }
-    None
-}
-
 pub fn expression_problem_in_filter(filter: &Document, bound: &[String]) -> Option<(i32, String)> {
     expression_problem_in_filter_with(filter, bound, &Vars::new())
 }
@@ -1796,47 +1763,26 @@ pub fn expression_problem_in_filter_with(
     bound: &[String],
     vars: &Vars,
 ) -> Option<(i32, String)> {
-    if let Some(found) = unknown_operator_in_filter(filter) {
-        return Some(found);
-    }
-    for (key, value) in filter {
-        match key.as_str() {
-            "$expr" => {
-                // An operator mongod does not have is 168, on every command
-                // that takes a filter (measured 8.2.11, 2026-10-12). It
-                // reached the storage layer and came back as a generic 2.
-                if let Some(op) = secantus_core::expressions::first_unknown_expr_operator(value) {
-                    return Some((168, format!("Unrecognized expression '{op}'")));
-                }
-                if let Some(found) = expression_problem(value, bound) {
-                    return Some(found);
-                }
-                // A constant sub-expression that fails, failing while mongod
-                // optimizes the query -- before it reads a document, so on
-                // an empty collection too (RM-176).
-                let mut alone = Document::new();
-                alone.insert("$expr", value.clone());
-                if let Some(found) =
-                    secantus_core::expr_rewrite::constant_expr_error_in_filter_with(&alone, vars)
-                {
-                    return Some(found);
-                }
-            }
-            "$and" | "$or" | "$nor" => {
-                if let Bson::Array(subs) = value {
-                    for sub in subs {
-                        if let Bson::Document(d) = sub {
-                            if let Some(found) = expression_problem_in_filter_with(d, bound, vars) {
-                                return Some(found);
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
+    use secantus_core::fallback::Fallback;
+    let expr = |value: &Bson| {
+        // An operator mongod does not have is 168, on every command that
+        // takes a filter (measured 8.2.11, 2026-10-12).
+        if let Some(op) = secantus_core::expressions::first_unknown_expr_operator(value) {
+            return Err(Fallback::mongo(
+                168,
+                format!("Unrecognized expression '{op}'"),
+            ));
         }
-    }
-    None
+        match expression_problem(value, bound) {
+            Some((code, msg)) => Err(Fallback::mongo(code, msg)),
+            None => Ok(()),
+        }
+    };
+    // Once the filter has parsed, a constant sub-expression that fails,
+    // failing while mongod optimizes the query -- before it reads a
+    // document, so on an empty collection too (RM-176).
+    secantus_core::query::parse_refusal_with(filter, &expr)
+        .or_else(|| secantus_core::expr_rewrite::constant_expr_error_in_filter_with(filter, vars))
 }
 
 /// The first `$$name` that names nothing in an UPDATE, whether it is an
@@ -5111,6 +5057,30 @@ mod write_and_sort_validation_tests {
             sort_spec_problem(&doc! {"a": {"$meta": "x"}}).unwrap().1,
             "Illegal $meta sort: $meta: \"x\""
         );
+    }
+
+    #[test]
+    fn a_natural_hint_is_exactly_one_or_minus_one() {
+        let direction = |v: Bson| natural_direction(Some(&Bson::Document(doc! {"$natural": v})));
+        assert_eq!(direction(Bson::Int64(-1)), Some(-1));
+        assert_eq!(direction(Bson::Double(1.0)), Some(1));
+        assert_eq!(direction(Bson::Decimal128("-1".parse().unwrap())), Some(-1));
+        for v in [
+            Bson::Double(1.5),
+            Bson::Double(-1.5),
+            Bson::Double(f64::NAN),
+            Bson::Int32(2),
+            Bson::Boolean(true),
+            Bson::Null,
+        ] {
+            assert_eq!(direction(v.clone()), None, "{v:?}");
+            let hint = Bson::Document(doc! {"$natural": v});
+            assert_eq!(require_natural_hint(Some(&hint)).unwrap_err().code, 2);
+        }
+        let beside = Bson::Document(doc! {"$natural": 1, "a": 1});
+        assert!(require_natural_hint(Some(&beside)).is_err());
+        let other = Bson::Document(doc! {"a": 1});
+        assert!(require_natural_hint(Some(&other)).is_ok());
     }
 
     #[test]

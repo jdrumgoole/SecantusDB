@@ -83,7 +83,8 @@ fn the_catalog_row_is_mongods() {
         let entry = st.mdb_catalog_entry("local", "oplog.rs").unwrap().unwrap();
         assert_eq!(
             entry.keys().collect::<Vec<_>>(),
-            ["md", "idxIdent", "ident", "ns"]
+            // The fixture's row: one no metadata write has touched.
+            ["ident", "idxIdent", "md", "ns"]
         );
         assert_eq!(entry.get_str("ns").unwrap(), "local.oplog.rs");
         assert_eq!(

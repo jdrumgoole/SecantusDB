@@ -24,11 +24,11 @@ def _scans(stage: Any) -> list:
     return out
 
 
-@pytest.mark.backlog("RM-894")
+@pytest.mark.backlog_fixed("RM-894")
 def test_two_ors_cache_mongods_plan_over_compound_indexes(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 caches `OR(a_1, b_1)` under a FETCH filtering the second
     `$or` for TWO_ORS over `a_1`, `b_1`, `a_1_c_1` and `b_1_c_1`; this server
-    caches an `OR` of `OR`s over the compound indexes, the second `$or` pushed
+    cached an `OR` of `OR`s over the compound indexes, the second `$or` pushed
     into each branch."""
     indexes = ["a", "b", [("a", 1), ("c", 1)], [("b", 1), ("c", 1)]]
 
@@ -40,10 +40,10 @@ def test_two_ors_cache_mongods_plan_over_compound_indexes(rust_mongo: Any, mongo
     assert plans(rust_mongo) == plans(mongod)
 
 
-@pytest.mark.backlog("RM-894")
+@pytest.mark.backlog_fixed("RM-894")
 def test_two_ors_over_single_field_indexes_are_cached(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 caches an entry for TWO_ORS over `a_1`, `b_1` and `c_1`
-    (`OR(a_1, b_1)`, sized 5188 on macOS arm64); this server caches none."""
+    (`OR(a_1, b_1)`, sized 5188 on macOS arm64); this server cached none."""
 
     def plans(client: Any) -> list:
         entries = _entries(client, ["a", "b", "c"], lambda col: col.find(TWO_ORS))
@@ -53,11 +53,11 @@ def test_two_ors_over_single_field_indexes_are_cached(rust_mongo: Any, mongod: A
     assert plans(rust_mongo) == plans(mongod)
 
 
-@pytest.mark.backlog("RM-894")
+@pytest.mark.backlog_fixed("RM-894")
 def test_two_ors_entry_reports_mongods_size(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 sizes TWO_ORS's entry over `a_1`, `b_1`, `a_1_c_1` and
-    `b_1_c_1` at 9682 on macOS arm64; this server leaves the field out of
-    the entry it caches."""
+    `b_1_c_1` at 9682 on macOS arm64; this server left the field out of
+    the entry it cached."""
     only_on("darwin", why="RM-341 sizes entries with macOS arm64's layout")
     only_on("arm64", why="RM-341 sizes entries with macOS arm64's layout")
     indexes = ["a", "b", [("a", 1), ("c", 1)], [("b", 1), ("c", 1)]]
@@ -223,10 +223,10 @@ def test_a_pushed_inexact_clause_is_rechecked_in_its_branch(rust_mongo: Any, mon
     assert _shapes(rust_mongo, PUSHED_INDEXES, q) == want
 
 
-@pytest.mark.backlog("RM-909")
+@pytest.mark.backlog_fixed("RM-909")
 def test_a_type_in_a_branch_over_a_multikey_index_is_fetched(rust_mongo: Any, mongod: Any) -> None:
     """With arrays in `a`, mongod 8.2.11 puts a FETCH over the branch's
-    `a_1_b_1` scan for `b: {$type: "int"}`; this server puts none there."""
+    `a_1_b_1` scan for `b: {$type: "int"}`; this server put none there."""
     q = {"$or": [{"a": 3, "b": {"$type": "int"}}, {"c": 5}], "e": None}
     want = _shapes(mongod, BRANCH_INDEXES, q, "a")
     assert len(want) == 1

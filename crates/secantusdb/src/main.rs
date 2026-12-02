@@ -31,8 +31,8 @@ use std::time::{Duration, Instant};
 use bson::Timestamp;
 use secantus_commands::{CursorRegistry, Storage as CmdStorage};
 use secantus_server::args::{parse_args, CliArgs, Parsed};
-use secantus_server::bind;
 use secantus_server::config::resolve;
+use secantus_server::{bind, UnixSocketError};
 use secantus_storage::{mongod_message_config, wt_config, Storage, StorageOptions};
 use secantus_storage_adapter::StorageAdapter;
 
@@ -160,10 +160,23 @@ fn main() -> ExitCode {
 
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(msg) => {
-            eprintln!("secantusd-mdb: {msg}");
-            ExitCode::FAILURE
+        Err(Failure { message, code }) => {
+            eprintln!("secantusd-mdb: {message}");
+            ExitCode::from(code)
         }
+    }
+}
+
+/// Why the server did not start, or did not stop cleanly, and the code to
+/// exit with: 1 unless mongod's own is known.
+struct Failure {
+    message: String,
+    code: u8,
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Failure { message, code: 1 }
     }
 }
 
@@ -185,7 +198,13 @@ fn init_logger(level: &str) {
         .init();
 }
 
-fn run(cli: CliArgs) -> Result<(), String> {
+fn run(cli: CliArgs) -> Result<(), Failure> {
+    // mongod checks this, and exits 1, before it opens its store (8.2.11,
+    // measured 2026-12-01).
+    #[cfg(unix)]
+    if let Some(socket) = cli.unix_socket.as_ref().filter(|s| !s.prefix.is_dir()) {
+        return Err(format!("{} must be a directory", socket.prefix.display()).into());
+    }
     // `--block-compressor`: the compressor for newly created data tables, set
     // through the storage layer's `SECANTUS_DATA_TABLE_EXTRA` create-time hook
     // (WiredTiger takes the last duplicate key, so this overrides the lz4
@@ -257,7 +276,13 @@ fn run(cli: CliArgs) -> Result<(), String> {
         let _ = command_tx.send(());
     }));
     let mut running =
-        bind(&addr, config, adapter, cursors).map_err(|e| format!("failed to bind {addr}: {e}"))?;
+        bind(&addr, config, adapter, cursors).map_err(|e| match UnixSocketError::of(&e) {
+            Some(socket) => Failure {
+                message: format!("failed to listen on the Unix socket {socket}"),
+                code: socket.exit_code(),
+            },
+            None => format!("failed to bind {addr}: {e}").into(),
+        })?;
 
     // Where this member is, for an index build's `commitReadyMembers`.
     storage.set_member_host(&running.address().to_string());

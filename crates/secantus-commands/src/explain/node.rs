@@ -185,11 +185,16 @@ impl IxScan {
         }
     }
 
-    /// The first and last key of a scan with one interval per field, for
-    /// `COUNT_SCAN`. `None` when some field has several intervals.
+    /// The first and last key of a scan of one run of keys, for
+    /// `COUNT_SCAN` (`IndexBoundsBuilder::isSingleInterval`): fields bounded
+    /// by a point, then at most one by a range, then none bounded. A field
+    /// after an exclusive end takes the value that leaves out every key
+    /// holding that end (measured 8.2.11, 2026-12-01). `None` for any other
+    /// scan.
     pub fn single_range(&self) -> Option<(Document, bool, Document, bool)> {
         let (mut start, mut end) = (Document::new(), Document::new());
         let (mut start_incl, mut end_incl) = (true, true);
+        let mut ranged = false;
         for ((field, dir), list) in self.index.fields().into_iter().zip(&self.bounds) {
             let [one] = list.as_slice() else { return None };
             let (lo, lo_incl, hi, hi_incl) = if dir < 0 {
@@ -197,10 +202,19 @@ impl IxScan {
             } else {
                 (&one.lo, one.lo_incl, &one.hi, one.hi_incl)
             };
+            if ranged {
+                if !one.is_all() {
+                    return None;
+                }
+                start.insert(field, if start_incl { lo } else { hi }.clone());
+                end.insert(field, if end_incl { hi } else { lo }.clone());
+                continue;
+            }
+            ranged = !one.is_point();
             start.insert(field, lo.clone());
             end.insert(field, hi.clone());
-            start_incl &= lo_incl;
-            end_incl &= hi_incl;
+            start_incl = lo_incl;
+            end_incl = hi_incl;
         }
         Some((start, start_incl, end, end_incl))
     }
@@ -217,12 +231,27 @@ pub(crate) struct RidRange {
     pub max_incl: bool,
 }
 
+/// What a scan of `local.oplog.rs` does that no other collection's does
+/// (measured 8.2.11, 2026-12-01, RM-1048).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct OplogScan {
+    /// Where the filter's `ts` comparisons start and stop a forward scan
+    /// (`secantus_core::oplog_scan`). The scan still runs the whole filter.
+    pub min: Option<i64>,
+    pub max: Option<i64>,
+    /// Its first work waits for the writes in flight to be visible, which
+    /// it counts as a yield: a forward scan's that is not tailable.
+    pub waits: bool,
+}
+
 /// A stage of the plan.
 #[derive(Clone, Debug)]
 pub(crate) enum Node {
     CollScan {
         filter: Option<Document>,
         backward: bool,
+        /// A scan of the oplog.
+        oplog: Option<OplogScan>,
         /// A clustered collection's scan between two `_id`s: mongod names
         /// it CLUSTERED_IXSCAN.
         range: Option<RidRange>,
@@ -238,6 +267,10 @@ pub(crate) enum Node {
     AndSorted(Vec<Node>),
     SortMerge {
         pattern: Document,
+        /// Each result is tested for a duplicate (`MergeSortNode::dedup`):
+        /// always for an `$or`'s branches, and for the scans one exploded
+        /// into only when its index is multikey.
+        dedup: bool,
         inputs: Vec<Node>,
     },
     Sort {
@@ -324,6 +357,8 @@ pub(crate) struct WorkCounts {
     pub works: i64,
     pub advanced: i64,
     pub need_time: i64,
+    /// Works that waited (`NEED_YIELD`): only a scan of the oplog's first.
+    pub need_yield: i64,
     pub eof: bool,
     pub seeks: i64,
     pub dups_tested: i64,
@@ -387,7 +422,7 @@ impl Node {
                 out.insert("works", num(w.works));
                 out.insert("advanced", num(w.advanced));
                 out.insert("needTime", num(w.need_time));
-                out.insert("needYield", 0_i32);
+                out.insert("needYield", num(w.need_yield));
                 out.insert("saveState", num(w.saved));
                 out.insert("restoreState", num(w.restored));
                 out.insert("isEOF", i32::from(w.eof));
@@ -416,6 +451,7 @@ impl Node {
                 filter,
                 backward,
                 range,
+                oplog,
             } => {
                 out.insert(
                     "stage",
@@ -437,6 +473,14 @@ impl Node {
                     }
                     if r.max != Bson::MaxKey {
                         out.insert("maxRecord", r.max.clone());
+                    }
+                }
+                if let Some(scan) = oplog {
+                    if let Some(min) = scan.min {
+                        out.insert("minRecord", Bson::Int64(min));
+                    }
+                    if let Some(max) = scan.max {
+                        out.insert("maxRecord", Bson::Int64(max));
                     }
                 }
                 if let Some(s) = stats {
@@ -487,7 +531,9 @@ impl Node {
                 extra(&mut out);
                 inputs_of(&mut out, inputs);
             }
-            Node::SortMerge { pattern, inputs } => {
+            Node::SortMerge {
+                pattern, inputs, ..
+            } => {
                 out.insert("stage", "SORT_MERGE");
                 counted(&mut out);
                 out.insert("sortPattern", pattern.clone());
@@ -594,8 +640,8 @@ impl Node {
             }
             Node::IdHack(_) => {
                 out.insert("stage", "IDHACK");
+                counted(&mut out);
                 if let Some(s) = stats {
-                    out.insert("nReturned", num(s.n_returned));
                     out.insert("keysExamined", num(s.keys));
                     out.insert("docsExamined", num(s.docs));
                 }

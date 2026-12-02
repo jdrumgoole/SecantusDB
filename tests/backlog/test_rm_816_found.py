@@ -1,4 +1,4 @@
-"""Found while fixing RM-816: gaps `explain` has outside a clustered write.
+"""Found while fixing RM-816: gaps `explain` had outside a clustered write.
 
 Every answer is mongod's own, read live (8.2.11, 2026-11-30).
 """
@@ -11,8 +11,11 @@ from typing import Any
 import pytest
 
 
-@pytest.mark.backlog("RM-915")
+@pytest.mark.backlog_fixed("RM-915")
 def test_a_collated_string_id_bounds_the_clustered_scan(rust_mongo: Any, mongod: Any) -> None:
+    """A string under a collation the table does not have bounds the scan to
+    the strings; this server scanned the whole collection."""
+
     def read(client: Any) -> tuple:
         db = client[f"cl_{uuid.uuid4().hex[:12]}"]
         spec = {"key": {"_id": 1}, "unique": True}
@@ -28,7 +31,7 @@ def test_a_collated_string_id_bounds_the_clustered_scan(rust_mongo: Any, mongod:
     assert read(rust_mongo) == expected
 
 
-@pytest.mark.backlog("RM-916")
+@pytest.mark.backlog_fixed("RM-916")
 def test_a_contested_count_counts_its_winner_once(rust_mongo: Any, mongod: Any) -> None:
     def read(client: Any) -> dict:
         db = client[f"ct_{uuid.uuid4().hex[:12]}"]
@@ -50,7 +53,7 @@ def test_a_contested_count_counts_its_winner_once(rust_mongo: Any, mongod: Any) 
     assert read(rust_mongo) == expected
 
 
-@pytest.mark.backlog("RM-917")
+@pytest.mark.backlog_fixed("RM-917")
 @pytest.mark.parametrize(
     "command",
     [

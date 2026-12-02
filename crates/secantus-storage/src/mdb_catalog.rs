@@ -309,6 +309,17 @@ pub fn read_entry(session: &Session, id: i64) -> Result<Option<Document>> {
     }
 }
 
+/// Every row of the catalog, in RecordId order: the order the collections
+/// were created in, whatever they have been renamed to since.
+pub fn all_entries(session: &Session) -> Result<Vec<Document>> {
+    let cur = session.open_cursor(CATALOG_TABLE, None)?;
+    let mut out = Vec::new();
+    while cur.next()? {
+        out.push(decode_doc(&cur.get_value_u()?)?);
+    }
+    Ok(out)
+}
+
 /// The ident of the catalog row for `ns` (a namespace this server keeps no
 /// placement for, as `local.oplog.rs`), read in `session`'s snapshot.
 pub fn ident_of_ns(session: &Session, ns: &str) -> Result<Option<String>> {
@@ -352,8 +363,9 @@ pub struct CatalogIndex {
     pub multikey_paths: Option<Vec<(String, Vec<u8>)>>,
 }
 
-/// A collection's `_mdb_catalog` value, field for field as mongod 8.2.11
-/// writes it: `{md: {ns, options, indexes}, idxIdent, ident, ns}`.
+/// A collection's `_mdb_catalog` value, `{md: {ns, options, indexes},
+/// idxIdent, ident, ns}`. [`laid_out`] puts its fields in the order mongod's
+/// write of it would.
 pub fn entry_doc(
     ns: &str,
     options: Document,
@@ -395,6 +407,53 @@ pub fn entry_doc(
         "ident": ident,
         "ns": ns,
     }
+}
+
+/// `entry` with its top-level fields where mongod 8.2.11's write of it puts
+/// them, given the row it replaces; `None` when that row says the same, and
+/// there is nothing to write. mongod appends what it sets, then the old
+/// row's other fields in their order:
+/// - a new row is `ident, idxIdent, md, ns`;
+/// - a metadata write (an index, a `collMod`) sets `md` and `idxIdent`; a
+///   new collection with an index has had one;
+/// - a rename sets `ns` and `md`.
+pub fn laid_out(entry: &Document, have: Option<&Document>) -> Result<Option<Document>> {
+    const NEW: [&str; 4] = ["ident", "idxIdent", "md", "ns"];
+    let ordered = |first: &[&str], rest: &[&str]| {
+        let mut out = Document::new();
+        for k in first.iter().chain(rest) {
+            if let Some(v) = entry.get(k).filter(|_| !out.contains_key(k)) {
+                out.insert(*k, v.clone());
+            }
+        }
+        out
+    };
+    // Every finished row has its `uuid`: one without is still being made,
+    // by the `create` this write is part of.
+    let made = |row: &&Document| {
+        row.get_document("md")
+            .and_then(|md| md.get_document("options"))
+            .is_ok_and(|o| o.contains_key("uuid"))
+    };
+    let Some(have) = have.filter(made) else {
+        let indexed = entry
+            .get_document("idxIdent")
+            .is_ok_and(|idx| !idx.is_empty());
+        let set: &[&str] = if indexed { &["md", "idxIdent"] } else { &[] };
+        return Ok(Some(ordered(set, &NEW)));
+    };
+    let old: Vec<&str> = have.keys().map(String::as_str).collect();
+    // Compared as bytes: `Document`'s equality ignores field order, and the
+    // order of an index's spec is part of what is kept (RM-734).
+    if encode_doc(&ordered(&old, &NEW))? == encode_doc(have)? {
+        return Ok(None);
+    }
+    let set = if have.get("ns") == entry.get("ns") {
+        ["md", "idxIdent"]
+    } else {
+        ["ns", "md"]
+    };
+    Ok(Some(ordered(&set, &old)))
 }
 
 /// The per-field multikey path bytes mongod records for an index's key
@@ -456,6 +515,40 @@ mod tests {
         assert_eq!(
             ix.keys().collect::<Vec<_>>(),
             ["spec", "ready", "multikey", "multikeyPaths"]
+        );
+    }
+
+    #[test]
+    fn a_row_is_laid_out_as_mongods_write_of_it() {
+        let row = |ns: &str, indexed: bool, size: i32| {
+            let idx = if indexed {
+                doc! {"a_1": "index-a"}
+            } else {
+                doc! {}
+            };
+            doc! {
+                "md": {"ns": ns, "options": {"uuid": 1, "size": size}},
+                "idxIdent": idx, "ident": "collection-x", "ns": ns,
+            }
+        };
+        let keys = |d: &Document| d.keys().cloned().collect::<Vec<_>>();
+        let put = |e: &Document, have: Option<&Document>| laid_out(e, have).unwrap();
+
+        let new = put(&row("a.c", false, 1), None).unwrap();
+        assert_eq!(keys(&new), ["ident", "idxIdent", "md", "ns"]);
+        // Nothing changed: nothing to write, whatever the row's order.
+        assert_eq!(put(&row("a.c", false, 1), Some(&new)), None);
+        let renamed = put(&row("a.d", false, 1), Some(&new)).unwrap();
+        assert_eq!(keys(&renamed), ["ns", "md", "ident", "idxIdent"]);
+        let changed = put(&row("a.d", false, 2), Some(&renamed)).unwrap();
+        assert_eq!(keys(&changed), ["md", "idxIdent", "ns", "ident"]);
+        let indexed = put(&row("a.c", true, 1), None).unwrap();
+        assert_eq!(keys(&indexed), ["md", "idxIdent", "ident", "ns"]);
+        // A row with no uuid is one its create is still making.
+        let half = doc! {"md": {"options": {}}, "idxIdent": {}, "ident": "x", "ns": "a.c"};
+        assert_eq!(
+            keys(&put(&row("a.c", false, 1), Some(&half)).unwrap()),
+            keys(&new)
         );
     }
 

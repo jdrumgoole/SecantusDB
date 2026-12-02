@@ -36,6 +36,7 @@ MONGO_ONLY = (
     "scripts/gate_rm.py",
     "scripts/fix_many.sh",
     "scripts/fix_one.sh",
+    "scripts/gh_retry.sh",
     "scripts/land_batch.sh",
     "scripts/wait_ci.sh",
     "tests/test_wait_ci.py",

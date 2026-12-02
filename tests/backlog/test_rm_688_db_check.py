@@ -934,7 +934,9 @@ def _waits_for_a_lock(client: Any) -> Any:
 
     def waiting() -> bool:
         rows = _rows(client, allUsers=True, idleConnections=True)
-        found.extend(r for r in rows if r["waitingForLock"])
+        # A row of mongod's can be listed before it has the field (CI,
+        # 2026-12-01): that run is not waiting yet.
+        found.extend(r for r in rows if r.get("waitingForLock"))
         return bool(found)
 
     _wait("not waiting", waiting, 10)

@@ -2,3 +2,4 @@ vendor/
 website/
 .scratch/
 scratchpad/
+crates/secantus-pg-query/libpg_query/

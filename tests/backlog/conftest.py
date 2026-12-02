@@ -31,6 +31,7 @@ import os
 import pathlib
 import platform
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -86,13 +87,33 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         items[:] = keep
 
 
+def _record(rec: dict) -> None:
+    """Add `rec` to the report `tools/backlog.py verify` reads, if it asked."""
+    if path := os.environ.get("SECANTUS_BACKLOG_REPORT"):
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec) + "\n")
+
+
+def pytest_collection_finish(session: pytest.Session) -> None:
+    """What the run is to report on. Every xdist worker collects the same
+    tests, so one of them says so; the controller collects none."""
+    if os.environ.get("PYTEST_XDIST_WORKER", "gw0") == "gw0":
+        _record({"collected": [item.nodeid for item in session.items]})
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_testnodedown(node: Any, error: Any) -> None:
+    """An xdist worker died (`error` is unset when it only finished)."""
+    if error:
+        _record({"lost_worker": f"{node.gateway.id}: {error}"})
+
+
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo) -> Iterator[None]:
     outcome = yield
     report = outcome.get_result()
-    path = os.environ.get("SECANTUS_BACKLOG_REPORT")
     marked = list(item.iter_markers("backlog")) or list(item.iter_markers("backlog_fixed"))
-    if not path or not marked:
+    if not marked:
         return
     # One record per test: the call phase, or a setup phase that failed.
     if report.when == "call" or (report.when == "setup" and not report.passed):
@@ -105,8 +126,7 @@ def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo) -> Itera
             "ids": [a for m in item.iter_markers("backlog") for a in m.args],
             "fixed_ids": [a for m in item.iter_markers("backlog_fixed") for a in m.args],
         }
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec) + "\n")
+        _record(rec)
 
 
 # -------------------------------------------------------------- platform --
@@ -159,6 +179,33 @@ def mongo_answer(fn: Callable[[], Any]) -> tuple:
 
 #: A `delinquentAcquisitionIntervalMillis` no ticket is held past (a day).
 NO_DELINQUENCY_MILLIS = 86_400_000
+
+
+def stop_process(pid: int) -> None:
+    """SIGSTOP `pid`, and on Linux wait until each of its threads is stopped:
+    `kill` returns before they are, and a listener still running accepts a
+    client before it leaves. Linux mongod 8.2.11 discarded 592 of 600 such
+    clients without the wait and 600 of 600 with it (2026-11-30). A
+    rate limiter's bucket refills from that early accept: accepted before the
+    stop and followed by a stall of a second, RM-008's comparison admitted
+    two connections at once, on mongod and on this server (2026-12-01)."""
+    os.kill(pid, signal.SIGSTOP)
+    if not sys.platform.startswith("linux"):
+        return
+
+    def running() -> list:
+        out = []
+        for stat in pathlib.Path(f"/proc/{pid}/task").glob("*/stat"):
+            # The state follows the parenthesised thread name.
+            state = stat.read_text().rpartition(") ")[2][0]
+            if state != "T":
+                out.append((stat.parent.name, state))
+        return out
+
+    deadline = time.monotonic() + 10
+    while left := running():
+        assert time.monotonic() < deadline, f"threads not stopped: {left}"
+        time.sleep(0.001)
 
 
 def drain_output(proc: subprocess.Popen) -> None:

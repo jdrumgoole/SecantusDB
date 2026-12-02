@@ -16,6 +16,8 @@ pub(crate) enum Kind {
         multi: bool,
         upsert: bool,
         returns: bool,
+        /// findAndModify's `new`.
+        new: bool,
     },
     Delete {
         multi: bool,
@@ -78,6 +80,10 @@ impl Shape {
         let mut options = Document::new();
         if let Some(c) = inner.get("collation") {
             options.insert("collation", c.clone());
+        }
+        // What an `$expr` in the filter reads, in a trial (RM-937).
+        if let Some(vars) = inner.get("let") {
+            options.insert("let", vars.clone());
         }
         Shape {
             coll: coll.to_string(),
@@ -179,6 +185,33 @@ pub(crate) fn find(coll: &str, inner: &Document) -> Result<Shape, CommandError> 
     Ok(s)
 }
 
+/// The hint mongod's planner in effect runs a tailable read of a capped
+/// collection under, given its own `hint`: "the only solution is a collscan"
+/// (`QueryPlanner::plan`), made before a hint, `min` or `max` is looked at.
+/// Only a `$natural` hint is heeded, for the scan's direction (measured
+/// 8.2.11, RM-950).
+pub(crate) fn tailable_hint(hint: Option<&Bson>) -> Bson {
+    let backward = matches!(hint, Some(Bson::Document(h))
+        if h.get("$natural").and_then(as_i64) == Some(-1));
+    Bson::Document(doc! { "$natural": if backward { -1 } else { 1 } })
+}
+
+impl Shape {
+    /// Plan a tailable read of a capped collection as mongod does
+    /// ([`tailable_hint`]); any other read is left as it is.
+    pub(crate) fn plan_tailable(
+        &mut self,
+        storage: &dyn crate::storage::Storage,
+        db: &str,
+    ) -> Result<(), crate::storage::StorageError> {
+        if self.tailable && storage.collection_is_capped(db, &self.coll)? {
+            self.hint = Some(tailable_hint(self.hint.as_ref()));
+            self.min_max = None;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn count(coll: &str, inner: &Document) -> Result<Shape, CommandError> {
     let mut s = Shape::new(coll, Kind::Count, inner);
     s.filter = doc_arg(inner, "query", "count.query")?;
@@ -244,6 +277,7 @@ pub(crate) fn update(coll: &str, inner: &Document) -> Result<Shape, CommandError
         multi: flag(st, "multi"),
         upsert: flag(st, "upsert"),
         returns: false,
+        new: false,
     };
     check_update(u)?;
     let mut s = Shape::new(coll, kind, st);
@@ -311,6 +345,7 @@ pub(crate) fn find_and_modify(coll: &str, inner: &Document) -> Result<Shape, Com
                 multi: false,
                 upsert: flag(inner, "upsert"),
                 returns: true,
+                new: flag(inner, "new"),
             }
         }
     };
@@ -354,9 +389,13 @@ fn keeps_count(stage: &Document) -> bool {
 /// Whether the query can take every stage in `ahead`, so a `$skip` or
 /// `$limit` pulled up behind them reaches it: its own paging, the
 /// `$match` / `$sort` it takes before any paging, and the stages that keep
-/// the count. A `$match` after a `$limit`, or an `$unwind`, ends it.
+/// the count. A `$match` after a `$limit`, or an `$unwind`, ends it, and so
+/// does a `$match` or `$sort` that stays behind a stage that keeps the
+/// count (measured 8.2.11, 2026-12-01: `[{$project: {b: 0}}, {$match: {b:
+/// null}}, {$project: {d: 0}}, {$limit: 2}]` lists the `$limit` last).
 fn query_ahead(ahead: &[Bson]) -> bool {
     let mut paged = false;
+    let mut reshaped = false;
     ahead.iter().all(|s| {
         let Some(d) = s.as_document() else {
             return false;
@@ -369,8 +408,9 @@ fn query_ahead(ahead: &[Bson]) -> bool {
             || d.contains_key("$sort")
             || d.contains_key(WINDOW_SORT)
         {
-            !paged
+            !paged && !reshaped
         } else {
+            reshaped = true;
             keeps_count(d)
         }
     })
@@ -457,9 +497,10 @@ pub(crate) fn absorb(shape: &mut Shape, pipeline: &[Document]) {
                 limit = Some(limit.map_or(n, |l| l.min(n)));
             }
             // A projection, as mongod prints it, ends what the query takes:
-            // the stages after it stay in the pipeline. One that computes or
-            // reaches into a document is left to the pipeline behind a sort
-            // (measured 8.2.11).
+            // the stages after it stay in the pipeline. One that computes a
+            // field is left to the pipeline when the query sorts, skips or
+            // limits; one that only reaches into a document is taken
+            // (measured 8.2.11, RM-920).
             ("$project" | "$unset", _) => {
                 let listed = listed_stage(stage, "");
                 let Some(p) = listed
@@ -481,10 +522,11 @@ pub(crate) fn absorb(shape: &mut Shape, pipeline: &[Document]) {
                 {
                     break;
                 }
-                let general = !exclusion
-                    && p.iter()
-                        .any(|(k, v)| k.contains('.') || !matches!(v, Bson::Boolean(_)));
-                if general && shape.sort.is_some() {
+                let computed = !exclusion
+                    && stage
+                        .get_document("$project")
+                        .is_ok_and(secantus_core::sbe::computes);
+                if computed && (shape.sort.is_some() || paged) {
                     break;
                 }
                 shape.projection = Some(p.clone());
@@ -562,7 +604,22 @@ pub(super) fn constified(v: &Bson) -> Bson {
         Bson::Document(d) => {
             Bson::Document(d.iter().map(|(k, x)| (k.clone(), constified(x))).collect())
         }
+        // An array of constants is one constant; any other prints each of
+        // its expressions (measured 8.2.11, 2026-12-01).
+        Bson::Array(items) if !items.iter().all(is_constant) => {
+            Bson::Array(items.iter().map(constified).collect())
+        }
         other => Bson::Document(doc! { "$const": other.clone() }),
+    }
+}
+
+/// Whether an array's item is a value rather than an expression.
+fn is_constant(v: &Bson) -> bool {
+    match v {
+        Bson::String(s) => !s.starts_with('$'),
+        Bson::Document(d) => !d.keys().any(|k| k.starts_with('$')) && d.values().all(is_constant),
+        Bson::Array(items) => items.iter().all(is_constant),
+        _ => true,
     }
 }
 
@@ -1021,15 +1078,15 @@ pub(crate) fn listed_stage(stage: &Document, db: &str) -> Vec<Document> {
                     .collect(),
                 _ => return one(stage.clone()),
             };
-            let mut out = Document::new();
-            for n in names {
-                out.insert(n, false);
+            // The exclusion it is parsed into.
+            let spec: Document = names
+                .into_iter()
+                .map(|n| (n, Bson::Boolean(false)))
+                .collect();
+            match listed_projection(&spec) {
+                Some(p) => one(doc! { "$project": p }),
+                None => one(stage.clone()),
             }
-            let mut out = nested_fields(&out, &Bson::clone);
-            if !out.contains_key("_id") {
-                out.insert("_id", true);
-            }
-            one(doc! { "$project": out })
         }
         // A collection-less source, as the stages mongod turns it into.
         ("$documents", docs) => vec![
@@ -1136,7 +1193,7 @@ pub(crate) fn listed_stage(stage: &Document, db: &str) -> Vec<Document> {
         }
         // mongod's order, with the `let` a pipeline always has and the
         // `$cmd.aggregate` a `$lookup` without `from` reads (RM-413, 8.2.11).
-        ("$lookup", Bson::Document(spec)) if spec.contains_key("pipeline") => {
+        ("$lookup", Bson::Document(spec)) => {
             let mut out = Document::new();
             let from = spec
                 .get("from")
@@ -1148,11 +1205,13 @@ pub(crate) fn listed_stage(stage: &Document, db: &str) -> Vec<Document> {
                     out.insert(k, v.clone());
                 }
             }
-            let lets = spec
-                .get("let")
-                .cloned()
-                .unwrap_or_else(|| Document::new().into());
-            out.insert("let", lets);
+            if spec.contains_key("pipeline") {
+                let lets = spec
+                    .get("let")
+                    .cloned()
+                    .unwrap_or_else(|| Document::new().into());
+                out.insert("let", lets);
+            }
             for (k, v) in spec {
                 if !out.contains_key(k) {
                     out.insert(k.clone(), v.clone());
@@ -1205,6 +1264,36 @@ fn nested_fields(fields: &Document, value: &dyn Fn(&Bson) -> Bson) -> Document {
     out
 }
 
+/// An exclusion's fields as mongod prints them at each level: those it
+/// drops, then those it reaches into (measured 8.2.11, 2026-12-01).
+fn fields_before_paths(spec: Document) -> Document {
+    let (paths, fields): (Vec<_>, Vec<_>) = spec
+        .into_iter()
+        .partition(|(_, v)| matches!(v, Bson::Document(_)));
+    let paths = paths.into_iter().map(|(k, v)| match v {
+        Bson::Document(d) => (k, Bson::Document(fields_before_paths(d))),
+        other => (k, other),
+    });
+    fields.into_iter().chain(paths).collect()
+}
+
+/// An inclusion's fields as mongod prints them at each level: those it
+/// keeps, then those it computes or reaches into, as written (measured
+/// 8.2.11, 2026-12-01).
+fn flags_first(spec: Document) -> Document {
+    if spec.keys().any(|k| k.starts_with('$')) {
+        return spec;
+    }
+    let (flags, others): (Vec<_>, Vec<_>) = spec
+        .into_iter()
+        .partition(|(_, v)| matches!(v, Bson::Boolean(_)));
+    let others = others.into_iter().map(|(k, v)| match v {
+        Bson::Document(d) => (k, Bson::Document(flags_first(d))),
+        other => (k, other),
+    });
+    flags.into_iter().chain(others).collect()
+}
+
 /// A `$project` as mongod prints it back: an inclusion leads with `_id:
 /// true` (or ends with `_id: false`), plain fields before nested ones and
 /// expressions; an exclusion lists its fields, then `_id: true` (or leads
@@ -1218,7 +1307,6 @@ fn listed_projection(spec: &Document) -> Option<Document> {
     };
     let id = spec.get("_id");
     let id_on = id.map(on);
-    let rest: Vec<(&String, &Bson)> = spec.iter().filter(|(k, _)| *k != "_id").collect();
     // A nested exclusion (`{d: {e: 0}}`) is one of its path's.
     fn dropped(v: &Bson) -> Option<Bson> {
         match v {
@@ -1233,6 +1321,12 @@ fn listed_projection(spec: &Document) -> Option<Document> {
             _ => None,
         }
     }
+    // `{_id: {x: 0}}` drops a path as `{"_id.x": 0}` does.
+    let id_path = id.is_some_and(|v| v.as_document().is_some() && dropped(v).is_some());
+    let rest: Vec<(&String, &Bson)> = spec
+        .iter()
+        .filter(|(k, _)| *k != "_id" || id_path)
+        .collect();
     let exclusion = !rest.is_empty() && rest.iter().all(|(_, v)| dropped(v).is_some());
     let nested = |plain: &[(&String, &Bson)], value: &dyn Fn(&Bson) -> Bson| {
         let d: Document = plain
@@ -1246,10 +1340,10 @@ fn listed_projection(spec: &Document) -> Option<Document> {
         if id_on == Some(Some(false)) {
             out.insert("_id", false);
         }
-        out.extend(nested(&rest, &|v| {
+        out.extend(fields_before_paths(nested(&rest, &|v| {
             dropped(v).unwrap_or(Bson::Boolean(false))
-        }));
-        if id_on != Some(Some(false)) {
+        })));
+        if !out.contains_key("_id") {
             out.insert("_id", true);
         }
         return Some(out);
@@ -1280,7 +1374,9 @@ fn listed_projection(spec: &Document) -> Option<Document> {
                 Bson::Document(listed_projection(d).map_or_else(
                     || d.clone(),
                     |mut p| {
-                        p.remove("_id");
+                        if !d.contains_key("_id") {
+                            p.remove("_id");
+                        }
                         p
                     },
                 ))
@@ -1294,7 +1390,7 @@ fn listed_projection(spec: &Document) -> Option<Document> {
         out.insert("_id", true);
     }
     out.extend(nested(&plain, &value));
-    out.extend(nested(&others, &value));
+    out.extend(flags_first(nested(&others, &value)));
     if !keep_id {
         out.insert("_id", false);
     }

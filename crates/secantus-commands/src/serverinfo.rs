@@ -485,13 +485,17 @@ pub fn fsync_unlock(_doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
     }
 }
 
-/// `connectionStatus`: who this connection has authenticated as. The
-/// privileges are listed only when asked for, and `uuid` names the
-/// connection for as long as it lasts.
+/// `connectionStatus`: who this connection has authenticated as, every role
+/// its users hold or inherit, by database and then name, and, only when
+/// asked for, what those roles allow, one entry for each resource. `--auth`
+/// makes no difference to any of it, and a client that has not logged in may
+/// ask. mongod 8.2.11 lists the privileges in a hash order that changes from
+/// run to run; here they are in the order the roles give them. `uuid` names
+/// the connection for as long as it lasts.
 pub fn connection_status(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let privileges = flag(doc, "connectionStatus", "showPrivileges")?;
+    let authz = crate::rbac::effective(ctx)?;
     let mut users = Vec::new();
-    let mut roles = Vec::new();
     let mut uuid = [0_u8; 16];
     if let Some(auth) = ctx.conn_auth.as_ref().and_then(|a| a.lock().ok()) {
         for (db, user) in &auth.authenticated {
@@ -499,19 +503,19 @@ pub fn connection_status(doc: &Document, ctx: &mut CommandContext) -> HandlerRes
                 doc! {"user": user.clone(), "db": db.clone()},
             ));
         }
-        for (role, db) in &auth.effective_roles {
-            roles.push(Bson::Document(
-                doc! {"role": role.clone(), "db": db.clone()},
-            ));
-        }
         uuid = auth.client_uuid;
     }
+    let roles: Vec<Bson> = authz
+        .all_roles
+        .iter()
+        .map(|(db, role)| Bson::Document(doc! {"role": role.as_str(), "db": db.as_str()}))
+        .collect();
     let mut info = doc! {
         "authenticatedUsers": users,
         "authenticatedUserRoles": roles,
     };
     if privileges {
-        info.insert("authenticatedUserPrivileges", Vec::<Bson>::new());
+        info.insert("authenticatedUserPrivileges", authz.privileges.to_bson());
     }
     Ok(doc! {
         "authInfo": info,
@@ -645,9 +649,10 @@ pub fn get_log(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         ctx.logs.as_ref().map_or(0, |l| l.total_written())
     };
     let from = selected.len().saturating_sub(crate::logbuf::GET_LOG_LINES);
+    // Each line keeps the newline that ends it (8.2.11, 2026-11-30).
     let formatted: Vec<Bson> = selected[from..]
         .iter()
-        .map(|e| Bson::String(e.render()))
+        .map(|e| Bson::String(e.render() + "\n"))
         .collect();
     Ok(doc! {
         "totalLinesWritten": i32::try_from(total).unwrap_or(i32::MAX),
@@ -875,6 +880,7 @@ fn listed(test_commands: bool) -> Vec<(&'static str, bool, Bson)> {
             Bson::Int32(104_857_600),
         ),
         // What ends a batch of a batched delete (RM-896).
+        ("batchUserMultiDeletes", true, Bson::Boolean(true)),
         ("batchedDeletesTargetBatchDocs", true, Bson::Int64(10)),
         ("batchedDeletesTargetBatchTimeMS", true, Bson::Int64(5)),
         (

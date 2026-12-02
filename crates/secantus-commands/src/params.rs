@@ -352,6 +352,8 @@ const SETTABLE: &[(&str, ParamKind)] = &[
     // What ends a batch of a batched delete, 0 for no limit, read by each
     // delete as it starts (RM-896; bounds measured on 8.2.11, 2026-11-30).
     (BATCH_TIME_MS, ParamKind::Int64AtLeast(0)),
+    // Off, a deleteMany deletes and logs each document alone (RM-914).
+    (BATCH_USER_DELETES, ParamKind::Bool),
     (BATCH_DOCS, ParamKind::Int64AtLeast(0)),
     (
         STAGED_DOC_BYTES,
@@ -359,7 +361,7 @@ const SETTABLE: &[(&str, ParamKind)] = &[
     ),
     // How long a plan executor runs between yields, each its interrupt
     // check (`secantus_core::deadline::check`, RM-360).
-    ("internalQueryExecYieldPeriodMS", ParamKind::Int32AtLeast(0)),
+    (YIELD_PERIOD_MS, ParamKind::Int32AtLeast(0)),
     // An index build's sorters keep at most this much in memory before
     // spilling to `<dbpath>/_tmp` (RM-187), read by every build.
     (
@@ -373,6 +375,7 @@ const SETTABLE: &[(&str, ParamKind)] = &[
 ];
 
 /// The batched delete's targets (`storage::BatchedDeleteTargets`).
+const BATCH_USER_DELETES: &str = "batchUserMultiDeletes";
 const BATCH_TIME_MS: &str = "batchedDeletesTargetBatchTimeMS";
 const BATCH_DOCS: &str = "batchedDeletesTargetBatchDocs";
 const STAGED_DOC_BYTES: &str = "batchedDeletesTargetStagedDocBytes";
@@ -427,6 +430,8 @@ pub struct ServerParams {
     /// The TCP listener's backlog depth when its last accept started
     /// (`crate::accepted::backlog_depth`, RM-690).
     backlog_depth: std::sync::atomic::AtomicI32,
+    /// The Unix socket's path, while the server listens on one.
+    unix_socket: std::sync::OnceLock<String>,
     /// mongod's ingress admission control, which every command passes
     /// through (RM-355).
     ingress_admission: crate::admission::ingress::IngressAdmissionController,
@@ -533,6 +538,9 @@ impl ServerParams {
             }
             _ => value,
         };
+        if let (YIELD_PERIOD_MS, Bson::Int32(ms)) = (name, &value) {
+            secantus_core::deadline::set_yield_period_ms(i64::from(*ms));
+        }
         self.set(name, value);
     }
 
@@ -555,6 +563,7 @@ impl ServerParams {
             batch_time_ms: self.number(BATCH_TIME_MS, default.batch_time_ms),
             batch_docs: self.number(BATCH_DOCS, default.batch_docs),
             staged_doc_bytes: self.number(STAGED_DOC_BYTES, default.staged_doc_bytes),
+            user_multi_deletes: self.flag(BATCH_USER_DELETES, default.user_multi_deletes),
         }
     }
 
@@ -603,6 +612,19 @@ impl ServerParams {
     pub fn set_backlog_depth(&self, depth: i32) {
         self.backlog_depth
             .store(depth, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Name the Unix socket the server listens on, once, as it starts.
+    pub fn set_unix_socket(&self, path: String) {
+        // One server has one socket: a second name would be a bug, and
+        // the first, the one listened on, stays.
+        let first = self.unix_socket.set(path).is_ok();
+        debug_assert!(first, "the Unix socket is named once");
+    }
+
+    /// The Unix socket's path (FTDC lists it before the TCP listener).
+    pub fn unix_socket(&self) -> Option<&str> {
+        self.unix_socket.get().map(String::as_str)
     }
 
     /// The depth last measured (FTDC's `listenerSocketBacklogQueueDepths`).
@@ -749,11 +771,48 @@ impl ServerParams {
 const SBE_GROUP_BUDGET: &str =
     "internalQuerySlotBasedExecutionHashAggApproxMemoryUseInBytesBeforeSpill";
 
+/// How long a plan executor runs between yields, also set at startup.
+const YIELD_PERIOD_MS: &str = "internalQueryExecYieldPeriodMS";
+
+/// A whole number given to `--setParameter`, as mongod's `NumberParser`
+/// reads one with no base named: `0x` is hexadecimal and a leading `0`
+/// octal, after one optional sign. It refuses in mongod 8.2.11's order
+/// (measured 2026-12-01): no digits, more than 64 bits, anything left
+/// over, and only then more than the parameter's own type holds.
+pub(crate) fn startup_integer<T: TryFrom<i64>>(raw: &str) -> Result<T, &'static str> {
+    let unsigned = raw.strip_prefix(['-', '+']).unwrap_or(raw);
+    if unsigned.is_empty() {
+        return Err("No digits");
+    }
+    let (digits, base) = match unsigned
+        .strip_prefix("0x")
+        .or_else(|| unsigned.strip_prefix("0X"))
+    {
+        Some(hex) => (hex, 16),
+        None if unsigned.starts_with('0') => (unsigned, 8),
+        None => (unsigned, 10),
+    };
+    let end = digits
+        .find(|c: char| !c.is_digit(base))
+        .unwrap_or(digits.len());
+    if end == 0 {
+        return Err("Did not consume whole string.");
+    }
+    let sign = if raw.starts_with('-') { "-" } else { "" };
+    let n =
+        i64::from_str_radix(&format!("{sign}{}", &digits[..end]), base).map_err(|_| "Overflow")?;
+    if end != digits.len() {
+        return Err("Did not consume whole string.");
+    }
+    T::try_from(n).map_err(|_| "Overflow")
+}
+
 /// The parameters `--setParameter name=value` sets when the server starts,
 /// and whether each is a boolean (else a whole number): the logical session
 /// cache's, which mongod takes only at startup.
 const STARTUP: &[(&str, bool)] = &[
     (crate::accepted::PARAMETER, true),
+    (BATCH_USER_DELETES, true),
     ("TransactionRecordMinimumLifetimeMinutes", false),
     ("disableLogicalSessionCacheRefresh", true),
     ("localLogicalSessionTimeoutMinutes", false),
@@ -762,8 +821,8 @@ const STARTUP: &[(&str, bool)] = &[
 
 /// Parse one `--setParameter name=value`, refusing as mongod 8.2.11 refuses
 /// at startup (measured 2026-10-27): a name it does not know is `Unknown
-/// --setParameter 'name'`, a number with more than digits `Did not consume
-/// whole string.`, a boolean other than `true`/`false`/`1`/`0` `Value is
+/// --setParameter 'name'`, a whole number as [`startup_integer`] does, a
+/// boolean other than `true`/`false`/`1`/`0` `Value is
 /// not a valid boolean`. A parameter mongod knows that this server does not
 /// take at startup is refused by name.
 ///
@@ -791,20 +850,12 @@ pub fn parse_startup_parameter(
     }
     if name == "timeseriesIdleBucketExpiryMemoryUsageThreshold" {
         // A long, any sign (mongod 8.2.11, 2026-11-27).
-        let digits = value.strip_prefix(['-', '+']).unwrap_or(value);
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(bad("Did not consume whole string."));
-        }
-        let n: i64 = value.parse().map_err(|_| bad("Overflow"))?;
+        let n: i64 = startup_integer(value).map_err(bad)?;
         return Ok((name.to_string(), Bson::Int64(n)));
     }
     if name == "timeseriesIdleBucketExpiryMaxCountPerAttempt" {
         // An int of at least 2, settable only at startup.
-        let digits = value.strip_prefix(['-', '+']).unwrap_or(value);
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(bad("Did not consume whole string."));
-        }
-        let n: i32 = value.parse().map_err(|_| bad("Overflow"))?;
+        let n: i32 = startup_integer(value).map_err(bad)?;
         if n < 2 {
             return Err(bad(&format!(
                 "Invalid value for parameter {name}: {n} is not greater than or equal to 2"
@@ -813,14 +864,8 @@ pub fn parse_startup_parameter(
         return Ok((name.to_string(), Bson::Int32(n)));
     }
     if name == SBE_GROUP_BUDGET {
-        // A long above 0 (mongod 8.2.11, 2026-11-18): `Did not consume
-        // whole string.` for anything but digits, then `N is not greater
-        // than 0`.
-        let digits = value.strip_prefix(['-', '+']).unwrap_or(value);
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(bad("Did not consume whole string."));
-        }
-        let n: i64 = value.parse().map_err(|_| bad("Value is out of range"))?;
+        // A long above 0 (mongod 8.2.11, 2026-11-18).
+        let n: i64 = startup_integer(value).map_err(bad)?;
         if n <= 0 {
             return Err(bad(&format!(
                 "Invalid value for parameter {name}: {n} is not greater than 0"
@@ -828,19 +873,16 @@ pub fn parse_startup_parameter(
         }
         return Ok((name.to_string(), Bson::Int64(n)));
     }
-    if name == crate::ftdc::PERIOD_PARAMETER || name == crate::ftdc_file::CAPTURE_FREQUENCY {
-        // An int of at least its runtime minimum (mongod 8.2.11, 2026-11-30).
+    if name == crate::ftdc::PERIOD_PARAMETER
+        || name == crate::ftdc_file::CAPTURE_FREQUENCY
+        || name == YIELD_PERIOD_MS
+    {
+        // An int of at least its runtime minimum (mongod 8.2.11, 2026-11-30;
+        // the yield period 2026-12-01).
         let Some(ParamKind::Int32AtLeast(min)) = kind_of(name) else {
-            unreachable!("both are Int32AtLeast in SETTABLE");
+            unreachable!("each is Int32AtLeast in SETTABLE");
         };
-        if value.is_empty() {
-            return Err(bad("No digits"));
-        }
-        let digits = value.strip_prefix(['-', '+']).unwrap_or(value);
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(bad("Did not consume whole string."));
-        }
-        let n: i32 = value.parse().map_err(|_| bad("Overflow"))?;
+        let n: i32 = startup_integer(value).map_err(bad)?;
         if n < min {
             return Err(bad(&format!(
                 "Invalid value for parameter {name}: {n} is not greater than or equal to {min}"
@@ -850,14 +892,7 @@ pub fn parse_startup_parameter(
     }
     if let BATCH_TIME_MS | BATCH_DOCS | STAGED_DOC_BYTES = name {
         // A long within its runtime bounds (mongod 8.2.11, 2026-11-30).
-        if value.is_empty() {
-            return Err(bad("No digits"));
-        }
-        let digits = value.strip_prefix(['-', '+']).unwrap_or(value);
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(bad("Did not consume whole string."));
-        }
-        let n: i64 = value.parse().map_err(|_| bad("Overflow"))?;
+        let n: i64 = startup_integer(value).map_err(bad)?;
         let kind = kind_of(name).expect("each is in SETTABLE");
         return coerce(kind, &Bson::Int64(n))
             .map(|v| (name.to_string(), v))
@@ -878,14 +913,7 @@ pub fn parse_startup_parameter(
             _ => return Err(bad("Value is not a valid boolean")),
         }
     } else {
-        let digits = value.strip_prefix(['-', '+']).unwrap_or(value);
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(bad("Did not consume whole string."));
-        }
-        match value.parse::<i32>() {
-            Ok(n) => Bson::Int32(n),
-            Err(_) => return Err(bad("Value is out of range")),
-        }
+        Bson::Int32(startup_integer(value).map_err(bad)?)
     };
     Ok((name.to_string(), parsed))
 }
@@ -974,12 +1002,7 @@ fn coerce(kind: ParamKind, value: &Bson) -> Option<Bson> {
             _ => None,
         },
         // Accepts every BSON type; only these four are falsey.
-        ParamKind::Bool => Some(Bson::Boolean(
-            !matches!(
-                value,
-                Bson::Boolean(false) | Bson::Null | Bson::Int32(0) | Bson::Int64(0)
-            ) && *value != Bson::Double(0.0),
-        )),
+        ParamKind::Bool => Some(Bson::Boolean(crate::util::true_value(value))),
     }
 }
 
@@ -1329,7 +1352,7 @@ pub fn set_parameter(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
                         transactions.set_lifetime_seconds(f64::from(*secs));
                     }
                 }
-                ("internalQueryExecYieldPeriodMS", Bson::Int32(ms)) => {
+                (YIELD_PERIOD_MS, Bson::Int32(ms)) => {
                     secantus_core::deadline::set_yield_period_ms(i64::from(*ms));
                 }
                 ("internalQueryStatsRateLimit", Bson::Int32(n)) => {
@@ -1357,8 +1380,10 @@ pub fn set_parameter(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
             }
             if let Some(s) = store.as_ref() {
                 s.set(name, coerced.clone());
-                if let (BATCH_TIME_MS | BATCH_DOCS | STAGED_DOC_BYTES, Ok(storage)) =
-                    (name.as_str(), ctx.storage())
+                if let (
+                    BATCH_USER_DELETES | BATCH_TIME_MS | BATCH_DOCS | STAGED_DOC_BYTES,
+                    Ok(storage),
+                ) = (name.as_str(), ctx.storage())
                 {
                     storage.set_batched_delete_targets(s.batched_delete_targets());
                 }
@@ -2087,6 +2112,49 @@ mod tests {
         assert!(settable(threshold));
     }
 
+    /// mongod 8.2.11's `--setParameter` whole numbers (measured
+    /// 2026-12-01, RM-844): the base is inferred, and a 64-bit overflow is
+    /// reported before what is left over, an int's after it.
+    #[test]
+    fn a_startup_integer_is_read_as_mongods_number_parser_reads_it() {
+        const REST: &str = "Did not consume whole string.";
+        for (raw, want) in [
+            ("86400000", Ok(86_400_000)),
+            ("-0", Ok(0)),
+            ("+5", Ok(5)),
+            ("00", Ok(0)),
+            ("010", Ok(8)),
+            ("-010", Ok(-8)),
+            ("0x10", Ok(16)),
+            ("+0x10", Ok(16)),
+            ("0X1f", Ok(31)),
+            ("2147483647", Ok(i32::MAX)),
+            ("", Err("No digits")),
+            ("-", Err("No digits")),
+            ("+", Err("No digits")),
+            ("0x", Err(REST)),
+            ("0x-5", Err(REST)),
+            ("08", Err(REST)),
+            ("+-5", Err(REST)),
+            ("--5", Err(REST)),
+            ("abc", Err(REST)),
+            ("1.5", Err(REST)),
+            (" 5", Err(REST)),
+            ("5 ", Err(REST)),
+            ("99999999999x", Err(REST)),
+            ("99999999999999999999x", Err("Overflow")),
+            ("2147483648", Err("Overflow")),
+            ("-99999999999", Err("Overflow")),
+        ] {
+            assert_eq!(startup_integer::<i32>(raw), want, "{raw:?}");
+        }
+        assert_eq!(startup_integer("9223372036854775807"), Ok(i64::MAX));
+        assert_eq!(
+            startup_integer::<i64>("-9223372036854775809"),
+            Err("Overflow")
+        );
+    }
+
     #[test]
     fn startup_parameters_parse_and_refuse_as_mongod_does() {
         assert_eq!(
@@ -2176,6 +2244,18 @@ mod tests {
         params.set_startup(BATCH_DOCS, Bson::Int64(3));
         let targets = params.batched_delete_targets();
         assert_eq!((targets.batch_docs, targets.batch_time_ms), (3, 5));
+        assert!(targets.user_multi_deletes);
+        // RM-914, measured on mongod 8.2.11 (2026-12-01).
+        assert_eq!(
+            parse("batchUserMultiDeletes=2"),
+            Err(
+                "Bad value for parameter \"batchUserMultiDeletes\": Value is not a valid boolean"
+                    .to_string()
+            )
+        );
+        let (name, value) = parse("batchUserMultiDeletes=false").unwrap();
+        params.set_startup(&name, value);
+        assert!(!params.batched_delete_targets().user_multi_deletes);
     }
 
     #[test]

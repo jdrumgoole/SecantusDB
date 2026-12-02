@@ -266,15 +266,32 @@ fn plan_info_with(
                 request.get("hint"),
                 collation.as_ref(),
             );
-            Some(if pushed.is_some() { "sbe" } else { "classic" })
+            let sbe = super::time_series_in_sbe(storage, db, &s.coll, &hoisted, pushed.is_some());
+            Some(if sbe { "sbe" } else { "classic" })
         }
         _ => None,
     };
-    if !storage.collection_exists(db, &s.coll).unwrap_or(false) {
+    if !crate::stats_admin::has_stats(storage, db, &s.coll) {
         out.summary = Some("EOF".to_string());
         return out;
     }
-    let Some(mut node) = planned(storage, db, &s) else {
+    let buckets = storage
+        .get_collection_options(db, &s.coll)
+        .ok()
+        .and_then(|options| Layout::of(&options));
+    // A time-series collection's planner sees only a sort of its buckets:
+    // any other runs on what was unpacked, whatever index its fields have
+    // (RM-938). The cache key's hashes are still the whole shape's.
+    let mut read = s.clone();
+    if let (Some(layout), Some(sort)) = (&buckets, &s.sort) {
+        if !super::ts_engine::sorts_buckets(sort, &s.filter, layout.meta.as_deref()) {
+            read.sort = None;
+        }
+    }
+    if read.plan_tailable(storage, db).is_err() {
+        return out;
+    }
+    let Some(mut node) = planned(storage, db, &read) else {
         return out;
     };
     let collation = crate::util::effective_collation(storage, db, &s.coll, &s.options)
@@ -288,10 +305,6 @@ fn plan_info_with(
             node = scan;
         }
     }
-    let buckets = storage
-        .get_collection_options(db, &s.coll)
-        .ok()
-        .and_then(|options| Layout::of(&options));
     let mut leaves_of = Vec::new();
     leaves(&node.to_doc(None), buckets.as_ref(), &mut leaves_of);
     // mongod clusters a time-series collection's buckets by `_id`, whose
@@ -404,9 +417,11 @@ fn planned(storage: &dyn crate::storage::Storage, db: &str, s: &Shape) -> Option
         show_record_id: s.show_record_id,
         batch_size: s.batch_size.is_some(),
         keys_only: false,
+        no_fields: false,
         wanted: None,
         sbe: false,
         implies: &implies,
+        oplog: plan::OplogRead::of(db, &s.coll, s.tailable),
         trial: None,
     };
     Some(match &s.kind {
@@ -451,6 +466,7 @@ pub(crate) fn find_examined_marks(
         .ok()?;
     let docs = crate::util::decode_docs(raw).ok()?;
     let env = super::exec::Env {
+        failed: None,
         vars: None,
         docs: &docs,
         collation: collation.as_ref(),
@@ -459,6 +475,7 @@ pub(crate) fn find_examined_marks(
         multi: true,
         upsert: false,
         returns: false,
+        upsert_returns: false,
         known: None,
         query: Some(&s.filter),
         clustered: false,

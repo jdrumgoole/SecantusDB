@@ -57,6 +57,28 @@ use crate::argtypes;
 use crate::util::{as_i64, bool_field, coll_arg, command_error, doc_field, write_error};
 use crate::{CommandContext, CommandError, HandlerResult, StorageError};
 
+/// `$read`'s result, unless it failed as its plan was chosen or run: that is
+/// the statement's write error, and nothing is written (RM-937). The write's
+/// own read may not fail in its turn: it runs an `$expr` after the filter's
+/// other clauses, and so on fewer documents than the plan does. Used in the
+/// loop over a command's statements.
+macro_rules! unless_read_fails {
+    ($read:expr, $index:expr, $command:expr, $errors:expr, $ordered:expr $(,)?) => {
+        match $read {
+            Err(
+                e @ (StorageError::Planner { .. } | StorageError::WriteError { exec: true, .. }),
+            ) => {
+                $errors.push(Bson::Document(write_error($index, e, $command)));
+                if $ordered {
+                    break;
+                }
+                continue;
+            }
+            other => other,
+        }
+    };
+}
+
 /// The lock rounds mongod's `insertBatchAndHandleErrors` takes after a
 /// batch of several documents failed as one: it inserts them again a
 /// document at a time, in a round that holds its locks while documents
@@ -810,6 +832,50 @@ fn insert_raw_path(
     insert_reply(inserted, errors, pre_errors, &survivor_to_orig, ordered)
 }
 
+/// [`text_query_problem`] for a `find` or a `distinct`, which mongod parses
+/// against the namespace it names, before it resolves a view or a
+/// time-series collection: neither is a collection there, so each is named
+/// as missing (measured 8.2.11, 2026-12-01).
+pub(crate) fn parsed_text_problem(
+    storage: &dyn crate::Storage,
+    db: &str,
+    coll: &str,
+    filter: &Document,
+) -> Option<(i32, String)> {
+    let resolved = storage
+        .get_collection_options(db, coll)
+        .is_ok_and(|o| o.contains_key("viewOn") || o.contains_key("timeseries"));
+    if resolved && crate::aggregate::filter_has_text(filter) {
+        return Some((
+            27,
+            format!("text index required for $text query (no such collection '{db}.{coll}')"),
+        ));
+    }
+    text_query_problem(storage, db, coll, filter)
+}
+
+/// [`text_query_problem`] for a `count`: of a view or a time-series
+/// collection it is the aggregation's, and of a collection that does not
+/// exist it is none (the count is 0).
+pub(crate) fn count_text_problem(
+    storage: &dyn crate::Storage,
+    db: &str,
+    coll: &str,
+    filter: &Document,
+) -> Result<Option<(i32, String)>, CommandError> {
+    if storage
+        .get_collection_options(db, coll)
+        .is_ok_and(|o| o.contains_key("viewOn") || o.contains_key("timeseries"))
+    {
+        let pipeline = [Bson::Document(doc! { "$match": filter.clone() })];
+        return crate::aggregate::text_match_problem(storage, db, coll, &pipeline);
+    }
+    if !storage.collection_exists(db, coll).unwrap_or(false) {
+        return Ok(None);
+    }
+    Ok(text_query_problem(storage, db, coll, filter))
+}
+
 /// A `$text` query needs a text index, and this server builds none: mongod's
 /// answer where there is none is 27 (measured 8.2.11, 2026-10-12).
 pub(crate) fn text_query_problem(
@@ -818,17 +884,17 @@ pub(crate) fn text_query_problem(
     coll: &str,
     filter: &Document,
 ) -> Option<(i32, String)> {
-    fn asks(filter: &Document) -> bool {
-        filter.iter().any(|(key, value)| match key.as_str() {
-            "$text" => true,
-            "$and" | "$or" | "$nor" => matches!(value, Bson::Array(subs) if subs
-                .iter()
-                .any(|sub| matches!(sub, Bson::Document(d) if asks(d)))),
-            _ => false,
-        })
-    }
-    if !asks(filter) {
+    if !crate::aggregate::filter_has_text(filter) {
         return None;
+    }
+    // Only a write names a time-series collection here: mongod splits its
+    // filter over the buckets, where `$text` is not allowed (measured
+    // 8.2.11, 2026-12-01).
+    if storage
+        .get_collection_options(db, coll)
+        .is_ok_and(|o| o.contains_key("timeseries"))
+    {
+        return Some((2, "$text is not allowed in this context".to_string()));
     }
     if !storage.collection_exists(db, coll).unwrap_or(false) {
         return Some((
@@ -1079,6 +1145,7 @@ pub fn insert(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             crate::lock_manager::read_round(&db, &coll)?;
         }
     }
+    let _access = crate::topstats::access(&db, &coll, crate::topstats::INSERT);
     // Raw-BSON write fast path: documents arrived as an un-decoded kind-1 sequence.
     let from_sequence: Option<Vec<Bson>> = match raw_docs {
         Some(raw_docs) if ts_fields.is_none() => {
@@ -1317,6 +1384,8 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let mut write_errors: Vec<Bson> = Vec::new();
     // Command-level `let` → vars visible to `$expr` in each spec's `q` filter.
     let let_vars = crate::util::command_let_vars(doc.get("let"), ctx);
+    // mongod substitutes them before it plans a write's query too.
+    let _constant_vars = secantus_core::expr_rewrite::constant_vars(&let_vars);
     // A `let` mongod refuses is reported for each statement it reaches.
     let let_problem = match doc.get("let") {
         Some(Bson::Document(vars)) => argtypes::let_problem(vars),
@@ -1330,6 +1399,7 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             crate::lock_manager::next_statement()?;
         }
         crate::lastop::starting_op(storage, index);
+        let _access = crate::topstats::access(&ctx.db_name, &coll, crate::topstats::REMOVE);
         let Bson::Document(spec) = spec else { continue };
         let mut refused: Option<(i32, String)> = let_problem.clone();
         if refused.is_none() {
@@ -1449,25 +1519,31 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         storage.set_statement_position(Some(index));
         // The statement's read of its documents, run as mongod's plan for
         // it runs, counting what it examines (RM-023).
-        let selection = crate::explain::order::write_selection(
-            storage,
-            &crate::explain::order::Ask {
-                db: &ctx.db_name,
-                coll: &coll,
-                filter: &filter,
-                sort: None,
-                hint: argtypes::given_hint(spec),
-                collation: collation.as_ref(),
-                vars: &let_vars,
-                limit: 0,
-                asked: Default::default(),
-            },
-            crate::explain::order::Planned::Write {
-                delete: true,
-                multi: limit != 1,
-                upsert: false,
-                returns: false,
-            },
+        let selection = unless_read_fails!(
+            crate::explain::order::write_selection(
+                storage,
+                &crate::explain::order::Ask {
+                    db: &ctx.db_name,
+                    coll: &coll,
+                    filter: &filter,
+                    sort: None,
+                    hint: argtypes::given_hint(spec),
+                    collation: collation.as_ref(),
+                    vars: &let_vars,
+                    limit: 0,
+                    asked: Default::default(),
+                },
+                crate::explain::order::Planned::Write {
+                    delete: true,
+                    multi: limit != 1,
+                    upsert: false,
+                    returns: false,
+                },
+            ),
+            index,
+            "delete",
+            write_errors,
+            ordered
         )
         .unwrap_or(None);
         if let Some(sel) = selection.as_ref().filter(|s| s.pending.is_none()) {
@@ -1485,22 +1561,28 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             Pin::of(sel)
         } else if limit == 1 {
             Pin::rows(
-                crate::explain::order::write_candidates(
-                    storage,
-                    &crate::explain::order::Ask {
-                        db: &ctx.db_name,
-                        coll: &coll,
-                        filter: &filter,
-                        sort: None,
-                        hint: argtypes::given_hint(spec),
-                        collation: collation.as_ref(),
-                        vars: &let_vars,
-                        limit: 0,
-                        asked: crate::near::Asked {
-                            cached: true,
-                            ..Default::default()
+                unless_read_fails!(
+                    crate::explain::order::write_candidates(
+                        storage,
+                        &crate::explain::order::Ask {
+                            db: &ctx.db_name,
+                            coll: &coll,
+                            filter: &filter,
+                            sort: None,
+                            hint: argtypes::given_hint(spec),
+                            collation: collation.as_ref(),
+                            vars: &let_vars,
+                            limit: 0,
+                            asked: crate::near::Asked {
+                                cached: true,
+                                ..Default::default()
+                            },
                         },
-                    },
+                    ),
+                    index,
+                    "delete",
+                    write_errors,
+                    ordered
                 )
                 .unwrap_or(None),
             )
@@ -1509,22 +1591,28 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             // batches it deletes them in. Only the oplog shows that order, so
             // a standalone does not pay for the extra read.
             Pin::rows(
-                crate::explain::order::delete_order(
-                    storage,
-                    &crate::explain::order::Ask {
-                        db: &ctx.db_name,
-                        coll: &coll,
-                        filter: &filter,
-                        sort: None,
-                        hint: argtypes::given_hint(spec),
-                        collation: collation.as_ref(),
-                        vars: &let_vars,
-                        limit: 0,
-                        asked: crate::near::Asked {
-                            cached: true,
-                            ..Default::default()
+                unless_read_fails!(
+                    crate::explain::order::delete_order(
+                        storage,
+                        &crate::explain::order::Ask {
+                            db: &ctx.db_name,
+                            coll: &coll,
+                            filter: &filter,
+                            sort: None,
+                            hint: argtypes::given_hint(spec),
+                            collation: collation.as_ref(),
+                            vars: &let_vars,
+                            limit: 0,
+                            asked: crate::near::Asked {
+                                cached: true,
+                                ..Default::default()
+                            },
                         },
-                    },
+                    ),
+                    index,
+                    "delete",
+                    write_errors,
+                    ordered
                 )
                 .unwrap_or(None),
             )
@@ -1549,7 +1637,7 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 },
                 false,
             );
-            if let Err(e) = planned {
+            if let Err(e) = unless_read_fails!(planned, index, "delete", write_errors, ordered) {
                 log::warn!("planning a delete of many documents: {e:?}");
             }
             Pin::Store(Vec::new())
@@ -1741,23 +1829,18 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     }
     let storage = ctx.storage()?;
     let filter = doc_field(doc, "query");
-    let exists = storage
-        .collection_exists(&ctx.db_name, &coll)
-        .unwrap_or(false);
+    let exists = crate::stats_admin::has_stats(storage, &ctx.db_name, &coll);
     // A collection that is not there is counted by mongod's EOF plan,
     // which plans nothing (RM-360).
     if !exists {
         crate::explain::plans_nothing();
     }
-    // A `$text` count of a collection that does not exist is 0.
-    if exists {
-        if let Some((code, msg)) = text_query_problem(storage, &ctx.db_name, &coll, &filter) {
-            return Err(CommandError::new(
-                code,
-                crate::util::error_code_name(code),
-                msg,
-            ));
-        }
+    if let Some((code, msg)) = count_text_problem(storage, &ctx.db_name, &coll, &filter)? {
+        return Err(CommandError::new(
+            code,
+            crate::util::error_code_name(code),
+            msg,
+        ));
     }
     let collation = crate::util::effective_collation(storage, &ctx.db_name, &coll, doc)?;
     let _active = secantus_core::collation::activate(collation.as_ref());
@@ -1783,8 +1866,11 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // read took the skip and limit itself.
     let mut examined: Option<(i64, i64)> = None;
     let mut paged = false;
+    let mut planned = false;
     // Its stages (`execStats`, RM-359), and whether it read the record count.
     let mut stages: Option<Document> = None;
+    // The plan a stream ran, which a trial may have chosen (RM-939).
+    let mut summary: Option<String> = None;
     let mut fast_count = false;
     // A time-series collection counts the measurements its buckets unpack to.
     let time_series = crate::ts_store::layout_of(storage, &ctx.db_name, &coll).is_some();
@@ -1796,6 +1882,7 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             &filter,
             &Vars::new(),
             collation.as_ref(),
+            false,
         )?
         .len() as i64
     } else if view_on.is_some() {
@@ -1926,14 +2013,16 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 },
                 skip,
                 limit.abs(),
+                &mut planned,
             )
             .map_err(|e| {
                 crate::util::read_error_on_namespace(e, "count", &format!("{}.{coll}", ctx.db_name))
             })?
         };
-        if let Some((counted, keys, docs, run)) = counted {
+        if let Some((counted, keys, docs, run, plan)) = counted {
             examined = Some((keys, docs));
             stages = run;
+            summary = plan;
             paged = true;
             counted
         } else if filter.is_empty() {
@@ -1970,30 +2059,33 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         }
     };
     if view_on.is_none() {
-        // mongod plans the count's query, through its plan cache.
-        crate::explain::order::through_cache(
-            ctx.storage()?,
-            &crate::explain::order::Ask {
-                db: &ctx.db_name,
-                coll: &coll,
-                filter: &filter,
-                sort: None,
-                hint: argtypes::given_hint(doc),
-                collation: collation.as_ref(),
-                vars: &Vars::new(),
-                limit: 0,
-                asked: crate::near::Asked {
-                    skip,
-                    limit: limit.abs(),
-                    cached: true,
-                    ..Default::default()
+        // mongod plans the count's query once, through its plan cache: a
+        // second time would make the first's entry active.
+        if !planned {
+            crate::explain::order::through_cache(
+                ctx.storage()?,
+                &crate::explain::order::Ask {
+                    db: &ctx.db_name,
+                    coll: &coll,
+                    filter: &filter,
+                    sort: None,
+                    hint: argtypes::given_hint(doc),
+                    collation: collation.as_ref(),
+                    vars: &Vars::new(),
+                    limit: 0,
+                    asked: crate::near::Asked {
+                        skip,
+                        limit: limit.abs(),
+                        cached: true,
+                        ..Default::default()
+                    },
                 },
-            },
-            true,
-        )
-        .map_err(|e| {
-            crate::util::read_error_on_namespace(e, "count", &format!("{}.{coll}", ctx.db_name))
-        })?;
+                true,
+            )
+            .map_err(|e| {
+                crate::util::read_error_on_namespace(e, "count", &format!("{}.{coll}", ctx.db_name))
+            })?;
+        }
         crate::explain::order::count_index_use(
             ctx.storage()?,
             &crate::explain::order::Ask {
@@ -2010,7 +2102,6 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             crate::explain::order::Uses::Count,
         );
     }
-    let records = n;
     if skip > 0 && !paged {
         n = n.saturating_sub(skip).max(0);
     }
@@ -2022,16 +2113,14 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     }
     if fast_count && crate::profiler::profiled() {
         // One work, which reads the count (measured 8.2.11).
-        stages = Some(crate::explain::stream::fast_count_stats(
-            n,
-            skip.max(0).min(records),
-        ));
+        stages = Some(crate::explain::stream::fast_count_stats(n, skip.max(0)));
     }
     if let Some((keys_examined, docs_examined)) = examined {
         ctx.exec_stats = Some(crate::ExecStats {
             keys_examined,
             docs_examined,
             exec_stages: stages,
+            plan_summary: summary,
             ..Default::default()
         });
     }
@@ -2040,19 +2129,22 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
 
 /// A `count` run as mongod's plan for it runs, when a stream can run it
 /// (RM-023): how many documents it counts after `skip`, up to `limit`, the
-/// keys and documents it examined, and its stages (`execStats`, RM-359).
-/// `None`: count as before.
+/// keys and documents it examined, its stages (`execStats`, RM-359) and the
+/// plan's summary. `None`: count as before. `planned` is set once the query
+/// is planned, through the plan cache when its plans are contested.
 #[allow(clippy::type_complexity)]
 fn count_read(
     storage: &dyn crate::Storage,
     ask: &crate::explain::order::Ask,
     skip: i64,
     limit: i64,
-) -> Result<Option<(i64, i64, i64, Option<Document>)>, StorageError> {
-    let planned = crate::explain::order::Planned::Count { skip, limit };
-    let Some(plan) = crate::explain::order::counted_plan(storage, ask, planned)? else {
+    planned: &mut bool,
+) -> Result<Option<(i64, i64, i64, Option<Document>, Option<String>)>, StorageError> {
+    let asked = crate::explain::order::Planned::Count { skip, limit };
+    let Some(plan) = crate::explain::order::counted_plan(storage, ask, asked)? else {
         return Ok(None);
     };
+    *planned = true;
     let input = match &plan {
         crate::explain::Node::Count(input) => input.as_ref(),
         _ => return Ok(None),
@@ -2071,7 +2163,8 @@ fn count_read(
     let stages = crate::profiler::profiled()
         .then(|| stream.count_stats(&plan, n))
         .flatten();
-    Ok(Some((n, keys, docs, stages)))
+    let summary = crate::explain::summary::summary_of_plan(&plan, storage, ask.db, ask.coll);
+    Ok(Some((n, keys, docs, stages, summary)))
 }
 
 /// Stages allowed in a pipeline-form (`u: [...]`) update
@@ -2323,6 +2416,8 @@ pub(crate) fn update_in(
     // Command-level `let` → vars visible to `$expr` in each spec's `q` filter
     // (and to pipeline-form `u` expressions). Resolved once for the batch.
     let let_vars = crate::util::resolve_let_vars_at(doc.get("let"), cluster_time.ok());
+    // mongod substitutes them before it plans a write's query too.
+    let _constant_vars = secantus_core::expr_rewrite::constant_vars(&let_vars);
     let standalone = cluster_time == Err(true);
 
     // Collection validator on the POST-APPLY document (code 121) unless
@@ -2372,6 +2467,7 @@ pub(crate) fn update_in(
             crate::lock_manager::next_statement()?;
         }
         crate::lastop::starting_op(storage, index);
+        let _access = crate::topstats::access(db_name, &coll, crate::topstats::UPDATE);
         let Bson::Document(spec) = spec else { continue };
 
         if let Some((code, errmsg)) = &let_problem {
@@ -2409,9 +2505,9 @@ pub(crate) fn update_in(
         let mut query = crate::explain::CanonicalQuery::plain(db_name, &coll, &q_spec);
         query.sort = sort_given;
         query.limit = sort_given.map(|_| 1);
-        if let Err(e) =
+        if let Err(e) = argtypes::require_natural_hint(spec.get("hint")).and_then(|()| {
             crate::util::validate_hint(storage, db_name, &coll, spec.get("hint"), &query)
-        {
+        }) {
             write_errors.push(Bson::Document(doc! {
                 "index": index as i32,
                 "code": e.code,
@@ -2697,27 +2793,33 @@ pub(crate) fn update_in(
         let selection = if absent {
             None
         } else {
-            crate::explain::order::write_selection(
-                storage,
-                &crate::explain::order::Ask {
-                    db: db_name,
-                    coll: &coll,
-                    filter: &q,
-                    sort: sort_spec.as_ref(),
-                    hint: argtypes::given_hint(spec),
-                    collation: collation.as_ref(),
-                    vars: &stmt_vars,
-                    limit: 0,
-                    asked: Default::default(),
-                },
-                crate::explain::order::Planned::Write {
-                    delete: false,
-                    multi,
-                    upsert,
-                    returns: false,
-                },
+            unless_read_fails!(
+                crate::explain::order::write_selection(
+                    storage,
+                    &crate::explain::order::Ask {
+                        db: db_name,
+                        coll: &coll,
+                        filter: &q,
+                        sort: sort_spec.as_ref(),
+                        hint: argtypes::given_hint(spec),
+                        collation: collation.as_ref(),
+                        vars: &stmt_vars,
+                        limit: 0,
+                        asked: Default::default(),
+                    },
+                    crate::explain::order::Planned::Write {
+                        delete: false,
+                        multi,
+                        upsert,
+                        returns: false,
+                    },
+                ),
+                index,
+                "update",
+                write_errors,
+                ordered
             )
-            // A read that fails here fails the update's own read too.
+            // Any other error fails the update's own read too.
             .unwrap_or(None)
         };
         // An update under a sort (8.0) takes the document that sorts first,
@@ -2816,29 +2918,36 @@ pub(crate) fn update_in(
                     },
                     false,
                 );
-                if let Err(e) = planned {
+                if let Err(e) = unless_read_fails!(planned, index, "update", write_errors, ordered)
+                {
                     log::warn!("planning an update of many documents: {e:?}");
                 }
             }
             Pin::Store(Vec::new())
         } else {
             Pin::rows(
-                crate::explain::order::write_candidates(
-                    storage,
-                    &crate::explain::order::Ask {
-                        db: db_name,
-                        coll: &coll,
-                        filter: &q,
-                        sort: None,
-                        hint: argtypes::given_hint(spec),
-                        collation: collation.as_ref(),
-                        vars: &stmt_vars,
-                        limit: 0,
-                        asked: crate::near::Asked {
-                            cached: true,
-                            ..Default::default()
+                unless_read_fails!(
+                    crate::explain::order::write_candidates(
+                        storage,
+                        &crate::explain::order::Ask {
+                            db: db_name,
+                            coll: &coll,
+                            filter: &q,
+                            sort: None,
+                            hint: argtypes::given_hint(spec),
+                            collation: collation.as_ref(),
+                            vars: &stmt_vars,
+                            limit: 0,
+                            asked: crate::near::Asked {
+                                cached: true,
+                                ..Default::default()
+                            },
                         },
-                    },
+                    ),
+                    index,
+                    "update",
+                    write_errors,
+                    ordered
                 )
                 .unwrap_or(None),
             )

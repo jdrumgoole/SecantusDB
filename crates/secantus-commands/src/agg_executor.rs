@@ -199,6 +199,7 @@ pub(crate) fn holds_executor(
             count_cmd.insert(key, v.clone());
         }
     }
+    let _uncounted = crate::topstats::uncounted();
     let Ok(reply) =
         crate::explain::order::uncounted(|| crate::aggregate::aggregate_inline(&count_cmd, ctx))
     else {

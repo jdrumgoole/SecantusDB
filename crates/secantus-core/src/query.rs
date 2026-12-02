@@ -835,6 +835,28 @@ fn regex_flags_ok(flags: &str) -> Result<(), Fallback> {
     }
 }
 
+/// A condition's `$regex` / `$options` pair: `$options` needs a `$regex` and
+/// a string of valid flags, and may not join a regex that has its own
+/// (measured 8.2.11, 2026-10-22).
+fn regex_pair_ok(d: &Document) -> Result<(), Fallback> {
+    if let Some(opts) = d.get("$options") {
+        if !d.contains_key("$regex") {
+            return Err(Fallback::mongo(2, "$options needs a $regex"));
+        }
+        regex_options_ok(opts)?;
+        if matches!(d.get("$regex"), Some(Bson::RegularExpression(r)) if !r.options.is_empty()) {
+            return Err(Fallback::mongo(
+                51075,
+                "options set in both $regex and $options",
+            ));
+        }
+    }
+    if let Some(Bson::RegularExpression(r)) = d.get("$regex") {
+        regex_flags_ok(&r.options)?;
+    }
+    Ok(())
+}
+
 /// Evaluate one field's condition against already-resolved candidates.
 ///
 /// `pub(crate)` so the PROJECTION layer can reuse it for `$elemMatch`'s
@@ -874,28 +896,8 @@ fn field_matches_descend(
             op_regex(values, cond, None, descend)
         }
         Bson::Document(d) if is_operator_dict(d) => {
-            // Validate the $regex/$options pair up front (mongod parse-time),
-            // before any operator can short-circuit the match — mirrors the pure
-            // engine. A bad flag / non-string $options / $options-without-$regex
-            // defers so Python raises Location51108 / BadValue.
-            // Measured 8.2.11, 2026-10-22: `$options` needs a `$regex` and a
-            // string of valid flags, and may not join a regex that has its own.
-            if let Some(opts) = d.get("$options") {
-                if !d.contains_key("$regex") {
-                    return Err(Fallback::mongo(2, "$options needs a $regex"));
-                }
-                regex_options_ok(opts)?;
-                if matches!(d.get("$regex"), Some(Bson::RegularExpression(r)) if !r.options.is_empty())
-                {
-                    return Err(Fallback::mongo(
-                        51075,
-                        "options set in both $regex and $options",
-                    ));
-                }
-            }
-            if let Some(Bson::RegularExpression(r)) = d.get("$regex") {
-                regex_flags_ok(&r.options)?;
-            }
+            // Before any operator can short-circuit the match.
+            regex_pair_ok(d)?;
             // A `$near` has the condition document to itself: its distance
             // bounds are siblings, and nothing else may be.
             if let Some(near) = crate::geoshape::near_condition(d)? {
@@ -1120,7 +1122,7 @@ fn op_matches(
         }
         "$exists" => {
             let present = values.iter().any(|c| c.value.is_some());
-            Ok(present == truthy(arg)?)
+            Ok(present == true_value(arg))
         }
         "$not" => {
             match arg {
@@ -1372,42 +1374,120 @@ fn in_elements_ok(arr: &[Bson]) -> Result<(), Fallback> {
     Ok(())
 }
 
-/// mongod's parse-time refusal of a `$in` / `$nin` element that is a
-/// `$`-prefixed document, wherever the filter holds one: under a field, a
-/// `$not`, an `$elemMatch` or a branch of `$and` / `$or` / `$nor`. mongod
-/// refuses it while it parses, so before any document is read: over a read
-/// that answers from the `_id` index, a branch an `$or` never reached and an
-/// empty collection too (RM-420, measured 8.2.11). The matcher's own check
-/// ([`in_elements_ok`]) sees only the clauses it evaluates.
-pub fn nested_in_error(filter: &Document) -> Option<(i32, String)> {
-    filter
-        .iter()
-        .find_map(|(key, value)| match (key.as_str(), value) {
-            ("$and" | "$or" | "$nor", Bson::Array(subs)) => subs
-                .iter()
-                .filter_map(Bson::as_document)
-                .find_map(nested_in_error),
-            (k, _) if k.starts_with('$') => None,
-            (_, Bson::Document(cond)) if is_operator_dict(cond) => nested_in_condition_error(cond),
-            _ => None,
-        })
+/// mongod's refusal of a filter it cannot parse, found without a document.
+/// mongod parses the whole filter before it reads anything, so a bad
+/// argument is refused behind a clause that decides the match, in an `$or`
+/// branch never reached, under an `$elemMatch` with no element to try, and
+/// over an empty or missing collection (RM-420, RM-911, measured 8.2.11).
+///
+/// Each operator is tried alone, by the matcher's own code, over no values:
+/// it checks its argument and has nothing to match. `$expr`, `$where` and
+/// `$text` are the command layer's to check. What the matcher defers is not
+/// a refusal.
+pub fn parse_refusal(filter: &Document) -> Option<(i32, String)> {
+    parse_refusal_with(filter, &|_| Ok(()))
 }
 
-/// [`nested_in_error`] over one field's operator document.
-fn nested_in_condition_error(cond: &Document) -> Option<(i32, String)> {
-    cond.iter().find_map(|(op, arg)| match (op.as_str(), arg) {
-        ("$in" | "$nin", Bson::Array(arr)) => in_elements_ok(arr)
-            .err()
-            .and_then(|fault| fault.as_mongo().map(|(code, msg)| (code, msg.to_string()))),
-        ("$not", Bson::Document(inner)) if is_operator_dict(inner) => {
-            nested_in_condition_error(inner)
+/// [`parse_refusal`], with the caller's check of each `$expr` made where the
+/// `$expr` stands: mongod names the first problem in the filter's order.
+pub fn parse_refusal_with(filter: &Document, expr: ExprCheck) -> Option<(i32, String)> {
+    filter_parses(filter, expr)
+        .err()
+        .and_then(|fault| fault.as_mongo().map(|(code, msg)| (code, msg.to_string())))
+}
+
+/// A caller's check of a `$expr`'s expression.
+pub type ExprCheck<'a> = &'a dyn Fn(&Bson) -> Result<(), Fallback>;
+
+/// The verdict of one check, a deferral counting as none.
+fn refused(tried: R) -> Result<(), Fallback> {
+    match tried {
+        Err(Fallback::Defer) | Ok(_) => Ok(()),
+        Err(fault) => Err(fault),
+    }
+}
+
+/// [`parse_refusal_with`], as the fault itself.
+pub fn filter_parses(filter: &Document, expr: ExprCheck) -> Result<(), Fallback> {
+    for (key, cond) in filter {
+        match key.as_str() {
+            "$and" | "$or" | "$nor" => {
+                for entry in doc_op_array(key, cond)? {
+                    filter_parses(as_doc_entry(key, entry)?, expr)?;
+                }
+            }
+            "$jsonSchema" => {
+                if let Some((code, _, msg)) = json_schema_keyword_error(cond) {
+                    return Err(Fallback::mongo(code, msg));
+                }
+            }
+            "$expr" => expr(cond)?,
+            "$where" | "$text" | "$comment" => {}
+            k if k.starts_with('$') => {
+                refused(match_clause(&Document::new(), k, cond, &Vars::new(), None))?;
+            }
+            _ => match internal_expr_split(cond) {
+                Some((_, Some(rest))) => condition_parses(&rest, key)?,
+                Some((_, None)) => {}
+                None => condition_parses(cond, key)?,
+            },
         }
+    }
+    Ok(())
+}
+
+/// [`filter_parses`] over one field's condition.
+fn condition_parses(cond: &Bson, field: &str) -> Result<(), Fallback> {
+    let d = match cond {
+        Bson::Document(d) if is_operator_dict(d) => d,
+        // A value, a regex or `undefined`.
+        _ => return refused(field_matches(&[], cond, None, field)),
+    };
+    match crate::geoshape::near_condition(d) {
+        // A `$near` has the condition to itself.
+        Ok(Some(_)) | Err(Fallback::Defer) => return Ok(()),
+        Ok(None) => {}
+        Err(fault) => return Err(fault),
+    }
+    for (op, arg) in d {
+        match op.as_str() {
+            "$options" => regex_pair_ok(d)?,
+            "$regex" => {
+                regex_pair_ok(d)?;
+                refused(op_regex(&[], arg, d.get("$options"), true))?;
+            }
+            _ => {
+                refused(op_matches(&[], op, arg, None, field, true))?;
+                operands_parse(op, arg, field)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The conditions nested in an operator's argument, which over no values
+/// its own check did not all reach.
+fn operands_parse(op: &str, arg: &Bson, field: &str) -> Result<(), Fallback> {
+    match (op, arg) {
+        ("$not", Bson::Document(_)) => condition_parses(arg, field),
         ("$elemMatch", Bson::Document(inner)) if elem_match_value_form(inner) => {
-            nested_in_condition_error(inner)
+            condition_parses(arg, field)
         }
-        ("$elemMatch", Bson::Document(inner)) => nested_in_error(inner),
-        _ => None,
-    })
+        // Its own check refused any `$expr`.
+        ("$elemMatch", Bson::Document(inner)) => filter_parses(inner, &|_| Ok(())),
+        ("$all", Bson::Array(items)) => items.iter().try_for_each(|item| match item {
+            Bson::RegularExpression(_) => refused(op_regex(&[], item, None, true)),
+            Bson::Document(d) => match d.get("$elemMatch") {
+                Some(inner) if d.keys().next().is_some_and(|k| k == "$elemMatch") => {
+                    refused(op_elem_match(&[], inner, field))?;
+                    operands_parse("$elemMatch", inner, field)
+                }
+                _ => Ok(()),
+            },
+            _ => Ok(()),
+        }),
+        _ => Ok(()),
+    }
 }
 
 fn in_candidate_matches(
@@ -1807,31 +1887,19 @@ fn compare_values(
 
 // --- $exists / truthiness ----------------------------------------------
 
-fn truthy(arg: &Bson) -> Result<bool, Fallback> {
-    Ok(match arg {
+pub fn true_value(arg: &Bson) -> bool {
+    match arg {
         Bson::Boolean(b) => *b,
         Bson::Int32(n) => *n != 0,
         Bson::Int64(n) => *n != 0,
-        Bson::Double(d) => *d != 0.0, // NaN -> true (matches Python bool(nan))
-        Bson::Null => false,
-        // mongod truthiness: only false / 0 / null are falsy. An empty string,
-        // array, or document is TRUTHY (unlike Python's bool()).
-        // mongod reads a Decimal128 NUMERICALLY: zero (and negative zero) are
-        // falsy, NaN is truthy. This deferred, which on the standalone server
-        // made `{n: {$exists: Decimal128("1.5")}}` an error.
-        Bson::Decimal128(d) => {
-            let text = d.to_string();
-            if text.eq_ignore_ascii_case("nan") || text.eq_ignore_ascii_case("-nan") {
-                true
-            } else {
-                // Numerically, not structurally: `-0` parses to a Dec whose
-                // sign differs from `0`'s, so a structural compare called it
-                // truthy where mongod says falsy.
-                text.parse::<f64>().is_ok_and(|f| f != 0.0)
-            }
-        }
+        Bson::Double(d) => *d != 0.0, // NaN is true
+        // Read as a decimal, not through a double: `1E-400` is not zero,
+        // `-0` is, and NaN is true (measured 8.2.11).
+        Bson::Decimal128(_) => !crate::decimal::from_bson(arg).is_some_and(|d| d.is_zero()),
+        Bson::Null | Bson::Undefined => false,
+        // An empty string, array or document is true.
         _ => true,
-    })
+    }
 }
 
 // --- $type --------------------------------------------------------------
@@ -3651,13 +3719,13 @@ mod in_set_tests {
 
 #[cfg(test)]
 mod nested_in_tests {
-    use super::nested_in_error;
+    use super::parse_refusal;
     use bson::doc;
 
     const NESTED: Option<(i32, &str)> = Some((2, "cannot nest $ under $in"));
 
     fn check(filter: bson::Document) -> Option<(i32, String)> {
-        nested_in_error(&filter)
+        parse_refusal(&filter)
     }
 
     #[test]
@@ -3690,6 +3758,35 @@ mod nested_in_tests {
             doc! {"a": {"$all": [{"$x": 1}]}},
             doc! {"$expr": {"$in": [{"$literal": 1}, [1]]}},
             doc! {"a": {"x": {"$in": [{"$x": 1}]}}},
+        ] {
+            assert_eq!(check(filter.clone()), None, "{filter:?}");
+        }
+    }
+
+    /// RM-911: no clause, branch or missing element hides a bad argument.
+    #[test]
+    fn a_bad_argument_is_refused_wherever_it_sits() {
+        for filter in [
+            doc! {"a": {"$type": []}},
+            doc! {"z": 1, "a": {"$type": []}},
+            doc! {"a": {"$gt": 5, "$type": []}},
+            doc! {"$or": [{"z": bson::Bson::Null}, {"a": {"$type": []}}]},
+            doc! {"$nor": [{"$and": [{"z": 1}, {"a": {"$type": []}}]}]},
+            doc! {"a": {"$not": {"$gt": 5, "$type": []}}},
+            doc! {"a": {"$elemMatch": {"$gt": 5, "$type": []}}},
+            doc! {"b": {"$elemMatch": {"z": 1, "a": {"$type": []}}}},
+            doc! {"b": {"$all": [{"$elemMatch": {"z": 1}}, {"$elemMatch": {"a": {"$type": []}}}]}},
+        ] {
+            assert_eq!(
+                check(filter.clone()),
+                Some((9, "a must match at least one type".into())),
+                "{filter:?}"
+            );
+        }
+        for filter in [
+            doc! {"a": {"$regex": "x", "$options": "i", "$size": 1}},
+            doc! {"a": {"$near": [0, 0], "$maxDistance": 1}},
+            doc! {"$comment": 1, "$expr": {"$nope": 1}},
         ] {
             assert_eq!(check(filter.clone()), None, "{filter:?}");
         }

@@ -296,6 +296,11 @@ def test_elem_match_all_and_operator_documents(rust_mongo: Any, mongod: Any) -> 
         ("$elemMatch $and empty", {"v": {"$elemMatch": {"$and": []}}}),
         ("$elemMatch $or non-array", {"v": {"$elemMatch": {"$or": {"x": 1}}}}),
         ("$elemMatch $expr", {"v": {"$elemMatch": {"$expr": True}}}),
+        # Beside an `$expr` in its place, which is run in the plan's order (RM-936).
+        (
+            "$elemMatch $expr beside $expr",
+            {"v": {"$elemMatch": {"$expr": True}}, "$expr": {"$gt": ["$_id", 0]}},
+        ),
         ("$elemMatch $where", {"v": {"$elemMatch": {"$where": "1"}}}),
         ("$elemMatch operator then field", {"v": {"$elemMatch": {"$gt": 1, "x": 1}}}),
         ("operator then field", {"v": {"$gt": 1, "b": 2}}),

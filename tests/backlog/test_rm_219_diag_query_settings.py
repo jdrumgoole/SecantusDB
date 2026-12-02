@@ -12,14 +12,13 @@ import re
 import signal
 import socket
 import time
-from pathlib import Path
 from typing import Any
 
 import bson
 import pymongo
 import pytest
 
-from tests.backlog.conftest import OS, only_on, rust_mongo_server
+from tests.backlog.conftest import OS, only_on, rust_mongo_server, stop_process
 from tests.backlog.test_rm_057_084 import mongod_rs  # noqa: F401 - fixture
 
 # --------------------------------------------------- getDiagnosticData --
@@ -734,30 +733,6 @@ def test_the_sample_switches_are_parameters(
 PESSIMISTIC = "pessimisticConnectivityCheckForAcceptedConnections"
 
 
-def _stop(pid: int) -> None:
-    """SIGSTOP `pid`, and on Linux wait until each of its threads is stopped:
-    `kill` returns before they are, and a listener still running accepts a
-    client before it leaves. Linux mongod 8.2.11 discarded 592 of 600 such
-    clients without the wait and 600 of 600 with it (2026-11-30)."""
-    os.kill(pid, signal.SIGSTOP)
-    if OS != "linux":
-        return
-
-    def running() -> list:
-        out = []
-        for stat in Path(f"/proc/{pid}/task").glob("*/stat"):
-            # The state follows the parenthesised thread name.
-            state = stat.read_text().rpartition(") ")[2][0]
-            if state != "T":
-                out.append((stat.parent.name, state))
-        return out
-
-    deadline = time.monotonic() + 10
-    while left := running():
-        assert time.monotonic() < deadline, f"threads not stopped: {left}"
-        time.sleep(0.001)
-
-
 def _departed_clients(client: Any) -> tuple:
     """What the server makes of clients that left before it accepted them,
     with the pessimistic check off and then on: how many more it says it
@@ -772,7 +747,7 @@ def _departed_clients(client: Any) -> tuple:
     def leave(sent: bytes) -> int:
         before = discarded()
         try:
-            _stop(pid)
+            stop_process(pid)
             for _ in range(3):
                 with socket.create_connection(address, timeout=5) as s:
                     if sent:
@@ -780,8 +755,14 @@ def _departed_clients(client: Any) -> tuple:
             time.sleep(0.2)
         finally:
             os.kill(pid, signal.SIGCONT)
-        # A connection made after them is accepted after them.
-        with pymongo.MongoClient(*address, directConnection=True) as later:
+        # A connection made after them is accepted after them. It polls: a
+        # streaming client also opens a round-trip monitor's connection in
+        # the background, which closing it can leave queued, and Linux
+        # mongod 8.2.11 then counts a fourth departed client (CI run
+        # 46641804322: `[4, 3]`).
+        with pymongo.MongoClient(
+            *address, directConnection=True, serverMonitoringMode="poll"
+        ) as later:
             later.admin.command("ping")
         return discarded() - before
 
@@ -876,7 +857,7 @@ def test_the_backlog_depth_is_measured_as_each_accept_starts(
     assert ours == theirs
 
 
-@pytest.mark.backlog("RM-895")
+@pytest.mark.backlog_fixed("RM-895")
 def test_server_status_latency_histograms(
     rust_mongo: Any,
     mongod_rs: Any,  # noqa: F811
@@ -885,7 +866,7 @@ def test_server_status_latency_histograms(
     true}` with a `histogram` array under each of `commands`, `reads`,
     `writes` and `transactions` (what FTDC's
     `diagnosticDataCollectionEnableLatencyHistograms` asks for); this server
-    leaves them out."""
+    left them out."""
 
     def keys(client: Any) -> dict:
         client.admin.command("ping")
@@ -893,6 +874,143 @@ def test_server_status_latency_histograms(
         return {k: "histogram" in v for k, v in s["opLatencies"].items()}
 
     assert keys(rust_mongo) == keys(mongod_rs)
+
+
+def _latency_shape(client: Any, *asked: Any) -> Any:
+    """Each entry's fields and their types, for a `serverStatus` with
+    `opLatencies` set to `asked`, or without it."""
+    cmd = {"serverStatus": 1, **({"opLatencies": asked[0]} if asked else {})}
+    section = client.admin.command(cmd).get("opLatencies")
+    return section and [(k, [(f, type(v)) for f, v in e.items()]) for k, e in section.items()]
+
+
+@pytest.mark.backlog_fixed("RM-895")
+@pytest.mark.parametrize(
+    "asked",
+    [
+        {},
+        {"histograms": False, "slowBuckets": True},
+        {"slowBuckets": True},
+        {"histograms": True, "slowBuckets": True},
+        {"histograms": True, "bogus": 1},
+        *({"histograms": v} for v in (0, 1, 0.5, "x", None, {})),
+        1,
+        "x",
+        [{"histograms": True}],
+    ],
+    ids=repr,
+)
+def test_what_asks_for_latency_histograms(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+    asked: Any,
+) -> None:
+    """Only a document asks mongod 8.2.11 for histograms, with a true
+    `histograms` of any type."""
+    ours = _latency_shape(rust_mongo, asked)
+    assert ours is not None
+    assert ours == _latency_shape(mongod_rs, asked)
+
+
+def _transaction_histograms(client: Any) -> tuple:
+    """The transactions' histogram, plain and with `slowBuckets` at several
+    `slowms`, after a fast transaction and one of at least 150 ms."""
+    client.drop_database("rm895")
+    client.rm895.a.insert_one({"_id": 1})
+    for pause in (0, 0.15):
+        with client.start_session() as session, session.start_transaction():
+            client.rm895.a.find_one({}, session=session)
+            time.sleep(pause)
+
+    def read(**options: Any) -> tuple:
+        reply = client.admin.command(
+            {"serverStatus": 1, "opLatencies": {"histograms": True, **options}}
+        )
+        entry = reply["opLatencies"]["transactions"]
+        return [(b["micros"], b["count"]) for b in entry["histogram"]], entry["ops"]
+
+    slow = {}
+    was = client.admin.command({"profile": -1})["slowms"]
+    try:
+        for ms in (0, 100, 100_000, -1):
+            client.admin.command({"profile": 0, "slowms": ms})
+            slow[ms] = read(slowBuckets=True)[0]
+    finally:
+        client.admin.command({"profile": 0, "slowms": was})
+    return *read(), slow
+
+
+@pytest.mark.backlog_fixed("RM-895")
+def test_slow_buckets_are_merged_from_slowms(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """With `slowBuckets` mongod 8.2.11 reports the buckets at or above
+    `slowms` as one, whose `micros` is the bound of the first filled one plus
+    one; a negative `slowms` merges none. The durations are each server's
+    own, so each reply is checked against that server's whole histogram."""
+    for client in (mongod_rs, rust_mongo):
+        whole, ops, slow = _transaction_histograms(client)
+        assert sum(n for _, n in whole) == ops
+        assert whole[0][0] < 100_000 <= whole[-1][0]
+        for ms, got in slow.items():
+            threshold = ms * 1000 if ms >= 0 else float("inf")
+            merged = [(b, n) for b, n in whole if b >= threshold]
+            want = [(b, n) for b, n in whole if b < threshold]
+            if merged:
+                want.append((merged[0][0] + 1, sum(n for _, n in merged)))
+            assert got == want, (client.address, ms)
+
+
+@pytest.mark.backlog_fixed("RM-1027")
+@pytest.mark.parametrize("section", ["opLatencies", "network", "wiredTiger"])
+def test_a_null_server_status_section_is_left_out(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+    section: str,
+) -> None:
+    """mongod 8.2.11 reads a section's `null` as false, as it does 0; this
+    server kept the section."""
+
+    def kept(client: Any) -> list:
+        return [
+            section in client.admin.command({"serverStatus": 1, section: v})
+            for v in (None, 0, 0.5, "x", {})
+        ]
+
+    assert kept(rust_mongo) == kept(mongod_rs)
+
+
+@pytest.mark.backlog_fixed("RM-1028")
+def test_op_latencies_names_queryable_encryption(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """Each `opLatencies` entry of mongod 8.2.11 ends with
+    `queryableEncryptionLatencyMicros`; this server's had no such field."""
+    assert _latency_shape(rust_mongo) == _latency_shape(mongod_rs)
+
+
+@pytest.mark.backlog_fixed("RM-1032")
+def test_a_db_hash_is_timed_as_a_read(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11 counts a `dbHash` among `opLatencies.reads`, not
+    `commands`; this server counted it as a command. mongod's own background
+    reads are counted too, so each server runs enough to tell."""
+
+    def reads(client: Any) -> bool:
+        def ops() -> int:
+            return client.admin.command("serverStatus")["opLatencies"]["reads"]["ops"]
+
+        before = ops()
+        for _ in range(50):
+            client.rm895.command("dbHash")
+        return ops() - before >= 50
+
+    assert reads(mongod_rs)
+    assert reads(rust_mongo)
 
 
 def _set_framework(client: Any, db: str, query: dict, framework: str) -> None:

@@ -66,7 +66,12 @@ impl<'a> Stage<'a> {
     /// `None`: a stage the trial does not step.
     fn new(node: &'a Node, env: &Env, cache: &mut Entries) -> Option<Stage<'a>> {
         let inputs: Vec<&Node> = match node {
-            Node::IxScan(_) | Node::CollScan { .. } | Node::DistinctScan(..) => vec![],
+            Node::IxScan(_)
+            | Node::CountScan(_)
+            | Node::CollScan { .. }
+            | Node::DistinctScan(..)
+            | Node::IdHack(_)
+            | Node::Eof(_) => vec![],
             Node::Fetch { input, .. }
             | Node::Sort { input, .. }
             | Node::Projection { input, .. }
@@ -81,7 +86,7 @@ impl<'a> Stage<'a> {
             _ => return None,
         };
         let scan = match node {
-            Node::IxScan(ix) | Node::DistinctScan(ix, _, _) => {
+            Node::IxScan(ix) | Node::CountScan(ix) | Node::DistinctScan(ix, _, _) => {
                 let all = cache
                     .entry((ix.index.name.clone(), ix.backward))
                     .or_insert_with(|| entries(&ix.index, ix.backward, env));
@@ -176,16 +181,6 @@ impl<'a> Stage<'a> {
         out
     }
 
-    /// Whether the stage reads a multikey index through its inputs, as
-    /// mongod's merge stages ask before deduplicating.
-    fn multikey(&self) -> bool {
-        match self.node {
-            Node::IxScan(ix) => ix.index.is_multikey(),
-            Node::Fetch { .. } | Node::Skip(..) => self.inputs[0].multikey(),
-            _ => false,
-        }
-    }
-
     /// `PlanStage::isEOF()`, which the score reads: a stage that passes
     /// documents along is done when its input is, a limit when it has
     /// handed over its documents, a merge when no child has any left.
@@ -198,6 +193,8 @@ impl<'a> Stage<'a> {
             | Node::SortKeyGenerator(_)
             | Node::Subplan(_) => self.ended || self.inputs[0].is_eof(),
             Node::Limit(n, _) => self.ended || self.count >= *n || self.inputs[0].is_eof(),
+            Node::IdHack(_) => self.ended || self.pos > 0,
+            Node::Eof(_) => true,
             Node::Or(_) => self.ended || self.pos >= self.inputs.len(),
             Node::SortMerge { .. } => {
                 self.ended
@@ -210,10 +207,19 @@ impl<'a> Stage<'a> {
 
     fn step(&mut self, env: &Env) -> Work {
         match self.node {
-            Node::IxScan(_) => match self.scan.as_mut() {
+            Node::IxScan(_) | Node::CountScan(_) => match self.scan.as_mut() {
                 Some(scan) => scan.work(env),
                 None => Work::Eof,
             },
+            Node::IdHack(value) => {
+                if self.pos > 0 {
+                    return Work::Eof;
+                }
+                self.pos = 1;
+                let found = super::exec::id_row(value, env);
+                self.docs = i64::from(found.is_some());
+                found.map_or(Work::Eof, Work::Advanced)
+            }
             Node::DistinctScan(_, width, _) => {
                 let (Some(scan), prefixes) = (self.scan.as_mut(), &mut self.prefixes) else {
                     return Work::Eof;
@@ -351,7 +357,16 @@ impl<'a> Stage<'a> {
                     return Work::Eof;
                 }
                 match self.inputs[self.pos].work(env) {
-                    Work::Advanced(row) if !self.seen.insert(row) => Work::NeedTime,
+                    // mongod's OR tests every result for a duplicate.
+                    Work::Advanced(row) => {
+                        bump(&mut self.extra, "dupsTested");
+                        if self.seen.insert(row) {
+                            Work::Advanced(row)
+                        } else {
+                            bump(&mut self.extra, "dupsDropped");
+                            Work::NeedTime
+                        }
+                    }
                     Work::Eof => {
                         self.pos += 1;
                         if self.pos < self.inputs.len() {
@@ -413,7 +428,7 @@ impl<'a> Stage<'a> {
             // `MergeSortStage::doWork`: a child with no head is worked; else
             // the least head is handed over and its child goes to the back
             // of the line.
-            Node::SortMerge { pattern, .. } => {
+            Node::SortMerge { pattern, dedup, .. } => {
                 let mut queue = self
                     .queue
                     .take()
@@ -423,16 +438,13 @@ impl<'a> Stage<'a> {
                 } else if let Some(&child) = queue.front() {
                     match self.inputs[child].work(env) {
                         Work::Advanced(row) => {
-                            // `MergeSortStage` tests for a repeat only when a
-                            // child reads a multikey index (`_dedup`).
-                            let dedup = self.inputs.iter().any(Stage::multikey);
-                            if dedup {
+                            if *dedup {
                                 bump(&mut self.extra, "dupsTested");
                             }
                             if self.seen.insert(row) {
                                 queue.pop_front();
                                 self.heads.push(merge_head(pattern, env, row, child));
-                            } else if dedup {
+                            } else if *dedup {
                                 bump(&mut self.extra, "dupsDropped");
                             }
                         }
@@ -458,13 +470,20 @@ impl<'a> Stage<'a> {
         }
     }
 
-    /// What the stage and those under it counted, shaped as the plan.
+    /// The keys the stage has examined. A COUNT_SCAN counts the work that
+    /// finds its end as one (RM-356), an IDHACK the key of its document.
+    fn keys(&self) -> i64 {
+        match (self.node, &self.scan) {
+            (Node::CountScan(_), Some(scan)) => scan.keys() + i64::from(self.ended),
+            (_, Some(scan)) => scan.keys(),
+            (Node::IdHack(_), None) => self.docs,
+            _ => 0,
+        }
+    }
+
     /// The keys and documents the stage and its inputs have read.
     fn reads(&self) -> i64 {
-        let keys = match (self.node, &self.scan) {
-            (_, Some(scan)) => scan.keys(),
-            _ => 0,
-        };
+        let keys = self.keys();
         let docs = match self.node {
             Node::DistinctScan(_, _, true) => self.returned,
             _ => self.docs,
@@ -472,16 +491,14 @@ impl<'a> Stage<'a> {
         keys + docs + self.inputs.iter().map(Stage::reads).sum::<i64>()
     }
 
+    /// What the stage and those under it counted, shaped as the plan.
     fn stats(&self) -> Stats {
         let mut extra = self.extra.clone();
         if matches!(self.node, Node::Sort { .. }) && !extra.contains_key("totalDataSizeSorted") {
             extra.insert("totalDataSizeSorted", 0_i32);
         }
         fixed_extra(self.node, &mut extra);
-        let keys = match (self.node, &self.scan) {
-            (_, Some(scan)) => scan.keys(),
-            _ => 0,
-        };
+        let keys = self.keys();
         let docs = super::exec::fetched(self.node, self.returned, &mut extra).unwrap_or(self.docs);
         let (seeks, dups_tested, dups_dropped) =
             self.scan.as_ref().map_or((0, 0, 0), Scan::seek_counts);
@@ -495,6 +512,7 @@ impl<'a> Stage<'a> {
                 works: self.works,
                 advanced: self.returned,
                 need_time: self.need_time,
+                need_yield: 0,
                 eof: self.is_eof(),
                 seeks,
                 dups_tested,
@@ -545,6 +563,8 @@ pub(crate) struct Outcome {
     pub order: Vec<usize>,
     /// The rounds of work the trial ran: each plan's `works`.
     pub works: i64,
+    /// Why the trial ended, for `metrics.query.multiPlanner`.
+    pub stopped: super::multi_planner::Stopped,
 }
 
 /// `kBonusEpsilon`.
@@ -580,17 +600,30 @@ pub(crate) fn run(
         .collect::<Option<_>>()?;
     let max_works = max_works(total);
     let mut works = 0i64;
+    // Every plan works once a round, the round a plan ends the trial
+    // included; each plan that ends it is counted
+    // (`MultiPlanStage::workAllPlans`).
+    let mut stopped = super::multi_planner::Stopped {
+        works_limit: true,
+        ..Default::default()
+    };
     while works < max_works {
         works += 1;
-        let mut done = false;
+        let mut round = super::multi_planner::Stopped::default();
         for stage in stages.iter_mut() {
-            match stage.work(env) {
-                Work::Advanced(_) => done |= stage.returned >= need,
-                Work::Eof => done = true,
-                Work::NeedTime => {}
+            let work = stage.work(env);
+            // A plan that fails ends the trial (`plan::Failure`).
+            if env.has_failed() {
+                break;
+            }
+            match work {
+                Work::Advanced(_) if stage.returned >= need => round.results_limit += 1,
+                Work::Eof => round.eof += 1,
+                Work::Advanced(_) | Work::NeedTime => {}
             }
         }
-        if done {
+        if env.has_failed() || round.results_limit + round.eof > 0 {
+            stopped = round;
             break;
         }
     }
@@ -639,6 +672,7 @@ pub(crate) fn run(
         stats,
         order,
         works,
+        stopped,
     })
 }
 
@@ -847,7 +881,11 @@ pub(crate) fn within(plan: &Node, env: &Env, need: i64, budget: i64) -> Option<(
     let mut cache = Entries::new();
     let mut stage = Stage::new(plan, env, &mut cache)?;
     for _ in 0..budget {
-        match stage.work(env) {
+        let work = stage.work(env);
+        if env.has_failed() {
+            return Some((false, stage.works));
+        }
+        match work {
             Work::Advanced(_) if stage.returned >= need => return Some((true, stage.works)),
             Work::Eof => return Some((true, stage.works)),
             _ => {}
@@ -868,7 +906,7 @@ pub(crate) fn within_reads(plan: &Node, env: &Env, need: i64, budget: i64) -> Op
     let mut stage = Stage::new(plan, env, &mut cache)?;
     loop {
         let work = stage.work(env);
-        if stage.reads() >= budget {
+        if env.has_failed() || stage.reads() >= budget {
             return Some((false, stage.works));
         }
         match work {
@@ -882,24 +920,219 @@ pub(crate) fn within_reads(plan: &Node, env: &Env, need: i64, budget: i64) -> Op
 /// The plan worked to its end, as mongod's executor works the winning plan
 /// (the trial's works and the run's after it are one stage tree's): what
 /// each stage counted. `None`: a stage this does not step.
-pub(crate) fn worked_through(plan: &Node, env: &Env) -> Option<Stats> {
+///
+/// `tried`: the works its trial took, 0 where it had none. The executor
+/// does not see an end the plan came to in its trial: once it has drained
+/// what the trial buffered, `MultiPlanStage::doWork` works the plan again,
+/// and that work's EOF is the one that ends the run (RM-824).
+pub(crate) fn worked_through(plan: &Node, env: &Env, tried: i64) -> Option<Stats> {
     let mut cache = Entries::new();
     let mut stage = Stage::new(plan, env, &mut cache)?;
-    while !matches!(stage.work(env), Work::Eof) {}
+    while !matches!(stage.work(env), Work::Eof) || stage.works <= tried {}
     Some(stage.stats())
 }
 
 /// [`worked_through`], stopped once the plan has returned `need`
 /// documents: a `$cursor` whose batches end there asks it for no more.
-pub(crate) fn worked_until(plan: &Node, env: &Env, need: i64) -> Option<Stats> {
+/// Its trial's `tried` works came first, whatever it is asked for.
+pub(crate) fn worked_until(plan: &Node, env: &Env, need: i64, tried: i64) -> Option<Stats> {
     let mut cache = Entries::new();
     let mut stage = Stage::new(plan, env, &mut cache)?;
+    while stage.works < tried {
+        stage.work(env);
+    }
     while stage.returned < need && !matches!(stage.work(env), Work::Eof) {}
     Some(stage.stats())
 }
 
+/// The plan a command's stage reads. Where mongod tried several, its
+/// `MultiPlanStage` stands between the two: it first hands over what the
+/// winner returned in its trial, a document a work, and only then works the
+/// winner again.
+struct Source<'a> {
+    stage: Stage<'a>,
+    buffered: VecDeque<usize>,
+}
+
+impl Source<'_> {
+    fn work(&mut self, env: &Env) -> Work {
+        match self.buffered.pop_front() {
+            Some(row) => Work::Advanced(row),
+            None => self.stage.work(env),
+        }
+    }
+
+    fn is_eof(&self) -> bool {
+        self.buffered.is_empty() && self.stage.is_eof()
+    }
+}
+
+/// A command's own stage, over the plan it reads.
+struct Command<'a> {
+    node: &'a Node,
+    source: Source<'a>,
+    /// The documents it counted, skipped, and updated or deleted.
+    counted: i64,
+    skipped: i64,
+    wrote: i64,
+    inserted: bool,
+}
+
+impl Command<'_> {
+    /// `isEOF()` of the stage, which each asks before it works its input.
+    /// A BATCHED_DELETE does not ask its input: it works it until that
+    /// answers EOF.
+    fn is_eof(&self, env: &Env) -> bool {
+        match self.node {
+            Node::Count(_) => (env.limit > 0 && self.counted >= env.limit) || self.source.is_eof(),
+            Node::Delete { batched: true, .. } => false,
+            _ => {
+                let done = self.inserted || (!env.multi && self.wrote > 0) || self.source.is_eof();
+                done && !self.inserts(env)
+            }
+        }
+    }
+
+    /// `UpsertStage`: the update has matched nothing and still inserts.
+    fn inserts(&self, env: &Env) -> bool {
+        matches!(self.node, Node::Update(_)) && env.upsert && self.wrote == 0 && !self.inserted
+    }
+
+    /// `doWork` of `CountStage`, `UpdateStage` and `UpsertStage`,
+    /// `DeleteStage` and `BatchedDeleteStage`, as an explain runs them.
+    fn work(&mut self, env: &Env) -> Work {
+        if self.is_eof(env) {
+            return Work::Eof;
+        }
+        let row = match self.source.work(env) {
+            Work::Advanced(row) => row,
+            Work::NeedTime => return Work::NeedTime,
+            Work::Eof => {
+                if self.inserts(env) {
+                    self.inserted = true;
+                    if env.upsert_returns {
+                        // The inserted document, which is no row.
+                        return Work::Advanced(env.docs.len());
+                    }
+                }
+                return Work::Eof;
+            }
+        };
+        match self.node {
+            Node::Count(_) => {
+                if self.skipped < env.skip {
+                    self.skipped += 1;
+                } else {
+                    self.counted += 1;
+                }
+                Work::NeedTime
+            }
+            Node::Delete { batched: true, .. } => {
+                self.wrote += 1;
+                Work::NeedTime
+            }
+            _ => {
+                self.wrote += 1;
+                if env.returns {
+                    Work::Advanced(row)
+                } else if self.is_eof(env) {
+                    Work::Eof
+                } else {
+                    Work::NeedTime
+                }
+            }
+        }
+    }
+
+    fn extra(&self) -> Document {
+        match self.node {
+            Node::Count(_) => bson::doc! {
+                "nCounted": num(self.counted),
+                "nSkipped": num(self.skipped),
+            },
+            // An explain applies no update: each document it matched counts
+            // as one it would modify.
+            Node::Update(_) => bson::doc! {
+                "nMatched": num(self.wrote),
+                "nWouldModify": num(self.wrote),
+                "nWouldUpsert": i32::from(self.inserted),
+            },
+            _ => bson::doc! { "nWouldDelete": num(self.wrote) },
+        }
+    }
+}
+
+/// A `count`'s, an update's or a delete's plan run to its end, its own stage
+/// and any projection over it included: what each stage counted (measured
+/// 8.2.11, 2026-12-01, RM-917). `tried`: the works its read's trial took, 0
+/// where it had none. `None`: another plan, or a stage this does not step.
+pub(crate) fn commanded(plan: &Node, env: &Env, tried: i64) -> Option<Stats> {
+    let input = match plan {
+        Node::Projection { input, .. } => {
+            let inner = commanded(input, env, tried)?;
+            return Some(Stats {
+                n_returned: inner.n_returned,
+                work: inner.work,
+                children: vec![inner],
+                ..Stats::default()
+            });
+        }
+        Node::Count(input) | Node::Update(input) | Node::Delete { input, .. } => input,
+        _ => return None,
+    };
+    let mut cache = Entries::new();
+    let mut stage = Stage::new(input, env, &mut cache)?;
+    let mut buffered = VecDeque::new();
+    while stage.works < tried {
+        if let Work::Advanced(row) = stage.work(env) {
+            buffered.push_back(row);
+        }
+    }
+    let mut command = Command {
+        node: plan,
+        source: Source { stage, buffered },
+        counted: 0,
+        skipped: 0,
+        wrote: 0,
+        inserted: false,
+    };
+    let mut work = WorkCounts {
+        eof: true,
+        ..WorkCounts::default()
+    };
+    loop {
+        work.works += 1;
+        match command.work(env) {
+            Work::Advanced(_) => work.advanced += 1,
+            Work::NeedTime => work.need_time += 1,
+            Work::Eof => break,
+        }
+    }
+    let mut read = command.source.stage.stats();
+    // A write saves its input before each document it writes and restores
+    // it after; a BATCHED_DELETE's explain commits no batch, and an UPDATE
+    // over an IDHACK does not restore it.
+    if !matches!(plan, Node::Count(_) | Node::Delete { batched: true, .. }) {
+        let point = matches!((plan, input.as_ref()), (Node::Update(_), Node::IdHack(_)));
+        super::stream::yielded(
+            &mut read,
+            super::stream::Yields {
+                saved: command.wrote,
+                restored: if point { 0 } else { command.wrote },
+            },
+        );
+    }
+    Some(Stats {
+        n_returned: work.advanced,
+        extra: command.extra(),
+        children: vec![read],
+        work: Some(work),
+        ..Stats::default()
+    })
+}
+
 /// Adds one to the count `key` in `extra`.
-fn bump(extra: &mut Document, key: &str) {
+pub(crate) fn bump(extra: &mut Document, key: &str) {
     let n = extra.get(key).and_then(crate::util::as_i64).unwrap_or(0);
     extra.insert(key, num(n + 1));
 }

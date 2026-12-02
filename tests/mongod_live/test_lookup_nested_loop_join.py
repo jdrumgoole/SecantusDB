@@ -84,11 +84,18 @@ CASES: dict[str, tuple[list[dict], list[dict] | None, list, list[dict]]] = {
 
 
 def explained(
-    client: Any, name: str, verbosity: str, case: Any = None, options: dict | None = None
+    client: Any,
+    name: str,
+    verbosity: str,
+    case: Any = None,
+    options: dict | None = None,
+    collated: str | None = None,
 ) -> str:
     local, foreign, indexes, pipeline = case or CASES[name]
     client.drop_database(_DB)
     db = client[_DB]
+    if collated:
+        db.create_collection(collated, **_EN2)
     if local:
         db.c.insert_many(local)
     else:
@@ -143,6 +150,104 @@ def test_a_lookup_over_a_large_collection_is_a_nested_loop_join(
         explained(rust_mongo, "big", verbosity, case, {}),
         explained(mongod_rs_no_yield, "big", verbosity, case, {}),
     )
+
+
+#: Under a collation (RM-859) the local key set is a `collArrayToSet` with the
+#: collator in the environment; the rest is the plain join's. Strings, and
+#: objects and arrays holding them, match by the collator. Measured on 8.2.11,
+#: 2026-12-01.
+_EN2 = {"collation": {"locale": "en", "strength": 2}}
+_MIXED_LOCAL = [
+    {"_id": 1, "a": "X"},
+    {"_id": 2, "a": ["y", "Z", "z"]},
+    {"_id": 3},
+    {"_id": 4, "a": {"q": "x"}},
+    {"_id": 5, "a": [["X"], 2]},
+    {"_id": 6, "a": "none"},
+    {"_id": 7, "a": []},
+]
+_MIXED_FOREIGN = [
+    {"_id": 1, "b": "x"},
+    {"_id": 2, "b": ["z", "Y"]},
+    {"_id": 3, "b": {"q": "X"}},
+    {"_id": 4, "b": ["x"]},
+    {"_id": 5, "b": [["x"], 3]},
+    {"_id": 6, "b": None},
+    {"_id": 7},
+    {"_id": 8, "b": 2},
+    {"_id": 9, "b": []},
+]
+_PATHS_LOCAL = [
+    {"_id": 1, "a": {"x": "P"}},
+    {"_id": 2, "a": [{"x": "q"}, {"x": ["R", "r"]}, 5]},
+    {"_id": 3, "a": 1},
+]
+_PATHS_FOREIGN = [
+    {"_id": 1, "b": {"c": "p"}},
+    {"_id": 2, "b": [{"c": ["Q", "x"]}, {"c": "r"}]},
+    {"_id": 3, "b": 4},
+]
+COLLATED: dict[str, Any] = {
+    # A query before the join is not built under a collation, by any join.
+    **{k: v for k, v in CASES.items() if k not in ("match_before", "limit_before")},
+    "mixed_values": (_MIXED_LOCAL, _MIXED_FOREIGN, [], [_join()]),
+    "paths_of_strings": (
+        _PATHS_LOCAL,
+        _PATHS_FOREIGN,
+        [],
+        [_join(localField="a.x", foreignField="b.c")],
+    ),
+    "two_joins_of_strings": (
+        _MIXED_LOCAL,
+        _MIXED_FOREIGN,
+        [],
+        [_join(), _join(**{"as": "y"})],
+    ),
+    "a_collated_index_then_a_nested_one": (
+        _MIXED_LOCAL,
+        _MIXED_FOREIGN,
+        [(_B, _EN2)],
+        [_join(), _join(**{"from": "c", "foreignField": "a", "as": "y"})],
+    ),
+}
+
+
+@pytest.mark.parametrize("verbosity", ["queryPlanner", "executionStats", "allPlansExecution"])
+@pytest.mark.parametrize("case", list(COLLATED))
+def test_a_nested_loop_join_under_a_collation(
+    rust_mongo: Any, mongod_rs_no_yield: Any, case: str, verbosity: str
+) -> None:
+    c = COLLATED[case]
+    options = {**_NO_DISK, **_EN2}
+    same(
+        explained(rust_mongo, case, verbosity, c, options),
+        explained(mongod_rs_no_yield, case, verbosity, c, options),
+    )
+
+
+@pytest.mark.parametrize("verbosity", ["queryPlanner", "executionStats"])
+@pytest.mark.parametrize("collated", ["c", "d"])
+def test_a_nested_loop_join_over_a_collated_collection(
+    rust_mongo: Any, mongod_rs_no_yield: Any, collated: str, verbosity: str
+) -> None:
+    """The local collection's default collation is the query's; the foreign
+    collection's is not."""
+    case = (_MIXED_LOCAL, _MIXED_FOREIGN, [], [_join()])
+    theirs = explained(mongod_rs_no_yield, "", verbosity, case, None, collated)
+    assert '"strategy": "NestedLoopJoin"' in theirs
+    assert ("collArrayToSet" in theirs) == (collated == "c")
+    same(explained(rust_mongo, "", verbosity, case, None, collated), theirs)
+
+
+@pytest.mark.parametrize("verbosity", ["queryPlanner", "executionStats"])
+def test_a_lookup_over_a_large_collection_under_a_collation(
+    rust_mongo: Any, mongod_rs_no_yield: Any, verbosity: str
+) -> None:
+    big = [{"_id": n, "b": "xXyYzZw"[n % 7]} for n in range(10_001)]
+    case = (_MIXED_LOCAL, big, [], [_join()])
+    theirs = explained(mongod_rs_no_yield, "", verbosity, case, _EN2)
+    assert '"strategy": "NestedLoopJoin"' in theirs
+    same(explained(rust_mongo, "", verbosity, case, _EN2), theirs)
 
 
 def test_an_explained_nested_loop_join_is_sbe(rust_mongo: Any) -> None:

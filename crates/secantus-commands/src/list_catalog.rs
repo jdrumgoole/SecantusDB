@@ -1,30 +1,20 @@
-//! `$listCatalog`: the catalog entry of every collection and view, built
-//! from this server's own catalog (decided 2026-10-15).
+//! `$listCatalog`: the catalog entry of every collection and view, read
+//! from the store's `_mdb_catalog` as mongod reads its own (RM-928).
 //!
-//! mongod 8.2.11 lists each collection as `{db, name, type: "collection",
-//! md: {ns, options: {uuid, ...}, indexes: [{spec, ready, multikey,
-//! multikeyPaths}]}, idxIdent, ident, ns}`, then each view (and each
-//! time-series collection, as the view mongod keeps over its buckets) as
-//! `{db, name, type, _id, viewOn, pipeline, ns}`. Here:
-//!
-//! - `ident` names the WiredTiger table that really holds the collection's
-//!   documents: its own `table:collection-<UUID>`, named by its ident as
-//!   mongod names it; a `system.buckets.<name>` and `system.views` are
-//!   collections like any other, with a table each. A set member's
-//!   `local.oplog.rs` is a table that no registry row names, so it has no
-//!   `ident`.
-//! - `idxIdent` maps each index to the table of its entries, `index-<UUID>`,
-//!   the `_id` index's among them.
-//! - `multikeyPaths` is left out of each index's entry here, though the
-//!   store records the paths in `_mdb_catalog` as mongod does; `multikey`
-//!   is the flag.
-//! - Collections come in this catalog's order (by database, then name), not
-//!   mongod's creation order.
+//! mongod 8.2.11 lists each collection's catalog row after `{db, name, type:
+//! "collection"}`: `{md: {ns, options: {uuid, ...}, indexes: [{spec, ready,
+//! multikey, multikeyPaths}]}, idxIdent, ident, ns}`. The rows come in
+//! RecordId order, which is creation order: a renamed collection keeps its
+//! place. An ident is a WiredTiger table's name without its `table:`. Then
+//! comes each view (and each time-series collection, as the view mongod
+//! keeps over its buckets) as `{db, name, type, _id, viewOn, pipeline, ns}`.
+//! That the idents name this store's own tables was decided 2026-10-15.
 
 use crate::util::command_error;
 use crate::CommandError;
 use bson::{doc, Bson, Document};
 use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 
 pub(crate) const STAGE: &str = "$listCatalog";
 
@@ -105,8 +95,10 @@ pub(crate) fn entries(
         Some(_) => vec![db.to_string()],
         None => storage.list_databases().map_err(command_error)?,
     };
-    let mut collections = Vec::new();
-    let mut views = Vec::new();
+    // The collections to list: a standalone's oplog table has a row, but
+    // is no collection of its `local`.
+    let mut wanted = HashSet::new();
+    let mut views: HashMap<String, Vec<Document>> = HashMap::new();
     for db in &databases {
         let names = crate::admin::listed_collection_names(storage, db, set_member)?;
         let listed = crate::admin::collection_entries(storage, db, &names)?;
@@ -117,137 +109,112 @@ pub(crate) fn entries(
             }
             match entry.get_str("type") {
                 Ok("collection") => {
-                    collections.push(collection_entry(storage, db, entry, set_member)?)
+                    wanted.insert(format!("{db}.{name}"));
                 }
                 _ if coll.is_some() => return Err(not_first()),
                 _ => {}
             }
         }
         if coll.is_none() {
-            views.extend(view_entries(storage, db, &listed)?);
+            views.insert(db.clone(), view_entries(storage, db, &listed)?);
         }
     }
-    collections.extend(views);
-    Ok(collections)
+    let mut collections: Vec<Document> = storage
+        .catalog_entries()
+        .map_err(command_error)?
+        .into_iter()
+        .filter(|row| row.get_str("ns").is_ok_and(|ns| wanted.contains(ns)))
+        .filter_map(collection_entry)
+        .collect();
+    for entry in &mut collections {
+        list_asked_versions(storage, entry)?;
+    }
+    // mongod reads each database's `system.views` where its scan of the
+    // catalog met it.
+    let mut listed_views = Vec::new();
+    for entry in &collections {
+        if entry.get_str("name") == Ok("system.views") {
+            let db = entry.get_str("db").unwrap_or_default();
+            listed_views.extend(views.remove(db).unwrap_or_default());
+        }
+    }
+    Ok(collections.into_iter().chain(listed_views).collect())
 }
 
-/// The entry of one collection, from its `listCollections` entry.
-fn collection_entry(
-    storage: &dyn crate::storage::Storage,
-    db: &str,
-    listed: &Document,
-    set_member: bool,
-) -> Result<Document, CommandError> {
-    let name = listed.get_str("name").unwrap_or_default();
-    let ns = format!("{db}.{name}");
-    let mut options = Document::new();
-    if let Some(uuid) = listed.get_document("info").ok().and_then(|i| i.get("uuid")) {
-        options.insert("uuid", uuid.clone());
-    }
-    if let Ok(given) = listed.get_document("options") {
-        options.extend(given.clone());
-    }
-    let oplog = db == "local" && name == "oplog.rs" && set_member;
-    // A derived namespace's indexes are those of what it is derived from:
-    // the time-series collection's for its buckets, and for `system.views`
-    // the `_id` index its `listCollections` entry names.
-    let (indexes, stored) = match crate::ts_buckets::bucketed(storage, db, name) {
-        Some((base, options)) => {
-            let indexes = match crate::ts_buckets::Layout::of(&options) {
-                Some(layout) => crate::ts_bucket_ns::bucket_indexes(storage, db, &base, &layout)?,
-                None => Vec::new(),
-            };
-            (indexes, base)
-        }
-        None => {
-            let indexes = match crate::admin::catalog_indexes(storage, db, name, oplog)? {
-                Some(indexes) => indexes,
-                None => listed
-                    .get_document("idIndex")
-                    .map(|ix| vec![ix.clone()])
-                    .unwrap_or_default(),
-            };
-            (indexes, name.to_string())
-        }
-    };
-    let mut md_indexes = Vec::new();
-    let mut idx_ident = Document::new();
-    for spec in indexes {
-        // A clustered collection's key is the collection itself, not an
-        // index: mongod lists none.
-        if spec.get_bool("clustered") == Ok(true) {
-            continue;
-        }
-        let index = spec.get_str("name").unwrap_or_default().to_string();
-        let multikey = match spec.get_document("key") {
-            Ok(key) if key.values().any(|v| matches!(v, Bson::String(_))) => {
-                geo_multikey(storage, db, &stored, key)?
-            }
-            _ => storage.index_is_multikey(db, &stored, &index),
-        };
-        if let Some(table) = storage.index_ident(db, name, &index) {
-            idx_ident.insert(index.clone(), table);
-        }
-        // The fields in the order the durable catalog keeps (RM-734).
-        let spec = match storage.index_catalog_spec(db, name, &index) {
-            Some(order) => {
-                let mut out = Document::new();
-                for k in order.keys() {
-                    if let Some(v) = spec.get(k) {
-                        out.insert(k.clone(), v.clone());
-                    }
-                }
-                for (k, v) in &spec {
-                    if !out.contains_key(k) {
-                        out.insert(k.clone(), v.clone());
-                    }
-                }
-                out
-            }
-            None => spec,
-        };
-        md_indexes.push(Bson::Document(doc! {
-            "spec": spec,
-            "ready": true,
-            "multikey": multikey,
-        }));
-    }
-    let mut md = doc! {
-        "ns": &ns,
-        "options": options,
-        "indexes": md_indexes,
-    };
-    if name.starts_with(crate::ts_buckets::BUCKETS_PREFIX) {
-        // Measurements are bucketed by type as mongod 8.2 does, so no
-        // bucket holds two types for one field.
-        md.insert("timeseriesBucketsMayHaveMixedSchemaData", false);
-    }
-    let mut entry = doc! {
-        "db": db,
-        "name": name,
-        "type": "collection",
-    };
+/// One collection's entry, from its catalog row.
+fn collection_entry(row: Document) -> Option<Document> {
+    let (db, name) = row.get_str("ns").ok()?.split_once('.')?;
+    let mut entry = doc! { "db": db, "name": name, "type": "collection" };
     if db == "config" {
         entry.insert("configDebugDump", false);
     }
-    entry.insert("md", md);
-    entry.insert("idxIdent", idx_ident);
-    if let Some(table) = storage.collection_ident(db, name) {
-        entry.insert("ident", table);
+    entry.extend(row);
+    Some(entry)
+}
+
+/// List each index of `entry` as the version it was asked for. Its row says
+/// 2 whatever that was, as its table is keyed as a version 2 index's is
+/// (RM-1063); mongod keys a version 1 index as one, and its row says so.
+fn list_asked_versions(
+    storage: &dyn crate::storage::Storage,
+    entry: &mut Document,
+) -> Result<(), CommandError> {
+    let (Ok(db), Ok(name)) = (entry.get_str("db"), entry.get_str("name")) else {
+        return Ok(());
+    };
+    let asked: HashMap<String, Bson> = storage
+        .list_indexes(db, name)
+        .map_err(command_error)?
+        .into_iter()
+        .filter_map(|ix| Some((ix.get_str("name").ok()?.to_string(), ix.get("v")?.clone())))
+        .collect();
+    let Some(Bson::Array(indexes)) = entry
+        .get_document_mut("md")
+        .ok()
+        .and_then(|md| md.get_mut("indexes"))
+    else {
+        return Ok(());
+    };
+    for index in indexes {
+        let Some(Ok(spec)) = index
+            .as_document_mut()
+            .map(|ix| ix.get_document_mut("spec"))
+        else {
+            continue;
+        };
+        if let Some(v) = spec.get_str("name").ok().and_then(|n| asked.get(n)) {
+            spec.insert("v", v.clone());
+        }
     }
-    entry.insert("ns", ns);
-    Ok(entry)
+    Ok(())
 }
 
 /// The entries of `db`'s views and time-series collections, from the
-/// definitions mongod keeps in `system.views`.
+/// definitions mongod keeps in `system.views`, in that collection's order
+/// (the views' creation order).
 fn view_entries(
     storage: &dyn crate::storage::Storage,
     db: &str,
     listed: &[Document],
 ) -> Result<Vec<Document>, CommandError> {
+    let mut order = HashMap::new();
+    for blob in storage
+        .find(db, "system.views", &Document::new(), None, None)
+        .map_err(command_error)?
+    {
+        let view = secantus_core::bsondoc::from_bytes(&blob)
+            .map_err(|e| CommandError::new(22, "InvalidBSON", e.to_string()))?;
+        if let Ok(id) = view.get_str("_id") {
+            order.insert(id.to_string(), order.len());
+        }
+    }
+    let mut definitions = crate::ts_buckets::view_definitions(storage, db)?;
+    definitions.sort_by_key(|d| {
+        let at = d.get_str("_id").ok().and_then(|id| order.get(id));
+        at.copied().unwrap_or(usize::MAX)
+    });
     let mut out = Vec::new();
-    for definition in crate::ts_buckets::view_definitions(storage, db)? {
+    for definition in definitions {
         let id = definition.get_str("_id").unwrap_or_default().to_string();
         let name = id
             .strip_prefix(&format!("{db}."))
@@ -265,53 +232,4 @@ fn view_entries(
         out.push(entry);
     }
     Ok(out)
-}
-
-/// Whether a geo index is multikey as mongod counts it, from the documents:
-/// the store flags every geo index multikey for its own planner, where
-/// mongod does so only for a document with several locations in a geo
-/// field (`[[1, 2], [3, 4]]`, not the one pair `[1, 2]`) or an array on the
-/// way to any key field. Unlike mongod's flag, this does not stay set once
-/// those documents are gone.
-fn geo_multikey(
-    storage: &dyn crate::storage::Storage,
-    db: &str,
-    coll: &str,
-    key: &Document,
-) -> Result<bool, CommandError> {
-    for blob in storage
-        .find(db, coll, &Document::new(), None, None)
-        .map_err(command_error)?
-    {
-        let Ok(doc) = secantus_core::bsondoc::from_bytes(&blob) else {
-            continue;
-        };
-        for (field, kind) in key {
-            let parts: Vec<&str> = field.split('.').collect();
-            if multikey_at(
-                &Bson::Document(doc.clone()),
-                &parts,
-                matches!(kind, Bson::String(_)),
-            ) {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
-/// Whether `value` holds an array that makes an index on `path` multikey.
-/// At a geo field's end, an array is one location unless its elements are
-/// themselves locations.
-fn multikey_at(value: &Bson, path: &[&str], geo: bool) -> bool {
-    match (value, path.split_first()) {
-        (Bson::Array(items), None) if geo => items
-            .iter()
-            .any(|item| matches!(item, Bson::Array(_) | Bson::Document(_))),
-        (Bson::Array(_), _) => true,
-        (Bson::Document(d), Some((first, rest))) => {
-            d.get(*first).is_some_and(|v| multikey_at(v, rest, geo))
-        }
-        _ => false,
-    }
 }

@@ -40,6 +40,38 @@ surface is not evidence of anything.
 `tests/test_mongod_differential.py` runs instead of skipping), PostgreSQL 15.19
 on port 5415 and a PostgreSQL 14 default cluster for the SQL side.
 
+**On the Linux box** (Ubuntu 24.04 on WSL2, set up 2026-12-02; the main
+checkout is `/home/jdrumgoole/projects/GIT/SecantusDB`) the oracles differ:
+
+- **`mongod` 8.2.11 is not on `PATH`**: the official Ubuntu 24.04 tarball
+  is unpacked at the main checkout's `.scratch/mongod-8.2.11/bin` (kept
+  across sessions). Put it first on `PATH` for the PG backlog's storage
+  hand-off tests (RP-1074), which need it.
+- **The PostgreSQL 15 reference on port 5415 is a private cluster**,
+  15.20 (Ubuntu's PGDG `/usr/lib/postgresql/15/bin`, with ICU), `initdb`'d
+  `--locale=en_US.UTF-8 -A trust -U postgres`, TCP only on 127.0.0.1, under the main
+  checkout's `.scratch/pg15-ref` (kept across sessions, like a Homebrew
+  install: do not clean it up). It is **15.20, not the Macs' 15.19**: 15.20
+  has one more built-in function, so a catalog count can differ by that.
+  Its bootstrap superuser must be `postgres`, as on the reference the
+  catalog was recorded from: an `initdb -U jdrumgoole` cluster failed
+  RP-015's `record-srf-field` regression on `role "postgres" does not
+  exist` (2026-12-02). There is no `jdrumgoole` role, so `gate_pg.sh`,
+  whose default DSN is `user=$USER`, needs
+  `SECANTUS_PG_ORACLE_DSN_15="host=127.0.0.1 port=5415 dbname=postgres user=postgres"`;
+  the tests' own default is already `user=postgres`.
+  Start it after a reboot with
+  `/usr/lib/postgresql/15/bin/pg_ctl -D .scratch/pg15-ref/data -o "-p 5415 -k '' -c listen_addresses=127.0.0.1" -l .scratch/pg15-ref/server.log start`.
+- **The system clusters**: 15 on **5432**, 14 on **5433** (the Macs have 14
+  on 5432). Each has a `jdrumgoole` superuser, reachable over the Unix
+  socket only (`psql -p 5433 -d postgres`); TCP asks for a password.
+- **`SECANTUS_PG15_BIN`** for the login comparison is
+  `.scratch/pg15-openssl/pg15.20-openssl3.5.9/pg/bin`: PostgreSQL 15.20
+  linked against OpenSSL 3.5.9, built from checksummed source as
+  `.github/actions/pg15-current-openssl` builds it (the system 15 links
+  OpenSSL 3.0.13, which the test refuses by name). Also kept across
+  sessions.
+
 
 **Check `mongod --version` before recording a measurement**: a *patch* bump has
 changed an error message here before (the expected-type list ordering above), so

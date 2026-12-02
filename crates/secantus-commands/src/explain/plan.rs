@@ -11,9 +11,11 @@
 
 use super::bounds::{intersect, leaf_bounds, union, Ctx, Interval, Tight};
 use super::exec::Env;
-use super::node::{IndexInfo, IxScan, Node, RidRange, Stats};
+use super::node::{IndexInfo, IxScan, Node, OplogScan, RidRange, Stats};
+use crate::storage::StorageError;
 use bson::{doc, Bson, Document};
 use secantus_core::collation::Collation;
+use secantus_core::fallback::Fallback;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -199,10 +201,16 @@ pub(crate) struct Query<'a> {
     pub batch_size: bool,
     /// The command reads index keys only (`count`).
     pub keys_only: bool,
+    /// The query is a pipeline's front whose group reads no field of its
+    /// documents: its bounds are as tight as a `count`'s, though it is
+    /// planned and tried as a `find` (measured 8.2.11, RM-862).
+    pub no_fields: bool,
     /// A field the command wants from the index itself (`distinct`'s key).
     pub wanted: Option<&'a str>,
     /// Whether the query implies an index's partial filter.
     pub implies: &'a dyn Fn(&Document) -> bool,
+    /// The query reads the oplog.
+    pub oplog: OplogRead,
     /// The query is an aggregate's front that mongod runs in SBE: planned
     /// by the classic planner without index intersections, and cached by
     /// what its winner read (measured 8.2.11, 2026-11-08: `{a: 3, b: 5}`
@@ -212,6 +220,25 @@ pub(crate) struct Query<'a> {
     /// plans against the data and keeps the one that finishes first, and
     /// with this the planner can count what each would read.
     pub trial: Option<&'a Trial<'a>>,
+}
+
+/// Which scan of `local.oplog.rs` a query is planned as, if it reads that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OplogRead {
+    /// It reads another collection.
+    No,
+    Scan,
+    Tailable,
+}
+
+impl OplogRead {
+    pub fn of(db: &str, coll: &str, tailable: bool) -> OplogRead {
+        match (crate::util::is_oplog(db, coll), tailable) {
+            (false, _) => OplogRead::No,
+            (true, false) => OplogRead::Scan,
+            (true, true) => OplogRead::Tailable,
+        }
+    }
 }
 
 /// The collection, for counting what a candidate plan reads.
@@ -232,6 +259,64 @@ pub(crate) struct Trial<'a> {
     /// worse than it allowed: mongod runs it under a CACHED_PLAN stage
     /// (`CachedPlanStage`), which a replanned query's does not keep.
     pub cached_ran: std::cell::Cell<bool>,
+    /// What choosing the plan failed with ([`Failure`]).
+    pub failure: Failure,
+}
+
+/// An error a filter met on a document while the plan was chosen. mongod
+/// fails the command with it before it runs: under `MULTIPLANNER`'s prefix
+/// when its trial of the candidates met it, and as it is when the plan
+/// cache's active plan, run in the trial's place, did (measured 8.2.11,
+/// 2026-12-01, RM-937). Any candidate's error ends the trial, whichever
+/// would have won.
+#[derive(Default)]
+pub(crate) struct Failure {
+    /// Filters that fail are kept here; off, they are taken for filters
+    /// that do not match.
+    pub on: bool,
+    met: RefCell<Option<Fallback>>,
+    cached: std::cell::Cell<bool>,
+}
+
+impl Failure {
+    pub(crate) fn watching(on: bool) -> Failure {
+        Failure {
+            on,
+            ..Default::default()
+        }
+    }
+
+    /// `docs`' environment, whose filters' errors are kept here. What an
+    /// earlier run over fewer documents met is forgotten: over too few, a
+    /// plan reads documents out of turn (`over_reach`).
+    fn env<'a>(&'a self, docs: &'a Docs) -> Env<'a> {
+        *self.met.borrow_mut() = None;
+        Env {
+            failed: self.on.then_some(&self.met),
+            ..docs.env()
+        }
+    }
+
+    fn is_met(&self) -> bool {
+        self.met.borrow().is_some()
+    }
+
+    /// The command's error, when one was met.
+    pub(crate) fn check(&self) -> Result<(), StorageError> {
+        let met = self.met.borrow();
+        let Some((code, message)) = met.as_ref().and_then(Fallback::as_mongo) else {
+            return Ok(());
+        };
+        let prefix = if self.cached.get() {
+            ""
+        } else {
+            crate::near::MULTIPLANNER
+        };
+        Err(StorageError::Planner {
+            code,
+            errmsg: format!("{prefix}{message}"),
+        })
+    }
 }
 
 /// What the plan cache holds for a query, as the planner asks it.
@@ -498,10 +583,12 @@ impl Docs<'_> {
             multi: true,
             upsert: false,
             returns: false,
+            upsert_returns: false,
             known: self.known.as_deref(),
             query: None,
             clustered: self.clustered,
             vars: self.vars,
+            failed: None,
         }
     }
 }
@@ -769,7 +856,8 @@ fn use_index(index: &Arc<IndexInfo>, leaves: &[Leaf], parts: &[Document], q: &Qu
             sparse: index.sparse || wildcard_path.is_some(),
             collated,
             plain_strings: index.collation.is_none(),
-            keys_only: q.keys_only,
+            keys_only: (q.keys_only || q.no_fields)
+                && super::bounds::keys_decide_null(field, multikey),
         };
         let mut list: Option<Vec<Interval>> = None;
         for leaf in leaves.iter().filter(|l| l.path == field) {
@@ -798,13 +886,27 @@ fn use_index(index: &Arc<IndexInfo>, leaves: &[Leaf], parts: &[Document], q: &Qu
             }
             tagged.insert(leaf.clause);
             match tight {
+                // A compound sparse index keys a document that holds any of
+                // its fields, with null for the missing ones, so a key does
+                // not say this field exists (mongod 8.2.11 rechecks it;
+                // the count over `{a: 1, b: 1}` took in `{b: 1}`, RM-909).
+                // A wildcard entry is not compound: it keys a path only where
+                // the path exists.
+                Tight::Exact
+                    if index.key.len() > 1
+                        && wildcard_path.is_none()
+                        && leaf.pred.contains_key("$exists") => {}
                 Tight::Exact => {
                     covered.insert(leaf.clause);
                 }
-                Tight::IndexFilter => {
+                // The whole index's multikeyness decides, not this field's:
+                // a key of a multikey index may be one of several a document
+                // has, so mongod filters none of them on the scan
+                // (`!index.multikey`; measured 8.2.11, RM-909).
+                Tight::IndexFilter if !index.is_multikey() => {
                     on_key.insert(leaf.clause);
                 }
-                Tight::FetchFilter => {}
+                Tight::IndexFilter | Tight::FetchFilter => {}
             }
         }
         if list.is_some() {
@@ -882,6 +984,15 @@ pub(crate) fn index_tags(q: &Query, winner: &Node) -> Option<(Arc<IndexInfo>, BT
             tagged.insert(l.clause);
         }
     }
+    // A scan that the branches of an `$or` share, or a merge over them:
+    // the tags are under the `$or` ([`or_tags`]).
+    let bounded = match access_of_plan(winner)? {
+        Node::IxScan(ix) => !ix.whole && !ix.no_bounds,
+        _ => true,
+    };
+    if tagged.is_empty() && bounded && parts.iter().any(|p| p.contains_key("$or")) {
+        return None;
+    }
     Some((index.clone(), tagged))
 }
 
@@ -889,7 +1000,7 @@ pub(crate) fn index_tags(q: &Query, winner: &Node) -> Option<(Arc<IndexInfo>, BT
 /// (`{$or: [{a: 3}, {b: 5}], c: {$lt: 3}}` over `a_1` and `b_1`): which
 /// clause of `q.canonical` is the `$or`, and the index each of its branches
 /// was assigned -- mongod's index tags under the `OR`. `None` unless the
-/// query is a conjunction holding one `$or`, every branch is one predicate
+/// query is a conjunction, the plan shows which `$or` it reads, every branch is one predicate
 /// (or a conjunction of them), one of them
 /// on the leading field of exactly one scanned index. Another clause whose
 /// path a branch's index holds is pushed into that branch (mongod's
@@ -897,14 +1008,20 @@ pub(crate) fn index_tags(q: &Query, winner: &Node) -> Option<(Arc<IndexInfo>, BT
 /// predicates of one such clause are on the index.
 pub(crate) fn or_tags(q: &Query, winner: &Node) -> Option<OrTags> {
     let mut node = winner;
+    let mut above: Vec<Document> = Vec::new();
     let inputs = loop {
         match node {
-            Node::Fetch { input, .. }
-            | Node::Sort { input, .. }
+            Node::Fetch { filter, input } => {
+                above.extend(filter.iter().flat_map(clauses));
+                node = input;
+            }
+            Node::Sort { input, .. }
             | Node::Skip(_, input)
             | Node::Limit(_, input)
             | Node::Projection { input, .. } => node = input,
-            Node::Or(inputs) => break inputs,
+            Node::Or(inputs) | Node::SortMerge { inputs, .. } => break inputs.as_slice(),
+            // The branches share one scan.
+            Node::IxScan(_) => break std::slice::from_ref(node),
             _ => return None,
         }
     };
@@ -921,14 +1038,26 @@ pub(crate) fn or_tags(q: &Query, winner: &Node) -> Option<OrTags> {
     if parts.len() < 2 {
         return None;
     }
-    let mut ors = parts
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p.contains_key("$or"));
-    let (at, or) = ors.next()?;
-    if ors.next().is_some() {
-        return None;
-    }
+    let ors: Vec<usize> = (0..parts.len())
+        .filter(|i| parts[*i].contains_key("$or"))
+        .collect();
+    // Of several, the plan reads the one it does not recheck above the scans.
+    let at = match ors.as_slice() {
+        [one] => *one,
+        _ => {
+            let mut read = ors.into_iter().filter(|i| {
+                let mut c = parts[*i].clone();
+                sort_by_tags(&mut c);
+                !above.contains(&c)
+            });
+            let one = read.next()?;
+            if read.next().is_some() {
+                return None;
+            }
+            one
+        }
+    };
+    let or = &parts[at];
     let mut tags = Vec::new();
     let branches = or.get_array("$or").ok()?;
     for branch in branches {
@@ -977,7 +1106,7 @@ pub(crate) fn or_tags(q: &Query, winner: &Node) -> Option<OrTags> {
     // tag this does not model.
     let mut pushdowns = Vec::new();
     for (i, p) in parts.iter().enumerate() {
-        if i == at {
+        if i == at || p.contains_key("$or") {
             continue;
         }
         let mut dests = Vec::new();
@@ -1270,6 +1399,15 @@ fn residual(u: &IndexUse, parts: &[Document]) -> Option<Document> {
     assemble(rest.into_iter().map(|(_, c)| c).collect())
 }
 
+/// `sortUsingTags` over clauses no index is assigned: what is rechecked
+/// above an `OR` comes by path, and so do the children of each logical
+/// clause (measured 8.2.11, 2026-12-01: `{$or: [{a: 1}, {b: 2}], c: {$gt:
+/// 1}, e: {$lt: 9}}` rechecks `c` first, where the canonical order has `e`).
+fn sort_untagged(rest: &mut [Document]) {
+    rest.sort_by_key(secantus_core::residual_key);
+    rest.iter_mut().for_each(sort_by_tags);
+}
+
 /// `sortUsingTags` below the top: every `$and` / `$or` / `$nor` a residual
 /// clause holds orders its children by path, then match type.
 fn sort_by_tags(clause: &mut Document) {
@@ -1346,6 +1484,7 @@ fn explode(u: &IndexUse, sort: &Document, parts: &[Document]) -> Option<Node> {
             .collect();
         return Some(Node::SortMerge {
             pattern: sort.clone(),
+            dedup: u.index.is_multikey(),
             inputs,
         });
     }
@@ -1621,6 +1760,10 @@ fn or_access_as(
         projection: None,
         hint: Hint::None,
         sbe: false,
+        // It plans a rooted `$or`'s branches as a `find`'s, a `distinct`'s
+        // included: each has its own trial, and the key asked for is no
+        // part of it (measured 8.2.11, 2026-12-01, RM-939).
+        wanted: q.wanted.filter(|_| !outer.is_empty()),
         ..q.clone()
     };
     // Per index, in catalog order: the single-predicate branches reading it,
@@ -1628,7 +1771,7 @@ fn or_access_as(
     type Branch = (IxScan, bool, Document);
     let mut shared: Vec<(usize, Vec<Branch>)> = Vec::new();
     let mut own = Vec::new();
-    let mut rechecked = vec![false; outer.len()];
+    let mut rechecked: Vec<bool> = outer.iter().map(|c| c.contains_key("$or")).collect();
     for (branch_at, branch) in branches.iter().enumerate() {
         let doc = branch.as_document()?;
         let mut parts = clauses(doc);
@@ -1637,7 +1780,10 @@ fn or_access_as(
             .iter()
             .flat_map(|p| p.keys().filter(|k| !k.starts_with('$')).cloned())
             .collect();
-        parts.extend(outer.iter().cloned());
+        // Only predicates are pushed down: another `$or` beside this one is
+        // rechecked above it (measured 8.2.11, RM-894: `OR(a_1, b_1)` under
+        // a FETCH, with `a_1_c_1` and `b_1_c_1` there to take its `c`).
+        parts.extend(outer.iter().filter(|c| !c.contains_key("$or")).cloned());
         let combined = if outer.is_empty() {
             doc.clone()
         } else {
@@ -1723,19 +1869,26 @@ fn or_access_as(
             if !matches!(access.scan, Node::IxScan(_)) {
                 rechecked.iter_mut().for_each(|r| *r = true);
             }
+            // The branch's filter holds a logical clause with its children
+            // sorted as `residual` sorts them, so an outer `$or` is compared
+            // in that order too.
+            let sorted: Vec<Document> = outer
+                .iter()
+                .map(|c| {
+                    let mut c = c.clone();
+                    sort_by_tags(&mut c);
+                    c
+                })
+                .collect();
+            let is_outer = |c: &Document| outer.contains(c) || sorted.contains(c);
             for (k, clause) in outer.iter().enumerate() {
-                if left.contains(clause) {
+                if left.contains(clause) || left.contains(&sorted[k]) {
                     rechecked[k] = true;
                 }
             }
-            access.fetch_filter = access.fetch_filter.and_then(|f| {
-                assemble(
-                    clauses(&f)
-                        .into_iter()
-                        .filter(|c| !outer.contains(c))
-                        .collect(),
-                )
-            });
+            access.fetch_filter = access
+                .fetch_filter
+                .and_then(|f| assemble(clauses(&f).into_iter().filter(|c| !is_outer(c)).collect()));
         }
         let at = access
             .index
@@ -1845,6 +1998,7 @@ fn merge_branches(inputs: &[Node], sort: &Document, q: &Query) -> Option<Node> {
     }
     Some(Node::SortMerge {
         pattern: sort.clone(),
+        dedup: true,
         inputs: merged,
     })
 }
@@ -1857,11 +2011,25 @@ fn access(q: &Query, catalog: &[Arc<IndexInfo>], cluster: Option<&Arc<IndexInfo>
             .then(|| assemble(clauses(q.canonical)))
             .flatten()
     };
+    // Only a forward scan of the oplog has bounds, or waits.
+    let oplog = |backward: bool| {
+        let (min, max) = match (q.oplog, backward) {
+            (OplogRead::No, _) => return None,
+            (_, true) => (None, None),
+            (_, false) => secantus_core::oplog_scan::ts_bounds(q.canonical),
+        };
+        Some(OplogScan {
+            min,
+            max,
+            waits: !backward && q.oplog == OplogRead::Scan,
+        })
+    };
     let collscan = |subplan: bool, backward: bool| Access {
         scan: Node::CollScan {
             filter: whole(),
             backward,
             range: None,
+            oplog: oplog(backward),
         },
         fetch_filter: None,
         indexed: false,
@@ -1949,6 +2117,7 @@ fn access(q: &Query, catalog: &[Arc<IndexInfo>], cluster: Option<&Arc<IndexInfo>
         if let Some((scan, recheck, kept)) = or_access(branches, &rest, q, catalog, cluster) {
             let mut kept = kept.into_iter();
             rest.retain(|_| kept.next().unwrap_or(true));
+            sort_untagged(&mut rest);
             rest.extend(recheck);
             let sorted = matches!(scan, Node::SortMerge { .. });
             return Access {
@@ -1988,7 +2157,9 @@ fn geo_near_access(parts: &[Document], q: &Query, catalog: &[Arc<IndexInfo>]) ->
     let near_clause = |c: &Document| {
         c.len() == 1
             && c.values().next().is_some_and(|v| {
-                matches!(v, Bson::Document(d) if d.contains_key("$near") || d.contains_key("$nearSphere"))
+                matches!(v, Bson::Document(d) if ["$near", "$nearSphere", "$geoNear"]
+                    .iter()
+                    .any(|op| d.contains_key(op)))
             })
     };
     let at = parts.iter().position(near_clause)?;
@@ -2024,7 +2195,11 @@ fn geo_near_access(parts: &[Document], q: &Query, catalog: &[Arc<IndexInfo>]) ->
                     sparse: ix.sparse,
                     collated,
                     plain_strings: ix.collation.is_none(),
-                    keys_only: q.keys_only,
+                    keys_only: q.keys_only
+                        && super::bounds::keys_decide_null(
+                            field,
+                            !ix.multikey_paths[pos].is_empty(),
+                        ),
                 };
                 let mut bounded = false;
                 for leaf in leaves.iter().filter(|l| l.path == field && !l.derived) {
@@ -2674,36 +2849,48 @@ fn index_plans(
     // branches' `a_1_b_1`, `d_1_b_1` and `c_1` over `d_1_b_1` alone).
     // mongod offers every combination of the branches' indexes
     // (`or_variants`).
+    // Each `$or` of several is read so in turn, the others rechecked as any
+    // clause beside it (measured 8.2.11, 2026-12-01: `{$and: [{$or: [{a:
+    // 1}, {b: 2}]}, {$or: [{c: 3}, {d: 4}]}]}` over the four fields' indexes
+    // tries a plan per `$or`, and never reads both in one).
+    // They come before the plans of one index (`PlanEnumerator` lists an
+    // `AND`'s subnodes first), so they win a tie (measured 8.2.11: `{$or:
+    // [{a: {$gte: 0}}, {b: {$gte: 0}}], c: {$gte: 0}}` where every document
+    // matches reads `a_1` and `b_1`, not `c_1`).
+    let mut ors = Vec::new();
     if parts.len() > 1 {
-        if let Some(at) = parts.iter().position(|p| p.contains_key("$or")) {
-            if let Ok(branches) = parts[at].get_array("$or") {
-                let rest: Vec<Document> = parts
-                    .iter()
-                    .enumerate()
-                    .filter(|(j, _)| *j != at)
-                    .map(|(_, c)| c.clone())
-                    .collect();
-                for (scan, recheck, kept) in or_variants(branches, &rest, q, catalog, None) {
-                    let mut kept = kept.into_iter();
-                    let mut rest = rest.clone();
-                    rest.retain(|_| kept.next().unwrap_or(true));
-                    rest.extend(recheck);
-                    let sorted = matches!(scan, Node::SortMerge { .. });
-                    out.push((
-                        Access {
-                            scan,
-                            fetch_filter: assemble(rest),
-                            indexed: true,
-                            index: None,
-                            sorted,
-                            subplan: false,
-                        },
-                        None,
-                    ));
-                }
+        for (at, part) in parts.iter().enumerate() {
+            let Ok(branches) = part.get_array("$or") else {
+                continue;
+            };
+            let rest: Vec<Document> = parts
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != at)
+                .map(|(_, c)| c.clone())
+                .collect();
+            for (scan, recheck, kept) in or_variants(branches, &rest, q, catalog, None) {
+                let mut kept = kept.into_iter();
+                let mut rest = rest.clone();
+                rest.retain(|_| kept.next().unwrap_or(true));
+                sort_untagged(&mut rest);
+                rest.extend(recheck);
+                let sorted = matches!(scan, Node::SortMerge { .. });
+                ors.push((
+                    Access {
+                        scan,
+                        fetch_filter: assemble(rest),
+                        indexed: true,
+                        index: None,
+                        sorted,
+                        subplan: false,
+                    },
+                    None,
+                ));
             }
         }
     }
+    out.splice(0..0, ors);
     if sort_of(q).is_some() && !out.iter().any(|(a, _)| a.sorted) {
         out.extend(
             sort_walks(q, catalog, filter, false)
@@ -2773,7 +2960,8 @@ fn tried(
     filter: Option<Document>,
 ) -> Option<Access> {
     let mut found = candidates(parts, q, catalog, cluster, filter);
-    if found.len() < 2 {
+    // A branch of an `$or` whose trial failed ended the planning.
+    if found.len() < 2 || trial.failure.is_met() {
         return None;
     }
     let plans: Vec<Node> = found.iter().map(|(a, _)| wrap(a.clone(), q)).collect();
@@ -2795,18 +2983,25 @@ fn tried(
                 let fits = l.branch
                     || l.trusted
                     || over_reach(trial.whole, &[&plans[at]], |docs| {
+                        let _engine = secantus_core::sbe::enter(q.sbe);
                         let within = if q.sbe {
                             super::trial::within_reads
                         } else {
                             super::trial::within
                         };
-                        match within(&plans[at], &docs.env(), trial_need(q), works * 10) {
+                        let env = trial.failure.env(docs);
+                        match within(&plans[at], &env, trial_need(q), works * 10) {
                             Some((fits, used)) => Some((Some(fits), used)),
                             None => Some((None, 0)),
                         }
                     })
                     .flatten()
                         != Some(false);
+                // It failed: the entry stays as it was.
+                if trial.failure.is_met() {
+                    trial.failure.cached.set(true);
+                    return None;
+                }
                 if fits {
                     trial.ranked.borrow_mut().clear();
                     trial.cached_ran.set(!l.branch && !l.trusted);
@@ -2822,7 +3017,14 @@ fn tried(
     // predicate's is decided without reading the documents when it can be.
     let shortcut = |found: &mut Vec<(Access, Option<Preference>)>| {
         if let [(scan, Some(_)), (walk, None)] = found.as_slice() {
-            if let Some(walk_wins) = counted(scan, walk, q, trial) {
+            let began = std::time::Instant::now();
+            if let Some((walk_wins, rounds, eof)) = counted(scan, walk, q, trial) {
+                // The trial it stands for, counted as mongod counts it.
+                let stopped = super::multi_planner::Stopped {
+                    eof,
+                    ..Default::default()
+                };
+                super::multi_planner::record(2, rounds, stopped, began.elapsed());
                 return Some(found.swap_remove(usize::from(walk_wins)).0);
             }
         }
@@ -2833,7 +3035,11 @@ fn tried(
             return Some(found);
         }
     }
-    let Some((at, outcome)) = pick(plans.clone(), q, trial) else {
+    let picked = pick(plans.clone(), q, trial);
+    if trial.failure.is_met() {
+        return None;
+    }
+    let Some((at, outcome)) = picked else {
         // The collection is not to hand to run the trial over.
         return shortcut(&mut found);
     };
@@ -2891,14 +3097,23 @@ fn tried_by(
     group: bool,
 ) -> Option<(usize, super::trial::Outcome)> {
     let all: Vec<&Node> = plans.iter().collect();
+    let began = std::time::Instant::now();
     // Counted where the plan hands documents over, past any skip (measured
     // 8.2.11: `skip: 1, limit: 2` ends the trial at two documents).
     let outcome = over_reach(trial.whole, &all, |docs| {
         let total = docs.total.unwrap_or(0);
-        let outcome = super::trial::run(&plans, &docs.env(), need, total, group)?;
+        // mongod tries its candidates in the classic engine, whichever
+        // engine then runs the winner.
+        let _engine = secantus_core::sbe::enter(false);
+        let env = trial.failure.env(docs);
+        let outcome = super::trial::run(&plans, &env, need, total, group)?;
         let works = outcome.works;
         Some((outcome, works))
     })?;
+    if trial.failure.is_met() {
+        return None;
+    }
+    super::multi_planner::record(plans.len(), outcome.works, outcome.stopped, began.elapsed());
     // The best score, mongod's tie-breaking bonuses included; between
     // plans those leave equal, the first.
     let at = outcome.order[0];
@@ -2926,8 +3141,9 @@ fn tried_by(
 /// work for each document it hands over and one to report it is done. A
 /// walk of such an index reads a key for each document of the collection,
 /// and one work more. The plan that runs out first is kept; the walk when
-/// both run out together, since it does not sort.
-fn counted(found: &Access, walk: &Access, q: &Query, trial: &Trial) -> Option<bool> {
+/// both run out together, since it does not sort. With the answer, the
+/// rounds the trial ran, and how many plans ran out in its last.
+fn counted(found: &Access, walk: &Access, q: &Query, trial: &Trial) -> Option<(bool, i64, i64)> {
     let need = q.skip + if q.limit > 0 { q.limit } else { 101 };
     let once = |a: &Access| matches!(&a.scan, Node::IxScan(ix) if !ix.index.is_multikey() && ix.filter.is_none());
     let one_run = matches!(&found.scan, Node::IxScan(ix) if {
@@ -2951,7 +3167,8 @@ fn counted(found: &Access, walk: &Access, q: &Query, trial: &Trial) -> Option<bo
         .map(|m| m as i64)
         .filter(|m| counted && *m < need)?;
     let (walk_works, sort_works) = (trial.total? as i64 + 1, 2 * matched + 2);
-    Some(walk_works <= sort_works)
+    let eof = if walk_works == sort_works { 2 } else { 1 };
+    Some((walk_works <= sort_works, walk_works.min(sort_works), eof))
 }
 
 fn truthy(v: &Bson) -> bool {
@@ -3081,8 +3298,11 @@ pub(super) fn point_lookup(canonical: &Document) -> Option<(&str, &Bson)> {
     scalar.then_some((path.as_str(), value))
 }
 
+/// Whether the query matches nothing by its form, which mongod plans as
+/// EOF; but not over the oplog, which it scans all the same (measured
+/// 8.2.11, 2026-12-01).
 fn never(q: &Query) -> bool {
-    q.canonical.len() == 1 && q.canonical.contains_key("$alwaysFalse")
+    q.oplog == OplogRead::No && q.canonical.len() == 1 && q.canonical.contains_key("$alwaysFalse")
 }
 
 /// A FETCH that rechecks nothing is dropped where no document is needed.
@@ -3253,17 +3473,18 @@ fn distinct_plan(q: &Query, catalog: &[Arc<IndexInfo>], key: &str, asked: bool) 
 }
 
 /// The plan for an update or a delete. `returns`: findAndModify, which hands
-/// one document back and honours a sort.
+/// one document back and honours a sort. `batched`: a delete of many that
+/// mongod batches (`Storage::batches_deletes`).
 pub(crate) fn write(
     q: &Query,
     catalog: &[Arc<IndexInfo>],
     delete: bool,
-    multi: bool,
+    batched: bool,
     upsert: bool,
     returns: bool,
 ) -> Node {
     let _timing = timing();
-    let node = write_plan(q, catalog, delete, multi, upsert, returns);
+    let node = write_plan(q, catalog, delete, batched, upsert, returns);
     planning_checks(&node, false);
     node
 }
@@ -3272,7 +3493,7 @@ fn write_plan(
     q: &Query,
     catalog: &[Arc<IndexInfo>],
     delete: bool,
-    multi: bool,
+    batched: bool,
     upsert: bool,
     returns: bool,
 ) -> Node {
@@ -3323,7 +3544,7 @@ fn write_plan(
     };
     let node = if delete {
         Node::Delete {
-            batched: multi,
+            batched,
             input: Box::new(input),
         }
     } else {
@@ -3456,28 +3677,39 @@ fn unsorted(mut a: Access) -> Access {
     a
 }
 
+/// What one clause of a conjunction says of a clustered collection's scan.
+struct RidClause {
+    range: RidRange,
+    /// The range decides the clause: the scan does not recheck it.
+    decided: bool,
+    /// Some comparison of it bounds the scan by a value no collation
+    /// orders: mongod's `hasCompatibleCollation`, without which a scan
+    /// under another collation than the table's provides no sort.
+    ordered: bool,
+}
+
 /// The `_id` range one clause of a conjunction bounds a clustered
 /// collection's scan to, and whether the clause is decided by it (the scan
 /// then does not recheck it): mongod's `handleRIDRangeScan` reads a
 /// comparison of `_id` to a value as bounds, and an `$in` as the bounds of
 /// its first and last value, rechecked (measured 8.2.11, 2026-11-26).
-fn rid_clause(clause: &Document, collated: bool) -> Option<(RidRange, bool)> {
+///
+/// A value that holds a string, at any depth, is ordered by the query's
+/// collation where that is not the table's (`collated`), so it bounds the
+/// scan by its whole type, both ends included, whatever the comparison; an
+/// `$in` then spans what its values bound, and an `$expr` comparison bounds
+/// nothing. A value without a string (`{a: 1}`, `[1]`) bounds it as ever
+/// (measured 8.2.11, 2026-12-01, RM-915).
+fn rid_clause(clause: &Document, collated: bool) -> Option<RidClause> {
     let (path, pred) = clause.iter().next().filter(|_| clause.len() == 1)?;
     if path != "_id" {
         return None;
     }
     let pred = pred.as_document()?;
-    // A string, or what holds one, is ordered by the query's collation, not
-    // the table's: no range.
-    let stringy = |v: &Bson| {
-        collated
-            && matches!(
-                v,
-                Bson::String(_) | Bson::Document(_) | Bson::Array(_) | Bson::Symbol(_)
-            )
-    };
+    let stringy = |v: &Bson| collated && super::bounds::has_string(v);
     let mut range: Option<RidRange> = None;
     let mut decided = true;
+    let mut ordered = !collated;
     for (op, v) in pred {
         let across_types = op.starts_with("$_internalExpr");
         let op = match op.as_str() {
@@ -3490,7 +3722,13 @@ fn rid_clause(clause: &Document, collated: bool) -> Option<(RidRange, bool)> {
         };
         let one = match (op, v) {
             (_, Bson::RegularExpression(_)) => return None,
-            ("$eq", v) if !stringy(v) => RidRange {
+            ("$eq" | "$gt" | "$gte" | "$lt" | "$lte", v) if stringy(v) => {
+                if across_types {
+                    return None;
+                }
+                rid_type(v)?
+            }
+            ("$eq", v) => RidRange {
                 min: v.clone(),
                 min_incl: true,
                 max: v.clone(),
@@ -3502,7 +3740,9 @@ fn rid_clause(clause: &Document, collated: bool) -> Option<(RidRange, bool)> {
                 max: Bson::Null,
                 max_incl: true,
             },
-            ("$gt" | "$gte" | "$lt" | "$lte", v) if !matches!(v, Bson::Array(_)) && !stringy(v) => {
+            ("$gt" | "$gte" | "$lt" | "$lte", v)
+                if !(across_types && matches!(v, Bson::Array(_))) =>
+            {
                 let incl = matches!(op, "$gte" | "$lte");
                 let own = if matches!(op, "$gt" | "$gte") {
                     RidRange {
@@ -3528,41 +3768,42 @@ fn rid_clause(clause: &Document, collated: bool) -> Option<(RidRange, bool)> {
                 if across_types || matches!(v, Bson::MinKey | Bson::MaxKey) {
                     own
                 } else {
-                    let (lo, min_incl, max, max_incl) = super::bounds::bracket(v)?;
-                    // Numbers start at NaN, below minus infinity.
-                    let min = match lo {
-                        Bson::Double(f64::NEG_INFINITY) => Bson::Double(f64::NAN),
-                        lo => lo,
-                    };
-                    let bracket = RidRange {
-                        min,
-                        min_incl,
-                        max,
-                        max_incl,
-                    };
                     // Where they meet, mongod prints the bracket's end.
-                    tighten(bracket, own)
+                    tighten(rid_bracket(v)?, own)
                 }
             }
             ("$in", Bson::Array(items)) => {
                 if items
                     .iter()
-                    .any(|i| matches!(i, Bson::RegularExpression(_)) || stringy(i))
+                    .any(|i| matches!(i, Bson::RegularExpression(_)))
                 {
                     return None;
                 }
-                let mut sorted: Vec<&Bson> = items.iter().collect();
-                sorted.sort_by(|a, b| super::bounds::cmp(a, b));
-                let (first, last) = (sorted.first()?, sorted.last()?);
                 decided = false;
-                RidRange {
-                    min: (*first).clone(),
-                    min_incl: true,
-                    max: (*last).clone(),
-                    max_incl: true,
+                let mut span: Option<RidRange> = None;
+                for item in items {
+                    let one = if stringy(item) {
+                        rid_type(item)?
+                    } else {
+                        RidRange {
+                            min: item.clone(),
+                            min_incl: true,
+                            max: item.clone(),
+                            max_incl: true,
+                        }
+                    };
+                    span = Some(match span {
+                        None => one,
+                        Some(s) => widen(s, one),
+                    });
                 }
+                span?
             }
             _ => return None,
+        };
+        ordered |= match v {
+            Bson::Array(items) if op == "$in" => !items.iter().any(stringy),
+            v => !stringy(v),
         };
         // A comparison under a collation of the query's own is still
         // rechecked.
@@ -3572,7 +3813,65 @@ fn rid_clause(clause: &Document, collated: bool) -> Option<(RidRange, bool)> {
             Some(r) => tighten(r, one),
         });
     }
-    range.map(|r| (r, decided))
+    range.map(|range| RidClause {
+        range,
+        decided,
+        ordered,
+    })
+}
+
+/// The `_id`s of the type of `v`, up to the first value of the next type.
+fn rid_bracket(v: &Bson) -> Option<RidRange> {
+    let (min, min_incl, max, max_incl) = match v {
+        Bson::Array(_) => (
+            Bson::Array(vec![]),
+            true,
+            Bson::Binary(bson::Binary {
+                subtype: bson::spec::BinarySubtype::Generic,
+                bytes: vec![],
+            }),
+            false,
+        ),
+        v => super::bounds::bracket(v)?,
+    };
+    // Numbers start at NaN, below minus infinity.
+    let min = match min {
+        Bson::Double(f64::NEG_INFINITY) => Bson::Double(f64::NAN),
+        min => min,
+    };
+    Some(RidRange {
+        min,
+        min_incl,
+        max,
+        max_incl,
+    })
+}
+
+/// The type of a value another collation orders, both ends included: the
+/// scan reads the first value of the next type too, and its filter drops it.
+fn rid_type(v: &Bson) -> Option<RidRange> {
+    Some(RidRange {
+        min_incl: true,
+        max_incl: true,
+        ..rid_bracket(v)?
+    })
+}
+
+/// The range from the lower start of two inclusive ranges to the higher end.
+fn widen(a: RidRange, b: RidRange) -> RidRange {
+    use std::cmp::Ordering::{Greater, Less};
+    RidRange {
+        min: match super::bounds::cmp(&b.min, &a.min) {
+            Less => b.min,
+            _ => a.min,
+        },
+        min_incl: true,
+        max: match super::bounds::cmp(&b.max, &a.max) {
+            Greater => b.max,
+            _ => a.max,
+        },
+        max_incl: true,
+    }
 }
 
 /// The range both ranges hold: the higher start, the lower end, the
@@ -3612,9 +3911,15 @@ fn clustered_scan(
     let collated = collation_differs(cluster, q.collation);
     let mut range: Option<RidRange> = None;
     let mut kept: Vec<Document> = Vec::new();
+    let mut ordered = !collated;
     for part in parts {
         match rid_clause(part, collated) {
-            Some((one, decided)) => {
+            Some(RidClause {
+                range: one,
+                decided,
+                ordered: o,
+            }) => {
+                ordered |= o;
                 range = Some(match range {
                     None => one,
                     Some(r) => tighten(r, one),
@@ -3630,6 +3935,10 @@ fn clustered_scan(
     // they are tighter than the filter's (mongod 8.2.11: `{_id: {$gt: 3}}`
     // with `min({_id: 2})` is `minRecord: 3`); an end not given stays open.
     if let Some((lo, hi)) = q.clustered_ends {
+        ordered |= [lo, hi]
+            .into_iter()
+            .flatten()
+            .any(|v| !super::bounds::has_string(v));
         let given = RidRange {
             min: lo.cloned().unwrap_or(Bson::MinKey),
             min_incl: true,
@@ -3641,10 +3950,14 @@ fn clustered_scan(
             Some(r) => tighten(r, given),
         });
     }
-    // The sort on `_id` the scan returns, in the order it reads.
-    let sort_on_id = sort_of(q).and_then(|s| match s.iter().collect::<Vec<_>>().as_slice() {
-        [(path, dir)] if *path == "_id" => crate::util::as_i64(dir),
-        _ => None,
+    // The sort on `_id` the scan returns, in the order it reads: not where
+    // the query's collation would order the `_id`s it reads otherwise
+    // (measured 8.2.11, 2026-12-01, RM-915).
+    let sort_on_id = sort_of(q).filter(|_| ordered).and_then(|s| {
+        match s.iter().collect::<Vec<_>>().as_slice() {
+            [(path, dir)] if *path == "_id" => crate::util::as_i64(dir),
+            _ => None,
+        }
     });
     let backward_by_sort = sort_on_id.map(|d| d < 0);
     if range.is_none() && sort_on_id.is_none() && backward.is_none() {
@@ -3669,6 +3982,7 @@ fn clustered_scan(
             filter,
             backward: backward.or(backward_by_sort).unwrap_or(false),
             range,
+            oplog: None,
         },
         fetch_filter: None,
         indexed: false,

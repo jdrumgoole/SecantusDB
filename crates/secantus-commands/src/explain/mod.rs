@@ -29,6 +29,7 @@ pub(crate) mod geo;
 pub(crate) mod hoist;
 mod hybrid;
 mod json_schema;
+pub(crate) mod multi_planner;
 mod node;
 pub(crate) mod order;
 mod parsed;
@@ -41,6 +42,7 @@ pub(crate) mod stream;
 mod sub_stages;
 pub(crate) mod summary;
 mod trial;
+pub(crate) mod ts_engine;
 mod union;
 
 use crate::util::{as_i64, command_error, decode_docs};
@@ -58,6 +60,7 @@ pub(crate) use plan::{
 use plan::{Hint, Query};
 use secantus_core::collation::Collation;
 use secantus_core::query::bson_type_name;
+pub(crate) use shape::tailable_hint;
 use shape::{Kind, Shape};
 use std::sync::Arc;
 
@@ -255,6 +258,8 @@ pub(crate) enum TableScan {
     Unindexed,
     /// A `{$natural: ±1}` hint forces the scan.
     Natural,
+    /// The read is tailable, so it can be nothing else.
+    Tailable,
 }
 
 /// Whether `plan` reads the collection rather than an index.
@@ -336,9 +341,11 @@ pub(crate) fn plans_table_scan(
         show_record_id: false,
         batch_size: false,
         keys_only: false,
+        no_fields: false,
         wanted: None,
         sbe: false,
         implies: &implies,
+        oplog: plan::OplogRead::of(db, coll, false),
         trial: None,
     };
     Ok(table_scan(&plan::plan(&q, &catalog), &hint))
@@ -424,9 +431,11 @@ pub(crate) fn bucket_access(
         show_record_id: false,
         batch_size: false,
         keys_only: false,
+        no_fields: false,
         wanted: None,
         sbe: false,
         implies: &implies,
+        oplog: plan::OplogRead::No,
         trial: None,
     };
     // An `$or` is planned under a SUBPLAN (measured 8.2.11, 2026-11-26):
@@ -673,6 +682,10 @@ pub(crate) fn sbe_pushdown(
     if crate::query_settings::framework() == Some(crate::query_settings::Framework::Classic) {
         return None;
     }
+    // mongod reads its oplog in its classic engine (measured 8.2.11).
+    if crate::util::is_oplog(db, coll) {
+        return None;
+    }
     if id_hack_read(
         coll,
         hoisted,
@@ -695,6 +708,37 @@ pub(crate) fn sbe_pushdown(
         .position(shape::is_exclusion_stage)
         .is_some_and(|at| deps::takes_exclusion(&stages[at + 1..]) == Some(true));
     secantus_core::sbe::pushdown_under(hoisted, &is_view, try_sbe_engine, takes_exclusion)
+}
+
+/// Whether mongod runs `hoisted` over `db.coll` in its slot-based engine,
+/// when `coll` is a time-series collection, whose unpacking stands in front
+/// of the pipeline when mongod chooses ([`ts_engine`], RM-938); for any
+/// other, `pushed`: whether [`sbe_pushdown`] pushes anything. A query
+/// setting that names the engine is `sbe_pushdown`'s to follow.
+pub(crate) fn time_series_in_sbe(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    coll: &str,
+    hoisted: &[Bson],
+    pushed: bool,
+) -> bool {
+    if crate::query_settings::framework().is_some() {
+        return pushed;
+    }
+    let fields = storage
+        .get_collection_options(db, coll)
+        .ok()
+        .and_then(|options| crate::timeseries::Fields::of(&options));
+    let Some(fields) = fields else {
+        return pushed;
+    };
+    let meta_indexed = storage.list_indexes(db, coll).is_ok_and(|indexes| {
+        indexes.iter().any(|spec| {
+            spec.get_document("key")
+                .is_ok_and(|key| key.keys().next() == fields.meta.as_ref())
+        })
+    });
+    ts_engine::runs_in_sbe(hoisted, &fields, meta_indexed)
 }
 
 /// Whether the read uses the collection's own collation.
@@ -859,7 +903,7 @@ impl Target {
 fn target(ctx: &CommandContext, coll: &str) -> Result<Target, CommandError> {
     let storage = ctx.storage()?;
     let db = &ctx.db_name;
-    let exists = storage.collection_exists(db, coll).unwrap_or(false);
+    let exists = crate::stats_admin::has_stats(storage, db, coll);
     // The multikey paths from the store's own record of them, as a find's
     // planner reads them.
     let catalog = if exists {
@@ -1066,7 +1110,8 @@ impl plan::Whole for Held<'_> {
 }
 
 /// The plan for one command over one collection; `sbe`: the query is a
-/// pipeline's front mongod runs in SBE ([`front_runs_in_sbe`]).
+/// pipeline's front mongod runs in SBE ([`front_runs_in_sbe`]);
+/// `no_fields`: and its group reads no field ([`shape_counts_keys`]).
 fn plan_for(
     s: &Shape,
     canonical: &Document,
@@ -1074,6 +1119,7 @@ fn plan_for(
     t: &Target,
     ctx: &CommandContext,
     sbe: bool,
+    no_fields: bool,
 ) -> Result<(Node, Vec<plan::Ranked>), CommandError> {
     let ns = format!("{}.{}", ctx.db_name, s.coll);
     if !t.exists {
@@ -1182,7 +1228,7 @@ fn plan_for(
         }
     }
     let held = Held::new(t, ctx.storage()?, collation);
-    let no_vars = secantus_core::vars::Vars::new();
+    let vars = crate::util::command_let_vars(s.options.get("let"), ctx);
     let ask = order::Ask {
         db: &ctx.db_name,
         coll: &s.coll,
@@ -1190,7 +1236,7 @@ fn plan_for(
         sort: s.sort.as_ref(),
         hint: None,
         collation,
-        vars: &no_vars,
+        vars: &vars,
         limit: 0,
         asked: Default::default(),
     };
@@ -1212,9 +1258,11 @@ fn plan_for(
         show_record_id: s.show_record_id,
         batch_size: s.batch_size.is_some(),
         keys_only: false,
+        no_fields,
         wanted: None,
         sbe,
         implies: &implies,
+        oplog: plan::OplogRead::of(&ctx.db_name, &s.coll, s.tailable),
         trial: None,
     };
     // A trial that runs the filters itself reads only what its plans reach,
@@ -1232,6 +1280,7 @@ fn plan_for(
         ranked: Default::default(),
         cache: None,
         cached_ran: Default::default(),
+        failure: plan::Failure::watching(order::can_fail(&s.filter) && reaching.is_some()),
     };
     q.trial = Some(&trial);
     let node = match &s.kind {
@@ -1242,10 +1291,16 @@ fn plan_for(
             upsert, returns, ..
         } => plan::write(&q, &t.catalog, false, false, *upsert, *returns),
         Kind::Delete { multi, returns } => {
-            plan::write(&q, &t.catalog, true, *multi, false, *returns)
+            let batched = *multi
+                && ctx
+                    .storage()?
+                    .batches_deletes(&ctx.db_name, &s.coll)
+                    .map_err(crate::util::command_error)?;
+            plan::write(&q, &t.catalog, true, batched, false, *returns)
         }
     };
     held.check()?;
+    trial.failure.check().map_err(command_error)?;
     let mut ranked = std::mem::take(&mut *trial.ranked.borrow_mut());
     // A later stage reading each document's sort key, with no sort of the
     // query's own to keep one, has the query compute it (RM-428).
@@ -1540,9 +1595,11 @@ fn distinct_group(
         ranked: Default::default(),
         cache: None,
         cached_ran: Default::default(),
+        // Its candidates' filters were tried as they were planned.
+        failure: Default::default(),
     };
     let grouped = distinct_group_with(s, collation, &t.catalog, Some(&trial), |asked| {
-        plan_for(asked, canonical, collation, t, ctx, false)
+        plan_for(asked, canonical, collation, t, ctx, false, false)
     })?;
     whole.check()?;
     Ok(grouped)
@@ -1602,9 +1659,11 @@ pub(crate) fn distinct_group_read(
             show_record_id: false,
             batch_size: false,
             keys_only: false,
+            no_fields: false,
             wanted: None,
             sbe: false,
             implies: &implied,
+            oplog: plan::OplogRead::No,
             trial: None,
         };
         let Kind::Distinct(key) = &asked.kind else {
@@ -1974,6 +2033,29 @@ fn query_fields(filter: &Document) -> Vec<String> {
     out
 }
 
+/// A tailable scan is never at its end, as a document may yet follow the
+/// last (`CollectionScan::isEOF`), nor is a stage above it but a LIMIT that
+/// returned all it may. A plan of no scan (EOF) ends as any other does.
+fn never_at_end(node: &Node, st: &mut Stats) {
+    if !scans_collection(node) {
+        return;
+    }
+    if let Some(w) = st.work.as_mut() {
+        w.eof = matches!(node, Node::Limit(n, _) if st.n_returned >= *n);
+    }
+    if let (
+        Node::Skip(_, input)
+        | Node::Limit(_, input)
+        | Node::Projection { input, .. }
+        | Node::ReturnKey(input)
+        | Node::SortKeyGenerator(input),
+        Some(child),
+    ) = (node, st.children.first_mut())
+    {
+        never_at_end(input, child);
+    }
+}
+
 /// A rejected plan's stages, saved once more as the trial ends.
 fn set_aside(st: &mut Stats) {
     if let Some(w) = st.work.as_mut() {
@@ -1984,21 +2066,103 @@ fn set_aside(st: &mut Stats) {
     }
 }
 
+/// Run `plan` over the oplog, through the stages a read of it runs, for
+/// what each counted. Every other collection is read whole and its plan
+/// replayed over it; the oplog may hold gigabytes, of which its plan may
+/// read one entry (RM-1048). `in_cursor`: stages follow the plan's cursor,
+/// and stopped pulling at `pulled`.
+fn run_oplog(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    s: &Shape,
+    plan: &Node,
+    collation: Option<&Collation>,
+    in_cursor: bool,
+    pulled: Option<i64>,
+) -> Result<Option<Stats>, CommandError> {
+    if matches!(plan, Node::FastCount) {
+        let total = storage
+            .collection_sizes(db, &s.coll)
+            .map_err(command_error)?
+            .records;
+        return Ok(Some(exec::fast_count_run(total, s.skip, s.limit)));
+    }
+    let _active = secantus_core::collation::activate(collation);
+    let vars = crate::util::checked_let_vars(s.options.get("let"))?;
+    let opts = stream::Options {
+        collation,
+        ..Default::default()
+    };
+    let read = match plan {
+        Node::Count(input) => input.as_ref(),
+        other => other,
+    };
+    let open = || stream::Stream::of_count(read, db, &s.coll, &s.filter, &vars, &opts);
+    let failed = |e| crate::util::read_exec_error(e, "explain", &format!("{db}.{}", s.coll));
+    let Some(mut run) = open().map_err(failed)? else {
+        return Ok(None);
+    };
+    if let Node::Count(_) = plan {
+        let (n, _, _) = run.count(storage, s.skip, s.limit).map_err(failed)?;
+        return Ok(run.count_run(plan, n));
+    }
+    let returned = run.run(storage, None).map_err(failed)? as i64;
+    let mut yields = stream::Yields::default();
+    if in_cursor {
+        // As `cursor_yields`: the cursor loaded only the batches that
+        // reached where the stages after it stopped pulling.
+        let demand = pulled.filter(|p| *p < returned);
+        if let Some(p) = demand {
+            let (loaded, _, short) = sbe::batches(returned, Some(p));
+            if !short {
+                if let Some(mut stopped) = open().map_err(failed)? {
+                    stopped
+                        .run(storage, Some(loaded.max(0) as usize))
+                        .map_err(failed)?;
+                    run = stopped;
+                }
+            }
+        }
+        let (_, loads, _) = sbe::batches(returned, demand);
+        yields = stream::Yields {
+            saved: loads + 1,
+            restored: loads,
+        };
+    }
+    let Some(report) = run.report_with(plan, yields) else {
+        return Ok(None);
+    };
+    let mut stats = report.stats;
+    if s.tailable && !run.passed_end() {
+        never_at_end(plan, &mut stats);
+    }
+    Ok(Some(stats))
+}
+
 /// A `$cursor`'s plan, saved when the cursor is prepared and after each
 /// batch it loads, restored before each (`DocumentSourceCursor::loadBatch`).
 /// Where the stages after the cursor stopped pulling at `pulled`, the
 /// cursor loaded only the batches that reached it, and its plan stopped
 /// there: the run is replayed to that point (RM-692). Where the plan holds
 /// a stage that replay does not step, its work counts are left out.
-fn cursor_yields(run: &mut Stats, pulled: Option<i64>, plan: &Node, env: &exec::Env) {
+fn cursor_yields(
+    run: &mut Stats,
+    pulled: Option<i64>,
+    plan: &Node,
+    env: &exec::Env,
+    tried_works: i64,
+) {
     let demand = pulled.filter(|p| *p < run.n_returned);
     if let Some(p) = demand {
-        let (loaded, _, _) = sbe::batches(run.n_returned, Some(p));
-        match trial::worked_until(plan, env, loaded) {
-            Some(stopped) => *run = stopped,
-            None => {
-                strip_work(run);
-                return;
+        // A batch that came back short ran the plan to its end, as `run` did.
+        let (loaded, _, short) = sbe::batches(run.n_returned, Some(p));
+        if !short {
+            match trial::worked_until(plan, env, loaded, tried_works) {
+                Some(stopped) => *run = stopped,
+                None => {
+                    strip_work(run);
+                    return;
+                }
             }
         }
     }
@@ -2032,41 +2196,107 @@ fn at_least(run: &mut Stats, trial: &Stats) {
 }
 
 /// The plans mongod tried, as `explain` lists them (the winner first): each
-/// under the stage the command puts on top, with its score and what its
-/// stages counted during the trial.
-fn tried_plans(s: &Shape, ranked: &[plan::Ranked]) -> Vec<(Node, f64, Stats)> {
+/// under the stages the command puts on top, with its score and what its
+/// stages counted during the trial, which never works the command's own.
+fn tried_plans(s: &Shape, plan: &Node, ranked: &[plan::Ranked]) -> Vec<(Node, f64, Stats)> {
     ranked
         .iter()
         .map(|r| {
-            let on_top = |node: Node, extra: Document| {
-                let stats = Stats {
-                    extra,
-                    children: vec![r.stats.clone()],
-                    ..Stats::default()
-                };
-                (node, r.score, stats)
-            };
-            match &s.kind {
-                Kind::Update { .. } => on_top(
-                    Node::Update(Box::new(r.plan.clone())),
-                    doc! { "nMatched": 0_i32, "nWouldModify": 0_i32, "nWouldUpsert": 0_i32 },
-                ),
-                Kind::Delete { multi, .. } => on_top(
-                    Node::Delete {
-                        batched: *multi,
-                        input: Box::new(r.plan.clone()),
-                    },
-                    doc! { "nWouldDelete": 0_i32 },
-                ),
-                _ => (r.plan.clone(), r.score, r.stats.clone()),
-            }
+            let (node, stats) = under_command(s, plan, r);
+            (node, r.score, stats)
         })
         .collect()
 }
 
+/// `r` under the command's stages in `plan`: a COUNT, UPDATE or DELETE, and
+/// a findAndModify's projection over it. A plan without one is `r`'s alone.
+///
+/// No work has reached those stages, but each is asked whether it is at its
+/// end, which it is where the trial ended its read and left it nothing to
+/// hand over. An upsert still has its insert to do, and a BATCHED_DELETE
+/// does not ask its input (measured 8.2.11, 2026-12-01).
+fn under_command(s: &Shape, plan: &Node, r: &plan::Ranked) -> (Node, Stats) {
+    let ended = r.stats.n_returned == 0
+        && r.stats.work.is_some_and(|w| w.eof)
+        && !matches!(s.kind, Kind::Update { upsert: true, .. })
+        && !matches!(plan, Node::Delete { batched: true, .. });
+    let on_top = |extra: Document, input: Stats| Stats {
+        extra,
+        children: vec![input],
+        work: Some(node::WorkCounts {
+            eof: ended,
+            ..node::WorkCounts::default()
+        }),
+        ..Stats::default()
+    };
+    let read = || Box::new(r.plan.clone());
+    match plan {
+        Node::Projection { name, spec, input } if command_levels(plan) > 0 => {
+            let (inner, stats) = under_command(s, input, r);
+            let node = Node::Projection {
+                name,
+                spec: spec.clone(),
+                input: Box::new(inner),
+            };
+            (node, on_top(Document::new(), stats))
+        }
+        Node::Count(_) => (
+            Node::Count(read()),
+            on_top(
+                doc! { "nCounted": 0_i32, "nSkipped": 0_i32 },
+                r.stats.clone(),
+            ),
+        ),
+        Node::Update(_) => (
+            Node::Update(read()),
+            on_top(
+                doc! { "nMatched": 0_i32, "nWouldModify": 0_i32, "nWouldUpsert": 0_i32 },
+                r.stats.clone(),
+            ),
+        ),
+        Node::Delete { batched, .. } => (
+            Node::Delete {
+                batched: *batched,
+                input: read(),
+            },
+            on_top(doc! { "nWouldDelete": 0_i32 }, r.stats.clone()),
+        ),
+        _ => (r.plan.clone(), r.stats.clone()),
+    }
+}
+
+/// How many stages at the top of `plan` are the command's own.
+fn command_levels(plan: &Node) -> usize {
+    match plan {
+        Node::Count(_) | Node::Update(_) | Node::Delete { .. } => 1,
+        Node::Projection { input, .. } => match command_levels(input) {
+            0 => 0,
+            n => n + 1,
+        },
+        _ => 0,
+    }
+}
+
+/// What a plan the trial rejected reports, `st` being its trial's counts:
+/// its top `levels` stages are the command's, one object every plan shares,
+/// which show the counts of `run`; those below were saved once more when the
+/// plan was set aside.
+fn rejected_stats(st: &mut Stats, run: &Stats, levels: usize) {
+    if levels == 0 {
+        return set_aside(st);
+    }
+    st.n_returned = run.n_returned;
+    st.extra = run.extra.clone();
+    st.work = run.work;
+    if let (Some(s), Some(r)) = (st.children.first_mut(), run.children.first()) {
+        rejected_stats(s, r, levels - 1);
+    }
+}
+
 /// mongod builds an executed explain's `winningPlan` from the stages that
 /// ran, so a GEO_NEAR stage lists there the FETCH over IXSCAN of each ring
-/// it searched, without their counts (measured 8.2.11, RM-780); the
+/// it searched (one ring as its `inputStage`), without their counts
+/// (measured 8.2.11, RM-780); the
 /// `queryPlanner` verbosity, which runs nothing, lists none.
 fn near_stages_into_plan(planner: &mut Document, executed: &Document) {
     fn walk(plan: &mut Document, ran: &Document) {
@@ -2082,6 +2312,8 @@ fn near_stages_into_plan(planner: &mut Document, executed: &Document) {
                     .map(|r| Bson::Document(without_counts(r)))
                     .collect();
                 plan.insert("inputStages", listed);
+            } else if let Ok(ring) = ran.get_document("inputStage") {
+                plan.insert("inputStage", without_counts(ring));
             }
             return;
         }
@@ -2168,7 +2400,7 @@ fn execution_stats(
 }
 
 /// `allPlansExecution`: each plan the trial ran, with the counts it had
-/// during the trial (`stats`: the winner's run, for a write stage).
+/// during the trial (`stats`: the winner's run, for a command's stages).
 fn all_plans_entries(
     tried: &[(Node, f64, Stats)],
     stats: &Stats,
@@ -2178,19 +2410,13 @@ fn all_plans_entries(
         .iter()
         .enumerate()
         .map(|(at, (node, score, st))| {
-            // mongod's write stage is one object, shared by every plan:
-            // the plans it rejected show the counts of the run that
-            // followed, the winner the counts it had during the trial.
+            // The winner shows the counts it had during the trial. A plan
+            // the trial rejected is saved once more when it is set aside
+            // (measured 8.2.11: `saveState` 1 on each of its stages, the
+            // winner's 0), but not the command's stages over it.
             let mut st = st.clone();
-            if at > 0 && matches!(node, Node::Update(_) | Node::Delete { .. }) {
-                st.extra = stats.extra.clone();
-                st.n_returned = stats.n_returned;
-            }
-            // A plan the trial rejected is saved once more when it is
-            // set aside (measured 8.2.11: `saveState` 1 on each of its
-            // stages, the winner's 0).
             if at > 0 {
-                set_aside(&mut st);
+                rejected_stats(&mut st, stats, command_levels(node));
             }
             let (keys, docs) = st.totals();
             let mut stages = doc! { "isCached": cached(node) };
@@ -2642,16 +2868,18 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
         }
         None => {
             let sbe = front_runs_in_sbe(storage, &db, s, collation.as_ref(), &r.pipeline);
+            let no_fields = shape_counts_keys(storage, &db, s, collation.as_ref(), &r.pipeline);
             (
                 s,
-                plan_for(s, &canonical, collation.as_ref(), &t, ctx, sbe)?,
+                plan_for(s, &canonical, collation.as_ref(), &t, ctx, sbe, no_fields)?,
             )
         }
     };
     if crate::notablescan::enabled(ctx) {
         let why = resolve_hint(s.hint.as_ref(), &t.catalog)
             .ok()
-            .and_then(|hint| table_scan(&plan, &hint));
+            .and_then(|hint| table_scan(&plan, &hint))
+            .map(|why| if s.tailable { TableScan::Tailable } else { why });
         let read = crate::notablescan::Read {
             coll: &s.coll,
             filter: &s.filter,
@@ -2662,7 +2890,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
         };
         crate::notablescan::refuse_planned(ctx.storage()?, &db, &read, why)?;
     }
-    let tried = tried_plans(s, &ranked);
+    let tried = tried_plans(s, &plan, &ranked);
     let cache = cache_view(storage, &db, s, &canonical, collation.as_ref(), &r.pipeline);
     let mut planner = query_planner(
         &ns,
@@ -2708,6 +2936,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                     backward: false,
                     range: Some(r),
                     filter,
+                    ..
                 } if front.lookups.is_empty() => Some((r.clone(), filter.clone())),
                 _ => None,
             };
@@ -2726,7 +2955,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 find_fetch_seek(&plan)
             } else if s.skip == 0 && s.limit == 0 {
                 (tried.len() <= 1)
-                    .then(|| count_seek(&plan))
+                    .then(|| count_seek(&plan).or_else(|| points_seek(&plan)))
                     .flatten()
                     .or_else(|| fetch_seek(&plan))
             } else {
@@ -2970,18 +3199,39 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             return sbe_reply(r, planner, &sbe, verbosity, ctx);
         }
     }
-    let all = if wanted { Some(t.docs(storage)?) } else { None };
+    let oplog = wanted && t.exists && crate::util::is_oplog(&db, &s.coll);
+    let ran = if oplog {
+        let in_cursor = !s.rest.is_empty() || union::nested();
+        run_oplog(
+            storage,
+            &db,
+            s,
+            &plan,
+            collation.as_ref(),
+            in_cursor,
+            cursor_pulled,
+        )?
+    } else {
+        None
+    };
+    let all = if wanted && ran.is_none() {
+        Some(t.docs(storage)?)
+    } else {
+        None
+    };
     let stats = all.map(|all| {
-        let (multi, upsert, returns) = match &s.kind {
+        let (multi, upsert, returns, new) = match &s.kind {
             Kind::Update {
                 multi,
                 upsert,
                 returns,
-            } => (*multi, *upsert, *returns),
-            Kind::Delete { multi, returns } => (*multi, false, *returns),
-            _ => (true, false, false),
+                new,
+            } => (*multi, *upsert, *returns, *new),
+            Kind::Delete { multi, returns } => (*multi, false, *returns, false),
+            _ => (true, false, false, false),
         };
         let env = exec::Env {
+            failed: None,
             vars: None,
             docs: all,
             collation: collation.as_ref(),
@@ -2990,11 +3240,16 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             multi,
             upsert,
             returns,
+            upsert_returns: new,
             known: None,
             query: Some(&s.filter),
             clustered: exec::is_clustered(storage, &t.db, &t.coll),
         };
-        let mut run = exec::run(&plan, &env);
+        let tried_works = ranked
+            .first()
+            .and_then(|r| r.stats.work)
+            .map_or(0, |w| w.works);
+        let mut run = exec::run(&plan, &env, tried_works);
         // The winner's stages are the ones the trial worked: what they
         // counted then stands where the run read less (a delete of one
         // document after a trial that read them all).
@@ -3002,10 +3257,14 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             at_least(&mut run, trial);
         }
         if !s.rest.is_empty() || union::nested() {
-            cursor_yields(&mut run, cursor_pulled, &plan, &env);
+            cursor_yields(&mut run, cursor_pulled, &plan, &env, tried_works);
+        }
+        if s.tailable {
+            never_at_end(&plan, &mut run);
         }
         run
     });
+    let stats = stats.or(ran);
     let mut planner = planner;
     let executed = stats
         .as_ref()
@@ -3155,8 +3414,12 @@ fn count_seek(plan: &Node) -> Option<sbe::Seek> {
     // `{a: null}` over `a_1` is a `COUNT_SCAN` of `[null, null]`).
     let null_only = filter.as_ref().is_none_or(|f| {
         f.len() == 1
-            && f.get_document(field)
-                .is_ok_and(|e| e.len() == 1 && matches!(e.get("$eq"), Some(Bson::Null)))
+            && f.get_document(field).is_ok_and(|e| {
+                e.len() == 1
+                    && ["$eq", "$gte", "$lte"]
+                        .iter()
+                        .any(|op| matches!(e.get(op), Some(Bson::Null)))
+            })
     });
     if !null_only {
         return None;
@@ -3166,7 +3429,30 @@ fn count_seek(plan: &Node) -> Option<sbe::Seek> {
     }
     let mut described = Node::CountScan(ix.clone()).to_doc(None);
     described.remove("stage");
-    index_seek(ix, described, None, false)
+    index_seek(ix, described, None, false).filter(|s| s.intervals.len() == 1)
+}
+
+/// The bare `IXSCAN` mongod 8.2.11 plans for a group that reads no field
+/// over an index scan of several points that decides the whole query
+/// (RM-862): no `FETCH`, and no `COUNT_SCAN`, which reads one interval.
+/// Built for the indexes [`count_seek`] serves.
+fn points_seek(plan: &Node) -> Option<sbe::Seek> {
+    let Node::Fetch {
+        filter: None,
+        input,
+    } = plan
+    else {
+        return None;
+    };
+    let Node::IxScan(ix) = &**input else {
+        return None;
+    };
+    if !seekable(ix) {
+        return None;
+    }
+    let mut described = Node::IxScan(ix.clone()).to_doc(None);
+    described.remove("stage");
+    index_seek(ix, described, None, false).filter(|s| s.intervals.len() > 1)
 }
 
 /// A single-field index's eligibility for an `ixseek` that nothing is
@@ -3318,7 +3604,7 @@ fn index_seek(
     let seeks = ix.bounds[..points]
         .iter()
         .try_fold(1_usize, |n, list| n.checked_mul(list.len()))?;
-    if seeks > MAX_SEEKS || (!fetched && seeks != 1) {
+    if seeks > MAX_SEEKS {
         return None;
     }
     // The bounds are ascending whatever the direction: a descending field
@@ -3990,11 +4276,56 @@ fn dry(inner: &Document, name: &str) -> Document {
     out
 }
 
+/// The outcome of a dry run whose `$text` was refused naming [`DRY`]: the
+/// refusal (`problem`) of the namespace the command reads (RM-951).
+fn naming_the_namespace(
+    outcome: Result<(), CommandError>,
+    problem: impl FnOnce() -> Result<Option<(i32, String)>, CommandError>,
+) -> Result<(), CommandError> {
+    match outcome {
+        Err(e) if e.code == 27 && e.errmsg.ends_with(&format!(".{DRY}')")) => {
+            // No plan is made up for a text index, which is not searched.
+            let (code, message) =
+                problem()?.unwrap_or_else(|| (27, "text index required for $text query".into()));
+            Err(text_error((code, message)))
+        }
+        other => other,
+    }
+}
+
+fn text_error((code, message): (i32, String)) -> CommandError {
+    err(code, &crate::util::error_code_name(code), message)
+}
+
 /// `explain`.
 /// `explain`, with the explained query's `queryShapeHash` after its plan
 /// (`queryPlanner`, `executionStats` or `stages`), where mongod 8.2.1 puts
 /// it (RM-358).
 pub fn explain(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
+    // What an explained read takes, for `top` and `latencyStats`: an
+    // aggregate's namespaces, and a view's as an aggregate of it. (An
+    // aggregate's own `explain: true` has counted its already.)
+    let _accesses = ctx
+        .storage()
+        .ok()
+        .filter(|_| !doc.contains_key("$inline"))
+        .zip(doc.get_document("explain").ok())
+        .and_then(|(storage, inner)| {
+            let (name, coll) = inner.iter().next()?;
+            let coll = coll.as_str()?;
+            let pipeline = match name.as_str() {
+                "aggregate" => inner.get_array("pipeline").ok()?.as_slice(),
+                "find" | "count" | "distinct"
+                    if crate::views::is_view(storage, &ctx.db_name, coll) =>
+                {
+                    &[]
+                }
+                _ => return None,
+            };
+            Some(crate::topstats::reads(|| {
+                crate::opdebug::read_namespaces(storage, &ctx.db_name, Some(coll), pipeline)
+            }))
+        });
     let reply = explain_reply(doc, ctx)?;
     let Some(shape) = doc
         .get_document("explain")
@@ -4216,20 +4547,63 @@ fn explain_reply(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let shape = match name.as_str() {
         "find" => {
             let coll = collection(&inner, "find", &db)?;
-            validate(crate::find::find, &dry(&inner, "find"), ctx)?;
-            let s = shape::find(&coll, &inner)?;
+            let outcome = validate(crate::find::find, &dry(&inner, "find"), ctx);
+            // `dry` left these out, and no plan need look at them. A find is
+            // parsed (`find::parse`) and its `$natural` hint checked ahead of
+            // what else its run refuses.
+            crate::find::parse(&inner, &db)?;
+            crate::find::require_same_bounds(&inner)?;
+            crate::argtypes::require_natural_hint(crate::argtypes::given_hint(&inner))?;
+            let storage = ctx.storage()?;
+            naming_the_namespace(outcome, || {
+                let filter = crate::util::doc_field(&inner, "filter");
+                Ok(crate::crud::parsed_text_problem(
+                    storage, &db, &coll, &filter,
+                ))
+            })?;
+            let mut s = shape::find(&coll, &inner)?;
+            s.plan_tailable(ctx.storage()?, &db)
+                .map_err(command_error)?;
             note_views(ctx);
             s
         }
         "count" => {
             let coll = collection(&inner, "count", &db)?;
+            // `dry` left the hint out, and its collection is not there, so
+            // it counted 0. mongod checks a `$natural` hint first; of a
+            // view or a time-series collection it explains the count
+            // whatever the hint's value, but refuses the hint ahead of a
+            // `$text`'s 27 (measured 8.2.11, 2026-12-01).
+            let natural =
+                || crate::argtypes::require_natural_hint(crate::argtypes::given_hint(&inner));
+            let resolved = ctx
+                .storage()?
+                .get_collection_options(&db, &coll)
+                .is_ok_and(|o| o.contains_key("viewOn") || o.contains_key("timeseries"));
+            if !resolved {
+                natural()?;
+            }
             validate(crate::crud::count, &dry(&inner, "count"), ctx)?;
-            shape::count(&coll, &inner)?
+            let s = shape::count(&coll, &inner)?;
+            let refused = crate::crud::count_text_problem(ctx.storage()?, &db, &coll, &s.filter)?;
+            if let Some(refused) = refused {
+                if refused.0 == 27 {
+                    natural()?;
+                }
+                return Err(text_error(refused));
+            }
+            s
         }
         "distinct" => {
             let coll = collection(&inner, "distinct", &db)?;
             let s = shape::distinct(&coll, &inner)?;
-            validate(crate::distinct::distinct, &dry(&inner, "distinct"), ctx)?;
+            let outcome = validate(crate::distinct::distinct, &dry(&inner, "distinct"), ctx);
+            let storage = ctx.storage()?;
+            naming_the_namespace(outcome, || {
+                Ok(crate::crud::parsed_text_problem(
+                    storage, &db, &coll, &s.filter,
+                ))
+            })?;
             note_views(ctx);
             s
         }
@@ -4271,6 +4645,32 @@ fn explain_reply(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         other => return Err(unexplainable(other)),
     };
     let storage = ctx.storage()?;
+    // A write has no dry run to refuse its filter, or its `$text`.
+    if matches!(shape.kind, Kind::Update { .. } | Kind::Delete { .. }) {
+        let constants = inner
+            .get_array("updates")
+            .ok()
+            .and_then(|u| u.first()?.as_document()?.get_document("c").ok());
+        let bound: Vec<String> = [inner.get_document("let").ok(), constants]
+            .into_iter()
+            .flatten()
+            .flat_map(|d| d.keys().cloned())
+            .collect();
+        // Only a `findAndModify` folds its `let` in, as when it runs.
+        let found = if lowered == "findandmodify" {
+            crate::argtypes::expression_problem_in_filter_with(&shape.filter, &bound, &vars)
+        } else {
+            crate::argtypes::expression_problem_in_filter(&shape.filter, &bound)
+        };
+        if let Some((code, message)) = found {
+            return Err(err(code, &crate::util::error_code_name(code), message));
+        }
+        if let Some(refused) =
+            crate::crud::text_query_problem(storage, &db, &shape.coll, &shape.filter)
+        {
+            return Err(text_error(refused));
+        }
+    }
     // A `find` of a view or a time-series collection becomes an aggregation,
     // and what that does not take is refused as the `find` itself is.
     if matches!(shape.kind, Kind::Find)
@@ -4373,7 +4773,16 @@ fn aggregate(
     {
         secantus_core::query::check_sample_rates(filter).map_err(crate::ts_store::match_error)?;
     }
-    match validate(crate::aggregate::aggregate, &checked, ctx) {
+    let outcome = validate(crate::aggregate::aggregate, &checked, ctx);
+    let storage = ctx.storage()?;
+    let outcome = naming_the_namespace(outcome, || match &target_coll {
+        Some(coll) => {
+            let whole: Vec<Bson> = pipeline.iter().cloned().map(Bson::Document).collect();
+            crate::aggregate::text_match_problem(storage, &ctx.db_name, coll, &whole)
+        }
+        None => Ok(None),
+    });
+    match outcome {
         // The dry run's namespace is not there, which is all a `$collStats`
         // stage is saying when it cannot read its count or its sizes.
         Err(e) if e.code == 26 && e.errmsg.contains("in $collStats stage") => {}
@@ -4466,6 +4875,9 @@ fn aggregate(
     s.hint = inner.get("hint").cloned();
     if let Some(c) = inner.get("collation") {
         s.options.insert("collation", c.clone());
+    }
+    if let Some(vars) = inner.get("let") {
+        s.options.insert("let", vars.clone());
     }
     let storage = ctx.storage()?;
     let request = if crate::views::is_view(storage, &db, &coll) {

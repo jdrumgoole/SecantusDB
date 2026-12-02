@@ -18,6 +18,9 @@ Both `--flag value` and `--flag=value` spellings work.
 | `--config PATH` | Explicit `secantusd.toml` (see below) | auto-discovered |
 | `--host HOST` | Bind address; also `--bind_ip`, mongod's spelling; a comma list binds each IPv4 address, as mongod does without `--ipv6` | `127.0.0.1` |
 | `--bind_ip_all` | Bind every IPv4 address, as mongod's does; the same as `--bind_ip '*'`, and it wins over `--bind_ip` | off |
+| `--nounixsocket` | Do not listen on the Unix domain socket | off (listens) |
+| `--unixSocketPrefix` | Directory the Unix domain socket, `mongodb-<port>.sock`, is made in | `/tmp` |
+| `--filePermissions` | The socket file's mode, octal with a leading `0` as mongod reads it | `0700` |
 | `--port N` | TCP port (`0` = OS-assigned) | `27017` |
 | `--storage-path PATH` | WiredTiger home directory (created if absent); also `--dbpath`, mongod's spelling | `./secantus-data` |
 | `--log-level LEVEL` | `DEBUG` / `INFO` / `WARNING` / `ERROR` | `INFO` |

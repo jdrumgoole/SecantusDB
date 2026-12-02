@@ -42,6 +42,14 @@ PIPELINES = [
     # array of seek keys, each `ixseek`ed in turn.
     [{"$match": {"b": {"$in": [0, 2]}, "a": {"$lt": 15}}}, COUNT],
     [{"$match": {"d": {"$in": [-3, -30, -7]}, "x": {"$gt": 5}}}, COUNT],
+    # Null keys decide the predicate under a group that reads no field, and
+    # several points that decide the whole query are a bare IXSCAN (RM-862).
+    [{"$match": {"d": {"$in": [-3, None]}, "x": {"$gt": 5}}}, COUNT],
+    [{"$match": {"d": None, "x": {"$gt": 5}}}, COUNT],
+    [{"$match": {"d": {"$in": [-3, None]}}}, COUNT],
+    [{"$match": {"d": {"$in": [-3, -30, -7]}}}, COUNT],
+    # Explained twice: the first explain caches no plan (RM-863).
+    [{"$match": {"b": {"$in": [0, "x", 2]}, "a": {"$gt": 30}}}, COUNT],
 ]
 
 
@@ -87,6 +95,8 @@ COUNTS = [
     {"count": "v", "query": {"d": {"$gt": -20}}},
     {"count": "v", "query": {"b": {"$in": [1, 2]}}},
     {"count": "v", "query": {"b": {"$in": [5, 6]}}},
+    {"count": "v", "query": {"d": {"$in": [-3, None]}}},
+    {"count": "v", "query": {"d": {"$gte": None}}},
     {"aggregate": "v", "pipeline": [{"$match": {"b": 0}}, COUNT], "cursor": {}},
 ]
 

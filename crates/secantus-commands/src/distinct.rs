@@ -113,7 +113,7 @@ pub fn distinct(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     }
     let filter = doc_field(doc, "query");
     if let Some((code, msg)) =
-        crate::crud::text_query_problem(ctx.storage()?, &ctx.db_name, &coll, &filter)
+        crate::crud::parsed_text_problem(ctx.storage()?, &ctx.db_name, &coll, &filter)
     {
         return Err(CommandError::new(
             code,
@@ -132,8 +132,16 @@ pub fn distinct(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // reduced document set, the way `find` does.
     argtypes::require_hint(doc, "hint")?;
     let hint = argtypes::given_hint(doc);
-    argtypes::require_natural_hint(hint)?;
     let storage = ctx.storage()?;
+    // mongod 8.2.11 plans nothing, and so checks no `$natural` hint, for a
+    // collection that is not there (2026-12-01).
+    if crate::util::is_oplog(&ctx.db_name, &coll)
+        || storage
+            .collection_exists(&ctx.db_name, &coll)
+            .unwrap_or(true)
+    {
+        argtypes::require_natural_hint(hint)?;
+    }
     // A time-series collection is a view over its buckets on mongod, and
     // answers as one.
     crate::timeseries::check_hint(storage, &ctx.db_name, &coll, &filter, hint)?;
@@ -163,6 +171,8 @@ pub fn distinct(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // What the plan examined as it read (RM-023).
     let mut examined: Option<(i64, i64)> = None;
     let mut stages: Option<Document> = None;
+    // The plan a stream ran, which a trial may have chosen (RM-939).
+    let mut summary: Option<String> = None;
     let mut values: Vec<Bson> = if on_view {
         crate::views::check_hint(storage, &ctx.db_name, &coll, hint, &filter)?;
         match view_values(ctx, &coll, &key, &filter, hint, collation.as_ref())? {
@@ -204,9 +214,10 @@ pub fn distinct(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         // A plan that is a DISTINCT_SCAN answers from the index's keys.
         let streamed = streamed_values(storage, &ask, &key).map_err(read_error)?;
         let scanned = match streamed {
-            Some((values, keys, docs, run)) => {
+            Some((values, keys, docs, run, plan)) => {
                 examined = Some((keys, docs));
                 stages = run;
+                summary = plan;
                 Some(values)
             }
             None => {
@@ -252,6 +263,7 @@ pub fn distinct(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             keys_examined,
             docs_examined,
             exec_stages: stages,
+            plan_summary: summary,
             ..Default::default()
         });
     }
@@ -328,7 +340,8 @@ fn view_values(
 }
 
 /// The values of `key`, read as mongod's plan for the `distinct` reads them
-/// (RM-023), with the keys and documents it examined: a DISTINCT_SCAN's
+/// (RM-023), with the keys and documents it examined, its stages and the
+/// plan's summary: a DISTINCT_SCAN's
 /// from its keys (or, through a collated index, from the first document of
 /// each), any other plan's from the documents it returns. `None`: the plan
 /// is not one a stream runs, and the values are read as before.
@@ -337,7 +350,10 @@ fn streamed_values(
     storage: &dyn crate::Storage,
     ask: &crate::explain::order::Ask,
     key: &str,
-) -> Result<Option<(Vec<Bson>, i64, i64, Option<Document>)>, crate::storage::StorageError> {
+) -> Result<
+    Option<(Vec<Bson>, i64, i64, Option<Document>, Option<String>)>,
+    crate::storage::StorageError,
+> {
     use crate::explain::Node;
     let planned = crate::explain::order::Planned::Distinct(key);
     let Some(plan) = crate::explain::order::counted_plan(storage, ask, planned)? else {
@@ -383,7 +399,14 @@ fn streamed_values(
         }
         values = document_values(&decoded, key);
     }
-    Ok(Some((values, all.keys_examined, all.docs_examined, stages)))
+    let summary = crate::explain::summary::summary_of_plan(&plan, storage, ask.db, ask.coll);
+    Ok(Some((
+        values,
+        all.keys_examined,
+        all.docs_examined,
+        stages,
+        summary,
+    )))
 }
 
 /// Every value `key` reaches in `documents`, through arrays of documents on

@@ -24,12 +24,12 @@ def test_count_on_a_view_over_range_intervals_runs_ixscan_generic(
         )
 
 
-@pytest.mark.backlog("RM-862")
+@pytest.mark.backlog_fixed("RM-862")
 def test_count_drops_a_null_in_from_the_fetch_filter(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 plans `count` with `IS_COUNT`: `{b: {$in: [1, null]}}`
     over `b_-1` (not multikey) is answered by the index, so the `FETCH`
-    filters on the view's `a` alone; this server keeps the `$in` in the
-    fetch's filter too."""
+    filters on the view's `a` alone; this server kept the `$in` in the
+    fetch's filter too. Fixed 2026-12-01."""
     q = {"b": {"$in": [1, None]}}
     assert _view_count_over_an_index(rust_mongo, q) == _view_count_over_an_index(mongod, q)
 
@@ -46,11 +46,33 @@ def _cache_after_explain(client: Any) -> Any:
     return [(p.get("isActive"), p.get("works")) for p in db.c.aggregate([{"$planCacheStats": {}}])]
 
 
-@pytest.mark.backlog("RM-863")
+@pytest.mark.backlog_fixed("RM-863")
 def test_explain_of_count_on_a_view_writes_no_plan_cache_entry(
     rust_mongo: Any, mongod: Any
 ) -> None:
     """mongod 8.2.11 leaves the plan cache empty after an `executionStats`
     explain of `count` on a view (a real `count` caches its plan on both);
-    this server caches the plan the explain's trial chose."""
+    this server cached the plan the explain's trial chose. Fixed
+    2026-12-01."""
     assert _cache_after_explain(rust_mongo) == _cache_after_explain(mongod)
+
+
+def _cache_after_counts(client: Any, runs: int) -> Any:
+    db = client["rm1066"]
+    db.drop_collection("c")
+    db.c.insert_many([{"a": i, "b": i % 3} for i in range(40)])
+    db.c.create_index("a")
+    db.c.create_index([("b", -1)])
+    for _ in range(runs):
+        db.command({"count": "c", "query": {"a": {"$gt": 1}, "b": 2}})
+    return [(p.get("isActive"), p.get("works")) for p in db.c.aggregate([{"$planCacheStats": {}}])]
+
+
+@pytest.mark.backlog_fixed("RM-1066")
+def test_one_count_leaves_its_entry_inactive(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11 leaves a contested `count`'s entry inactive after one
+    run and active after two; this server planned each `count` through the
+    cache twice, so one run made it active. Found and fixed 2026-12-01
+    working RM-863."""
+    for runs in (1, 2):
+        assert _cache_after_counts(rust_mongo, runs) == _cache_after_counts(mongod, runs)

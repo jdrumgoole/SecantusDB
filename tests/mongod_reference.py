@@ -153,6 +153,13 @@ class _LostPortRace(RuntimeError):
     """Another process bound the port between `_free_port()` and our mongod."""
 
 
+#: mongod's exit code when its listener cannot be set up (`ExitCode::netError`).
+#: mongod 8.2.11 on a port another process listens on, 2026-12-01: exit 48,
+#: logged as "Error setting up transport layer ... setup bind ... Address
+#: already in use".
+_MONGOD_NET_ERROR = 48
+
+
 def _start_mongod(
     env: Mapping[str, str] | None = None,
     extra_args: Sequence[str] = (),
@@ -271,10 +278,12 @@ def _wait_owned(proc: subprocess.Popen, port: int, timeout: float) -> bool:
     Returns `True` once it is, and `False` when `proc` exited with nothing
     answering (it refused to start: its own log says why) or `timeout`
     passed with nothing answering. Raises `_LostPortRace` when a DIFFERENT
-    mongod answers: `_free_port()` closes its probe socket before `proc`
-    binds, and mongod opens WiredTiger BEFORE it binds, so another worker's
-    mongod can take the port while `proc` is still starting. `proc` has not
-    exited yet at that point, so "it is still alive" proves nothing; the pid
+    mongod answers, or when `proc` exited because its listener could not
+    bind (exit 48: a process that is no mongod holds the port).
+    `_free_port()` closes its probe socket before `proc` binds, and mongod
+    opens WiredTiger BEFORE it binds, so another worker's mongod can take
+    the port while `proc` is still starting. `proc` has not exited yet at
+    that point, so "it is still alive" proves nothing; the pid
     the server reports is the identity (2026-11-27: 108 setup errors, one
     xdist worker's `replSetInitiate` reaching a standalone mongod).
     """
@@ -295,6 +304,15 @@ def _wait_owned(proc: subprocess.Popen, port: int, timeout: float) -> bool:
                     f"mongod on port {port} exited during startup and pid {foreign} "
                     "holds the port: a ping would have reached a DIFFERENT server, "
                     "so this gate would have compared against a mongod it does not own"
+                )
+            if proc.returncode == _MONGOD_NET_ERROR:
+                # The port went to something that is not a mongod (a raw
+                # socket, a `secantusd-mdb`, a PostgreSQL server, another
+                # worker's probe): nothing answers `serverStatus`, so only
+                # the exit code tells this from a refused store.
+                raise _LostPortRace(
+                    f"mongod on port {port} exited {proc.returncode} during startup: "
+                    "its listener could not bind, another process holds the port"
                 )
             return False
         time.sleep(0.25)

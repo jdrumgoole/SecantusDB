@@ -1,0 +1,119 @@
+"""Found while fixing RM-915: what a clustered `_id` read still does otherwise.
+
+Every answer is mongod's own, read live (8.2.11, 2026-12-01).
+"""
+
+from __future__ import annotations
+
+import uuid
+from typing import Any
+
+import pytest
+from bson import Binary, Timestamp
+
+_EN = {"locale": "en", "strength": 2}
+
+
+def _db(client: Any, **options: Any) -> Any:
+    db = client[f"cf_{uuid.uuid4().hex[:12]}"]
+    db.create_collection("c", clusteredIndex={"key": {"_id": 1}, "unique": True}, **options)
+    return db
+
+
+def _win(db: Any, **fields: Any) -> dict:
+    find = {"find": "c", **fields}
+    e = db.command({"explain": find, "verbosity": "executionStats"})
+    return {**e["queryPlanner"]["winningPlan"], "n": e["executionStats"]["nReturned"]}
+
+
+@pytest.mark.backlog("RM-1037")
+def test_a_matching_collation_bounds_the_scan_by_its_keys(rust_mongo: Any, mongod: Any) -> None:
+    def read(client: Any) -> tuple:
+        db = _db(client, collation=_EN)
+        db.c.insert_many([{"_id": i} for i in ("a", "B", "c", {})])
+        win = _win(db, filter={"_id": {"$gt": "a"}})
+        return win["stage"], win.get("minRecord"), win.get("maxRecord"), win["n"]
+
+    expected = read(mongod)
+    assert expected == ("CLUSTERED_IXSCAN", ")\x01\x05", {}, 3), expected
+    assert read(rust_mongo) == expected
+
+
+@pytest.mark.backlog("RM-1038")
+@pytest.mark.parametrize("value", [Binary(b"a", 5), Timestamp(1, 1)], ids=["binary", "timestamp"])
+def test_a_comparison_of_any_type_bounds_the_scan(rust_mongo: Any, mongod: Any, value: Any) -> None:
+    def read(client: Any) -> tuple:
+        db = _db(client)
+        db.c.insert_one({"_id": 1})
+        win = _win(db, filter={"_id": {"$gt": value}})
+        return win["stage"], win.get("minRecord"), win.get("maxRecord")
+
+    expected = read(mongod)
+    assert expected[0] == "CLUSTERED_IXSCAN", expected
+    assert read(rust_mongo) == expected
+
+
+@pytest.mark.backlog("RM-1039")
+def test_a_collated_descending_sort_reads_as_mongod(rust_mongo: Any, mongod: Any) -> None:
+    def read(client: Any) -> list:
+        db = _db(client)
+        db.c.insert_many([{"_id": i} for i in (1, 2, 3)])
+        find = {"find": "c", "filter": {"_id": {"$gt": 1}}, "sort": {"_id": -1}, "collation": _EN}
+        return [d["_id"] for d in db.command(find)["cursor"]["firstBatch"]]
+
+    expected = read(mongod)
+    assert expected == [2, 3], expected
+    assert read(rust_mongo) == expected
+
+
+@pytest.mark.backlog("RM-1040")
+def test_a_natural_hint_on_a_bounded_scan_keeps_its_sort(rust_mongo: Any, mongod: Any) -> None:
+    def read(client: Any) -> str:
+        db = _db(client)
+        db.c.insert_many([{"_id": i} for i in (1, 2, 3)])
+        return _win(db, filter={"_id": {"$gt": 1}}, sort={"_id": 1}, hint={"$natural": 1})["stage"]
+
+    expected = read(mongod)
+    assert expected == "CLUSTERED_IXSCAN", expected
+    assert read(rust_mongo) == expected
+
+
+@pytest.mark.backlog("RM-1041")
+@pytest.mark.parametrize("clustered", [True, False])
+def test_explain_collates_a_string_inside_a_document(
+    rust_mongo: Any, mongod: Any, clustered: bool
+) -> None:
+    def read(client: Any) -> tuple:
+        db = _db(client)
+        if not clustered:
+            db.drop_collection("c")
+        field = "_id" if clustered else "v"
+        db.c.insert_many([{field: i} for i in ({"a": "X"}, {"a": "x"}, {"b": 1})])
+        find = {"filter": {field: {"$gte": {"a": "x"}}}, "collation": _EN}
+        return _win(db, **find)["n"], len(db.command({"find": "c", **find})["cursor"]["firstBatch"])
+
+    expected = read(mongod)
+    assert expected == (2, 2), expected
+    assert read(rust_mongo) == expected
+
+
+@pytest.mark.backlog("RM-1042")
+@pytest.mark.parametrize("clustered", [True, False])
+def test_a_collated_top_k_sort_leaves_ties_as_mongod(
+    rust_mongo: Any, mongod: Any, clustered: bool
+) -> None:
+    """mongod 8.2.11 answers ``["b", "B"]`` on macOS and Linux arm64 alike."""
+
+    def read(client: Any) -> list:
+        db = _db(client)
+        if not clustered:
+            db.drop_collection("c")
+        field = "_id" if clustered else "v"
+        db.c.insert_many([{field: i} for i in ("B", "a", "b")])
+        find = {"find": "c", "filter": {field: {"$in": ["a", "b"]}}, "collation": _EN}
+        find.update(sort={field: -1}, limit=2)
+        return [d[field] for d in db.command(find)["cursor"]["firstBatch"]]
+
+    expected = read(mongod)
+    assert sorted(expected) == ["B", "b"], expected
+    assert read(rust_mongo) == expected

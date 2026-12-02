@@ -56,9 +56,11 @@ pub(crate) fn scan_values(
         show_record_id: false,
         batch_size: false,
         keys_only: false,
+        no_fields: false,
         wanted: None,
         sbe: false,
         implies: &implied,
+        oplog: plan::OplogRead::of(ask.db, ask.coll, false),
         trial: None,
     };
     let node = plan::distinct(&query, &catalog, key, !ask.filter.is_empty());
@@ -91,6 +93,7 @@ pub(crate) fn scan_values(
         );
     }
     let env = Env {
+        failed: None,
         vars: None,
         docs: &docs,
         collation: ask.collation,
@@ -99,6 +102,7 @@ pub(crate) fn scan_values(
         multi: false,
         upsert: false,
         returns: false,
+        upsert_returns: false,
         known: None,
         query: None,
         clustered: false,

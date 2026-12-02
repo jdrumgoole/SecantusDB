@@ -65,7 +65,7 @@ def _commands() -> list[dict]:
             out.append(_update(q, True, hint=hint))
             out.append(_delete(q, 0, hint=hint))
             out.append(_fam(q, update=_SET, hint=hint))
-    # A string under a collation is RM-915, a find's gap too.
+    # Strings under a collation: `test_clustered_collated_scans.py`.
     for q in ({"_id": 3}, _RANGE):
         out.append({"count": "c", "query": q, "collation": _COLLATION})
         out.append({"distinct": "c", "key": "x", "query": q, "collation": _COLLATION})
@@ -101,13 +101,6 @@ def _explained(db: Any, command: dict) -> dict:
         return {"command": command, "refused": getattr(err, "code", str(err))}
     plan, stats = e["queryPlanner"], e["executionStats"]
     contested = bool(plan["rejectedPlans"])
-    if contested and "count" in command:
-        # What a contested count reports beside its winner differs on any
-        # collection (RM-916).
-        return {"command": command, "winningPlan": _tree(plan["winningPlan"])}
-    # A count's and a write's stages carry no works on any collection
-    # (RM-917), so only a distinct's are compared.
-    no_works = contested or "distinct" not in command
     return {
         "command": command,
         "winningPlan": _tree(plan["winningPlan"]),
@@ -115,7 +108,7 @@ def _explained(db: Any, command: dict) -> dict:
         "nReturned": stats["nReturned"],
         "totalKeysExamined": stats["totalKeysExamined"],
         "totalDocsExamined": stats["totalDocsExamined"],
-        "stages": _counted(stats["executionStages"], no_works),
+        "stages": _counted(stats["executionStages"], contested),
     }
 
 

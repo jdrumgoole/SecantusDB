@@ -291,14 +291,7 @@ pub fn parse_startup(
             }
         }
     } else {
-        let digits = raw.strip_prefix(['-', '+']).unwrap_or(raw);
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return Err("Did not consume whole string.".to_string());
-        }
-        match raw.parse::<i32>() {
-            Ok(n) => Bson::Int32(n),
-            Err(_) => return Err("Value is out of range".to_string()),
-        }
+        Bson::Int32(crate::params::startup_integer(raw)?)
     };
     validate(name, &value, test_commands, current)?;
     Ok(value)

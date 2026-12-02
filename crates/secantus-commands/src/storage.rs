@@ -34,12 +34,14 @@ pub const STAGED_DOC_OVERHEAD_BYTES: usize = 136;
 
 /// What ends a batch of a batched delete, each 0 for no limit: the server
 /// parameters `batchedDeletesTargetBatchTimeMS`,
-/// `batchedDeletesTargetBatchDocs` and `batchedDeletesTargetStagedDocBytes`.
+/// `batchedDeletesTargetBatchDocs` and `batchedDeletesTargetStagedDocBytes`;
+/// and whether a deleteMany is batched at all, `batchUserMultiDeletes`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BatchedDeleteTargets {
     pub batch_time_ms: i64,
     pub batch_docs: i64,
     pub staged_doc_bytes: i64,
+    pub user_multi_deletes: bool,
 }
 
 /// mongod 8.2.11's defaults.
@@ -49,6 +51,7 @@ impl Default for BatchedDeleteTargets {
             batch_time_ms: 5,
             batch_docs: 10,
             staged_doc_bytes: 2 * 1024 * 1024,
+            user_multi_deletes: true,
         }
     }
 }
@@ -281,6 +284,10 @@ pub enum StorageError {
         /// handlers apply the wrapper because only they know the command name.
         exec: bool,
     },
+    /// The query failed as mongod chose its plan, before the command's
+    /// executor ran: no wrapper of the executor's goes on it, and a write
+    /// wrote nothing. `errmsg` is the whole message (RM-937).
+    Planner { code: i32, errmsg: String },
     /// A write left a document failing the collection validator: mongod's
     /// `DocumentValidationFailure` (121). It is raised by the update executor,
     /// so an update or findAndModify reports it under `Plan executor error
@@ -456,6 +463,19 @@ pub struct SpillOpening {
     pub dropped_idents: i64,
 }
 
+/// One committed write to the collection [`Storage::set_op_observer`] names.
+pub enum ObservedOp<'a> {
+    /// A document was inserted or updated: its bytes now.
+    Put(&'a [u8]),
+    /// A document was deleted: the bytes it had.
+    Delete(&'a [u8]),
+    /// The collection was dropped, or replaced by a rename.
+    Drop,
+}
+
+/// What [`Storage::set_op_observer`] reports to.
+pub type OpObserverFn = Box<dyn Fn(ObservedOp<'_>) + Send + Sync>;
+
 /// The storage operations the command handlers depend on. Bytes at the seam:
 /// documents go in/out as `bson::encode` bytes, as they come off the WT cursor.
 pub trait Storage: Send + Sync {
@@ -568,6 +588,11 @@ pub trait Storage: Send + Sync {
     /// Wake any blocked `wait_for_oplog` waiters without advancing the oplog
     /// (`killCursors` uses this to unblock a tailing getMore). Default: no-op.
     fn notify_oplog_waiters(&self) {}
+
+    /// Wait for the writes in flight, so that a scan of `local.oplog.rs`
+    /// that starts now reads every entry acknowledged before it. A scan
+    /// calls it once, as it starts. Default: no-op.
+    fn wait_for_oplog_visibility(&self) {}
 
     /// The current oplog tail seq (`next_seq - 1`) — a fresh watch starts here
     /// (it sees events strictly after it). Default: 0.
@@ -1430,6 +1455,14 @@ pub trait Storage: Send + Sync {
     /// records none.
     fn set_pre_image_expire_after_seconds(&self, _secs: Option<i64>) {}
 
+    /// Report every committed write to `db.coll` to `report`, in the order
+    /// they committed: mongod's op observer. `report` runs under the
+    /// collection's lock, so it must not read or write the store. `false`
+    /// when nothing will be reported. Default: a backend that has none.
+    fn set_op_observer(&self, _db: &str, _coll: &str, _report: OpObserverFn) -> bool {
+        false
+    }
+
     /// Keep every oplog entry younger than `secs` (`replSetResizeOplog`'s
     /// `minRetentionHours`). Default: unsupported, a backend with no oplog.
     fn set_oplog_min_retention_seconds(&self, _secs: i64) -> Result<(), StorageError> {
@@ -1490,6 +1523,13 @@ pub trait Storage: Send + Sync {
     /// What ends a batch of a batched delete. Default: mongod's defaults.
     fn batched_delete_targets(&self) -> BatchedDeleteTargets {
         BatchedDeleteTargets::default()
+    }
+
+    /// Whether a delete of many from `db.coll` is batched, as mongod decides
+    /// it: `batchUserMultiDeletes` is on, the collection records no
+    /// pre-images, and it is in no transaction. Default: by the parameter.
+    fn batches_deletes(&self, _db: &str, _coll: &str) -> Result<bool, StorageError> {
+        Ok(self.batched_delete_targets().user_multi_deletes)
     }
 
     /// Change what ends a batch of the batched deletes that start from now.
@@ -1840,22 +1880,23 @@ pub trait Storage: Send + Sync {
         })
     }
 
-    /// The WiredTiger table that holds the collection's documents, for
-    /// `$listCatalog`'s `ident`. `None` from a store that has no such table.
+    /// The WiredTiger table (`table:<ident>`) that holds the collection's
+    /// documents, for `collStats`. `None` from a store that has no such table.
     fn collection_ident(&self, _db: &str, _coll: &str) -> Option<String> {
         None
     }
 
-    /// The WiredTiger table that holds index `name`'s entries, for
-    /// `$listCatalog`'s `idxIdent`.
+    /// The WiredTiger table (`table:<ident>`) that holds index `name`'s
+    /// entries, for `collStats`.
     fn index_ident(&self, _db: &str, _coll: &str, _name: &str) -> Option<String> {
         None
     }
 
-    /// The spec of index `name` as the durable catalog lists it, its fields
-    /// in mongod's order (`$listCatalog`'s `spec`), where it keeps one.
-    fn index_catalog_spec(&self, _db: &str, _coll: &str, _name: &str) -> Option<Document> {
-        None
+    /// Every row of the durable catalog (`{md, idxIdent, ident, ns}`), in
+    /// creation order, for `$listCatalog`. None from a store that keeps no
+    /// such catalog.
+    fn catalog_entries(&self) -> Result<Vec<Document>, StorageError> {
+        Ok(Vec::new())
     }
 
     /// Count one use of each of `names`, the indexes a plan just read

@@ -382,6 +382,34 @@ These are explicit non-goals. Don't add them without a reason.
   as a set (`tests/mongod_reference.py::sort_type_lists`), as
   `test_wrong_type_lists_mongods_set_of_types` now does.
 
+- [ ] **A new connection waits for the listener's next poll: about 7 ms
+  before its first reply, where mongod answers in 0.3 ms.** The accept loop
+  (`crates/secantus-server/src/lib.rs::accept_loop`) polls non-blocking
+  listeners and sleeps `ACCEPT_POLL` (5 ms; about 6.7 ms on macOS) whenever
+  none had a connection, where mongod waits in its listener (ASIO's
+  `async_accept`) and accepts the moment one arrives. Measured 2026-12-01 on
+  this Mac, connect then `hello`, 30 connections each: release
+  `secantusd-mdb` p50 7.4 ms, mongod 8.2.11 0.3 ms; with the connection
+  already accepted the first `hello` takes 0.3 ms on both, so the time is
+  the accept, not the command. A client that opens a connection per
+  operation, or a pool growing under load, pays it on each. The fix is a
+  blocking wait on the listeners (`poll` over their descriptors, waking for
+  the housekeeping deadline and for `stop`), not a shorter sleep.
+  Backlog-ID: RM-960
+  Verify: none -- a latency of a few milliseconds, which a shared CI runner's scheduling noise exceeds; measured with a connect-then-hello loop against both servers
+
+- [ ] **An aggregate whose `$group` is answered by a DISTINCT_SCAN runs
+      no plan trial and caches no plan.** Over `a_1` and `a_1_b_1`,
+      `[{$sort: {a: 1}}, {$group: {_id: "$a", f: {$first: "$b"}}}]` makes
+      mongod 8.2.11 try the two DISTINCT_SCANs on each of the first two
+      runs (`metrics.query.multiPlanner`: one trial, 2 plans, 202 works,
+      both stopping at 101 groups) and run the cached plan on the third,
+      its entry active at 101 works. This server's `explain` names the same
+      winner and rejected plan, but the aggregate itself tries nothing and
+      `$planCacheStats` lists no entry. Found 2026-12-01 building RM-856.
+      Verify: tests/backlog/test_rm_found_2026_12_01_group_distinct_trial.py::test_a_group_answered_by_a_distinct_scan_tries_and_caches_its_plan
+      Backlog-ID: RM-989
+
 ### 2026-09-01: two PLANNER differences, measured and dispositioned
 
 - **AUTHORISED DIVERGENCE (Joe): Decimal128 transcendentals keep the
@@ -816,8 +844,7 @@ These are explicit non-goals. Don't add them without a reason.
         since 2026-11-29 by `$skip`s and `$limit`s too, side by side
         included, a `$match` after one of them, and a `$limit` a `$sort`
         before it takes in, and since 2026-11-30 by `$unwind`s and
-        `$redact`s, before a `$sort` too unless mongod moves the `$sort`
-        ahead of the `$unwind` and this server does not, RM-912, and by
+        `$redact`s, before a `$sort` too, and by
         further `$group`s and `$count`s, and since the same day with
         `$match`es, `$redact`s and `$unwind`s among the stages before the
         first `$group`, `$count` or closing `$sort`, but not behind a
@@ -856,17 +883,25 @@ These are explicit non-goals. Don't add them without a reason.
       e01df2d2 (2026-11-08), each command checked against a probe of its own.
       Backlog-ID: RM-360
       Verify: tests/backlog/test_rm_355_364.py::test_every_line_counts_its_interrupt_checks
-- [ ] **A `$sort` behind a `$redact` is not moved ahead of an `$unwind`.**
-      mongod 8.2.11 runs `[{$addFields}, {$group}, {$redact}, {$unwind:
-      "$a"}, {$sort: {_id: 1}}]` with the `$sort` ahead of the `$unwind`
-      (by `explain`, measured 2026-11-30). This server makes that move only
-      when no `$redact` is ahead: `explain/hoist.rs` `hoist` stops at the
-      first stage its `leading` does not take. `sort_passes_unwind` tells
-      which pairs swap. The `Slow query` line of such a pipeline prints no
-      `numInterruptChecks` until it is moved (mongod 18 and a `getMore` of
-      5 over 300 groups, RM-360).
-      Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_a_sort_goes_ahead_of_an_unwind_behind_a_redact
-      Backlog-ID: RM-912
+- [ ] **A `$match` behind a `$sort` stays there when a stage the optimizer
+      does not take leads.** mongod 8.2.11 moves it ahead of a `$sort`, an
+      `$unwind` or a `$project` it does not depend on wherever they stand:
+      `[{$sample}, {$unwind: "$a"}, {$sort: {n: 1}}, {$match: {x: {$gt:
+      1}}}]` lists `$sample`, `$match`, `$sort`, `$unwind`, and so behind a
+      `$facet`, `$bucketAuto`, `$densify`, `$setWindowFields` or
+      `$redact` and `$limit`; a `$unionWith` takes a copy into each side.
+      This server's `hoist` (`explain/hoist.rs`) stops at the first stage
+      `leading` does not take, so the `$match` filters last: the same
+      documents, after more work. `sorts_move_ahead` has no such stop.
+      Found 2026-12-01 working RM-912.
+      Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_a_match_goes_ahead_of_a_sort_and_an_unwind_behind_any_stage
+      Backlog-ID: RM-1073
+- [ ] **`explain` lists the `$unwind` a `$graphLookup` absorbed.** mongod
+      8.2.11 lists `[{$graphLookup: {..., as: "z"}}, {$unwind: "$z"}]` as
+      one `$graphLookup`, as it does a `$lookup`; this server folds only
+      the `$lookup` (`explain/shape.rs`). Found 2026-12-01 working RM-912.
+      Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_a_graph_lookup_absorbs_the_unwind_of_its_as
+      Backlog-ID: RM-1074
 - [ ] **`explain` joins `$match`es side by side in two places mongod 8.2.11
       does otherwise.** Behind an `$addFields`, `[{$match: a}, {$match: b},
       {$redact: "$$KEEP"}, {$match: a}, {$match: b}]` lists one `$match` of
@@ -900,57 +935,100 @@ These are explicit non-goals. Don't add them without a reason.
       Measured 2026-11-30.
       Backlog-ID: RM-363
       Verify: tests/backlog/test_rm_355_364.py::test_a_time_series_group_read_another_way_counts_what_it_examined
-- [ ] **A contested query's `$expr` is not run where another predicate fails.** mongod 8.2.11 runs the
-      `$expr` of `{a: 1, b: {$gt: 2}, $expr}` on a document `a`'s index gave
-      whose `b` fails, so one it fails on stops an update or a delete of many
-      part-way (160 updated, code 14); this server's FETCH tests `b` first and
-      writes all 400. A `find`, `count` and `distinct` answer too, where
-      mongod's fail. Measured 2026-11-30.
-      Verify: tests/backlog/test_rm_found_2026_11_30_rm363.py::test_an_expr_is_run_on_documents_another_predicate_leaves_out
-      Backlog-ID: RM-936
-- [ ] **A trial does not fail when its `$expr` does.** mongod 8.2.11's trial
-      reads on past the first match, and fails the command when every plan
-      fails (`error while multiplanner was selecting best plan :: caused by
-      :: ...`), before a write. This server's trial takes a filter that
-      fails for no match (`exec::Env::evaluate`): a write of one updates
-      document 3, a write of many over an `$or` writes a document first,
-      and a read's error has its executor's prefix. Measured 2026-11-30.
-      Verify: tests/backlog/test_rm_found_2026_11_30_rm363.py::test_an_expr_that_fails_in_the_trial_fails_a_write_of_one
-      Backlog-ID: RM-937
-- [ ] **A time-series `$group`'s log line names the wrong plan and engine.** mongod
-      8.2.11 runs one after a `$limit`, `$skip` or most `$sort`s in the
-      classic engine; this server's line and profile entry say `sbe`, for
-      the DISTINCT_SCAN too, and `IXSCAN` for a `$sort` on `{m: 1, t: 1}`
-      whose read is a COLLSCAN. Measured 2026-11-30.
-      Verify: tests/backlog/test_rm_found_2026_11_30_rm363.py::test_a_time_series_group_names_its_plan_and_engine
-      Backlog-ID: RM-938
-- [ ] **An aggregate of an `$or` with an `$expr` names the wrong indexes.** mongod
-      8.2.11 says `IXSCAN { a: 1 }, IXSCAN { b: 1 }`, as its branches'
-      trials chose; this server says `IXSCAN { a: 1 }` twice (`count` and
-      `distinct` too). Its writes say what mongod's do. Measured
-      2026-11-30.
-      Verify: tests/backlog/test_rm_found_2026_11_30_rm363.py::test_a_contested_or_with_an_expr_names_each_branch_it_tried
-      Backlog-ID: RM-939
-- [ ] **A time-series read ignores the direction of a `$natural` hint.**
-      mongod 8.2.11 reads the buckets backward under `{$natural: -1}`
-      (`v: 4, 9, 14, ...` first over five series of `v = i`, `m = i % 5`)
-      and refuses `{$natural: 2}` (`$natural hint cannot be set to a value
-      other than -1 or 1.`). This server reads them forward for both, whole,
-      so its line counts nothing either: `agg_stream::time_series` streams
-      only `{$natural: 1}`. An `aggregate` with no filter is the same.
-      Measured 2026-11-30.
-      Verify: tests/backlog/test_rm_found_2026_11_30_rm363.py::test_a_natural_hint_on_a_time_series_collection_gives_its_direction
-      Backlog-ID: RM-918
-- [ ] **A SORT_MERGE of an `$or`'s branches counts no duplicates tested.**
-      mongod 8.2.11's tests every result it merges for an `$or`, over plain
-      indexes too (`dupsTested: 35, dupsDropped: 5`); this server says 0 and
-      0, in `explain`'s `executionStats` and a profile entry's `execStats`,
-      a write's included. `stream::Merge` and `trial.rs` take the flag from
-      whether a child reads a multikey index, which is right for the scans
-      mongod explodes an `$in` into (0 and 0 there) and not for an `$or`:
-      the plan's `SortMerge` does not say which it is. Measured 2026-11-30.
-      Backlog-ID: RM-913
-      Verify: tests/backlog/test_rm_355_364.py::test_a_sort_merge_of_an_or_tests_for_duplicates
+- [ ] **An upsert with an `$expr` updates a document that matches.** mongod
+      8.2.11 refuses `{a: 1, $expr: ...}` in an upsert (224, `$expr is not
+      allowed in the query predicate for an upsert`) before it reads; this
+      server refuses it only when nothing matches, as it seeds the new
+      document (`collect_upsert_seed`), and otherwise updates the match, or
+      fails as its `$expr` does. Found 2026-12-01 (RM-937).
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm937.py::test_an_upsert_with_an_expr_is_refused_whatever_matches
+      Backlog-ID: RM-1030
+- [ ] **A rooted `$or` whose branches share a predicate and an index is an OR.**
+      For `{$or: [{a: 1, b: {$gt: 2}, $expr}, {b: 3, a: 1}]}` over `a_1`
+      alone, mongod 8.2.11 reads one scan of `a_1` under a FETCH that tests
+      the `$or` of what is left (still under a SUBPLAN); this server plans
+      an OR of two scans. Where the `$expr` fails on a document, they run it
+      on different ones: a `find` with a `batchSize` of 2 answers here and
+      fails there, and a delete of many deletes 400 where mongod deletes
+      none. Found 2026-12-01 (RM-937).
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm937.py::test_a_rooted_or_of_one_index_with_an_expr_is_one_scan
+      Backlog-ID: RM-1031
+- [ ] **A time-series read beside an index of its own names that index.** For
+      `{v: {$gt: 3}}` beside `v_1`, mongod 8.2.11's line and profile entry
+      say `COLLSCAN` (its planner sees the bucket-level filter), and
+      `CLUSTERED_IXSCAN` for a bound on the time field beside `t_1`. This
+      server's name an IXSCAN of the index: `summary::planned` plans the
+      measurement filter, not the buckets' (`explain::bucket_access`, which
+      the read itself uses). Measured 2026-12-01 (RM-938).
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm938.py::test_a_time_series_filter_beside_an_index_names_the_buckets_plan
+      Backlog-ID: RM-985
+- [ ] **A sorted `find` of an `$or` with an `$expr` can read the wrong index.** For
+      `{$or: [{a: 2, b: {$lt: 5}, $expr: {$gt: ["$b", 0]}}, {a: 1, b: 5}]}`
+      sorted by an unindexed `c`, over `a_1` and `b_1`, mongod 8.2.11 reads
+      both branches through `b_1` (500 keys); this server reads the first
+      through `a_1` (600), so documents the sort ties can come back in
+      another order. Without the sort, or without the `$expr`, they agree.
+      Cause not found. Found 2026-12-01 (RM-939).
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm939.py::test_a_sorted_or_with_an_expr_reads_the_index_mongod_does
+      Backlog-ID: RM-971
+- [ ] **An `$or` beside an unindexed clause examines half mongod's
+      documents.** For `{$or: [{b: 3, a: 1}, {a: 2, b: 4}], z: null}` over
+      `a_1` and `b_1`, both read `b_1` for each branch, but mongod 8.2.11
+      counts two documents for each key (`docsExamined` 202 for 101 keys
+      in the first batch, 400 for 200 in all) and this server one. An
+      `$expr` in place of `z` does the same. Likely a FETCH in each branch
+      and one above the `OR` (not checked). Found 2026-12-01 (RM-939).
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm939.py::test_a_contained_or_counts_the_fetch_in_each_branch
+      Backlog-ID: RM-972
+- [ ] **An `$or` whose branches an `$expr` beside it empties names two
+      scans.** For `{$or: [{b: 3, a: 1}, {a: 2, b: 4}], $expr: {$gt: ["$b",
+      4]}}` over `a_1` and `b_1`, mongod 8.2.11 says `IXSCAN { b: 1 }`; this
+      server says it twice. Both examine no key, in a `find` or a write.
+      Found 2026-12-01 (RM-939).
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm939.py::test_a_contained_or_branch_an_expr_empties_names_one_scan
+      Backlog-ID: RM-973
+- [ ] **A `distinct` does not try an `$or` beside an indexed predicate.** For
+      `distinct("b", {$or: [{b: 3, a: 1}, {a: 2, b: 4}], $expr: {$gt: ["$b",
+      0]}})` over `a_1` and `b_1`, mongod 8.2.11 reads the `$or`'s branches
+      (200 keys); this server reads the `$expr`'s range of `b_1` (900).
+      `plan::distinct_plan` tries only single indexes (`candidate_uses`),
+      and `plan::candidates` offers nothing for a query with `wanted` set.
+      Found 2026-12-01 (RM-939).
+      So one whose `$expr` fails in mongod's trial fails here as it runs,
+      under its executor's prefix (measured 2026-12-01, RM-937).
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm939.py::test_a_distinct_tries_an_or_beside_an_expr, tests/backlog/test_rm_found_2026_12_01_rm937.py::test_a_distinct_beside_a_contained_or_fails_in_its_trial
+      Backlog-ID: RM-974
+- [ ] **A time-series read sorted on its meta field sorts measurements, not
+      buckets.** mongod 8.2.11 sorts the buckets on `meta` below
+      `$_internalUnpackBucket`, so each series' measurements stay in their
+      bucket's order (`0, 5, 10, ...` under `sort: {m: 1}`), under a
+      `$natural` hint of either direction too. This server sorts the
+      unpacked measurements (`ts_store::find`, and the aggregate's `$sort`)
+      and leaves equal ones in its sorter's order. Found 2026-12-01 (RM-918).
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm918.py::test_a_meta_sort_of_a_time_series_collection_sorts_its_buckets
+      Backlog-ID: RM-1043
+- [ ] **A time bound on a time-series read does not bound the buckets it
+      counts as examined.** mongod 8.2.11 starts and stops its
+      `CLUSTERED_IXSCAN` at the bucket `_id`s the bound gives: 3 of 5
+      buckets for `t < base + 4h` over one bucket every two hours. A
+      `$natural: -1` hint examines 2 there, and 4 for `t > base + 4h`; the
+      slot-based engine's reads (an inclusion `$project`, a `$group`) count
+      one less at a bound in some shapes. `BucketScan::next_buffer` reads
+      every bucket and counts all 5. Found 2026-12-01 (RM-918).
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm918.py::test_a_time_bound_on_a_time_series_collection_bounds_what_is_examined
+      Backlog-ID: RM-1044
+- [ ] **An `$in` branch of a rooted `$or` is not exploded for the sort.**
+      mongod 8.2.11 explodes each branch's scan that needs it and merges
+      them all in one `SORT_MERGE`: `{$or: [{a: {$in: [1, 2]}}, {c: 1}]}`
+      sorted on `b` over `a_1_b_1` and `c_1_b_1`. This server plans an `OR`
+      under a blocking `SORT`: `plan::merge_branches` gives up on a branch
+      whose scan does not give the sort itself, and `plan::explode` is asked
+      of a single scan only. Open to measure when building it: the cap of
+      200 scans across branches, a branch's FETCH filter over each of its
+      scans, and the order the scans are merged in. Found 2026-12-01
+      (RM-913).
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm913.py::test_an_in_branch_of_an_or_is_exploded_for_the_sort
+      Backlog-ID: RM-1059
 - [ ] **A write's `Slow query` lines say how its plan was chosen in the
       wrong place.** mongod 8.2.11 puts `fromMultiPlanner` /
       `fromPlanCache` on the WRITE line of a contested update or delete and
@@ -1011,9 +1089,10 @@ These are explicit non-goals. Don't add them without a reason.
   `ReplCoord-0` after 8423403 for a set and on `initandlisten` for a
   standalone, and the startup warnings 22120 (no access control) after
   9529903 when authorization is off and 22140 (bound to localhost) when no
-  bind option is given. mongod writes about fifty more there that
-  this server does not: the network lines (`Listening on`, 23015, on
-  `listener`, first), the spill engine's shutdown
+  bind option is given. Since 2026-12-01 it writes `Listening on` (23015)
+  on `listener` for each address, the Unix socket first. mongod writes
+  about fifty more there that this server does not: the spill engine's
+  shutdown
   lines (10158003, 10158006, 10158007), and between 9529903 and 10682200
   the oplog visibility thread's 12035900 (on a restart; on a new set it
   comes on `ReplCoord-0`) and FTDC lines; nor the
@@ -1030,7 +1109,7 @@ These are explicit non-goals. Don't add them without a reason.
   this server reports itself, does not write it (measured 2026-11-29).
   Found with RM-302.
   Backlog-ID: RM-305
-  Verify: tests/backlog/test_rm_001_028.py::test_startup_says_what_it_listens_on
+  Verify: tests/backlog/test_rm_001_028.py::test_a_restart_says_the_oplog_visibility_thread_starts
 - [ ] **A server bound to every address advertises 0.0.0.0.** With
   `--bind_ip_all`, `--bind_ip '*'` or `--host 0.0.0.0`, `hello`'s `me`,
   `hosts` and `primary` and the member in `local.system.replset` are
@@ -1045,12 +1124,6 @@ These are explicit non-goals. Don't add them without a reason.
   say) are told to connect to. Measured 2026-11-30, found with RM-305.
   Backlog-ID: RM-940
   Verify: tests/backlog/test_rm_001_028.py::test_a_wildcard_bind_advertises_the_host_name
-- [ ] **`getLog`'s lines do not end with a newline.** Every string in the
-  `log` of mongod 8.2.11's `getLog` ends with `\n`, for `global` and
-  `startupWarnings` alike; this server's (`serverinfo::get_log`) end at the
-  closing brace. Measured 2026-11-30, found with RM-305.
-  Verify: tests/backlog/test_rm_001_028.py::test_each_get_log_line_ends_with_a_newline
-  Backlog-ID: RM-919
 ### 7.091 mongod's slot-based engine (SBE) -- 2026-10-23
 
 mongod 8.2 runs the front of a pipeline in its slot-based engine when it can
@@ -1283,27 +1356,17 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       have, mongod's `otherNss` order is its hash set's, and the rest is
       unmeasured: a probe must find a difference before a test can assert it
       Backlog-ID: RM-532
-- [ ] **`dbCheck`'s `extraIndexKeysCheck` hashes a decimal key mongod's
-      batch skips.** For a `Decimal128` between 2**53 and 2**55 with a
-      fraction (`9007199254740993.5`, in `maxDocsPerBatch: 1` batches among
-      other decimals), mongod 8.2.11 records the batch's
-      bounds as the lossy decoding of its key (`9007199254740992.5`, as this
-      server does) and hashes no key in it (the MD5 of nothing); this server
-      hashes the document's key. Whether mongod's decoder or its re-seek
-      from the decoded bound drops the key was not measured. Found
-      2026-11-29 working RM-838.
-      Verify: tests/backlog/test_rm_db_check_decimal_batch.py::test_a_fraction_past_two_to_the_53_hashes_as_mongod
-      Backlog-ID: RM-892
-- [ ] **A nested loop `$lookup` under a collation is explained as a classic
-      stage.** mongod 8.2.11 joins by `NestedLoopJoin` under the command's
-      collation (or a local collection's default) when no index serves and
-      no hash join is possible (`allowDiskUse: false`, or a foreign
-      collection past 10,000 documents), explained as SBE; this server's
-      builder (`lookup.rs`) declines a nested loop join under a collator, as
-      its plan's text there was not measured (the hash and indexed loop joins
-      under one were built for RM-839). Found 2026-11-29 working RM-839.
-      Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_nested_loop_join_under_a_collation_is_explained_as_sbe
-      Backlog-ID: RM-859
+- [ ] **A `$lookup` behind a query under a collation is explained as a
+      classic stage.** mongod 8.2.11 explains a `$lookup` under the
+      command's collation as SBE with a `$match`, `$limit`, `$skip` or
+      `$sort` in front of it too; this server's builder (`lookup.rs`'s
+      `build`) declines a filter, an index seek, paging, a sort or a
+      projection under a collation, whichever join follows, and explains a
+      classic `$cursor` and `$lookup`. Measured: the engine and strategy
+      (`HashJoin`) only. The text and slots of each front under the
+      collator are still to measure. Found 2026-12-01 working RM-859.
+      Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_lookup_behind_a_query_under_a_collation_is_explained_as_sbe
+      Backlog-ID: RM-1062
 - [ ] **A `$lookup` beside other pushed stages is explained as a classic
       stage.** mongod 8.2.11 runs a `$lookup` in SBE after a `$group`
       in front, and with an inclusion `$project`, `$group` or `$count`
@@ -1334,36 +1397,40 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       joined object. Found 2026-11-26 working RM-683.
       Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_lookup_among_other_pushed_stages_is_explained_as_sbe
       Backlog-ID: RM-827
-- [ ] **Two exclusions in a row are not merged.** mongod 8.2.11 makes one
-      stage of `[{$project: {b: 0}}, {$project: {d: 0}}]` (or an `$unset`):
-      the query's `{b: false, d: false}` before an `$unwind` or a
-      `$lookup` (then in SBE), one `$project` before a `$group`. This
-      server takes the first and leaves the second to the pipeline, so a
-      `$lookup` behind them runs and is explained as classic. Found
-      2026-11-30 working RM-827.
-      Verify: tests/backlog/test_rm_exclusion_listing.py::test_adjacent_exclusions_are_merged
-      Backlog-ID: RM-941
-- [ ] **A computed `$project` behind a `$skip` or `$limit` is taken into
-      the query.** For `[{$limit: 2}, {$project: {k: "$a"}}]` (a rename, a
-      constant or an `$add`, the `$skip` or `$limit` before or after it)
-      mongod 8.2.11 explains a `$cursor` of the fields read and a
-      `$project`, and keeps a `$lookup` after them classic; this server
-      explains one `PROJECTION_DEFAULT` (`shape.rs`), and its push-down rule
-      (`secantus-core`'s `sbe.rs`) counts the `$project` as taken. A
-      `$project` of a path is taken behind paging on both. Found 2026-11-30
-      working RM-827.
-      Verify: tests/backlog/test_rm_computed_project_paging.py::test_a_computed_project_behind_paging_stays_in_the_pipeline
-      Backlog-ID: RM-920
-- [ ] **A `$lookup` whose `localField` goes through an array of objects
-      matches nothing.** For `{w: [{y: 1}]}` with `localField: "w.y"`, or
-      `{w: {y: [{b: 1}]}}` with `"w.y.b"`, mongod 8.2.11 joins on each
-      element's value; this server returns an empty `as` (a wrong result,
-      not only an explain difference). The same goes for a `localField`
-      into an earlier `$lookup`'s `as` (`as: "z"`, then
-      `localField: "z.b"`). A path through objects, or to an array of
-      scalars at its end, joins correctly. Found 2026-11-30 working RM-827.
-      Verify: tests/backlog/test_rm_lookup_local_array.py::test_a_local_field_through_an_array_of_objects_joins
-      Backlog-ID: RM-904
+- [ ] **A `$facet`'s own pipelines are not reordered in `explain`.**
+      mongod 8.2.11 moves a `$match` or a `$skip` ahead of a `$project` in
+      a `$facet`'s pipeline too (and then merges the exclusions on each
+      side of it); this server's `optimized_sub_pipeline`
+      (`explain/hoist.rs`) leaves them where they were written. Found
+      2026-12-01 working RM-941.
+      Verify: tests/backlog/test_rm_exclusion_listing.py::test_a_facets_stages_are_reordered
+      Backlog-ID: RM-1005
+- [ ] **The fields read through a `$lookup` with a `pipeline` are not
+      worked out.** For `[{$lookup: {from, as, pipeline}}, {$group: {_id:
+      "$a"}}]` mongod 8.2.11's query projects `{a: 1, _id: 0}`; this
+      server's reads the whole document, as `explain/deps.rs` models only
+      a `$lookup` on join fields. Found 2026-12-01 working RM-941.
+      Verify: tests/backlog/test_rm_exclusion_listing.py::test_a_group_behind_a_pipeline_lookup_projects_its_fields
+      Backlog-ID: RM-1006
+- [ ] **A `$set` behind a `$unionWith` is not moved into both its sides.**
+      mongod 8.2.11 lists `[{$unionWith: {coll, pipeline}}, {$set: {q:
+      1}}]` with the `$set` ahead of the `$unionWith` and again at the end
+      of its pipeline; this server lists it behind the `$unionWith`. Other
+      stages that may move were not measured. Found 2026-12-01 working
+      RM-941.
+      Verify: tests/backlog/test_rm_exclusion_listing.py::test_a_set_moves_into_both_sides_of_a_union
+      Backlog-ID: RM-1007
+- [ ] **A null match on an array position matches an array without it.**
+      `find({"w.0": null})` returns `{w: []}` here and not on mongod 8.2.11,
+      nor does `{"w.0.y": null}` return `{w: []}`, `{w: [5]}`, `{w: [null]}`
+      or `{w: [1, 2]}`, or `{"w.y.0": null}` a `{w: {y: []}}`, there; `$eq`,
+      a `$in` with a null and (inverted) `$ne` likewise. So a `$lookup`
+      on such a `foreignField` joins them to a null too. A position that
+      is absent, or holds no document, gives `resolve_path` (`query.rs`)
+      a missing candidate, which null matches; its raw twin needs the same
+      rule. Found 2026-12-01 working RM-904.
+      Verify: tests/backlog/test_rm_lookup_local_array.py::test_a_null_match_on_an_array_position
+      Backlog-ID: RM-1049
 - [ ] **The operation rows `currentOp` lists lack mongod's detail.** Since
       2026-10-20 a registry of running operations stands behind
       `currentOp`, `$currentOp` (with `idleCursors`) and `killOp`, which
@@ -1428,98 +1495,55 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       Carried over from RM-416, 2026-11-14.
       Verify: tests/backlog/test_rm_688_db_check.py::test_a_db_check_makes_mongods_interrupt_checks
       Backlog-ID: RM-688
-- [ ] **FTDC leaves out what only Linux mongod, or its Unix socket, adds.**
-      Since 2026-11-14 samples go to `diagnostic.data` in mongod's format
-      (RM-417), and since 2026-11-30 its periodic metadata is mongod
-      8.2.11's: whole at each file's first capture, then only what changed,
-      every `diagnosticDataCollectionMetadataCaptureFrequency` samples.
-      Since 2026-11-30 Linux also discards and counts the connections
-      whose client left before they were accepted, under
-      `pessimisticConnectivityCheckForAcceptedConnections`, and measures
-      the TCP listener's backlog depth as each accept starts. Open, probed
-      2026-11-30 on Linux arm64 mongod 8.2.11 (the `mongo:8.2.11` image):
-      - Linux mongod's FTDC `serverStatus` has a `tcmalloc` section, its
-        own allocator's counters, and this server's has none, on any
-        platform. With `diagnosticDataCollectionVerboseTCMalloc` on it
-        gains a per-CPU `tcmalloc.cpuCache`, as `serverStatus` with
-        `tcmalloc: 2` gives (`3` adds `formattedString`). This server does
-        not link tcmalloc, so it has no such counters to report.
-      - In `transportLayerStats` mongod lists its Unix domain socket
-        (`/tmp/mongodb-<port>.sock`) first, on Linux and macOS; this server
-        does not listen on one. mongod opens it by default, so building it
-        changes what every server start, the embedded ones included, puts
-        in `/tmp`: the decision below.
-      **Decision needed (2026-11-30):** both open parts, not yet
-      asked; ask them one at a time, the socket first. Nothing else of this item is left.
-      (1) *The Unix socket.* Measured on mongod 8.2.11: macOS and Linux
-      both make it mode 0700; on macOS it is logged before the TCP address
-      (`Listening on`, 23015), a clean stop removes it, a SIGKILL leaves
-      it and the next start on the port binds over the leftover. A client
-      over it is `anonymous unix socket:27017` to `whatsmyuri` (server on
-      29417). A prefix too long for a socket address stops startup (exit
-      100, 20558 "File name too long"). Each server killed on a fresh port
-      leaves a file: this Mac's `/tmp` held over 60 `mongodb-*.sock` files
-      (some may be live; their owners were not checked).
-      `--nounixsocket`, `--unixSocketPrefix` and `--filePermissions`
-      control it; none of their names appears in the MongoDB server's Rust
-      code. Size, from reading `crates/secantus-server/src/lib.rs`: the
-      request loop (`serve`) is already generic, but the listeners, the
-      accept loop, the kill registry, the disconnect check, and the peer
-      address and loopback checks use TCP types, so each needs a Unix
-      case, beside the options, the file's lifecycle and the FTDC entry.
-      Not prototyped; how mongod treats TLS, the localhost exception and
-      the connection limits on the socket is still to be probed. Options:
-      (a) listen by default as mongod does, with its three options, the
-      embedded servers included (the faithful one, recommended); (b) the
-      same for the binary, the embedded servers without one; (c) only when
-      asked for; (d) none, as a scope decision.
-      (2) *`tcmalloc`.* Linux arm64 mongod 8.2.11 says `allocator:
-      "tcmalloc-google"` and fills the section from that allocator; this
-      server's `buildInfo` says `mimalloc`. A probe of that image with
-      `serverStatus` `tcmalloc: 2` gave no `cpuCache`, unlike the bullet
-      above (`usingPerCPUCaches: true`, `maxPerCPUCacheSizeBytes: 0` in
-      its default reply); why is not established, so re-probe before
-      building it. Options: (a) link Google's tcmalloc on Linux and report
-      its counters (the faithful one; its build, speed and size cost is
-      unmeasured, so measure that before choosing it); (b) keep mimalloc
-      and leave the section out, as a scope decision (recommended until
-      (a) is measured: the section describes an allocator this server does
-      not run). Filling it from mimalloc's numbers would be a stand-in.
-      Verify: none -- both open parts, the Unix socket and tcmalloc, are decisions for Joe
-      Backlog-ID: RM-690
-- [ ] **`secantusd-mdb` does not build on Linux arm64 with GCC's default
-      flags.** On Ubuntu 24.04 arm64 (GCC 13), `cargo build --bin
-      secantusd-mdb` fails compiling the vendored snappy in
-      `secantus-compressors`: `arm_acle.h: inlining failed in call to
-      'always_inline' '__crc32cw': target specific option mismatch`. With
-      `CFLAGS` and `CXXFLAGS` set to `-march=armv8.2-a` it builds. Not
-      checked: which of `build_linux_aarch64`'s settings asks for the CRC
-      instructions, and the smallest flag that satisfies it. Neither
-      released platform (Linux x86_64, macOS arm64) is affected.
-      Found while working RM-690, 2026-11-30.
-      Verify: none -- a build failure on Linux arm64, which neither CI nor this Mac builds on
-      Backlog-ID: RM-921
-- [ ] **`serverStatus` gives no `opLatencies` histograms.** mongod 8.2.11
-      answers `opLatencies: {histograms: true}` (and FTDC's sample, with
-      `diagnosticDataCollectionEnableLatencyHistograms` on) with a
-      `histogram` array of `{micros, count}` buckets under each of
-      `commands`, `reads`, `writes` and `transactions`, from its
-      `OperationLatencyHistogram` (power-of-two buckets, split finer above
-      1024 us; `slowBuckets` adds more); this server keeps only the totals.
-      Found while working RM-690, 2026-11-29.
-      Verify: tests/backlog/test_rm_219_diag_query_settings.py::test_server_status_latency_histograms
-      Backlog-ID: RM-895
-- [ ] **Query settings miss two of mongod's mechanisms.** Since 2026-11-08
-      `setQuerySettings` / `removeQuerySettings` / `$querySettings` keep
-      mongod's settings, a read of their shape is refused (411) or planned
-      over its `indexHints` (RM-219), since 2026-11-10 its
-      `queryFramework` chooses the engine, and since 2026-11-14
-      `showDebugQueryShape` gives each `debugQueryShape` (RM-418), and
-      since 2026-11-16 a `$jsonSchema` query's setting is kept (RM-358).
-      Open: a write made to `config.clusterParameters` directly is read
-      only at the next start (mongod's op observer reloads it).
-      Verify: tests/backlog/test_rm_418_direct_cluster_parameter_write.py::test_a_direct_delete_of_the_query_settings_lifts_them
-      Backlog-ID: RM-418
+- **Scope decision — FTDC has no `tcmalloc` section, which Linux mongod's
+  has** (Joe, 2026-12-01: keep mimalloc; this was RM-690). The section is
+  the counters of the allocator mongod links (`allocator:
+  "tcmalloc-google"`, 8.2.11, Linux arm64). This server runs mimalloc, as
+  its `buildInfo` says, so it has none of them to report, and filling the
+  section from mimalloc's numbers would be a stand-in. Linking Google's
+  tcmalloc was measured first, at `d15d85668` with `tcmalloc-better`
+  0.1.19: 9 counted trials of each allocator, 100,000 documents, on a WSL2
+  laptop. The median of each trial's ratio to mimalloc in server CPU was
+  1.29 for an index build, 1.24 for `$group`, 1.23 for filtered scans, 1.22
+  for updates, 1.10 for plain scans and 1.09 for bulk inserts. Eight
+  clients' reads and writes showed no clear difference, and peak memory was
+  1.05. Not covered: a PGO build, a dedicated Linux server, mongod's own
+  tcmalloc version and settings, and tcmalloc's background memory release,
+  so its higher memory after the work (2.8 times) says nothing.
+- [ ] **`dropDatabase` drops `config`.** Sent in a session (as every
+      driver sends it), mongod 8.2.11 refuses it on a replica set with
+      40528 "Direct writes against config.transactions cannot be performed
+      using a transaction or on a session."; this server drops the
+      database. Without a session is not measured. Found 2026-12-01
+      working RM-418.
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm418.py::test_drop_database_config_in_a_session_is_refused
+      Backlog-ID: RM-1076
+- [ ] **An invalid document can be written to `config.clusterParameters`
+      directly.** mongod 8.2.11's op observer checks it before the write
+      commits and refuses the write: an update with a field of the wrong
+      type (14), out of its bounds (2) or unknown (40415), each "Failed
+      parsing ClusterServerParameter '<name>' :: caused by :: ..." under
+      "Plan executor error during update"; an insert naming no parameter,
+      or with an `_id` that is no string (96). This server keeps it and
+      reads its fields leniently. The commit half of the observer is there
+      (`secantus-storage/src/op_observer.rs`); this is its half before the
+      commit. Found 2026-12-01 working RM-418.
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm418.py::test_a_direct_write_of_an_invalid_parameter_is_refused
+      Backlog-ID: RM-1077
+- [ ] **A malformed `querySettings` document is ignored where mongod
+      aborts.** A direct write that leaves the `querySettings` document of
+      `config.clusterParameters` unparsable (`settingsArray` missing or no
+      array, an entry without its `queryShapeHash`, an unknown field)
+      passes mongod 8.2.11's checks and aborts the process (SIGABRT, an
+      uncaught exception in the commit handler). This server keeps the
+      write and the settings it had, as it does for a document without a
+      `clusterParameterTime`, and the next start reads none. **Decision
+      needed (2026-12-01):** (a) abort as mongod does; (b) ignore the
+      document (what is built; recommended, as the abort is a crash any
+      writer of `config` can cause); (c) refuse the write. Found working
+      RM-418.
+      Verify: none -- a decision for Joe, and mongod's answer is its own crash
+      Backlog-ID: RM-1078
 - [ ] **An `executionStats` explain of a `find` whose projection fails
       reports success.** mongod 8.2.11 answers `executionSuccess: false`
       with the error (`errorCode`, `errorMessage`), and the stages' counts
@@ -1754,24 +1778,37 @@ Still different:
       the error. (Split from RM-040.)
       Verify: tests/backlog/test_rm_040_split.py::test_sizes_are_the_tables_bytes_on_disk
       Backlog-ID: RM-922
-- [ ] **`buildInfo` has no `macOS` block.** mongod's macOS build lists one.
-      Other operating systems' blocks were not measured. (Split from RM-040.)
-      Verify: tests/backlog/test_rm_040_split.py::test_build_info_names_the_macos_target
-      Backlog-ID: RM-923
-- [ ] **`latencyStats` is zeros.** `$collStats`' `latencyStats` counts
-      nothing, has no `transactions` section, and its sections have no
-      `queryableEncryptionLatencyMicros`. (Split from RM-040.)
-      Verify: tests/backlog/test_rm_040_split.py::test_latency_stats_count_operations
-      Backlog-ID: RM-924
-- [ ] **`connectionStatus` lists no privileges for a user who has some.** With
-      `showPrivileges: true`, `authenticatedUserPrivileges` is always empty;
-      mongod lists each resource and its actions. (Split from RM-040.)
-      Verify: tests/backlog/test_rm_040_split.py::test_connection_status_lists_a_users_privileges
-      Backlog-ID: RM-925
-- [ ] **`hostInfo.extra` lacks `scheduler` on macOS.** mongod 8.2.11 says
-      `edge`. (Split from RM-040.)
-      Verify: tests/backlog/test_rm_040_split.py::test_host_info_extra_fields
-      Backlog-ID: RM-926
+- [ ] **`latencyStats` and `top` do not count a `$graphLookup`'s searches.**
+      mongod counts an access of the stage's collection for each search it
+      makes, which its cache of what earlier searches found decides (10 for
+      10 documents, 2026-12-01). Here the stage reads its collection once
+      and nothing is counted: it needs mongod's searches and cache.
+      (Found with RM-924.)
+      Verify: tests/backlog/test_rm_040_split.py::test_latency_stats_count_a_graph_lookups_searches
+      Backlog-ID: RM-961
+- [ ] **`top` lists the collections there are, not the ones it has counted.**
+      mongod lists each namespace it has a record of: one read that never
+      existed, `<db>.$cmd.aggregate`, a time-series collection's buckets
+      (counted as they are created, which is not counted here) and what the
+      server itself read; not a collection unused since its record ended
+      (`convertToCapped`). Listing only this server's records would drop the
+      internal collections mongod lists, whose own accesses are not counted
+      here yet. (Found with RM-924.)
+      Verify: tests/backlog/test_rm_040_split.py::test_top_lists_the_namespaces_it_has_counted
+      Backlog-ID: RM-962
+- [ ] **Under `--auth`, some commands need a login or not where mongod
+      differs.** Before any login, mongod 8.2.11 refuses `buildInfo` and
+      `whatsmyuri` (13, `Command buildInfo requires authentication`), and
+      this server answers them; mongod answers `listCommands`, and this
+      server refuses it. mongod's `buildInfo` follows its `buildInfoAuthMode`
+      parameter (`requiresAuth` by default), which this server does not have:
+      build that with it. mongod's `listCommands` gives `requiresAuth: false`
+      to `_isSelf`, `authenticate`, `connectionStatus`, `hello`, `isMaster`,
+      `listCommands`, `ping`, `saslContinue` and `saslStart` alone, so
+      measure `endSessions`, which this server also answers, too. (Found with
+      RM-925.)
+      Verify: tests/backlog/test_rm_040_split.py::test_commands_open_before_login
+      Backlog-ID: RM-965
 - **Scope decision — `hostInfo`'s `mountInfo` leaves out mongod's
   uninitialised entry** (Joe, 2026-11-30; was part of RM-926). When a
   `/proc/self/mountinfo` line does not match mongod's pattern (a private
@@ -1781,21 +1818,49 @@ Still different:
   a `mountId` that differed on every start (721225776, -457801888,
   -1567626192). There is no value to match. Every other entry is mongod's
   (`tests/backlog/test_rm_926_host_info_linux.py::test_extra_is_mongods`).
-- [ ] **`$indexStats` counts the `explain` planner's index, not the trial's
-      winner.** Where several indexes could serve, mongod's trial may pick
-      another: `find({a: 1, b: 6})` counts `b_1` on mongod, `a_1` here. (Split
-      from RM-040.)
-      Verify: tests/backlog/test_rm_040_split.py::test_index_stats_counts_the_trials_winner
-      Backlog-ID: RM-927
-- [ ] **`$listCatalog` differs in its multikey fields, idents and order.** It
-      has no `multikeyPaths`; a geo index's `multikey` is read from the
-      documents now, where mongod's stays true; its idents begin with
-      WiredTiger's `table:`, and `local.oplog.rs` has none (written when the
-      oplog spanned several tables; check that first); it lists by database
-      and then name, not in creation order. That it names this store's own
-      tables is decided (2026-10-15). (Split from RM-040.)
-      Verify: tests/backlog/test_rm_040_split.py::test_list_catalog_multikey, tests/backlog/test_rm_040_split.py::test_list_catalog_idents, tests/backlog/test_rm_040_split.py::test_list_catalog_order
-      Backlog-ID: RM-928
+- [ ] **`$indexStats` does not count a `$lookup`'s or a `$unionWith`'s
+      reads.** mongod 8.2.11 counts the index each sub-pipeline read uses
+      and caches its plan where one was contested. For three joined
+      documents over `a_1`: 1 for an uncorrelated `pipeline` (its result is
+      kept), 3 for a correlated one, 1 for `localField`/`foreignField` in
+      SBE and 3 in the classic engine; 1 for a `$unionWith`. Here all are
+      0. It needs each engine's executors counted, not each read this
+      server makes. (Found with RM-927, 2026-12-01.)
+      Verify: tests/backlog/test_rm_040_split.py::test_index_stats_count_a_sub_pipelines_reads
+      Backlog-ID: RM-966
+- [ ] **A contested `distinct` does not use the plan cache.** mongod 8.2.11
+      caches it with `createdFromQuery.distinct` and runs the active entry's
+      plan. Here `distinct_plan` ranks its candidates with `plan::pick`,
+      past the cache: it needs the lookup, the replanning and the store
+      `plan::tried` has, over plans that may be DISTINCT_SCANs. (Found with
+      RM-927, 2026-12-01.)
+      Verify: tests/backlog/test_rm_040_split.py::test_a_contested_distinct_is_cached
+      Backlog-ID: RM-967
+- [ ] **A write's `operationTime` can be later than the write, so a change
+      stream started there misses it.** `attach_cluster_time_gossip` answers
+      the server's clock (`peek_cluster_time`), which any other client's or
+      background write moves on between the commit and the reply. With four
+      clients writing, 291 to 295 of 300 inserts were told a time that was
+      not their entry's, and 0 on mongod 8.2.11, whose reply has the
+      client's own last op (`attach_write_op_time`'s `opTime` takes the
+      same value). It needs each client's last op kept as mongod keeps it,
+      through retries and transactions; `pin_operation_time` covers only the
+      command's own later writes. It also fails
+      `tests/mongod_live/test_change_streams.py::test_start_at_operation_time_matches_mongod`
+      now and then, when a background write lands in between (CI run
+      46579348152, found with RM-927, 2026-12-01).
+      Verify: tests/backlog/test_rm_040_split.py::test_a_writes_operation_time_is_its_own
+      Backlog-ID: RM-969
+- [ ] **A `v: 1` index is stored as version 2.** mongod 8.2.11 keys it in
+      KeyString V0 (`formatVersion` 6 or 13) and its `_mdb_catalog` row says
+      `v: 1`. Here its table is keyed as a version 2 one (`formatVersion` 8
+      or 14) and its row says 2, so a mongod handed the store lists 2;
+      `listIndexes` and `$listCatalog` answer 1 from the registry
+      (`list_asked_versions`). The row must not say 1 before the table is
+      keyed so, and `store_format` refuses a version 1 index. It needs
+      KeyString V0, written and adopted. (Found with RM-928, 2026-12-01.)
+      Verify: tests/backlog/test_rm_storage_model.py::test_mongod_opens_a_version_1_index_as_one
+      Backlog-ID: RM-1063
 
 ### 7.081 Geo queries -- 2026-10-13
 
@@ -1960,13 +2025,26 @@ Still different, all 77:
   two answers on the same data: in 32 runs it cached `c` over `(1, inf]`
   23 times and over `[-inf, 5)` (with `a_1`) 9 times. This server always
   gives the second. Repeat such a comparison before filing it.
-- [ ] **A `$type` in an `$or` branch over a multikey index has no FETCH in
-      its branch.** With arrays in `a`, for `{$or: [{a: 3, b: {$type:
-      "int"}}, {c: 5}], e: null}` over `a_1_b_1`, `a_1`, `c_1` and `b_1`,
-      mongod 8.2.11 puts a FETCH over the `a_1_b_1` scan; this server puts
-      none. Not measured outside an `$or`. Found 2026-11-30 working RM-694.
-      Verify: tests/backlog/test_rm_found_2026_11_29_rm694.py::test_a_type_in_a_branch_over_a_multikey_index_is_fetched
-      Backlog-ID: RM-909
+- [ ] **A single-field sparse index's `$exists: true` is rechecked when the
+      index is multikey.** mongod 8.2.11 takes the bounds as exact: no FETCH
+      filter, and a
+      `COUNT_SCAN` for a count. Do not change the tightness alone: over a
+      sparse multikey `a.b_1` this server's scan examines 18 keys of 16
+      documents where mongod's examines 6 of 5, and only the recheck keeps
+      the count at 5. Those extra keys come first (whether they are stored
+      or only derived was not traced). `plan::use_index` and
+      `bounds::leaf_bounds` (`$exists`) decide it. Found 2026-12-01 working
+      RM-909.
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm909.py::test_exists_over_a_multikey_sparse_index_is_exact, tests/backlog/test_rm_found_2026_12_01_rm909.py::test_a_sparse_dotted_multikey_index_holds_mongods_keys
+      Backlog-ID: RM-993
+- [ ] **A count over a descending, then a range-bounded field examines one key
+      more than mongod's.** For a count of `{a: {$gte: 3}, b: {$lt: 5}}` over
+      `{a: -1, b: 1}`,
+      mongod 8.2.11 examines 107 keys and this server 108, over the same
+      IXSCAN bounds; over `a_1_b_1` both examine 107. Not traced. Found
+      2026-12-01 working RM-909.
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm909.py::test_a_descending_scan_examines_mongods_keys
+      Backlog-ID: RM-996
 - [ ] **An object-form `$elemMatch` in an `$or` branch gets fewer plans than
       mongod's.** For `{$or: [{d: {$elemMatch: {e: {$lt: 3}}}}, {b: 5}], z:
       null}` over `a_1`, `b_1`, `d.e_1`, `a_1_d.e_1` and `b_1_d.e_1`, mongod
@@ -1988,7 +2066,12 @@ Still different, all 77:
       fastest, so for `{$or: [{a: 0, b: 2}, {c: 2, d: 2}, {b: 2, t: 1}], e:
       null}` over five single-field indexes the ten plans differ: mongod
       tries the one of three `AND_SORTED`s, this server never does, and the
-      winners differ. The cap can leave out the best plan of single scans,
+      winners differ. Measured 2026-12-01 (RM-851) over 2x2, 3x2, 2x3, 4x2,
+      2x4, 2x2x2 and 2x3x1 candidates a branch: every branch advances
+      together until a branch runs out; that step wraps (each position
+      modulo its count) and starts an odometer, the first branch fastest,
+      which skips the combinations of equal positions and ends back where
+      it started (2x3: 00, 11, 02, 12, 10, 01). The cap can leave out the best plan of single scans,
       which is how an `AND_SORTED` branch can win in mongod. mongod also puts
       an `AND_SORTED` branch elsewhere among the `OR`'s inputs, and gave
       `OR(b_1, c_1)` where this server has `OR(b_1, b_1, c_1)`. Once such a
@@ -2004,18 +2087,6 @@ Still different, all 77:
       won at the root. Found 2026-11-29 working RM-694.
       Verify: tests/backlog/test_rm_found_2026_11_29_rm694.py::test_or_branch_combinations_are_tried_in_lockstep
       Backlog-ID: RM-899
-- [ ] **Two `$or` clauses plan differently from mongod.** For
-      `{$and: [{$or: [{a: 3}, {b: 5}]}, {$or: [{c: 1}, {c: {$gt: 5}}]}]}`
-      over `a_1`, `b_1`, `a_1_c_1` and `b_1_c_1`, mongod 8.2.11 caches
-      `FETCH(filter: second $or) <- OR(a_1, b_1)` (9682 bytes on macOS
-      arm64); this server caches an `OR` of `OR`s over the compound
-      indexes, the second `$or` pushed into each branch, and sizes none.
-      Over `a_1`, `b_1` and `c_1` mongod caches `OR(a_1, b_1)` (5188) and
-      this server caches no entry at all. Both are the enumeration of a
-      contained `$or` (mongod's `plan_enumerator` / `OrPushdownTag`), so
-      read `rust-mongodb-explain` first. Found 2026-11-29 working RM-694.
-      Verify: tests/backlog/test_rm_found_2026_11_29_rm694.py::test_two_ors_cache_mongods_plan_over_compound_indexes, tests/backlog/test_rm_found_2026_11_29_rm694.py::test_two_ors_over_single_field_indexes_are_cached, tests/backlog/test_rm_found_2026_11_29_rm694.py::test_two_ors_entry_reports_mongods_size
-      Backlog-ID: RM-894
 
 ### 7.079 `$out` and `$merge` -- 2026-10-13
 
@@ -2220,16 +2291,39 @@ What is left, all on the RUST MongoDB server:
       stats all come from running the plan. Not a printed stand-in.
       Backlog-ID: RM-071
       Verify: tests/backlog/test_rm_057_084.py::test_explain_of_a_group_pushed_into_the_query
-- [ ] **`explain` of a filter that does not parse is not refused as the
-      command is.** For `$size` of -1, 1.5 or 2147483648 and `$type: []`,
-      mongod 8.2.11 gives `explain` the command's own error (2 `Failed to
-      parse $size. ...`, 9 `a must match at least one type`); this server's
-      `find` and `aggregate` do too, but its explain of the `find` answers 2
-      `unsupported or invalid query filter` (`find.rs`) and of an aggregate
-      whose `$match` holds the filter before a `$count`, a plan. Found
-      2026-11-30 working RM-071.
-      Verify: tests/backlog/test_rm_found_2026_11_30_rm071_explain.py::test_explain_refuses_a_bad_filter_as_the_command_does
-      Backlog-ID: RM-911
+- [ ] **A misplaced `$near` is not always refused with 5626500.** mongod
+      8.2.11 answers 5626500 (`$geoNear, $near, and $nearSphere are not
+      allowed in this context ...`) for a `$near` in a `$match` of a
+      `$facet`, `$lookup` or `$unionWith` pipeline, over an empty collection
+      too; this server runs the pipeline. So also the explain of a view's
+      `find` (291 here), and `{a: {$near: [0, 0], $foo: 1}}` in a
+      `$geoNear`'s `query` (34413 here). A malformed one in a `$match` is
+      RM-1036, though `{a: {$near: "x"}}` is `near must be first` on mongod
+      there too. Found 2026-12-01 working RM-911.
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm911.py::test_a_near_in_a_sub_pipeline_is_refused
+      Backlog-ID: RM-1053
+- [ ] **An undefined variable in some pipeline filters is not refused
+      (17276).** mongod 8.2.11 gives `Use of undefined variable: NOPE` for
+      `{$expr: "$$NOPE"}` in a `$match` of a `$unionWith` pipeline (2
+      `query uses a construct the Rust server does not support` here; the
+      command's `let` is not in scope there) and in a `$geoNear`'s `query`
+      (accepted here, as is a constant `{$divide: [1, 0]}`, which mongod
+      refuses as it optimizes). In any `$match` it is also named ahead of a
+      bad argument after it (`{$or: [{$expr: "$$NOPE"}, {a: {$size: -1}}]}`),
+      where this server, which checks variables after the whole pipeline has
+      parsed, names the argument. Found 2026-12-01 working RM-911.
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm911.py::test_an_undefined_variable_in_a_pipeline_filter_is_refused
+      Backlog-ID: RM-1054
+- [ ] **An `update` or `delete` does not fold its `let` into its filter.**
+      mongod 8.2.11 refuses `{$expr: {$divide: [1, "$$v"]}}` with `let: {v:
+      0}` as 2 `Failed to optimize expression :: caused by :: can't $divide
+      by zero`, over an empty collection and in an explain too. This server
+      answers `can't $divide by zero` when it meets a document, else `ok`.
+      A 2026-10-24 measurement (`expression_problem_in_filter_with`) has the
+      two answering `n: 0` on an empty collection: find what differed before
+      fixing it. Found 2026-12-01 working RM-911.
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm911.py::test_a_write_folds_its_let_into_its_filter
+      Backlog-ID: RM-1055
 - [ ] **An SBE plan's `InList` is always printed in the command's order.**
       mongod 8.2.11 sorts some lists in place while it canonicalises the
       filter, and `slotBasedPlan` shows it: `{$and: [{a: {$in: [2, 1]}},
@@ -2262,15 +2356,35 @@ What is left, all on the RUST MongoDB server:
       RM-071.
       Verify: tests/backlog/test_rm_found_2026_11_30_rm071_regex.py::test_a_regex_equals_only_one_with_its_options_as_written
       Backlog-ID: RM-929
-- [ ] **`explain` prints a non-boolean `$exists` as the command gave it.**
-      mongod 8.2.11 canonicalises `{c: {$exists: 1}}` to `$exists: true`
-      and a falsy value to `$not: {$exists: true}` in `parsedQuery` and the
-      plan's `filter`, a string such as `"x"` being truthy; this server
-      echoes `$exists: 1` (so an aggregate over it stays the classic
-      `$cursor` shape rather than SBE) and prints `$exists: "x"` as `$not`.
-      The rows returned match. Found 2026-11-28 working RM-071.
-      Verify: tests/backlog/test_rm_found_2026_11_28_rm071.py::test_explain_canonicalises_a_non_boolean_exists
-      Backlog-ID: RM-845
+- [ ] **`explain` prints the `$not` of a negation as a nested `$not`.**
+      mongod 8.2.11 prints `{c: {$not: {$ne: 3}}}` as `{$nor: [{c: {$not:
+      {$eq: 3}}}]}`, and so the `$not` of a `$nin`, a `$not` or a falsy
+      `$exists`, a `$nor` of one such clause, and any of them in an `$and`
+      or `$or`. This server prints `{c: {$not: {$ne: 3}}}` or `{c: {$not:
+      {$not: ...}}}`. `not_of` and `negate` (`secantus-core`'s
+      `explain.rs`) and `field_clauses`' `$not` build them; inside a value
+      `$elemMatch` mongod does nest the `$not`s. The rows match.
+      Found 2026-12-01 working RM-845.
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm845.py::test_not_of_a_negation_prints_a_nor
+      Backlog-ID: RM-1022
+- [ ] **`explain` echoes `$ne` and `$nin` in a value `$elemMatch`.**
+      mongod 8.2.11 prints `{$elemMatch: {$ne: 3}}` as `{$elemMatch: {$not:
+      {$eq: 3}}}`, and a `$nin` as the `$not` of its `$in`. Two negations in
+      one `$elemMatch` (`{$exists: false, $ne: 3}`) print two `$not` keys,
+      which pymongo shows as one and a `bson::Document` cannot hold, so
+      do not let one replace the other in a tree that is matched with. The
+      rows match.
+      Found 2026-12-01 working RM-845.
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm845.py::test_a_value_elem_match_prints_ne_as_its_not
+      Backlog-ID: RM-1023
+- [ ] **A negated `$exists` in a value `$elemMatch` is read from a sparse
+      index.** mongod 8.2.11 scans the collection for `{c: {$elemMatch:
+      {$exists: false, $gt: 0}}}` with a sparse `c_1` (multikey); this
+      server scans the index and fetches. Only this filter was measured, and
+      no rows matched it on either server.
+      Found 2026-12-01 working RM-845.
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm845.py::test_a_negated_exists_in_an_elem_match_skips_a_sparse_index
+      Backlog-ID: RM-1024
 - [ ] **A `FETCH` over an index scan of intervals that are not all
       points is not run in SBE under a group that reads no field.**
       mongod 8.2.11 runs `count` on a view `{$match: {a: {$gt: 1}}}` with
@@ -2284,26 +2398,24 @@ What is left, all on the RUST MongoDB server:
       **Decided 2026-10-16 (Joe):** as RM-071, transcribe and execute.
       Verify: tests/backlog/test_rm_found_2026_11_29_rm831.py::test_count_on_a_view_over_range_intervals_runs_ixscan_generic
       Backlog-ID: RM-861
-- [ ] **`count` keeps an index-exact null `$in` in its `FETCH` filter.**
-      mongod 8.2.11 plans `count` with `IS_COUNT`, under which `{b: {$in:
-      [1, null]}}` over `b_-1` (not multikey) is answered by the index: on
-      a view `{$match: {a: {$gt: 1}}}` the `FETCH` filters on `a` alone.
-      This server's fetch filter keeps the `$in` (and so the SBE plan
-      reads `b` too, two slots more). The count matches; `find` keeps the
-      `$in` on both. Found 2026-11-29 working RM-831.
-      Verify: tests/backlog/test_rm_found_2026_11_29_rm831.py::test_count_drops_a_null_in_from_the_fetch_filter
-      Backlog-ID: RM-862
-- [ ] **An `executionStats` explain of `count` on a view writes the plan
-      cache.** mongod 8.2.11 leaves `$planCacheStats` empty after it (a
-      real `count` caches its plan on both servers); this server stores
-      the plan its trial chose, active, so a later explain of the same
-      shape reports a rejected plan as `isCached: true`. An `aggregate`
-      explain of `{$match: {b: {$in: [0, "x", 2]}, a: {$gt: 30}}}, {$count:
-      "n"}` run twice shows it too. Found 2026-11-29 working RM-831 (why
-      `tests/mongod_live/test_sbe_fetch_explain.py` has no mixed-type
-      `$in` case).
-      Verify: tests/backlog/test_rm_found_2026_11_29_rm831.py::test_explain_of_count_on_a_view_writes_no_plan_cache_entry
-      Backlog-ID: RM-863
+- [ ] **A `$count` over a compound, multikey or dotted index is explained
+      in the classic shape.** mongod 8.2.11 explains a group that reads no
+      field over each as SBE: a `GROUP` over a `COUNT_SCAN` (one interval)
+      or a bare `IXSCAN` (several); this server prints the classic `FETCH`
+      over `IXSCAN`. `seekable` (`explain/mod.rs`) takes single-field,
+      undotted indexes that are not multikey. `count` on a view is the
+      same. The counts match. Found 2026-12-01 working RM-862.
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm862.py::test_count_stage_over_other_indexes_runs_in_sbe
+      Backlog-ID: RM-1018
+- [ ] **A `$count` over several points of an index reads its documents.**
+      mongod 8.2.11 runs `{$match: {b: {$in: [1, 2]}}}, {$count: "n"}`
+      over `b_-1` from the keys: the profiler's `docsExamined` is 0 and
+      `keysExamined` 13; this server fetches each document (13, and 14
+      keys). Its explain has been mongod's since RM-862;
+      `order::count_scanned` runs only a `COUNT_SCAN`, of one interval.
+      Found 2026-12-01 working RM-862.
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm862.py::test_count_stage_over_several_points_reads_no_document
+      Backlog-ID: RM-1019
 - [ ] **A fusion's window and group stages report no memory figures.**
       At `executionStats`, mongod 8.2.11 gives each `$_internalSetWindowFields`
       a `$rankFusion` runs (top level and in its input's `$unionWith`) its
@@ -2358,13 +2470,27 @@ differs on none (re-measured 2026-11-09 after RM-454; 1 earlier that day, 2 on 2
 mongod keeps the oplog of earlier runs and a stream started in the past
 would see them. What is left:
 
-- [ ] **Two `$or`s in one `$and` are planned through the first only.**
-      mongod 8.2.11 plans `{$and: [{$or: [{a: 1}, {b: 2}]}, {$or: [{c: 3},
-      {d: 4}]}]}` over `a_1`, `b_1`, `c_1` and `d_1` through either `$or`
-      (the other is a rejected plan, and its trial caches an entry); this
-      server offers the first `$or`'s plan alone. Found 2026-11-28 (RM-826).
-      Verify: tests/backlog/test_rm_found_2026_11_28_rm826.py::test_two_ors_in_one_and_are_each_planned
-      Backlog-ID: RM-851
+- [ ] **A shared scan of an `$or` beside other clauses rechecks in one
+      FETCH, not two.** When branches share one scan whose bounds do not
+      decide them, mongod 8.2.11 rechecks the `$or` in a FETCH of its own
+      under the one of the other clauses: `{$or: [{a: null}, {a: {$gt:
+      95}}], c: {$lt: 5}, b: {$gt: 1}}` over `a_1` and `c_1` reads
+      `FETCH(b, c) <- FETCH($or) <- IXSCAN a_1` (entry 4565 bytes on macOS
+      arm64). This server has one FETCH of all three (4376). Nesting them
+      in `index_plans` / `access` needs the stream and the executors
+      checked over a FETCH of a FETCH, and `plan::or_tags` finds the `$or`
+      read among several by what the FETCHes recheck. Found 2026-12-01
+      (RM-851).
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm851.py::test_a_shared_inexact_or_scan_has_a_fetch_of_its_own
+      Backlog-ID: RM-987
+- [ ] **An `AND_SORTED`'s FETCH rechecks in the canonical order.** mongod
+      8.2.11 puts the clauses the scans were assigned first: `{$or: [{a: 1},
+      {b: 2}], e: 3, f: 4}` over the four fields' indexes lists `e`, `f`,
+      then the `$or` above `AND_SORTED(e_1, f_1)`; this server lists the
+      `$or` first (`index_plans` takes `assemble(parts)`). Found 2026-12-01
+      (RM-851).
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm851.py::test_an_intersection_rechecks_its_own_clauses_first
+      Backlog-ID: RM-988
 - [ ] **An `$or` with a compound branch beside a clause is enumerated as the
       product of its branches' indexes; mongod's list is shorter.** mongod
       8.2.11 lists eight plans for `{$or: [{a: 3, b: 1}, {b: 5}], c: {$lt:
@@ -3066,41 +3192,6 @@ touched:
   Verify: none -- seen once under load; reproduce by running the gate's storage-engine step beside another gate while sampling `netstat -m`
   Backlog-ID: RM-815
 
-- [ ] **`land_batch.sh` reports a GitHub network error as a red snapshot
-  (2026-11-26).** On PR #3048 (d08c97dcc) the MongoDB lander logged
-  `Post "https://api.github.com/graphql": net/http: TLS handshake
-  timeout` 11 s after opening the wait, then `RED on PR #3048 ...: not
-  merging; bisect`, and exited 1. All 15 of the PR's checks were in fact
-  green or skipped. `scripts/wait_ci.sh` exits 2 when any `gh` call fails
-  (`gh repo view`, `gh pr view`, `gh api`), the same code it uses for a
-  timeout, and the lander treats every non-zero code but 1-with-no-bad-
-  checks as RED. A transient network failure then stops the landing and
-  points a reader at a bisect that has nothing to find. Retry a failed
-  `gh` call a few times with a back-off in `wait_ci.sh`, and give an
-  unrecoverable tool failure its own exit code that the lander reports as
-  such, not as RED. Both batch landers (pg-batch too) use these scripts.
-  Verify: none -- tooling; reproduce by running wait_ci.sh with the network down for one call
-  Backlog-ID: RM-825
-- [ ] **CI's `apt-install` action fails on a third-party apt source that
-  refuses every attempt (2026-11-27).** The runner image ships
-  `packages.microsoft.com/ubuntu/26.04/prod` in `/etc/apt/sources.list.d/`,
-  and on some runs it answers `403 Forbidden` to `InRelease` ("The
-  repository ... is no longer signed"). `apt-get update` then exits 100
-  on all three of `.github/actions/apt-install`'s attempts ("apt-get
-  update exited 100; giving up after 3 attempts") and the job fails in
-  its toolchain step before any test runs, while the Ubuntu archive and
-  repo.mongodb.org answer fine. Seen twice: rm-batch PR #3073 (run
-  45966663001, `pg-oracle (backlog)`) and pg-batch PR #3080 (8f45d44a,
-  run 45998998087, job 140505550026, `mdb-binary (live)`); the same jobs
-  pass an hour apart, so the 403 comes and goes. The retries are built
-  for a stalled Ubuntu mirror, not for a source that refuses. No job
-  installs from Microsoft's repository: move that source aside before
-  `apt-get update` in the action (or treat an update failure confined to
-  sources no job needs as non-fatal), so a refusal there cannot fail a
-  job. Both batch landers read this failure as RED.
-  Verify: none -- CI infrastructure; reproduce by adding a source that answers 403 to a runner's sources.list.d
-  Backlog-ID: RM-835
-
 ## The macOS `test` lane wedges for its whole 30-minute cap, rarely (2026-09-18)
 
 `test (macos-14, 3.12, 4)` on PR #1468 ran 35 minutes and was killed by the
@@ -3125,26 +3216,55 @@ produce the dump it exists for.
 
 ## The storage model is not mongod's (tasks/mongod-storage-model-plan.md, 2026-11-19)
 
-- [ ] **A `2dsphere` `$near`'s ring scans print `[MinKey, MaxKey]` for
-      the index's other fields.** Found closing RM-780 (2026-11-29, mongod
-      8.2.11). For `{pts: {$near: {$geometry: ...}}, t: 2}` over `{t: 1,
-      pts: "2dsphere"}`, each ring's IXSCAN (in `executionStages` and in the
-      executed `winningPlan`) lists `t: ["[2, 2]"]` on mongod;
-      `secantusd-mdb` scans with that bound but prints `[MinKey, MaxKey]`
-      (`ring_stages` in `explain/exec.rs` renders only the geo field's
-      bounds; the others are sort-key bytes it cannot print yet).
-      Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_sphere_near_rings_scan_lists_the_other_fields_bounds
-      Backlog-ID: RM-857
-- [ ] **A `$nearSphere` on a GeoJSON point with no `$geometry` is
-      refused.** Found closing RM-787 (2026-11-28, mongod 8.2.11). mongod
-      reads `{t: 2, pts: {$nearSphere: {type: "Point", coordinates: [5,
-      5]}}}` as a near query over `{t: 1, pts: "2dsphere"}`
-      (GEO_NEAR_2DSPHERE, the leaf listed as given) and returns its
-      documents; `secantusd-mdb` refuses the find and its explain with 2,
-      "invalid argument in geo near query: 0". The same point under
-      `$geometry` is planned as mongod plans it.
-      Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_near_sphere_on_a_bare_geojson_point_is_a_near_query
-      Backlog-ID: RM-847
+- [ ] **`explain` of a `$near` absorbs predicates its search does not
+      apply.** Found closing RM-857 (2026-12-01, mongod 8.2.11; the rows a
+      find returns, and their order, are mongod's). `geo_near_access` in
+      `explain/plan.rs` absorbs a predicate `leaf_bounds` decides, but the
+      search's bounds come from `trailing_intervals` in `explain/geo.rs`,
+      which declines some of them (`$eq` beside `$gt`, `$ne`, `$not`, two
+      clauses of an `$and`, an equality to a document, a regex); the search
+      is then not replayed, its rings are not listed and the predicate is
+      dropped, so `nReturned` is every document (60 for 30). Also:
+      `{$mod: [2, 0]}` is bounded but not filtered, so reports 60 for 30; a
+      multikey `{$gte: 2, $lte: 2}` reports 60 for 45; an equality to an
+      array and `$type` list no rings; and an `$or` on `z` over `{t: 1,
+      pts: "2dsphere", z: -1}` bounds `z` to `["[2, 2]", "[1, 1]"]` on
+      mongod, `[MaxKey, MinKey]` here. The search should take the bounds
+      the planner built.
+      Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_sphere_nears_explain_applies_every_predicate_it_absorbs
+      Backlog-ID: RM-1056
+- [ ] **A `2dsphere` `$near`'s rings examine a key or so more or fewer
+      than mongod's.** Found closing RM-857 (2026-12-01, mongod 8.2.11).
+      For `{pts: {$near: ...}, t: 2}` over `{t: 1, pts: "2dsphere"}` the
+      rings examine 20, 23, 5, 2, 0 keys on mongod and 21, 23, 5, 2, 1
+      here (the first ring also seeks 9 times there, 10 here). The last
+      ring has one interval; its seek finds no key to examine on mongod. A
+      descending `t` differs more (`{$gt: 1}`: 114 keys, 108 here): the
+      scan's keys ignore the field's direction (`geoorder/scan.rs`).
+      Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_sphere_near_after_an_equality_examines_mongods_keys
+      Backlog-ID: RM-1057
+- [ ] **A near query on a bare GeoJSON point has no `queryShapeHash`.**
+      Found closing RM-847 (2026-12-01, mongod 8.2.11). mongod's explain
+      hashes `{p: {$near: {type: "Point", coordinates: [5, 5]}}}` (one hash
+      whichever of `type` and `coordinates` is first; `crs`, an extra
+      member and a missing `type` each change it); `secantusd-mdb` gives
+      none (`near` in `query_shape.rs`). Two shapes were tried and hash
+      wrongly: the `$geometry` representative with `type` first, and with
+      `coordinates` first. Every `$geoNear` operator, `$uniqueDocs`, a
+      legacy point's third number and a `$geometry` with no `type` have
+      none either.
+      Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_bare_geojson_near_has_mongods_query_shape_hash
+      Backlog-ID: RM-1035
+- [ ] **A malformed near query is refused for the wrong reason in a
+      `$match`, and with its distance first.** Found closing RM-847
+      (2026-12-01, mongod 8.2.11). In an aggregation's `$match` mongod
+      refuses a near operator (5626500) before reading its operand, so
+      `{$near: {type: "Point"}}` is 5626500; `secantusd-mdb` reads the
+      operand first and answers 2. In a find, `{$maxDistance: 1, $near:
+      <point>}` is 2, "unknown operator: $maxDistance", where
+      `secantusd-mdb` says "near must be first in: ...".
+      Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_malformed_near_is_refused_in_mongods_order
+      Backlog-ID: RM-1036
 
 ## Found making mongod open our stores (storage-model phase 7, 2026-11-21)
 
@@ -3195,28 +3315,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
 
 ## Found while working the storage model (2026-11-19)
 
-- [ ] **RM-610's explain test measures wall time, which moves with the
-      machine.**
-      `tests/backlog/test_rm_found_2026_11_13_contested_reads.py::test_a_contested_read_costs_what_it_returns`
-      compares how an `explain` at `queryPlanner` of a contested `find` grows
-      in time from 10,000 to 100,000 documents against mongod's (within
-      3x). Its sibling for a `find` with a limit and an `updateOne` timed
-      the same way and failed on Linux CI about one run in two after
-      storage-model phase 4a-4b (PRs #2918, #2920, `main` a70d23e2), and
-      again on PG snapshot PR #3127 (run 46122467550, job 140909740969,
-      2026-11-28), where mongod's own `find` went from 0.83 to 3.52 ms. That
-      test now compares `explain`'s `allPlansExecution` counts instead (both
-      servers 101 returned, 101 keys and 101 documents examined, for the
-      winning plan and each of the three trial plans, at both sizes; mongod
-      8.2.11, 2026-11-28). An `explain` at `queryPlanner` reports no counts,
-      so this one can count only through `metrics.query.multiPlanner`,
-      which mongod moves for it (202 works at both sizes) and this server
-      does not keep (RM-856; `metrics.queryExecutor`, RM-846,
-      does not move for an explain at `queryPlanner`); convert it when
-      that lands.
-      Backlog-ID: RM-728
-      Verify: none -- a test-quality item: the behaviour is right on every run measured here; what is wrong is that the test can fail on timing alone
-
 - [ ] **RUST MongoDB server: `serverStatus` has no
       `metrics.queryExecutor`.** mongod 8.2.11 counts the work every read
       and write does there: `scanned` (index keys examined), `scannedObjects`
@@ -3226,8 +3324,7 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       keys, 50 documents and one collection scan; a contested `find` with a
       limit of 101 over `{a: {$gte: 0}, b: {$gte: 0}}` (indexes on `a` and
       `b`) by 101 and 101, at 10,000 documents and at 100,000. This server's
-      `metrics` has no `queryExecutor` key. It is also what a test can count
-      when `explain` reports nothing (RM-728). Found 2026-11-28.
+      `metrics` has no `queryExecutor` key. Found 2026-11-28.
       Verify: tests/backlog/test_rm_found_2026_11_28_query_executor.py::test_a_find_moves_the_query_executor_counters_as_mongod
       Backlog-ID: RM-846
 
@@ -3245,20 +3342,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       Verify: tests/backlog/test_rm_found_2026_11_28_single_write_retest.py::test_a_single_update_or_delete_tests_a_miss_once
       Backlog-ID: RM-855
 
-- [ ] **RUST MongoDB server: `serverStatus` has no
-      `metrics.query.multiPlanner`.** mongod 8.2.11 counts every plan trial
-      there, `explain` at `queryPlanner` included, which reports no counts
-      of its own: `classicCount`, `classicNumPlans`, `classicWorks` and
-      `stoppingCondition.hitResultsLimit`. An `explain` at `queryPlanner` of
-      a `find` over `{a: {$gte: 0}, b: {$gte: 0}}` with limit 101 (indexes on
-      `a` and `b`) adds 1, 2, 202 and 2, over 10,000 documents and over
-      100,000 alike. This server's `metrics` has no `query.multiPlanner`
-      key. It is the count RM-728's explain test can compare in place of
-      the time the explain took (`metrics.queryExecutor`, RM-846, does not
-      move for an explain at `queryPlanner`). Found 2026-11-28.
-      Verify: tests/backlog/test_rm_found_2026_11_28_multiplanner_metrics.py::test_an_explain_at_query_planner_counts_its_trial_in_server_status
-      Backlog-ID: RM-856
-
 - [ ] **A write to a collection waits for a running write's whole statement.**
       mongod 8.2.11 lets a second writer update a document while a
       `deleteMany` is still testing it: a `deleteMany` of one slow document
@@ -3275,42 +3358,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       RM-501 compares `serverStatus.batchedDeletes` instead, for want of it.
       Verify: tests/backlog/test_rm_843_concurrent_write.py::test_an_update_does_not_wait_for_a_running_delete_many
       Backlog-ID: RM-843
-- [ ] **`secantusd-mdb` refuses `--setParameter internalQueryExecYieldPeriodMS`
-      at startup.** mongod 8.2.11 takes it on the command line (the
-      `mongod_rs_no_yield` fixture starts one with it); this server answers
-      "secantusd-mdb does not take --setParameter 'internalQueryExecYieldPeriodMS'
-      at startup" and exits, though `setParameter` takes it at run time.
-      Found 2026-11-28 (RM-803).
-      Verify: tests/backlog/test_rm_844_startup_yield_parameter.py::test_the_yield_period_is_a_startup_parameter
-      Backlog-ID: RM-844
-
-- [ ] **A string `_id` under a collation is a `COLLSCAN` of a clustered
-      collection, where mongod bounds it to the strings.** mongod 8.2.11
-      explains `{_id: "a"}` with `collation: {locale: "en"}` as a
-      `CLUSTERED_IXSCAN` with `minRecord: ""`, `maxRecord: {}` and the
-      predicate as its filter; `$gt`, `$lt` and an `$in` of strings the
-      same, `{$in: ["k002", 2]}` from 2 to `{}`, and `{_id: {a: 1}}`
-      `[{a: 1}, {a: 1}]`. `plan::rid_clause` bounds none of them
-      (`stringy`), for a find and every other command. Found fixing RM-816.
-      Verify: tests/backlog/test_rm_816_found.py::test_a_collated_string_id_bounds_the_clustered_scan
-      Backlog-ID: RM-915
-
-- [ ] **`explain` of a contested `count` reports its winner's keys and
-      documents twice.** On any collection, `count` of
-      `{x: 1, y: {$gt: 20}}` with indexes of `x` and `y` has
-      `totalKeysExamined` and `totalDocsExamined` 58 where mongod 8.2.11 has
-      29, `nReturned` 17 where mongod has 0, and a rejected plan without the
-      `COUNT` stage mongod puts on it. Found fixing RM-816.
-      Verify: tests/backlog/test_rm_816_found.py::test_a_contested_count_counts_its_winner_once
-      Backlog-ID: RM-916
-
-- [ ] **`explain` of a `count`, an update or a delete gives its stages no
-      `works` or `advanced`.** On any collection, mongod 8.2.11 reports both
-      on the `COUNT` / `UPDATE` / `BATCHED_DELETE` stage and its input
-      (6 and 6 for a `count` over five documents, 2 and 2 for an update of
-      one); this server reports neither. Found fixing RM-816.
-      Verify: tests/backlog/test_rm_816_found.py::test_a_count_and_a_write_report_their_works
-      Backlog-ID: RM-917
 
 - [ ] **A partial index of a time-series collection is accepted whatever its
       filter, where mongod refuses one it cannot translate to the buckets
@@ -3325,17 +3372,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       probing RM-701.
       Verify: tests/backlog/test_rm_701_time_series_remainder.py::test_a_time_series_partial_index_must_translate_to_the_buckets
       Backlog-ID: RM-854
-
-- [ ] **The winning plan of a multi-plan trial reports one `works` fewer
-      than mongod (2026-11-26).** On a plain collection with two
-      competing indexes, the winner's own `executionStages.works` is one
-      lower than mongod 8.2.11's (2 against 3, 5 against 6). The rejected
-      plans' counters match. `tests/mongod_live/test_plan_trial.py`
-      compares the trial's accounting but says it leaves the winner's own
-      run out, so nothing catches it. mongod's final run counts the work
-      that reports EOF. Found by the RM-739 fix's probes.
-      Verify: tests/backlog/test_rm_824_winner_works.py::test_the_winners_works_count_the_final_eof_run
-      Backlog-ID: RM-824
 
 - [ ] **A change stream shows a time-series collection's buckets, and
       describes its `create` by the wrong options.** With
@@ -3357,31 +3393,44 @@ Each was measured by running the same writes on mongod 8.2.11 and on
 
 ## Found working RM-740, time-series DDL (2026-11-29)
 
-- [ ] **`collMod` changes a time-series collection's `timeseries` options
-      together with another option.** mongod 8.2.11 refuses the two in one
-      command (72, "Cannot combine timeseries option with other
-      modification options in a single collMod command. Send separate
-      collMod commands for timeseries and other options."); this server
-      applies both (measured 2026-11-30).
-      Verify: tests/backlog/test_rm_found_rm740.py::test_collmod_refuses_timeseries_with_another_option
-      Backlog-ID: RM-905
+- [ ] **`collMod` does not check the types of its index's `name` and
+      `hidden`.** mongod 8.2.11 refuses a wrong type (14) as it parses the
+      command, so before it looks for the collection; this server goes on
+      to answer 26 for a missing one. `expireAfterSeconds` is checked
+      there since RM-905. `keyPattern`, `unique`, `prepareUnique` and
+      `forceNonUnique` were not measured (2026-12-01).
+      Verify: tests/backlog/test_rm_found_rm905.py::test_collmod_checks_the_types_of_its_index_fields
+      Backlog-ID: RM-997
 
-- [ ] **`collMod` changes the expiry of a time-series collection's TTL
-      index.** mongod 8.2.11 refuses it (72, "TTL indexes are not supported
-      for time-series collections. Please refer to the documentation and use
-      the top-level 'expireAfterSeconds' option instead"); this server
-      changes it and replies `expireAfterSeconds_old` / `_new` (measured
-      2026-11-30, on a partial TTL index over the time field).
-      Verify: tests/backlog/test_rm_found_rm740.py::test_collmod_refuses_a_time_series_ttl_index_expiry
-      Backlog-ID: RM-906
+- [ ] **`collMod` checks some options in another order than mongod.** On a
+      time-series collection mongod 8.2.11 looks the index up, and refuses
+      its `prepareUnique`, before it refuses `validator` or a bad
+      `expireAfterSeconds`; this server does the reverse. On a view it
+      refuses `expireAfterSeconds` with "option not supported on a view:
+      expireAfterSeconds", where this server says it is only supported on
+      clustered collections (both 72; measured 2026-12-01).
+      Verify: tests/backlog/test_rm_found_rm905.py::test_collmod_checks_its_options_in_mongods_order
+      Backlog-ID: RM-998
 
-- [ ] **`batchUserMultiDeletes` is not a server parameter.** mongod 8.2.11
-      answers `getParameter` with it (true) and sets it at run time; false
-      makes a deleteMany delete and log each document on its own, a plain
-      `d` entry each. This server refuses the name (72) and always batches.
-      Found working RM-896 (2026-11-30).
-      Verify: tests/backlog/test_rm_found_rm740.py::test_batching_user_multi_deletes_can_be_turned_off
-      Backlog-ID: RM-914
+- [ ] **A write's pre-images take no locks of their own.** Each pre-image
+      mongod 8.2.11 stores takes the global, replication state transition,
+      database and collection locks once more, which a profile entry's
+      `locks` counts: a deleteMany or updateMany of 5 documents from a
+      collection that records pre-images takes each in `w` 6 times. This
+      server takes each once, pre-images or not. A delete of one takes 3,
+      3, 2 and 3 there, 2 each without pre-images. The same with mongod's
+      time-based yields off. Found working RM-914 (2026-12-01).
+      Verify: tests/backlog/test_rm_found_rm914.py::test_each_pre_image_takes_its_locks
+      Backlog-ID: RM-976
+
+- [ ] **A profiled write counts a global `r` lock mongod does not take.**
+      The profile entry of a deleteMany, a delete of one or an updateMany
+      counts `Global: {r: 1}` beside its `w`; mongod 8.2.11's counts no
+      `r`. A findAndModify counts 2 against mongod's 1. Measured with
+      profiling level 2, pre-images on and off, mongod's time-based yields
+      on and off. Found working RM-914 (2026-12-01).
+      Verify: tests/backlog/test_rm_found_rm914.py::test_a_profiled_write_takes_no_global_is
+      Backlog-ID: RM-977
 
 ## Found working RM-732, hashed indexes (2026-11-23)
 
@@ -3441,25 +3490,20 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       pg-batch.
       Verify: tests/backlog/test_rm_found_2026_11_29_orphaned_server.py::test_every_test_that_starts_a_rust_server_watches_its_owner
       Backlog-ID: RM-897
-- [ ] **A top-k `$sort` of a classic `$group`'s groups counts a few bytes
-      short.** Over 300 groups `{_id, a, n}`, `[{$addFields}, {$group},
-      {$sort: {n: 1, _id: 1}}, {$limit: 50}]` adds 20,650 to mongod
-      8.2.11's `metrics.query.sort.totalBytesSorted` (413 for each group
-      kept) and 20,618 to this server's; without the `$limit` both add
-      247,800. The cause is not known. Found 2026-11-30 working RM-360.
-      Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_a_top_k_sort_of_groups_counts_mongods_bytes
-      Backlog-ID: RM-902
-- [ ] **A `$sort` does not take in a `$limit` after an `$unwind` that keeps
-      every document.** mongod 8.2.11 copies a `$limit` ahead of an
-      `$unwind` with `preserveNullAndEmptyArrays: true`, and a `$sort`
-      before it takes the copy in (`explain`: `[{$sort}, {$unwind},
-      {$limit: 50}]` after a `$group` lists the `$sort` with `limit: 50`).
-      `limit_for_pushdown` (`secantus-core/src/aggregate.rs`) stops at the
-      `$unwind`, so the sort is a whole one: 123,900 bytes sorted to
-      mongod's 20,650. The interrupt checks already count the copy
-      (`fold_skips_and_limits`). Found 2026-11-30 working RM-360.
-      Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_a_sort_takes_a_limit_through_an_unwind_that_keeps_all
-      Backlog-ID: RM-903
+- [ ] **A `$sort` behind a `$groupByDistinctScan` counts its groups too
+      small.** mongod 8.2.11 adds 245 bytes a group to
+      `metrics.query.sort.totalBytesSorted` for `[{$group: {_id: "$_id", k:
+      {$first: "$k"}}}, {$sort: {_id: 1}}]`, 213 without the `k`; this
+      server 133 and 126, the group's BSON and 96, as if it were a document
+      read from the collection. With a 40-byte string `s` as the one
+      `$first` it is 309 to 174, and with `k` and `s` 341 to 181. A `$limit`
+      makes no difference, but under a small budget the sort also spills
+      at other points. Only a `$group` mongod runs as a distinct scan does
+      it: one SBE runs agrees (`docstore::sbe_built`, RM-435). `mongod`'s
+      storage for these groups has to be modelled. Found 2026-12-01 fixing
+      RM-902.
+      Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_a_sort_of_distinct_scan_groups_counts_mongods_bytes
+      Backlog-ID: RM-1002
 - [ ] **A clustered read rechecks an `_id` comparison its bounds decided,
       where mongod does not.** mongod 8.2.11 drops the comparison from a
       `CLUSTERED_IXSCAN`'s filter, so NaN is ordered, not incomparable:
@@ -3471,7 +3515,13 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       not stream use the store's matcher) and leaves those rows out. The
       answer depends on the plan that wins. `find` alone was probed;
       measure `count`, `aggregate` and the writes before changing them, as
-      a write's match decides what it deletes. Found fixing RM-822.
+      a write's match decides what it deletes. Measured 2026-12-01 over
+      string `_id`s with no collation: the string range ends at `{}`
+      included, so `{_id: {$gt: "a"}}` takes an `_id` of `{}` too, in
+      `count`, `distinct`, `aggregate`, `update` and `delete` alike (mongod
+      deletes that document, this server keeps it). `nReturned` differs
+      there as well, as this server's range leaves that end out.
+      Found fixing RM-822.
       Verify: tests/backlog/test_rm_clustered_explain.py::test_a_read_returns_what_its_id_bounds_decide
       Backlog-ID: RM-948
 - [ ] **A comparison of a clustered `_id` to MinKey or MaxKey is bounded by
@@ -3488,24 +3538,217 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       Verify: tests/backlog/test_rm_clustered_explain.py::test_an_id_against_min_key_or_max_key_is_bounded_by_it
       Backlog-ID: RM-949
 
-## Found working RM-823, explain of a tailable find (2026-12-01)
+## Found working RM-915, collated clustered scans (2026-12-01)
 
-- [ ] **A tailable find of a capped collection is planned as any other
-      find.** mongod 8.2.11 reads it with a forward COLLSCAN whatever the
-      query: an `_id` point or range is a COLLSCAN, and a hint naming no
-      index, and `min` / `max` (with or without a hint), are ignored. This
-      server explains `EXPRESS_IXSCAN` or FETCH <- IXSCAN, and refuses the
-      hint (2) and the `min` without one (291) in the `find` as in its
-      explain (measured 2026-12-01).
-      Verify: tests/backlog/test_rm_found_rm823.py::test_a_tailable_read_of_a_capped_collection_scans_it
-      Backlog-ID: RM-950
+- [ ] **A clustered scan under the collection's own collation is not bounded
+      by collation keys.** On a collection created with `{locale: "en",
+      strength: 2}`, mongod 8.2.11 explains `{_id: {$gt: "a"}}` with the
+      key as `minRecord` (`")\x01\x05"`), a string inside a document
+      (`{a: "W\x01\x05"}`) the same. This server prints the string itself
+      and replays the scan in binary order, so `nReturned` and
+      `totalDocsExamined` are wrong too (1 for 3). `find` returns the
+      right strings; mongod's returns an `_id` of `{}` as well (RM-948).
+      Verify: tests/backlog/test_rm_found_rm915.py::test_a_matching_collation_bounds_the_scan_by_its_keys
+      Backlog-ID: RM-1037
 
-- [ ] **Explain of a `$text` find names the dry run's collection.** On a
-      collection with no text index, mongod 8.2.11 answers 27 "text index
-      required for $text query", and for one that does not exist adds
-      "(no such collection '<db>.<coll>')"; this server's explain always
-      adds "(no such collection '<db>.explain.dry.run')". A tailable
-      `$text` find of a view or a time-series collection is mongod's 27
-      naming it, and this server's 168 (measured 2026-12-01).
-      Verify: tests/backlog/test_rm_found_rm823.py::test_explain_of_a_text_find_names_its_own_collection
-      Backlog-ID: RM-951
+- [ ] **A comparison of a clustered `_id` to a binary, a timestamp or code is
+      a `COLLSCAN`.** mongod 8.2.11 bounds each by its type, whatever the
+      collation: binary from empty binary to the zero ObjectId, timestamps
+      from (0, 0) to (4294967295, 4294967295), code from `Code("")` to
+      `Code("", {})`, code with scope from that to MaxKey. `rid_bracket`
+      has no bracket for them. The code-with-scope end needs RM-949's open
+      end. mongod also returns the next type's first value (RM-948).
+      Verify: tests/backlog/test_rm_found_rm915.py::test_a_comparison_of_any_type_bounds_the_scan
+      Backlog-ID: RM-1038
+
+- [ ] **A descending sort on a clustered `_id` under another collation.**
+      mongod 8.2.11 reads FORWARD and does not sort where the `_id` bounds
+      hold no string: over the `_id`s 1..3, `{_id: {$gt: 1}}` sorted
+      `{_id: -1}` with `collation: {locale: "en"}` returns `[2, 3]`,
+      the wrong order (`limit: 2` takes the wrong end). This server scans
+      backward and returns `[3, 2]`. It did before RM-915.
+      **Decision needed (2026-12-01):** reproduce mongod's order (faithful;
+      one condition on `backward` in `clustered_scan`, for the read and its
+      `explain`), or record the sorted answer as a scope decision.
+      Verify: tests/backlog/test_rm_found_rm915.py::test_a_collated_descending_sort_reads_as_mongod
+      Backlog-ID: RM-1039
+
+- [ ] **A `$natural` hint on a clustered collection adds a SORT for a sort on
+      `_id` that the scan returns.** mongod 8.2.11 explains `{_id: {$gt:
+      1}}` sorted `{_id: 1}` with `hint: {$natural: 1}` as the
+      `CLUSTERED_IXSCAN` alone, with or without a collation; this server puts
+      a `SORT` over it (`clustered_scan` reports no sort where a direction
+      is given).
+      Verify: tests/backlog/test_rm_found_rm915.py::test_a_natural_hint_on_a_bounded_scan_keeps_its_sort
+      Backlog-ID: RM-1040
+
+- [ ] **`explain` miscounts a collated comparison to a document holding a
+      string.** Under `{locale: "en", strength: 2}`, `{v: {$gte: {a:
+      "x"}}}` over `{a: "X"}`, `{a: "x"}` and `{b: 1}` returns 2
+      documents here and on mongod 8.2.11, but this server's
+      `executionStats.nReturned` is 1. Any collection, clustered or not;
+      `Env::evaluate` in `explain/exec.rs` is where explain matches.
+      Verify: tests/backlog/test_rm_found_rm915.py::test_explain_collates_a_string_inside_a_document
+      Backlog-ID: RM-1041
+
+- [ ] **A collated `find` sort with a limit leaves equal strings in another
+      order than mongod.** Under `{locale: "en", strength: 2}`, `"B"`, `"a"`
+      and `"b"` inserted in that order, matched by `$in: ["a", "b"]`, sorted
+      descending with `limit: 2` are `["b", "B"]` on mongod 8.2.11 (macOS
+      arm64 and the `mongo:8.2.11` Linux aarch64 image alike), and
+      `["B", "b"]` here, on a clustered collection's `_id` and an ordinary
+      field alike. x86_64 was not measured. The cause was not looked into;
+      `TopK` in `secantus-core`'s `sorter.rs` is the model of mongod's
+      sorter. Not the SBE accumulators' heap ties, which are a scope
+      decision.
+      Verify: tests/backlog/test_rm_found_rm915.py::test_a_collated_top_k_sort_leaves_ties_as_mongod
+      Backlog-ID: RM-1042
+
+## Found working RM-951, `$text` refusals (2026-12-01)
+
+- [ ] **A `$text` is not parsed, and not refused in its place in the
+      filter.** mongod 8.2.11 refuses `{$text: {}}` with 4 "Missing expected
+      field "$search"" and `{$text: 1}` with 2 "$text expects an object",
+      where this server answers 27 (or counts 0). mongod answers 27 as it
+      meets the `$text`, so a fault after it in the filter (an unknown
+      operator, an undefined variable) is not reached; this server reports
+      the fault. Its 27 also comes before "index hint not allowed with
+      $natural sort order", which this server reports first, and a `count`
+      with a hint of a view, a time-series collection or none is mongod's 2
+      "text and hint not allowed in same query" (measured 2026-12-01). It
+      needs the filter parsed in order.
+      Verify: tests/backlog/test_rm_found_rm951.py::test_a_text_expression_is_parsed_in_its_place
+      Backlog-ID: RM-1016
+
+- [ ] **Explain of an update of a time-series collection is not refused.**
+      mongod 8.2.11 refuses it as it refuses the update: 72 "Cannot perform a
+      non-multi update on a time-series collection", or with `multi` and no
+      `metaField` "Cannot perform an update on a time-series collection that
+      does not have a metaField". This server explains it, or with a `$text`
+      filter answers 2 (measured with a `$text` filter, 2026-12-01; the test
+      asks without one).
+      Verify: tests/backlog/test_rm_found_rm951.py::test_explain_of_a_time_series_update_is_refused
+      Backlog-ID: RM-1017
+
+## Found working RM-950, a tailable find's plan (2026-12-01)
+
+- [ ] **A tailable find ignores `returnKey` and `showRecordId`.** Of a
+      capped collection, mongod 8.2.11 answers `{returnKey: true}` with an
+      empty document for each match (its plan is a COLLSCAN, which has no
+      key) and `{showRecordId: true}` with each document's `$recordId`;
+      this server returns the documents alone. Its tailable reply is built
+      before either option is read (`find_body`), and the cursor's
+      producer (`TailableFindProducer`), which answers each `getMore`, has
+      neither (measured 2026-12-01 in the first batch).
+      Verify: tests/backlog/test_rm_found_rm950.py::test_a_tailable_find_heeds_return_key_and_show_record_id
+      Backlog-ID: RM-1008
+
+- [ ] **A tailable find's profile entry has no `keysExamined` or
+      `docsExamined`.** mongod 8.2.11 writes 0 and 5 for one that scans
+      five documents; this server leaves both out, as its count of what a
+      find examined is skipped for a tailable one (measured 2026-12-01).
+      Not established: what each `getMore` should count.
+      Verify: tests/backlog/test_rm_found_rm950.py::test_a_tailable_find_is_profiled_with_what_it_examined
+      Backlog-ID: RM-1009
+
+## Found working RM-917, the works of a command's stages (2026-12-01)
+
+- [ ] **A `findAndModify` of one `_id` with a projection is explained as an
+      express write.** mongod 8.2.11 plans
+      `{findAndModify: "c", query: {_id: 5}, update: ..., fields: {x: 1}}`
+      as PROJECTION_DEFAULT <- UPDATE <- IDHACK (a DELETE for `remove`),
+      with or without a sort; this server explains EXPRESS_UPDATE or
+      EXPRESS_DELETE. `plan::write_plan` already does this for a clustered
+      collection only (`projects`). The profiler reads the same plan
+      (measured 2026-12-01).
+      Verify: tests/backlog/test_rm_found_rm917.py::test_an_id_find_and_modify_with_a_projection_is_an_idhack
+      Backlog-ID: RM-981
+
+- [ ] **Which index an `$or`'s branch reads differs when the `$or` is
+      sorted.** With indexes of `x` and `y`, `{$or: [{x: 1}, {x: 8, y: 1}]}`
+      sorted by `{y: -1}` with a limit of 1 reads `y_1` for the second
+      branch on mongod 8.2.11 (IXSCANs of 6 and 4 keys) and `x_1` here (4
+      and 4); without the sort the two agree. A find, an update and a
+      delete alike, so it is the subplanner's choice, not the command's
+      (measured 2026-12-01).
+      Verify: tests/backlog/test_rm_found_rm917.py::test_a_sorted_ors_branch_reads_mongods_index
+      Backlog-ID: RM-982
+
+- [ ] **A plan rejected for a blocking one that returned nothing is shown
+      saved.** Over indexes of `x` and `y`, `{x: 99}` (no match) sorted by
+      `{y: -1}` picks the SORT, and mongod 8.2.11's `allPlansExecution`
+      gives the rejected plan's stages `saveState` 0, where a SORT that
+      returned documents in its trial leaves them 1. This server always
+      gives 1 (`set_aside`). Finds and writes alike (measured 2026-12-01).
+      Not established: mongod's rule, probably the backup plan it keeps
+      beside a blocking winner.
+      Verify: tests/backlog/test_rm_found_rm917.py::test_a_plan_kept_beside_an_empty_sort_is_not_saved
+      Backlog-ID: RM-983
+
+- [ ] **`explain` of a write whose query is a `$near` gives its stage no
+      `works`.** An update with `{l: {$near: [0, 0]}}` over a `2d` index
+      reports `works` 4 on its UPDATE on mongod 8.2.11, and `saveState` and
+      `restoreState` 1 on every stage below; this server reports no work
+      counts on the UPDATE and 0 below. `trial::Stage` does not step a
+      GEO_NEAR, so `trial::commanded` declines the plan (measured
+      2026-12-01).
+      Verify: tests/backlog/test_rm_found_rm917.py::test_a_near_update_reports_its_works
+      Backlog-ID: RM-984
+
+- [ ] **`explain` lists `$toString` as written.** mongod 8.2.11 prints
+      `{$toString: "$a"}` in a `$project` as the `$convert` it parses it
+      into (`{$convert: {input: "$a", to: {$const: "string"}, format:
+      {$const: "auto"}}}`); this server prints `{$toString: ["$a"]}`. The
+      other `$to...` operators were not measured. Measured 2026-12-01
+      working RM-920.
+      Verify: tests/backlog/test_rm_found_rm920.py::test_to_string_is_listed_as_a_convert
+      Backlog-ID: RM-1071
+
+- [ ] **`explain` plans a `textScore` read with no `$text`.** mongod
+      8.2.11 refuses `[{$limit: 2}, {$project: {k: {$meta: "textScore"}}}]`
+      with 40218 (query requires text score metadata, but it is not
+      available); this server's `explain` answers a plan. Measured
+      2026-12-01 working RM-920.
+      Verify: tests/backlog/test_rm_found_rm920.py::test_explain_refuses_text_score_without_text
+      Backlog-ID: RM-1072
+
+## Found working RM-1048, oplog scans (2026-12-01)
+
+- [ ] **A LIMIT under a SUBPLAN is worked once too often.** `explain` of a
+      `find` with a limit and a rooted `$or` no index serves counts the
+      LIMIT's works one past mongod 8.2.11's: the SUBPLAN above it finds it
+      at its end without working it, and this server counts that work for
+      both stages (5 and 6 under a SUBPLAN of 6 works, `limit: 2` filled).
+      Verify: tests/backlog/test_rm_found_oplog_scan.py::test_a_limit_under_a_subplan_is_not_worked_at_its_end
+      Backlog-ID: RM-1064
+
+## Found working RM-903, a `$limit` copied ahead of an `$unwind` (2026-12-02)
+
+- [ ] **A `$limit` is not copied ahead of an `$unwind` that keeps every
+      document when a smaller `$limit` already stands ahead of it.** mongod
+      8.2.11 lists `[$group, {$limit: 20}, $addFields, $unwind
+      (preserveNullAndEmptyArrays), {$limit: 50}]` as `[{$limit: 20},
+      $addFields, {$limit: 50}, $unwind, {$limit: 50}]`: each `$unwind`
+      remembers the smallest `$limit` it pushed, not what stands ahead of it
+      (`DocumentSourceUnwind::_smallestLimitPushedDown`). This server lists
+      no copy: `limits_pass_unwinds` (`explain/hoist.rs`) skips the copy when
+      a `$limit` no larger stands ahead over one-for-one stages, so that a
+      pipeline hoisted again, whose copy has moved into the query, does not
+      gain a second one (without it a collection's `[{$limit: 20},
+      $addFields, $unwind, {$limit: 50}]` hoisted for ever). The rows and
+      the bytes sorted agree; only the listing differs (a `$lookup` in place
+      of the `$addFields` too). Modelling it needs the copy recorded on the
+      `$unwind`, not inferred from its neighbours.
+      Verify: tests/backlog/test_rm_found_2026_12_02_rm903.py::test_a_limit_is_copied_ahead_of_an_unwind_behind_a_smaller_one
+      Backlog-ID: RM-1079
+- [ ] **A `$sort` inside a `$facet` after a `$group` counts too few bytes.**
+      mongod 8.2.11 counts 20,650 bytes in `totalBytesSorted` for
+      `[$addFields, $group, {$facet: {f: [{$sort: {n: 1, _id: 1}}, {$limit:
+      50}]}}]` over 300 groups, as it does with no `$facet`; this server
+      11,175 (9 kept: 3,693 to 2,001). With no `$group` ahead, over the
+      collection's documents, the two agree, so the facet's sort sizes a
+      group as a document read from the store rather than as the `$group`'s
+      output (`sort_source`, `secantus-core/src/aggregate.rs`, and the
+      RM-435 sizing of a group SBE built).
+      Verify: tests/backlog/test_rm_found_2026_12_02_rm903.py::test_a_facets_sort_after_a_group_counts_mongods_bytes
+      Backlog-ID: RM-1080

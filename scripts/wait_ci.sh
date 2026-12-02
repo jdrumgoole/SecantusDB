@@ -16,9 +16,12 @@
 #         so the check runs alone read green (PR #2563's Tests run created
 #         3 of its 8 jobs and concluded failure during a GitHub Actions
 #         incident, 2026-11-09, and was merged on "all 6 checks passed").
-# Exit 2: still running at the deadline, or the PR could not be read.
+# Exit 2: still running at the deadline, or the PR's head never became sha.
 # Exit 3: the PR conflicts with its base, so GitHub starts no CI at all;
 #         rebase onto origin/main, push, and wait again.
+# Exit 5: a `gh` call failed on every try (scripts/gh_retry.sh), or the polls
+#         were still failing at the deadline: the network or GitHub, and no
+#         verdict on the PR (RM-825; 4 is land_batch.sh's own).
 #
 # A PR whose `pull_request` event never fired has no check run and no
 # workflow run at all, and would wait out the whole deadline (#3131 sat 70
@@ -33,13 +36,20 @@
 # use this one. Run it in the background: it outlives the 10-minute
 # foreground limit.
 set -uo pipefail
+# shellcheck source=scripts/gh_retry.sh
+source "$(dirname "${BASH_SOURCE[0]}")/gh_retry.sh" || exit 5
+
+tool_failure() {
+    echo "TOOL FAILURE: could not read $1 from GitHub; this is not a verdict on the PR"
+    exit 5
+}
 
 pr=${1:?usage: $0 <PR> [max-minutes]}
 max=${2:-120}
-repo=$(gh repo view --json nameWithOwner -q .nameWithOwner) || exit 2
+repo=$(gh_retry repo view --json nameWithOwner -q .nameWithOwner) || tool_failure "the repository"
 want=${3:-}
-sha=$(gh pr view "$pr" --json headRefOid -q .headRefOid) || exit 2
-branch=$(gh pr view "$pr" --json headRefName -q .headRefName) || exit 2
+sha=$(gh_retry pr view "$pr" --json headRefOid -q .headRefOid) || tool_failure "PR #$pr's head"
+branch=$(gh_retry pr view "$pr" --json headRefName -q .headRefName) || tool_failure "PR #$pr's branch"
 if [[ -n $want ]]; then
     tries=0
     until [[ $sha == "$want"* ]]; do
@@ -49,7 +59,7 @@ if [[ -n $want ]]; then
             exit 2
         fi
         sleep 10
-        sha=$(gh pr view "$pr" --json headRefOid -q .headRefOid) || exit 2
+        sha=$(gh_retry pr view "$pr" --json headRefOid -q .headRefOid) || tool_failure "PR #$pr's head"
     done
 fi
 api="repos/$repo/commits/$sha/check-runs?per_page=100"
@@ -60,24 +70,27 @@ retrigger_after=$((${SECANTUS_CI_RETRIGGER_MIN:-15} * 60))
 dark_since=$SECONDS
 retriggered=0
 while :; do
-    # total and pending in one call; a transient API error counts as pending.
-    read -r total pending < <(gh api "$api" \
+    # total and pending in one call; a transient API error counts as pending,
+    # and as a tool failure only if it is still there at the deadline.
+    polled=1
+    counts=$(gh_once api "$api" \
         --jq '"\(.total_count) \([.check_runs[] | select(.status != "completed")] | length)"' \
-        2>/dev/null || echo "0 1")
+        2>/dev/null) || { polled=0; counts="0 1"; }
+    read -r total pending <<<"$counts"
     if [[ "${total:-0}" -gt 0 && "${pending:-1}" -eq 0 ]]; then
         break
     fi
     # No checks yet: a conflicting PR never gets any (a fix-one session
     # waited 70 min on #2308 for CI that could not start, 2026-11-04).
     if [[ "${total:-0}" -eq 0 ]]; then
-        state=$(gh api "repos/$repo/pulls/$pr" --jq .mergeable_state 2>/dev/null)
+        state=$(gh_once api "repos/$repo/pulls/$pr" --jq .mergeable_state 2>/dev/null)
         if [[ "$state" == dirty ]]; then
             echo "CONFLICT: PR #$pr conflicts with its base; no CI will run. Rebase onto origin/main and push."
             exit 3
         fi
         # Nothing queued for the commit either: the event never fired.
         # A transient API error counts as something queued.
-        queued=$(gh api "repos/$repo/actions/runs?head_sha=$sha&per_page=100" \
+        queued=$(gh_once api "repos/$repo/actions/runs?head_sha=$sha&per_page=100" \
             --jq "[.workflow_runs[] | select(.head_branch == \"$branch\")] | length" \
             2>/dev/null || echo 1)
         if [[ "${queued:-1}" -ne 0 ]]; then
@@ -94,6 +107,7 @@ while :; do
         dark_since=$SECONDS
     fi
     if [[ $SECONDS -ge $deadline ]]; then
+        [[ $polled -eq 1 ]] || tool_failure "the check runs (at the $max min deadline)"
         echo "TIMEOUT after $max min: $pending of $total checks still running"
         gh api "$api" --jq '.check_runs[] | select(.status != "completed") | "  running: \(.name)"'
         exit 2
@@ -106,10 +120,12 @@ done
 runs="repos/$repo/actions/runs?head_sha=$sha&per_page=100"
 pick=".workflow_runs[] | select(.head_branch == \"$branch\")"
 while :; do
-    running=$(gh api "$runs" --jq "[$pick | select(.status != \"completed\")] | length" \
-        2>/dev/null || echo 1)
+    polled=1
+    running=$(gh_once api "$runs" --jq "[$pick | select(.status != \"completed\")] | length" \
+        2>/dev/null) || { polled=0; running=1; }
     [[ "${running:-1}" -eq 0 ]] && break
     if [[ $SECONDS -ge $deadline ]]; then
+        [[ $polled -eq 1 ]] || tool_failure "the workflow runs (at the $max min deadline)"
         echo "TIMEOUT after $max min: $running workflow run(s) still running"
         exit 2
     fi
@@ -118,15 +134,20 @@ done
 
 # Counted again: the first loop can end while later workflows' checks have
 # yet to register (PR #2565 reported "all 2 checks" of 10).
-total=$(gh api "$api" --jq .total_count) || exit 2
-gh api "$api" --jq '.check_runs[] | "  \(.conclusion)\t\(.name)"' | sort
-bad=$(gh api "$api" --jq '[.check_runs[] | select(.conclusion | IN("success","skipped","neutral") | not)] | length')
+# Each answer below decides the verdict, so a call that failed must not read
+# as an empty one: "nothing bad" is GREEN, and the lander merges on it.
+total=$(gh_retry api "$api" --jq .total_count) || tool_failure "the check count"
+list=$(gh_retry api "$api" --jq '.check_runs[] | "  \(.conclusion)\t\(.name)"') || tool_failure "the check list"
+sort <<<"$list"
+bad=$(gh_retry api "$api" --jq '[.check_runs[] | select(.conclusion | IN("success","skipped","neutral") | not)] | length') ||
+    tool_failure "the check conclusions"
 if [[ "$bad" -ne 0 ]]; then
     echo "RED: $bad check(s) did not pass"
     exit 1
 fi
-badruns=$(gh api "$runs" \
-    --jq "[$pick | select(.conclusion | IN(\"success\",\"skipped\",\"neutral\") | not) | \"\\(.name): \\(.conclusion)\"] | join(\", \")")
+badruns=$(gh_retry api "$runs" \
+    --jq "[$pick | select(.conclusion | IN(\"success\",\"skipped\",\"neutral\") | not) | \"\\(.name): \\(.conclusion)\"] | join(\", \")") ||
+    tool_failure "the workflow conclusions"
 if [[ -n "$badruns" ]]; then
     echo "RED: every check passed but a workflow run did not ($badruns); a job that never started has no check"
     exit 1

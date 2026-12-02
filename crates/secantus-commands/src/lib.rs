@@ -273,8 +273,8 @@ pub struct CommandContext {
     pub profiler: Option<Arc<profiler::Profiler>>,
     /// The server's latest FTDC sample, answered by `getDiagnosticData`.
     pub ftdc: Option<Arc<ftdc::Ftdc>>,
-    /// The server's query settings, as last read or written.
-    pub query_settings: Option<Arc<query_settings::QuerySettingsStore>>,
+    /// The server's cluster parameters, its query settings among them.
+    pub cluster_params: Option<Arc<cluster_params::ClusterParameters>>,
     /// The operation `dispatch` is profiling, from its start to its end.
     pub(crate) profiling: Option<profiler::Pending>,
     /// The request came as a legacy `OP_QUERY`, and is answered `OP_REPLY`.
@@ -347,6 +347,9 @@ pub struct CommandContext {
     /// How the operation's read chose its plan (`fromMultiPlanner`,
     /// `fromPlanCache`), when it consulted the plan cache.
     pub planned: Option<opdebug::Planned>,
+    /// An `aggregate` whose pipeline parsed and was optimized, so that its
+    /// profile entry names its plan even when it then fails (RM-986).
+    pub pipeline_optimized: bool,
     /// The raw BSON byte slices of an `insert`'s kind-1 `documents` sequence,
     /// handed in by the server **un-decoded** so the insert handler can store the
     /// client's bytes verbatim (the raw-BSON write path) instead of paying a
@@ -443,7 +446,7 @@ impl CommandContext {
             slow_ops: None,
             profiler: None,
             ftdc: None,
-            query_settings: None,
+            cluster_params: None,
             profiling: None,
             op_query: false,
             slow_log: None,
@@ -455,6 +458,7 @@ impl CommandContext {
             op_locks: None,
             flow_control_tickets: 0,
             planning_micros: None,
+            pipeline_optimized: false,
             resolved_views: None,
             refused_out_view: None,
             unacquired: false,
@@ -553,9 +557,12 @@ impl CommandContext {
         self
     }
 
-    /// Attach the server's query settings (builder-style).
-    pub fn with_query_settings(mut self, store: Arc<query_settings::QuerySettingsStore>) -> Self {
-        self.query_settings = Some(store);
+    /// Attach the server's cluster parameters (builder-style).
+    pub fn with_cluster_params(
+        mut self,
+        params: Option<Arc<cluster_params::ClusterParameters>>,
+    ) -> Self {
+        self.cluster_params = params;
         self
     }
 
@@ -1004,7 +1011,9 @@ fn dispatch_named(doc: &Document, ctx: &mut CommandContext) -> Document {
     let cpu_started = opdebug::thread_cpu_nanos();
     opdebug::take_examined();
     opdebug::take_planned();
+    explain::order::forget_ran();
     opdebug::take_resolved_views();
+    opdebug::take_pipeline_optimized();
     ctx.op_counts = None;
     ctx.op_locks = None;
     ctx.flow_control_tickets = 0;
@@ -1158,6 +1167,7 @@ fn dispatch_named(doc: &Document, ctx: &mut CommandContext) -> Document {
         ctx.exec_stats = Some(examined);
     }
     ctx.planned = opdebug::take_planned();
+    ctx.pipeline_optimized = opdebug::take_pipeline_optimized();
     ctx.op_counts = ctx.storage.as_ref().and_then(|s| s.operation_counts());
     ctx.op_locks = Some(lock_manager::operation_locks(false));
     ctx.flow_control_tickets = lock_manager::flow_control_tickets();
@@ -2690,6 +2700,7 @@ fn run_handler(handler: Handler, doc: &Document, ctx: &mut CommandContext) -> Do
             return reply;
         }
     }
+    let _running = topstats::enter(ctx.top_stats.as_ref(), command_name(doc));
     // A write of a view is refused here, after its session is checked out
     // (or under its transaction's locks), taking the rounds mongod takes
     // before it finds the view (RM-589).
@@ -2735,7 +2746,10 @@ fn run_handler(handler: Handler, doc: &Document, ctx: &mut CommandContext) -> Do
         Err(e) => return e.into_reply(),
     };
     let doc = planned.as_ref().unwrap_or(doc);
+    // The collections it reads and writes, for `top` and `latencyStats`.
+    let access = topstats::command(command_name(doc), doc, &ctx.db_name, ctx.storage.as_deref());
     let (result, read_at) = snapshot::run(doc, command_name(doc), ctx, |ctx| handler(doc, ctx));
+    drop(access);
     match result {
         Ok(mut reply) => {
             // A snapshot read reports the time it read at (a getMore's
@@ -3263,7 +3277,7 @@ fn authorize(name: &str, doc: &Document, ctx: &CommandContext) -> Result<(), Com
 }
 
 /// Commands a connection may invoke before authenticating (`--auth` on): the
-/// driver handshake plus the SCRAM round-trip itself.
+/// driver handshake, the SCRAM round-trip itself, and `connectionStatus`.
 fn is_pre_auth_command(name: &str) -> bool {
     matches!(
         name,
@@ -3278,6 +3292,7 @@ fn is_pre_auth_command(name: &str) -> bool {
             | "authenticate"
             | "endSessions"
             | "whatsmyuri"
+            | "connectionStatus"
     )
 }
 

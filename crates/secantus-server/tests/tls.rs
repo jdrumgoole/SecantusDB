@@ -157,3 +157,126 @@ fn tls_hello_roundtrip() {
     server.stop();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// RM-690: the Unix domain socket beside TCP.
+#[cfg(unix)]
+mod unix_socket {
+    use super::*;
+    use secantus_server::UnixSocketOptions;
+    use std::os::unix::net::UnixStream;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    /// A directory of the test's own, with a name short enough for a
+    /// socket's path (104 bytes on macOS).
+    fn short_dir(name: &str) -> PathBuf {
+        let dir = PathBuf::from(format!("/tmp/sx{}{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn start(addr: &str, config: ServerConfig) -> std::io::Result<secantus_server::RunningServer> {
+        bind(
+            addr,
+            config,
+            Arc::new(NoStorage),
+            Arc::new(CursorRegistry::new()),
+        )
+    }
+
+    fn in_dir(dir: &std::path::Path) -> Option<UnixSocketOptions> {
+        Some(UnixSocketOptions {
+            prefix: dir.to_path_buf(),
+            ..UnixSocketOptions::default()
+        })
+    }
+
+    fn connect(path: &std::path::Path) -> UnixStream {
+        let sock = UnixStream::connect(path).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        sock
+    }
+
+    /// An embedder gives no option, and its server has mongod's socket
+    /// (Joe, 2026-12-01). `stop` removes the file.
+    #[test]
+    fn an_embedded_server_has_the_socket_by_default() {
+        let mut server = start("127.0.0.1:0", ServerConfig::default()).unwrap();
+        let path = PathBuf::from(format!("/tmp/mongodb-{}.sock", server.address().port()));
+        let mut sock = connect(&path);
+        sock.write_all(&op_msg_request(1, &doc! {"whatsmyuri": 1, "$db": "admin"}))
+            .unwrap();
+        let reply = read_op_msg_reply(&mut sock);
+        assert_eq!(
+            reply.get_str("you"),
+            Ok("anonymous unix socket:27017"),
+            "{reply:?}"
+        );
+        server.stop();
+        assert!(!path.exists());
+    }
+
+    /// A server that cannot have the TCP port leaves the socket of the one
+    /// that has it, which still answers on it.
+    #[test]
+    fn a_busy_port_leaves_the_running_servers_socket() {
+        let dir = short_dir("b");
+        let config = ServerConfig {
+            unix_socket: in_dir(&dir),
+            ..ServerConfig::default()
+        };
+        let mut server = start("127.0.0.1:0", config.clone()).unwrap();
+        let addr = server.address();
+        let second = start(&addr.to_string(), config).err().expect("a busy port");
+        assert_eq!(second.kind(), std::io::ErrorKind::AddrInUse);
+        let mut sock = connect(&dir.join(format!("mongodb-{}.sock", addr.port())));
+        sock.write_all(&op_msg_request(1, &doc! {"hello": 1, "$db": "admin"}))
+            .unwrap();
+        assert_eq!(read_op_msg_reply(&mut sock).get_f64("ok"), Ok(1.0));
+        server.stop();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The socket follows TCP's TLS rule, as mongod's does under
+    /// `requireTLS` (measured 8.2.11, 2026-12-01): TLS is served, and a
+    /// plain request is closed without an answer.
+    #[test]
+    fn tls_is_required_over_the_socket_too() {
+        let dir = short_dir("t");
+        let (cert, key) = write_self_signed(&dir);
+        let config = ServerConfig {
+            tls: Some(TlsOptions {
+                cert_file: cert.clone(),
+                key_file: key,
+                ca_file: None,
+                require_client_cert: false,
+            }),
+            unix_socket: in_dir(&dir),
+            ..ServerConfig::default()
+        };
+        let mut server = start("127.0.0.1:0", config).unwrap();
+        let path = dir.join(format!("mongodb-{}.sock", server.address().port()));
+        let hello = op_msg_request(1, &doc! {"hello": 1, "$db": "admin"});
+
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let mut conn = rustls::ClientConnection::new(client_config(&cert), name).unwrap();
+        let mut sock = connect(&path);
+        let mut tls = rustls::Stream::new(&mut conn, &mut sock);
+        tls.write_all(&hello).unwrap();
+        tls.flush().unwrap();
+        assert_eq!(read_op_msg_reply(&mut tls).get_f64("ok"), Ok(1.0));
+
+        let mut plain = connect(&path);
+        plain.write_all(&hello).unwrap();
+        // A TLS alert may come before the close; a reply to `hello` may not.
+        let mut answer = Vec::new();
+        match plain.read_to_end(&mut answer) {
+            Ok(_) => {}
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset, "{e}"),
+        }
+        assert!(answer.len() < secantus_wire::HEADER_SIZE, "{answer:?}");
+        server.stop();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

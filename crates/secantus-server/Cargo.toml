@@ -37,6 +37,10 @@ log = "0.4"
 # The slow-operation log's sample draw.
 rand = "0.9"
 
+# Peeking at a Unix socket, which the standard library cannot do yet.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 # Self-signed cert generation for the TLS integration tests (ring backend).
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }

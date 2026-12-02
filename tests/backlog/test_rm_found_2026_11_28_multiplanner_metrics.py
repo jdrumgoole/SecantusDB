@@ -52,7 +52,7 @@ def _trial_work(client: Any) -> dict[int, dict[str, int]]:
     return out
 
 
-@pytest.mark.backlog("RM-856")
+@pytest.mark.backlog_fixed("RM-856")
 def test_an_explain_at_query_planner_counts_its_trial_in_server_status(
     rust_mongo: Any, mongod_rs: Any
 ) -> None:

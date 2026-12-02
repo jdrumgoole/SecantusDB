@@ -346,8 +346,6 @@ pub(super) fn build(
                 frame_base += joined.frames;
                 index_fields = Some(index);
             }
-            // A nested loop join under a collation is not measured.
-            Some(_) if join.nested && collator.is_some() => return None,
             Some((foreign_uuid, docs)) if join.nested => {
                 strategy = "NestedLoopJoin";
                 index_fields = join.index.as_ref();
@@ -363,7 +361,7 @@ pub(super) fn build(
                         spec,
                         uuid: foreign_uuid,
                         docs,
-                        collator: None,
+                        collator,
                     },
                     &mut slots,
                 );

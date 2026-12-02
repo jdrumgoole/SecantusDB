@@ -840,16 +840,11 @@ pub fn host_info(_doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
 
 /// `top` — per-namespace operation counters, mongod-shaped.
 ///
-/// SecantusDB does not instrument per-namespace operation timing, so every
-/// counter is zero and `mongotop` renders the all-zero table it shows for an
-/// idle mongod. The shape is what mongo-tools' decoder requires: a `note` key it
-/// skips explicitly, then one entry per namespace holding
-/// `total`/`readLock`/`writeLock` plus the per-op sections, each `{time, count}`.
-///
-/// Ported from `commands.py::_top`, which shipped first. Until this landed the
-/// Rust server answered `top` with CommandNotFound (59), so `mongotop` failed
-/// outright against it rather than rendering an idle server — a gap the Python
-/// entry's "counters are always zero" wording hid.
+/// The counts are `crate::topstats`', of each access to a collection. The
+/// shape is what mongo-tools' decoder requires: a `note` key it skips
+/// explicitly, then one entry per namespace holding
+/// `total`/`readLock`/`writeLock` plus the per-op sections, each `{time,
+/// count}`.
 pub fn top(_doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     if ctx.db_name != "admin" {
         return Ok(doc! {
@@ -957,9 +952,24 @@ mod top_counter_tests {
     #[test]
     fn recorded_work_reaches_the_reply() {
         let stats = Arc::new(TopStats::new());
-        stats.record("db.c", "insert", 100);
-        stats.record("db.c", "insert", 50);
-        stats.record("db.c", "find", 20);
+        stats.record(
+            "db.c",
+            crate::topstats::INSERT,
+            crate::status::OpKind::Write,
+            100,
+        );
+        stats.record(
+            "db.c",
+            crate::topstats::INSERT,
+            crate::status::OpKind::Write,
+            50,
+        );
+        stats.record(
+            "db.c",
+            ("queries", Some("readLock")),
+            crate::status::OpKind::Read,
+            20,
+        );
 
         let ns = run_top(Some(stats)).get_document("db.c").unwrap().clone();
         assert_eq!(
@@ -1236,6 +1246,10 @@ mod tests {
             ),
             "unexpected log line: {line0}"
         );
+        // RM-919: each ends with one newline, as mongod's do.
+        for line in log {
+            assert!(line.as_str().unwrap().ends_with("}\n"), "{line}");
+        }
     }
 
     #[test]

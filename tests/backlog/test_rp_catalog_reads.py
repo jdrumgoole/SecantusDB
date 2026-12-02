@@ -37,6 +37,7 @@ from typing import Any
 import psycopg
 import pytest
 
+from tests.backlog.conftest import PG15_DSN
 from tests.backlog.test_rp_batch26 import _dsn
 
 SETUP = [
@@ -4355,7 +4356,75 @@ def test_a_fresh_database_holds_initdbs_dependencies(tmp_path: Any) -> None:
     assert [tuple(r) for r in got] == INITDB_DEPENDENCIES
 
 
+def _fresh_rows(conn: Any, sql: str) -> list[tuple]:
+    return [tuple(r) for r in conn.execute(sql).fetchall()]
+
+
+@pytest.mark.backlog_fixed("RP-1546")
+def test_a_fresh_server_imports_the_hosts_libc_collations(tmp_path: Any) -> None:
+    """`initdb` imports the host's libc locales into `pg_collation`
+    (`pg_import_system_collations`): each `locale -a` name of a server
+    encoding, then its encoding-stripped alias, at the oids after
+    `ucs_basic`'s 12340, with glibc's version as `collversion`. The
+    reference runs on the same host, so both import the same locales
+    (PostgreSQL 15.20, Ubuntu 24.04, 2026-12-02: `C.utf8` 12341,
+    `en_US.utf8` 12342, `en_US` 12343, version 2.39)."""
+    from tests.test_rust_pgserver_slice import _Server
+
+    sql = (
+        "select oid::int8, collname, collprovider::text, collencoding, collcollate,"
+        " collctype, collversion from pg_collation"
+        " where collprovider <> 'i' order by oid"
+    )
+    with psycopg.connect(PG15_DSN, autocommit=True, connect_timeout=5) as ref:
+        want = _fresh_rows(ref, sql)
+    with _Server(tmp_path) as server, _connect(_dsn(server), "fresh") as conn:
+        got = _fresh_rows(conn, sql)
+    assert got == want
+
+
+@pytest.mark.backlog_fixed("RP-1763")
+def test_each_icu_collation_carries_its_own_comment(pg: Any, pg15: Any) -> None:
+    """`initdb` comments each ICU collation with its locale's English
+    name. The recorded comments were keyed by another cluster's oids, so
+    each landed on another collation: `und-x-icu` read "Danish (Denmark)"
+    (PostgreSQL 15.20: "Unknown language")."""
+    sql = (
+        "select collname, obj_description(oid, 'pg_collation') from pg_collation"
+        " where collname in ('und-x-icu', 'af-x-icu', 'ar-x-icu', 'de-AT-x-icu',"
+        " 'sr-Latn-x-icu', 'en-US-x-icu', 'default', 'C') order by collname"
+    )
+    assert _fresh_rows(pg, sql) == _fresh_rows(pg15, sql)
+    # The text-search objects' comments were keyed to oids that are ICU
+    # collations here, and `plpgsql`'s extension comment was listed twice.
+    sql = (
+        "select classoid::regclass::text, count(*) from pg_description"
+        " where classoid in ('pg_ts_dict'::regclass, 'pg_ts_config'::regclass,"
+        " 'pg_ts_template'::regclass, 'pg_extension'::regclass, 'pg_language'::regclass)"
+        " group by 1 order by 1"
+    )
+    assert _fresh_rows(pg, sql) == _fresh_rows(pg15, sql)
+    sql = (
+        "select obj_description('arabic_stem'::regdictionary),"
+        " obj_description('english'::regconfig)"
+    )
+    assert _fresh_rows(pg, sql) == _fresh_rows(pg15, sql)
+
+
 @pytest.mark.backlog("RP-1546")
+def test_the_icu_collations_follow_the_hosts_libc_imports(pg: Any, pg15: Any) -> None:
+    """`initdb` makes the ICU collations after the libc imports, so their
+    oids, and every later initdb object's, move with the host's locale
+    count (PostgreSQL 15.20, Ubuntu 24.04: `und-x-icu` 12344). This server
+    keeps the reference cluster's oids from 12713 up, so this passes only
+    on a host with that cluster's 372 locales (the macOS reference)."""
+    sql = (
+        "select 'und-x-icu'::regcollation::oid::int8, 'information_schema'::regnamespace::oid::int8"
+    )
+    assert _fresh_rows(pg, sql) == _fresh_rows(pg15, sql)
+
+
+@pytest.mark.backlog_fixed("RP-1546")
 def test_a_fresh_servers_collations_and_comments_are_the_recorded_ones(tmp_path: Any) -> None:
     """A fresh cluster's `reltuples` is each catalog's row count, whatever
     locales the operating system has: `initdb`'s closing VACUUM counted

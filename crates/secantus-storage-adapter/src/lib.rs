@@ -465,6 +465,10 @@ impl CmdStorage for StorageAdapter {
         self.inner.notify_oplog_waiters();
     }
 
+    fn wait_for_oplog_visibility(&self) {
+        self.inner.wait_for_oplog_visibility();
+    }
+
     fn oplog_tail_seq(&self) -> i64 {
         // The change-stream OPEN position (this trait method's only caller
         // is the open-seeding path): sync mode, the visible tail — the
@@ -1562,6 +1566,27 @@ impl CmdStorage for StorageAdapter {
         self.inner.set_pre_image_expire_after_seconds(secs);
     }
 
+    fn set_op_observer(
+        &self,
+        db: &str,
+        coll: &str,
+        report: secantus_commands::storage::OpObserverFn,
+    ) -> bool {
+        use secantus_commands::storage::ObservedOp as Reported;
+        use secantus_storage::ObservedOp;
+        self.inner.set_op_observer(
+            db,
+            coll,
+            Box::new(move |op| {
+                report(match op {
+                    ObservedOp::Put(doc) => Reported::Put(doc),
+                    ObservedOp::Delete(doc) => Reported::Delete(doc),
+                    ObservedOp::Drop => Reported::Drop,
+                })
+            }),
+        )
+    }
+
     fn set_oplog_min_retention_seconds(&self, secs: i64) -> Result<(), StorageError> {
         self.inner.set_oplog_min_retention_seconds(secs);
         Ok(())
@@ -1589,7 +1614,12 @@ impl CmdStorage for StorageAdapter {
             batch_time_ms: t.batch_time_ms,
             batch_docs: t.batch_docs,
             staged_doc_bytes: t.staged_doc_bytes,
+            user_multi_deletes: t.user_multi_deletes,
         }
+    }
+
+    fn batches_deletes(&self, db: &str, coll: &str) -> Result<bool, StorageError> {
+        self.inner.batches_deletes(db, coll).map_err(map_err)
     }
 
     fn set_batched_delete_targets(&self, t: secantus_commands::storage::BatchedDeleteTargets) {
@@ -1598,6 +1628,7 @@ impl CmdStorage for StorageAdapter {
                 batch_time_ms: t.batch_time_ms,
                 batch_docs: t.batch_docs,
                 staged_doc_bytes: t.staged_doc_bytes,
+                user_multi_deletes: t.user_multi_deletes,
             });
     }
 
@@ -1952,11 +1983,8 @@ impl CmdStorage for StorageAdapter {
         })
     }
 
-    fn index_catalog_spec(&self, db: &str, coll: &str, name: &str) -> Option<Document> {
-        match self.stored_as(db, coll)? {
-            Stored::Catalog => None,
-            Stored::Collection(coll) => self.inner.index_catalog_spec(db, &coll, name).ok()?,
-        }
+    fn catalog_entries(&self) -> Result<Vec<Document>, StorageError> {
+        self.inner.catalog_entries().map_err(map_err)
     }
 
     fn record_index_use(&self, db: &str, coll: &str, names: &[String]) {

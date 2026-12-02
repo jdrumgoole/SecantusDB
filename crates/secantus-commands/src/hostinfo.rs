@@ -67,6 +67,14 @@ fn meminfo_total_bytes(text: &str) -> Option<u64> {
     kb.checked_mul(1024)
 }
 
+/// `buildInfo`'s `macOS` block. Despite where it is reported, it describes
+/// the system the server runs on, not the one it was built on (measured on
+/// macOS mongod 8.2.11, built with the 14.5 SDK, on macOS 26.6.2).
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_build_info() -> Document {
+    platform::macos_build_info()
+}
+
 #[cfg(target_os = "macos")]
 mod platform {
     use super::*;
@@ -118,6 +126,21 @@ mod platform {
         Some(String::from_utf8_lossy(&b[..end]).into_owned())
     }
 
+    /// See [`super::macos_build_info`].
+    pub(super) fn macos_build_info() -> Document {
+        let mut out = Document::new();
+        for (field, name) in [
+            ("osProductVersion", "kern.osproductversion"),
+            ("osRelease", "kern.osrelease"),
+            ("version", "kern.version"),
+        ] {
+            if let Some(v) = sysctl_string(name) {
+                out.insert(field, v);
+            }
+        }
+        out
+    }
+
     pub(super) fn read() -> Host {
         let (nodename, machine) = uname();
         let bytes = sysctl_int("hw.memsize").and_then(|b| u64::try_from(b).ok());
@@ -137,6 +160,9 @@ mod platform {
         }
         if let Some(v) = sysctl_int("hw.pagesize") {
             extra.insert("pageSize", v as i32);
+        }
+        if let Some(v) = sysctl_string("kern.sched") {
+            extra.insert("scheduler", v);
         }
         Host {
             hostname: nodename,

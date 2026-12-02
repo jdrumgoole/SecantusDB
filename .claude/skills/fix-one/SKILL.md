@@ -150,10 +150,11 @@ and take a minute or two; still run both, as the branch moved.
   your worktree or lane:
 
   ```bash
-  g=/Users/jdrumgoole/GIT/SecantusDB/graphify-out/graph.json
-  graphify query "where is <behaviour> decided" --budget 1500 --graph $g
-  graphify explain "<symbol>" --graph $g
-  graphify path "<caller>" "<callee>" --graph $g
+  # the main checkout's graph, from any worktree, on any machine
+  g="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/graphify-out/graph.json"
+  graphify query "where is <behaviour> decided" --budget 1500 --graph "$g"
+  graphify explain "<symbol>" --graph "$g"
+  graphify path "<caller>" "<callee>" --graph "$g"
   ```
 
   Grep is better for a literal string: the item's error message, a
@@ -341,7 +342,8 @@ git push && gh pr create --base main --title "..." --body "... Fixes <ID> ..."
 
 - Watch the PR's own run with `scripts/wait_ci.sh <N>`, in the background
   (exit 0 green, 1 red, 2 timed out, 3 the PR conflicts with main: rebase
-  onto origin/main, push, and wait again). Do not write your own polling loop:
+  onto origin/main, push, and wait again; 5 GitHub could not be
+  read, which says nothing about the PR: run it again). Do not write your own polling loop:
   two hand-written ones wedged for half an hour each on 2026-10-31. Fix
   every red check and push again (`ci-check`).
 - Merge only after `gh pr checks <N>` is all green: `gh pr merge <N>

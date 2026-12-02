@@ -2380,23 +2380,62 @@ pub fn swaps_with_skip_and_limit(stage: &Bson, next: Option<&Bson>) -> bool {
 /// (`DocumentSource::extractLimitForPushdown`, mongod 8.2): the least
 /// `$limit`, each plus the `$skip`s before it, that only `$skip`s, other
 /// `$limit`s and stages passing each document on stand before (RM-399:
-/// `[$sort, $addFields, {$limit: 50}]` sorts as a top 50).
+/// `[$sort, $addFields, {$limit: 50}]` sorts as a top 50). A `$limit`
+/// behind an `$unwind` that keeps every document counts too, as mongod
+/// copies it ahead of the `$unwind` ([`limit_behind`], RM-903).
 pub fn limit_for_pushdown(after: &[Bson]) -> Option<usize> {
-    let count = |stage: &Bson, name: &str| {
-        stage
-            .as_document()
-            .and_then(|d| d.get(name))
-            .and_then(as_int_like)
-            .and_then(|n| usize::try_from(n).ok())
-    };
     let (mut skip, mut limit) = (0usize, None::<usize>);
     for (i, stage) in after.iter().enumerate() {
-        if let Some(k) = count(stage, "$skip") {
+        if let Some(k) = paging_count(stage, "$skip") {
             skip = skip.saturating_add(k);
-        } else if let Some(k) = count(stage, "$limit") {
+        } else if let Some(k) = paging_count(stage, "$limit") {
             let k = k.saturating_add(skip);
             limit = Some(limit.map_or(k, |l| l.min(k)));
+        } else if unwind_keeps_all(stage) {
+            // One the join before it absorbed never gets here: that join
+            // does not swap.
+            if let Some(k) = limit_behind(&after[i + 1..]) {
+                let k = k.saturating_add(skip);
+                limit = Some(limit.map_or(k, |l| l.min(k)));
+            }
+            break;
         } else if !swaps_with_skip_and_limit(stage, after.get(i + 1)) {
+            break;
+        }
+    }
+    limit
+}
+
+/// The amount of a `$skip` or `$limit` stage, whichever `name` is.
+fn paging_count(stage: &Bson, name: &str) -> Option<usize> {
+    stage
+        .as_document()
+        .and_then(|d| d.get(name))
+        .and_then(as_int_like)
+        .and_then(|n| usize::try_from(n).ok())
+}
+
+/// Whether `stage` is an `$unwind` with `preserveNullAndEmptyArrays`, which
+/// hands on at least one document for each it reads.
+pub fn unwind_keeps_all(stage: &Bson) -> bool {
+    stage
+        .as_document()
+        .and_then(|d| d.get_document("$unwind").ok())
+        .and_then(|u| u.get_bool("preserveNullAndEmptyArrays").ok())
+        .unwrap_or(false)
+}
+
+/// The `$limit` mongod copies ahead of an `$unwind` that keeps every
+/// document and has `after` behind it (`DocumentSourceUnwind`, measured
+/// 8.2.11 2026-12-01 by explain): the least of the `$limit`s right behind
+/// it, one copied there from behind another such `$unwind` included. A
+/// `$skip` or `$addFields` between the two keeps the `$limit` back.
+fn limit_behind(after: &[Bson]) -> Option<usize> {
+    let mut limit = None::<usize>;
+    for stage in after {
+        if let Some(k) = paging_count(stage, "$limit") {
+            limit = Some(limit.map_or(k, |l| l.min(k)));
+        } else if !unwind_keeps_all(stage) {
             break;
         }
     }
@@ -3130,7 +3169,10 @@ fn project_one(doc: &Document, spec: &Document, vars: &Vars) -> R<Document> {
 
     if has_inclusion {
         let mut result = Document::new();
-        if id_handling != Some(0) {
+        // A computed `_id` is appended with the other computed fields, in
+        // spec order, after the included ones (mongod 8.2.11; RM-1070).
+        let id_computed = computed.iter().any(|(k, _)| *k == "_id");
+        if id_handling != Some(0) && !id_computed {
             if let Some(id) = doc.get("_id") {
                 result.insert("_id".to_string(), id.clone());
             }
@@ -3364,6 +3406,46 @@ mod tests {
             ]),
             Some(3)
         );
+        // From behind an `$unwind` that keeps every document, or several,
+        // but only right behind it (RM-903).
+        let keeps =
+            |path: &str| doc! {"$unwind": {"path": path, "preserveNullAndEmptyArrays": true}};
+        let limit = |n: i32| doc! {"$limit": n};
+        for (after, want) in [
+            (vec![keeps("$a"), limit(50)], Some(50)),
+            (vec![keeps("$a"), keeps("$b"), limit(50)], Some(50)),
+            (
+                vec![keeps("$a"), limit(50), keeps("$b"), limit(20)],
+                Some(20),
+            ),
+            (vec![limit(20), keeps("$a"), limit(50)], Some(20)),
+            (
+                vec![doc! {"$skip": 7}, limit(80), keeps("$a"), limit(50)],
+                Some(57),
+            ),
+            (
+                vec![doc! {"$set": {"z": 1}}, keeps("$a"), limit(50)],
+                Some(50),
+            ),
+            (vec![keeps("$a"), doc! {"$skip": 7}, limit(50)], None),
+            (vec![keeps("$a"), doc! {"$set": {"z": 1}}, limit(50)], None),
+            (
+                vec![keeps("$a"), limit(50), doc! {"$set": {"z": 1}}, limit(20)],
+                Some(50),
+            ),
+            (vec![doc! {"$unwind": "$a"}, limit(50)], None),
+            (vec![keeps("$a"), doc! {"$unwind": "$a"}, limit(50)], None),
+            (
+                vec![
+                    doc! {"$lookup": {"from": "o", "localField": "a", "foreignField": "b", "as": "x"}},
+                    keeps("$x"),
+                    limit(5),
+                ],
+                None,
+            ),
+        ] {
+            assert_eq!(pushed(after.clone()), want, "{after:?}");
+        }
         // A stage that can change how many documents pass stops it.
         assert_eq!(
             pushed(vec![doc! {"$match": {"z": 1}}, doc! {"$limit": 5}]),
@@ -3734,6 +3816,20 @@ mod project_id_only_tests {
         apply_pipeline(docs, &[bson!({"$project": spec})], &Vars::new(), None)
             .unwrap()
             .remove(0)
+    }
+
+    /// A computed `_id` follows the included fields, in spec order (RM-1070).
+    #[test]
+    fn a_computed_id_follows_the_included_fields() {
+        let keys = |spec: Bson| project(spec).keys().cloned().collect::<Vec<_>>();
+        assert_eq!(
+            keys(Bson::Document(doc! {"_id": "$w", "v": 1})),
+            ["v", "_id"]
+        );
+        assert_eq!(
+            keys(Bson::Document(doc! {"b": "$w", "_id": "$w"})),
+            ["b", "_id"]
+        );
     }
 
     /// mongod 8.2.11 (2026-09-30).

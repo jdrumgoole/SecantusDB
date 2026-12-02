@@ -14,9 +14,11 @@ and takes another port when that is not the mongod it spawned.
 
 from __future__ import annotations
 
+import socket
 import subprocess
 import sys
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 
@@ -121,3 +123,29 @@ def test_four_lost_races_are_still_an_error(
     monkeypatch.setattr(mongod_reference, "_free_port", lambda: port)
     with pytest.raises(_LostPortRace):
         _start_mongod(extra_args=("--replSet", "backlog"))
+
+
+@pytest.mark.backlog_fixed("RM-834")
+def test_a_port_held_by_a_process_that_is_no_mongod_is_a_lost_race(tmp_path: Path) -> None:
+    """The other shape (CI run 46592731806, 2026-12-01: "mongod did not start
+    on an empty directory"): the port goes to something that answers no
+    `serverStatus` -- a raw listener here -- so no foreign pid is seen, and
+    mongod exits 48 because its listener cannot bind. That is a lost race,
+    tried again on another port, never "mongod refused the store"."""
+    assert MONGOD, "no mongod on PATH: the reference server is required"
+    with socket.socket() as holder:
+        holder.bind(("127.0.0.1", 0))
+        holder.listen()
+        port = holder.getsockname()[1]
+        proc = subprocess.Popen(
+            [MONGOD, "--dbpath", str(tmp_path), "--port", str(port), "--bind_ip", "127.0.0.1"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            with pytest.raises(_LostPortRace, match="exited 48"):
+                _wait_owned(proc, port, 60)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
