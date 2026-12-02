@@ -15716,6 +15716,36 @@ impl PgHandler {
         self.try_index_relations().unwrap_or_default()
     }
 
+    /// [`Self::index_relations`] of the one table `def`, in the same order,
+    /// read from its own definition, oid and stored index list, as
+    /// PostgreSQL's `RelationGetIndexList` reads one relation's: deriving
+    /// every table's to keep one made each statement that placed a new
+    /// table in the catalog model grow with the schema (RP-1765). A
+    /// partition's list holds copies of its ancestors' indexes, so it takes
+    /// the whole derivation.
+    fn index_relations_of(&self, def: &Arc<TableDef>) -> Vec<IndexRelation> {
+        if partition::parent_of(def).is_some() {
+            return self
+                .index_relations()
+                .into_iter()
+                .filter(|ix| ix.table.name == def.name)
+                .collect();
+        }
+        let Ok(stored) = self.storage.list_indexes_shared(self.db(), &def.name) else {
+            return Vec::new();
+        };
+        if !def.columns.iter().any(|c| c.pk)
+            && def.unique_constraints.is_empty()
+            && stored.iter().all(|ix| ix.get_str("name") == Ok("_id_"))
+        {
+            return Vec::new();
+        }
+        let table_oid = self.relation_oid(&def.name).filter(|o| *o > 0);
+        let mut out = Self::table_index_relations(def, table_oid, &stored);
+        out.sort_by_key(|ix| ix.oid);
+        out
+    }
+
     /// The index relations a plan may read: not one a failed `CREATE INDEX
     /// CONCURRENTLY` left, which `get_relation_info` passes over
     /// (`indisvalid` false, RP-1454).
