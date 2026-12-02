@@ -17,11 +17,12 @@ every item is the same: **reproduce it on Linux, locally, by repetition**,
 before reading code.
 
 WSL2 is not `ubuntu-latest`. It is a VM on Windows, with ext4 inside a
-`.vhdx` and different CPUs. So the two kinds of result count differently:
+`.vhdx` and different CPUs. **What closes an item** (decided, Joe
+2026-12-02): the fix verified here **and** a `workflow_dispatch`
+diagnostic run on CI's own runner passing (the `rp-1100-diag` pattern).
 - a **reproduction here** is evidence;
-- a **non-reproduction here** is weak evidence. Before an item is closed as
-  noise, confirm it on CI's own runner with a `workflow_dispatch` diagnostic
-  run (the `rp-1100-diag` pattern).
+- a **non-reproduction here** never closes an item. It only adds its
+  counts to the backlog entry.
 
 ## Phase 0 — provision the box (blocks everything)
 
@@ -40,17 +41,18 @@ there is no `mongod` (not needed on this side) and no `perf`, and OpenSSL is
    OpenSSL 3.0.13, and `tests/test_rust_pg_login_differential.py` refuses
    that by name (RP-013's 2026-11-25 scope decision). Build a PostgreSQL 15
    against a fixed OpenSSL the way CI does
-   (`.github/actions/pg15-current-openssl`, 3.5.9), under `.scratch/`.
-   Until that is done, the `pg-oracle` login suite is not covered on this
-   box. Say so in any gate report.
+   (`.github/actions/pg15-current-openssl`, 3.5.9), under `.scratch/`
+   (decided, Joe 2026-12-02: build it here). Until that is done, the
+   `pg-oracle` login suite is not covered on this box. Say so in any gate
+   report.
 4. **`perf`.** WSL kernels have no `linux-tools` package. Build `perf` from
    the WSL kernel's source tree, or use the distro's
    `linux-tools-generic` binary if it runs against this kernel. RP-007 and
    RP-1100 need it.
-5. **A budget row for this machine.** CLAUDE.md's table names the 12-core Mac
-   and the M1 only. Proposed here: two building agents with
-   `CARGO_BUILD_JOBS=4`, and `SECANTUS_LOAD_CEILING=12`. The limit is the
-   11 GB of memory (fat-LTO links), not the cores. **This is Joe's call.**
+5. **The budget for this machine** (decided, Joe 2026-12-02, now in
+   CLAUDE.md's table): two building agents with `CARGO_BUILD_JOBS=4`,
+   and `SECANTUS_LOAD_CEILING=12`. The limit is the 11 GB of memory
+   (fat-LTO links), not the cores.
 6. Run `gate_pg.sh --fast` once on clean `origin/main`, as the Linux
    baseline. Any failure there is itself a Linux finding: file it before
    starting Phase 1.
@@ -138,10 +140,13 @@ This phase is open-ended. Time-box it after Phases 1 to 3.
   `storage-engine` job passing with `tmp_path_retention_count = 1`. Search
   recent runs' logs (`gh run view --log`) for `cow-root` with a green
   result, and close it if one exists.
-- **RP-1546**: run `pg_import_system_collations` on this box's
-  PostgreSQL 15. That gives the Linux half of the "host's locales vs a
-  recorded set" question. Then the decision goes to Joe, faithful option
-  first (`initdb`'s: the host's).
+- **RP-1546** (decided, Joe 2026-12-02: **the host's locales, as
+  `initdb` imports them**, persisted in the catalog): first run
+  `pg_import_system_collations` on this box's PostgreSQL 15 and on a Mac,
+  to pin what each platform yields. Then build the import at store
+  creation, and rewrite the gap test, which names a recorded set, to
+  compare against the host's. This is a real feature, not a quick close:
+  it may move to Phase 1's batch.
 
 ## Not in this plan
 
@@ -161,9 +166,10 @@ This phase is open-ended. Time-box it after Phases 1 to 3.
   Linux counts ("not reproduced: 500 runs WSL2, 4 x 40 on CI").
 - Batch the phases: one branch and PR per phase, never one per item
   (CLAUDE.md). Changelog fragments, no version bumps.
-- **Decisions for Joe**, most faithful first:
-  1. the budget row for this machine;
-  2. building a fixed-OpenSSL PostgreSQL 15 here for the login suite;
-  3. RP-1546's locale source;
-  4. whether a WSL2 reproduction plus a CI confirmation is enough to close
-     a Linux-CI watch item.
+- **Decisions taken (Joe, 2026-12-02):**
+  1. budget: two building agents x `CARGO_BUILD_JOBS=4`,
+     `SECANTUS_LOAD_CEILING=12` (in CLAUDE.md);
+  2. build a fixed-OpenSSL PostgreSQL 15 here for the login suite;
+  3. RP-1546: the host's locales, as `initdb` imports them;
+  4. an item closes on a local fix plus a passing CI diagnostic run; a
+     local non-reproduction alone never closes one.
