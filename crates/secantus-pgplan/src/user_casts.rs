@@ -137,7 +137,9 @@ pub(crate) fn apply(cast: &UserCast, value: Bson) -> Result<Bson> {
                     && u.arg_types.len() == args.len()
                     && u.arg_types.iter().zip(&args).all(|(p, a)| same(p, a))
             }) {
-                return match correlated::call_user_function(&u, &[value])? {
+                let args = [value];
+                let spread = correlated::passes_its_array(&u, &args);
+                return match correlated::call_user_function(&u, &args, spread)? {
                     correlated::FnResult::Value(v) => Ok(v),
                     correlated::FnResult::Rows(..) => Ok(Bson::Null),
                 };

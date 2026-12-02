@@ -5681,20 +5681,6 @@ a bare expression. The gap tests are in
 
 ## Found while working RP-1243 (2026-11-30)
 
-- [ ] **A STRICT VARIADIC function is not called when a packed argument
-      is NULL.** `create function uvar(variadic text[]) ... strict as
-      'begin return cardinality($1); end'`, then `select uvar(null, 'x')`
-      is 2 in PostgreSQL 15.20 and `uvar(null::text)` is 1: the arguments
-      are packed into an array before `fmgr` tests it for NULL. Only
-      `uvar(variadic null::text[])` is NULL. Here all three are NULL, and
-      `... e left join s ... where uvar(s.b, 'x') = 2` loses rows.
-      `correlated::call_user_function` tests for NULL before it packs. It
-      cannot test after: a NULL argument alone does not say whether the
-      call wrote VARIADIC (`FuncCall.func_variadic`), which has to reach
-      it; it guesses that today by whether the value is an array.
-      Verify: tests/backlog/test_rp_nonnullable.py::test_strict_variadic_packs_before_the_null_test
-      Backlog-ID: RP-1427
-
 - [ ] **`malformed array literal` has no DETAIL.** `select
       'x'::text::int[]` in PostgreSQL 15.20 is 22P02 with `DETAIL:  Array
       value must start with "{" or dimension information.` (`array_in`

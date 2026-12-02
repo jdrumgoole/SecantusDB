@@ -19132,7 +19132,7 @@ fn srf_rows(
                 u.columns.iter().map(|(_, t)| t.clone()).collect(),
             )
         };
-        let mut rows = match correlated::call_user_function(&u, &a)? {
+        let mut rows = match correlated::call_user_function(&u, &a, call.func_variadic)? {
             correlated::FnResult::Rows(_, _, rows) => rows,
             correlated::FnResult::Value(v) => vec![vec![v]],
         };
@@ -51696,7 +51696,7 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
                 .collect::<Result<Vec<_>>>()?;
             let kind = correlated::call_args_kind(&f.args);
             let result = correlated::with_call_args_kind(kind, || {
-                correlated::call_user_function(&u, &args)
+                correlated::call_user_function(&u, &args, f.func_variadic)
             })?;
             return match result {
                 correlated::FnResult::Value(v) => Ok(v),

@@ -19,7 +19,7 @@
 
 use bson::Bson;
 
-use crate::correlated::{call_user_function, user_functions, FnResult, UserFn};
+use crate::correlated::{call_user_function, passes_its_array, user_functions, FnResult, UserFn};
 use crate::{Error, Result};
 
 /// One aggregate, as `CREATE AGGREGATE` declared it.
@@ -286,7 +286,7 @@ impl Callee {
 
     fn call(&self, args: &[Bson]) -> Result<Bson> {
         match self {
-            Callee::User(u) => match call_user_function(u, args)? {
+            Callee::User(u) => match call_user_function(u, args, passes_its_array(u, args))? {
                 FnResult::Value(v) => Ok(v),
                 FnResult::Rows(..) => Err(Error::Sqlstate(
                     "0A000",

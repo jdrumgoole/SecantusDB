@@ -3114,9 +3114,31 @@ pub fn evaluate_default(sql: &str, ty: &str) -> Result<Bson> {
     crate::cast_value(v, ty)
 }
 
+/// Whether a call that does not come from SQL (an aggregate's state
+/// function, a cast's function) passes a VARIADIC function its last
+/// parameter's array itself: as many arguments as parameters, the last an
+/// array.
+pub(crate) fn passes_its_array(u: &UserFn, args: &[Bson]) -> bool {
+    u.variadic
+        && !u.arg_types.is_empty()
+        && args.len() == u.arg_types.len()
+        && matches!(args.last(), Some(Bson::Array(_)))
+}
+
 /// Call a user function. With no hook installed (a Describe), or while only
 /// a TYPE is wanted, nothing runs and the answer is NULL.
-pub(crate) fn call_user_function(u: &UserFn, args: &[Bson]) -> Result<FnResult> {
+///
+/// `func_variadic` is the call's `VARIADIC` (`FuncCall.func_variadic`): the
+/// last argument is the array itself. Without it a VARIADIC function's
+/// trailing arguments are packed into an array, as the parser does
+/// (`ParseFuncOrColumn` builds an `ArrayExpr`), BEFORE a STRICT function's
+/// NULL test: `uvar(null, 'x')` runs, with `{NULL,x}`, and only
+/// `uvar(variadic null::text[])` is NULL (PostgreSQL 15.20, RP-1427).
+pub(crate) fn call_user_function(
+    u: &UserFn,
+    args: &[Bson],
+    func_variadic: bool,
+) -> Result<FnResult> {
     if SUPPRESSED.with(|s| s.get()) || NO_CALLS.with(|s| s.get()) {
         return Ok(FnResult::Value(Bson::Null));
     }
@@ -3136,6 +3158,20 @@ pub(crate) fn call_user_function(u: &UserFn, args: &[Bson]) -> Result<FnResult> 
     } else {
         args
     };
+    // A VARIADIC call packs its trailing arguments into the last parameter's
+    // array, unless it passed that array itself (`VARIADIC ARRAY[...]`).
+    let packed;
+    let args = if u.variadic && !u.arg_types.is_empty() && !func_variadic {
+        let fixed = u.arg_types.len() - 1;
+        let mut out = args[..fixed.min(args.len())].to_vec();
+        out.push(Bson::Array(args[fixed.min(args.len())..].to_vec()));
+        packed = out;
+        &packed[..]
+    } else {
+        args
+    };
+    // A STRICT function is not called when an argument is NULL; the packed
+    // array is not NULL, whatever its elements are.
     if u.strict && args.contains(&Bson::Null) {
         return Ok(if u.returns_set {
             FnResult::Rows(Vec::new(), Vec::new(), Vec::new())
@@ -3143,23 +3179,6 @@ pub(crate) fn call_user_function(u: &UserFn, args: &[Bson]) -> Result<FnResult> 
             FnResult::Value(Bson::Null)
         });
     }
-    // A VARIADIC call packs its trailing arguments into the last parameter's
-    // array, unless it passed that array itself (`VARIADIC ARRAY[...]`).
-    let packed;
-    let args = if u.variadic && !u.arg_types.is_empty() {
-        let fixed = u.arg_types.len() - 1;
-        let explicit = args.len() == u.arg_types.len() && matches!(args[fixed], Bson::Array(_));
-        if explicit {
-            args
-        } else {
-            let mut out = args[..fixed.min(args.len())].to_vec();
-            out.push(Bson::Array(args[fixed.min(args.len())..].to_vec()));
-            packed = out;
-            &packed[..]
-        }
-    } else {
-        args
-    };
     match FUNCTION_HOOK.with(|r| r.get()) {
         // SAFETY: set only inside `with_function_hook`, whose borrow is live.
         Some(hook) => unsafe { (*hook)(u, args) },
@@ -3174,6 +3193,50 @@ pub(crate) fn call_user_function(u: &UserFn, args: &[Bson]) -> Result<FnResult> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `uvar(variadic text[]) strict`, called through a hook that answers
+    /// the length of the array it was handed.
+    fn uvar(args: &[Bson], func_variadic: bool) -> Bson {
+        let u = UserFn {
+            name: "uvar".into(),
+            volatile: true,
+            schema: "public".into(),
+            arg_types: vec!["text[]".into()],
+            return_type: "int4".into(),
+            returns_set: false,
+            columns: Vec::new(),
+            variadic: true,
+            key: String::new(),
+            strict: true,
+            defaults: vec![None],
+            cost: 100.0,
+        };
+        let hook = |_: &UserFn, a: &[Bson]| -> Result<FnResult> {
+            Ok(FnResult::Value(match a {
+                [Bson::Array(v)] => Bson::Int32(v.len() as i32),
+                _ => Bson::String(format!("{a:?}")),
+            }))
+        };
+        match with_function_hook(&hook, || call_user_function(&u, args, func_variadic)) {
+            Ok(FnResult::Value(v)) => v,
+            _ => panic!("a value"),
+        }
+    }
+
+    // A STRICT VARIADIC function's trailing arguments are packed before the
+    // NULL test, so a NULL among them reaches the body; only an explicit
+    // `VARIADIC NULL` is NULL. PostgreSQL 15.20: 2, 1, NULL (RP-1427).
+    #[test]
+    fn a_strict_variadic_call_packs_before_its_null_test() {
+        let s = |v: &str| Bson::String(v.into());
+        assert_eq!(uvar(&[Bson::Null, s("x")], false), Bson::Int32(2));
+        assert_eq!(uvar(&[Bson::Null], false), Bson::Int32(1));
+        assert_eq!(uvar(&[Bson::Null], true), Bson::Null);
+        assert_eq!(
+            uvar(&[Bson::Array(vec![s("a"), Bson::Null])], true),
+            Bson::Int32(2)
+        );
+    }
 
     // A correlated `array(select t.f ...)` over an `integer[]` column is
     // `integer[]` on 15.19, not `integer[][]` (RP-729).
