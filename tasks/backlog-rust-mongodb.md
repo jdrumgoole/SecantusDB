@@ -896,12 +896,6 @@ These are explicit non-goals. Don't add them without a reason.
       Found 2026-12-01 working RM-912.
       Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_a_match_goes_ahead_of_a_sort_and_an_unwind_behind_any_stage
       Backlog-ID: RM-1073
-- [ ] **`explain` lists the `$unwind` a `$graphLookup` absorbed.** mongod
-      8.2.11 lists `[{$graphLookup: {..., as: "z"}}, {$unwind: "$z"}]` as
-      one `$graphLookup`, as it does a `$lookup`; this server folds only
-      the `$lookup` (`explain/shape.rs`). Found 2026-12-01 working RM-912.
-      Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_a_graph_lookup_absorbs_the_unwind_of_its_as
-      Backlog-ID: RM-1074
 - [ ] **`explain` joins `$match`es side by side in two places mongod 8.2.11
       does otherwise.** Behind an `$addFields`, `[{$match: a}, {$match: b},
       {$redact: "$$KEEP"}, {$match: a}, {$match: b}]` lists one `$match` of
