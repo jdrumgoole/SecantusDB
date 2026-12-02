@@ -5419,6 +5419,13 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       own plan (`tasks/plan-rp1075-catalog-relations.md`) over several PRs.
       The item stays open until every catalog table and catalog index has a
       file, and no batch takes it before the plan exists.
+      **Plan reviewed (Joe, 2026-12-02)**, section 3 of the plan: direct
+      catalog writes built faithfully as its last phase (the item stays
+      open until then); no release of either Rust server from phase 1 to
+      the last phase; generated `_id`s for `pg_depend`/`pg_shdepend`;
+      `--database` names persisted through `createdb`; bootstrap rows
+      written untimestamped plus a checkpoint; catalog TOAST in scope.
+      Work it phase by phase from the plan, not as one `/fix-one` item.
       Question was (2026-11-26) which file, if any; measured on this server: all 64
       `pg_catalog` tables (11 of them shared, which PostgreSQL keeps under
       `global/`) and all 122 catalog indexes answer NULL; the 75 catalog
