@@ -3675,14 +3675,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       Verify: tests/backlog/test_rm_found_rm920.py::test_to_string_is_listed_as_a_convert
       Backlog-ID: RM-1071
 
-- [ ] **`explain` plans a `textScore` read with no `$text`.** mongod
-      8.2.11 refuses `[{$limit: 2}, {$project: {k: {$meta: "textScore"}}}]`
-      with 40218 (query requires text score metadata, but it is not
-      available); this server's `explain` answers a plan. Measured
-      2026-12-01 working RM-920.
-      Verify: tests/backlog/test_rm_found_rm920.py::test_explain_refuses_text_score_without_text
-      Backlog-ID: RM-1072
-
 ## Found working RM-1048, oplog scans (2026-12-01)
 
 - [ ] **A LIMIT under a SUBPLAN is worked once too often.** `explain` of a
