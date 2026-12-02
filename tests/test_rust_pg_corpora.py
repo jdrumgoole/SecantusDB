@@ -36,6 +36,7 @@ and names this file.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -185,6 +186,12 @@ def connection(tmp_path: Path) -> Iterator[psycopg.Connection]:
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        # The records are the reference clusters' answers, whose `initdb`
+        # oids from 12341 up (the collations it imported from its host, and
+        # every object made after them) are those hosts'. The store is
+        # numbered as theirs were, so the records hold on any host
+        # (RP-1546).
+        env={**os.environ, "SECANTUS_PG_REFERENCE_INITDB": "1"},
     )
     watch_server(proc, str(tmp_path / "home"))
     try:

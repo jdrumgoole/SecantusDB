@@ -22,6 +22,7 @@ from typing import Any
 
 import pytest
 
+from tests.backlog.initdb_oids import InitdbOid, resolve, resolve_sql
 from tests.backlog.test_rp_batch26 import _dsn, _marked
 from tests.backlog.test_rp_batch34 import run_scenario
 
@@ -34,13 +35,14 @@ SCENARIOS: dict[str, tuple[str, bool, list[str]]] = {
             "begin",
             "alter text search configuration danish drop mapping for asciiword",
             "select to_tsvector('danish', 'hestene')::text",
-            "select count(*) from pg_ts_config_map where mapcfg = 13632",
+            "select count(*) from pg_ts_config_map where mapcfg = 'danish'::regconfig",
             "comment on text search configuration danish is 'd'",
-            "select obj_description(13632, 'pg_ts_config')",
-            "select cfgname, cfgowner::regrole::text from pg_ts_config where oid = 13632",
+            "select obj_description('danish'::regconfig, 'pg_ts_config')",
+            "select cfgname, cfgowner::regrole::text from pg_ts_config"
+            " where oid = 'danish'::regconfig",
             "rollback",
             "select to_tsvector('danish', 'hestene')::text",
-            "select count(*) from pg_ts_config_map where mapcfg = 13632",
+            "select count(*) from pg_ts_config_map where mapcfg = 'danish'::regconfig",
         ],
     ),
     "a built-in configuration dropped": (
@@ -50,7 +52,7 @@ SCENARIOS: dict[str, tuple[str, bool, list[str]]] = {
             "begin",
             "drop text search configuration danish",
             "select count(*) from pg_ts_config where cfgname = 'danish'",
-            "select count(*) from pg_ts_config_map where mapcfg = 13632",
+            "select count(*) from pg_ts_config_map where mapcfg = {initdb:13632}",
             "select to_tsvector('danish', 'x')",
             "rollback",
             "select 'danish'::regconfig::oid",
@@ -86,7 +88,7 @@ EXPECTED: dict[str, Any] = {
         [("0",)],
         ("ERR", "42704", 'text search configuration "danish" does not exist', None),
         "ROLLBACK",
-        [("13632",)],
+        [(InitdbOid(13632),)],
     ],
     "a built-in configuration is the bootstrap superuser's": [
         "CREATE ROLE",
@@ -136,8 +138,9 @@ EXPECTED: dict[str, Any] = {
     ],
 )
 def test_scenario(name: str, rust_pg: Any) -> None:
-    got = run_scenario(_dsn(rust_pg) + " dbname=postgres", SCENARIOS[name][2])
-    assert got == EXPECTED[name]
+    dsn = _dsn(rust_pg) + " dbname=postgres"
+    got = run_scenario(dsn, resolve_sql(SCENARIOS[name][2], dsn))
+    assert got == resolve(EXPECTED[name], dsn)
 
 
 if __name__ == "__main__":

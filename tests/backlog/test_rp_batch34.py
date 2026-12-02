@@ -30,6 +30,7 @@ from typing import Any
 import psycopg
 import pytest
 
+from tests.backlog.initdb_oids import InitdbOid, resolve
 from tests.backlog.test_rp_batch26 import _dsn, _marked
 
 
@@ -444,7 +445,7 @@ EXPECTED: dict[str, Any] = {
         "ALTER TEXT SEARCH CONFIGURATION",
         [("rp34_danish",)],
         "ALTER TEXT SEARCH CONFIGURATION",
-        [("13632",)],
+        [(InitdbOid(13632),)],
     ],
     "a column default's call prints its literals' types": [
         "CREATE TABLE",
@@ -535,8 +536,9 @@ EXPECTED: dict[str, Any] = {
     ],
 )
 def test_scenario(name: str, rust_pg: Any) -> None:
-    got = run_scenario(_dsn(rust_pg) + " dbname=postgres", SCENARIOS[name][2])
-    assert got == EXPECTED[name]
+    dsn = _dsn(rust_pg) + " dbname=postgres"
+    got = run_scenario(dsn, SCENARIOS[name][2])
+    assert got == resolve(EXPECTED[name], dsn)
 
 
 if __name__ == "__main__":

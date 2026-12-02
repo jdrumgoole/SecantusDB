@@ -30,6 +30,7 @@ from typing import Any
 
 import pytest
 
+from tests.backlog.initdb_oids import InitdbOid, resolve
 from tests.backlog.test_rp_batch26 import _dsn, _marked
 from tests.backlog.test_rp_batch34 import run_scenario
 
@@ -982,7 +983,7 @@ EXPECTED: dict[str, Any] = {
         [("['pgsql']", "['index']", "None")],
         [
             ("rp51_d", "3727", "stopwords = 'french'"),
-            ("rp51_sn", "13622", "language = 'english', stopwords = 'english'"),
+            ("rp51_sn", InitdbOid(13622), "language = 'english', stopwords = 'english'"),
             ("rp51_sy", "3730", "synonyms = 'synonym_sample'"),
         ],
         "ROLLBACK",
@@ -1710,8 +1711,9 @@ EXPECTED: dict[str, Any] = {
     ],
 )
 def test_scenario(name: str, rust_pg: Any) -> None:
-    got = run_scenario(_dsn(rust_pg) + " dbname=postgres", SCENARIOS[name][2])
-    assert got == EXPECTED[name]
+    dsn = _dsn(rust_pg) + " dbname=postgres"
+    got = run_scenario(dsn, SCENARIOS[name][2])
+    assert got == resolve(EXPECTED[name], dsn)
 
 
 if __name__ == "__main__":

@@ -4411,16 +4411,90 @@ def test_each_icu_collation_carries_its_own_comment(pg: Any, pg15: Any) -> None:
     assert _fresh_rows(pg, sql) == _fresh_rows(pg15, sql)
 
 
-@pytest.mark.backlog("RP-1546")
+@pytest.mark.backlog_fixed("RP-1546")
 def test_the_icu_collations_follow_the_hosts_libc_imports(pg: Any, pg15: Any) -> None:
     """`initdb` makes the ICU collations after the libc imports, so their
     oids, and every later initdb object's, move with the host's locale
-    count (PostgreSQL 15.20, Ubuntu 24.04: `und-x-icu` 12344). This server
-    keeps the reference cluster's oids from 12713 up, so this passes only
-    on a host with that cluster's 372 locales (the macOS reference)."""
+    count (PostgreSQL 15.20, Ubuntu 24.04: `und-x-icu` 12344, and
+    `information_schema` 13255, after ICU 74's 852 collations). The
+    reference runs on the same host, so both made the same ones."""
     sql = (
         "select 'und-x-icu'::regcollation::oid::int8, 'information_schema'::regnamespace::oid::int8"
     )
+    assert _fresh_rows(pg, sql) == _fresh_rows(pg15, sql)
+
+
+@pytest.mark.backlog("RP-1546")
+def test_the_host_dependent_catalogs_pages_and_statistics(pg: Any, pg15: Any) -> None:
+    """`pg_collation` and `pg_description` hold what `initdb` imported from
+    its host, so their heaps, indexes and `initdb`'s ANALYZE of them are the
+    host's: PostgreSQL 15.20 on Ubuntu 24.04 (859 collations, 2026-12-02)
+    has `pg_collation` in 15 pages, its indexes in 7 and 5, and every
+    `collname` distinct. This server's page models and statistics of them
+    are the reference cluster's (1283 collations: 23, 11 and 6 pages, and
+    `collname` n_distinct -0.9197194)."""
+    sql = (
+        "select relname::text, relpages from pg_class where oid in ('pg_collation'::regclass,"
+        " 'pg_collation_oid_index'::regclass, 'pg_collation_name_enc_nsp_index'::regclass)"
+        " order by 1"
+    )
+    assert _fresh_rows(pg, sql) == _fresh_rows(pg15, sql)
+    sql = (
+        "select attname::text, n_distinct from pg_stats"
+        " where tablename = 'pg_collation' and attname = 'collname'"
+    )
+    assert _fresh_rows(pg, sql) == _fresh_rows(pg15, sql)
+
+
+#: What `initdb` numbers after `ucs_basic`, read on a fresh server and on
+#: the reference, which runs on the same host (RP-1546).
+_INITDB_OBJECTS = [
+    # The ICU collations: how many, where, and a sample with versions.
+    "select count(*), min(oid)::int8, max(oid)::int8 from pg_collation"
+    " where collprovider = 'i' and oid < 16384",
+    "select oid::int8, collname::text, colliculocale, collversion from pg_collation"
+    " where collname in ('und-x-icu', 'af-x-icu', 'de-DE-x-icu', 'en-US-u-va-posix-x-icu',"
+    " 'sr-Latn-x-icu', 'zu-ZA-x-icu') order by oid",
+    "select collname::text, obj_description(oid, 'pg_collation') from pg_collation"
+    " where collname in ('und-x-icu', 'af-x-icu', 'de-DE-x-icu', 'zu-ZA-x-icu') order by 1",
+    # The snowball dictionaries' template, its functions and dictionaries.
+    "select oid::int8, tmplname::text, tmplinit::oid::int8, tmpllexize::oid::int8"
+    " from pg_ts_template order by oid",
+    "select oid::int8, dictname::text, dicttemplate::int8 from pg_ts_dict order by oid",
+    "select oid::int8, cfgname::text from pg_ts_config order by oid",
+    "select mapcfg::int8, count(*), min(mapdict)::int8, max(mapdict)::int8"
+    " from pg_ts_config_map group by 1 order by 1",
+    # information_schema: its namespace, domains, functions, relations and
+    # their TOAST tables (named for their tables' oids).
+    "select 'information_schema'::regnamespace::oid::int8",
+    "select typname::text, oid::int8, typarray::int8, typbasetype::int8 from pg_type"
+    " where typnamespace = 'information_schema'::regnamespace order by oid",
+    "select oid::int8, proname::text from pg_proc"
+    " where pronamespace = 'information_schema'::regnamespace order by oid",
+    "select relname::text, oid::int8, reltype::int8, reltoastrelid::int8 from pg_class"
+    " where relnamespace = 'information_schema'::regnamespace order by oid",
+    "select relname::text, oid::int8 from pg_class"
+    " where relnamespace = 'pg_toast'::regnamespace and oid < 16384 order by oid",
+    "select attname::text, atttypid::int8 from pg_attribute"
+    " where attrelid = 'information_schema.tables'::regclass and attnum > 0 order by attnum",
+    # plpgsql: its extension, language and handler functions.
+    "select oid::int8 from pg_extension where extname = 'plpgsql'",
+    "select oid::int8, lanplcallfoid::int8, laninline::int8, lanvalidator::int8"
+    " from pg_language where lanname = 'plpgsql'",
+    "select oid::int8, proname::text, prolang::int8 from pg_proc"
+    " where proname like 'plpgsql%' order by oid",
+]
+
+
+@pytest.mark.backlog_fixed("RP-1546")
+@pytest.mark.parametrize("sql", _INITDB_OBJECTS)
+def test_every_later_initdb_object_follows_the_hosts_collations(
+    sql: str, pg: Any, pg15: Any
+) -> None:
+    """Every object `initdb` makes after the collations takes its oid after
+    them (PostgreSQL 15.20, Ubuntu 24.04, 2026-12-02: 3 libc imports and
+    ICU 74's 852 collations put `snowball` at 13198, `information_schema`
+    at 13255 and `plpgsql` at 13611)."""
     assert _fresh_rows(pg, sql) == _fresh_rows(pg15, sql)
 
 

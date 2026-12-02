@@ -21,6 +21,7 @@ from typing import Any
 
 import pytest
 
+from tests.backlog.initdb_oids import InitdbOid, resolve
 from tests.backlog.test_rp_batch26 import _dsn, _marked
 from tests.backlog.test_rp_batch34 import run_scenario
 
@@ -289,7 +290,7 @@ EXPECTED: dict[str, Any] = {
         ],
         [("operator +(integer,integer)",)],
     ],
-    "plpgsql's extension oid": [[("14031", "plpgsql")]],
+    "plpgsql's extension oid": [[(InitdbOid(14031), "plpgsql")]],
     "the visibility functions of an oid that names nothing": [
         [("None", "None", "None", "None", "None", "None", "None", "None")],
         [("None", "None", "None", "None", "None")],
@@ -306,8 +307,9 @@ EXPECTED: dict[str, Any] = {
     ],
 )
 def test_scenario(name: str, rust_pg: Any) -> None:
-    got = run_scenario(_dsn(rust_pg) + " dbname=postgres", SCENARIOS[name][2])
-    assert got == EXPECTED[name]
+    dsn = _dsn(rust_pg) + " dbname=postgres"
+    got = run_scenario(dsn, SCENARIOS[name][2])
+    assert got == resolve(EXPECTED[name], dsn)
 
 
 if __name__ == "__main__":

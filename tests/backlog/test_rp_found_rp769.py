@@ -15,6 +15,7 @@ from collections.abc import Iterator
 import psycopg
 import pytest
 
+from tests.backlog.initdb_oids import InitdbOid, resolve
 from tests.backlog.test_rp_batch26 import _dsn
 
 _SETUP = [
@@ -135,31 +136,39 @@ def test_a_column_takes_its_domains_collate_clause(dsn: str) -> None:
                 "drop domain e782c cascade",
             ]
         ]
-    assert got == [
-        "DROP TABLE",
-        "DROP DOMAIN",
-        "DROP DOMAIN",
-        "CREATE DOMAIN",
-        "CREATE DOMAIN",
-        "CREATE DOMAIN",
-        "CREATE TABLE",
-        "INSERT 0 2",
-        [("c", 950), ("d", 950), ("u", 12713), ("o", 12713)],
-        [('"C"', '"C"', '"und-x-icu"', '"und-x-icu"')],
-        [("B,a", "B,a", "a,B", "a,B")],
-        "ALTER TABLE",
-        "ALTER TABLE",
-        "ALTER TABLE",
-        "UPDATE 2",
-        [("a", 12713), ("z", 950), ("zu", 12713)],
-        [("a",), ("B",)],
-        [("B",), ("a",)],
-        [("a",), ("B",)],
-        "42804 collations are not supported by type integer",
-        '42704 collation "nope" for encoding "UTF8" does not exist',
-        "DROP TABLE",
-        "DROP DOMAIN",
-    ]
+    assert got == resolve(
+        [
+            "DROP TABLE",
+            "DROP DOMAIN",
+            "DROP DOMAIN",
+            "CREATE DOMAIN",
+            "CREATE DOMAIN",
+            "CREATE DOMAIN",
+            "CREATE TABLE",
+            "INSERT 0 2",
+            [
+                ("c", 950),
+                ("d", 950),
+                ("u", InitdbOid(12713, text=False)),
+                ("o", InitdbOid(12713, text=False)),
+            ],
+            [('"C"', '"C"', '"und-x-icu"', '"und-x-icu"')],
+            [("B,a", "B,a", "a,B", "a,B")],
+            "ALTER TABLE",
+            "ALTER TABLE",
+            "ALTER TABLE",
+            "UPDATE 2",
+            [("a", InitdbOid(12713, text=False)), ("z", 950), ("zu", InitdbOid(12713, text=False))],
+            [("a",), ("B",)],
+            [("B",), ("a",)],
+            [("a",), ("B",)],
+            "42804 collations are not supported by type integer",
+            '42704 collation "nope" for encoding "UTF8" does not exist',
+            "DROP TABLE",
+            "DROP DOMAIN",
+        ],
+        dsn,
+    )
 
 
 # `information_schema.columns` joins `pg_collation` on `attcollation`, and

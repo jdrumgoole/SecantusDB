@@ -26,6 +26,8 @@ from typing import Any
 import psycopg
 import pytest
 
+from tests.backlog.initdb_oids import InitdbOid, resolve
+
 HERE = pathlib.Path(__file__).parent
 
 # (item, open?, statements). `open` scenarios are gap tests: they fail while
@@ -1069,7 +1071,9 @@ EXPECTED: dict[str, Any] = {
         "DROP FUNCTION",
         "DROP SCHEMA",
     ],
-    "the plpgsql language's oid": [[("14035", "14032", "14033", "14034")]],
+    "the plpgsql language's oid": [
+        [(InitdbOid(14035), InitdbOid(14032), InitdbOid(14033), InitdbOid(14034))]
+    ],
     "a function's user-typed arguments": [
         "CREATE TYPE",
         "CREATE FUNCTION",
@@ -1106,7 +1110,7 @@ EXPECTED: dict[str, Any] = {
         "DROP TABLE",
     ],
     "has_function_privilege by oid": [[("True", "True", "True", "True")]],
-    "information_schema's namespace": [[("13679",)], [("11",)]],
+    "information_schema's namespace": [[(InitdbOid(13679),)], [("11",)]],
     "a view inside a FROM subquery": [[("5",)], [("0",)]],
     "copy char array": [("{i,o}", "i"), ("{v}", "v")],
     "a long generate_series": [[("10000002",)]],
@@ -1340,8 +1344,9 @@ def _marked(item: str, is_open: bool) -> Any:
     ],
 )
 def test_scenario(name: str, rust_pg: Any) -> None:
-    got = run_scenario(_dsn(rust_pg) + " dbname=postgres", SCENARIOS[name][2])
-    assert got == EXPECTED[name]
+    dsn = _dsn(rust_pg) + " dbname=postgres"
+    got = run_scenario(dsn, SCENARIOS[name][2])
+    assert got == resolve(EXPECTED[name], dsn)
 
 
 @pytest.mark.backlog_fixed("RP-092")

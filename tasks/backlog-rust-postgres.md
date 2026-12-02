@@ -126,7 +126,19 @@ one beside it.
   imports the host's locales as `initdb` does
   (`pg_import_system_collations`), once, and orders them through the
   host's `strxfrm_l`. (It superseded an earlier decision that only `C` /
-  `POSIX` exist here.) What still diverges is RP-1546.
+  `POSIX` exist here.) The ICU collations are the host ICU's, read when
+  the store is created (the recorded reference list where the host has
+  no ICU library), and every later `initdb` oid follows them; ordering
+  stays ICU4X's (Joe, 2026-12-02). What still diverges is RP-1546.
+- **Scope decision — a store keeps the numbering it was made with**
+  (2026-12-02, RP-1546): a store an older server made (no
+  `__secantus_pg__.initdb_layout` record) is numbered as the reference
+  cluster was, since its objects may already refer to those oids, and
+  `SECANTUS_PG_REFERENCE_INITDB=1` makes a new store numbered so; the
+  corpora's recorded answers (`tests/test_rust_pg_corpora.py`) were
+  measured on the reference clusters and run so. One process serves
+  stores of one numbering: a second store numbered otherwise is refused
+  when it opens.
 - **Scope decision — the comparison functions whose magnitude is the
   platform's answer the SIGN only** (Joe, 2026-10-16): `bttextcmp`,
   `bpcharcmp` and `jsonb_cmp` compare under the database collation through
@@ -2174,29 +2186,28 @@ a regression test.
       while working RP-1323.
       Verify: tests/backlog/test_rp_catalog_reads.py::test_a_negative_terminate_timeout_is_refused
       Backlog-ID: RP-1537
-- [ ] **The ICU collations, and every later `initdb` object, keep the
-      reference cluster's oids whatever the host's locales.** A fresh
-      server now imports the host's libc locales as `initdb` does
-      (`pg_import_system_collations`, persisted in the store when it is
-      created, never re-read), at oids 12341 up after `ucs_basic` 12340,
-      with glibc's `collversion`. But `initdb` makes the ICU collations
-      after those imports, and `information_schema`, the snowball
-      dictionaries and `plpgsql` after the ICU ones, so on PostgreSQL
-      every oid from 12341 up moves with the host's locale count:
-      PostgreSQL 15.20 on Ubuntu 24.04 (4 locales, 2026-12-02) has
-      `und-x-icu` 12344 and `information_schema` 13255; this server keeps
-      the macOS reference's 12713 and 13679 everywhere, and places
-      imports past the reference's 372 slots at 15000 up. Every recorded
-      file keyed by those oids (`pg_icu_collations.tsv`, the catalog rows,
-      heaps, indexes and statistics) would be renumbered per host, the
-      heap model of `pg_collation` and `pg_description` rebuilt from the
-      rows actually made (their `relpages` and ctids stay the
-      reference's; `reltuples` is now counted), and the ICU list read
-      from the ICU the server links rather than the reference's 907.
-      libc collations order through `strxfrm_l` now; a user's `CREATE
-      COLLATION ... (provider = libc)` still orders through ICU
-      (`libc_to_icu`).
-      Verify: tests/backlog/test_rp_catalog_reads.py::test_the_icu_collations_follow_the_hosts_libc_imports
+- [ ] **`pg_collation`'s and `pg_description`'s pages and statistics are
+      the reference cluster's, whatever the host's locales.** A store is
+      now numbered as `initdb` numbers a cluster on its host (the libc
+      imports, then the ICU collations of the host's ICU, read through
+      `dlopen` when the store is created, then everything after them:
+      `secantus_pgplan::initdb`), and the rows and `reltuples` of both
+      catalogs and their indexes are the host's. But the heap and B-tree
+      page models of those catalogs, and `initdb`'s `pg_statistic` rows
+      and `pg_stat` counters for them, are still the reference's (1283
+      collations): PostgreSQL 15.20 on Ubuntu 24.04 (859 collations,
+      2026-12-02) has `pg_collation` in 15 pages and its indexes in 7 and
+      5, where this server reports 23, 11 and 6, and `collname`'s
+      `n_distinct` is -1 there, -0.9197194 here. A recorded oid in those
+      models whose collation this host did not make keeps its place in
+      the model's order (`initdb::key`). The fix builds the two heaps
+      and their indexes from the rows made, as `initdb`'s inserts and
+      its closing VACUUM FREEZE and ANALYZE leave them. Also not
+      measured: a host ICU locale ICU4X cannot build is refused by name
+      (0A000) when used; `kok-IN-x-icu` (ICU 74 here, not in the
+      reference) is collated as ICU4X collates `kok-IN`, unmeasured
+      against ICU.
+      Verify: tests/backlog/test_rp_catalog_reads.py::test_the_host_dependent_catalogs_pages_and_statistics
       Backlog-ID: RP-1546
 - [ ] **A database-wide ANALYZE measures only some catalog columns.** Since
       RP-311 each database holds `initdb`'s `pg_statistic` rows for the
