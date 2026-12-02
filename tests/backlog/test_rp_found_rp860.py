@@ -12,6 +12,7 @@ PostgreSQL 15.19 cluster with `_SETUP`, which each script runs after.
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Iterator
 
 import psycopg
@@ -1031,7 +1032,7 @@ _INDIRECT = {
 }
 
 
-@pytest.mark.backlog("RP-1459")
+@pytest.mark.backlog_fixed("RP-1459")
 def test_an_indirect_write_locks_the_table_it_writes(dsn: str) -> None:
     """A CREATE INDEX waits for a transaction that has written its table,
     however the write reached it: 55P03 under `lock_timeout` each time, on
@@ -1097,6 +1098,203 @@ def test_an_indirect_write_locks_the_table_it_writes(dsn: str) -> None:
             c.execute("set lock_timeout = 0")
         c.execute("drop schema z1232 cascade")
     assert got == dict.fromkeys(_INDIRECT, "55P03")
+
+
+def _write_after_an_index(dsn: str, isolation: str | None, write: str) -> object:
+    """`write`, in a transaction that took its snapshot first (`select 1`)
+    under `isolation` (None: autocommit), waits for another transaction's
+    `create unique index on d ((a + 0))`; once that commits, a second row
+    of the same key is refused only if the waiting write's row was keyed.
+    The answer to that second insert: its SQLSTATE, or its status."""
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("drop schema if exists zw1459 cascade")
+        for q in (
+            "create schema zw1459",
+            "create table zw1459.d (a int)",
+            "create function zw1459.f(x int) returns void language plpgsql"
+            " as $$ begin insert into zw1459.d values (x); end $$",
+        ):
+            c.execute(q)
+        writer = psycopg.connect(dsn, autocommit=isolation is None)
+        ddl = psycopg.connect(dsn)
+        try:
+            pid = writer.execute("select pg_backend_pid()").fetchone()[0]
+            if isolation is not None:
+                writer.rollback()
+                writer.execute(f"set transaction isolation level {isolation}")
+                writer.execute("select 1")
+            ddl.execute("create unique index zw1459_u on zw1459.d ((a + 0))")
+            failed: list[BaseException] = []
+
+            def run() -> None:
+                try:
+                    writer.execute(write)
+                    if isolation is not None:
+                        writer.commit()
+                except BaseException as e:  # reported below
+                    failed.append(e)
+
+            t = threading.Thread(target=run)
+            t.start()
+            # The write is waiting for the index's SHARE lock before the
+            # index commits, or the test proves nothing.
+            for _ in range(200):
+                if c.execute(
+                    "select 1 from pg_locks where pid = %s and not granted", (pid,)
+                ).fetchall():
+                    break
+                time.sleep(0.05)
+            else:
+                pytest.fail("the write never waited for the index")
+            ddl.commit()
+            t.join(30)
+            assert not t.is_alive() and not failed, failed
+            try:
+                return c.execute("insert into zw1459.d values (5)").statusmessage
+            except psycopg.Error as e:
+                return e.sqlstate
+        finally:
+            ddl.close()
+            writer.close()
+            c.execute("drop schema zw1459 cascade")
+
+
+@pytest.mark.backlog_fixed("RP-1459")
+@pytest.mark.parametrize("isolation", [None, "read committed"])
+@pytest.mark.parametrize("write", ["insert into zw1459.d values (5)", "select zw1459.f(5)"])
+def test_a_write_that_waited_for_an_index_keys_its_row(
+    dsn: str, isolation: str | None, write: str
+) -> None:
+    """A write that waited for a CREATE UNIQUE INDEX's lock keeps the new
+    index: a second row of its key is 23505 on PostgreSQL 15.20 (a private
+    cluster), whether the write is the client's or a function's, as
+    PostgreSQL takes in the committed catalog with the lock. A function's
+    write, which only waits since RP-1459, kept its transaction's old
+    snapshot through the wait and left its row out of the index until the
+    lock wait moved it onto a fresh one."""
+    assert _write_after_an_index(dsn, isolation, write) == "23505"
+
+
+@pytest.mark.backlog("RP-1775")
+@pytest.mark.parametrize("write", ["insert into zw1459.d values (5)", "select zw1459.f(5)"])
+def test_a_repeatable_read_write_keys_an_index_made_after_its_snapshot(
+    dsn: str, write: str
+) -> None:
+    """Under REPEATABLE READ a write keeps an index made after the
+    transaction's snapshot: PostgreSQL reads its catalog apart from the
+    snapshot, so a second row of the key is 23505 on PostgreSQL 15.20 (a
+    private cluster). Here the storage reads the catalog through the
+    transaction's snapshot, the write's row is left out of the UNIQUE
+    expression index, and the duplicate goes in (`INSERT 0 1`). Found
+    while working RP-1459."""
+    assert _write_after_an_index(dsn, "repeatable read", write) == "23505"
+
+
+def _locks_held(dsn: str, setup: list[str], cases: dict[str, str]) -> dict[str, list[tuple]]:
+    """The table locks a transaction holds after each case's statement, in
+    schema `z1459`, read from another session's `pg_locks`: tables and
+    partitioned tables and views, not indexes."""
+    got: dict[str, list[tuple]] = {}
+    with psycopg.connect(dsn, autocommit=True) as c:
+        for how, statement in cases.items():
+            c.execute("drop schema if exists z1459 cascade")
+            for q in setup:
+                c.execute(q)
+            with psycopg.connect(dsn) as other:
+                pid = other.execute("select pg_backend_pid()").fetchone()[0]
+                other.rollback()
+                other.execute(statement)
+                got[how] = c.execute(
+                    "select c.relname, l.mode from pg_locks l"
+                    " join pg_class c on c.oid = l.relation"
+                    " join pg_namespace n on n.oid = c.relnamespace"
+                    " where l.pid = %s and n.nspname = 'z1459' and c.relkind in ('r', 'p', 'v')"
+                    " order by 1, 2",
+                    (pid,),
+                ).fetchall()
+                other.rollback()
+        c.execute("drop schema z1459 cascade")
+    return got
+
+
+@pytest.mark.backlog_fixed("RP-1772")
+def test_a_foreign_key_check_locks_what_it_reads(dsn: str) -> None:
+    """A foreign key's check reads FOR KEY SHARE, so takes ROW SHARE on
+    the table it reads: a NO ACTION delete on the referencing table and,
+    looking for another row with the old key, on the referenced one; a
+    RESTRICT delete on the referencing table alone; an insert on the
+    referenced table, unless its key is NULL or the check is deferred. On
+    PostgreSQL 15.20 (a private cluster). None was taken here until
+    RP-1772. Found while working RP-1459."""
+    setup = [
+        "create schema z1459",
+        "create table z1459.par (id int primary key)",
+        "insert into z1459.par values (1), (2), (3)",
+        "create table z1459.chr (a int references z1459.par(id))",
+        "create table z1459.chx (a int references z1459.par(id) on delete restrict)",
+        "create table z1459.chd (a int references z1459.par(id) deferrable initially deferred)",
+        "create table z1459.chc (a int references z1459.par(id) on delete cascade)",
+    ]
+    assert _locks_held(
+        dsn,
+        setup,
+        {
+            "delete": "delete from z1459.par where id = 3",
+            "insert": "insert into z1459.chr values (1)",
+            "insert null": "insert into z1459.chr values (null)",
+            "deferred insert": "insert into z1459.chd values (1)",
+        },
+    ) == {
+        "delete": [
+            ("chc", "RowExclusiveLock"),
+            ("chr", "RowShareLock"),
+            ("chx", "RowShareLock"),
+            ("par", "RowExclusiveLock"),
+            ("par", "RowShareLock"),
+        ],
+        "insert": [("chr", "RowExclusiveLock"), ("par", "RowShareLock")],
+        "insert null": [("chr", "RowExclusiveLock")],
+        "deferred insert": [("chd", "RowExclusiveLock")],
+    }
+
+
+@pytest.mark.backlog("RP-1773")
+def test_a_statement_a_function_runs_locks_what_it_reads(dsn: str) -> None:
+    """A statement a function runs locks what it reads, ACCESS SHARE, as
+    a view's read locks the tables under the view, and a function's write
+    to a partitioned table locks that table as well as the partition the
+    row reaches. On PostgreSQL 15.20 (a private cluster). Here none of
+    these is taken: only the relations the client's SQL names, so a DROP
+    or ALTER of the table read does not wait for the reader. Found while
+    working RP-1459."""
+    setup = [
+        "create schema z1459",
+        "create table z1459.d (a int)",
+        "create table z1459.pt (a int) partition by range (a)",
+        "create table z1459.pt1 partition of z1459.pt for values from (0) to (100)",
+        "create function z1459.r() returns bigint language plpgsql"
+        " as $$ begin return (select count(*) from z1459.d); end $$",
+        "create function z1459.rs() returns bigint language sql"
+        " as $$ select count(*) from z1459.d $$",
+        "create function z1459.wp(x int) returns void language plpgsql"
+        " as $$ begin insert into z1459.pt values (x); end $$",
+        "create view z1459.v as select a from z1459.d",
+    ]
+    assert _locks_held(
+        dsn,
+        setup,
+        {
+            "plpgsql read": "select z1459.r()",
+            "sql function read": "select z1459.rs()",
+            "view read": "select * from z1459.v",
+            "write to a partitioned table": "select z1459.wp(5)",
+        },
+    ) == {
+        "plpgsql read": [("d", "AccessShareLock")],
+        "sql function read": [("d", "AccessShareLock")],
+        "view read": [("d", "AccessShareLock"), ("v", "AccessShareLock")],
+        "write to a partitioned table": [("pt", "RowExclusiveLock"), ("pt1", "RowExclusiveLock")],
+    }
 
 
 @pytest.mark.backlog_fixed("RP-1460")

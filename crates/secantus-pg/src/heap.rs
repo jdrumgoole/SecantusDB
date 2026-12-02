@@ -1098,6 +1098,12 @@ impl PgHandler {
                 .iter()
                 .map(|v| v.old.as_ref().map(|o| (o.0, o.2)))
                 .collect();
+            // The partition a row is routed into is opened with ROW
+            // EXCLUSIVE as the first row reaches it (`ExecInitPartitionInfo`;
+            // RP-1459): the statement named only its parent.
+            if heap_table != table {
+                self.lock_reached_relation(&heap_table, crate::table_locks::ROW_EXCLUSIVE)?;
+            }
             // SSI's check of each write, before it is made: an insert
             // against the table, an update against its old version too.
             for v in &versions {
@@ -1287,6 +1293,11 @@ impl PgHandler {
             self.ssi_version(table, *ctid, false, doc.as_ref());
         }
         for (heap_table, tuples) in by_heap {
+            // A partition a DELETE through its parent removed rows from is
+            // one of its result relations (RP-1459).
+            if checked {
+                self.lock_reached_relation(&heap_table, crate::table_locks::ROW_EXCLUSIVE)?;
+            }
             let ctids: Vec<i64> = tuples.iter().map(|(c, _, _)| *c).collect();
             self.prune_pages(&heap_table, Some(&ctids))?;
             self.stat_deletes(&heap_table, tuples.len() as i64);

@@ -4802,41 +4802,53 @@ test is in `tests/backlog/test_rp_found_rp860.py`.
 Measured on PostgreSQL 15.19 (the shared reference on port 5415). The gap
 test is in `tests/backlog/test_rp_found_rp860.py`.
 
-- [ ] **A write that reaches a table indirectly takes no lock on it.**
-      PostgreSQL 15.20 (a private cluster) takes RowExclusiveLock on every
-      table a statement writes, so a CREATE INDEX on one waits (55P03 under
-      `lock_timeout`). `wait_for_table_locks` locks only the relations the
-      client's SQL names, plus dynamic SQL's. Measured 2026-11-30 with a
-      transaction open on each write and an expression index then built: a
-      write through a view, by a static statement in a PL/pgSQL or SQL
-      function or a DO block, by a trigger or a rule, in a data-modifying
-      CTE, by a foreign key's CASCADE or SET NULL, to a partition through
-      its parent or under an indexed parent, and to a child through its
-      inheritance parent all took none. The CREATE INDEX goes ahead.
-      Where the write changed a row the build must key (a foreign key's
-      action, an UPDATE through an inheritance parent), it waits for the
-      writer in storage's `retry_write_conflicts`, which polls no cancel and
-      no timeout: with `lock_timeout` 500 ms, `statement_timeout` 1500 ms
-      and a writer that ended after 6 s, PostgreSQL answered 55P03 at 0.5 s
-      and this server made the index at 6.0 s (a build from before RP-1232
-      did the same). Waiting for the table lock instead can be cancelled.
-      Direct writes, COPY and prepared statements do wait for it, in any
-      schema since RP-1456. (A MERGE outside `public` could not be measured: the next
-      item.)
-      What depends on it: an expression index's build is not one
-      transaction. Wrapped in one, it hid the index from any writer not
-      waiting for its SHARE lock, whose rows then had no key: with the
-      locks missed on a table outside `public` (before RP-1456), a UNIQUE
-      index let 82 to 110 of the sampled duplicates in per round. So
-      `create_expression_index` computes every key first, commits the index,
-      then fills the keys, undoing the index if one errors (RP-1232); a
-      server killed while it fills them keeps the index, where PostgreSQL
-      keeps none. Once every write takes its lock, make the build one
-      transaction (`atomically`). A writer that waits must also take its
-      storage snapshot after the wait, or it still does not see the index.
-      Found while working RP-1232.
-      Verify: tests/backlog/test_rp_found_rp860.py::test_an_indirect_write_locks_the_table_it_writes
-      Backlog-ID: RP-1459
+
+## Found while working RP-1459 (2026-12-02)
+
+Measured on PostgreSQL 15.20 (a private cluster, as each needs DDL). The
+gap tests are in `tests/backlog/test_rp_found_rp860.py`.
+
+- [ ] **A statement a function runs takes no lock on what it reads.**
+      PostgreSQL takes ACCESS SHARE on every relation a statement reads,
+      whoever runs it: a PL/pgSQL or SQL function's `select count(*) from
+      d` holds it on `d` to the transaction's end, and a read through a
+      view holds it on the view and on each table under it. Here only the
+      relations the client's SQL names are locked (`wait_for_table_locks`
+      reads them off its text), so a DROP TABLE or ALTER TABLE of a table a
+      function or a view read goes ahead beside the reader, where
+      PostgreSQL waits (55P03 under `lock_timeout`). Writes do lock since
+      RP-1459, by the planned statement's target, except a function's
+      write to a partitioned table: a write to a partition is planned
+      against its tree's root, so the root is not locked for a planned
+      target, and only the partition the row reaches is. The faithful fix
+      locks each nested statement's relations as the top level does, in
+      the PL host (`PlHost::query` / `execute` / `returning`), the rule and
+      CTE paths, and a view's expansion; DDL a function runs (an ALTER, a
+      CREATE INDEX) needs its `ddl_locks` too. Not modelled: PostgreSQL's
+      first UPDATE of a partition on a connection also takes ACCESS SHARE
+      on the partition's parent, as its relcache builds the partition
+      constraint (`generate_partition_qual`); a second does not.
+      Verify: tests/backlog/test_rp_found_rp860.py::test_a_statement_a_function_runs_locks_what_it_reads
+      Backlog-ID: RP-1773
+- [ ] **A REPEATABLE READ write leaves its row out of an index made after its snapshot.**
+      A transaction under REPEATABLE READ that took its snapshot (`select
+      1`), then wrote a row once another session's `create unique index
+      on d ((a + 0))` had committed, left the row out of the index here, so
+      a second row of the key went in (`INSERT 0 1`); PostgreSQL 15.20 (a
+      private cluster) refuses it, 23505, whether the write is the client's
+      or a function's. PostgreSQL reads its catalog apart from the
+      transaction's snapshot (relcache, catalog snapshots); this server's
+      storage reads the index list through it (`list_indexes_shared` on the
+      transaction's session), and an index the snapshot does not see is
+      not maintained. A silent loss of a UNIQUE guarantee. At READ
+      COMMITTED the statement's fresh snapshot sees the index, and a write
+      that waited for the index's lock moves onto one (RP-1459); under
+      REPEATABLE READ the data snapshot must stay. The faithful fix reads
+      the index catalog committed, not through the snapshot, for writes
+      (as `CatalogSnapshot` is), in `secantus-storage`; the MongoDB server
+      links it.
+      Verify: tests/backlog/test_rp_found_rp860.py::test_a_repeatable_read_write_keys_an_index_made_after_its_snapshot
+      Backlog-ID: RP-1775
 
 ## Found while working RP-751 (2026-11-10)
 
