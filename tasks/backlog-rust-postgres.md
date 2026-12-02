@@ -4925,18 +4925,6 @@ test is in `tests/backlog/test_rp_found_rp1234.py`.
 
 Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster.
 
-- [ ] **A PL/pgSQL parameter of a composite type is not a record.**
-      PostgreSQL makes it one (`PLPGSQL_DTYPE_REC`): with `c1233 (a int, b
-      text)`, `f(x c1233)` reads `x.b`, and `x.a := 5; return x::text`
-      called with `row(1,'z')` answers `(5,z)`. Here the parameter is a
-      scalar variable: `x.b` is 42P01 (`missing FROM-clause entry for
-      table "x"`) and CREATE refuses `x.a := 5` (42601). `(x).b`,
-      `x::text` and `x := row(...)` work. OUT, INOUT and TABLE ones, and
-      a procedure's, are the same, the type qualified or not. A record
-      needs whole assignment first: `declare r c1233; r := row(1,'q')`
-      is 0A000, so binding the argument to one would lose `x := row(...)`.
-      Verify: tests/backlog/test_rp_found_rp1233.py::test_composite_parameter_is_a_record
-      Backlog-ID: RP-1469
 - [ ] **`pg_typeof` of an array of a quoted type prints it unquoted.**
       `pg_typeof(null::"T1233"[])` is `"T1233"[]` on PostgreSQL (`format_type`
       quotes the element's name); here `T1233[]`. The element's own
@@ -5732,6 +5720,12 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       `test_uncorrelated_subqueries_match_postgres` printed nothing in
       30 s, 1 failure beside 905 passes, and `sample` timed out after
       60 s. Its 20 cases passed alone (20 of 20).
+      And while working RP-1469 (2026-12-02, the M1, the slice, corpora,
+      client-min-messages and bpchar-key files at `-n 3` beside another
+      lane, load average 4): pid 27255 of
+      `test_constant_select_columns_are_named_as_postgresql_names_them`
+      printed nothing in 30 s, 1 failure beside 1,235 passes, and `sample`
+      timed out after 60 s. It passed alone 3 of 3 (2.8-3.3 s).
       Verify: none -- an intermittent start stall under load, not reproduced; tests/test_rust_pgserver_slice.py::_Server's start deadline is the check
       Backlog-ID: RP-1136
 

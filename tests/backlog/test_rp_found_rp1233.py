@@ -203,9 +203,10 @@ def test_a_bare_return_next_returns_the_out_parameters(
     assert got == [(1, 3), (2, 6)]
 
 
-@pytest.mark.backlog("RP-1469")
+@pytest.mark.backlog_fixed("RP-1469")
 def test_composite_parameter_is_a_record(conn: psycopg.Connection[Any]) -> None:
-    """Its fields are read and assigned: `z` and `(5,z)` on 15.20."""
+    """Its fields were not read or assigned: `x.b` was 42P01 and CREATE
+    refused `x.a := 5` (42601). `z` and `(5,z)` on 15.20."""
     got = [
         _answer(conn, _function("x low1233.c", "return x.b;"), "select low1233.f(row(1, 'z'))"),
         _answer(
@@ -216,6 +217,128 @@ def test_composite_parameter_is_a_record(conn: psycopg.Connection[Any]) -> None:
         ),
     ]
     assert got == [[("z",)], [("(5,z)",)]]
+
+
+@pytest.mark.parametrize(
+    ("statements", "expected"),
+    [
+        # INOUT, OUT and a procedure's parameter are records too.
+        (
+            (
+                "create function low1233.f(inout x low1233.c) language plpgsql as "
+                "$$ begin x.a := x.a + 1; end $$",
+                "select low1233.f(row(1, 'q'))::text",
+            ),
+            [("(2,q)",)],
+        ),
+        (
+            (
+                "create function low1233.f(x low1233.c, out y low1233.c) language plpgsql "
+                "as $$ begin y := x; y.b := 'o'; end $$",
+                "select low1233.f(row(1, 'q'))::text",
+            ),
+            [("(1,o)",)],
+        ),
+        (
+            (
+                "create procedure low1233.p(inout x low1233.c) language plpgsql as "
+                "$$ begin x.b := 'pp'; end $$",
+                "call low1233.p(row(1, 'q'))",
+            ),
+            [("(1,pp)",)],
+        ),
+        # `$1.b`, and the function's label: `f.x` and `f.x.b`.
+        ((_function("low1233.c", "return $1.b;"), "select low1233.f(row(1, 'q'))"), [("q",)]),
+        (
+            (
+                _function("x low1233.c", "return f.x::text || f.x.b;"),
+                "select low1233.f(row(1, 'q'))",
+            ),
+            [("(1,q)q",)],
+        ),
+        # SELECT INTO it, assigned whole, NULL, and a row of other types.
+        (
+            (
+                _function("x low1233.c", "select 4, 'u' into x; return x::text;"),
+                "select low1233.f(row(1, 'q'))",
+            ),
+            [("(4,u)",)],
+        ),
+        (
+            (
+                "create function low1233.f(x low1233.c) returns text language plpgsql as "
+                "$$ declare y low1233.c; begin y := x; x := row(7, 'k'); "
+                "return y::text || x::text; end $$",
+                "select low1233.f(row(1, 'q'))",
+            ),
+            [("(1,q)(7,k)",)],
+        ),
+        (
+            (
+                _function("x low1233.c", "x := null; return coalesce(x.a::text, 'n');"),
+                "select low1233.f(row(1, 'q'))",
+            ),
+            [("n",)],
+        ),
+        (
+            (
+                _function("x low1233.c", "x := row(1); return x::text;"),
+                "select low1233.f(row(1, 'q'))",
+            ),
+            [("(1,)",)],
+        ),
+        (
+            (
+                _function("x low1233.c", "x := row('a', 'b'); return 1;"),
+                "select low1233.f(row(1, 'q'))",
+            ),
+            ("22P02", 'invalid input syntax for type integer: "a"'),
+        ),
+        # A value of no composite type goes through the row type's input.
+        (
+            (
+                _function("x low1233.c", "x := 5; return 1;"),
+                "select low1233.f(row(1, 'q'))",
+            ),
+            ("22P02", 'malformed record literal: "5"'),
+        ),
+        (
+            (
+                _function("x low1233.c", "return x.zz;"),
+                "select low1233.f(row(1, 'q'))",
+            ),
+            ("42703", 'record "x" has no field "zz"'),
+        ),
+    ],
+)
+@pytest.mark.backlog_fixed("RP-1469")
+def test_composite_parameter_record_shapes(
+    conn: psycopg.Connection[Any], statements: tuple[str, ...], expected: Any
+) -> None:
+    """Each answer measured on a private 15.20 cluster."""
+    assert _answer(conn, *statements) == expected
+
+
+@pytest.mark.backlog_fixed("RP-1780")
+def test_into_a_list_with_the_first_parameter(conn: psycopg.Connection[Any]) -> None:
+    """The dump leaves a zero `varno` out, and the field it names, the
+    first parameter, was dropped from the INTO list: `x, y` took `5, 6` as
+    `y := 5` (`1,5`), and `select 5 into x` left `x` alone (`1`). `5,6` and
+    `5` on 15.20."""
+    got = [
+        _answer(
+            conn,
+            _function("x int, y int", "select 5, 6 into x, y; return x || ',' || y;"),
+            "select low1233.f(1, 2)",
+        ),
+        _answer(
+            conn,
+            "drop function if exists low1233.f",
+            _function("x int", "select 5 into x; return x;"),
+            "select low1233.f(1)",
+        ),
+    ]
+    assert got == [[("5,6",)], [("5",)]]
 
 
 @pytest.mark.backlog("RP-1470")
