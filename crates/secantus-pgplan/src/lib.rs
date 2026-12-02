@@ -1222,6 +1222,8 @@ pub enum Statement {
         outside_block: bool,
         analyze: bool,
         full: bool,
+        /// `VACUUM (PROCESS_TOAST false)` leaves the toast tables alone.
+        process_toast: bool,
         /// `REINDEX SCHEMA s`: the schema whose tables are rebuilt.
         schema: Option<String>,
     },
@@ -7496,13 +7498,37 @@ fn plan_node(
         N::MergeStmt(m) => merge::plan(&m, lookup, params),
         N::VacuumStmt(v) => {
             let command = if v.is_vacuumcmd { "VACUUM" } else { "ANALYZE" };
-            let option = |name: &str| {
-                v.options
-                    .iter()
-                    .any(|o| matches!(o.node.as_ref(), Some(N::DefElem(d)) if d.defname == name))
+            // `ExecVacuum`: an option is on or off as `defGetBoolean` reads
+            // it, bare meaning on, and the last word on one wins.
+            let option = |name: &str| -> Result<Option<bool>> {
+                let mut value = None;
+                for o in &v.options {
+                    let Some(N::DefElem(d)) = o.node.as_ref() else {
+                        continue;
+                    };
+                    if d.defname != name {
+                        continue;
+                    }
+                    let word = match d.arg.as_ref().and_then(|a| a.node.as_ref()) {
+                        None => "true".to_string(),
+                        Some(N::Integer(i)) => i.ival.to_string(),
+                        Some(N::String(s)) => s.sval.to_ascii_lowercase(),
+                        Some(N::Boolean(b)) => b.boolval.to_string(),
+                        Some(_) => String::new(),
+                    };
+                    value = Some(match word.as_str() {
+                        "true" | "on" | "1" => true,
+                        "false" | "off" | "0" => false,
+                        _ => {
+                            return Err(Error::Parse(format!("{name} requires a Boolean value")));
+                        }
+                    });
+                }
+                Ok(value)
             };
-            let analyze = !v.is_vacuumcmd || option("analyze");
-            let full = v.is_vacuumcmd && option("full");
+            let analyze = !v.is_vacuumcmd || option("analyze")?.unwrap_or(false);
+            let full = v.is_vacuumcmd && option("full")?.unwrap_or(false);
+            let process_toast = option("process_toast")?.unwrap_or(true);
             let mut tables = Vec::new();
             for r in &v.rels {
                 let Some(N::VacuumRelation(vr)) = r.node.as_ref() else {
@@ -7535,6 +7561,7 @@ fn plan_node(
                 outside_block: v.is_vacuumcmd,
                 analyze,
                 full,
+                process_toast,
                 schema: None,
             })
         }
@@ -7545,6 +7572,7 @@ fn plan_node(
             outside_block: false,
             analyze: false,
             full: false,
+            process_toast: true,
             schema: None,
         }),
         N::ReindexStmt(r) => {
@@ -7571,6 +7599,7 @@ fn plan_node(
                 outside_block: whole.is_some(),
                 analyze: false,
                 full: false,
+                process_toast: true,
                 schema: (whole == Some("SCHEMA")).then(|| r.name.clone()),
             })
         }

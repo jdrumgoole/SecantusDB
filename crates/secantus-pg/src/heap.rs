@@ -586,7 +586,12 @@ fn ddl_command_ids(stmt: &secantus_pgplan::Statement) -> u32 {
         | S::Transaction(_) => 0,
         // What these run counts for itself.
         S::Explain { .. } | S::SqlExecute { .. } | S::Call { .. } | S::Do { .. } => 0,
-        S::Maintenance { command, .. } if command == "CHECKPOINT" => 0,
+        // VACUUM and ANALYZE count each relation's (`PgHandler::vacuum`).
+        S::Maintenance { command, .. }
+            if matches!(command.as_str(), "CHECKPOINT" | "VACUUM" | "ANALYZE") =>
+        {
+            0
+        }
         S::CreateView { .. } => 2,
         _ if counts_its_steps(stmt) => 0,
         _ => 1,
@@ -1504,9 +1509,14 @@ impl PgHandler {
         let Some(def) = self.lookup(table) else {
             return Ok(());
         };
+        // A partition's rows, and its indexes, are kept in its tree's
+        // root's collection (`partition_rows`): VACUUM of a partition reads
+        // them there and keeps its own (`expand_vacuum_rel` makes each
+        // partition a relation of the command, RP-1421).
+        let partition = crate::partition::parent_of(&def).is_some();
         let heaps: Vec<String> = if crate::partition::is_partitioned(&def) {
             self.leaf_partitions(table)?
-        } else if self.has_heap(table) {
+        } else if partition || self.has_heap(table) {
             vec![table.to_string()]
         } else {
             Vec::new()
@@ -1514,9 +1524,15 @@ impl PgHandler {
         if heaps.is_empty() {
             return Ok(());
         }
+        let (source, def) = if partition {
+            let root = self.partition_root(&def);
+            (root.name.clone(), root)
+        } else {
+            (table.to_string(), def)
+        };
         let rows: Vec<Document> = self
             .storage
-            .find_matching(self.db(), table, &Document::new())
+            .find_matching(self.db(), &source, &Document::new())
             .map_err(|e| Self::storage_err("could not read", e))?
             .iter()
             .filter_map(|raw| crate::decode_doc(raw).ok())
@@ -1526,7 +1542,7 @@ impl PgHandler {
         let has_indexes = def.columns.iter().any(|c| c.pk)
             || self
                 .storage
-                .list_indexes(self.db(), table)
+                .list_indexes(self.db(), &source)
                 .is_ok_and(|ix| ix.iter().any(|i| i.get_str("name") != Ok("_id_")));
         let truncate = self.reloption(table, "vacuum_truncate").is_none_or(|v| {
             !matches!(
@@ -1538,7 +1554,7 @@ impl PgHandler {
         for heap_table in heaps {
             let mut live: std::collections::HashMap<i64, u32> = Default::default();
             for row in &rows {
-                if self.heap_of(table, &def, row)? != heap_table {
+                if self.heap_of(&source, &def, row)? != heap_table {
                     continue;
                 }
                 if let Some(ctid) = ctid_of(row) {

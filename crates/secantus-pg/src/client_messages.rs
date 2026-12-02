@@ -60,7 +60,7 @@ fn reaches_client(severity: &str, client_min_messages: &str) -> bool {
     level_reaches_client(message_level(severity), client_min_messages)
 }
 
-fn level_reaches_client(level: i32, client_min_messages: &str) -> bool {
+pub(crate) fn level_reaches_client(level: i32, client_min_messages: &str) -> bool {
     level == INFO || level >= min_level(client_min_messages)
 }
 
@@ -89,6 +89,26 @@ impl PgHandler {
         if self.debug_reaches_client(level) {
             self.push_notice(ErrorInfo::new("DEBUG".into(), "00000".into(), message));
         }
+    }
+
+    /// The messages queued and not yet sent.
+    pub(crate) fn take_notices(&self) -> Vec<ErrorInfo> {
+        std::mem::take(
+            &mut *self
+                .pending_notices
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+    }
+
+    /// Queue a DEBUG message whose level the caller has judged.
+    pub(crate) fn debug_sent(&self, message: String) {
+        self.push_notice(ErrorInfo::new("DEBUG".into(), "00000".into(), message));
+    }
+
+    /// `client_min_messages` now.
+    pub(crate) fn client_min_messages(&self) -> String {
+        self.with_client_min_messages(str::to_string)
     }
 
     /// `RangeVarGetRelidExtended`'s report of a relation it was asked for

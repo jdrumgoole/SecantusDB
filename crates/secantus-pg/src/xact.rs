@@ -95,6 +95,9 @@ struct Level {
     trans: Trans,
     block: Block,
     subid: u32,
+    /// `client_min_messages` as the level started: what its abort puts
+    /// back (`AtEOSubXact_GUC`). The top level has none.
+    messages: Option<String>,
 }
 
 /// `TopSubTransactionId`.
@@ -111,8 +114,12 @@ pub(crate) trait Env {
     fn start_sub(&mut self);
     /// `CommitSubTransaction` (`AtSubCommit_childXids`).
     fn commit_sub(&mut self);
-    /// `AbortSubTransaction` (`RecordTransactionAbort(true)`).
-    fn abort_sub(&mut self);
+    /// `AbortSubTransaction` (`RecordTransactionAbort(true)`, and
+    /// `AtEOSubXact_GUC`: `messages` is `client_min_messages` as the level
+    /// started, which decides what is sent from here on).
+    fn abort_sub(&mut self, messages: Option<&str>);
+    /// `client_min_messages` now.
+    fn messages(&self) -> String;
     /// `CleanupSubTransaction` popped the level.
     fn cleanup_sub(&mut self);
 }
@@ -136,6 +143,7 @@ impl Default for Xact {
                 trans: Trans::Default,
                 block: Block::Default,
                 subid: TOP_SUBID,
+                messages: None,
             }],
             last_subid: TOP_SUBID,
             started: false,
@@ -215,12 +223,16 @@ impl Xact {
             trans: Trans::Default,
             block: Block::SubBegin,
             subid: self.last_subid,
+            messages: None,
         });
     }
 
     /// `StartSubTransaction`.
     fn start_sub(&mut self, env: &mut dyn Env) {
-        self.cur().trans = Trans::InProgress;
+        let messages = env.messages();
+        let level = self.cur();
+        level.trans = Trans::InProgress;
+        level.messages = Some(messages);
         env.start_sub();
         self.show("StartSubTransaction", env);
         self.cur().block = Block::SubInProgress;
@@ -236,8 +248,9 @@ impl Xact {
     /// `AbortSubTransaction`.
     fn abort_sub(&mut self, env: &mut dyn Env) {
         self.show("AbortSubTransaction", env);
-        self.cur().trans = Trans::Abort;
-        env.abort_sub();
+        let level = self.cur();
+        level.trans = Trans::Abort;
+        env.abort_sub(level.messages.as_deref());
     }
 
     /// `CleanupSubTransaction`.
@@ -266,6 +279,11 @@ impl Xact {
             self.start_transaction(env);
             self.cur().block = Block::Started;
         }
+    }
+
+    /// No command is open and no transaction is.
+    pub(crate) fn idle(&self) -> bool {
+        !self.started && self.block() == Block::Default
     }
 
     /// `finish_xact_command` (`CommitTransactionCommand`). Does nothing
@@ -525,59 +543,102 @@ impl Xact {
 }
 
 /// [`Env`] over a session: its xids, and its client's messages.
-struct Session<'a>(&'a PgHandler);
+struct Session<'a> {
+    h: &'a PgHandler,
+    /// `client_min_messages` where it is not the session's own just now:
+    /// the server puts a savepoint's settings back before (ROLLBACK TO) or
+    /// after (ROLLBACK) the state moves, PostgreSQL as each level aborts.
+    messages: Option<String>,
+    /// A level aborted.
+    aborted: bool,
+}
 
 impl Session<'_> {
     fn pid(&self) -> i32 {
-        self.0
+        self.h
             .backend_pid
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn traced(&self) -> bool {
+        match &self.messages {
+            Some(min) => crate::client_messages::level_reaches_client(DEBUG5, min),
+            None => self.h.debug_reaches_client(DEBUG5),
+        }
     }
 }
 
 impl Env for Session<'_> {
     fn show(&mut self, depth: usize, line: &dyn Fn(usize, &LevelXids, &str) -> String) {
-        if !self.0.debug_reaches_client(DEBUG5) {
+        if !self.traced() {
             return;
         }
-        let levels = xids::levels(&self.0.storage, self.pid());
-        let (cid, used) = self.0.trace_command();
+        let levels = xids::levels(&self.h.storage, self.pid());
+        let (cid, used) = self.h.trace_command();
         let cid = format!("{cid}{}", if used { " (used)" } else { "" });
         let none = LevelXids::default();
         for i in 0..depth {
             let xids = levels.get(i).unwrap_or(&none);
-            self.0.debug(DEBUG5, line(i, xids, &cid));
+            self.h.debug_sent(line(i, xids, &cid));
         }
     }
 
     fn show_fresh(&mut self, line: &dyn Fn(usize, &LevelXids, &str) -> String) {
-        if self.0.debug_reaches_client(DEBUG5) {
-            self.0.debug(DEBUG5, line(0, &LevelXids::default(), "0"));
+        if self.traced() {
+            self.h.debug_sent(line(0, &LevelXids::default(), "0"));
         }
     }
 
     fn start_sub(&mut self) {
-        xids::start_sub(&self.0.storage, self.pid());
+        xids::start_sub(&self.h.storage, self.pid());
     }
 
     fn commit_sub(&mut self) {
-        xids::commit_sub(&self.0.storage, self.pid());
+        xids::commit_sub(&self.h.storage, self.pid());
     }
 
-    fn abort_sub(&mut self) {
-        xids::abort_sub(&self.0.storage, self.pid());
+    fn abort_sub(&mut self, messages: Option<&str>) {
+        xids::abort_sub(&self.h.storage, self.pid());
+        self.aborted = true;
+        if let Some(min) = messages {
+            self.messages = Some(min.to_string());
+        }
+    }
+
+    fn messages(&self) -> String {
+        match &self.messages {
+            Some(min) => min.clone(),
+            None => self.h.client_min_messages(),
+        }
     }
 
     fn cleanup_sub(&mut self) {
-        xids::cleanup_sub(&self.0.storage, self.pid());
+        xids::cleanup_sub(&self.h.storage, self.pid());
     }
 }
 
 impl PgHandler {
     /// Move the session's transaction state.
     pub(crate) fn xact(&self, f: impl FnOnce(&mut Xact, &mut dyn Env)) {
+        self.xact_from(None, f);
+    }
+
+    /// [`Self::xact`] where the session's settings have moved already and
+    /// `client_min_messages` was `messages` before they did. Whether a
+    /// subtransaction aborted.
+    pub(crate) fn xact_from(
+        &self,
+        messages: Option<String>,
+        f: impl FnOnce(&mut Xact, &mut dyn Env),
+    ) -> bool {
         let mut xact = self.xact.lock().unwrap_or_else(|e| e.into_inner());
-        f(&mut xact, &mut Session(self));
+        let mut session = Session {
+            h: self,
+            messages,
+            aborted: false,
+        };
+        f(&mut xact, &mut session);
+        session.aborted
     }
 
     /// `start_xact_command`.
@@ -595,7 +656,9 @@ impl PgHandler {
     /// `AbortCurrentTransaction`.
     pub(crate) fn xact_abort(&self) {
         self.stat_xact_failed();
-        self.xact(|x, env| x.abort(env));
+        if self.xact_from(None, |x, env| x.abort(env)) {
+            self.restore_aborted_savepoint_settings();
+        }
     }
 
     /// `currentCommandId`, and whether a write used it. The last statement
@@ -695,7 +758,10 @@ mod tests {
             parent.children.extend(level.xid);
             parent.children.extend(level.children);
         }
-        fn abort_sub(&mut self) {
+        fn messages(&self) -> String {
+            "debug5".into()
+        }
+        fn abort_sub(&mut self, _messages: Option<&str>) {
             if let Some(level) = self.subs.last_mut() {
                 level.children.clear();
             }
