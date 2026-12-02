@@ -3394,18 +3394,35 @@ a regression test.
       Backlog-ID: RP-1099
 
 
-- [ ] **EXPLAIN ANALYZE of a lone filtered Seq Scan prints no `Rows
-      Removed by Filter`.** `explain (analyze, costs off, timing off,
-      summary off) select e.b from e where e.a = 3` (`e` analysed, 1000
-      rows) prints `Seq Scan on e (actual rows=1 loops=1)` and its
-      `Filter: (a = 3)`, then nothing; a private PostgreSQL 15.20 cluster
-      prints `Rows Removed by Filter: 999` under it (`nfiltered1`), with or
-      without timing and costs, and for an expression Filter
-      (`length(b) > 2`) too. A join's scans have counted theirs since
-      RP-386; a scan with no join above it does not. Found while working
-      RP-1147.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a lone filtered seq scan]
-      Backlog-ID: RP-1304
+- [ ] **EXPLAIN draws a target-list set-returning call as a Nested Loop
+      over a Function Scan, not a ProjectSet.** `explain (costs off) select
+      generate_series(1,2) from e where a = 3` prints `Nested Loop` over
+      the `Seq Scan on e` and a `Function Scan on generate_series`;
+      `select a, unnest(array[1,2]) from e` a Nested Loop over a `Subquery
+      Scan on __srf0` and a `Values Scan`; `select generate_series(1,2)`
+      a bare `Function Scan on generate_series`. PostgreSQL (a private
+      15.20 cluster) prints `ProjectSet` over the scan (over a `Result`
+      with no FROM): `make_project_set` evaluates the target list's
+      set-returning calls per input row, and under ANALYZE counts the
+      scan's own rows and `Rows Removed by Filter` beneath it. The rows
+      the statement returns already match. Found while working RP-1304.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a target-list set-returning call is a project set]
+      Backlog-ID: RP-1777
+
+- [ ] **EXPLAIN ANALYZE of a Seq Scan under a Limit whose Filter calls a
+      volatile function prints no counts.** `explain (analyze, costs off,
+      timing off, summary off) select * from e where random() < 2 limit 4`
+      prints the bare `Seq Scan on e`; PostgreSQL (a private 15.20
+      cluster) prints `(actual rows=4 loops=1)`, and a `Rows Removed by
+      Filter` when the run's filter rejected any row. Since RP-1304 a Seq
+      Scan under a Limit is counted by evaluating its Filter again in scan
+      order, which a volatile call (or a correlated subquery) would answer
+      differently from the run; the faithful count is the run's own
+      (`InstrCountFiltered1`), kept while the statement executes. With no
+      Limit the count is exact for any Filter (every live row is read).
+      Found while working RP-1304.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a volatile filtered seq scan under a limit]
+      Backlog-ID: RP-1778
 
 - [ ] **EXPLAIN ANALYZE prints no counts below most other joins.** Since
       RP-386 a join's children print their actual rows and loops, a

@@ -758,6 +758,118 @@ impl PgHandler {
         scan.actual_rows = Some(c.kept);
     }
 
+    /// A Seq Scan with no node above it but a Limit (RP-1304, RP-1776):
+    /// its rows, and those its Filter removed (`InstrCountFiltered1`).
+    /// With no Limit, `SeqNext` read every live row of its table and the
+    /// Filter removed each one the statement did not return. Under a Limit
+    /// it read in scan order until the Limit had its offset and count
+    /// (`ExecLimit` pulls no row past them), or to the end. VERBOSE's
+    /// `Output` changes neither count.
+    pub(crate) fn analyze_plain_scan(
+        &self,
+        tree: &mut PlanNode,
+        sel: &secantus_pgplan::Select,
+        actual: usize,
+    ) {
+        let only_output = |n: &PlanNode| n.details.iter().all(|(k, _)| k == "Output");
+        let under_limit = tree.name == "Limit";
+        if under_limit != (sel.limit.is_some() || sel.offset > 0)
+            || (under_limit && (tree.children.len() != 1 || !only_output(tree) || sel.with_ties))
+        {
+            return;
+        }
+        let scan = if under_limit {
+            &mut tree.children[0]
+        } else {
+            tree
+        };
+        let filtered = scan.details.iter().any(|(k, _)| k == "Filter");
+        if !scan.name.starts_with("Seq Scan on ")
+            || scan.details.iter().any(|(k, _)| k != "Filter" && k != "Output")
+            || !(filtered || under_limit)
+            // A Filter the plan prints must be the filter this applies.
+            || filtered == (sel.filter.is_empty() && sel.residual.is_none())
+        {
+            return;
+        }
+        let Some((table, _)) = leaf_relation(scan) else {
+            return;
+        };
+        if table != sel.table
+            || sel.join.is_some()
+            || sel.sub.is_some()
+            || sel.series.is_some()
+            || !sel.windows.is_empty()
+            || sel.lock.is_some()
+            || !matches!(sel.distinct, secantus_pgplan::Distinct::None)
+            || self.defined_table(&table).is_none()
+        {
+            return;
+        }
+        let Ok(docs) = self.table_docs(&table) else {
+            return;
+        };
+        if !under_limit {
+            scan.removed_by_filter = docs.len().checked_sub(actual);
+            return;
+        }
+        let (Ok(offset), Ok(limit)) = (
+            usize::try_from(sel.offset),
+            sel.limit.map(usize::try_from).transpose(),
+        ) else {
+            return;
+        };
+        let want = match limit {
+            // A count of zero is `LIMIT_EMPTY`: the scan never runs.
+            Some(0) => {
+                scan.actual_rows = Some(0);
+                scan.actual_loops = Some(0);
+                return;
+            }
+            Some(l) => offset.saturating_add(l),
+            None => usize::MAX,
+        };
+        // An expression filter is evaluated again here, so one whose value
+        // could differ from the run's (a volatile call, a correlated
+        // subquery) is left uncounted.
+        if sel.residual.as_ref().is_some_and(|r| {
+            secantus_pgplan::correlated::is_volatile(r)
+                || secantus_pgplan::correlated::has_correlated(r)
+        }) {
+            return;
+        }
+        let empty = secantus_core::vars::Vars::new();
+        let in_sets = secantus_core::query::InSets::prepare(&sel.filter);
+        let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
+        let (mut read, mut kept) = (0usize, 0usize);
+        for d in &docs {
+            if kept == want {
+                break;
+            }
+            read += 1;
+            match secantus_core::query::matches(d, &sel.filter, &empty, None) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) => return,
+            }
+            match sel
+                .residual
+                .as_ref()
+                .map(|r| secantus_pgplan::apply_row_expr(r, d))
+            {
+                None | Some(Ok(Bson::Boolean(true))) => kept += 1,
+                Some(Ok(_)) => {}
+                Some(Err(_)) => return,
+            }
+        }
+        // The rows the Limit returned must be the ones this counted.
+        if actual != kept.saturating_sub(offset) {
+            return;
+        }
+        scan.actual_rows = Some(kept);
+        scan.removed_by_filter = filtered.then_some(read - kept);
+    }
+
     /// [`Self::analyze_plain_sort`]'s counts; `None` where any cannot be
     /// accounted for exactly.
     fn count_plain_sort(

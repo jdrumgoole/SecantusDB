@@ -8106,6 +8106,66 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  Rows Removed by Filter: 999",
         ],
     ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1304, fixed with it): under a Limit the scan reads in order until
+    # the Limit has its rows, and counts what its Filter removed on the way.
+    "analyze of a filtered seq scan under a limit": (
+        "RP-1776",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) select * from e"
+        " where a > 990 limit 3",
+        [
+            "Limit (actual rows=3 loops=1)",
+            "  ->  Seq Scan on e (actual rows=3 loops=1)",
+            "        Filter: (a > 990)",
+            "        Rows Removed by Filter: 990",
+        ],
+    ),
+    "analyze of a seq scan under a limit and offset": (
+        "RP-1776",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) select * from e"
+        " where b = 'v3' limit 5 offset 2",
+        [
+            "Limit (actual rows=5 loops=1)",
+            "  ->  Seq Scan on e (actual rows=7 loops=1)",
+            "        Filter: (b = 'v3'::text)",
+            "        Rows Removed by Filter: 56",
+        ],
+    ),
+    "analyze of a seq scan under a limit of zero": (
+        "RP-1776",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) select * from e limit 0",
+        [
+            "Limit (actual rows=0 loops=1)",
+            "  ->  Seq Scan on e (never executed)",
+        ],
+    ),
+    # Measured likewise (RP-1778, open): a volatile Filter's count is the
+    # run's own.
+    "analyze of a volatile filtered seq scan under a limit": (
+        "RP-1778",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) select * from e"
+        " where random() < 2 limit 4",
+        [
+            "Limit (actual rows=4 loops=1)",
+            "  ->  Seq Scan on e (actual rows=4 loops=1)",
+            "        Filter: (random() < '2'::double precision)",
+        ],
+    ),
+    # Measured likewise (RP-1777, open): `make_project_set`.
+    "a target-list set-returning call is a project set": (
+        "RP-1777",
+        _ANALYSED,
+        "explain (costs off) select generate_series(1,2) from e where a = 3",
+        [
+            "ProjectSet",
+            "  ->  Seq Scan on e",
+            "        Filter: (a = 3)",
+        ],
+    ),
     # Measured on a private PostgreSQL 15.20 cluster and on 15.19 (found
     # while working RP-1065): the ON's
     # equality merges `e.a` and `k.a` into one class, the WHERE gives it two
@@ -23348,6 +23408,8 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1304",
+        "RP-1776",
         "RP-1349",
         "RP-1348",
         "RP-1764",
