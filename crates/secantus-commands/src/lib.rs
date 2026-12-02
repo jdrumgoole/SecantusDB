@@ -273,8 +273,8 @@ pub struct CommandContext {
     pub profiler: Option<Arc<profiler::Profiler>>,
     /// The server's latest FTDC sample, answered by `getDiagnosticData`.
     pub ftdc: Option<Arc<ftdc::Ftdc>>,
-    /// The server's query settings, as last read or written.
-    pub query_settings: Option<Arc<query_settings::QuerySettingsStore>>,
+    /// The server's cluster parameters, its query settings among them.
+    pub cluster_params: Option<Arc<cluster_params::ClusterParameters>>,
     /// The operation `dispatch` is profiling, from its start to its end.
     pub(crate) profiling: Option<profiler::Pending>,
     /// The request came as a legacy `OP_QUERY`, and is answered `OP_REPLY`.
@@ -443,7 +443,7 @@ impl CommandContext {
             slow_ops: None,
             profiler: None,
             ftdc: None,
-            query_settings: None,
+            cluster_params: None,
             profiling: None,
             op_query: false,
             slow_log: None,
@@ -553,9 +553,12 @@ impl CommandContext {
         self
     }
 
-    /// Attach the server's query settings (builder-style).
-    pub fn with_query_settings(mut self, store: Arc<query_settings::QuerySettingsStore>) -> Self {
-        self.query_settings = Some(store);
+    /// Attach the server's cluster parameters (builder-style).
+    pub fn with_cluster_params(
+        mut self,
+        params: Option<Arc<cluster_params::ClusterParameters>>,
+    ) -> Self {
+        self.cluster_params = params;
         self
     }
 

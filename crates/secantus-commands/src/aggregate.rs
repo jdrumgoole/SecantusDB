@@ -358,6 +358,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         .unwrap_or_default();
     let caller = crate::session::user_digest(&crate::session::authenticated(ctx));
     SESSIONS.with(|sessions| *sessions.borrow_mut() = (seen, caller));
+    crate::cluster_params::set_current(ctx.cluster_params.clone());
     crate::query_stats::set_current(ctx.server_params.as_ref().map(|p| p.query_stats().clone()));
     // `$where` in a `$match` is refused with the aggregation-context code on
     // every mongod, script engine or not -- and it must be refused before the

@@ -463,6 +463,19 @@ pub struct SpillOpening {
     pub dropped_idents: i64,
 }
 
+/// One committed write to the collection [`Storage::set_op_observer`] names.
+pub enum ObservedOp<'a> {
+    /// A document was inserted or updated: its bytes now.
+    Put(&'a [u8]),
+    /// A document was deleted: the bytes it had.
+    Delete(&'a [u8]),
+    /// The collection was dropped, or replaced by a rename.
+    Drop,
+}
+
+/// What [`Storage::set_op_observer`] reports to.
+pub type OpObserverFn = Box<dyn Fn(ObservedOp<'_>) + Send + Sync>;
+
 /// The storage operations the command handlers depend on. Bytes at the seam:
 /// documents go in/out as `bson::encode` bytes, as they come off the WT cursor.
 pub trait Storage: Send + Sync {
@@ -1441,6 +1454,14 @@ pub trait Storage: Send + Sync {
     /// expireAfterSeconds` (`None`: `"off"`). Default: a backend that
     /// records none.
     fn set_pre_image_expire_after_seconds(&self, _secs: Option<i64>) {}
+
+    /// Report every committed write to `db.coll` to `report`, in the order
+    /// they committed: mongod's op observer. `report` runs under the
+    /// collection's lock, so it must not read or write the store. `false`
+    /// when nothing will be reported. Default: a backend that has none.
+    fn set_op_observer(&self, _db: &str, _coll: &str, _report: OpObserverFn) -> bool {
+        false
+    }
 
     /// Keep every oplog entry younger than `secs` (`replSetResizeOplog`'s
     /// `minRetentionHours`). Default: unsupported, a backend with no oplog.

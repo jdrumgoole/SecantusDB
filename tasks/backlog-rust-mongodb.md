@@ -1523,17 +1523,47 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
   1.05. Not covered: a PGO build, a dedicated Linux server, mongod's own
   tcmalloc version and settings, and tcmalloc's background memory release,
   so its higher memory after the work (2.8 times) says nothing.
-- [ ] **Query settings miss two of mongod's mechanisms.** Since 2026-11-08
-      `setQuerySettings` / `removeQuerySettings` / `$querySettings` keep
-      mongod's settings, a read of their shape is refused (411) or planned
-      over its `indexHints` (RM-219), since 2026-11-10 its
-      `queryFramework` chooses the engine, and since 2026-11-14
-      `showDebugQueryShape` gives each `debugQueryShape` (RM-418), and
-      since 2026-11-16 a `$jsonSchema` query's setting is kept (RM-358).
-      Open: a write made to `config.clusterParameters` directly is read
-      only at the next start (mongod's op observer reloads it).
-      Verify: tests/backlog/test_rm_418_direct_cluster_parameter_write.py::test_a_direct_delete_of_the_query_settings_lifts_them
-      Backlog-ID: RM-418
+- [ ] **`$out` and `$merge` write to `config`.** mongod 8.2.11 refuses
+      them: 31321 "Can't $out to internal database: config" and 31320
+      "Cannot $merge to internal database: config". This server runs them,
+      so an `$out` can replace `config.clusterParameters`. `admin` and
+      `local` are not measured. Found 2026-12-01 working RM-418.
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm418.py::test_out_and_merge_into_config_are_refused
+      Backlog-ID: RM-1075
+- [ ] **`dropDatabase` drops `config`.** Sent in a session (as every
+      driver sends it), mongod 8.2.11 refuses it on a replica set with
+      40528 "Direct writes against config.transactions cannot be performed
+      using a transaction or on a session."; this server drops the
+      database. Without a session is not measured. Found 2026-12-01
+      working RM-418.
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm418.py::test_drop_database_config_in_a_session_is_refused
+      Backlog-ID: RM-1076
+- [ ] **An invalid document can be written to `config.clusterParameters`
+      directly.** mongod 8.2.11's op observer checks it before the write
+      commits and refuses the write: an update with a field of the wrong
+      type (14), out of its bounds (2) or unknown (40415), each "Failed
+      parsing ClusterServerParameter '<name>' :: caused by :: ..." under
+      "Plan executor error during update"; an insert naming no parameter,
+      or with an `_id` that is no string (96). This server keeps it and
+      reads its fields leniently. The commit half of the observer is there
+      (`secantus-storage/src/op_observer.rs`); this is its half before the
+      commit. Found 2026-12-01 working RM-418.
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm418.py::test_a_direct_write_of_an_invalid_parameter_is_refused
+      Backlog-ID: RM-1077
+- [ ] **A malformed `querySettings` document is ignored where mongod
+      aborts.** A direct write that leaves the `querySettings` document of
+      `config.clusterParameters` unparsable (`settingsArray` missing or no
+      array, an entry without its `queryShapeHash`, an unknown field)
+      passes mongod 8.2.11's checks and aborts the process (SIGABRT, an
+      uncaught exception in the commit handler). This server keeps the
+      write and the settings it had, as it does for a document without a
+      `clusterParameterTime`, and the next start reads none. **Decision
+      needed (2026-12-01):** (a) abort as mongod does; (b) ignore the
+      document (what is built; recommended, as the abort is a crash any
+      writer of `config` can cause); (c) refuse the write. Found working
+      RM-418.
+      Verify: none -- a decision for Joe, and mongod's answer is its own crash
+      Backlog-ID: RM-1078
 - [ ] **An `executionStats` explain of a `find` whose projection fails
       reports success.** mongod 8.2.11 answers `executionSuccess: false`
       with the error (`errorCode`, `errorMessage`), and the stages' counts

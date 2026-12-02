@@ -26,6 +26,7 @@
 //! * a global lock serialises DDL; reads and writes take per-collection
 //!   locks.
 
+pub use op_observer::{ObservedOp, OpObserverFn};
 use secantus_core::vars::Vars;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -61,6 +62,7 @@ mod auto_compact;
 mod catalog_changes;
 pub mod changestreams;
 pub mod compact;
+mod op_observer;
 pub mod oplog_entry;
 pub mod pitr_archive;
 pub mod repair;
@@ -6194,6 +6196,9 @@ pub struct Storage {
     /// Ids for the groups of inserts mongod logs as one `applyOps`
     /// (`local.oplog.rs` presents each group as that one entry).
     insert_groups: AtomicI64,
+    /// What committed writes to one collection are reported to
+    /// ([`Self::set_op_observer`]).
+    op_observer: OnceLock<op_observer::OpObserver>,
     /// The counters of mongod's `serverStatus.batchedDeletes`, which the
     /// batched deleteMany keeps (`BatchedDeleteStage`).
     batched_deletes: BatchedDeletes,
@@ -9311,6 +9316,7 @@ impl Storage {
             compaction: compact::Compaction::default(),
             user_write_block: std::sync::RwLock::new(None),
             insert_groups: AtomicI64::new(0),
+            op_observer: OnceLock::new(),
             batched_deletes: BatchedDeletes::default(),
             batched_delete_targets: Mutex::new(BatchedDeleteTargets::default()),
             term: AtomicI64::new(1),
@@ -9782,6 +9788,7 @@ impl Storage {
             STMT_UNATTRIBUTED.with(|u| u.replace(false)),
             STMT_CATALOG_DOCS.with(|c| std::mem::take(&mut *c.borrow_mut())),
         );
+        let _noted = op_observer::NotedScope::new();
         let begin = self.statement_begin_config();
         session.begin_transaction(begin)?;
         match f() {
@@ -9841,6 +9848,7 @@ impl Storage {
                         self.enable_oplog,
                         &STMT_WRITTEN.with(|w| w.borrow().clone()),
                     );
+                self.report_observed();
                 if let Some(scope) = sync_scope.as_mut() {
                     scope.1 = true;
                 }
@@ -15486,6 +15494,7 @@ impl Storage {
                 cur.insert()?;
                 self.sizes
                     .adjust(&session, db, coll, Delta::insert(cur.stored_len(blob)));
+                self.observe(db, coll, || ObservedOp::Put(blob.to_vec()));
                 // Maintain secondary indexes: write this doc's entries (each
                 // carries the RecordId an IXSCAN fetches by), and lazily flag
                 // any index this doc makes multikey.
@@ -15885,6 +15894,7 @@ impl Storage {
                     doc_cur.insert()?;
                     self.sizes
                         .adjust(&session, db, coll, Delta::insert(doc_cur.stored_len(blob)));
+                    self.observe(db, coll, || ObservedOp::Put(blob.to_vec()));
                     self.write_index_entries(&session, db, coll, doc, &descs, &recordid)?;
                     self.count_index_keys(&session, db, coll, None, Some(doc), &descs)?;
                     self.maybe_mark_multikey(&session, db, coll, doc, &descs)?;
@@ -16158,6 +16168,7 @@ impl Storage {
                     coll,
                     Delta::replace(cur.stored_len(&old_blob), cur.stored_len(&blob)),
                 );
+                self.observe(db, coll, || ObservedOp::Put(blob.to_vec()));
 
                 // Maintain secondary indexes as a set diff (additions first, removals
                 // last — see `index_entry_diff` for why lock-free readers need that
@@ -16239,6 +16250,7 @@ impl Storage {
                 cur.remove()?;
                 self.sizes
                     .adjust(&session, db, coll, Delta::remove(cur.stored_len(&old_blob)));
+                self.observe(db, coll, || ObservedOp::Delete(old_blob.to_vec()));
                 note_deleted(db, coll, &old_blob);
                 let old_doc = decode_doc(&old_blob)?;
                 let descs = self.index_descs(&session, db, coll)?;
@@ -16961,6 +16973,7 @@ impl Storage {
                     0
                 };
                 self.unplace_collection(&session, db, coll)?;
+                self.observe(db, coll, || ObservedOp::Drop);
                 if let Some(owner) = owner {
                     self.remove_time_series_rows(&session, db, owner)?;
                 }
@@ -17142,6 +17155,7 @@ impl Storage {
                         0
                     };
                     self.unplace_collection(&session, db, c)?;
+                    self.observe(db, c, || ObservedOp::Drop);
                     if let Some(ui) = &ui {
                         self.emit_drop_oplog(&session, db, c, ui, records)?;
                     }
@@ -17293,6 +17307,7 @@ impl Storage {
                     }
                     self.remove_index_registry_rows(&session, dst_db, dst_coll)?;
                     self.unplace_collection(&session, dst_db, dst_coll)?;
+                    self.observe(dst_db, dst_coll, || ObservedOp::Drop);
                 }
                 // The index registry rows follow the collection.
                 let idx_rows = self.collect_idx_rows(&session, src_db, src_coll)?;
@@ -20052,6 +20067,7 @@ impl Storage {
                     doc_cur.remove()?;
                     self.sizes
                         .adjust(session, db, coll, Delta::remove(doc_cur.stored_len(&blob)));
+                    self.observe(db, coll, || ObservedOp::Delete(blob.to_vec()));
                     self.delete_index_entries(session, db, coll, &doc, descs, &recordid)?;
                     self.count_index_keys(session, db, coll, Some(&doc), None, descs)?;
                     self.delete_nat_entry(
@@ -24142,6 +24158,7 @@ impl Storage {
                 coll,
                 Delta::replace(cur.stored_len(&blob), cur.stored_len(&new_blob)),
             );
+            self.observe(db, coll, || ObservedOp::Put(new_blob.to_vec()));
             self.remove_index_entries(session, db, coll, &removals)?;
             self.maybe_mark_multikey(session, db, coll, &new, &descs)?;
             self.index_build_side_write(session, db, coll, Some(&doc), Some(&new), &recordid)?;
@@ -24316,6 +24333,7 @@ impl Storage {
                             coll,
                             Delta::replace(cur.stored_len(&blob), cur.stored_len(&new_blob)),
                         );
+                        self.observe(db, coll, || ObservedOp::Put(new_blob.to_vec()));
                         self.remove_index_entries(&session, db, coll, &removals)?;
                         self.maybe_mark_multikey(&session, db, coll, &new, &descs)?;
                         self.index_build_side_write(
@@ -24552,6 +24570,7 @@ impl Storage {
                     cur.insert()?;
                     self.sizes
                         .adjust(&session, db, coll, Delta::insert(cur.stored_len(&new_blob)));
+                    self.observe(db, coll, || ObservedOp::Put(new_blob.to_vec()));
                     self.write_index_entries(&session, db, coll, &new, &descs, &recordid)?;
                     self.count_index_keys(&session, db, coll, None, Some(&new), &descs)?;
                     self.maybe_mark_multikey(&session, db, coll, &new, &descs)?;
@@ -25070,6 +25089,7 @@ impl Storage {
             cur.remove()?;
             self.sizes
                 .adjust(session, db, coll, Delta::remove(cur.stored_len(&blob)));
+            self.observe(db, coll, || ObservedOp::Delete(blob.to_vec()));
             note_deleted(db, coll, &blob);
             self.delete_index_entries(session, db, coll, &doc, &descs, &recordid)?;
             self.count_index_keys(session, db, coll, Some(&doc), None, &descs)?;
@@ -25170,6 +25190,7 @@ impl Storage {
                     cur.remove()?;
                     self.sizes
                         .adjust(&session, db, coll, Delta::remove(cur.stored_len(&blob)));
+                    self.observe(db, coll, || ObservedOp::Delete(blob.to_vec()));
                     note_deleted(db, coll, &blob);
                     self.delete_index_entries(&session, db, coll, &doc, &descs, &recordid)?;
                     self.count_index_keys(&session, db, coll, Some(&doc), None, &descs)?;
