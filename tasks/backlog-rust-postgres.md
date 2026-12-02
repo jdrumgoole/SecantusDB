@@ -5178,16 +5178,6 @@ test is in `tests/backlog/test_rp_found_rp1234.py`.
 
 Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster.
 
-- [ ] **A user type named like a built-in in another case is taken for
-      it in PL/pgSQL.** `"Date1233"` is fine; an enum `"Date"` is not. In
-      `f(x "Date")` the frame is `f(date)`, and `pg_typeof(x)` is `date`
-      for a type in `public` and 0A000 (`a cast to Date is not supported
-      yet`) for one in another schema on the path (PostgreSQL: `"Date"`
-      for both). `declare v "Date"; v := 'dd'` is 22007.
-      `pgtypes::oid_of_name` folds its argument, and `user_casts::type_oid`
-      and `canonical_type` ask it first.
-      Verify: tests/backlog/test_rp_found_rp1233.py::test_a_type_named_like_a_built_in
-      Backlog-ID: RP-1475
 - [ ] **A PL/pgSQL `returns text` function returns a boolean as `t`.**
       `return x is null` in one is `true` on PostgreSQL (`boolean`'s cast
       to `text`); here it is `t`, its output function's text.
@@ -5963,6 +5953,13 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       of `test_batch64_distinct_order_by_must_name_the_select_list`
       printed nothing in 30 s, 1 failure beside 3,624 passes, and `sample`
       timed out after 60 s. It passed alone 3 of 3 (2.8-4.8 s).
+      And while working RP-1475 (2026-12-02, the M1, the full
+      `gate_pg.sh`'s `pg-suites` at `-n 4`, no other lane building, load
+      average about 3, the step 52 min against its usual 20-27): pids
+      53912, 45475 and 45478, the last two started together, printed
+      nothing in 30 s, 2 failures and 1 error beside 2,130 passes, and
+      `sample` timed out after 60 s on each. The three passed alone
+      (16.6 s together).
       Verify: none -- an intermittent start stall under load, not reproduced; tests/test_rust_pgserver_slice.py::_Server's start deadline is the check
       Backlog-ID: RP-1136
 

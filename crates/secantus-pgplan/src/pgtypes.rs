@@ -160,9 +160,16 @@ pub fn is_quoted_grammar_name(name: &str) -> bool {
     user_type_catalog_name(name) != name
 }
 
-/// The oid for a type NAME, in any spelling PostgreSQL itself accepts --
-/// `int4` and `integer`, `varchar` and `character varying`. `None` for a name
-/// this catalog does not have, which is what `to_regtype` answers NULL for.
+/// The oid for a type NAME as a lookup key holds it, in any spelling
+/// PostgreSQL itself accepts -- `int4` and `integer`, `varchar` and
+/// `character varying`. `None` for a name this catalog does not have, which
+/// is what `to_regtype` answers NULL for.
+///
+/// A key is the parser's: an unquoted name is already folded, and a quoted
+/// one keeps its case with its quotes stripped (`"Date"` is `Date`). Every
+/// built-in's name is lower case, so a key with a capital in it is a user
+/// type's, never a built-in's (RP-1475). Text a user wrote, which may still
+/// need folding (`'Date'::regtype`), goes through [`oid_of_type_text`].
 pub fn oid_of_name(name: &str) -> Option<i64> {
     // A QUOTED identifier resolves too -- `to_regtype('"text"')` is 25 on
     // PostgreSQL, and psycopg's `TypeInfo.fetch(conn, sql.Identifier(...))`
@@ -183,8 +190,10 @@ pub fn oid_of_name(name: &str) -> Option<i64> {
             .find(|(_, o, _)| *o == element_oid)
             .map(|(_, _, arr)| *arr);
     }
-    let n = trimmed.to_ascii_lowercase();
-    let internal = grammar_alias(&n).unwrap_or(n.as_str());
+    if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
+    let internal = grammar_alias(trimmed).unwrap_or(trimmed);
     BUILTIN_TYPES
         .iter()
         .find(|(t, _, _)| *t == internal)
@@ -199,6 +208,18 @@ pub fn oid_of_name(name: &str) -> Option<i64> {
                 .map(|(_, _, arr)| *arr)
                 .filter(|a| *a != 0)
         })
+}
+
+/// [`oid_of_name`] for a type name written in TEXT (`to_regtype('Date')`,
+/// `'INT4[]'::regtype`): unquoted, it folds to lower case first, as the
+/// grammar folds an unquoted identifier; a quoted name keeps its case.
+pub fn oid_of_type_text(text: &str) -> Option<i64> {
+    let trimmed = text.trim();
+    if trimmed.contains('"') {
+        oid_of_name(trimmed)
+    } else {
+        oid_of_name(&trimmed.to_ascii_lowercase())
+    }
 }
 
 /// The internal name for a scalar OR ARRAY type oid (`int4`, `int4[]`).

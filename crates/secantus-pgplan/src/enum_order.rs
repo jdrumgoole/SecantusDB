@@ -1552,7 +1552,10 @@ impl Rewriter<'_> {
                         "22P02",
                         format!(
                             "invalid input value for enum {}: \"{}\"",
-                            crate::schemas::type_visible_name(ty),
+                            crate::user_enum(ty).map_or_else(
+                                || crate::schemas::type_visible_name(ty),
+                                |(oid, _)| crate::regtype_text(oid)
+                            ),
                             sv.sval
                         ),
                     ));

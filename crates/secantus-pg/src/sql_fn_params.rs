@@ -959,11 +959,12 @@ pub(crate) fn bind_parameter_names_mapped(
         let Some(end) = tokens.get(last).filter(|_| dots_ok && location >= cursor) else {
             continue;
         };
-        // A `bit` parameter has no modifier: `"bit"`, not the grammar's
-        // `bit(1)` (RP-1471).
-        let ty = types.get(pos).map_or("text".into(), |t| {
-            secantus_pgplan::bits::unmodified_type_text(t)
-        });
+        // The type's key as SQL: a `bit` parameter has no modifier --
+        // `"bit"`, not the grammar's `bit(1)` (RP-1471) -- and a name the
+        // grammar would fold is quoted, so `"Date"` is not `date` (RP-1475).
+        let ty = types
+            .get(pos)
+            .map_or_else(|| "text".to_string(), |t| crate::plpgsql_fn::sql_type(t));
         // A subscript after the reference (`v[1]`) would read as part of the
         // cast's type name (`$1::int4[][1]`, an array type with a bound), so
         // the cast is parenthesised there: `($1::int4[])[1]` subscripts it.

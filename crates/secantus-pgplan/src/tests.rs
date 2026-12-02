@@ -3506,6 +3506,22 @@ fn create_and_drop_database_plan() {
     }
 }
 
+/// A type key keeps a quoted name's case with its quotes stripped, so a
+/// key with a capital in it is a user type's (`Date`, from `"Date"`), never
+/// the built-in it folds to; text a user wrote still folds (RP-1475).
+#[test]
+fn a_type_key_with_a_capital_is_no_built_in() {
+    for key in ["Date", "Text", "INT4", "Date[]", "_Int4"] {
+        assert_eq!(pgtypes::oid_of_name(key), None, "{key}");
+    }
+    assert_eq!(pgtypes::oid_of_name("date"), Some(1082));
+    assert_eq!(pgtypes::oid_of_name("\"date\""), Some(1082));
+    assert_eq!(pgtypes::oid_of_name("\"Date\""), None);
+    assert_eq!(pgtypes::oid_of_type_text("Date"), Some(1082));
+    assert_eq!(pgtypes::oid_of_type_text("INT4[]"), Some(1007));
+    assert_eq!(pgtypes::oid_of_type_text("\"Date\""), None);
+}
+
 /// RP-911: a lookup of a `pg_catalog` type's name never reaches a user
 /// type, since `pg_catalog` is searched first, so it is answered without
 /// deriving the composite table the executor deferred. A key keeps a quoted
