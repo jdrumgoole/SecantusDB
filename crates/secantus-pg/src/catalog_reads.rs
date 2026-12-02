@@ -4496,7 +4496,7 @@ impl PgHandler {
                 })
                 .unwrap_or_default();
             let indexes = self
-                .index_relations_of(&def)
+                .index_relations_of(def)
                 .into_iter()
                 .filter(|ix| ix.table.name == key && !ix.exclusion)
                 .map(|ix| {
