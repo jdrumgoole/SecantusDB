@@ -105,8 +105,8 @@ impl SemiJoin {
 }
 
 /// A cast of a bare column to a built-in type, with no type modifier: the
-/// operators it evaluates and the field it reads. `expr_side` prices one
-/// to an integer or string type alone, as its operands must be.
+/// operators it evaluates and the field it reads, for a column whose type
+/// `expr_side` does not read.
 fn column_cast(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<(u32, Vec<String>)> {
     let Some(N::TypeCast(tc)) = n.node.as_ref() else {
         return None;

@@ -21952,16 +21952,106 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  Filter: (c ~ '^(?:\\y|(?=w))*w00'::text)",
         ],
     ),
-    # Still open: `ts_rewrite(tsquery, text)` costs 100 a row and its three
-    # argument form 1, and a tsquery expression is not priced at all (15.20,
-    # here zeros).
+    # Fixed under RP-423: `ts_rewrite(tsquery, text)` costs 100 a row and
+    # its three argument form 1, and a tsquery expression was not priced
+    # at all (15.20; here zeros).
     "estimate of a call whose overloads differ in cost": (
-        "RP-423",
+        "RP-423:fixed",
         _ANALYSED_STRINGS,
         r"explain select * from w where numnode(ts_rewrite(c::tsquery, 'select 1')) = 1",
         [
             "Seq Scan on w  (cost=0.00..276.00 rows=5 width=10)",
             "  Filter: (numnode(ts_rewrite((c)::tsquery, 'select 1'::text)) = 1)",
+        ],
+    ),
+    # Still open: a comparison of an expression of a type other than an
+    # integer or a string with a constant, `numeric_gt` over the cast's
+    # `int4pl` and `numeric(int4)` (15.20; here zeros).
+    "estimate of a numeric comparison of an expression": (
+        "RP-423",
+        _ANALYSED_STRINGS,
+        "explain select * from w where (a + 1)::numeric > 5",
+        [
+            "Seq Scan on w  (cost=0.00..23.50 rows=333 width=10)",
+            "  Filter: (((a + 1))::numeric > '5'::numeric)",
+        ],
+    ),
+    # Still open: arithmetic of another type, `numeric_mul` over the
+    # integer column cast to numeric (15.20; here zeros).
+    "estimate of numeric arithmetic compared with a constant": (
+        "RP-423",
+        _ANALYSED_STRINGS,
+        "explain select * from w where (a * 1.5) > 3",
+        [
+            "Seq Scan on w  (cost=0.00..23.50 rows=333 width=10)",
+            "  Filter: (((a)::numeric * 1.5) > '3'::numeric)",
+        ],
+    ),
+    # Fixed under RP-423: a cast through text I/O is its output and input
+    # functions, 1 each (`CoerceViaIO`), and `numnode` 1 (15.20).
+    "estimate of a call over a cast to tsquery": (
+        "RP-423:fixed",
+        _ANALYSED_STRINGS,
+        "explain select * from w where numnode(c::tsquery) = 1",
+        [
+            "Seq Scan on w  (cost=0.00..26.00 rows=5 width=10)",
+            "  Filter: (numnode((c)::tsquery) = 1)",
+        ],
+    ),
+    # Fixed under RP-423: a cast of a text column to text is nothing, and
+    # the two I/O casts after it 2 each (15.20).
+    "estimate of a call over a cast to its own type": (
+        "RP-423:fixed",
+        _ANALYSED_STRINGS,
+        "explain select * from w where length(c::text::tsquery::text) = 6",
+        [
+            "Seq Scan on w  (cost=0.00..31.00 rows=5 width=10)",
+            "  Filter: (length(((c)::tsquery)::text) = 6)",
+        ],
+    ),
+    # Fixed under RP-423: a call with an untyped literal argument resolves
+    # `lpad(text, integer, text)`, of `procost` 1 (15.20).
+    "estimate of a call with an untyped literal argument": (
+        "RP-423:fixed",
+        _ANALYSED_STRINGS,
+        "explain select * from w where lpad(c, 6, 'x') = 'xw0001'",
+        [
+            "Seq Scan on w  (cost=0.00..21.00 rows=5 width=10)",
+            "  Filter: (lpad(c, 6, 'x'::text) = 'xw0001'::text)",
+        ],
+    ),
+    # Fixed under RP-423: a binary-coercible cast of a call is a
+    # RelabelType, free and not printed (15.20).
+    "estimate of a call under a binary-coercible cast": (
+        "RP-423:fixed",
+        _ANALYSED_STRINGS,
+        "explain select * from w where upper(c)::varchar = 'W0001'",
+        [
+            "Seq Scan on w  (cost=0.00..21.00 rows=5 width=10)",
+            "  Filter: (upper(c) = 'W0001'::text)",
+        ],
+    ),
+    # Still open: a tsquery constant prints as its type's output, quoted
+    # (`'''a'''::tsquery`); here as written (15.20). The estimate matches.
+    "a tsquery constant prints as its output": (
+        "RP-1781",
+        _ANALYSED_STRINGS,
+        "explain select * from w where"
+        " numnode(ts_rewrite(c::tsquery, 'a'::tsquery, 'b'::tsquery)) = 1",
+        [
+            "Seq Scan on w  (cost=0.00..28.50 rows=5 width=10)",
+            "  Filter: (numnode(ts_rewrite((c)::tsquery, '''a'''::tsquery, '''b'''::tsquery)) = 1)",
+        ],
+    ),
+    # Still open: `length(tsvector)` prints with its argument cast to text,
+    # the `length(text)` overload, though it runs the tsvector one (15.20).
+    "a call over a tsvector prints no cast to text": (
+        "RP-1782",
+        _ANALYSED_STRINGS,
+        "explain select * from w where length(c::tsvector) = 1",
+        [
+            "Seq Scan on w  (cost=0.00..26.00 rows=5 width=10)",
+            "  Filter: (length((c)::tsvector) = 1)",
         ],
     ),
     # Fixed under RP-423: a `^` every path meets after a character made

@@ -3409,29 +3409,57 @@ a regression test.
       Measured on a private 15.20 cluster (found while working RP-393 and RP-397).
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a merge right join over a nested loop in its key's order]
       Backlog-ID: RP-978
-- [ ] **EXPLAIN prints no estimate for a scan filtered by a call whose
-      overloads differ in `procost`, or by any expression over a type
-      other than an integer or a string.** In PostgreSQL 15.20's catalog
-      only `ts_rewrite`'s overloads differ: `ts_rewrite(tsquery, text)` is
-      100 and `ts_rewrite(tsquery, tsquery, tsquery)` 1, so
-      `plain_call_procost` (`secantus-pgplan/src/joins.rs`) has no cost for
-      it. But that is not what stops it first. `expr_side`
-      (`secantus-pgplan/src/lib.rs`) takes only integer and string columns
-      and constants, no cast and no tsquery, so `explain select * from w
-      where numnode(c::tsquery) = 1`, whose functions have one cost each,
-      prints zeros here too (15.20: `Seq Scan on w (cost=0.00..26.00 rows=5
-      width=10)`). Over the gap test's table `w`, `numnode(ts_rewrite(
-      c::tsquery, 'select 1')) = 1` is `cost=0.00..276.00 rows=5` on
-      15.20. The fix types `expr_side`'s nodes as PostgreSQL does, casts
-      included (a cast through text I/O costs its input and output
-      functions, `cost_qual_eval_walker`'s `CoerceViaIO`), and takes the
-      `procost` of the overload `funcsig` resolves. (The regex estimates
-      this item was about are done: the colormap, word boundaries and
-      constraint loops are ported. A regex whose NFA is past the port's
-      size caps still prints zeros, which is RP-1305.) Measured on a
-      private 15.20 cluster.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[estimate of a call whose overloads differ in cost]
+- [ ] **EXPLAIN prints no estimate for a scan filtered by a comparison or
+      arithmetic over a type other than an integer or a string.** Calls
+      and casts of any built-in type are priced since 2026-12-02
+      (`expr_side` in `secantus-pgplan/src/lib.rs` types its nodes, and a
+      call costs its resolved overload's `procost`), but `expr_qual`
+      still compares only an integer or a string expression with a
+      constant, and `expr_side`'s operators are integer arithmetic and
+      `||`. So over the gap test's table `w`, `(a + 1)::numeric > 5` and
+      `(a * 1.5) > 3` print zeros; PostgreSQL 15.20 prints
+      `Seq Scan on w (cost=0.00..23.50 rows=333 width=10)` for each, and
+      `c::tsquery = 'a'::tsquery` is `cost=0.00..23.50 rows=5`. The fix
+      resolves the operator over the two sides' types as
+      `oper_select_candidate` does (`funcsig::operator_inputs`,
+      `unknown_operand_type`), charges the cast it adds to a side that
+      reads a column (`pg_casts::coercion_cost`) and the operator's
+      `procost`, reads a numeric literal as `numeric`, and takes the
+      operator's restriction estimator (`eqsel` / `scalarltsel` here).
+      (The regex estimates this item was first about are done; a regex
+      whose NFA is past the port's size caps still prints zeros, which is
+      RP-1305.) Measured on a private 15.20 cluster.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[estimate of a numeric comparison of an expression], tests/backlog/test_rp_explain_costs.py::test_plan[estimate of numeric arithmetic compared with a constant]
       Backlog-ID: RP-423
+- [ ] **EXPLAIN prints a tsquery constant as written, not as its
+      type's output.** `explain select * from w where
+      numnode(ts_rewrite(c::tsquery, 'a'::tsquery, 'b'::tsquery)) = 1`
+      prints `'a'::tsquery`; PostgreSQL 15.20 prints the constant's
+      output, quoted, `'''a'''::tsquery` (`get_const_expr` over the folded
+      Const). The estimate (`cost=0.00..28.50 rows=5`) matches since
+      RP-423. Measured on a private 15.20 cluster.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a tsquery constant prints as its output]
+      Backlog-ID: RP-1781
+- [ ] **A call of `length` over a tsvector prints its argument cast to
+      text.** `explain select * from w where length(c::tsvector) = 1`
+      prints `Filter: (length(((c)::tsvector)::text) = 1)`, and EXPLAIN
+      VERBOSE's `Output:` the same, though the call runs
+      `length(tsvector)` (it answers 1 a row, as 15.20 does); PostgreSQL
+      15.20 prints `length((c)::tsvector)`. The deparse
+      (`secantus-pgplan/src/ruleutils.rs`) takes the text overload. The
+      estimate matches since RP-423. Measured on a private 15.20 cluster.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a call over a tsvector prints no cast to text]
+      Backlog-ID: RP-1782
+- [ ] **Planning a cast to tsquery sends the empty-query NOTICE.**
+      EXPLAIN or PREPARE of `select * from w where numnode(c::tsquery) =
+      1`, and EXPLAIN of `select numnode(c::tsquery) from w`, send four
+      `text-search query doesn't contain lexemes: ""` NOTICEs, though
+      nothing runs; PostgreSQL 15.20 sends none. Something in planning
+      evaluates the cast over an empty value (`fts::parse_query`'s
+      notice) without discarding its NOTICEs (`fts::truncate_notices`).
+      Measured on a private 15.20 cluster.
+      Verify: tests/backlog/test_rp_found_rp423.py::test_planning_a_cast_to_tsquery_sends_no_notice
+      Backlog-ID: RP-1783
 - [ ] **A semi join cheaper unique-ified keeps the semi join's shape.**
       Since RP-411's first slice (2026-11-16) a WHERE that is one
       uncorrelated `col IN (select col from t)` / `= any`, or one `EXISTS`
