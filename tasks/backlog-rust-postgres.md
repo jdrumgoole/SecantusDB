@@ -428,22 +428,6 @@ one beside it.
   run also taking RP-1652's `inet-analyze` case; none raised 40001.
   Verify: none -- intermittent, not reproduced; RP-254's isolation test is the check
   Backlog-ID: RP-848
-- [ ] **A join of `pg_attribute` to `pg_class` by a relation's name reads
-  every relation's attributes: it costs 70 times PostgreSQL's and grows
-  with the schema.** `SELECT a.attname, coll.collname FROM pg_attribute a
-  JOIN pg_class c ON c.oid = a.attrelid LEFT JOIN pg_collation coll ON
-  coll.oid = a.attcollation WHERE c.relname = 't' AND a.attnum > 0`, the
-  shape `psql`'s `\d` family and ORM introspection write: PostgreSQL 15.20
-  (throwaway private cluster, 2026-12-02) 0.3 ms with no other table and
-  0.4 ms with 3,200, through `pg_class_relname_nsp_index` and then
-  `pg_attribute_relid_attnum_index` for the one relation found. A release
-  `secantusd-pg` on Linux (`8db35e7a8`) 21.9 ms and 483.9 ms; a debug one
-  5.7 s at 3,733 relations, 66 ms against 251 ms at 400 in the gap test.
-  The catalog statements that name a relation by `regclass` (RP-1100's
-  pairs) are within a tenth; this join by name is not. Found working the
-  Linux plan (RP-1081's probe, which used this query).
-  Verify: tests/backlog/test_rp_catalog_latency.py::test_a_catalog_join_by_relation_name_costs_the_same_at_400_tables
-  Backlog-ID: RP-1768
 - [ ] **A `CREATE TABLE` inside a transaction block costs more the more
   tables the database has; in autocommit it does not.** A debug
   `secantusd-pg` on Linux (Ubuntu 24.04 / WSL2, `8db35e7a8`,

@@ -609,7 +609,7 @@ def _join_by_name(conn: Any, _: str) -> float:
     return time.monotonic() - start
 
 
-@pytest.mark.backlog("RP-1768")
+@pytest.mark.backlog_fixed("RP-1768")
 def test_a_catalog_join_by_relation_name_costs_the_same_at_400_tables(
     pg_pair: tuple[Any, Any],
 ) -> None:
@@ -621,7 +621,11 @@ def test_a_catalog_join_by_relation_name_costs_the_same_at_400_tables(
     (`8db35e7a8`) took 21.9 ms and 483.9 ms, a debug one 5.7 s at 3,733
     relations: the join reads every relation's attributes. Paired rounds
     as the other pairs here; within a tenth again plus 1 ms with 400
-    tables."""
+    tables. Fixed 2026-12-02: the catalog is read for the other side's
+    key, `pg_class` by name builds that name's rows, a prepared Execute
+    reads the shared definitions, and the page model's inner index scan
+    is keyed per outer row: five runs of five passed on Linux (debug
+    build, medians 19.4 to 20.6 ms with no other table)."""
     small, large = pg_pair
     for conn in (small, large):
         conn.execute('CREATE TABLE rp_jn (v text COLLATE "C")')

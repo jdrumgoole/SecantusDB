@@ -38,10 +38,13 @@ on its own: per decision 4, a non-reproduction here only adds counts.
 | 4 | statement costs measured on Linux (the one-row read is the gap, not parse). The first item of the prepared-write list done: a template stores into `varchar(n)` / `smallint` under a per-execution check, prepared INSERT 160 to 133 us, UPDATE 325 to 264 us (PostgreSQL 80 / 87) | linux-pg-p4 |
 | 5 | RP-1546 built (the host's libc collations, as `initdb` imports them) and RP-1763 fixed; RP-1546 stays open for the per-host oid renumbering. RP-312: no `cow-root` run found among 276 jobs; left open to wait for one (Joe, 2026-12-02) | #3432 |
 
-What is left: the two new divergences (RP-1765, RP-1768; Joe, 2026-12-02:
-fix both as part of this plan), the rest of RP-007's list, RP-1546's
-renumbering, and the CI diagnostic runs that decision 4 asks for (branch
-`linux-pg-diag`, never merged).
+RP-1768 fixed on branch `rp-1768-catalog-join-probe` (the join costs the same
+at 400 tables; twelve join shapes match PostgreSQL 15.20).
+
+What is left: RP-1765, the rest of RP-007's list and RP-1546's
+renumbering. Decision 4's diagnostic run is done (Phase 1, above), RP-014's
+gate landed in #3456 (Joe: gate it, shadow by name), and RP-312 waits for a
+`cow-root` run (Joe: leave open, wait).
 
 ## Phase 0 — provision the box (blocks everything)
 
