@@ -52492,15 +52492,19 @@ impl PgHandler {
                         }
                     }
                 }
-                // A GROUP BY of plain columns with counts, straight over
-                // one user table's sequential scan, hashed (RP-322): the
-                // scan's estimate, then `cost_agg` (AGG_HASHED). Priced only
-                // where PostgreSQL keeps the HashAggregate over a Sort +
+                // A GROUP BY with counts, straight over one user table's
+                // sequential scan, hashed (RP-322): the scan's estimate,
+                // then `cost_agg` (AGG_HASHED). Priced only where
+                // PostgreSQL keeps the HashAggregate over a Sort +
                 // GroupAggregate (`sorted_grouping_wins`), with no index on
                 // the table to offer presorted input, every key projected
-                // once, and few enough groups that the hash table fits
+                // at most once, and few enough groups that the hash table fits
                 // `hash_mem` (past about 50,000 the planner prices its
-                // spilling, which is not modelled).
+                // spilling, which is not modelled). A key may be an
+                // expression over the table's columns (RP-1310): the scan
+                // computes it and returns its value, the output target
+                // prices it again a group, and its groups are those of the
+                // columns it reads (`scan_estimate::group_key_parts`).
                 if tree.name == "HashAggregate"
                     && tree.details.len() == 1
                     && tree.children.len() == 1
@@ -52524,49 +52528,42 @@ impl PgHandler {
                                 && it.filter.is_none()
                                 && it.order.is_empty()
                         });
-                        let keys: Vec<String> =
-                            agg.group_by.iter().map(|k| k.field.clone()).collect();
-                        let projected = |i: usize| {
-                            agg.select
-                                .iter()
-                                .filter(|(_, c)| *c == secantus_pgplan::OutputCol::Group(i))
-                                .count()
-                                == 1
-                        };
-                        if counts
-                            && !indexed
-                            && !keys.is_empty()
-                            && agg.group_by.iter().all(|k| k.expr.is_none())
-                            && (1..keys.len()).all(|i| !keys[..i].contains(&keys[i]))
-                            && (0..keys.len()).all(projected)
-                            && agg.select.len() == keys.len() + agg.items.len()
-                            && (0..agg.items.len()).all(|i| {
-                                agg.select
-                                    .iter()
-                                    .any(|(_, c)| *c == secantus_pgplan::OutputCol::Agg(i))
-                            })
-                            && agg.grouping_sets.is_none()
-                            && agg.groupings.is_empty()
-                            && agg.having.is_none()
-                            && agg.exprs.is_empty()
-                            && agg.order.is_empty()
-                            && agg.limit.is_none()
-                            && agg.offset == 0
-                            && !agg.with_ties
-                            && !agg.distinct
-                            && agg.sub.is_none()
-                            && agg.series.is_none()
-                            && agg.join.is_none()
-                        {
+                        let keys = &agg.group_by;
+                        let parts = scan_estimate::group_key_parts(keys, |f| Some(f.to_string()));
+                        if let Some(parts) = parts.filter(|_| {
+                            counts
+                                && !indexed
+                                && !keys.is_empty()
+                                && (1..keys.len()).all(|i| {
+                                    !keys[..i]
+                                        .iter()
+                                        .any(|k| scan_estimate::same_group_key(k, &keys[i]))
+                                })
+                                && scan_estimate::grouped_select_is_plain(agg)
+                                && agg.grouping_sets.is_none()
+                                && agg.groupings.is_empty()
+                                && agg.having.is_none()
+                                && agg.exprs.is_empty()
+                                && agg.order.is_empty()
+                                && agg.limit.is_none()
+                                && agg.offset == 0
+                                && !agg.with_ties
+                                && !agg.distinct
+                                && agg.sub.is_none()
+                                && agg.series.is_none()
+                                && agg.join.is_none()
+                        }) {
                             let fields = first_occurrences(
-                                keys.clone(),
+                                parts.plain.clone(),
                                 agg.items.iter().filter_map(|it| it.field.clone()),
                             );
-                            if let (Some((scan, None)), Some((keyed, None)), Some(groups)) = (
+                            if let (Some((mut scan, None)), Some((keyed, None)), Some(groups)) = (
                                 self.scan_estimate(&agg.table, &agg.filter, &fields),
-                                self.scan_estimate(&agg.table, &agg.filter, &keys),
-                                self.distinct_groups(&agg.table, &agg.filter, &keys),
+                                self.scan_estimate(&agg.table, &agg.filter, &parts.plain),
+                                self.distinct_groups(&agg.table, &agg.filter, &parts.vars),
                             ) {
+                                scan.1 += parts.cost * scan.2;
+                                scan.3 += parts.width;
                                 let aggs =
                                     secantus_pgplan::costsize::AggCosts::simple(agg.items.len(), 0);
                                 if groups <= 50_000.0
@@ -52580,13 +52577,16 @@ impl PgHandler {
                                     )
                                 {
                                     tree.children[0].estimate = Some(scan);
-                                    tree.estimate = Some(scan_estimate::hashed_count_agg_estimate(
-                                        scan,
-                                        keys.len(),
-                                        agg.items.len(),
-                                        groups,
-                                        keyed.3,
-                                    ));
+                                    let (startup, total, rows, width) =
+                                        scan_estimate::hashed_count_agg_estimate(
+                                            scan,
+                                            keys.len(),
+                                            agg.items.len(),
+                                            groups,
+                                            keyed.3 + parts.width,
+                                        );
+                                    tree.estimate =
+                                        Some((startup, total + parts.cost * groups, rows, width));
                                 }
                             }
                         }

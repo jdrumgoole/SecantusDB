@@ -7959,7 +7959,7 @@ impl PgHandler {
     /// counts the groups of the columns it reads.
     /// The scan is the path PostgreSQL keeps ([`Self::init_plan_scan_path`]),
     /// and an index scan in the keys' order competes as a GroupAggregate's
-    /// input. Each key must be projected once, and the groups few enough
+    /// input. Each key must be projected at most once, and the groups few enough
     /// that the hash table fits `hash_mem`; a GroupAggregate is not drawn.
     /// The keys are qualified, as the
     /// InitPlan lengthens the range table.
@@ -7971,7 +7971,6 @@ impl PgHandler {
         param_quals: &[secantus_pgplan::InitPlan],
         init_cost: f64,
     ) {
-        use secantus_pgplan::OutputCol;
         let shaped = tree.name == "HashAggregate"
             && tree.children.len() == 1
             && tree.children[0].name == format!("Subquery Scan on {}", sel.table)
@@ -7980,13 +7979,6 @@ impl PgHandler {
             && tree.children[0].children[0].name == format!("Seq Scan on {}", sel.table);
         let Some(clause) = agg_clause_costs_of(&agg.items) else {
             return;
-        };
-        let projected = |i: usize| {
-            agg.select
-                .iter()
-                .filter(|(_, c)| *c == OutputCol::Group(i))
-                .count()
-                == 1
         };
         let indexed = self
             .planner_index_relations()
@@ -8061,21 +8053,11 @@ impl PgHandler {
                         .and_then(stored)
                         .is_some_and(|f| self.index_leads_with(&sel.table, &f)))
         };
-        let same =
-            |a: &secantus_pgplan::GroupKey, b: &secantus_pgplan::GroupKey| match (&a.expr, &b.expr)
-            {
-                (None, None) => a.field == b.field,
-                (Some(x), Some(y)) => x == y || (a.explain.is_some() && a.explain == b.explain),
-                _ => false,
-            };
         if !(shaped
             && !declined
             && !keys.is_empty()
-            && (1..keys.len()).all(|i| !keys[..i].iter().any(|k| same(k, &keys[i])))
-            && (0..keys.len()).all(projected)
-            && agg.select.len() == keys.len() + agg.items.len()
-            && (0..agg.items.len())
-                .all(|i| agg.select.iter().any(|(_, c)| *c == OutputCol::Agg(i)))
+            && (1..keys.len()).all(|i| !keys[..i].iter().any(|k| same_group_key(k, &keys[i])))
+            && grouped_select_is_plain(agg)
             && agg.grouping_sets.is_none()
             && agg.groupings.is_empty()
             && agg.having.is_none()
@@ -8093,43 +8075,26 @@ impl PgHandler {
         }
         let alias = crate::explain::display_alias(&sel.table);
         // The bare keys' fields, the columns the groups are counted over,
-        // each key's printed text, and the expression keys' cost and width.
-        let (mut plain, mut vars, mut printed) = (Vec::new(), Vec::new(), Vec::new());
-        let (mut key_cost, mut key_width) = (0.0, 0i64);
-        for k in keys {
-            match &k.expr {
-                None => {
-                    let Some(field) = stored(k) else { return };
-                    if !vars.contains(&field) {
-                        vars.push(field.clone());
-                    }
-                    plain.push(field);
-                    printed.push(format!("{alias}.{}", k.field));
-                }
-                Some(e @ secantus_pgplan::ColumnExpr::Row { fields, .. }) => {
-                    let (Some((cost, width)), Some((_, text))) =
-                        (row_entry_cost(e), k.explain.clone())
-                    else {
-                        return;
-                    };
-                    if fields.is_empty() {
-                        return;
-                    }
-                    key_cost += cost;
-                    key_width += width;
-                    for (_, f, _) in fields {
-                        let Some(f) = stored_field(sel, f) else {
-                            return;
-                        };
-                        if !vars.contains(&f) {
-                            vars.push(f);
-                        }
-                    }
-                    printed.push(text);
-                }
-                Some(_) => return,
-            }
-        }
+        // and the expression keys' cost and width; each key's printed text.
+        let Some(GroupKeyParts {
+            plain,
+            vars,
+            cost: key_cost,
+            width: key_width,
+        }) = group_key_parts(keys, |f| stored_field(sel, f))
+        else {
+            return;
+        };
+        let Some(printed) = keys
+            .iter()
+            .map(|k| match &k.expr {
+                None => Some(format!("{alias}.{}", k.field)),
+                Some(_) => k.explain.clone().map(|(_, text)| text),
+            })
+            .collect::<Option<Vec<String>>>()
+        else {
+            return;
+        };
         let mut fields = plain.clone();
         let Some(reads) = stored_fields(sel, &clause.reads) else {
             return;
@@ -10556,6 +10521,89 @@ pub(crate) fn target_cost(sel: &secantus_pgplan::Select) -> Option<(f64, i64, Ve
         }
     }
     Some((cost, width, fields))
+}
+
+/// What a GROUP BY's keys bring to its estimate (RP-440, RP-1310).
+pub(crate) struct GroupKeyParts {
+    /// Each bare key's stored field, in the keys' order.
+    pub(crate) plain: Vec<String>,
+    /// The stored columns the groups are counted over: `estimate_num_groups`
+    /// counts an expression key's groups by the columns it reads.
+    pub(crate) vars: Vec<String>,
+    /// The expression keys' per-row cost: `make_group_input_target` leaves
+    /// each whole in the scan's target list, which computes it per output
+    /// row (`cost_seqscan`'s `pathtarget` cost), and the aggregate's output
+    /// target prices it again once a group.
+    pub(crate) cost: f64,
+    /// The expression keys' width: the scan returns each one's value rather
+    /// than the columns it reads.
+    pub(crate) width: i64,
+}
+
+/// [`GroupKeyParts`] of `keys`, `stored` naming the stored field behind a
+/// bare key's field or an expression's column. `None` where a key is not
+/// priced: an expression not over built-in types ([`row_entry_cost`]), or
+/// one that reads no column.
+pub(crate) fn group_key_parts(
+    keys: &[secantus_pgplan::GroupKey],
+    stored: impl Fn(&str) -> Option<String>,
+) -> Option<GroupKeyParts> {
+    let mut parts = GroupKeyParts {
+        plain: Vec::new(),
+        vars: Vec::new(),
+        cost: 0.0,
+        width: 0,
+    };
+    for k in keys {
+        match &k.expr {
+            None => {
+                let field = stored(&k.field)?;
+                if !parts.vars.contains(&field) {
+                    parts.vars.push(field.clone());
+                }
+                parts.plain.push(field);
+            }
+            Some(e @ secantus_pgplan::ColumnExpr::Row { fields, .. }) if !fields.is_empty() => {
+                let (cost, width) = row_entry_cost(e)?;
+                parts.cost += cost;
+                parts.width += width;
+                for (_, f, _) in fields {
+                    let f = stored(f)?;
+                    if !parts.vars.contains(&f) {
+                        parts.vars.push(f);
+                    }
+                }
+            }
+            Some(_) => return None,
+        }
+    }
+    Some(parts)
+}
+
+/// Whether a grouped select list is its keys and aggregates alone, each
+/// aggregate once and each key at most once (RP-1310). A key left out of
+/// the select list is a resjunk entry of the aggregate's target list,
+/// which PostgreSQL prices and measures as though projected; a key
+/// projected twice is not modelled (its second entry is not a group key,
+/// so `make_group_input_target` hands the scan the columns it reads).
+pub(crate) fn grouped_select_is_plain(agg: &secantus_pgplan::Aggregate) -> bool {
+    use secantus_pgplan::OutputCol;
+    let count = |c: OutputCol| agg.select.iter().filter(|(_, s)| *s == c).count();
+    agg.select
+        .iter()
+        .all(|(_, c)| matches!(c, OutputCol::Group(_) | OutputCol::Agg(_)))
+        && (0..agg.group_by.len()).all(|i| count(OutputCol::Group(i)) <= 1)
+        && (0..agg.items.len()).all(|i| count(OutputCol::Agg(i)) == 1)
+}
+
+/// Whether two GROUP BY keys are the same key: a bare column by its field,
+/// an expression by its tree or its printed text.
+pub(crate) fn same_group_key(a: &secantus_pgplan::GroupKey, b: &secantus_pgplan::GroupKey) -> bool {
+    match (&a.expr, &b.expr) {
+        (None, None) => a.field == b.field,
+        (Some(x), Some(y)) => x == y || (a.explain.is_some() && a.explain == b.explain),
+        _ => false,
+    }
 }
 
 /// `(per-row cost, width)` of one computed target entry over built-in
