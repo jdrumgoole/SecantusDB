@@ -335,10 +335,16 @@ pub(crate) fn initdb_proc_descriptions() -> &'static [(i64, String)] {
 /// Every other built-in object's description as `initdb` wrote it to
 /// `pg_description` from its catalog's `.dat` (`pg15_other_descriptions.tsv`,
 /// `tools/probes/pg15_system_catalog_dump.py`): `(classoid, oid, text)`.
+/// The dump came from a cluster with 208 fewer oids below the snowball
+/// objects than the one this server's catalog is recorded from, so its
+/// text-search and `plpgsql` rows were re-keyed by +208 (2026-12-02,
+/// RP-1763: each matches its object here), its ICU collation comments
+/// moved to `pg15_icu_collation_comments.tsv` by name, and its
+/// `plpgsql` extension comment dropped, which the control file gives.
 pub(crate) fn initdb_other_descriptions() -> &'static [(i64, i64, String)] {
     static ROWS: std::sync::OnceLock<Vec<(i64, i64, String)>> = std::sync::OnceLock::new();
     ROWS.get_or_init(|| {
-        include_str!("pg15_other_descriptions.tsv")
+        let mut rows: Vec<(i64, i64, String)> = include_str!("pg15_other_descriptions.tsv")
             .lines()
             .filter_map(|l| {
                 let mut f = l.splitn(3, '\t');
@@ -346,8 +352,39 @@ pub(crate) fn initdb_other_descriptions() -> &'static [(i64, i64, String)] {
                 let oid = f.next()?.parse().ok()?;
                 Some((classoid, oid, f.next()?.to_string()))
             })
-            .collect()
+            .collect();
+        rows.extend(icu_collation_descriptions());
+        rows
     })
+}
+
+/// `initdb`'s comment on each built-in ICU collation, under the oid this
+/// server gives that collation: kept by NAME (`pg15_icu_collation_comments.tsv`,
+/// RP-1546), since an oid-keyed record from another cluster put every one on
+/// the wrong collation.
+pub(crate) fn icu_collation_comment_count() -> usize {
+    initdb_other_descriptions()
+        .iter()
+        .filter(|(class, oid, _)| {
+            *class == 3456 && *oid > secantus_pgplan::collation::UCS_BASIC_OID
+        })
+        .count()
+}
+
+fn icu_collation_descriptions() -> Vec<(i64, i64, String)> {
+    let by_name: HashMap<&str, i64> = secantus_pgplan::collation::icu_collations()
+        .map(|(oid, name, _)| (name, oid))
+        .collect();
+    include_str!("pg15_icu_collation_comments.tsv")
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| {
+            let mut f = l.splitn(3, '\t');
+            let name = f.next()?;
+            let text = f.next()?;
+            Some((3456, *by_name.get(name)?, text.to_string()))
+        })
+        .collect()
 }
 
 /// The catalog a built-in object with an initdb description lives in, by

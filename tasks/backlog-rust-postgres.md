@@ -122,11 +122,11 @@ one beside it.
   table refuses reads and writes with PostgreSQL's own `55000` for a
   handler-less wrapper; `postgres_fdw` / `file_fdw` are contrib modules this
   server does not ship.
-- **Scope decision — libc collations**: only `C` / `POSIX` exist here
-  (`COLLATE "en_US"` is 42704); which libc locales a server offers is the
-  host's locale list, and a single-node surrogate does not reproduce the
-  host's. ICU collations cover the locale-ordering need: all 907 of
-  PostgreSQL 15.19's are served (RP-005, 2026-10-18).
+- **Scope decision — libc collations (Joe, 2026-12-02)**: a new store
+  imports the host's locales as `initdb` does
+  (`pg_import_system_collations`), once, and orders them through the
+  host's `strxfrm_l`. (It superseded an earlier decision that only `C` /
+  `POSIX` exist here.) What still diverges is RP-1546.
 - **Scope decision — the comparison functions whose magnitude is the
   platform's answer the SIGN only** (Joe, 2026-10-16): `bttextcmp`,
   `bpcharcmp` and `jsonb_cmp` compare under the database collation through
@@ -1204,6 +1204,15 @@ one beside it.
       `tmp_path_retention_count = 1`: each run's exit deletes the runs
       before it. Close this when a `cow-root` `storage-engine` job passes
       with that in place.
+      **Scanned 2026-12-02: no 72 GB runner in three and a half weeks.**
+      Every `storage-engine (ubuntu-latest)` job of `test.yml` from
+      2026-11-08 to run 46784476264, 276 of them, passed. 235 printed
+      their disk: 207 on `/dev/root 145G`, 28 on `/dev/mapper/cow-root
+      145G`, none on the 72 GB `cow-root`. So `cow-root` is not the small
+      disk by itself; the size is. The letter of the close condition is
+      met by those 28, and its point -- the job passing on the 72 GB disk
+      -- is not, because that runner was never handed out; whether to
+      close on that is Joe's call.
       Backlog-ID: RP-312
       Verify: none -- seen once in CI, not reproduced; a gap test needs the writer named first (the job now reports it)
 
@@ -2013,27 +2022,29 @@ a regression test.
       while working RP-1323.
       Verify: tests/backlog/test_rp_catalog_reads.py::test_a_negative_terminate_timeout_is_refused
       Backlog-ID: RP-1537
-- [ ] **A fresh server's `pg_collation` and `pg_description` hold fewer
-      rows than its `pg_class` records.** `pg_collation` holds 911 rows
-      where `pg_class.reltuples` says 1283, and `pg_description` 5137 where
-      it says 5232; a fresh PostgreSQL 15.20 cluster (private, 2026-11-30)
-      holds 1283 and 5233, with the same `reltuples`. A first database-wide
-      ANALYZE so finds both catalogs changed. `initdb` takes the missing
-      collations from the operating system (`pg_import_system_collations`):
-      375 libc ones there, 3 here, the 907 ICU ones on both sides.
-      `pg_description` has 796 of the 892 collation comments, 2
-      `pg_extension` comments against 1, and 3228 function comments against
-      3229 (15.20 has one more function than 15.19). Which libc locales a
-      fresh server should hold: **decided (Joe, 2026-12-02): the host's,
-      as `initdb` reads them** -- import the host's libc locales the way
-      `pg_import_system_collations` does when the store is created, and
-      persist them in the catalog, so they survive a restart and travel
-      with the store as PostgreSQL's do. Probe
-      `pg_import_system_collations` on macOS and Linux first, to pin what
-      each platform yields; the gap test below names a *recorded* set and
-      must be rewritten to compare against the host's import (found while
-      working RP-1144; this was part of RP-1329).
-      Verify: tests/backlog/test_rp_catalog_reads.py::test_a_fresh_servers_collations_and_comments_are_the_recorded_ones
+- [ ] **The ICU collations, and every later `initdb` object, keep the
+      reference cluster's oids whatever the host's locales.** A fresh
+      server now imports the host's libc locales as `initdb` does
+      (`pg_import_system_collations`, persisted in the store when it is
+      created, never re-read), at oids 12341 up after `ucs_basic` 12340,
+      with glibc's `collversion`. But `initdb` makes the ICU collations
+      after those imports, and `information_schema`, the snowball
+      dictionaries and `plpgsql` after the ICU ones, so on PostgreSQL
+      every oid from 12341 up moves with the host's locale count:
+      PostgreSQL 15.20 on Ubuntu 24.04 (4 locales, 2026-12-02) has
+      `und-x-icu` 12344 and `information_schema` 13255; this server keeps
+      the macOS reference's 12713 and 13679 everywhere, and places
+      imports past the reference's 372 slots at 15000 up. Every recorded
+      file keyed by those oids (`pg_icu_collations.tsv`, the catalog rows,
+      heaps, indexes and statistics) would be renumbered per host, the
+      heap model of `pg_collation` and `pg_description` rebuilt from the
+      rows actually made (their `relpages` and ctids stay the
+      reference's; `reltuples` is now counted), and the ICU list read
+      from the ICU the server links rather than the reference's 907.
+      libc collations order through `strxfrm_l` now; a user's `CREATE
+      COLLATION ... (provider = libc)` still orders through ICU
+      (`libc_to_icu`).
+      Verify: tests/backlog/test_rp_catalog_reads.py::test_the_icu_collations_follow_the_hosts_libc_imports
       Backlog-ID: RP-1546
 - [ ] **A database-wide ANALYZE measures only some catalog columns.** Since
       RP-311 each database holds `initdb`'s `pg_statistic` rows for the

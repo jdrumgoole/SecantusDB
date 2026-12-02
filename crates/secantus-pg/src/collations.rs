@@ -75,9 +75,12 @@ impl PgHandler {
     }
 
     /// A built-in collation (`pg_catalog`'s): `C`, `POSIX`, `default`,
-    /// `ucs_basic` and the ICU ones.
-    fn builtin_collation(name: &str) -> bool {
+    /// `ucs_basic`, the libc ones the store imported, and the ICU ones.
+    pub(crate) fn builtin_collation(name: &str) -> bool {
         matches!(name, "C" | "POSIX" | "ucs_basic" | "default")
+            || secantus_pgplan::collation::system_libc_collations()
+                .iter()
+                .any(|c| c.name == name)
             || secantus_pgplan::collation::icu_collations().any(|(_, n, _)| n == name)
     }
 
@@ -320,6 +323,17 @@ impl PgHandler {
                     d.insert(f("collctype"), locale);
                     d.insert(f("colliculocale"), Bson::Null);
                 }
+                // A built-in ICU collation's version is the one recorded
+                // with it; a user collation's is not kept.
+                d.insert(
+                    f("collversion"),
+                    if ns == 11 && provider == 'i' {
+                        secantus_pgplan::collation::icu_collation_version(name)
+                            .map_or(Bson::Null, |v| Bson::String(v.to_string()))
+                    } else {
+                        Bson::Null
+                    },
+                );
                 d
             };
         let mut rows: Vec<Document> = secantus_pgplan::collation::icu_collations()
