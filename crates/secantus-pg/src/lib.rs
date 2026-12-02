@@ -4844,7 +4844,7 @@ impl PgHandler {
             HashMap<(usize, String, &'static str), (u64, Arc<dyn std::any::Any + Send + Sync>)>;
         static CACHE: OnceLock<Mutex<Slots>> = OnceLock::new();
         let shareable = !self.storage.in_user_txn()
-            && self.pending.tables().is_empty()
+            && self.pending.tables_ref().is_empty()
             && self.pending.types().is_empty();
         if !shareable {
             return read();
@@ -6697,7 +6697,7 @@ impl PgHandler {
         // statement installs afresh). They were a sixth of a `select 1`.
         let shareable = !self.storage.in_user_txn()
             && !self.marks.catalog_changed()
-            && self.pending.tables().is_empty()
+            && self.pending.tables_ref().is_empty()
             && self.pending.types().is_empty();
         let storage_ptr = Arc::as_ptr(&self.storage) as usize;
         let catalog_version = catalog_cache()
@@ -8045,7 +8045,7 @@ impl PgHandler {
     /// version, and only while this session holds no uncommitted catalog
     /// change (which neither of them records).
     fn param_decoding_state(&self) -> Option<(u64, u64)> {
-        if !self.pending.tables().is_empty() || !self.pending.types().is_empty() {
+        if !self.pending.tables_ref().is_empty() || !self.pending.types().is_empty() {
             return None;
         }
         let generation = self
@@ -15734,7 +15734,7 @@ impl PgHandler {
             String,
             TableDefs,
             (CatalogDocs, CatalogDocs),
-            u64,
+            (bool, u64),
             Arc<Vec<IndexRelation>>,
         );
         thread_local! {
@@ -15763,12 +15763,18 @@ impl PgHandler {
         );
         let storage_ptr = Arc::as_ptr(&self.storage) as usize;
         // Inside a user transaction the index lists are read on its own
-        // session, which may hold its own index DDL: not shared.
-        let generation = if self.storage.in_user_txn() {
-            None
-        } else {
-            secantus_storage::planner_generation()
+        // session, which may hold its own index DDL: kept under the stamp
+        // of its own planner writes while the rest is the committed
+        // catalog, and not at all otherwise (RP-1765). The flag keeps a
+        // stamp from ever matching a generation.
+        let current = || {
+            if self.storage.in_user_txn() {
+                self.storage.txn_planner_stamp(self.db()).map(|s| (true, s))
+            } else {
+                secantus_storage::planner_generation().map(|g| (false, g))
+            }
         };
+        let generation = current();
         if let Some(generation) = generation {
             let hit = MEMO.with(|m| {
                 m.borrow().as_ref().and_then(|(s, db, d, o, g, list)| {
@@ -15794,9 +15800,7 @@ impl PgHandler {
         };
         let out = self.derive_index_relations(&defs, &oids_of)?;
         // Kept only when no index catalog write landed during the reads.
-        if let Some(generation) =
-            generation.filter(|g| secantus_storage::planner_generation() == Some(*g))
-        {
+        if let Some(generation) = generation.filter(|g| current() == Some(*g)) {
             let list = Arc::new(out.clone());
             MEMO.with(|m| {
                 *m.borrow_mut() = Some((
@@ -16148,7 +16152,7 @@ impl PgHandler {
     /// else the catalog row in storage. Never the per-version cache, which a
     /// catalog-changing statement has not yet moved.
     fn fresh_table_def(&self, name: &str) -> PgWireResult<Option<Arc<TableDef>>> {
-        if let Some(pending) = self.pending.tables().get(name) {
+        if let Some(pending) = self.pending.tables_ref().get(name) {
             return Ok(pending.clone().map(Arc::new));
         }
         let raw = self
@@ -30568,7 +30572,7 @@ impl PgHandler {
         // committed. A `None` here is a tombstone: the table was dropped in
         // this transaction and must not be found even though its catalog row
         // is still there.
-        if let Some(pending) = self.pending.tables().get(name) {
+        if let Some(pending) = self.pending.tables_ref().get(name) {
             return pending.clone().map(|d| TableRef::Owned(Box::new(d)));
         }
         let cache = catalog_cache();
@@ -39772,7 +39776,7 @@ impl PgHandler {
         // plan, the values substituted (`plan_cache`).
         // The template last used first, compared in place (RP-014); the
         // key is built only when that is not it.
-        let keyable = self.pending.tables().is_empty() && self.pending.types().is_empty();
+        let keyable = self.pending.tables_ref().is_empty() && self.pending.types().is_empty();
         let templated = keyable
             .then(|| self.templated_plan_last(sql, params, param_types))
             .flatten();
@@ -43159,7 +43163,7 @@ impl PgHandler {
                 let write_pos = self.block_write_pos();
                 let lock_pos = self.block_lock_pos();
                 let shared_pos = self.shared_lock_mark();
-                let uncommitted = self.pending.tables().clone();
+                let uncommitted = self.pending.tables_ref().clone();
                 let uncommitted_types = self.pending.types().clone();
                 let undo_frame = NEXT_UNDO_FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let first = self
@@ -53678,7 +53682,7 @@ impl PgHandler {
                 self.check_copy_freeze(&cf)?;
                 // `CopyFrom`'s bulk insert (RP-239), which keeps the free
                 // space map unless the table is new in this transaction.
-                let created_here = self.pending.tables().contains_key(&cf.table);
+                let created_here = self.pending.tables_ref().contains_key(&cf.table);
                 self.bulk_insert(&cf.table, Some(!created_here));
                 *self.copy_in.lock().unwrap_or_else(|e| e.into_inner()) = Some(CopyInState {
                     format: cf.format,
@@ -57287,9 +57291,26 @@ impl PgHandler {
             == 0
         {
             if let Some((committed, _, _)) = self.committed_table_defs_at(true) {
-                let pending = self.pending.tables();
+                let pending = self.pending.tables_ref();
                 if pending.is_empty() {
                     return Ok(committed);
+                }
+                thread_local! {
+                    /// The overlay, for the committed definitions and the
+                    /// generation of this transaction's own it was laid
+                    /// from: one list a block's later statements share, so
+                    /// what is kept against a list's address (the index
+                    /// relations, the special tables) is kept for them too.
+                    static OVERLAY: std::cell::RefCell<Option<(TableDefs, u64, TableDefs)>> =
+                        const { std::cell::RefCell::new(None) };
+                }
+                let gen = self.pending.tables_gen();
+                if let Some(hit) = OVERLAY.with(|o| {
+                    o.borrow().as_ref().and_then(|(base, g, out)| {
+                        (*g == gen && Arc::ptr_eq(base, &committed)).then(|| Arc::clone(out))
+                    })
+                }) {
+                    return Ok(hit);
                 }
                 let mut defs: Vec<Arc<TableDef>> = committed
                     .iter()
@@ -57297,7 +57318,9 @@ impl PgHandler {
                     .cloned()
                     .collect();
                 defs.extend(pending.values().filter_map(|d| d.clone().map(Arc::new)));
-                return Ok(Arc::new(defs));
+                let out = Arc::new(defs);
+                OVERLAY.with(|o| *o.borrow_mut() = Some((committed, gen, Arc::clone(&out))));
+                return Ok(out);
             }
         }
         let raw = self
@@ -57311,7 +57334,7 @@ impl PgHandler {
             .map(Arc::new)
             .collect();
         {
-            let pending = self.pending.tables();
+            let pending = self.pending.tables_ref();
             defs.retain(|d| !pending.contains_key(&d.name));
             defs.extend(pending.values().filter_map(|d| d.clone().map(Arc::new)));
         }
@@ -57344,7 +57367,7 @@ impl PgHandler {
     /// is what the transaction would read.
     fn catalog_untouched(&self) -> bool {
         let pid = self.backend_pid.load(std::sync::atomic::Ordering::Relaxed);
-        self.pending.tables().is_empty()
+        self.pending.tables_ref().is_empty()
             && self.pending.types().is_empty()
             && !row_waits::wrote_collection(pid, |_, coll| coll.starts_with("__"))
     }
@@ -63462,7 +63485,7 @@ impl PgHandler {
         params: &[Bson],
         param_types: &[Option<String>],
     ) -> Option<PlanKey> {
-        if !self.pending.tables().is_empty() || !self.pending.types().is_empty() {
+        if !self.pending.tables_ref().is_empty() || !self.pending.types().is_empty() {
             return None;
         }
         let tags = params.iter().map(|p| p.element_type() as u8).collect();

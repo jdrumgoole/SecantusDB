@@ -419,6 +419,10 @@ pub struct UserTransactionHandle {
     /// the committed catalog's (see `Storage::txn_shared_gen`).
     planner_colls: BTreeSet<(String, String)>,
     planner_reset: bool,
+    /// Drawn from [`PLANNER_STAMPS`] when the transaction opens and at each
+    /// of its planner writes: no other transaction, and no other state of
+    /// this one's, ever has the same (see `Storage::txn_planner_stamp`).
+    planner_stamp: u64,
     /// Collections created inside the transaction are held here, not
     /// written to the registry, until it commits (`set_defer_collection_creates`):
     /// `(db, collection) -> options blob`. Only the transaction itself reads
@@ -13749,6 +13753,7 @@ impl Storage {
             planner_pending: 0,
             planner_colls: BTreeSet::new(),
             planner_reset: false,
+            planner_stamp: PLANNER_STAMPS.fetch_add(1, Ordering::Relaxed) + 1,
             defer_creates: false,
             deferred_creates: BTreeMap::new(),
             deferred_placements: BTreeMap::new(),
@@ -20912,6 +20917,29 @@ impl Storage {
         let finished = PLANNER_FINISHED.load(Ordering::SeqCst);
         let started = PLANNER_STARTED.load(Ordering::SeqCst);
         (finished == snapshot && started == snapshot + handle.planner_pending).then_some(snapshot)
+    }
+
+    /// For a statement of a transaction that has written the planner
+    /// catalog itself: a number naming what its index catalog and registry
+    /// look like to it, while that is the committed catalog plus its own
+    /// writes ([`Self::txn_shared_gen`]), and `None` otherwise -- outside a
+    /// transaction, in one with no planner write of its own, or once
+    /// another session's planner write has started or finished. A view of
+    /// the index catalog kept under the number is that view until it
+    /// moves; no other transaction's is ever numbered the same.
+    pub fn txn_planner_stamp(&self, db: &str) -> Option<u64> {
+        let session = ACTIVE_TXN_SESSION.with(|c| c.get());
+        if session.is_null() {
+            return None;
+        }
+        // SAFETY: the active transaction's session, installed for the
+        // statement running on this thread.
+        let session = unsafe { &*session };
+        self.txn_shared_gen(session, db, None)?;
+        let hp = Self::active_handle()?;
+        // SAFETY: see `active_handle`; a shared read.
+        let handle = unsafe { &*hp };
+        (handle.planner_pending > 0).then_some(handle.planner_stamp)
     }
 
     /// [`Self::index_descs`] for a write, read once per catalog generation
@@ -29371,13 +29399,19 @@ fn note_planner_write_of(db: &str, coll: &str) {
     }
 }
 
+/// The counter [`UserTransactionHandle::planner_stamp`] draws on.
+static PLANNER_STAMPS: AtomicU64 = AtomicU64::new(0);
+
 fn note_planner_started() {
     PLANNER_STARTED.fetch_add(1, Ordering::SeqCst);
     if !ACTIVE_TXN_SESSION.with(|c| c.get()).is_null() {
         let hp = ACTIVE_HANDLE.with(|c| c.get());
         if !hp.is_null() {
             // SAFETY: as `note_coll_table_write`.
-            unsafe { (*hp).planner_pending += 1 };
+            unsafe {
+                (*hp).planner_pending += 1;
+                (*hp).planner_stamp = PLANNER_STAMPS.fetch_add(1, Ordering::Relaxed) + 1;
+            }
             return;
         }
     }
