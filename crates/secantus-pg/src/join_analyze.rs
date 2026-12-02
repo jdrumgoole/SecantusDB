@@ -1749,6 +1749,7 @@ impl PgHandler {
         }
         let filter = match self.class_scan_filter(sel, alias) {
             Some(filter) => filter,
+            None if sel.join.is_some() => return self.narrow_scan_rows(sel, docs, alias),
             None => self.join_leaf_scan_filter(sel, alias)?,
         };
         // A Filter the plan prints must be a filter this found.
@@ -1764,6 +1765,49 @@ impl PgHandler {
                 kept.push(d);
             }
         }
+        Some((kept, read))
+    }
+
+    /// The rows a narrow-path join's filtered Seq Scan of `alias` returns
+    /// (RP-1349): its table's rows the WHERE predicates naming it keep,
+    /// with the constants its equivalence class carries across the ON
+    /// (`narrow_with_implied`, as the plan prints them), tested by the
+    /// executor's own predicates (`narrow_join_preds`). `None` for a
+    /// subquery side, a WHERE the narrow join does not hold whole, or a
+    /// scan with no predicate of its own, whose printed Filter this
+    /// cannot have found.
+    fn narrow_scan_rows(
+        &self,
+        sel: &secantus_pgplan::Select,
+        docs: Vec<Document>,
+        alias: &str,
+    ) -> Option<(Vec<Document>, usize)> {
+        let j = sel.join.as_deref()?;
+        if j.left_sub.is_some()
+            || j.right_sub.is_some()
+            || !sel.filter.is_empty()
+            || sel.residual.is_some()
+        {
+            return None;
+        }
+        let (implied, _) = self.narrow_with_implied(j)?;
+        let left = if implied.left.1 == alias {
+            true
+        } else if implied.right.1 == alias {
+            false
+        } else {
+            return None;
+        };
+        if !implied.filter.iter().any(|p| p.alias == alias) {
+            return None;
+        }
+        let (lpreds, rpreds) = self.narrow_join_preds(&implied).ok()?;
+        let preds = if left { lpreds } else { rpreds };
+        let read = docs.len();
+        let kept = docs
+            .into_iter()
+            .filter(|d| preds.iter().all(|keep| keep(d)))
+            .collect();
         Some((kept, read))
     }
 

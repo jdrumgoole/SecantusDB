@@ -3327,21 +3327,21 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an order by a join key keeps a dearer merge already in its order], tests/backlog/test_rp_explain_costs.py::test_plan[a descending order by a join key sorts beside a merge in its order]
       Backlog-ID: RP-1119
 
-- [ ] **EXPLAIN ANALYZE of a two-table join whose WHERE filters one side
-      counts no rows below the join.** `explain (analyze, timing off,
+- [ ] **EXPLAIN ANALYZE of a hash join whose hashed side is empty
+      counts nothing below the join.** `explain (analyze, timing off,
       summary off, costs off) select e.b, k.b from e join k on e.a = k.a
-      where k.b = 'v1'` (`e`, `k` analysed, 1000 rows) prints `Hash Join
-      (actual rows=100 loops=1)` over bare scans and a bare Hash;
-      PostgreSQL 15.20 prints each scan's `(actual rows=1000 loops=1)` /
-      `(actual rows=100 loops=1)`, the Hash's `Buckets: 1024  Batches: 1
-      Memory Usage: 12kB` and `Rows Removed by Filter: 900`. The same join
-      with no WHERE is counted. On the narrow path the filtered scan is
-      never matched: `join_leaf_scan_filter` (scan_estimate.rs) returns
-      `None` for any select with `sel.join`, so `scan_rows` gives up on a
-      scan with a Filter; the same over joined rows (`e.b as x ... where
-      e.b = 'v1'`) is not counted either. Found while working RP-1172.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a join whose where filters one side counts its scans], tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a join over an alias whose where filters one side counts its scans]
-      Backlog-ID: RP-1349
+      where k.b = 'zz'` (`e`, `k` analysed, 1000 rows) prints bare scans
+      and a bare Hash; PostgreSQL 15.20 prints `Seq Scan on e (actual
+      rows=1 loops=1)`, the Hash's `(actual rows=0 loops=1)` with
+      `Buckets: 1024  Batches: 1  Memory Usage: 8kB`, and `k`'s `Rows
+      Removed by Filter: 1000`. `ExecHashJoinImpl` reads the outer side's
+      first row before building the hash when the outer's startup cost is
+      below the Hash's total (`HJ_FILL_OUTER` aside), then stops on an
+      empty table (`totalTuples == 0`); an empty outer side leaves the Hash
+      `(never executed)`. `count_hash` (join_analyze.rs) returns `None` for
+      either empty side. Found while working RP-1349.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a join whose hashed side is empty reads one outer row]
+      Backlog-ID: RP-1771
 
 - [ ] **An ORDER BY under a LIMIT over a two-table join of analysed
       tables is an unpriced Sort over the join method it would use
@@ -5817,6 +5817,11 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       `test_rust_pgserver_differential.py`, pids 37623 and 37625, printed
       nothing in 30 s, 2 errors beside 1,413 passes, and `sample` timed
       out after 60 s on both again. The two tests passed alone 3 of 3.
+      And while working RP-1349 (2026-12-02, the M1, the slice and
+      set-op-positions files at `-n 3`, load average 3-4): pid 27580 of
+      `test_uncorrelated_subqueries_match_postgres` printed nothing in
+      30 s, 1 failure beside 905 passes, and `sample` timed out after
+      60 s. Its 20 cases passed alone (20 of 20).
       Verify: none -- an intermittent start stall under load, not reproduced; tests/test_rust_pgserver_slice.py::_Server's start deadline is the check
       Backlog-ID: RP-1136
 

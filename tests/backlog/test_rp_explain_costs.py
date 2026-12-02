@@ -12405,6 +12405,9 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  Filter: ((a)::numeric = 5.0)",
         ],
     ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1172): a narrow-path join's filtered scan, which this server left
+    # uncounted (fixed, RP-1349), and the shapes beside it.
     "analyze of a join whose where filters one side counts its scans": (
         "RP-1349",
         _ANALYSED,
@@ -12435,6 +12438,91 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        ->  Seq Scan on e (actual rows=100 loops=1)",
             "              Filter: (b = 'v1'::text)",
             "              Rows Removed by Filter: 900",
+        ],
+    ),
+    "analyze of a join whose where filters both sides counts its scans": (
+        "RP-1349",
+        _ANALYSED,
+        "explain (analyze, timing off, summary off, costs off)"
+        " select e.b, k.b from e join k on e.a = k.a where k.b = 'v1' and e.b = 'v1'",
+        [
+            "Hash Join (actual rows=100 loops=1)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e (actual rows=100 loops=1)",
+            "        Filter: (b = 'v1'::text)",
+            "        Rows Removed by Filter: 900",
+            "  ->  Hash (actual rows=100 loops=1)",
+            "        Buckets: 1024  Batches: 1  Memory Usage: 12kB",
+            "        ->  Seq Scan on k (actual rows=100 loops=1)",
+            "              Filter: (b = 'v1'::text)",
+            "              Rows Removed by Filter: 900",
+        ],
+    ),
+    "analyze of a join whose where ranges over one side's key counts its scans": (
+        "RP-1349",
+        _ANALYSED,
+        "explain (analyze, timing off, summary off, costs off)"
+        " select e.b, k.b from e join k on e.a = k.a where e.a > 900",
+        [
+            "Hash Join (actual rows=100 loops=1)",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k (actual rows=1000 loops=1)",
+            "  ->  Hash (actual rows=100 loops=1)",
+            "        Buckets: 1024  Batches: 1  Memory Usage: 12kB",
+            "        ->  Seq Scan on e (actual rows=100 loops=1)",
+            "              Filter: (a > 900)",
+            "              Rows Removed by Filter: 900",
+        ],
+    ),
+    "analyze of a left join whose where filters its outer side counts its scans": (
+        "RP-1349",
+        _ANALYSED,
+        "explain (analyze, timing off, summary off, costs off)"
+        " select e.b, k.b from e left join k on e.a = k.a where e.b = 'v3'",
+        [
+            "Hash Right Join (actual rows=100 loops=1)",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k (actual rows=1000 loops=1)",
+            "  ->  Hash (actual rows=100 loops=1)",
+            "        Buckets: 1024  Batches: 1  Memory Usage: 12kB",
+            "        ->  Seq Scan on e (actual rows=100 loops=1)",
+            "              Filter: (b = 'v3'::text)",
+            "              Rows Removed by Filter: 900",
+        ],
+    ),
+    "analyze of a join whose where fixes a key counts the scan it filters": (
+        "RP-1349",
+        _ANALYSED,
+        "explain (analyze, timing off, summary off, costs off)"
+        " select e.b, k.b from e join k on e.a = k.a where e.a = 5",
+        [
+            "Nested Loop (actual rows=1 loops=1)",
+            "  ->  Seq Scan on e (actual rows=1 loops=1)",
+            "        Filter: (a = 5)",
+            "        Rows Removed by Filter: 999",
+            "  ->  Index Scan using k_pkey on k (actual rows=1 loops=1)",
+            "        Index Cond: (a = 5)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1349): a Hash Join whose hashed side is empty. `ExecHashJoinImpl`
+    # read the outer side's first row before building the hash (its
+    # startup cost is below the Hash's total), then stopped on the empty
+    # table; this server counts no hash join with an empty side.
+    "analyze of a join whose hashed side is empty reads one outer row": (
+        "RP-1771",
+        _ANALYSED,
+        "explain (analyze, timing off, summary off, costs off)"
+        " select e.b, k.b from e join k on e.a = k.a where k.b = 'zz'",
+        [
+            "Hash Join (actual rows=0 loops=1)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e (actual rows=1 loops=1)",
+            "  ->  Hash (actual rows=0 loops=1)",
+            "        Buckets: 1024  Batches: 1  Memory Usage: 8kB",
+            "        ->  Seq Scan on k (actual rows=0 loops=1)",
+            "              Filter: (b = 'zz'::text)",
+            "              Rows Removed by Filter: 1000",
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
@@ -23185,6 +23273,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1349",
         "RP-1348",
         "RP-1764",
         "RP-1328",
