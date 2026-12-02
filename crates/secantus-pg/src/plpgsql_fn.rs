@@ -415,6 +415,10 @@ pub struct Invocation<'a> {
     /// cached compile against; `None` for a DO block, or a row from before
     /// rows were stamped.
     pub catalog_row: Option<CatalogRow>,
+    /// A function's declared result type (`prorettype`), which a value a
+    /// RETURN gives is cast to when the function exits; `None` for a
+    /// trigger, a procedure or a DO block, which return no such value.
+    pub return_type: Option<&'a str>,
 }
 
 /// A routine's identity in the session's compile cache: its oid, and the
@@ -525,6 +529,9 @@ struct Interp<'a> {
     /// PL/pgSQL keeps a cast per source and target type for the body's
     /// life (`get_cast_hashentry`), so a loop's assignment describes once.
     expression_types: std::cell::RefCell<ExpressionTypes>,
+    /// The type of the value the last `RETURN <expr>` gave
+    /// (`estate->rettype`), `None` when it could not be described.
+    return_src: Option<String>,
 }
 
 impl Interp<'_> {
@@ -1665,6 +1672,7 @@ pub fn run(create_sql: &str, inv: Invocation<'_>, host: &dyn Host) -> Result<Out
         cursor_options: open_cursor::cursor_options(&f),
         cursor_argrows: open_cursor::cursor_argrows(&f),
         expression_types: std::cell::RefCell::default(),
+        return_src: None,
         label: host.compiled_label(create_sql, inv.catalog_row, &|| function_label(create_sql)),
         dyn_text: None,
         scopes: block_scope::scopes(&f),
@@ -1724,6 +1732,7 @@ pub fn run(create_sql: &str, inv: Invocation<'_>, host: &dyn Host) -> Result<Out
     }
     let action = f.get("action").cloned().unwrap_or(Value::Null);
     match interp.stmt(&action)? {
+        Flow::Return(Outcome::Value(v)) => interp.cast_return_value(v, inv.return_type),
         Flow::Return(o) => Ok(o),
         _ if interp.returns_set => Ok(Outcome::Rows(std::mem::take(&mut interp.set_rows))),
         // A procedure simply ends; its OUT / INOUT values are its result.
@@ -3029,6 +3038,50 @@ impl Interp<'_> {
     /// value is cast to the declared type, a length fitted by the
     /// assignment rule -- an overlong `varchar(3)` value is 22001, not
     /// truncated -- and a domain's constraints checked (RP-694).
+    /// The value a `RETURN <expr>` gave, cast to the function's declared
+    /// result type `ret` as `plpgsql_exec_function` does once the body has
+    /// run (`exec_cast_value`, at typmod -1): by the assignment rule, through
+    /// the source's output and the result type's input where no implicit
+    /// or assignment cast exists -- a `boolean` returned as `text` is
+    /// `true` (`booltext`), and as `int4` is 22P02 over `t` (RP-1476). A
+    /// NULL is not cast, and a pseudo-type result (polymorphic, `record`,
+    /// `void`) is resolved by the caller. The cast runs outside every
+    /// block, so no EXCEPTION clause catches its error, whose one frame
+    /// names the cast rather than a line.
+    fn cast_return_value(&self, v: Bson, ret: Option<&str>) -> Result<Outcome, PlError> {
+        let (Some(ret), Some(src)) = (ret, self.return_src.as_deref()) else {
+            return Ok(Outcome::Value(v));
+        };
+        let pseudo = |t: &str| {
+            t.starts_with("any")
+                || matches!(
+                    t,
+                    "void"
+                        | "record"
+                        | "record[]"
+                        | "trigger"
+                        | "event_trigger"
+                        | "cstring"
+                        | "internal"
+                        | "unknown"
+                )
+        };
+        if v == Bson::Null || self.returns_set || pseudo(ret) || pseudo(src) {
+            return Ok(Outcome::Value(v));
+        }
+        self.convert_to(ret, v, src)
+            .map(Outcome::Value)
+            .map_err(|e| {
+                let mut e = e.with_sql_frame(|| None);
+                e.push_context(format!(
+                    "PL/pgSQL function {} while casting return value to function's return type",
+                    self.label
+                ));
+                e.framed = true;
+                e
+            })
+    }
+
     fn coerce_moved(&self, no: usize, v: Bson, src: &str) -> Result<Bson, PlError> {
         // `exec_move_row` casts outside the query that produced the row:
         // an error in the cast takes no `SQL statement` frame.
@@ -4158,7 +4211,12 @@ impl Interp<'_> {
                         name => self.record(name).cloned(),
                     })));
                 }
-                Ok(Flow::Return(Outcome::Value(self.eval(expr)?)))
+                // `exec_stmt_return` keeps the value in the expression's
+                // own type (`estate->rettype`); the function casts it to its
+                // result type only as it exits.
+                let v = self.eval(expr)?;
+                self.return_src = expr_query(expr).and_then(|(t, _)| self.expression_type(t));
+                Ok(Flow::Return(Outcome::Value(v)))
             }
             "PLpgSQL_stmt_return_next" => {
                 if let Some(expr) = body.get("expr") {

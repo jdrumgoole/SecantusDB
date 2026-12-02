@@ -18608,6 +18608,7 @@ impl PgHandler {
                         procedure: false,
                         nonatomic: false,
                         catalog_row: self.catalog_row(doc),
+                        return_type: Some(u.return_type.as_str()),
                     },
                     &host,
                 )

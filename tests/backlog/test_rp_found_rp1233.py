@@ -593,8 +593,50 @@ def test_a_type_named_like_a_built_in(conn: psycopg.Connection[Any]) -> None:
     assert got == [[('"Date"',)], [("dd",)]]
 
 
-@pytest.mark.backlog("RP-1476")
-def test_a_boolean_returned_as_text(conn: psycopg.Connection[Any]) -> None:
-    """`boolean`'s cast to `text` gives `true` on 15.20, not its output `t`."""
-    got = _answer(conn, _function("x int", "return x is null;"), "select low1233.f(null)")
-    assert got == [("true",)]
+@pytest.mark.backlog_fixed("RP-1476")
+@pytest.mark.parametrize(
+    ("returns", "expected"),
+    [("returns text", "true"), ("returns varchar", "true"), ("returns name", "t")],
+)
+def test_a_boolean_returned_as_text(
+    conn: psycopg.Connection[Any], returns: str, expected: str
+) -> None:
+    """A RETURN value was not cast to the function's result type: a boolean
+    returned as `text` was `t`, its output function's text. The function
+    casts it as it exits (`exec_cast_value`), by the assignment rule:
+    `booltext` to `text` and `varchar`, I/O conversion to `name`, which
+    `pg_cast` does not reach from `boolean` (15.20)."""
+    got = _answer(conn, _function("x int", "return x is null;", returns), "select low1233.f(null)")
+    assert got == [(expected,)]
+
+
+@pytest.mark.backlog_fixed("RP-1476")
+@pytest.mark.parametrize("handled", [False, True])
+def test_a_boolean_returned_as_integer(conn: psycopg.Connection[Any], handled: bool) -> None:
+    """`boolean` has only an explicit cast to `int4`, so the RETURN value
+    reaches the result type by I/O conversion and `t` is 22P02; it was 1.
+    The cast runs once the body has exited, so an EXCEPTION clause around
+    the RETURN does not catch it, and its one CONTEXT frame names the cast
+    (15.20)."""
+    body = (
+        "begin return x is null; exception when others then return 7; end;"
+        if handled
+        else "return x is null;"
+    )
+    conn.execute(_function("x int", body, "returns int"))
+    with pytest.raises(psycopg.Error) as e:
+        conn.execute("select low1233.f(null)")
+    assert (e.value.sqlstate, e.value.diag.message_primary, e.value.diag.context) == (
+        "22P02",
+        'invalid input syntax for type integer: "t"',
+        "PL/pgSQL function low1233.f(integer) while casting return value to function's return type",
+    )
+
+
+@pytest.mark.backlog_fixed("RP-1802")
+def test_a_boolean_cast_to_name(conn: psycopg.Connection[Any]) -> None:
+    """`pg_cast` reaches `name` only from the string types, so a boolean
+    or an inet is cast by its output function's text: `false::name` was
+    `false` and the inet kept the `/32` of `text(inet)` (15.20)."""
+    got = _answer(conn, "select false::name, '1.2.3.4'::inet::name, '1.2.3.4'::inet::text")
+    assert got == [("f", "1.2.3.4", "1.2.3.4/32")]

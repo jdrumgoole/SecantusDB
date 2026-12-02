@@ -123,6 +123,7 @@ impl PgHandler {
                         procedure: false,
                         nonatomic: true,
                         catalog_row: None,
+                        return_type: None,
                     },
                     &crate::PlHost { h: self },
                 );

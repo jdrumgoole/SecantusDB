@@ -308,6 +308,7 @@ impl PgHandler {
                             procedure: true,
                             nonatomic: true,
                             catalog_row: self.catalog_row(doc),
+                            return_type: None,
                         },
                         &host,
                     )
