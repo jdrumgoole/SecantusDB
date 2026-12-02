@@ -332,6 +332,17 @@ _COMPOSITE_BESIDE = _ANALYSED + [
     "analyze c2",
 ]
 
+# Those, an unindexed table of half their rows and a keyed one of a tenth,
+# for a join ordered by its key (RP-1119).
+_KEYED_ORDER = _ANALYSED + [
+    "create table f (a int, b text)",
+    "insert into f select g, 'w' || (g % 7) from generate_series(1, 500) g",
+    "create table k3 (a int primary key, b text)",
+    "insert into k3 select g, 'v' || (g % 10) from generate_series(1, 100) g",
+    "analyze f",
+    "analyze k3",
+]
+
 _ANALYSED_THIRTY = _ANALYSED + [
     "create table s (a int, c text)",
     "insert into s select g, repeat('x', g % 50) from generate_series(1, 30) g",
@@ -8463,7 +8474,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a left join probing the nullable index under a sort": (
-        "RP-1615",
+        "RP-1615:fixed",
         _LEFT_PROBES,
         "explain select e.b, k.b from e left join k on e.a = k.a where e.a < 3 order by e.a",
         [
@@ -11587,9 +11598,41 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "                    Filter: (b = 'v1'::text)",
         ],
     ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1119): ordered by
+    # its key, the join's plan is a merge that is not its cheapest path --
+    # the Hash Join (cost=27.50..36.81) is, unordered -- but beats the Sort
+    # over it (59.23..60.48 descending, ascending as dear); descending, that
+    # Sort, the merge then reading each input from its other end.
+    "an order by a join key keeps a dearer merge already in its order": (
+        "RP-1119",
+        _KEYED_ORDER,
+        "explain select k.b, f.b from k join f on k.a = f.a order by k.a",
+        [
+            "Merge Join  (cost=30.69..60.94 rows=500 width=10)",
+            "  Merge Cond: (k.a = f.a)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..43.27 rows=1000 width=7)",
+            "  ->  Sort  (cost=30.41..31.66 rows=500 width=7)",
+            "        Sort Key: f.a",
+            "        ->  Seq Scan on f  (cost=0.00..8.00 rows=500 width=7)",
+        ],
+    ),
+    "a descending order by a join key sorts beside a merge in its order": (
+        "RP-1119",
+        _KEYED_ORDER,
+        "explain select k.b, f.b from k join f on k.a = f.a order by k.a desc",
+        [
+            "Sort  (cost=59.23..60.48 rows=500 width=10)",
+            "  Sort Key: k.a DESC",
+            "  ->  Hash Join  (cost=27.50..36.81 rows=500 width=10)",
+            "        Hash Cond: (f.a = k.a)",
+            "        ->  Seq Scan on f  (cost=0.00..8.00 rows=500 width=7)",
+            "        ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "              ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
     # Measured on PostgreSQL 15.20 (found while working RP-1056).
     "an order by a join key over a join prices its sort": (
-        "RP-1119",
+        "RP-1119:fixed",
         _ANALYSED,
         "explain select e.b, k.b from e join k on e.a = k.a order by k.a",
         [
@@ -11600,6 +11643,350 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
             "        ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
             "              ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1119): a join
+    # ordered by a key of its clause, `cost_sort` over the cheapest path
+    # where no path already in the key's order comes cheaper.
+    "an order by the other join key over a join prices its sort": (
+        "RP-1119:fixed",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a order by e.a",
+        [
+            "Sort  (cost=94.97..97.47 rows=1000 width=10)",
+            "  Sort Key: e.a",
+            "  ->  Hash Join  (cost=27.50..45.14 rows=1000 width=10)",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "              ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "an order by the preserved key over a left join prices its sort": (
+        "RP-1119:fixed",
+        _ANALYSED,
+        "explain select e.b, k.b from e left join k on e.a = k.a order by e.a",
+        [
+            "Sort  (cost=94.97..97.47 rows=1000 width=10)",
+            "  Sort Key: e.a",
+            "  ->  Hash Left Join  (cost=27.50..45.14 rows=1000 width=10)",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "              ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "an order by the nullable key over a left join prices its sort": (
+        "RP-1119:fixed",
+        _ANALYSED,
+        "explain select e.b, k.b from e left join k on e.a = k.a order by k.a",
+        [
+            "Sort  (cost=94.97..97.47 rows=1000 width=10)",
+            "  Sort Key: k.a",
+            "  ->  Hash Left Join  (cost=27.50..45.14 rows=1000 width=10)",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "              ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "an order by a selected join key over a join prices its sort": (
+        "RP-1119:fixed",
+        _ANALYSED,
+        "explain select k.a, e.b from k join e on k.a = e.a order by k.a",
+        [
+            "Sort  (cost=94.97..97.47 rows=1000 width=7)",
+            "  Sort Key: k.a",
+            "  ->  Hash Join  (cost=27.50..45.14 rows=1000 width=7)",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=15.00..15.00 rows=1000 width=4)",
+            "              ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=4)",
+        ],
+    ),
+    "an order by an unindexed join key over a join prices its sort": (
+        "RP-1119:fixed",
+        _KEYED_ORDER,
+        "explain select e.b, f.b from e join f on e.a = f.a order by f.a",
+        [
+            "Sort  (cost=60.41..61.66 rows=500 width=10)",
+            "  Sort Key: f.a",
+            "  ->  Hash Join  (cost=14.25..38.00 rows=500 width=10)",
+            "        Hash Cond: (e.a = f.a)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=8.00..8.00 rows=500 width=7)",
+            "              ->  Seq Scan on f  (cost=0.00..8.00 rows=500 width=7)",
+        ],
+    ),
+    "an order by the other unindexed key over a join prices its sort": (
+        "RP-1119:fixed",
+        _KEYED_ORDER,
+        "explain select e.b, f.b from e join f on e.a = f.a order by e.a",
+        [
+            "Sort  (cost=60.41..61.66 rows=500 width=10)",
+            "  Sort Key: e.a",
+            "  ->  Hash Join  (cost=14.25..38.00 rows=500 width=10)",
+            "        Hash Cond: (e.a = f.a)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=8.00..8.00 rows=500 width=7)",
+            "              ->  Seq Scan on f  (cost=0.00..8.00 rows=500 width=7)",
+        ],
+    ),
+    "an order by an unindexed preserved key over a left join prices its sort": (
+        "RP-1119:fixed",
+        _KEYED_ORDER,
+        "explain select e.b, f.b from e left join f on e.a = f.a order by e.a",
+        [
+            "Sort  (cost=87.83..90.33 rows=1000 width=10)",
+            "  Sort Key: e.a",
+            "  ->  Hash Left Join  (cost=14.25..38.00 rows=1000 width=10)",
+            "        Hash Cond: (e.a = f.a)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=8.00..8.00 rows=500 width=7)",
+            "              ->  Seq Scan on f  (cost=0.00..8.00 rows=500 width=7)",
+        ],
+    ),
+    "an order by an unindexed nullable key over a left join prices its sort": (
+        "RP-1119:fixed",
+        _KEYED_ORDER,
+        "explain select e.b, f.b from e left join f on e.a = f.a order by f.a",
+        [
+            "Sort  (cost=87.83..90.33 rows=1000 width=10)",
+            "  Sort Key: f.a",
+            "  ->  Hash Left Join  (cost=14.25..38.00 rows=1000 width=10)",
+            "        Hash Cond: (e.a = f.a)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=8.00..8.00 rows=500 width=7)",
+            "              ->  Seq Scan on f  (cost=0.00..8.00 rows=500 width=7)",
+        ],
+    ),
+    "an order by a small keyed table's key over a join prices its sort": (
+        "RP-1119:fixed",
+        _KEYED_ORDER,
+        "explain select e.b, k3.b from e join k3 on e.a = k3.a order by k3.a",
+        [
+            "Sort  (cost=24.21..24.46 rows=100 width=10)",
+            "  Sort Key: k3.a",
+            "  ->  Hash Join  (cost=3.25..20.89 rows=100 width=10)",
+            "        Hash Cond: (e.a = k3.a)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=2.00..2.00 rows=100 width=7)",
+            "              ->  Seq Scan on k3  (cost=0.00..2.00 rows=100 width=7)",
+        ],
+    ),
+    "an order by the outer key over a join to a small keyed table prices its sort": (
+        "RP-1119:fixed",
+        _KEYED_ORDER,
+        "explain select e.b, k3.b from e join k3 on e.a = k3.a order by e.a",
+        [
+            "Sort  (cost=24.21..24.46 rows=100 width=10)",
+            "  Sort Key: e.a",
+            "  ->  Hash Join  (cost=3.25..20.89 rows=100 width=10)",
+            "        Hash Cond: (e.a = k3.a)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=2.00..2.00 rows=100 width=7)",
+            "              ->  Seq Scan on k3  (cost=0.00..2.00 rows=100 width=7)",
+        ],
+    ),
+    "an order by the preserved key over a left join to a small keyed table prices its sort": (
+        "RP-1119:fixed",
+        _KEYED_ORDER,
+        "explain select e.b, k3.b from e left join k3 on e.a = k3.a order by e.a",
+        [
+            "Sort  (cost=70.72..73.22 rows=1000 width=10)",
+            "  Sort Key: e.a",
+            "  ->  Hash Left Join  (cost=3.25..20.89 rows=1000 width=10)",
+            "        Hash Cond: (e.a = k3.a)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=2.00..2.00 rows=100 width=7)",
+            "              ->  Seq Scan on k3  (cost=0.00..2.00 rows=100 width=7)",
+        ],
+    ),
+    "an order by the preserved key over a hash right join prices its sort": (
+        "RP-1119:fixed",
+        _KEYED_ORDER,
+        "explain select e.b, k3.b from k3 left join e on e.a = k3.a order by k3.a",
+        [
+            "Sort  (cost=24.21..24.46 rows=100 width=10)",
+            "  Sort Key: k3.a",
+            "  ->  Hash Right Join  (cost=3.25..20.89 rows=100 width=10)",
+            "        Hash Cond: (e.a = k3.a)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=2.00..2.00 rows=100 width=7)",
+            "              ->  Seq Scan on k3  (cost=0.00..2.00 rows=100 width=7)",
+        ],
+    ),
+    "an order by a join key over a join of two keyed tables prices its sort": (
+        "RP-1119:fixed",
+        _KEYED_ORDER,
+        "explain select k.b, k3.b from k join k3 on k.a = k3.a order by k.a",
+        [
+            "Merge Join  (cost=5.60..11.65 rows=100 width=10)",
+            "  Merge Cond: (k.a = k3.a)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..43.27 rows=1000 width=7)",
+            "  ->  Sort  (cost=5.32..5.57 rows=100 width=7)",
+            "        Sort Key: k3.a",
+            "        ->  Seq Scan on k3  (cost=0.00..2.00 rows=100 width=7)",
+        ],
+    ),
+    # The same over joined rows (RP-1119): a comma join, an output alias
+    # or ordinal, a column beside an expression key.
+    "an order by a join key over a comma join prices its sort": (
+        "RP-1119:fixed",
+        _ANALYSED,
+        "explain select e.b, k.b from e, k where e.a = k.a order by k.a",
+        [
+            "Sort  (cost=94.97..97.47 rows=1000 width=10)",
+            "  Sort Key: k.a",
+            "  ->  Hash Join  (cost=27.50..45.14 rows=1000 width=10)",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "              ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "an order by a join key's alias over a join prices its sort": (
+        "RP-1119:fixed",
+        _ANALYSED,
+        "explain select k.a as x, e.b from e join k on e.a = k.a order by x",
+        [
+            "Sort  (cost=94.97..97.47 rows=1000 width=7)",
+            "  Sort Key: k.a",
+            "  ->  Hash Join  (cost=27.50..45.14 rows=1000 width=7)",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=15.00..15.00 rows=1000 width=4)",
+            "              ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=4)",
+        ],
+    ),
+    "an order by a join key's ordinal over a join prices its sort": (
+        "RP-1119:fixed",
+        _ANALYSED,
+        "explain select k.a, e.b from e join k on e.a = k.a order by 1",
+        [
+            "Sort  (cost=94.97..97.47 rows=1000 width=7)",
+            "  Sort Key: k.a",
+            "  ->  Hash Join  (cost=27.50..45.14 rows=1000 width=7)",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=15.00..15.00 rows=1000 width=4)",
+            "              ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=4)",
+        ],
+    ),
+    "an order by the column beside an expression key prices its sort": (
+        "RP-1119:fixed",
+        _ANALYSED,
+        "explain select e.b, e2.b from e join e e2 on e.a + 1 = e2.a order by e2.a",
+        [
+            "Sort  (cost=107.33..109.83 rows=1000 width=10)",
+            "  Sort Key: e2.a",
+            "  ->  Hash Join  (cost=27.50..57.50 rows=1000 width=10)",
+            "        Hash Cond: ((e.a + 1) = e2.a)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "              ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "an order by an unindexed key over a comma join prices its sort": (
+        "RP-1119:fixed",
+        _KEYED_ORDER,
+        "explain select e.b, f.b from e, f where e.a = f.a order by e.a",
+        [
+            "Sort  (cost=60.41..61.66 rows=500 width=10)",
+            "  Sort Key: e.a",
+            "  ->  Hash Join  (cost=14.25..38.00 rows=500 width=10)",
+            "        Hash Cond: (e.a = f.a)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=8.00..8.00 rows=500 width=7)",
+            "              ->  Seq Scan on f  (cost=0.00..8.00 rows=500 width=7)",
+        ],
+    ),
+    "an order by a join key over a comma join of two keyed tables": (
+        "RP-1119:fixed",
+        _KEYED_ORDER,
+        "explain select k.b, k3.b from k, k3 where k.a = k3.a order by k3.a",
+        [
+            "Merge Join  (cost=5.60..11.65 rows=100 width=10)",
+            "  Merge Cond: (k.a = k3.a)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..43.27 rows=1000 width=7)",
+            "  ->  Sort  (cost=5.32..5.57 rows=100 width=7)",
+            "        Sort Key: k3.a",
+            "        ->  Seq Scan on k3  (cost=0.00..2.00 rows=100 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1764, found while
+    # working RP-1119): `prepare_sort_from_pathkeys` shows the join key's
+    # class by its first member in the target list, and a LEFT join's
+    # clause makes no class (`select * from e left join f ... order by
+    # f.a` sorts on `f.a`).
+    "an order by a join key sorts on the class member the target list shows first": (
+        "RP-1764",
+        _KEYED_ORDER,
+        "explain select * from e join f on e.a = f.a order by f.a",
+        [
+            "Sort  (cost=60.41..61.66 rows=500 width=14)",
+            "  Sort Key: e.a",
+            "  ->  Hash Join  (cost=14.25..38.00 rows=500 width=14)",
+            "        Hash Cond: (e.a = f.a)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=8.00..8.00 rows=500 width=7)",
+            "              ->  Seq Scan on f  (cost=0.00..8.00 rows=500 width=7)",
+        ],
+    ),
+    "an order by a join key sorts on the other key the select list takes first": (
+        "RP-1764",
+        _KEYED_ORDER,
+        "explain select f.a, e.a from e join f on e.a = f.a order by e.a",
+        [
+            "Sort  (cost=60.41..61.66 rows=500 width=8)",
+            "  Sort Key: f.a",
+            "  ->  Hash Join  (cost=14.25..38.00 rows=500 width=8)",
+            "        Hash Cond: (e.a = f.a)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=4)",
+            "        ->  Hash  (cost=8.00..8.00 rows=500 width=4)",
+            "              ->  Seq Scan on f  (cost=0.00..8.00 rows=500 width=4)",
+        ],
+    ),
+    "an order by a join key not selected sorts on the selected other key": (
+        "RP-1764",
+        _KEYED_ORDER,
+        "explain select e.b, f.a as x from e join f on e.a = f.a order by e.a",
+        [
+            "Sort  (cost=60.41..61.66 rows=500 width=11)",
+            "  Sort Key: f.a",
+            "  ->  Hash Join  (cost=14.25..38.00 rows=500 width=11)",
+            "        Hash Cond: (e.a = f.a)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=8.00..8.00 rows=500 width=4)",
+            "              ->  Seq Scan on f  (cost=0.00..8.00 rows=500 width=4)",
+        ],
+    ),
+    "an order by a comma join's key sorts on the class member shown first": (
+        "RP-1764",
+        _KEYED_ORDER,
+        "explain select * from e, f where e.a = f.a order by f.a",
+        [
+            "Sort  (cost=60.41..61.66 rows=500 width=14)",
+            "  Sort Key: e.a",
+            "  ->  Hash Join  (cost=14.25..38.00 rows=500 width=14)",
+            "        Hash Cond: (e.a = f.a)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=8.00..8.00 rows=500 width=7)",
+            "              ->  Seq Scan on f  (cost=0.00..8.00 rows=500 width=7)",
+        ],
+    ),
+    "an order by a join key sorts on the keyed side's member shown first": (
+        "RP-1764",
+        _ANALYSED,
+        "explain select k.a, e.a from e join k on e.a = k.a order by e.a",
+        [
+            "Sort  (cost=94.97..97.47 rows=1000 width=8)",
+            "  Sort Key: k.a",
+            "  ->  Hash Join  (cost=27.50..45.14 rows=1000 width=8)",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=4)",
+            "        ->  Hash  (cost=15.00..15.00 rows=1000 width=4)",
+            "              ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=4)",
         ],
     ),
     "an order by an output alias over a join prices its sort": (
@@ -22682,6 +23069,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1764",
         "RP-1328",
         "RP-1731",
         "RP-1732",

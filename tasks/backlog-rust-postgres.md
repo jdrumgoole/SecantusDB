@@ -122,11 +122,11 @@ one beside it.
   table refuses reads and writes with PostgreSQL's own `55000` for a
   handler-less wrapper; `postgres_fdw` / `file_fdw` are contrib modules this
   server does not ship.
-- **Scope decision — libc collations**: only `C` / `POSIX` exist here
-  (`COLLATE "en_US"` is 42704); which libc locales a server offers is the
-  host's locale list, and a single-node surrogate does not reproduce the
-  host's. ICU collations cover the locale-ordering need: all 907 of
-  PostgreSQL 15.19's are served (RP-005, 2026-10-18).
+- **Scope decision — libc collations (Joe, 2026-12-02)**: a new store
+  imports the host's locales as `initdb` does
+  (`pg_import_system_collations`), once, and orders them through the
+  host's `strxfrm_l`. (It superseded an earlier decision that only `C` /
+  `POSIX` exist here.) What still diverges is RP-1546.
 - **Scope decision — the comparison functions whose magnitude is the
   platform's answer the SIGN only** (Joe, 2026-10-16): `bttextcmp`,
   `bpcharcmp` and `jsonb_cmp` compare under the database collation through
@@ -1263,6 +1263,15 @@ one beside it.
       `tmp_path_retention_count = 1`: each run's exit deletes the runs
       before it. Close this when a `cow-root` `storage-engine` job passes
       with that in place.
+      **Scanned 2026-12-02: no 72 GB runner in three and a half weeks.**
+      Every `storage-engine (ubuntu-latest)` job of `test.yml` from
+      2026-11-08 to run 46784476264, 276 of them, passed. 235 printed
+      their disk: 207 on `/dev/root 145G`, 28 on `/dev/mapper/cow-root
+      145G`, none on the 72 GB `cow-root`. So `cow-root` is not the small
+      disk by itself; the size is. The letter of the close condition is
+      met by those 28, and its point -- the job passing on the 72 GB disk
+      -- is not, because that runner was never handed out; whether to
+      close on that is Joe's call.
       Backlog-ID: RP-312
       Verify: none -- seen once in CI, not reproduced; a gap test needs the writer named first (the job now reports it)
 
@@ -2119,27 +2128,29 @@ a regression test.
       while working RP-1323.
       Verify: tests/backlog/test_rp_catalog_reads.py::test_a_negative_terminate_timeout_is_refused
       Backlog-ID: RP-1537
-- [ ] **A fresh server's `pg_collation` and `pg_description` hold fewer
-      rows than its `pg_class` records.** `pg_collation` holds 911 rows
-      where `pg_class.reltuples` says 1283, and `pg_description` 5137 where
-      it says 5232; a fresh PostgreSQL 15.20 cluster (private, 2026-11-30)
-      holds 1283 and 5233, with the same `reltuples`. A first database-wide
-      ANALYZE so finds both catalogs changed. `initdb` takes the missing
-      collations from the operating system (`pg_import_system_collations`):
-      375 libc ones there, 3 here, the 907 ICU ones on both sides.
-      `pg_description` has 796 of the 892 collation comments, 2
-      `pg_extension` comments against 1, and 3228 function comments against
-      3229 (15.20 has one more function than 15.19). Which libc locales a
-      fresh server should hold: **decided (Joe, 2026-12-02): the host's,
-      as `initdb` reads them** -- import the host's libc locales the way
-      `pg_import_system_collations` does when the store is created, and
-      persist them in the catalog, so they survive a restart and travel
-      with the store as PostgreSQL's do. Probe
-      `pg_import_system_collations` on macOS and Linux first, to pin what
-      each platform yields; the gap test below names a *recorded* set and
-      must be rewritten to compare against the host's import (found while
-      working RP-1144; this was part of RP-1329).
-      Verify: tests/backlog/test_rp_catalog_reads.py::test_a_fresh_servers_collations_and_comments_are_the_recorded_ones
+- [ ] **The ICU collations, and every later `initdb` object, keep the
+      reference cluster's oids whatever the host's locales.** A fresh
+      server now imports the host's libc locales as `initdb` does
+      (`pg_import_system_collations`, persisted in the store when it is
+      created, never re-read), at oids 12341 up after `ucs_basic` 12340,
+      with glibc's `collversion`. But `initdb` makes the ICU collations
+      after those imports, and `information_schema`, the snowball
+      dictionaries and `plpgsql` after the ICU ones, so on PostgreSQL
+      every oid from 12341 up moves with the host's locale count:
+      PostgreSQL 15.20 on Ubuntu 24.04 (4 locales, 2026-12-02) has
+      `und-x-icu` 12344 and `information_schema` 13255; this server keeps
+      the macOS reference's 12713 and 13679 everywhere, and places
+      imports past the reference's 372 slots at 15000 up. Every recorded
+      file keyed by those oids (`pg_icu_collations.tsv`, the catalog rows,
+      heaps, indexes and statistics) would be renumbered per host, the
+      heap model of `pg_collation` and `pg_description` rebuilt from the
+      rows actually made (their `relpages` and ctids stay the
+      reference's; `reltuples` is now counted), and the ICU list read
+      from the ICU the server links rather than the reference's 907.
+      libc collations order through `strxfrm_l` now; a user's `CREATE
+      COLLATION ... (provider = libc)` still orders through ICU
+      (`libc_to_icu`).
+      Verify: tests/backlog/test_rp_catalog_reads.py::test_the_icu_collations_follow_the_hosts_libc_imports
       Backlog-ID: RP-1546
 - [ ] **A database-wide ANALYZE measures only some catalog columns.** Since
       RP-311 each database holds `initdb`'s `pg_statistic` rows for the
@@ -2650,24 +2661,25 @@ a regression test.
       Backlog-ID: RP-1599
 
 - [ ] **A LEFT JOIN that probes its nullable side's primary key is
-      unpriced beside another ON clause, an `IS NULL` test, an ORDER BY
-      or a LIMIT, on an expression key, and through a Memoize.** RP-1317
+      unpriced beside another ON clause, an `IS NULL` test or a LIMIT, on
+      an expression key, and through a Memoize.** RP-1317
       draws the `Nested Loop Left Join` into `k_pkey` for one column
       equality. With `e`, `k` analysed (1000 rows) and `where e.a < 3`, a
       private PostgreSQL 15.20 cluster draws the same loop, `Index Cond:
       (a = e.a)`, where this server prints every cost zero: `on e.a = k.a
       and k.b <> e.b` (the scan's `Filter: (b <> e.b)`), `and e.b = k.b`
       (`Filter: (e.b = b)`), `on e.a + 1 = k.a` (`Index Cond: (a = (e.a +
-      1))`), `and k.b is null` in the WHERE (the loop's `Filter`),
-      `order by e.a` (a Sort over it) and `limit 1`. `m left join big on
+      1))`), `and k.b is null` in the WHERE (the loop's `Filter`) and
+      `limit 1`. `m left join big on
       m.a = big.a` (1000 rows of ten keys, a 20,000-row primary key) is
       there the loop into a Memoize, `Cache Mode: logical`.
       `hash_join_of_with` takes a parameterized loop only with no further
       clause, join filter or expression key, and `unique_key_other_paths`
       answers none for a memoized one; which step declines the `IS NULL`
-      test, the Sort and the Limit is not yet known. Found while working
-      RP-1317.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index beside a join filter], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index beside a second equality], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index by an expression], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index under its is null filter], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index under a sort], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index under a limit], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index through a memoize]
+      test and the Limit is not yet known. `order by e.a`, a Sort over
+      the loop, is priced since RP-1119's second part. Found while
+      working RP-1317.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index beside a join filter], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index beside a second equality], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index by an expression], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index under its is null filter], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index under a limit], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index through a memoize]
       Backlog-ID: RP-1615
 
 - [ ] **A LEFT JOIN into a non-unique index is priced as a hash join
@@ -3242,36 +3254,37 @@ a regression test.
       Verify: tests/backlog/test_rp_chain_order_large.py::test_a_full_join_to_a_pair_with_an_on_filter_returns_rows_in_postgres_order
       Backlog-ID: RP-1762
 
-- [ ] **A Sort of an ORDER BY on a join key over a two-table join is
-      unpriced.** With no LIMIT, `e`, `k` analysed (1000 rows, `k.a` the
-      primary key), PostgreSQL 15.20 prices the Sort as `cost_sort` over
-      the join's cheapest path: `explain select e.b, k.b from e join k on
-      e.a = k.a order by k.a` is `Sort (cost=94.97..97.47 rows=1000
-      width=10)` over the Hash Join (cost=27.50..45.14, width 10 with `k.a`
-      a resjunk column). Here every node is `cost=0.00..0.00 rows=0
-      width=0`, `order by e.a` and a LEFT join's key too:
-      `narrow_sort_column` declines a join key because a merge join yields
-      that order, and the model does not weigh `pathkeys`. The faithful
-      fix is `create_ordered_paths`: the cheapest total path sorted against
-      the cheapest path already in the key's class order, keeping the
-      cheaper (`add_path`'s 1.01 fuzz). Those keyed paths are the merges
-      `hash_join_of` builds (both sides sorted, when no key is indexed)
-      and, over a unique indexed key, `unique_key_other_paths`' `JoinRel`
-      (`cheapest_keyed_on(CLASS)`), neither of which `hash_join_of`
-      returns today beside its pick. A LEFT join's merge paths are keyed
-      only with the preserved side outer (`build_join_pathkeys` gives a
-      JOIN_RIGHT none), so `order by k.a` over `e left join k` is always a
-      Sort. Since RP-1119's first part, an ORDER BY on any other column
-      is priced on the narrow path, over joined rows (an alias, an
-      ordinal, a comma join) and over the Nested Loop a WHERE constant
-      leaves. Since RP-1131 an ORDER BY of the one clause's key over a
-      join whose cheapest path is the merge already in that order prints
-      the merge alone (`joined_merge_order_select`); one whose cheapest
-      path is a hash join stays unpriced, on an expression key too (`e
-      join e e2 on e.a + 1 = e2.a order by e2.a` is 15.20's `Sort
-      (cost=107.33..109.83 rows=1000 width=14)` over the Hash Join). Found
-      while working RP-1056.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an order by a join key over a join prices its sort]
+- [ ] **A join ordered by its key is unpriced where a path already in the
+      key's order is the plan without being the join's cheapest, and in a
+      descending order.** With `e`, `k`, `f` analysed (`f`: 500 rows, no
+      index; `k.a` the primary key), PostgreSQL 15.20 plans `explain
+      select k.b, f.b from k join f on k.a = f.a order by k.a` as the
+      Merge Join (cost=30.69..60.94) over `k_pkey` and a Sort of `f`: the
+      join's cheapest path is the Hash Join (27.50..36.81), but
+      `create_ordered_paths` keeps the merge, already in the key's order,
+      over the Sort of the hash join (59.23..60.48). Here the Sort is
+      printed unpriced. Ordered by `k.a desc` the plan is that Sort
+      (`Sort Key: k.a DESC`, cost=59.23..60.48), unpriced here too: the
+      merges in a descending order read each input from its other end
+      (`select_outer_pathkeys_for_merge` adopts the query's pathkeys; a
+      backward index scan), which `hash_join_of_with` and
+      `unique_key_other_paths` do not cost. Also unpriced: a LEFT join
+      whose preserved side's keyed merge is that plan (`k left join k3 on
+      k.a = k3.a order by k.a`, 15.20's Merge Left Join cost=5.60..52.60),
+      a join on a second clause (`on e.a = k.a and e.b = k.b order by
+      k.a`, its Sort cost=53.57..53.82), a key with an index that is not
+      unique, and a nested loop whose outer is read through an index. Since
+      RP-1119's second part, a join ordered by a key of its one clause --
+      on the narrow path or over joined rows, inner or LEFT, an alias, an
+      ordinal, a comma join, a column beside an expression key -- prices
+      the Sort over the cheapest path where no path in the key's order
+      (`KeyedPaths::keyed`) comes within the 1.01 fuzz, and prints the
+      cheapest path alone where it is a merge in that order. The faithful
+      fix draws the keyed path's plan where it wins (`key_order_of` returns
+      `Unpriced` there): the merge `unique_key_other_paths`' `JoinRel`
+      finds with `cheapest_keyed_on(CLASS)`, or the cheaper of
+      `hash_join_of_with`'s merges. Found while working RP-1056.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an order by a join key keeps a dearer merge already in its order], tests/backlog/test_rp_explain_costs.py::test_plan[a descending order by a join key sorts beside a merge in its order]
       Backlog-ID: RP-1119
 
 - [ ] **EXPLAIN keeps a Sort, or a Sort Key, for an ORDER BY column a
@@ -4901,19 +4914,6 @@ gap tests are in `tests/backlog/test_rp_found_rp1228.py`.
       before choosing.
       Verify: tests/backlog/test_rp_found_rp1228.py::test_a_hash_key_hashes_under_its_collation
       Backlog-ID: RP-1436
-
-- [ ] **A failing row's detail prints stored values, not their types'
-      output.** `Failing row contains (8.0.0.1).` for an `inet` column is
-      `(8.0.0.1/32)` here, and a `char(3)`'s padding is dropped, in `no
-      partition of relation`'s detail too. PostgreSQL calls each type's
-      output function (`ExecBuildSlotValueDescription`,
-      `ExecBuildSlotPartitionKeyDescription`); `failing_row_detail` and
-      `check_partition_route` call `value_text`. A violated key's DETAIL
-      does the same (`BuildIndexValueDescription`, here `shown_key`): a
-      `bool` is `true` for `t`, a `timestamptz` has no zone, an `inet` shows
-      its `/32` (a key's `char(n)` is padded, RP-1562).
-      Verify: tests/backlog/test_rp_found_rp1228.py::test_a_failing_rows_detail_uses_the_types_output, tests/backlog/test_rp_found_rp1340.py::test_a_violated_key_uses_the_types_output
-      Backlog-ID: RP-1438
 
 ## Found while working RP-1054 (2026-11-25)
 

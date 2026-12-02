@@ -440,10 +440,10 @@ def test_pg_get_partition_constraintdef_prints_the_constraint(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1438")
+@pytest.mark.backlog_fixed("RP-1438")
 def test_a_failing_rows_detail_uses_the_types_output(dsn: str) -> None:
-    """Each value goes through its type's output function; here an `inet`
-    shows its stored `/32` and a `char(n)` loses its padding."""
+    """Each value goes through its type's output function; an `inet`
+    showed its stored `/32` and a `char(n)` lost its padding."""
     answer = _run(
         dsn,
         [
@@ -455,4 +455,44 @@ def test_a_failing_rows_detail_uses_the_types_output(dsn: str) -> None:
     assert answer == [
         "CREATE TABLE",
         (*_check("p1228", "ck"), "Failing row contains (8.0.0.1, x  ).", None),
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1438")
+def test_a_partition_keys_detail_uses_the_types_output(dsn: str) -> None:
+    """`ExecBuildSlotPartitionKeyDescription` prints each key value by its
+    type's output function: a `char(n)` padded, a `bool` (a column's, and
+    an expression's) as `t`. A failing row's `char(n)[]` elements are padded
+    too. Measured on PostgreSQL 15.20."""
+    answer = _run(
+        dsn,
+        [
+            "create table p1228 (c char(3), b bool) partition by list (c)",
+            "create table q1228 (b bool, i inet) partition by range ((i < '9.0.0.0'::inet))",
+            "insert into p1228 values ('x', true)",
+            "insert into q1228 values (true, '8.0.0.1')",
+            "drop table p1228",
+            "create table p1228 (b bool, ca char(3)[], constraint ck check (not b))",
+            "insert into p1228 values (true, array['y'])",
+        ],
+        full=True,
+    )
+    assert answer == [
+        "CREATE TABLE",
+        "CREATE TABLE",
+        (
+            "23514",
+            'no partition of relation "p1228" found for row',
+            "Partition key of the failing row contains (c) = (x  ).",
+            None,
+        ),
+        (
+            "23514",
+            'no partition of relation "q1228" found for row',
+            "Partition key of the failing row contains ((i < '9.0.0.0'::inet)) = (t).",
+            None,
+        ),
+        "DROP TABLE",
+        "CREATE TABLE",
+        (*_check("p1228", "ck"), 'Failing row contains (t, {"y  "}).', None),
     ]

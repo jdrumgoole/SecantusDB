@@ -130,7 +130,8 @@ pub(crate) fn extra_columns(name: &str) -> &'static [(&'static str, &'static str
     }
 }
 
-/// `pg_collation`: PostgreSQL's built-in collations.
+/// `pg_collation`: PostgreSQL's built-in collations, the libc ones the
+/// store imported from its host, the ICU ones and the database's own.
 pub(crate) fn pg_collation_def() -> TableDef {
     TableDef::new(
         "pg_collation",
@@ -145,6 +146,7 @@ pub(crate) fn pg_collation_def() -> TableDef {
             Column::new("collcollate", "text", false),
             Column::new("collctype", "text", false),
             Column::new("colliculocale", "text", false),
+            Column::new("collversion", "text", false),
         ],
     )
 }
@@ -610,7 +612,14 @@ impl PgHandler {
             ),
             (C_COLLATION, "C", "c", "C".into(), "C".into(), -1),
             (951, "POSIX", "c", "POSIX".into(), "POSIX".into(), -1),
-            (962, "ucs_basic", "c", "C".into(), "C".into(), 6),
+            (
+                secantus_pgplan::collation::UCS_BASIC_OID,
+                "ucs_basic",
+                "c",
+                "C".into(),
+                "C".into(),
+                6,
+            ),
         ]
         .into_iter()
         .map(|(oid, name, provider, collate, ctype, encoding)| {
@@ -625,8 +634,28 @@ impl PgHandler {
             d.insert(f("collcollate"), collate);
             d.insert(f("collctype"), ctype);
             d.insert(f("colliculocale"), Bson::Null);
+            d.insert(f("collversion"), Bson::Null);
             d
         })
+        .chain(
+            secantus_pgplan::collation::system_libc_collations()
+                .into_iter()
+                .map(|c| {
+                    let mut d = Document::new();
+                    d.insert(f("oid"), Bson::Int64(c.oid));
+                    d.insert(f("collname"), c.name);
+                    d.insert(f("collnamespace"), Bson::Int64(11));
+                    d.insert(f("collowner"), Bson::Int64(10));
+                    d.insert(f("collprovider"), "c");
+                    d.insert(f("collisdeterministic"), true);
+                    d.insert(f("collencoding"), Bson::Int32(c.encoding));
+                    d.insert(f("collcollate"), c.locale.clone());
+                    d.insert(f("collctype"), c.locale);
+                    d.insert(f("colliculocale"), Bson::Null);
+                    d.insert(f("collversion"), c.version.map_or(Bson::Null, Bson::String));
+                    d
+                }),
+        )
         .collect()
     }
 

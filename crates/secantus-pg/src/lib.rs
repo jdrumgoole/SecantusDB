@@ -141,6 +141,7 @@ mod statistic;
 mod stream_join;
 mod subscriptions;
 mod system_catalogs;
+mod system_collations;
 mod table_locks;
 mod tidbitmap;
 mod tls;
@@ -1755,6 +1756,33 @@ fn encode_doc(d: &Document) -> Result<Vec<u8>, bson::ser::Error> {
 /// and whatever did so passed a composite-key table's rows over (RP-1341).
 fn row_id(d: &Document) -> Bson {
     stored_row_id(d).unwrap_or(Bson::Null)
+}
+
+/// A value in an error's DETAIL -- a failing row, a violated key, a
+/// partition key -- as its type's OUTPUT function prints it, which is what
+/// `ExecBuildSlotValueDescription`, `BuildIndexValueDescription` and
+/// `ExecBuildSlotPartitionKeyDescription` call: a `bool` is `t`, a
+/// `timestamptz` is in the session zone, an `inet` drops a full host mask,
+/// and a `char(n)` -- stored trimmed -- is padded to its width as
+/// `bpcharout` prints it. A NULL is `null`. With no column (an expression's
+/// value) only what the value itself says is used (RP-1438).
+pub(crate) fn detail_value_text(column: Option<&Column>, v: Option<&Bson>) -> String {
+    let v = match v {
+        None | Some(Bson::Null) => return "null".to_string(),
+        Some(v) => v,
+    };
+    let Some(c) = column else {
+        return secantus_pgplan::typeout::output_text(v, "");
+    };
+    let width = (c.typmod > 4).then(|| (c.typmod - 4) as usize);
+    match (c.pg_type.as_str(), v, width) {
+        ("bpchar", Bson::String(t), Some(n)) => format!("{t:<n$}"),
+        ("bpchar[]", _, Some(n)) => secantus_pgplan::typeout::output_text(
+            &secantus_pgplan::pad_bpchar_elements(v.clone(), n),
+            "bpchar[]",
+        ),
+        (ty, _, _) => secantus_pgplan::typeout::output_text(v, ty),
+    }
 }
 
 /// [`row_id`], `None` for a document that carries no key (a projected row).
@@ -19026,15 +19054,11 @@ impl PgHandler {
             // (the sort is stable): `Key (a)=(k  )` for `'k  '` then `'k'`.
             let key = &pair[0];
             if cmp_key(key, &pair[1]).is_eq() {
+                // Each by its type's output function (RP-1438).
                 let shown: Vec<String> = key
                     .iter()
-                    .map(|v| {
-                        if *v == Bson::Null {
-                            "null".into()
-                        } else {
-                            secantus_pgplan::value_text(v)
-                        }
-                    })
+                    .zip(columns)
+                    .map(|(v, c)| detail_value_text(def.column(c), Some(v)))
                     .collect();
                 let mut info = ErrorInfo::new(
                     "ERROR".into(),
@@ -20078,7 +20102,7 @@ impl PgHandler {
             let mut key = Vec::with_capacity(fields.len());
             let mut compared = Vec::with_capacity(fields.len());
             let mut has_null = false;
-            for (f, bp) in fields.iter().zip(&bpchar) {
+            for ((f, bp), c) in fields.iter().zip(&bpchar).zip(&u.columns) {
                 match row.get(f) {
                     None | Some(Bson::Null) => {
                         has_null = true;
@@ -20089,9 +20113,10 @@ impl PgHandler {
                         compared.push(if *bp {
                             text.trim_end_matches(' ').to_string()
                         } else {
-                            text.clone()
+                            text
                         });
-                        key.push(text);
+                        // Shown by its type's output function (RP-1438).
+                        key.push(detail_value_text(def.column(c), Some(v)));
                     }
                 }
             }
@@ -20221,9 +20246,9 @@ impl PgHandler {
                     let shown: Vec<String> = cols
                         .iter()
                         .map(|c| {
-                            def.field_of(c)
-                                .and_then(|f| row.get(&f))
-                                .map(secantus_pgplan::value_text)
+                            // By its type's output function (RP-1438).
+                            let v = def.field_of(c).and_then(|f| row.get(&f));
+                            v.map(|v| detail_value_text(def.column(c), Some(v)))
                                 .unwrap_or_default()
                         })
                         .collect();
@@ -20801,16 +20826,11 @@ impl PgHandler {
             .map_err(|e| match e {
                 secantus_storage::StorageError::DuplicateKey(c) => {
                     let names: Vec<&str> = ci.columns.iter().map(|(c, _)| c.as_str()).collect();
+                    // Each by its type's output function (RP-1438).
                     let values: Vec<String> = fields
                         .iter()
-                        .map(|f| match c.key_value.get(f) {
-                            Some(Bson::String(v)) => v.clone(),
-                            Some(b) if secantus_pgplan::is_numeric(b) => {
-                                secantus_pgplan::numeric_text(b).unwrap_or_default()
-                            }
-                            Some(Bson::Null) | None => "null".to_string(),
-                            Some(b) => b.to_string().trim_matches('"').to_string(),
-                        })
+                        .zip(&names)
+                        .map(|(f, n)| detail_value_text(def.column(n), c.key_value.get(f)))
                         .collect();
                     let mut info = ErrorInfo::new(
                         "ERROR".into(),
@@ -26437,8 +26457,7 @@ impl PgHandler {
                         d.insert(
                             f("collation_schema"),
                             collation.map_or(Bson::Null, |n| {
-                                let builtin = matches!(n, "C" | "POSIX" | "ucs_basic" | "default")
-                                    || n.ends_with("-x-icu");
+                                let builtin = Self::builtin_collation(n);
                                 Bson::String(if builtin { "pg_catalog" } else { "public" }.into())
                             }),
                         );
@@ -30861,8 +30880,8 @@ impl PgHandler {
     /// them: `row`'s, as it was written. The storage index's own key
     /// (`key_value`) is what is compared, so an unsized `bpchar` in it has
     /// lost its trailing blanks (RP-1340); it is shown only where there is no
-    /// row, or the key is the value itself. A `char(n)` is padded to its
-    /// width, as `bpcharout` prints it, and a NULL is `null`.
+    /// row, or the key is the value itself. Each value is printed by its
+    /// type's output function ([`detail_value_text`], RP-1438).
     fn shown_key(
         &self,
         def: &TableDef,
@@ -30870,16 +30889,7 @@ impl PgHandler {
         key_value: &Document,
         row: Option<&Document>,
     ) -> PgWireResult<String> {
-        let show = |column: Option<&Column>, v: Option<&Bson>| match v {
-            None | Some(Bson::Null) => "null".to_string(),
-            Some(Bson::String(v)) => match column {
-                Some(c) if c.pg_type == "bpchar" && c.typmod > 4 => {
-                    format!("{v:<width$}", width = (c.typmod - 4) as usize)
-                }
-                _ => v.clone(),
-            },
-            Some(v) => secantus_pgplan::value_text(v),
-        };
+        let show = detail_value_text;
         let mut shown = Vec::with_capacity(key_pattern.len());
         for f in key_pattern.keys() {
             if expr_index::field_index(f).is_some() {
@@ -50452,6 +50462,8 @@ impl PgHandler {
                 // An ORDER BY a merge join that is the join's cheapest path
                 // already yields is no Sort at all (RP-1131): the Sort is
                 // lifted off as for RP-1119, and not put back.
+                // On the narrow path, the same for a join key's order
+                // (RP-1119).
                 // An ORDER BY whose one column a WHERE constant fixes is
                 // no Sort either (RP-1172): its pathkey is redundant, so the
                 // Sort is lifted off and the join priced as it is without
@@ -50461,6 +50473,10 @@ impl PgHandler {
                 // is the merge join in that order.
                 let mut merge_ordered: Option<&str> = None;
                 let mut class_sort_key: Option<String> = None;
+                // The Sort Key of an inner join ordered by its key, where
+                // the class's first member in the target list is another
+                // column (RP-1119's find).
+                let mut member_sort_key: Option<String> = None;
                 // The Limit lifted off the join, its offset and count.
                 let limited = match inner.as_ref() {
                     Statement::Select(sel) if limit_lifted.is_some() => {
@@ -50507,6 +50523,11 @@ impl PgHandler {
                             && tree.children.len() == 1 =>
                     {
                         order_redundant |= self.narrow_order_redundant(sel);
+                        // A join key's order the join's cheapest path, a
+                        // merge, already yields (RP-1119): no Sort.
+                        if joined_sort.is_none() && self.narrow_order_merged(sel) {
+                            merge_ordered = Some("");
+                        }
                         let mut shell = std::mem::replace(&mut tree, explain::PlanNode::new(""));
                         tree = shell.children.pop().expect("one child");
                         Some(shell)
@@ -50860,6 +50881,17 @@ impl PgHandler {
                 }
                 if let Some(mut sort) = narrow_sort.filter(|_| !merged_in_order && !order_redundant)
                 {
+                    if let (Statement::Select(sel), Some([key])) =
+                        (stmt, options.sort_keys.as_deref())
+                    {
+                        if let Some((ordered, member)) = self.join_key_sort_member(sel) {
+                            if let Some(rest) = key.strip_prefix(ordered.as_str()) {
+                                if rest.is_empty() || rest.starts_with(' ') {
+                                    member_sort_key = Some(format!("{member}{rest}"));
+                                }
+                            }
+                        }
+                    }
                     if let Some(join) = tree.estimate.filter(|_| merge_ordered.is_none()) {
                         let (startup, total) =
                             secantus_pgplan::joincost::cost_sort(join.1, join.2, join.3, None);
@@ -51889,7 +51921,7 @@ impl PgHandler {
                 // A class-constant join's Sort is on its class's member of
                 // the target list (RP-1320).
                 let mut verbose_join = options.verbose_join.clone();
-                match class_sort_key.map(|key| vec![key]) {
+                match class_sort_key.or(member_sort_key).map(|key| vec![key]) {
                     Some(keys) => {
                         if let Some(v) = &mut verbose_join {
                             v.sort_keys.clone_from(&keys);
@@ -55904,14 +55936,13 @@ impl PgHandler {
         Ok(rekeys.len())
     }
 
+    /// `ExecBuildSlotValueDescription`: each column's value as its type's
+    /// OUTPUT function prints it (RP-1438).
     fn failing_row_detail(def: &TableDef, row: &Document) -> String {
         let cells: Vec<String> = def
             .columns
             .iter()
-            .map(|c| match row.get(c.field()) {
-                None | Some(Bson::Null) => "null".to_string(),
-                Some(v) => secantus_pgplan::value_text(v),
-            })
+            .map(|c| detail_value_text(Some(c), row.get(c.field())))
             .collect();
         format!("Failing row contains ({}).", cells.join(", "))
     }
