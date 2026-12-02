@@ -45,6 +45,10 @@ pub struct Slots {
     /// Every value that repeats is in the MCV list: then which values it
     /// holds does not depend on how ties in count are ordered.
     pub mcv_complete: bool,
+    /// The sample was sorted as the column compares, by an order its keys
+    /// do not have (`scalar_slots_ordered`): the values tied in count that
+    /// the MCV list keeps are then PostgreSQL's.
+    pub sorted: bool,
 }
 
 /// `compute_scalar_stats`' slots from a sample that is the whole table,
@@ -223,6 +227,7 @@ pub fn distinct_slots_of(
             histogram: Vec::new(),
             correlation: None,
             mcv_complete: nmultiple <= num_mcv,
+            sorted: false,
         },
         stadistinct,
     )
@@ -232,6 +237,24 @@ pub fn distinct_slots_of(
 /// most common values are those `analyze_mcv_list` keeps, unless every
 /// distinct value was seen more than once and fits the list.
 pub fn scalar_slots_of(values: &[Sampled], target: usize, sample: Option<Sample>) -> Slots {
+    scalar_slots_ordered(values, target, sample, None)
+}
+
+/// A key's order under a column's collation ([`scalar_slots_ordered`]).
+pub type KeyOrder<'a> = &'a dyn Fn(&[u8]) -> Vec<u8>;
+
+/// [`scalar_slots_of`] over keys that do not order as the column compares:
+/// `order` maps a key to one that does (a string's sort key under its
+/// column's collation, which `compute_scalar_stats` sorts the sample by,
+/// `varstr_cmp`), equal only where the keys are -- a deterministic
+/// collation's, which breaks a tie by the bytes. The slots hold the keys
+/// themselves, in that order.
+pub fn scalar_slots_ordered(
+    values: &[Sampled],
+    target: usize,
+    sample: Option<Sample>,
+    order: Option<KeyOrder<'_>>,
+) -> Slots {
     let samplerows = values.len() as f64;
     let mut items: Vec<(&[u8], usize)> = values
         .iter()
@@ -239,7 +262,10 @@ pub fn scalar_slots_of(values: &[Sampled], target: usize, sample: Option<Sample>
         .enumerate()
         .map(|(tupno, (key, _))| (key.as_slice(), tupno))
         .collect();
-    items.sort();
+    match order {
+        None => items.sort(),
+        Some(order) => items.sort_by_cached_key(|&(key, tupno)| (order(key), tupno)),
+    }
     let n = items.len();
     let mut slots = Slots::default();
     if n == 0 {
@@ -274,6 +300,7 @@ pub fn scalar_slots_of(values: &[Sampled], target: usize, sample: Option<Sample>
         i = j;
     }
     slots.mcv_complete = nmultiple <= target;
+    slots.sorted = order.is_some();
     // `compute_scalar_stats`: every value kept when all were seen twice or
     // more and fit; otherwise those `analyze_mcv_list` keeps.
     if let Some(sample) = sample {
@@ -406,14 +433,15 @@ impl Column<'_> {
     /// `var_eq_const` (negated for `<>`). `None` where the MCV list's
     /// contents depend on an order this module does not reproduce: more
     /// values repeat than the list holds, and its keys do not order as the
-    /// column compares (neither `numeric` nor `ordered`), so which of the
-    /// values tied in count `compute_scalar_stats` kept is unknown.
+    /// column compares (neither `numeric` nor `ordered`) nor was its sample
+    /// sorted so (`Slots::sorted`), so which of the values tied in count
+    /// `compute_scalar_stats` kept is unknown.
     pub fn eq_sel(&self, key: &[u8], negate: bool) -> Option<f64> {
         let nullfrac = self.null_frac();
         let mut selec = if self.unique && self.tuples >= 1.0 {
             1.0 / self.tuples
         } else if let Some((_, slots)) = self.stats {
-            if !self.numeric && !self.ordered && !slots.mcv_complete {
+            if !self.numeric && !self.ordered && !slots.sorted && !slots.mcv_complete {
                 return None;
             }
             match slots.mcv.iter().find(|(v, _)| v.as_slice() == key) {
@@ -1798,6 +1826,61 @@ mod tests {
             1990.0
         );
         assert_eq!(column(false).clause_sel(Op::Eq, b"n1"), None);
+    }
+
+    /// A sample sorted in an order its keys do not have (a collation's,
+    /// RP-1500): the histogram and the MCV list's ties follow that order,
+    /// the correlation is measured in it, and an equality may read an
+    /// incomplete MCV list, whose tied values are then PostgreSQL's.
+    #[test]
+    fn a_sample_sorted_by_a_collation_orders_its_slots() {
+        // Case-insensitive first, lower case before upper on a tie, as
+        // `en-x-icu` orders `a, A, b, B`.
+        let order = |k: &[u8]| -> Vec<u8> {
+            let mut key = k.to_ascii_lowercase();
+            key.push(0);
+            key.extend(k.iter().map(|b| u8::from(b.is_ascii_uppercase())));
+            key
+        };
+        let words = ["B", "a", "b", "A"];
+        let values: Vec<Sampled> = words
+            .iter()
+            .map(|w| Some((w.as_bytes().to_vec(), 2)))
+            .collect();
+        let slots = scalar_slots_ordered(&values, 100, None, Some(&order));
+        assert!(slots.sorted);
+        let hist: Vec<&[u8]> = slots.histogram.iter().map(Vec::as_slice).collect();
+        assert_eq!(hist, [&b"a"[..], b"A", b"b", b"B"]);
+        // Heap order B a b A is collation positions 3 0 2 1.
+        let bytewise = scalar_slots(&values, 100);
+        assert!(!bytewise.sorted);
+        assert_ne!(slots.correlation, bytewise.correlation);
+        assert_eq!(slots.correlation, Some(-0.4));
+        // Ties in count: the earlier value in the collation's order leads.
+        let mut values: Vec<Sampled> = Vec::new();
+        for _ in 0..3 {
+            for w in ["B", "c", "a"] {
+                values.push(Some((w.as_bytes().to_vec(), 2)));
+            }
+        }
+        let slots = scalar_slots_ordered(&values, 2, None, Some(&order));
+        assert!(!slots.mcv_complete);
+        let mcv: Vec<&[u8]> = slots.mcv.iter().map(|(k, _)| k.as_slice()).collect();
+        assert_eq!(mcv, [&b"a"[..], b"B"]);
+        let stats = crate::hashagg::analyze_column(&values, -1);
+        let column = Column {
+            stats: Some((stats, &slots)),
+            unique: false,
+            boolean: false,
+            numeric: false,
+            ordered: false,
+            string: true,
+            c_collation: false,
+            actual: None,
+            pad: 0,
+            tuples: 9.0,
+        };
+        assert!(column.clause_sel(Op::Eq, b"a").is_some());
     }
 
     /// PostgreSQL 15.19's row estimates over 300 analysed rows: `g in (1, 2,

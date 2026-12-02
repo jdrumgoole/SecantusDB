@@ -10995,8 +10995,9 @@ impl PgHandler {
     /// Each measured column's ANALYZE correlation (`btcostestimate` reads
     /// the leading column's), by stored field: 0 where none was stored (one
     /// value), `None` where it was measured in an order that is not the
-    /// column's (a string in a collation that does not compare by bytes;
-    /// a column whose statistics are not modelled), or where the index
+    /// column's (a string in a collation that does not compare by bytes,
+    /// unless ANALYZE sorted it under that collation: `Slots::sorted`; a
+    /// column whose statistics are not modelled), or where the index
     /// scan's conditions are not printed (an array).
     fn stats_correlations(
         &self,
@@ -11006,6 +11007,11 @@ impl PgHandler {
         stats
             .iter()
             .map(|(f, a)| {
+                // Sorted under its collation by ANALYZE (`Slots::sorted`).
+                let sorted = a
+                    .as_ref()
+                    .and_then(|a| a.slots.as_ref())
+                    .is_some_and(|s| s.sorted);
                 let in_order = def
                     .columns
                     .iter()
@@ -11014,7 +11020,7 @@ impl PgHandler {
                         let base = c.pg_type.trim_start_matches("pg_catalog.");
                         let (numeric, ordered) = self.column_key_order(c);
                         statistic::array_element(base).is_none()
-                            && (numeric || ordered || base == "bool")
+                            && (numeric || ordered || base == "bool" || sorted)
                     });
                 let c = match a.as_ref().map(|a| a.slots.as_ref().map(|s| s.correlation)) {
                     Some(Some(Some(c))) if in_order => Some(f64::from(c)),
@@ -22524,7 +22530,17 @@ impl PgHandler {
                     entry.insert("distinct", f64::from(distinct));
                     slots
                 } else {
-                    secantus_pgplan::colstats::scalar_slots_of(&values, target, sample)
+                    // Sorted under the column's collation (`varstr_cmp`).
+                    let coll = statistic::sort_collation(c);
+                    let order =
+                        |k: &[u8]| statistic::collation_order(coll.as_deref().unwrap_or(""), k);
+                    secantus_pgplan::colstats::scalar_slots_ordered(
+                        &values,
+                        target,
+                        sample,
+                        coll.is_some()
+                            .then_some(&order as &dyn Fn(&[u8]) -> Vec<u8>),
+                    )
                 };
                 let bin = |k: &[u8]| {
                     Bson::Binary(bson::Binary {
@@ -22539,6 +22555,9 @@ impl PgHandler {
                     .collect();
                 entry.insert("mcv", mcv);
                 entry.insert("mcv_complete", slots.mcv_complete);
+                if slots.sorted {
+                    entry.insert("sorted", true);
+                }
                 let hist: Vec<Bson> = slots.histogram.iter().map(|k| bin(k)).collect();
                 entry.insert("histogram", hist);
                 if let Some(c) = slots.correlation {
@@ -22637,6 +22656,7 @@ impl PgHandler {
             histogram,
             correlation: entry.get_f64("correlation").ok().map(|c| c as f32),
             mcv_complete: entry.get_bool("mcv_complete").ok()?,
+            sorted: entry.get_bool("sorted").unwrap_or(false),
         })
     }
 

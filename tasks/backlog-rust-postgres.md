@@ -3277,6 +3277,16 @@ a regression test.
       beside 1,190 passes. The three pass alone (9.4 s). RP-1234's change
       runs only inside CREATE FUNCTION. Three stuck at once suggests
       something they wait on together, not a slow start each.
+      Seen a tenth time while working RP-1500 (2026-12-02, the M1, the
+      differential, slice and catalog-joins files at `-n 3`, load average
+      about 3): three servers (pids 40502, 40585, 55673) printed nothing in
+      30 s and `sample` timed out after 60 s on each, so again no stacks:
+      `test_result_format_matches_postgres[SELECT
+      123456789012345678901234567890::numeric-binary]`,
+      `test_query_matches_postgres[SELECT coalesce(null,1)]` and a
+      `test_range_parameter_matches_postgres` case, 3 errors beside 1,734
+      passes. The three pass alone (9.0 s), and 6 starts alone took 2.32 s
+      (median). RP-1500's change is to planning and ANALYZE only.
       Found while working RP-1158.
       Verify: none -- a start's duration under load; no gap test reproduces it on demand
       Backlog-ID: RP-1334
@@ -4118,15 +4128,33 @@ Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8, full
 EXPLAIN with costs, over analysed tables. The gap tests are in
 `tests/backlog/test_rp_found_rp1070.py`.
 
-- [ ] **OPEN -- EXPLAIN does not price a comparison of a column under an
-      ICU collation.** Over `t text collate "en-x-icu"`, indexed, 2,000
-      analysed rows `'x'||(i%100)`, `t = 'x1' and b < 0` is a Bitmap Heap
-      Scan (`cost=4.43..13.73`) on 15.20, and here an unpriced Seq Scan.
-      `column_key_order` trusts only a collation that compares by bytes,
-      as ANALYZE orders string keys by bytes: the fix orders its sample
-      by the column's collation (its sort key). Only the plan differs.
-      Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_prices_an_icu_collated_column
-      Backlog-ID: RP-1500
+- [ ] **OPEN -- EXPLAIN does not price a range over a column under an ICU
+      collation.** Over `t text collate "en-x-icu"`, indexed, 2,030
+      analysed rows (`'x'||(i%100)` and ten one-letter words three times
+      each), `t < 'b'` is a Bitmap Heap Scan (`cost=4.32..12.38 rows=5`)
+      on 15.20, and here an unpriced Seq Scan. An ordering comparison
+      under a locale collation compares sort keys (`__coll_key`), a
+      residual no storage filter or index serves; the estimate needs the
+      histogram, now in the collation's order (RP-1500), compared under
+      it, and `convert_string_datum`'s `strxfrm` of the DATABASE's
+      `LC_COLLATE` (not the column's ICU collation) to place a constant
+      in its bin. Only the plan differs.
+      Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_prices_a_range_under_an_icu_collation
+      Backlog-ID: RP-1806
+- [ ] **OPEN -- An index under one collation serves a comparison under
+      another.** Over `t text collate "en-x-icu"` with an index on `t`,
+      `t = 'x1' collate "C"` is a Seq Scan (`cost=0.00..34.38 rows=20`,
+      `Filter: (t = 'x1'::text COLLATE "C")`) on 15.20, which reads an
+      index only under the clause's collation
+      (`IndexCollMatchesExprColl`). Here the clause is planned as a plain
+      storage filter, its `COLLATE "C"` lost, and the ICU index serves
+      it: a Bitmap Heap Scan with no `Recheck Cond` or `Index Cond`
+      printed (an unpriced Index Scan before RP-1500). The rows are
+      right, as `"C"` and the ICU collation both compare `=` by bytes.
+      The fix carries the clause's collation to the scan's choice of
+      index. Only the plan differs.
+      Verify: tests/backlog/test_rp_found_rp1070.py::test_an_icu_index_does_not_serve_a_c_comparison
+      Backlog-ID: RP-1807
 - [ ] **OPEN -- EXPLAIN shows a Seq Scan for an indexed `=` on an array
       ANDed with a filter.** Over `t int[]` with a B-tree index, 2,000
       analysed rows `array[i%100, 1]`, `t = array[1, 1] and b < 0` is a

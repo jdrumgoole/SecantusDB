@@ -83,6 +83,46 @@ pub(crate) fn operators(pg_type: &str) -> Option<(i64, i64, i64)> {
     })
 }
 
+/// The collation a string column declared for itself, when its values
+/// do not order by their bytes under it but by a deterministic collation's
+/// comparison this server has (ICU, or a libc locale imported from the
+/// host): ANALYZE sorts the column's sample by it (`varstr_cmp`), which
+/// orders its histogram and measures its correlation, and records its slots
+/// under it (`stacollN`, the column's `attcollation`). The stored keys stay
+/// the values' bytes, equal where a deterministic collation's are.
+/// `None` for a column of the default collation, one that compares by
+/// bytes, and a nondeterministic collation, whose equal values ANALYZE
+/// would group, which its byte keys do not.
+pub(crate) fn sort_collation(c: &secantus_pgcatalog::Column) -> Option<String> {
+    use secantus_pgplan::collation::{self, Resolved};
+    if !matches!(
+        c.pg_type.trim_start_matches("pg_catalog."),
+        "text" | "varchar" | "character varying" | "bpchar" | "character"
+    ) {
+        return None;
+    }
+    let coll = c.extra.get_str("collation").ok()?.trim_matches('"');
+    match collation::resolve(coll).ok()? {
+        Resolved::Libc { .. }
+        | Resolved::Icu {
+            deterministic: true,
+            ..
+        } => {}
+        _ => return None,
+    }
+    // Its locale opens (`pg_newlocale_from_collation`).
+    collation::sort_key(coll, "").ok()?;
+    Some(coll.to_string())
+}
+
+/// A sampled key's order under [`sort_collation`]'s `collation`: its sort
+/// key, then its bytes (`varstr_cmp`'s `strcmp` tie-break), whose bytes
+/// order as the collation compares.
+pub(crate) fn collation_order(collation: &str, key: &[u8]) -> Vec<u8> {
+    secantus_pgplan::collation::sort_key(collation, &String::from_utf8_lossy(key))
+        .map_or_else(|_| key.to_vec(), String::into_bytes)
+}
+
 /// The `=` of a type with no `<` whose statistics are modelled
 /// (`compute_distinct_stats`): `aclitem[]`'s `array_eq`, as `aclitem` has
 /// `aclitemeq` and a hash opclass but no B-tree one.
@@ -888,9 +928,15 @@ impl PgHandler {
         }
         let (eq, lt, coll) =
             operators(&c.pg_type).or_else(|| Some((equality_only(&c.pg_type)?, 0, 0)))?;
-        // A catalog's collatable column is `C` (its `attcollation`).
+        // A catalog's collatable column is `C` (its `attcollation`); a
+        // column's own collation is its own.
         let coll = if coll != 0 && entry.get_bool("catalog").unwrap_or(false) {
             C_COLLATION
+        } else if let Some(own) = sort_collation(c) {
+            secantus_pgplan::regobj::collation_names()
+                .into_iter()
+                .find(|(n, _)| *n == own)
+                .map_or(coll, |(_, oid)| oid)
         } else {
             coll
         };

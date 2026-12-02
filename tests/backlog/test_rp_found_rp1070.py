@@ -20,8 +20,8 @@ was made to price its index scans (each test names its table's rows):
   order, where the B-tree model holds its real pages (RP-1498, fixed).
 - EXPLAIN did not price a comparison of an indexed `name` column, and a
   `name` index was sized with 64-byte keys where `name_ops` keeps a
-  `cstring` (RP-1499, fixed). It does not price one of a column under an
-  ICU collation (RP-1500), an indexed
+  `cstring` (RP-1499, fixed). It did not price one of a column under an
+  ICU collation (RP-1500, fixed), and does not price an indexed
   array's `=` ANDed with a filter (RP-1501), a join of keys of two
   collations where one is indexed (RP-1502), or a GROUP BY of an indexed
   text column (RP-1503).
@@ -31,12 +31,21 @@ And, measured the same way on 2026-12-02 while working RP-1499:
 - A `name` column's `IN` list was printed unfolded (RP-1803, fixed).
 - An indexed `= ANY` of an array prints its condition as a Filter
   (RP-1804).
+
+And, measured the same way on 2026-12-02 while working RP-1500, over a
+column under the ICU collation `en-x-icu`:
+
+- `pg_statistic` recorded its slots under the default collation
+  (RP-1805, fixed).
+- A range over it is not priced (RP-1806), and its index serves a
+  comparison under another collation (RP-1807).
 """
 
 from __future__ import annotations
 
 import uuid
 from collections.abc import Iterator
+from typing import Any
 
 import psycopg
 import pytest
@@ -299,10 +308,11 @@ def test_explain_any_of_an_array_is_an_index_cond(dsn: str) -> None:
         ], q
 
 
-@pytest.mark.backlog("RP-1500")
+@pytest.mark.backlog_fixed("RP-1500")
 def test_explain_prices_an_icu_collated_column(dsn: str) -> None:
-    """A text column under an ICU collation is estimated from its
-    statistics, ordered by that collation."""
+    """A text column under an ICU collation was an unpriced Seq Scan: its
+    `=` compared sort keys, which no index served, and its correlation,
+    measured in byte order, was not trusted."""
     plan = _explain(
         dsn,
         {
@@ -321,6 +331,123 @@ def test_explain_prices_an_icu_collated_column(dsn: str) -> None:
         "  Filter: (b < 0)",
         "  ->  Bitmap Index Scan on a_t  (cost=0.00..4.43 rows=20 width=0)",
         "        Index Cond: (t = 'x1'::text)",
+    ]
+
+
+# 2,030 rows of a text column under an ICU collation, indexed: 100 values
+# twenty times each and ten one-letter words three times each, so that more
+# values repeat than the MCV list's 100 hold.
+_ICU_MIXED = [
+    'create table {t} (t text collate "en-x-icu", b int)',
+    "create index {t}_t on {t}(t)",
+    "insert into {t} select 'x'||(i%100), i from generate_series(1, 2000) i",
+    "insert into {t} select v, 0 from unnest(array['a','B','b','A','é','e','E','ä','Z','z']) v,"
+    " generate_series(1, 3)",
+]
+
+
+def _icu_rows(dsn: str, query: str) -> list[tuple[Any, ...]]:
+    """`query`'s rows over an analysed `_ICU_MIXED` table, `{t}` its name."""
+    t = f"icu_{uuid.uuid4().hex[:8]}"
+    with psycopg.connect(dsn, autocommit=True) as c:
+        try:
+            for stmt in _ICU_MIXED:
+                c.execute(stmt.format(t=t))
+            c.execute(f"analyze {t}")
+            return c.execute(query.format(t=t)).fetchall()
+        finally:
+            c.execute(f"drop table if exists {t}")
+
+
+@pytest.mark.backlog_fixed("RP-1500")
+def test_explain_prices_icu_comparisons_past_the_mcv_list(dsn: str) -> None:
+    """With more repeating values than the MCV list holds, an equality, a
+    `<>` and an `IN` list over an ICU column were unpriced: which tied
+    values the list kept turned on an order not reproduced."""
+    plans = [
+        _explain(dsn, {"a": _ICU_MIXED}, q)
+        for q in (
+            "select b from {a} where t = 'x1' and b < 0",
+            "select b from {a} where t <> 'x1'",
+            "select b from {a} where t in ('A', 'x2')",
+        )
+    ]
+    # 15.20.
+    assert plans == [
+        [
+            "Bitmap Heap Scan on a  (cost=4.43..13.73 rows=1 width=4)",
+            "  Recheck Cond: (t = 'x1'::text)",
+            "  Filter: (b < 0)",
+            "  ->  Bitmap Index Scan on a_t  (cost=0.00..4.43 rows=20 width=0)",
+            "        Index Cond: (t = 'x1'::text)",
+        ],
+        [
+            "Seq Scan on a  (cost=0.00..34.38 rows=2010 width=4)",
+            "  Filter: (t <> 'x1'::text)",
+        ],
+        [
+            "Bitmap Heap Scan on a  (cost=8.74..18.03 rows=23 width=4)",
+            "  Recheck Cond: (t = ANY ('{A,x2}'::text[]))",
+            "  ->  Bitmap Index Scan on a_t  (cost=0.00..8.73 rows=23 width=0)",
+            "        Index Cond: (t = ANY ('{A,x2}'::text[]))",
+        ],
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1500")
+def test_analyze_orders_an_icu_column_by_its_collation(dsn: str) -> None:
+    """ANALYZE sorted an ICU column's sample by its bytes: its histogram
+    read `{A,B,E,Z,a,b,e,z,ä,é}` and its correlation was byte order's."""
+    [(correlation, histogram)] = _icu_rows(
+        dsn,
+        "select correlation, histogram_bounds::text from pg_stats"
+        " where tablename = '{t}' and attname = 't'",
+    )
+    # 15.20.
+    assert histogram == "{a,A,ä,b,B,e,E,é,z,Z}"
+    assert round(correlation, 6) == 0.021934
+
+
+@pytest.mark.backlog_fixed("RP-1805")
+def test_analyze_records_an_icu_columns_collation(dsn: str) -> None:
+    """`pg_statistic` recorded an ICU column's slots under the default
+    collation (100), where PostgreSQL records the column's own."""
+    rows = _icu_rows(
+        dsn,
+        "select c1.collname, c2.collname, c3.collname from pg_statistic s"
+        " join pg_collation c1 on c1.oid = s.stacoll1"
+        " join pg_collation c2 on c2.oid = s.stacoll2"
+        " join pg_collation c3 on c3.oid = s.stacoll3"
+        " where s.starelid = '{t}'::regclass and s.staattnum = 1",
+    )
+    # 15.20.
+    assert rows == [("en-x-icu", "en-x-icu", "en-x-icu")]
+
+
+@pytest.mark.backlog("RP-1806")
+def test_explain_prices_a_range_under_an_icu_collation(dsn: str) -> None:
+    """A range over an ICU column is estimated from its histogram, in the
+    collation's order, and served by its index."""
+    plan = _explain(dsn, {"a": _ICU_MIXED}, "select b from {a} where t < 'b'")
+    # 15.20.
+    assert plan == [
+        "Bitmap Heap Scan on a  (cost=4.32..12.38 rows=5 width=4)",
+        "  Recheck Cond: (t < 'b'::text)",
+        "  ->  Bitmap Index Scan on a_t  (cost=0.00..4.31 rows=5 width=0)",
+        "        Index Cond: (t < 'b'::text)",
+    ]
+
+
+@pytest.mark.backlog("RP-1807")
+def test_an_icu_index_does_not_serve_a_c_comparison(dsn: str) -> None:
+    """An index is read only under its clause's collation
+    (`IndexCollMatchesExprColl`): an ICU column's index does not serve
+    `= ... collate "C"`."""
+    plan = _explain(dsn, {"a": _ICU_MIXED}, "select b from {a} where t = 'x1' collate \"C\"")
+    # 15.20.
+    assert plan == [
+        "Seq Scan on a  (cost=0.00..34.38 rows=20 width=4)",
+        "  Filter: (t = 'x1'::text COLLATE \"C\")",
     ]
 
 
