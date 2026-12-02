@@ -4741,6 +4741,25 @@ answers all pass on that cluster.
       Verify: tests/backlog/test_rp_found_rp1230.py::test_a_database_wide_analyze_traces_a_transaction_for_each_catalog
       Backlog-ID: RP-1741
 
+## Found while working RP-1437 (2026-12-02)
+
+Measured on PostgreSQL 15.20 (a private cluster, as each needs DDL). The
+gap tests are in `tests/backlog/test_rp_found_rp1437.py`.
+
+- [ ] **A partition bound is not coerced to the key's type modifier.**
+      `transformPartitionBoundValue` coerces each datum to the key column's
+      type AND typmod (`COERCION_ASSIGNMENT`), so under a `numeric(10,1)`
+      key `from (1.54) to (2)` is stored as `(1.5) TO (2.0)` and a row of
+      `1.5` routes into it; here the datum is cast to the bare type
+      (`prepare_partition`'s `canonical`), the bound stays `1.54`, and the
+      row is refused 23514 `no partition of relation "tm" found for row`.
+      The same coercion raises 22001 for an over-long `varchar(n)` /
+      `char(n)` datum (an explicit cast would truncate instead) and rounds
+      a `timestamp(p)`: the fix needs assignment coercion, not a cast to
+      `format_type_text(ty, typmod)`.
+      Verify: tests/backlog/test_rp_found_rp1437.py::test_a_bound_is_coerced_to_the_keys_typmod
+      Backlog-ID: RP-1758
+
 ## Found while working RP-1228 (2026-11-30)
 
 Measured on PostgreSQL 15.20 (a private cluster, as each needs DDL). The
@@ -4756,13 +4775,6 @@ gap tests are in `tests/backlog/test_rp_found_rp1228.py`.
       before choosing.
       Verify: tests/backlog/test_rp_found_rp1228.py::test_a_hash_key_hashes_under_its_collation
       Backlog-ID: RP-1436
-
-- [ ] **`pg_get_partition_constraintdef` is refused (0A000).** PostgreSQL
-      prints the partition's constraint as `get_partition_qual_relid`
-      builds it, each comparison under the key's collation:
-      `((t IS NOT NULL) AND (t = ANY (ARRAY['a'::text, 'b'::text])))`.
-      Verify: tests/backlog/test_rp_found_rp1228.py::test_pg_get_partition_constraintdef_prints_the_constraint
-      Backlog-ID: RP-1437
 
 - [ ] **A failing row's detail prints stored values, not their types'
       output.** `Failing row contains (8.0.0.1).` for an `inet` column is

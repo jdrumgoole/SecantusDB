@@ -12536,6 +12536,19 @@ thread_local! {
 }
 
 thread_local! {
+    /// `(partition oid, pg_get_partition_constraintdef text)`, built when a
+    /// statement first asks for one (see [`crate::deferred`]).
+    static PARTITION_CONSTRAINT_DEFS: crate::deferred::Slot<Vec<(i64, String)>> =
+        crate::deferred::Slot::default();
+}
+
+/// The partition constraints `pg_get_partition_constraintdef` answers
+/// from, as `build` lists them at the first statement that asks.
+pub fn defer_partition_constraint_defs(build: impl FnOnce() -> Vec<(i64, String)> + 'static) {
+    PARTITION_CONSTRAINT_DEFS.with(|d| d.defer(build));
+}
+
+thread_local! {
     /// `(function oid, arguments, identity arguments, result)` text.
     static FUNCTION_SIGS: std::cell::RefCell<Vec<(i64, String, String, String)>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -35067,6 +35080,7 @@ fn static_type_uncached(node: &pg_query::protobuf::Node, value: &Bson) -> String
                         | "pg_get_indexdef"
                         | "pg_get_triggerdef"
                         | "pg_get_partkeydef"
+                        | "pg_get_partition_constraintdef"
                         | "pg_get_statisticsobjdef"
                         | "pg_get_statisticsobjdef_columns"
                         | "pg_get_function_arguments"
@@ -37193,6 +37207,7 @@ fn plan_const_target(
                 || name == "pg_get_indexdef"
                 || name == "pg_get_triggerdef"
                 || name == "pg_get_partkeydef"
+                || name == "pg_get_partition_constraintdef"
                 || name.starts_with("pg_get_statisticsobjdef")
                 || name == "pg_get_function_arguments"
                 || name == "pg_get_function_identity_arguments"
@@ -51830,6 +51845,25 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
             return Ok(PARTKEY_DEFS.with(|d| {
                 d.borrow()
                     .iter()
+                    .find(|(o, _)| *o == oid)
+                    .map_or(Bson::Null, |(_, t)| Bson::String(t.clone()))
+            }));
+        }
+        // `pg_get_partition_constraintdef(partition)`: its constraint, its
+        // ancestors' included; NULL for any other relation (RP-1437).
+        if func_name(f).as_deref() == Some("pg_get_partition_constraintdef")
+            && f.args.len() == 1
+            && !correlated::user_function_named("pg_get_partition_constraintdef")
+        {
+            let oid = match const_value(&f.args[0], params)? {
+                Bson::Int32(i) => i64::from(i),
+                Bson::Int64(i) => i,
+                Bson::Null => return Ok(Bson::Null),
+                Bson::String(t) => t.trim().parse().unwrap_or(-1),
+                other => regclass_oid(&other).unwrap_or(-1),
+            };
+            return Ok(crate::deferred::read(&PARTITION_CONSTRAINT_DEFS, |d| {
+                d.iter()
                     .find(|(o, _)| *o == oid)
                     .map_or(Bson::Null, |(_, t)| Bson::String(t.clone()))
             }));

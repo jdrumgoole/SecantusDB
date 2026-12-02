@@ -7067,6 +7067,30 @@ impl PgHandler {
                 })
                 .collect(),
         );
+        // `pg_get_partition_constraintdef` (RP-1437): built when a
+        // statement first asks, over the partition trees read now.
+        let tree: Vec<Arc<TableDef>> = {
+            let mut seen = std::collections::HashSet::new();
+            special
+                .partitioned
+                .iter()
+                .chain(&special.partitions)
+                .filter(|t| seen.insert(t.name.clone()))
+                .cloned()
+                .collect()
+        };
+        let tree_oids: Vec<(String, i64)> = if special.partitions.is_empty() {
+            Vec::new()
+        } else {
+            tree.iter()
+                .filter_map(|t| Some((t.name.clone(), oid(&t.name)?)))
+                .collect()
+        };
+        secantus_pgplan::defer_partition_constraint_defs(move || {
+            let defs: Vec<TableDef> = tree.iter().map(|t| TableDef::clone(t)).collect();
+            let oid = |name: &str| tree_oids.iter().find(|(n, _)| n == name).map(|(_, o)| *o);
+            secantus_pgplan::partitions::partition_constraint_defs(&defs, &oid)
+        });
         // Every table's comments are listed when a statement first asks
         // for one (RP-911); the reads they need are made now, under the
         // open block's snapshot, so a COMMENT it made is read back in it.

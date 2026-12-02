@@ -623,12 +623,17 @@ impl PgHandler {
                 // where it points: the datum that decided each comparison.
                 let empty = rbound_cmp(&lo, true, &hi, false);
                 if empty > 0 {
+                    let typed = partitions::qual_keys(&parent);
                     let render = |field: &str| {
                         texts(bound, field)
                             .iter()
-                            .zip(&key)
-                            .map(|(t, (_, ty))| {
-                                partitions::render_datum(t.as_deref().unwrap_or("NULL"), ty)
+                            .zip(&typed)
+                            .map(|(t, k)| {
+                                partitions::render_datum(
+                                    t.as_deref().unwrap_or("NULL"),
+                                    &k.ty,
+                                    k.typmod,
+                                )
                             })
                             .collect::<Vec<_>>()
                             .join(", ")
@@ -1464,7 +1469,7 @@ impl PgHandler {
     /// `relpartbound` as `pg_get_expr` prints it.
     pub(crate) fn partition_bound_text(&self, part: &TableDef) -> Option<String> {
         let parent = self.lookup(parent_of(part)?)?;
-        let key = ordered_key(&parent);
+        let key = partitions::qual_keys(&parent);
         let bound = bound_of(part);
         let render = |field: &str| -> String {
             texts(&bound, field)
@@ -1472,12 +1477,10 @@ impl PgHandler {
                 .enumerate()
                 .map(|(i, t)| match t {
                     None => "NULL".to_string(),
-                    Some(v) => partitions::render_datum(
-                        v,
-                        key.get(i.min(key.len().saturating_sub(1)))
-                            .map(|(_, t)| t.as_str())
-                            .unwrap_or("text"),
-                    ),
+                    Some(v) => match key.get(i.min(key.len().saturating_sub(1))) {
+                        Some(k) => partitions::render_datum(v, &k.ty, k.typmod),
+                        None => partitions::render_datum(v, "text", -1),
+                    },
                 })
                 .collect::<Vec<_>>()
                 .join(", ")
