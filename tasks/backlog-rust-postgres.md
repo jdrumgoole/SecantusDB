@@ -6773,7 +6773,9 @@ Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 over
       'x19'::char(5)` prints `'x19'::character(5)` and `c >= 'x19
       '::varchar` prints `('x19  '::character varying)::bpchar`; 15.20
       prints the folded constants `'x19  '::character(5)` and `'x19
-      '::bpchar`. RP-1312 is the same for an array. Only the text differs.
+      '::bpchar`. An `ARRAY[...]` of constants is folded (RP-1312, fixed,
+      `folded_array_values` in ruleutils, which pads and truncates a
+      `char(n)` member). Only the text differs.
       Verify: tests/backlog/test_rp_found_rp1313.py::test_explain_folds_a_cast_constant
       Backlog-ID: RP-1587
 
