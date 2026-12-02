@@ -310,15 +310,13 @@ pub fn resolve(name: &str) -> Result<Resolved> {
         if posix_variant(locale) {
             return Ok(Resolved::Bytes);
         }
-        if !icu4x_collates(locale) {
+        if let Some(why) = icu4x_refuses(name, locale) {
             // The host's ICU made it; this server's collator cannot order
-            // by its locale, and a stand-in order would be a wrong answer.
+            // by its locale as that ICU does, and a stand-in order would be
+            // a wrong answer.
             return Err(Error::Sqlstate(
                 "0A000",
-                format!(
-                    "collation \"{name}\" is not supported: ICU locale \"{locale}\" cannot \
-                     be collated by this server"
-                ),
+                format!("collation \"{name}\" is not supported: {why}"),
             ));
         }
         return Ok(Resolved::Icu {
@@ -506,20 +504,70 @@ fn icu_builtin(name: &str) -> Option<&'static str> {
 }
 
 thread_local! {
-    static COLLATABLE: std::cell::RefCell<std::collections::HashMap<String, bool>> =
+    static REFUSED: std::cell::RefCell<std::collections::HashMap<String, Option<String>>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-/// Can this server's collator (ICU4X) order by the built-in ICU
-/// collation's locale? Its list comes from the host's ICU (RP-1546), whose
-/// locales ICU4X need not all know.
-fn icu4x_collates(locale: &str) -> bool {
-    if let Some(ok) = COLLATABLE.with(|c| c.borrow().get(locale).copied()) {
-        return ok;
+/// Why this server's collator (ICU4X) cannot order by the built-in ICU
+/// collation `name`'s locale as the host's ICU does, if it cannot. The
+/// list comes from the host's ICU (RP-1546). A recorded collation's order
+/// was measured against PostgreSQL; any other is checked here: ICU4X must
+/// build a collator for the locale, and tailor it exactly when the host's
+/// ICU does (ICU4X answers a locale it has no data for from the root, so a
+/// collator that builds is not enough).
+fn icu4x_refuses(name: &str, locale: &str) -> Option<String> {
+    if let Some(r) = REFUSED.with(|c| c.borrow().get(name).cloned()) {
+        return r;
     }
-    let ok = build(locale).is_some();
-    COLLATABLE.with(|c| c.borrow_mut().insert(locale.to_string(), ok));
-    ok
+    let r = if build(locale).is_none() {
+        Some(format!(
+            "ICU locale \"{locale}\" cannot be collated by this server"
+        ))
+    } else if crate::initdb::is_recorded_icu(name) {
+        None
+    } else {
+        let host = crate::initdb::layout()
+            .icu
+            .iter()
+            .find(|c| c.name == name)
+            .and_then(|c| c.tailored);
+        match (host, icu4x_tailors(locale)) {
+            (Some(true), false) => Some(format!(
+                "the host's ICU orders ICU locale \"{locale}\" by its own rules, which this \
+                 server's collator does not have"
+            )),
+            (Some(false), true) => Some(format!(
+                "the host's ICU orders ICU locale \"{locale}\" as the root collation, and this \
+                 server's collator tailors it"
+            )),
+            _ => None,
+        }
+    };
+    REFUSED.with(|c| c.borrow_mut().insert(name.to_string(), r.clone()));
+    r
+}
+
+/// Does this server's collator order `locale` by rules of its own, not
+/// the root collation's: a tailoring or a script reordering in ICU4X's
+/// data (found through its locale fallback, as its collator finds it),
+/// the generated data, or a conjunct rule.
+fn icu4x_tailors(locale: &str) -> bool {
+    use icu_provider::prelude::*;
+    let Some(parsed) = collation_locale(locale) else {
+        return false;
+    };
+    if crate::icu_data::covers(parsed.id.language.as_str()) || conjunct_tailoring(&parsed).is_some()
+    {
+        return true;
+    }
+    let data_locale = DataLocale::from(&parsed);
+    let req = DataRequest {
+        id: DataIdentifierBorrowed::for_locale(&data_locale),
+        ..Default::default()
+    };
+    let baked = icu_collator::provider::Baked;
+    DataProvider::<icu_collator::provider::CollationTailoringV1>::load(&baked, req).is_ok()
+        || DataProvider::<icu_collator::provider::CollationReorderingV1>::load(&baked, req).is_ok()
 }
 
 /// Is `locale` one ICU can build a collator for? (`CREATE COLLATION`'s
@@ -611,7 +659,9 @@ fn conjunct_tailoring(
     }
 }
 
-fn build(locale: &str) -> Option<Built> {
+/// The locale this server's collator is built for, for ICU `locale`: as
+/// parsed, with the adjustments that make ICU4X fall back as ICU4C does.
+fn collation_locale(locale: &str) -> Option<icu_locale::Locale> {
     let mut parsed: icu_locale::Locale = locale.parse().ok()?;
     // `kok-Latn` orders as the root on PostgreSQL (measured 2026-10-18);
     // ICU4X would build kok's Devanagari collation for the Latn script.
@@ -633,6 +683,11 @@ fn build(locale: &str) -> Option<Built> {
             parsed.id.region = None;
         }
     }
+    Some(parsed)
+}
+
+fn build(locale: &str) -> Option<Built> {
+    let parsed = collation_locale(locale)?;
     let prefs = CollatorPreferences::from(&parsed);
     let mut options = CollatorOptions::default();
     options.strength = match keyword(locale, "ks")
