@@ -106,7 +106,10 @@ fn initdb_stats(created: SystemTime) -> Document {
         let mut f = line.split(' ');
         match f.next() {
             Some("rel") => {
-                let v: Vec<i64> = f.map(|x| x.parse().unwrap_or(0)).collect();
+                let mut v: Vec<i64> = f.map(|x| x.parse().unwrap_or(0)).collect();
+                // The relation, recorded at the reference cluster's oid
+                // (RP-1546).
+                v[1] = secantus_pgplan::initdb::key(v[1]);
                 let t: Vec<Bson> = v[19..23]
                     .iter()
                     .map(|&set| if set == 1 { at.clone() } else { Bson::Null })

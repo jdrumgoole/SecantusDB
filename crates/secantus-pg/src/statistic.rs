@@ -537,11 +537,35 @@ fn builtin_rows() -> &'static [Vec<(String, Bson)>] {
         include_str!("pg15_catalog_statistics.txt")
             .lines()
             .map(|line| {
-                let cells: Vec<Option<String>> = line
+                let mut cells: Vec<Option<String>> = line
                     .split('\t')
                     .map(|c| (c != "\\N").then(|| unescape_copy_text(c)))
                     .collect();
                 assert_eq!(cells.len(), 36, "pg15_catalog_statistics.txt: {line}");
+                // Recorded at the reference cluster's oids: `starelid`, and
+                // each slot's oid values (and TOAST relations' names, which
+                // carry one), read at this host's (RP-1546). The slots'
+                // numbers stay the reference's measure.
+                if let Some(rel) = cells[0].as_mut() {
+                    *rel = secantus_pgplan::initdb::remap_ints(rel);
+                }
+                for n in 0..5 {
+                    let elem = cells[26 + n * 2]
+                        .as_deref()
+                        .and_then(|e| e.parse::<i64>().ok());
+                    if let Some(values) = cells[27 + n * 2].as_mut() {
+                        match elem {
+                            Some(26 | 24 | 30 | 1028 | 2205 | 2206) => {
+                                *values = secantus_pgplan::initdb::remap_ints(values);
+                            }
+                            Some(19) => {
+                                *values = secantus_pgplan::initdb::remap_toast_names(values);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
                 let cell = |i: usize| cells[i].as_deref().expect("dumped NOT NULL column");
                 let int = |i: usize| cell(i).parse::<i64>().expect("dumped integer");
                 let mut row = vec![

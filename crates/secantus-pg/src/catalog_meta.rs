@@ -143,7 +143,18 @@ pub(crate) fn column_rows(def: &TableDef, db: &str) -> Vec<Document> {
         .collect()
 }
 
-const CLASSES: &str = include_str!("pg_class_system.tsv");
+/// `pg_class_system.tsv`, recorded at the reference cluster's oids, read at
+/// this host's (RP-1546): the oid, `reltype`, `reltoastrelid` and
+/// `relfilenode` columns, and the table oid a TOAST relation's name carries.
+fn classes() -> &'static str {
+    static S: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    S.get_or_init(|| {
+        secantus_pgplan::initdb::remap_toast_names(&secantus_pgplan::initdb::remap_tsv(
+            include_str!("pg_class_system.tsv"),
+            &[0, 7, 9, 13],
+        ))
+    })
+}
 
 /// `pg_class` rows for PostgreSQL 15.19's own relations -- every table,
 /// view, index and TOAST relation in `pg_catalog`, `information_schema` and
@@ -151,7 +162,7 @@ const CLASSES: &str = include_str!("pg_class_system.tsv");
 pub(crate) fn class_rows(def: &TableDef, namespace_oid: impl Fn(&str) -> i64) -> Vec<Document> {
     let f = |name: &str| def.field_of(name);
     let mut out = Vec::new();
-    for line in CLASSES.lines() {
+    for line in classes().lines() {
         let c: Vec<&str> = line.split('\t').collect();
         let [oid, relname, nsp, kind, natts, hasindex, shared, reltype, relam, toast, persistence, hasrules, checks, filenode, tablespace] =
             c.as_slice()
@@ -207,18 +218,23 @@ pub(crate) fn initdb_class_size(oid: i64) -> Option<(i32, f64, i32)> {
     // `initdb`'s VACUUM counted the rows it had made, and two catalogs'
     // rows depend on the host (RP-1546): `pg_collation` holds the locales
     // `pg_import_system_collations` found, and `pg_description` the ICU
-    // comments. Their `reltuples` is what this server made of them, not
-    // the reference cluster's count. (Their heaps' pages stay recorded:
-    // the heap model is the reference's, RP-1546's follow-on.)
+    // comments. Their `reltuples`, and their indexes', is what this server
+    // made of them, not the reference cluster's count. (Their pages stay
+    // recorded: the heap and index models are the reference's, RP-1546.)
     let tuples = match oid {
-        // `default`, `C`, `POSIX`, `ucs_basic`, then the imports and ICU.
-        3456 => {
+        // `default`, `C`, `POSIX`, `ucs_basic`, then the imports and ICU;
+        // `pg_collation_name_enc_nsp_index` and `pg_collation_oid_index`
+        // hold one entry a row.
+        3456 | 3164 | 3085 => {
             (4 + secantus_pgplan::collation::system_libc_collations().len()
                 + secantus_pgplan::collation::icu_collations().count()) as f64
         }
         // The reference cluster's ICU comments out (892 collation comments,
         // 3 of them on `default`, `C` and `POSIX`), this server's in.
-        2609 => tuples - 889.0 + crate::system_catalogs::icu_collation_comment_count() as f64,
+        // (`pg_description_o_c_o_index`, one entry a row, likewise.)
+        2609 | 2675 => {
+            tuples - 889.0 + crate::system_catalogs::icu_collation_comment_count() as f64
+        }
         _ => tuples,
     };
     Some((pages, tuples, allvisible))
@@ -229,7 +245,7 @@ fn recorded_class_size(oid: i64) -> Option<(i32, f64, i32)> {
         std::sync::OnceLock::new();
     SIZES
         .get_or_init(|| {
-            include_str!("pg15_class_sizes.tsv")
+            secantus_pgplan::initdb_tsv!(include_str!("pg15_class_sizes.tsv"), [0])
                 .lines()
                 .map(|line| {
                     let c: Vec<&str> = line.split('\t').collect();
@@ -313,7 +329,7 @@ pub(crate) fn install_system_relations() {
     static DONE: std::sync::Once = std::sync::Once::new();
     DONE.call_once(|| {
         secantus_pgplan::set_system_relations(
-            CLASSES
+            classes()
                 .lines()
                 .filter_map(|l| {
                     let c: Vec<&str> = l.split('\t').collect();
@@ -330,7 +346,7 @@ pub(crate) fn install_system_relations() {
 
 /// The lines of `pg_class_system.tsv`.
 pub(crate) fn system_class_lines() -> std::str::Lines<'static> {
-    CLASSES.lines()
+    classes().lines()
 }
 
 /// The oid of PostgreSQL's own relation, by the name this server gives it
@@ -346,10 +362,14 @@ pub(crate) fn system_relation_oid(relation: &str) -> Option<i64> {
 
 /// The lines of `pg_index_system.tsv`.
 pub(crate) fn system_index_lines() -> std::str::Lines<'static> {
-    INDEXES.lines()
+    indexes().lines()
 }
 
-const INDEXES: &str = include_str!("pg_index_system.tsv");
+/// `pg_index_system.tsv` at this host's oids (RP-1546): `indexrelid`,
+/// `indrelid`, `indcollation`, `indclass`.
+fn indexes() -> &'static str {
+    secantus_pgplan::initdb_tsv!(include_str!("pg_index_system.tsv"), [0, 1, 16, 17])
+}
 
 /// `pg_index` rows for PostgreSQL 15.19's own indexes (`pg_index_system.tsv`,
 /// dumped with `indexrelid < 16384`; the same 162 indexes
@@ -359,7 +379,7 @@ const INDEXES: &str = include_str!("pg_index_system.tsv");
 /// How many of PostgreSQL's own indexes are on relation `oid`.
 pub(crate) fn system_index_count(oid: i64) -> i64 {
     let key = oid.to_string();
-    INDEXES
+    indexes()
         .lines()
         .filter(|l| l.split('\t').nth(1) == Some(key.as_str()))
         .count() as i64
@@ -368,7 +388,7 @@ pub(crate) fn system_index_count(oid: i64) -> i64 {
 pub(crate) fn index_rows(def: &TableDef) -> Vec<Document> {
     let f = |name: &str| def.field_of(name);
     let mut out = Vec::new();
-    for l in INDEXES.lines() {
+    for l in indexes().lines() {
         let c: Vec<&str> = l.split('\t').collect();
         let [indexrelid, indrelid, natts, nkeyatts, unique, nnd, primary, exclusion, immediate, clustered, valid, checkxmin, ready, live, replident, key, collation, class, option] =
             c.as_slice()
@@ -443,15 +463,15 @@ pub(crate) struct SystemIndex {
 pub(crate) fn system_indexes() -> &'static [SystemIndex] {
     static OUT: std::sync::OnceLock<Vec<SystemIndex>> = std::sync::OnceLock::new();
     OUT.get_or_init(|| {
-        let classes: Vec<Vec<&str>> = CLASSES.lines().map(|l| l.split('\t').collect()).collect();
+        let classes: Vec<Vec<&str>> = classes().lines().map(|l| l.split('\t').collect()).collect();
         let class = |oid: &str| classes.iter().find(|c| c.first() == Some(&oid));
         let column = |rel: &str, num: &str| {
-            ATTRIBUTES.lines().find_map(|l| {
+            attributes().lines().find_map(|l| {
                 let c: Vec<&str> = l.split('\t').collect();
                 (c.first() == Some(&rel) && c.get(3) == Some(&num)).then(|| c[1].to_string())
             })
         };
-        INDEXES
+        indexes()
             .lines()
             .filter_map(|l| {
                 let c: Vec<&str> = l.split('\t').collect();
@@ -485,7 +505,11 @@ pub(crate) fn system_indexes() -> &'static [SystemIndex] {
     })
 }
 
-const ATTRIBUTES: &str = include_str!("pg_attribute_system.tsv");
+/// `pg_attribute_system.tsv` at this host's oids (RP-1546): `attrelid`, the
+/// base and declared types, `attcollation`.
+fn attributes() -> &'static str {
+    secantus_pgplan::initdb_tsv!(include_str!("pg_attribute_system.tsv"), [0, 2, 7, 8])
+}
 
 /// `(relation oid, attnum)` of a column of one of PostgreSQL's own
 /// relations, by the name this server gives the relation (`pg_class`,
@@ -495,7 +519,7 @@ pub(crate) fn system_column_source(relation: &str, column: &str) -> Option<(i64,
         std::sync::OnceLock::new();
     MAP.get_or_init(|| {
         let mut names = std::collections::HashMap::new();
-        for line in CLASSES.lines() {
+        for line in classes().lines() {
             let c: Vec<&str> = line.split('\t').collect();
             let (Some(oid), Some(rel), Some(nsp)) = (c.first(), c.get(1), c.get(2)) else {
                 continue;
@@ -508,7 +532,7 @@ pub(crate) fn system_column_source(relation: &str, column: &str) -> Option<(i64,
             names.insert(oid.to_string(), key);
         }
         let mut map = std::collections::HashMap::new();
-        for line in ATTRIBUTES.lines() {
+        for line in attributes().lines() {
             let c: Vec<&str> = line.split('\t').collect();
             let (Some(rel), Some(att), Some(num)) = (c.first(), c.get(1), c.get(3)) else {
                 continue;
@@ -537,7 +561,7 @@ pub(crate) fn system_column_source(relation: &str, column: &str) -> Option<(i64,
 pub(crate) fn attribute_rows(def: &TableDef) -> Vec<Document> {
     let f = |name: &str| def.field_of(name);
     let mut out = Vec::new();
-    for l in ATTRIBUTES.lines() {
+    for l in attributes().lines() {
         let [relid, name, _base, num, notnull, typmod, hasdef, ty, collation, _, _] =
             l.split('\t').collect::<Vec<_>>()[..]
         else {
@@ -627,7 +651,7 @@ pub(crate) fn system_relation_columns(relation: &str) -> Option<Vec<(String, i64
     MAP.get_or_init(|| {
         let mut by_oid: std::collections::HashMap<&str, Vec<(i32, String, i64, i32)>> =
             std::collections::HashMap::new();
-        for l in ATTRIBUTES.lines() {
+        for l in attributes().lines() {
             let c: Vec<&str> = l.split('\t').collect();
             let (Some(oid), Some(num)) = (c.first(), c.get(3).and_then(|n| n.parse::<i32>().ok()))
             else {
@@ -643,7 +667,7 @@ pub(crate) fn system_relation_columns(relation: &str) -> Option<Vec<(String, i64
             }
         }
         let mut out = std::collections::HashMap::new();
-        for line in CLASSES.lines() {
+        for line in classes().lines() {
             let c: Vec<&str> = line.split('\t').collect();
             let (Some(oid), Some(name), Some(space)) = (c.first(), c.get(1), c.get(2)) else {
                 continue;
@@ -677,7 +701,7 @@ pub(crate) fn system_attribute_facts(relid: i64, attnum: i64) -> Option<Attribut
     static MAP: std::sync::OnceLock<std::collections::HashMap<(i64, i64), AttributeFacts>> =
         std::sync::OnceLock::new();
     MAP.get_or_init(|| {
-        ATTRIBUTES
+        attributes()
             .lines()
             .filter_map(|l| {
                 let c: Vec<&str> = l.split('\t').collect();
@@ -698,7 +722,7 @@ pub(crate) fn system_attribute_facts(relid: i64, attnum: i64) -> Option<Attribut
 /// A system relation's column name by number (`pg_attribute_system.tsv`).
 pub(crate) fn system_attribute_name(relid: i64, attnum: i64) -> Option<String> {
     let (relid, attnum) = (relid.to_string(), attnum.to_string());
-    ATTRIBUTES.lines().find_map(|l| {
+    attributes().lines().find_map(|l| {
         let c: Vec<&str> = l.split('\t').collect();
         (c.first() == Some(&relid.as_str()) && c.get(3) == Some(&attnum.as_str()))
             .then(|| c[1].to_string())

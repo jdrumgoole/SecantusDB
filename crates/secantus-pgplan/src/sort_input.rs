@@ -363,7 +363,7 @@ pub(crate) fn builtin_uniform_procost(name: &str) -> Option<f64> {
 /// Every built-in function's `(name, procost)`, an overload a row.
 fn function_costs() -> Vec<(String, f64)> {
     let mut out = Vec::new();
-    for line in include_str!("pg15_function_defs.tsv").lines() {
+    for line in crate::initdb::function_defs().lines() {
         let Some((_, def)) = line.split_once('\t') else {
             continue;
         };

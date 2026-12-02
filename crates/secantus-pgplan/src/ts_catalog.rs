@@ -15,7 +15,12 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-const DATA: &str = include_str!("pg_ts_catalog.tsv");
+/// The recorded catalogs, every oid in them (each column that holds a
+/// number is an oid or a token type, a sequence number below 12341) read
+/// at this host's numbering (RP-1546).
+fn data() -> &'static str {
+    crate::initdb_tsv!(include_str!("pg_ts_catalog.tsv"), [0, 1, 2, 3, 4, 5, 6, 7])
+}
 
 /// The default parser, the only one (`pg_ts_parser`).
 pub const DEFAULT_PARSER: i64 = 3722;
@@ -29,7 +34,7 @@ pub struct Catalog {
 /// The catalog named `name` (`pg_ts_config`, ...), or `None`: the built-in
 /// rows.
 pub fn catalog(name: &str) -> Option<Catalog> {
-    let mut lines = DATA.lines().filter(|l| !l.starts_with('#'));
+    let mut lines = data().lines().filter(|l| !l.starts_with('#'));
     let header = lines.by_ref().find(|l| {
         l.strip_prefix('[')
             .and_then(|r| r.split_once(']'))

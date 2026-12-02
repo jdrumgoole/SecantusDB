@@ -4340,7 +4340,9 @@ impl PgHandler {
             "pg_catalog" => return Some(PG_CATALOG),
             "public" => return Some(PUBLIC),
             "pg_toast" => return Some(99),
-            "information_schema" => return Some(13679),
+            "information_schema" => {
+                return Some(secantus_pgplan::initdb::information_schema_namespace())
+            }
             _ => {}
         }
         if !secantus_pgplan::schemas::schema_exists(name) {
@@ -4354,7 +4356,7 @@ impl PgHandler {
 
     /// `pg_namespace`'s rows' oids in its heap's order, where it holds
     /// `initdb`'s rows and no other: the order `initdb` left them in
-    /// ([`crate::catalog_heap::INITDB_NAMESPACE_ORDER`]). A schema created
+    /// ([`crate::catalog_heap::initdb_namespace_order`]). A schema created
     /// since is not placed in the heap (RP-291), so its row's place, and
     /// what a scan reads before it, is not known.
     pub(crate) fn cr_namespace_heap_order(&self) -> Option<&'static [i64]> {
@@ -4366,7 +4368,7 @@ impl PgHandler {
             .filter_map(|r| r.get(&field).and_then(crate::bson_i64))
             .collect();
         oids.sort_unstable();
-        let order = &crate::catalog_heap::INITDB_NAMESPACE_ORDER[..];
+        let order = &crate::catalog_heap::initdb_namespace_order()[..];
         let mut initdb = order.to_vec();
         initdb.sort_unstable();
         (oids == initdb).then_some(order)
@@ -4438,7 +4440,7 @@ impl PgHandler {
                 .get(&("pg_catalog".to_string(), name.to_string()))?;
             return self.cr_catalog(oid);
         }
-        if nsp == 13679 {
+        if nsp == secantus_pgplan::initdb::information_schema_namespace() {
             let oid = *b
                 .relation_by_name
                 .get(&("information_schema".to_string(), name.to_string()))?;

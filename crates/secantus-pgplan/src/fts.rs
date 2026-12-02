@@ -41,8 +41,11 @@ use bson::Bson;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config(pub i64);
 
-/// `english`'s oid.
-pub const ENGLISH: Config = Config(13636);
+/// `english`'s oid: 13636 on the reference cluster, moved with the host's
+/// collations (RP-1546).
+pub fn english() -> Config {
+    Config(crate::initdb::shifted(13636))
+}
 
 /// The Snowball languages PostgreSQL ships a configuration for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,7 +267,7 @@ pub fn config(name: &str) -> Result<Config> {
 pub fn default_config() -> Config {
     crate::session_setting("default_text_search_config")
         .and_then(|n| config(&n).ok())
-        .unwrap_or(ENGLISH)
+        .unwrap_or_else(english)
 }
 
 thread_local! {
@@ -3356,11 +3359,11 @@ mod tests {
 
     #[test]
     fn renders_like_postgresql() {
-        let q = to_tsquery(ENGLISH, "fox <-> the <-> quick").unwrap();
+        let q = to_tsquery(english(), "fox <-> the <-> quick").unwrap();
         assert_eq!(render_query(&q), "'fox' <2> 'quick'");
-        let q = to_tsquery(ENGLISH, "(fox | quick) & brown").unwrap();
+        let q = to_tsquery(english(), "(fox | quick) & brown").unwrap();
         assert_eq!(render_query(&q), "( 'fox' | 'quick' ) & 'brown'");
-        let v = to_tsvector(ENGLISH, "foo-bar abc123 42 -7 3.14 don't café 2x").unwrap();
+        let v = to_tsvector(english(), "foo-bar abc123 42 -7 3.14 don't café 2x").unwrap();
         assert_eq!(
             render_vector(&v),
             "'-7':6 '2x':11 '3.14':7 '42':5 'abc123':4 'bar':3 'café':10 'foo':2 'foo-bar':1"

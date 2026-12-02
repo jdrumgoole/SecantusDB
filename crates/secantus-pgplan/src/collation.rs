@@ -310,6 +310,17 @@ pub fn resolve(name: &str) -> Result<Resolved> {
         if posix_variant(locale) {
             return Ok(Resolved::Bytes);
         }
+        if !icu4x_collates(locale) {
+            // The host's ICU made it; this server's collator cannot order
+            // by its locale, and a stand-in order would be a wrong answer.
+            return Err(Error::Sqlstate(
+                "0A000",
+                format!(
+                    "collation \"{name}\" is not supported: ICU locale \"{locale}\" cannot \
+                     be collated by this server"
+                ),
+            ));
+        }
         return Ok(Resolved::Icu {
             locale: locale.to_string(),
             deterministic: true,
@@ -336,7 +347,7 @@ static SYSTEM_LIBC: std::sync::RwLock<Vec<SystemCollation>> = std::sync::RwLock:
 
 /// The oid PostgreSQL 15's `initdb` gives `ucs_basic`, the first
 /// `setup_collation` makes; the imports follow it, then the ICU ones.
-pub const UCS_BASIC_OID: i64 = 12340;
+pub use crate::initdb::UCS_BASIC_OID;
 
 /// Install the store's imported libc collations (the server does it once,
 /// when it opens the store).
@@ -445,31 +456,29 @@ fn libc_key(locale: &str, text: &str) -> Result<Vec<u8>> {
     }
 }
 
-/// PostgreSQL 15.19's ICU collations, as `pg_collation` lists them there:
-/// see the file's header for the ones left out.
-const ICU_COLLATIONS: &str = include_str!("pg_icu_collations.tsv");
-
-/// The built-in ICU collations served here, as `(oid, name, ICU locale)`.
-/// A `<tag>-x-icu` name is a collation only when it is one of these, as in
-/// PostgreSQL, where `initdb` creates one per locale its ICU knows.
+/// The built-in ICU collations served here, as `(oid, name, ICU locale)`:
+/// the ones `initdb` made from the ICU of the host the store was created
+/// on, at the oids that follow its libc imports (`crate::initdb`, RP-1546),
+/// or the recorded reference list where that host had no ICU. A
+/// `<tag>-x-icu` name is a collation only when it is one of these, as in
+/// PostgreSQL.
 pub fn icu_collations() -> impl Iterator<Item = (i64, &'static str, &'static str)> {
-    // At the oids the reference cluster gave them. PostgreSQL's own follow
-    // its host's libc imports (12341 + the number imported); every recorded
-    // initdb oid from 12341 up would move with them, which is not modelled
-    // (RP-1546's follow-on). The imports take the reference's 372 slots
-    // before these, then oids above every recorded one.
-    ICU_COLLATIONS
-        .lines()
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .filter_map(|l| {
-            let mut p = l.split('\t');
-            Some((p.next()?.parse().ok()?, p.next()?, p.next()?))
+    crate::initdb::layout()
+        .icu
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            (
+                crate::initdb::icu_oid(i),
+                c.name.as_str(),
+                c.locale.as_str(),
+            )
         })
 }
 
-/// The recorded ICU collations by name: `(locale, collversion)`. Read once:
+/// The built-in ICU collations by name: `(locale, collversion)`. Read once:
 /// `pg_collation`'s rows ask for every built-in's version, and a scan of the
-/// table per name made each read of the catalog quadratic in it (RP-1768).
+/// list per name made each read of the catalog quadratic in it (RP-1768).
 fn icu_by_name(
 ) -> &'static std::collections::HashMap<&'static str, (&'static str, Option<&'static str>)> {
     static BY_NAME: std::sync::OnceLock<
@@ -477,22 +486,16 @@ fn icu_by_name(
     > = std::sync::OnceLock::new();
     BY_NAME.get_or_init(|| {
         let mut by_name = std::collections::HashMap::new();
-        for l in ICU_COLLATIONS.lines() {
-            if l.is_empty() || l.starts_with('#') {
-                continue;
-            }
-            let mut p = l.split('\t');
-            let (Some(_oid), Some(name), Some(locale)) = (p.next(), p.next(), p.next()) else {
-                continue;
-            };
-            // The first line of a name, as the scans this replaces found.
-            by_name.entry(name).or_insert((locale, p.next()));
+        for c in &crate::initdb::layout().icu {
+            by_name
+                .entry(c.name.as_str())
+                .or_insert((c.locale.as_str(), c.version.as_deref()));
         }
         by_name
     })
 }
 
-/// The `collversion` the recorded ICU collation `name` has.
+/// The `collversion` the built-in ICU collation `name` has.
 pub fn icu_collation_version(name: &str) -> Option<&'static str> {
     icu_by_name().get(name).and_then(|(_, v)| *v)
 }
@@ -500,6 +503,23 @@ pub fn icu_collation_version(name: &str) -> Option<&'static str> {
 /// The ICU locale of a built-in ICU collation.
 fn icu_builtin(name: &str) -> Option<&'static str> {
     icu_by_name().get(name).map(|(l, _)| *l)
+}
+
+thread_local! {
+    static COLLATABLE: std::cell::RefCell<std::collections::HashMap<String, bool>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Can this server's collator (ICU4X) order by the built-in ICU
+/// collation's locale? Its list comes from the host's ICU (RP-1546), whose
+/// locales ICU4X need not all know.
+fn icu4x_collates(locale: &str) -> bool {
+    if let Some(ok) = COLLATABLE.with(|c| c.borrow().get(locale).copied()) {
+        return ok;
+    }
+    let ok = build(locale).is_some();
+    COLLATABLE.with(|c| c.borrow_mut().insert(locale.to_string(), ok));
+    ok
 }
 
 /// Is `locale` one ICU can build a collator for? (`CREATE COLLATION`'s

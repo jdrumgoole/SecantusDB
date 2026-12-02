@@ -78,7 +78,7 @@ fn parse(text: &str) -> HashMap<i64, Layout> {
             let f: Vec<i64> = rest.split(' ').filter_map(|v| v.parse().ok()).collect();
             if let [oid, root, _level, ref types @ ..] = f[..] {
                 out.insert(
-                    oid,
+                    secantus_pgplan::initdb::key(oid),
                     Layout {
                         root: root as u32,
                         types: types.to_vec(),
@@ -144,11 +144,26 @@ fn parse(text: &str) -> HashMap<i64, Layout> {
     out
 }
 
-/// A key value from its text output, as the shape compares it.
+/// A key value from its text output, as the shape compares it. An oid
+/// (and a TOAST relation's name, which carries one) was recorded at the
+/// reference cluster's numbering: read at this host's (RP-1546), where an
+/// object the host did not make keeps its place in the order.
 fn value(text: &str, typ: i64) -> Bson {
     if text == "\\N" {
         return Bson::Null;
     }
+    let moved;
+    let text = match typ {
+        26 | 24 | OIDVECTOR => {
+            moved = secantus_pgplan::initdb::remap_ints(text);
+            moved.as_str()
+        }
+        NAME => {
+            moved = secantus_pgplan::initdb::remap_toast_names(text);
+            moved.as_str()
+        }
+        _ => text,
+    };
     let text = text
         .replace("\\t", "\t")
         .replace("\\n", "\n")

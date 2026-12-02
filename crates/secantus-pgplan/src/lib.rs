@@ -22,10 +22,13 @@ mod distinct_query;
 mod dml_pullup;
 mod domain_scope;
 mod from_columns;
+pub mod host_icu;
 mod in_single;
+pub mod initdb;
 mod initplan;
 mod join_alias;
 mod join_removal;
+pub mod libc_import;
 mod pg_regex;
 mod record_image;
 mod regcolor;
@@ -12603,7 +12606,7 @@ fn builtin_function_def(oid: i64) -> Option<&'static str> {
     static DEFS: std::sync::OnceLock<std::collections::HashMap<i64, String>> =
         std::sync::OnceLock::new();
     DEFS.get_or_init(|| {
-        include_str!("pg15_function_defs.tsv")
+        crate::initdb::function_defs()
             .lines()
             .filter_map(|l| {
                 let (o, d) = l.split_once('\t')?;
@@ -12624,7 +12627,7 @@ fn builtin_function_sig(oid: i64) -> Option<(&'static str, &'static str, &'stati
     static SIGS: std::sync::OnceLock<Sigs> = std::sync::OnceLock::new();
     let sigs = SIGS.get_or_init(|| {
         let unescape = system_views::unescape;
-        include_str!("pg15_function_sigs.tsv")
+        crate::initdb::function_sigs()
             .lines()
             .filter_map(|l| {
                 let f: Vec<&str> = l.split('\t').collect();

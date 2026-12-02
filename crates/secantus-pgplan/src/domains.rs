@@ -75,14 +75,17 @@ pub fn user_domain(name: &str) -> Option<Domain> {
 }
 
 /// `information_schema`'s five domains (`information_schema.sql`), with
-/// PostgreSQL 15.19's oids, constraints and defaults.
+/// PostgreSQL 15.19's oids (moved with the host's collations), constraints and defaults.
 pub fn system_domains() -> &'static [Domain] {
     static DOMAINS: std::sync::OnceLock<Vec<Domain>> = std::sync::OnceLock::new();
     DOMAINS.get_or_init(|| {
         let d = |name: &str, oid, base: &str, typmod, checks: &[(&str, &str)], default: Option<&str>| {
             Domain {
                 name: format!("information_schema.{name}"),
-                oid,
+                // Recorded at the reference cluster's oid; `initdb` makes
+                // them after the ICU collations, so here they follow the
+                // host's (RP-1546).
+                oid: crate::initdb::shifted(oid),
                 base: base.to_string(),
                 typmod,
                 not_null: false,

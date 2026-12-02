@@ -7,7 +7,11 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-const VIEWS: &str = include_str!("pg15_system_views.tsv");
+/// `schema.view`, its oid (the reference cluster's, read at this host's:
+/// RP-1546), its definition.
+fn views_text() -> &'static str {
+    crate::initdb_tsv!(include_str!("pg15_system_views.tsv"), [1])
+}
 
 pub(crate) fn unescape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -31,7 +35,7 @@ pub(crate) fn unescape(s: &str) -> String {
 fn views() -> &'static HashMap<String, (i64, String)> {
     static MAP: OnceLock<HashMap<String, (i64, String)>> = OnceLock::new();
     MAP.get_or_init(|| {
-        VIEWS
+        views_text()
             .lines()
             .filter_map(|l| {
                 let mut c = l.splitn(3, '\t');

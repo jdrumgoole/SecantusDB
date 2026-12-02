@@ -1,4 +1,7 @@
 # PostgreSQL 15.19's ICU collations (pg_collation, collprovider 'i'): oid, name, ICU locale, collversion.
+# The reference cluster's (macOS): every recorded initdb oid is numbered after these. A store
+# takes its host ICU's list instead (initdb.rs, host_icu.rs, RP-1546); this one where the host has
+# no ICU library, or the store is numbered as the reference was.
 # All 907, 2026-10-18. as, kok, kok-Deva and mr's conjunct rule (`&ह<क्ष`, `&হ<ক্ষ`), which ICU4X
 # does not apply, is applied on top of its collator by a rewrite before sort-keying
 # (collation.rs, CONJUNCT_TAILORINGS); kok-Latn orders as the root (measured on PostgreSQL 15.19);

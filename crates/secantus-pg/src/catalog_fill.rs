@@ -1883,7 +1883,12 @@ impl PgHandler {
                             "internal" => (false, 0, 0, 2246),
                             "c" => (false, 0, 0, 2247),
                             "sql" => (false, 0, 0, 2248),
-                            "plpgsql" => (true, 14032, 14033, 14034),
+                            "plpgsql" => (
+                                true,
+                                secantus_pgplan::initdb::shifted(14032),
+                                secantus_pgplan::initdb::shifted(14033),
+                                secantus_pgplan::initdb::shifted(14034),
+                            ),
                             _ => (true, 0, 0, 0),
                         };
                         match c {

@@ -12,9 +12,12 @@ use super::*;
 
 /// PostgreSQL 15's own functions whose language is not `internal`, as
 /// `oid -> prolang` (13 `c`, 14 `sql`); every other built-in is internal.
+/// Recorded at the reference cluster's oids; read through
+/// `crate::initdb` (RP-1546).
 const BUILTIN_LANGS: &str = include_str!("pg_proc_lang.tsv");
 
-/// `pg_language`'s validators: internal, c, sql, plpgsql.
+/// `pg_language`'s validators: internal, c, sql, plpgsql (`plpgsql`'s
+/// at the reference cluster's oid: see [`validator_oid`]).
 const VALIDATORS: &[(&str, i64)] = &[
     ("fmgr_internal_validator", 2246),
     ("fmgr_c_validator", 2247),
@@ -22,8 +25,13 @@ const VALIDATORS: &[(&str, i64)] = &[
     ("plpgsql_validator", 14034),
 ];
 
-/// The `plpgsql` language's oid on this server (`pg_language`).
-const PLPGSQL_LANGUAGE: i64 = 14035;
+/// A validator's oid here: `plpgsql`'s is made by `initdb` after the ICU
+/// collations, so it follows the host's (RP-1546).
+fn validator_oid(reference: i64) -> i64 {
+    crate::initdb::shifted(reference)
+}
+
+use crate::initdb::plpgsql_language;
 
 thread_local! {
     /// The user functions' `(oid, prolang)`, installed per statement by the
@@ -59,7 +67,10 @@ fn builtin_language(oid: i64) -> Option<i64> {
             .filter(|l| !l.starts_with('#'))
             .filter_map(|l| {
                 let (o, lang) = l.split_once('\t')?;
-                Some((o.parse().ok()?, lang.trim().parse().ok()?))
+                Some((
+                    crate::initdb::shifted(o.parse().ok()?),
+                    crate::initdb::shifted(lang.trim().parse().ok()?),
+                ))
             })
             .collect()
     });
@@ -74,7 +85,7 @@ fn language_validator(lang: i64) -> i64 {
         12 => 2246,
         13 => 2247,
         14 => 2248,
-        PLPGSQL_LANGUAGE => 14034,
+        l if l == plpgsql_language() => validator_oid(14034),
         _ => 0,
     }
 }
@@ -92,7 +103,7 @@ fn validate(name: &str, function: i64) -> Result<Bson> {
     let mine = VALIDATORS
         .iter()
         .find(|(n, _)| *n == name)
-        .map_or(0, |(_, oid)| *oid);
+        .map_or(0, |(_, oid)| validator_oid(*oid));
     let lang = USER_FUNCTION_LANGS
         .with(|t| t.borrow().get(&function).copied())
         .or_else(|| builtin_language(function))

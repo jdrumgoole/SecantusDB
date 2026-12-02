@@ -18,7 +18,11 @@ const FACTS: &str = include_str!("pg_type_facts.tsv");
 /// is `char`, `point`'s `float8`), a range array's `typtype`, the
 /// collatable arrays' and statistics types' collation, the pseudo-types'
 /// NULLs.
-const IDENTITY: &str = include_str!("pg_type_identity.tsv");
+/// Recorded at the reference cluster's oids and read at this host's
+/// (RP-1546): the oid, `typelem`, `typbasetype` and `typcollation`.
+fn identity_text() -> &'static str {
+    secantus_pgplan::initdb_tsv!(include_str!("pg_type_identity.tsv"), [0, 3, 5, 7])
+}
 
 const IDENTITY_COLUMNS: [&str; 7] = [
     "typtype",
@@ -33,7 +37,7 @@ const IDENTITY_COLUMNS: [&str; 7] = [
 fn identity() -> &'static HashMap<i64, Vec<&'static str>> {
     static F: OnceLock<HashMap<i64, Vec<&'static str>>> = OnceLock::new();
     F.get_or_init(|| {
-        IDENTITY
+        identity_text()
             .lines()
             .filter_map(|l| {
                 let mut it = l.split('\t');

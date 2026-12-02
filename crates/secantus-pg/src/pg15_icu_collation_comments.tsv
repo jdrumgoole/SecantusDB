@@ -12,7 +12,8 @@
 #                the recording lacked.
 # 70 collations have no row: ~15 whose display name is not ASCII, as on
 # PostgreSQL, and the rest locales newer than ICU 74 that the recording also
-# lacked (a dump of the reference by name fills them; RP-1546's follow-on).
+# lacked. Used only where the store's ICU list is the recorded one: a list read from the
+# host's ICU carries ICU's own comments (RP-1546).
 und-x-icu	Unknown language	recorded
 af-x-icu	Afrikaans	recorded
 af-NA-x-icu	Afrikaans (Namibia)	recorded

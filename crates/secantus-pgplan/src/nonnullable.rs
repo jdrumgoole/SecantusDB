@@ -460,19 +460,16 @@ fn builtin_strict(name: &str, nargs: usize) -> bool {
 /// Every built-in function's name and `proisstrict`, an overload a row
 /// (aggregates, which a qual cannot call, left out).
 fn builtin_strictness() -> impl Iterator<Item = (&'static str, bool)> {
-    include_str!("pg15_function_defs.tsv")
-        .lines()
-        .filter_map(|line| {
-            let (_, rest) = line.split_once("FUNCTION pg_catalog.")?;
-            let (name, rest) = rest.split_once('(')?;
-            // ` LANGUAGE internal\n IMMUTABLE PARALLEL SAFE STRICT\nAS ...`,
-            // the attributes' line absent when every one is the default.
-            let (_, rest) = rest.split_once("\\n LANGUAGE ")?;
-            let attributes = rest.split("\\n").nth(1)?;
-            let strict =
-                attributes.starts_with(' ') && attributes.split(' ').any(|a| a == "STRICT");
-            Some((name.trim_matches('"'), strict))
-        })
+    crate::initdb::function_defs().lines().filter_map(|line| {
+        let (_, rest) = line.split_once("FUNCTION pg_catalog.")?;
+        let (name, rest) = rest.split_once('(')?;
+        // ` LANGUAGE internal\n IMMUTABLE PARALLEL SAFE STRICT\nAS ...`,
+        // the attributes' line absent when every one is the default.
+        let (_, rest) = rest.split_once("\\n LANGUAGE ")?;
+        let attributes = rest.split("\\n").nth(1)?;
+        let strict = attributes.starts_with(' ') && attributes.split(' ').any(|a| a == "STRICT");
+        Some((name.trim_matches('"'), strict))
+    })
 }
 
 #[cfg(test)]

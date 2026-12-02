@@ -3296,11 +3296,11 @@ impl plpgsql_fn::Host for PlHost<'_> {
 }
 
 /// The oid of the `i`th extension `extensions()` lists: `plpgsql`'s is
-/// 14031, as `initdb` leaves it in PostgreSQL 15.19; the others follow the
-/// built-in band.
+/// `initdb`'s (14031 on the reference cluster, moved with the host's
+/// collations: RP-1546); the others follow the built-in band.
 pub(crate) fn extension_oid(i: usize) -> i64 {
     if i == 0 {
-        14_031
+        secantus_pgplan::initdb::shifted(14_031)
     } else {
         13_826 + i as i64
     }
@@ -7171,7 +7171,7 @@ impl PgHandler {
                     let oid = self.function_oid(d.get_str("_id").unwrap_or_default());
                     let lang = match d.get_str("language").unwrap_or_default() {
                         "sql" => 14i64,
-                        "plpgsql" => 14035,
+                        "plpgsql" => secantus_pgplan::initdb::plpgsql_language(),
                         "c" => 13,
                         _ => 12,
                     };
@@ -16365,7 +16365,10 @@ impl PgHandler {
         let mut out: Vec<(String, i64)> = vec![
             ("public".into(), Self::PUBLIC_NAMESPACE_OID),
             ("pg_catalog".into(), 11),
-            ("information_schema".into(), 13679),
+            (
+                "information_schema".into(),
+                secantus_pgplan::initdb::information_schema_namespace(),
+            ),
             ("pg_toast".into(), 99),
         ];
         // The session's temp namespace exists once made (RP-883), or while
@@ -28864,7 +28867,7 @@ impl PgHandler {
                     (12i64, "internal", false),
                     (13, "c", false),
                     (14, "sql", true),
-                    (14035, "plpgsql", true),
+                    (secantus_pgplan::initdb::plpgsql_language(), "plpgsql", true),
                 ]
                 .iter()
                 .map(|(oid, name, trusted)| {
@@ -28920,7 +28923,7 @@ impl PgHandler {
                         let all_names = strings("all_params");
                         let lang = match d.get_str("language").unwrap_or_default() {
                             "sql" => 14i64,
-                            "plpgsql" => 14035,
+                            "plpgsql" => secantus_pgplan::initdb::plpgsql_language(),
                             "c" => 13,
                             _ => 12,
                         };
@@ -67319,8 +67322,9 @@ fn system_catalog_kind(h: &PgHandler, name: &str) -> Option<(String, i64)> {
         .run_sql_rows(
             &format!(
                 "select relkind::text, oid::int8 from pg_catalog.pg_class where relname = {} \
-                 and relnamespace in (11, 13679) and oid < 16384",
-                secantus_pgplan::scalar::quote_literal(name)
+                 and relnamespace in (11, {}) and oid < 16384",
+                secantus_pgplan::scalar::quote_literal(name),
+                secantus_pgplan::initdb::information_schema_namespace()
             ),
             &[],
         )

@@ -230,7 +230,11 @@ pub const SIMPLE: i64 = 3727;
 pub const SYNONYM: i64 = 3730;
 pub const ISPELL: i64 = 3733;
 pub const THESAURUS: i64 = 3742;
-pub const SNOWBALL: i64 = 13622;
+/// `snowball`'s, which `initdb` makes after the ICU collations: its oid
+/// follows the host's (RP-1546), 13622 on the reference cluster.
+pub fn snowball() -> i64 {
+    crate::initdb::shifted(13622)
+}
 
 /// A template's oid by (possibly `pg_catalog`-qualified) name.
 pub fn template_oid(name: &[String]) -> Option<i64> {
@@ -244,7 +248,7 @@ pub fn template_oid(name: &[String]) -> Option<i64> {
         "synonym" => SYNONYM,
         "ispell" => ISPELL,
         "thesaurus" => THESAURUS,
-        "snowball" => SNOWBALL,
+        "snowball" => snowball(),
         _ => return None,
     })
 }
@@ -256,7 +260,7 @@ pub fn template_name(oid: i64) -> Option<&'static str> {
         SYNONYM => "synonym",
         ISPELL => "ispell",
         THESAURUS => "thesaurus",
-        SNOWBALL => "snowball",
+        o if o == snowball() => "snowball",
         _ => return None,
     })
 }
@@ -454,7 +458,7 @@ pub fn init(template: i64, options: &[(String, String)]) -> Result<Lexer> {
             };
             Ok(Lexer::Simple { stop, accept })
         }
-        SNOWBALL => {
+        t if t == snowball() => {
             let mut stop = None;
             let mut language: Option<String> = None;
             for (k, v) in options {

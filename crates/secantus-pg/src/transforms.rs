@@ -22,7 +22,7 @@ pub(crate) fn language_oid(name: &str) -> Option<i64> {
         "internal" => 12,
         "c" => 13,
         "sql" => 14,
-        "plpgsql" => 14035,
+        "plpgsql" => secantus_pgplan::initdb::plpgsql_language(),
         _ => return None,
     })
 }
@@ -32,7 +32,7 @@ fn language_name(oid: i64) -> &'static str {
         12 => "internal",
         13 => "c",
         14 => "sql",
-        14035 => "plpgsql",
+        o if o == secantus_pgplan::initdb::plpgsql_language() => "plpgsql",
         _ => "",
     }
 }

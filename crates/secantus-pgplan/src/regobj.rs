@@ -96,7 +96,11 @@ pub fn set_procs(v: Vec<(String, i64, String)>) {
 /// from `pg_proc where oid < 16384`): what a `regproc` of a built-in name
 /// resolves to, and how one renders. pgjdbc's type cache compares
 /// `typinput = 'pg_catalog.array_in'::regproc`.
-const BUILTIN_PROCS: &str = include_str!("pg_proc_oids.tsv");
+/// Recorded at the reference cluster's oids, read here at this host's
+/// (RP-1546).
+fn builtin_procs_text() -> &'static str {
+    crate::initdb_tsv!(include_str!("pg_proc_oids.tsv"), [0])
+}
 
 /// `(oid -> name, name -> oids)` over the built-in functions.
 type BuiltinProcs = (
@@ -110,7 +114,7 @@ fn builtin_procs() -> &'static BuiltinProcs {
         let mut by_oid = std::collections::HashMap::new();
         let mut by_name: std::collections::HashMap<&'static str, Vec<i64>> =
             std::collections::HashMap::new();
-        for line in BUILTIN_PROCS.lines() {
+        for line in builtin_procs_text().lines() {
             let Some((oid, name)) = line.split_once('\t') else {
                 continue;
             };
@@ -133,7 +137,9 @@ pub(crate) fn is_builtin_proc(oid: i64) -> bool {
 /// PostgreSQL 15.19 (`oid::regprocedure::text`): the name quoted where it
 /// is a keyword there (`"char"(integer)`) and qualified outside
 /// `pg_catalog` (`information_schema._pg_expandarray(anyarray)`).
-const BUILTIN_REGPROCEDURES: &str = include_str!("pg_regprocedure.tsv");
+fn builtin_regprocedures_text() -> &'static str {
+    crate::initdb_tsv!(include_str!("pg_regprocedure.tsv"), [0])
+}
 
 /// `oid -> (printed form, bare name, argument types as printed)`.
 type BuiltinRegprocedures =
@@ -142,7 +148,7 @@ type BuiltinRegprocedures =
 fn builtin_regprocedures() -> &'static BuiltinRegprocedures {
     static T: std::sync::OnceLock<BuiltinRegprocedures> = std::sync::OnceLock::new();
     T.get_or_init(|| {
-        BUILTIN_REGPROCEDURES
+        builtin_regprocedures_text()
             .lines()
             .filter_map(|l| {
                 let (oid, text) = l.split_once('\t')?;

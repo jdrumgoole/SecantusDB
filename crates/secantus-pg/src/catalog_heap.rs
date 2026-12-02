@@ -38,7 +38,18 @@ use crate::heap_page::{Heap, Lp, Page, Tuple};
 /// `information_schema` (`(0,7)`). Measured on PostgreSQL 15.19 and 15.20:
 /// `select ctid, oid from pg_namespace`. A sequential scan returns them in
 /// this order.
-pub(crate) const INITDB_NAMESPACE_ORDER: [i64; 4] = [99, 11, 2200, 13679];
+/// `information_schema`'s oid is the host's (RP-1546).
+pub(crate) fn initdb_namespace_order() -> &'static [i64; 4] {
+    static ORDER: OnceLock<[i64; 4]> = OnceLock::new();
+    ORDER.get_or_init(|| {
+        [
+            99,
+            11,
+            2200,
+            secantus_pgplan::initdb::information_schema_namespace(),
+        ]
+    })
+}
 
 /// `NodesPerPage`: an FSM page's node array.
 const FSM_NODES_PER_PAGE: usize = 8192 - 24 - 4;
@@ -270,7 +281,7 @@ mod tests {
     fn pg_namespaces_order_is_one_oid_a_live_tuple() {
         assert_eq!(
             initdb_heaps()[&2615].tids.len(),
-            INITDB_NAMESPACE_ORDER.len()
+            initdb_namespace_order().len()
         );
     }
 

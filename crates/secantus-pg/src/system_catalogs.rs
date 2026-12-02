@@ -14,7 +14,46 @@
 use super::*;
 use std::collections::HashMap;
 
-const ROWS: &str = include_str!("pg15_catalog_rows.txt");
+/// `pg15_catalog_rows.txt`, recorded at the reference cluster's oids, with
+/// each oid-valued column (an `oid`, a `reg*` or an `oidvector` / `oid[]`,
+/// by the relation's own column types) read at this host's (RP-1546).
+fn rows_text() -> &'static str {
+    static S: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    S.get_or_init(|| {
+        let text = include_str!("pg15_catalog_rows.txt");
+        if secantus_pgplan::initdb::is_reference() {
+            return text.to_string();
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut oid_columns: Vec<usize> = Vec::new();
+        for line in text.split_inclusive('\n') {
+            if let Some(rel) = line.strip_prefix("\\relation ") {
+                let rel = rel.trim_end();
+                let name = rel.strip_prefix("pg_catalog.").unwrap_or(rel);
+                oid_columns = catalog_meta::system_relation_columns(name)
+                    .unwrap_or_default()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, ty, _))| is_oid_valued(*ty))
+                    .map(|(i, _)| i)
+                    .collect();
+                out.push_str(line);
+                continue;
+            }
+            out.push_str(&secantus_pgplan::initdb::remap_tsv(line, &oid_columns));
+        }
+        out
+    })
+}
+
+/// A column type whose dumped values are oids: `oid`, the `reg*` types
+/// (dumped as their oids), `oidvector` and `oid[]`.
+fn is_oid_valued(ty: i64) -> bool {
+    matches!(
+        ty,
+        26 | 24 | 2202 | 2203 | 2204 | 2205 | 2206 | 4089 | 4096 | 3734 | 3769 | 4191 | 30 | 1028
+    )
+}
 
 /// The built-in rows, by relation.
 const STATIC: &[&str] = &[
@@ -307,13 +346,14 @@ pub(crate) fn dumped(name: &str) -> &'static str {
         format!("pg_catalog.{name}")
     };
     let header = format!("\\relation {key}\n");
-    let Some(start) = ROWS.find(&header).map(|i| i + header.len()) else {
+    let rows = rows_text();
+    let Some(start) = rows.find(&header).map(|i| i + header.len()) else {
         return "";
     };
-    let end = ROWS[start..]
+    let end = rows[start..]
         .find("\\relation ")
-        .map_or(ROWS.len(), |i| start + i);
-    &ROWS[start..end]
+        .map_or(rows.len(), |i| start + i);
+    &rows[start..end]
 }
 
 /// Each built-in routine's description as `initdb` wrote it to
@@ -344,15 +384,16 @@ pub(crate) fn initdb_proc_descriptions() -> &'static [(i64, String)] {
 pub(crate) fn initdb_other_descriptions() -> &'static [(i64, i64, String)] {
     static ROWS: std::sync::OnceLock<Vec<(i64, i64, String)>> = std::sync::OnceLock::new();
     ROWS.get_or_init(|| {
-        let mut rows: Vec<(i64, i64, String)> = include_str!("pg15_other_descriptions.tsv")
-            .lines()
-            .filter_map(|l| {
-                let mut f = l.splitn(3, '\t');
-                let classoid = f.next()?.parse().ok()?;
-                let oid = f.next()?.parse().ok()?;
-                Some((classoid, oid, f.next()?.to_string()))
-            })
-            .collect();
+        let mut rows: Vec<(i64, i64, String)> =
+            secantus_pgplan::initdb_tsv!(include_str!("pg15_other_descriptions.tsv"), [1])
+                .lines()
+                .filter_map(|l| {
+                    let mut f = l.splitn(3, '\t');
+                    let classoid = f.next()?.parse().ok()?;
+                    let oid = f.next()?.parse().ok()?;
+                    Some((classoid, oid, f.next()?.to_string()))
+                })
+                .collect();
         rows.extend(icu_collation_descriptions());
         rows
     })
@@ -372,6 +413,15 @@ pub(crate) fn icu_collation_comment_count() -> usize {
 }
 
 fn icu_collation_descriptions() -> Vec<(i64, i64, String)> {
+    let layout = secantus_pgplan::initdb::layout();
+    if layout.icu_from_host {
+        // `get_icu_locale_comment`'s, read from the host's ICU with the
+        // list when the store was created.
+        return secantus_pgplan::collation::icu_collations()
+            .zip(&layout.icu)
+            .filter_map(|((oid, _, _), c)| Some((3456, oid, c.comment.clone()?)))
+            .collect();
+    }
     let by_name: HashMap<&str, i64> = secantus_pgplan::collation::icu_collations()
         .map(|(oid, name, _)| (name, oid))
         .collect();

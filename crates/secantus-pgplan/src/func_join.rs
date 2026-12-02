@@ -170,7 +170,7 @@ fn facts(name: &str) -> Option<Facts> {
     static TABLE: std::sync::OnceLock<Table> = std::sync::OnceLock::new();
     let table = TABLE.get_or_init(|| {
         let mut out = Table::new();
-        for line in include_str!("pg15_function_defs.tsv").lines() {
+        for line in crate::initdb::function_defs().lines() {
             let Some((name, rest)) = line
                 .split_once("FUNCTION pg_catalog.")
                 .and_then(|(_, r)| r.split_once('('))
