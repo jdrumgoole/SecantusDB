@@ -37,8 +37,8 @@ from typing import Any
 import psycopg
 import pytest
 
-from tests.backlog.test_rp_batch26 import _dsn
 from tests.backlog.conftest import PG15_DSN
+from tests.backlog.test_rp_batch26 import _dsn
 
 SETUP = [
     "drop view if exists rpc_v",
@@ -4404,7 +4404,10 @@ def test_each_icu_collation_carries_its_own_comment(pg: Any, pg15: Any) -> None:
         " group by 1 order by 1"
     )
     assert _fresh_rows(pg, sql) == _fresh_rows(pg15, sql)
-    sql = "select obj_description('arabic_stem'::regdictionary), obj_description('english'::regconfig)"
+    sql = (
+        "select obj_description('arabic_stem'::regdictionary),"
+        " obj_description('english'::regconfig)"
+    )
     assert _fresh_rows(pg, sql) == _fresh_rows(pg15, sql)
 
 
@@ -4415,7 +4418,9 @@ def test_the_icu_collations_follow_the_hosts_libc_imports(pg: Any, pg15: Any) ->
     count (PostgreSQL 15.20, Ubuntu 24.04: `und-x-icu` 12344). This server
     keeps the reference cluster's oids from 12713 up, so this passes only
     on a host with that cluster's 372 locales (the macOS reference)."""
-    sql = "select 'und-x-icu'::regcollation::oid::int8, 'information_schema'::regnamespace::oid::int8"
+    sql = (
+        "select 'und-x-icu'::regcollation::oid::int8, 'information_schema'::regnamespace::oid::int8"
+    )
     assert _fresh_rows(pg, sql) == _fresh_rows(pg15, sql)
 
 
