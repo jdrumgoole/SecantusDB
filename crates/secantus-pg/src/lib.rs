@@ -31233,7 +31233,11 @@ type DescribeKey = (String, usize, Vec<Option<String>>, bool, bool);
 type PlanKey = (String, Vec<Option<String>>, Vec<u8>);
 /// `(catalog version, settings generation, role, the template -- its
 /// stand-in values and plan -- or None when the statement is not templated)`.
-type PlanEntry = (u64, u64, String, Option<Arc<(Vec<Bson>, Statement)>>);
+/// A learned template: its stand-ins, the plan made with them, and the
+/// check each execution's value must pass where the plan stores it as it
+/// is (`plan_cache::store_check`), by parameter.
+type PlanTemplate = (Vec<Bson>, Statement, Vec<(usize, plan_cache::StoreCheck)>);
+type PlanEntry = (u64, u64, String, Option<Arc<PlanTemplate>>);
 /// `(catalog version, settings generation, role, fields)`.
 type DescribeEntry = (u64, u64, String, Option<Vec<FieldInfo>>);
 
@@ -62454,11 +62458,11 @@ impl PgHandler {
     fn substitute_template(
         &self,
         role: &str,
-        template: &(Vec<Bson>, Statement),
+        template: &PlanTemplate,
         params: &[Bson],
     ) -> Option<Statement> {
-        let (stand_ins, plan) = template;
-        if !plan_cache::fits(params, stand_ins) {
+        let (stand_ins, plan, checks) = template;
+        if !plan_cache::fits(params, stand_ins) || !plan_cache::passes_checks(params, checks) {
             return None;
         }
         if *role != self.current_role_name() {
@@ -62498,8 +62502,11 @@ impl PgHandler {
         if *v != version || *g != generation || *role != self.current_role_name() {
             return None;
         }
-        let (stand_ins, plan) = &**template.as_ref()?;
+        let (stand_ins, plan, checks) = &**template.as_ref()?;
         let values = plan_cache::as_kinds_of(&family.values, stand_ins)?;
+        if !plan_cache::passes_checks(&values, checks) {
+            return None;
+        }
         plan_cache::substitute(plan, stand_ins, &values)
     }
 
@@ -62617,21 +62624,18 @@ impl PgHandler {
                 return None;
             }
             // A stand-in the plan STORES must be bound for a column that
-            // takes any value of its kind as it is.
-            let storable = plan_cache::stored_stand_ins(&plan_a, &a).into_iter().all(
-                |(table, field, value)| {
-                    self.lookup_inner(table).is_some_and(|def| {
-                        def.columns
-                            .iter()
-                            .find(|c| c.field() == field)
-                            .is_some_and(|c| plan_cache::stores_verbatim(value, c))
-                    })
-                },
-            );
-            if !storable {
-                return None;
+            // takes a value of its kind as it is, under a check each
+            // execution makes of its own value.
+            let mut checks = Vec::new();
+            for (table, field, value) in plan_cache::stored_stand_ins(&plan_a, &a) {
+                let def = self.lookup_inner(table)?;
+                let column = def.columns.iter().find(|c| c.field() == field)?;
+                match plan_cache::store_check(value, column)? {
+                    plan_cache::StoreCheck::None => {}
+                    check => checks.push((plan_cache::stand_in_index(&a, value)?, check)),
+                }
             }
-            plan_cache::is_template(&plan_a, &plan_b, &a, &b).then(|| Arc::new((a, plan_a)))
+            plan_cache::is_template(&plan_a, &plan_b, &a, &b).then(|| Arc::new((a, plan_a, checks)))
         })();
         let mut cache = self.plan_cache.lock().unwrap_or_else(|e| e.into_inner());
         *self.plan_last.lock().unwrap_or_else(|e| e.into_inner()) = None;

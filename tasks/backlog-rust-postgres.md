@@ -257,10 +257,13 @@ one beside it.
 
       **What is left on the prepared write path, in order of what the
       profile offers:**
-      - a stored value into any other column type (`varchar(n)`, `smallint`,
-        `numeric`, `timestamptz`, `bool`...) is still planned per Execute,
-        because the planner checks or converts it. Templating those means
-        running the column's check at substitution time;
+      - a stored value into a column the planner converts (`numeric`,
+        `timestamptz`, `bool`, `char(n)`, a domain...) is still planned per
+        Execute. Since 2026-12-02 a `varchar(n)` (a string of at most n
+        characters), an unbounded `varchar` and a `smallint` (an int32 in
+        range) are templated, each execution running that check on its
+        own value (`plan_cache::StoreCheck`); a conversion that changes the
+        value would need the planner's conversion run at substitution;
       - a parameter of a kind with no stand-in (bool, date, numeric, bytes,
         NULL) is never templated at all;
       - once any table in the database has row-level security, nothing is
@@ -283,6 +286,22 @@ one beside it.
         every time;
       - the plan cache is per connection and holds 256 entries, cleared
         whole when full.
+      **Measured on Linux x86_64, 2026-12-02** (Ubuntu 24.04 on WSL2, 16
+      cores, load under 2; release builds without PGO; PostgreSQL 15.20 on
+      a throwaway private cluster; local A/B numbers, never for the site):
+      - `bench/pg_statement_cost.py`, microseconds a statement, ours /
+        PostgreSQL: `ping` 47.4 / 46.4, `select_const` 81.1 / 63.3,
+        `select_row` 131.1 / 68.6, `select_row_var` 167.4 / 90.1,
+        `select_row_p` 132.5 / 70.7, `update_row_p` 1,719 / 1,516 (a
+        synced commit each). What each step adds: parse and plan of
+        `select 1` +33.7 / +16.9, the catalog and storage read of one row
+        +50.0 / +5.3, a new literal each time +36.3 / +21.5. So on Linux the
+        gap is the one-row read (ten times PostgreSQL's), more than parse;
+      - a prepared INSERT into `(int, varchar(40), smallint, text)` and a
+        prepared `UPDATE ... SET name = $1 WHERE k = $2`, inside one block,
+        5,000 each: before the `StoreCheck` change (`8db35e7a8`) 160 / 325
+        us, after it 133 / 264 us (four alternated rounds each, no
+        overlap), PostgreSQL 80 / 87 us.
       Backlog-ID: RP-007
       Verify: none -- Linux throughput/CPU-per-statement benchmark campaign
 
