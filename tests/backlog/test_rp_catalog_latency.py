@@ -573,16 +573,20 @@ def test_a_create_table_in_a_block_costs_the_same_at_400_tables(
     the block's first DDL rebuilds the catalog the planner sees from all
     of the schema. Same block on both servers, taken in alternation,
     each position the fastest of its rounds: the last four of sixteen
-    on the grown server within a tenth again of the empty one's, plus
-    2 ms.
+    on the grown server within a twentieth again of the empty one's,
+    plus 0.5 ms -- a bound PostgreSQL's own 3.0 / 3.2 ms meets.
 
     Partly fixed (PR #3462): a block's reads of what it did not write
     come from the shared caches, and its own through its transaction,
     as PostgreSQL's relation cache serves a relation the transaction has
     not invalidated. A debug build on WSL2 then measured 32.8 ms with no
     other table and 35.8 ms with 400 (passing), but Linux CI's
-    backlog-long lane still measured 10.1 ms against 13.6 ms (failing).
-    The item stays open on that CI answer."""
+    backlog-long lane still measured 10.1 ms against 13.6 ms. The old
+    bound (a tenth again plus 2 ms, 13.1 ms there) then sat at the
+    measurement and decided by chance: main's backlog lane passed it
+    (run 46916864555) where backlog-long failed it. The tighter bound
+    (11.1 ms there) is what PostgreSQL meets, and what the open item
+    misses by 2.5 ms."""
     small, large = pg_pair
     _grow(large, "rp_bg", GROWTH_TABLES)
     rounds: dict[int, list[list[float]]] = {0: [], 1: []}
@@ -594,7 +598,7 @@ def test_a_create_table_in_a_block_costs_the_same_at_400_tables(
         for side, blocks in rounds.items()
     }
     late = {side: statistics.median(c[-BLOCK_SAMPLE:]) for side, c in best.items()}
-    assert late[1] < 1.1 * late[0] + 0.002, (
+    assert late[1] < 1.05 * late[0] + 0.0005, (
         f"the last {BLOCK_SAMPLE} of {BLOCK_STATEMENTS} CREATE TABLEs in a block: "
         f"{late[0] * 1000:.1f} ms each with no other table, "
         f"{late[1] * 1000:.1f} ms with {GROWTH_TABLES}"
