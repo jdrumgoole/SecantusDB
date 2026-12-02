@@ -3659,7 +3659,7 @@ pub(crate) fn attach_setop_quals(
     }
 }
 
-fn quals_on_scan(
+pub(crate) fn quals_on_scan(
     scan: &mut PlanNode,
     quals: &[(String, Option<String>)],
     index_columns: &dyn Fn(&str) -> Vec<String>,

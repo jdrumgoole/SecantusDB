@@ -6106,6 +6106,9 @@ fn qual_column(p: &Node) -> Option<String> {
         _ => false,
     };
     match p.node.as_ref() {
+        // A B-tree searches for NULLs (`amsearchnulls`): `col IS [NOT]
+        // NULL` is an index qual (`match_clause_to_indexcol`, RP-1494).
+        Some(N::NullTest(t)) => column(t.arg.as_deref()),
         Some(N::AExpr(e))
             if e.kind == AExprKind::AexprBetween as i32 && constants(e.rexpr.as_deref()) =>
         {
@@ -8086,6 +8089,34 @@ mod array_quals {
             };
             let got = explain_conjuncts(s.where_clause.as_deref().unwrap(), &def).unwrap();
             assert_eq!(got, vec![(want.to_string(), None)], "{sql}");
+        }
+    }
+}
+#[cfg(test)]
+mod null_test_quals {
+    use super::*;
+    use secantus_pgcatalog::Column;
+
+    /// `col IS [NOT] NULL` names its column, which an index scan takes as
+    /// an Index Cond (`amsearchnulls`, RP-1786).
+    #[test]
+    fn a_null_test_names_its_column() {
+        let def = TableDef::new("k", vec![Column::new("a", "int4", false)]);
+        for (sql, want) in [
+            ("a is not null", "(a IS NOT NULL)"),
+            ("a is null", "(a IS NULL)"),
+        ] {
+            let p = pg_query::parse(&format!("select * from k where {sql}")).unwrap();
+            let Some(N::SelectStmt(s)) = p.protobuf.stmts[0].stmt.as_ref().unwrap().node.as_ref()
+            else {
+                panic!()
+            };
+            let got = explain_conjuncts(s.where_clause.as_deref().unwrap(), &def).unwrap();
+            assert_eq!(
+                got,
+                vec![(want.to_string(), Some("a".to_string()))],
+                "{sql}"
+            );
         }
     }
 }

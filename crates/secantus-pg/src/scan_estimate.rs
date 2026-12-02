@@ -15,6 +15,8 @@ use super::*;
 use secantus_pgplan::{colstats, costsize, hashagg};
 
 mod cte_scan_cost;
+mod minmax_agg;
+pub(crate) use minmax_agg::MinMaxPlan;
 
 /// A plan node's `(startup cost, total cost, rows, width)`.
 pub(crate) type Estimate = (f64, f64, f64, i64);
