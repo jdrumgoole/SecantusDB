@@ -1269,6 +1269,8 @@ fn canonical_type(raw: &str) -> String {
     let mut folded = String::with_capacity(t.len());
     let mut chars = t.chars().peekable();
     let mut quoted = false;
+    // Where the first dot outside quotes is: the end of a schema name.
+    let mut schema_end = None;
     while let Some(c) = chars.next() {
         match c {
             '"' if quoted && chars.peek() == Some(&'"') => {
@@ -1277,7 +1279,21 @@ fn canonical_type(raw: &str) -> String {
             }
             '"' => quoted = !quoted,
             c if quoted => folded.push(c),
-            c => folded.push(c.to_ascii_lowercase()),
+            c => {
+                if c == '.' && schema_end.is_none() {
+                    schema_end = Some(folded.len());
+                }
+                folded.push(c.to_ascii_lowercase());
+            }
+        }
+    }
+    // `public`'s catalog key is the bare name: written qualified, a name
+    // with a dot in it (`public."do.t"`) would read as three parts, a
+    // schema `do`'s (RP-1473).
+    if let Some(end) = schema_end {
+        let rest = &folded[end + 1..];
+        if folded[..end].trim() == "public" && rest.contains('.') {
+            folded = rest.to_string();
         }
     }
     let t = folded.trim().to_string();
@@ -1336,6 +1352,24 @@ fn is_user_type_key(key: &str) -> bool {
         return false;
     }
     base != base.to_ascii_lowercase() || secantus_pgplan::pgtypes::oid_of_name(base).is_none()
+}
+
+/// A user type's catalog key (no `[]`) as the qualified type name SQL
+/// writes, each part quoted: `"S1"."T"`, and `public."do.t"` for
+/// `public`'s `do.t`. A key is `schema.name`, or bare in `public`, so a dot
+/// in a `public` type's own name reads as a schema's unless the prefix is
+/// checked against the schemas there are ([`split_key`]; RP-1473).
+///
+/// [`split_key`]: secantus_pgplan::schemas::split_key
+pub(crate) fn user_type_sql(key: &str) -> String {
+    let (schema, name) = match key.split_once('.') {
+        // A user type named like one of `pg_catalog`'s is keyed
+        // `public.tid`, its schema written out (`canonical_type_ref`).
+        Some(("public", name)) => ("public".to_string(), name.to_string()),
+        _ => secantus_pgplan::schemas::split_key(key),
+    };
+    let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    format!("{}.{}", q(&schema), q(&name))
 }
 
 /// The catalog's type key `key` as the CREATE text the interpreter parses
@@ -4553,26 +4587,24 @@ fn sql_type(ty: &str) -> String {
     {
         return ty.to_string();
     }
-    // A user type's name may hold what would end a name here, a space or
-    // a bracket; a type's own spelling (`interval day`, `varchar(3)`) is
-    // no user type's key (RP-1233).
-    let user =
-        is_user_type_key(element) && secantus_pgplan::user_casts::type_oid(element).is_some();
-    let end = if user {
-        element.len()
-    } else {
-        ty.find(['(', '[']).unwrap_or(ty.len())
-    };
-    let (name, rest) = ty.split_at(end);
-    let name = if user { name } else { name.trim_end() };
-    if !user && (name.contains(' ') || name.split('.').all(plain)) {
+    // A user type's key, written whole: its name may hold what would end a
+    // name here, a space or a bracket, or be a reserved word (`order`); a
+    // type's own spelling (`interval day`, `varchar(3)`) is no user type's
+    // key (RP-1233). Qualified by its own schema: a dot in the name is not
+    // a schema's (RP-1473), and a bare name would be looked up through the
+    // search path, where another schema's type of the name can come first.
+    if is_user_type_key(element) && secantus_pgplan::user_casts::type_oid(element).is_some() {
+        return format!("{}{}", user_type_sql(element), &ty[element.len()..]);
+    }
+    let (name, rest) = ty.split_at(ty.find(['(', '[']).unwrap_or(ty.len()));
+    let name = name.trim_end();
+    if name.contains(' ') || name.split('.').all(plain) {
         return ty.to_string();
     }
     let quoted: Vec<String> = name
         .split('.')
         .map(|w| {
-            // A user type's may be a reserved word (`order`).
-            if plain(w) && !user {
+            if plain(w) {
                 w.to_string()
             } else {
                 format!("\"{}\"", w.replace('"', "\"\""))
@@ -4627,11 +4659,15 @@ mod rp1090_label {
     /// keeps its display name (RP-1090).
     #[test]
     fn a_parameter_type_off_the_path_is_qualified() {
+        // The schema is one there is: a key's prefix is read as its schema
+        // only then (`schemas::split_key`, RP-1473).
+        secantus_pgplan::schemas::set_user_schemas(vec!["s1100".into()]);
         secantus_pgplan::set_user_types(vec![("s1100.ty".into(), 900_001, vec!["a".into()])]);
         let sql = "create function s1100.f(x s1100.ty, y int[], z s1100.ty[]) returns int \
                    language plpgsql as $$ begin return 1; end $$";
         let label = function_label(sql);
         secantus_pgplan::set_user_types(Vec::new());
+        secantus_pgplan::schemas::set_user_schemas(Vec::new());
         assert_eq!(label, "s1100.f(s1100.ty,integer[],s1100.ty[])");
     }
 }
@@ -4686,6 +4722,25 @@ mod rp573_declarations {
         }
         assert_eq!(declared_key("S1.T"), "S1.T");
         assert_eq!(declared_key("integer"), "int4");
+    }
+
+    /// A dot in a user type's own name is not a schema's: the key reads as
+    /// `schema.name` only when its prefix is a schema there is, and a
+    /// `public` name written qualified keys bare (RP-1473).
+    #[test]
+    fn a_dot_in_a_type_name_is_the_names() {
+        secantus_pgplan::schemas::set_user_schemas(vec!["s1473".into()]);
+        assert_eq!(user_type_sql("do.t"), "\"public\".\"do.t\"");
+        assert_eq!(user_type_sql("s1473.a.b"), "\"s1473\".\"a.b\"");
+        assert_eq!(user_type_sql("public.tid"), "\"public\".\"tid\"");
+        assert_eq!(user_type_sql("mood"), "\"public\".\"mood\"");
+        secantus_pgplan::schemas::set_user_schemas(Vec::new());
+        assert_eq!(canonical_type("public.\"do.t\""), "do.t");
+        assert_eq!(canonical_type("public.\"do.t\"[]"), "do.t[]");
+        assert_eq!(canonical_type("Public.\"do.T\""), "do.T");
+        assert_eq!(canonical_type("\"public.do.t\""), "public.do.t");
+        assert_eq!(canonical_type("low.\"do.t\""), "low.do.t");
+        assert_eq!(canonical_type("public.mood"), "public.mood");
     }
 
     #[test]
