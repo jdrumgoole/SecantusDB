@@ -426,6 +426,9 @@ one beside it.
   debug build of `0fc38048a`):** the `predicate-gin` case 40 times,
   alone and then beside the other Phase 1 loops (load 7 to 13), each
   run also taking RP-1652's `inet-analyze` case; none raised 40001.
+  CI's own runner did not reproduce it either (run 46826059603 on `linux-pg-
+  diag`, 2026-12-02): `[predicate-gin]`, `[inet-analyze]` and the `[bit]`
+  GIN test 40 of 40 each.
   Verify: none -- intermittent, not reproduced; RP-254's isolation test is the check
   Backlog-ID: RP-848
 - [ ] **A `CREATE TABLE` inside a transaction block costs more the more
@@ -526,6 +529,9 @@ one beside it.
   debug build of `8db35e7a8`, `SECANTUS_PG_CANCEL_TRACE=1`):** both
   tests 60 times at load 7 to 13 (the other Phase 1 loops beside them),
   none late.
+  CI's own runner did not reproduce it either (run 46826059603 on `linux-pg-
+  diag`, 2026-12-02): both tests 40 of 40 each, with
+  `SECANTUS_PG_CANCEL_TRACE` set.
   Backlog-ID: RP-571
   Verify: none -- intermittent, Linux CI only, not reproduced on macOS; RP-002's two regression tests are the check, and print the cancel trace on a miss
 - [ ] **RUST pgserver: the planner's choices that decide row order are only
@@ -1308,6 +1314,9 @@ one beside it.
       query on the same connection: every one found its table. The test
       itself passed 3 of 3 alone. (A first probe that joined `pg_class`
       by name instead found RP-1768.)
+      CI's own runner did not reproduce it either (run 46826059603 on
+      `linux-pg-diag`, 2026-12-02): the 3,200-table first-query test 10 of
+      10.
       Verify: none -- intermittent (2 of 11 runs), not reproducible on demand; the test named above is where it shows
       Backlog-ID: RP-1081
 
@@ -1431,6 +1440,9 @@ one beside it.
       or a rename resets a counter. So the duplicate needs a key in the
       table that no mint handed out, or a counter reset while another
       transaction held a higher RecordId; the kill loop runs neither DDL.
+      CI's own runner did not reproduce it either (run 46826059603 on
+      `linux-pg-diag`, 2026-12-02): `test_pg_kill_loop` with CI's seed
+      907841292 5 of 5 and with random seeds 40 of 40, 8 kills a run.
       Verify: none -- one failure on a Linux runner, not reproduced; `test_pg_kill_loop` is where it shows
       Backlog-ID: RP-1729
 
@@ -1481,6 +1493,9 @@ one beside it.
       CREATE INDEX (it reaches `am_built`/`am_shapes` from its own
       handler), and whether CREATE INDEX in autocommit takes the
       post-commit bump.
+      CI's own runner did not reproduce it either (run 46826059603 on
+      `linux-pg-diag`, 2026-12-02): `[predicate-gin]`, `[inet-analyze]` and
+      the `[bit]` GIN test 40 of 40 each.
       Verify: none -- two failures on Linux runners, not reproduced; RP-287's and RP-1514's regression tests stay in CI
       Backlog-ID: RP-1652
 
@@ -1626,6 +1641,8 @@ per query.
       could only be reused by a statement of the same database at the
       same version, which both read committed; a stale view would need a
       catalog version visible before its write.
+      CI's own runner did not reproduce it either (run 46826059603 on
+      `linux-pg-diag`, 2026-12-02): `[sqlalchemy_catalog]` 60 of 60 alone.
       Backlog-ID: RP-499
       Verify: none -- seen twice in Linux CI (2026-11-07, 2026-11-09), 600 + ~2,000 local runs never reproduced it
 
