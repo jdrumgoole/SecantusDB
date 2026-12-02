@@ -205,6 +205,8 @@ one beside it.
       followed the runner rather than its pytest child).
       **If it recurs, capture the exception text and errno before theorising** —
       that names the failure and distinguishes the remaining possibilities.
+      Not seen on Linux (2026-12-02, Ubuntu 24.04 on WSL2, RP-014's run):
+      it passed in both transports, 4.02 s sync and 4.02 s async.
       Backlog-ID: RP-006
       Verify: none -- client-side psycopg test flake connecting to reserved addresses; never touches the server
 
@@ -1136,6 +1138,33 @@ one beside it.
       once in two tries; `./inv validate-psycopg-rust --tls` on a
       developer's machine holds every test to one run. Nothing gates the
       plain number on Linux.
+
+      - **Measured 2026-12-02 on a quiet Linux machine** (Ubuntu 24.04 on
+        WSL2, 16 cores, load 0.7 to 1.5 throughout; a release build of
+        `8db35e7a8`; `./inv validate-psycopg-rust --tls`): 5,788 started
+        and 5,788 reported in each transport, 5,657 passed both ways.
+        **Every NOTIFY test passed, in both transports**: `test_notify`
+        0.509 / 0.511 s, `test_notify_timeout` 0.506 / 0.505 s, the async
+        twins 0.502 to 0.513 s, all eight `test_notify_query_notify` cases,
+        `test_notifies` 0.514 / 0.516 s. `test_leak` 72 of 72 in both
+        files. **`test_type_error_shadow` passed in 13.2 s** (plain and
+        TLS) against its 20 s. So the plan's step 3: on Linux itself the
+        server is on time; what fails on `ubuntu-latest` is that runner
+        and the lane's debug build, and `SHARED_RUNNER_NOISE` keeps its
+        carve-out with this measurement in its reason. The latest CI run
+        before it (2026-12-01, run 46555081992) failed only
+        `test_type_error_shadow`, at the 20 s timeout, in both transports.
+        The 13 other failures here were the gauge's own proxy, not the
+        server: `pproxy` installs uvloop when it can import it, and
+        uvloop 0.22 under Python 3.12 has no loop for its
+        `get_event_loop()`, so it exits before listening (every
+        `test_cancel_safe_*`, `test_remote_closed` and
+        `test_wait_remote_closed` case). The `admin` extra brings uvloop
+        (`uvicorn[standard]`); CI syncs `--extra dev` only and passes them.
+        Run the gauge from a venv without `admin`, or expect those 13.
+        **Left for Joe**: whether the plain Linux number gets a gate. On
+        that runner it would fail on `test_type_error_shadow` every run,
+        which PostgreSQL itself does not fit there (above).
       Backlog-ID: RP-014
       Verify: none -- CI-runner timing flakes in psycopg's own suite on Linux
 
