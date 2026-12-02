@@ -1146,17 +1146,49 @@ pub fn sorted_grouping_wins_over(
     ordered: bool,
     presorted: &[(f64, f64, f64)],
 ) -> bool {
-    let (h, mut s) = grouping_costs(input_total, rows, groups, ncols, aggs);
-    for &(startup, total, input_rows) in presorted {
-        let g = presorted_group(startup, total, input_rows, groups, ncols, aggs);
-        let f = STD_FUZZ_FACTOR;
-        if g.1 * f < s.1 || (g.1 <= s.1 * f && s.1 <= g.1 * f && g.0 * f < s.0) {
-            s = g;
-        }
+    let (h, s) = grouping_costs(input_total, rows, groups, ncols, aggs);
+    let sorted: Vec<(f64, f64)> = std::iter::once(s)
+        .chain(presorted.iter().map(|&(startup, total, input_rows)| {
+            presorted_group(startup, total, input_rows, groups, ncols, aggs)
+        }))
+        .collect();
+    grouping_choice(h, &sorted, groups, ordered).is_some()
+}
+
+/// Which of a grouping's paths the planner keeps (`add_path`), each
+/// `(startup, total)`: the HashAggregate `hash` (or the hashed DISTINCT),
+/// or one of the `sorted` paths -- a Group, GroupAggregate or Unique over
+/// a Sort, or over an input already in the keys' order. Of the sorted
+/// paths the cheapest in total wins, a tie within the fuzz going to the
+/// cheaper startup, the first of equals kept (`add_path` adds them in
+/// order); it then competes with the hashed one as
+/// [`sorted_grouping_wins_over`] says. `Some(i)` is the sorted path kept,
+/// `None` the hashed one (or no sorted path at all). `ordered` as there.
+pub fn grouping_choice(
+    hash: (f64, f64),
+    sorted: &[(f64, f64)],
+    groups: f64,
+    ordered: bool,
+) -> Option<usize> {
+    let f = STD_FUZZ_FACTOR;
+    let mut best: Option<usize> = None;
+    for (i, &g) in sorted.iter().enumerate() {
+        best = match best {
+            Some(b) => {
+                let s = sorted[b];
+                if g.1 * f < s.1 || (g.1 <= s.1 * f && s.1 <= g.1 * f && g.0 * f < s.0) {
+                    Some(i)
+                } else {
+                    Some(b)
+                }
+            }
+            None => Some(i),
+        };
     }
+    let b = best?;
+    let (h, s) = (hash, sorted[b]);
     // compare_path_costs_fuzzily(hash, sorted); the sorted path has the
     // better pathkeys.
-    let f = STD_FUZZ_FACTOR;
     let hash_better = if h.1 > s.1 * f {
         if s.0 > h.0 * f {
             None // different: both kept
@@ -1176,7 +1208,7 @@ pub fn sorted_grouping_wins_over(
     } else {
         Some(false) // equal: the sorted path's order wins
     };
-    match hash_better {
+    let sorted_wins = match hash_better {
         Some(false) => true,
         // Each better on something (the hash on cost, the sort on order):
         // both are kept, and the cheaper total is the plan.
@@ -1189,7 +1221,8 @@ pub fn sorted_grouping_wins_over(
             };
             s.1 < h.1 + resort
         }
-    }
+    };
+    sorted_wins.then_some(b)
 }
 
 /// Whether a grouping under a LIMIT of `limit` rows (OFFSET included) is
@@ -1219,9 +1252,10 @@ pub fn limited_grouping_sorted(
     best_sorted < hash
 }
 
-/// A Group (a GroupAggregate when `aggs` is `Some`) over an input already
-/// in the keys' order: `(startup, total)` (`cost_group`, `cost_agg`).
-fn presorted_group(
+/// A Group (a GroupAggregate when `aggs` is `Some`, a Unique when `None`)
+/// over an input already in the keys' order: `(startup, total)`
+/// (`cost_group`, `cost_agg`, `create_upper_unique_path`).
+pub fn presorted_group(
     startup: f64,
     total: f64,
     input_rows: f64,
@@ -1764,6 +1798,31 @@ mod tests {
         assert!(!sorted_grouping_wins(32.60, 2260.0, 200.0, 1, None, false));
         // tb `group by g, b` over 11 rows into 11 groups: Sort + Group.
         assert!(sorted_grouping_wins(14.97, 11.0, 11.0, 2, None, false));
+    }
+
+    #[test]
+    fn grouping_choice_names_the_sorted_path_kept() {
+        // `group by b` where an InitPlan's `b = $0` fixes the key (RP-440,
+        // PostgreSQL 15.20): the GroupAggregate straight over the scan
+        // (0.00..18.10) ties the HashAggregate (18.00..18.10) and starts
+        // sooner.
+        assert_eq!(
+            grouping_choice((18.00, 18.10), &[(0.0, 18.10)], 10.0, false),
+            Some(0)
+        );
+        // `distinct a` over `a > $0`: a Unique over the Index Only Scan
+        // (0.28..19.93) beats one over a Sort and the HashAggregate.
+        assert_eq!(
+            grouping_choice((18.94, 22.27), &[(32.0, 33.0), (0.28, 19.93)], 333.0, false),
+            Some(1)
+        );
+        // `distinct b` of 333 rows into 10 groups: the HashAggregate.
+        assert_eq!(
+            grouping_choice((18.34, 18.44), &[(31.4, 32.2)], 10.0, false),
+            None
+        );
+        // No sorted path at all: the hashed one.
+        assert_eq!(grouping_choice((1.0, 2.0), &[], 1.0, false), None);
     }
 
     #[test]

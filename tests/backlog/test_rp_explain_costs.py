@@ -19904,7 +19904,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a group by an initplan's equality fixes is a groupaggregate": (
-        "RP-440",
+        "RP-440:fixed",
         _ANALYSED,
         "explain select b, sum(a) from k where b = (select 'v3'::text) group by b",
         [
@@ -19917,7 +19917,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a group by over one initplan row is a sorted groupaggregate": (
-        "RP-440",
+        "RP-440:fixed",
         _ANALYSED,
         "explain select b, count(*) from k where a = (select 5) group by b",
         [
@@ -19932,7 +19932,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a distinct above an initplan's scan in index order is a unique": (
-        "RP-440",
+        "RP-440:fixed",
         _ANALYSED,
         "explain select distinct a from k where a > (select 5)",
         [
@@ -19941,6 +19941,142 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
             "  ->  Index Only Scan using k_pkey on k  (cost=0.28..19.10 rows=333 width=4)",
             "        Index Cond: (a > $0)",
+        ],
+    ),
+    # Neighbours of those, each measured on a private 15.20 cluster.
+    "a group by an initplan's equality fixes over an unindexed table is a groupaggregate": (
+        "RP-440:fixed",
+        _ANALYSED,
+        "explain select b, sum(a) from e where b = (select 'v3'::text) group by b",
+        [
+            "GroupAggregate  (cost=0.01..18.11 rows=10 width=11)",
+            "  Group Key: e.b",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Result  (cost=0.00..0.01 rows=1 width=32)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=100 width=7)",
+            "        Filter: (b = $0)",
+        ],
+    ),
+    "a group by of a key a where constant fixes is a groupaggregate": (
+        "RP-440:fixed",
+        _ANALYSED,
+        "explain select b, count(*) from e where b = 'v3' and a > (select 5) group by b",
+        [
+            "GroupAggregate  (cost=0.01..20.28 rows=10 width=11)",
+            "  Group Key: e.b",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            "  ->  Seq Scan on e  (cost=0.00..20.00 rows=33 width=3)",
+            "        Filter: ((a > $0) AND (b = 'v3'::text))",
+        ],
+    ),
+    "a group by of two keys an initplan fixes one of sorts by the other": (
+        "RP-440:fixed",
+        _ANALYSED,
+        "explain select b, a, count(*) from e where a = (select 5) group by b, a",
+        [
+            "GroupAggregate  (cost=17.52..17.54 rows=1 width=15)",
+            "  Group Key: e.b, e.a",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            "  ->  Sort  (cost=17.51..17.52 rows=1 width=7)",
+            "        Sort Key: e.b",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "              Filter: (a = $0)",
+        ],
+    ),
+    "a group by of an indexed key over one initplan row reads the index": (
+        "RP-440:fixed",
+        _ANALYSED,
+        "explain select a, count(*) from k where a = (select 5) group by a",
+        [
+            "GroupAggregate  (cost=0.29..8.32 rows=1 width=12)",
+            "  Group Key: k.a",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            "  ->  Index Only Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=4)",
+            "        Index Cond: (a = $0)",
+        ],
+    ),
+    "a distinct of a column an initplan's equality fixes is a unique over the scan": (
+        "RP-440:fixed",
+        _ANALYSED,
+        "explain select distinct b from e where b = (select 'v3'::text)",
+        [
+            "Unique  (cost=0.01..17.51 rows=10 width=3)",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Result  (cost=0.00..0.01 rows=1 width=32)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=100 width=3)",
+            "        Filter: (b = $0)",
+        ],
+    ),
+    "a distinct over one initplan row is a unique over a sort": (
+        "RP-440:fixed",
+        _ANALYSED,
+        "explain select distinct b from k where a = (select 5)",
+        [
+            "Unique  (cost=8.31..8.32 rows=1 width=3)",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            "  ->  Sort  (cost=8.30..8.31 rows=1 width=3)",
+            "        Sort Key: k.b",
+            "        ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=3)",
+            "              Index Cond: (a = $0)",
+        ],
+    ),
+    # What RP-440 still leaves unpriced, measured on a private 15.20
+    # cluster: a DISTINCT of two columns over an indexed table, a key the
+    # primary key determines (`remove_useless_groupby_columns`), a subquery
+    # with a FROM, an aggregate's argument with a function call.
+    "a distinct of two columns above an initplan's scan is a hashaggregate": (
+        "RP-440",
+        _ANALYSED,
+        "explain select distinct a, b from k where a > (select 5)",
+        [
+            "HashAggregate  (cost=19.18..22.50 rows=333 width=7)",
+            "  Group Key: k.a, k.b",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            "  ->  Seq Scan on k  (cost=0.00..17.50 rows=333 width=7)",
+            "        Filter: (a > $0)",
+        ],
+    ),
+    "a group by of a key the primary key determines above an initplan's scan": (
+        "RP-440",
+        _ANALYSED,
+        "explain select a, b, count(*) from k where b = 'v3' and a > (select 5) group by a, b",
+        [
+            "GroupAggregate  (cost=0.29..20.44 rows=33 width=15)",
+            "  Group Key: k.a",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..19.93 rows=33 width=7)",
+            "        Index Cond: (a > $0)",
+            "        Filter: (b = 'v3'::text)",
+        ],
+    ),
+    "an initplan with a from is priced": (
+        "RP-440",
+        _ANALYSED,
+        "explain select * from e where b = (select b from k limit 1)",
+        [
+            "Seq Scan on e  (cost=0.01..17.52 rows=100 width=7)",
+            "  Filter: (b = $0)",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Limit  (cost=0.00..0.01 rows=1 width=3)",
+            "          ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=3)",
+        ],
+    ),
+    "a sum of a function call above an initplan's scan is priced": (
+        "RP-440",
+        _ANALYSED,
+        "explain select sum(length(b)) from e where a > (select 5)",
+        [
+            "Aggregate  (cost=19.18..19.19 rows=1 width=8)",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=333 width=3)",
+            "        Filter: (a > $0)",
         ],
     ),
     "a min of an expression above an initplan's scan is priced": (

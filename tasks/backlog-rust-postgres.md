@@ -1377,6 +1377,14 @@ one beside it.
       2026-11-27 fixes, which measured real growth on CI's runner, so
       the old tree, `cce0bb9cd`, was not rebuilt to time again: the 20
       Linux runs above are the current tree's answer.)
+      Seen again on 2026-12-02 (PR #3466 at `79640034`, run 46893338354,
+      backlog-long): a ratio median of 1.14 (30.3 ms with no other table,
+      33.1 ms with 3,200, rounds 0.87 to 1.44), a median excess of 1.04 ms
+      against the 1 ms bound. Not that snapshot's commit (`796400343`,
+      RP-440, which changes only EXPLAIN's costing); the snapshots before it
+      (#3459 to #3465) passed. So CI's runner still sits at the bound after
+      `eba474be7`'s fix: the growth listed above (`publish_user_types`,
+      `CatalogRows::filtered`) is what is left to remove.
       Verify: none -- measured only on CI's x86_64 runner (the diagnostic workflow on `rp-1100-diag`); RP-715's, RP-911's and RP-1073's tests are the check
       Backlog-ID: RP-1100
 
@@ -3694,7 +3702,7 @@ a regression test.
       as an `ExprQual` (`SemiJoin::outer_exprs`).
       Backlog-ID: RP-411
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an in subquery over a numeric column is a priced hash semi join], tests/backlog/test_rp_explain_costs.py::test_plan[an in subquery hashing its outer side under its aggregate]
-- [ ] **A grouping read sorted above an InitPlan's scan is unpriced.** An
+- [ ] **Some plans above an InitPlan's scan are still unpriced.** An
       uncorrelated FROM-less scalar subquery a column is
       compared with is an InitPlan (`secantus-pgplan/src/initplan.rs`), and
       its parameter a clause like any other since 2026-11-30
@@ -3702,16 +3710,25 @@ a regression test.
       the column is bare, one bound of a range, a Filter with no statistics
       where PostgreSQL coerces the column (`initplan::Coercion`). The scan
       is the path PostgreSQL keeps (`init_plan_scan_path`), analysed or not,
-      on its own and under a Sort, a Limit, a hashed DISTINCT, a plain
-      aggregate and a HashAggregate, over an indexed table too. Still open:
-      (1) A grouping PostgreSQL reads sorted is not drawn: a key the WHERE
-      fixes with an equality needs no Sort (`group by b` with `b = (select
-      'v3'::text)`), few rows are a Sort and GroupAggregate, and a DISTINCT
-      of an index's columns is a Unique over its scan. Each prints zeros.
+      on its own and under a Sort, a Limit, a DISTINCT (hashed, or a Unique
+      over a Sort or an index scan in its order), a plain aggregate and a
+      grouping (hashed, or a GroupAggregate over a Sort or an index scan in
+      its order), over an indexed table too; a key an InitPlan's equality
+      or a WHERE constant fixes is no pathkey (`grouping_choice` picks the
+      path `add_path` keeps). Still open:
+      (1) A grouping or DISTINCT over an indexed table where a key the
+      WHERE's constants name is not fixed by them, or only some keys are
+      fixed; a key the primary key determines, which
+      `remove_useless_groupby_columns` drops (`group by a, b` over `k`
+      prints `Group Key: k.a`); and a DISTINCT of several columns over an
+      indexed table, whose index scans in order are floors
+      (`PathWant::floor`), so the HashAggregate PostgreSQL keeps is not
+      drawn. Each prints zeros.
       (2) A subquery with a FROM, a correlated one, or a sublink beside any
       other non-constant qual is still printed inline (`select * from e
       where b = (select b from k limit 1)`).
-      (3) Unpriced: a join's ON InitPlan, a computed sort key, an argument
+      (3) Unpriced: a join's ON InitPlan, a computed sort key, a sorted
+      grouping by an expression, an argument
       with a function call (`sum(length(b))`, which `column_expr_cost`
       refuses), an Incremental Sort, a parameter cast by a call on an
       indexed column (`n = (select 5)` over a numeric `n`:
@@ -3720,7 +3737,7 @@ a regression test.
       correlation is not modelled (a Sort is still priced where the index
       loses even at a correlation of 1, `PathWant::floor`).
       Measured on private 15.19 and 15.20 clusters.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a group by an initplan's equality fixes is a groupaggregate], tests/backlog/test_rp_explain_costs.py::test_plan[a group by over one initplan row is a sorted groupaggregate], tests/backlog/test_rp_explain_costs.py::test_plan[a distinct above an initplan's scan in index order is a unique]
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a distinct of two columns above an initplan's scan is a hashaggregate], tests/backlog/test_rp_explain_costs.py::test_plan[a group by of a key the primary key determines above an initplan's scan], tests/backlog/test_rp_explain_costs.py::test_plan[an initplan with a from is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a sum of a function call above an initplan's scan is priced]
       Backlog-ID: RP-440
 - [ ] **A `min` or `max` of an indexed column is an unpriced Aggregate.**
       `explain select min(a) from k where a > 5` (`k.a` the primary key) is
