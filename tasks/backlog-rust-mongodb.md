@@ -2050,12 +2050,6 @@ Still different, all 77:
       RM-909.
       Verify: tests/backlog/test_rm_found_2026_12_01_rm909.py::test_exists_over_a_multikey_sparse_index_is_exact, tests/backlog/test_rm_found_2026_12_01_rm909.py::test_a_sparse_dotted_multikey_index_holds_mongods_keys
       Backlog-ID: RM-993
-- [ ] **A count over empty bounds reports one key examined.** For a count of
-      `{a: {$gte: 99, $lt: 5}}` over `a_1_b_1`, mongod 8.2.11
-      reports `totalKeysExamined: 0` and this server 1, both over an
-      IXSCAN with `a: []`. Found 2026-12-01 working RM-909.
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm909.py::test_a_count_over_empty_bounds_examines_no_key
-      Backlog-ID: RM-995
 - [ ] **A count over a descending, then a range-bounded field examines one key
       more than mongod's.** For a count of `{a: {$gte: 3}, b: {$lt: 5}}` over
       `{a: -1, b: 1}`,
