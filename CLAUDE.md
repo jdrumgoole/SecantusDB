@@ -259,7 +259,10 @@ engines.
   what calls X, how A reaches B, what a symbol does -- ask the graph first:
   `graphify query "..." --budget 1500`, `graphify explain "<symbol>"`,
   `graphify path "A" "B"` (from a worktree, add `--graph
-  /Users/jdrumgoole/GIT/SecantusDB/graphify-out/graph.json`). For a literal
+  "$(dirname "$(git rev-parse --path-format=absolute
+  --git-common-dir)")/graphify-out/graph.json"`, the main checkout's graph
+  on either machine). Install with `uv tool install graphifyy`; a machine
+  with no graph yet builds it with the same `graphify update .`. For a literal
   string -- an error message, a SQLSTATE, a function name -- grep is cheaper
   and exact: a query for the GROUP BY constant check returned MongoDB nodes.
   A graph you could not refresh is not current; say so and use grep.
