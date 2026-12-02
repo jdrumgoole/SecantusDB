@@ -535,6 +535,12 @@ impl Interp<'_> {
             .iter()
             .find_map(|d| match d {
                 Datum::Var { name: n, value, .. } if n == name => Some(value.clone()),
+                // A record parameter (RP-1469).
+                Datum::Rec {
+                    name: n,
+                    rec,
+                    row_type: Some(_),
+                } if n == name => Some(rec.as_ref().map_or(Bson::Null, record_value)),
                 _ => None,
             })
             .unwrap_or(Bson::Null)
@@ -1489,12 +1495,7 @@ pub fn run(create_sql: &str, inv: Invocation<'_>, host: &dyn Host) -> Result<Out
             let fields = r
                 .get("fields")
                 .and_then(Value::as_array)
-                .map(|fs| {
-                    fs.iter()
-                        .filter_map(|x| x.get("varno").and_then(Value::as_u64))
-                        .map(|n| n as usize)
-                        .collect()
-                })
+                .map(|fs| fs.iter().filter_map(field_varno).collect())
                 .unwrap_or_default();
             datums.push(Datum::Row { fields });
         } else if let Some(r) = d.get("PLpgSQL_recfield") {
@@ -1520,6 +1521,19 @@ pub fn run(create_sql: &str, inv: Invocation<'_>, host: &dyn Host) -> Result<Out
     for (slot, d) in datums.iter_mut().enumerate() {
         if arg >= inv.args.len() {
             break;
+        }
+        // A parameter of a composite type is a record of it (RP-1469): the
+        // argument, already of that type, fills its fields by position.
+        if let Datum::Rec {
+            rec,
+            row_type: Some(rt),
+            ..
+        } = d
+        {
+            arg_slots.push(slot);
+            *rec = record_of_row_type(&inv.args[arg], rt);
+            arg += 1;
+            continue;
         }
         if let Datum::Var { value, name, ty } = d {
             if name == "found" {
@@ -2073,6 +2087,27 @@ fn record_type_name(row_type: &Option<row_type::RowType>) -> String {
         .map_or_else(|| "record".to_string(), |rt| rt.name.clone())
 }
 
+/// A value of row type `rt` as a record of it: NULL is a NULL record, and a
+/// row's values fill the fields by position, a field with no value NULL.
+fn record_of_row_type(v: &Bson, rt: &row_type::RowType) -> Option<Record> {
+    let values = secantus_pgplan::record_values(v)?;
+    Some(Record {
+        columns: rt.columns.clone(),
+        values: (0..rt.columns.len())
+            .map(|i| values.get(i).cloned().unwrap_or(Bson::Null))
+            .collect(),
+    })
+}
+
+/// The datum number of one of a row's fields (`PLpgSQL_row.fields`): the
+/// dump leaves a zero `varno` out, so a field with none is datum 0, the
+/// first parameter (`null` is a field with no name, which has none).
+fn field_varno(field: &Value) -> Option<usize> {
+    field
+        .as_object()
+        .map(|o| o.get("varno").and_then(Value::as_u64).unwrap_or(0) as usize)
+}
+
 /// A record as a whole, as a value of its row type.
 fn record_value(rec: &Record) -> Bson {
     let mut d = bson::Document::new();
@@ -2279,6 +2314,12 @@ impl Interp<'_> {
                             if let Some((v, ty)) = ident(i + 4)
                                 .and_then(|f2| rec.and_then(|r| r.get(&f2)))
                                 .map(|(v, ty)| (v.clone(), ty.to_string()))
+                                .or_else(|| {
+                                    // `fname.r.f`: a field of a record
+                                    // parameter (RP-1469).
+                                    let f2 = ident(i + 4)?;
+                                    self.function_level_field(&name, &field, &f2)
+                                })
                             {
                                 bound = Some((v, ty, i + 4));
                             }
@@ -2323,12 +2364,13 @@ impl Interp<'_> {
                 let n = tok(i)
                     .and_then(|p| p.strip_prefix('$'))
                     .and_then(|d| d.parse::<usize>().ok());
-                if let Some(Datum::Var { value, ty, .. }) = n
+                // A record parameter's is its value as a whole (RP-1469).
+                if let Some((value, ty)) = n
                     .filter(|n| *n >= 1)
                     .and_then(|n| self.arg_slots.get(n - 1))
-                    .and_then(|slot| self.datums.get(*slot))
+                    .and_then(|slot| self.datum_value(*slot))
                 {
-                    bound = Some((value.clone(), ty.clone(), i));
+                    bound = Some((value, ty, i));
                 }
             }
             // `TG_ARGV[i]` counts from ZERO; the array bound here counts
@@ -2362,8 +2404,10 @@ impl Interp<'_> {
                 params.push(value);
                 types.push(ty.clone());
                 // An array is parenthesised so a following subscript applies
-                // to the VALUE, not to the cast's type name.
-                if ty.ends_with("[]") {
+                // to the VALUE, not to the cast's type name; so is a value a
+                // field selection follows (`$1.b` of a record parameter,
+                // RP-1469), which would otherwise name a type `c1.b`.
+                if ty.ends_with("[]") || tok(last + 1) == Some(".") {
                     out.push_str(&format!("(${}::{})", params.len(), sql_type(&ty)));
                 } else {
                     out.push_str(&format!("${}::{}", params.len(), sql_type(&ty)));
@@ -2534,6 +2578,12 @@ impl Interp<'_> {
             Some(Datum::Var { name: n, ty, value }) if n == name => {
                 Some((value.clone(), ty.clone()))
             }
+            // A record parameter, as a whole (RP-1469).
+            Some(Datum::Rec {
+                name: n,
+                row_type: Some(_),
+                ..
+            }) if n == name => self.datum_value(slot),
             _ => None,
         };
         if let Some(v) = self.arg_slots.iter().find_map(|s| var(*s)) {
@@ -2548,6 +2598,40 @@ impl Interp<'_> {
             return (0..self.datums.len()).find_map(var);
         }
         None
+    }
+
+    /// `label.r.f` where `label` is the function's own name and `r` a
+    /// record parameter: its field `f`, NULL (of the field's type) while
+    /// the record is NULL (RP-1469).
+    fn function_level_field(&self, label: &str, name: &str, field: &str) -> Option<(Bson, String)> {
+        if self.fn_name.as_deref() != Some(label) {
+            return None;
+        }
+        // An IN parameter's datum is an argument slot; an OUT one's follows
+        // them, ahead of anything the body declares, so the first datum of
+        // its name is it.
+        let slots: Vec<usize> = if self.out_params.iter().any(|o| o == name) {
+            (0..self.datums.len()).collect()
+        } else {
+            self.arg_slots.clone()
+        };
+        slots
+            .into_iter()
+            .find_map(|slot| match self.datums.get(slot) {
+                Some(Datum::Rec {
+                    name: n,
+                    rec,
+                    row_type: Some(rt),
+                }) if n == name => match rec {
+                    Some(r) => r.get(field).map(|(v, ty)| (v.clone(), ty.to_string())),
+                    None => rt
+                        .columns
+                        .iter()
+                        .find(|(c, _)| c == field)
+                        .map(|(_, ty)| (Bson::Null, ty.clone())),
+                },
+                _ => None,
+            })
     }
 
     fn trigger_scalar(&self, name: &str) -> Option<(Bson, String)> {
@@ -3187,6 +3271,78 @@ impl Interp<'_> {
         self.cast(v, ty)
     }
 
+    /// Assign the value of `e` to record `no` of a declared row type as a
+    /// whole (`exec_assign_value` over a `PLpgSQL_rec`, RP-1469): NULL makes
+    /// the record NULL; a composite value is moved into its fields by
+    /// position, each converted to the field's type by the assignment rule
+    /// (`exec_move_row_from_fields`), a field with no value NULL and a value
+    /// with no field ignored. Any other value is coerced to the row type
+    /// first, as the assignment's query coerces it: with no cast, through
+    /// the value's output and the row type's input, so `x := 5` is 22P02
+    /// (`malformed record literal: "5"`).
+    fn assign_record(&mut self, no: usize, e: &Value) -> Result<(), PlError> {
+        let Some(Datum::Rec {
+            row_type: Some(rt), ..
+        }) = self.datums.get(no)
+        else {
+            return Err(PlError::unsupported("this assignment target"));
+        };
+        let (row_type, columns) = (rt.name.clone(), rt.columns.clone());
+        let mut v = self.eval(e)?;
+        if !matches!(v, Bson::Null) && secantus_pgplan::record_values(&v).is_none() {
+            let (text, mode) = expr_query(e)
+                .ok_or_else(|| PlError::new("XX000", "an expression without a query"))?;
+            let body = text.split_once(":=").map_or(text, |(_, r)| r).trim();
+            let src = self
+                .expression_type(body)
+                .unwrap_or_else(|| "text".to_string());
+            // No cast reaches a row type: the value's output function, then
+            // the row type's input (`record_in`), as `COERCION_PLPGSQL`'s
+            // `COERCEVIAIO` does. Framed by the assignment only when the
+            // conversion folds while its query is planned, as
+            // [`Self::eval_typed_body`] frames it.
+            let planned = matches!(mode, 3..=5)
+                && secantus_pgplan::plpgsql_io_folds(&src, "record")
+                && select_target(&format!("SELECT {body}")).is_some_and(|n| expression_folds(&n));
+            let out = Bson::String(secantus_pgplan::typeout::output_text(&v, &src));
+            v = self
+                .convert_to(&row_type, out, "text")
+                .map_err(|err| err.with_sql_frame(|| planned.then(|| bind_frame(text, mode))?))?;
+        }
+        let rec = match &v {
+            Bson::Null => None,
+            v => {
+                let Some(values) = secantus_pgplan::record_values(v) else {
+                    return Err(PlError::new(
+                        "42804",
+                        "cannot assign non-composite value to a record variable",
+                    ));
+                };
+                let types = secantus_pgplan::record_field_types(v).unwrap_or_default();
+                let mut moved = Vec::with_capacity(columns.len());
+                for (i, (_, ty)) in columns.iter().enumerate() {
+                    let field = match values.get(i) {
+                        Some(f) => {
+                            let src = types.get(i).cloned().unwrap_or_else(|| ty.clone());
+                            self.convert_to(ty, f.clone(), &src)
+                                .map_err(|e| e.with_sql_frame(|| None))?
+                        }
+                        None => Bson::Null,
+                    };
+                    moved.push(field);
+                }
+                Some(Record {
+                    columns,
+                    values: moved,
+                })
+            }
+        };
+        if let Some(Datum::Rec { rec: slot, .. }) = self.datums.get_mut(no) {
+            *slot = rec;
+        }
+        Ok(())
+    }
+
     fn eval_bool(&self, e: &Value) -> Result<bool, PlError> {
         Ok(matches!(self.eval(e)?, Bson::Boolean(true)))
     }
@@ -3268,12 +3424,18 @@ impl Interp<'_> {
     /// variable by number, or an anonymous row of the variables listed,
     /// pushed onto the datums.
     fn variable_datum(&mut self, body: &Value, key: &str) -> Result<usize, PlError> {
+        // The dump leaves a zero out, so a record or variable with no
+        // `dno` is datum 0 -- a record parameter (RP-1469); only the
+        // anonymous row has no number at all.
         let target = body
             .get(key)
             .and_then(|t| t.as_object())
-            .and_then(|o| o.values().next())
-            .and_then(|v| v.get("dno").and_then(Value::as_u64))
-            .map(|n| n as usize);
+            .and_then(|o| o.iter().next())
+            .and_then(|(kind, v)| match v.get("dno").and_then(Value::as_u64) {
+                Some(n) => Some(n as usize),
+                None if kind != "PLpgSQL_row" => Some(0),
+                None => None,
+            });
         Ok(match target {
             Some(t) => t,
             None => {
@@ -3283,12 +3445,7 @@ impl Interp<'_> {
                     .and_then(|t| t.get("PLpgSQL_row"))
                     .and_then(|r| r.get("fields"))
                     .and_then(Value::as_array)
-                    .map(|fs| {
-                        fs.iter()
-                            .filter_map(|x| x.get("varno").and_then(Value::as_u64))
-                            .map(|n| n as usize)
-                            .collect()
-                    })
+                    .map(|fs| fs.iter().filter_map(field_varno).collect())
                     .unwrap_or_default();
                 self.datums.push(Datum::Row { fields });
                 self.datums.len() - 1
@@ -3663,6 +3820,13 @@ impl Interp<'_> {
                 let expr = body.get("expr").cloned().unwrap_or(Value::Null);
                 if let Some(v) = self.assign_subscripted(no, &expr)? {
                     self.set_var(no, v)?;
+                    return Ok(Flow::Next);
+                }
+                if let Some(Datum::Rec {
+                    row_type: Some(_), ..
+                }) = self.datums.get(no)
+                {
+                    self.assign_record(no, &expr)?;
                     return Ok(Flow::Next);
                 }
                 let v = match self.datums.get(no) {
