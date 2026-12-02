@@ -836,6 +836,51 @@ fn paging_amount(stage: &Bson, name: &str) -> Option<i64> {
         .and_then(crate::util::as_i64)
 }
 
+/// Each `$limit` right behind an `$unwind` that keeps every document copied
+/// ahead of it, and `$limit`s side by side made the smaller one, as mongod's
+/// optimizer leaves them (measured 8.2.11 2026-12-01 by explain, RM-903:
+/// `[$unwind a, $unwind b, {$limit: 50}]` runs a `$limit: 50` ahead of each
+/// and behind the last). Not where one no larger is there already, nor where
+/// a join absorbed the `$unwind`. A pipeline hoisted before comes out as it
+/// went in: a copy the query took through a `$lookup` is not made again.
+fn limits_pass_unwinds(stages: &mut Vec<Bson>) {
+    let limit = |s: &Bson| paging_amount(s, "$limit");
+    let mut at = 1;
+    while at < stages.len() {
+        let Some(n) = limit(&stages[at]) else {
+            at += 1;
+            continue;
+        };
+        if let Some(before) = limit(&stages[at - 1]) {
+            stages.remove(if before <= n { at } else { at - 1 });
+            at = (at - 1).max(1);
+            continue;
+        }
+        if secantus_core::aggregate::unwind_keeps_all(&stages[at - 1])
+            && !unwind_absorbed(stages, at - 1)
+            && !limited_ahead(&stages[..at - 1], n)
+        {
+            let copy = stages[at].clone();
+            stages.insert(at - 1, copy);
+            at = (at - 1).max(1);
+        } else {
+            at += 1;
+        }
+    }
+}
+
+/// Whether a `$limit` no larger than `n` stands ahead of the one-for-one
+/// stages that end `ahead`: where a copy made before has moved to (into
+/// the query, through a `$lookup` or a transform), or one that already
+/// lets fewer through.
+fn limited_ahead(ahead: &[Bson], n: i64) -> bool {
+    let passed = ahead.iter().rev().take_while(|s| limit_passes(s)).count();
+    ahead[..ahead.len() - passed]
+        .last()
+        .and_then(|s| paging_amount(s, "$limit"))
+        .is_some_and(|m| m <= n)
+}
+
 /// `stages` with each `$limit` a `$sort` takes moved to stand right behind
 /// it, as mongod 8.2's `$sort` absorbs it (`DocumentSourceSort::doOptimizeAt`,
 /// measured 8.2.11, RM-538): over the stages a limit passes
@@ -924,6 +969,7 @@ pub(crate) fn optimized_sub_pipeline(stages: &[Bson]) -> Vec<Bson> {
         .filter(|s| !replaces_with_itself(s))
         .cloned()
         .collect();
+    limits_pass_unwinds(&mut out);
     sorts_take_limits(&mut out);
     merge_exclusions(&mut out);
     out
@@ -1473,6 +1519,7 @@ fn hoist(pipeline: &[Bson]) -> Vec<Bson> {
     // A `$match` is part of that front only ahead of every `$skip` and
     // `$limit`: one behind them stays classic.
     sorts_move_ahead(&mut out);
+    limits_pass_unwinds(&mut out);
     let front = |ahead: &[Bson]| {
         ahead.iter().enumerate().all(|(i, s)| {
             limit_passes(s)
@@ -1615,6 +1662,7 @@ fn hoist(pipeline: &[Bson]) -> Vec<Bson> {
     sorts_move_ahead(&mut out);
     join_matches(&mut out);
     list_matches_ahead_of_redacts(&mut out);
+    limits_pass_unwinds(&mut out);
     sorts_take_limits(&mut out);
     // A `$limit` between exclusions the query takes moves into it, and they
     // merge (a `$skip` moved above). Only exclusions may stand behind what
@@ -1662,14 +1710,23 @@ fn sort_passes_unwind(stages: &[Bson], at: usize) -> bool {
     let (Some(unwound), Some(sort)) = (unwound, as_sort(&stages[at])) else {
         return false;
     };
-    let absorbed = at > 1
-        && join_as(&stages[at - 2])
-            .zip(unwound.first())
-            .is_some_and(|(field, path)| field == path);
-    !absorbed
+    !unwind_absorbed(stages, at - 1)
         && sort
             .keys()
             .all(|k| !unwound.iter().any(|w| paths_overlap(k, w)))
+}
+
+/// Whether the `$lookup` or `$graphLookup` right before the `$unwind` at
+/// `at` has absorbed it: it unwinds the join's `as`.
+fn unwind_absorbed(stages: &[Bson], at: usize) -> bool {
+    let path = stages[at]
+        .as_document()
+        .and_then(|d| d.get("$unwind"))
+        .and_then(unwind_paths);
+    at.checked_sub(1)
+        .and_then(|i| join_as(&stages[i]))
+        .zip(path.as_ref().and_then(|p| p.first()))
+        .is_some_and(|(field, path)| field == path)
 }
 
 /// The `as` of a `$lookup` or `$graphLookup`, but not of a `$lookup` folded
@@ -2257,6 +2314,69 @@ mod tests {
         // An `$unwind` changes the count: the `$limit` stays behind it.
         let through_unwind = vec![group.clone(), sort.clone(), unwind, limit(2)];
         assert_eq!(hoist_matches(&through_unwind), through_unwind);
+        // Unless it keeps every document: the `$limit` is copied ahead of
+        // it, and hoisting again changes nothing (RM-903).
+        let keeps = |path: &str| {
+            Bson::from(doc! { "$unwind": { "path": path, "preserveNullAndEmptyArrays": true } })
+        };
+        let (a, b) = (keeps("$a"), keeps("$b"));
+        let set = Bson::from(doc! { "$set": { "y": 1 } });
+        let join = Bson::from(doc! { "$lookup": {
+        "from": "o", "localField": "a", "foreignField": "b", "as": "z" } });
+        for (written, want) in [
+            (
+                vec![group.clone(), sort.clone(), a.clone(), limit(50)],
+                vec![group.clone(), sort.clone(), limit(50), a.clone(), limit(50)],
+            ),
+            (
+                vec![group.clone(), a.clone(), limit(50), b.clone(), limit(20)],
+                vec![
+                    group.clone(),
+                    limit(20),
+                    a.clone(),
+                    limit(20),
+                    b.clone(),
+                    limit(20),
+                ],
+            ),
+            (
+                vec![
+                    group.clone(),
+                    sort.clone(),
+                    skip.clone(),
+                    a.clone(),
+                    limit(50),
+                ],
+                vec![
+                    group.clone(),
+                    sort.clone(),
+                    limit(51),
+                    skip.clone(),
+                    a.clone(),
+                    limit(50),
+                ],
+            ),
+            (
+                vec![group.clone(), a.clone(), skip.clone(), limit(50)],
+                vec![group.clone(), a.clone(), skip.clone(), limit(50)],
+            ),
+            (
+                vec![join.clone(), a.clone(), limit(50)],
+                vec![limit(50), join.clone(), a.clone(), limit(50)],
+            ),
+            (
+                vec![limit(20), set.clone(), a.clone(), limit(50)],
+                vec![limit(20), set.clone(), a.clone(), limit(50)],
+            ),
+            (
+                vec![join.clone(), keeps("$z"), limit(50)],
+                vec![join, keeps("$z"), limit(50)],
+            ),
+        ] {
+            let once = hoist_matches(&written);
+            assert_eq!(once, want);
+            assert_eq!(hoist_matches(&once), once);
+        }
         // In a `$facet`, which `explain` lists optimized.
         assert_eq!(
             optimized_sub_pipeline(&[

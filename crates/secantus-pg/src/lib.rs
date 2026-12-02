@@ -7068,6 +7068,30 @@ impl PgHandler {
                 })
                 .collect(),
         );
+        // `pg_get_partition_constraintdef` (RP-1437): built when a
+        // statement first asks, over the partition trees read now.
+        let tree: Vec<Arc<TableDef>> = {
+            let mut seen = std::collections::HashSet::new();
+            special
+                .partitioned
+                .iter()
+                .chain(&special.partitions)
+                .filter(|t| seen.insert(t.name.clone()))
+                .cloned()
+                .collect()
+        };
+        let tree_oids: Vec<(String, i64)> = if special.partitions.is_empty() {
+            Vec::new()
+        } else {
+            tree.iter()
+                .filter_map(|t| Some((t.name.clone(), oid(&t.name)?)))
+                .collect()
+        };
+        secantus_pgplan::defer_partition_constraint_defs(move || {
+            let defs: Vec<TableDef> = tree.iter().map(|t| TableDef::clone(t)).collect();
+            let oid = |name: &str| tree_oids.iter().find(|(n, _)| n == name).map(|(_, o)| *o);
+            secantus_pgplan::partitions::partition_constraint_defs(&defs, &oid)
+        });
         // Every table's comments are listed when a statement first asks
         // for one (RP-911); the reads they need are made now, under the
         // open block's snapshot, so a COMMENT it made is read back in it.
@@ -12881,15 +12905,37 @@ impl PgHandler {
                 };
             // A hash full join: the probes' matches and the hashed rows
             // nothing matched both in the hash table's order.
+            // A table whose rows outgrew its buckets is in its rebuilt
+            // chains' order (RP-1335).
             if method == JoinMethod::HashFullA {
                 if let Some(ty) = key_type(right, &rk, false) {
-                    hash_table_order(rrows, &rk, &ty, b_rows);
+                    let _ = hash_table_order(rrows, &rk, &ty, b_rows)
+                        || (!expr
+                            && !on_other
+                            && self.hash_grown_table_order(
+                                rrows,
+                                right,
+                                std::slice::from_ref(&rk),
+                                std::slice::from_ref(&ty),
+                                b_rows,
+                                true,
+                            ));
                 }
                 return GeneralOrder::Keep;
             }
             if method == JoinMethod::HashFullB {
                 if let Some(ty) = key_type(left, &lk, true) {
-                    hash_table_order(lrows, &lk, &ty, a_rows);
+                    let _ = hash_table_order(lrows, &lk, &ty, a_rows)
+                        || (!expr
+                            && !on_other
+                            && self.hash_grown_table_order(
+                                lrows,
+                                left,
+                                std::slice::from_ref(&lk),
+                                std::slice::from_ref(&ty),
+                                a_rows,
+                                true,
+                            ));
                 }
                 return GeneralOrder::Swap;
             }
@@ -12921,6 +12967,16 @@ impl PgHandler {
                     Some(tys) if hash_table_order_on(lrows, &lks, &tys, a_rows) => {
                         GeneralOrder::SwapRight
                     }
+                    // A table whose rows outgrew its buckets: its rebuilt
+                    // chains' order (RP-1335).
+                    Some(tys)
+                        if !expr
+                            && !on_other
+                            && self
+                                .hash_grown_table_order(lrows, left, &lks, &tys, a_rows, false) =>
+                    {
+                        GeneralOrder::SwapRight
+                    }
                     _ => GeneralOrder::Keep,
                 };
             }
@@ -12930,6 +12986,166 @@ impl PgHandler {
             }
         }
         GeneralOrder::Keep
+    }
+
+    /// `hash_table_order_on` for a hash right or full join's table of one
+    /// plain table's rows that outgrow the buckets `rows_estimate` sized:
+    /// the build's end rebuilds the chains at the grown count
+    /// (`ExecHashIncreaseNumBuckets`), walking the dense-allocation chunks
+    /// newest first, so the order depends on each tuple's size
+    /// (`hash_batches`). The tuples hold the table's target list
+    /// (`build_base_rel_tlists`): the columns the query reads above the
+    /// join, in the order its text reads them, then the join's keys in
+    /// clause order, then what the WHERE reads of them above the join. A
+    /// WHERE conjunct over this table alone runs at its scan under a right
+    /// join (`full` false) and so adds nothing; over a full join, or
+    /// reading both tables, it is a filter above the join, modelled only
+    /// for a full join's one further column. `false`, and the rows
+    /// untouched, when what the query reads is not known, a column's layout
+    /// or a key's hash is not modelled, the table does not grow, or it
+    /// outgrows `hash_mem` and splits into batches.
+    fn hash_grown_table_order(
+        &self,
+        rows: &mut Vec<Document>,
+        node: &secantus_pgplan::joins::JoinNode,
+        join_keys: &[String],
+        types: &[String],
+        rows_estimate: f64,
+        full: bool,
+    ) -> bool {
+        let (Some(needed), Some((key, more_keys)), Some((ty, more_types))) = (
+            crate::join_search::needed_keys(),
+            join_keys.split_first(),
+            types.split_first(),
+        ) else {
+            return false;
+        };
+        if more_keys.len() != more_types.len() {
+            return false;
+        }
+        let alias = crate::join_search::alias_of(key);
+        let mut keys: Vec<&str> = Vec::new();
+        for k in needed
+            .iter()
+            .map(String::as_str)
+            .filter(|k| crate::join_search::alias_of(k) == alias)
+            .chain(join_keys.iter().map(String::as_str))
+        {
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+        let projection = crate::join_search::projection();
+        if full {
+            let Some(project) = projection.as_ref() else {
+                return false;
+            };
+            let mut further = project
+                .iter()
+                .map(String::as_str)
+                .filter(|k| crate::join_search::alias_of(k) == alias && !keys.contains(k));
+            match (further.next(), further.next()) {
+                (None, _) => {}
+                (Some(k), None) => keys.push(k),
+                _ => return false,
+            }
+        } else if crate::join_search::where_spans() > 0 {
+            return false;
+        }
+        let cols: Option<Vec<(String, TupleCol)>> = keys
+            .into_iter()
+            .map(|k| Some((k.to_string(), TupleCol::of_type(&leaf_key_type(node, k)?)?)))
+            .collect();
+        let more: Vec<(String, String)> = more_keys
+            .iter()
+            .cloned()
+            .zip(more_types.iter().cloned())
+            .collect();
+        cols.is_some_and(|cols| self.hash_grown_order(rows, key, ty, &more, &cols, rows_estimate))
+    }
+
+    /// [`PgHandler::hash_grown_table_order`] for a narrow join's left
+    /// table, whose rows are its stored documents: the columns the select
+    /// list reads, then its ORDER BY's, then the join key `lf`. A computed
+    /// output column's reads are not modelled.
+    fn narrow_hash_grown_order(
+        &self,
+        join: &secantus_pgplan::JoinSelect,
+        rows: &mut Vec<Document>,
+        lf: &str,
+        ty: &str,
+        rows_estimate: f64,
+    ) -> bool {
+        if join.left_sub.is_some() || join.exprs.iter().any(Option::is_some) {
+            return false;
+        }
+        let Some(def) = self.lookup(&join.left.0) else {
+            return false;
+        };
+        let alias = &join.left.1;
+        let mut cols: Vec<(String, TupleCol)> = Vec::new();
+        let read = join
+            .columns
+            .iter()
+            .map(|(_, a, c)| (a, c))
+            .chain(join.order.iter().map(|(a, c, _)| (a, c)))
+            .filter(|(a, _)| *a == alias);
+        for (_, col) in read {
+            let Some(c) = def.column(col) else {
+                return false;
+            };
+            let Some(layout) = TupleCol::of_type(&c.pg_type) else {
+                return false;
+            };
+            let field = c.field().to_string();
+            if !cols.iter().any(|(f, _)| *f == field) {
+                cols.push((field, layout));
+            }
+        }
+        if !cols.iter().any(|(f, _)| f == lf) {
+            let Some(layout) = TupleCol::of_type(ty) else {
+                return false;
+            };
+            cols.push((lf.to_string(), layout));
+        }
+        self.hash_grown_order(rows, lf, ty, &[], &cols, rows_estimate)
+    }
+
+    /// Put `rows` in the order of the hash table they build when they
+    /// outgrow its buckets, their tuples holding `cols`.
+    fn hash_grown_order(
+        &self,
+        rows: &mut Vec<Document>,
+        key: &str,
+        ty: &str,
+        more: &[(String, String)],
+        cols: &[(String, TupleCol)],
+        rows_estimate: f64,
+    ) -> bool {
+        let spec = crate::hash_batches::HashSpec {
+            key,
+            ty,
+            more,
+            cols,
+            keep_nulls: true,
+            nbuckets: secantus_pgplan::joincost::hash_buckets(rows_estimate),
+            nbatch: 1,
+            space_allowed: self.hash_mem_bytes(),
+        };
+        let Some(build) = crate::hash_batches::build(rows, &spec) else {
+            return false;
+        };
+        let sizes = build.sizes();
+        if sizes.nbatch != 1 || sizes.nbuckets == sizes.nbuckets_original {
+            return false;
+        }
+        let mut taken: Vec<Option<Document>> = std::mem::take(rows).into_iter().map(Some).collect();
+        *rows = build
+            .table_order()
+            .into_iter()
+            .filter_map(|i| taken[i].take())
+            .collect();
+        true
     }
 
     /// The plan PostgreSQL picks for a general join of two plain tables on
@@ -13296,7 +13512,10 @@ impl PgHandler {
                     .map(|c| c.pg_type.clone())
             };
             if method == secantus_pgplan::joincost::JoinMethod::HashRightB
-                && key_type().is_some_and(|ty| hash_table_order(rows, &lf, &ty, a_rows))
+                && key_type().is_some_and(|ty| {
+                    hash_table_order(rows, &lf, &ty, a_rows)
+                        || self.narrow_hash_grown_order(join, rows, &lf, &ty, a_rows)
+                })
             {
                 // A hash right join: the right rows probe the left ones,
                 // hashed, in an inner join; the left rows nothing matched

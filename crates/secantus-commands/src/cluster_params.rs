@@ -9,8 +9,8 @@
 //! default. A parameter never set is its default, stamped with the null
 //! timestamp on a set member. A document written to the collection directly
 //! is read the same way, and deleting one returns the parameter to its
-//! default -- this server reads the collection on every `getClusterParameter`,
-//! so both hold here too.
+//! default: [`ClusterParameters`] keeps them in memory, as mongod does, and
+//! follows the committed writes to the collection (RM-418).
 //!
 //! Every rule and message below was measured on a one-member replica set and
 //! a standalone (2026-10-20). Of the fifteen parameters, only
@@ -24,11 +24,14 @@
 //! them; what they govern (sharding, queryable encryption, search, the
 //! serverless change-stream collection) is not on a single node.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock, Weak};
 
 use bson::{doc, Bson, Document};
 
-use crate::storage::{Storage, StorageError};
+use crate::storage::{ObservedOp, Storage, StorageError};
 use crate::{CommandContext, CommandError, HandlerResult};
 
 const PARAMS_DB: &str = "config";
@@ -502,21 +505,170 @@ fn pre_image_expiry(stored: Option<&Document>) -> Option<i64> {
         .and_then(safe_int64)
 }
 
-/// Hand the stored `changeStreamOptions` to the storage, which expires
-/// pre-images by it: at startup, as mongod reads its cluster parameters.
-pub fn apply_change_stream_options(storage: &dyn Storage) -> Result<(), StorageError> {
-    let rows = storage.find(
-        PARAMS_DB,
-        PARAMS_COLL,
-        &doc! {"_id": CHANGE_STREAM_OPTIONS},
-        None,
-        None,
-    )?;
-    let stored = rows
+/// The query settings' parameter, which `getClusterParameter` does not list.
+pub(crate) const QUERY_SETTINGS: &str = "querySettings";
+
+/// The server's cluster parameters, as mongod keeps them in memory: read
+/// from `config.clusterParameters` at startup and changed after only by the
+/// committed writes to it, `setClusterParameter`'s and `setQuerySettings`'
+/// own among them (`ClusterServerParameterOpObserver`). Measured on mongod
+/// 8.2.11, replica set and standalone (2026-12-01):
+///
+/// - a document inserted or updated sets its parameter, whatever its time,
+///   but one whose `clusterParameterTime` is not a timestamp is ignored,
+///   at startup too;
+/// - a delete, or a drop of the collection, returns it to its default;
+/// - a rename of the collection, either way, changes nothing until the next
+///   start.
+///
+/// A `querySettings` document mongod cannot parse aborts mongod as its write
+/// commits. Here it is ignored, as one without a time is.
+pub struct ClusterParameters {
+    state: RwLock<State>,
+    /// Told of each change of `changeStreamOptions`.
+    storage: Weak<dyn Storage>,
+}
+
+#[derive(std::default::Default)]
+struct State {
+    rows: HashMap<String, Arc<Document>>,
+    /// The query settings as last SET, which `serverStatus` reports: mongod
+    /// does not bring its counts down when the parameter is cleared.
+    last_query_settings: Option<Arc<Document>>,
+}
+
+impl ClusterParameters {
+    /// Read the stored parameters and observe the writes to them. Called
+    /// before the server takes its first connection, so no write falls
+    /// between the two. `None` for a backend that cannot report its writes:
+    /// the stored parameters are then read each time ([`current`]).
+    pub fn open(storage: &Arc<dyn Storage>) -> Result<Option<Arc<Self>>, StorageError> {
+        let params = Arc::new(ClusterParameters {
+            state: RwLock::new(<State as std::default::Default>::default()),
+            storage: Arc::downgrade(storage),
+        });
+        for raw in storage.find(PARAMS_DB, PARAMS_COLL, &Document::new(), None, None)? {
+            params.observe(ObservedOp::Put(&raw));
+        }
+        let observer = params.clone();
+        let observed = storage.set_op_observer(
+            PARAMS_DB,
+            PARAMS_COLL,
+            Box::new(move |op| observer.observe(op)),
+        );
+        Ok(observed.then_some(params))
+    }
+
+    fn get(&self, name: &str) -> Option<Arc<Document>> {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        state.rows.get(name).cloned()
+    }
+
+    fn last_query_settings(&self) -> Option<Arc<Document>> {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        state.last_query_settings.clone()
+    }
+
+    fn observe(&self, op: ObservedOp<'_>) {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let expiry_changed = match op {
+            ObservedOp::Put(raw) => {
+                let row = match crate::bsondoc::from_bytes(raw) {
+                    Ok(row) if is_readable(&row) => Arc::new(row),
+                    _ => return,
+                };
+                let Ok(name) = row.get_str("_id").map(str::to_string) else {
+                    return;
+                };
+                if name == QUERY_SETTINGS {
+                    state.last_query_settings = Some(row.clone());
+                }
+                let expiry_changed = name == CHANGE_STREAM_OPTIONS;
+                state.rows.insert(name, row);
+                expiry_changed
+            }
+            ObservedOp::Delete(raw) => {
+                let Ok(row) = crate::bsondoc::from_bytes(raw) else {
+                    return;
+                };
+                let Ok(name) = row.get_str("_id") else {
+                    return;
+                };
+                state.rows.remove(name);
+                name == CHANGE_STREAM_OPTIONS
+            }
+            ObservedOp::Drop => {
+                state.rows.clear();
+                true
+            }
+        };
+        if expiry_changed {
+            if let Some(storage) = self.storage.upgrade() {
+                let options = state.rows.get(CHANGE_STREAM_OPTIONS);
+                storage
+                    .set_pre_image_expire_after_seconds(pre_image_expiry(options.map(Arc::as_ref)));
+            }
+        }
+    }
+}
+
+/// Whether a stored document sets its parameter: it has a time, and one that
+/// is the query settings' parses.
+fn is_readable(row: &Document) -> bool {
+    matches!(row.get("clusterParameterTime"), Some(Bson::Timestamp(_)))
+        && (row.get_str("_id") != Ok(QUERY_SETTINGS) || crate::query_settings::is_parameter(row))
+}
+
+/// The parameter `name`'s document, if it is set: the server's, or (in a
+/// context without them) the stored one.
+pub(crate) fn current(
+    ctx: &CommandContext,
+    name: &str,
+) -> Result<Option<Arc<Document>>, CommandError> {
+    match &ctx.cluster_params {
+        Some(params) => Ok(params.get(name)),
+        None => stored(ctx.storage()?, name),
+    }
+}
+
+thread_local! {
+    /// The parameters of the server whose `aggregate` runs on this thread,
+    /// for its `$querySettings` stage.
+    static CURRENT: RefCell<Option<Arc<ClusterParameters>>> = const { RefCell::new(None) };
+}
+
+/// The `aggregate` about to run is the server's whose parameters these are.
+pub(crate) fn set_current(params: Option<Arc<ClusterParameters>>) {
+    CURRENT.with(|c| *c.borrow_mut() = params);
+}
+
+/// [`current`], for a stage of the `aggregate` running on this thread.
+pub(crate) fn current_of_aggregate(
+    storage: &dyn Storage,
+    name: &str,
+) -> Result<Option<Arc<Document>>, CommandError> {
+    match CURRENT.with(|c| c.borrow().clone()) {
+        Some(params) => Ok(params.get(name)),
+        None => stored(storage, name),
+    }
+}
+
+fn stored(storage: &dyn Storage, name: &str) -> Result<Option<Arc<Document>>, CommandError> {
+    let rows = storage
+        .find(PARAMS_DB, PARAMS_COLL, &doc! {"_id": name}, None, None)
+        .map_err(crate::util::command_error)?;
+    Ok(rows
         .first()
-        .and_then(|raw| crate::bsondoc::from_bytes(raw).ok());
-    storage.set_pre_image_expire_after_seconds(pre_image_expiry(stored.as_ref()));
-    Ok(())
+        .and_then(|raw| crate::bsondoc::from_bytes(raw).ok())
+        .map(Arc::new))
+}
+
+/// The query settings as last set, which `serverStatus` reports.
+pub(crate) fn last_query_settings(ctx: &CommandContext) -> Option<Arc<Document>> {
+    match &ctx.cluster_params {
+        Some(params) => params.last_query_settings(),
+        None => current(ctx, QUERY_SETTINGS).ok().flatten(),
+    }
 }
 
 /// `changeStreamOptions` as `getClusterParameter` reports it.
@@ -543,28 +695,6 @@ fn parsed(p: &Param, stored: Option<&Document>) -> Document {
         out.insert(f.name, parsed_field(f, stored.and_then(|d| d.get(f.name))));
     }
     out
-}
-
-/// Every stored parameter document, by name.
-fn stored(ctx: &CommandContext) -> Result<Vec<Document>, CommandError> {
-    let rows = ctx
-        .storage()?
-        .find(PARAMS_DB, PARAMS_COLL, &Document::new(), None, None)
-        .map_err(crate::util::command_error)?;
-    Ok(rows
-        .iter()
-        .filter_map(|raw| crate::bsondoc::from_bytes(raw).ok())
-        .collect())
-}
-
-fn stored_one(ctx: &CommandContext, name: &str) -> Result<Option<Document>, CommandError> {
-    let rows = ctx
-        .storage()?
-        .find(PARAMS_DB, PARAMS_COLL, &doc! {"_id": name}, None, None)
-        .map_err(crate::util::command_error)?;
-    Ok(rows
-        .first()
-        .and_then(|raw| crate::bsondoc::from_bytes(raw).ok()))
 }
 
 /// `setClusterParameter`.
@@ -627,9 +757,6 @@ pub fn set_cluster_parameter(doc: &Document, ctx: &mut CommandContext) -> Handle
             true,
         )
         .map_err(crate::util::command_error)?;
-    if param.name == CHANGE_STREAM_OPTIONS {
-        storage.set_pre_image_expire_after_seconds(pre_image_expiry(Some(value)));
-    }
     Ok(doc! {"ok": 1.0})
 }
 
@@ -693,12 +820,16 @@ pub fn get_cluster_parameter(doc: &Document, ctx: &mut CommandContext) -> Handle
             })
             .collect::<Result<_, _>>()?,
     };
-    let rows = stored(ctx)?;
+    let rows = chosen
+        .iter()
+        .map(|p| current(ctx, p.name))
+        .collect::<Result<Vec<_>, _>>()?;
     let set_member = ctx.replica_set_name.is_some();
     let out: Vec<Bson> = chosen
         .into_iter()
-        .map(|p| {
-            let row = rows.iter().find(|r| r.get_str("_id") == Ok(p.name));
+        .zip(&rows)
+        .map(|(p, row)| {
+            let row = row.as_deref();
             let mut d = doc! {"_id": p.name};
             // A set member stamps each parameter with the time it was set,
             // the null timestamp for one never set; a standalone leaves the
@@ -766,10 +897,10 @@ pub(crate) fn default_read_budget(doc: &Document, ctx: &CommandContext) -> i64 {
         .iter()
         .find(|p| p.name == "defaultMaxTimeMS")
         .expect("defaultMaxTimeMS is a cluster parameter");
-    let Ok(row) = stored_one(ctx, param.name) else {
+    let Ok(row) = current(ctx, param.name) else {
         return 0;
     };
-    parsed(param, row.as_ref())
+    parsed(param, row.as_deref())
         .get("readOperations")
         .and_then(crate::util::as_i64)
         .unwrap_or(0)

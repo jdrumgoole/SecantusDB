@@ -22642,6 +22642,23 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Index Cond: (relname = 'pg_class'::name)",
         ],
     ),
+    "a left join on two equalities over never analysed tables is priced": (
+        "RP-1757",
+        [
+            "create table t5 (a int, b int, c text)",
+            "insert into t5 select g % 3, g % 7, 'z' || g from generate_series(1, 300) g",
+            "create table u1 (a int primary key, b int, c text)",
+            "insert into u1 select g, g % 5, 'u' || g from generate_series(1, 300) g",
+        ],
+        "explain select x.c, z.c from u1 x left join t5 z on z.b = x.a and z.a = x.b",
+        [
+            "Hash Right Join  (cost=40.00..68.30 rows=1200 width=64)",
+            "  Hash Cond: ((z.b = x.a) AND (z.a = x.b))",
+            "  ->  Seq Scan on t5 z  (cost=0.00..22.00 rows=1200 width=40)",
+            "  ->  Hash  (cost=22.00..22.00 rows=1200 width=40)",
+            "        ->  Seq Scan on u1 x  (cost=0.00..22.00 rows=1200 width=40)",
+        ],
+    ),
 }
 
 

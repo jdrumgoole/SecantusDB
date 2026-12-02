@@ -259,7 +259,10 @@ engines.
   what calls X, how A reaches B, what a symbol does -- ask the graph first:
   `graphify query "..." --budget 1500`, `graphify explain "<symbol>"`,
   `graphify path "A" "B"` (from a worktree, add `--graph
-  /Users/jdrumgoole/GIT/SecantusDB/graphify-out/graph.json`). For a literal
+  "$(dirname "$(git rev-parse --path-format=absolute
+  --git-common-dir)")/graphify-out/graph.json"`, the main checkout's graph
+  on either machine). Install with `uv tool install graphifyy`; a machine
+  with no graph yet builds it with the same `graphify update .`. For a literal
   string -- an error message, a SQLSTATE, a function name -- grep is cheaper
   and exact: a query for the GROUP BY constant check returned MongoDB nodes.
   A graph you could not refresh is not current; say so and use grep.
@@ -372,15 +375,16 @@ After every push (to a feature branch via PR — the default — or to `main`), 
 
 ## Parallel sessions and subagents: a machine-wide budget
 
-Joe works on **two machines**, and both configurations below are current.
+Joe works on **three machines**, and every configuration below is current.
 Read which one you are on before sizing any work (`sysctl -n hw.ncpu
-hw.memsize`); the limit is the machine, not the session, so it is shared by
+hw.memsize` on the Macs, `nproc; free -g` on Linux); the limit is the machine, not the session, so it is shared by
 every session on it:
 
 | machine | cores | memory | build/test budget |
 | --- | --- | --- | --- |
 | the 12-core Mac | 12 | 32 GB | 4 agents x `CARGO_BUILD_JOBS=3` = 12, across two sessions |
 | the Apple M1 | 8 (4 performance + 4 efficiency) | 16 GB | **six cores** (Joe, 2026-11-25: "Keep it to six cores"): two `fix_many` lanes x `CARGO_BUILD_JOBS=3`, `SECANTUS_LOAD_CEILING=6` |
+| the Linux box (Ubuntu 24.04 on WSL2) | 16 | 11 GB | **two building agents x `CARGO_BUILD_JOBS=4`**, `SECANTUS_LOAD_CEILING=12` (Joe, 2026-12-02); memory, not cores, is the limit: two fat-LTO links at once is the ceiling |
 
 - **At most 2 agents that build or test per session** (4 across two
   sessions on the 12-core Mac). Each compiles its own worktree (a

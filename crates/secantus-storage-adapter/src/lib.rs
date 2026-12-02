@@ -1566,6 +1566,27 @@ impl CmdStorage for StorageAdapter {
         self.inner.set_pre_image_expire_after_seconds(secs);
     }
 
+    fn set_op_observer(
+        &self,
+        db: &str,
+        coll: &str,
+        report: secantus_commands::storage::OpObserverFn,
+    ) -> bool {
+        use secantus_commands::storage::ObservedOp as Reported;
+        use secantus_storage::ObservedOp;
+        self.inner.set_op_observer(
+            db,
+            coll,
+            Box::new(move |op| {
+                report(match op {
+                    ObservedOp::Put(doc) => Reported::Put(doc),
+                    ObservedOp::Delete(doc) => Reported::Delete(doc),
+                    ObservedOp::Drop => Reported::Drop,
+                })
+            }),
+        )
+    }
+
     fn set_oplog_min_retention_seconds(&self, secs: i64) -> Result<(), StorageError> {
         self.inner.set_oplog_min_retention_seconds(secs);
         Ok(())

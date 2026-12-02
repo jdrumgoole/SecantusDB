@@ -216,7 +216,7 @@ struct Shared {
     /// The latest FTDC sample, taken by `ftdc_loop`.
     ftdc: Arc<secantus_commands::ftdc::Ftdc>,
     /// The query settings, as last read or written.
-    query_settings: Arc<secantus_commands::query_settings::QuerySettingsStore>,
+    cluster_params: Option<Arc<secantus_commands::cluster_params::ClusterParameters>>,
     address: SocketAddr,
     /// The Unix socket's file while the server listens on it; `stop`
     /// removes it.
@@ -519,10 +519,11 @@ pub fn bind(
             .map_err(|e| io::Error::other(format!("creating the session collections: {e:?}")))?;
     }
     times.start_up_repl_coord = step.elapsed();
-    // How long pre-images are kept, as `changeStreamOptions` last set it.
+    // The cluster parameters, and how long pre-images are kept, which
+    // `changeStreamOptions` sets.
     let step = Instant::now();
-    secantus_commands::cluster_params::apply_change_stream_options(storage.as_ref())
-        .map_err(|e| io::Error::other(format!("reading changeStreamOptions: {e:?}")))?;
+    let cluster_params = secantus_commands::cluster_params::ClusterParameters::open(&storage)
+        .map_err(|e| io::Error::other(format!("reading the cluster parameters: {e:?}")))?;
     times.standalone_cluster_params = step.elapsed();
     // A set member keeps its configuration in `local.system.replset`, as
     // mongod does, so its `replicaSetId` outlives the process.
@@ -737,7 +738,7 @@ pub fn bind(
         slow_ops: Arc::new(secantus_commands::slowop::SlowOpSettings::new()),
         profiler: Arc::new(secantus_commands::profiler::Profiler::new()),
         ftdc: Arc::new(secantus_commands::ftdc::Ftdc::new()),
-        query_settings: Arc::new(secantus_commands::query_settings::QuerySettingsStore::new()),
+        cluster_params,
         address,
         socket_file: Mutex::new(socket_file),
         next_conn_id: AtomicI64::new(1),
@@ -1752,7 +1753,7 @@ fn make_context(
         .with_slow_ops(shared.slow_ops.clone())
         .with_profiler(shared.profiler.clone())
         .with_ftdc(shared.ftdc.clone())
-        .with_query_settings(shared.query_settings.clone())
+        .with_cluster_params(shared.cluster_params.clone())
         // `next_conn_id` starts at 1 and is bumped per accepted connection, so
         // it is the lifetime total plus one; `conns` holds the live sockets.
         .with_conn_stats(secantus_commands::ConnStats {

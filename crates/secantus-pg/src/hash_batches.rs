@@ -291,6 +291,9 @@ pub(crate) struct HashBuild {
 pub(crate) struct HashSpec<'a> {
     pub(crate) key: &'a str,
     pub(crate) ty: &'a str,
+    /// A join on several clauses: each further key and its type, in
+    /// clause order.
+    pub(crate) more: &'a [(String, String)],
     pub(crate) cols: &'a [(String, TupleCol)],
     /// `HJ_FILL_INNER`: a NULL key is hashed (as 0) rather than dropped.
     pub(crate) keep_nulls: bool,
@@ -323,10 +326,23 @@ pub(crate) fn build(rows: &[Document], spec: &HashSpec<'_>) -> Option<HashBuild>
     let mut tuples = Vec::with_capacity(rows.len());
     let mut dropped = Vec::new();
     for (i, row) in rows.iter().enumerate() {
-        let Some(hash) = key_hash(row, spec.key, spec.ty, spec.keep_nulls)? else {
+        let Some(mut hash) = key_hash(row, spec.key, spec.ty, spec.keep_nulls)? else {
             dropped.push(i);
             continue;
         };
+        // `ExecHashGetHashValue`: the value so far rotated left a bit
+        // before each key's is XORed in (a kept NULL adding nothing).
+        let mut null = false;
+        for (key, ty) in spec.more {
+            match key_hash(row, key, ty, spec.keep_nulls)? {
+                Some(h) => hash = hash.rotate_left(1) ^ h,
+                None => null = true,
+            }
+        }
+        if null {
+            dropped.push(i);
+            continue;
+        }
         let (nulls, data) = crate::tuple_data_size(row, spec.cols)?;
         // `heap_form_minimal_tuple`: the header and its null bitmap,
         // maxaligned, then the data.
@@ -471,6 +487,7 @@ mod tests {
         HashSpec {
             key: "k",
             ty: "int4",
+            more: &[],
             cols,
             keep_nulls: false,
             nbuckets,
@@ -526,6 +543,35 @@ mod tests {
         }
         assert!(inner_seen.iter().all(|&c| c == 1));
         assert!(outer_seen.iter().all(|&c| c == 1));
+    }
+
+    /// A table hashed on two keys: each row's hash is its first key's
+    /// rotated left a bit, XORed with its second's, and a NULL second key
+    /// is kept (adding nothing) or drops the row (RP-1335).
+    #[test]
+    fn a_second_key_is_combined_into_the_hash() {
+        let cols = vec![
+            ("k".to_string(), TupleCol::Fixed { len: 4, align: 4 }),
+            ("j".to_string(), TupleCol::Fixed { len: 4, align: 4 }),
+        ];
+        let more = vec![("j".to_string(), "int4".to_string())];
+        let rows = vec![doc! {"k": 1, "j": 2}, doc! {"k": 3, "j": Bson::Null}];
+        let hash = |v: i32| secantus_pgplan::joincost::hash_value(&Bson::Int32(v), "int4").unwrap();
+        for keep_nulls in [true, false] {
+            let s = HashSpec {
+                more: &more,
+                keep_nulls,
+                ..spec(&cols, 1024, 4 << 20)
+            };
+            let b = build(&rows, &s).unwrap();
+            assert_eq!(b.table.tuples[0].hash, hash(1).rotate_left(1) ^ hash(2));
+            if keep_nulls {
+                assert_eq!(b.table.tuples[1].hash, hash(3).rotate_left(1));
+                assert!(b.dropped.is_empty());
+            } else {
+                assert_eq!(b.dropped, vec![1]);
+            }
+        }
     }
 
     /// A LEFT join's NULL outer key hashes as 0 and is probed in batch 0;

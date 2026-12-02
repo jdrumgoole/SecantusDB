@@ -423,9 +423,9 @@ def test_a_hash_key_hashes_under_its_collation(dsn: str) -> None:
     )[-2:] == ["INSERT 0 6", [("a", 1), ("b", 1), ("c", 1)]]
 
 
-@pytest.mark.backlog("RP-1437")
+@pytest.mark.backlog_fixed("RP-1437")
 def test_pg_get_partition_constraintdef_prints_the_constraint(dsn: str) -> None:
-    """The partition's constraint as SQL; 0A000 here."""
+    """The partition's constraint as SQL; it was refused, 0A000."""
     assert _run(
         dsn,
         [

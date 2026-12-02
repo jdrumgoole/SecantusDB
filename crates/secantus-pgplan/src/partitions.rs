@@ -692,36 +692,17 @@ pub fn key_class_and_collation(def: &TableDef) -> (Vec<i64>, Vec<i64>) {
     (classes, collations)
 }
 
-/// `quote` a bound datum's canonical text as ruleutils prints it in
-/// `pg_get_expr(relpartbound)`: numbers bare, everything else as a literal.
-pub fn render_datum(text: &str, pg_type: &str) -> String {
+/// A bound datum's canonical text as ruleutils prints it in
+/// `pg_get_expr(relpartbound)` and a range bound's error detail
+/// (`get_const_expr` with `showtype` -1): an `integer` bare unless
+/// negative, a float-looking `numeric` bare, a `boolean` as `true` /
+/// `false`, everything else a quoted literal; MINVALUE / MAXVALUE as
+/// themselves. `typmod` pads a `char(n)`.
+pub fn render_datum(text: &str, pg_type: &str, typmod: i32) -> String {
     if text == "MINVALUE" || text == "MAXVALUE" {
         return text.to_string();
     }
-    let numeric = matches!(
-        pg_type,
-        "int2"
-            | "int4"
-            | "int8"
-            | "smallint"
-            | "integer"
-            | "int"
-            | "bigint"
-            | "numeric"
-            | "decimal"
-            | "float4"
-            | "float8"
-            | "real"
-            | "double precision"
-            | "oid"
-    );
-    if numeric && !text.starts_with('-') {
-        text.to_string()
-    } else if numeric {
-        format!("'{text}'")
-    } else {
-        format!("'{}'", text.replace('\'', "''"))
-    }
+    const_shown(text, pg_type, typmod).0
 }
 
 /// One key column or (parenthesised) expression, as bounds need it.
@@ -959,6 +940,700 @@ fn conj(parts: &[String]) -> String {
 
 fn disj(parts: &[String]) -> String {
     format!("({})", parts.join(" OR "))
+}
+
+/// One partition key as `pg_get_partition_constraintdef` prints the
+/// constraint over it (`get_partition_qual_relid`): what
+/// `RelationGetPartitionKey` holds of it, settled by the executor.
+pub struct QualKey {
+    /// The key as ruleutils prints it: a column's quoted name, an
+    /// expression as `pg_get_expr` prints it.
+    pub shown: String,
+    /// `parttypid` / `parttypmod`: the type and modifier its bound datums
+    /// are Consts of.
+    pub ty: String,
+    pub typmod: i32,
+    /// `partcollation`: the collation the bounds' Consts carry
+    /// (`transformPartitionBoundValue`); `None` for a type that takes none.
+    pub collation: Option<String>,
+    /// `parttypcoll`: the key's own collation, which a DEFAULT list
+    /// partition's Consts carry (they are built from the bound info).
+    pub type_collation: Option<String>,
+    /// The type a comparison relabels the key to (`make_partition_op_expr`:
+    /// when the operator class takes another type, or the key compares under
+    /// a collation not its own), as `format_type_with_typemod` names it.
+    pub relabel: Option<String>,
+    /// The operator class's btree operators, by strategy: <, <=, =, >=, >.
+    pub ops: [&'static str; 5],
+    /// An array-typed key: a list bound's values are ORed equalities, never
+    /// `= ANY (ARRAY[...])`.
+    pub is_array: bool,
+}
+
+/// The partitioned table `parent`'s key, in declared order, as its
+/// partitions' constraints compare it (`RelationGetPartitionKey`).
+pub fn qual_keys(parent: &TableDef) -> Vec<QualKey> {
+    let Ok(by) = parent.extra.get_document("partition_by") else {
+        return Vec::new();
+    };
+    let strs = |k: &str| -> Vec<String> {
+        by.get_array(k)
+            .map(|a| {
+                a.iter()
+                    .map(|v| v.as_str().unwrap_or_default().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let (names, types, collations) = (strs("columns"), strs("key_types"), strs("collations"));
+    let opclasses: Vec<i64> = by
+        .get_array("opclasses")
+        .map(|a| a.iter().map(|v| v.as_i64().unwrap_or(0)).collect())
+        .unwrap_or_default();
+    let all_classes = misc_alter::all_opclasses();
+    names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let expression = n.starts_with('(');
+            // `parttypid` / `parttypmod`: a domain or enum column is of its
+            // domain or enum, which carries no modifier.
+            let (ty, typmod) = match parent.column(n).filter(|_| !expression) {
+                Some(c) => match ["domain_type", "enum_type"]
+                    .iter()
+                    .find_map(|k| c.extra.get_str(k).ok())
+                {
+                    Some(t) => (t.to_string(), -1),
+                    None => (c.pg_type.clone(), c.typmod),
+                },
+                None => (types.get(i).cloned().unwrap_or_default(), -1),
+            };
+            let shown = if expression {
+                ruleutils::expr_def(n, parent).unwrap_or_else(|| n.clone())
+            } else {
+                scalar::quote_identifier(n)
+            };
+            let collation = collations.get(i).filter(|c| !c.is_empty()).cloned();
+            let type_collation =
+                natural_collation(n, parent).filter(|c| c != collation::INDETERMINATE);
+            let class = opclasses
+                .get(i)
+                .and_then(|oid| all_classes.iter().find(|c| c.oid == *oid));
+            let intype = class.and_then(|c| pgtypes::type_name_of_oid(c.intype));
+            // `get_partition_operator`'s `need_relabel`, or a collation not
+            // the key's own.
+            let other_type = intype
+                .as_deref()
+                .is_some_and(|t| t != ty && !is_polymorphic_intype(t));
+            let relabel = (other_type || collation != type_collation).then(|| {
+                let to = match intype.as_deref() {
+                    Some(t) if !is_polymorphic_intype(t) => t.to_string(),
+                    _ => ty.clone(),
+                };
+                scalar::format_type_text(&to, Some(-1))
+            });
+            QualKey {
+                shown,
+                is_array: ty.ends_with("[]"),
+                ty,
+                typmod,
+                collation,
+                type_collation,
+                relabel,
+                ops: btree_operators(class.map_or("", |c| c.name.as_str())),
+            }
+        })
+        .collect()
+}
+
+/// The btree operators of the operator class `name`, by strategy number.
+pub fn btree_operators(opclass: &str) -> [&'static str; 5] {
+    if opclass.ends_with("_pattern_ops") {
+        ["~<~", "~<=~", "=", "~>=~", "~>~"]
+    } else if opclass == "record_image_ops" {
+        ["*<", "*<=", "*=", "*>=", "*>"]
+    } else {
+        ["<", "<=", "=", ">=", ">"]
+    }
+}
+
+const LT: usize = 0;
+const LE: usize = 1;
+const EQ: usize = 2;
+const GE: usize = 3;
+const GT: usize = 4;
+
+/// The SQL of a polymorphic pseudo-type an operator class may take
+/// (`IsPolymorphicType`, and `record`), which a key is never relabelled to.
+pub fn is_polymorphic_intype(name: &str) -> bool {
+    matches!(
+        name,
+        "anyelement"
+            | "anyarray"
+            | "anynonarray"
+            | "anyenum"
+            | "anyrange"
+            | "anymultirange"
+            | "anycompatible"
+            | "anycompatiblearray"
+            | "anycompatiblenonarray"
+            | "anycompatiblerange"
+            | "anycompatiblemultirange"
+            | "record"
+    )
+}
+
+/// ruleutils' `get_const_expr` before its label: the datum (its canonical
+/// output text, a `char(n)`'s padded to its width) as printed, and whether
+/// `showtype` 0 labels it with its type.
+fn const_shown(text: &str, ty: &str, typmod: i32) -> (String, bool) {
+    let base = ty.trim();
+    let text = match base {
+        "bpchar" | "character" if typmod > 4 => {
+            let n = usize::try_from(typmod - 4).unwrap_or(0);
+            let len = text.chars().count();
+            format!("{text}{}", " ".repeat(n.saturating_sub(len)))
+        }
+        _ => text.to_string(),
+    };
+    match base {
+        "int4" | "integer" | "int" => {
+            if text.starts_with('-') {
+                (format!("'{text}'"), true)
+            } else {
+                (text, false)
+            }
+        }
+        "numeric" | "decimal" => {
+            let float_like =
+                text.starts_with(|c: char| c.is_ascii_digit()) && text.contains(['e', 'E', '.']);
+            if float_like {
+                // Labelled anyway when it carries a modifier.
+                (text, typmod >= 0)
+            } else {
+                (format!("'{text}'"), true)
+            }
+        }
+        "bool" | "boolean" => {
+            let t = matches!(text.as_str(), "t" | "true");
+            ((if t { "true" } else { "false" }).to_string(), false)
+        }
+        _ => (format!("'{}'", text.replace('\'', "''")), true),
+    }
+}
+
+/// ruleutils' `get_const_expr` with `showtype` 0, for a bound datum (its
+/// canonical text) of type `ty` / `typmod` carrying `collation`.
+fn qual_const(text: &str, ty: &str, typmod: i32, collation: Option<&str>) -> String {
+    let base = ty.trim();
+    let (mut out, label) = const_shown(text, base, typmod);
+    if label {
+        out.push_str("::");
+        out.push_str(&scalar::format_type_text(base, Some(typmod)));
+    }
+    // `get_const_collation`: a collation other than the type's own.
+    if let Some(c) = collation.filter(|c| !c.is_empty()) {
+        if type_collation(base).as_deref() != Some(c) {
+            out.push_str(&format!(" COLLATE {}", scalar::quote_identifier(c)));
+        }
+    }
+    out
+}
+
+/// `(key IS [NOT] NULL)`.
+fn null_test(key: &QualKey, not: bool) -> String {
+    let what = if not { "IS NOT NULL" } else { "IS NULL" };
+    format!("({} {what})", key.shown)
+}
+
+/// The key as a comparison's left operand: relabelled where
+/// `make_partition_op_expr` relabels it, `(t)::text`.
+fn op_operand(key: &QualKey) -> String {
+    match &key.relabel {
+        Some(ty) => format!("({})::{ty}", key.shown),
+        None => key.shown.clone(),
+    }
+}
+
+/// `make_partition_op_expr` for a range key: `(key OP datum)`.
+fn range_op(key: &QualKey, strategy: usize, datum: &str) -> String {
+    let c = qual_const(datum, &key.ty, key.typmod, key.collation.as_deref());
+    format!("({} {} {c})", op_operand(key), key.ops[strategy])
+}
+
+/// `makeBoolExpr` over `args`, printed as ruleutils prints it.
+fn bool_expr(op: &str, args: &[String]) -> String {
+    format!("({})", args.join(&format!(" {op} ")))
+}
+
+/// One argument alone, else `op` over all of them (`list_length > 1 ?
+/// makeBoolExpr : linitial`).
+fn one_or(op: &str, args: Vec<String>) -> String {
+    if args.len() == 1 {
+        args.into_iter().next().unwrap_or_default()
+    } else {
+        bool_expr(op, &args)
+    }
+}
+
+/// `make_ands_explicit`.
+fn ands_explicit(args: Vec<String>) -> String {
+    if args.is_empty() {
+        "true".to_string()
+    } else {
+        one_or("AND", args)
+    }
+}
+
+fn bound_texts(bound: &Document, field: &str) -> Vec<Option<String>> {
+    bound
+        .get_array(field)
+        .map(|a| a.iter().map(|v| v.as_str().map(str::to_string)).collect())
+        .unwrap_or_default()
+}
+
+/// A range datum's value, `None` for MINVALUE / MAXVALUE.
+fn range_value(d: Option<&Option<String>>) -> Option<&str> {
+    match d?.as_deref() {
+        Some("MINVALUE" | "MAXVALUE") | None => None,
+        Some(v) => Some(v),
+    }
+}
+
+fn is_kind(d: Option<&Option<String>>, kind: &str) -> bool {
+    d.is_some_and(|d| d.as_deref() == Some(kind))
+}
+
+/// `partition_rbound_cmp` of two lower bounds, for the order of a
+/// partition descriptor's range partitions.
+fn lower_bound_order(
+    a: &[Option<String>],
+    b: &[Option<String>],
+    cmp: &dyn Fn(usize, &str, &str) -> std::cmp::Ordering,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let rank = |d: &Option<String>| match d.as_deref() {
+        Some("MINVALUE") => 0,
+        Some("MAXVALUE") => 2,
+        _ => 1,
+    };
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        let order = match (rank(x), rank(y)) {
+            (1, 1) => cmp(
+                i,
+                x.as_deref().unwrap_or_default(),
+                y.as_deref().unwrap_or_default(),
+            ),
+            (p, q) => p.cmp(&q),
+        };
+        if order != Ordering::Equal || rank(x) != 1 {
+            return order;
+        }
+    }
+    Ordering::Equal
+}
+
+/// `get_qual_from_partbound`: the implicit-AND list of one partition's own
+/// constraint over its parent's key (`strategy` `list`, `range` or `hash`), each item as ruleutils prints it.
+/// `siblings` are the parent's other partitions' bounds, which a DEFAULT
+/// partition is the complement of; `parent_oid` is what a hash
+/// partition's `satisfies_hash_partition` names; `cmp` orders two datums
+/// of key `i` as its operator class and collation do.
+pub fn partition_qual(
+    strategy: &str,
+    keys: &[QualKey],
+    bound: &Document,
+    siblings: &[Document],
+    parent_oid: i64,
+    cmp: &dyn Fn(usize, &str, &str) -> std::cmp::Ordering,
+) -> Vec<String> {
+    let default = bound.get_str("kind") == Ok("default");
+    match strategy {
+        "hash" => {
+            let mut args = vec![
+                format!("'{parent_oid}'::oid"),
+                bound.get_i32("modulus").unwrap_or(0).to_string(),
+                bound.get_i32("remainder").unwrap_or(0).to_string(),
+            ];
+            args.extend(keys.iter().map(|k| k.shown.clone()));
+            vec![format!("satisfies_hash_partition({})", args.join(", "))]
+        }
+        "range" if default => {
+            let mut others: Vec<&Document> = siblings
+                .iter()
+                .filter(|s| s.get_str("kind") != Ok("default"))
+                .collect();
+            others.sort_by(|a, b| {
+                lower_bound_order(&bound_texts(a, "from"), &bound_texts(b, "from"), cmp)
+            });
+            let or_args: Vec<String> = others
+                .iter()
+                .map(|s| {
+                    let part = range_qual(
+                        keys,
+                        &bound_texts(s, "from"),
+                        &bound_texts(s, "to"),
+                        true,
+                        cmp,
+                    );
+                    one_or("AND", part)
+                })
+                .collect();
+            if or_args.is_empty() {
+                return Vec::new();
+            }
+            let mut all: Vec<String> = keys.iter().map(|k| null_test(k, true)).collect();
+            all.push(one_or("OR", or_args));
+            vec![format!("(NOT {})", bool_expr("AND", &all))]
+        }
+        "range" => range_qual(
+            keys,
+            &bound_texts(bound, "from"),
+            &bound_texts(bound, "to"),
+            false,
+            cmp,
+        ),
+        _ => list_qual(keys, bound, siblings, default, cmp),
+    }
+}
+
+/// `get_qual_for_list`.
+fn list_qual(
+    keys: &[QualKey],
+    bound: &Document,
+    siblings: &[Document],
+    default: bool,
+    cmp: &dyn Fn(usize, &str, &str) -> std::cmp::Ordering,
+) -> Vec<String> {
+    let Some(key) = keys.first() else {
+        return Vec::new();
+    };
+    let mut has_null = false;
+    let elems: Vec<String> = if default {
+        // The bound info's datums: every other partition's, in order, once.
+        let mut datums: Vec<String> = Vec::new();
+        for s in siblings
+            .iter()
+            .filter(|s| s.get_str("kind") != Ok("default"))
+        {
+            for v in bound_texts(s, "values") {
+                match v {
+                    Some(v) => datums.push(v),
+                    None => has_null = true,
+                }
+            }
+        }
+        datums.sort_by(|a, b| cmp(0, a, b));
+        datums.dedup_by(|a, b| cmp(0, a, b) == std::cmp::Ordering::Equal);
+        if datums.is_empty() && !has_null {
+            return Vec::new();
+        }
+        datums
+            .iter()
+            .map(|d| qual_const(d, &key.ty, key.typmod, key.type_collation.as_deref()))
+            .collect()
+    } else {
+        bound_texts(bound, "values")
+            .into_iter()
+            .filter_map(|v| {
+                if v.is_none() {
+                    has_null = true;
+                }
+                v
+            })
+            .map(|d| qual_const(&d, &key.ty, key.typmod, key.collation.as_deref()))
+            .collect()
+    };
+    let operand = op_operand(key);
+    let eq = key.ops[EQ];
+    let opexpr = match elems.len() {
+        0 => None,
+        n if n > 1 && !key.is_array => Some(format!(
+            "({operand} {eq} ANY (ARRAY[{}]))",
+            elems.join(", ")
+        )),
+        _ => Some(one_or(
+            "OR",
+            elems
+                .iter()
+                .map(|e| format!("({operand} {eq} {e})"))
+                .collect(),
+        )),
+    };
+    let result = if has_null {
+        let is_null = null_test(key, false);
+        vec![match opexpr {
+            Some(op) => bool_expr("OR", &[is_null, op]),
+            None => is_null,
+        }]
+    } else {
+        let mut r = vec![null_test(key, true)];
+        r.extend(opexpr);
+        r
+    };
+    if default {
+        vec![format!("(NOT {})", ands_explicit(result))]
+    } else {
+        result
+    }
+}
+
+/// `get_qual_for_range` over one partition's datums (MINVALUE / MAXVALUE
+/// as those words); `for_default` when it is one arm of a DEFAULT
+/// partition's complement, which leaves out the key's NOT NULL tests.
+fn range_qual(
+    keys: &[QualKey],
+    lower: &[Option<String>],
+    upper: &[Option<String>],
+    for_default: bool,
+    cmp: &dyn Fn(usize, &str, &str) -> std::cmp::Ordering,
+) -> Vec<String> {
+    let nulltests = || -> Vec<String> { keys.iter().map(|k| null_test(k, true)).collect() };
+    let mut result = if for_default { Vec::new() } else { nulltests() };
+    let n = keys.len().min(lower.len()).min(upper.len());
+    // The leading columns whose two bounds are equal: `key = value`.
+    let mut i = 0;
+    while i < n {
+        let (Some(lo), Some(hi)) = (range_value(lower.get(i)), range_value(upper.get(i))) else {
+            break;
+        };
+        if cmp(i, lo, hi) != std::cmp::Ordering::Equal || i + 1 == n {
+            break;
+        }
+        result.push(range_op(&keys[i], EQ, lo));
+        i += 1;
+    }
+    let arms = n - i;
+    let (mut lower_arms, mut upper_arms) = (Vec::new(), Vec::new());
+    let (mut need_lower, mut need_upper) = (true, true);
+    let mut current = 0;
+    while current < arms {
+        let (mut lower_args, mut upper_args) = (Vec::new(), Vec::new());
+        let mut j = i;
+        while j < n {
+            let lo = range_value(lower.get(j));
+            let hi = range_value(upper.get(j));
+            if need_lower {
+                if let Some(lo) = lo {
+                    let strategy = if j - i < current {
+                        EQ
+                    } else if j + 1 == keys.len() || is_kind(lower.get(j + 1), "MINVALUE") {
+                        GE
+                    } else {
+                        GT
+                    };
+                    lower_args.push(range_op(&keys[j], strategy, lo));
+                }
+            }
+            if need_upper {
+                if let Some(hi) = hi {
+                    let strategy = if j - i < current {
+                        EQ
+                    } else if is_kind(upper.get(j + 1), "MAXVALUE") {
+                        LE
+                    } else {
+                        LT
+                    };
+                    upper_args.push(range_op(&keys[j], strategy, hi));
+                }
+            }
+            j += 1;
+            if j - i > current {
+                // No more arms once the next column, or this one, is
+                // unbounded.
+                let value_next =
+                    |d: &[Option<String>]| d.get(j).is_some() && range_value(d.get(j)).is_some();
+                if lo.is_none() || !value_next(lower) {
+                    need_lower = false;
+                }
+                if hi.is_none() || !value_next(upper) {
+                    need_upper = false;
+                }
+                break;
+            }
+        }
+        if !lower_args.is_empty() {
+            lower_arms.push(one_or("AND", lower_args));
+        }
+        if !upper_args.is_empty() {
+            upper_arms.push(one_or("AND", upper_args));
+        }
+        if !need_lower && !need_upper {
+            break;
+        }
+        current += 1;
+    }
+    if !lower_arms.is_empty() {
+        result.push(one_or("OR", lower_arms));
+    }
+    if !upper_arms.is_empty() {
+        result.push(one_or("OR", upper_arms));
+    }
+    if result.is_empty() {
+        result = if for_default {
+            nulltests()
+        } else {
+            vec!["true".to_string()]
+        };
+    }
+    result
+}
+
+/// The partitioned table `parent`'s key as bounds compare it: in declared
+/// order, each with its type and the collation it compares under (as the
+/// executor's `key_of` builds it).
+fn comparison_key(parent: &TableDef) -> Key<'_> {
+    let by = parent.extra.get_document("partition_by").ok();
+    let strs = |k: &str| -> Vec<&str> {
+        by.and_then(|b| b.get_array(k).ok())
+            .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default()
+    };
+    let (names, types) = (strs("columns"), strs("key_types"));
+    Key {
+        columns: names
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| {
+                let ty = types
+                    .get(i)
+                    .copied()
+                    .or_else(|| parent.column(n).map(|c| c.pg_type.as_str()))?;
+                Some(KeyColumn {
+                    name: n,
+                    ty,
+                    collation: key_comparison(parent, i, n, ty),
+                })
+            })
+            .collect(),
+    }
+}
+
+/// A bound datum (its canonical text) as key `col`'s comparisons see it:
+/// the value of its type, under the key's collation.
+fn comparable_datum(col: &KeyColumn<'_>, text: &str) -> Option<Bson> {
+    let node = parse_select_target(&format!(
+        "SELECT {}::{}",
+        scalar::quote_literal(text),
+        col.ty
+    ))?;
+    col.comparable(const_value(&node, &[]).ok()?).ok()
+}
+
+fn parse_select_target(sql: &str) -> Option<pg_query::protobuf::Node> {
+    let parsed = pg_query::parse(sql).ok()?;
+    let node = parsed.protobuf.stmts.first()?.stmt.as_deref()?;
+    let Some(N::SelectStmt(s)) = node.node.as_ref() else {
+        return None;
+    };
+    let Some(N::ResTarget(rt)) = s.target_list.first()?.node.as_ref() else {
+        return None;
+    };
+    rt.val.as_deref().cloned()
+}
+
+/// `pg_get_partition_constraintdef` of every partition among `defs`, by
+/// oid (`oid` names each relation's). Each is `generate_partition_qual`:
+/// the parent's constraint items, then its own bound's
+/// (`get_qual_from_partbound`), ANDed; a DEFAULT partition alone under
+/// its parent has none, and so prints NULL.
+pub fn partition_constraint_defs(
+    defs: &[TableDef],
+    oid: &dyn Fn(&str) -> Option<i64>,
+) -> Vec<(i64, String)> {
+    use std::collections::HashMap;
+    let by_name: HashMap<&str, &TableDef> = defs.iter().map(|d| (d.name.as_str(), d)).collect();
+    let parent_of = |d: &TableDef| -> Option<&TableDef> {
+        by_name.get(d.extra.get_str("partition_of").ok()?).copied()
+    };
+    let mut children: HashMap<&str, Vec<&TableDef>> = HashMap::new();
+    for d in defs {
+        if let Ok(p) = d.extra.get_str("partition_of") {
+            children.entry(p).or_default().push(d);
+        }
+    }
+    // Each partition's own items, once.
+    let mut own: HashMap<String, Vec<String>> = HashMap::new();
+    let mut own_items = |part: &TableDef, parent: &TableDef| -> Vec<String> {
+        if let Some(items) = own.get(&part.name) {
+            return items.clone();
+        }
+        let strategy = parent
+            .extra
+            .get_document("partition_by")
+            .and_then(|b| b.get_str("strategy"))
+            .unwrap_or_default();
+        let key = comparison_key(parent);
+        let memo = std::cell::RefCell::new(HashMap::<(usize, String), Option<Bson>>::new());
+        let value = |i: usize, t: &str| -> Option<Bson> {
+            memo.borrow_mut()
+                .entry((i, t.to_string()))
+                .or_insert_with(|| comparable_datum(key.columns.get(i)?, t))
+                .clone()
+        };
+        let cmp = |i: usize, a: &str, b: &str| -> std::cmp::Ordering {
+            match (value(i, a), value(i, b)) {
+                (Some(x), Some(y)) => compare_values(&x, &y).unwrap_or(std::cmp::Ordering::Equal),
+                _ => a.cmp(b),
+            }
+        };
+        let siblings: Vec<Document> = children
+            .get(parent.name.as_str())
+            .map(|c| {
+                c.iter()
+                    .filter(|s| s.name != part.name)
+                    .filter_map(|s| s.extra.get_document("partition_bound").ok().cloned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let bound = part
+            .extra
+            .get_document("partition_bound")
+            .cloned()
+            .unwrap_or_default();
+        let items = partition_qual(
+            strategy,
+            &qual_keys(parent),
+            &bound,
+            &siblings,
+            oid(&parent.name).unwrap_or(0),
+            &cmp,
+        );
+        own.insert(part.name.clone(), items.clone());
+        items
+    };
+    let mut out = Vec::new();
+    for part in defs {
+        let Some(part_oid) = parent_of(part).and_then(|_| oid(&part.name)) else {
+            continue;
+        };
+        // The chain from the root down to `part`.
+        let mut chain: Vec<(&TableDef, &TableDef)> = Vec::new();
+        let mut cur = part;
+        while let Some(parent) = parent_of(cur) {
+            if chain.len() > 64 {
+                break;
+            }
+            chain.push((cur, parent));
+            cur = parent;
+        }
+        let items: Vec<String> = chain
+            .iter()
+            .rev()
+            .flat_map(|(p, parent)| own_items(p, parent))
+            .collect();
+        if let Some(text) = partition_constraint_def(items) {
+            out.push((part_oid, text));
+        }
+    }
+    out
+}
+
+/// `get_partition_qual_relid`: a partition's whole constraint, its
+/// ancestors' items first (`generate_partition_qual`), as one expression;
+/// `None` when there is none.
+pub fn partition_constraint_def(items: Vec<String>) -> Option<String> {
+    (!items.is_empty()).then(|| one_or("AND", items))
 }
 
 thread_local! {
@@ -1215,5 +1890,93 @@ mod tests {
         ] {
             assert_eq!(natural_collation(key, &def).as_deref(), want, "{key}");
         }
+    }
+}
+
+#[cfg(test)]
+mod qual_tests {
+    use super::*;
+
+    fn key(shown: &str, ty: &str) -> QualKey {
+        QualKey {
+            shown: shown.into(),
+            ty: ty.into(),
+            typmod: -1,
+            collation: None,
+            type_collation: None,
+            relabel: None,
+            ops: btree_operators("int4_ops"),
+            is_array: false,
+        }
+    }
+
+    fn by_number(_: usize, a: &str, b: &str) -> std::cmp::Ordering {
+        a.parse::<i64>()
+            .unwrap_or(0)
+            .cmp(&b.parse::<i64>().unwrap_or(0))
+    }
+
+    /// `get_qual_for_range` over a two-column key, each answer measured on
+    /// PostgreSQL 15.20 (RP-1437): an equal leading column as `=`, a
+    /// MINVALUE / MAXVALUE ending its arm, and the DEFAULT partition as the
+    /// NOT of its siblings in their lower bounds' order.
+    #[test]
+    fn range_partitions_print_as_get_qual_for_range_builds_them() {
+        let keys = [key("a", "int4"), key("b", "int4")];
+        let range = |from: [&str; 2], to: [&str; 2]| bson::doc! {"kind": "range", "from": from.to_vec(), "to": to.to_vec()};
+        let qual = |bound: &Document, siblings: &[Document]| {
+            partition_constraint_def(partition_qual(
+                "range", &keys, bound, siblings, 0, &by_number,
+            ))
+        };
+        let a = range(["1", "1"], ["2", "2"]);
+        let b = range(["3", "MINVALUE"], ["4", "MAXVALUE"]);
+        let c = range(["1", "MINVALUE"], ["1", "5"]);
+        assert_eq!(
+            qual(&a, &[]).as_deref(),
+            Some("((a IS NOT NULL) AND (b IS NOT NULL) AND ((a > 1) OR ((a = 1) AND (b >= 1))) AND ((a < 2) OR ((a = 2) AND (b < 2))))")
+        );
+        assert_eq!(
+            qual(&b, &[]).as_deref(),
+            Some("((a IS NOT NULL) AND (b IS NOT NULL) AND (a >= 3) AND (a <= 4))")
+        );
+        assert_eq!(
+            qual(&c, &[]).as_deref(),
+            Some("((a IS NOT NULL) AND (b IS NOT NULL) AND (a = 1) AND (b < 5))")
+        );
+        let default = bson::doc! {"kind": "default"};
+        assert_eq!(
+            qual(&default, &[b.clone(), a.clone()]).as_deref(),
+            Some("(NOT ((a IS NOT NULL) AND (b IS NOT NULL) AND ((((a > 1) OR ((a = 1) AND (b >= 1))) AND ((a < 2) OR ((a = 2) AND (b < 2)))) OR ((a >= 3) AND (a <= 4)))))")
+        );
+        assert_eq!(qual(&default, &[]), None);
+    }
+
+    /// `get_qual_for_list`: values as `= ANY (ARRAY[...])` in the order
+    /// written, NULL as an OR'd `IS NULL`, and the DEFAULT partition's
+    /// values sorted and once each (PostgreSQL 15.20).
+    #[test]
+    fn list_partitions_print_as_get_qual_for_list_builds_them() {
+        let keys = [key("i", "int4")];
+        let list = |v: Vec<Bson>| bson::doc! {"kind": "list", "values": v};
+        let qual = |bound: &Document, siblings: &[Document]| {
+            partition_constraint_def(partition_qual(
+                "list", &keys, bound, siblings, 0, &by_number,
+            ))
+        };
+        let a = list(vec!["3".into(), "-2".into(), "1".into()]);
+        let b = list(vec![Bson::Null, "4".into(), "3".into()]);
+        assert_eq!(
+            qual(&a, &[]).as_deref(),
+            Some("((i IS NOT NULL) AND (i = ANY (ARRAY[3, '-2'::integer, 1])))")
+        );
+        assert_eq!(
+            qual(&b, &[]).as_deref(),
+            Some("((i IS NULL) OR (i = ANY (ARRAY[4, 3])))")
+        );
+        assert_eq!(
+            qual(&bson::doc! {"kind": "default"}, &[a, b]).as_deref(),
+            Some("(NOT ((i IS NULL) OR (i = ANY (ARRAY['-2'::integer, 1, 3, 4]))))")
+        );
     }
 }

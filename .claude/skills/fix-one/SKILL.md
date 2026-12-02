@@ -150,10 +150,11 @@ and take a minute or two; still run both, as the branch moved.
   your worktree or lane:
 
   ```bash
-  g=/Users/jdrumgoole/GIT/SecantusDB/graphify-out/graph.json
-  graphify query "where is <behaviour> decided" --budget 1500 --graph $g
-  graphify explain "<symbol>" --graph $g
-  graphify path "<caller>" "<callee>" --graph $g
+  # the main checkout's graph, from any worktree, on any machine
+  g="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/graphify-out/graph.json"
+  graphify query "where is <behaviour> decided" --budget 1500 --graph "$g"
+  graphify explain "<symbol>" --graph "$g"
+  graphify path "<caller>" "<callee>" --graph "$g"
   ```
 
   Grep is better for a literal string: the item's error message, a
