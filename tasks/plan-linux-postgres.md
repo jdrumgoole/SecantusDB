@@ -38,11 +38,21 @@ on its own: per decision 4, a non-reproduction here only adds counts.
 | 4 | statement costs measured on Linux (the one-row read is the gap, not parse). The first item of the prepared-write list done: a template stores into `varchar(n)` / `smallint` under a per-execution check, prepared INSERT 160 to 133 us, UPDATE 325 to 264 us (PostgreSQL 80 / 87) | linux-pg-p4 |
 | 5 | RP-1546 built (the host's libc collations, as `initdb` imports them) and RP-1763 fixed; RP-1546 stays open for the per-host oid renumbering. RP-312: no `cow-root` run found among 276 jobs; left open to wait for one (Joe, 2026-12-02) | #3432 |
 
-RP-1768 fixed on branch `rp-1768-catalog-join-probe` (the join costs the same
-at 400 tables; twelve join shapes match PostgreSQL 15.20).
+RP-1768 fixed in #3460 (the join costs the same at 400 tables; twelve join
+shapes match PostgreSQL 15.20). RP-1765 improved by #3462 and still open. In a block,
+`CREATE TABLE` now reads what it did not write from the shared caches,
+`secantus-storage` included. A debug build measured 32.8 ms with no other
+table and 35.8 ms with 400, against 41 and 142 before. Linux CI still
+measured 10.1 against 13.6 ms, over the gap test's limit.
 
-What is left: RP-1765, the rest of RP-007's list and RP-1546's
-renumbering. Decision 4's diagnostic run is done (Phase 1, above), RP-014's
+What is left: RP-1765's remaining growth, the rest of RP-007's list and RP-1546's renumbering. The renumbering is built on branch `rp-1546-initdb-oid-shift`, with no PR yet: it is being fixed after a review, and three scope points await Joe. The
+renumbering's size, from an inventory (2026-12-02): every `initdb` oid from
+12341 up sits in about 15 separately parsed data files (`pg15_catalog_rows`,
+`_indexes`, `_statistics`, `pg_type_identity`, `pg_class_system`,
+`pg_ts_catalog`, `pg_icu_collations`, the `pg_proc` tables, ...) and about
+20 literals (`13679` information_schema, `14032`-`14035` plpgsql, `13622`,
+`13636`, the information_schema domains), with no one place a shift could
+be applied; a batch of its own. Decision 4's diagnostic run is done (Phase 1, above), RP-014's
 gate landed in #3456 (Joe: gate it, shadow by name), and RP-312 waits for a
 `cow-root` run (Joe: leave open, wait).
 

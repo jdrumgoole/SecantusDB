@@ -574,7 +574,15 @@ def test_a_create_table_in_a_block_costs_the_same_at_400_tables(
     of the schema. Same block on both servers, taken in alternation,
     each position the fastest of its rounds: the last four of sixteen
     on the grown server within a tenth again of the empty one's, plus
-    2 ms."""
+    2 ms.
+
+    Partly fixed (PR #3462): a block's reads of what it did not write
+    come from the shared caches, and its own through its transaction,
+    as PostgreSQL's relation cache serves a relation the transaction has
+    not invalidated. A debug build on WSL2 then measured 32.8 ms with no
+    other table and 35.8 ms with 400 (passing), but Linux CI's
+    backlog-long lane still measured 10.1 ms against 13.6 ms (failing).
+    The item stays open on that CI answer."""
     small, large = pg_pair
     _grow(large, "rp_bg", GROWTH_TABLES)
     rounds: dict[int, list[list[float]]] = {0: [], 1: []}
