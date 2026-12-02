@@ -4,8 +4,8 @@ indexed `=` ANDed with a filter), on a `char(5)` column:
 - An `IN` list's array was printed as `ARRAY['x1'::bpchar, ...]` where
   `eval_const_expressions` folds it to one array constant,
   `'{x1,x2}'::bpchar[]` (RP-1311, fixed).
-- An `ARRAY[...]::bpchar[]` written as such is still printed unfolded,
-  `(ARRAY['x1'::text, 'x2'::text])::bpchar[]` (RP-1312).
+- An `ARRAY[...]::bpchar[]` written as such was printed unfolded,
+  `ARRAY['x1'::bpchar, 'x2'::bpchar]` (RP-1312, fixed).
 - A range against a constant with trailing blanks was estimated from the
   constant trimmed, where `convert_string_datum` reads the datum as
   written: 981 rows where 15.20 estimates 982 (RP-1313, fixed).
@@ -77,9 +77,10 @@ def test_explain_folds_a_bpchar_in_list(dsn: str) -> None:
     assert plans[1][0].endswith("(cost=0.00..36.00 rows=1998 width=4)")
 
 
-@pytest.mark.backlog("RP-1312")
+@pytest.mark.backlog_fixed("RP-1312")
 def test_explain_folds_an_array_cast_to_bpchar(dsn: str) -> None:
-    """`= any(array[...]::bpchar[])` is one array constant once folded."""
+    """`= any(array[...]::bpchar[])` was printed as the ARRAY it was built
+    as, where `eval_const_expressions` folds it to one array constant."""
     [plan] = _plans(dsn, ["select b from {t} where c = any(array['x1','x2']::bpchar[])"])
     # 15.20.
     assert plan[1:] == ["  Filter: (c = ANY ('{x1,x2}'::bpchar[]))"]
