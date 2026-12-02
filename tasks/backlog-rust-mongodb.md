@@ -3637,14 +3637,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       Verify: tests/backlog/test_rm_found_rm950.py::test_a_tailable_find_heeds_return_key_and_show_record_id
       Backlog-ID: RM-1008
 
-- [ ] **A tailable find's profile entry has no `keysExamined` or
-      `docsExamined`.** mongod 8.2.11 writes 0 and 5 for one that scans
-      five documents; this server leaves both out, as its count of what a
-      find examined is skipped for a tailable one (measured 2026-12-01).
-      Not established: what each `getMore` should count.
-      Verify: tests/backlog/test_rm_found_rm950.py::test_a_tailable_find_is_profiled_with_what_it_examined
-      Backlog-ID: RM-1009
-
 ## Found working RM-917, the works of a command's stages (2026-12-01)
 
 - [ ] **A `findAndModify` of one `_id` with a projection is explained as an

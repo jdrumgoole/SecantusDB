@@ -447,10 +447,12 @@ pub(crate) fn find_examined_marks(
     db: &str,
     request: &Document,
 ) -> Option<Examined> {
-    let s = shape_of(request)?;
+    let mut s = shape_of(request)?;
     if !matches!(s.kind, Kind::Find) || !storage.collection_exists(db, &s.coll).unwrap_or(false) {
         return None;
     }
+    // A tailable read of a capped collection is its scan (RM-1009).
+    s.plan_tailable(storage, db).ok()?;
     let node = planned(storage, db, &s)?;
     let collation = crate::util::effective_collation(storage, db, &s.coll, &s.options).ok()?;
     let raw = storage

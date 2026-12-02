@@ -205,10 +205,10 @@ def test_a_tailable_find_heeds_return_key_and_show_record_id(
     assert _on_capped(rust_mongo, lambda db: _batch(db, find)) == want
 
 
-@pytest.mark.backlog("RM-1009")
+@pytest.mark.backlog_fixed("RM-1009")
 def test_a_tailable_find_is_profiled_with_what_it_examined(rust_mongo: Any, mongod: Any) -> None:
     """mongod's entry counts the keys and documents the scan examined; this
-    server's has neither."""
+    server's had neither."""
     fields = ["keysExamined", "docsExamined"]
     want = _on_capped(mongod, lambda db: _profiled(db, fields))
     assert want == [[0, 5], [0, 5]]
