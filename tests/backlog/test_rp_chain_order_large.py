@@ -19,6 +19,12 @@ Both shapes are measured on PostgreSQL 15.20 (a private cluster,
   earlier page (`zwww643` at `(2,128)`, after `(2,127)`'s row 387) was
   read where it was inserted.
 
+- `u1 x LEFT JOIN t5 z ON z.b = x.a` alone, 3,000 rows each (2026-11-29),
+  is a Hash Right Join hashing `x`, whose rows outgrow the buckets their
+  estimate sized: the table's chains are rebuilt chunk by chunk
+  (`ExecHashIncreaseNumBuckets`), so the order follows each tuple's size
+  (RP-1335).
+
 - `t5 z FULL JOIN (u1 x JOIN t4 y ON x.b = y.b) ON z.b = x.a` over the
   first shape's tables (2026-11-29) is a Hash Full Join over the same
   batched table: each batch's unmatched pair rows come out after its
@@ -160,7 +166,7 @@ def test_a_row_the_free_space_map_puts_on_an_earlier_page_is_scanned_there(
     ]
 
 
-@pytest.mark.backlog("RP-1335")
+@pytest.mark.backlog_fixed("RP-1335")
 def test_a_two_table_hash_right_join_over_a_grown_table_returns_rows_in_postgres_order(
     rust_pg: Any,
 ) -> None:
@@ -169,7 +175,8 @@ def test_a_two_table_hash_right_join_over_a_grown_table_returns_rows_in_postgres
     estimate of 2,040 sized (`Buckets: 4096 (originally 2048)`): the probes
     come out in `z`'s scan order and the 2,994 rows nothing matched after
     them, in the grown table's order (PostgreSQL 15.20, a private cluster,
-    2026-11-29)."""
+    2026-11-29). The rows nothing matched came out grouped by `x` as
+    written until RP-1335 rebuilt the grown table's chains."""
     rows = _rows(
         rust_pg,
         _setup(300, 3000, 3000),
@@ -198,6 +205,47 @@ def test_a_two_table_hash_right_join_over_a_grown_table_returns_rows_in_postgres
         ("u2024", None),
     ]
     assert _digest(rows) == "714b752329218f4125561c535e18d1711ee1551607923af8a000e1a70a1bbe83"
+
+
+@pytest.mark.backlog_fixed("RP-1335")
+@pytest.mark.parametrize(
+    ("query", "count", "digest"),
+    [
+        # Another target list: `x`'s tuples hold (a, c), sized otherwise.
+        (
+            "select x.a, x.c, z.c from u1 x left join t5 z on z.b = x.a",
+            5566,
+            "642db799a9ba672bc3cacaa664a73fc14ea65d0c91ef59599b3fa901429963d6",
+        ),
+        # Two clauses: the keys' hashes combined, both in the tuple.
+        (
+            "select x.c, z.c from u1 x left join t5 z on z.b = x.a and z.a = x.b",
+            3521,
+            "134ec216049fde8fcda8511bc88c1173f7976fac91c842b9222bb63870b40106",
+        ),
+        # A Hash Full Join hashing `x`.
+        (
+            "select x.c, z.c from u1 x full join t5 z on z.b = x.a",
+            5994,
+            "910747d8d22f2a0714f908160d86233147ec2602869cc7e609e4058e7820bada",
+        ),
+        # Its WHERE is a filter above the join: `x.b` is in the tuple too.
+        (
+            "select x.c, z.c from u1 x full join t5 z on z.b = x.a where x.b < 4 or x.b is null",
+            4966,
+            "454963051e320072681a3c79177d35deb97edbb71e292eec1f556e5431ca051d",
+        ),
+    ],
+)
+def test_a_grown_hash_table_of_one_table_returns_rows_in_postgres_order(
+    rust_pg: Any, query: str, count: int, digest: str
+) -> None:
+    """Each hashes `u1`'s 3,000 rows into a table that grew (`Buckets: 4096
+    (originally 2048)`), and returned its rows in another order than
+    PostgreSQL 15.20 (a private cluster, 2026-12-02) until RP-1335."""
+    rows = _rows(rust_pg, _setup(300, 3000, 3000), query)
+    assert len(rows) == count
+    assert _digest(rows) == digest
 
 
 @pytest.mark.backlog("RP-1333")

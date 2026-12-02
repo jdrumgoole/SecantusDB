@@ -2585,8 +2585,8 @@ a regression test.
       Hash Right Join on both, which probes in `ix`'s scan order, so the
       two keys alternate; here all ten matches of the first key come
       first. EXPLAIN agrees on both plans; which step of the general
-      join's ordering declines each is not yet known (RP-1335 is a hash
-      table that outgrows its buckets). Found while working RP-1317.
+      join's ordering declines each is not yet known (RP-1335, fixed, was a
+      hash table that outgrows its buckets). Found while working RP-1317.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[rows of a merge right join put null keys last], tests/backlog/test_rp_explain_costs.py::test_plan[rows of a hash right join into a repeated index alternate]
       Backlog-ID: RP-1617
 
@@ -3085,22 +3085,18 @@ a regression test.
       Verify: none -- a start's duration under load; no gap test reproduces it on demand
       Backlog-ID: RP-1334
 
-- [ ] **A two-table hash right join whose table outgrows its buckets
-      returns its rows in another order.** `select x.c, z.c from u1 x left
-      join t5 z on z.b = x.a` (never analysed, 3,000 rows each; setup in
-      the gap test) is a Hash Right Join hashing `x` on both servers, whose
-      3,000 rows outgrow the 2,048 buckets the estimate of 2,040 sized
-      (`Buckets: 4096 (originally 2048)` on a private PostgreSQL 15.20
-      cluster). PostgreSQL returns the probes in `z`'s scan order, then the
-      2,994 rows nothing matched in the grown table's order; here
-      `hash_table_order_on` declines a table holding more rows than its
-      buckets, and `order_general_join_inputs` then keeps the inputs as
-      written, so the rows come out grouped by `x` (`u1` with every `z` it
-      matches first). The three-table chain sizes such a table's tuples
-      (`hash_batches`, RP-1114); the two-table general join carries no
-      hashed-tuple layout. Found while working RP-1170.
-      Verify: tests/backlog/test_rp_chain_order_large.py::test_a_two_table_hash_right_join_over_a_grown_table_returns_rows_in_postgres_order
-      Backlog-ID: RP-1335
+- [ ] **EXPLAIN of a LEFT join on two equalities over never analysed
+      tables is unpriced and drawn as written.** `explain select x.c, z.c
+      from u1 x left join t5 z on z.b = x.a and z.a = x.b` (300 rows each,
+      never analysed; setup in the gap test) is `Hash Right Join
+      (cost=40.00..68.30 rows=1200 width=64)` hashing `x` in PostgreSQL
+      15.20 (a private cluster); here `Hash Left Join  (cost=0.00..0.00
+      rows=0 width=0)` hashing `z`, every cost zero. The rows are joined by
+      the right plan (`general_join_method` picks the Hash Right Join, and
+      its rows match PostgreSQL's, RP-1335's regression tests): only what
+      EXPLAIN draws differs. Found while working RP-1335.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join on two equalities over never analysed tables is priced]
+      Backlog-ID: RP-1757
 
 - [ ] **A FULL chain over a large hashed pair is planned and ordered
       differently.** `select x.c, y.c, z.c from t5 z full join (u1 x join

@@ -95,6 +95,11 @@ pub(crate) fn needed_keys() -> Option<Vec<String>> {
     NEEDED.with(|n| n.borrow().clone())
 }
 
+/// How many of the join source's WHERE conjuncts read more than one table.
+pub(crate) fn where_spans() -> usize {
+    WHERE_SPAN_ALIASES.with(|c| c.borrow().len())
+}
+
 /// The join source's WHERE equalities between two tables, when every
 /// conjunct of its WHERE over more than one table is one: the join clauses
 /// the search adds to the ONs' (`None` when some other conjunct spans).
@@ -2510,6 +2515,7 @@ impl PgHandler {
                 let spec = crate::hash_batches::HashSpec {
                     key,
                     ty,
+                    more: &[],
                     cols,
                     keep_nulls,
                     nbuckets: secantus_pgplan::joincost::hash_buckets(estimate),
