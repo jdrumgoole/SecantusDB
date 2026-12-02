@@ -26,6 +26,9 @@ pub struct HostIcuCollation {
     /// The `pg_description` comment: none when the display name is not
     /// ASCII, or did not fit PostgreSQL's 128-character buffer.
     pub comment: Option<String>,
+    /// Its collator carries tailoring rules (`ucol_getRules` is not
+    /// empty): it does not order as the root collation.
+    pub tailored: bool,
 }
 
 type UErrorCode = i32;
@@ -39,6 +42,7 @@ type ColOpen = unsafe extern "C" fn(*const c_char, *mut UErrorCode) -> *mut c_vo
 type ColGetVersion = unsafe extern "C" fn(*const c_void, *mut u8);
 type ColClose = unsafe extern "C" fn(*mut c_void);
 type VersionToString = unsafe extern "C" fn(*const u8, *mut c_char);
+type ColGetRules = unsafe extern "C" fn(*const c_void, *mut i32) -> *const u16;
 
 /// ICU's entry points `initdb` calls, from one library.
 struct Icu {
@@ -50,6 +54,9 @@ struct Icu {
     col_get_version: ColGetVersion,
     col_close: ColClose,
     version_to_string: VersionToString,
+    col_get_rules: ColGetRules,
+    /// The library they came from, and its symbols' suffix.
+    source: String,
 }
 
 /// `U_FAILURE`: an error is positive, a warning negative.
@@ -57,14 +64,14 @@ fn failed(status: UErrorCode) -> bool {
     status > 0
 }
 
-/// `dlopen` of the first of `names` that opens.
-fn open_first(names: &[String]) -> Option<*mut c_void> {
+/// `dlopen` of the first of `names` that opens, and its name.
+fn open_first(names: &[String]) -> Option<(*mut c_void, &str)> {
     names.iter().find_map(|n| {
         let c = CString::new(n.as_str()).ok()?;
         // SAFETY: a valid C string; the handle is kept for the process
         // (never `dlclose`d), as a linked library would be.
         let h = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-        (!h.is_null()).then_some(h)
+        (!h.is_null()).then_some((h, n.as_str()))
     })
 }
 
@@ -117,46 +124,52 @@ fn suffix(handles: &[*mut c_void]) -> Option<String> {
         .find(|s| symbol(handles, &format!("ucol_open{s}")).is_some())
 }
 
+/// The entry points of the first candidate library that has them all: a
+/// library that opens but lacks one is passed over for the next.
 fn load() -> Option<Icu> {
-    for (i18n, uc) in candidates() {
-        let Some(h) = open_first(&i18n) else {
-            continue;
-        };
-        let mut handles = vec![h];
-        handles.extend(open_first(&uc));
-        let Some(sfx) = suffix(&handles) else {
-            continue;
-        };
-        let sym = |n: &str| symbol(&handles, &format!("{n}{sfx}"));
-        // SAFETY: each pointer is ICU's function of that name, whose C
-        // signature the type spells (`uloc.h`, `ucol.h`, `uversion.h`).
-        let icu = unsafe {
-            Icu {
-                count_available: std::mem::transmute::<*mut c_void, CountAvailable>(sym(
-                    "uloc_countAvailable",
-                )?),
-                get_available: std::mem::transmute::<*mut c_void, GetAvailable>(sym(
-                    "uloc_getAvailable",
-                )?),
-                to_language_tag: std::mem::transmute::<*mut c_void, ToLanguageTag>(sym(
-                    "uloc_toLanguageTag",
-                )?),
-                get_display_name: std::mem::transmute::<*mut c_void, GetDisplayName>(sym(
-                    "uloc_getDisplayName",
-                )?),
-                col_open: std::mem::transmute::<*mut c_void, ColOpen>(sym("ucol_open")?),
-                col_get_version: std::mem::transmute::<*mut c_void, ColGetVersion>(sym(
-                    "ucol_getVersion",
-                )?),
-                col_close: std::mem::transmute::<*mut c_void, ColClose>(sym("ucol_close")?),
-                version_to_string: std::mem::transmute::<*mut c_void, VersionToString>(sym(
-                    "u_versionToString",
-                )?),
-            }
-        };
-        return Some(icu);
+    candidates()
+        .into_iter()
+        .find_map(|(i18n, uc)| load_from(&i18n, &uc))
+}
+
+fn load_from(i18n: &[String], uc: &[String]) -> Option<Icu> {
+    let (h, name) = open_first(i18n)?;
+    let mut handles = vec![h];
+    handles.extend(open_first(uc).map(|(h, _)| h));
+    let sfx = suffix(&handles)?;
+    let sym = |n: &str| symbol(&handles, &format!("{n}{sfx}"));
+    // SAFETY: each pointer is ICU's function of that name, whose C
+    // signature the type spells (`uloc.h`, `ucol.h`, `uversion.h`).
+    unsafe {
+        Some(Icu {
+            count_available: std::mem::transmute::<*mut c_void, CountAvailable>(sym(
+                "uloc_countAvailable",
+            )?),
+            get_available: std::mem::transmute::<*mut c_void, GetAvailable>(sym(
+                "uloc_getAvailable",
+            )?),
+            to_language_tag: std::mem::transmute::<*mut c_void, ToLanguageTag>(sym(
+                "uloc_toLanguageTag",
+            )?),
+            get_display_name: std::mem::transmute::<*mut c_void, GetDisplayName>(sym(
+                "uloc_getDisplayName",
+            )?),
+            col_open: std::mem::transmute::<*mut c_void, ColOpen>(sym("ucol_open")?),
+            col_get_version: std::mem::transmute::<*mut c_void, ColGetVersion>(sym(
+                "ucol_getVersion",
+            )?),
+            col_close: std::mem::transmute::<*mut c_void, ColClose>(sym("ucol_close")?),
+            version_to_string: std::mem::transmute::<*mut c_void, VersionToString>(sym(
+                "u_versionToString",
+            )?),
+            col_get_rules: std::mem::transmute::<*mut c_void, ColGetRules>(sym("ucol_getRules")?),
+            source: if sfx.is_empty() {
+                name.to_string()
+            } else {
+                format!("{name} (ICU {})", sfx.trim_start_matches('_'))
+            },
+        })
     }
-    None
 }
 
 impl Icu {
@@ -214,22 +227,30 @@ impl Icu {
     }
 
     /// `get_collation_actual_version` for an ICU collation: the collator's
-    /// version as `u_versionToString` writes it.
-    fn version(&self, locale: &CStr) -> Option<String> {
+    /// version as `u_versionToString` writes it; and whether the collator
+    /// has tailoring rules (`ucol_getRules`).
+    fn version(&self, locale: &CStr) -> (Option<String>, bool) {
         let mut status: UErrorCode = 0;
-        // SAFETY: a valid C string; the collator is closed before return.
+        // SAFETY: a valid C string; the collator is closed before return,
+        // and the rules (ICU's, owned by the collator) are read before.
         unsafe {
             let coll = (self.col_open)(locale.as_ptr(), &mut status);
             if failed(status) || coll.is_null() {
-                return None;
+                return (None, false);
             }
             let mut info = [0u8; 4];
             (self.col_get_version)(coll, info.as_mut_ptr());
+            let mut len: i32 = 0;
+            let rules = (self.col_get_rules)(coll, &mut len);
+            let tailored = !rules.is_null() && len > 0;
             (self.col_close)(coll);
             // U_MAX_VERSION_STRING_LENGTH.
             let mut buf = [0 as c_char; 20];
             (self.version_to_string)(info.as_ptr(), buf.as_mut_ptr());
-            Some(CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned())
+            (
+                Some(CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned()),
+                tailored,
+            )
         }
     }
 
@@ -272,22 +293,25 @@ impl Icu {
             let Ok(ctag) = CString::new(tag.as_str()) else {
                 continue;
             };
+            let (version, tailored) = self.version(&ctag);
             out.push(HostIcuCollation {
                 name: collname,
-                version: self.version(&ctag),
+                version,
                 comment: self.comment(&name),
                 locale: tag,
+                tailored,
             });
         }
         out
     }
 }
 
-/// The host ICU's collations, or `None` when no ICU library opens.
-pub fn read() -> Option<Vec<HostIcuCollation>> {
+/// The host ICU's collations and the library they were read from, or
+/// `None` when no ICU library opens (or it lists none).
+pub fn read() -> Option<(String, Vec<HostIcuCollation>)> {
     let icu = load()?;
     let list = icu.collations();
-    (!list.is_empty()).then_some(list)
+    (!list.is_empty()).then(|| (icu.source.clone(), list))
 }
 
 #[cfg(test)]
@@ -295,11 +319,14 @@ mod tests {
     /// Where the host has an ICU, the root locale comes first, as `und`.
     #[test]
     fn the_root_locale_is_first() {
-        let Some(list) = super::read() else {
+        let Some((_, list)) = super::read() else {
             return; // no ICU on this host: the recorded list is used
         };
         assert_eq!(list[0].name, "und-x-icu");
         assert_eq!(list[0].locale, "und");
         assert!(list.iter().all(|c| c.name.ends_with("-x-icu")));
+        // The root has no rules; Danish orders `aa` after `z`.
+        assert!(!list[0].tailored);
+        assert!(list.iter().any(|c| c.name == "da-x-icu" && c.tailored));
     }
 }

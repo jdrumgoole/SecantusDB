@@ -264,22 +264,24 @@ pub fn import(
 
 /// The host's own answers to what [`import`] asks: `locale -a`'s output,
 /// each locale's CODESET, and the C library's version. Unnumbered.
-pub fn import_from_host() -> Vec<LibcCollation> {
-    let listed = std::process::Command::new("locale")
-        .arg("-a")
+///
+/// PostgreSQL runs `locale -a` through `OpenPipeStream` (`popen`, so
+/// `/bin/sh -c`) and fails with `could not execute command "locale -a"`
+/// when the pipe cannot be opened; a shell that runs but finds no
+/// `locale` command, or none that lists anything usable, gives an empty
+/// list and its warning. So does this.
+pub fn import_from_host() -> Result<Vec<LibcCollation>, String> {
+    let output = std::process::Command::new("/bin/sh")
+        .args(["-c", "locale -a"])
+        .stderr(std::process::Stdio::inherit())
         .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
+        .map_err(|e| format!("could not execute command \"locale -a\": {e}"))?;
+    let listed = String::from_utf8_lossy(&output.stdout);
     let out = import(&listed, host_encoding, host_libc_version().as_deref());
-    // `pg_import_system_collations` warns the same when `locale -a` gave
-    // nothing it could use (a host without the command, or without
-    // locales).
     if out.is_empty() {
         eprintln!("secantusd-pg: WARNING:  no usable system locales were found");
     }
-    out
+    Ok(out)
 }
 
 // The `libc` crate does not declare it for Apple targets, where

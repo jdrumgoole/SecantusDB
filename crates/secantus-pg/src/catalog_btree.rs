@@ -813,10 +813,27 @@ mod tests {
             if matches!(*table, 3456 | 2609) && !secantus_pgplan::initdb::is_reference() {
                 // `pg_collation`'s and `pg_description`'s recorded heaps
                 // hold the reference cluster's collations and their
-                // comments, not all of them this host's (RP-1546): each
-                // of the host's rows has one place in them.
+                // comments (RP-1546's remainder). A reference row this
+                // host did not make keys as the one before it, and has no
+                // place of its own; a collation only this host made
+                // (`kok-IN-x-icu` here) was never in the recorded heap, so
+                // it has no modelled place either. Every other key has its
+                // own place in the recorded heap.
+                let keys = places.len();
                 places.dedup();
+                assert_eq!(places.len(), keys, "{}: two keys at one place", heap.name);
                 assert!(places.iter().all(|p| heap.tids.contains(p)));
+                if *table == 3456 {
+                    assert_eq!(order.attnums, vec![1]);
+                    for (oid, name, _) in secantus_pgplan::collation::icu_collations() {
+                        if secantus_pgplan::initdb::is_recorded_icu(name) {
+                            assert!(
+                                order.place(&[Some(&Bson::Int64(oid))]).is_some(),
+                                "{name} ({oid}) has no place"
+                            );
+                        }
+                    }
+                }
             } else {
                 assert_eq!(places, heap.tids, "{}", heap.name);
             }

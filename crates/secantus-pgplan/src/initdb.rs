@@ -70,6 +70,10 @@ pub struct IcuCollation {
     /// `get_icu_locale_comment`'s, when read from the host's ICU; a
     /// recorded list's comments are kept by name elsewhere.
     pub comment: Option<String>,
+    /// Whether the host ICU's collator for it carries tailoring rules
+    /// (`ucol_getRules` not empty): `None` for the recorded list, whose
+    /// orderings were measured against PostgreSQL instead.
+    pub tailored: Option<bool>,
 }
 
 impl From<HostIcuCollation> for IcuCollation {
@@ -79,14 +83,17 @@ impl From<HostIcuCollation> for IcuCollation {
             locale: c.locale,
             version: c.version,
             comment: c.comment,
+            tailored: Some(c.tailored),
         }
     }
 }
 
-/// What decides a store's `initdb` numbering.
+/// What decides a store's `initdb` numbering, and the collations it made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
     pub numbering: Numbering,
+    /// The libc imports, numbered.
+    pub libc: Vec<LibcCollation>,
     /// The oids the libc imports take after `ucs_basic`.
     pub libc_slots: i64,
     /// The ICU collations, in oid order from `12341 + libc_slots`.
@@ -94,6 +101,9 @@ pub struct Layout {
     /// The list was read from the host's ICU (its comments are ICU's),
     /// rather than the recorded reference list.
     pub icu_from_host: bool,
+    /// Where the ICU list came from: the host library read, or why the
+    /// recorded list stands in.
+    pub icu_source: String,
 }
 
 /// The recorded reference ICU collations, without comments.
@@ -109,12 +119,13 @@ pub fn recorded_icu() -> Vec<IcuCollation> {
                 locale: locale.to_string(),
                 version: p.next().map(str::to_string),
                 comment: None,
+                tailored: None,
             })
         })
         .collect()
 }
 
-/// The reference ICU collations by their recorded oid, in oid order.
+/// The recorded reference ICU collations' names by reference oid.
 fn recorded_icu_names() -> &'static [(i64, String)] {
     static NAMES: OnceLock<Vec<(i64, String)>> = OnceLock::new();
     NAMES.get_or_init(|| {
@@ -129,41 +140,88 @@ fn recorded_icu_names() -> &'static [(i64, String)] {
     })
 }
 
+/// Is `name` one of the recorded reference ICU collations (whose
+/// orderings were measured against PostgreSQL)?
+pub fn is_recorded_icu(name: &str) -> bool {
+    static SET: OnceLock<std::collections::HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| {
+        recorded_icu_names()
+            .iter()
+            .map(|(_, n)| n.as_str())
+            .collect()
+    })
+    .contains(name)
+}
+
+/// The recorded list's source, when it stands in for the host's.
+const RECORDED_SOURCE: &str = "the recorded reference list (PostgreSQL 15.19 on macOS)";
+
 impl Layout {
-    /// The reference cluster's own numbering.
-    pub fn reference() -> Self {
+    /// The reference cluster's numbering, with `libc` (unnumbered) in the
+    /// reference's slots.
+    pub fn reference(mut libc: Vec<LibcCollation>) -> Self {
+        number_reference_imports(&mut libc);
         Self {
             numbering: Numbering::Reference,
+            libc,
             libc_slots: REFERENCE_LIBC_IMPORTS,
             icu: recorded_icu(),
             icu_from_host: false,
+            icu_source: RECORDED_SOURCE.to_string(),
         }
     }
 
-    /// `initdb`'s numbering on a host that imported `libc_imports` libc
-    /// collations and whose ICU made `icu` (`None`: no ICU library, so the
-    /// recorded list stands in).
-    pub fn host(libc_imports: usize, icu: Option<Vec<IcuCollation>>) -> Self {
-        let (icu, icu_from_host) = match icu {
-            Some(list) => (list, true),
-            None => (recorded_icu(), false),
+    /// The host's numbering for `libc` (unnumbered) and `icu`, the
+    /// host ICU's list and the library it came from (`None`: no ICU
+    /// library, so the recorded list stands in). Imports past what fits
+    /// below 16384 are not made (logged).
+    pub fn host(mut libc: Vec<LibcCollation>, icu: Option<(String, Vec<IcuCollation>)>) -> Self {
+        let (icu, icu_from_host, icu_source) = match icu {
+            Some((source, list)) => (list, true, source),
+            None => {
+                eprintln!(
+                    "secantusd-pg: no ICU library was found on this host; the built-in ICU \
+                     collations are {RECORDED_SOURCE}, numbered after this host's libc \
+                     collations (RP-1546)"
+                );
+                (
+                    recorded_icu(),
+                    false,
+                    format!("{RECORDED_SOURCE}: no ICU library was found on this host"),
+                )
+            }
         };
+        let fit = libc_capacity(icu.len());
+        if libc.len() > fit {
+            eprintln!(
+                "secantusd-pg: the host lists {} usable locales; the first {fit} were imported \
+                 as collations, {} had no oid left below 16384 beside the {} ICU collations and \
+                 the objects initdb makes after them (RP-1546)",
+                libc.len(),
+                libc.len() - fit,
+                icu.len()
+            );
+            libc.truncate(fit);
+        }
+        number_host_imports(&mut libc);
         Self {
             numbering: Numbering::Host,
-            libc_slots: libc_imports as i64,
+            libc_slots: libc.len() as i64,
+            libc,
             icu,
             icu_from_host,
+            icu_source,
         }
     }
 
-    /// The layout a store created now gets: the reference's when
-    /// `SECANTUS_PG_REFERENCE_INITDB=1`, else this host's (its ICU read
-    /// once per process).
-    pub fn for_new_store(libc_imports: usize) -> Self {
+    /// A new store's numbering, from the host's libc imports (unnumbered):
+    /// the reference's when `SECANTUS_PG_REFERENCE_INITDB=1`, else this
+    /// host's (its ICU read once per process).
+    pub fn for_new_store(libc: Vec<LibcCollation>) -> Self {
         if reference_requested() {
-            return Self::reference();
+            return Self::reference(libc);
         }
-        Self::host(libc_imports, host_icu())
+        Self::host(libc, host_icu())
     }
 
     /// The oid of `und-x-icu`.
@@ -175,6 +233,66 @@ impl Layout {
     pub fn delta(&self) -> i64 {
         self.first_icu_oid() + self.icu.len() as i64 - REFERENCE_AFTER_ICU
     }
+
+    /// The oids this layout gives its collations, against `persisted`'s
+    /// (`(oid, name)` of each libc and each ICU collation as a store
+    /// recorded them): the first that differs, named.
+    pub fn check_oids(&self, libc: &[(i64, String)], icu: &[(i64, String)]) -> Result<(), String> {
+        let here_libc: Vec<(i64, &str)> =
+            self.libc.iter().map(|c| (c.oid, c.name.as_str())).collect();
+        let here_icu: Vec<(i64, &str)> = self
+            .icu
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (self.first_icu_oid() + i as i64, c.name.as_str()))
+            .collect();
+        for (kind, here, stored) in [("libc", &here_libc, libc), ("ICU", &here_icu, icu)] {
+            if here.len() != stored.len() {
+                return Err(format!(
+                    "the store records {} {kind} collations, its layout numbers {}",
+                    stored.len(),
+                    here.len()
+                ));
+            }
+            for ((oid, name), (s_oid, s_name)) in here.iter().zip(stored) {
+                if oid != s_oid || name != s_name {
+                    return Err(format!(
+                        "the store records {kind} collation \"{s_name}\" at oid {s_oid}, its \
+                         layout numbers \"{name}\" {oid}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The first difference between two layouts' numbering, named: the
+    /// numbering kind, then each collation list by name and oid.
+    fn difference(&self, other: &Layout) -> Option<String> {
+        if self.numbering != other.numbering {
+            return Some(format!(
+                "numbered as {:?}, this store as {:?}",
+                self.numbering, other.numbering
+            ));
+        }
+        let libc = |l: &Layout| -> Vec<(i64, String)> {
+            l.libc.iter().map(|c| (c.oid, c.name.clone())).collect()
+        };
+        let icu = |l: &Layout| -> Vec<(i64, String)> {
+            l.icu
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (l.first_icu_oid() + i as i64, c.name.clone()))
+                .collect()
+        };
+        if let Err(e) = self.check_oids(&libc(other), &icu(other)) {
+            return Some(e);
+        }
+        if self.libc != other.libc || self.icu != other.icu {
+            return Some("the same collations, with other versions, locales or comments".into());
+        }
+        None
+    }
 }
 
 /// `SECANTUS_PG_REFERENCE_INITDB=1`: create a store numbered as the
@@ -183,11 +301,13 @@ pub fn reference_requested() -> bool {
     std::env::var("SECANTUS_PG_REFERENCE_INITDB").as_deref() == Ok("1")
 }
 
-/// The host ICU's collations, read once per process.
-pub fn host_icu() -> Option<Vec<IcuCollation>> {
-    static HOST: OnceLock<Option<Vec<IcuCollation>>> = OnceLock::new();
+/// The host ICU's collations and the library they were read from, read
+/// once per process; `None` when no ICU library opens.
+pub fn host_icu() -> Option<(String, Vec<IcuCollation>)> {
+    static HOST: OnceLock<Option<(String, Vec<IcuCollation>)>> = OnceLock::new();
     HOST.get_or_init(|| {
-        crate::host_icu::read().map(|l| l.into_iter().map(IcuCollation::from).collect())
+        crate::host_icu::read()
+            .map(|(src, l)| (src, l.into_iter().map(IcuCollation::from).collect()))
     })
     .clone()
 }
@@ -199,17 +319,17 @@ pub fn libc_capacity(n_icu: usize) -> usize {
     (FIRST_NORMAL_OBJECT_ID - FIRST_IMPORTED_OID - n_icu as i64 - after).max(0) as usize
 }
 
-/// Number libc imports as `initdb` does: from 12341 in creation order.
-/// Imports past [`libc_capacity`] are dropped, and the caller logs them.
+/// Number libc imports as `initdb` does on the host: from 12341, one after
+/// another.
 pub fn number_host_imports(list: &mut [LibcCollation]) {
     for (i, c) in list.iter_mut().enumerate() {
         c.oid = FIRST_IMPORTED_OID + i as i64;
     }
 }
 
-/// Number libc imports as a reference-numbered store does: the
-/// reference's 372 slots, then from 15000 (above every recorded oid);
-/// none past 16383.
+/// Number libc imports into the reference's 372 slots, as the servers
+/// before RP-1546's follow-on did: past them, from 15000, and none from
+/// 16384.
 pub fn number_reference_imports(list: &mut Vec<LibcCollation>) {
     for (i, c) in list.iter_mut().enumerate() {
         let n = i as i64;
@@ -228,6 +348,10 @@ struct Mapping {
     /// Each reference ICU collation's oid here (`None`: this host's ICU
     /// does not have it), by `reference oid - 12713`.
     icu: Vec<Option<i64>>,
+    /// Each reference ICU collation's [`key`] here: its oid, or the oid of
+    /// the last one before it this host has (`und-x-icu`'s predecessor's
+    /// when none).
+    icu_key: Vec<i64>,
 }
 
 impl Mapping {
@@ -245,44 +369,70 @@ impl Mapping {
                 *slot = here.get(name.as_str()).copied();
             }
         }
-        Self { layout, icu }
+        let mut last = first - 1;
+        let icu_key = icu
+            .iter()
+            .map(|o| {
+                if let Some(o) = o {
+                    last = *o;
+                }
+                last
+            })
+            .collect();
+        Self {
+            layout,
+            icu,
+            icu_key,
+        }
     }
 }
 
 static MAPPING: OnceLock<Mapping> = OnceLock::new();
 
 fn mapping() -> &'static Mapping {
-    // A process that has opened no store (a unit test, a tool) numbers as
-    // a store created on its host now would.
     MAPPING.get_or_init(|| {
-        let imports = crate::libc_import::import_from_host();
-        let fit = imports.len().min(libc_capacity(
-            host_icu().map_or(REFERENCE_ICU_COUNT as usize, |l| l.len()),
-        ));
-        Mapping::new(Layout::for_new_store(fit))
+        // A process that has opened no store (a unit test, a tool)
+        // numbers as a store created on its host now would; `initdb`
+        // fails where `locale -a` cannot be run, and so does this.
+        let libc = crate::libc_import::import_from_host().unwrap_or_else(|e| panic!("{e}"));
+        let layout = Layout::for_new_store(libc);
+        crate::collation::set_system_libc_collations(system_collations(&layout));
+        Mapping::new(layout)
     })
 }
 
-/// Install a store's layout, before anything recorded is read. A process
-/// serves stores of one numbering: once another layout is in force (a
-/// store opened earlier, or data already read under this host's), a store
-/// numbered otherwise is refused, since its recorded catalogs could not be
-/// told apart from the first one's.
+fn system_collations(layout: &Layout) -> Vec<crate::collation::SystemCollation> {
+    layout
+        .libc
+        .iter()
+        .map(|c| crate::collation::SystemCollation {
+            oid: c.oid,
+            name: c.name.clone(),
+            locale: c.locale.clone(),
+            encoding: c.encoding,
+            version: c.version.clone(),
+        })
+        .collect()
+}
+
+/// Install a store's layout, and its libc collations for the planner,
+/// before anything recorded is read. A process serves stores of one
+/// numbering: once another layout is in force (a store opened earlier, or
+/// data already read under this host's), a store whose collations differ
+/// is refused, naming the first difference, since its recorded catalogs
+/// could not be told apart from the first one's.
 pub fn install(layout: Layout) -> Result<(), String> {
     let mut fresh = Some(layout);
-    let m = MAPPING.get_or_init(|| Mapping::new(fresh.take().expect("unset")));
-    match fresh {
+    let m = MAPPING.get_or_init(|| {
+        let layout = fresh.take().expect("unset");
+        crate::collation::set_system_libc_collations(system_collations(&layout));
+        Mapping::new(layout)
+    });
+    match fresh.and_then(|l| m.layout.difference(&l)) {
         None => Ok(()),
-        Some(l) if l == m.layout => Ok(()),
-        Some(l) => Err(format!(
-            "this process already serves catalogs numbered for {} libc and {} ICU collations \
-             ({:?}); this store's were numbered for {} and {} ({:?}), RP-1546",
-            m.layout.libc_slots,
-            m.layout.icu.len(),
-            m.layout.numbering,
-            l.libc_slots,
-            l.icu.len(),
-            l.numbering
+        Some(d) => Err(format!(
+            "this process already serves a store whose initdb collations differ from this \
+             one's: {d} (RP-1546)"
         )),
     }
 }
@@ -324,22 +474,19 @@ pub fn shifted(reference: i64) -> i64 {
 /// A recorded oid as a KEY in a recorded model (a B-tree page's tuples,
 /// a histogram's bounds): [`oid`], and for an object this host did not
 /// make, the oid of the one before it here, so the model's order holds.
+/// A reference libc import past this host's imports keys as the last of
+/// them, or as `ucs_basic` (12340, the object `initdb` makes before the
+/// imports) when the host imported none.
 pub fn key(reference: i64) -> i64 {
     if let Some(o) = oid(reference) {
         return o;
     }
     let m = mapping();
     if reference < REFERENCE_FIRST_ICU_OID {
-        // The libc import in that slot here, or the last one.
         let i = reference - FIRST_IMPORTED_OID;
         return FIRST_IMPORTED_OID + i.min(m.layout.libc_slots - 1);
     }
-    let i = (reference - REFERENCE_FIRST_ICU_OID) as usize;
-    m.icu[..i]
-        .iter()
-        .rev()
-        .find_map(|o| *o)
-        .unwrap_or(m.layout.first_icu_oid() - 1)
+    m.icu_key[(reference - REFERENCE_FIRST_ICU_OID) as usize]
 }
 
 /// The oid of the `i`th ICU collation here.
@@ -350,8 +497,7 @@ pub fn icu_oid(i: usize) -> i64 {
 /// Is the layout in force the reference's own (every recorded oid
 /// stands)?
 pub fn is_reference() -> bool {
-    let l = layout();
-    l.libc_slots == REFERENCE_LIBC_IMPORTS && l.delta() == 0 && !l.icu_from_host
+    layout().numbering == Numbering::Reference
 }
 
 /// `field` with every whole integer token in it (not part of a word,
@@ -474,12 +620,25 @@ pub fn function_sigs() -> &'static str {
 mod tests {
     use super::*;
 
+    fn locales(n: usize) -> Vec<LibcCollation> {
+        (0..n)
+            .map(|i| LibcCollation {
+                oid: 0,
+                name: format!("l{i:04}"),
+                locale: format!("l{i:04}"),
+                encoding: 6,
+                version: None,
+            })
+            .collect()
+    }
+
+    /// A synthetic host shaped as this Linux box is (PostgreSQL 15.20 on
+    /// Ubuntu 24.04, 2026-12-02): 3 libc imports and 852 ICU collations,
+    /// here the first 852 recorded ones.
     fn linux_box() -> Mapping {
-        // PostgreSQL 15.20 on Ubuntu 24.04: 3 libc imports, ICU 74's 852
-        // collations (the recorded names but 56, and `kok-IN-x-icu`).
         let mut icu = recorded_icu();
         icu.truncate(852);
-        Mapping::new(Layout::host(3, Some(icu)))
+        Mapping::new(Layout::host(locales(3), Some(("test".into(), icu))))
     }
 
     #[test]
@@ -487,20 +646,84 @@ mod tests {
         let m = linux_box();
         assert_eq!(m.layout.first_icu_oid(), 12344);
         assert_eq!(m.layout.delta(), (3 - 372) + (852 - 907));
+        // `information_schema` and `plpgsql`'s language, as PostgreSQL
+        // 15.20 numbers them on that host.
         assert_eq!(13679 + m.layout.delta(), 13255);
+        assert_eq!(14035 + m.layout.delta(), 13611);
         assert_eq!(m.icu[0], Some(12344));
+        assert_eq!(m.icu[851], Some(12344 + 851));
         assert_eq!(m.icu[906], None);
+        // An ICU collation the host lacks keys as the last one it has.
+        assert_eq!(m.icu_key[906], 12344 + 851);
+        assert_eq!(
+            m.layout.libc.iter().map(|c| c.oid).collect::<Vec<_>>(),
+            vec![12341, 12342, 12343]
+        );
     }
 
     #[test]
     fn the_reference_layout_moves_nothing() {
-        let m = Mapping::new(Layout::reference());
+        let m = Mapping::new(Layout::reference(locales(372)));
         assert_eq!(m.layout.delta(), 0);
+        assert_eq!(m.layout.first_icu_oid(), 12713);
+        assert_eq!(13679 + m.layout.delta(), 13679);
         assert!(m
             .icu
             .iter()
             .enumerate()
             .all(|(i, o)| *o == Some(REFERENCE_FIRST_ICU_OID + i as i64)));
+    }
+
+    #[test]
+    fn a_host_without_libc_imports_keys_them_as_ucs_basic() {
+        let m = Mapping::new(Layout::host(
+            locales(0),
+            Some(("test".into(), recorded_icu())),
+        ));
+        assert_eq!(m.layout.first_icu_oid(), 12341);
+        // `key` of a reference import: `ucs_basic`, the object `initdb`
+        // makes before the imports.
+        let i = 5_i64;
+        assert_eq!(
+            FIRST_IMPORTED_OID + i.min(m.layout.libc_slots - 1),
+            UCS_BASIC_OID
+        );
+    }
+
+    #[test]
+    fn imports_past_the_oid_space_are_not_made() {
+        let l = Layout::host(locales(3000), Some(("test".into(), recorded_icu())));
+        assert_eq!(l.libc.len(), libc_capacity(907));
+        assert_eq!(l.libc_slots, l.libc.len() as i64);
+    }
+
+    #[test]
+    fn a_stores_recorded_oids_are_checked_by_name() {
+        let l = Layout::host(locales(2), Some(("test".into(), recorded_icu())));
+        let libc: Vec<(i64, String)> = l.libc.iter().map(|c| (c.oid, c.name.clone())).collect();
+        let icu: Vec<(i64, String)> = l
+            .icu
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (12343 + i as i64, c.name.clone()))
+            .collect();
+        assert_eq!(l.check_oids(&libc, &icu), Ok(()));
+        let mut moved = icu.clone();
+        moved[0].0 += 1;
+        assert_eq!(
+            l.check_oids(&libc, &moved),
+            Err(
+                "the store records ICU collation \"und-x-icu\" at oid 12344, its layout \
+                 numbers \"und-x-icu\" 12343"
+                    .into()
+            )
+        );
+        let other = Layout::host(locales(3), Some(("test".into(), recorded_icu())));
+        assert_eq!(
+            l.difference(&other).as_deref(),
+            Some("the store records 3 libc collations, its layout numbers 2")
+        );
+        assert_eq!(l.difference(&l.clone()), None);
     }
 
     #[test]
@@ -519,15 +742,7 @@ mod tests {
 
     #[test]
     fn reference_imports_overflow_above_the_recorded_oids() {
-        let mut list: Vec<LibcCollation> = (0..2000)
-            .map(|i| LibcCollation {
-                oid: 0,
-                name: format!("l{i:04}"),
-                locale: format!("l{i:04}"),
-                encoding: 6,
-                version: None,
-            })
-            .collect();
+        let mut list = locales(2000);
         number_reference_imports(&mut list);
         assert_eq!(list[0].oid, 12341);
         assert_eq!(list[371].oid, 12712);
