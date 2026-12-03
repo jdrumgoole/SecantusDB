@@ -517,26 +517,6 @@ def _block_costs(conn: Any, prefix: str) -> list[float]:
 
 
 @pytest.mark.backlog_fixed("RP-1112")
-def _paired_block_costs(small: Any, large: Any, prefix: str, first: int) -> list[list[float]]:
-    """`_block_costs` on both servers at once: a block open on each, their
-    `CREATE TABLE`s taken in alternation, the one that goes first
-    alternating from statement to statement (starting with `first`), so
-    the runner's load meets each statement and its pair alike. Each
-    server's block timed whole, one after the other, let a stretch of
-    unfair scheduling land on one side alone (RP-1765's regression test on
-    main's run 47085345697, and once in ten under three CPU hogs on both
-    main and a fixed build, 2026-12-03)."""
-    costs: list[list[float]] = [[], []]
-    with small.transaction(), large.transaction():
-        for i in range(BLOCK_STATEMENTS):
-            order = ((0, small), (1, large)) if (i + first) % 2 == 0 else ((1, large), (0, small))
-            for side, conn in order:
-                start = time.monotonic()
-                conn.execute(f"CREATE TABLE {prefix}{side}_{i} (a int, b text)")
-                costs[side].append(time.monotonic() - start)
-    return costs
-
-
 def test_ten_create_tables_in_one_block_cost_what_they_do_one_at_a_time(pg: Any) -> None:
     """A migration tool (Alembic, Django) runs its DDL inside one
     transaction block. PostgreSQL 15.20 takes the same time for ten
@@ -615,19 +595,13 @@ def test_a_create_table_in_a_block_costs_the_same_at_400_tables(
     type catalog to lay the block's own rows over it, and listed every
     relation. Ten runs on CI's runner then measured 7.2 to 7.6 ms with no
     other table against 7.3 to 7.9 ms with 400, all within the bound
-    (before: 7.1 to 7.8 against 9.8 to 11.8, none).
-
-    The two servers' blocks run side by side, statement by statement
-    (`_paired_block_costs`): timed one after the other, a stall that met
-    one side's block alone failed the test with 0.2 to 0.5 ms of growth
-    (7.3 against 8.3 ms on main's backlog-long lane, run 47085345697)."""
+    (before: 7.1 to 7.8 against 9.8 to 11.8, none)."""
     small, large = pg_pair
     _grow(large, "rp_bg", GROWTH_TABLES)
     rounds: dict[int, list[list[float]]] = {0: [], 1: []}
     for r in range(3):
-        pair = _paired_block_costs(small, large, f"rp_bg_{r}_", r % 2)
-        for side in (0, 1):
-            rounds[side].append(pair[side])
+        for side, conn in ((0, small), (1, large)) if r % 2 == 0 else ((1, large), (0, small)):
+            rounds[side].append(_block_costs(conn, f"rp_bg{side}_{r}"))
     best = {
         side: [min(b[i] for b in blocks) for i in range(BLOCK_STATEMENTS)]
         for side, blocks in rounds.items()
