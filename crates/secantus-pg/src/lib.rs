@@ -1860,7 +1860,9 @@ fn ids_filter(ids: Vec<Bson>) -> Document {
 /// A `bpchar` key is matched by `bpchareq`, which ignores trailing blanks
 /// (RP-693): the value is trimmed, and a column keeping its values as
 /// written (`Column::keeps_written_bpchar`) is matched with any run of
-/// trailing blanks after it.
+/// trailing blanks after it, and then the end of the text: `\z`, since
+/// `secantus-core` reads the filter as PCRE, whose `$` also matches before a
+/// final newline, which found a key `E'a\n'` equal to `'a'` (RP-1849).
 fn insert_key_eq(def: &TableDef, filter: &mut Document, field: &str, value: &Bson) {
     let bpchar = def
         .columns
@@ -1872,7 +1874,7 @@ fn insert_key_eq(def: &TableDef, filter: &mut Document, field: &str, value: &Bso
             && field == c.field()
             && !secantus_pgplan::is_literal_only_column_field(def, field)
         {
-            let pattern = format!("^{} *$", regex::escape(trimmed));
+            let pattern = format!("^{} *\\z", regex::escape(trimmed));
             filter.insert(field, bson::doc! { "$regex": pattern });
             return;
         }

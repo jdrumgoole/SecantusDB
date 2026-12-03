@@ -253,7 +253,15 @@ pub fn compile_source(patt: &str, flags: ReFlags) -> String {
             out.push_str(&format!("(?{inline})"));
         }
         out.push_str(&crate::scalar::pg_regex_source(patt));
-        return out;
+        // The engine reads an inline `(?m)` of the pattern's own as
+        // multiline too.
+        let inline_m = out.match_indices("(?").any(|(i, _)| {
+            out[i + 2..]
+                .chars()
+                .take_while(char::is_ascii_alphabetic)
+                .any(|c| c == 'm')
+        });
+        return end_anchors(&out, flags.nlanch || inline_m, flags.expanded);
     };
     let mut out = String::new();
     if re.icase {
@@ -269,6 +277,68 @@ pub fn compile_source(patt: &str, flags: ReFlags) -> String {
         out.push_str("(?s)");
     }
     out.push_str(&crate::scalar::pg_regex_source_nl(&re.text, re.nlstop));
+    end_anchors(&out, re.nlanch, false)
+}
+
+/// `source` (the `regex` crate's syntax) with every end-of-text anchor
+/// spelled `\z`: a `$` outside a bracket unless `multiline` (`REG_NLANCH`),
+/// and an ARE's `\Z`, which is the end of the text in any mode.
+///
+/// The `regex` crate already reads a `$` without `(?m)` as the end of the
+/// text alone, as PostgreSQL does (`select E'a\n' ~ 'a$'` is `f` on 15.20),
+/// but a pattern lowered to a `$regex` scan filter is compiled by
+/// `secantus-core` as mongod's PCRE, whose `$` also matches before a final
+/// newline (`regexutil::pcre_rewrite`): `x ~ 'a$'` over a table then found
+/// `E'a\n'` (RP-1235). `\z` means the end of the text to both readers. A
+/// multiline `$` is left as written: the crate's and PCRE's agree with
+/// PostgreSQL's, before any newline or at the end. `expanded`: a `#`
+/// comment, to the end of its line, is copied as written.
+fn end_anchors(source: &str, multiline: bool, expanded: bool) -> String {
+    let mut out = String::with_capacity(source.len() + 4);
+    let mut chars = source.chars().peekable();
+    // How many brackets are open: the `regex` crate nests one in another.
+    let mut depth = 0usize;
+    // A bracket's opening `^` and a `]` straight after it are members.
+    let open_bracket = |chars: &mut std::iter::Peekable<std::str::Chars>, out: &mut String| {
+        if chars.peek() == Some(&'^') {
+            out.push(chars.next().unwrap_or('^'));
+        }
+        if chars.peek() == Some(&']') {
+            out.push(chars.next().unwrap_or(']'));
+        }
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some('Z') if depth == 0 => out.push_str("\\z"),
+                Some(n) => {
+                    out.push('\\');
+                    out.push(n);
+                }
+                None => out.push('\\'),
+            },
+            '[' => {
+                depth += 1;
+                out.push(c);
+                open_bracket(&mut chars, &mut out);
+            }
+            ']' if depth > 0 => {
+                depth -= 1;
+                out.push(c);
+            }
+            '#' if expanded && depth == 0 => {
+                out.push(c);
+                for k in chars.by_ref() {
+                    out.push(k);
+                    if k == '\n' {
+                        break;
+                    }
+                }
+            }
+            '$' if depth == 0 && !multiline => out.push_str("\\z"),
+            c => out.push(c),
+        }
+    }
     out
 }
 
@@ -675,6 +745,18 @@ mod tests {
             ("w(0)", opts("e"), "w(0)", true),
             ("a.c", opts("q"), "abc", false),
             ("***:x", opts("b"), "x", true),
+            ("a$", op, "a\n", false),
+            ("a$", op, "a", true),
+            ("(?n)a$", op, "a\nb", true),
+            ("(?w)a$", op, "a\n", true),
+            ("(?p)a$", op, "a\n", false),
+            ("a\\Z", op, "a\n", false),
+            ("a\\Z", op, "a", true),
+            ("(?n)a\\Z", op, "a\nb", false),
+            ("a[$]", op, "a$", true),
+            ("a\\$", op, "a$", true),
+            ("(?b)^a$", op, "a\n", false),
+            ("a$", opts("x"), "a\n", false),
         ] {
             assert_eq!(
                 matches(patt, flags, subject),

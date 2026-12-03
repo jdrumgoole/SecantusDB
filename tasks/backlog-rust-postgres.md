@@ -6286,22 +6286,6 @@ a bare expression. The gap tests are in
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a group key a where constant fixes is a group aggregate], tests/backlog/test_rp_explain_costs.py::test_plan[a group key a where constant fixes is ordered without a sort]
       Backlog-ID: RP-1165
 
-## Found while working RP-1122 (2026-11-28)
-
-- [ ] **A `$` in a table's WHERE also matches before a final newline.**
-      `select id from r where x ~ 'a$'` over the rows `'a'`, `E'a\n'`,
-      `E'a\nb'` returns 1 and 2 (`x !~ 'a$'` only 3), where PostgreSQL
-      15.20 returns 1 (and 2, 3): a regex that is not newline-sensitive
-      reads `$` as the end of the text alone. Outside a WHERE (`select
-      E'a\n' ~ 'a$'`) the answer is right, `f`. The scan lowers the
-      regex to a `$regex` filter that `secantus-core` compiles as mongod's
-      PCRE (`regexutil::pcre_rewrite` spells a `$` without `m` as
-      `(?=\n?\z)`), so the PG lowering needs to hand over a `$` that keeps
-      its PostgreSQL meaning (`\z` where `REG_NLANCH` is off), or a filter
-      the core does not read as PCRE.
-      Verify: tests/backlog/test_rp_found_rp1122.py::test_a_dollar_in_a_where_is_the_end_of_the_text
-      Backlog-ID: RP-1235
-
 ## Found while working RP-411 (2026-11-29)
 
 Measured on PostgreSQL 15.20 (a private cluster). The gap test is in
@@ -7298,7 +7282,8 @@ C.UTF-8).
       match any character in PostgreSQL's `MatchText`, and the pattern
       spans the whole text. `like_to_regex` writes them as `.*` and `.`,
       which stop at a newline, and ends the pattern with `$`, which the
-      `$regex` filter reads as PCRE (RP-1235 is the same `$` for `~`). The
+      `$regex` filter reads as PCRE (RP-1235 was the same `$` for `~`, fixed
+      by spelling it `\z`, `regex_flavour::end_anchors`). The
       lowered regex also reaches `ScanPattern` and the storage layer's
       prefix scan, so a new spelling (`(?s)`, `\z`) has to keep those
       reading its fixed prefix; `like_match::like_match` is already the port

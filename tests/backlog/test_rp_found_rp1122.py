@@ -2,7 +2,7 @@
 default) found:
 
 - a `$` in a table's WHERE also matched before a final newline, as PCRE's
-  does (RP-1235, 2026-11-28).
+  does (RP-1235, 2026-11-28; fixed 2026-12-03).
 
 It also holds RP-1122's regressions beyond its gap test: a regex's flavour
 and newline default through a table's WHERE, and a regex function's
@@ -24,9 +24,10 @@ def dsn(rust_pg: object) -> str:
     return _dsn(rust_pg) + " dbname=postgres"
 
 
-@pytest.mark.backlog("RP-1235")
+@pytest.mark.backlog_fixed("RP-1235")
 def test_a_dollar_in_a_where_is_the_end_of_the_text(dsn: str) -> None:
-    """`x ~ 'a$'` over a table matched `E'a\\n'`; outside a WHERE it did not."""
+    """`x ~ 'a$'` over a table matched `E'a\\n'`, where outside a WHERE it
+    did not: the scan's `$regex` filter read the `$` as PCRE's."""
     with psycopg.connect(dsn, autocommit=True) as c:
         c.execute("drop table if exists r1122")
         c.execute("create table r1122 (id int primary key, x text)")
