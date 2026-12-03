@@ -2086,10 +2086,30 @@ jobs:
               case " $long " in *" $f "*) ;; *) files="$files $f" ;; esac
             done
           fi
+          # The catalog latency file times two servers against each other on
+          # this runner, and runs ALONE, after the rest. Beside the other
+          # workers' fsyncs, a CREATE TABLE's own disk waits (WiredTiger
+          # syncs each new table's files) scattered its timings by
+          # milliseconds either way: RP-1765's test was 20 of 20 within its
+          # bound on its own, quiet and beside three CPU hogs, but over it
+          # in this lane on main's run 47085345697 and PR #3499's run
+          # 47098733164 (2026-12-03). Nothing in it is skipped.
+          serial=tests/backlog/test_rp_catalog_latency.py
+          run_serial=0
+          case " $files " in
+            *" $serial "*) files=$(echo " $files " | sed "s# $serial # #"); run_serial=1 ;;
+          esac
           echo "$files" | wc -w
+          rc=0
           uv run python -m pytest -m backlog_fixed $files \
             -q -n auto --dist worksteal -p no:cacheprovider -rs \
-            --durations=0 --durations-min=1.0
+            --durations=0 --durations-min=1.0 || rc=$?
+          if [ "$run_serial" = 1 ]; then
+            uv run python -m pytest -m backlog_fixed "$serial" \
+              -q -n0 -p no:cacheprovider -rs \
+              --durations=0 --durations-min=1.0 || rc=$?
+          fi
+          [ "$rc" = 0 ] || exit "$rc"
           df -h / | tail -1
           [ "${{ matrix.shard }}" = "backlog" ] || exit 0
           # And the OPEN items' gap tests, through the backlog's own runner: it

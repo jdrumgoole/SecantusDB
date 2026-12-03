@@ -1496,6 +1496,30 @@ one beside it.
       Verify: none -- two failures on Linux runners, not reproduced; RP-287's and RP-1514's regression tests stay in CI
       Backlog-ID: RP-1652
 
+## Found by a CI run (2026-12-03)
+
+- [ ] **A `CREATE TABLE` waits on the disk before it returns, even inside a
+      transaction block.** Under disk load on CI's runner (two `dd ...
+      oflag=dsync` loops beside two CPU hogs, diagnostic run 47102775135 on
+      the never-merged `rp-1765-diag-fix`) each `CREATE TABLE` in a block
+      took 20 to 30 ms, against 7 ms on a quiet runner, with no other table
+      as with 400, and a 5 s pause after creating the 400 changed nothing:
+      the wait is the statement's own, not left-over work. PostgreSQL's
+      `heap_create` creates the relation's file (`smgrcreate`) without an
+      fsync, which waits for the next checkpoint (`register_dirty_segment`),
+      so its `CREATE TABLE` does not wait on the disk. Not yet traced on this
+      server: the suspect is WiredTiger's `__wt_block_manager_create`
+      syncing each new file and its directory as it creates the table's and
+      its `_id` index's files (a store-wide behaviour, so the Rust MongoDB
+      server's `createCollection` would wait the same way). The disk waits
+      made the catalog latency tests' timings scatter by milliseconds when
+      they ran beside other workers, which is why that file now runs alone
+      (PR #3499). Next: count the fsyncs one `CREATE TABLE` makes
+      (`strace -f -e fsync,fdatasync`), then weigh a `cmake/patch_wt_*.py`
+      change against the durability WiredTiger's create relies on.
+      Verify: none -- timing under disk load on CI's runner only; the fsync count is the next measurement
+      Backlog-ID: RP-1876
+
 ## Found by a CI run (2026-11-28)
 
 - [ ] **A failed catalog read while publishing the planner's tables
