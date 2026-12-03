@@ -437,9 +437,10 @@ def test_information_schema_is_creation_namespace(rust_pg: Any) -> None:
     )
 
 
-@pytest.mark.backlog("RP-1395")
+@pytest.mark.backlog_fixed("RP-1395")
 def test_non_superuser_reads_bare_catalog(rust_pg: Any) -> None:
-    """A role that is not a superuser reads a system catalog by its bare name."""
+    """A role that is not a superuser read a system catalog by its bare name
+    (it was 42501: PostgreSQL's initdb grants PUBLIC SELECT on it)."""
     check(
         rust_pg,
         [
@@ -449,6 +450,128 @@ def test_non_superuser_reads_bare_catalog(rust_pg: Any) -> None:
             ("select count(*) > 0 from pg_type", [(True,)]),
             ("reset role", "RESET"),
             ("drop role r22x", "DROP ROLE"),
+        ],
+    )
+
+
+@pytest.mark.backlog_fixed("RP-1395")
+def test_revoked_catalog_select(rust_pg: Any) -> None:
+    """A REVOKE of PUBLIC's SELECT on a catalog takes it away by either name, and
+    a GRANT to a role gives it back to that role; the other catalogs keep it."""
+    check(
+        rust_pg,
+        [
+            ("create role r22y", "CREATE ROLE"),
+            ("revoke select on pg_class from public", "REVOKE"),
+            ("set role r22y", "SET"),
+            (
+                "select count(*) > 0 from pg_class",
+                ("42501", "permission denied for table pg_class", None),
+            ),
+            (
+                "select count(*) > 0 from pg_catalog.pg_class",
+                ("42501", "permission denied for table pg_class", None),
+            ),
+            ("select count(*) > 0 from pg_type", [(True,)]),
+            ("select count(*) >= 0 from pg_settings", [(True,)]),
+            (
+                "select count(*) >= 0 from pg_authid",
+                ("42501", "permission denied for table pg_authid", None),
+            ),
+            (
+                "insert into pg_class(relname) values ('x')",
+                ("42501", "permission denied for table pg_class", None),
+            ),
+            ("reset role", "RESET"),
+            ("grant select on pg_class to r22y", "GRANT"),
+            ("set role r22y", "SET"),
+            ("select count(*) > 0 from pg_class", [(True,)]),
+            ("reset role", "RESET"),
+            ("revoke select on pg_class from r22y", "REVOKE"),
+            ("grant select on pg_class to public", "GRANT"),
+            ("set role r22y", "SET"),
+            ("select count(*) > 0 from pg_class", [(True,)]),
+            ("reset role", "RESET"),
+            ("drop role r22y", "DROP ROLE"),
+        ],
+    )
+
+
+def _login_answers(server: Any, user: str, statements: list[str]) -> list[tuple[str, Any]]:
+    """Each statement's answer in a session logged in as `user` (password `pw`)."""
+    got: list[tuple[str, Any]] = []
+    dsn = f"host=127.0.0.1 port={server.port} user={user} password=pw dbname=postgres"
+    with psycopg.connect(dsn, autocommit=True) as c:
+        for q in statements:
+            try:
+                cur = c.execute(q)
+                got.append((q, cur.fetchall() if cur.description else cur.statusmessage))
+            except psycopg.Error as e:
+                got.append((q, (e.sqlstate, e.diag.message_primary, e.diag.statement_position)))
+    return got
+
+
+@pytest.mark.backlog_fixed("RP-1921")
+def test_login_role_does_not_own_catalogs(rust_pg: Any) -> None:
+    """A role that is not a superuser, logged in as itself, may read a catalog
+    but not write one: the catalogs are the bootstrap superuser's (the login
+    role was taken for their owner, and its DELETE and UPDATE ran)."""
+    with psycopg.connect(_dsn(rust_pg) + " dbname=postgres", autocommit=True) as c:
+        c.execute("drop role if exists l22z")
+        c.execute("create role l22z login password 'pw'")
+    try:
+        assert _login_answers(
+            rust_pg,
+            "l22z",
+            [
+                "select count(*) > 0 from pg_class",
+                "delete from pg_type where false",
+                "update pg_namespace set nspname = nspname where false",
+                "select count(*) >= 0 from pg_authid",
+            ],
+        ) == [
+            ("select count(*) > 0 from pg_class", [(True,)]),
+            (
+                "delete from pg_type where false",
+                ("42501", "permission denied for table pg_type", None),
+            ),
+            (
+                "update pg_namespace set nspname = nspname where false",
+                ("42501", "permission denied for table pg_namespace", None),
+            ),
+            (
+                "select count(*) >= 0 from pg_authid",
+                ("42501", "permission denied for table pg_authid", None),
+            ),
+        ]
+    finally:
+        with psycopg.connect(_dsn(rust_pg) + " dbname=postgres", autocommit=True) as c:
+            c.execute("drop role l22z")
+
+
+@pytest.mark.backlog("RP-1923")
+def test_has_table_privilege_on_catalog(rust_pg: Any) -> None:
+    """`has_table_privilege` on a system catalog answers from its ACL: PUBLIC's
+    SELECT on `pg_class`, none on `pg_authid`, no INSERT anywhere, and nothing
+    on `pg_class` once PUBLIC's SELECT is revoked."""
+    check(
+        rust_pg,
+        [
+            ("create role r22w", "CREATE ROLE"),
+            ("set role r22w", "SET"),
+            (
+                "select has_table_privilege('pg_class', 'select'),"
+                " has_table_privilege('pg_authid', 'select'),"
+                " has_table_privilege('pg_class', 'insert')",
+                [(True, False, False)],
+            ),
+            ("reset role", "RESET"),
+            ("revoke select on pg_class from public", "REVOKE"),
+            ("set role r22w", "SET"),
+            ("select has_table_privilege('pg_class', 'select')", [(False,)]),
+            ("reset role", "RESET"),
+            ("grant select on pg_class to public", "GRANT"),
+            ("drop role r22w", "DROP ROLE"),
         ],
     )
 

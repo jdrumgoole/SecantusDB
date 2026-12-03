@@ -4728,11 +4728,26 @@ impl PgHandler {
                 .unwrap_or_else(|| self.session_user_name())
         } else {
             match self.lookup(table) {
+                // A system relation is the bootstrap superuser's, whoever
+                // logged in: a role that is not a superuser may not write
+                // `pg_type` (RP-1921).
+                Some(_) if Self::virtual_table_base(table).is_some() => self
+                    .roles_shared()
+                    .ok()
+                    .and_then(|r| {
+                        r.iter()
+                            .find(|r| r.oid == RoleInfo::BOOTSTRAP_OID)
+                            .map(|r| r.name.clone())
+                    })
+                    .unwrap_or_else(|| RoleInfo::bootstrap().name),
                 Some(def) => self.table_owner(&def),
                 None => return true,
             }
         };
         if self.role_is_member(role, &owner) {
+            return true;
+        }
+        if privilege == "SELECT" && !with_option && self.catalog_public_select_default(table) {
             return true;
         }
         self.storage
@@ -4755,6 +4770,69 @@ impl PgHandler {
                     && g.get_array(list)
                         .is_ok_and(|ps| ps.iter().any(|p| p.as_str() == Some(privilege)))
             })
+    }
+
+    /// Does PUBLIC hold SELECT on system relation `table` by the ACL initdb
+    /// gave it? `setup_privileges` grants SELECT on every catalog but the
+    /// restricted ones to PUBLIC (`=r/postgres` in its `relacl`), so any role
+    /// reads `pg_class` (RP-1395). It stands until a GRANT or REVOKE on the
+    /// relation makes its ACL explicit here, which first records that grant
+    /// as a PUBLIC row (`materialize_catalog_public_select`), so a `REVOKE
+    /// SELECT ... FROM PUBLIC` takes it away as PostgreSQL's does.
+    fn catalog_public_select_default(&self, table: &str) -> bool {
+        Self::may_be_virtual(table)
+            && restricted_system_relation(table).is_none()
+            && Self::virtual_table_base(table).is_some()
+            && self
+                .grant_docs_in(Self::RELATION_ACL_COLLECTION, table)
+                .is_empty()
+    }
+
+    /// Before the first table-level GRANT or REVOKE on a system relation, its
+    /// initdb ACL's PUBLIC SELECT becomes a recorded grant, which the
+    /// statement then changes like any other.
+    fn materialize_catalog_public_select(&self, table: &str) -> PgWireResult<()> {
+        if !self.catalog_public_select_default(table) {
+            return Ok(());
+        }
+        let id = format!("{table}\0PUBLIC");
+        let existing = self
+            .storage
+            .find_matching(self.db(), Self::GRANT_COLLECTION, &bson::doc! {"_id": &id})
+            .map_err(|e| Self::storage_err("could not read the grants", e))?
+            .first()
+            .and_then(|b| decode_doc(b).ok());
+        let mut privileges: Vec<String> = existing
+            .as_ref()
+            .and_then(|d| d.get_array("privileges").ok())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !privileges.iter().any(|p| p == "SELECT") {
+            privileges.push("SELECT".into());
+        }
+        let ordered: Vec<Bson> = Self::TABLE_PRIVILEGES
+            .iter()
+            .filter(|p| privileges.iter().any(|h| h == *p))
+            .map(|p| Bson::String(p.to_string()))
+            .collect();
+        let with_option: Vec<Bson> = existing
+            .as_ref()
+            .and_then(|d| d.get_array("option_privileges").ok())
+            .cloned()
+            .unwrap_or_default();
+        let doc = bson::doc! {
+            "_id": &id,
+            "table": table,
+            "grantee": "PUBLIC",
+            "privileges": ordered,
+            "grant_option": !with_option.is_empty(),
+            "option_privileges": with_option,
+        };
+        self.put_comment_doc(Self::GRANT_COLLECTION, &id, Some(doc))
     }
 
     /// `has_table_privilege([role,] table, privileges)`, called through the
@@ -20458,6 +20536,11 @@ impl PgHandler {
                     "table",
                     sql,
                 )?;
+            } else if Self::virtual_table_base(&rel).is_some() {
+                // Any other catalog takes the SELECT its ACL gives, PUBLIC's
+                // unless a REVOKE took it away: the same relation as its bare
+                // name (RP-1395).
+                self.check_privilege_as(&role, &rel, "SELECT", "table", sql)?;
             }
         }
         let mut pending: Vec<(String, String, &'static str, usize, String)> =
@@ -23779,6 +23862,9 @@ impl PgHandler {
         };
         self.ensure_collection(Self::GRANT_COLLECTION)?;
         for table in &tables {
+            if !wanted.is_empty() {
+                self.materialize_catalog_public_select(table)?;
+            }
             for grantee in &grantees {
                 let id = format!("{table}\0{grantee}");
                 let existing = self

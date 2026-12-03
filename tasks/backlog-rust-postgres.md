@@ -6494,14 +6494,23 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1222.py`.
 
-- [ ] **A role that is not a superuser cannot read a system catalog by its
-      bare name.** After `set role r`, `select count(*) from pg_class`
-      (`pg_type`, `pg_namespace`, under any path) is 42501 `permission
-      denied for table pg_class`; PostgreSQL 15.20 grants PUBLIC SELECT on
-      it. `pg_catalog.pg_class` is read. `check_privilege_as` (`lib.rs`)
-      finds the virtual table and asks for a grant no catalog records.
-      Verify: tests/backlog/test_rp_found_rp1222.py::test_non_superuser_reads_bare_catalog
-      Backlog-ID: RP-1395
+- [ ] **`has_table_privilege` on a system catalog is true for any role and
+      any privilege.** As a role that is not a superuser,
+      `has_table_privilege('pg_class', 'select')`, `('pg_authid',
+      'select')` and `('pg_class', 'insert')` are all true; PostgreSQL 15.20
+      answers true, false, false, and false for `pg_class` once PUBLIC's
+      SELECT on it is revoked. The planner answers every catalog oid true
+      itself (`has_table_privilege` in `secantus-pgplan/src/lib.rs`: "a
+      catalog relation is readable by everyone") and sends only a user
+      relation to the executor's `has_table_privilege_call`. The fix maps a
+      catalog oid back to its key (`CATALOG_RELATIONS`, `SYSTEM_RELATIONS`)
+      and asks `privilege_held`, which since RP-1395 knows a catalog's
+      PUBLIC SELECT and owner; `privilege_held` also needs the restricted
+      catalogs' predefined-role grants (`restricted_system_relation`). It is
+      a per-row executor call wherever a catalog scan asks it
+      (`xml_catalog.rs`), so measure that.
+      Verify: tests/backlog/test_rp_found_rp1222.py::test_has_table_privilege_on_catalog
+      Backlog-ID: RP-1923
 - [ ] **A type on a non-public path is not found in an `ARRAY[...]` or a
       DROP FUNCTION's signature.** With `e` an enum of `s` and `s` on the
       path, `select array['a'::e]` is 42704 and `drop function f(e)` is
