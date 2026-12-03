@@ -1130,12 +1130,25 @@ impl<'a> Printer<'a> {
                 }
             }
             // `arr[i]`: the element type (a slice keeps the array's).
-            N::AIndirection(ind) if field_of_call(ind).is_some() => {
-                let (fname, nargs, field) = field_of_call(ind)?;
-                crate::builtin_out_columns(&fname, nargs)?
-                    .into_iter()
-                    .find(|(c, _)| *c == field)?
-                    .1
+            // A FieldSelect: the field's type in the argument's row type,
+            // a built-in call's OUT column or a composite's attribute
+            // (RP-1429).
+            N::AIndirection(ind) if field_names(ind).is_some() => {
+                if let Some((fname, nargs, field)) = field_of_call(ind) {
+                    let out = crate::builtin_out_columns(&fname, nargs)
+                        .and_then(|cols| cols.into_iter().find(|(c, _)| *c == field));
+                    if let Some((_, t)) = out {
+                        return Some(t);
+                    }
+                }
+                let mut t = self.typ(ind.arg.as_deref()?)?;
+                for field in field_names(ind)? {
+                    t = crate::user_composite_fields(&t)?
+                        .into_iter()
+                        .find(|(c, _)| *c == field)?
+                        .1;
+                }
+                t
             }
             N::AIndirection(ind) => {
                 let t = self.typ(ind.arg.as_deref()?)?;
@@ -2095,12 +2108,14 @@ impl<'a> Printer<'a> {
             }
             // A FieldSelect: the argument always parenthesised, as
             // ruleutils does unless it is a subscript or another field.
-            N::AIndirection(ind) if field_of_call(ind).is_some() => {
-                let (_, _, field) = field_of_call(ind)?;
+            N::AIndirection(ind) if field_names(ind).is_some() => {
                 self.typ(n)?;
                 self.buf.push('(');
                 self.expr(ind.arg.as_deref()?)?;
-                self.buf.push_str(&format!(").{}", q(&field)));
+                self.buf.push(')');
+                for field in field_names(ind)? {
+                    self.buf.push_str(&format!(".{}", q(field)));
+                }
             }
             N::AIndirection(ind) => {
                 let arg = ind.arg.as_deref()?;
@@ -3876,6 +3891,21 @@ pub(crate) fn base_type(t: &str) -> String {
         other => other,
     }
     .to_string()
+}
+
+/// `(x).f` or `(x).f.g`: the field names of an indirection that selects
+/// fields only, no subscript and no `*` (a FieldSelect chain).
+fn field_names(ind: &pg_query::protobuf::AIndirection) -> Option<Vec<&str>> {
+    if ind.indirection.is_empty() {
+        return None;
+    }
+    ind.indirection
+        .iter()
+        .map(|i| match i.node.as_ref() {
+            Some(N::String(f)) => Some(f.sval.as_str()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// `(f(...)).field` over a built-in call: `(function name, argument

@@ -1,6 +1,7 @@
 """Which WHERE conjuncts make an outer join an inner one
 (`find_nonnullable_rels`; RP-1243, RP-1414, RP-1433), and the gaps found
-while porting it (RP-1428..RP-1431, and RP-1427 and RP-1434, fixed here).
+while porting it (RP-1428..RP-1431, and RP-1427 and RP-1434, fixed here;
+RP-1429 and RP-1973 fixed later, RP-1970..RP-1972 found then).
 
 Every join kind, count and error was measured on a private, freshly
 initdb'd PostgreSQL 15.20 cluster with `_SETUP`'s objects. A conjunct wrongly
@@ -285,9 +286,11 @@ def test_malformed_array_literal_detail(conn: psycopg.Connection) -> None:
     )
 
 
-@pytest.mark.backlog("RP-1429")
+@pytest.mark.backlog_fixed("RP-1429")
 def test_explain_of_a_user_casts_field(conn: psycopg.Connection) -> None:
-    """PostgreSQL 15.20 plans it, the test the join's Filter."""
+    """PostgreSQL 15.20 plans it, the test the join's Filter. Here it was
+    42P01: join removal's reader walked no field selection, took `s` for a
+    relation nothing read, and planned the WHERE without it."""
     answer = pg_answer(
         conn,
         "explain (costs off) select count(*) from e left join s on e.a = s.a"
@@ -316,3 +319,145 @@ def test_a_pulled_up_subquery_reduces_the_join(cond: str, conn: psycopg.Connecti
     """PostgreSQL 15.20 makes a semijoin of the subquery, whose quals
     prove `s` non-NULL: no Left Join is left in the plan."""
     assert _join_and_count(conn, cond)[0] == "inner"
+
+
+def _plan(conn: psycopg.Connection, query: str) -> object:
+    answer = pg_answer(conn, f"explain (costs off) {query}")
+    return [r[0] for r in answer[1]] if answer[0] == "ok" else answer
+
+
+_LEFT_JOIN_LEAVES = [
+    "Hash Left Join",
+    "  Hash Cond: (e.a = s.a)",
+    "  ->  Seq Scan on e",
+    "  ->  Hash",
+    "        ->  Seq Scan on s",
+]
+
+
+def _under(node: str, lines: list[str], filt: str | None = None) -> list[str]:
+    """`lines` as the child of `node`, a Filter after its Hash Cond."""
+    body = lines[:2] + ([f"  Filter: {filt}"] if filt else []) + lines[2:]
+    return [node] + [f"  ->  {body[0]}"] + [f"      {x}" for x in body[1:]]
+
+
+# A column of the nullable side read only inside a field selection, a
+# subscript, an ARRAY[], an aggregate's FILTER or ORDER BY: the plan
+# PostgreSQL 15.20 prints (`costs off`), each 42P01 here before RP-1429.
+EXPRESSION_READS = {
+    "select count(*) from e left join s on e.a = s.a where array[s.a] <> '{1}'": _under(
+        "Aggregate", _LEFT_JOIN_LEAVES, "(ARRAY[s.a] <> '{1}'::integer[])"
+    ),
+    "select count(*) from e left join s on e.a = s.a where (array[s.a])[1] > 0": _under(
+        "Aggregate", _LEFT_JOIN_LEAVES, "((ARRAY[s.a])[1] > 0)"
+    ),
+    "select count(*) from e left join s on e.a = s.a where s.ar[1] > 'x'": _under(
+        "Aggregate", _LEFT_JOIN_LEAVES, "(s.ar[1] > 'x'::text)"
+    ),
+    "select count(*) filter (where s.a > 0) from e left join s on e.a = s.a": _under(
+        "Aggregate", _LEFT_JOIN_LEAVES
+    ),
+    "select string_agg(e.b, ',' order by s.b) from e left join s on e.a = s.a": _under(
+        "Aggregate", _LEFT_JOIN_LEAVES
+    ),
+    "select e.a from e left join s on e.a = s.a order by (s.b::box2).w": [
+        "Sort",
+        "  Sort Key: (((s.b)::box2).w)",
+        "  ->  Hash Left Join",
+        "        Hash Cond: (e.a = s.a)",
+        "        ->  Seq Scan on e",
+        "        ->  Hash",
+        "              ->  Seq Scan on s",
+    ],
+    "select e.a, (s.b::box2).w from e left join s on e.a = s.a": _LEFT_JOIN_LEAVES,
+    "select e.a, (s.b::box2).* from e left join s on e.a = s.a": _LEFT_JOIN_LEAVES,
+    "select count(*) from e join s on e.a = s.a where (s.b::box2).w > 0": [
+        "Aggregate",
+        "  ->  Hash Join",
+        "        Hash Cond: (e.a = s.a)",
+        "        ->  Seq Scan on e",
+        "        ->  Hash",
+        "              ->  Seq Scan on s",
+        "                    Filter: (((b)::box2).w > 0)",
+    ],
+}
+
+
+@pytest.mark.backlog_fixed("RP-1429")
+@pytest.mark.parametrize("query", list(EXPRESSION_READS))
+def test_explain_reads_a_column_under_an_expression(query: str, conn: psycopg.Connection) -> None:
+    """PostgreSQL 15.20 keeps the join: `s` is read. The reader that
+    judged it unread walked no field selection, subscript, ARRAY[] or
+    aggregate FILTER / ORDER BY."""
+    assert _plan(conn, query) == EXPRESSION_READS[query]
+
+
+@pytest.mark.backlog_fixed("RP-1973")
+@pytest.mark.parametrize(
+    "query, key",
+    [
+        ("select sum(e.a) over (partition by s.b) from e join s on e.a = s.a", "s.b"),
+        (
+            "select sum(e.a) over (partition by s.b order by e.a desc)"
+            " from e left join s on e.a = s.a",
+            "s.b, e.a DESC",
+        ),
+    ],
+)
+def test_a_windows_sort_key_over_a_join(query: str, key: str, conn: psycopg.Connection) -> None:
+    """PostgreSQL 15.20 prefixes each key with its relation; here the
+    relation alone was printed (`Sort Key: s`)."""
+    plan = _plan(conn, query)
+    assert isinstance(plan, list), plan
+    assert f"Sort Key: {key}" in [r.strip() for r in plan]
+
+
+@pytest.mark.backlog("RP-1970")
+@pytest.mark.parametrize(
+    "query, filt",
+    [
+        ("select count(*) from s where uloose(s.b) > 0", "(uloose(b) > 0)"),
+        ("select count(*) from e join s on e.a = s.a where uloose(s.b) > 0", "(uloose(b) > 0)"),
+        (
+            "select count(*) from e left join s on e.a = s.a where uloose(s.b) > 0",
+            "(uloose(s.b) > 0)",
+        ),
+    ],
+)
+def test_explain_prints_a_user_functions_call(
+    query: str, filt: str, conn: psycopg.Connection
+) -> None:
+    """PostgreSQL 15.20 prints the call in the Filter."""
+    plan = _plan(conn, query)
+    assert isinstance(plan, list), plan
+    assert f"Filter: {filt}" in [r.strip() for r in plan]
+
+
+@pytest.mark.backlog("RP-1971")
+@pytest.mark.parametrize(
+    "query",
+    [
+        "select count(*) from s where s.b collate \"C\" > 'v3'",
+        "select count(*) from e left join s on e.a = s.a where s.b collate \"C\" > 'v3'",
+    ],
+)
+def test_explain_prints_a_collate(query: str, conn: psycopg.Connection) -> None:
+    """PostgreSQL 15.20 prints it as the scan's `Filter: ((b)::text >
+    'v3'::text)`."""
+    plan = _plan(conn, query)
+    assert isinstance(plan, list), plan
+    assert "Filter: ((b)::text > 'v3'::text)" in [r.strip() for r in plan]
+
+
+@pytest.mark.backlog("RP-1972")
+@pytest.mark.parametrize(
+    "join",
+    ["s", "e join s on e.a = s.a", "e left join s on e.a = s.a"],
+)
+def test_explain_refuses_a_row_cast_of_the_wrong_width(join: str, conn: psycopg.Connection) -> None:
+    """PostgreSQL 15.20 refuses it in parse analysis, as the statement is."""
+    answer = pg_answer(
+        conn,
+        f"explain (costs off) select count(*) from {join} where (row(s.a, s.b)::box2).w > 0",
+    )
+    assert answer == ("err", "42846", "cannot cast type record to box2")

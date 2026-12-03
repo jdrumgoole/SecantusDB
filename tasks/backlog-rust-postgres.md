@@ -5900,16 +5900,6 @@ a bare expression. The gap tests are in
 
 ## Found while working RP-1243 (2026-11-30)
 
-- [ ] **EXPLAIN of a join whose WHERE selects a field of a user cast's
-      result is 42P01.** With `create cast (text as box2) with function
-      tobox(text)`, `explain select count(*) from e left join s on e.a =
-      s.a where (s.b::box2).w > 0` is in PostgreSQL 15.20 a plan whose
-      Hash Left Join has `Filter: (((s.b)::box2).w > 0)`. Here it is
-      `missing FROM-clause entry for table "s"`; the query itself runs
-      and its answer is right.
-      Verify: tests/backlog/test_rp_nonnullable.py::test_explain_of_a_user_casts_field
-      Backlog-ID: RP-1429
-
 - [ ] **A WHERE on an inlinable SQL function does not reduce an outer
       join.** With `create function usql(int) ... language sql immutable
       as 'select $1 * 2'`, `... e left join s on e.a = s.a where usql(s.a)
@@ -7210,14 +7200,6 @@ arr int[], ta text[], j jsonb, c ct)`. The gap tests are in
       `integer[]` where 15.20 says `integer`, and fails when read.
       Verify: tests/backlog/test_rp_found_rp1352.py::test_a_subscripted_field_of_a_composite
       Backlog-ID: RP-1605
-- [ ] **`pg_get_viewdef` prints a composite column's field as written.**
-      Over `select (c).a as x from t` it answers ` SELECT (c).a AS x FROM
-      t;`; 15.20 prints ` SELECT (t.c).a AS x` and the FROM on its own
-      line. The printer types only a built-in call's field
-      (`field_of_call`), so any other field selection falls back to the
-      stored text.
-      Verify: tests/backlog/test_rp_found_rp1352.py::test_pg_get_viewdef_of_a_composite_field
-      Backlog-ID: RP-1606
 - [ ] **`pg_get_viewdef` prints a COLLATE as written.** Over `select txt
       collate "C" as x from t` it answers ` SELECT txt COLLATE "C" AS x
       FROM t;`; 15.20 prints `(t.txt COLLATE "C")` (the printer has no
@@ -7792,3 +7774,40 @@ test is in `tests/backlog/test_rp_found_rp1416.py`.
       ANALYZE kept, which its key (`numeric_sort_key`) does not hold.
       Verify: tests/backlog/test_rp_found_rp1416.py::test_pg_stats_has_a_row_for_timestamp_and_numeric_columns
       Backlog-ID: RP-1969
+
+## Found while working RP-1429 (2026-12-03)
+
+- [ ] **A user function's call in an EXPLAIN qual prints `(...)`, or not
+      at all.** With `create function uloose(text) returns int language
+      plpgsql immutable as ...`, `explain (costs off) select count(*) from
+      s where uloose(s.b) > 0` is in PostgreSQL 15.20 `Seq Scan on s` with
+      `Filter: (uloose(b) > 0)`; here `Filter: (...)` (under a Subquery
+      Scan, RP-1570). Over an inner join the scan's Filter reads `(...)`
+      too, and over a LEFT join (`e left join s ... where uloose(s.b) >
+      0`) the join's `Filter: (uloose(s.b) > 0)` is missing outright. A
+      field of one, `(tobox(s.b)).w > 0`, is the same. The ruleutils
+      printer types a call through `function_sig` and `funcsig`, which do
+      not know a user function's result type, so the qual is not printed.
+      Verify: tests/backlog/test_rp_nonnullable.py::test_explain_prints_a_user_functions_call
+      Backlog-ID: RP-1970
+
+- [ ] **A COLLATE in an EXPLAIN qual prints `(...)`, or not at all.**
+      `explain (costs off) select count(*) from s where s.b collate "C" >
+      'v3'` is in PostgreSQL 15.20 `Seq Scan on s` with `Filter: ((b)::text
+      > 'v3'::text)`; here `Filter: (...)`. Over `e left join s` (which it
+      reduces to a Hash Join, as here) PostgreSQL prints that Filter on
+      `s`'s scan and here there is none. The ruleutils printer has no arm
+      for a `CollateClause`, as RP-1607 finds through `pg_get_viewdef`.
+      Verify: tests/backlog/test_rp_nonnullable.py::test_explain_prints_a_collate
+      Backlog-ID: RP-1971
+
+- [ ] **EXPLAIN plans a ROW cast the statement refuses.** With `create
+      type box2 as (w int)`, `explain (costs off) select count(*) from s
+      where (row(s.a, s.b)::box2).w > 0` is in PostgreSQL 15.20 42846
+      `cannot cast type record to box2` (two columns to a one-field type),
+      as the statement itself is here too; here EXPLAIN prints a plan, over
+      one table, an inner join and a LEFT join alike. Parse analysis
+      (`coerce_record_to_complex`) refuses it before any planning, so
+      EXPLAIN never gets as far.
+      Verify: tests/backlog/test_rp_nonnullable.py::test_explain_refuses_a_row_cast_of_the_wrong_width
+      Backlog-ID: RP-1972
