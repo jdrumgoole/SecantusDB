@@ -23299,10 +23299,15 @@ impl PgHandler {
             }
         };
         match kind {
-            "table" => {
+            "table" | "foreign table" => {
                 // A sequence has a definition here too: written back as a
                 // table's, it made a table of its name (RP-1691).
-                check_kind(&Self::comment_relation(names), drop_kind::RelKind::Table)?;
+                let right = if kind == "table" {
+                    drop_kind::RelKind::Table
+                } else {
+                    drop_kind::RelKind::ForeignTable
+                };
+                check_kind(&Self::comment_relation(names), right)?;
                 let (name, mut def) = table_of(names)?;
                 // `CreateComments` of a NULL where there is none writes
                 // nothing.
@@ -50872,6 +50877,9 @@ impl PgHandler {
                     ));
                 }
                 let Some(old) = def.user_column(&column).cloned() else {
+                    // `renameatt_internal` looks the column up by name,
+                    // outside any expression: no position.
+                    secantus_pgplan::set_error_unpositioned();
                     return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
                         "ERROR".into(),
                         "42703".into(), // undefined_column

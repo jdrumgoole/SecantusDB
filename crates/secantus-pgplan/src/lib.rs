@@ -30860,6 +30860,7 @@ fn plan_comment(c: &pg_query::protobuf::CommentStmt) -> Result<Statement> {
         Ok(O::ObjectSequence) => "sequence",
         Ok(O::ObjectView) => "view",
         Ok(O::ObjectMatview) => "materialized view",
+        Ok(O::ObjectForeignTable) => "foreign table",
         Ok(O::ObjectTabconstraint) => "constraint",
         Ok(O::ObjectSchema) => "schema",
         Ok(O::ObjectFunction) => "function",

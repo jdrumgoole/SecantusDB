@@ -4465,9 +4465,10 @@ rolls back.
       Backlog-ID: RP-1664
 - [ ] **`ALTER TABLE | SEQUENCE IF EXISTS` of a missing relation sends no
       notice.** `alter table if exists nosuch add column y int` (and
-      `rename to`, `rename column`) and `alter sequence if exists nosuch
-      restart` send `relation "nosuch" does not exist, skipping` on
-      PostgreSQL 15.20, the name without its schema; here nothing.
+      `rename to`, `rename column`, and each as `alter foreign table`)
+      and `alter sequence if exists nosuch restart` send `relation
+      "nosuch" does not exist, skipping` on PostgreSQL 15.20, the name
+      without its schema; here nothing.
       Verify: tests/backlog/test_rp_found_rp1363.py::test_alter_if_exists_notice
       Backlog-ID: RP-1665
 - [ ] **A `DROP ... IF EXISTS` notice loses the schema its table was
@@ -6408,14 +6409,6 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap test is in
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1220.py`.
 
-- [ ] **A foreign table cannot be renamed or commented on.** `alter
-      foreign table f rename to g` is 0A000 `this RENAME is not supported
-      yet` and `comment on foreign table f is 'x'` is 0A000; `alter
-      foreign table f rename column a to b` works but answers `ALTER
-      TABLE`. PostgreSQL 15.20 runs each, the renames as `ALTER FOREIGN
-      TABLE`.
-      Verify: tests/backlog/test_rp_found_rp1220.py::test_foreign_table_rename_and_comment
-      Backlog-ID: RP-1379
 - [ ] **A table column of a shell type names it without its schema.**
       `create table s.t (x s.sh)` over a shell `s.sh` is 42704 `type "sh"
       is only a shell`; PostgreSQL 15.20 names the type as the statement

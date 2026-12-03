@@ -9,8 +9,9 @@ ordinary table foreign (RP-1382), a foreign table's schema ignored
 two answers of CREATE OR REPLACE VIEW and CREATE MATERIALIZED VIEW IF NOT
 EXISTS (RP-1385). ALTER TABLE ... SET SCHEMA was fixed later (RP-1376),
 a multirange's own name (RP-1377), and a SQL function's shell parameter
-(RP-1378, with its shell result RP-1861 and a shell's array RP-1862).
-Open: RP-1379, RP-1380 and RP-1860.
+(RP-1378, with its shell result RP-1861 and a shell's array RP-1862),
+and a foreign table's renames and comment (RP-1379, with RENAME COLUMN's
+unpositioned 42703 RP-1863). Open: RP-1380 and RP-1860.
 
 An answer is the rows for a query, the command tag for a statement that
 returns none, or `(sqlstate, message, detail, hint)` for an error. The
@@ -546,9 +547,9 @@ def test_plpgsql_function_refuses_a_pseudo_type(dsn: str) -> None:
     assert got[3] == ("0A000", "PL/pgSQL functions cannot accept type s1220.c", None, None)
 
 
-@pytest.mark.backlog("RP-1379")
+@pytest.mark.backlog_fixed("RP-1379")
 def test_foreign_table_rename_and_comment(dsn: str) -> None:
-    """A foreign table and its columns are renamed, and it takes a comment."""
+    """A foreign table and its columns were renamed, and it took a comment."""
     got = answers(
         dsn,
         [
@@ -569,6 +570,68 @@ def test_foreign_table_rename_and_comment(dsn: str) -> None:
         "ALTER FOREIGN TABLE",
         [("g",)],
     ]
+
+
+@pytest.mark.backlog_fixed("RP-1379")
+def test_foreign_table_statements_check_the_kind(dsn: str) -> None:
+    """COMMENT ON [FOREIGN] TABLE and ALTER FOREIGN TABLE ... RENAME TO
+    refused a relation of the other kind by its bare name; RENAME COLUMN
+    (`renameatt`) took any relation with columns, answered as the
+    statement named it."""
+    got = answers(
+        dsn,
+        [
+            "create foreign data wrapper w1220",
+            "create server sv1220 foreign data wrapper w1220",
+            "create foreign table s1220.f (a int) server sv1220",
+            "create table s1220.t (a int)",
+            "create view s1220.v as select 1 as a",
+            "comment on table s1220.f is 'x'",
+            "comment on foreign table s1220.t is 'x'",
+            "comment on foreign table s1220.nosuch is 'x'",
+            "alter foreign table s1220.t rename to u",
+            "alter foreign table s1220.v rename to w",
+            "alter foreign table s1220.t add column z int",
+            "alter foreign table s1220.t rename column a to b",
+            "alter foreign table s1220.f rename to t",
+            "alter table s1220.f rename to h",
+            "alter table s1220.h rename column a to c",
+            "select relname::text, relkind::text from pg_class"
+            " where relnamespace = 's1220'::regnamespace order by 1",
+        ],
+    )
+    assert got[5:] == [
+        ("42809", '"f" is not a table', None, None),
+        ("42809", '"t" is not a foreign table', None, None),
+        ("42P01", 'relation "s1220.nosuch" does not exist', None, None),
+        ("42809", '"t" is not a foreign table', None, None),
+        ("42809", '"v" is not a foreign table', None, None),
+        ("42809", '"t" is not a foreign table', None, None),
+        "ALTER FOREIGN TABLE",
+        ("42P07", 'relation "t" already exists', None, None),
+        "ALTER TABLE",
+        "ALTER TABLE",
+        [("h", "f"), ("t", "r"), ("v", "v")],
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1863")
+def test_rename_missing_column_unpositioned(dsn: str) -> None:
+    """RENAME COLUMN of a missing column was 42703 with no position
+    (`renameatt_internal` looks the name up outside any expression)."""
+    answers(dsn, ["create table s1220.t (a int)"])
+    with psycopg.connect(dsn, autocommit=True) as c:
+        for q in [
+            "alter table s1220.t rename column nosuch to b",
+            "alter foreign table s1220.t rename column nosuch to b",
+        ]:
+            with pytest.raises(psycopg.errors.UndefinedColumn) as e:
+                c.execute(q)
+            d = e.value.diag
+            assert (d.message_primary, d.statement_position) == (
+                'column "nosuch" does not exist',
+                None,
+            )
 
 
 @pytest.mark.backlog("RP-1380")

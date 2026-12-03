@@ -769,9 +769,13 @@ impl PgHandler {
             Statement::Grant { .. } => vec![("grant", String::new())],
             Statement::Comment { kind, names, .. } => match (kind.as_str(), names.as_slice()) {
                 ("column", [.., t, c]) => vec![("table column", format!("{t}.{c}"))],
-                ("table" | "view" | "index" | "sequence" | "type" | "schema", [.., n]) => vec![(
+                (
+                    "table" | "foreign table" | "view" | "index" | "sequence" | "type" | "schema",
+                    [.., n],
+                ) => vec![(
                     match kind.as_str() {
                         "table" => "table",
+                        "foreign table" => "foreign table",
                         "view" => "view",
                         "index" => "index",
                         "sequence" => "sequence",
