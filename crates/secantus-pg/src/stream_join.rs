@@ -1298,6 +1298,14 @@ impl PgHandler {
             cap.filter(|c| *c <= 100_000)
         };
         let mut runs = crate::external_sort::RunBuilder::new(&sel.order, top_k, JOIN_BATCH);
+        // With no ORDER BY the runs are only a queue between the join and
+        // the client, and hold what `work_mem` allows (counted as the
+        // memory the rows take), as PostgreSQL's operators spill past it:
+        // 16 MB of rows estimated so, with the allocator's slack, rose a
+        // four-table select's RSS 64 to 72 MB on a busy runner (RP-1227).
+        if sel.order.is_empty() {
+            runs = runs.with_run_bytes(self.kb_setting("work_mem", 4096).saturating_mul(1024));
+        }
         let mut pushed = 0usize;
         let empty = secantus_core::vars::Vars::new();
         let in_sets = secantus_core::query::InSets::prepare(&sel.filter);
