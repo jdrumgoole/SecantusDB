@@ -10,10 +10,6 @@
 //! over the `pg_depend` rows this server serves, and the DEBUG2 half of
 //! the report; the NOTICE and the error are still raised by each DROP's
 //! own code.
-//!
-//! What the report lacks is what `pg_depend` lacks here: a table's toast
-//! table and its index (RP-1140), so a table with a toastable
-//! column reports two lines fewer than PostgreSQL.
 
 use std::collections::HashMap;
 

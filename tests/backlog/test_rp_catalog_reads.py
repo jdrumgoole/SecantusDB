@@ -1998,11 +1998,6 @@ EXPECTED_JOIN_METHOD: dict[str, list[dict[str, list[int]]]] = {
     ],
 }
 
-# What the hash join's sequential scan of `pg_class` returns counts the four
-# TOAST relations of `rpc_t` and `rpc_p` and their indexes, which this
-# server does not create (RP-1140): compared without it.
-TOAST_ROWS = "pg_class"
-
 
 @pytest.mark.backlog_fixed("RP-290")
 def test_a_catalog_joins_method_decides_its_reads(tmp_path: Any) -> None:
@@ -2023,12 +2018,8 @@ def test_a_catalog_joins_method_decides_its_reads(tmp_path: Any) -> None:
     with _Server(tmp_path) as server:
         got = catalog_reads(_dsn(server), JOIN_METHOD_STEPS)
 
-    def without_toast(segments: list[dict[str, list[int]]]) -> list[dict[str, list[int]]]:
-        return [{k: v for k, v in seg.items() if k != TOAST_ROWS} for seg in segments]
-
     for name, want in EXPECTED_JOIN_METHOD.items():
-        compare = without_toast if name == "a hash join of two catalogs" else list
-        assert (name, compare(got[name])) == (name, compare(want))
+        assert (name, got[name]) == (name, want)
 
 
 # RP-290, a view's rules: what a PREPARE, which analyses and rewrites its

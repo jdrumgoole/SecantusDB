@@ -5099,8 +5099,7 @@ answers all pass on that cluster.
         derives the oids of defaults (`attrdef_oid`), of some constraints
         and of the RI triggers from names, so those lines come out of
         place (`drop table t` of `(a int default 1 check (a > 0))`: the
-        default after the constraint); a table's toast table and its
-        index are not reported, having no catalog rows (RP-1140);
+        default after the constraint);
       - a DROP of a function, trigger, rule, policy, extension or any
         other kind than a relation, type, domain or schema, or a column
         or constraint of a table, does not run the walk;
@@ -6096,6 +6095,11 @@ a bare expression. The gap tests are in
       min): pids 64465 and 64467, started together, printed nothing in 30
       s, 1 failure and 1 error beside 2,131 passes, and `sample` timed out
       after 60 s on each. Both passed alone (6.2 s together).
+      And while working RP-1140 (2026-12-03, the M1, the `pg-suites` list
+      less the corpora at `-n 3` beside another lane, load average about
+      3, the run 48 min): two servers printed nothing in 30 s, 1 failure
+      and 1 error beside 1,809 passes, and `sample` timed out after 60 s
+      on each. Both passed alone (29.6 s together).
       Verify: none -- an intermittent start stall under load, not reproduced; tests/test_rust_pgserver_slice.py::_Server's start deadline is the check
       Backlog-ID: RP-1136
 
@@ -6154,21 +6158,24 @@ a bare expression. The gap tests are in
       Verify: tests/backlog/test_rp_found_rp1293.py::test_integer_equals_text_is_an_undefined_operator
       Backlog-ID: RP-1843
 
-## Found while working RP-290 (2026-11-26)
+## Found while working RP-1140 (2026-12-03)
 
-- [ ] **A table with a `text` column has no TOAST table.** `create table
-      t (a int, b text)` gives PostgreSQL 15 a TOAST table
-      (`needs_toast_table`, `create_toast_table`): `reltoastrelid` set, a
-      `pg_class` row `pg_toast.pg_toast_<oid>` of relkind `t`, and its
-      index `pg_toast_<oid>_index`. Here `reltoastrelid` is 0 and neither
-      relation exists, so a client reading `pg_class` sees two rows fewer
-      a table, and a sequential scan of `pg_class` counts that many fewer
-      tuples in `pg_stat_sys_tables` (the hash join scenario of
-      `test_a_catalog_joins_method_decides_its_reads` compares without
-      `pg_class`'s counts for that reason). A table of fixed-width columns
-      has none on either server. Measured on a private 15.20 cluster.
-      Verify: tests/backlog/test_rp_found_rp290.py::test_a_table_with_a_text_column_has_a_toast_table
-      Backlog-ID: RP-1140
+- [ ] **A TOAST table cannot be named.** Since RP-1140 a table that needs
+      one has its TOAST table and index in `pg_class`, `pg_index`,
+      `pg_attribute` and `pg_depend`, but nothing resolves the name
+      `pg_toast.pg_toast_<oid>`: `reltoastrelid::regclass` prints the bare
+      oid where PostgreSQL 15.20 prints `pg_toast.pg_toast_<oid>`,
+      `to_regclass` of that name is NULL, and a superuser's `select
+      count(*) from pg_toast.pg_toast_<oid>` is 42P01 (`relation
+      "pg_toast_<oid>" does not exist`, the schema dropped) where
+      PostgreSQL returns 0. `resolve_regclass` (secantus-pgplan) finds
+      only PostgreSQL's own relations in `pg_toast`, and the planner's
+      user relations do not include TOAST tables. Also left: a table a
+      store created before RP-1140 has no TOAST table recorded, so it
+      keeps `reltoastrelid` 0. Its oid would have come from the counter
+      when the table was made.
+      Verify: tests/backlog/test_rp_found_rp1140.py::test_a_toast_table_is_named_by_regclass_and_readable
+      Backlog-ID: RP-1845
 
 ## Found while working RP-1104 (2026-11-27)
 

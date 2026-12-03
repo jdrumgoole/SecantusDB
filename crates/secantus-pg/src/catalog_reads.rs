@@ -4552,7 +4552,7 @@ impl PgHandler {
                 defaults,
                 checks: def.check_constraints.len() as i64,
                 view: None,
-                toast: PgHandler::needs_toast(def),
+                toast: PgHandler::toast_relid(def).is_some(),
             });
         }
         None

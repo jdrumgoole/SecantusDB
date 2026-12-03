@@ -396,6 +396,16 @@ impl PgHandler {
                 }
             }
         }
+        // A TOAST table on its table, `i`, as `create_toast_table` records
+        // it (RP-1140); its index's rows on its columns are derived from
+        // `pg_index` with every other index's (`object_depend_rows`).
+        for t in defs.iter() {
+            let (Some(toast), Some(table)) = (Self::toast_relid(t), self.relation_oid(&t.name))
+            else {
+                continue;
+            };
+            out.push(row(toast, table, 0, "i"));
+        }
         // Every other kind of object's.
         out.extend(self.object_depend_rows(def));
         out

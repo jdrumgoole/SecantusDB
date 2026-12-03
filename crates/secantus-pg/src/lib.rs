@@ -15403,6 +15403,26 @@ impl PgHandler {
     /// any was drawn.
     fn assign_index_oids(&self, def: &mut TableDef, old: Option<&TableDef>) -> PgWireResult<bool> {
         let mut drew = false;
+        // `create_toast_table` runs before the constraints' indexes are
+        // built: a table that needs a TOAST table draws its oid and its
+        // index's then, and an ALTER that makes it need one
+        // (`AlterTableCreateToastTable`) draws them at that point. Once
+        // made it stays, though a later ALTER drop the column that needed
+        // it, as PostgreSQL's does (RP-1140). A copied definition's oid
+        // (LIKE, a partition's) is another table's, so only `old`'s counts.
+        match old.and_then(Self::toast_relid) {
+            Some(oid) => {
+                def.extra.insert(Self::TOAST_RELID_KEY, oid);
+            }
+            None if Self::wants_toast(def) => {
+                def.extra
+                    .insert(Self::TOAST_RELID_KEY, self.mint_global_oids(2)?);
+                drew = true;
+            }
+            None => {
+                drew |= def.extra.remove(Self::TOAST_RELID_KEY).is_some();
+            }
+        }
         let had_pk = old.is_some_and(|o| !secantus_pgplan::ordered_pk_columns(o).is_empty());
         if secantus_pgplan::ordered_pk_columns(def).is_empty() {
             def.extra.remove("pk_oid");
@@ -16544,7 +16564,11 @@ impl PgHandler {
         {
             let name = self.temp_schema_name();
             let oid = Self::index_oid(&format!("ns:{name}"));
+            // `InitTempTableNamespace` makes its TOAST namespace with it.
+            let toast = Self::toast_temp_schema(&name);
+            let toast_oid = Self::index_oid(&format!("ns:{toast}"));
             out.push((name, oid));
+            out.push((toast, toast_oid));
         }
         // Another session's temp namespace, while it holds a table: its
         // tables are in `pg_class` for everyone, as PostgreSQL lists them
@@ -16554,6 +16578,9 @@ impl PgHandler {
                 if let Some((schema, _)) = d.name.split_once('.') {
                     if schema.starts_with("pg_temp_") && !out.iter().any(|(n, _)| n == schema) {
                         out.push((schema.to_string(), Self::index_oid(&format!("ns:{schema}"))));
+                        let toast = Self::toast_temp_schema(schema);
+                        let toast_oid = Self::index_oid(&format!("ns:{toast}"));
+                        out.push((toast, toast_oid));
                     }
                 }
             }
@@ -22260,7 +22287,7 @@ impl PgHandler {
             .map(|l| l.split('\t').collect::<Vec<_>>())
             .find(|c| c.get(1) == Some(&def.name.as_str()) && c.get(2) == Some(&"pg_catalog"))
             .map_or_else(
-                || Self::needs_toast(def),
+                || Self::toast_relid(def).is_some(),
                 |c| c.get(9).is_some_and(|toast| *toast != "0"),
             )
     }
@@ -25605,7 +25632,11 @@ impl PgHandler {
         // A table with a TOASTable column has a TOAST table, whose index is
         // one page even when empty; `pg_table_size` counts it.
         let toast = match self.lookup(&rel) {
-            Some(def) if Self::virtual_table(&rel).is_none() && Self::needs_toast(&def) => PAGE,
+            Some(def)
+                if Self::virtual_table(&rel).is_none() && Self::toast_relid(&def).is_some() =>
+            {
+                PAGE
+            }
             _ => 0,
         };
         Ok(Bson::Int64(match name {
@@ -25690,6 +25721,101 @@ impl PgHandler {
             }
         }
         bounded > 2032
+    }
+
+    /// The catalog key of a table's TOAST table oid (RP-1140).
+    const TOAST_RELID_KEY: &'static str = "toast_relid";
+
+    /// Would `create_toast_table` make `def` a TOAST table? A relation
+    /// with storage of its own -- a table, a partition, a materialized
+    /// view, not a partitioned or foreign table -- that `needs_toast_table`
+    /// says needs one.
+    fn wants_toast(def: &TableDef) -> bool {
+        !partition::is_partitioned(def)
+            && !secantus_pgplan::fdw::is_foreign(def)
+            && Self::needs_toast(def)
+    }
+
+    /// The oid of `def`'s TOAST table, when it has one; its index's is the
+    /// next, the two drawn together (RP-1140). A table created before
+    /// TOAST tables were recorded has none.
+    pub(crate) fn toast_relid(def: &TableDef) -> Option<i64> {
+        def.extra.get(Self::TOAST_RELID_KEY).and_then(bson_i64)
+    }
+
+    /// The namespace a table's TOAST table is in: `pg_toast`, or for a
+    /// temporary table its session's `pg_toast_temp_N`, which PostgreSQL's
+    /// `InitTempTableNamespace` makes beside `pg_temp_N`.
+    fn toast_namespace_oid(table_key: &str) -> i64 {
+        match table_key.split_once('.') {
+            Some((schema, _)) if schema.starts_with("pg_temp_") => {
+                Self::index_oid(&format!("ns:{}", Self::toast_temp_schema(schema)))
+            }
+            _ => 99,
+        }
+    }
+
+    /// `pg_temp_N`'s TOAST namespace, `pg_toast_temp_N`.
+    fn toast_temp_schema(temp_schema: &str) -> String {
+        format!(
+            "pg_toast_temp_{}",
+            temp_schema.trim_start_matches("pg_temp_")
+        )
+    }
+
+    /// Each TOAST table's index in `pg_index`, as `create_toast_table`
+    /// builds it: unique over `(chunk_id, chunk_seq)` with the `oid_ops`
+    /// and `int4_ops` B-tree classes, marked primary, valid and ready
+    /// (RP-1140).
+    fn toast_index_rows(&self, def: &TableDef) -> Vec<Document> {
+        let mut out = Vec::new();
+        for t in self.shared_table_defs().unwrap_or_default().iter() {
+            let Some(toast) = Self::toast_relid(t) else {
+                continue;
+            };
+            let mut d = Document::new();
+            let mut put = |name: &str, v: Bson| {
+                if let Some(field) = def.field_of(name) {
+                    d.insert(field, v);
+                }
+            };
+            put("indexrelid", Bson::Int64(toast + 1));
+            put("indrelid", Bson::Int64(toast));
+            put("indnatts", Bson::Int32(2));
+            put("indnkeyatts", Bson::Int32(2));
+            for (flag, v) in [
+                ("indisunique", true),
+                ("indnullsnotdistinct", false),
+                ("indisprimary", true),
+                ("indisexclusion", false),
+                ("indimmediate", true),
+                ("indisclustered", false),
+                ("indisvalid", true),
+                ("indcheckxmin", false),
+                ("indisready", true),
+                ("indislive", true),
+                ("indisreplident", false),
+            ] {
+                put(flag, Bson::Boolean(v));
+            }
+            put("indkey", Bson::Array(vec![Bson::Int32(1), Bson::Int32(2)]));
+            put(
+                "indcollation",
+                Bson::Array(vec![Bson::Int64(0), Bson::Int64(0)]),
+            );
+            put(
+                "indclass",
+                Bson::Array(vec![Bson::Int64(1981), Bson::Int64(1978)]),
+            );
+            put(
+                "indoption",
+                Bson::Array(vec![Bson::Int32(0), Bson::Int32(0)]),
+            );
+            put("indexprs", Bson::Null);
+            put("indpred", Bson::Null);
+            out.push(d);
+        }
+        out
     }
 
     /// Every table constraint's comment, under the oid its `pg_constraint`
@@ -27866,15 +27992,19 @@ impl PgHandler {
                     .map(|(n, _, _)| n)
                     .collect();
                 let sizes = self.recorded_sizes();
+                // A read by a TOAST table's name reaches it through its
+                // table, whose oid names it.
+                let toast_pin = name_pin
+                    .as_deref()
+                    .is_some_and(|n| n.starts_with("pg_toast_"));
                 for t in self.shared_table_defs().ok()?.iter() {
-                    if other_name(&t.name) {
+                    let table_wanted = !other_name(&t.name);
+                    if !table_wanted && !(toast_pin && Self::toast_relid(t).is_some()) {
                         continue;
                     }
                     let mut d = Document::new();
-                    d.insert(
-                        f("oid"),
-                        Bson::Int64(self.relation_oid(&t.name).unwrap_or(0)),
-                    );
+                    let table_oid = self.relation_oid(&t.name).unwrap_or(0);
+                    d.insert(f("oid"), Bson::Int64(table_oid));
                     d.insert(f("relname"), t.name.as_str());
                     // What VACUUM, ANALYZE or CREATE INDEX last counted.
                     let (pages, tuples, visible) =
@@ -27948,7 +28078,55 @@ impl PgHandler {
                     {
                         d.insert(field, Bson::Array(options.clone()));
                     }
-                    rows.push(d);
+                    let toast = Self::toast_relid(t);
+                    if let Some(field) = def.field_of("reltoastrelid") {
+                        d.insert(field, Bson::Int64(toast.unwrap_or(0)));
+                    }
+                    let persistence = d.get(f("relpersistence")).cloned();
+                    let owner = d.get(f("relowner")).cloned();
+                    if table_wanted {
+                        rows.push(d);
+                    }
+                    // Its TOAST table and that table's index, as
+                    // `create_toast_table` makes them (RP-1140): named for
+                    // the table's oid, in `pg_toast` (or the session's
+                    // `pg_toast_temp_N`), owned and persisted as the table
+                    // is. A new TOAST table holds no rows yet (-1 tuples,
+                    // as `heap_create_with_catalog` leaves it); its index
+                    // is built over none (one page, 0 tuples).
+                    if let Some(toast) = toast {
+                        let nsp = Self::toast_namespace_oid(&t.name);
+                        let name = format!("pg_toast_{table_oid}");
+                        for (oid, relname, kind, natts, pages, tuples) in [
+                            (toast, name.clone(), "t", 3, 0, -1.0),
+                            (toast + 1, format!("{name}_index"), "i", 2, 1, 0.0),
+                        ] {
+                            if name_pin.as_deref().is_some_and(|n| n != relname) {
+                                continue;
+                            }
+                            let mut d = Document::new();
+                            d.insert(f("oid"), Bson::Int64(oid));
+                            d.insert(f("relname"), relname);
+                            d.insert(f("relnamespace"), Bson::Int64(nsp));
+                            d.insert(f("relkind"), kind);
+                            d.insert(f("relnatts"), Bson::Int32(natts));
+                            d.insert(f("relhasindex"), kind == "t");
+                            d.insert(f("relpages"), Bson::Int32(pages));
+                            d.insert(f("relallvisible"), Bson::Int32(0));
+                            d.insert(f("reltuples"), Bson::Double(tuples));
+                            if let Some(owner) = &owner {
+                                d.insert(f("relowner"), owner.clone());
+                            }
+                            if let Some(p) = &persistence {
+                                d.insert(f("relpersistence"), p.clone());
+                            }
+                            d.insert(f("relrowsecurity"), false);
+                            d.insert(f("relforcerowsecurity"), false);
+                            d.insert(f("relispartition"), false);
+                            d.insert(f("relpartbound"), Bson::Null);
+                            rows.push(d);
+                        }
+                    }
                 }
                 let mut stored_indexes: HashMap<String, Vec<Document>> = HashMap::new();
                 for ix in &indexes {
@@ -28259,6 +28437,7 @@ impl PgHandler {
                         );
                         d
                     })
+                    .chain(self.toast_index_rows(&def))
                     .chain(catalog_meta::index_rows(&def))
                     .collect()
             }
@@ -29784,6 +29963,31 @@ impl PgHandler {
                     d.insert(def.field_of("attgenerated").expect("column"), "");
                     d
                 };
+                // A TOAST table's three columns and its system columns, and
+                // its index's two, as `create_toast_table` makes them: every
+                // one stored plain (RP-1140).
+                for t in defs.iter() {
+                    let Some(toast) = Self::toast_relid(t) else {
+                        continue;
+                    };
+                    const CHUNK: [(&str, i64); 3] =
+                        [("chunk_id", 26), ("chunk_seq", 23), ("chunk_data", 17)];
+                    for (relid, columns) in [(toast, 3), (toast + 1, 2)] {
+                        if !wanted(relid) {
+                            continue;
+                        }
+                        for (i, (name, atttypid)) in CHUNK.iter().take(columns).enumerate() {
+                            let mut d = plain(relid, name, *atttypid, i + 1);
+                            if let Some(field) = def.field_of("attstorage") {
+                                d.insert(field, "p");
+                            }
+                            rows.push(d);
+                        }
+                        if relid == toast {
+                            rows.extend(Self::system_attribute_rows(&def, relid));
+                        }
+                    }
+                }
                 let views = self
                     .views()
                     .unwrap_or_default()
@@ -37535,11 +37739,22 @@ impl PgHandler {
     /// rest of this transaction. Its row type follows its columns: an ALTER
     /// that adds, drops or retypes one changes what `'(...)'::t` reads.
     fn rewrite_catalog(&self, name: &str, def: &TableDef) -> PgWireResult<()> {
+        let old = self.lookup(name);
+        self.rewrite_catalog_from(name, def, old.as_ref())
+    }
+
+    /// [`Self::rewrite_catalog`] of a table that stood as `old` before the
+    /// statement: a RENAME's, whose old entry is under its old name.
+    fn rewrite_catalog_from(
+        &self,
+        name: &str,
+        def: &TableDef,
+        old: Option<&TableDef>,
+    ) -> PgWireResult<()> {
         self.ensure_collection(CATALOG_COLLECTION)?;
         // A constraint the ALTER added draws its index's oid now.
         let mut def = def.clone();
-        let old = self.lookup(name);
-        self.assign_index_oids(&mut def, old.as_ref())?;
+        self.assign_index_oids(&mut def, old)?;
         let def = &def;
         self.delete_catalog(name)?;
         let bytes = encode_doc(&def.to_document())
@@ -50378,8 +50593,16 @@ impl PgHandler {
                 // name and oid from -- follows, as `RenameRelation` renames it.
                 self.delete_catalog(&table)?;
                 self.rename_row_type(&table, &to)?;
+                // The table as it stood: its indexes and TOAST table keep
+                // their oids, as `RenameRelation` renames in place.
+                let before = def.clone();
+                // A primary key named for the table keeps the name it was
+                // made with: the constraint and its index are not renamed.
+                if def.columns.iter().any(|c| c.pk) && def.extra.get_str("pk_name").is_err() {
+                    def.extra.insert("pk_name", pk_constraint_name(&before));
+                }
                 def.name = to.clone();
-                self.rewrite_catalog(&to, &def)?;
+                self.rewrite_catalog_from(&to, &def, Some(&before))?;
                 self.note_uncommitted(&table, None);
                 // Views reading the table follow the rename, and so do its
                 // grants.
