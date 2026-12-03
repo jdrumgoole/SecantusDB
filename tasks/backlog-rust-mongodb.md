@@ -248,6 +248,26 @@ These are explicit non-goals. Don't add them without a reason.
 
 
 
+- [ ] **OPEN — a `mongod_live` interrupt-check case fails when none of
+      mongod's 30 runs gives our `$group` order.**
+      `tests/mongod_live/test_interrupt_checks.py::test_a_pipeline_line_counts_mongods_interrupt_checks[aggregate grouping after an $addFields, then a $limit and a $match, batches of 20]`
+      measures mongod up to 30 times (`_DRAWS`) until one run's getMore
+      interrupt checks equal ours: mongod's classic `$group` hands its groups
+      on in a hash-table order that changes from run to run, while ours keeps
+      first-seen order, so which getMore each dropped group lands in moves on
+      mongod's side only. On 2026-12-02 (rm-batch lane 1 at 6c9641a52, mongod
+      8.2.11 arm64, `tests/mongod_live` with `-n 4 --dist loadfile` at load
+      4-5) none of the 30 matched: ours 14; 3, 4, 4, 3, 4, 2 against mongod's
+      14; 4, 3, 4, 4, 3, 2 / 3, 4, 4, 3, 4, 3, 2 / 3, 4, 3, 4, 4, 3, 2 and
+      others. Not reproduced since: the case alone passed 8 of 8, the whole
+      file on one worker 2 of 2, and the gate's default `-n 4` split passed.
+      So the fast gate's `mongod-live` step and CI can go red on a change that
+      did not cause it. To find: how often mongod gives our order (it may
+      depend on the process's age or load), then either reproduce mongod's
+      group order (the faithful fix) or size the draws from that rate.
+      Verify: none -- an intermittent miss in a mongod_live test's sampling of mongod; no deterministic gap test can show it
+      Backlog-ID: RM-1081
+
 - [ ] **OPEN — the Go gauge's two mongocryptd leaves: confirm how session
       support is advertised.** The gauge completes 659 of 659 and read 598 /
       12 / 49 = 98.0% on 2026-10-15 (`docs/validation-report-go-rust-server.md`).
