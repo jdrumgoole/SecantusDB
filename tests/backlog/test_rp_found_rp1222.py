@@ -598,18 +598,47 @@ def test_path_type_in_array_and_signature(rust_pg: Any) -> None:
     )
 
 
-@pytest.mark.backlog("RP-1397")
+@pytest.mark.backlog_fixed("RP-1397")
 def test_range_constructor_on_the_path(rust_pg: Any) -> None:
-    """A range type of a non-public path has its constructor by its bare name."""
+    """A range type of a non-public path had its constructor by its bare name
+    (it was 42883): a bare constructor call is looked up on the routine search
+    path, a multirange's in its range's schema, and among two schemas' ranges
+    of one name by the arguments' types."""
     check(
         rust_pg,
         [
             ("create schema s22x", "CREATE SCHEMA"),
+            ("create schema o22x", "CREATE SCHEMA"),
             ("set search_path = s22x", "SET"),
             ("create type r22x as range (subtype = int4)", "CREATE TYPE"),
             ("select r22x(1, 2)::text", [("[1,2)",)]),
+            ("select r22x(1, 2, '[]')::text", [("[1,2]",)]),
+            ("select r22x_multirange(r22x(1, 3))::text", [("{[1,3)}",)]),
+            (
+                "create type q22x as range (subtype = int4, multirange_type_name = o22x.m22x)",
+                "CREATE TYPE",
+            ),
+            ("set search_path = s22x, o22x", "SET"),
+            ("select m22x()::text", [("{}",)]),
+            (
+                "select o22x.m22x()::text",
+                ("42883", "function o22x.m22x() does not exist", "8"),
+            ),
             ("reset search_path", "RESET"),
+            (
+                "select r22x(1, 2)::text",
+                ("42883", "function r22x(integer, integer) does not exist", "8"),
+            ),
+            ("create type p22x as range (subtype = int4)", "CREATE TYPE"),
+            ("create type s22x.p22x as range (subtype = int8)", "CREATE TYPE"),
+            ("set search_path = s22x, public", "SET"),
+            ("select pg_typeof(p22x(1, 2))::text", [("public.p22x",)]),
+            ("set search_path = s22x", "SET"),
+            ("select p22x(1, 2)::text", [("[1,2)",)]),
+            ("reset search_path", "RESET"),
+            ("drop type p22x", "DROP TYPE"),
             ("drop schema s22x cascade", "DROP SCHEMA"),
+            ("drop schema o22x cascade", "DROP SCHEMA"),
         ],
     )
 
