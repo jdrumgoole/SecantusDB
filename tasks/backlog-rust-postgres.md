@@ -1493,6 +1493,14 @@ one beside it.
       CI's own runner did not reproduce it either (run 46826059603 on
       `linux-pg-diag`, 2026-12-02): `[predicate-gin]`, `[inet-analyze]` and
       the `[bit]` GIN test 40 of 40 each.
+      **Third sighting (2026-12-03):** snapshot PR #3513 (run 47189969928,
+      `6e17ff2c`), `test_rp_btree_gin_types.py::test_a_gin_scan_of_a_measured_table_locks_its_pages[bytea_long-vacuum]`
+      (RP-1514): all six rounds 40001, the three before the VACUUM
+      included, so the shape was missing from the round right after the
+      table's CREATE INDEX and insert; the `analyze` case beside it
+      passed. Ruled out: a stale `try_index_relations` memo across the
+      CREATE INDEX's commit, since `planner_generation()` is `None` while
+      an index-catalog write is uncommitted, so nothing is memoised then.
       Verify: none -- two failures on Linux runners, not reproduced; RP-287's and RP-1514's regression tests stay in CI
       Backlog-ID: RP-1652
 
