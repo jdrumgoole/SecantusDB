@@ -54020,7 +54020,12 @@ impl PgHandler {
                     // Each conjunct over more than one table the class
                     // does not replace is the Join Filter of the lowest
                     // join holding its tables (RP-1153).
-                    explain::attach_join_where(&mut tree, quals, &index_columns);
+                    explain::attach_join_where(
+                        &mut tree,
+                        quals,
+                        &options.join_or_arms,
+                        &index_columns,
+                    );
                 } else {
                     // The class's equalities print nowhere (RP-1154).
                     let class = class_takes_where.as_deref().unwrap_or_default();
@@ -54040,7 +54045,12 @@ impl PgHandler {
                             home.is_none() && !rels.contains(first)
                         });
                     }
-                    explain::attach_join_where(&mut tree, &kept, &index_columns);
+                    explain::attach_join_where(
+                        &mut tree,
+                        &kept,
+                        &options.join_or_arms,
+                        &index_columns,
+                    );
                 }
                 explain::move_param_conds(&mut tree);
                 // A side's expression comparisons (RP-423) each cost more

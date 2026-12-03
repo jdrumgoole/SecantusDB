@@ -3528,7 +3528,7 @@ pub(crate) fn attach_scan_quals(
 fn or_quals_on_scan(
     scan: &mut PlanNode,
     quals: &[(String, Option<String>)],
-    or_arms: &secantus_pgplan::ruleutils::OrArms,
+    or_arms: &[secantus_pgplan::ruleutils::OrConjunct],
     index_columns: &dyn Fn(&str) -> Vec<String>,
 ) -> bool {
     if !scan.name.starts_with("Bitmap Heap Scan on ")
@@ -4783,10 +4783,13 @@ pub(crate) fn mark_implied_filters(
 
 /// Place a joined SELECT's WHERE conjuncts: one naming a single relation
 /// that no outer join null-extends filters that relation's scan; any other
-/// filters the top join.
+/// filters the top join. `or_arms` holds, per relation, its `OR`
+/// conjuncts' arms, which a scan read through a BitmapOr places on its
+/// Bitmap Index Scans (RP-1413).
 pub(crate) fn attach_join_where(
     root: &mut PlanNode,
     quals: &[secantus_pgplan::ruleutils::JoinQual],
+    or_arms: &[(String, secantus_pgplan::ruleutils::OrArms)],
     index_columns: &dyn Fn(&str) -> Vec<String>,
 ) {
     if quals.is_empty() {
@@ -4914,6 +4917,18 @@ pub(crate) fn attach_join_where(
             let indexed = |n: &PlanNode| n.props.iter().any(|(k, _)| k == "Index Name");
             let bitmap = n.name.starts_with("Bitmap Heap Scan on ")
                 && n.children.first().is_some_and(indexed);
+            // A bitmap heap scan over a BitmapOr places its `OR`'s arms on
+            // its Bitmap Index Scans, as a lone scan does (RP-1413).
+            if let Some(rel) = home {
+                let arms = or_arms
+                    .iter()
+                    .find(|(r, _)| r == rel)
+                    .map(|(_, a)| a.as_slice())
+                    .unwrap_or_default();
+                if or_quals_on_scan(n, &with_columns, arms, index_columns) {
+                    continue;
+                }
+            }
             if home.is_some() && (indexed(n) || bitmap) {
                 quals_on_scan(n, &with_columns, index_columns);
                 continue;
@@ -7865,6 +7880,7 @@ mod heap_fetches_tests {
             join_conds: Vec::new(),
             join_cond_splits: Vec::new(),
             join_where: Vec::new(),
+            join_or_arms: Vec::new(),
             class_ranks: Vec::new(),
             subquery_quals: Vec::new(),
             one_time_false: 0,
@@ -8003,7 +8019,7 @@ mod join_where_tests {
             vec!["e".to_string()],
             None,
         )];
-        attach_join_where(&mut root, &quals, &|_| Vec::new());
+        attach_join_where(&mut root, &quals, &[], &|_| Vec::new());
         assert_eq!(
             root.children[0].details,
             vec![("Filter".to_string(), "((a + 1) > 996)".to_string())]
@@ -8038,7 +8054,7 @@ mod join_where_tests {
             q("(e.a < e2.a)", &["e", "e2"]),
             q("(e2.a < e3.a)", &["e2", "e3"]),
         ];
-        attach_join_where(&mut root, &quals, &|_| Vec::new());
+        attach_join_where(&mut root, &quals, &[], &|_| Vec::new());
         assert_eq!(
             root.details,
             vec![("Join Filter".to_string(), "(e2.a < e3.a)".to_string())]
@@ -8061,7 +8077,7 @@ mod join_where_tests {
             vec!["e".to_string(), "s".to_string()],
             None,
         )];
-        attach_join_where(&mut root, &quals, &|_| Vec::new());
+        attach_join_where(&mut root, &quals, &[], &|_| Vec::new());
         assert_eq!(
             root.details.last(),
             Some(&("Join Filter".to_string(), "((e.a + s.a) > 3)".to_string()))

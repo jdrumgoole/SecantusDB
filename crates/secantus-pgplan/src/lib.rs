@@ -4034,6 +4034,10 @@ pub struct ExplainOptions {
     /// it filters (`None`: the top join's filter) and the column an index
     /// scan there could take it on (RP-369).
     pub join_where: Vec<ruleutils::JoinQual>,
+    /// Each of `join_where`'s `OR` conjuncts that filters one relation's
+    /// scan, per relation ([`ruleutils::join_or_arms`]): per arm, that
+    /// arm's conjuncts, for a side read through a BitmapOr (RP-1413).
+    pub join_or_arms: Vec<(String, ruleutils::OrArms)>,
     /// A join's equivalence classes in the order PostgreSQL creates them,
     /// each as its `(relation, column)` members ([`ruleutils::class_ranks`],
     /// RP-1101): the order a scan's class equalities print in. Empty when
@@ -13743,6 +13747,7 @@ fn plan_explain_statement(
         join_conds: Vec::new(),
         join_cond_splits: Vec::new(),
         join_where: Vec::new(),
+        join_or_arms: Vec::new(),
         class_ranks: Vec::new(),
         subquery_quals: Vec::new(),
         one_time_false: 0,
@@ -14122,6 +14127,9 @@ fn plan_explain_statement(
                 } else {
                     Vec::new()
                 };
+                if joined {
+                    options.join_or_arms = ruleutils::join_or_arms(s, &cat);
+                }
                 // The classes in the order the ON and WHERE quals make
                 // them, read before an ON's one-table conjuncts are moved
                 // into the WHERE (RP-1101).

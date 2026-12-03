@@ -5745,22 +5745,80 @@ a bare expression. The gap tests are in
 ## Found while working RP-971 (2026-11-17)
 
 
-## Found while working RP-1242 (2026-11-30)
+## Found while working RP-1413 (2026-12-03)
 
-- [ ] **A hash join side an index reads through a BitmapOr is unpriced.**
-      With an index on `i.b`, `explain select * from e join i on e.a = i.a
-      where (i.b = 'v1' or i.b = 'v2')` is in PostgreSQL 15.20 `Hash Join
-      (cost=20.27..40.92 rows=190 width=14)` over a hashed `Bitmap Heap
-      Scan on i (cost=9.90..17.90 rows=190 width=7)` of a BitmapOr. Here an
-      unpriced Hash Join over a Seq Scan (a primary key's `k.a = 7 or k.a =
-      5` too). A lone scan prices the path (`user_paths`); a join side takes
-      no bitmap path (`hash_side_with`), but for one over a single index
-      where a constant fixes the join key (RP-1149, RP-1497): a BitmapOr
-      is declined there too (`cheapest_filtered_scan`), as
-      `attach_join_where` places the quals of a single bitmap index scan
-      only.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a hash join side read through a bitmap or]
-      Backlog-ID: RP-1413
+- [ ] **A join side whose OR is on its own join key, which an index
+      leads, is unpriced.** `explain select * from e join k on e.a = k.a
+      where (k.a = 7 or k.a = 5)` (`k (a int primary key, b text)`, 1000
+      analysed rows) is in PostgreSQL 15.20 `Hash Join (cost=12.83..30.46
+      rows=2 width=14)` over a hashed `Bitmap Heap Scan on k
+      (cost=8.57..12.80 rows=2 width=7)` of a BitmapOr of two `k_pkey`
+      scans. Here every cost is zero over a Seq Scan. The side takes the
+      BitmapOr where its OR is on another column (RP-1413), but over its
+      join key the side's index leads with the key (`key_indexed`), and
+      `key_index_by` declines a WHERE whose OR names an indexed column:
+      the key index's ordered and parameterized paths under that OR (a
+      Filter on a plain index scan, a BitmapAnd beside the join's
+      parameter) are not modelled, so `hash_join_of_with` has no
+      `key_index` to weigh and declines.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join side's or on its own indexed key]
+      Backlog-ID: RP-1952
+
+- [ ] **A join side whose key a constant fixes, read through a BitmapOr,
+      is unpriced.** `explain select * from e join i on e.a = i.a where
+      i.a = 5 and (i.b = 'v1' or i.b = 'v2')` (an index on `i.b`) is in
+      PostgreSQL 15.20 `Nested Loop (cost=9.80..35.81 rows=1 width=14)`
+      over `Seq Scan on e` (`Filter: (a = 5)`) and `Bitmap Heap Scan on i
+      (cost=9.80..18.30 rows=1 width=7)` of a BitmapOr, `Filter: (a =
+      5)`; `e.a = 5` in place of `i.a = 5` plans alike. Here an unpriced
+      Hash Join over Seq Scans. The constant joins the key's equivalence
+      class, so the side is priced by `fixed_side`, whose
+      `cheapest_side_scan` / `cheapest_filtered_scan` decline a BitmapOr;
+      their other consumers (the nested loops') name an index alone.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join side its key's constant fixes read through a bitmap or]
+      Backlog-ID: RP-1953
+
+- [ ] **A side read through a bitmap scan is unpriced in a semi join, a
+      three-table chain and a join under a Limit.** With an index on
+      `i.b`, PostgreSQL 15.20 reads `i` through a Bitmap Heap Scan in
+      `explain select * from e where e.a in (select i.a from i where (i.b
+      = 'v1' or i.b = 'v2'))` (`Hash Semi Join (cost=20.27..40.01
+      rows=190 width=7)`), in `... from e join i on e.a = i.a join e e3 on
+      e3.a = i.a where (i.b = 'v1' or i.b = 'v2')` (`Hash Join
+      (cost=43.30..63.95 rows=190 width=21)`) and under `limit 3`
+      (`Limit (cost=20.27..20.60 rows=3 width=14)`); a single index's
+      bitmap (`i.b = 'v1'`) too. Here each is unpriced over a Seq Scan.
+      Only a two-table join's hash side takes a bitmap path
+      (`hash_side_or`, RP-1413): the semi join's drawing
+      (`name_index_scans`, `inner_quals_on_semi_join`), the chain search's
+      scans (`AnalysedSide::scan_index`, `merge_chain_joins`) and the
+      nested pair's preserved scan name an index alone, and would draw a
+      BitmapOr as `Index Scan using  on i`.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a semi join's inner read through a bitmap or], tests/backlog/test_rp_explain_costs.py::test_plan[a chain's side read through a bitmap or], tests/backlog/test_rp_explain_costs.py::test_plan[a join under a limit over a bitmap side]
+      Backlog-ID: RP-1954
+
+- [ ] **A two-table join reading only the other side's columns over a
+      bitmap side is unpriced.** `explain select e.b from e join i on e.a
+      = i.a where i.b = 'v1'` (an index on `i.b`) is in PostgreSQL 15.20
+      `Hash Join (cost=12.43..32.17 rows=100 width=3)` over a hashed
+      `Bitmap Heap Scan on i (cost=4.93..11.18 rows=100 width=4)`; here
+      every cost is zero over a Seq Scan, though `select *` of the same
+      join is priced (RP-1413). Which estimator declines the narrower
+      target is not traced.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join reading the other side's columns over a bitmap side]
+      Backlog-ID: RP-1955
+
+- [ ] **A hash join over an index scan's side starts 0.01 early.**
+      `explain select * from e join k on e.b = k.b where k.a < 100` is in
+      PostgreSQL 15.20 `Hash Join (cost=27.78..149.13 rows=9900
+      width=14)`; here `cost=27.77..149.13`, every child alike (the outer
+      `Index Scan using k_pkey on k (cost=0.28..10.01 rows=99 width=7)`,
+      the hashed `Seq Scan on e`). `k.a < 30` likewise (27.78..68.98).
+      Measured on the build before RP-1413 too.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a hash join over an index scan's side]
+      Backlog-ID: RP-1956
+
+## Found while working RP-1242 (2026-11-30)
 
 - [ ] **A row comparison in a scan's WHERE is unpriced.** `explain select *
       from e where (a, b) = (3, 'x')`, or `(a, b) in ((3, 'x'))`, is in
