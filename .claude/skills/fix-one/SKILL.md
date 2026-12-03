@@ -279,6 +279,15 @@ the PG server links them.
   `test.yml` there, waits (~15-20 min), and deletes the branch. Your index and
   HEAD are untouched, so commit afterwards as usual. A red job's log is saved
   as `.scratch/gate/actions-<job>.log`: read it as you would a step's log.
+  **Both MongoDB lanes gate this way since 2026-12-03** (Joe), after the
+  trial: lane 2's items took a median 30 min against lane 1's 44 on the
+  local gate, a MongoDB-only gate run finishes in ~18 min with no Mac cores,
+  and the local `mongod-live` step (577 s) barely moved with more workers
+  (502 s at 6) or `--dist loadfile` (547 s). Delete a lane's marker to send
+  it back to the local gate. **Keep lockfiles out of the snapshot**: any
+  `Cargo.lock` change makes CI run the four `pg-oracle` jobs
+  (`tools/ci_pg_needed.py`), ~10 min more; a stale committed lockfile that a
+  local build rewrites does it to every item.
   After a fix, rerun `--only actions` (with `lint,ruff-format` too when they
   failed). It runs on Linux, the exemplar: a Linux-only difference shows up
   here, not on the snapshot PR.
