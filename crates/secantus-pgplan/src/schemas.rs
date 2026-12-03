@@ -907,46 +907,180 @@ pub fn resolve_type_names(node: &mut N) -> Result<()> {
                 type_object(o, &object)?;
             }
         }
+        // Nor a routine's signature, whose argument types
+        // `LookupFuncWithArgs` looks up with `LookupTypeName`, through the
+        // path, as CREATE FUNCTION recorded them (RP-1396). A `public` type
+        // the path does not reach is 42704 with no position; a DROP's IF
+        // EXISTS makes that its notice and skips the routine
+        // (`does_not_exist_skipping`).
+        N::DropStmt(d) if crate::routine_object_type(d.remove_type) => {
+            let mut kept = Vec::with_capacity(d.objects.len());
+            for mut o in std::mem::take(&mut d.objects) {
+                match routine_signature(&mut o, &object) {
+                    Ok(()) => kept.push(o),
+                    Err(Error::UndefinedObject(m)) if d.missing_ok => {
+                        crate::fts::planner_notice(&format!("{m}, skipping"));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            d.objects = kept;
+        }
+        N::RenameStmt(r) if crate::routine_object_type(r.rename_type) => {
+            if let Some(o) = r.object.as_deref_mut() {
+                routine_signature(o, &object)?;
+            }
+        }
+        N::AlterOwnerStmt(a) if crate::routine_object_type(a.object_type) => {
+            if let Some(o) = a.object.as_deref_mut() {
+                routine_signature(o, &object)?;
+            }
+        }
+        N::AlterObjectSchemaStmt(a) if crate::routine_object_type(a.object_type) => {
+            if let Some(o) = a.object.as_deref_mut() {
+                routine_signature(o, &object)?;
+            }
+        }
+        N::CommentStmt(c) if crate::routine_object_type(c.objtype) => {
+            if let Some(o) = c.object.as_deref_mut() {
+                routine_signature(o, &object)?;
+            }
+        }
+        N::AlterFunctionStmt(a) if crate::routine_object_type(a.objtype) => {
+            if let Some(f) = a.func.as_mut() {
+                routine_args(f, &object)?;
+            }
+        }
+        N::GrantStmt(g) if crate::routine_object_type(g.objtype) => {
+            for o in &mut g.objects {
+                routine_signature(o, &object)?;
+            }
+        }
         N::AlterDomainStmt(a) => type_name_list(&mut a.type_name, &object)?,
         N::AlterEnumStmt(a) => type_name_list(&mut a.type_name, &object)?,
         N::AlterTypeStmt(a) => type_name_list(&mut a.type_name, &object)?,
         _ => {}
     }
+    resolve_tree_types(node, &resolve)
+}
+
+/// Resolve every type name in `node`'s tree with `resolve`. `nodes_mut` is
+/// pg_query's walk for the relations a statement names: it does not descend
+/// into an `ARRAY[...]`'s elements, a COLLATE's, IS TRUE's, a named
+/// argument's or an indirection's argument, an aggregate's FILTER / ORDER
+/// BY or a window's PARTITION BY / ORDER BY, a CASE's operand, an
+/// `x IN (subquery)`'s tested expression, XML arguments, a VALUES list,
+/// LIMIT / OFFSET, a WINDOW clause or RETURNING (RP-1396). Each of those is
+/// walked here as an expression ([`resolve_expr_types`]). Resolving a name
+/// twice leaves it as the first pass did.
+fn resolve_tree_types(
+    node: &mut N,
+    resolve: &dyn Fn(&mut pg_query::protobuf::TypeName) -> Result<()>,
+) -> Result<()> {
+    use pg_query::NodeMut as M;
+    let expr = |n: Option<&mut pg_query::protobuf::Node>| match n {
+        Some(n) => resolve_expr_types(n, resolve),
+        None => Ok(()),
+    };
+    let exprs = |ns: &mut [pg_query::protobuf::Node]| {
+        ns.iter_mut()
+            .try_for_each(|n| resolve_expr_types(n, resolve))
+    };
     // SAFETY: the pointers `nodes_mut` hands out point into `node`, which
     // outlives the loop and is not otherwise touched while they are used.
+    // Each arm reaches only children the walk itself does not hand out.
     unsafe {
         for (n, _, _) in node.nodes_mut() {
             match n {
-                pg_query::NodeMut::TypeName(tn) => resolve(&mut *tn)?,
-                pg_query::NodeMut::TypeCast(tc) => {
+                M::TypeName(tn) => resolve(&mut *tn)?,
+                M::TypeCast(tc) => {
                     if let Some(tn) = (*tc).type_name.as_mut() {
                         resolve(tn)?;
                     }
                 }
-                pg_query::NodeMut::ColumnDef(cd) => {
+                M::ColumnDef(cd) => {
                     if let Some(tn) = (*cd).type_name.as_mut() {
                         resolve(tn)?;
                     }
                 }
-                // The walk does not descend into an indirection's argument
-                // either: `(row(1)::t).a`.
-                pg_query::NodeMut::AIndirection(a) => {
-                    if let Some(arg) = (*a).arg.as_deref_mut() {
-                        crate::walk_expr(arg, &mut |n| {
-                            if let Some(N::TypeCast(tc)) = n.node.as_mut() {
-                                if let Some(tn) = tc.type_name.as_mut() {
-                                    resolve(tn)?;
-                                }
-                            }
-                            Ok(())
-                        })?;
+                // `(row(1)::t).a`, `(array['a'::e])[1]`, and a subscript's
+                // bounds.
+                M::AIndirection(a) => {
+                    let a = &mut *a;
+                    expr(a.arg.as_deref_mut())?;
+                    for ind in &mut a.indirection {
+                        if let Some(N::AIndices(idx)) = ind.node.as_mut() {
+                            expr(idx.lidx.as_deref_mut())?;
+                            expr(idx.uidx.as_deref_mut())?;
+                        }
                     }
                 }
+                M::AArrayExpr(a) => exprs(&mut (*a).elements)?,
+                M::CollateClause(c) => expr((*c).arg.as_deref_mut())?,
+                M::BooleanTest(t) => expr((*t).arg.as_deref_mut())?,
+                M::NamedArgExpr(a) => expr((*a).arg.as_deref_mut())?,
+                M::GroupingFunc(g) => exprs(&mut (*g).args)?,
+                M::XmlExpr(x) => {
+                    exprs(&mut (*x).named_args)?;
+                    exprs(&mut (*x).args)?;
+                }
+                M::XmlSerialize(x) => {
+                    expr((*x).expr.as_deref_mut())?;
+                    if let Some(tn) = (*x).type_name.as_mut() {
+                        resolve(tn)?;
+                    }
+                }
+                M::FuncCall(f) => {
+                    let f = &mut *f;
+                    exprs(&mut f.agg_order)?;
+                    expr(f.agg_filter.as_deref_mut())?;
+                    if let Some(w) = f.over.as_deref_mut() {
+                        exprs(&mut w.partition_clause)?;
+                        exprs(&mut w.order_clause)?;
+                    }
+                }
+                M::CaseExpr(c) => expr((*c).arg.as_deref_mut())?,
+                M::SubLink(l) => expr((*l).testexpr.as_deref_mut())?,
+                M::SelectStmt(s) => {
+                    let s = &mut *s;
+                    exprs(&mut s.values_lists)?;
+                    expr(s.limit_count.as_deref_mut())?;
+                    expr(s.limit_offset.as_deref_mut())?;
+                    exprs(&mut s.window_clause)?;
+                }
+                M::InsertStmt(s) => exprs(&mut (*s).returning_list)?,
+                M::UpdateStmt(s) => exprs(&mut (*s).returning_list)?,
+                M::DeleteStmt(s) => exprs(&mut (*s).returning_list)?,
                 _ => {}
             }
         }
     }
     Ok(())
+}
+
+/// Resolve the type names in an expression: each cast's, and a subquery's
+/// through the statement walk ([`resolve_tree_types`]), which
+/// `walk_expr` does not enter.
+fn resolve_expr_types(
+    node: &mut pg_query::protobuf::Node,
+    resolve: &dyn Fn(&mut pg_query::protobuf::TypeName) -> Result<()>,
+) -> Result<()> {
+    crate::walk_expr(node, &mut |n| {
+        match n.node.as_mut() {
+            Some(N::TypeCast(tc)) => {
+                if let Some(tn) = tc.type_name.as_mut() {
+                    resolve(tn)?;
+                }
+            }
+            Some(N::SubLink(sl)) => {
+                if let Some(sub) = sl.subselect.as_deref_mut().and_then(|s| s.node.as_mut()) {
+                    resolve_tree_types(sub, resolve)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    })
 }
 
 /// Does `public` hold a type named `name` (a type the path's own schemas
@@ -993,6 +1127,33 @@ fn type_object(
         Some(N::List(l)) => type_name_list(&mut l.items, resolve),
         _ => Ok(()),
     }
+}
+
+/// Resolve the argument types of a statement's routine object (an
+/// `ObjectWithArgs`), as `LookupFuncWithArgs` looks each up.
+fn routine_signature(
+    o: &mut pg_query::protobuf::Node,
+    resolve: &dyn Fn(&mut pg_query::protobuf::TypeName) -> Result<()>,
+) -> Result<()> {
+    match o.node.as_mut() {
+        Some(N::ObjectWithArgs(ow)) => routine_args(ow, resolve),
+        _ => Ok(()),
+    }
+}
+
+fn routine_args(
+    ow: &mut pg_query::protobuf::ObjectWithArgs,
+    resolve: &dyn Fn(&mut pg_query::protobuf::TypeName) -> Result<()>,
+) -> Result<()> {
+    if ow.args_unspecified {
+        return Ok(());
+    }
+    for a in &mut ow.objargs {
+        if let Some(N::TypeName(tn)) = a.node.as_mut() {
+            resolve(tn)?;
+        }
+    }
+    Ok(())
 }
 
 /// Resolve an `any_name` list naming a type, as its `TypeName` would be.

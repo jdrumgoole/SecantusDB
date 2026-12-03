@@ -6539,18 +6539,39 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       (`xml_catalog.rs`), so measure that.
       Verify: tests/backlog/test_rp_found_rp1222.py::test_has_table_privilege_on_catalog
       Backlog-ID: RP-1923
-- [ ] **A type on a non-public path is not found in an `ARRAY[...]` or a
-      DROP FUNCTION's signature.** With `e` an enum of `s` and `s` on the
-      path, `select array['a'::e]` is 42704 and `drop function f(e)` is
-      42883; both work on PostgreSQL 15.20. `resolve_type_names`
-      (`schemas.rs`) does not rewrite either name.
-      Verify: tests/backlog/test_rp_found_rp1222.py::test_path_type_in_array_and_signature
-      Backlog-ID: RP-1396
-- [ ] **`pg_get_function_arguments` qualifies a type the path reaches.** With
-      `e` an enum of `s` and `s` on the path, it prints `s.e` for `f(e)`;
-      PostgreSQL 15.20 prints `e` (`format_type_be`).
-      Verify: tests/backlog/test_rp_found_rp1222.py::test_function_arguments_print_visible_type_bare
-      Backlog-ID: RP-1398
+- [ ] **CREATE / DROP OPERATOR and CREATE / DROP AGGREGATE do not find a
+      type on a non-public path.** With `e` an enum of `s` and `s` on the
+      path, `create operator ### (leftarg = e, rightarg = e, function = eq)`
+      and `create aggregate ag(e) (sfunc = sf, stype = int)` are 42883 on
+      their support function, `drop operator ### (e, e)` and `drop aggregate
+      ag(e)` 42883; PostgreSQL 15.20 makes and drops each. And with a type
+      only `public` holds and `public` off the path, DROP OPERATOR / DROP
+      AGGREGATE IF EXISTS notice `operator ... does not exist, skipping`
+      where PostgreSQL notices `type "h" does not exist, skipping`.
+      `resolve_type_names` (`schemas.rs`) resolves a routine's signature
+      since RP-1396, not a DefineStmt's `leftarg` / `rightarg` / argument
+      types or an operator's / aggregate's ObjectWithArgs; the executor's
+      operator and aggregate catalogs would then key the resolved names, as
+      functions' do.
+      Verify: tests/backlog/test_rp_found_rp1396.py::test_path_type_in_operator_and_aggregate
+      Backlog-ID: RP-1927
+- [ ] **CREATE OPERATOR does not check its FUNCTION's signature.**
+      `create operator #-# (leftarg = text, rightarg = text, function =
+      int4eq)` is made; PostgreSQL 15.20 refuses it 42883 `function
+      int4eq(text, text) does not exist` (`DefineOperator` looks the
+      function up by the operand types, `LookupFuncName`).
+      Verify: tests/backlog/test_rp_found_rp1396.py::test_create_operator_checks_the_function_signature
+      Backlog-ID: RP-1928
+- [ ] **A `public` type prints bare when `public` is off the path.** With
+      `public` off the path, `drop function f(public.h)` is 42883 `function
+      f(h) does not exist`; PostgreSQL 15.20 names it `f(public.h)`
+      (`format_type_be` qualifies a type `TypeIsVisible` does not find).
+      `display_type_name` (`secantus-pg`) prints every `public` type bare;
+      its bare keys are ambiguous (`enums()` keeps every schema's enum by
+      its bare name), so the check needs the type's own schema, not
+      `type_oid_by_name`.
+      Verify: tests/backlog/test_rp_found_rp1396.py::test_public_type_off_the_path_prints_qualified
+      Backlog-ID: RP-1929
 - [ ] **A comment on a user-defined type is not read back.** After
       `comment on type s.e is 'hi'`, `obj_description('s.e'::regtype,
       'pg_type')` is NULL, for an enum or a composite type and in `public`

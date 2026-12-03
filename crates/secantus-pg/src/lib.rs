@@ -17011,6 +17011,16 @@ impl PgHandler {
     /// A type name as PostgreSQL displays it: a builtin by its display name
     /// (`integer`), a user type quoted when its spelling needs it (`"a-b"`).
     fn display_type_name(&self, name: &str) -> String {
+        // A user type's array is its element's name and `[]`.
+        if let Some(element) = name.strip_suffix("[]") {
+            if secantus_pgplan::pgtypes::oid_of_name(element).is_none()
+                && element != "cstring"
+                && !element.ends_with("[]")
+                && !secantus_pgplan::pgtypes::is_quoted_grammar_name(element)
+            {
+                return format!("{}[]", self.display_type_name(element));
+            }
+        }
         if secantus_pgplan::pgtypes::oid_of_name(name).is_some()
             || name == "cstring"
             || name.ends_with("[]")
@@ -17022,8 +17032,12 @@ impl PgHandler {
             return name.to_string();
         }
         // `format_type_be`: a type in another schema is `schema.name`, each
-        // part quoted on its own (`s567.t`, not `"s567.t"`).
+        // part quoted on its own (`s567.t`, not `"s567.t"`), unless the
+        // search path finds it by its bare name (`TypeIsVisible`, RP-1398).
         let (schema, bare) = secantus_pgplan::schemas::split_key(name);
+        if schema != "public" && secantus_pgplan::schemas::type_visible_name(name) == bare {
+            return secantus_pgplan::scalar::quote_identifier(&bare);
+        }
         if schema != "public" {
             return format!(
                 "{}.{}",
@@ -22243,6 +22257,12 @@ impl PgHandler {
             || self.enums()?.iter().any(|(n, _, _)| n == element)
             || self.ranges()?.iter().any(|(n, _, _)| n == element)
         {
+            return Ok(TypeKind::Defined);
+        }
+        // A domain, or a type outside `public` by its qualified key
+        // (`s.e`), which a signature the search path resolved names
+        // (RP-1396).
+        if self.type_oid_by_name(element).is_some() {
             return Ok(TypeKind::Defined);
         }
         Ok(TypeKind::Unknown)
@@ -31657,8 +31677,9 @@ impl PgHandler {
     /// position PostgreSQL would point at when the statement names it.
     fn positioned(mut e: PgWireError, sql: &str) -> PgWireError {
         if let PgWireError::UserError(info) = &mut e {
-            // The type an ALTER or a DROP of a TYPE / DOMAIN names, and the
-            // operator an ALTER OPERATOR does, are looked up without a
+            // The type an ALTER or a DROP of a TYPE / DOMAIN names, a DROP
+            // FUNCTION's argument type (`LookupFuncWithArgs`), and the
+            // operator an ALTER OPERATOR names, are looked up without a
             // location, so their 42704 / 42883 has no position (15.19).
             let words: Vec<String> = sql
                 .split_whitespace()
@@ -31672,6 +31693,7 @@ impl PgHandler {
                     .collect::<Vec<_>>()
                     .as_slice(),
                 ["alter" | "drop", "type" | "domain"]
+                    | ["drop", "function" | "procedure" | "routine" | "aggregate"]
             );
             if names_type && info.code == "42704" && info.message.starts_with("type ") {
                 return e;
