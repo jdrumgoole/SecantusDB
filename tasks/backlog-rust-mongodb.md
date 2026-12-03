@@ -2443,14 +2443,6 @@ would see them. What is left:
       (RM-851).
       Verify: tests/backlog/test_rm_found_2026_12_01_rm851.py::test_a_shared_inexact_or_scan_has_a_fetch_of_its_own
       Backlog-ID: RM-987
-- [ ] **An `AND_SORTED`'s FETCH rechecks in the canonical order.** mongod
-      8.2.11 puts the clauses the scans were assigned first: `{$or: [{a: 1},
-      {b: 2}], e: 3, f: 4}` over the four fields' indexes lists `e`, `f`,
-      then the `$or` above `AND_SORTED(e_1, f_1)`; this server lists the
-      `$or` first (`index_plans` takes `assemble(parts)`). Found 2026-12-01
-      (RM-851).
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm851.py::test_an_intersection_rechecks_its_own_clauses_first
-      Backlog-ID: RM-988
 - [ ] **An `$or` with a compound branch beside a clause is enumerated as the
       product of its branches' indexes; mongod's list is shorter.** mongod
       8.2.11 lists eight plans for `{$or: [{a: 3, b: 1}, {b: 5}], c: {$lt:

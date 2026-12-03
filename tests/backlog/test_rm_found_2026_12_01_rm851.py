@@ -110,9 +110,9 @@ def test_a_shared_inexact_or_scan_has_a_fetch_of_its_own(rust_mongo: Any, mongod
     assert _plans(rust_mongo, "ac", query) == _plans(mongod, "ac", query)
 
 
-@pytest.mark.backlog("RM-988")
+@pytest.mark.backlog_fixed("RM-988")
 def test_an_intersection_rechecks_its_own_clauses_first(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11's FETCH over an `AND_SORTED` lists the clauses the scans
-    were assigned before the rest; this server keeps the canonical order."""
+    were assigned before the rest; this server kept the canonical order."""
     query = {"$or": [{"a": 1}, {"b": 2}], "e": 3, "f": 4}
     assert _plans(rust_mongo, "abef", query) == _plans(mongod, "abef", query)
