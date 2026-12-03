@@ -22,9 +22,9 @@ was made to price its index scans (each test names its table's rows):
   `name` index was sized with 64-byte keys where `name_ops` keeps a
   `cstring` (RP-1499, fixed). It did not price one of a column under an
   ICU collation (RP-1500, fixed), or an indexed array's `=` ANDed with
-  a filter (RP-1501, fixed), and does not price a join of keys of two
-  collations where one is indexed (RP-1502), or a GROUP BY of an indexed
-  text column (RP-1503).
+  a filter (RP-1501, fixed), and does not price a join filter on an
+  indexed string key (RP-1502; its hash join of keys of two collations,
+  fixed), or a GROUP BY of an indexed text column (RP-1503).
 
 And, measured the same way on 2026-12-02 while working RP-1499:
 
@@ -49,6 +49,14 @@ column under the ICU collation `en-x-icu`:
   (RP-1805, fixed).
 - A range over it is not priced (RP-1806), and its index serves a
   comparison under another collation (RP-1807).
+
+And, measured the same way on 2026-12-03 while working RP-1502:
+
+- A semi join of keys of two collations is unpriced, its key not
+  relabelled (RP-1819).
+- A Sort Key under a non-default collation does not name it (RP-1820).
+- 42P22 for two conflicting implicit collations was sent without its
+  hint (RP-1821, fixed).
 """
 
 from __future__ import annotations
@@ -484,9 +492,11 @@ def test_explain_array_key_with_a_filter(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1502")
+@pytest.mark.backlog_fixed("RP-1502")
 def test_explain_prices_a_join_of_two_collations(dsn: str) -> None:
-    """The join's collation is `"C"`, which only `b`'s index shares."""
+    """The join's collation is `"C"`, which only `b`'s index shares: the
+    join was declined unpriced, and its default-collation member printed
+    without the relabel to the class's collation."""
     plan = _explain(dsn, {"a": _TEXT_PK, "b": _C_TEXT}, _TWO_COLLATIONS)
     # 15.20.
     assert plan == [
@@ -497,6 +507,160 @@ def test_explain_prices_a_join_of_two_collations(dsn: str) -> None:
         "        ->  Seq Scan on b  (cost=0.00..90.50 rows=1 width=7)",
         "              Filter: (b = 5)",
     ]
+
+
+@pytest.mark.backlog_fixed("RP-1502")
+def test_a_join_of_two_collations_probes_the_shared_index(dsn: str) -> None:
+    """A nested loop probing `b`'s `"C"` index, a join on two keys and a
+    comma join each print the default-collation member relabelled to the
+    class's collation (`canonicalize_ec_expression`); a LEFT join's
+    clause, which makes no class, is printed as written."""
+    tables = {"a": _TEXT_PK, "b": _C_TEXT}
+    plans = [
+        _explain(dsn, tables, q)
+        for q in [
+            "select {a}.b from {a} join {b} on {a}.a = {b}.t where {a}.b = 5",
+            "select {a}.b from {a} join {b} on {a}.a = {b}.t and {a}.b = {b}.b",
+            "select {a}.b from {a}, {b} where {a}.a = {b}.t and {b}.b = 5",
+            "select {a}.b from {a} left join {b} on {a}.a = {b}.t",
+        ]
+    ]
+    # 15.20.
+    assert plans == [
+        [
+            "Nested Loop  (cost=0.28..44.31 rows=1 width=4)",
+            "  ->  Seq Scan on a  (cost=0.00..36.00 rows=1 width=9)",
+            "        Filter: (b = 5)",
+            "  ->  Index Only Scan using b_t_idx on b  (cost=0.28..8.30 rows=1 width=7)",
+            "        Index Cond: (t = (a.a)::text)",
+        ],
+        [
+            "Hash Join  (cost=61.00..165.25 rows=1 width=4)",
+            "  Hash Cond: ((b.t = (a.a)::text) AND (b.b = a.b))",
+            "  ->  Seq Scan on b  (cost=0.00..78.00 rows=5000 width=11)",
+            "  ->  Hash  (cost=31.00..31.00 rows=2000 width=9)",
+            "        ->  Seq Scan on a  (cost=0.00..31.00 rows=2000 width=9)",
+        ],
+        [
+            "Hash Join  (cost=90.51..129.02 rows=1 width=4)",
+            "  Hash Cond: ((a.a)::text = b.t)",
+            "  ->  Seq Scan on a  (cost=0.00..31.00 rows=2000 width=9)",
+            "  ->  Hash  (cost=90.50..90.50 rows=1 width=7)",
+            "        ->  Seq Scan on b  (cost=0.00..90.50 rows=1 width=7)",
+            "              Filter: (b = 5)",
+        ],
+        [
+            "Hash Right Join  (cost=56.00..147.14 rows=2000 width=4)",
+            "  Hash Cond: (b.t = a.a)",
+            "  ->  Seq Scan on b  (cost=0.00..78.00 rows=5000 width=7)",
+            "  ->  Hash  (cost=31.00..31.00 rows=2000 width=9)",
+            "        ->  Seq Scan on a  (cost=0.00..31.00 rows=2000 width=9)",
+        ],
+    ]
+
+
+@pytest.mark.backlog("RP-1502")
+def test_explain_prices_a_join_filter_on_an_indexed_string_key(dsn: str) -> None:
+    """A join filter's inequality probes the index under the clause's
+    collation, one collation or two; where no index shares it, it stays
+    the loop's Join Filter."""
+    plans = [
+        _explain(dsn, {"a": _TEXT_PK, "b": b}, q)
+        for b, q in [
+            (_C_TEXT, "select {a}.b from {a} join {b} on {b}.t > {a}.a where {a}.b = 5"),
+            (
+                [line.replace(' collate "C"', "") for line in _C_TEXT],
+                "select {a}.b from {a} join {b} on {b}.t > {a}.a where {a}.b = 5",
+            ),
+            (_C_TEXT, "select {a}.b from {b} join {a} on {a}.a > {b}.t where {b}.b = 5"),
+        ]
+    ]
+    # 15.20.
+    probe = [
+        "Nested Loop  (cost=0.28..106.12 rows=1667 width=4)",
+        "  ->  Seq Scan on a  (cost=0.00..36.00 rows=1 width=9)",
+        "        Filter: (b = 5)",
+        "  ->  Index Only Scan using b_t_idx on b  (cost=0.28..53.45 rows=1667 width=7)",
+        "        Index Cond: (t > a.a)",
+    ]
+    assert plans == [
+        probe,
+        probe,
+        [
+            "Nested Loop  (cost=0.00..146.50 rows=667 width=4)",
+            "  Join Filter: (a.a > b.t)",
+            "  ->  Seq Scan on b  (cost=0.00..90.50 rows=1 width=7)",
+            "        Filter: (b = 5)",
+            "  ->  Seq Scan on a  (cost=0.00..31.00 rows=2000 width=9)",
+        ],
+    ]
+
+
+@pytest.mark.backlog("RP-1819")
+def test_explain_a_semi_join_of_two_collations(dsn: str) -> None:
+    """An EXISTS correlated by keys of two collations: 15.20 hashes it
+    priced, its default-collation member relabelled to `"C"`."""
+    plan = _explain(
+        dsn,
+        {"a": _TEXT_PK, "b": _C_TEXT},
+        "select {a}.b from {a} where exists (select from {b} where {b}.t = {a}.a)",
+    )
+    # 15.20.
+    assert plan == [
+        "Hash Semi Join  (cost=140.50..199.00 rows=2000 width=4)",
+        "  Hash Cond: ((a.a)::text = b.t)",
+        "  ->  Seq Scan on a  (cost=0.00..31.00 rows=2000 width=9)",
+        "  ->  Hash  (cost=78.00..78.00 rows=5000 width=7)",
+        "        ->  Seq Scan on b  (cost=0.00..78.00 rows=5000 width=7)",
+    ]
+
+
+@pytest.mark.backlog("RP-1820")
+def test_explain_sort_key_names_a_non_default_collation(dsn: str) -> None:
+    """A sort under a collation other than its type's default prints it
+    (`show_sortorder_options`): `t COLLATE "C"`, and an expression's too."""
+    tables = {"b": _C_TEXT}
+    plans = [
+        _explain(dsn, tables, "select * from {b} order by b, t"),
+        _explain(dsn, tables, "select * from {b} where b > 3 order by t || 'x'"),
+    ]
+    # 15.20.
+    assert plans == [
+        [
+            "Sort  (cost=385.19..397.69 rows=5000 width=11)",
+            '  Sort Key: b, t COLLATE "C"',
+            "  ->  Seq Scan on b  (cost=0.00..78.00 rows=5000 width=11)",
+        ],
+        [
+            "Sort  (cost=409.98..422.47 rows=4997 width=43)",
+            "  Sort Key: ((t || 'x'::text)) COLLATE \"C\"",
+            "  ->  Seq Scan on b  (cost=0.00..102.99 rows=4997 width=43)",
+            "        Filter: (b > 3)",
+        ],
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1821")
+def test_an_indeterminate_collation_carries_its_hint(dsn: str) -> None:
+    """`=` over a `"C"` and an ICU column, two implicit collations neither
+    of them the default, is `check_collation_set`'s 42P22, which carries
+    a hint: it was sent without one."""
+    names = {k: f"{k}_{uuid.uuid4().hex[:8]}" for k in ("b", "d")}
+    with psycopg.connect(dsn, autocommit=True) as c:
+        try:
+            c.execute(f'create table {names["b"]} (t text collate "C")')
+            c.execute(f'create table {names["d"]} (u text collate "en-x-icu")')
+            with pytest.raises(psycopg.Error) as e:
+                c.execute(f"select count(*) from {names['b']} b join {names['d']} d on b.t = d.u")
+        finally:
+            for name in names.values():
+                c.execute(f"drop table if exists {name}")
+    # 15.20.
+    assert (e.value.sqlstate, str(e.value.diag.message_primary), e.value.diag.message_hint) == (
+        "42P22",
+        "could not determine which collation to use for string comparison",
+        "Use the COLLATE clause to set the collation explicitly.",
+    )
 
 
 @pytest.mark.backlog("RP-1503")

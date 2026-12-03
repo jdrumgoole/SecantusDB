@@ -4195,18 +4195,52 @@ EXPLAIN with costs, over analysed tables. The gap tests are in
       differs.
       Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_prices_an_array_built_from_a_column
       Backlog-ID: RP-1818
-- [ ] **OPEN -- EXPLAIN does not price a join of keys of two collations
-      where one is indexed.** `p3.a = p7.t`, a default-collation text
-      PRIMARY KEY and a `collate "C"` key, is a Hash Join at
-      `cost=90.51..129.02` on 15.20; here the Hash Join is unpriced.
-      `hash_key_types_match` declines it, as an index may be read only
-      under the clause's collation (`IndexCollMatchesExprColl`): here
-      `"C"`, so `p7`'s may be and `p3_pkey` may not. The fix derives the
-      clause's collation and drops the other side's index. A join filter
-      (`param_index_inner`) on a string key is declined for the same
-      reason. 15.20 also prints `(p3.a)::text = p7.t`. Only the plan
+- [ ] **OPEN -- EXPLAIN does not price a semi join of keys of two
+      collations, nor relabel its key.** `exists (select from b where
+      b.t = a.a)`, over a default-collation text PRIMARY KEY `a.a` and an
+      indexed `collate "C"` `b.t` (2,000 and 5,000 analysed rows), is a
+      `Hash Semi Join (cost=140.50..199.00 rows=2000 width=4)` on 15.20
+      with `Hash Cond: ((a.a)::text = b.t)`, the default-collation member
+      relabelled to the class's collation as an inner join's is
+      (`canonicalize_ec_expression`, RP-1502). Here the semi join is
+      unpriced, as `hash_semi_join_of` declines any side whose key is
+      indexed (one collation too: over a default-collation indexed `c.t`
+      15.20's `Hash Semi Join` is priced alike and this one is not), and
+      `sublink_join`'s clause prints `(a.a = b.t)`. Only the plan
       differs.
-      Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_prices_a_join_of_two_collations
+      Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_a_semi_join_of_two_collations
+      Backlog-ID: RP-1819
+- [ ] **OPEN -- A Sort Key under a non-default collation does not name
+      it.** Over `t text collate "C"`, `order by b, t` prints `Sort Key:
+      b, t COLLATE "C"` on 15.20, and `order by t || 'x'` `Sort Key: ((t
+      || 'x'::text)) COLLATE "C"`: `show_sortorder_options` prints the
+      sort's collation wherever it is not its type's default
+      (`get_typcollation`), a column's declared one included. Here the
+      key is printed bare; the costs match. Every sort-key printer (Sort,
+      Incremental Sort, Merge Append, a join's ORDER BY) reads the same
+      rule.
+      Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_sort_key_names_a_non_default_collation
+      Backlog-ID: RP-1820
+- [ ] **OPEN -- EXPLAIN does not price a join filter on an indexed
+      string key.** `a join b on b.t > a.a where a.b = 5`, over a
+      default-collation text `a.a` and an indexed `b.t` (2,000 and 5,000
+      analysed rows), is 15.20's `Nested Loop (cost=0.28..106.12
+      rows=1667 width=4)` probing `Index Only Scan using b_t_idx` with
+      `Index Cond: (t > a.a)`, `b.t` under one collation or `collate "C"`
+      alike (an inequality makes no class, so nothing is relabelled);
+      here the loop is unpriced, with the comparison its Join Filter.
+      `param_index_inner` returns `Unmodelled` for any key with a
+      collation, as the clause's collation, which an index must share
+      (`IndexCollMatchesExprColl`), turns on the other operand too, and a
+      `KeyBound` does not carry it: the fix derives it from the bound's
+      other operand (`JoinFilter::operands`, its column's collation) with
+      `clause_collation` as the hash join reads it since RP-1502's first
+      part (2026-12-03), and reads only an index under that collation.
+      Where none is (`b join a on a.a > b.t where b.b = 5`, whose `"C"`
+      clause `a_pkey` may not serve) 15.20 keeps the Join Filter:
+      `Nested Loop (cost=0.00..146.50 rows=667 width=4)`. Only the plan
+      differs.
+      Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_prices_a_join_filter_on_an_indexed_string_key
       Backlog-ID: RP-1502
 - [ ] **OPEN -- EXPLAIN does not price a GROUP BY of an indexed text
       column.** Over `p1(t text, b int)` with an index on `t`, 2,000

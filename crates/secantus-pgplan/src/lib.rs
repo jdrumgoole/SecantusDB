@@ -487,6 +487,13 @@ impl Error {
             {
                 Some("Use the COLLATE clause to set the collation explicitly.")
             }
+            // `check_collation_set`'s, a comparison of two implicit
+            // collations neither of them the default (RP-1821).
+            Error::Sqlstate("42P22", m)
+                if m == "could not determine which collation to use for string comparison" =>
+            {
+                Some("Use the COLLATE clause to set the collation explicitly.")
+            }
             // A PREFIX operator (`- oid`) has one argument, and its hint says so.
             Error::UndefinedFunction(m)
                 if m
@@ -13700,7 +13707,9 @@ fn plan_explain_statement(
                 let conds: Vec<String> = split.iter().map(|(c, _)| c.clone()).collect();
                 join_cond_splits = split.into_iter().map(|(_, s)| s).collect();
                 if conds.is_empty() && joined {
-                    ruleutils::comma_join_conds(s, &mut options.join_where)?
+                    let mut conds = ruleutils::comma_join_conds(s, &mut options.join_where)?;
+                    ruleutils::comma_join_relabelled(s, &cat, &mut conds);
+                    conds
                 } else {
                     conds
                 }
