@@ -3549,15 +3549,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       Verify: tests/backlog/test_rm_found_rm915.py::test_a_collated_descending_sort_reads_as_mongod
       Backlog-ID: RM-1039
 
-- [ ] **A `$natural` hint on a clustered collection adds a SORT for a sort on
-      `_id` that the scan returns.** mongod 8.2.11 explains `{_id: {$gt:
-      1}}` sorted `{_id: 1}` with `hint: {$natural: 1}` as the
-      `CLUSTERED_IXSCAN` alone, with or without a collation; this server puts
-      a `SORT` over it (`clustered_scan` reports no sort where a direction
-      is given).
-      Verify: tests/backlog/test_rm_found_rm915.py::test_a_natural_hint_on_a_bounded_scan_keeps_its_sort
-      Backlog-ID: RM-1040
-
 - [ ] **`explain` miscounts a collated comparison to a document holding a
       string.** Under `{locale: "en", strength: 2}`, `{v: {$gte: {a:
       "x"}}}` over `{a: "X"}`, `{a: "x"}` and `{b: 1}` returns 2

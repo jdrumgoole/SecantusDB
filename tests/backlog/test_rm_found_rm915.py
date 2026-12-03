@@ -66,15 +66,22 @@ def test_a_collated_descending_sort_reads_as_mongod(rust_mongo: Any, mongod: Any
     assert read(rust_mongo) == expected
 
 
-@pytest.mark.backlog("RM-1040")
-def test_a_natural_hint_on_a_bounded_scan_keeps_its_sort(rust_mongo: Any, mongod: Any) -> None:
+@pytest.mark.backlog_fixed("RM-1040")
+@pytest.mark.parametrize(("natural", "stage"), [(1, "CLUSTERED_IXSCAN"), (-1, "SORT")])
+def test_a_natural_hint_on_a_bounded_scan_keeps_its_sort(
+    rust_mongo: Any, mongod: Any, natural: int, stage: str
+) -> None:
+    """A ``$natural`` hint read the way the sort asks kept its sort; one read
+    against it sorted, on mongod 8.2.11 and here."""
+
     def read(client: Any) -> str:
         db = _db(client)
         db.c.insert_many([{"_id": i} for i in (1, 2, 3)])
-        return _win(db, filter={"_id": {"$gt": 1}}, sort={"_id": 1}, hint={"$natural": 1})["stage"]
+        hint = {"$natural": natural}
+        return _win(db, filter={"_id": {"$gt": 1}}, sort={"_id": 1}, hint=hint)["stage"]
 
     expected = read(mongod)
-    assert expected == "CLUSTERED_IXSCAN", expected
+    assert expected == stage, expected
     assert read(rust_mongo) == expected
 
 

@@ -2101,7 +2101,7 @@ fn access(q: &Query, catalog: &[Arc<IndexInfo>], cluster: Option<&Arc<IndexInfo>
         })
     };
     if let Hint::Natural(backward) = q.hint {
-        return clustered(Some(backward)).map_or_else(|| collscan(false, backward), unsorted);
+        return clustered(Some(backward)).unwrap_or_else(|| collscan(false, backward));
     }
     // A hint of the clustered key is the same scan.
     if let (Hint::Index(name), Some(c)) = (&q.hint, cluster) {
@@ -3726,12 +3726,6 @@ fn bounded(a: &Access) -> bool {
     matches!(a.scan, Node::CollScan { range: Some(_), .. })
 }
 
-/// The same access, its sort not provided.
-fn unsorted(mut a: Access) -> Access {
-    a.sorted = false;
-    a
-}
-
 /// What one clause of a conjunction says of a clustered collection's scan.
 struct RidClause {
     range: RidRange,
@@ -4042,7 +4036,9 @@ fn clustered_scan(
         fetch_filter: None,
         indexed: false,
         index: None,
-        sorted: sort_on_id.is_some() && backward.is_none(),
+        // A `$natural` hint that reads the way the sort asks keeps the
+        // sort (mongod 8.2.11, RM-1040); one that reads against it does not.
+        sorted: backward_by_sort.is_some_and(|b| backward.is_none_or(|h| h == b)),
         subplan: false,
     })
 }
