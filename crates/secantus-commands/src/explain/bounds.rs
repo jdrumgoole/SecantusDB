@@ -729,16 +729,25 @@ pub(crate) fn leaf_bounds(pred: &Document, ctx: Ctx) -> Option<(Vec<Interval>, T
                     "$nin" => {
                         one.insert("$not", bson::doc! {"$in": val.clone()});
                     }
+                    // A false `$exists` is the negation it means, which a
+                    // sparse index cannot serve.
+                    "$exists" if !secantus_core::query::true_value(val) => {
+                        one.insert("$not", bson::doc! {"$exists": true});
+                    }
                     _ => {
                         one.insert(k.clone(), val.clone());
                     }
                 }
-                if let Some((part, _)) = leaf_bounds(&one, plain) {
-                    list = Some(match list {
-                        Some(have) => intersect(&have, &part),
-                        None => part,
-                    });
-                }
+                // mongod tags a value `$elemMatch` only when EVERY child is
+                // compatible with the index (`QueryPlannerIXSelect::
+                // _compatible`, ELEM_MATCH_VALUE): one child the index cannot
+                // serve -- `$exists: false` on a sparse index -- leaves the
+                // whole predicate to a collection scan (mongod 8.2.11, RM-1024).
+                let (part, _) = leaf_bounds(&one, plain)?;
+                list = Some(match list {
+                    Some(have) => intersect(&have, &part),
+                    None => part,
+                });
             }
             list.map(|l| (l, Tight::FetchFilter))
         }

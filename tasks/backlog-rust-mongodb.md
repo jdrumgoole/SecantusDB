@@ -2353,14 +2353,6 @@ What is left, all on the RUST MongoDB server:
       Found 2026-12-01 working RM-845.
       Verify: tests/backlog/test_rm_found_2026_12_01_rm845.py::test_a_value_elem_match_prints_ne_as_its_not
       Backlog-ID: RM-1023
-- [ ] **A negated `$exists` in a value `$elemMatch` is read from a sparse
-      index.** mongod 8.2.11 scans the collection for `{c: {$elemMatch:
-      {$exists: false, $gt: 0}}}` with a sparse `c_1` (multikey); this
-      server scans the index and fetches. Only this filter was measured, and
-      no rows matched it on either server.
-      Found 2026-12-01 working RM-845.
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm845.py::test_a_negated_exists_in_an_elem_match_skips_a_sparse_index
-      Backlog-ID: RM-1024
 - [ ] **A `FETCH` over an index scan of intervals that are not all
       points is not run in SBE under a group that reads no field.**
       mongod 8.2.11 runs `count` on a view `{$match: {a: {$gt: 1}}}` with
