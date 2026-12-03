@@ -1576,6 +1576,16 @@ per query.
       Also slow, not only large: `count(*)` over that chain of 2,000 and 10
       rows (4,994,835 joined) takes 48 s in a debug build, where PostgreSQL
       takes 0.4 s.
+      The streamed four-table select sits close to the file's 64 MB bound
+      on CI: `test_a_select_over_four_searched_tables_does_not_hold_its_rows`
+      (RP-1227's regression test for the streamed last join) rose 66 MB
+      (208 -> 274 MB) returning its 208,980 rows on PR #3487 (`9aa459dc`,
+      run 47018232982, 2026-12-03). The snapshot's commit was RP-1077's
+      `pg_relation_filenode`, and the 13 snapshots before it passed. The
+      joins below the last make about 4,600 rows and the last hands on
+      256 left rows' matches (about 11,500) at a time, so what holds the
+      rest is not yet known: measure the rise per stage on a fresh debug
+      server before changing the bound.
       Verify: tests/backlog/test_rp_join_memory.py::test_a_sorted_select_over_a_join_does_not_hold_its_rows, tests/backlog/test_rp_join_memory.py::test_array_agg_over_a_join_holds_only_its_values, tests/backlog/test_rp_join_memory.py::test_a_money_sum_over_a_join_does_not_hold_its_rows
       Backlog-ID: RP-1227
 
