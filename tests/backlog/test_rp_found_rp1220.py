@@ -8,7 +8,9 @@ ordinary table foreign (RP-1382), a foreign table's schema ignored
 (RP-1383), a base type made by a role that is no superuser (RP-1384) and
 two answers of CREATE OR REPLACE VIEW and CREATE MATERIALIZED VIEW IF NOT
 EXISTS (RP-1385). ALTER TABLE ... SET SCHEMA was fixed later (RP-1376),
-and a multirange's own name (RP-1377). Open: RP-1378 to RP-1380.
+a multirange's own name (RP-1377), and a SQL function's shell parameter
+(RP-1378, with its shell result RP-1861 and a shell's array RP-1862).
+Open: RP-1379, RP-1380 and RP-1860.
 
 An answer is the rows for a query, the command tag for a statement that
 returns none, or `(sqlstate, message, detail, hint)` for an error. The
@@ -465,18 +467,83 @@ def test_multirange_keeps_its_name(dsn: str) -> None:
     assert got[3] == [("mr",), ("q_multirange",)]
 
 
-@pytest.mark.backlog("RP-1378")
+@pytest.mark.backlog_fixed("RP-1378")
 def test_sql_function_refuses_a_shell_parameter(dsn: str) -> None:
-    """A SQL function cannot take a shell type."""
+    """A SQL function could take a shell type: every parameter is checked,
+    whatever its mode, a procedure's too, a bare name through the search
+    path, each where it stands -- before the result's type is looked up."""
+    shell = ("42P13", "SQL function cannot accept shell type s1220.c", None, None)
     got = answers(
         dsn,
         [
             "create type s1220.c",
             "create function s1220.f(s1220.c) returns int language sql as 'select 1'",
-            "drop function if exists s1220.f(s1220.c)",
+            "create function s1220.f(int, out s1220.c) language sql as 'select null'",
+            "create procedure s1220.p(s1220.c) language sql as 'select 1'",
+            "create function s1220.f(s1220.c) returns s1220.nope language sql as 'select 1'",
+            "set search_path = s1220, public",
+            "create function s1220.f(c) returns int language sql as 'select 1'",
+            "reset search_path",
+            "select count(*) from pg_proc where pronamespace = 's1220'::regnamespace",
         ],
     )
-    assert got[1] == ("42P13", "SQL function cannot accept shell type s1220.c", None, None)
+    assert got[1:5] == [shell] * 4
+    assert got[6] == ("42P13", "SQL function cannot accept shell type c", None, None)
+    assert got[8] == [(0,)]
+
+
+@pytest.mark.backlog_fixed("RP-1861")
+def test_sql_function_refuses_a_shell_result(dsn: str) -> None:
+    """A SQL function could return a shell type."""
+    got = answers(
+        dsn,
+        [
+            "create type s1220.c",
+            "create function s1220.g() returns s1220.c language sql as 'select null'",
+        ],
+    )
+    assert got[1] == ("42P13", "SQL function cannot return shell type s1220.c", None, None)
+
+
+@pytest.mark.backlog_fixed("RP-1862")
+def test_a_shells_array_is_no_routine_type(dsn: str) -> None:
+    """A shell's `[]` named a routine's parameter or result type; a shell
+    has no array type, so it does not exist (the result's name quoted, as
+    `compute_return_type` writes it)."""
+    got = answers(
+        dsn,
+        [
+            "create type s1220.c",
+            "create function s1220.f(s1220.c[]) returns int language sql as 'select 1'",
+            "create function s1220.h(s1220.c[]) returns int language plpgsql"
+            " as 'begin return 1; end'",
+            "create function s1220.g() returns s1220.c[] language sql as 'select null'",
+        ],
+    )
+    gone = ("42704", "type s1220.c[] does not exist", None, None)
+    assert got[1:3] == [gone, gone]
+    assert got[3] == ("42704", 'type "s1220.c[]" does not exist', None, None)
+
+
+@pytest.mark.backlog("RP-1860")
+def test_plpgsql_function_refuses_a_pseudo_type(dsn: str) -> None:
+    """A PL/pgSQL function takes or returns no pseudo-type but a
+    polymorphic one (and `void`, `record` or a trigger as its result)."""
+    got = answers(
+        dsn,
+        [
+            "create function s1220.f(cstring) returns int language plpgsql"
+            " as 'begin return 1; end'",
+            "create function s1220.g() returns cstring language plpgsql"
+            " as 'begin return null; end'",
+            "create type s1220.c",
+            "create function s1220.h(s1220.c) returns int language plpgsql"
+            " as 'begin return 1; end'",
+        ],
+    )
+    assert got[0] == ("0A000", "PL/pgSQL functions cannot accept type cstring", None, None)
+    assert got[1] == ("0A000", "PL/pgSQL functions cannot return type cstring", None, None)
+    assert got[3] == ("0A000", "PL/pgSQL functions cannot accept type s1220.c", None, None)
 
 
 @pytest.mark.backlog("RP-1379")

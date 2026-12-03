@@ -6185,6 +6185,9 @@ fn rewrite_statement(node: &mut N) -> Result<()> {
     // IN list).
     check_type_schemas(node)?;
     cancel::check()?;
+    if let N::CreateFunctionStmt(f) = node {
+        note_routine_types_as_written(f);
+    }
     schemas::resolve_type_names(node)?;
     cancel::check()?;
     func_cast::check_variadic_arity(node)?;
@@ -8685,6 +8688,11 @@ fn routine_type_missing(tn: &pg_query::protobuf::TypeName) -> Result<Option<Stri
         }
     }
     let array = !tn.array_bounds.is_empty();
+    // A shell has no array type (`TypeShellMake` makes none), so its `[]`
+    // does not exist (measured on 15.20).
+    if array && is_shell_type_ref(&parts) {
+        return Ok(Some(format!("{}[]", parts.join("."))));
+    }
     if column_type_exists(&type_name_of(tn))
         || pgtypes::catalog_composite_oid(&parts, array).is_some()
     {
@@ -8723,14 +8731,16 @@ fn routine_type_missing(tn: &pg_query::protobuf::TypeName) -> Result<Option<Stri
 /// routine, in `CreateFunction`'s order (RP-566): each parameter's
 /// (`interpret_function_parameter_list`, 42704 `type t does not exist`),
 /// then the declared result's (`compute_return_type`, which quotes the
-/// name, and creates a shell only for a C or internal function).
+/// name, and creates a shell only for a C or internal function). Each
+/// check also refuses a shell type (`typisdefined` false) where it
+/// stands when the routine is `LANGUAGE sql` (RP-1378): 42P13, every
+/// parameter whatever its mode, then the result.
 fn check_routine_types(f: &pg_query::protobuf::CreateFunctionStmt) -> Result<()> {
+    let sql = routine_language(f).as_deref() == Some("sql");
     for p in &f.parameters {
         if let Some(N::FunctionParameter(fp)) = p.node.as_ref() {
             if let Some(tn) = fp.arg_type.as_ref() {
-                if let Some(t) = routine_type_missing(tn)? {
-                    return Err(Error::UndefinedObject(format!("type {t} does not exist")));
-                }
+                check_routine_parameter_type(tn, sql)?;
             }
         }
     }
@@ -8743,8 +8753,111 @@ fn check_routine_types(f: &pg_query::protobuf::CreateFunctionStmt) -> Result<()>
                 "type \"{t}\" does not exist"
             )));
         }
+        if let Some(t) = sql.then(|| routine_shell(tn)).flatten() {
+            return Err(Error::Sqlstate(
+                "42P13",
+                format!("SQL function cannot return shell type {t}"),
+            ));
+        }
     }
     Ok(())
+}
+
+/// One parameter's type, as `interpret_function_parameter_list` checks
+/// it: 42704 when it does not exist, then, for a `LANGUAGE sql` routine,
+/// 42P13 when it is a shell (RP-1378).
+fn check_routine_parameter_type(tn: &pg_query::protobuf::TypeName, sql: bool) -> Result<()> {
+    if let Some(t) = routine_type_missing(tn)? {
+        return Err(Error::UndefinedObject(format!("type {t} does not exist")));
+    }
+    if let Some(t) = sql.then(|| routine_shell(tn)).flatten() {
+        return Err(Error::Sqlstate(
+            "42P13",
+            format!("SQL function cannot accept shell type {t}"),
+        ));
+    }
+    Ok(())
+}
+
+thread_local! {
+    /// The bare type names a CREATE FUNCTION's signature was written with,
+    /// by parse location, noted before `resolve_type_names` qualifies them
+    /// through the search path: `TypeNameToString` names a type as the
+    /// statement wrote it (RP-1378).
+    static ROUTINE_TYPES_AS_WRITTEN: std::cell::RefCell<Vec<(i32, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Note the bare names among a CREATE FUNCTION's parameter and result
+/// types, replacing the last statement's.
+fn note_routine_types_as_written(f: &pg_query::protobuf::CreateFunctionStmt) {
+    let params = f.parameters.iter().filter_map(|p| match p.node.as_ref()? {
+        N::FunctionParameter(fp) => fp.arg_type.as_ref(),
+        _ => None,
+    });
+    let written = params
+        .chain(f.return_type.as_ref())
+        .filter_map(|tn| match type_name_parts(tn).as_slice() {
+            [bare] => Some((tn.location, bare.clone())),
+            _ => None,
+        })
+        .collect();
+    ROUTINE_TYPES_AS_WRITTEN.with(|w| *w.borrow_mut() = written);
+}
+
+/// A routine's parameter or result type that is a SHELL (`typisdefined`
+/// false), named as `TypeNameToString` writes it: as the statement did,
+/// though the search path has since qualified a bare name. Its `[]` is not
+/// one: a shell has no array type, so that does not exist at all.
+fn routine_shell(tn: &pg_query::protobuf::TypeName) -> Option<String> {
+    if tn.pct_type || !tn.array_bounds.is_empty() {
+        return None;
+    }
+    let parts = type_name_parts(tn);
+    if !is_shell_type_ref(&parts) {
+        return None;
+    }
+    let bare = parts.last()?;
+    let written = ROUTINE_TYPES_AS_WRITTEN.with(|w| {
+        w.borrow()
+            .iter()
+            .any(|(at, name)| *at == tn.location && name == bare)
+    });
+    Some(if written {
+        bare.clone()
+    } else {
+        parts.join(".")
+    })
+}
+
+/// A `TypeName`'s dotted parts as written (`TypeNameToString`'s, quotes
+/// gone).
+fn type_name_parts(tn: &pg_query::protobuf::TypeName) -> Vec<String> {
+    tn.names
+        .iter()
+        .filter_map(|n| match n.node.as_ref()? {
+            N::String(s) => Some(s.sval.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Does a type reference, as its parts, name a SHELL type? A bare name is
+/// looked up through the search path (`TypenameGetTypid`), a qualified
+/// one in its schema.
+fn is_shell_type_ref(parts: &[String]) -> bool {
+    let key = match parts {
+        [bare] => {
+            let k = pgtypes::user_type_key(bare);
+            match schemas::type_schema_of(&k) {
+                Some(s) => schemas::relation_key(&s, &k),
+                None => return false,
+            }
+        }
+        [schema, bare] => schemas::relation_key(schema, &pgtypes::user_type_key(bare)),
+        _ => return false,
+    };
+    matches!(user_base_type(&key), Some((_, _, false)))
 }
 
 /// A routine's signature with each `%TYPE` resolved to the column's type
@@ -8761,15 +8874,14 @@ fn resolve_routine_types(
     check: bool,
 ) -> Result<pg_query::protobuf::CreateFunctionStmt> {
     let mut f = f.clone();
+    let sql = routine_language(&f).as_deref() == Some("sql");
     for p in &mut f.parameters {
         if let Some(N::FunctionParameter(fp)) = p.node.as_mut() {
             if let Some(tn) = fp.arg_type.as_mut() {
                 if tn.pct_type {
                     *tn = plpgsql_pct_type::routine_percent_type(tn, lookup)?;
                 } else if check {
-                    if let Some(t) = routine_type_missing(tn)? {
-                        return Err(Error::UndefinedObject(format!("type {t} does not exist")));
-                    }
+                    check_routine_parameter_type(tn, sql)?;
                 }
             }
         }

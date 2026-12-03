@@ -6430,13 +6430,6 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap test is in
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1220.py`.
 
-- [ ] **A SQL function takes a shell type as a parameter.** `create type
-      s.c` then `create function s.f(s.c) returns int language sql as
-      'select 1'` makes the function; on PostgreSQL 15.20 it is 42P13
-      `SQL function cannot accept shell type s.c`
-      (`interpret_function_parameter_list`).
-      Verify: tests/backlog/test_rp_found_rp1220.py::test_sql_function_refuses_a_shell_parameter
-      Backlog-ID: RP-1378
 - [ ] **A foreign table cannot be renamed or commented on.** `alter
       foreign table f rename to g` is 0A000 `this RENAME is not supported
       yet` and `comment on foreign table f is 'x'` is 0A000; `alter
@@ -6448,7 +6441,10 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 - [ ] **A table column of a shell type names it without its schema.**
       `create table s.t (x s.sh)` over a shell `s.sh` is 42704 `type "sh"
       is only a shell`; PostgreSQL 15.20 names the type as the statement
-      wrote it, `type "s.sh" is only a shell` (`TypeNameToString`).
+      wrote it, `type "s.sh" is only a shell` (`TypeNameToString`). Its
+      array, `x s.sh[]`, is the same 42704 `type "sh" is only a shell`
+      here; there it is `type "s.sh[]" does not exist`, since a shell has
+      no array type (measured 2026-12-03 working RP-1378).
       Verify: tests/backlog/test_rp_found_rp1220.py::test_shell_column_type_named_as_written
       Backlog-ID: RP-1380
 
@@ -7483,3 +7479,23 @@ Measured against PostgreSQL 15.20 (port 5415).
       file moves) is part of that design.
       Verify: tests/backlog/test_rp_storage_model.py::test_a_rewrite_moves_the_relfilenode
       Backlog-ID: RP-1829
+
+## Found while working RP-1378 (2026-12-03)
+
+Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
+`tests/backlog/test_rp_found_rp1220.py`.
+
+- [ ] **A PL/pgSQL function takes or returns a pseudo-type.** `create
+      function f(cstring) returns int language plpgsql as 'begin return
+      1; end'` makes the function, as does `returns cstring`, and a shell
+      type (whose `typtype` is `p`) passes the same way; on PostgreSQL
+      15.20 each is 0A000 `PL/pgSQL functions cannot accept type cstring`
+      / `cannot return type cstring` (`plpgsql_validator`: a pseudo-type
+      argument only when polymorphic, a pseudo-type result only for
+      `trigger`, `event_trigger`, `record`, `void` or a polymorphic one).
+      A shell is first a NOTICE 42809
+      `argument type s.c is only a shell` (`return type ...` for the
+      result) from `interpret_function_parameter_list` /
+      `compute_return_type`, which the planner has no way to send.
+      Verify: tests/backlog/test_rp_found_rp1220.py::test_plpgsql_function_refuses_a_pseudo_type
+      Backlog-ID: RP-1860
