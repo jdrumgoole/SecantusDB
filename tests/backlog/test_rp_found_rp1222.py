@@ -664,9 +664,9 @@ def test_function_arguments_print_visible_type_bare(rust_pg: Any) -> None:
     )
 
 
-@pytest.mark.backlog("RP-1399")
+@pytest.mark.backlog_fixed("RP-1399")
 def test_comment_on_a_schema_type_is_read_back(rust_pg: Any) -> None:
-    """A comment on a type outside `public` is read back."""
+    """A comment on a type outside `public` was not read back (NULL)."""
     check(
         rust_pg,
         [

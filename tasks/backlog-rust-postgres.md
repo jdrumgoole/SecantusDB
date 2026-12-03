@@ -4603,7 +4603,9 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       type's, as a table's does (RP-205). So `col_description` of the
       type's oid answers the attribute's comment here, and NULL there.
       `Statement::CreateComposite` mints one; `composite_relid` already
-      reads a `relid`.
+      reads a `relid`. So `COMMENT ON TYPE c`'s row in `pg_description`
+      has `classoid` `pg_class` here (the oid is a relation's), `pg_type`
+      there.
       Verify: tests/backlog/test_rp_found_rp1370.py::test_composite_relation_has_its_own_oid
       Backlog-ID: RP-1693
 - [ ] **`COMMENT ON COLUMN`'s missing column does not name the relation as
@@ -4624,7 +4626,7 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       which resolves the names in `COMMENT_COLLECTION`, lists none.
       PostgreSQL keeps each by the relation's oid (`pg_description`), and
       deletes it with the relation; an index's comment is kept so here
-      (RP-923). A user-defined type's (RP-1399) is in the same collection.
+      (RP-923), and a user-defined type's on its catalog document (RP-1399).
       Verify: tests/backlog/test_rp_found_rp1370.py::test_sequence_comment_is_read_back, tests/backlog/test_rp_found_rp1370.py::test_comment_follows_its_relation
       Backlog-ID: RP-1695
 - [ ] **`pg_temp.c` of a temporary composite type is no `regclass`.** After
@@ -4706,8 +4708,8 @@ Measured on a private PostgreSQL 15.20 cluster. The tests are in
       exist` (`"public.nosucht"` for the type) with no position on
       PostgreSQL 15.20 (`TypeNameToString`); here the name is bare, and the
       COMMENT's has position 19. A DROP's keeps it since RP-1365, whose
-      `TypeTarget` carries the name as written. (`comment on type` is
-      RP-1399's.)
+      `TypeTarget` carries the name as written, and `comment on type`'s
+      since RP-1399.
       Verify: tests/backlog/test_rp_found_rp1365.py::test_alter_of_a_missing_public_type
       Backlog-ID: RP-1702
 
@@ -6610,16 +6612,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       `type_oid_by_name`.
       Verify: tests/backlog/test_rp_found_rp1396.py::test_public_type_off_the_path_prints_qualified
       Backlog-ID: RP-1929
-- [ ] **A comment on a user-defined type is not read back.** After
-      `comment on type s.e is 'hi'`, `obj_description('s.e'::regtype,
-      'pg_type')` is NULL, for an enum or a composite type and in `public`
-      too; PostgreSQL 15.20 answers `hi`. `comment on type nosuch is 'x'`
-      is `COMMENT` here and 42704 `type "nosuch" does not exist` there
-      (not in the gap test). `COMMENT_COLLECTION` keys the comment by the
-      type's name, which neither a rename nor a drop moves; an enum's or a
-      composite's catalog document can hold it, as a domain's does.
-      Verify: tests/backlog/test_rp_found_rp1222.py::test_comment_on_a_schema_type_is_read_back
-      Backlog-ID: RP-1399
 - [ ] **A shell type on a non-public path is missing to `regtype`.** With
       `sh` a shell of `s` and `s` on the path, `'sh'::regtype` is 42704
       `type "sh" does not exist`; PostgreSQL 15.20 says `type "sh" is
@@ -7633,3 +7625,25 @@ Measured on a private PostgreSQL 15.20 cluster.
       the dozen 42883 sites in `secantus-pgplan` does it is not traced.
       Verify: tests/backlog/test_rp_found_rp1397.py::test_unknown_function_over_a_user_range_constructor
       Backlog-ID: RP-1932
+
+## Found while working RP-1399 (2026-12-03)
+
+Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
+`tests/backlog/test_rp_found_rp1399.py`.
+
+- [ ] **`DROP SCHEMA ... CASCADE` leaves a `language internal` function of
+      the schema.** After `create function s.g(s.sh) returns cstring
+      language internal ... as 'int4out'`, `drop schema s cascade` lists
+      only the shell here (`drop cascades to 2 other objects` with an
+      ordinary function beside it) and `g` stays in `pg_proc`, printed
+      unqualified; PostgreSQL 15.20 drops it with the schema. An ordinary
+      SQL function of the schema is dropped.
+      Verify: tests/backlog/test_rp_found_rp1399.py::test_drop_schema_cascade_drops_its_internal_functions
+      Backlog-ID: RP-1941
+- [ ] **A shell is not completed with schema-qualified I/O functions.**
+      `create type s.sh (input = s.sh_in, output = s.sh_out, like = int4)`
+      over `s.sh_in(cstring)` and `s.sh_out(s.sh)` is 42883 `function
+      s.sh_in(cstring) does not exist` here and `CREATE TYPE` on
+      PostgreSQL 15.20.
+      Verify: tests/backlog/test_rp_found_rp1399.py::test_shell_completed_with_qualified_io_functions
+      Backlog-ID: RP-1942
