@@ -1220,6 +1220,29 @@ impl SpecialTables {
         out
     }
 
+    /// `self`, a committed version's lists, for its definitions with a
+    /// transaction's own laid over them (`shared_table_defs`): a definition
+    /// `own` names leaves every list, and `tail`, the transaction's own
+    /// definitions as the overlay appends them, enters them, each list kept
+    /// in the overlay's order. Walking every definition for each statement
+    /// of a block grew its DDL with the schema (RP-1765).
+    fn overlaid(&self, own: &dyn Fn(&str) -> bool, tail: &[Arc<TableDef>]) -> Self {
+        let keep = |list: &[Arc<TableDef>]| -> Vec<Arc<TableDef>> {
+            list.iter().filter(|t| !own(&t.name)).cloned().collect()
+        };
+        let mut out = Self {
+            partitions: keep(&self.partitions),
+            partitioned: keep(&self.partitioned),
+            inheriting: keep(&self.inheriting),
+            temp: keep(&self.temp),
+            collating: keep(&self.collating),
+        };
+        for t in tail {
+            out.note(t);
+        }
+        out
+    }
+
     /// `self` with the definitions named by `changed` taken from `defs`,
     /// whose names `ids` finds: a changed name's old entries leave every
     /// list and its new definition, if any, enters them, each list kept in
@@ -1254,6 +1277,22 @@ impl SpecialTables {
         }
         out
     }
+}
+
+thread_local! {
+    /// A transaction block's table definitions: the committed ones, the
+    /// generation of this transaction's own laid over them, and the
+    /// overlay (`shared_table_defs`). One list a block's later statements
+    /// share, so what is kept against a list's address (the index
+    /// relations, the special tables) is kept for them too.
+    static TABLE_OVERLAY: std::cell::RefCell<Option<(TableDefs, u64, TableDefs)>> =
+        const { std::cell::RefCell::new(None) };
+    /// The special tables of the last definitions
+    /// [`PgHandler::special_tables`] was asked about that were not a
+    /// committed version's, for that list (held, so its address stays
+    /// unique while the entry stands).
+    static OVERLAY_SPECIAL: std::cell::RefCell<Option<(TableDefs, Arc<SpecialTables>)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// A composite type's fields: `(field name, field type name)`, in order.
@@ -14402,27 +14441,24 @@ impl PgHandler {
         }) {
             return Ok(hit);
         }
-        let mut by_id: std::collections::BTreeMap<String, Arc<Document>> = committed
-            .iter()
-            .map(|d| {
-                (
-                    d.get_str("_id").unwrap_or_default().to_string(),
-                    Arc::clone(d),
-                )
-            })
-            .collect();
         drop(overlay);
+        // The committed rows are `_id`-sorted with each `_id` once: the
+        // transaction's own are placed by a binary search, not by keying
+        // every committed row by a copy of its `_id` (RP-1765: each of a
+        // block's statements notes another, so each rebuilt the merge).
+        let mut merged: Vec<Arc<Document>> = committed.as_ref().clone();
         for (id, doc) in &mine {
-            match doc {
-                Some(d) => {
-                    by_id.insert(id.clone(), Arc::new(d.clone()));
+            let at = merged.binary_search_by(|d| d.get_str("_id").unwrap_or_default().cmp(id));
+            match (doc, at) {
+                (Some(d), Ok(i)) => merged[i] = Arc::new(d.clone()),
+                (Some(d), Err(i)) => merged.insert(i, Arc::new(d.clone())),
+                (None, Ok(i)) => {
+                    merged.remove(i);
                 }
-                None => {
-                    by_id.remove(id);
-                }
+                (None, Err(_)) => {}
             }
         }
-        let out: CatalogDocs = Arc::new(by_id.into_values().collect());
+        let out: CatalogDocs = Arc::new(merged);
         MEMO.with(|m| {
             let mut m = m.borrow_mut();
             m.retain(|(c, _, _, _)| *c != collection);
@@ -57663,17 +57699,8 @@ impl PgHandler {
                 if pending.is_empty() {
                     return Ok(committed);
                 }
-                thread_local! {
-                    /// The overlay, for the committed definitions and the
-                    /// generation of this transaction's own it was laid
-                    /// from: one list a block's later statements share, so
-                    /// what is kept against a list's address (the index
-                    /// relations, the special tables) is kept for them too.
-                    static OVERLAY: std::cell::RefCell<Option<(TableDefs, u64, TableDefs)>> =
-                        const { std::cell::RefCell::new(None) };
-                }
                 let gen = self.pending.tables_gen();
-                if let Some(hit) = OVERLAY.with(|o| {
+                if let Some(hit) = TABLE_OVERLAY.with(|o| {
                     o.borrow().as_ref().and_then(|(base, g, out)| {
                         (*g == gen && Arc::ptr_eq(base, &committed)).then(|| Arc::clone(out))
                     })
@@ -57687,7 +57714,7 @@ impl PgHandler {
                     .collect();
                 defs.extend(pending.values().filter_map(|d| d.clone().map(Arc::new)));
                 let out = Arc::new(defs);
-                OVERLAY.with(|o| *o.borrow_mut() = Some((committed, gen, Arc::clone(&out))));
+                TABLE_OVERLAY.with(|o| *o.borrow_mut() = Some((committed, gen, Arc::clone(&out))));
                 return Ok(out);
             }
         }
@@ -57903,13 +57930,45 @@ impl PgHandler {
         }
     }
 
-    /// `defs`' [`SpecialTables`]: the committed version's, kept with it,
-    /// else found by walking them.
+    /// `defs`' [`SpecialTables`]: the committed version's, kept with it; a
+    /// transaction block's overlay's, from the committed version's and the
+    /// block's own definitions; else found by walking them.
     fn special_tables(&self, defs: &TableDefs) -> Arc<SpecialTables> {
-        match self.committed_table_defs_indexed() {
-            Some((committed, _, special)) if Arc::ptr_eq(&committed, defs) => special,
-            _ => Arc::new(SpecialTables::of(defs)),
+        if let Some((committed, _, special)) = self.committed_table_defs_indexed() {
+            if Arc::ptr_eq(&committed, defs) {
+                return special;
+            }
         }
+        if let Some(hit) = OVERLAY_SPECIAL.with(|o| {
+            o.borrow()
+                .as_ref()
+                .and_then(|(d, s)| Arc::ptr_eq(d, defs).then(|| Arc::clone(s)))
+        }) {
+            return hit;
+        }
+        // A block's overlay: the committed version's lists with the
+        // block's own definitions laid over them, as the overlay was laid.
+        let overlay = TABLE_OVERLAY.with(|o| {
+            o.borrow().as_ref().and_then(|(base, gen, out)| {
+                Arc::ptr_eq(out, defs).then(|| (Arc::clone(base), *gen))
+            })
+        });
+        let special = match overlay {
+            Some((base, gen)) if gen == self.pending.tables_gen() => {
+                match self.committed_table_defs_at(true) {
+                    Some((committed, _, special)) if Arc::ptr_eq(&committed, &base) => {
+                        let pending = self.pending.tables_ref();
+                        let own = pending.values().filter(|d| d.is_some()).count();
+                        let tail = &defs[defs.len().saturating_sub(own)..];
+                        Arc::new(special.overlaid(&|n| pending.contains_key(n), tail))
+                    }
+                    _ => Arc::new(SpecialTables::of(defs)),
+                }
+            }
+            _ => Arc::new(SpecialTables::of(defs)),
+        };
+        OVERLAY_SPECIAL.with(|o| *o.borrow_mut() = Some((Arc::clone(defs), Arc::clone(&special))));
+        special
     }
 
     /// A catalog read's definitions, sharing each one whose stored bytes
