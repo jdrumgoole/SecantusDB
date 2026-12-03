@@ -2829,13 +2829,11 @@ impl PgHandler {
             return Some(est);
         }
         if anti {
-            // A join filter beside the hash clause is one more of the
+            // A join filter beside the hash clauses is one more of the
             // anti join's quals (RP-1237), priced where its JOIN_ANTI
-            // selectivity is.
-            if !more.is_empty() || filter.anti_selectivity.is_none() {
-                return None;
-            }
-            let mut est = hash_anti_join_of(priced(&a)?, priced(&b)?, filter)?;
+            // selectivity is; so is each further hash clause.
+            filter.anti_selectivity?;
+            let mut est = hash_anti_join_of(priced(&a)?, priced(&b)?, &more, filter)?;
             est.2 .3 += target_width;
             return Some(est);
         }
@@ -13181,10 +13179,33 @@ fn hash_full_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option
 /// selectivity (`clauselist_selectivity` over every joinqual), and
 /// `final_cost_hashjoin` charges their operators on each outer row that
 /// finds no match.
-fn hash_anti_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option<JoinEstimate> {
+///
+/// `more` holds the ON's further hash clauses (RP-1237), each as its two
+/// sides' key columns (`a`'s, `b`'s), as [`hash_join_of`]'s does:
+/// `compute_semi_anti_join_factors` multiplies their JOIN_ANTI
+/// selectivities (`eqjoinsel_semi` each, clamped by its inner one, as
+/// `eqjoinsel` clamps every clause) and their inner ones
+/// (`clauselist_selectivity`), and `cost_hashjoin` pays every clause per
+/// built and per probed row and buckets on the smallest of their
+/// `estimate_hash_bucket_stats`. Over several clauses a side keyed by a
+/// B-tree (an index probe or a presorted merge input) is not priced.
+fn hash_anti_join_of(
+    a: HashSide,
+    b: HashSide,
+    more: &[(HashSide, HashSide)],
+    filter: JoinFilterCost,
+) -> Option<JoinEstimate> {
     use secantus_pgplan::joincost::{self, InPath, JoinSide, KeyStats};
     let (a, b) = under_clause_collation(a, b)?;
     if !hash_key_types_match(&a, &b) || a.index.is_some() {
+        return None;
+    }
+    if more.len() > MORE_HASH_CLAUSES
+        || more.iter().any(|(x, y)| {
+            x.pg_type != y.pg_type || !hash_key_types_match(x, y) || x.key_indexed || y.key_indexed
+        })
+        || (!more.is_empty() && (a.key_indexed || b.key_indexed))
+    {
         return None;
     }
     // A side keyed by a B-tree is priced where the model sizes that index
@@ -13204,8 +13225,15 @@ fn hash_anti_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option
             mcv: &s.stats.2,
         }
     }
-    let (ka, kb) = (key(&a), key(&b));
-    let side = |s: &HashSide| JoinSide {
+    // `cost_qual_eval` over every hash clause: each side's operators in
+    // each, an expression key's beside a column pair's.
+    let ops_a = a.key_ops + more.iter().map(|(x, _)| x.key_ops).sum::<f64>();
+    let ops_b = b.key_ops + more.iter().map(|(_, y)| y.key_ops).sum::<f64>();
+    let extra = joincost::ExtraKeys {
+        n: more.len(),
+        ..joincost::ExtraKeys::default()
+    };
+    let side = |s: &HashSide, key_ops: f64| JoinSide {
         rows: s.scan.2,
         tuples: s.tuples,
         scan: (s.scan.0, s.scan.1),
@@ -13215,27 +13243,37 @@ fn hash_anti_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option
         unique: false,
         ndistinct: s.stats.0,
         default_ndistinct: s.default_nd,
-        key_ops: s.key_ops,
+        key_ops,
         rel_rows: s.scan.2,
         width: Some(s.scan.3),
-        extra: joincost::ExtraKeys::default(),
+        extra,
         null_frac: 0.0,
         mcv_freq: 0.0,
         markable: true,
     };
-    let (outer, inner) = (side(&a), side(&b));
-    let clause_nselec = joincost::eqjoinsel_inner(&ka, &kb);
-    // An expression key has no MCV list, so `eqjoinsel_semi` takes its
-    // formula without lists whatever the other side has (RP-981).
-    let clause_jselec = joincost::clamp_semi_selec(
-        if a.key_ops > 0.0 || b.key_ops > 0.0 {
-            joincost::eqjoinsel_semi(&ka, &kb, inner.rows)
-        } else {
-            joincost::eqjoinsel_semi_no_mcv(&ka, &kb, inner.rows)?
-        },
-        clause_nselec,
-        inner.rows,
-    );
+    let (outer, inner) = (side(&a, ops_a), side(&b, ops_b));
+    // Each clause's inner and JOIN_ANTI selectivity, multiplied over the
+    // clauses (`clauselist_selectivity`); `eqjoinsel` clamps each
+    // clause's semi selectivity by its own inner one.
+    let mut clause_nselec = 1.0;
+    let mut clause_jselec = 1.0;
+    for (x, y) in std::iter::once((&a, &b)).chain(more.iter().map(|(x, y)| (x, y))) {
+        let (kx, ky) = (key(x), key(y));
+        let n = joincost::eqjoinsel_inner(&kx, &ky);
+        // Over two keys' MCV lists the matched outer values are certain;
+        // an expression key has none, so its formula is the one without
+        // lists whatever the other side has (RP-981).
+        let j = joincost::clamp_semi_selec(
+            joincost::eqjoinsel_semi(&kx, &ky, inner.rows),
+            n,
+            inner.rows,
+        );
+        clause_nselec *= n;
+        clause_jselec *= j;
+    }
+    let inner_keys: Vec<KeyStats<'_>> = std::iter::once(key(&b))
+        .chain(more.iter().map(|(_, y)| key(y)))
+        .collect();
     let nselec = clause_nselec * filter.selectivity;
     let jselec = clause_jselec * filter.anti_selectivity?;
     let match_count = if jselec > 0.0 {
@@ -13244,8 +13282,14 @@ fn hash_anti_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option
         1.0
     };
     let qp = filter.ops * costsize::CPU_OPERATOR_COST;
-    let (startup, total) =
-        joincost::hash_anti_join(&outer, &inner, nselec, (jselec, match_count), qp, &[kb]);
+    let (startup, total) = joincost::hash_anti_join(
+        &outer,
+        &inner,
+        nselec,
+        (jselec, match_count),
+        qp,
+        &inner_keys,
+    );
     // Over an expression key `mergejoinscansel` keeps its defaults, so a
     // merge reads both sorted inputs whole: their totals bound it (RP-981).
     let sort = |s: &HashSide| {
@@ -13293,8 +13337,8 @@ fn hash_anti_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option
             sort(&b)
         };
     // The nested loops (`match_unsorted_outer`, the preserved side outer):
-    // each pair pays the join clause, its `=` and each side's operators.
-    let qual = costsize::CPU_OPERATOR_COST * (1.0 + a.key_ops + b.key_ops) + qp;
+    // each pair pays every join clause, its `=` and each side's operators.
+    let qual = costsize::CPU_OPERATOR_COST * (1.0 + more.len() as f64 + ops_a + ops_b) + qp;
     let plain = joincost::cheapest_nest_loop_anti(a.scan, b.scan, qual, (jselec, match_count));
     let rows = costsize::clamp_row_est(outer.rows * (1.0 - jselec));
     // The join's paths in the order `add_paths_to_joinrel` makes them: the

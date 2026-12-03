@@ -16240,8 +16240,8 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (RP-1237): on two
-    # hash clauses the anti join's selectivity is both clauses'
-    # `eqjoinsel_semi`, and each is paid a built and a probed row.
+    # hash clauses the anti join's selectivity was both clauses'
+    # `eqjoinsel_semi`, and each was paid a built and a probed row.
     "a left join on two hash clauses whose where tests one is null is an anti join": (
         "RP-1237",
         _ANALYSED,
@@ -16252,6 +16252,80 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
             "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
             "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1237): a
+    # clause's `eqjoinsel_semi` over both keys' MCV lists, `b`'s ten
+    # values on each side, is all of the outer rows matched.
+    "an anti join on a key with mcv lists on both sides is priced": (
+        "RP-1237:fixed",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.b = e2.b where e2.b is null",
+        [
+            "Hash Anti Join  (cost=27.50..47.50 rows=1 width=14)",
+            "  Hash Cond: (e.b = e2.b)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1237): three
+    # hash clauses, one of them over expressions (each side's `+` paid a
+    # probe and a build), the anti join's selectivity the product.
+    "an anti join on three hash clauses one over expressions is priced": (
+        "RP-1237:fixed",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a = e2.a and e.b = e2.b"
+        " and e.a + 1 = e2.a + 1 where e2.b is null",
+        [
+            "Hash Anti Join  (cost=32.50..63.44 rows=500 width=14)",
+            "  Hash Cond: ((e.a = e2.a) AND (e.b = e2.b) AND ((e.a + 1) = (e2.a + 1)))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1237): two hash
+    # clauses and a join filter, its JOIN_ANTI selectivity among theirs.
+    "an anti join on two hash clauses and a join filter is priced": (
+        "RP-1237:fixed",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a = e2.a and e.b = e2.b and e.a < e2.a + 5"
+        " where e2.b is null",
+        [
+            "Hash Anti Join  (cost=30.00..61.00 rows=667 width=14)",
+            "  Hash Cond: ((e.a = e2.a) AND (e.b = e2.b))",
+            "  Join Filter: (e.a < (e2.a + 5))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1859, found
+    # while working RP-1237): a side keyed by a B-tree on one of the two
+    # clauses, preserved or nullable, still hashes.
+    "an anti join on two hash clauses to a primary key is priced": (
+        "RP-1859",
+        _ANALYSED,
+        "explain select * from e left join k on e.a = k.a and e.b = k.b where k.b is null",
+        [
+            "Hash Anti Join  (cost=30.00..52.50 rows=1 width=14)",
+            "  Hash Cond: ((e.a = k.a) AND (e.b = k.b))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "an anti join on two hash clauses from a primary key is priced": (
+        "RP-1859",
+        _ANALYSED,
+        "explain select * from k left join e on k.a = e.a and k.b = e.b where e.b is null",
+        [
+            "Hash Anti Join  (cost=30.00..52.50 rows=1 width=14)",
+            "  Hash Cond: ((k.a = e.a) AND (k.b = e.b))",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (RP-1358, found
@@ -24333,6 +24407,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1237",
         "RP-1356",
         "RP-1066",
         "RP-1544",

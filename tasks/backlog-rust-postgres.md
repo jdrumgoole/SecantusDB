@@ -5561,25 +5561,6 @@ a bare expression. The gap tests are in
       Backlog-ID: RP-1856
 
 
-## Found while working RP-1130 (2026-11-28)
-
-- [ ] **A LEFT join on two hash clauses whose WHERE tests one `IS NULL`
-      is an unpriced anti join.** `explain select * from e left join e e2
-      on e.a = e2.a and e.b = e2.b where e2.b is null` is in PostgreSQL
-      15.20 (a private cluster, the gap tests' analysed `e`) `Hash Anti
-      Join (cost=30.00..52.50 rows=1 width=14)` with `Hash Cond: ((e.a =
-      e2.a) AND (e.b = e2.b))`; here the same shape prints zeros. The
-      anti join is recognised (`left_anti_tests`), but `hash_join_estimate`
-      prices an anti join on one hash clause only (`more` must be empty):
-      over two, `compute_semi_anti_join_factors` multiplies the clauses'
-      `eqjoinsel_semi` (both 1 here, so `rows=1`), and `cost_hashjoin` pays
-      both clauses a built and a probed row (`startup 15 + (2 x 0.0025 +
-      0.01) x 1000 = 30`) and the bucket on the smaller of their
-      `estimate_hash_bucket_stats`, as `hash_join_of`'s `more` does for an
-      inner join.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join on two hash clauses whose where tests one is null is an anti join]
-      Backlog-ID: RP-1237
-
 ## Found while working RP-1237 (2026-11-29)
 
 - [ ] **A LEFT join to a filtered subquery or view, tested `IS NULL` on
@@ -5598,6 +5579,22 @@ a bare expression. The gap tests are in
       both, as it does any leaf filter naming the tested column.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a filtered subquery tested is null on that column is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a filtered view tested is null on that column is priced]
       Backlog-ID: RP-1358
+
+- [ ] **A LEFT join on two hash clauses to, or from, a side keyed by a
+      B-tree, whose WHERE tests one `IS NULL`, is an unpriced anti join.**
+      `explain select * from e left join k on e.a = k.a and e.b = k.b
+      where k.b is null` is in PostgreSQL 15.20 (a private cluster, the
+      gap tests' analysed `e` and `k`) `Hash Anti Join (cost=30.00..52.50
+      rows=1 width=14)` over two Seq Scans, `k` hashed; with `k`
+      preserved (`k left join e ... where e.b is null`) the same costs.
+      Here both print zeros: `hash_anti_join_of` prices several hash
+      clauses (RP-1237) only where no key is a B-tree's, since over them
+      `match_unsorted_outer` weighs a loop probing `k_pkey` on its one
+      indexed clause with the other a qual of the probe, and a merge
+      reading `k_pkey` presorted on its first clause, neither modelled
+      for more than one clause.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an anti join on two hash clauses to a primary key is priced], tests/backlog/test_rp_explain_costs.py::test_plan[an anti join on two hash clauses from a primary key is priced]
+      Backlog-ID: RP-1859
 
 ## Found while working RP-1238 (2026-11-29)
 
