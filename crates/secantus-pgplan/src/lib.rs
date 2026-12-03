@@ -56456,9 +56456,10 @@ pub struct ExprQual {
     /// over an expression with no statistics.
     pub pattern: Option<(String, bool, bool, bool)>,
     /// The other operand reads the relation too (`(a - 1) = a`, an
-    /// equivalence class's restriction, RP-1117): `eqsel` finds no
-    /// constant side (`get_restriction_variable`) and answers
-    /// `DEFAULT_EQ_SEL`.
+    /// equivalence class's restriction, RP-1117; `(a)::text || 'x' = b`,
+    /// RP-1390): `eqsel` finds no constant side
+    /// (`get_restriction_variable`) and answers `DEFAULT_EQ_SEL`, `neqsel`
+    /// its complement, `scalarineqsel` `DEFAULT_INEQ_SEL`.
     pub no_constant: bool,
 }
 
@@ -56498,14 +56499,39 @@ fn explain_scan_expr_quals(
         }
     }
     let mut out = Vec::new();
-    for p in parts {
+    for (i, p) in parts.iter().enumerate() {
         match lower_where_nonvolatile(p, &def, &[]) {
             Ok(_) => continue,
-            Err(Error::Unsupported(_)) => out.push(expr_qual(p, &def)?),
+            Err(Error::Unsupported(_)) => {
+                let qual = expr_qual(p, &def)?;
+                if qual.no_constant && qual.op == colstats::Op::Eq && merges_class(&parts, i) {
+                    return None;
+                }
+                out.push(qual);
+            }
             Err(_) => return None,
         }
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// Does the equality `parts[i]`, with no constant side, share an
+/// equivalence class with another conjunct (RP-1390)? It does when a
+/// member is also a member of another equality, or both are one
+/// expression: `process_equivalence` merges the classes, and
+/// `generate_base_implied_equalities` derives clauses of its own (`b =
+/// 'v1'` and `(a)::text || 'x' = b` filter by `((a)::text || 'x'::text) =
+/// 'v1'::text`), which is not modelled.
+fn merges_class(parts: &[&pg_query::protobuf::Node], i: usize) -> bool {
+    let Some([l, r]) = ruleutils::equality_members(parts[i]) else {
+        return true;
+    };
+    l == r
+        || parts.iter().enumerate().any(|(j, p)| {
+            j != i
+                && ruleutils::equality_members(p)
+                    .is_some_and(|m| m.iter().any(|x| *x == l || *x == r))
+        })
 }
 
 /// A join's WHERE conjuncts that each read one plain table's columns
@@ -56737,6 +56763,62 @@ fn inexact_arithmetic(op: &str, l: Option<&ExprSide>, r: &ExprSide) -> Option<Op
     })())
 }
 
+/// `anynonarray || text` or `text || anynonarray` (RP-1390): `Some` once
+/// exactly one operand is a string, holding the side, or `None` where it
+/// is not modelled. `anytextcat` / `textanycat` are SQL functions, `select
+/// $1::text || $2`, which `eval_const_expressions` inlines: `textcat` over
+/// the other operand cast to text explicitly (`(a)::text || 'x'`), its
+/// function's cost or its I/O functions' ([`pg_casts::explicit_cast_cost`])
+/// over the operand's own operators. An operand reading no column would be
+/// folded with the rest, which is not modelled.
+fn anynonarray_concat(l: &ExprSide, r: &ExprSide) -> Option<Option<ExprSide>> {
+    let string = |s: &ExprSide| s.family() == Some(false);
+    if string(l) == string(r) {
+        return None;
+    }
+    // An untyped literal beside a type with a `||` of its own takes that
+    // type (`bytea || 'x'` is `byteacat`), which is not modelled.
+    if [(l, r), (r, l)]
+        .iter()
+        .any(|(x, y)| x.ty == "unknown" && funcsig::has_own_concat(&y.ty))
+    {
+        return Some(None);
+    }
+    let as_text = |s: &ExprSide| -> Option<ExprSide> {
+        if string(s) {
+            return Some(s.clone());
+        }
+        if s.fields.is_empty() {
+            return None;
+        }
+        let cast = pg_casts::explicit_cast_cost(
+            pgtypes::oid_of_name(&s.ty)?,
+            pgtypes::oid_of_name("text")?,
+        )?;
+        Some(ExprSide {
+            text: format!("({})::text", s.text),
+            operators: s.operators + u32::try_from(cast).ok()?,
+            ty: "text".to_string(),
+            fields: s.fields.clone(),
+        })
+    };
+    Some((|| {
+        let (l, r) = (as_text(l)?, as_text(r)?);
+        let mut fields = l.fields.clone();
+        for f in &r.fields {
+            if !fields.contains(f) {
+                fields.push(f.clone());
+            }
+        }
+        Some(ExprSide {
+            text: format!("({} || {})", l.text, r.text),
+            operators: l.operators + r.operators + 1,
+            ty: "text".to_string(),
+            fields,
+        })
+    })())
+}
+
 fn expr_side(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprSide> {
     use pg_query::protobuf::a_const::Val;
     Some(match n.node.as_ref()? {
@@ -56788,6 +56870,8 @@ fn expr_side(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprSide> {
                 if let Some(side) = inexact_arithmetic(op, l.as_ref(), &r) {
                     return side;
                 }
+            } else if let Some(side) = anynonarray_concat(l.as_ref()?, &r) {
+                return side;
             }
             if r.family() != Some(integer)
                 || l.as_ref().is_some_and(|l| l.family() != Some(integer))
@@ -57034,6 +57118,30 @@ fn expr_qual(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprQual> {
     } else {
         (l, r)
     };
+    // Both sides read the relation, one of them an expression (`(a)::text
+    // || 'x'::text = b`): `get_restriction_variable` finds no
+    // pseudo-constant side, so `eqsel` answers `DEFAULT_EQ_SEL`, `neqsel`
+    // its complement and `scalarineqsel` `DEFAULT_INEQ_SEL` (RP-1390).
+    // Two bare columns are left to the lowered filter.
+    if !l.fields.is_empty() && !r.fields.is_empty() {
+        if l.operators + r.operators == 0 {
+            return None;
+        }
+        let mut fields = l.fields;
+        for f in r.fields {
+            if !fields.contains(&f) {
+                fields.push(f);
+            }
+        }
+        return Some(ExprQual {
+            expr: String::new(),
+            op,
+            operators: l.operators + r.operators + 1,
+            fields,
+            pattern: None,
+            no_constant: true,
+        });
+    }
     // The expression on the left; the other side a constant.
     let (expr, op) = match (l.fields.is_empty(), r.fields.is_empty()) {
         (false, true) => (l, op),

@@ -3928,6 +3928,9 @@ fn operand_coercions(
                 matches!(x.node.as_ref(), Some(N::AConst(c))
                     if c.isnull || matches!(c.val, Some(Val::Sval(_))))
             };
+            if operator_name(e).ok()? == "||" {
+                return concat_coercions(l, r, &untyped, scope, params).map(|c| below + c);
+            }
             let (lt, rt) = match (untyped(l), untyped(r)) {
                 (true, _) => {
                     let t = operand_type(r, scope, params)?;
@@ -3958,6 +3961,64 @@ fn operand_coercions(
         }
         _ => None,
     }
+}
+
+/// [`operand_coercions`]' charge for `l || r` over scalars: `textcat` with
+/// a string operand coerced to text (`text(bpchar)` is a function,
+/// `varchar` a relabel), or `anytextcat` / `textanycat`, SQL functions
+/// (`select $1::text || $2`) that `eval_const_expressions` inlines, so the
+/// non-string operand is cast to text explicitly: `e.a || 'x'` is
+/// `(e.a)::text || 'x'::text`, an int4out and a textin a row (RP-1390).
+/// An untyped literal is text. `None` for arrays, or two operands neither
+/// of which is a string.
+fn concat_coercions(
+    l: &pg_query::protobuf::Node,
+    r: &pg_query::protobuf::Node,
+    untyped: &dyn Fn(&pg_query::protobuf::Node) -> bool,
+    scope: &Scope,
+    params: &[Bson],
+) -> Option<usize> {
+    const TEXT: i64 = 25;
+    let typed = |x: &pg_query::protobuf::Node| -> Option<Option<(i64, char)>> {
+        if untyped(x) {
+            return Some(None);
+        }
+        let t = operand_type(x, scope, params)?;
+        Some(Some((t, crate::funcsig::category_of_oid(t)?)))
+    };
+    let (lt, rt) = (typed(l)?, typed(r)?);
+    let stringy = |t: &Option<(i64, char)>| t.is_none_or(|(_, c)| c == 'S');
+    if !stringy(&lt) && !stringy(&rt) {
+        return None;
+    }
+    // An untyped literal beside a type with a `||` of its own takes that
+    // type (`bytea || 'x'` is `byteacat`), which is not priced here.
+    let own = |t: &Option<(i64, char)>| {
+        t.is_some_and(|(t, _)| {
+            crate::pgtypes::name_of_oid(t).is_some_and(crate::funcsig::has_own_concat)
+        })
+    };
+    if (lt.is_none() && own(&rt)) || (rt.is_none() && own(&lt)) {
+        return None;
+    }
+    let mut total = 0;
+    for (x, t) in [(l, lt), (r, rt)] {
+        let Some((t, category)) = t else {
+            continue;
+        };
+        if category == 'A' {
+            return None;
+        }
+        if !reads_column(x) {
+            continue;
+        }
+        total += if category == 'S' {
+            crate::pg_casts::coercion_cost(t, TEXT)?
+        } else {
+            crate::pg_casts::explicit_cast_cost(t, TEXT)?
+        };
+    }
+    Some(total)
 }
 
 /// A cast of a bare joined key: its column's type and the cast's target
@@ -4630,11 +4691,16 @@ fn bare_key(n: &pg_query::protobuf::Node) -> Option<String> {
 }
 
 /// What a join key's expression costs `cost_qual_eval`, in
-/// `cpu_operator_cost` units: its operators and its casts
-/// ([`cast_cost`]). `None` where a cast is not priced.
+/// `cpu_operator_cost` units: its operators, its casts ([`cast_cost`])
+/// and the coercions its operators add ([`operand_coercions`]; one not
+/// resolved is not charged, as in a join filter). `None` where a cast is
+/// not priced.
 fn key_expr_ops(n: &pg_query::protobuf::Node, scope: &Scope, params: &[Bson]) -> Option<u32> {
     let casts = u32::try_from(cast_cost(n, scope, params)?).ok()?;
-    Some(expr_ops(n) + casts)
+    // The coercions its own operators add (`e.a + 1.5` is `(e.a)::numeric
+    // + 1.5`, `e.a || 'x'` the inlined `(e.a)::text || 'x'::text`).
+    let coerced = u32::try_from(operand_coercions(n, scope, params).unwrap_or(0)).ok()?;
+    Some(expr_ops(n) + casts + coerced)
 }
 
 /// The operators an expression evaluates, each a `cpu_operator_cost`: none

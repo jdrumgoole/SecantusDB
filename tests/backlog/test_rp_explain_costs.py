@@ -17499,8 +17499,8 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
-    # RP-1241): `int4 || unknown` is `textanycat`'s `anynonarray || text`,
-    # inlined to `(a)::text || 'x'::text`.
+    # RP-1241): `int4 || unknown` is `anytextcat`'s `anynonarray || text`,
+    # inlined to `(a)::text || 'x'::text` (fixed, RP-1390).
     "a join on an integer concatenated with a literal prints its condition": (
         "RP-1390",
         _ANALYSED,
@@ -17523,6 +17523,150 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         [
             "Seq Scan on e  (cost=0.00..25.00 rows=5 width=7)",
             "  Filter: (((a)::text || 'x'::text) = b)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1390): a
+    # comparison of two expressions of one row is `eqsel`'s
+    # `DEFAULT_EQ_SEL`, `neqsel`'s complement or `DEFAULT_INEQ_SEL`, and
+    # an equality of them a class of its own, put back after the other
+    # quals before `order_qual_clauses` sorts them by cost.
+    "a filter comparing a concatenated integer with a column is an inequality": (
+        "RP-1390",
+        _ANALYSED,
+        "explain select * from e where a || 'x' < b",
+        [
+            "Seq Scan on e  (cost=0.00..25.00 rows=333 width=7)",
+            "  Filter: (((a)::text || 'x'::text) < b)",
+        ],
+    ),
+    "a filter on a column not equal to a concatenated integer": (
+        "RP-1390",
+        _ANALYSED,
+        "explain select * from e where b <> 'x' || a",
+        [
+            "Seq Scan on e  (cost=0.00..25.00 rows=995 width=7)",
+            "  Filter: (b <> ('x'::text || (a)::text))",
+        ],
+    ),
+    "a filter on a call equal to its column is priced": (
+        "RP-1390",
+        _ANALYSED,
+        "explain select * from e where upper(b) = b",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=5 width=7)",
+            "  Filter: (upper(b) = b)",
+        ],
+    ),
+    "an equality of two expressions of a row is filtered after a cheaper qual": (
+        "RP-1390",
+        _ANALYSED,
+        "explain select * from e where a || 'x' = b and a + 1 = a and a < 10",
+        [
+            "Seq Scan on e  (cost=0.00..32.50 rows=1 width=7)",
+            "  Filter: ((a < 10) AND ((a + 1) = a) AND (((a)::text || 'x'::text) = b))",
+        ],
+    ),
+    "a join filter concatenating an integer is charged its cast": (
+        "RP-1390",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.b = e2.b and e.a || 'x' < e2.b",
+        [
+            "Hash Join  (cost=27.50..2170.00 rows=33333 width=14)",
+            "  Hash Cond: (e.b = e2.b)",
+            "  Join Filter: (((e.a)::text || 'x'::text) < e2.b)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1390): each key's `numeric(int4)` is charged with its `+`.
+    "a merge join on two numeric expressions is charged their coercions": (
+        "RP-1936",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a + 1.5 = e2.a + 0.5",
+        [
+            "Merge Join  (cost=129.66..269.66 rows=5000 width=14)",
+            "  Merge Cond: ((((e.a)::numeric + 1.5)) = (((e2.a)::numeric + 0.5)))",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: (((e.a)::numeric + 1.5))",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: (((e2.a)::numeric + 0.5))",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1390): `set_pathtarget_cost_width` charges an entry's coercions
+    # and casts.
+    "a select list concatenating an integer is charged its cast": (
+        "RP-1933",
+        _ANALYSED,
+        "explain select a || 'x' from e",
+        ["Seq Scan on e  (cost=0.00..22.50 rows=1000 width=32)"],
+    ),
+    "a select list adding a numeric to an integer is charged its coercion": (
+        "RP-1933",
+        _ANALYSED,
+        "explain select a + 1.5 from e",
+        ["Seq Scan on e  (cost=0.00..20.00 rows=1000 width=32)"],
+    ),
+    "a select list concatenating a cast integer is priced": (
+        "RP-1933",
+        _ANALYSED,
+        "explain select a::text || 'x' from e",
+        ["Seq Scan on e  (cost=0.00..22.50 rows=1000 width=32)"],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1390): `process_equivalence` merges classes sharing a member.
+    "an expression equal to a column fixed by a constant is merged into its class": (
+        "RP-1934",
+        _ANALYSED,
+        "explain select * from e where a || 'x' = b and b = 'v1'",
+        [
+            "Seq Scan on e  (cost=0.00..27.50 rows=1 width=7)",
+            "  Filter: ((b = 'v1'::text) AND (((a)::text || 'x'::text) = 'v1'::text))",
+        ],
+    ),
+    "two expression equalities sharing a column are one class": (
+        "RP-1934",
+        _ANALYSED,
+        "explain select * from e where a || 'x' = b and upper(b) = b",
+        [
+            "Seq Scan on e  (cost=0.00..30.00 rows=1 width=7)",
+            "  Filter: ((b = upper(b)) AND (((a)::text || 'x'::text) = b))",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1390): the `=` coerces the integer key to numeric.
+    "a join on an integer key equal to a numeric cast is a merge join": (
+        "RP-1935",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a = e2.a::numeric",
+        [
+            "Merge Join  (cost=129.66..239.66 rows=5000 width=14)",
+            "  Merge Cond: (((e.a)::numeric) = ((e2.a)::numeric))",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: ((e.a)::numeric)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: ((e2.a)::numeric)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join on an integer key equal to a numeric expression is a merge join": (
+        "RP-1935",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a + 1.5 = e2.a",
+        [
+            "Merge Join  (cost=129.66..254.66 rows=5000 width=14)",
+            "  Merge Cond: ((((e.a)::numeric + 1.5)) = ((e2.a)::numeric))",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: (((e.a)::numeric + 1.5))",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: ((e2.a)::numeric)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
@@ -24959,6 +25103,8 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1390",
+        "RP-1936",
         "RP-1391",
         "RP-1389",
         "RP-1388",

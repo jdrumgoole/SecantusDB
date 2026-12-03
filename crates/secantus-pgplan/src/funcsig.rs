@@ -464,6 +464,16 @@ pub(crate) fn operator_inputs(op: &str, l: &str, r: &str) -> Option<(String, Str
     }
 }
 
+/// Has built-in type `t` (as the planner spells it) a `||` of its own,
+/// `t || t` (`bytea`, `varbit`, `tsvector`, `tsquery`, `jsonb`)? An untyped
+/// literal beside it is of its type (`binary_oper_exact`), so `t ||
+/// 'x'` is that operator, not `anytextcat` (RP-1390).
+pub(crate) fn has_own_concat(t: &str) -> bool {
+    binary_operators()
+        .get("||")
+        .is_some_and(|all| all.iter().any(|(l, r)| l == t && r == t))
+}
+
 /// `pg_type.typcategory` and `typispreferred` of a built-in type, by oid.
 pub fn category_preferred_of_oid(oid: i64) -> Option<(char, bool)> {
     let name = crate::pgtypes::type_name_of_oid(oid)?;
@@ -1293,6 +1303,18 @@ mod tests {
     /// too (`int48ne`); otherwise the operand that no operator takes is
     /// coerced (`int4 <> numeric` is `numeric <> numeric`, `int4 <>
     /// float8` the preferred `float8ne`).
+    /// The types whose `||` takes an untyped literal as their own
+    /// (`binary_oper_exact`) rather than as `anytextcat`'s text (RP-1390).
+    #[test]
+    fn own_concatenations() {
+        for t in ["bytea", "varbit", "tsvector", "tsquery", "jsonb", "text"] {
+            assert!(has_own_concat(t), "{t}");
+        }
+        for t in ["int4", "date", "bool", "numeric"] {
+            assert!(!has_own_concat(t), "{t}");
+        }
+    }
+
     #[test]
     fn operator_inputs_follow_oper_select_candidate() {
         let pair = |l: &str, r: &str| Some((l.to_string(), r.to_string()));
