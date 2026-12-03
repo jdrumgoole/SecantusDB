@@ -14780,6 +14780,27 @@ impl PgHandler {
         (name, Self::composite_doc_oid(d), Self::composite_fields(d))
     }
 
+    /// The oid of the composite or row type whose resolution name is
+    /// `key`, as [`Self::composites`] lists it, found by a binary search of
+    /// the `_id`-sorted catalog (each is stored under its name), as
+    /// `TypeCreate` finds a name through `pg_type`'s name index. Listing
+    /// every row type to find the new table's own grew each `CREATE TABLE`
+    /// with the schema (RP-1765). A document stored under another `_id`
+    /// is found by a scan that copies nothing.
+    fn composite_oid_named(&self, key: &str) -> Option<i64> {
+        let docs = self.type_catalog_docs(Self::COMPOSITE_COLLECTION).ok()?;
+        let named = |d: &Document| d.get_str("composite").is_ok_and(|n| n == key);
+        if let Ok(i) = docs.binary_search_by(|d| d.get_str("_id").unwrap_or_default().cmp(key)) {
+            if named(&docs[i]) {
+                return Some(Self::composite_doc_oid(&docs[i]));
+            }
+        }
+        docs.iter()
+            .filter(|d| named(d))
+            .map(|d| Self::composite_doc_oid(d))
+            .min()
+    }
+
     /// A composite catalog document's type oid, as [`Self::composites`]
     /// reads it.
     fn composite_doc_oid(d: &Document) -> i64 {
