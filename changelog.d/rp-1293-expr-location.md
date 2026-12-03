@@ -15,3 +15,9 @@ leftmost token.
   leading operand's; a `COLLATE` and an indirection (`(r).f`, `a[1]`) at
   their argument.
 - Fixes RP-1293 (`tests/backlog/test_rp_found_rp1126.py::test_an_unlisted_order_by_expression_is_refused_at_its_start`).
+- Files RP-1839 (an INSERT or UPDATE of a boolean expression into an
+  `int` column is accepted and written as 0 / 1), RP-1840 (LIMIT / OFFSET
+  argument checks), RP-1841 (`select_common_type` for VALUES and ARRAY),
+  RP-1842 (a CASE/WHEN condition that is not boolean) and RP-1843
+  (`integer = text` is not an undefined operator), each with a gap test in
+  `tests/backlog/test_rp_found_rp1293.py`.
