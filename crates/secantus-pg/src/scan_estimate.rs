@@ -165,12 +165,58 @@ pub(crate) struct ScanIndex {
     /// A BitmapOr's arms (RP-378): each one Bitmap Index Scan, its index
     /// and estimate. Empty for any other scan.
     pub or_arms: Vec<(String, Estimate)>,
+    /// A partial index's predicate, its conjuncts as `pg_get_expr` prints
+    /// them: the WHERE's clauses it implies are neither its index quals
+    /// nor checked on the rows it returns (`check_index_predicates`'
+    /// `indrestrictinfo`, RP-1412). Empty for a full index.
+    pub predicate: Vec<String>,
 }
 
 /// [`PgHandler::upper_scan`]'s answer: the scan's estimate, its index
 /// path (none for the Seq Scan) and the presorted index scans, each its
 /// `(startup, total)` and its path.
 pub(crate) type UpperScan = (Estimate, Option<ScanIndex>, Vec<((f64, f64), ScanIndex)>);
+
+/// A partial B-tree whose predicate a scan's WHERE implies
+/// ([`PgHandler::implied_partials`]).
+pub(crate) struct ImpliedPartial {
+    name: String,
+    /// Sized from its own pages and tuples, `predicate` the selectivity of
+    /// its whole predicate.
+    index: costsize::Index,
+    /// The stored fields whose WHERE clauses are its predicate's own,
+    /// which its scan neither seeks nor checks.
+    fields: Vec<String>,
+    /// Its predicate's conjuncts, as `pg_get_expr` prints them.
+    predicate: Vec<String>,
+}
+
+/// A storage filter's `IS NOT NULL` of its field.
+fn is_not_null(v: &Bson) -> bool {
+    matches!(v, Bson::Document(d) if d.len() == 1 && matches!(d.get("$ne"), Some(Bson::Null)))
+}
+
+/// A storage filter's condition that no NULL satisfies: a comparison with
+/// a value, which a strict operator makes (not a null test).
+fn strict(v: &Bson) -> bool {
+    match v {
+        Bson::Null => false,
+        Bson::Document(d) => {
+            !d.is_empty()
+                && d.iter().all(|(k, v)| {
+                    matches!(k.as_str(), "$eq" | "$lt" | "$lte" | "$gt" | "$gte" | "$ne")
+                        && !matches!(v, Bson::Null | Bson::Document(_))
+                })
+        }
+        _ => true,
+    }
+}
+
+/// [`crate::serializable::flat_conditions`] of a partial index's
+/// predicate.
+fn flat_conditions_of(pred: &Document) -> Option<Vec<(String, Bson)>> {
+    crate::serializable::flat_conditions(pred)
+}
 
 /// What a node over a user table's scan asks of it (RP-382).
 #[derive(Debug, Default)]
@@ -206,6 +252,7 @@ impl ScanIndex {
             only: false,
             bitmap: None,
             or_arms: Vec::new(),
+            predicate: Vec::new(),
         }
     }
 
@@ -6193,6 +6240,19 @@ impl PgHandler {
         read: &[String],
         above: &[String],
     ) -> Option<HashSide> {
+        // A partial index whose predicate reads the join key may be one the
+        // join clause, strict, implies (`check_index_predicates` takes the
+        // join clauses movable to the relation too): not modelled (RP-1412).
+        let key_predicate = self.btree_shapes(table).iter().any(|s| {
+            s.is_partial()
+                && s.plain_predicate().is_none_or(|p| {
+                    let mut read = Vec::new();
+                    crate::filter_fields(p, &mut read).is_none() || read.iter().any(|f| f == field)
+                })
+        });
+        if key_predicate {
+            return None;
+        }
         let indexes = self.planner_index_relations();
         let indexed = indexes.iter().any(|ix| ix.table.name == table);
         // A filtered side over a table with an index is read through the
@@ -6209,8 +6269,9 @@ impl PgHandler {
         // (`generate_bitmap_or_paths`, RP-1242), or where it implies a
         // partial index's predicate (`predicate_implied_by`), which is not
         // modelled.
-        let partial =
-            indexed && costsize::conjuncts(filter).is_none() && self.has_partial_index(table)?;
+        let partial = indexed
+            && costsize::conjuncts(filter).is_none()
+            && self.partial_may_serve(table, filter)?;
         if partial && top_conjuncts(filter)?.iter().any(|c| c.contains_key("$or")) {
             return None;
         }
@@ -6266,17 +6327,29 @@ impl PgHandler {
                 Some(f) => f,
                 None => match self.user_scan_path_reading(table, filter, read, &[])? {
                     (scan, None) => (scan, None),
-                    (scan, Some(ix)) if ix.only && ix.bitmap.is_none() && ix.or_arms.is_empty() => {
+                    (scan, Some(ix))
+                        if (ix.only || !ix.predicate.is_empty())
+                            && ix.bitmap.is_none()
+                            && ix.or_arms.is_empty() =>
+                    {
                         (scan, Some(ix))
                     }
                     _ => return None,
                 },
             }
         } else {
-            let (scan, None) = self.scan_estimate(table, filter, read)? else {
-                return None;
-            };
-            (scan, None)
+            // A partial index the side's WHERE implies, read whole for its
+            // predicate (RP-1412), is the one index path a WHERE no index
+            // key reads opens.
+            match self.scan_estimate(table, filter, read)? {
+                (scan, None) => (scan, None),
+                (scan, Some(ix))
+                    if !ix.predicate.is_empty() && ix.bitmap.is_none() && ix.or_arms.is_empty() =>
+                {
+                    (scan, Some(ix))
+                }
+                _ => return None,
+            }
         };
         self.hash_side_over((scan, index), table, filter, exprs, field, above)
     }
@@ -6362,10 +6435,22 @@ impl PgHandler {
                         .is_some_and(|c| fixed.contains(&c.field()))
                 })
         });
+        // A partial index the side's WHERE does not imply is no path of it
+        // (RP-1412).
+        let unserving: Vec<String> = if self.partial_may_serve(table, filter) == Some(false) {
+            self.btree_shapes(table)
+                .iter()
+                .filter(|s| s.is_partial())
+                .map(|s| s.name.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
         let leading: Vec<_> = indexes
             .iter()
             .filter(|ix| {
-                ix.table.name == table
+                !unserving.contains(&ix.name)
+                    && ix.table.name == table
                     && ix
                         .keys
                         .first()
@@ -6489,6 +6574,201 @@ impl PgHandler {
             indexes
                 .iter()
                 .any(|ix| secantus_storage::index_ready(ix) && crate::has_sql_predicate(ix)),
+        )
+    }
+
+    /// `check_index_predicates` over user table `table`'s partial B-trees
+    /// for a scan restricted by `filter`: each one whose predicate the
+    /// WHERE implies (`predOK`), sized as `plancat` sizes it, and skipping
+    /// each one it does not, which PostgreSQL builds no path through
+    /// (RP-1412). Implied is proven as `predicate_implied_by` proves it
+    /// where each of the predicate's conjuncts is one of the WHERE's; not
+    /// implied where no clause names a column the predicate reads, or an
+    /// equality refutes one of its equalities. An `IS NOT NULL` is implied
+    /// by a strict clause on its column too. `None` where neither is
+    /// shown (a proof through an operator, `a > 5` implying `a > 0`, or a
+    /// predicate the storage filter does not express), and where a further
+    /// clause reads the column of a conjunct the WHERE holds (one the
+    /// predicate may imply, `b <> 'v2'` beside `b = 'v1'`, RP-1949).
+    fn implied_partials(
+        &self,
+        table: &str,
+        filter: &Document,
+        pt: &crate::PlannerTable,
+    ) -> Option<Vec<ImpliedPartial>> {
+        let shapes: Vec<_> = self
+            .btree_shapes(table)
+            .into_iter()
+            .filter(|s| s.is_partial())
+            .collect();
+        if shapes.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut named = Vec::new();
+        crate::filter_fields(filter, &mut named)?;
+        // An `OR` is proved from its arms, not as `flat_conditions` folds
+        // one into a range of its field.
+        let conds = if top_conjuncts(filter)?.iter().any(|c| c.contains_key("$or")) {
+            None
+        } else {
+            crate::serializable::flat_conditions(filter)
+        };
+        // A plain value an equality compares with.
+        let eq_value = |v: &Bson| -> Option<Bson> {
+            match v {
+                Bson::Document(d) if d.len() == 1 => match d.get("$eq")? {
+                    Bson::Document(_) => None,
+                    e => Some(e.clone()),
+                },
+                Bson::Document(_) | Bson::RegularExpression(_) => None,
+                v => Some(v.clone()),
+            }
+        };
+        let mut out = Vec::new();
+        let mut defs: Option<Vec<(i64, String)>> = None;
+        for shape in shapes {
+            let pred = flat_conditions_of(shape.plain_predicate()?)?;
+            let pred_fields: Vec<String> = pred.iter().map(|(f, _)| f.clone()).collect();
+            if pred.is_empty() || !named.iter().any(|f| pred_fields.contains(f)) {
+                continue;
+            }
+            // An `OR` the predicate's equality is not implied by: one of
+            // its arms an equality of the column with another value, and no
+            // other conjunct reading the column (`predicate_implied_by`
+            // proves an `OR` only from each of its arms).
+            let Some(conds) = conds.as_ref() else {
+                let tops = top_conjuncts(filter)?;
+                let refuted = pred.iter().any(|(f, pv)| {
+                    let Some(pv) = eq_value(pv) else {
+                        return false;
+                    };
+                    let arm_refutes = |arm: &Bson| {
+                        arm.as_document().is_some_and(|a| {
+                            a.len() == 1
+                                && a.get(f).and_then(eq_value).is_some_and(|v| {
+                                    std::mem::discriminant(&v) == std::mem::discriminant(&pv)
+                                        && v != pv
+                                })
+                        })
+                    };
+                    let reads = |c: &Document| {
+                        let mut read = Vec::new();
+                        crate::filter_fields(c, &mut read).is_none() || read.contains(f)
+                    };
+                    let or_refutes = |c: &Document| {
+                        c.len() == 1
+                            && c.get_array("$or")
+                                .is_ok_and(|arms| arms.iter().any(arm_refutes))
+                    };
+                    tops.iter().any(or_refutes) && tops.iter().all(|c| or_refutes(c) || !reads(c))
+                });
+                if refuted {
+                    continue;
+                }
+                return None;
+            };
+            // A conjunct the WHERE holds, or an `IS NOT NULL` a strict
+            // clause on its column proves (`predicate_implied_by`'s
+            // strictness proof): the clause stays a qual.
+            let proved = |p: &(String, Bson)| {
+                conds.contains(p)
+                    || (is_not_null(&p.1) && conds.iter().any(|(f, v)| *f == p.0 && strict(v)))
+            };
+            if !pred.iter().all(proved) {
+                let refuted = pred.iter().any(|(f, pv)| {
+                    let Some(pv) = eq_value(pv) else {
+                        return false;
+                    };
+                    conds.iter().any(|(cf, cv)| {
+                        cf == f
+                            && eq_value(cv).is_some_and(|cv| {
+                                std::mem::discriminant(&cv) == std::mem::discriminant(&pv)
+                                    && cv != pv
+                            })
+                    })
+                });
+                if refuted {
+                    continue;
+                }
+                return None;
+            }
+            // The columns whose clauses are the predicate's own.
+            let exact: Vec<String> = pred
+                .iter()
+                .filter(|p| conds.contains(p))
+                .map(|p| p.0.clone())
+                .collect();
+            if conds
+                .iter()
+                .any(|c| exact.contains(&c.0) && !pred.contains(c))
+            {
+                return None;
+            }
+            let (pages, height, tuples) = self.partial_index_size(table, pt, &shape)?;
+            // `add_predicate_to_index_quals`: the predicate's conjuncts no
+            // index qual implies -- all but an `IS NOT NULL` of a key
+            // column a strict clause bounds -- are its selectivity.
+            let keys = shape.key_fields();
+            let selective: Vec<Bson> = pred
+                .iter()
+                .filter(|p| conds.contains(p) || !keys.contains(&p.0))
+                .map(|(f, v)| {
+                    let mut d = Document::new();
+                    d.insert(f.clone(), v.clone());
+                    Bson::Document(d)
+                })
+                .collect();
+            let selectivity = if selective.is_empty() {
+                1.0
+            } else {
+                self.restriction_selectivity(table, &bson::doc! { "$and": selective })?
+            };
+            let def = defs
+                .get_or_insert_with(|| self.index_defs())
+                .iter()
+                .find(|(oid, _)| *oid == shape.oid)?
+                .1
+                .clone();
+            let (_, text) = def.split_once(" WHERE ")?;
+            let columns = shape.key_fields().to_vec();
+            out.push(ImpliedPartial {
+                name: shape.name.clone(),
+                index: costsize::Index {
+                    field: columns.first()?.clone(),
+                    unique: shape.is_unique() && columns.len() == 1,
+                    pages,
+                    height,
+                    columns,
+                    correlation: Some(0.0),
+                    visible: 0.0,
+                    tuples: Some(tuples),
+                    predicate: Some(selectivity),
+                    hash: false,
+                    later: Vec::new(),
+                },
+                fields: exact,
+                predicate: crate::explain::split_conjuncts(text),
+            });
+        }
+        Some(out)
+    }
+
+    /// Whether a partial index of user table `table` may be a path of its
+    /// scan through `filter`: one the WHERE implies, or one it may
+    /// ([`Self::implied_partials`] cannot tell). `None` where the table
+    /// cannot be read.
+    fn partial_may_serve(&self, table: &str, filter: &Document) -> Option<bool> {
+        if !self.has_partial_index(table)? {
+            return Some(false);
+        }
+        let count = self
+            .storage
+            .count_matching(self.db(), table, &Document::new(), None)
+            .ok()?;
+        let pt = self.planner_table(table, count)?;
+        Some(
+            self.implied_partials(table, filter, &pt)
+                .is_none_or(|p| !p.is_empty()),
         )
     }
 
@@ -6980,6 +7260,11 @@ impl PgHandler {
         };
         let pt = self.planner_table_lazy(table, &count)?;
         let stats = pt.analyzed.as_ref()?;
+        // A partial index the WHERE implies is a path not weighed here
+        // (RP-1412).
+        if !self.implied_partials(table, filter, &pt)?.is_empty() {
+            return None;
+        }
         let mut indexes = self.cost_indexes(table, &pt.def, count()? as u64);
         let w = self.analyzed_where(
             table, &pt.def, &pt.unique, stats, pt.tuples, filter, &indexes,
@@ -7311,6 +7596,7 @@ impl PgHandler {
                                 only,
                                 bitmap: None,
                                 or_arms: Vec::new(),
+                                predicate: Vec::new(),
                             };
                             presorted.push((ordered, path));
                         }
@@ -7388,6 +7674,137 @@ impl PgHandler {
             tuples: pt.tuples,
         };
         let colsel = |f: &str| costsize::ColSel::Given(index_sel(f).unwrap_or(1.0));
+        // Each partial B-tree the WHERE implies (RP-1412): a path with no
+        // index qual at all where its key is not bounded, reading the
+        // predicate's share of the rows; the clauses the predicate implies
+        // are not its quals (`indrestrictinfo`). Its plain index path and
+        // its bitmap path, and its scan in an ORDER BY's order where its
+        // keys are that order. One beside the other indexes' bitmap paths
+        // (`choose_bitmap_and`), or beside an InitPlan's comparison, is not
+        // modelled.
+        let partials = self.implied_partials(table, filter, &pt)?;
+        #[allow(clippy::type_complexity)]
+        let mut partial_paths: Vec<(
+            ScanIndex,
+            Option<(f64, f64)>,
+            Option<(costsize::BitmapPath, Estimate)>,
+        )> = Vec::new();
+        let mut partial_ordered: Vec<((f64, f64), ScanIndex)> = Vec::new();
+        if !partials.is_empty() && !inits.is_empty() {
+            return None;
+        }
+        for p in &partials {
+            let quals_p: Vec<(String, costsize::Qual)> = quals
+                .iter()
+                .filter(|(f, _)| !p.fields.contains(f))
+                .cloned()
+                .collect();
+            let mut ix = p.index.clone();
+            ix.later = ix.columns[1..]
+                .iter()
+                .filter(|f| named.contains(f) && !p.fields.contains(f))
+                .map(|f| (f.clone(), index_sel(f).unwrap_or(1.0)))
+                .collect();
+            let only = !self.setting_is("enable_indexonlyscan", "off")
+                && fields
+                    .iter()
+                    .chain(reads)
+                    .chain(coerced.iter())
+                    .chain(removed.iter())
+                    .chain(exprs.iter().flat_map(|q| &q.fields))
+                    .chain(named.iter().filter(|f| !p.fields.contains(f)))
+                    .all(|f| ix.columns.contains(f));
+            if only {
+                ix.visible = pt.allvisfrac;
+            }
+            let lead = ix.field.clone();
+            ix.correlation =
+                correlation_of(&lead)?.map(|c| if ix.columns.len() > 1 { c * 0.75 } else { c });
+            let cs = if p.fields.contains(&lead) {
+                costsize::ColSel::Given(1.0)
+            } else {
+                colsel(&lead)
+            };
+            let paths =
+                costsize::scan_paths(&rel, std::slice::from_ref(&ix), &quals_p, &|_| cs, rows);
+            let of = |kind: fn(&costsize::ScanKind) -> bool| {
+                paths.iter().find(|(k, _)| kind(k)).map(|(_, c)| *c)
+            };
+            let index = of(|k| matches!(k, costsize::ScanKind::Index(_)));
+            if index.is_none() && ix.correlation.is_none() {
+                return None;
+            }
+            // Its bitmap heap scan checks every clause of the WHERE on each
+            // row (`cost_bitmap_heap_scan` charges `baserestrictcost`), the
+            // predicate's rechecked: none of them is its index's qual.
+            let quals_b: Vec<(String, costsize::Qual)> = quals
+                .iter()
+                .map(|(f, q)| {
+                    let f = if p.fields.contains(f) {
+                        String::new()
+                    } else {
+                        f.clone()
+                    };
+                    (f, q.clone())
+                })
+                .collect();
+            let plain_ix = costsize::Index {
+                visible: 0.0,
+                ..ix.clone()
+            };
+            // Its clauses for `choose_bitmap_and`: its index quals, and
+            // the WHERE's clauses its predicate implies (`indpred`).
+            let clauses: Vec<usize> = quals_b
+                .iter()
+                .enumerate()
+                .filter(|(i, (f, q))| plain_ix.index_qual(f, q) || p.fields.contains(&quals[*i].0))
+                .map(|(i, _)| i)
+                .collect();
+            let bitmap = costsize::bitmap_index_path(&rel, &plain_ix, &quals_b, cs, rows, clauses)
+                .and_then(|path| {
+                    let (itotal, isel) =
+                        costsize::bitmap_index_scan(&rel, &plain_ix, &quals_b, cs)?;
+                    Some((
+                        path,
+                        (0.0, itotal, costsize::clamp_row_est(isel * pt.tuples), 0),
+                    ))
+                });
+            let path = ScanIndex {
+                name: p.name.clone(),
+                only,
+                bitmap: None,
+                or_arms: Vec::new(),
+                predicate: p.predicate.clone(),
+            };
+            if let Some(first) = want.order.first() {
+                match ix.columns.iter().position(|c| c == first) {
+                    Some(0) => {
+                        if want.order.len() > ix.columns.len()
+                            || want.order.iter().zip(&ix.columns).any(|(o, c)| o != c)
+                        {
+                            return None;
+                        }
+                        let mut ordered = ix.clone();
+                        let c = match correlation_of(&lead)? {
+                            None if want.floor => 1.0,
+                            c => c?,
+                        };
+                        ordered.correlation = Some(if ordered.columns.len() > 1 && !want.floor {
+                            c * 0.75
+                        } else {
+                            c
+                        });
+                        let cost = costsize::ordered_index_scan_with(&rel, &ordered, &quals_p, cs);
+                        partial_ordered.push((cost, path.clone()));
+                    }
+                    Some(at) if ix.columns[..at].iter().all(|c| named.contains(c)) => {
+                        return None;
+                    }
+                    _ => {}
+                }
+            }
+            partial_paths.push((path, index, bitmap));
+        }
         // An index-only scan reads `visible` of the heap's pages less; a
         // bitmap scan never is one.
         let plain = |ix: &costsize::Index| costsize::Index {
@@ -7422,6 +7839,11 @@ impl PgHandler {
         let singles: Vec<Option<costsize::BitmapPath>> =
             serving.iter().map(|(_, ix)| bitmap_path(ix)).collect();
         let mut bitmaps: Vec<costsize::BitmapPath> = singles.iter().flatten().cloned().collect();
+        bitmaps.extend(
+            partial_paths
+                .iter()
+                .filter_map(|(_, _, b)| b.as_ref().map(|(path, _)| path.clone())),
+        );
         // Each index's scan of one `OR` arm: its quals on the index's key
         // columns, the leading column's selectivity, and the later
         // columns' (`build_paths_for_OR` over the arm's clauses).
@@ -7498,6 +7920,7 @@ impl PgHandler {
             Seq,
             Bitmap,
             Index(usize),
+            Partial(usize),
         }
         let mut best = (
             Pick::Seq,
@@ -7525,7 +7948,9 @@ impl PgHandler {
                 // finds fuzzily cheaper, and `set_cheapest` compares them
                 // exactly.
                 None if matches!(pick, Pick::Index(i)
-                    if presorted.iter().any(|(p, _)| p.columns == serving[i].1.columns)) =>
+                    if presorted.iter().any(|(p, _)| p.columns == serving[i].1.columns))
+                    || matches!(pick, Pick::Partial(j)
+                    if partial_ordered.iter().any(|(_, p)| *p == partial_paths[j].0)) =>
                 {
                     t < bt || (t == bt && s < bs)
                 }
@@ -7554,6 +7979,11 @@ impl PgHandler {
                 None => {}
             }
         }
+        for (j, (_, index, _)) in partial_paths.iter().enumerate() {
+            if let Some(c) = index {
+                consider(Pick::Partial(j), disable(*c, !off("enable_indexscan")));
+            }
+        }
         if let Some(b) = &bitmap {
             consider(
                 Pick::Bitmap,
@@ -7570,6 +8000,11 @@ impl PgHandler {
                 let cost = costsize::ordered_index_scan_with(&rel, &ix, &quals, colsel(&ix.field));
                 (disable(cost, !off("enable_indexscan")), path)
             })
+            .chain(
+                partial_ordered
+                    .into_iter()
+                    .map(|(cost, path)| (disable(cost, !off("enable_indexscan")), path)),
+            )
             .collect();
         let index = match pick {
             Pick::Seq => {
@@ -7578,15 +8013,26 @@ impl PgHandler {
                     ordered,
                 })
             }
+            Pick::Partial(j) => partial_paths.get(j)?.0.clone(),
             Pick::Index(i) => ScanIndex {
                 name: serving.get(i)?.0.clone(),
                 only: index_only[i],
                 bitmap: None,
                 or_arms: Vec::new(),
+                predicate: Vec::new(),
             },
             Pick::Bitmap => {
                 let b = bitmap?;
-                if let Some(i) = singles.iter().position(|p| p.as_ref() == Some(&b)) {
+                let partial = partial_paths
+                    .iter()
+                    .find(|(_, _, p)| p.as_ref().is_some_and(|(p, _)| *p == b));
+                if let Some((path, _, Some((_, estimate)))) = partial {
+                    ScanIndex {
+                        only: false,
+                        bitmap: Some(*estimate),
+                        ..path.clone()
+                    }
+                } else if let Some(i) = singles.iter().position(|p| p.as_ref() == Some(&b)) {
                     let (name, ix) = serving.get(i)?;
                     let (itotal, isel) =
                         costsize::bitmap_index_scan(&rel, &plain(ix), &quals, colsel(&ix.field))?;
@@ -7595,6 +8041,7 @@ impl PgHandler {
                         only: false,
                         bitmap: Some((0.0, itotal, costsize::clamp_row_est(isel * pt.tuples), 0)),
                         or_arms: Vec::new(),
+                        predicate: Vec::new(),
                     }
                 } else {
                     // A BitmapOr of one index scan per arm; anything else
@@ -7625,6 +8072,7 @@ impl PgHandler {
                             0,
                         )),
                         or_arms: arms,
+                        predicate: Vec::new(),
                     }
                 }
             }
@@ -9007,6 +9455,7 @@ impl PgHandler {
                     only: *only,
                     bitmap: None,
                     or_arms: Vec::new(),
+                    predicate: Vec::new(),
                 })
             }
             // A bitmap heap scan over one index (`create_bitmap_subplan`):
@@ -9021,6 +9470,7 @@ impl PgHandler {
                     only: false,
                     bitmap: Some((0.0, itotal, costsize::clamp_row_est(isel * tuples), 0)),
                     or_arms: Vec::new(),
+                    predicate: Vec::new(),
                 })
             }
         };

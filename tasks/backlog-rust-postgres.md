@@ -1493,6 +1493,14 @@ one beside it.
       CI's own runner did not reproduce it either (run 46826059603 on
       `linux-pg-diag`, 2026-12-02): `[predicate-gin]`, `[inet-analyze]` and
       the `[bit]` GIN test 40 of 40 each.
+      **Third sighting (2026-12-03):** snapshot PR #3513 (run 47189969928,
+      `6e17ff2c`), `test_rp_btree_gin_types.py::test_a_gin_scan_of_a_measured_table_locks_its_pages[bytea_long-vacuum]`
+      (RP-1514): all six rounds 40001, the three before the VACUUM
+      included, so the shape was missing from the round right after the
+      table's CREATE INDEX and insert; the `analyze` case beside it
+      passed. Ruled out: a stale `try_index_relations` memo across the
+      CREATE INDEX's commit, since `planner_generation()` is `None` while
+      an index-catalog write is uncommitted, so nothing is memoised then.
       Verify: none -- two failures on Linux runners, not reproduced; RP-287's and RP-1514's regression tests stay in CI
       Backlog-ID: RP-1652
 
@@ -5739,22 +5747,6 @@ a bare expression. The gap tests are in
 
 ## Found while working RP-1242 (2026-11-30)
 
-- [ ] **A scan whose WHERE implies a partial B-tree index's predicate is
-      priced as a Seq Scan.** With `create index p_part on p (a) where b =
-      'v1'` over 1000 analysed rows, `explain select * from p where b =
-      'v1'` is in PostgreSQL 15.20 (a private cluster) `Index Scan using
-      p_part on p (cost=0.14..13.64 rows=100 width=7)` with no Filter: the
-      WHERE implies the predicate (`predicate_implied_by`,
-      `check_index_predicates`), so the whole partial index is a path and
-      the clause is dropped. Here it is `Seq Scan on p (cost=0.00..17.50
-      rows=100 width=7)`, a wrong price and not an unpriced one; so is a
-      join's side under a plain comparison or an `IS NOT NULL` that implies
-      one (`hash_side_with`'s `index_reads_filter` looks at key columns
-      alone). An `OR` of a side whose table has a partial index is left
-      unpriced (`has_partial_index`), which goes with the fix.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a scan implying a partial index's predicate], tests/backlog/test_rp_explain_costs.py::test_plan[a join side implying a partial index's predicate]
-      Backlog-ID: RP-1412
-
 - [ ] **A hash join side an index reads through a BitmapOr is unpriced.**
       With an index on `i.b`, `explain select * from e join i on e.a = i.a
       where (i.b = 'v1' or i.b = 'v2')` is in PostgreSQL 15.20 `Hash Join
@@ -7647,3 +7639,40 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       PostgreSQL 15.20.
       Verify: tests/backlog/test_rp_found_rp1399.py::test_shell_completed_with_qualified_io_functions
       Backlog-ID: RP-1942
+
+## Found while working RP-1412 (2026-12-03)
+
+- [ ] **A clause a partial index's predicate implies through an operator
+      is left on the scan.** With `create index p_part on p (a) where b =
+      'v1'`, `explain select * from p where b = 'v1' and b <> 'v2'` is in
+      PostgreSQL 15.20 `Index Scan using p_part on p (cost=0.14..13.64
+      rows=90 width=7)` and nothing more: `check_index_predicates` drops
+      `b <> 'v2'` from `indrestrictinfo` too, as `predicate_implied_by`'s
+      B-tree proof shows `b = 'v1'` implies it. Here a `Seq Scan on p
+      (cost=0.00..20.00 rows=90 width=7)`: `implied_partials` proves only
+      conjuncts the WHERE holds as written (and `IS NOT NULL` from a strict
+      clause), and declines a further clause on a predicate's column; so
+      does a predicate of a range (`a > 0`) a narrower one (`a > 5`)
+      implies, and an `OR` whose every arm implies it (`b = 'v1' or b =
+      'v1'`, left unpriced). The scan's `Filter` needs the clause's text
+      left out, which `quals_on_scan` matches only against the predicate's
+      own conjuncts.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a clause a partial index's predicate implies by its operator]
+      Backlog-ID: RP-1949
+
+- [ ] **A join side's partial index is no key index, and no join clause
+      proves a predicate.** With `p_part` on `p (a) where b = 'v1'`,
+      `explain select * from k join p on k.a = p.a where p.b = 'v1'` is in
+      PostgreSQL 15.20 `Hash Join (cost=14.89..34.64 rows=100 width=14)`
+      over the hashed `Index Scan using p_part on p (cost=0.14..13.64
+      rows=100 width=7)`. Here the join is unpriced: `p_part` leads with
+      the join key, so the side is `key_indexed`, but `key_index_by` sizes
+      only full B-trees, and a side keyed by an index it cannot size is
+      declined (RP-1133). The merge and nested-loop paths through the
+      partial index are not weighed. A side whose partial index's predicate
+      reads the join key is declined too (`hash_side_with`): PostgreSQL
+      proves `a IS NOT NULL` from the strict `e.a = q.a`
+      (`check_index_predicates` takes the join clauses movable to the
+      relation) and reads that index.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join side keyed by a partial index its where implies]
+      Backlog-ID: RP-1950

@@ -27,7 +27,7 @@ pub(crate) fn failure(f: Failure) -> PgWireError {
 /// A filter's conditions, field by field, through its `$and`s: `None` for
 /// one holding anything else at the top (an `$or`). The storage's own
 /// markers (`__us__...`) are not the WHERE's and are left out.
-fn flat_conditions(filter: &Document) -> Option<Vec<(String, bson::Bson)>> {
+pub(crate) fn flat_conditions(filter: &Document) -> Option<Vec<(String, bson::Bson)>> {
     let mut out = Vec::new();
     let mut docs = vec![filter];
     while let Some(doc) = docs.pop() {
@@ -724,37 +724,9 @@ impl PgHandler {
             let Some(lead) = columns.first().cloned() else {
                 continue;
             };
-            let Ok(Some((pages, height))) =
-                self.with_btree(table, &shape, |t| t.root.map(|_| (t.pages(), t.height())))
-            else {
+            let Some((pages, height, tuples)) = self.partial_index_size(table, pt, &shape) else {
                 continue;
             };
-            let stats = self.relstats(&Self::index_relstats_key(table, &shape.name));
-            let relpages = stats
-                .as_ref()
-                .and_then(|d| d.get("relpages"))
-                .and_then(crate::bson_i64)
-                .unwrap_or(0);
-            let reltuples = stats
-                .as_ref()
-                .and_then(|d| d.get("reltuples"))
-                .and_then(bson::Bson::as_f64)
-                .unwrap_or(-1.0);
-            // The metapage is discounted from both.
-            let cur = f64::from(pages.saturating_sub(1));
-            let relpages = (relpages - 1).max(0);
-            let density = if reltuples >= 0.0 && relpages > 0 {
-                reltuples / relpages as f64
-            } else {
-                let width: i64 = columns
-                    .iter()
-                    .map(|f| Self::column_width(&pt.def, f))
-                    .sum::<i64>()
-                    + 24
-                    + 4;
-                ((8192 - 24) / width.max(1)) as f64
-            };
-            let tuples = (density * cur).round().min(pt.tuples);
             let rest: Document = pred
                 .iter()
                 .filter(|(f, _)| f != &lead)
@@ -773,7 +745,7 @@ impl PgHandler {
                 costsize::Index {
                     field: lead,
                     unique,
-                    pages: f64::from(pages),
+                    pages,
                     height,
                     columns,
                     correlation: Some(0.0),
@@ -787,6 +759,50 @@ impl PgHandler {
             ));
         }
         out
+    }
+
+    /// Partial B-tree `shape` of `table` as `plancat` sizes it:
+    /// `estimate_rel_size` of the index -- its pages, and its tuples from
+    /// `pg_class` at that density, or from its columns' widths when
+    /// `pg_class` has none past the metapage -- and its height. `None`
+    /// where the index has no root to size.
+    pub(crate) fn partial_index_size(
+        &self,
+        table: &str,
+        pt: &crate::PlannerTable,
+        shape: &crate::btree::IndexShape,
+    ) -> Option<(f64, u32, f64)> {
+        let (pages, height) = self
+            .with_btree(table, shape, |t| t.root.map(|_| (t.pages(), t.height())))
+            .ok()??;
+        let stats = self.relstats(&Self::index_relstats_key(table, &shape.name));
+        let relpages = stats
+            .as_ref()
+            .and_then(|d| d.get("relpages"))
+            .and_then(crate::bson_i64)
+            .unwrap_or(0);
+        let reltuples = stats
+            .as_ref()
+            .and_then(|d| d.get("reltuples"))
+            .and_then(bson::Bson::as_f64)
+            .unwrap_or(-1.0);
+        // The metapage is discounted from both.
+        let cur = f64::from(pages.saturating_sub(1));
+        let relpages = (relpages - 1).max(0);
+        let density = if reltuples >= 0.0 && relpages > 0 {
+            reltuples / relpages as f64
+        } else {
+            let width: i64 = shape
+                .key_fields()
+                .iter()
+                .map(|f| Self::column_width(&pt.def, f))
+                .sum::<i64>()
+                + 24
+                + 4;
+            ((8192 - 24) / width.max(1)) as f64
+        };
+        let tuples = (density * cur).round().min(pt.tuples);
+        Some((f64::from(pages), height, tuples))
     }
 
     /// An index scan of `table` through `shape` (`_bt_first` onwards): the
