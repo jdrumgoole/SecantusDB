@@ -657,7 +657,14 @@ fn row_locked_tables_uncached(sql: &str) -> Vec<String> {
 /// the one it names, else the first usable schema on the search path -- for
 /// the schema `CREATE` privilege PostgreSQL checks there. A temporary
 /// object needs none.
-pub fn sql_creation_schemas(sql: &str) -> Vec<String> {
+///
+/// Beside each schema, the byte offset in `sql` a refusal points at:
+/// CREATE TABLE's relation name, which `transformCreateStmt` resolves under
+/// `setup_parser_errposition_callback` (PostgreSQL 15.20 positions it, LIKE,
+/// PARTITION OF and IF NOT EXISTS alike). Every other kind -- CREATE TABLE
+/// AS, SELECT INTO, a view, a sequence, a type, a function -- checks its
+/// schema with no location, so `None`.
+pub fn sql_creation_schemas(sql: &str) -> Vec<(String, Option<usize>)> {
     let Ok(parsed) = parse_tree(sql) else {
         return Vec::new();
     };
@@ -675,6 +682,13 @@ pub fn sql_creation_schemas(sql: &str) -> Vec<String> {
             continue;
         };
         // `Some(schema written)` ("" when unqualified); `None`: no check.
+        let at = match stmt {
+            N::CreateStmt(c) => c
+                .relation
+                .as_ref()
+                .and_then(|r| usize::try_from(r.location).ok()),
+            _ => None,
+        };
         let target: Option<String> = match stmt {
             N::CreateStmt(c) => c.relation.as_ref().and_then(range_var_schema),
             N::ViewStmt(v) => v.view.as_ref().and_then(range_var_schema),
@@ -746,8 +760,8 @@ pub fn sql_creation_schemas(sql: &str) -> Vec<String> {
         } else {
             written
         };
-        if !out.contains(&schema) {
-            out.push(schema);
+        if !out.iter().any(|(s, _)| *s == schema) {
+            out.push((schema, at));
         }
     }
     out

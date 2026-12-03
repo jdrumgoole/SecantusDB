@@ -18,7 +18,7 @@
 //! (`name(types)`).
 
 use bson::{Bson, Document};
-use pgwire::error::PgWireResult;
+use pgwire::error::{PgWireError, PgWireResult};
 
 use crate::{decode_doc, PgHandler};
 
@@ -833,22 +833,29 @@ impl PgHandler {
     }
 
     /// Schema `CREATE` for every schema a CREATE statement makes something
-    /// in: 42501 `permission denied for schema s` otherwise.
+    /// in: 42501 `permission denied for schema s` otherwise, at CREATE
+    /// TABLE's relation name (the only kind PostgreSQL positions).
     pub(crate) fn check_schema_create(&self, role: &str, sql: &str) -> PgWireResult<()> {
         if self.is_superuser(role) {
             return Ok(());
         }
-        for schema in secantus_pgplan::privileges::sql_creation_schemas(sql) {
+        for (schema, at) in secantus_pgplan::privileges::sql_creation_schemas(sql) {
             if !secantus_pgplan::schemas::schema_exists(&schema) {
                 continue;
             }
             if !self.object_privilege_held(role, "schema", &schema, "USAGE", false)
                 || !self.object_privilege_held(role, "schema", &schema, "CREATE", false)
             {
-                return Err(Self::user_error(
-                    "42501",
-                    format!("permission denied for schema {schema}"),
-                ));
+                let mut e =
+                    Self::user_error("42501", format!("permission denied for schema {schema}"));
+                // A byte offset into `sql`; the wire position counts
+                // characters from 1.
+                if let (Some(at), PgWireError::UserError(info)) = (at, &mut e) {
+                    if let Some(head) = sql.get(..at) {
+                        info.position = Some((head.chars().count() + 1).to_string());
+                    }
+                }
+                return Err(e);
             }
         }
         Ok(())

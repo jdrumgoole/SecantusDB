@@ -1,6 +1,6 @@
 """`pg_catalog` as the creation namespace (RP-1222) and what was found
 while working it: RP-1404..RP-1407, fixed with it, and the gap tests of
-RP-1394..RP-1403 (RP-1394 and RP-1396..RP-1398 since fixed).
+RP-1394..RP-1403 (RP-1394, RP-1396..RP-1398 and RP-1402 since fixed).
 
 Each scenario's statements run in one autocommit connection and clean up
 after themselves. An answer is the rows for a query, the command tag for a
@@ -848,9 +848,10 @@ def test_regprocedure_walks_the_path(rust_pg: Any) -> None:
     )
 
 
-@pytest.mark.backlog("RP-1402")
+@pytest.mark.backlog_fixed("RP-1402")
 def test_schema_create_refusal_is_positioned(rust_pg: Any) -> None:
-    """CREATE TABLE's 42501 for its schema is at the relation's name."""
+    """CREATE TABLE's 42501 for its schema is at the relation's name (it was
+    unpositioned)."""
     check(
         rust_pg,
         [
@@ -864,6 +865,53 @@ def test_schema_create_refusal_is_positioned(rust_pg: Any) -> None:
             ("reset role", "RESET"),
             ("drop schema s22x", "DROP SCHEMA"),
             ("drop role r22x", "DROP ROLE"),
+        ],
+    )
+
+
+@pytest.mark.backlog_fixed("RP-1402")
+def test_schema_create_refusal_positions_only_create_table(rust_pg: Any) -> None:
+    """Every form of CREATE TABLE, qualified or not, is positioned at its
+    relation name; CREATE TABLE AS, SELECT INTO, a view, a sequence and a
+    composite type check their schema with no location (15.20)."""
+    check(
+        rust_pg,
+        [
+            ("create role r22w", "CREATE ROLE"),
+            ("create schema s22w", "CREATE SCHEMA"),
+            ("grant usage on schema s22w to r22w", "GRANT"),
+            ("set role r22w", "SET"),
+            (
+                "create   unlogged table   s22w.t (a int)",
+                ("42501", "permission denied for schema s22w", "27"),
+            ),
+            (
+                "create table if not exists s22w.t (a int)",
+                ("42501", "permission denied for schema s22w", "28"),
+            ),
+            (
+                "create table s22w.t as select 1 a",
+                ("42501", "permission denied for schema s22w", None),
+            ),
+            (
+                "select 1 a into s22w.t",
+                ("42501", "permission denied for schema s22w", None),
+            ),
+            (
+                "create view s22w.v as select 1 a",
+                ("42501", "permission denied for schema s22w", None),
+            ),
+            ("create sequence s22w.q", ("42501", "permission denied for schema s22w", None)),
+            (
+                "create type s22w.c as (a int)",
+                ("42501", "permission denied for schema s22w", None),
+            ),
+            ("set search_path = s22w", "SET"),
+            ("create table t (a int)", ("42501", "permission denied for schema s22w", "14")),
+            ("reset search_path", "RESET"),
+            ("reset role", "RESET"),
+            ("drop schema s22w", "DROP SCHEMA"),
+            ("drop role r22w", "DROP ROLE"),
         ],
     )
 

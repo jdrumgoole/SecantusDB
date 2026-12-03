@@ -6630,12 +6630,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       description needs the quoting, not only these two.
       Verify: tests/backlog/test_rp_found_rp1222.py::test_drop_cascade_detail_quotes_names
       Backlog-ID: RP-1945
-- [ ] **CREATE TABLE's schema refusal carries no position.** A role without
-      CREATE on `s` gets 42501 `permission denied for schema s` for
-      `create table s.t (a int)`, at position 14 on PostgreSQL 15.20 and
-      unpositioned here. (A type's or function's has none on either.)
-      Verify: tests/backlog/test_rp_found_rp1222.py::test_schema_create_refusal_is_positioned
-      Backlog-ID: RP-1402
 - [ ] **A call qualified with `pg_catalog` reaches a function of `public`.** `select pg_catalog.f()` over `public.f` answers it; PostgreSQL 15.20
       is 42883 `function pg_catalog.f() does not exist`.
       `schemas::routine_name` drops a `pg_catalog` qualifier, so the call
