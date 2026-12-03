@@ -502,6 +502,14 @@ def test_the_first_catalog_query_after_ddl_over_two_user_types_costs_the_same_at
 BLOCK_STATEMENTS = 16
 BLOCK_SAMPLE = 4
 
+#: Blocks each server runs for RP-1765's comparison, each position taking
+#: the fastest. Three let a stretch of unfair scheduling that met all of
+#: one side's blocks decide it: once in ten under three CPU hogs on main
+#: and on a fixed build alike, with 0.2 to 0.5 ms of real growth
+#: (2026-12-03, diagnostic runs 47089838700 and 47089825099; main's
+#: backlog-long lane, run 47085345697, 7.3 against 8.3 ms).
+BLOCK_ROUNDS = 5
+
 
 def _block_costs(conn: Any, prefix: str) -> list[float]:
     """The time each of `BLOCK_STATEMENTS` `CREATE TABLE`s takes inside one
@@ -599,7 +607,7 @@ def test_a_create_table_in_a_block_costs_the_same_at_400_tables(
     small, large = pg_pair
     _grow(large, "rp_bg", GROWTH_TABLES)
     rounds: dict[int, list[list[float]]] = {0: [], 1: []}
-    for r in range(3):
+    for r in range(BLOCK_ROUNDS):
         for side, conn in ((0, small), (1, large)) if r % 2 == 0 else ((1, large), (0, small)):
             rounds[side].append(_block_costs(conn, f"rp_bg{side}_{r}"))
     best = {
