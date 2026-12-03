@@ -196,7 +196,10 @@ DDL writes server-shaped documents, not catalog rows.
   well.
 
 The answer is `<ident>.wt` relative to the data directory, the form RP-112
-decided on. `pg_relation_filenode` is refused with 0A000 (RP-1077). The gap
+decided on. `pg_relation_filenode` (RP-1077, fixed 2026-12-03) reads
+`pg_class.relfilenode` as dbsize.c does, and a mapped catalog's (`relfilenode`
+0) from initdb's relation map, its own oid; neither moves on a rewrite yet
+(RP-1829). The gap
 test is `tests/backlog/test_rp_storage_model.py::test_a_catalog_has_a_file`,
 which asks for `pg_class` and `pg_database`.
 
@@ -353,7 +356,8 @@ which asks for `pg_class` and `pg_database`.
   syscache).
 - `TableDef` gains its relation's storage collection, the relfilenode's
   place, because a catalog's collection name is no longer its relation name.
-  This is also the groundwork RP-1077 needs.
+  This is also the groundwork RP-1829 (a `relfilenode` that moves on a
+  rewrite) needs.
 
 ### 2.5 Oids, faithfully
 
@@ -837,9 +841,10 @@ PostgreSQL too.
   - the RP-1076 precedent of a per-oid relation collection.
 - **Open:**
   - catalog TOAST relations (question 6);
-  - `pg_relation_filenode` for mapped catalogs (PostgreSQL's `relfilenode` =
-    0 with the relmapper), which belongs to RP-1077 and should be decided
-    there in light of 2.1's naming;
+  - the relation map for mapped catalogs (PostgreSQL's `relfilenode` = 0,
+    the filenode kept in `pg_filenode.map`): `pg_relation_filenode` answers
+    initdb's map (RP-1077), and moving it on `VACUUM FULL` of a mapped
+    catalog is RP-1829, to be designed in light of 2.1's naming;
   - whether the four `information_schema.sql_*` tables join phase 3.
 
 ---

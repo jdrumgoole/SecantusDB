@@ -1576,6 +1576,16 @@ per query.
       Also slow, not only large: `count(*)` over that chain of 2,000 and 10
       rows (4,994,835 joined) takes 48 s in a debug build, where PostgreSQL
       takes 0.4 s.
+      The streamed four-table select sits close to the file's 64 MB bound
+      on CI: `test_a_select_over_four_searched_tables_does_not_hold_its_rows`
+      (RP-1227's regression test for the streamed last join) rose 66 MB
+      (208 -> 274 MB) returning its 208,980 rows on PR #3487 (`9aa459dc`,
+      run 47018232982, 2026-12-03). The snapshot's commit was RP-1077's
+      `pg_relation_filenode`, and the 13 snapshots before it passed. The
+      joins below the last make about 4,600 rows and the last hands on
+      256 left rows' matches (about 11,500) at a time, so what holds the
+      rest is not yet known: measure the rise per stage on a fresh debug
+      server before changing the bound.
       Verify: tests/backlog/test_rp_join_memory.py::test_a_sorted_select_over_a_join_does_not_hold_its_rows, tests/backlog/test_rp_join_memory.py::test_array_agg_over_a_join_holds_only_its_values, tests/backlog/test_rp_join_memory.py::test_a_money_sum_over_a_join_does_not_hold_its_rows
       Backlog-ID: RP-1227
 
@@ -5901,14 +5911,6 @@ a bare expression. The gap tests are in
       call `pg_relation_filepath`.
       Backlog-ID: RP-1075
       Verify: tests/backlog/test_rp_storage_model.py::test_a_catalog_has_a_file
-- [ ] **`pg_relation_filenode` is refused** (0A000, "not supported yet").
-      PostgreSQL 15.19 answers the relation's `pg_class.relfilenode` (an
-      `oid`), NULL for a view. Here `relfilenode` is a number of this
-      server's own while a relation's file is named by a UUID ident, so the
-      function needs a decision on what number names that file. Found
-      working phase 6.
-      Backlog-ID: RP-1077
-      Verify: tests/backlog/test_rp_storage_model.py::test_relation_filenode
 
 ## Found while working RP-1074 (2026-11-26)
 
@@ -7355,3 +7357,27 @@ tests are in `tests/backlog/test_rp_found_rp1312.py`.
       `ARRAY[...]` as `text[]`. Not diagnosed.
       Verify: tests/backlog/test_rp_found_rp1312.py::test_a_where_of_an_array_of_one_column
       Backlog-ID: RP-1801
+
+## Found while working RP-1077 (2026-12-03)
+
+Measured against PostgreSQL 15.20 (port 5415).
+
+- [ ] **A relation's `relfilenode` never moves.** PostgreSQL gives a
+      relation a new filenode whenever it rewrites its storage: `TRUNCATE`,
+      `VACUUM FULL`, `CLUSTER`, `REINDEX`, and an `ALTER TABLE ... ALTER
+      COLUMN ... TYPE` that rewrites the table each leave `pg_class.relfilenode`
+      different from the relation's oid (`RelationSetNewRelfilenode`), and
+      `VACUUM FULL pg_class` moves a mapped catalog's entry in the relation
+      mapper (`pg_relation_filenode('pg_class')` 1259 becomes a new oid).
+      Here `relfilenode` is computed from the oid on every read
+      (`catalog_fill.rs`, `"relfilenode"`), so after each of those statements
+      it still equals the oid, and `pg_relation_filenode` (RP-1077, which
+      reads it) answers the oid too. The faithful model is a persisted
+      `relfilenode` per relation that each rewrite assigns from the oid
+      counter (`GetNewRelFileNode`) and a relation map for the mapped
+      catalogs, which is where `tasks/plan-rp1075-catalog-relations.md`
+      section 2.4 puts "the relfilenode's place"; whether a rewrite here
+      also moves the relation to a new WiredTiger ident (as PostgreSQL's
+      file moves) is part of that design.
+      Verify: tests/backlog/test_rp_storage_model.py::test_a_rewrite_moves_the_relfilenode
+      Backlog-ID: RP-1829

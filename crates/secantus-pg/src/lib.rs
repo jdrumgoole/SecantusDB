@@ -25293,8 +25293,80 @@ impl PgHandler {
                 )),
                 _ => Ok(Bson::Null),
             },
+            "pg_relation_filenode" => self.read_in_block(|| self.relation_filenode(args)),
             _ => self.read_in_block(|| self.relation_filepath(args)),
         }
+    }
+
+    /// A `regclass` argument's oid, read as `regclassin` reads a name (an
+    /// index's, a sequence's and a catalog's included); `None` for NULL or
+    /// a name nothing has.
+    fn regclass_arg_oid(&self, arg: Bson) -> PgWireResult<Option<i64>> {
+        Ok(match arg {
+            Bson::Null => None,
+            Bson::Int32(i) => Some(i64::from(i)),
+            Bson::Int64(i) => Some(i),
+            other => match secantus_pgplan::regclass_oid(&other) {
+                Some(o) => Some(o),
+                None => {
+                    let n = secantus_pgplan::value_text(&other);
+                    match self
+                        .relations()
+                        .into_iter()
+                        .find(|(r, _, _)| *r == n)
+                        .map(|(_, o, _)| o)
+                    {
+                        Some(o) => Some(o),
+                        None => self
+                            .run_sql_rows("select $1::regclass::oid", &[Bson::String(n)])?
+                            .first()
+                            .and_then(|row| row.first())
+                            .and_then(bson_i64),
+                    }
+                }
+            },
+        })
+    }
+
+    /// `pg_relation_filenode`, as dbsize.c's: the relation's
+    /// `pg_class.relfilenode` when its kind has storage
+    /// (`RELKIND_HAS_STORAGE`: a table, an index, a sequence, a TOAST
+    /// table, a materialized view), the relation mapper's filenode when
+    /// that is 0 (a mapped catalog), and NULL for a kind without storage,
+    /// an oid `pg_class` does not hold, or a filenode that is not valid.
+    /// The row is read from `pg_class` as a client reads it, through the
+    /// open block (RP-1135's rule for the file functions), so the answer is
+    /// the `relfilenode` that catalog shows. The relation mapper's map is
+    /// initdb's, each mapped catalog's own oid (`RelationMapOidToFilenode`).
+    /// PostgreSQL moves a relation's filenode, and a mapped catalog's map
+    /// entry, whenever it rewrites the relation; here neither moves yet
+    /// (RP-1829), so this answers the filenode the relation was created with.
+    fn relation_filenode(&self, args: &[Bson]) -> PgWireResult<Bson> {
+        let Some(oid) = self.regclass_arg_oid(args.first().cloned().unwrap_or(Bson::Null))? else {
+            return Ok(Bson::Null);
+        };
+        let rows = self.run_sql_rows(
+            &format!("select relkind::text, relfilenode::int8 from pg_catalog.pg_class where oid = {oid}"),
+            &[],
+        )?;
+        let Some(row) = rows.first() else {
+            return Ok(Bson::Null);
+        };
+        let kind = row
+            .first()
+            .map(secantus_pgplan::value_text)
+            .unwrap_or_default();
+        let filenode = row.get(1).and_then(bson_i64).unwrap_or(0);
+        let result = match kind.as_str() {
+            "r" | "i" | "S" | "t" | "m" if filenode != 0 => filenode,
+            "r" | "i" | "S" | "t" | "m" => oid,
+            _ => 0,
+        };
+        Ok(if result == 0 {
+            Bson::Null
+        } else {
+            Bson::Int64(result)
+        })
     }
 
     /// `pg_relation_filepath`: the WiredTiger file a relation's rows are
@@ -25304,37 +25376,8 @@ impl PgHandler {
     /// planner calls it with the block unbound, and a relation the block
     /// created is one, with its file, to the block (RP-1135).
     fn relation_filepath(&self, args: &[Bson]) -> PgWireResult<Bson> {
-        let arg = |i: usize| args.get(i).cloned().unwrap_or(Bson::Null);
-        let oid = match arg(0) {
-            Bson::Null => return Ok(Bson::Null),
-            Bson::Int32(i) => i64::from(i),
-            Bson::Int64(i) => i,
-            // The argument is a `regclass`: a name is read as
-            // `regclassin` reads it, an index's, a sequence's and a
-            // catalog's included, and a missing one is its 42P01.
-            other => match secantus_pgplan::regclass_oid(&other) {
-                Some(o) => o,
-                None => {
-                    let n = secantus_pgplan::value_text(&other);
-                    match self
-                        .relations()
-                        .into_iter()
-                        .find(|(r, _, _)| *r == n)
-                        .map(|(_, o, _)| o)
-                    {
-                        Some(o) => o,
-                        None => match self
-                            .run_sql_rows("select $1::regclass::oid", &[Bson::String(n)])?
-                            .first()
-                            .and_then(|row| row.first())
-                            .and_then(bson_i64)
-                        {
-                            Some(o) => o,
-                            None => return Ok(Bson::Null),
-                        },
-                    }
-                }
-            },
+        let Some(oid) = self.regclass_arg_oid(args.first().cloned().unwrap_or(Bson::Null))? else {
+            return Ok(Bson::Null);
         };
         let Some(rel) = self
             .relations()
@@ -38468,7 +38511,7 @@ impl PgHandler {
         if name.starts_with("pg_") && name.ends_with("_size") {
             return self.size_call(name, args);
         }
-        if name.contains("wal") || name == "pg_relation_filepath" {
+        if name.contains("wal") || name.starts_with("pg_relation_file") {
             return self.wal_call(name, args);
         }
         if name.contains("advisory") {
