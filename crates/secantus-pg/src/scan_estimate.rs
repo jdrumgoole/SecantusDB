@@ -696,9 +696,14 @@ impl PgHandler {
     /// (`calc_joinrel_size_estimate`'s `pselec`). Each conjunct must be
     /// such a test or, beside them, a restriction of the preserved side
     /// pushed to its scan (as [`Self::left_anti_key`]'s), so no other qual
-    /// moves the join. Where the ON reads a tested column it is strict in
-    /// it, and the join is the anti join `reduce_outer_joins` makes of it:
-    /// not this shape.
+    /// moves the join. Where the ON reads a tested column in its join
+    /// clause or a join filter, or is strict in it in a conjunct its
+    /// nullable side's scan runs, the join is the anti join
+    /// `reduce_outer_joins` makes of it: not this shape. That scan's
+    /// filter also holds what the ON reads without being strict in it
+    /// (`e2.b IS NULL`), and the side's own WHERE, a pulled-up subquery's
+    /// or a view's, which is no qual of the join's (RP-1358): neither
+    /// moves the join.
     pub(crate) fn left_null_filter(sel: &secantus_pgplan::Select) -> Option<Vec<String>> {
         use secantus_pgplan::joins::{JoinKind, JoinNode};
         use secantus_pgplan::Statement;
@@ -751,11 +756,11 @@ impl PgHandler {
                 || expr_keys.iter().any(|e| {
                     e.left_column.as_deref() == Some(k) || e.right_column.as_deref() == Some(k)
                 })
-                || columns
+                || j.nullable_strict.iter().any(|s| s == k)
+                || !columns
                     .iter()
                     .find(|(ck, _)| ck == k)
-                    .and_then(|(_, out)| leaf.columns.iter().find(|(o, _)| o == out))
-                    .is_none_or(|(_, f)| filter_names(&leaf.filter, f))
+                    .is_some_and(|(_, out)| leaf.columns.iter().any(|(o, _)| o == out))
         };
         let prefix = format!("{}{}", def.name, secantus_pgplan::joins::SEP);
         let mut keys = Vec::new();

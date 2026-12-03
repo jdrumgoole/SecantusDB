@@ -16328,10 +16328,11 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
         ],
     ),
-    # Measured on a private PostgreSQL 15.20 cluster (RP-1358, found
-    # while working RP-1237): a subquery's or a view's own WHERE is no
-    # ON qual, so it leaves the join a LEFT join, the IS NULL its Filter
-    # and the nullable side's scan filtered by that WHERE.
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1358, fixed;
+    # found while working RP-1237): a subquery's or a view's own WHERE is
+    # no ON qual, so it left the join a LEFT join, the IS NULL its Filter
+    # and the nullable side's scan filtered by that WHERE. Here it was
+    # unpriced, under a star not pulled up, and the view had no Hash Cond.
     "a left join to a filtered subquery tested is null on that column is priced": (
         "RP-1358",
         _ANALYSED,
@@ -16359,6 +16360,180 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
             "        ->  Seq Scan on e e_1  (cost=0.00..17.50 rows=100 width=7)",
             "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1358, fixed):
+    # read by name the subquery was pulled up, its WHERE put in the ON,
+    # which made the join a Hash Anti Join of 900 rows.
+    "a left join to a filtered subquery read by name tested is null stays a left join": (
+        "RP-1358",
+        _ANALYSED,
+        "explain select e.a, s.y from e left join (select a as x, b as y from e where b = 'v1') s"
+        " on s.x = e.a where s.y is null",
+        [
+            "Hash Left Join  (cost=18.75..38.50 rows=1 width=7)",
+            "  Hash Cond: (e.a = e_1.a)",
+            "  Filter: (e_1.b IS NULL)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=4)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on e e_1  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a left join to a filtered view read by name tested is null stays a left join": (
+        "RP-1358",
+        _ANALYSED + ["create view ev as select * from e where b = 'v1'"],
+        "explain select e.a, e2.b from e left join ev e2 on e.a = e2.a where e2.b is null",
+        [
+            "Hash Left Join  (cost=18.75..38.50 rows=1 width=7)",
+            "  Hash Cond: (e.a = e_1.a)",
+            "  Filter: (e_1.b IS NULL)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=4)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on e e_1  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1358, fixed): a
+    # star over a join to a filtered view was not pulled up, so printed no
+    # Hash Cond and no Filter.
+    "a star over a left join to a filtered view draws its hash cond": (
+        "RP-1358",
+        _ANALYSED + ["create view ev as select * from e where b = 'v1'"],
+        "explain select * from e left join ev e2 on e.a = e2.a",
+        [
+            "Hash Left Join  (cost=18.75..38.50 rows=1000 width=14)",
+            "  Hash Cond: (e.a = e_1.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on e e_1  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1358, fixed): an
+    # ON conjunct of the nullable side runs in its scan beside the pulled-
+    # up subquery's WHERE.
+    "a left join on a restriction beside a filtered subquery's where is priced": (
+        "RP-1358",
+        _ANALYSED,
+        "explain select s.b from e left join (select * from k where b = 'v1') s"
+        " on s.a = e.a and s.b > 'a'",
+        [
+            "Hash Left Join  (cost=21.25..38.89 rows=1000 width=3)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=4)",
+            "  ->  Hash  (cost=20.00..20.00 rows=100 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..20.00 rows=100 width=7)",
+            "              Filter: ((b > 'a'::text) AND (b = 'v1'::text))",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1358, fixed): an
+    # ON conjunct reading the column the WHERE tests IS NULL without being
+    # strict in it left the join outer, the test its Filter. Here unpriced:
+    # any ON read of the tested column was taken as strict.
+    "a left join whose on tests the nullable column is null as its where does is priced": (
+        "RP-1358",
+        _ANALYSED,
+        "explain select e.a, e2.b from e left join e e2 on e.a = e2.a and e2.b is null"
+        " where e2.b is null",
+        [
+            "Hash Left Join  (cost=15.01..33.77 rows=1 width=7)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  Filter: (e2.b IS NULL)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=4)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1 width=7)",
+            "              Filter: (b IS NULL)",
+        ],
+    ),
+    "a left join whose on is not distinct from on the column its where tests is priced": (
+        "RP-1358",
+        _ANALYSED,
+        "explain select e.a, e2.b from e left join e e2 on e.a = e2.a"
+        " and e2.b is not distinct from 'v1' where e2.b is null",
+        [
+            "Hash Left Join  (cost=18.75..38.50 rows=1 width=7)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  Filter: (e2.b IS NULL)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=4)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (NOT (b IS DISTINCT FROM 'v1'::text))",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1864, found
+    # while working RP-1358): a filtered subquery or view in a comma FROM
+    # list is pulled up as a JOIN's side is.
+    "a comma join to a filtered subquery is pulled up": (
+        "RP-1864",
+        _ANALYSED,
+        "explain select e.a, s.b from e, (select * from k where b = 'v1') s where s.a = e.a",
+        [
+            "Hash Join  (cost=18.75..36.39 rows=100 width=7)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=4)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a comma join to a filtered view is pulled up": (
+        "RP-1864",
+        _ANALYSED + ["create view ev as select * from e where b = 'v1'"],
+        "explain select e.a, s.b from e, ev s where s.a = e.a",
+        [
+            "Hash Join  (cost=18.75..38.50 rows=100 width=7)",
+            "  Hash Cond: (e.a = e_1.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=4)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on e e_1  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1865, found
+    # while working RP-1358): one restriction of the nullable side written
+    # twice is one equivalence class, one clause on its scan.
+    "a left join's on repeating its nullable side's restriction filters once": (
+        "RP-1865",
+        _ANALYSED,
+        "explain select * from e left join k on k.a = e.a and k.b = 'v1' and k.b = 'v1'",
+        [
+            "Hash Left Join  (cost=18.75..36.39 rows=1000 width=14)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a left join's on repeating a filtered subquery's where filters once": (
+        "RP-1865",
+        _ANALYSED,
+        "explain select * from e left join (select * from k where b = 'v1') s"
+        " on s.a = e.a and s.b = 'v1' where s.b is null",
+        [
+            "Hash Anti Join  (cost=18.75..45.49 rows=900 width=14)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1866, found
+    # while working RP-1358): an ON conjunct over the nullable side alone
+    # runs in its scan whatever its shape.
+    "a left join on a coalesce of its nullable side runs it in that side's scan": (
+        "RP-1866",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a = e2.a and coalesce(e2.b, 'x') = 'v1'",
+        [
+            "Hash Left Join  (cost=17.56..36.36 rows=1000 width=14)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.50..17.50 rows=5 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..17.50 rows=5 width=7)",
+            "              Filter: (COALESCE(b, 'x'::text) = 'v1'::text)",
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (RP-1238, fixed;
@@ -24408,6 +24583,8 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1358",
+        "RP-1854",
         "RP-1237",
         "RP-1356",
         "RP-1066",

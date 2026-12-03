@@ -605,8 +605,8 @@ fn take_side(
     // Each side's place for its quals, and whether it stays preserved.
     let sides = match JoinType::try_from(j.jointype).ok() {
         Some(JoinType::JoinInner) => [(QualPlace::On, preserved), (QualPlace::On, preserved)],
-        Some(JoinType::JoinLeft) => [(outer, preserved), (QualPlace::On, false)],
-        Some(JoinType::JoinRight) => [(QualPlace::On, false), (outer, preserved)],
+        Some(JoinType::JoinLeft) => [(outer, preserved), (QualPlace::Nowhere, false)],
+        Some(JoinType::JoinRight) => [(QualPlace::Nowhere, false), (outer, preserved)],
         _ => [(QualPlace::Nowhere, false), (QualPlace::Nowhere, false)],
     };
     for (side, (place, kept)) in [j.larg.as_deref_mut(), j.rarg.as_deref_mut()]
@@ -1028,6 +1028,9 @@ pub(crate) fn pull_up_one_side(
         }
     };
     let columns = &pulled.columns;
+    // A star in the output reads the side's columns too: written out, as
+    // parse analysis expands it (RP-1358, RP-1854).
+    expand_stars(&mut copy, &alias, columns);
     // Every reference the query makes to the side must name it: an
     // unqualified one of a name it shows, a star, a sublink (whose scope
     // is its own) or a USING join leave the query as written. A FROM
@@ -1203,6 +1206,104 @@ pub(crate) fn pull_up_one_side(
     }
     *filtered = kept;
     Some(copy)
+}
+
+/// The output stars of `s`, whose FROM holds the placeholder of the side
+/// `alias` being pulled up, written out as `expandRelAttrs` expands them:
+/// a bare `*` as each FROM item's own star in FROM order, and the side's
+/// star (bare or `alias.*`) as each column it shows, `alias.col AS col`,
+/// which the pull-up then rewrites like any reference to it. Left as
+/// written where a FROM item's columns are not its own star's (a USING or
+/// NATURAL join merges them, an aliased join hides its sides) or are not
+/// named here (a function).
+fn expand_stars(s: &mut SelectStmt, alias: &str, columns: &[(String, (String, String))]) {
+    /// The FROM items' names in FROM order, `None` for the placeholder.
+    fn items(n: &Node, out: &mut Vec<Option<String>>) -> Option<()> {
+        match n.node.as_ref()? {
+            N::RangeVar(rv) if rv.relname == PLACEHOLDER => out.push(None),
+            N::RangeVar(rv) => out.push(Some(join_removal::shown_name(rv))),
+            N::RangeSubselect(rs) => out.push(Some(rs.alias.as_ref()?.aliasname.clone())),
+            N::JoinExpr(j)
+                if !j.is_natural
+                    && j.using_clause.is_empty()
+                    && j.alias.is_none()
+                    && j.join_using_alias.is_none() =>
+            {
+                items(j.larg.as_deref()?, out)?;
+                items(j.rarg.as_deref()?, out)?;
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+    let target = |val: Node, name: String| Node {
+        node: Some(N::ResTarget(Box::new(pg_query::protobuf::ResTarget {
+            name,
+            val: Some(Box::new(val)),
+            location: -1,
+            ..Default::default()
+        }))),
+    };
+    let column_ref = |fields: Vec<Node>| Node {
+        node: Some(N::ColumnRef(ColumnRef {
+            fields,
+            location: -1,
+        })),
+    };
+    let side = || {
+        columns
+            .iter()
+            .map(|(out, _)| {
+                target(
+                    column_ref(vec![string_node(alias), string_node(out)]),
+                    out.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    // The star a target is: `Some(None)` bare, `Some(Some(q))` `q.*`.
+    let star = |t: &Node| -> Option<Option<String>> {
+        let Some(N::ResTarget(rt)) = t.node.as_ref() else {
+            return None;
+        };
+        let Some(N::ColumnRef(c)) = rt.val.as_deref().and_then(|v| v.node.as_ref()) else {
+            return None;
+        };
+        match c.fields.as_slice() {
+            [f] if matches!(f.node.as_ref(), Some(N::AStar(_))) => Some(None),
+            [q, f] if matches!(f.node.as_ref(), Some(N::AStar(_))) => match q.node.as_ref() {
+                Some(N::String(q)) => Some(Some(q.sval.clone())),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    let mut from = Vec::new();
+    let from_known = s.from_clause.iter().all(|n| items(n, &mut from).is_some());
+    let mut out = Vec::new();
+    for t in &s.target_list {
+        match star(t) {
+            Some(None) if from_known => {
+                for item in &from {
+                    match item {
+                        None => out.extend(side()),
+                        Some(name) => out.push(target(
+                            column_ref(vec![
+                                string_node(name),
+                                Node {
+                                    node: Some(N::AStar(pg_query::protobuf::AStar {})),
+                                },
+                            ]),
+                            String::new(),
+                        )),
+                    }
+                }
+            }
+            Some(Some(q)) if q == alias => out.extend(side()),
+            _ => out.push(t.clone()),
+        }
+    }
+    s.target_list = out;
 }
 
 /// Read each of `filtered`'s relations as `(SELECT * FROM rel WHERE quals)
@@ -1425,8 +1526,10 @@ mod rp1157_join_side_pullup {
         );
     }
 
-    /// Its WHERE joins the ON of an inner join or an outer join's nullable
-    /// side, first, and the WHERE for a side nothing null-extends.
+    /// Its WHERE joins the ON of an inner join, first, and the WHERE for a
+    /// side nothing null-extends. An outer join's nullable side keeps it
+    /// below the join, on its relation (RP-1358): it is no qual of the
+    /// join's, so `reduce_outer_joins` does not read it.
     #[test]
     fn its_where_goes_where_the_query_stays_the_same() {
         assert_eq!(
@@ -1434,7 +1537,12 @@ mod rp1157_join_side_pullup {
                 "select s.b from e left join (select * from k where b = 'v') s \
                  on s.a = e.a and s.b > 'a'"
             ),
-            "SELECT k.b AS b FROM e LEFT JOIN k ON k.b = 'v' AND k.a = e.a AND k.b > 'a'"
+            "SELECT k.b AS b FROM e LEFT JOIN (SELECT * FROM k WHERE k.b = 'v') k \
+             ON k.a = e.a AND k.b > 'a'"
+        );
+        assert_eq!(
+            pulled("select s.b from e join (select * from k where b = 'v') s on s.a = e.a"),
+            "SELECT k.b AS b FROM e JOIN k ON k.b = 'v' AND k.a = e.a"
         );
         assert_eq!(
             pulled(
@@ -1461,7 +1569,8 @@ mod rp1157_join_side_pullup {
                 "select s.a from e full join (select * from k where b = 'v') s on s.a = e.a \
                  where e.a > 3"
             ),
-            "SELECT k.a AS a FROM e LEFT JOIN k ON k.b = 'v' AND k.a = e.a WHERE e.a > 3"
+            "SELECT k.a AS a FROM e FULL JOIN (SELECT * FROM k WHERE k.b = 'v') k \
+             ON k.a = e.a WHERE e.a > 3"
         );
         assert_eq!(
             pulled(
@@ -1525,11 +1634,35 @@ mod rp1157_join_side_pullup {
     /// What it cannot rewrite whole is left as written: an unqualified
     /// reference, a star, a sublink, a USING join, a subquery that is not
     /// simple, a LATERAL item that could read the side.
+    /// A star is written out as parse analysis expands it: each other FROM
+    /// item's own star, and the side's columns by the names it shows
+    /// (RP-1854), a second side's in its turn.
+    #[test]
+    fn a_star_reads_the_sides_columns() {
+        assert_eq!(
+            pulled("select * from e left join (select * from k) s on s.a = e.a"),
+            "SELECT e.*, k.a AS a, k.b AS b FROM e LEFT JOIN k ON k.a = e.a"
+        );
+        assert_eq!(
+            pulled("select s.*, e.a from e left join (select b as y from k) s on s.y = e.b"),
+            "SELECT k.b AS y, e.a AS a FROM e LEFT JOIN k ON k.b = e.b"
+        );
+        assert_eq!(
+            pulled(
+                "select * from e left join (select * from k) s on s.a = e.a \
+                 left join (select * from u) t on t.a = e.a"
+            ),
+            "SELECT e.*, k.a AS a, k.b AS b, u.a AS a, u.b AS b FROM e \
+             LEFT JOIN k ON k.a = e.a LEFT JOIN u ON u.a = e.a"
+        );
+    }
+
     #[test]
     fn what_it_cannot_prove_is_left_as_written() {
         for sql in [
             "select b from e left join (select a as x, b from k) s on s.x = e.a",
-            "select * from e left join (select * from k) s on s.a = e.a",
+            "select * from e left join (select * from k) s using (a)",
+            "select * from (e join u using (a)) left join (select * from k) s on s.a = e.a",
             "select s.b from e left join (select * from k) s on s.a = e.a \
              where exists (select 1 from u)",
             "select s.b from e left join (select * from k) s using (a)",

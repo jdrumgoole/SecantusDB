@@ -666,6 +666,19 @@ pub(crate) fn plan_join_source(
     // A constant TRUE ON conjunct is folded away (RP-394), and an inner
     // join's ON conjunct over one table is that table's restriction, as a
     // WHERE conjunct is (RP-391).
+    // A table read as `(SELECT * FROM k WHERE ...) k`, as the pull-up
+    // leaves an outer join's nullable side filtered below it, is that
+    // table, its quals run in its scan as a pulled-up subquery's are
+    // (RP-1358): restrictions of a base relation, which `deconstruct_jointree`
+    // distributes before the join's own, and no qual of the join's. Not
+    // where a name is read twice, whose scans take no pushed conjunct.
+    let filtered = crate::subquery_pullup::filtered_relations(s, lookup).filter(|(plain, _)| {
+        shared_names(plain).is_empty() && hidden_reused_names(plain).is_empty()
+    });
+    let (s, below) = match &filtered {
+        Some((plain, pushed)) => (plain, pushed.as_slice()),
+        None => (s, &[][..]),
+    };
     let hoisted = prepare_on_quals(s, lookup);
     let s = hoisted.as_ref().unwrap_or(s);
     // An outer join's ON conjunct over its nullable side alone runs in
@@ -677,6 +690,11 @@ pub(crate) fn plan_join_source(
     };
     // A nested join (one inside a FROM subquery) plans with its own.
     let (mut pushdown, mut nonnullable, mut ec, placed, moved) = pushdown_filters(s, lookup);
+    for (alias, _, c) in below {
+        let mut c = c.clone();
+        strip_qualifier(&mut c);
+        pushdown.push((alias.clone(), c));
+    }
     let mut nullable_strict: Vec<String> = Vec::new();
     for (alias, _, c) in nullable_pushed {
         for col in on_strict_columns(c, alias) {

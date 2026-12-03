@@ -5494,18 +5494,6 @@ a bare expression. The gap tests are in
 
 ## Found while working RP-1356 (2026-12-03)
 
-- [ ] **A join to a subquery that keeps its columns' names draws the
-      subquery's alias and drops its scan's qual.** `explain select * from
-      e left join (select * from k where b = 'v1') s on s.a = e.a` is in
-      PostgreSQL 15.20 (a private cluster, the gap tests' analysed `e` and
-      `k`) `Hash Cond: (e.a = k.a)` over `Seq Scan on k` with `Filter: (b
-      = 'v1'::text)`; here `Hash Cond: (e.a = s.a)` over `Seq Scan on k s`
-      and no Filter, though the costs are PostgreSQL's. The same for `(select
-      a from k where a < 10) s`, whose `Index Cond: (a < 10)` is lost, and
-      for any join kind. A subquery that renames its column (`select a as
-      x from k where a < 10`) is drawn as PostgreSQL draws it.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join to a subquery keeping its column names draws its table]
-      Backlog-ID: RP-1854
 - [ ] **EXPLAIN ANALYZE of a join to a pulled-up subquery draws a
       Subquery Scan with no counts.** `explain (analyze, costs off, timing
       off, summary off) select e.b, s.x from e left join (select a as x
@@ -5534,23 +5522,6 @@ a bare expression. The gap tests are in
 
 
 ## Found while working RP-1237 (2026-11-29)
-
-- [ ] **A LEFT join to a filtered subquery or view, tested `IS NULL` on
-      the filtered column, is unpriced, and the view's plan loses its Hash
-      Cond.** `explain select * from e left join (select * from e where b
-      = 'v1') e2 on e.a = e2.a where e2.b is null` is in PostgreSQL 15.20
-      (a private cluster, the gap tests' analysed `e`) `Hash Left Join
-      (cost=18.75..38.50 rows=1 width=14)`, `Hash Cond: (e.a = e_1.a)`,
-      `Filter: (e_1.b IS NULL)`, over `Seq Scan on e e_1` with `Filter: (b
-      = 'v1'::text)`; through a view `ev` of that subquery the same. The
-      subquery's WHERE is no ON qual, so `reduce_outer_joins` leaves the
-      join outer (an ON's `e2.b = 'v1'` would make it the anti join,
-      RP-1237). Here the subquery prints zeros, the relation `e2` rather
-      than PostgreSQL's `e_1`, and no Filter on the nullable scan; the view
-      prints no Hash Cond and no Filter at all. `left_null_filter` refuses
-      both, as it does any leaf filter naming the tested column.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a filtered subquery tested is null on that column is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a filtered view tested is null on that column is priced]
-      Backlog-ID: RP-1358
 
 - [ ] **A LEFT join on two hash clauses to, or from, a side keyed by a
       B-tree, whose WHERE tests one `IS NULL`, is an unpriced anti join.**
@@ -7440,3 +7411,47 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       `compute_return_type`, which the planner has no way to send.
       Verify: tests/backlog/test_rp_found_rp1220.py::test_plpgsql_function_refuses_a_pseudo_type
       Backlog-ID: RP-1860
+
+## Found while working RP-1358 (2026-12-03)
+
+Measured on a private PostgreSQL 15.20 cluster, the gap tests' analysed
+`e` and `k`; the gap tests are in `tests/backlog/test_rp_explain_costs.py`.
+
+- [ ] **A filtered subquery or view in a comma FROM list is not pulled
+      up.** `explain select e.a, s.b from e, (select * from k where b =
+      'v1') s where s.a = e.a` is in PostgreSQL 15.20 a `Hash Join` with
+      `Hash Cond: (e.a = k.a)` over `Seq Scan on k` with `Filter: (b =
+      'v1'::text)`; through a view `ev` (`select * from e where b =
+      'v1'`) the same over `Seq Scan on e e_1`. Here the costs are
+      PostgreSQL's, but the scan is drawn `Seq Scan on k s` (`e s` for the
+      view), with no Hash Cond and no Filter: `pull_up_join_sides`
+      (`subquery_pullup.rs`) takes only a JOIN's sides
+      (`take_side`), so a comma item is left as written.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a comma join to a filtered subquery is pulled up], tests/backlog/test_rp_explain_costs.py::test_plan[a comma join to a filtered view is pulled up]
+      Backlog-ID: RP-1864
+
+- [ ] **A LEFT join's ON repeating a restriction of its nullable side
+      filters its scan twice.** `explain select * from e left join k on
+      k.a = e.a and k.b = 'v1' and k.b = 'v1'` is in PostgreSQL 15.20
+      `Hash Left Join (cost=18.75..36.39 rows=1000 width=14)` over `Seq
+      Scan on k (cost=0.00..17.50 rows=100 width=7)` with `Filter: (b =
+      'v1'::text)`: both are one equivalence class, one clause. Here the
+      scan's Filter is the AND of both, `rows=10` (each selectivity
+      applied again) and `cost=0.00..20.00`. The same where a pulled-up
+      subquery's WHERE (`(select * from k where b = 'v1') s`) and the ON's
+      `s.b = 'v1'` say it once each, which with `where s.b is null` is
+      PostgreSQL's `Hash Anti Join (cost=18.75..45.49 rows=900)`; here
+      `rows=990`.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's on repeating its nullable side's restriction filters once], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's on repeating a filtered subquery's where filters once]
+      Backlog-ID: RP-1865
+
+- [ ] **A LEFT join's ON conjunct over its nullable side that is not a
+      plain comparison stays a Join Filter.** `explain select * from e
+      left join e e2 on e.a = e2.a and coalesce(e2.b, 'x') = 'v1'` is in
+      PostgreSQL 15.20 `Hash Left Join (cost=17.56..36.36 rows=1000
+      width=14)` with the conjunct as `Filter: (COALESCE(b,
+      'x'::text) = 'v1'::text)` on `Seq Scan on e e2 (rows=5)`, as any
+      conjunct reading only the nullable side runs in its scan. Here it is
+      a `Join Filter` on the join, and every cost zero.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join on a coalesce of its nullable side runs it in that side's scan]
+      Backlog-ID: RP-1866

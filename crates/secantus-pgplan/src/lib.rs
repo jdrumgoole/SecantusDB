@@ -33460,6 +33460,16 @@ fn plan_join_select(
             Some(N::RangeSubselect(rs)) if rs.lateral => {
                 Err(Error::Unsupported("a LATERAL subquery on this path".into()))
             }
+            // A table read through `(SELECT * FROM k WHERE ...) k`, as the
+            // pull-up leaves an outer join's nullable side filtered below
+            // it (RP-1358): the general join planner scans that table with
+            // the quals as its filter, as PostgreSQL's pulled-up subquery
+            // does, where this path would materialise the subquery.
+            Some(N::RangeSubselect(_))
+                if n.is_some_and(|n| subquery_pullup::filtered_relation(n, lookup).is_some()) =>
+            {
+                Err(Error::Unsupported("a filtered relation on this path".into()))
+            }
             // A subquery side: `... JOIN (SELECT ...) a`. Plan it recursively;
             // the executor materialises its rows. Carries `""` as its table.
             Some(N::RangeSubselect(rs)) => {
