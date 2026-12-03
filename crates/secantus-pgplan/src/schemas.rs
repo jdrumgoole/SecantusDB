@@ -458,6 +458,18 @@ fn hidden_in_public(name: &str, path: &[String]) -> bool {
         && resolve_unqualified(name) == name
 }
 
+/// A DROP's key for a relation or index `schema.name` whose written
+/// schema does not exist. NULs, which no identifier holds, keep it apart
+/// from any stored key: a `public` table may be named `"s.t"`.
+pub fn missing_schema_key(schema: &str, name: &str) -> String {
+    format!("\0{schema}\0{name}")
+}
+
+/// The `(schema, name)` a [`missing_schema_key`] was made of.
+pub fn missing_schema_of(key: &str) -> Option<(&str, &str)> {
+    key.strip_prefix('\0')?.split_once('\0')
+}
+
 /// A relation's own name (`RangeVar.relname`), from its key or from the
 /// name as written a missing `public` relation has for one.
 pub fn relname_of(key: &str) -> String {
@@ -818,8 +830,10 @@ pub fn resolve_type_names(node: &mut N) -> Result<()> {
         // Nor the type a DROP / ALTER / COMMENT names, which `LookupTypeName`
         // finds through the path as it does a column's: after `set
         // search_path = s`, `drop type t` drops `s.t`. A `public` type the
-        // path does not reach is not found: 42704, or under IF EXISTS
-        // `RemoveObjects`'s notice, the type left as it is (RP-1219).
+        // path does not reach is not found (RP-1219): it stays in the list
+        // as written, and the DROP's lookup of each name in turn
+        // (`find_drop_targets`, as `RemoveObjects`) raises its 42704, or
+        // under IF EXISTS its notice, in the statement's order (RP-1371).
         N::DropStmt(d) if names_type(d.remove_type) => {
             let mut kept = Vec::with_capacity(d.objects.len());
             for mut o in std::mem::take(&mut d.objects) {
@@ -840,9 +854,14 @@ pub fn resolve_type_names(node: &mut N) -> Result<()> {
                         }
                         _ => o,
                     }),
-                    Err(Error::UndefinedObject(m)) if d.missing_ok => {
-                        crate::fts::planner_notice(&format!("{m}, skipping"));
-                    }
+                    Err(Error::UndefinedObject(m)) => match sent {
+                        Some((_, written)) => kept.push(pg_query::protobuf::Node {
+                            node: Some(N::List(pg_query::protobuf::List {
+                                items: vec![o, schema_node(&written), schema_node(UNREACHABLE)],
+                            })),
+                        }),
+                        None => return Err(Error::UndefinedObject(m)),
+                    },
                     Err(e) => return Err(e),
                 }
             }
@@ -915,6 +934,12 @@ pub fn resolve_type_names(node: &mut N) -> Result<()> {
 fn type_hidden_in_public(name: &str) -> bool {
     AS_SENT.with(std::cell::Cell::get) && crate::column_type_exists(name)
 }
+
+/// The third item of a DROP TYPE object `[TypeName, written, mark]` whose
+/// type only `public` holds, with `public` off the path: `LookupTypeName`
+/// does not find it, and `drop_type_target` marks it unreachable. A NUL,
+/// which no identifier holds.
+pub(crate) const UNREACHABLE: &str = "\0unreachable";
 
 /// PostgreSQL's 42704 for a type the path does not reach: at the name's
 /// `location`, or with none for a DDL statement's object, which
@@ -1017,18 +1042,6 @@ unsafe fn regclass_literal(n: &pg_query::NodeMut) -> Option<(String, i32)> {
             literal(f.args.first()?)
         }
         _ => None,
-    }
-}
-
-/// The noun a DROP of `remove_type` names its object by in an error.
-fn drop_kind_noun(remove_type: i32) -> &'static str {
-    use pg_query::protobuf::ObjectType;
-    match ObjectType::try_from(remove_type) {
-        Ok(ObjectType::ObjectView) => "view",
-        Ok(ObjectType::ObjectSequence) => "sequence",
-        Ok(ObjectType::ObjectMatview) => "materialized view",
-        Ok(ObjectType::ObjectForeignTable) => "foreign table",
-        _ => "table",
     }
 }
 
@@ -1776,7 +1789,10 @@ pub fn qualify(node: &mut N) -> Result<()> {
             );
             // `DropErrorMsgNonExistent` asks for a written schema first: one
             // that does not exist is 3F000, or under IF EXISTS skipped with
-            // its own notice (RP-533).
+            // its own notice (RP-533). A relation's or an index's is keyed
+            // by `missing_schema_key`, so the DROP's lookup of each name in
+            // turn (`check_drop_kinds`) reports it in the statement's order
+            // (RP-1830).
             if relation_kind || index || on_table {
                 let mut kept = Vec::with_capacity(d.objects.len());
                 for o in std::mem::take(&mut d.objects) {
@@ -1787,8 +1803,8 @@ pub fn qualify(node: &mut N) -> Result<()> {
                                 parts.pop();
                             }
                             match parts.as_slice() {
-                                [schema, _] | [_, schema, _] if !schema_exists(schema) => {
-                                    Some(schema.clone())
+                                [schema, name] | [_, schema, name] if !schema_exists(schema) => {
+                                    Some((schema.clone(), name.clone()))
                                 }
                                 _ => None,
                             }
@@ -1796,13 +1812,18 @@ pub fn qualify(node: &mut N) -> Result<()> {
                         _ => None,
                     };
                     match missing {
-                        Some(schema) if d.missing_ok => crate::fts::planner_notice(&format!(
+                        Some((schema, name)) if !on_table => {
+                            kept.push(pg_query::protobuf::Node {
+                                node: Some(N::List(pg_query::protobuf::List {
+                                    items: vec![string_node(missing_schema_key(&schema, &name))],
+                                })),
+                            });
+                        }
+                        Some((schema, _)) if d.missing_ok => crate::fts::planner_notice(&format!(
                             "schema \"{schema}\" does not exist, skipping"
                         )),
-                        Some(schema) => {
-                            if on_table {
-                                crate::set_error_unpositioned();
-                            }
+                        Some((schema, _)) => {
+                            crate::set_error_unpositioned();
                             return Err(Error::Sqlstate(
                                 "3F000",
                                 format!("schema \"{schema}\" does not exist"),
@@ -1836,42 +1857,26 @@ pub fn qualify(node: &mut N) -> Result<()> {
                 }
                 d.objects = kept;
             }
-            // With IF EXISTS, such a name is skipped with PostgreSQL's
-            // notice, and is not dropped (RP-011).
-            if relation_kind && d.missing_ok {
-                let kind = drop_kind_noun(d.remove_type);
-                d.objects.retain(|o| {
-                    let Some(N::List(l)) = o.node.as_ref() else {
-                        return true;
-                    };
-                    match strings(l).as_deref() {
-                        Some([name]) if hidden_in_public(name, &path) => {
-                            crate::fts::planner_notice(&format!(
-                                "{kind} \"{name}\" does not exist, skipping"
-                            ));
-                            false
-                        }
-                        _ => true,
-                    }
-                });
-            }
             for o in &mut d.objects {
                 if let Some(N::List(l)) = o.node.as_mut() {
                     // A bare name `public` holds, with `public` off the
-                    // path: PostgreSQL finds nothing to drop. (With IF
-                    // EXISTS it skips; see below.)
-                    if relation_kind && !d.missing_ok {
-                        if let Some([name]) = strings(l).as_deref() {
-                            if hidden_in_public(name, &path) {
-                                let kind = drop_kind_noun(d.remove_type);
-                                return Err(Error::Sqlstate(
-                                    "42P01",
-                                    format!("{kind} \"{name}\" does not exist"),
-                                ));
-                            }
+                    // path: PostgreSQL finds nothing to drop. It is keyed
+                    // as written (`public.t`), which no relation is stored
+                    // under, so the DROP's lookup of each name in turn
+                    // (`check_drop_kinds`, as `RemoveRelations`) raises its
+                    // 42P01, or under IF EXISTS its notice, in the
+                    // statement's order (RP-011, RP-1371).
+                    let hidden = match strings(l).as_deref() {
+                        Some([name]) if relation_kind && hidden_in_public(name, &path) => {
+                            Some(format!("public.{name}"))
                         }
-                    }
-                    if relation_kind {
+                        // Already keyed, above.
+                        Some([key]) if missing_schema_of(key).is_some() => Some(key.clone()),
+                        _ => None,
+                    };
+                    if let Some(key) = hidden {
+                        l.items = vec![string_node(key)];
+                    } else if relation_kind {
                         qualify_name_list(l, 0, trivial);
                     } else if on_table {
                         qualify_name_list_as_written(l, 1, trivial);
@@ -2152,10 +2157,12 @@ mod tests {
                     "{sql}"
                 );
             }
-            assert!(matches!(
-                as_sent("drop table t"),
-                Err(Error::Sqlstate("42P01", ref m)) if m == "table \"t\" does not exist"
-            ));
+            // A DROP keeps it, under a key no relation is stored under, for
+            // the server's lookup of each name in turn to report (RP-1371).
+            for sql in ["drop table t", "drop table if exists s.nope, t"] {
+                let out = as_sent(sql).unwrap();
+                assert!(out.contains("\"public.t\""), "{sql}: {out}");
+            }
             // Found by name, where the walk does not reach.
             for sql in [
                 "alter type t rename attribute a to b",

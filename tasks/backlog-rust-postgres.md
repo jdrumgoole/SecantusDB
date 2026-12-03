@@ -4606,22 +4606,6 @@ rolls back.
       Verify: tests/backlog/test_rp_found_rp1362.py::test_comment_on_a_catalog
       Backlog-ID: RP-1659
 
-## Found while working RP-1219 (2026-11-29)
-
-Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
-`tests/backlog/test_rp_found_rp1219.py`.
-
-- [ ] **A notice the planner raises is sent after the executor's.** With
-      `public` off the path, `drop table if exists pt, s.nosuch` (and
-      `drop type if exists c, s.nosuch`) sends `table "pt" does not
-      exist, skipping` after `table "nosuch" ...`; PostgreSQL 15.20 sends
-      them in the statement's order, every lookup being made before
-      anything is dropped (`RemoveObjects`). `flush_notices`
-      (`secantus-pg`) appends `fts::take_notices()` to the executor's
-      queue, so an analysis-time notice (RP-011's, RP-1219's) comes last.
-      Verify: tests/backlog/test_rp_found_rp1219.py::test_drop_if_exists_notices_in_order
-      Backlog-ID: RP-1371
-
 ## Found while working RP-1370 (2026-12-01)
 
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in

@@ -4732,6 +4732,10 @@ pub struct TypeTarget {
     pub builtin: Option<String>,
     /// `t[]`: the array type, which is never the element type itself.
     pub array: bool,
+    /// A bare name only `public` holds, with `public` off the search path:
+    /// `LookupTypeName` does not find it (RP-1219), and the DROP reports
+    /// it missing in its turn among the names (RP-1371).
+    pub unreachable: bool,
 }
 
 /// A type name as PostgreSQL's `TypeNameToString` writes it: the name
@@ -48139,11 +48143,20 @@ fn plan_alter_system(a: &pg_query::protobuf::AlterSystemStmt) -> Result<Statemen
 /// `schemas::resolve_type_names` leaves of one it rewrote (the resolved
 /// `TypeName` and the name as written).
 fn drop_type_target(obj: &pg_query::protobuf::Node, domain: bool) -> Result<TypeTarget> {
-    let (tn, written) = match obj.node.as_ref() {
-        Some(N::TypeName(tn)) => (tn, type_name_to_string(tn)),
+    // `[TypeName, written]` for a name the search path rewrote, and
+    // `[TypeName, written, mark]` for one it does not reach
+    // (`resolve_type_names`).
+    let (tn, written, unreachable) = match obj.node.as_ref() {
+        Some(N::TypeName(tn)) => (tn, type_name_to_string(tn), false),
         Some(N::List(l)) => match l.items.as_slice() {
-            [t, w] => match (t.node.as_ref(), w.node.as_ref()) {
-                (Some(N::TypeName(tn)), Some(N::String(w))) => (tn, w.sval.clone()),
+            [t, w, rest @ ..] => match (t.node.as_ref(), w.node.as_ref(), rest) {
+                (Some(N::TypeName(tn)), Some(N::String(w)), []) => (tn, w.sval.clone(), false),
+                (Some(N::TypeName(tn)), Some(N::String(w)), [m])
+                    if matches!(m.node.as_ref(),
+                        Some(N::String(m)) if m.sval == schemas::UNREACHABLE) =>
+                {
+                    (tn, w.sval.clone(), true)
+                }
                 _ => return Err(Error::Unsupported("this DROP TYPE target".into())),
             },
             _ => return Err(Error::Unsupported("this DROP TYPE target".into())),
@@ -48205,6 +48218,7 @@ fn drop_type_target(obj: &pg_query::protobuf::Node, domain: bool) -> Result<Type
         schema,
         builtin: builtin.then(|| bare.clone()),
         array: !tn.array_bounds.is_empty(),
+        unreachable,
     })
 }
 
@@ -48678,8 +48692,9 @@ fn plan_drop(d: &pg_query::protobuf::DropStmt) -> Result<Statement> {
             .ok_or_else(|| Error::Unsupported("this DROP target".into()))?;
         tables.push(name);
     }
-    // IF EXISTS can be left with none: each was a name the search path does
-    // not reach, skipped with a notice while the statement was qualified.
+    // A name the search path does not reach stays in the list, under a key
+    // no relation is stored under (`schemas::qualify`), for the server's
+    // lookup to report in its turn.
     if tables.is_empty() && !d.missing_ok {
         return Err(Error::Parse("DROP TABLE with no table".into()));
     }
