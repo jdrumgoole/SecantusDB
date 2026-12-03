@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import pytest
@@ -132,18 +133,42 @@ def test_collmod_refuses_a_buckets_collection(rust_mongo: Any, mongod_rs: Any, k
     assert _answers(rust_mongo, kind, changes, "system.buckets.c") == want
 
 
-@pytest.mark.backlog("RM-997")
+@pytest.mark.backlog_fixed("RM-997")
 def test_collmod_checks_the_types_of_its_index_fields(rust_mongo: Any, mongod_rs: Any) -> None:
-    """mongod 8.2.11 refuses (14) an index `name` or `hidden` of the wrong
-    type as it parses the command; this server never checks them."""
+    """mongod 8.2.11 refuses (14) an index field of the wrong type as it
+    parses the command, in the order the fields were sent; this server did
+    not check `name`, `keyPattern` or the booleans."""
 
-    def codes(client: Any) -> list:
-        changes = [{"index": {"name": 5, "hidden": True}}, {"index": {"name": "a", "hidden": "x"}}]
-        return [reply["code"] for _, reply, _, _ in _answers(client, "missing", changes)]
+    def answers(client: Any) -> list:
+        changes = [
+            {"index": {"name": 5, "hidden": True}},
+            {"index": {"name": "a", "hidden": "x"}},
+            {"index": {"name": "a", "keyPattern": [1]}},
+            {"index": {"name": "a", "unique": {}}},
+            {"index": {"name": "a", "prepareUnique": "x"}},
+            {"index": {"name": "a", "forceNonUnique": [1]}},
+            {"index": {"name": "a", "expireAfterSeconds": "x"}},
+            {"index": {"hidden": "x", "name": 5}},
+            {"index": {"name": None, "hidden": 1.5, "keyPattern": None}},
+        ]
 
-    want = codes(mongod_rs)
-    assert want == [14, 14], want
-    assert codes(rust_mongo) == want
+        # mongod lists a field's expected types in no fixed order (it changes
+        # from one start to the next), so compare the list as a set.
+        def types_as_set(errmsg: str) -> str:
+            return re.sub(
+                r"types '\[([^]]*)\]'",
+                lambda m: "types " + repr(sorted(m.group(1).split(", "))),
+                errmsg,
+            )
+
+        return [
+            (r["code"], types_as_set(r["errmsg"]))
+            for _, r, _, _ in _answers(client, "missing", changes)
+        ]
+
+    want = answers(mongod_rs)
+    assert [code for code, _ in want[:8]] == [14] * 8, want
+    assert answers(rust_mongo) == want
 
 
 @pytest.mark.backlog("RM-998")

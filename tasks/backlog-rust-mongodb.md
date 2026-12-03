@@ -3345,15 +3345,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
 
 ## Found working RM-740, time-series DDL (2026-11-29)
 
-- [ ] **`collMod` does not check the types of its index's `name` and
-      `hidden`.** mongod 8.2.11 refuses a wrong type (14) as it parses the
-      command, so before it looks for the collection; this server goes on
-      to answer 26 for a missing one. `expireAfterSeconds` is checked
-      there since RM-905. `keyPattern`, `unique`, `prepareUnique` and
-      `forceNonUnique` were not measured (2026-12-01).
-      Verify: tests/backlog/test_rm_found_rm905.py::test_collmod_checks_the_types_of_its_index_fields
-      Backlog-ID: RM-997
-
 - [ ] **`collMod` checks some options in another order than mongod.** On a
       time-series collection mongod 8.2.11 looks the index up, and refuses
       its `prepareUnique`, before it refuses `validator` or a bad
