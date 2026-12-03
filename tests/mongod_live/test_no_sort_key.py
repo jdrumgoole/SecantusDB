@@ -80,6 +80,11 @@ CASES: dict[str, list] = {
         BY_ID,
     ],
     "$unionWith, a $meta first": [{"$unionWith": "c"}, META, RANK],
+    "$unionWith, a $meta in its sub-pipeline": [
+        {"$unionWith": {"coll": "c", "pipeline": [META]}},
+        RANK,
+    ],
+    "$unionWith behind a $sort, a $meta first": [BY_ID, {"$unionWith": "c"}, META, RANK],
     "$unionWith, a $limit before its documents": [
         {"$unionWith": "c"},
         RANK,

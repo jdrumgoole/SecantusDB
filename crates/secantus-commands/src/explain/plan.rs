@@ -2701,6 +2701,20 @@ fn candidates(
     out
 }
 
+/// An `AND_SORTED`'s recheck: the clauses its scans were assigned first,
+/// then the rest, each in the canonical order (measured 8.2.11,
+/// 2026-12-01: `{$or: [{a: 1}, {b: 2}], e: 3, f: 4}` over the four fields'
+/// indexes rechecks `e`, `f`, then the `$or` above `AND_SORTED(e_1, f_1)`).
+fn own_first(parts: &[Document], own: &BTreeSet<usize>) -> Vec<Document> {
+    let (mut first, rest): (Vec<_>, Vec<_>) = parts
+        .iter()
+        .cloned()
+        .enumerate()
+        .partition(|(i, _)| own.contains(i));
+    first.extend(rest);
+    first.into_iter().map(|(_, c)| c).collect()
+}
+
 fn index_plans(
     parts: &[Document],
     q: &Query,
@@ -2837,10 +2851,11 @@ fn index_plans(
             continue;
         }
         let scans = group.clone().map(|at| out[at].0.scan.clone()).collect();
+        let own: BTreeSet<usize> = group.clone().flat_map(|at| tagged[at].clone()).collect();
         out.push((
             Access {
                 scan: Node::AndSorted(scans),
-                fetch_filter: assemble(parts.to_vec()),
+                fetch_filter: assemble(own_first(parts, &own)),
                 indexed: true,
                 index: None,
                 sorted: false,
@@ -2884,10 +2899,11 @@ fn index_plans(
                 continue;
             }
             let scans = vec![out[x].0.scan.clone(), out[y].0.scan.clone()];
+            let own: BTreeSet<usize> = tagged[x].union(&tagged[y]).copied().collect();
             out.push((
                 Access {
                     scan: Node::AndSorted(scans),
-                    fetch_filter: assemble(parts.to_vec()),
+                    fetch_filter: assemble(own_first(parts, &own)),
                     indexed: true,
                     index: None,
                     sorted: false,

@@ -77,13 +77,13 @@ def test_a_value_elem_match_prints_ne_as_its_not(rust_mongo: Any, mongod: Any) -
     assert _parsed(rust_mongo, filters) == _parsed(mongod, filters)
 
 
-@pytest.mark.backlog("RM-1024")
+@pytest.mark.backlog_fixed("RM-1024")
 def test_a_negated_exists_in_an_elem_match_skips_a_sparse_index(
     rust_mongo: Any, mongod: Any
 ) -> None:
     """mongod 8.2.11 scans the collection for `{$elemMatch: {$exists: false,
-    $gt: 0}}` beside a sparse index on the array; this server scans the
-    index."""
+    $gt: 0}}` beside a sparse index on the array; this server scanned the
+    index (fixed: every child of a value `$elemMatch` must be indexable)."""
 
     def stage(client: Any) -> Any:
         db = _seed(client)

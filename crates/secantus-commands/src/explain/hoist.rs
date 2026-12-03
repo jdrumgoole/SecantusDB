@@ -127,6 +127,36 @@ fn transforms_one_by_one(stage: &Bson) -> bool {
         })
 }
 
+/// Each `$match` and each stage that transforms one by one right behind a
+/// `$unionWith` moved ahead of it, with a copy at the end of its
+/// sub-pipeline, as mongod's `DocumentSourceUnionWith::doOptimizeAt` does
+/// (measured 8.2.11, 2026-12-03, RM-1007: `[$unionWith, {$set: {q: 1}},
+/// {$match: {a: 1}}, {$limit: 1}]` lists `$set`, the `$unionWith` with
+/// both in its pipeline, then `$limit`; a `$sort`, `$limit` or `$redact`
+/// stays behind it).
+fn unions_take_stages(stages: &mut [Bson]) {
+    for at in 1..stages.len() {
+        let moves = as_match(&stages[at]).is_some() || transforms_one_by_one(&stages[at]);
+        let spec = match stages[at - 1].as_document().filter(|d| d.len() == 1) {
+            Some(d) if moves => match d.get("$unionWith") {
+                Some(Bson::String(coll)) => doc! { "coll": coll, "pipeline": [] },
+                Some(Bson::Document(spec)) => spec.clone(),
+                _ => continue,
+            },
+            _ => continue,
+        };
+        let mut spec = spec;
+        let mut pipeline = match spec.get("pipeline") {
+            Some(Bson::Array(p)) => p.clone(),
+            _ => Vec::new(),
+        };
+        pipeline.push(stages[at].clone());
+        spec.insert("pipeline", pipeline);
+        stages[at - 1] = stages[at].clone();
+        stages[at] = Bson::Document(doc! { "$unionWith": spec });
+    }
+}
+
 fn is_skip(stage: &Bson) -> bool {
     stage
         .as_document()
@@ -1483,6 +1513,7 @@ fn hoist(pipeline: &[Bson]) -> Vec<Bson> {
             },
         )
         .collect();
+    unions_take_stages(&mut out);
     copy_matches_ahead_of_redacts(&mut out);
     // A `$skip` / `$limit` is a wall a `$match` never crosses, but mongod
     // still moves one behind it ahead of the stages after it (8.2.11:
@@ -1782,7 +1813,7 @@ fn fill_window(spec: &Document) -> Option<Document> {
 mod tests {
     use super::{
         drop_overridden_sorts, drop_overridden_sorts_everywhere, hoist_matches,
-        optimized_sub_pipeline, runnable, PUSHED_MATCH,
+        optimized_sub_pipeline, runnable, unions_take_stages, PUSHED_MATCH,
     };
     use bson::{doc, Bson};
 
@@ -2091,6 +2122,32 @@ mod tests {
             doc! { "$match": { "n": 2 } },
             sort(n()),
         ]);
+    }
+
+    /// A `$set` and a `$match` behind a `$unionWith` move ahead of it and
+    /// into its sub-pipeline; a `$limit` stays (RM-1007).
+    #[test]
+    fn stages_move_into_both_sides_of_a_union() {
+        let mut p = stages(vec![
+            doc! { "$unionWith": "c" },
+            doc! { "$set": { "q": 1 } },
+            doc! { "$match": { "a": 1 } },
+            doc! { "$limit": 1 },
+        ]);
+        unions_take_stages(&mut p);
+        let sub = stages(vec![
+            doc! { "$set": { "q": 1 } },
+            doc! { "$match": { "a": 1 } },
+        ]);
+        assert_eq!(
+            p,
+            stages(vec![
+                doc! { "$set": { "q": 1 } },
+                doc! { "$match": { "a": 1 } },
+                doc! { "$unionWith": { "coll": "c", "pipeline": sub } },
+                doc! { "$limit": 1 },
+            ])
+        );
     }
 
     /// Sub-pipelines are optimized alike (RM-524).

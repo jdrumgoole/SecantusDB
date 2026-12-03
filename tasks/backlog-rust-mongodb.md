@@ -1404,14 +1404,6 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       joined object. Found 2026-11-26 working RM-683.
       Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_lookup_among_other_pushed_stages_is_explained_as_sbe
       Backlog-ID: RM-827
-- [ ] **A `$set` behind a `$unionWith` is not moved into both its sides.**
-      mongod 8.2.11 lists `[{$unionWith: {coll, pipeline}}, {$set: {q:
-      1}}]` with the `$set` ahead of the `$unionWith` and again at the end
-      of its pipeline; this server lists it behind the `$unionWith`. Other
-      stages that may move were not measured. Found 2026-12-01 working
-      RM-941.
-      Verify: tests/backlog/test_rm_exclusion_listing.py::test_a_set_moves_into_both_sides_of_a_union
-      Backlog-ID: RM-1007
 - [ ] **A null match on an array position matches an array without it.**
       `find({"w.0": null})` returns `{w: []}` here and not on mongod 8.2.11,
       nor does `{"w.0.y": null}` return `{w: []}`, `{w: [5]}`, `{w: [null]}`
@@ -2353,14 +2345,6 @@ What is left, all on the RUST MongoDB server:
       Found 2026-12-01 working RM-845.
       Verify: tests/backlog/test_rm_found_2026_12_01_rm845.py::test_a_value_elem_match_prints_ne_as_its_not
       Backlog-ID: RM-1023
-- [ ] **A negated `$exists` in a value `$elemMatch` is read from a sparse
-      index.** mongod 8.2.11 scans the collection for `{c: {$elemMatch:
-      {$exists: false, $gt: 0}}}` with a sparse `c_1` (multikey); this
-      server scans the index and fetches. Only this filter was measured, and
-      no rows matched it on either server.
-      Found 2026-12-01 working RM-845.
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm845.py::test_a_negated_exists_in_an_elem_match_skips_a_sparse_index
-      Backlog-ID: RM-1024
 - [ ] **A `FETCH` over an index scan of intervals that are not all
       points is not run in SBE under a group that reads no field.**
       mongod 8.2.11 runs `count` on a view `{$match: {a: {$gt: 1}}}` with
@@ -2459,14 +2443,6 @@ would see them. What is left:
       (RM-851).
       Verify: tests/backlog/test_rm_found_2026_12_01_rm851.py::test_a_shared_inexact_or_scan_has_a_fetch_of_its_own
       Backlog-ID: RM-987
-- [ ] **An `AND_SORTED`'s FETCH rechecks in the canonical order.** mongod
-      8.2.11 puts the clauses the scans were assigned first: `{$or: [{a: 1},
-      {b: 2}], e: 3, f: 4}` over the four fields' indexes lists `e`, `f`,
-      then the `$or` above `AND_SORTED(e_1, f_1)`; this server lists the
-      `$or` first (`index_plans` takes `assemble(parts)`). Found 2026-12-01
-      (RM-851).
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm851.py::test_an_intersection_rechecks_its_own_clauses_first
-      Backlog-ID: RM-988
 - [ ] **An `$or` with a compound branch beside a clause is enumerated as the
       product of its branches' indexes; mongod's list is shorter.** mongod
       8.2.11 lists eight plans for `{$or: [{a: 3, b: 1}, {b: 5}], c: {$lt:
@@ -3369,15 +3345,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
 
 ## Found working RM-740, time-series DDL (2026-11-29)
 
-- [ ] **`collMod` does not check the types of its index's `name` and
-      `hidden`.** mongod 8.2.11 refuses a wrong type (14) as it parses the
-      command, so before it looks for the collection; this server goes on
-      to answer 26 for a missing one. `expireAfterSeconds` is checked
-      there since RM-905. `keyPattern`, `unique`, `prepareUnique` and
-      `forceNonUnique` were not measured (2026-12-01).
-      Verify: tests/backlog/test_rm_found_rm905.py::test_collmod_checks_the_types_of_its_index_fields
-      Backlog-ID: RM-997
-
 - [ ] **`collMod` checks some options in another order than mongod.** On a
       time-series collection mongod 8.2.11 looks the index up, and refuses
       its `prepareUnique`, before it refuses `validator` or a bad
@@ -3653,16 +3620,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       2026-12-01).
       Verify: tests/backlog/test_rm_found_rm917.py::test_a_near_update_reports_its_works
       Backlog-ID: RM-984
-
-## Found working RM-1048, oplog scans (2026-12-01)
-
-- [ ] **A LIMIT under a SUBPLAN is worked once too often.** `explain` of a
-      `find` with a limit and a rooted `$or` no index serves counts the
-      LIMIT's works one past mongod 8.2.11's: the SUBPLAN above it finds it
-      at its end without working it, and this server counts that work for
-      both stages (5 and 6 under a SUBPLAN of 6 works, `limit: 2` filled).
-      Verify: tests/backlog/test_rm_found_oplog_scan.py::test_a_limit_under_a_subplan_is_not_worked_at_its_end
-      Backlog-ID: RM-1064
 
 ## Found working RM-903, a `$limit` copied ahead of an `$unwind` (2026-12-02)
 
