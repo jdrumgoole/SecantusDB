@@ -1501,6 +1501,13 @@ one beside it.
       passed. Ruled out: a stale `try_index_relations` memo across the
       CREATE INDEX's commit, since `planner_generation()` is `None` while
       an index-catalog write is uncommitted, so nothing is memoised then.
+      An instrumented build (run 47195740339 on the never-merged
+      `rp-1652-diag`, 2026-12-03) logged every `am_shapes` derivation that
+      found a GIN index stored but no GIN shape, while
+      `test_rp_btree_gin_types.py` and `test_rp_1514.py` ran 12 times on
+      each of two runners beside two CPU spinners (`-n 4`): no 40001 in 24
+      passes, and every one of the 48 logged derivations was RP-287's
+      unmodelled enum index (`rp287_e`), not this.
       Verify: none -- two failures on Linux runners, not reproduced; RP-287's and RP-1514's regression tests stay in CI
       Backlog-ID: RP-1652
 
