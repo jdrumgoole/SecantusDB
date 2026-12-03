@@ -13189,10 +13189,12 @@ fn hash_full_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option
 /// over the nullable side's cheapest path, or a Material of it
 /// ([`joincost::cheapest_nest_loop_anti`]), is [`JoinPick::Nest`].
 ///
-/// PostgreSQL also weighs a Merge Anti Join, which is not priced here: a
-/// path is answered only where it is cheaper than the inputs a merge must
-/// start with, so no merge can beat it. A preserved side read through an
-/// index for its own WHERE is not priced.
+/// PostgreSQL also weighs a Merge Anti Join, sorting both sides
+/// (`sort_inner_and_outer`), priced where neither key leads an index and
+/// the one clause is the join's only qual (RP-1389). Elsewhere a path is
+/// answered only where it is cheaper than the inputs a merge must start
+/// with, so no merge can beat it. A preserved side read through an index
+/// for its own WHERE is not priced.
 ///
 /// Its join filters are `filter` (RP-1237): one more of its quals each, so
 /// `compute_semi_anti_join_factors` multiplies their JOIN_ANTI
@@ -13361,19 +13363,46 @@ fn hash_anti_join_of(
     // each pair pays every join clause, its `=` and each side's operators.
     let qual = costsize::CPU_OPERATOR_COST * (1.0 + more.len() as f64 + ops_a + ops_b) + qp;
     let plain = joincost::cheapest_nest_loop_anti(a.scan, b.scan, qual, (jselec, match_count));
+    // `sort_inner_and_outer`'s Merge Anti Join (RP-1389), both sides'
+    // cheapest paths sorted on the one clause, where no index on either
+    // key offers a presorted input and every join clause is a merge clause
+    // (`skip_mark_restore`). Over an expression key `mergejoinscansel`
+    // keeps its defaults; over two columns it bounds the inner's read.
+    // `approx_tuple_count` is the clause's JOIN_INNER selectivity over
+    // both inputs' rows.
+    let merge = if a.key_indexed || b.key_indexed || !more.is_empty() || filter.count != 0 {
+        None
+    } else if a.key_ops > 0.0 || b.key_ops > 0.0 || a.no_stats || b.no_stats {
+        Some((0.0, 1.0))
+    } else {
+        merge_column(&a)
+            .zip(merge_column(&b))
+            .and_then(|(ca, cb)| joincost::mergejoinscansel(&ca, &cb))
+            .map(|(_, _, rs, re)| (rs, re))
+    }
+    .map(|scansel| {
+        let tuples = costsize::clamp_row_est(outer.rows * inner.rows * clause_nselec);
+        joincost::merge_anti_join_sorted(&outer, &inner, scansel, tuples)
+    });
     let rows = costsize::clamp_row_est(outer.rows * (1.0 - jselec));
     // The join's paths in the order `add_paths_to_joinrel` makes them: the
     // nested loops, the unparameterized one first (`set_cheapest` puts the
     // cheapest total path at the head of `cheapest_parameterized_paths`),
     // then the hash join.
     enum Path {
+        /// `sort_inner_and_outer`'s, made first.
+        Merge(joincost::MergePlan),
         Plain,
         /// The index scan a probe: its `(startup, total, rows)`.
         Index((f64, f64, f64)),
         Bitmap,
         Hash,
     }
-    let mut paths = vec![(Path::Plain, (plain.startup, plain.total))];
+    let mut paths = Vec::new();
+    if let Some(m) = merge {
+        paths.push((Path::Merge(m), (m.startup, m.total)));
+    }
+    paths.push((Path::Plain, (plain.startup, plain.total)));
     // A parameterized probe keeps the join filter as the loop's qual,
     // which the probe's pricing does not charge.
     if b.key_indexed && filter.count != 0 {
@@ -13427,11 +13456,24 @@ fn hash_anti_join_of(
         .collect();
     let (kept, cheapest, _) = joincost::base_pathlist(&costs, false)?;
     let (path, (startup, total)) = &paths[*kept.get(cheapest)?];
-    if *total >= sorts {
+    // Where no merge is priced, a path is answered only where it is
+    // cheaper than the inputs a merge must start with.
+    if merge.is_none() && *total >= sorts {
         return None;
     }
     let join = (*startup, *total, rows, a.above + b.above);
     match path {
+        Path::Merge(plan) => Some((
+            a.scan,
+            b.scan,
+            join,
+            JoinPick::Merge {
+                b_outer: false,
+                plan: *plan,
+                index_only: (false, false),
+            },
+            [a.index, b.index],
+        )),
         Path::Hash => Some((
             a.scan,
             b.scan,

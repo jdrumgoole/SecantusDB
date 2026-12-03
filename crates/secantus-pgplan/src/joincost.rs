@@ -1001,6 +1001,32 @@ pub fn merge_join_sorted(
     scansel: (f64, f64, f64, f64),
     tuples: f64,
 ) -> MergePlan {
+    merge_join_sorted_with(outer, inner, scansel, tuples, false)
+}
+
+/// [`merge_join_sorted`] for a Merge Anti Join (RP-1389) whose join
+/// clauses are all merge clauses: `initial_cost_mergejoin` reads the
+/// outer input whole (JOIN_ANTI), `scansel` being the inner's start and
+/// end fractions, and `final_cost_mergejoin` sets `skip_mark_restore`, as
+/// the executor stops at an outer row's first match -- nothing rescanned,
+/// and no Material even over a Sort expected to spill. `tuples` is the
+/// clauses' `approx_tuple_count` (their JOIN_INNER selectivity).
+pub fn merge_anti_join_sorted(
+    outer: &JoinSide,
+    inner: &JoinSide,
+    scansel: (f64, f64),
+    tuples: f64,
+) -> MergePlan {
+    merge_join_sorted_with(outer, inner, (0.0, 1.0, scansel.0, scansel.1), tuples, true)
+}
+
+fn merge_join_sorted_with(
+    outer: &JoinSide,
+    inner: &JoinSide,
+    scansel: (f64, f64, f64, f64),
+    tuples: f64,
+    skip_mark_restore: bool,
+) -> MergePlan {
     let (outer_path_rows, inner_path_rows) = (outer.rows.max(1.0), inner.rows.max(1.0));
     let (os, oe, is, ie) = scansel;
     let outer_skip_rows = (outer_path_rows * os).round_ties_even();
@@ -1029,7 +1055,7 @@ pub fn merge_join_sorted(
     startup += isort.0 + (isort.1 - isort.0) * is;
     let inner_run_cost = (isort.1 - isort.0) * (ie - is);
     // `final_cost_mergejoin`.
-    let rescanned = if inner.unique {
+    let rescanned = if inner.unique || skip_mark_restore {
         0.0
     } else {
         (tuples - inner_path_rows).max(0.0)
@@ -1037,9 +1063,10 @@ pub fn merge_join_sorted(
     let rescanratio = 1.0 + rescanned / inner_rows;
     let bare = inner_run_cost * rescanratio;
     let mat = inner_run_cost + CPU_OPERATOR_COST * inner_rows * rescanratio;
-    // A Material when cheaper, and always over a Sort expected to spill.
+    // A Material when cheaper, and always over a Sort expected to spill;
+    // never where mark/restore is skipped.
     let spills = relation_byte_size(inner_path_rows, inner.width.unwrap_or(0)) > WORK_MEM_BYTES;
-    let materialize = mat < bare || spills;
+    let materialize = !skip_mark_restore && (mat < bare || spills);
     run += if materialize { mat } else { bare };
     // `cost_qual_eval` over every merge clause: each one's `=` and each
     // side's operators in them (RP-1239).
@@ -4209,6 +4236,38 @@ mod tests {
             default_ndistinct: true,
             ..pk()
         }
+    }
+
+    /// A Merge Anti Join (RP-1389): PostgreSQL 15.20, `e` (1,000 rows,
+    /// width 7, its Seq Scan 0.00..15.00) anti joined to itself on `e.a =
+    /// e2.a + 1 + 1`, both sorted (64.83..67.33): `Merge Anti Join
+    /// (cost=129.66..159.66)`. Every clause a merge clause, so
+    /// `skip_mark_restore`: nothing rescanned however many rows match,
+    /// and no Material.
+    #[test]
+    fn a_merge_anti_join_skips_mark_and_restore() {
+        let e = JoinSide {
+            rows: 1000.0,
+            tuples: 1000.0,
+            scan: (0.0, 15.0),
+            startup_scan: (0.0, 15.0),
+            rel_rows: 1000.0,
+            width: Some(7),
+            key_ops: 0.0,
+            ..plain()
+        };
+        let e2 = JoinSide { key_ops: 2.0, ..e };
+        let m = merge_anti_join_sorted(&e, &e2, (0.0, 1.0), 1000.0);
+        assert_eq!(
+            (format!("{:.2}", m.startup), format!("{:.2}", m.total)),
+            ("129.66".to_string(), "159.66".to_string())
+        );
+        assert_eq!(m.material, None);
+        // Five matches an outer row would rescan the inner's Sort in an
+        // inner join; an anti join stops at the first.
+        let many = merge_anti_join_sorted(&e, &e2, (0.0, 1.0), 5000.0);
+        assert_eq!(many.material, None);
+        assert!((many.total - m.total - 4000.0 * CPU_TUPLE_COST).abs() < 1e-9);
     }
 
     /// `initial_cost_mergejoin`'s scan fractions (RP-401): PostgreSQL

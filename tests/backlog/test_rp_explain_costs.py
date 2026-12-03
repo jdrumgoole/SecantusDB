@@ -17447,7 +17447,8 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
-    # RP-1241): the anti join's cheapest path a merge on the expression.
+    # RP-1241): the anti join's cheapest path a merge on the expression,
+    # priced since RP-1389 (`sort_inner_and_outer`, `skip_mark_restore`).
     "an anti join on a costlier expression key is a merge anti join": (
         "RP-1389",
         _ANALYSED,
@@ -17461,6 +17462,40 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
             "        Sort Key: (((e2.a + 1) + 1))",
             "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20 (found while working RP-1389): the
+    # merge sorts both inputs on both clauses' keys.
+    "an anti join on an expression key and a second clause is a merge anti join": (
+        "RP-1930",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a = e2.a + 1 + 1 and e.b = e2.b"
+        " where e2.b is null",
+        [
+            "Merge Anti Join  (cost=129.66..155.66 rows=500 width=14)",
+            "  Merge Cond: ((e.a = (((e2.a + 1) + 1))) AND (e.b = e2.b))",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e.a, e.b",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: (((e2.a + 1) + 1)), e2.b",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20 (found while working RP-1389): the
+    # preserved side read presorted through its primary key
+    # (`match_unsorted_outer`), the other sorted on the expression.
+    "an anti join on an expression key from a primary key is a merge reading its index": (
+        "RP-1931",
+        _ANALYSED,
+        "explain select * from k left join e on k.a = e.a + 1 + 1 where e.a is null",
+        [
+            "Merge Anti Join  (cost=65.10..135.60 rows=500 width=14)",
+            "  Merge Cond: (k.a = (((e.a + 1) + 1)))",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..43.27 rows=1000 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: (((e.a + 1) + 1))",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
@@ -24882,6 +24917,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1389",
         "RP-1388",
         "RP-1367",
         "RP-1387",
