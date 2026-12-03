@@ -2036,14 +2036,6 @@ Still different, all 77:
       RM-909.
       Verify: tests/backlog/test_rm_found_2026_12_01_rm909.py::test_exists_over_a_multikey_sparse_index_is_exact, tests/backlog/test_rm_found_2026_12_01_rm909.py::test_a_sparse_dotted_multikey_index_holds_mongods_keys
       Backlog-ID: RM-993
-- [ ] **A count over a descending, then a range-bounded field examines one key
-      more than mongod's.** For a count of `{a: {$gte: 3}, b: {$lt: 5}}` over
-      `{a: -1, b: 1}`,
-      mongod 8.2.11 examines 107 keys and this server 108, over the same
-      IXSCAN bounds; over `a_1_b_1` both examine 107. Not traced. Found
-      2026-12-01 working RM-909.
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm909.py::test_a_descending_scan_examines_mongods_keys
-      Backlog-ID: RM-996
 - [ ] **An object-form `$elemMatch` in an `$or` branch gets fewer plans than
       mongod's.** For `{$or: [{d: {$elemMatch: {e: {$lt: 3}}}}, {b: 5}], z:
       null}` over `a_1`, `b_1`, `d.e_1`, `a_1_d.e_1` and `b_1_d.e_1`, mongod
