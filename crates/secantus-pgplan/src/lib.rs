@@ -8878,8 +8878,8 @@ thread_local! {
 }
 
 /// Note the bare names among a CREATE FUNCTION's parameter and result
-/// types, or a CREATE / ALTER TABLE's column types, replacing the last
-/// statement's.
+/// types, a CREATE / ALTER TABLE's column types, or a DROP FUNCTION's
+/// argument types, replacing the last statement's.
 fn note_types_as_written(node: &N) {
     let types: Vec<&pg_query::protobuf::TypeName> = match node {
         N::CreateFunctionStmt(f) => f
@@ -8908,6 +8908,22 @@ fn note_types_as_written(node: &N) {
                     _ => None,
                 },
                 _ => None,
+            })
+            .collect(),
+        // A DROP FUNCTION's argument types, which its IF EXISTS notice names
+        // as written (RP-1396).
+        N::DropStmt(d) if routine_object_type(d.remove_type) => d
+            .objects
+            .iter()
+            .filter_map(|o| match o.node.as_ref()? {
+                N::ObjectWithArgs(ow) => Some(ow),
+                _ => None,
+            })
+            .flat_map(|ow| {
+                ow.objargs.iter().filter_map(|a| match a.node.as_ref()? {
+                    N::TypeName(tn) => Some(tn),
+                    _ => None,
+                })
             })
             .collect(),
         _ => return,
@@ -8950,6 +8966,20 @@ fn shell_as_written(tn: &pg_query::protobuf::TypeName) -> Option<String> {
     } else {
         parts.join(".")
     })
+}
+
+/// A `TypeName` as `TypeNameToString` prints it: as the statement wrote
+/// it, though the search path has since qualified a bare name
+/// ([`note_types_as_written`]).
+fn type_name_as_written(tn: &pg_query::protobuf::TypeName) -> String {
+    match type_name_parts(tn).as_slice() {
+        [_, bare] if written_bare(tn, bare) => {
+            let mut written = tn.clone();
+            written.names.remove(0);
+            type_name_to_string(&written)
+        }
+        _ => type_name_to_string(tn),
+    }
 }
 
 /// Whether the statement wrote this `TypeName` as the bare `bare`, before
@@ -36984,6 +37014,20 @@ pub fn display_type(internal: &str) -> String {
     .to_string()
 }
 
+/// A type key as `format_type_be` prints it: a built-in by its SQL name,
+/// a user type bare when the search path finds it (`TypeIsVisible`),
+/// qualified otherwise ([`schemas::type_visible_name`]).
+pub(crate) fn format_type_be(ty: &str) -> String {
+    let (element, array) = match ty.strip_suffix("[]") {
+        Some(e) => (e, "[]"),
+        None => (ty, ""),
+    };
+    if pgtypes::is_builtin_type(element) || !column_type_exists(element) {
+        return display_type(ty);
+    }
+    format!("{}{array}", schemas::type_visible_name(element))
+}
+
 /// A target that is `generate_series(...)`, possibly wrapped in one or more
 /// casts (`generate_series(1, 2)::int4`, `...::int4::text`).
 ///
@@ -48980,7 +49024,9 @@ fn plan_drop(d: &pg_query::protobuf::DropStmt) -> Result<Statement> {
     };
     if let Some(kind) = routine_kind {
         // `DROP FUNCTION f(), g()`: one drop per function, run in order.
-        if d.objects.len() > 1 {
+        // None at all when IF EXISTS skipped each for a type the path does
+        // not reach (`schemas::resolve_type_names`).
+        if d.objects.len() != 1 {
             let mut drops = Vec::with_capacity(d.objects.len());
             for o in &d.objects {
                 let mut one = d.clone();
@@ -49024,7 +49070,7 @@ fn plan_drop(d: &pg_query::protobuf::DropStmt) -> Result<Statement> {
             o.objargs
                 .iter()
                 .filter_map(|n| match n.node.as_ref()? {
-                    N::TypeName(tn) => Some(type_name_to_string(tn)),
+                    N::TypeName(tn) => Some(type_name_as_written(tn)),
                     _ => None,
                 })
                 .collect::<Vec<_>>()
@@ -51865,11 +51911,13 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
         let value = const_value(arg, params)?;
         let ty = static_type(arg, &value);
         // `transformCollateClause` asks `type_is_collatable`, which a domain
-        // over a collatable type is (RP-802).
+        // over a collatable type is (RP-802), and names the type as
+        // `format_type_be` does, at the clause.
         if !collation::collatable(&ty) {
+            set_error_location(cc.location);
             return Err(Error::DatatypeMismatch(format!(
                 "collations are not supported by type {}",
-                display_type(&ty)
+                format_type_be(&ty)
             )));
         }
         let collation = cc

@@ -1,6 +1,6 @@
 """`pg_catalog` as the creation namespace (RP-1222) and what was found
 while working it: RP-1404..RP-1407, fixed with it, and the gap tests of
-RP-1394..RP-1403 (RP-1394 since fixed).
+RP-1394..RP-1403 (RP-1394 and RP-1396..RP-1398 since fixed).
 
 Each scenario's statements run in one autocommit connection and clean up
 after themselves. An answer is the rows for a query, the command tag for a
@@ -576,10 +576,10 @@ def test_has_table_privilege_on_catalog(rust_pg: Any) -> None:
     )
 
 
-@pytest.mark.backlog("RP-1396")
+@pytest.mark.backlog_fixed("RP-1396")
 def test_path_type_in_array_and_signature(rust_pg: Any) -> None:
-    """A type of a non-public path is found in `ARRAY[...]` and in a DROP FUNCTION's
-    signature."""
+    """A type of a non-public path was found in `ARRAY[...]` and in a DROP FUNCTION's
+    signature (42704 and 42883)."""
     check(
         rust_pg,
         [
@@ -643,9 +643,10 @@ def test_range_constructor_on_the_path(rust_pg: Any) -> None:
     )
 
 
-@pytest.mark.backlog("RP-1398")
+@pytest.mark.backlog_fixed("RP-1398")
 def test_function_arguments_print_visible_type_bare(rust_pg: Any) -> None:
-    """`pg_get_function_arguments` prints a type the path reaches bare."""
+    """`pg_get_function_arguments` printed a type the path reaches bare (it was
+    qualified)."""
     check(
         rust_pg,
         [
