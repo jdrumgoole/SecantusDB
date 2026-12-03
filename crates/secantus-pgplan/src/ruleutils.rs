@@ -6170,14 +6170,8 @@ fn qual_column(p: &Node) -> Option<String> {
         Some(N::ColumnRef(c)) => names(&c.fields).pop(),
         _ => None,
     };
-    let constant = |n: &Node| {
-        matches!(
-            n.node.as_ref(),
-            Some(N::AConst(_) | N::TypeCast(_) | N::ParamRef(_))
-        )
-    };
     let constants = |n: Option<&Node>| match n.and_then(|n| n.node.as_ref()) {
-        Some(N::List(l)) => !l.items.is_empty() && l.items.iter().all(constant),
+        Some(N::List(l)) => !l.items.is_empty() && l.items.iter().all(folded_constant),
         _ => false,
     };
     match p.node.as_ref() {
@@ -6209,9 +6203,9 @@ fn qual_column(p: &Node) -> Option<String> {
             };
             // An InitPlan's parameter is fixed before the scan (RP-440).
             let konst = |n: Option<&Node>| match n.and_then(|n| n.node.as_ref()) {
-                Some(N::AConst(_) | N::TypeCast(_) | N::ParamRef(_)) => true,
                 Some(N::SubLink(s)) => is_init_plan(s),
-                _ => false,
+                Some(_) => n.is_some_and(folded_constant),
+                None => false,
             };
             let (l, r) = (e.lexpr.as_deref(), e.rexpr.as_deref());
             if konst(r) {
@@ -6223,6 +6217,17 @@ fn qual_column(p: &Node) -> Option<String> {
             }
         }
         _ => None,
+    }
+}
+
+/// An operand the planner holds as a constant: a literal, a cast, a
+/// parameter, or an `ARRAY[...]` of them, which `eval_const_expressions`
+/// folds to one `Const` (`'{1,1}'::integer[]`, RP-1501).
+fn folded_constant(n: &Node) -> bool {
+    match n.node.as_ref() {
+        Some(N::AConst(_) | N::TypeCast(_) | N::ParamRef(_)) => true,
+        Some(N::AArrayExpr(a)) => a.elements.iter().all(folded_constant),
+        _ => false,
     }
 }
 
@@ -6288,15 +6293,25 @@ fn qual_cost_and_class(
     types: &dyn Fn(&str) -> Option<String>,
 ) -> Option<(f64, Option<String>)> {
     use crate::costsize::CPU_OPERATOR_COST as OP;
+    // A literal, cast or not, or an `ARRAY[...]` of them, which
+    // `eval_const_expressions` folds to one `Const` (RP-1501).
+    fn folded_literal(n: Option<&Node>) -> bool {
+        match n.and_then(|n| n.node.as_ref()) {
+            Some(N::AConst(_)) => true,
+            Some(N::AArrayExpr(a)) => a.elements.iter().all(|e| folded_literal(Some(e))),
+            Some(N::TypeCast(t)) => {
+                matches!(
+                    t.arg.as_deref().and_then(|a| a.node.as_ref()),
+                    Some(N::AConst(_) | N::AArrayExpr(_))
+                ) && folded_literal(t.arg.as_deref())
+            }
+            _ => false,
+        }
+    }
     let literal = |n: Option<&Node>| match n.and_then(|n| n.node.as_ref()) {
-        Some(N::AConst(_)) => true,
         // An InitPlan's parameter is pseudoconstant (RP-440).
         Some(N::SubLink(s)) => is_init_plan(s),
-        Some(N::TypeCast(t)) => matches!(
-            t.arg.as_deref().and_then(|a| a.node.as_ref()),
-            Some(N::AConst(_))
-        ),
-        _ => false,
+        _ => folded_literal(n),
     };
     let column = |n: Option<&Node>| match n.and_then(|n| n.node.as_ref()) {
         Some(N::ColumnRef(c)) => names(&c.fields).pop(),
@@ -8286,6 +8301,53 @@ mod tests {
                 Some(want.into_iter().map(String::from).collect()),
                 "{sql}"
             );
+        }
+    }
+    /// An `ARRAY[...]` of constants is one folded constant, so a column
+    /// compared with it, on either side, may be an index qual on that
+    /// column, and its `=` is placed after the scan's other quals; one
+    /// built from a column is neither (RP-1501, RP-1813, RP-1814; PostgreSQL 15.20
+    /// over `t (t int[], b int)`).
+    #[test]
+    fn an_array_of_constants_is_an_index_qual() {
+        let def = TableDef::new(
+            "t",
+            vec![
+                Column::new("t", "int4[]", false),
+                Column::new("b", "int4", false),
+            ],
+        );
+        let t = Some("t".to_string());
+        for (sql, want) in [
+            (
+                "select 1 from t where t = array[1, 1] and b < 0",
+                vec![
+                    ("(b < 0)", Some("b".to_string())),
+                    ("(t = '{1,1}'::integer[])", t.clone()),
+                ],
+            ),
+            (
+                "select 1 from t where array[1, 1] = t",
+                vec![("('{1,1}'::integer[] = t)", t.clone())],
+            ),
+            (
+                "select 1 from t where t < array[5, 1]",
+                vec![("(t < '{5,1}'::integer[])", t.clone())],
+            ),
+            (
+                "select 1 from t where t = array[b, 1]",
+                vec![("(t = ARRAY[b, 1])", None)],
+            ),
+        ] {
+            let Some(N::SelectStmt(s)) = parse_select(sql).and_then(|n| n.node) else {
+                panic!("not a select");
+            };
+            let got = explain_conjuncts(s.where_clause.as_deref().unwrap(), &def);
+            let want: Vec<(String, Option<String>)> = want
+                .into_iter()
+                .map(|(text, col)| (text.to_string(), col))
+                .collect();
+            assert_eq!(got, Some(want), "{sql}");
         }
     }
 }

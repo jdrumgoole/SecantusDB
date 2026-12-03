@@ -10997,8 +10997,7 @@ impl PgHandler {
     /// value), `None` where it was measured in an order that is not the
     /// column's (a string in a collation that does not compare by bytes,
     /// unless ANALYZE sorted it under that collation: `Slots::sorted`; a
-    /// column whose statistics are not modelled), or where the index
-    /// scan's conditions are not printed (an array).
+    /// column whose statistics are not modelled).
     fn stats_correlations(
         &self,
         def: &secantus_pgcatalog::TableDef,
@@ -11019,8 +11018,7 @@ impl PgHandler {
                     .is_some_and(|c| {
                         let base = c.pg_type.trim_start_matches("pg_catalog.");
                         let (numeric, ordered) = self.column_key_order(c);
-                        statistic::array_element(base).is_none()
-                            && (numeric || ordered || base == "bool" || sorted)
+                        numeric || ordered || base == "bool" || sorted
                     });
                 let c = match a.as_ref().map(|a| a.slots.as_ref().map(|s| s.correlation)) {
                     Some(Some(Some(c))) if in_order => Some(f64::from(c)),
