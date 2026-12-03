@@ -6483,16 +6483,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1222.py`.
 
-- [ ] **An `information_schema` written first on the path is not where an
-      unqualified CREATE lands.** After `set search_path =
-      information_schema`, `create type t as enum ('a')` (a domain, a table
-      too) is made there on PostgreSQL 15.20; here it is 3F000 `no schema
-      has been selected to create in`, or it goes to the path's next schema.
-      `creation_schema_on` (`schemas.rs`) skips it: a relation's key has no
-      place there yet (`split_key` reads `information_schema.t` as a
-      `public` name).
-      Verify: tests/backlog/test_rp_found_rp1222.py::test_information_schema_is_creation_namespace
-      Backlog-ID: RP-1394
 - [ ] **A role that is not a superuser cannot read a system catalog by its
       bare name.** After `set role r`, `select count(*) from pg_class`
       (`pg_type`, `pg_namespace`, under any path) is 42501 `permission
@@ -6553,6 +6543,36 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       is looked up as a bare one.
       Verify: tests/backlog/test_rp_found_rp1222.py::test_pg_catalog_call_does_not_reach_public
       Backlog-ID: RP-1403
+
+## Found while working RP-1394 (2026-12-03)
+
+Measured on PostgreSQL 15.20. The gap tests are in
+`tests/backlog/test_rp_found_rp1394.py`.
+
+- [ ] **A function of `information_schema` is not found by its qualified
+      name.** `create function information_schema.f() returns int language
+      sql as 'select 1'` is made there, but `select information_schema.f()`
+      is 42883 `function information_schema.f() does not exist` and `drop
+      function information_schema.f()` 42883 `function f() does not
+      exist`; PostgreSQL 15.20 calls and drops it. Unqualified, with
+      `information_schema` on the path, both work. `routine_name`
+      (`schemas.rs`) drops the `information_schema.` qualifier, as that
+      schema was taken to hold only built-ins (RP-143), so the lookup asks
+      for a bare `f` the function is not stored under; keeping it needs
+      the built-ins of that schema (`_pg_expandarray`, ...) told apart.
+      Verify: tests/backlog/test_rp_found_rp1394.py::test_information_schema_function_by_qualified_name
+      Backlog-ID: RP-1874
+- [ ] **A view of `information_schema` is not found by its bare name on the
+      path.** After `set search_path = information_schema` (or `public,
+      information_schema`), `select count(*) > 0 from tables` is 42P01
+      `relation "tables" does not exist`; PostgreSQL 15.20 reads the view.
+      `resolve_unqualified` (`schemas.rs`) looks only for user relation
+      keys on the path, and `path_is_trivial` reads `public,
+      information_schema` as a path with nothing to rewrite; the system
+      view is reached only as `information_schema.tables`. Resolving it has
+      to keep the path's order (a `public.tables` first on the path wins).
+      Verify: tests/backlog/test_rp_found_rp1394.py::test_information_schema_view_by_bare_name
+      Backlog-ID: RP-1875
 
 ## Found while working RP-1244 (2026-11-30)
 

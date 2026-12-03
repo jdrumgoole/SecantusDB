@@ -38138,13 +38138,15 @@ impl PgHandler {
 
     /// The catalog key a relation named in TEXT resolves to (`'s.t'`,
     /// `'t'`, `'public.t'`): a user schema keeps its `schema.` prefix, a
-    /// builtin one drops it, and a bare name walks the search_path.
+    /// builtin one drops it, and a bare name walks the search_path. What a
+    /// user made in `information_schema` keeps that schema's prefix too.
     fn relation_text_key(text: &str) -> String {
         let parts: Vec<&str> = text.split('.').map(|p| p.trim_matches('"')).collect();
         match parts.as_slice() {
             [.., schema, name] if secantus_pgplan::schemas::schema_exists(schema) => {
                 secantus_pgplan::schemas::relation_key(
-                    if matches!(*schema, "pg_catalog" | "information_schema")
+                    if (matches!(*schema, "pg_catalog" | "information_schema")
+                        && !secantus_pgplan::schemas::user_in_information_schema(schema, name))
                         || schema.starts_with("pg_temp")
                     {
                         "public"

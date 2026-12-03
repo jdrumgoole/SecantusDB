@@ -1,6 +1,6 @@
 """`pg_catalog` as the creation namespace (RP-1222) and what was found
 while working it: RP-1404..RP-1407, fixed with it, and the gap tests of
-RP-1394..RP-1403.
+RP-1394..RP-1403 (RP-1394 since fixed).
 
 Each scenario's statements run in one autocommit connection and clean up
 after themselves. An answer is the rows for a query, the command tag for a
@@ -385,10 +385,11 @@ def test_enum_input_error_names_a_visible_type_bare(rust_pg: Any) -> None:
     )
 
 
-@pytest.mark.backlog("RP-1394")
+@pytest.mark.backlog_fixed("RP-1394")
 def test_information_schema_is_creation_namespace(rust_pg: Any) -> None:
-    """An `information_schema` written first on the path is where an unqualified CREATE
-    lands."""
+    """An `information_schema` written first on the path was where an unqualified CREATE
+    landed: a type, a domain, a table (each was 3F000), and a table took no name one of
+    the schema's own views has."""
     check(
         rust_pg,
         [
@@ -398,6 +399,39 @@ def test_information_schema_is_creation_namespace(rust_pg: Any) -> None:
                 "select typnamespace::regnamespace::text from pg_type where typname = 'e22x'",
                 [("information_schema",)],
             ),
+            ("create domain d22x as int check (value > 0)", "CREATE DOMAIN"),
+            (
+                "select typnamespace::regnamespace::text from pg_type where typname = 'd22x'",
+                [("information_schema",)],
+            ),
+            (
+                "select (-1)::d22x",
+                ("23514", 'value for domain d22x violates check constraint "d22x_check"', None),
+            ),
+            ("create table t22x (a int)", "CREATE TABLE"),
+            (
+                "select relnamespace::regnamespace::text from pg_class where relname = 't22x'",
+                [("information_schema",)],
+            ),
+            ("insert into t22x values (1)", "INSERT 0 1"),
+            ("select * from t22x", [(1,)]),
+            (
+                "select table_schema, table_name from information_schema.tables"
+                " where table_name = 't22x'",
+                [("information_schema", "t22x")],
+            ),
+            ("create view v22x as select 2 as y", "CREATE VIEW"),
+            ("select * from v22x", [(2,)]),
+            ("create sequence q22x", "CREATE SEQUENCE"),
+            ("select nextval('q22x')", [(1,)]),
+            ("create table tables (a int)", ("42P07", 'relation "tables" already exists', None)),
+            ("reset search_path", "RESET"),
+            ("select * from information_schema.t22x", [(1,)]),
+            ("select 'a'::information_schema.e22x", [("a",)]),
+            ("drop sequence information_schema.q22x", "DROP SEQUENCE"),
+            ("drop view information_schema.v22x", "DROP VIEW"),
+            ("drop table information_schema.t22x", "DROP TABLE"),
+            ("drop domain information_schema.d22x", "DROP DOMAIN"),
             ("drop type if exists information_schema.e22x", "DROP TYPE"),
         ],
     )

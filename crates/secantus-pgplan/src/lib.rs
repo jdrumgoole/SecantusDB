@@ -40136,7 +40136,11 @@ pub(crate) fn relation_oid(schema: Option<&str>, name: &str) -> Option<i64> {
                 .or_else(|| user(name, Some(true)))
         }
         Some("pg_catalog") => catalog().or_else(|| system_relation("pg_catalog", name)),
-        Some(s @ ("information_schema" | "pg_toast")) => system_relation(s, name),
+        // `information_schema` holds its own views and what a user made
+        // there, stored `information_schema.name`.
+        Some("information_schema") => system_relation("information_schema", name)
+            .or_else(|| user(&format!("information_schema.{name}"), Some(false))),
+        Some(s @ "pg_toast") => system_relation(s, name),
         // A table in another schema is stored under `schema.name`.
         Some(s) => user(&format!("{s}.{name}"), Some(false)),
     }

@@ -58,6 +58,15 @@ pub fn has_catalog_user_types() -> bool {
     CATALOG_USER_TYPES.with(|t| !t.borrow().is_empty())
 }
 
+/// Does `information_schema` hold anything a user made there -- a table, a
+/// view, a sequence, a domain -- whose key carries the schema? Almost never,
+/// so a catalog read splits no key by it.
+pub fn information_schema_holds_user_objects() -> bool {
+    const PREFIX: &str = "information_schema.";
+    RELATION_KEYS.with(|k| k.borrow().any_with_prefix(PREFIX))
+        || crate::domains::any_domain_with_prefix(PREFIX)
+}
+
 /// Does `pg_catalog` hold a user type called `name`?
 pub(crate) fn catalog_user_type(name: &str) -> bool {
     CATALOG_USER_TYPES.with(|t| {
@@ -371,10 +380,13 @@ pub fn routine_rank(written: &str, schema: &str, bare: &str, path: &[String]) ->
 }
 
 /// Split a catalog key into `(schema, name)`: `schema.name` when the prefix
-/// is a user schema or `pg_catalog`, else `public`.
+/// is a user schema, `pg_catalog` or `information_schema`, else `public`.
 pub fn split_key(key: &str) -> (String, String) {
     if let Some((s, n)) = key.split_once('.') {
-        if is_user_schema(s) || s == "pg_catalog" || s.starts_with("pg_temp_") {
+        if is_user_schema(s)
+            || matches!(s, "pg_catalog" | "information_schema")
+            || s.starts_with("pg_temp_")
+        {
             return (s.to_string(), n.to_string());
         }
     }
@@ -477,6 +489,14 @@ pub fn relname_of(key: &str) -> String {
         Some(name) => name.to_string(),
         None => split_key(key).1,
     }
+}
+
+/// Is `schema.name` a reference to something a user made in
+/// `information_schema` -- any name there that is not one of its own views,
+/// which keep the qualifier and are found as system relations? A user's is
+/// stored under its key, `information_schema.name`, as a user schema's is.
+pub fn user_in_information_schema(schema: &str, name: &str) -> bool {
+    schema == "information_schema" && crate::system_relation("information_schema", name).is_none()
 }
 
 /// Is `schema.name` a `public` relation the client named and `public` does
@@ -1119,7 +1139,7 @@ pub fn resolve_unqualified(name: &str) -> String {
 /// The schema an unqualified CREATE lands in: the first the path names that
 /// exists (`recomputeNamespacePath`'s `activeCreationNamespace`). That may be
 /// `pg_catalog`, which is skipped only where it is implicit, so not in
-/// [`search_path`]. (`information_schema` is still skipped, RP-1394.)
+/// [`search_path`]. `information_schema` is a schema like any other here.
 pub fn creation_schema() -> Result<String> {
     creation_schema_on(search_path())
         .ok_or_else(|| Error::Sqlstate("3F000", "no schema has been selected to create in".into()))
@@ -1135,8 +1155,7 @@ pub fn current_schema() -> Option<String> {
 }
 
 fn creation_schema_on(path: Vec<String>) -> Option<String> {
-    path.into_iter()
-        .find(|s| schema_exists(s) && s != "information_schema")
+    path.into_iter().find(|s| schema_exists(s))
 }
 
 /// The key of a relation to be made in `pg_catalog`. One a system relation
@@ -1148,6 +1167,19 @@ fn catalog_target_key(name: &str) -> String {
     } else {
         relation_key("pg_catalog", name)
     }
+}
+
+/// The key of a relation to be made in `information_schema`, a schema like
+/// any other to a CREATE: `information_schema.name`, unless one of its own
+/// views already has the name (`heap_create_with_catalog`'s 42P07).
+fn information_schema_target_key(name: &str) -> Result<String> {
+    if crate::system_relation("information_schema", name).is_some() {
+        return Err(Error::Sqlstate(
+            "42P07",
+            format!("relation \"{name}\" already exists"),
+        ));
+    }
+    Ok(relation_key("information_schema", name))
 }
 
 fn qualify_target(r: &mut RangeVar) -> Result<()> {
@@ -1175,6 +1207,8 @@ fn qualify_target(r: &mut RangeVar) -> Result<()> {
         let schema = creation_schema()?;
         if schema == "pg_catalog" {
             r.relname = catalog_target_key(&r.relname);
+        } else if schema == "information_schema" {
+            r.relname = information_schema_target_key(&r.relname)?;
         } else if schema != "public" {
             r.relname = relation_key(&schema, &r.relname);
         }
@@ -1182,6 +1216,11 @@ fn qualify_target(r: &mut RangeVar) -> Result<()> {
     }
     if r.schemaname == "pg_catalog" {
         r.relname = catalog_target_key(&r.relname);
+        r.schemaname.clear();
+        return Ok(());
+    }
+    if r.schemaname == "information_schema" {
+        r.relname = information_schema_target_key(&r.relname)?;
         r.schemaname.clear();
         return Ok(());
     }
@@ -1246,7 +1285,7 @@ fn qualify_reference(r: &mut RangeVar, ctes: &[String], trivial: bool) -> Option
         r.catalogname.clear();
         return None;
     }
-    if is_builtin(&r.schemaname) {
+    if is_builtin(&r.schemaname) && !user_in_information_schema(&r.schemaname, &r.relname) {
         return None;
     }
     let schema = std::mem::take(&mut r.schemaname);
@@ -1340,7 +1379,7 @@ fn qualify_name_list(l: &mut pg_query::protobuf::List, rest: usize, trivial: boo
         [schema, name] | [_, schema, name] => {
             if let Some(t) = names_temp_schema(schema) {
                 relation_key(&t, name)
-            } else if is_builtin(schema) {
+            } else if is_builtin(schema) && !user_in_information_schema(schema, name) {
                 return;
             } else {
                 relation_key(schema, name)
@@ -1898,7 +1937,11 @@ pub fn qualify(node: &mut N) -> Result<()> {
                         // schema is carried as the `schema.name` key and
                         // the server finds the index on a table of it.
                         if let Some(parts) = strings(l) {
-                            if parts.len() >= 2 && !is_builtin(&parts[parts.len() - 2]) {
+                            let n = parts.len();
+                            if n >= 2
+                                && (!is_builtin(&parts[n - 2])
+                                    || user_in_information_schema(&parts[n - 2], &parts[n - 1]))
+                            {
                                 let schema = &parts[parts.len() - 2];
                                 let last = &parts[parts.len() - 1];
                                 l.items = vec![string_node(relation_key(schema, last))];
@@ -1957,6 +2000,7 @@ fn node_mentions_schema(node: &N) -> bool {
         !r.catalogname.is_empty()
             || (!r.schemaname.is_empty()
                 && (!is_builtin(&r.schemaname)
+                    || user_in_information_schema(&r.schemaname, &r.relname)
                     || r.schemaname.starts_with("pg_temp_")
                     || names_temp_schema(&r.schemaname).is_some()
                     || missing_in_public(&r.schemaname, &r.relname)))
@@ -2106,6 +2150,25 @@ mod tests {
             assert_eq!(
                 deparsed("create table t (a int)"),
                 "CREATE TABLE \"pg_catalog.t\" (a int)"
+            );
+        });
+        // So does `information_schema`, a schema like any other to a CREATE
+        // (RP-1394); written, its relation is keyed there too, not `public`.
+        with_env("information_schema, public", &[], &[], || {
+            assert_eq!(creation_schema().unwrap(), "information_schema");
+            assert_eq!(
+                deparsed("create table t (a int)"),
+                "CREATE TABLE \"information_schema.t\" (a int)"
+            );
+        });
+        with_env("public", &[], &[], || {
+            assert_eq!(
+                deparsed("create table information_schema.t (a int)"),
+                "CREATE TABLE \"information_schema.t\" (a int)"
+            );
+            assert_eq!(
+                split_key("information_schema.t"),
+                ("information_schema".to_string(), "t".to_string())
             );
         });
         with_env("public, pg_catalog", &[], &[], || {

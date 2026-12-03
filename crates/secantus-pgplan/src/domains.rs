@@ -55,6 +55,11 @@ pub fn set_user_domains(mut domains: Vec<Domain>) {
     PLAN_USER_DOMAINS.with(|d| *d.borrow_mut() = domains);
 }
 
+/// Is any domain's key under `prefix` (`schema.`)?
+pub(crate) fn any_domain_with_prefix(prefix: &str) -> bool {
+    PLAN_USER_DOMAINS.with(|d| d.borrow().iter().any(|d| d.name.starts_with(prefix)))
+}
+
 /// A domain by (case-folded unless quoted) name.
 pub fn user_domain(name: &str) -> Option<Domain> {
     let trimmed = name.trim();

@@ -44,7 +44,10 @@ impl PgHandler {
             .namespaces()
             .into_iter()
             .filter(|(n, _)| match n.as_str() {
-                "public" | "information_schema" | "pg_toast" => false,
+                "public" | "pg_toast" => false,
+                "information_schema" => {
+                    secantus_pgplan::schemas::information_schema_holds_user_objects()
+                }
                 "pg_catalog" => secantus_pgplan::schemas::has_catalog_user_types(),
                 _ => true,
             })
