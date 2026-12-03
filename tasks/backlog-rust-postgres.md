@@ -5585,18 +5585,6 @@ a bare expression. The gap tests are in
 
 ## Found while working RP-1241 (2026-11-30)
 
-- [ ] **EXPLAIN loses a condition that concatenates an integer with a
-      literal.** `explain select * from e join e e2 on e.a || 'x' = e2.b`
-      prints no join condition at all, under an unpriced Hash Join, and
-      `select * from e where a || 'x' = b` prints `Filter: (...)`.
-      PostgreSQL 15.20 (a private cluster, the gap tests' analysed `e`)
-      prints `Merge Cond: ((((e.a)::text || 'x'::text)) = e2.b)` under a
-      `Merge Join (cost=129.66..254.66 rows=5000 width=14)`, and `Filter:
-      (((a)::text || 'x'::text) = b)` under `Seq Scan on e
-      (cost=0.00..25.00 rows=5 width=7)`: the SQL function behind
-      `anynonarray || text` is inlined.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on an integer concatenated with a literal prints its condition], tests/backlog/test_rp_explain_costs.py::test_plan[a filter on an integer concatenated with a literal is printed]
-      Backlog-ID: RP-1390
 - [ ] **EXPLAIN does not fold a numeric or text operator over constants.**
       `explain select * from e where a < 1.5 * 2` prints `Filter:
       ((a)::numeric < (1.5 * '2'::numeric))` under an unpriced `Seq Scan
@@ -5607,7 +5595,10 @@ a bare expression. The gap tests are in
       'v1'::text)`: `eval_const_expressions` folds any immutable operator
       over constants. Integer arithmetic is folded since RP-1391
       (`int_fold.rs`); `numeric_mul`'s scale rules, float output and `||`
-      are not modelled there.
+      are not modelled there. A concatenation of a non-string constant is
+      the same: `where 1 || 'x' = b` is `Filter: ('1x'::text = b)` there
+      (`cost=0.00..17.50 rows=1`), here `(('1'::text || 'x'::text) = b)`
+      unpriced; `true || 'x'` prints `((true)::text || 'x'::text)`.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a filter's numeric constant operand is folded], tests/backlog/test_rp_explain_costs.py::test_plan[a filter's text constant operand is folded]
       Backlog-ID: RP-1937
 - [ ] **A join inequality that coerces an indexed key is priced as a probe
@@ -5636,6 +5627,51 @@ a bare expression. The gap tests are in
       `expr_key_pair` takes an expression over one column.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on a call is a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a join on a cast of a call is a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a join on a coalesce is a hash join]
       Backlog-ID: RP-1393
+
+## Found while working RP-1390 (2026-12-03)
+
+- [ ] **A select-list or ORDER BY expression is not charged for the
+      coercions its operators add or for its casts.** `explain select a ||
+      'x' from e` is in PostgreSQL 15.20 (a private cluster, the gap tests'
+      analysed `e`) `Seq Scan on e (cost=0.00..22.50 rows=1000 width=32)`:
+      the inlined `anytextcat` casts `a` to text, an `int4out` and a
+      `textin` a row beside `textcat`. Here 17.50; `a + 1.5` is 20.00 there
+      (`numeric(int4)`) and 17.50 here, and `a::text || 'x'` is unpriced.
+      An ORDER BY on `a || 'x'` under a select list of `b || 'x'` is a
+      `Sort (cost=74.83..77.33 ...)` over a 25.00 Seq Scan there, 69.83 and
+      20.00 here. `scan_estimate::expr_ops` prices a select-list entry
+      untyped, every operator one `cpu_operator_cost`, and declines a cast.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a select list concatenating an integer is charged its cast], tests/backlog/test_rp_explain_costs.py::test_plan[a select list adding a numeric to an integer is charged its coercion], tests/backlog/test_rp_explain_costs.py::test_plan[a select list concatenating a cast integer is priced]
+      Backlog-ID: RP-1933
+- [ ] **An equality of two expressions of one row that shares a member
+      with another equality is not merged into one equivalence class.**
+      `explain select * from e where a || 'x' = b and b = 'v1'` is in
+      PostgreSQL 15.20 (a private cluster, the gap tests' analysed `e`)
+      `Seq Scan on e (cost=0.00..27.50 rows=1 width=7)`, `Filter: ((b =
+      'v1'::text) AND (((a)::text || 'x'::text) = 'v1'::text))`:
+      `process_equivalence` merges the two classes and
+      `generate_base_implied_equalities` derives a clause of each member
+      with the constant. `a || 'x' = b and upper(b) = b` is `Filter: ((b =
+      upper(b)) AND (((a)::text || 'x'::text) = b))` (cost 30.00). Here
+      each prints its WHERE as written, unpriced (RP-1390 prices such an
+      equality only alone in its class, `merges_class`). The same
+      merge over constants is wrong already: `a + 1 = 5 and a + 1 = 3` is
+      a `Result` with `One-Time Filter: false` there, and `a * 2 = a + 1
+      and a + 1 = 5` filters by `((a * 2) = 5) AND ((a + 1) = 5)`.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an expression equal to a column fixed by a constant is merged into its class], tests/backlog/test_rp_explain_costs.py::test_plan[two expression equalities sharing a column are one class]
+      Backlog-ID: RP-1934
+- [ ] **A join on a bare key the comparison coerces is unpriced.** `explain
+      select * from e join e e2 on e.a = e2.a::numeric` is in PostgreSQL
+      15.20 (a private cluster, the gap tests' analysed `e`) `Merge Join
+      (cost=129.66..239.66 rows=5000 width=14)`, `Merge Cond:
+      (((e.a)::numeric) = ((e2.a)::numeric))`, each side Sorted on its
+      numeric key; `e.a + 1.5 = e2.a` is the same at 254.66. Here an
+      unpriced Nested Loop with that condition as its Join Filter:
+      `expr_equalities` takes a bare column as a key only uncoerced, and
+      the `=` between an `int4` and a `numeric` makes `(e.a)::numeric` of
+      it (`make_fn_arguments`).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on an integer key equal to a numeric cast is a merge join], tests/backlog/test_rp_explain_costs.py::test_plan[a join on an integer key equal to a numeric expression is a merge join]
+      Backlog-ID: RP-1935
 
 ## Found while working RP-1389 (2026-12-03)
 

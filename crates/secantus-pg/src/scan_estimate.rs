@@ -11291,7 +11291,8 @@ fn expr_filter(q: &secantus_pgplan::ExprQual) -> (String, costsize::Qual) {
 fn expr_selectivity(quals: &[secantus_pgplan::ExprQual], tuples: f64) -> Option<f64> {
     use secantus_pgplan::colstats::Column;
     // A restriction with no constant side is `eqsel`'s `DEFAULT_EQ_SEL`
-    // (RP-1117), a clause of its own.
+    // (RP-1117), `neqsel`'s complement of it or `scalarineqsel`'s
+    // `DEFAULT_INEQ_SEL` (RP-1390), a clause of its own.
     let (fixed, quals): (Vec<_>, Vec<_>) = quals.iter().partition(|q| q.no_constant);
     let mut exprs: Vec<&str> = Vec::new();
     for q in &quals {
@@ -11316,7 +11317,14 @@ fn expr_selectivity(quals: &[secantus_pgplan::ExprQual], tuples: f64) -> Option<
         .collect();
     // A pattern match is `patternsel` over an expression with no
     // statistics (RP-423).
-    let mut others: Vec<f64> = fixed.iter().map(|_| DEFAULT_EQ_SEL).collect();
+    let mut others: Vec<f64> = fixed
+        .iter()
+        .map(|q| match q.op {
+            secantus_pgplan::colstats::Op::Eq => DEFAULT_EQ_SEL,
+            secantus_pgplan::colstats::Op::Ne => 1.0 - DEFAULT_EQ_SEL,
+            _ => secantus_pgplan::colstats::DEFAULT_INEQ_SEL,
+        })
+        .collect();
     for q in &quals {
         if let Some((pattern, insensitive, negated, regex)) = &q.pattern {
             let column = Column {

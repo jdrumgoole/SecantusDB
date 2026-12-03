@@ -1240,13 +1240,18 @@ impl<'a> Printer<'a> {
                 return Some((String::new(), String::new(), res.to_string()));
             }
             // `text || anynonarray` / `anynonarray || text`: the non-string
-            // side is taken as it is (`textanycat`), a string one as text.
+            // side is taken as it is (`textanycat`), a string one as text,
+            // an untyped literal included (`a || 'x'` is `anytextcat`),
+            // unless the other side's type has a `||` of its own, which
+            // the literal takes (`bytea || 'x'` is `byteacat`).
             let side = |t: &str, other: &str| -> Option<&'static str> {
                 if t == "text" {
                     Some("")
                 } else if is_stringish(t) {
                     Some("text")
-                } else if is_stringish(other) && other != "unknown" {
+                } else if is_stringish(other)
+                    && !(other == "unknown" && crate::funcsig::has_own_concat(t))
+                {
                     Some("")
                 } else {
                     None
@@ -2326,7 +2331,19 @@ impl<'a> Printer<'a> {
                     let rw = if rt == want { "" } else { want };
                     return self.binary(l, "", &op, r, rw);
                 }
-                let (lw, rw) = Self::operator_coercion(&op, &lt, &rt)?;
+                let (mut lw, mut rw) = Self::operator_coercion(&op, &lt, &rt)?;
+                // `anytextcat` / `textanycat` are SQL functions, `select
+                // $1::text || $2` and `select $1 || $2::text`, which
+                // `eval_const_expressions` inlines: the planned
+                // expression is `textcat` over the non-string side cast to
+                // text (RP-1390), `((a)::text || 'x'::text)`.
+                if self.fold_consts && op == "||" && !is_array(&lt) && !is_array(&rt) {
+                    for (own, want) in [(&lt, &mut lw), (&rt, &mut rw)] {
+                        if want.is_empty() && !is_stringish(own) {
+                            *want = "text".into();
+                        }
+                    }
+                }
                 let op = if op == "!=" { "<>".to_string() } else { op };
                 self.binary(l, &lw, &op, r, &rw)?;
             }
@@ -6334,14 +6351,24 @@ fn qual_permutation(
     types: &dyn Fn(&str) -> Option<String>,
 ) -> Option<Vec<usize>> {
     let mut keyed = Vec::with_capacity(texts.len());
-    let mut classes: Vec<String> = Vec::new();
+    // Each class member's key, and whether it is a member of an equality
+    // with no constant, whose keys hold no location: a class sharing a
+    // member with one is merged, wherever the member was written.
+    let mut classes: Vec<(String, bool)> = Vec::new();
     for (i, (p, text)) in parts.iter().zip(texts.iter()).enumerate() {
         let (cost, class) = qual_cost_and_class(p, text, types)?;
         if let Some(c) = &class {
-            if classes.contains(c) {
+            let no_constant = c.len() == 2;
+            let shared = |m: &String| {
+                classes.iter().any(|(k, other)| {
+                    k == m
+                        || ((no_constant || *other) && without_locations(k) == without_locations(m))
+                })
+            };
+            if c.iter().any(shared) {
                 return None;
             }
-            classes.push(c.clone());
+            classes.extend(c.iter().map(|m| (m.clone(), no_constant)));
         }
         keyed.push((class.is_some(), cost, i));
     }
@@ -6358,13 +6385,40 @@ fn qual_cost(part: &Node, text: &str, types: &dyn Fn(&str) -> Option<String>) ->
     Some(cost / crate::costsize::CPU_OPERATOR_COST)
 }
 
-/// A clause's per-row cost, and the column or expression of the
-/// equivalence class it joins.
+/// The two members of an `=` clause, each keyed as [`qual_permutation`]
+/// keys an equivalence class's member: a column by its name, any other
+/// expression by its parse tree, wherever it was written.
+pub(crate) fn equality_members(n: &Node) -> Option<[String; 2]> {
+    let Some(N::AExpr(e)) = n.node.as_ref() else {
+        return None;
+    };
+    if e.kind != AExprKind::AexprOp as i32 || crate::operator_name(e).ok()? != "=" {
+        return None;
+    }
+    let key = |m: &Node| match m.node.as_ref() {
+        Some(N::ColumnRef(c)) => names(&c.fields).pop(),
+        _ => Some(without_locations(&format!("{:?}", Some(m)))),
+    };
+    Some([key(e.lexpr.as_deref()?)?, key(e.rexpr.as_deref()?)?])
+}
+
+/// A parse tree's debug text without the offsets where it was written.
+fn without_locations(text: &str) -> String {
+    static LOCATION: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    LOCATION
+        .get_or_init(|| regex::Regex::new(r"location: -?\d+").expect("a fixed pattern"))
+        .replace_all(text, "")
+        .into_owned()
+}
+
+/// A clause's per-row cost, and the members of the equivalence class it
+/// joins: a column or expression, or the two sides of an equality with
+/// no constant.
 fn qual_cost_and_class(
     part: &Node,
     text: &str,
     types: &dyn Fn(&str) -> Option<String>,
-) -> Option<(f64, Option<String>)> {
+) -> Option<(f64, Option<Vec<String>>)> {
     use crate::costsize::CPU_OPERATOR_COST as OP;
     // A literal, cast or not, or an `ARRAY[...]` of them, which
     // `eval_const_expressions` folds to one `Const` (RP-1501).
@@ -6395,7 +6449,7 @@ fn qual_cost_and_class(
     // column the printer shows (`(a)::numeric`, a function call; a
     // relabelling to text is free). An equality stays unmodelled: it
     // joins an equivalence class, which is placed otherwise.
-    let priced = |n: &Node, text: &str| -> Option<(f64, Option<String>)> {
+    let priced = |n: &Node, text: &str| -> Option<(f64, Option<Vec<String>>)> {
         // A cast written on a column is priced from the text, as the
         // printer's coercions are.
         let mut bare = n.clone();
@@ -6417,18 +6471,25 @@ fn qual_cost_and_class(
         let cost = (ops + column_coercions(text, types) as f64) * OP;
         if let Some(N::AExpr(e)) = n.node.as_ref() {
             if e.kind == AExprKind::AexprOp as i32 && crate::operator_name(e).ok()? == "=" {
+                if !literal(e.rexpr.as_deref()) {
+                    // Two sides that both read the row (`(a)::text ||
+                    // 'x'::text = b`) make a class of their own, which
+                    // `generate_base_implied_equalities_no_const` puts
+                    // back as the clause (RP-1390).
+                    if literal(e.lexpr.as_deref()) {
+                        return None;
+                    }
+                    return Some((cost, Some(equality_members(n)?.to_vec())));
+                }
                 // An expression equal to a constant joins an equivalence
                 // class of its own, keyed by the expression.
-                if !literal(e.rexpr.as_deref()) {
-                    return None;
-                }
-                return Some((cost, Some(format!("{:?}", e.lexpr))));
+                return Some((cost, Some(vec![format!("{:?}", e.lexpr)])));
             }
         }
         Some((cost, None))
     };
     // (cost, the column of an equivalence class it joins).
-    let classify = |n: &Node, text: &str| -> Option<(f64, Option<String>)> {
+    let classify = |n: &Node, text: &str| -> Option<(f64, Option<Vec<String>>)> {
         // A coercion of the column that is a function call (not varchar's
         // relabelling to text) costs an operator more.
         if text.starts_with("((") && !text.contains(")::text ") {
@@ -6448,7 +6509,7 @@ fn qual_cost_and_class(
                     _ if literal(e.lexpr.as_deref()) => column(e.rexpr.as_deref())?,
                     _ => return None,
                 };
-                Some((OP, (op == "=").then_some(col)))
+                Some((OP, (op == "=").then(|| vec![col])))
             }
             N::AExpr(e) if e.kind == AExprKind::AexprIn as i32 => {
                 let op = crate::operator_name(e).ok()?;
@@ -6461,7 +6522,7 @@ fn qual_cost_and_class(
                 }
                 match list.items.len() {
                     // One element is the plain operator.
-                    1 => Some((OP, (op == "=").then_some(col))),
+                    1 => Some((OP, (op == "=").then(|| vec![col]))),
                     n if n >= 9 => Some((2.0 * OP, None)),
                     n => Some((OP * n as f64 * 0.5, None)),
                 }
@@ -8758,6 +8819,82 @@ mod index_qual_columns {
                 want.into_iter().map(|(t, c)| (t.to_string(), c)).collect();
             assert_eq!(got, want, "{sql}");
         }
+    }
+}
+#[cfg(test)]
+mod inlined_concat {
+    use super::*;
+    use secantus_pgcatalog::Column;
+
+    fn conjuncts(sql: &str) -> Option<Vec<String>> {
+        let def = TableDef::new(
+            "e",
+            vec![
+                Column::new("a", "int4", false),
+                Column::new("b", "text", false),
+                Column::new("c", "bytea", false),
+            ],
+        );
+        let p = pg_query::parse(&format!("select * from e where {sql}")).unwrap();
+        let Some(N::SelectStmt(s)) = p.protobuf.stmts[0].stmt.as_ref().unwrap().node.as_ref()
+        else {
+            panic!()
+        };
+        explain_conjuncts(s.where_clause.as_deref().unwrap(), &def)
+            .map(|got| got.into_iter().map(|(t, _)| t).collect())
+    }
+
+    /// `anynonarray || text` is `anytextcat`, which the planner inlines to
+    /// `$1::text || $2`: PostgreSQL 15.20 prints the cast (RP-1390).
+    #[test]
+    fn a_non_string_operand_is_cast_to_text() {
+        for (sql, want) in [
+            ("a || 'x' = b", "(((a)::text || 'x'::text) = b)"),
+            ("'x' || a = b", "(('x'::text || (a)::text) = b)"),
+            ("b || a = b", "((b || (a)::text) = b)"),
+            ("b || 'x' = b", "((b || 'x'::text) = b)"),
+        ] {
+            assert_eq!(conjuncts(sql), Some(vec![want.to_string()]), "{sql}");
+        }
+    }
+
+    /// An untyped literal beside a type with a `||` of its own takes that
+    /// type (`byteacat`): not printed as a text concatenation.
+    #[test]
+    fn a_type_with_its_own_concatenation_is_not_cast() {
+        let got = conjuncts("c || 'x' = c");
+        assert!(
+            got.as_ref().is_none_or(|g| !g[0].contains("::text")),
+            "{got:?}"
+        );
+    }
+
+    /// An equality of two expressions of the row is a class of its own,
+    /// put back after the other quals, then sorted by cost
+    /// (`order_qual_clauses`), as PostgreSQL 15.20 orders them.
+    #[test]
+    fn an_equality_with_no_constant_goes_after_cheaper_quals() {
+        assert_eq!(
+            conjuncts("a || 'x' = b and a + 1 = a and a < 10"),
+            Some(vec![
+                "(a < 10)".to_string(),
+                "((a + 1) = a)".to_string(),
+                "(((a)::text || 'x'::text) = b)".to_string(),
+            ])
+        );
+    }
+
+    /// Two classes sharing a member merge (`process_equivalence`), whose
+    /// clauses are not modelled: kept as written.
+    #[test]
+    fn classes_sharing_a_member_keep_their_order() {
+        assert_eq!(
+            conjuncts("a * 2 = a + 1 and a + 1 = 5"),
+            Some(vec![
+                "((a * 2) = (a + 1))".to_string(),
+                "((a + 1) = 5)".to_string(),
+            ])
+        );
     }
 }
 #[cfg(test)]
