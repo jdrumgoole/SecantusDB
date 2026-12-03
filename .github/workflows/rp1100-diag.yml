@@ -87,12 +87,6 @@ jobs:
             || sudo apt-get install -y -o Acquire::Retries=3 linux-tools-azure linux-tools-common
           sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
           perf --version
-      - name: RP-1765's block test, ten times, its medians printed
+      - name: Profile RP-1765's block, 0 against 400 tables
         shell: bash
-        run: |
-          sed -i 's/^    assert late\[1\] < 1.05/    print(f"RP1765 late {late[0]*1000:.2f} ms vs {late[1]*1000:.2f} ms", flush=True)\n    assert late[1] < 1.05/' tests/backlog/test_rp_catalog_latency.py
-          for i in $(seq 10); do
-            uv run python -m pytest -o addopts= -m "backlog or backlog_fixed or not backlog" -n0 -q -s -p no:cacheprovider \
-              "tests/backlog/test_rp_catalog_latency.py::test_a_create_table_in_a_block_costs_the_same_at_400_tables" \
-              2>&1 | grep -E "RP1765 late|passed in|failed in" || true
-          done
+        run: RP1100_MODE=block RP1100_QUERY_ONLY=1 RP1100_QUERIES=60 uv run python .github/diag/rp1100_profile.py

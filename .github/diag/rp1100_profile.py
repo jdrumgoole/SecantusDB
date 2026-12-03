@@ -28,7 +28,11 @@ from tests.backlog.test_rp_catalog_latency import COLLATION_QUERY, _grow  # noqa
 from tests.test_rust_pgserver_slice import _Server  # noqa: E402
 
 QUERIES = int(os.environ.get("RP1100_QUERIES", "300"))
-TABLES = 3200
+#: `block`: RP-1765's shape, sixteen CREATE TABLEs in one BEGIN ... COMMIT
+#: at 0 against 400 tables, sampled while the statements run (not the
+#: COMMIT); otherwise RP-1073's first collation query after DDL.
+MODE = os.environ.get("RP1100_MODE", "query")
+TABLES = 400 if MODE == "block" else 3200
 
 
 CTL = None
@@ -53,6 +57,18 @@ def first_collation(conn, table: str) -> float:
     took = time.monotonic() - start
     perf_ctl("disable")
     return took
+
+
+def block_round(conn, prefix: str) -> float:
+    took = 0.0
+    with conn.transaction():
+        for i in range(16):
+            perf_ctl("enable")
+            start = time.monotonic()
+            conn.execute(f"CREATE TABLE {prefix}_{i} (a int, b text)")
+            took += time.monotonic() - start
+            perf_ctl("disable")
+    return took / 16
 
 
 def stacks(data: Path) -> list[list[str]]:
@@ -103,7 +119,7 @@ def profile(name: str, tables: int, root: Path) -> tuple[Path, list[float]]:
     with _Server(home) as server, server.connect() as conn:
         _grow(conn, "g", tables)
         for i in range(10):
-            first_collation(conn, f"w_{i}")
+            (block_round if MODE == "block" else first_collation)(conn, f"w_{i}")
         pid = server.proc.pid
         # Sampling only while the timed query runs (`--control`, started
         # disabled), when RP1100_QUERY_ONLY is set; else the whole round.
@@ -125,7 +141,8 @@ def profile(name: str, tables: int, root: Path) -> tuple[Path, list[float]]:
         global CTL
         if query_only:
             CTL = (open(ctl_path, "w"), open(ack_path))
-        times = [first_collation(conn, f"p_{i}") for i in range(QUERIES)]
+        run = block_round if MODE == "block" else first_collation
+        times = [run(conn, f"p_{i}") for i in range(QUERIES)]
         CTL = None
         perf.send_signal(signal.SIGINT)
         _, err = perf.communicate(timeout=300)
