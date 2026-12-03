@@ -2540,16 +2540,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a distinct of a bare column is a hashaggregate]
       Backlog-ID: RP-1542
 
-- [ ] **A descending LIMIT over a range does not read the index
-      backward.** `explain select a from k1000 where a < 20 order by a desc
-      limit 3` (analysed, `a` the primary key) is an unpriced Limit, Sort
-      and Seq Scan; a private PostgreSQL 15.20 cluster prints `Limit
-      (cost=0.28..1.59 rows=3 width=4)` over an `Index Only Scan Backward`.
-      With no WHERE both print the backward scan. Found while working
-      RP-1486.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a descending limit over a range reads the index backward]
-      Backlog-ID: RP-1544
-
 - [ ] **A LEFT JOIN's generated equality goes after its ON's own
       constant.** `explain (costs off) select e2.b, e.b from e2 left join e
       on e.a = e2.a and e.b = 'v3' where e2.a = 3` (two tables of 1000
@@ -5432,26 +5422,27 @@ a bare expression. The gap tests are in
       Verify: tests/backlog/test_rp_jsonpath_input_errors.py::test_untyped_literal_is_read_while_parsing
       Backlog-ID: RP-1810
 
-## Found while working RP-966 (2026-11-17)
+## Found while working RP-1066 (2026-12-03)
 
-- [ ] **An ORDER BY an index gives, under a WHERE, is a Sort, not the
-      index.** `explain select * from k where a < 50 order by a` prints an
-      unpriced `Sort` over `Seq Scan on k` with `Filter: (a < 50)`; a
-      private PostgreSQL 15.20 cluster prints `Index Scan using k_pkey on
-      k (cost=0.28..9.13 rows=49 width=7)` with `Index Cond: (a < 50)` and
-      no Sort, and `... where a < 50 and b = 'v1' order by a` the same scan
-      (`cost=0.28..9.26 rows=5`) with `Filter: (b = 'v1'::text)` beside the
-      Index Cond. The cost model already weighs that path
-      (`user_paths`' presorted indexes, RP-382); what is missing is
-      drawing it: the storage planner printed the Seq Scan, so the WHERE
-      must be split into the index's quals and the rest
-      (`fix_indexqual_references`, as `quals_on_scan` does for a join's
-      side). With no WHERE the index scan is drawn since 2026-11-29 (`select
-      a+1 from k order by a`, backwards, under a LIMIT or an OFFSET); the
-      Sort Key naming half of this item, `?column?` for `a`, closed
-      2026-11-26.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an order by an index gives under a where is the index scan]
-      Backlog-ID: RP-1066
+- [ ] **EXPLAIN ANALYZE of an index scan under a Limit prints no counts.**
+      `explain (analyze, costs off, timing off, summary off) select * from
+      k where a < 50 and b = 'v1' order by a limit 2` (`k` analysed, 1,000
+      rows, `a` the primary key) prints `Index Scan using k_pkey on k` with
+      no `(actual rows=...)` and no `Rows Removed by Filter`; a private
+      PostgreSQL 15.20 cluster prints `(actual rows=2 loops=1)` and `Rows
+      Removed by Filter: 9`, the rows the scan read in the index's order
+      before the Limit stopped it. Bare too with no ORDER BY (`where a <
+      50 limit 5`), with no WHERE (`order by a limit 5`), backwards past an
+      OFFSET (`order by a desc limit 5 offset 2`: `actual rows=7`), and on
+      an Index Only Scan, which also lacks its `Heap Fetches: 5`.
+      `analyze_plain_scan` (join_analyze.rs) counts only a Seq Scan under a
+      Limit; an index scan's needs the rows in the index's order, its
+      Index Cond's rows read until the Limit's offset plus count pass the
+      Filter. Found while working RP-1066.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a filtered index scan under a limit]
+      Backlog-ID: RP-1844
+
+## Found while working RP-966 (2026-11-17)
 
 - [ ] **`enable_sort = off` does not disable a Sort.** After `set
       enable_sort = off`, `explain select * from e order by a` (`e`
@@ -6260,21 +6251,6 @@ a bare expression. The gap tests are in
       a different reason.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a group key a where constant fixes is a group aggregate], tests/backlog/test_rp_explain_costs.py::test_plan[a group key a where constant fixes is ordered without a sort]
       Backlog-ID: RP-1165
-
-## Found while working RP-1086 (2026-11-27)
-
-Measured on PostgreSQL 15.19. The gap tests are in
-`tests/backlog/test_rp_found_rp1086.py`.
-
-- [ ] **`CREATE CAST` naming a pseudo-type is "does not exist".** `create
-      cast (record as int) with inout` is 42809 `source data type record is
-      a pseudo-type` on PostgreSQL 15.19, and a pseudo-type target (`int
-      as record`, `int as void`) is the same with `target`; `anyelement`
-      is refused alike. `CreateCast` looks the types up first, then checks
-      `typtype` before anything else. Here each is 42704 `type "record"
-      does not exist`, as the cast's type lookup knows no pseudo-type.
-      Verify: tests/backlog/test_rp_found_rp1086.py::test_create_cast_pseudo_type
-      Backlog-ID: RP-1175
 
 ## Found while working RP-1122 (2026-11-28)
 
