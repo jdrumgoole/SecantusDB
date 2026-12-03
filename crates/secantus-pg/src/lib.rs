@@ -1301,13 +1301,25 @@ impl SpecialTables {
     }
 }
 
+/// A transaction block's table definitions (`TABLE_OVERLAY`): the
+/// committed ones, the generation of the block's own laid over them, the
+/// overlay, and, when the committed version's index of names holds, that
+/// index with the sorted places of the committed definitions the overlay
+/// leaves out and where the block's own begin in it.
+type TableOverlay = (TableDefs, u64, TableDefs, Option<OverlayIndex>);
+
+/// [`TableOverlay`]'s index: the committed version's names, the places in
+/// the committed definitions the overlay leaves out (sorted), and where in
+/// the overlay the block's own definitions begin.
+type OverlayIndex = (Arc<TableIds>, Arc<Vec<usize>>, usize);
+
 thread_local! {
     /// A transaction block's table definitions: the committed ones, the
     /// generation of this transaction's own laid over them, and the
     /// overlay (`shared_table_defs`). One list a block's later statements
     /// share, so what is kept against a list's address (the index
     /// relations, the special tables) is kept for them too.
-    static TABLE_OVERLAY: std::cell::RefCell<Option<(TableDefs, u64, TableDefs)>> =
+    static TABLE_OVERLAY: std::cell::RefCell<Option<TableOverlay>> =
         const { std::cell::RefCell::new(None) };
     /// The special tables of the last definitions
     /// [`PgHandler::special_tables`] was asked about that were not a
@@ -57731,27 +57743,58 @@ impl PgHandler {
             .load(std::sync::atomic::Ordering::Relaxed)
             == 0
         {
-            if let Some((committed, _, _)) = self.committed_table_defs_at(true) {
+            if let Some((committed, ids, _)) = self.committed_table_defs_at(true) {
                 let pending = self.pending.tables_ref();
                 if pending.is_empty() {
                     return Ok(committed);
                 }
                 let gen = self.pending.tables_gen();
                 if let Some(hit) = TABLE_OVERLAY.with(|o| {
-                    o.borrow().as_ref().and_then(|(base, g, out)| {
+                    o.borrow().as_ref().and_then(|(base, g, out, _)| {
                         (*g == gen && Arc::ptr_eq(base, &committed)).then(|| Arc::clone(out))
                     })
                 }) {
                     return Ok(hit);
                 }
-                let mut defs: Vec<Arc<TableDef>> = committed
-                    .iter()
-                    .filter(|d| !pending.contains_key(&d.name))
-                    .cloned()
-                    .collect();
+                // The committed definitions the block's own replace or
+                // drop, found through the version's index of names, as
+                // PostgreSQL's relcache invalidates the entries a
+                // transaction names: hashing every committed name to ask
+                // grew a block's statements with the schema (RP-1765).
+                let removed: Option<Vec<usize>> =
+                    ids.as_ref().filter(|ids| ids.by_name).map(|ids| {
+                        let mut at: Vec<usize> =
+                            pending.keys().filter_map(|n| ids.position(n)).collect();
+                        at.sort_unstable();
+                        at.dedup();
+                        at
+                    });
+                let mut defs: Vec<Arc<TableDef>> = match &removed {
+                    Some(at) => {
+                        let mut out = Vec::with_capacity(committed.len());
+                        let mut from = 0;
+                        for &p in at {
+                            out.extend(committed[from..p].iter().cloned());
+                            from = p + 1;
+                        }
+                        out.extend(committed[from..].iter().cloned());
+                        out
+                    }
+                    None => committed
+                        .iter()
+                        .filter(|d| !pending.contains_key(&d.name))
+                        .cloned()
+                        .collect(),
+                };
+                let tail = defs.len();
                 defs.extend(pending.values().filter_map(|d| d.clone().map(Arc::new)));
                 let out = Arc::new(defs);
-                TABLE_OVERLAY.with(|o| *o.borrow_mut() = Some((committed, gen, Arc::clone(&out))));
+                let index = match (ids, removed) {
+                    (Some(ids), Some(at)) => Some((ids, Arc::new(at), tail)),
+                    _ => None,
+                };
+                TABLE_OVERLAY
+                    .with(|o| *o.borrow_mut() = Some((committed, gen, Arc::clone(&out), index)));
                 return Ok(out);
             }
         }
@@ -57961,10 +58004,35 @@ impl PgHandler {
     /// The place in `defs` of the definition named `name`, found as
     /// [`Self::table_def_named`] finds it.
     fn table_def_position(&self, defs: &TableDefs, name: &str) -> Option<usize> {
-        match self.table_names_index(defs) {
-            Some(index) => index.position(name),
-            None => defs.iter().position(|d| d.name == name),
+        if let Some(index) = self.table_names_index(defs) {
+            return index.position(name);
         }
+        if let Some(found) = Self::overlay_position(defs, name) {
+            return found;
+        }
+        defs.iter().position(|d| d.name == name)
+    }
+
+    /// The place of `name` in a transaction block's overlay `defs`, through
+    /// the committed version's index of names (`TableOverlay`): the block's
+    /// own definitions are its tail, and a committed one keeps its place
+    /// less the committed definitions left out before it. `None` when
+    /// `defs` are not an indexed overlay.
+    fn overlay_position(defs: &TableDefs, name: &str) -> Option<Option<usize>> {
+        TABLE_OVERLAY.with(|o| {
+            let o = o.borrow();
+            let (_, _, out, index) = o.as_ref()?;
+            let (ids, removed, tail) = index.as_ref().filter(|_| Arc::ptr_eq(out, defs))?;
+            if let Some(i) = defs[*tail..].iter().position(|d| d.name == name) {
+                return Some(Some(tail + i));
+            }
+            Some(ids.position(name).and_then(|p| {
+                removed
+                    .binary_search(&p)
+                    .is_err()
+                    .then(|| p - removed.partition_point(|r| *r < p))
+            }))
+        })
     }
 
     /// `defs`' [`SpecialTables`]: the committed version's, kept with it; a
@@ -57986,7 +58054,7 @@ impl PgHandler {
         // A block's overlay: the committed version's lists with the
         // block's own definitions laid over them, as the overlay was laid.
         let overlay = TABLE_OVERLAY.with(|o| {
-            o.borrow().as_ref().and_then(|(base, gen, out)| {
+            o.borrow().as_ref().and_then(|(base, gen, out, _)| {
                 Arc::ptr_eq(out, defs).then(|| (Arc::clone(base), *gen))
             })
         });
