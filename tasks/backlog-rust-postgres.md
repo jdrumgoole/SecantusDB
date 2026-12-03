@@ -6345,20 +6345,54 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap test is in
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an expression class beside a where fixing its column takes the constant], tests/backlog/test_rp_explain_costs.py::test_plan[an expression class beside a where in list orders the list last]
       Backlog-ID: RP-1347
 
-## Found while working RP-1220 (2026-11-29)
+## Found while working RP-1380 (2026-12-03)
 
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
-`tests/backlog/test_rp_found_rp1220.py`.
+`tests/backlog/test_rp_found_rp1380.py`.
 
-- [ ] **A table column of a shell type names it without its schema.**
-      `create table s.t (x s.sh)` over a shell `s.sh` is 42704 `type "sh"
-      is only a shell`; PostgreSQL 15.20 names the type as the statement
-      wrote it, `type "s.sh" is only a shell` (`TypeNameToString`). Its
-      array, `x s.sh[]`, is the same 42704 `type "sh" is only a shell`
-      here; there it is `type "s.sh[]" does not exist`, since a shell has
-      no array type (measured 2026-12-03 working RP-1378).
-      Verify: tests/backlog/test_rp_found_rp1220.py::test_shell_column_type_named_as_written
-      Backlog-ID: RP-1380
+- [ ] **ALTER COLUMN TYPE and CREATE TYPE AS take a shell type.**
+      `alter table t alter column a type s.sh` over a shell `s.sh` is 42804
+      `column "a" cannot be cast automatically to type s.sh` here, and
+      `create type s.co as (a s.sh)` succeeds. PostgreSQL 15.20 looks both
+      types up (`ATPrepAlterColumnType`, `BuildDescForRelation` through
+      `DefineCompositeType`) and refuses the shell with no position: 42704
+      `type "s.sh" is only a shell`, and `s.sh[]` is 42704 `type "s.sh[]"
+      does not exist`. `refuse_shell_column_type` in `secantus-pgplan` is
+      the CREATE TABLE / ADD COLUMN check, positioned; these two want it
+      unpositioned, ALTER COLUMN TYPE's in the prep pass (before any
+      command runs).
+      Verify: tests/backlog/test_rp_found_rp1380.py::test_shell_type_refused_by_alter_column_type_and_composite
+      Backlog-ID: RP-1869
+- [ ] **A type named `database.schema.type` does not exist.**
+      `1::postgres.pg_catalog.int4` and a column `x postgres.pg_catalog.int4`
+      are 42704 `type "postgres.pg_catalog.int4" does not exist` here.
+      PostgreSQL 15.20 takes the current database's name
+      (`DeconstructQualifiedName`) and refuses another's with 0A000
+      `cross-database references are not implemented: other.pg_catalog.int4`;
+      a shell named so is `type "postgres.s.sh" is only a shell`. DROP TYPE
+      already deconstructs the three parts (`drop_type_target`); the type
+      lookups in casts and column definitions do not.
+      Verify: tests/backlog/test_rp_found_rp1380.py::test_three_part_type_name
+      Backlog-ID: RP-1870
+- [ ] **CREATE TABLE resolves `LIKE` ahead of the columns before it.**
+      `create table t (x s.sh, like nosuch)` is 42P01 `relation "nosuch"
+      does not exist` here; PostgreSQL 15.20 transforms the table elements
+      in order (`transformCreateStmt`), so the shell column is refused
+      first, 42704 `type "s.sh" is only a shell`.
+      Verify: tests/backlog/test_rp_found_rp1380.py::test_like_expanded_in_place
+      Backlog-ID: RP-1871
+- [ ] **A later ALTER TABLE command's planning error loses an earlier
+      command's skip notice.** `alter table t add column if not exists a
+      s.sh, add column b s.sh` with `a` present: PostgreSQL 15.20 runs the
+      commands in turn, so the first raises its NOTICE 42701 `column "a"
+      of relation "t" already exists, skipping` and then the second fails,
+      42704 `type "s.sh" is only a shell`. Here the second's error is
+      raised while planning, before any command runs, so the notice is
+      never sent. The skip is decided in the executor
+      (`check_alter_action`); the planner's notices
+      (`fts::planner_notice`) carry no SQLSTATE.
+      Verify: tests/backlog/test_rp_found_rp1380.py::test_later_command_keeps_an_earlier_skip_notice
+      Backlog-ID: RP-1872
 
 ## Found while working RP-1377 (2026-12-03)
 

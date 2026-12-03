@@ -36771,6 +36771,15 @@ impl PgHandler {
                 }
                 if def.column(&column.name).is_some() {
                     if *if_not_exists {
+                        let bare = secantus_pgplan::schemas::split_key(table).1;
+                        self.notice(
+                            "42701",
+                            format!(
+                                "column \"{}\" of relation \"{bare}\" already exists, skipping",
+                                column.name
+                            ),
+                            None,
+                        );
                         return Ok(None);
                     }
                     return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
@@ -48320,6 +48329,12 @@ impl PgHandler {
                     // the idiomatic "create it if it isn't there" fixture fail
                     // the second time a session ran it.
                     if if_not_exists {
+                        let bare = secantus_pgplan::schemas::split_key(&def.name).1;
+                        self.notice(
+                            "42P07",
+                            format!("relation \"{bare}\" already exists, skipping"),
+                            None,
+                        );
                         return Ok(vec![Response::Execution(Tag::new("CREATE TABLE"))]);
                     }
                     return Err(PgWireError::UserError(Box::new(ErrorInfo::new(

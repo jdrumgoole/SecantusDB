@@ -6166,6 +6166,11 @@ fn qualify_type_error(e: Error, node: &pg_query::protobuf::Node) -> Error {
                 })
                 .collect();
             if parts.len() >= 2 && parts.last().map(String::as_str) == Some(bare) {
+                // A name the statement wrote bare, which the search path
+                // has since qualified, is named bare (RP-1380).
+                if written_bare(&tn, bare) {
+                    return e;
+                }
                 let array = if tn.array_bounds.is_empty() { "" } else { "[]" };
                 return Error::UndefinedObject(format!(
                     "type \"{}{array}\" does not exist",
@@ -6185,9 +6190,7 @@ fn rewrite_statement(node: &mut N) -> Result<()> {
     // IN list).
     check_type_schemas(node)?;
     cancel::check()?;
-    if let N::CreateFunctionStmt(f) = node {
-        note_routine_types_as_written(f);
-    }
+    note_types_as_written(node);
     schemas::resolve_type_names(node)?;
     cancel::check()?;
     func_cast::check_variadic_arity(node)?;
@@ -8780,37 +8783,76 @@ fn check_routine_parameter_type(tn: &pg_query::protobuf::TypeName, sql: bool) ->
 }
 
 thread_local! {
-    /// The bare type names a CREATE FUNCTION's signature was written with,
-    /// by parse location, noted before `resolve_type_names` qualifies them
-    /// through the search path: `TypeNameToString` names a type as the
-    /// statement wrote it (RP-1378).
-    static ROUTINE_TYPES_AS_WRITTEN: std::cell::RefCell<Vec<(i32, String)>> =
+    /// The bare type names a CREATE FUNCTION's signature (RP-1378), or a
+    /// CREATE / ALTER TABLE's columns (RP-1380), were written with, by parse
+    /// location, noted before `resolve_type_names` qualifies them through
+    /// the search path: `TypeNameToString` names a type as the statement
+    /// wrote it.
+    static TYPES_AS_WRITTEN: std::cell::RefCell<Vec<(i32, String)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Note the bare names among a CREATE FUNCTION's parameter and result
-/// types, replacing the last statement's.
-fn note_routine_types_as_written(f: &pg_query::protobuf::CreateFunctionStmt) {
-    let params = f.parameters.iter().filter_map(|p| match p.node.as_ref()? {
-        N::FunctionParameter(fp) => fp.arg_type.as_ref(),
-        _ => None,
-    });
-    let written = params
-        .chain(f.return_type.as_ref())
+/// types, or a CREATE / ALTER TABLE's column types, replacing the last
+/// statement's.
+fn note_types_as_written(node: &N) {
+    let types: Vec<&pg_query::protobuf::TypeName> = match node {
+        N::CreateFunctionStmt(f) => f
+            .parameters
+            .iter()
+            .filter_map(|p| match p.node.as_ref()? {
+                N::FunctionParameter(fp) => fp.arg_type.as_ref(),
+                _ => None,
+            })
+            .chain(f.return_type.as_ref())
+            .collect(),
+        N::CreateStmt(c) => c
+            .table_elts
+            .iter()
+            .filter_map(|e| match e.node.as_ref()? {
+                N::ColumnDef(cd) => cd.type_name.as_ref(),
+                _ => None,
+            })
+            .collect(),
+        N::AlterTableStmt(a) => a
+            .cmds
+            .iter()
+            .filter_map(|c| match c.node.as_ref()? {
+                N::AlterTableCmd(c) => match c.def.as_deref()?.node.as_ref()? {
+                    N::ColumnDef(cd) => cd.type_name.as_ref(),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect(),
+        _ => return,
+    };
+    let written = types
+        .into_iter()
         .filter_map(|tn| match type_name_parts(tn).as_slice() {
             [bare] => Some((tn.location, bare.clone())),
             _ => None,
         })
         .collect();
-    ROUTINE_TYPES_AS_WRITTEN.with(|w| *w.borrow_mut() = written);
+    TYPES_AS_WRITTEN.with(|w| *w.borrow_mut() = written);
 }
 
 /// A routine's parameter or result type that is a SHELL (`typisdefined`
-/// false), named as `TypeNameToString` writes it: as the statement did,
-/// though the search path has since qualified a bare name. Its `[]` is not
-/// one: a shell has no array type, so that does not exist at all.
+/// false), named as `TypeNameToString` writes it. Its `[]` is not one: a
+/// shell has no array type, so that does not exist at all.
 fn routine_shell(tn: &pg_query::protobuf::TypeName) -> Option<String> {
     if tn.pct_type || !tn.array_bounds.is_empty() {
+        return None;
+    }
+    shell_as_written(tn)
+}
+
+/// The type a `TypeName` names, or its element's for `t[]`, when that is a
+/// SHELL, named as `TypeNameToString` writes it -- as the statement did,
+/// though the search path has since qualified a bare name -- without the
+/// `[]`.
+fn shell_as_written(tn: &pg_query::protobuf::TypeName) -> Option<String> {
+    if tn.pct_type {
         return None;
     }
     let parts = type_name_parts(tn);
@@ -8818,16 +8860,37 @@ fn routine_shell(tn: &pg_query::protobuf::TypeName) -> Option<String> {
         return None;
     }
     let bare = parts.last()?;
-    let written = ROUTINE_TYPES_AS_WRITTEN.with(|w| {
-        w.borrow()
-            .iter()
-            .any(|(at, name)| *at == tn.location && name == bare)
-    });
-    Some(if written {
+    Some(if written_bare(tn, bare) {
         bare.clone()
     } else {
         parts.join(".")
     })
+}
+
+/// Whether the statement wrote this `TypeName` as the bare `bare`, before
+/// the search path qualified it ([`note_types_as_written`]).
+fn written_bare(tn: &pg_query::protobuf::TypeName, bare: &str) -> bool {
+    TYPES_AS_WRITTEN.with(|w| {
+        w.borrow()
+            .iter()
+            .any(|(at, name)| *at == tn.location && name == bare)
+    })
+}
+
+/// A column's type that is a SHELL, or a shell's array, refused as
+/// `transformColumnType` refuses it (`typenameType`), at the type's
+/// location: 42704 `type "s.sh" is only a shell`, and for `s.sh[]`, which
+/// a shell does not have, 42704 `type "s.sh[]" does not exist` (RP-1380).
+fn refuse_shell_column_type(tn: &pg_query::protobuf::TypeName) -> Result<()> {
+    let Some(name) = shell_as_written(tn) else {
+        return Ok(());
+    };
+    set_error_location(tn.location);
+    Err(Error::UndefinedObject(if tn.array_bounds.is_empty() {
+        format!("type \"{name}\" is only a shell")
+    } else {
+        format!("type \"{name}[]\" does not exist")
+    }))
 }
 
 /// A `TypeName`'s dotted parts as written (`TypeNameToString`'s, quotes
@@ -9819,10 +9882,30 @@ fn plan_alter_table(
     };
 
     let mut actions = Vec::new();
+    // An ADD COLUMN of a name the table already holds, which the executor
+    // refuses before it reaches any later command.
+    let mut collided = false;
     for cmd in &a.cmds {
         let Some(N::AlterTableCmd(cmd)) = cmd.node.as_ref() else {
             return Err(Error::Unsupported("this ALTER TABLE action".into()));
         };
+        // `ATExecAddColumn`, command by command: a name the table holds is
+        // refused (or skipped, IF NOT EXISTS), and only then is the type
+        // looked up, so a shell is 42704 at the type (RP-1380).
+        use pg_query::protobuf::AlterTableType as AT;
+        if AT::try_from(cmd.subtype) == Ok(AT::AtAddColumn) {
+            if let Some(N::ColumnDef(cd)) = cmd.def.as_ref().and_then(|d| d.node.as_ref()) {
+                // A system column's name collides IF NOT EXISTS or not.
+                let system = TableDef::is_system_column_name(&cd.colname);
+                if system || def.column(&cd.colname).is_some() {
+                    collided |= system || !cmd.missing_ok;
+                } else if !collided {
+                    if let Some(tn) = cd.type_name.as_ref() {
+                        refuse_shell_column_type(tn)?;
+                    }
+                }
+            }
+        }
         // `ADD COLUMN c int UNIQUE REFERENCES t` is the column, then each of
         // its constraints added as a table constraint over it.
         let (cmd, constraints) = split_added_column_constraints(cmd);
@@ -14662,6 +14745,9 @@ fn plan_create(c: &pg_query::protobuf::CreateStmt, analyse_defaults: bool) -> Re
                         "type \"{}\" does not exist",
                         pgtypes::user_type_catalog_name(&ty)
                     )));
+                }
+                if let Some(tn) = cd.type_name.as_ref() {
+                    refuse_shell_column_type(tn)?;
                 }
                 // Through a domain over a domain to the innermost base and
                 // its modifier (`getBaseTypeAndTypmod`): a `dc3n` over `dc3

@@ -11,7 +11,8 @@ EXISTS (RP-1385). ALTER TABLE ... SET SCHEMA was fixed later (RP-1376),
 a multirange's own name (RP-1377), and a SQL function's shell parameter
 (RP-1378, with its shell result RP-1861 and a shell's array RP-1862),
 and a foreign table's renames and comment (RP-1379, with RENAME COLUMN's
-unpositioned 42703 RP-1863). Open: RP-1380 and RP-1860.
+unpositioned 42703 RP-1863), and a shell column's type named as
+written (RP-1380). Open: RP-1860.
 
 An answer is the rows for a query, the command tag for a statement that
 returns none, or `(sqlstate, message, detail, hint)` for an error. The
@@ -634,8 +635,31 @@ def test_rename_missing_column_unpositioned(dsn: str) -> None:
             )
 
 
-@pytest.mark.backlog("RP-1380")
+@pytest.mark.backlog_fixed("RP-1380")
 def test_shell_column_type_named_as_written(dsn: str) -> None:
-    """A column of a shell type names the type as the statement wrote it."""
-    got = answers(dsn, ["create type s1220.sh", "create table s1220.t (x s1220.sh)"])
-    assert got[1] == ("42704", 'type "s1220.sh" is only a shell', None, None)
+    """A column of a shell type named the type as the statement wrote it
+    (`TypeNameToString`), at the type: a shell's array, which it does not
+    have, does not exist. A bare name stays bare though the search path
+    finds it in `s1220`."""
+    cases = [
+        ("create table s1220.t (x s1220.sh)", "s1220.sh", 'type "s1220.sh" is only a shell'),
+        ("create table s1220.t (x s1220.sh[])", "s1220.sh", 'type "s1220.sh[]" does not exist'),
+        ("create table s1220.t (x S1220.SH)", "S1220.SH", 'type "s1220.sh" is only a shell'),
+        ("create table s1220.t (x s1220.sh array)", "s1220.sh", 'type "s1220.sh[]" does not exist'),
+        ('create table s1220.t (x s1220."Sh")', 's1220."Sh"', 'type "s1220.Sh" is only a shell'),
+        ("create table t (a int, x sh)", "sh)", 'type "sh" is only a shell'),
+        ("create table t (x sh[])", "sh[", 'type "sh[]" does not exist'),
+        ("create temp table t (x sh)", "sh)", 'type "sh" is only a shell'),
+    ]
+    answers(dsn, ["create type s1220.sh", 'create type s1220."Sh"'])
+    got = []
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("set search_path = s1220, public")
+        for q, _, _ in cases:
+            try:
+                c.execute(q)
+                got.append(q)
+            except psycopg.Error as e:
+                d = e.diag
+                got.append((e.sqlstate, d.message_primary, d.statement_position))
+    assert got == [("42704", m, str(q.index(at) + 1)) for q, at, m in cases]
