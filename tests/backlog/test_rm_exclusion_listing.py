@@ -167,16 +167,37 @@ def test_a_limit_stays_behind_a_match_that_cannot_move(rust_mongo: Any, mongod: 
     )
 
 
-@pytest.mark.backlog("RM-1005")
+@pytest.mark.backlog_fixed("RM-1005")
 def test_a_facets_stages_are_reordered(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 moves a `$match` or `$skip` ahead of a `$project` in a
-    `$facet`'s pipeline; this server lists them as written."""
+    `$facet`'s pipeline; this server listed them as written."""
     moved = ({"$match": {"a": 1}}, {"$skip": 1})
     _compare(
         rust_mongo,
         mongod,
         [[{"$facet": {"f": [{"$project": {"b": 0}}, stage]}}] for stage in moved],
     )
+
+
+@pytest.mark.backlog_fixed("RM-1005")
+def test_a_facets_matches_move_as_a_pipelines_do(rust_mongo: Any, mongod: Any) -> None:
+    """A `$facet`'s `$match` splits and moves through a `$project`, `$unset`
+    or `$set` as at the top level, and stays behind one that drops a field
+    it reads (measured 8.2.11)."""
+    b = {"$project": {"b": 0}}
+    pipelines = [
+        [b, {"$match": {"b": 1}}],
+        [b, {"$match": {"a": 1, "b": 1}}],
+        [b, {"$match": {"b.x": 1}}],
+        [b, {"$skip": 1}, {"$match": {"a": 1}}],
+        [{"$unset": "b"}, {"$match": {"a": 1}}],
+        [{"$project": {"a": 1}}, {"$match": {"a": 1}}],
+        [{"$set": {"z": 1}}, {"$match": {"a": 1}}],
+        [b, {"$limit": 1}],
+        [b, {"$match": {"$expr": {"$eq": ["$a", 1]}}}],
+        [b, {"$project": {"c": 0}}, {"$match": {"a": 1}}],
+    ]
+    _compare(rust_mongo, mongod, [[{"$facet": {"f": p}}] for p in pipelines])
 
 
 @pytest.mark.backlog("RM-1006")

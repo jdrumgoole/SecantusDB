@@ -922,10 +922,10 @@ These are explicit non-goals. Don't add them without a reason.
       `$and: [a, b, a, a, b]` before the copy ahead of the `$redact` (as if
       it copied the first `$match` behind the `$redact`, then the joined
       one; not checked in its source). This server's `copy_matches_ahead_of_redacts` (`explain/hoist.rs`)
-      copies once, `[a, b, a]`. And a `$facet`'s own pipelines list each
-      `$match` apart, where mongod joins them there too. Measured
-      2026-11-30 working RM-360.
-      Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_matches_behind_a_redact_are_copied_as_mongod_copies_them, tests/backlog/test_rm_found_2026_11_30_rm360.py::test_a_facets_matches_side_by_side_are_one
+      copies once, `[a, b, a]`. (A `$facet`'s own pipelines joining their
+      `$match`es was fixed with RM-1005.) Measured 2026-11-30 working
+      RM-360.
+      Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_matches_behind_a_redact_are_copied_as_mongod_copies_them
       Backlog-ID: RM-933
 - [ ] **Operations this server runs another way than mongod's plan say
       less.** Since RM-023 a read or a write's read that a stream runs as
@@ -1404,14 +1404,6 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       joined object. Found 2026-11-26 working RM-683.
       Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_lookup_among_other_pushed_stages_is_explained_as_sbe
       Backlog-ID: RM-827
-- [ ] **A `$facet`'s own pipelines are not reordered in `explain`.**
-      mongod 8.2.11 moves a `$match` or a `$skip` ahead of a `$project` in
-      a `$facet`'s pipeline too (and then merges the exclusions on each
-      side of it); this server's `optimized_sub_pipeline`
-      (`explain/hoist.rs`) leaves them where they were written. Found
-      2026-12-01 working RM-941.
-      Verify: tests/backlog/test_rm_exclusion_listing.py::test_a_facets_stages_are_reordered
-      Backlog-ID: RM-1005
 - [ ] **The fields read through a `$lookup` with a `pipeline` are not
       worked out.** For `[{$lookup: {from, as, pipeline}}, {$group: {_id:
       "$a"}}]` mongod 8.2.11's query projects `{a: 1, _id: 0}`; this
