@@ -54653,6 +54653,118 @@ fn float_nan_filter(field: &str, mql_op: &str, value: &Bson) -> Option<Document>
     })
 }
 
+/// The one comparison `filter` is the storage form of: `(field, operator,
+/// constant)` where [`scalar_filter`] lowers `field <operator> constant`
+/// over a timestamp, numeric or float column to exactly `filter` -- the
+/// several arms of a timestamp's companion and infinities
+/// ([`timestamp_filter`]), a numeric's narrow, wide and NaN forms
+/// ([`numeric::numeric_filter`]) or a float's NaN ([`float_nan_filter`]).
+/// The planner sees that one operator (`col > const`), as PostgreSQL's
+/// does, where the stored filter is an `$or`. `None` for any other filter,
+/// a user's own `OR` of the same arms included, which is never the same
+/// document.
+pub fn storage_comparison(filter: &Document) -> Option<(String, &'static str, Bson)> {
+    // Each column compared in it, and each constant it is compared with
+    // (a timestamp's microsecond remainder from its companion).
+    fn leaves(d: &Document, out: &mut Vec<(String, Bson)>, rems: &mut Vec<i32>) {
+        for (k, v) in d {
+            match (k.as_str(), v) {
+                ("$or" | "$and" | "$nor", Bson::Array(items)) => {
+                    for i in items {
+                        if let Bson::Document(i) = i {
+                            leaves(i, out, rems);
+                        }
+                    }
+                }
+                (k, _) if k.starts_with('$') || k.contains('.') => {}
+                (k, v) if is_companion_field(k) => match v {
+                    Bson::Int32(n) => rems.push(*n),
+                    Bson::Document(ops) => rems.extend(ops.values().filter_map(Bson::as_i32)),
+                    _ => {}
+                },
+                (k, Bson::Document(ops)) if ops.keys().all(|o| o.starts_with('$')) => {
+                    for c in ops.values() {
+                        if !matches!(c, Bson::Null | Bson::Document(_) | Bson::Array(_)) {
+                            out.push((k.to_string(), c.clone()));
+                        }
+                    }
+                }
+                (k, v) => out.push((k.to_string(), v.clone())),
+            }
+        }
+    }
+    // Equal as stored: a NaN constant is equal to itself here.
+    fn bytes(d: &Document) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        d.to_writer(&mut out).ok()?;
+        Some(out)
+    }
+    let (mut found, mut rems) = (Vec::new(), Vec::new());
+    leaves(filter, &mut found, &mut rems);
+    let want = bytes(filter)?;
+    let mut candidates: Vec<(String, Bson)> = Vec::new();
+    for (field, v) in found {
+        let nan = matches!(&v, Bson::Double(x) if x.is_nan())
+            || numeric::numeric_operand_text(&v).as_deref() == Some("NaN")
+            || matches!(&v, Bson::String(_));
+        if nan {
+            continue;
+        }
+        if let Bson::DateTime(_) = v {
+            for us in &rems {
+                candidates.push((
+                    field.clone(),
+                    Bson::Document(doc! { COMPOSITE_DATE: v.clone(), COMPOSITE_US: *us }),
+                ));
+            }
+        }
+        candidates.push((field, v));
+    }
+    for (field, v) in &candidates {
+        for op in ["$eq", "$ne", "$gt", "$gte", "$lt", "$lte"] {
+            let forms = [
+                timestamp_filter(field, op, v),
+                numeric::numeric_filter(field, op, v),
+                float_nan_filter(field, op, v),
+            ];
+            if forms
+                .iter()
+                .flatten()
+                .any(|f| bytes(f).as_ref() == Some(&want))
+            {
+                return Some((field.clone(), op, v.clone()));
+            }
+        }
+    }
+    None
+}
+
+/// The `IN` list `filter` is the storage form of over a numeric column
+/// ([`numeric::numeric_in_filter`]): `(field, values, negated)`, `negated`
+/// for a `NOT IN`. `None` for any other filter, and for a list holding a
+/// value a Decimal128 does not hold exactly, which the form keeps only as
+/// its key.
+pub fn storage_in(filter: &Document) -> Option<(String, Vec<Bson>, bool)> {
+    fn bytes(d: &Document) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        d.to_writer(&mut out).ok()?;
+        Some(out)
+    }
+    let (arms, negated) = match (filter.get_array("$or"), filter.get_array("$and")) {
+        (Ok(a), _) if filter.len() == 1 => (a, false),
+        (_, Ok(a)) if filter.len() == 1 => (a, true),
+        _ => return None,
+    };
+    let first = arms.first()?.as_document()?;
+    let (field, ops) = first.iter().next()?;
+    let values = ops
+        .as_document()?
+        .get_array(if negated { "$nin" } else { "$in" })
+        .ok()?;
+    let want = numeric::numeric_in_filter(field, values, negated)?;
+    (bytes(&want)? == bytes(filter)?).then(|| (field.clone(), values.clone(), negated))
+}
+
 fn scalar_filter(def: &TableDef, field: &str, mql_op: &str, value: Bson) -> Document {
     if is_timestamp_field(def, field) {
         if let Some(d) = timestamp_filter(field, mql_op, &value) {
@@ -55662,10 +55774,16 @@ fn lower_in(e: &AExpr, def: &TableDef, params: &[Bson]) -> Result<Document> {
             return Ok(match_nothing());
         }
         if numeric {
-            let arms: Vec<Document> = values
+            let mut arms: Vec<Document> = values
                 .into_iter()
                 .map(|v| scalar_filter(def, &field, "$ne", v))
                 .collect();
+            // The guard `<> ALL` has (no row matches it NULL either way),
+            // which marks the arms as one list, not a user's `AND`
+            // (`storage_list`).
+            if is_timestamp_field(def, &field) && arms.len() > 1 {
+                arms.push(doc! { &field: { "$ne": Bson::Null } });
+            }
             return Ok(doc! { "$and": arms });
         }
         return Ok(doc! {
@@ -55682,6 +55800,14 @@ fn lower_in(e: &AExpr, def: &TableDef, params: &[Bson]) -> Result<Document> {
             .into_iter()
             .map(|v| scalar_filter(def, &field, "$eq", v))
             .collect();
+        // As `= ANY` builds it, the guard marking the arms as one list,
+        // not a user's `OR` (`storage_list`).
+        if is_timestamp_field(def, &field) && arms.len() > 1 {
+            return Ok(doc! { "$and": [
+                doc! { "$or": arms },
+                doc! { &field: { "$ne": Bson::Null } },
+            ]});
+        }
         return Ok(doc! { "$or": arms });
     }
     Ok(doc! { field: { "$in": values } })

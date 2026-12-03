@@ -32,6 +32,38 @@ pub fn int_of_key(key: &[u8]) -> Option<i64> {
     Some((u64::from_be_bytes(bytes) ^ (1 << 63)) as i64)
 }
 
+/// A float's key: `float8eq`'s classes (-0 is 0, every NaN one NaN),
+/// big-endian with the sign bit flipped for a positive value and every bit
+/// for a negative one, so the bytes sort as `float8_cmp_internal` orders
+/// the numbers, NaN above `Infinity`.
+pub fn float_key(x: f64) -> Vec<u8> {
+    let x = if x == 0.0 {
+        0.0
+    } else if x.is_nan() {
+        f64::NAN
+    } else {
+        x
+    };
+    let bits = x.to_bits();
+    let bits = if bits >> 63 == 1 {
+        !bits
+    } else {
+        bits ^ (1 << 63)
+    };
+    bits.to_be_bytes().to_vec()
+}
+
+/// The float a `float_key` holds.
+pub fn float_of_key(key: &[u8]) -> Option<f64> {
+    let bits = u64::from_be_bytes(key.try_into().ok()?);
+    let bits = if bits >> 63 == 1 {
+        bits ^ (1 << 63)
+    } else {
+        !bits
+    };
+    Some(f64::from_bits(bits))
+}
+
 /// The slots `compute_scalar_stats` fills besides the scalars: the most
 /// common values with their frequencies (`STATISTIC_KIND_MCV`, most common
 /// first), the histogram's bounds (`STATISTIC_KIND_HISTOGRAM`) and the
@@ -369,6 +401,10 @@ pub enum Op {
     Ge,
 }
 
+/// A statistic key read as the number `convert_to_scalar` places in a
+/// histogram bin.
+pub type KeyScalar = fn(&[u8]) -> Option<f64>;
+
 /// One column as the selectivity functions see it.
 #[derive(Debug, Clone)]
 pub struct Column<'a> {
@@ -381,6 +417,10 @@ pub struct Column<'a> {
     /// Its keys order as the histogram does and convert to numbers
     /// (`convert_to_scalar`): the integers.
     pub numeric: bool,
+    /// Its keys order as the histogram does and convert to numbers by this
+    /// (`convert_to_scalar`'s `float8` and `numeric` cases), where they
+    /// are not integers.
+    pub scalar: Option<KeyScalar>,
     /// Its keys are not numbers but order bytewise as the column's
     /// comparison does: a string in a collation that compares by bytes
     /// (`C`, `POSIX`, `C.UTF-8`), whose most common values a range is
@@ -524,7 +564,10 @@ impl Column<'_> {
         // bytewise collation, a string (`convert_to_scalar`); any other
         // ordered column only compares its most common values, which needs
         // no histogram.
-        if !self.numeric && !(self.ordered && (self.string || slots.histogram.len() < 2)) {
+        if !self.numeric
+            && self.scalar.is_none()
+            && !(self.ordered && (self.string || slots.histogram.len() < 2))
+        {
             return None;
         }
         let holds = |v: &[u8]| holds(v, key, isgt, iseq);
@@ -602,6 +645,8 @@ impl Column<'_> {
                     int_of_key(&hv[i - 1])? as f64,
                     int_of_key(&hv[i])? as f64,
                 )
+            } else if let Some(scalar) = self.scalar {
+                (scalar(key)?, scalar(&hv[i - 1])?, scalar(&hv[i])?)
             } else if self.ordered && self.string {
                 // `convert_string_datum`: a bytewise collation's
                 // `strxfrm` is the string itself, a bound's padded to a
@@ -1328,6 +1373,25 @@ pub fn clauselist_of(clauses: &[(&Column, Op, f64)], others: &[f64]) -> f64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn float_keys_order_as_the_numbers_with_nan_last() {
+        let xs = [
+            f64::NEG_INFINITY,
+            -2.5,
+            -0.0,
+            0.0,
+            1e-300,
+            3.0,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        let keys: Vec<Vec<u8>> = xs.iter().map(|x| float_key(*x)).collect();
+        assert!(keys.windows(2).all(|w| w[0] <= w[1]));
+        assert_eq!(float_key(-0.0), float_key(0.0));
+        assert_eq!(float_of_key(&float_key(-2.5)), Some(-2.5));
+        assert!(float_of_key(&float_key(f64::NAN)).is_some_and(f64::is_nan));
+    }
+
     /// A bound whose value is unknown at plan time pairs with the column's
     /// other bound: `a > $0 and a < 100` selects `DEFAULT_RANGE_INEQ_SEL`,
     /// 5 of 1000 rows on PostgreSQL 15.20, not a product (RP-440).
@@ -1338,6 +1402,7 @@ mod tests {
             unique: false,
             boolean: false,
             numeric: true,
+            scalar: None,
             ordered: true,
             string: false,
             c_collation: false,
@@ -1387,6 +1452,7 @@ mod tests {
             unique: false,
             boolean: false,
             numeric: false,
+            scalar: None,
             ordered: true,
             string: true,
             c_collation: true,
@@ -1753,6 +1819,7 @@ mod tests {
             unique: true,
             boolean: false,
             numeric: true,
+            scalar: None,
             ordered: false,
             string: false,
             c_collation: false,
@@ -1780,6 +1847,7 @@ mod tests {
             unique: false,
             boolean: false,
             numeric: true,
+            scalar: None,
             ordered: false,
             string: false,
             c_collation: false,
@@ -1812,6 +1880,7 @@ mod tests {
             unique: false,
             boolean: false,
             numeric: false,
+            scalar: None,
             ordered,
             string: true,
             c_collation: false,
@@ -1873,6 +1942,7 @@ mod tests {
             unique: false,
             boolean: false,
             numeric: false,
+            scalar: None,
             ordered: false,
             string: true,
             c_collation: false,
@@ -1899,6 +1969,7 @@ mod tests {
                 unique: false,
                 boolean: false,
                 numeric: true,
+                scalar: None,
                 ordered: false,
                 string: false,
                 c_collation: false,

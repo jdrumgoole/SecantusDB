@@ -891,7 +891,7 @@ fn hash_join_core(
 /// (`Column::ineq_sel` declines them too).
 fn variable_range(col: &crate::colstats::Column<'_>) -> Option<(Vec<u8>, Vec<u8>)> {
     let (_, slots) = col.stats?;
-    if !col.numeric && !(col.ordered && slots.histogram.len() < 2) {
+    if !col.numeric && col.scalar.is_none() && !(col.ordered && slots.histogram.len() < 2) {
         return None;
     }
     let mut keys = slots
@@ -4154,6 +4154,7 @@ mod tests {
             unique: false,
             boolean: false,
             numeric: true,
+            scalar: None,
             ordered: false,
             string: false,
             c_collation: false,

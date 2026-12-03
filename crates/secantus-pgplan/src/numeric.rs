@@ -353,7 +353,37 @@ pub fn numeric_sort_key(canonical: &str) -> String {
     }
 }
 
-/// Where a numeric constant sits relative to the Decimal128 number line.
+/// The number a [`numeric_sort_key`] holds, as a double
+/// (`numeric_float8_no_overflow`, which `convert_to_scalar` reads a
+/// numeric by): NaN and the infinities as themselves.
+pub fn numeric_of_sort_key(key: &[u8]) -> Option<f64> {
+    let (class, rest) = key.split_first()?;
+    let digits = |d: &[u8], complement: bool| -> Option<String> {
+        d.iter()
+            .map(|b| {
+                let n = b.checked_sub(b'0').filter(|n| *n <= 9)?;
+                Some(char::from(b'0' + if complement { 9 - n } else { n }))
+            })
+            .collect()
+    };
+    let (neg, rest) = match class {
+        b'5' => return Some(f64::NAN),
+        b'4' => return Some(f64::INFINITY),
+        b'0' => return Some(f64::NEG_INFINITY),
+        b'2' => return Some(0.0),
+        b'3' => (false, rest),
+        b'1' => (true, rest.strip_suffix(b"~")?),
+        _ => return None,
+    };
+    if rest.len() < 7 {
+        return None;
+    }
+    let (exp, sig) = rest.split_at(7);
+    let exponent: i64 = digits(exp, neg)?.parse::<i64>().ok()? - 1_000_000;
+    let value: f64 = format!("0.{}e{exponent}", digits(sig, neg)?).parse().ok()?;
+    Some(if neg { -value } else { value })
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Bracket {
     /// The constant IS this Decimal128.
@@ -1215,5 +1245,29 @@ impl NumericVariance {
             }
         };
         Some(out.render())
+    }
+}
+
+#[cfg(test)]
+mod sort_key_tests {
+    use super::{numeric_of_sort_key, numeric_sort_key};
+
+    #[test]
+    fn a_sort_key_reads_back_as_its_number() {
+        for t in [
+            "3",
+            "-3",
+            "0.001",
+            "-123.45",
+            "100000000000000000000",
+            "98765.4321",
+            "-0.5",
+        ] {
+            let key = numeric_sort_key(t);
+            let want: f64 = t.parse().unwrap();
+            assert_eq!(numeric_of_sort_key(key.as_bytes()), Some(want), "{t}");
+        }
+        assert_eq!(numeric_of_sort_key(b"2"), Some(0.0));
+        assert!(numeric_of_sort_key(b"5").unwrap().is_nan());
     }
 }

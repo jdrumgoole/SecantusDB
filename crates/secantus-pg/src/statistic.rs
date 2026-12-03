@@ -462,9 +462,7 @@ pub(crate) fn value_of(key: &[u8], c: &secantus_pgcatalog::Column) -> Option<Bso
         t if secantus_pgplan::regobj::is_kind(t) => {
             secantus_pgplan::regobj::value(t, secantus_pgplan::colstats::int_of_key(key)?)
         }
-        "float4" | "float8" => {
-            Bson::Double(f64::from_bits(u64::from_be_bytes(key.try_into().ok()?)))
-        }
+        "float4" | "float8" => Bson::Double(secantus_pgplan::colstats::float_of_key(key)?),
         "bool" => Bson::Boolean(*key.first()? != 0),
         "aclitem" => Bson::String(String::from_utf8(key.to_vec()).ok()?),
         // `int2vector`: its numbers, from `analyze_sample`'s `array_key`,
