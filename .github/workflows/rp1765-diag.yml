@@ -79,18 +79,22 @@ jobs:
           export SECANTUS_WT_INCLUDE="$WT/include" SECANTUS_WT_LIB="$WT"
           (cd crates/secantus-pg && cargo build --bin secantusd-pg)
           test -x crates/secantus-pg/target/debug/secantusd-pg
-      - name: RP-1765's block test, ten times quiet and ten under three CPU hogs
+      - name: RP-1765's block test under CPU and disk load, without and with a settle after the grow
         shell: bash
         run: |
           sed -i 's/^    assert late\[1\] < 1.05/    print(f"RP1765 late {late[0]*1000:.2f} ms vs {late[1]*1000:.2f} ms", flush=True)\n    assert late[1] < 1.05/' tests/backlog/test_rp_catalog_latency.py
+          sed -i 's/^    _grow(large, "rp_bg", GROWTH_TABLES)$/&\n    time.sleep(float(__import__("os").environ.get("RP1765_SETTLE", "0")))/' tests/backlog/test_rp_catalog_latency.py
+          grep -n "RP1765_SETTLE" tests/backlog/test_rp_catalog_latency.py
           check() {
-            for i in $(seq 10); do
+            for i in $(seq 8); do
               uv run python -m pytest -o addopts= -m "backlog or backlog_fixed or not backlog" -n0 -q -s -p no:cacheprovider \
                 "tests/backlog/test_rp_catalog_latency.py::test_a_create_table_in_a_block_costs_the_same_at_400_tables" \
                 2>&1 | grep -E "RP1765 late|passed in|failed in" || true
             done
           }
-          echo "== quiet"; check
-          for i in 1 2 3; do (while :; do :; done) & done
-          echo "== three CPU hogs"; check
+          mkdir -p "$RUNNER_TEMP/io"
+          for i in 1 2; do (while :; do :; done) & done
+          for i in 1 2; do (while :; do dd if=/dev/zero of="$RUNNER_TEMP/io/f$i" bs=1M count=32 oflag=dsync 2>/dev/null; done) & done
+          echo "== CPU and disk load, no settle"; check
+          echo "== CPU and disk load, 5 s settle"; RP1765_SETTLE=5 check
           kill $(jobs -p) || true
