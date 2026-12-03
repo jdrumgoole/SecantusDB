@@ -23279,23 +23279,6 @@ impl PgHandler {
         Ok(())
     }
 
-    /// `COMMENT ON <kind> <names> IS <comment>`. Tables, columns and
-    /// constraints carry their comment in the table's catalog row, indexes in
-    /// the index-comment store (both where the Python server keeps them);
-    /// everything else in `COMMENT_COLLECTION`.
-    /// A built-in type named by `names`: its oid, below
-    /// `FirstNormalObjectId` as initdb assigns them.
-    /// `pg_catalog` comes first on every search path, so a bare name is the
-    /// built-in one when there is one.
-    fn builtin_type_oid(names: &[String]) -> Option<i64> {
-        let name = match names {
-            [n] => n,
-            [schema, n] if schema == "pg_catalog" => n,
-            _ => return None,
-        };
-        secantus_pgplan::pgtypes::oid_of_name(name).filter(|oid| *oid < 16384)
-    }
-
     /// The operator `name(left,right)` names, as `get_object_address`
     /// finds it: each operand type must exist (42704), then the operator
     /// (42883, printed `integer ## integer` as `op_signature_string` does).
@@ -23381,10 +23364,16 @@ impl PgHandler {
         found
     }
 
+    /// `COMMENT ON <kind> <names> IS <comment>`. Tables, columns and
+    /// constraints carry their comment in the table's catalog row, indexes in
+    /// the index-comment store, types on their catalog document (RP-1399),
+    /// and what has no record of ours by its oid; the rest in
+    /// `COMMENT_COLLECTION`.
     fn comment_on(
         &self,
         kind: &str,
         names: &[String],
+        array: bool,
         comment: Option<String>,
     ) -> PgWireResult<()> {
         let missing_relation = |name: &str| {
@@ -23628,10 +23617,7 @@ impl PgHandler {
                 };
                 self.comment_on_builtin_object(kind, name, oid, comment)
             }
-            "type" if Self::builtin_type_oid(names).is_some() => {
-                let oid = Self::builtin_type_oid(names).unwrap_or_default();
-                self.comment_on_builtin_object(kind, &names.join("."), oid, comment)
-            }
+            "type" => self.comment_on_type(names, array, comment),
             "domain" => self.comment_on_domain(&Self::comment_relation(names), comment),
             "text search configuration" => self.comment_on_ts_config(names, comment),
             "text search dictionary" => self.comment_on_ts_dict(names, comment),
@@ -24590,18 +24576,16 @@ impl PgHandler {
             }
         }
         let id_key = Self::type_resolution(&schema, &bare);
+        let mut doc = bson::doc! {
+            "_id": &id_key,
+            "enum": &bare,
+            "schema": &schema,
+            "labels": labels,
+            "oid": oid,
+        };
+        doc.extend(self.type_comments_of(Self::ENUM_COLLECTION, &id_key)?);
         self.delete_type_doc(Self::ENUM_COLLECTION, &id_key)?;
-        self.insert_type_doc(
-            Self::ENUM_COLLECTION,
-            &id_key,
-            bson::doc! {
-                "_id": &id_key,
-                "enum": &bare,
-                "schema": &schema,
-                "labels": labels,
-                "oid": oid,
-            },
-        )
+        self.insert_type_doc(Self::ENUM_COLLECTION, &id_key, doc)
     }
 
     /// An aggregate's result type, a user type included: `min(mood)` is the
@@ -24946,6 +24930,110 @@ impl PgHandler {
             ))));
         }
         Ok(())
+    }
+
+    /// The catalogs whose documents carry a user type, and with it the
+    /// comments of the types it brings (RP-1399).
+    const TYPE_COMMENT_COLLECTIONS: [&'static str; 5] = [
+        Self::DOMAIN_COLLECTION,
+        Self::ENUM_COLLECTION,
+        Self::COMPOSITE_COLLECTION,
+        Self::RANGE_COLLECTION,
+        Self::BASE_TYPE_COLLECTION,
+    ];
+
+    /// `(field, oid)` for each type the document `d` of `collection` brings:
+    /// the type itself, its array type, and a range's multirange and that
+    /// one's array. `pg_description` keys a type's comment by its `pg_type`
+    /// oid and `deleteOneObject` deletes it with the type, so the comment
+    /// is kept on the document that carries the type, in that field: a
+    /// rename keeps it and a drop takes it (RP-1399).
+    fn type_comment_slots(
+        collection: &'static str,
+        d: &Document,
+    ) -> impl Iterator<Item = (&'static str, i64)> + use<> {
+        let own = d.get("oid").and_then(bson_i64);
+        let range = collection == Self::RANGE_COLLECTION;
+        let (array, multirange) = (
+            Self::USER_TYPE_ARRAY_OID_OFFSET,
+            Self::MULTIRANGE_TYPE_OID_OFFSET,
+        );
+        [
+            ("comment", 0, true),
+            ("array_comment", array, true),
+            ("multirange_comment", multirange, range),
+            ("multirange_array_comment", multirange + array, range),
+        ]
+        .into_iter()
+        .filter_map(move |(field, offset, held)| Some((field, own.filter(|_| held)? + offset)))
+    }
+
+    /// The type comments the catalog document `id` of `collection` carries,
+    /// for a rewrite of the document to keep: the type's oid does not move.
+    fn type_comments_of(&self, collection: &'static str, id: &str) -> PgWireResult<Document> {
+        let mut out = Document::new();
+        if let Some(d) = self
+            .type_catalog_docs(collection)?
+            .iter()
+            .find(|d| d.get_str("_id") == Ok(id))
+        {
+            for (field, _) in Self::type_comment_slots(collection, d) {
+                if let Some(c) = d.get(field) {
+                    out.insert(field, c.clone());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// `COMMENT ON TYPE`: the type `get_object_address_type` finds, by its
+    /// oid, with no position on its errors. A built-in type's comment
+    /// replaces initdb's (RP-969); a user type's is kept on the catalog
+    /// document that carries the type (RP-1399).
+    fn comment_on_type(
+        &self,
+        names: &[String],
+        array: bool,
+        comment: Option<String>,
+    ) -> PgWireResult<()> {
+        let oid = secantus_pgplan::object_type_oid(names, array).map_err(|(state, msg)| {
+            secantus_pgplan::set_error_unpositioned();
+            Self::user_error(state, msg)
+        })?;
+        let written = format!("{}{}", names.join("."), if array { "[]" } else { "" });
+        if oid < 16384 {
+            return self.comment_on_builtin_object("type", &written, oid, comment);
+        }
+        for collection in Self::TYPE_COMMENT_COLLECTIONS {
+            let docs = self.type_catalog_docs(collection)?;
+            let found = docs.iter().find_map(|d| {
+                Self::type_comment_slots(collection, d)
+                    .find(|(_, o)| *o == oid)
+                    .map(|(field, _)| (field, d))
+            });
+            let Some((field, d)) = found else {
+                continue;
+            };
+            let id = d.get_str("_id").unwrap_or_default().to_string();
+            let mut doc = Document::clone(d);
+            match comment {
+                Some(c) => {
+                    doc.insert(field, c);
+                }
+                // `CreateComments` of a NULL where there is none writes
+                // nothing.
+                None if !doc.contains_key(field) => return Ok(()),
+                None => {
+                    doc.remove(field);
+                }
+            }
+            self.delete_type_doc(collection, &id)?;
+            return self.insert_type_doc(collection, &id, doc);
+        }
+        Err(Self::user_error(
+            "0A000",
+            format!("COMMENT ON type {written} is not supported"),
+        ))
     }
 
     /// Domain `name`'s stored catalog document.
@@ -26217,9 +26305,14 @@ impl PgHandler {
                 }
             }
         }
-        for d in self.type_catalog_docs(Self::DOMAIN_COLLECTION)?.iter() {
-            if let (Ok(c), Some(oid)) = (d.get_str("comment"), d.get("oid").and_then(bson_i64)) {
-                tail.push((oid, 0, c.to_string()));
+        // A user type's, and its array's, multirange's, ... (RP-1399), from
+        // the document that carries it; the composites' with theirs below.
+        for collection in Self::TYPE_COMMENT_COLLECTIONS {
+            if collection == Self::COMPOSITE_COLLECTION {
+                continue;
+            }
+            for d in self.type_catalog_docs(collection)?.iter() {
+                tail.extend(Self::type_comments_in(collection, d));
             }
         }
         tail.extend(
@@ -26317,6 +26410,7 @@ impl PgHandler {
             // each catalog version grew the first statement after any DDL
             // with the schema (RP-1100).
             for d in comps.iter() {
+                out.extend(Self::type_comments_in(Self::COMPOSITE_COLLECTION, d));
                 if let Some(relid) = Self::composite_relid(d) {
                     out.extend(
                         composite_alter::attribute_comments(d)
@@ -26359,6 +26453,16 @@ impl PgHandler {
             }
             out
         }))
+    }
+
+    /// `(oid, 0, comment)` for each type comment the document `d` of
+    /// `collection` carries.
+    fn type_comments_in<'a>(
+        collection: &'static str,
+        d: &'a Document,
+    ) -> impl Iterator<Item = (i64, i32, String)> + 'a {
+        Self::type_comment_slots(collection, d)
+            .filter_map(|(field, oid)| Some((oid, 0, d.get_str(field).ok()?.to_string())))
     }
 
     /// Mint an enum / composite oid the way PostgreSQL mints an OID: from a
@@ -36235,6 +36339,10 @@ impl PgHandler {
             Statement::Comment { .. } => vec![
                 CATALOG_COLLECTION.to_string(),
                 Self::COMPOSITE_COLLECTION.to_string(),
+                Self::DOMAIN_COLLECTION.to_string(),
+                Self::ENUM_COLLECTION.to_string(),
+                Self::RANGE_COLLECTION.to_string(),
+                Self::BASE_TYPE_COLLECTION.to_string(),
                 Self::INDEX_COMMENT_COLLECTION.to_string(),
                 Self::BUILTIN_PROC_COMMENT_COLLECTION.to_string(),
                 Self::COMMENT_COLLECTION.to_string(),
@@ -49965,6 +50073,9 @@ impl PgHandler {
                     "typelem_name": opt(&attrs.element),
                     "collatable": attrs.collatable,
                 };
+                // A shell's comment stays with the type it becomes.
+                let mut doc = doc;
+                doc.extend(self.type_comments_of(Self::BASE_TYPE_COLLECTION, &id_key)?);
                 self.delete_type_doc(Self::BASE_TYPE_COLLECTION, &id_key)?;
                 self.insert_type_doc(Self::BASE_TYPE_COLLECTION, &id_key, doc)?;
                 Ok(vec![Response::Execution(Tag::new("CREATE TYPE"))])
@@ -55214,9 +55325,10 @@ impl PgHandler {
             Statement::Comment {
                 kind,
                 names,
+                array,
                 comment,
             } => {
-                self.comment_on(&kind, &names, comment)?;
+                self.comment_on(&kind, &names, array, comment)?;
                 Ok(vec![Response::Execution(Tag::new("COMMENT"))])
             }
             Statement::DropExtension {

@@ -1122,9 +1122,11 @@ pub enum Statement {
     /// type in lower case (`table`, `column`, `index`, `constraint`, ...);
     /// `names` its name parts (`[table, column]`, `[table, constraint]`, a
     /// qualified name's schema first). An empty comment removes it.
+    /// `array` is a type named with `[]`: the array type, not its element.
     Comment {
         kind: String,
         names: Vec<String>,
+        array: bool,
         comment: Option<String>,
     },
     /// `SET name = value`.
@@ -31129,9 +31131,14 @@ fn plan_comment(c: &pg_query::protobuf::CommentStmt) -> Result<Statement> {
     if names.is_empty() {
         return Err(Error::Unsupported("COMMENT ON this object".into()));
     }
+    let array = matches!(
+        c.object.as_deref().and_then(|o| o.node.as_ref()),
+        Some(N::TypeName(t)) if !t.array_bounds.is_empty()
+    );
     Ok(Statement::Comment {
         kind: kind.to_string(),
         names,
+        array,
         comment: (!c.comment.is_empty()).then(|| c.comment.clone()),
     })
 }
@@ -42008,17 +42015,78 @@ fn text_type_oid(name: &str) -> Option<i64> {
         _ => parts.join("."),
     };
     let key = if array { format!("{base}[]") } else { base };
-    user_type_or_array_oid(&key).or_else(|| {
-        // A table named after a built-in type (`create table uuid`) has its
-        // row type only under the qualified name: `public.uuid` is the row
-        // type, a bare `uuid` the built-in.
-        let qualified = parts.join(".");
-        (parts.len() == 2 && qualified != key).then_some(())?;
-        user_type_or_array_oid(&if array {
-            format!("{qualified}[]")
-        } else {
-            qualified
+    user_type_or_array_oid(&key)
+        .or_else(|| {
+            // A table named after a built-in type (`create table uuid`) has its
+            // row type only under the qualified name: `public.uuid` is the row
+            // type, a bare `uuid` the built-in.
+            let qualified = parts.join(".");
+            (parts.len() == 2 && qualified != key).then_some(())?;
+            user_type_or_array_oid(&if array {
+                format!("{qualified}[]")
+            } else {
+                qualified
+            })
         })
+        .or_else(|| {
+            // A qualified `_`-prefixed name no type of that schema has is the
+            // array type of that name there (`TypenameGetTypid` reads `typname`
+            // as given in the namespace, RP-1938).
+            let [schema, one] = parts.as_slice() else {
+                return None;
+            };
+            if array || !one.starts_with('_') {
+                return None;
+            }
+            let key_in = |n: &str| match schema.as_str() {
+                "public" => pgtypes::user_type_key(n),
+                _ => schemas::relation_key(schema, &pgtypes::user_type_key(n)),
+            };
+            let element = underscore_array_element(one, |n| {
+                let key = key_in(n);
+                user_type_oid(&key).or_else(|| user_composite_oid(&key))
+            })?;
+            user_type_or_array_oid(&format!("{}[]", key_in(&element)))
+        })
+}
+
+/// The type a `COMMENT ON TYPE` names, as `get_object_address_type` finds
+/// it (`LookupTypeNameOid`): `names` as the grammar left them, `array` for
+/// `t[]`. A shell is found too. A written schema that does not exist is
+/// 3F000, and a type that does not exist 42704 `type "s.t" does not exist`,
+/// the name as written (`TypeNameToString`).
+pub fn object_type_oid(
+    names: &[String],
+    array: bool,
+) -> std::result::Result<i64, (&'static str, String)> {
+    let brackets = if array { "[]" } else { "" };
+    // `pg_temp` is no schema until the session makes its temporary one.
+    if let [schema, _] = names {
+        let exists = if is_pg_temp_schema(schema) {
+            schema != "pg_temp" || schemas::temp_schema_in_use().is_some()
+        } else {
+            type_schema_exists(schema)
+        };
+        if !exists {
+            return Err(("3F000", format!("schema \"{schema}\" does not exist")));
+        }
+    }
+    let text = names
+        .iter()
+        .map(|n| scalar::quote_identifier(n))
+        .collect::<Vec<_>>()
+        .join(".");
+    let found = text_type_oid(&format!("{text}{brackets}")).or_else(|| {
+        // A shell has no array type.
+        user_base_type(&text)
+            .filter(|(_, _, defined)| !array && !defined)
+            .map(|(_, oid, _)| oid)
+    });
+    found.ok_or_else(|| {
+        (
+            "42704",
+            format!("type \"{}{brackets}\" does not exist", names.join(".")),
+        )
     })
 }
 
