@@ -5603,19 +5603,6 @@ a bare expression. The gap tests are in
       unpriced; `true || 'x'` prints `((true)::text || 'x'::text)`.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a filter's numeric constant operand is folded], tests/backlog/test_rp_explain_costs.py::test_plan[a filter's text constant operand is folded]
       Backlog-ID: RP-1937
-- [ ] **A join inequality that coerces an indexed key is priced as a probe
-      of its index.** `explain select * from e join k on e.a + 1.5 < k.a`
-      (`k.a` the integer primary key) is in PostgreSQL 15.20 (a private
-      cluster, the gap tests' analysed tables) `Nested Loop
-      (cost=0.00..22532.50 rows=333333 width=14)`, `Join Filter:
-      (((e.a)::numeric + 1.5) < (k.a)::numeric)`, over a Materialize of a
-      Seq Scan on `k`: an index on `k.a` does not serve `(k.a)::numeric`.
-      Here `Nested Loop (cost=0.28..9490.00 ...)` over an `Index Scan using
-      k_pkey` with that same Join Filter and no Index Cond. `key_bounds`
-      and `inequality_keys` take a bare key as indexable without asking
-      whether the operator coerces it (`funcsig::operator_inputs` says).
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join inequality that coerces an indexed key does not probe its index]
-      Backlog-ID: RP-1392
 - [ ] **A join on a call, a COALESCE or a CASE is unpriced.** `explain
       select * from e join e e2 on length(e.b) = e2.a` is in PostgreSQL
       15.20 (a private cluster, the gap tests' analysed `e`) `Hash Join

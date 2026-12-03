@@ -17762,6 +17762,69 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
         ],
     ),
+    # Measured on PostgreSQL 15.20 (working RP-1392): a cross-type operator
+    # (`int48gt`) leaves the key uncoerced, so it still probes the index;
+    # a `float8` operand coerces the key, either side written first.
+    "a join inequality over a wider integer still probes the key's index": (
+        "RP-1392",
+        _ANALYSED,
+        "explain select * from e join k on e.a::bigint + 1 < k.a",
+        [
+            "Nested Loop  (cost=0.28..9492.50 rows=333333 width=14)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..6.15 rows=333 width=7)",
+            "        Index Cond: (a > ((e.a)::bigint + 1))",
+        ],
+    ),
+    # A function cast of the other side's key (`int8(int4)`, `int2(int4)`)
+    # makes that key no index operand, so only `k.a` is one; both were
+    # unpriced (RP-1943, found and fixed while working RP-1392).
+    "a join inequality of a cast key probes the other key's index": (
+        "RP-1943:fixed",
+        _ANALYSED,
+        "explain select * from e join k on e.a::bigint < k.a",
+        [
+            "Nested Loop  (cost=0.28..9490.00 rows=333333 width=14)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..6.14 rows=333 width=7)",
+            "        Index Cond: (a > (e.a)::bigint)",
+        ],
+    ),
+    "a join inequality of a key cast narrower probes the other key's index": (
+        "RP-1943:fixed",
+        _ANALYSED,
+        "explain select * from e join k on e.a::smallint < k.a",
+        [
+            "Nested Loop  (cost=0.28..9490.00 rows=333333 width=14)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..6.14 rows=333 width=7)",
+            "        Index Cond: (a > (e.a)::smallint)",
+        ],
+    ),
+    "a join inequality that casts an indexed key to float8 does not probe its index": (
+        "RP-1392",
+        _ANALYSED,
+        "explain select * from e join k on e.a::float8 < k.a",
+        [
+            "Nested Loop  (cost=0.00..20032.50 rows=333333 width=14)",
+            "  Join Filter: ((e.a)::double precision < (k.a)::double precision)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Materialize  (cost=0.00..20.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join inequality written key first that casts it to float8 does not probe its index": (
+        "RP-1392",
+        _ANALYSED,
+        "explain select * from e join k on k.a > e.a::float8",
+        [
+            "Nested Loop  (cost=0.00..20032.50 rows=333333 width=14)",
+            "  Join Filter: ((k.a)::double precision > (e.a)::double precision)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Materialize  (cost=0.00..20.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
     # RP-1241): a call, a COALESCE and a CASE as a join key.
     "a join on a call is a hash join": (
@@ -25103,6 +25166,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1392",
         "RP-1390",
         "RP-1936",
         "RP-1391",
