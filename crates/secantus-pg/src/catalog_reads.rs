@@ -5437,11 +5437,7 @@ impl PgHandler {
         } else {
             format!("{schema}.{name}")
         };
-        let Some(rowtype) = self
-            .composites()
-            .ok()
-            .and_then(|c| c.iter().find(|(n, _, _)| *n == key).map(|c| c.1))
-        else {
+        let Some(rowtype) = self.composite_oid_named(&key) else {
             return;
         };
         let o = Bson::Int64;

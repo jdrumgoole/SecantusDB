@@ -96,9 +96,22 @@ struct Catalog {
     /// Each row's position by an index and its key's leading column: a
     /// scan finds its rows without walking the rest.
     by_lead: HashMap<(i64, String), Vec<usize>>,
+    /// By backend pid, the pages its open transaction marked a deletion
+    /// or an update on: what its end settles, rather than every page that
+    /// holds an unsettled deleter, of which the catalog keeps more the
+    /// more objects it holds (RP-1765). PostgreSQL settles none at all at
+    /// commit: a later visit reads the outcome from the commit log.
+    marked: HashMap<i32, std::collections::BTreeSet<u32>>,
 }
 
 impl Catalog {
+    /// Backend `pid` marked a deleter on `ctid`'s page.
+    fn note_marked(&mut self, pid: i32, ctid: i64) {
+        if let Some((block, _)) = untid(ctid) {
+            self.marked.entry(pid).or_default().insert(block);
+        }
+    }
+
     /// The page of `ctid` read by an index fetch
     /// (`heapam_index_fetch_tuple`), which prunes it if it may.
     fn fetch(&mut self, ctid: i64, x: &Xacts) {
@@ -155,12 +168,13 @@ impl Catalog {
         };
         self.fetch(ctid, x);
         self.heap.delete(at, len, xid, Bson::Int32(pid));
+        self.note_marked(pid, at);
     }
 
     /// The deletions and updates backend `pid`'s transaction made are
     /// settled: committed, or undone.
     fn settle(&mut self, pid: i32, commit: bool) {
-        for block in self.heap.prunable_blocks() {
+        for block in self.marked.remove(&pid).unwrap_or_default() {
             let outcome: Vec<(u16, bool)> = self
                 .heap
                 .unsettled(block, u64::MAX, &|_| false)
@@ -317,6 +331,7 @@ fn update(
     let new = cat
         .heap
         .update(pid, Some(at), len, w.len, hot, xid, Bson::Int32(pid));
+    cat.note_marked(pid, at);
     if hot && untid(new).map(|t| t.0) == untid(at).map(|t| t.0) {
         // Reached through the chain's root: no entry of its own.
         cat.rows[row].versions.push((new, w.len));
@@ -386,6 +401,7 @@ fn catalog(cats: &mut HashMap<i64, Catalog>, oid: i64) -> Option<&mut Catalog> {
             heap: crate::catalog_heap::initdb_heap_model(oid)?,
             rows: Vec::new(),
             by_lead: HashMap::new(),
+            marked: HashMap::new(),
         });
     }
     cats.get_mut(&oid)
