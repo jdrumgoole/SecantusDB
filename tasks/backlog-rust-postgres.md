@@ -5585,15 +5585,6 @@ a bare expression. The gap tests are in
 
 ## Found while working RP-1241 (2026-11-30)
 
-- [ ] **A join on a cast key beside a column pair is unpriced.**
-      `explain select * from e join e e2 on e.a::bigint = e2.a and e.b =
-      e2.b` is in PostgreSQL 15.20 (a private cluster, the gap tests'
-      analysed `e`) `Hash Join (cost=30.00..54.75 rows=100 width=14)`;
-      here the same Hash Join with every cost zero, as with a cast of an
-      expression (`(e.a + 1)::bigint`, 30.00..56.00). Both casts are priced
-      as the only clause, and `e.a + 1 = e2.a` is priced beside the pair.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on a cast key beside a column pair is a hash join]
-      Backlog-ID: RP-1388
 - [ ] **An anti join whose cheapest path is a merge on an expression is
       unpriced.** `explain select * from e left join e e2 on e.a = e2.a +
       1 + 1 where e2.a is null` is in PostgreSQL 15.20 (a private cluster,
@@ -5652,6 +5643,25 @@ a bare expression. The gap tests are in
       `expr_key_pair` takes an expression over one column.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on a call is a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a join on a cast of a call is a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a join on a coalesce is a hash join]
       Backlog-ID: RP-1393
+
+## Found while working RP-1388 (2026-12-03)
+
+- [ ] **An anti join on a cast or expression key beside a column pair is
+      a LEFT join, unpriced.** `explain select * from e left join e e2 on
+      e.a::bigint = e2.a and e.b = e2.b where e2.a is null` is in
+      PostgreSQL 15.20 (a private cluster, the gap tests' analysed `e`)
+      `Hash Anti Join (cost=30.00..57.06 rows=500 width=14)`, as is `e.a
+      + 1 = e2.a` in the cast's place; here a `Hash Left Join` with
+      `Filter: (e2.a IS NULL)` and every cost zero. `left_anti_tests`
+      takes an expression key as strict in the tested column only where it
+      is the ON's one clause (`equi.is_empty()`), and `left_anti_key` is
+      read by the executor's plan as well as EXPLAIN, so widening it moves
+      more than the estimate. `hash_anti_join_of` also still declines a
+      further clause of two types (`x.pg_type != y.pg_type`), which the
+      inner join's `hash_join_of_with` no longer does (RP-1388). The
+      column-pair form is priced (RP-1237).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an anti join on a cast key beside a column pair is a hash anti join], tests/backlog/test_rp_explain_costs.py::test_plan[an anti join on an expression key beside a column pair is a hash anti join]
+      Backlog-ID: RP-1924
 
 ## Found while working RP-980 (2026-11-17)
 
@@ -6494,14 +6504,23 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1222.py`.
 
-- [ ] **A role that is not a superuser cannot read a system catalog by its
-      bare name.** After `set role r`, `select count(*) from pg_class`
-      (`pg_type`, `pg_namespace`, under any path) is 42501 `permission
-      denied for table pg_class`; PostgreSQL 15.20 grants PUBLIC SELECT on
-      it. `pg_catalog.pg_class` is read. `check_privilege_as` (`lib.rs`)
-      finds the virtual table and asks for a grant no catalog records.
-      Verify: tests/backlog/test_rp_found_rp1222.py::test_non_superuser_reads_bare_catalog
-      Backlog-ID: RP-1395
+- [ ] **`has_table_privilege` on a system catalog is true for any role and
+      any privilege.** As a role that is not a superuser,
+      `has_table_privilege('pg_class', 'select')`, `('pg_authid',
+      'select')` and `('pg_class', 'insert')` are all true; PostgreSQL 15.20
+      answers true, false, false, and false for `pg_class` once PUBLIC's
+      SELECT on it is revoked. The planner answers every catalog oid true
+      itself (`has_table_privilege` in `secantus-pgplan/src/lib.rs`: "a
+      catalog relation is readable by everyone") and sends only a user
+      relation to the executor's `has_table_privilege_call`. The fix maps a
+      catalog oid back to its key (`CATALOG_RELATIONS`, `SYSTEM_RELATIONS`)
+      and asks `privilege_held`, which since RP-1395 knows a catalog's
+      PUBLIC SELECT and owner; `privilege_held` also needs the restricted
+      catalogs' predefined-role grants (`restricted_system_relation`). It is
+      a per-row executor call wherever a catalog scan asks it
+      (`xml_catalog.rs`), so measure that.
+      Verify: tests/backlog/test_rp_found_rp1222.py::test_has_table_privilege_on_catalog
+      Backlog-ID: RP-1923
 - [ ] **A type on a non-public path is not found in an `ARRAY[...]` or a
       DROP FUNCTION's signature.** With `e` an enum of `s` and `s` on the
       path, `select array['a'::e]` is 42704 and `drop function f(e)` is

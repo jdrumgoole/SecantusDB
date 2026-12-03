@@ -17377,6 +17377,75 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
         ],
     ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1388): a cast of
+    # an expression beside the pair, the pair written first, and the cast
+    # on the right table, which PostgreSQL hashes.
+    "a join on a cast of an expression beside a column pair is a hash join": (
+        "RP-1388",
+        _ANALYSED,
+        "explain select * from e join e e2 on (e.a + 1)::bigint = e2.a and e.b = e2.b",
+        [
+            "Hash Join  (cost=30.00..56.00 rows=100 width=14)",
+            "  Hash Cond: ((((e.a + 1))::bigint = e2.a) AND (e.b = e2.b))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join on a column pair beside a cast key is a hash join": (
+        "RP-1388",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.b = e2.b and e.a::bigint = e2.a",
+        [
+            "Hash Join  (cost=30.00..54.75 rows=100 width=14)",
+            "  Hash Cond: ((e.b = e2.b) AND ((e.a)::bigint = e2.a))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join on a cast of the right key beside a column pair is a hash join": (
+        "RP-1388",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a = e2.a::bigint and e.b = e2.b",
+        [
+            "Hash Join  (cost=30.00..54.75 rows=100 width=14)",
+            "  Hash Cond: (((e2.a)::bigint = e.a) AND (e2.b = e.b))",
+            "  ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1388): the anti join of a cast key, or an expression key, beside a
+    # column pair. Here a Hash Left Join with a `Filter: (e2.a IS NULL)`,
+    # every cost zero.
+    "an anti join on a cast key beside a column pair is a hash anti join": (
+        "RP-1924",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a::bigint = e2.a and e.b = e2.b"
+        " where e2.a is null",
+        [
+            "Hash Anti Join  (cost=30.00..57.06 rows=500 width=14)",
+            "  Hash Cond: (((e.a)::bigint = e2.a) AND (e.b = e2.b))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "an anti join on an expression key beside a column pair is a hash anti join": (
+        "RP-1924",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a + 1 = e2.a and e.b = e2.b"
+        " where e2.a is null",
+        [
+            "Hash Anti Join  (cost=30.00..57.06 rows=500 width=14)",
+            "  Hash Cond: (((e.a + 1) = e2.a) AND (e.b = e2.b))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
     # RP-1241): the anti join's cheapest path a merge on the expression.
     "an anti join on a costlier expression key is a merge anti join": (
@@ -24813,6 +24882,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1388",
         "RP-1367",
         "RP-1387",
         "RP-1358",
