@@ -1,0 +1,95 @@
+# DIAGNOSTIC ONLY -- never merged. RP-1765's block test failed on snapshot
+# #3511 (5.9 vs 6.8 ms). Run it ten times at main and at #3511's head.
+name: rp1765-diag-3511
+
+on:
+  push:
+    branches: [rp-1765-diag-3511]
+
+permissions:
+  contents: read
+
+jobs:
+  loop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        sha: [392316eacf8776f6a3da24d2cc6cf2dded434a77, 56b1e4714]
+    env:
+      UV_PYTHON: "3.10"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Check out the sha under test
+        run: git checkout ${{ matrix.sha }}
+      - name: Checkout the WiredTiger submodule
+        shell: bash
+        run: >-
+          git submodule update --init --depth 1 vendor/wiredtiger ||
+          git submodule update --init vendor/wiredtiger
+      - name: Install toolchain
+        uses: ./.github/actions/apt-install
+        with:
+          packages: swig liblz4-dev
+      - name: Point bindgen at the image's libclang
+        uses: ./.github/actions/image-libclang
+      - name: Install uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78  # v7.6.0
+        with:
+          enable-cache: true
+      - name: Set up Python 3.10
+        uses: ./.github/actions/uv-python
+        with:
+          version: "3.10"
+      - name: Pin the build interpreter so the cache can actually be reused
+        id: pybuild
+        shell: bash
+        run: |
+          p=$(uv python find 3.10 2>/dev/null || uv python find)
+          echo "SKBUILD_CMAKE_DEFINE=Python3_EXECUTABLE=$p" >> "$GITHUB_ENV"
+          echo "path=$p" >> "$GITHUB_OUTPUT"
+      - name: Compute WiredTiger build-cache key
+        id: wtkey
+        shell: bash
+        run: |
+          echo "wt=$(git rev-parse HEAD:vendor/wiredtiger)" >> "$GITHUB_OUTPUT"
+          echo "py=$(printf %s '${{ steps.pybuild.outputs.path }}' | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+          echo "cfg=$(cat CMakeLists.txt cmake/*.py cmake/*.cmake pyproject.toml | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo "img=${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+      - name: Restore the WiredTiger build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: build
+          key: wtbuild-${{ runner.os }}-${{ steps.wtkey.outputs.img }}-py3.10-engineoff-wt${{ steps.wtkey.outputs.wt }}-cfg${{ steps.wtkey.outputs.cfg }}-py${{ steps.wtkey.outputs.py }}
+      - name: Sync dependencies
+        run: uv sync --extra dev
+      - name: Cache cargo registry + target
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        with:
+          shared-key: pg-oracle
+          workspaces: |
+            crates/secantus-pg
+          save-if: false
+      - name: Build secantusd-pg
+        shell: bash
+        run: |
+          WT="$PWD/$(ls -d build/*/wt-build | head -1)"
+          export SECANTUS_WT_INCLUDE="$WT/include" SECANTUS_WT_LIB="$WT"
+          (cd crates/secantus-pg && cargo build --bin secantusd-pg)
+          test -x crates/secantus-pg/target/debug/secantusd-pg
+      - name: RP-1765's block test ten times, then the serial file twice
+        shell: bash
+        run: |
+          sed -i 's/^    assert late\[1\] < 1.05/    print(f"RP1765 late {late[0]*1000:.2f} ms vs {late[1]*1000:.2f} ms", flush=True)\n    assert late[1] < 1.05/' tests/backlog/test_rp_catalog_latency.py
+          for i in $(seq 10); do
+            uv run python -m pytest -o addopts= -m "backlog or backlog_fixed or not backlog" -n0 -q -s -p no:cacheprovider \
+              "tests/backlog/test_rp_catalog_latency.py::test_a_create_table_in_a_block_costs_the_same_at_400_tables" \
+              2>&1 | grep -E "RP1765 late|passed in|failed in" || true
+          done
+          for i in 1 2; do
+            uv run python -m pytest -o addopts= -m "backlog or backlog_fixed or not backlog" -n0 -q -s -p no:cacheprovider \
+              tests/backlog/test_rp_catalog_latency.py 2>&1 | grep -E "RP1765 late|passed in|failed in|^FAILED" || true
+          done
