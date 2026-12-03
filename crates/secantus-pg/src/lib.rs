@@ -10219,8 +10219,7 @@ impl PgHandler {
         let mut sort = tree.children.pop().expect("one child");
         let input = match how {
             secantus_pgplan::joincost::OrderedBy::Sort => {
-                let (startup, total) =
-                    secantus_pgplan::joincost::cost_sort(top.1, top.2, top.3, Some(rows as f64));
+                let (startup, total) = self.join_sort_cost(top.1, top.2, top.3, Some(rows as f64));
                 sort.children = vec![join];
                 sort.estimate = Some((startup, total, top.2, top.3));
                 sort
@@ -51195,7 +51194,7 @@ impl PgHandler {
                                 Some((_, index, ordered, floor)) => (index, ordered, floor),
                                 None => (None, Vec::new(), false),
                             };
-                            let work_mem = self.kb_setting("work_mem", 4096);
+                            let gucs = self.sort_gucs();
                             let count = sel.limit.map_or(0, |n| n.max(1));
                             // The index scan that replaces the Sort, its
                             // order the ORDER BY's (`create_ordered_paths`;
@@ -51215,9 +51214,8 @@ impl PgHandler {
                                         }
                                         _ => -1.0,
                                     };
-                                    let sort = over(scan_estimate::bounded_sort_estimate(
-                                        e, work_mem, bound,
-                                    ));
+                                    let sort =
+                                        over(scan_estimate::bounded_sort_estimate(e, gucs, bound));
                                     ordered
                                         .iter()
                                         .filter(|(e, _)| {
@@ -51264,12 +51262,7 @@ impl PgHandler {
                                 }
                             } else if sorted {
                                 draw(&mut tree.children[0]);
-                                scan.map(|e| {
-                                    scan_estimate::sort_estimate(
-                                        e,
-                                        self.kb_setting("work_mem", 4096),
-                                    )
-                                })
+                                scan.map(|e| scan_estimate::sort_estimate(e, self.sort_gucs()))
                             } else if sorted_limited {
                                 draw(&mut tree.children[0].children[0]);
                                 let bound = match sel.limit {
@@ -51277,11 +51270,7 @@ impl PgHandler {
                                     _ => -1.0,
                                 };
                                 let sort = scan.map(|e| {
-                                    scan_estimate::bounded_sort_estimate(
-                                        e,
-                                        self.kb_setting("work_mem", 4096),
-                                        bound,
-                                    )
+                                    scan_estimate::bounded_sort_estimate(e, self.sort_gucs(), bound)
                                 });
                                 tree.children[0].estimate = sort;
                                 sort.map(|e| scan_estimate::limit_estimate(e, sel.offset, count))
@@ -51330,7 +51319,7 @@ impl PgHandler {
                                         fields.len(),
                                         groups,
                                     );
-                                    let sort = scan_estimate::sort_estimate(e, work_mem);
+                                    let sort = scan_estimate::sort_estimate(e, gucs);
                                     let uniques: Vec<scan_estimate::Estimate> = if all_fixed {
                                         vec![scan_estimate::unique_estimate(e, 0, groups)]
                                     } else {
@@ -51959,8 +51948,7 @@ impl PgHandler {
                         }
                     }
                     if let Some(join) = tree.estimate.filter(|_| merge_ordered.is_none()) {
-                        let (startup, total) =
-                            secantus_pgplan::joincost::cost_sort(join.1, join.2, join.3, None);
+                        let (startup, total) = self.join_sort_cost(join.1, join.2, join.3, None);
                         sort.estimate = Some((startup, total, join.2, join.3));
                     }
                     sort.children.push(tree);
@@ -51997,9 +51985,8 @@ impl PgHandler {
                             let mut input = join;
                             if sorted {
                                 let bound = (count > 0).then(|| (count + offset) as f64);
-                                let (startup, total) = secantus_pgplan::joincost::cost_sort(
-                                    join.1, join.2, join.3, bound,
-                                );
+                                let (startup, total) =
+                                    self.join_sort_cost(join.1, join.2, join.3, bound);
                                 input = (startup, total, join.2, join.3);
                                 tree.estimate = Some(input);
                             }
@@ -52084,9 +52071,8 @@ impl PgHandler {
                                 if under_sort {
                                     let bound = (under_limit && count > 0)
                                         .then(|| (count + sel.offset.max(0)) as f64);
-                                    let (startup, total) = secantus_pgplan::joincost::cost_sort(
-                                        top.1, top.2, top.3, bound,
-                                    );
+                                    let (startup, total) =
+                                        self.join_sort_cost(top.1, top.2, top.3, bound);
                                     input = (startup, total, top.2, top.3);
                                     let sort = if under_limit {
                                         &mut tree.children[0]
@@ -52334,12 +52320,12 @@ impl PgHandler {
                             ) {
                                 // Bottom up: each node's estimate, then laid
                                 // on the tree top down.
-                                let work_mem = self.kb_setting("work_mem", 4096);
+                                let gucs = self.sort_gucs();
                                 let mut ests: Vec<scan_estimate::Estimate> = vec![estimate];
                                 let mut below = estimate;
                                 for (n, s) in steps.iter().enumerate() {
                                     if s.sort {
-                                        below = scan_estimate::sort_estimate(below, work_mem);
+                                        below = scan_estimate::sort_estimate(below, gucs);
                                         ests.push(below);
                                     }
                                     if n == 0 {
@@ -52499,7 +52485,7 @@ impl PgHandler {
                                 };
                                 let sort = scan_estimate::bounded_sort_estimate(
                                     estimate,
-                                    self.kb_setting("work_mem", 4096),
+                                    self.sort_gucs(),
                                     bound,
                                 );
                                 // `create_ordered_paths` keeps the Sort
@@ -52678,8 +52664,8 @@ impl PgHandler {
                                 self.scan_estimate(&sel.table, &sel.filter, &fields),
                                 self.distinct_groups(&sel.table, &sel.filter, &fields),
                             ) {
-                                let work_mem = self.kb_setting("work_mem", 4096);
-                                let sort = scan_estimate::sort_estimate(scan, work_mem);
+                                let gucs = self.sort_gucs();
+                                let sort = scan_estimate::sort_estimate(scan, gucs);
                                 let unique =
                                     scan_estimate::unique_estimate(sort, fields.len(), groups);
                                 let hashed = scan_estimate::sort_estimate(
@@ -52688,7 +52674,7 @@ impl PgHandler {
                                         fields.len(),
                                         groups,
                                     ),
-                                    work_mem,
+                                    gucs,
                                 );
                                 // `add_path`'s fuzz factor: within 1% either
                                 // may be kept, so neither is priced.
@@ -53208,7 +53194,7 @@ impl PgHandler {
                         if let Some(w) = self.dummy_target_width(inner.as_ref()).or(joined) {
                             tree.estimate = Some(scan_estimate::sort_estimate(
                                 (0.0, 0.0, 0.0, w),
-                                self.kb_setting("work_mem", 4096),
+                                self.sort_gucs(),
                             ));
                         }
                     }

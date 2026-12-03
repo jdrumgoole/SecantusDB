@@ -134,6 +134,19 @@ fn tuplesort_merge_order() -> f64 {
 /// rows (N log2 2K), else a quicksort (N log2 N); and an operator a row it
 /// returns. `(startup, total)`.
 pub fn cost_sort(input_total: f64, tuples: f64, width: i64, limit: Option<f64>) -> (f64, f64) {
+    cost_sort_disabled(input_total, tuples, width, limit, 0.0)
+}
+
+/// [`cost_sort`] with `disable_cost` added to the startup, as `cost_sort`
+/// adds it when `enable_sort` is off (RP-1315): `disable` is that cost, or
+/// 0.
+pub fn cost_sort_disabled(
+    input_total: f64,
+    tuples: f64,
+    width: i64,
+    limit: Option<f64>,
+    disable: f64,
+) -> (f64, f64) {
     let input_bytes = relation_byte_size(tuples, width);
     let n = tuples.max(2.0);
     let comparison = 2.0 * CPU_OPERATOR_COST;
@@ -157,7 +170,8 @@ pub fn cost_sort(input_total: f64, tuples: f64, width: i64, limit: Option<f64>) 
     } else {
         comparison * n * crate::costsize::pg_log2(n)
     };
-    let startup = input_total + startup;
+    // `cost_sort` adds `disable_cost` before the input's cost.
+    let startup = (startup + disable) + input_total;
     (startup, startup + CPU_OPERATOR_COST * n)
 }
 

@@ -13487,15 +13487,129 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Rows Removed by Filter: 9",
         ],
     ),
-    # PostgreSQL 15.20: `cost_sort` adds `disable_cost` (RP-1315).
+    # PostgreSQL 15.20 (a private cluster): `cost_sort` adds `disable_cost`
+    # to a Sort's startup under `enable_sort = off` (RP-1315).
     "a sort under enable sort off carries the disable cost": (
-        "RP-1315",
+        "RP-1315:fixed",
         _ANALYSED + ["set enable_sort = off"],
         "explain select * from e order by a",
         [
             "Sort  (cost=10000000064.83..10000000067.33 rows=1000 width=7)",
             "  Sort Key: a",
             "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # The index scan in the ORDER BY's order, dearer than the Sort with the
+    # setting on, is the plan once the Sort is disabled (RP-1315).
+    "under enable sort off an ordered filtered read takes the index": (
+        "RP-1315:fixed",
+        _ANALYSED + ["set enable_sort = off"],
+        "explain select * from k where b = 'v1' order by a",
+        [
+            "Index Scan using k_pkey on k  (cost=0.28..45.77 rows=100 width=7)",
+            "  Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a bounded sort under enable sort off carries the disable cost": (
+        "RP-1315:fixed",
+        _ANALYSED + ["set enable_sort = off"],
+        "explain select * from e order by a limit 5 offset 2",
+        [
+            "Limit  (cost=10000000034.04..10000000034.05 rows=5 width=7)",
+            "  ->  Sort  (cost=10000000034.04..10000000036.54 rows=1000 width=7)",
+            "        Sort Key: a",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a window's sort under enable sort off carries the disable cost": (
+        "RP-1315:fixed",
+        _ANALYSED + ["set enable_sort = off"],
+        "explain select a, row_number() over (order by b) from e",
+        [
+            "WindowAgg  (cost=10000000064.83..10000000082.33 rows=1000 width=15)",
+            "  ->  Sort  (cost=10000000064.83..10000000067.33 rows=1000 width=7)",
+            "        Sort Key: b",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a sort above a join under enable sort off carries the disable cost": (
+        "RP-1315:fixed",
+        _ANALYSED + ["set enable_sort = off"],
+        "explain select * from e e1 join e e2 on e1.a = e2.a order by e1.b",
+        [
+            "Sort  (cost=10000000106.08..10000000108.58 rows=1000 width=14)",
+            "  Sort Key: e1.b",
+            "  ->  Hash Join  (cost=27.50..56.25 rows=1000 width=14)",
+            "        Hash Cond: (e1.a = e2.a)",
+            "        ->  Seq Scan on e e1  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "              ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a bounded sort above a join under enable sort off carries the disable cost": (
+        "RP-1315:fixed",
+        _ANALYSED + ["set enable_sort = off"],
+        "explain select * from e e1 join e e2 on e1.a = e2.a order by e1.a limit 10",
+        [
+            "Limit  (cost=10000000077.86..10000000077.88 rows=10 width=14)",
+            "  ->  Sort  (cost=10000000077.86..10000000080.36 rows=1000 width=14)",
+            "        Sort Key: e1.a",
+            "        ->  Hash Join  (cost=27.50..56.25 rows=1000 width=14)",
+            "              Hash Cond: (e1.a = e2.a)",
+            "              ->  Seq Scan on e e1  (cost=0.00..15.00 rows=1000 width=7)",
+            "              ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "                    ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Still open: the merge paths a join ordered by its key is weighed
+    # against price their input Sorts without `disable_cost` (RP-1315).
+    "a join ordered by its key under enable sort off reads the primary key": (
+        "RP-1315",
+        _ANALYSED + ["set enable_sort = off"],
+        "explain select * from e join k on e.a = k.a order by e.a",
+        [
+            "Nested Loop  (cost=0.28..15060.77 rows=1000 width=14)",
+            "  Join Filter: (e.a = k.a)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..43.27 rows=1000 width=7)",
+            "  ->  Materialize  (cost=0.00..20.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a sort above a join ordered by its key under enable sort off carries the disable cost": (
+        "RP-1315",
+        _ANALYSED + ["set enable_sort = off"],
+        "explain select * from e e1 join e e2 on e1.a = e2.a order by e1.a",
+        [
+            "Sort  (cost=10000000106.08..10000000108.58 rows=1000 width=14)",
+            "  Sort Key: e1.a",
+            "  ->  Hash Join  (cost=27.50..56.25 rows=1000 width=14)",
+            "        Hash Cond: (e1.a = e2.a)",
+            "        ->  Seq Scan on e e1  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "              ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # PostgreSQL 15.20 (a private cluster): a window's Sort Key names the
+    # primary-key column, not the stored field (RP-1847).
+    "a window ordered by a primary key column sorts by its name": (
+        "RP-1847",
+        _ANALYSED,
+        "explain (costs off) select b, row_number() over (order by a) from k where b = 'v1'",
+        [
+            "WindowAgg",
+            "  ->  Sort",
+            "        Sort Key: a",
+            "        ->  Seq Scan on k",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a window ordered by a primary key column reads its index": (
+        "RP-1847",
+        _ANALYSED,
+        "explain (costs off) select a, sum(a) over (order by a) from k",
+        [
+            "WindowAgg",
+            "  ->  Index Only Scan using k_pkey on k",
         ],
     ),
     # Measured on PostgreSQL 15.19 (found while working RP-1066): the

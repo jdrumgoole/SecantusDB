@@ -4777,7 +4777,7 @@ impl PgHandler {
             let bound = limit
                 .filter(|(_, count)| *count > 0)
                 .map(|(offset, count)| (offset + count) as f64);
-            let sorted = secantus_pgplan::joincost::cost_sort(total, rows, width, bound);
+            let sorted = self.join_sort_cost(total, rows, width, bound);
             let merge = (merge.startup, merge.total);
             // Under a Limit a path that costs more in all is kept too
             // where it starts sooner (`consider_startup`).
@@ -4981,7 +4981,14 @@ impl PgHandler {
             return KeyOrder::Unpriced;
         };
         let nullable = j.left_join && j.right.1 == key.0;
-        key_order_of(&est, &paths, j.left_join, nullable, ascending)
+        key_order_of(
+            &est,
+            &paths,
+            j.left_join,
+            nullable,
+            ascending,
+            self.sort_gucs().disable_cost(),
+        )
     }
 
     /// An inner join ordered by a key of its one clause, as the Sort above
@@ -5390,8 +5397,14 @@ impl PgHandler {
             };
             let est = self.hash_join_estimate_over_with(&cleared, None, Some(&mut paths))?;
             let left_join = *kind == JoinKind::Left;
-            return (key_order_of(&est, &paths, left_join, nullable, k.ascending)
-                == KeyOrder::Sorted)
+            return (key_order_of(
+                &est,
+                &paths,
+                left_join,
+                nullable,
+                k.ascending,
+                self.sort_gucs().disable_cost(),
+            ) == KeyOrder::Sorted)
                 .then_some(cleared);
         }
         // The leaf of a stored table the key is a column of.
@@ -8188,7 +8201,7 @@ impl PgHandler {
         // them: over the cheapest path, sorted by the keys not fixed
         // (`cost_sort`) unless every key is, then over each index scan
         // in their order.
-        let sort = sort_estimate(scan, self.kb_setting("work_mem", 4096));
+        let sort = sort_estimate(scan, self.sort_gucs());
         let sorted: Vec<(f64, f64)> =
             std::iter::once(group_over(if all_fixed { scan } else { sort }))
                 .chain(presorted.iter().map(|(e, _)| group_over(*e)))
@@ -9074,24 +9087,60 @@ pub(crate) fn limit_estimate(input: Estimate, offset: i64, count: i64) -> Estima
     (startup, total, rows, width)
 }
 
+/// `disable_cost` (`costsize.c`): what a path of a kind an `enable_*`
+/// setting turns off adds to its startup.
+pub(crate) const DISABLE_COST: f64 = 1.0e10;
+
+/// The settings `cost_sort` reads (RP-1315): `work_mem` in kB
+/// (`sort_mem`), and `enable_sort`, off adding [`DISABLE_COST`] to every
+/// Sort's startup, so a path that needs no Sort wins where there is one.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SortGucs {
+    pub(crate) work_mem_kb: usize,
+    pub(crate) enabled: bool,
+}
+
+impl SortGucs {
+    /// `work_mem` with `enable_sort` on.
+    #[cfg(test)]
+    pub(crate) fn new(work_mem_kb: usize) -> Self {
+        SortGucs {
+            work_mem_kb,
+            enabled: true,
+        }
+    }
+
+    /// What `cost_sort` adds to a Sort's startup: [`DISABLE_COST`] when
+    /// `enable_sort` is off, else 0.
+    pub(crate) fn disable_cost(self) -> f64 {
+        if self.enabled {
+            0.0
+        } else {
+            DISABLE_COST
+        }
+    }
+}
+
 /// A Sort's estimate over its input's (RP-318): PostgreSQL 15's
 /// `cost_sort` and `cost_tuplesort` (`costsize.c`), with no LIMIT bound,
 /// `work_mem` in kB (`sort_mem`) and a comparison of
 /// `2 * cpu_operator_cost`. The input is read in full before the first row
 /// is returned, so its total cost is the Sort's startup.
-pub(crate) fn sort_estimate(input: Estimate, work_mem_kb: usize) -> Estimate {
-    bounded_sort_estimate(input, work_mem_kb, -1.0)
+pub(crate) fn sort_estimate(input: Estimate, gucs: SortGucs) -> Estimate {
+    bounded_sort_estimate(input, gucs, -1.0)
 }
 
 /// A Sort's estimate with `cost_sort`'s `limit_tuples` (RP-440): a bound
 /// below the input's rows, which fits `work_mem`, makes the sort a top-N
 /// heap sort, `comparison_cost * tuples * LOG2(2 * bound)`. A bound of 0
-/// or less is none.
+/// or less is none. `enable_sort` off adds `disable_cost` to the startup
+/// (RP-1315).
 pub(crate) fn bounded_sort_estimate(
     input: Estimate,
-    work_mem_kb: usize,
+    gucs: SortGucs,
     limit_tuples: f64,
 ) -> Estimate {
+    let work_mem_kb = gucs.work_mem_kb;
     const CPU_OPERATOR_COST: f64 = 0.0025;
     const SEQ_PAGE_COST: f64 = 1.0;
     const RANDOM_PAGE_COST: f64 = 4.0;
@@ -9134,6 +9183,8 @@ pub(crate) fn bounded_sort_estimate(
         comparison_cost * tuples * secantus_pgplan::costsize::pg_log2(tuples)
     };
     let run = CPU_OPERATOR_COST * tuples;
+    // `cost_sort` adds `disable_cost` before the input's cost.
+    startup += gucs.disable_cost();
     startup += in_total;
     (startup, startup + run, rows, width)
 }
@@ -9772,7 +9823,7 @@ mod key_order_tests {
     fn the_sort_is_kept_only_beside_dearer_keyed_paths() {
         let est = hash_join();
         let order = |paths: &KeyedPaths, nullable: bool, ascending: bool| {
-            key_order_of(&est, paths, false, nullable, ascending)
+            key_order_of(&est, paths, false, nullable, ascending, 0.0)
         };
         assert_eq!(order(&keyed(Some(None)), false, true), KeyOrder::Sorted);
         assert_eq!(
@@ -9789,7 +9840,7 @@ mod key_order_tests {
         assert_eq!(order(&keyed(Some(None)), false, false), KeyOrder::Unpriced);
         // A LEFT join's nullable key is in no path's order.
         assert_eq!(
-            key_order_of(&est, &keyed(None), true, true, false),
+            key_order_of(&est, &keyed(None), true, true, false, 0.0),
             KeyOrder::Sorted
         );
     }
@@ -9835,7 +9886,7 @@ mod ne_operator_tests {
 
 #[cfg(test)]
 mod unique_tests {
-    use super::{hashed_distinct_estimate, sort_estimate, unique_estimate};
+    use super::{hashed_distinct_estimate, sort_estimate, unique_estimate, SortGucs};
 
     #[test]
     fn a_unique_compares_each_sorted_row() {
@@ -9853,8 +9904,8 @@ mod unique_tests {
         // Ten groups of 1000 rows: the HashAggregate and a Sort of its ten
         // rows undercut the Sort of all 1000, as PostgreSQL chooses.
         let scan = (0.0, 15.0, 1000.0, 3);
-        let unique = unique_estimate(sort_estimate(scan, 4096), 1, 10.0);
-        let hashed = sort_estimate(hashed_distinct_estimate(scan, 1, 10.0), 4096);
+        let unique = unique_estimate(sort_estimate(scan, SortGucs::new(4096)), 1, 10.0);
+        let hashed = sort_estimate(hashed_distinct_estimate(scan, 1, 10.0), SortGucs::new(4096));
         assert!(hashed.1 < unique.1);
     }
 }
@@ -10296,13 +10347,13 @@ mod window_tests {
 
 #[cfg(test)]
 mod sort_tests {
-    use super::sort_estimate;
+    use super::{sort_estimate, SortGucs};
 
     #[test]
     fn a_sort_prices_its_comparisons_over_the_whole_input() {
         // PostgreSQL 15.19: `select * from e order by b` over a Seq Scan of
         // (0.00..15.00 rows=1000 width=7) is (64.83..67.33).
-        let (s, t, r, w) = sort_estimate((0.0, 15.0, 1000.0, 7), 4096);
+        let (s, t, r, w) = sort_estimate((0.0, 15.0, 1000.0, 7), SortGucs::new(4096));
         assert_eq!(
             (format!("{s:.2}"), format!("{t:.2}"), r, w),
             ("64.83".into(), "67.33".into(), 1000.0, 7)
@@ -10314,12 +10365,12 @@ mod sort_tests {
         // PostgreSQL 15.19, `work_mem = 4MB`: 200000 rows of width 7 over a
         // Seq Scan of (0.00..2885.00) is (23231.64..23731.64); with 8MB it
         // sorts in memory, (20494.64..20994.64).
-        let (s, t, _, _) = sort_estimate((0.0, 2885.0, 200000.0, 7), 4096);
+        let (s, t, _, _) = sort_estimate((0.0, 2885.0, 200000.0, 7), SortGucs::new(4096));
         assert_eq!(
             (format!("{s:.2}"), format!("{t:.2}")),
             ("23231.64".into(), "23731.64".into())
         );
-        let (s, t, _, _) = sort_estimate((0.0, 2885.0, 200000.0, 7), 8192);
+        let (s, t, _, _) = sort_estimate((0.0, 2885.0, 200000.0, 7), SortGucs::new(8192));
         assert_eq!(
             (format!("{s:.2}"), format!("{t:.2}")),
             ("20494.64".into(), "20994.64".into())
@@ -10329,8 +10380,37 @@ mod sort_tests {
     #[test]
     fn a_sort_of_one_row_counts_two() {
         // `cost_tuplesort` sorts at least two tuples; the rows stay one.
-        let (s, t, r, _) = sort_estimate((0.0, 1.0, 1.0, 4), 4096);
+        let (s, t, r, _) = sort_estimate((0.0, 1.0, 1.0, 4), SortGucs::new(4096));
         assert!((s - 1.01).abs() < 1e-9 && (t - 1.015).abs() < 1e-9 && r == 1.0);
+    }
+
+    #[test]
+    fn a_sort_under_enable_sort_off_adds_the_disable_cost() {
+        // PostgreSQL 15.20, `set enable_sort = off`: `select * from e order
+        // by a` over a Seq Scan of (0.00..15.00 rows=1000 width=7) is
+        // (10000000064.83..10000000067.33), `cost_sort` adding
+        // `disable_cost` to the startup (RP-1315).
+        let off = SortGucs {
+            work_mem_kb: 4096,
+            enabled: false,
+        };
+        let (s, t, r, _) = sort_estimate((0.0, 15.0, 1000.0, 7), off);
+        assert_eq!(
+            (format!("{s:.2}"), format!("{t:.2}"), r),
+            ("10000000064.83".into(), "10000000067.33".into(), 1000.0)
+        );
+        // And `secantus_pgplan::joincost`'s, above a join, the same.
+        let (s, t) = secantus_pgplan::joincost::cost_sort_disabled(
+            15.0,
+            1000.0,
+            7,
+            None,
+            off.disable_cost(),
+        );
+        assert_eq!(
+            (format!("{s:.2}"), format!("{t:.2}")),
+            ("10000000064.83".into(), "10000000067.33".into())
+        );
     }
 }
 
@@ -11778,6 +11858,7 @@ fn key_order_of(
     left_join: bool,
     nullable: bool,
     ascending: bool,
+    sort_disable: f64,
 ) -> KeyOrder {
     let (_, _, join, pick, indexes) = est;
     // The cheapest path already in the key's order: no Sort. A nested
@@ -11804,7 +11885,8 @@ fn key_order_of(
             _ => return KeyOrder::Unpriced,
         }
     };
-    let (_, sorted) = secantus_pgplan::joincost::cost_sort(join.1, join.2, join.3, None);
+    let (_, sorted) =
+        secantus_pgplan::joincost::cost_sort_disabled(join.1, join.2, join.3, None, sort_disable);
     if keyed.is_none_or(|(_, total)| sorted * 1.01 < total) {
         KeyOrder::Sorted
     } else {
@@ -15341,13 +15423,13 @@ mod key_bound_tests {
 
 #[cfg(test)]
 mod bounded_sort_tests {
-    use super::bounded_sort_estimate;
+    use super::{bounded_sort_estimate, SortGucs};
 
     #[test]
     fn a_limit_bounds_the_sort_to_a_heap() {
         // PostgreSQL 15.19: a Sort under `limit 5` over a Seq Scan of
         // (0.00..17.50 rows=100 width=4) is (19.16..19.41 rows=100).
-        let (s, t, r, _) = bounded_sort_estimate((0.0, 17.5, 100.0, 4), 4096, 5.0);
+        let (s, t, r, _) = bounded_sort_estimate((0.0, 17.5, 100.0, 4), SortGucs::new(4096), 5.0);
         assert_eq!(
             (format!("{s:.2}"), format!("{t:.2}"), r),
             ("19.16".into(), "19.41".into(), 100.0)
