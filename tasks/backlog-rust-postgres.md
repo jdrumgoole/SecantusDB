@@ -5603,19 +5603,39 @@ a bare expression. The gap tests are in
       unpriced; `true || 'x'` prints `((true)::text || 'x'::text)`.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a filter's numeric constant operand is folded], tests/backlog/test_rp_explain_costs.py::test_plan[a filter's text constant operand is folded]
       Backlog-ID: RP-1937
-- [ ] **A join on a call, a COALESCE or a CASE is unpriced.** `explain
-      select * from e join e e2 on length(e.b) = e2.a` is in PostgreSQL
-      15.20 (a private cluster, the gap tests' analysed `e`) `Hash Join
-      (cost=27.50..57.50 rows=1000 width=14)`, `Hash Cond: (length(e.b) =
-      e2.a)`; `length(e.b)::bigint` (58.75), `coalesce(e.a, 1)` (56.25) and
-      a CASE are Hash Joins too. Here each is an unpriced Nested Loop:
-      `expr_equalities` takes a key built only of operators, casts,
-      constants and columns, as a call may be VOLATILE. Pricing one also
-      needs `expr_ops` and `operand_coercions` to count it. A key over two
-      columns of one side (`h.a + h.s = e.a`) is unpriced as well:
-      `expr_key_pair` takes an expression over one column.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on a call is a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a join on a cast of a call is a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a join on a coalesce is a hash join]
+- [ ] **A join on an expression over two columns of one side, or on a
+      non-strict key under an `IS NULL`, is unpriced.** `explain select *
+      from e join k on k.a + length(k.b) = e.a` is in PostgreSQL 15.20 (a
+      private cluster, the gap tests' analysed `e` and `k`) `Hash Join
+      (cost=27.50..58.75 rows=1000 width=14)`, `Hash Cond: ((k.a +
+      length(k.b)) = e.a)`; here an unpriced Nested Loop: `expr_key_pair`
+      (`scan_estimate.rs`) takes an expression over one column. `explain
+      select * from e left join e e2 on e.a = coalesce(e2.a, 0) where e2.a
+      is null` is there `Hash Right Join (cost=27.50..56.25 rows=1
+      width=14)` under `Filter: (e2.a IS NULL)`: COALESCE is not strict,
+      so the join stays outer (`reduce_outer_joins`). Here an unpriced
+      Nested Loop Left Join: a LEFT join's WHERE over its nullable side is
+      priced only where it makes the join an anti join
+      (`left_anti_tests`). A call, COALESCE, CASE, NULLIF and GREATEST /
+      LEAST over one column are hash and merge keys already.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on an expression over two columns of one side is a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a left join on a coalesce key under an is null is a hash right join]
       Backlog-ID: RP-1393
+
+## Found while working RP-1393 (2026-12-03)
+
+- [ ] **EXPLAIN prints a CASE across lines.** `explain (costs off) select
+      * from e where case when a > 0 then a else 0 end = 5` is in
+      PostgreSQL 15.20 (a private cluster, the gap tests' analysed `e`)
+      `Filter: (CASE WHEN (a > 0) THEN a ELSE 0 END = 5)`; here the CASE
+      is laid out on four lines, as `pg_get_viewdef` prints it. EXPLAIN
+      deparses with no pretty flags (`deparse_expression`'s
+      `prettyFlags` 0), so `appendContextKeyword` adds no newline, and the
+      CASE code adds a space before each WHEN, ELSE and END itself;
+      `ruleutils::Printer::keyword` always indents
+      (`PRETTYFLAG_INDENT`), whichever `explain_*` entry point built it.
+      A Hash Cond or Join Filter over a CASE is the same.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a case in a filter is printed on one line]
+      Backlog-ID: RP-1946
 
 ## Found while working RP-1390 (2026-12-03)
 
@@ -5658,7 +5678,8 @@ a bare expression. The gap tests are in
       unpriced Nested Loop with that condition as its Join Filter:
       `expr_equalities` takes a bare column as a key only uncoerced, and
       the `=` between an `int4` and a `numeric` makes `(e.a)::numeric` of
-      it (`make_fn_arguments`).
+      it (`make_fn_arguments`). `e.a = round(e2.a)` is the same over
+      `float8` (`round(float8)`, a Merge Join at 254.66 there).
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on an integer key equal to a numeric cast is a merge join], tests/backlog/test_rp_explain_costs.py::test_plan[a join on an integer key equal to a numeric expression is a merge join]
       Backlog-ID: RP-1935
 

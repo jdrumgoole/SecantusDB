@@ -17826,9 +17826,11 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
-    # RP-1241): a call, a COALESCE and a CASE as a join key.
+    # RP-1241): a call, a COALESCE and a CASE as a join key were unpriced
+    # Nested Loops here until RP-1393 took a non-volatile call, COALESCE,
+    # CASE, NULLIF and GREATEST / LEAST as hash and merge keys.
     "a join on a call is a hash join": (
-        "RP-1393",
+        "RP-1393:fixed",
         _ANALYSED,
         "explain select * from e join e e2 on length(e.b) = e2.a",
         [
@@ -17840,7 +17842,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a join on a cast of a call is a hash join": (
-        "RP-1393",
+        "RP-1393:fixed",
         _ANALYSED,
         "explain select * from e join e e2 on length(e.b)::bigint = e2.a",
         [
@@ -17852,7 +17854,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a join on a coalesce is a hash join": (
-        "RP-1393",
+        "RP-1393:fixed",
         _ANALYSED,
         "explain select * from e join e e2 on coalesce(e.a, 1) = e2.a",
         [
@@ -17861,6 +17863,94 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
             "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
             "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster: a call key is merged
+    # on, its Merge Cond and Sort Key printing it in parentheses as a
+    # reference to the Sort's computed entry (RP-1393).
+    "a join on a call merges on its parenthesised key": (
+        "RP-1393:fixed",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.b = upper(e2.b)",
+        [
+            "Merge Join  (cost=129.66..224.66 rows=5000 width=14)",
+            "  Merge Cond: (e.b = (upper(e2.b)))",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e.b",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: (upper(e2.b))",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join on a nullif is a hash join": (
+        "RP-1393:fixed",
+        _ANALYSED,
+        "explain select * from e join e e2 on nullif(e.a, 1) = e2.a",
+        [
+            "Hash Join  (cost=27.50..57.50 rows=1000 width=14)",
+            "  Hash Cond: (NULLIF(e.a, 1) = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster: an expression key
+    # over two columns of one side (RP-1393's remainder).
+    "a join on an expression over two columns of one side is a hash join": (
+        "RP-1393",
+        _ANALYSED,
+        "explain select * from e join k on k.a + length(k.b) = e.a",
+        [
+            "Hash Join  (cost=27.50..58.75 rows=1000 width=14)",
+            "  Hash Cond: ((k.a + length(k.b)) = e.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster: COALESCE is not
+    # strict, so an `IS NULL` over the nullable side leaves the join outer,
+    # a Hash Right Join under that Filter, and not an anti join (RP-1393's
+    # remainder).
+    "a left join on a coalesce key under an is null is a hash right join": (
+        "RP-1393",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a = coalesce(e2.a, 0) where e2.a is null",
+        [
+            "Hash Right Join  (cost=27.50..56.25 rows=1 width=14)",
+            "  Hash Cond: (COALESCE(e2.a, 0) = e.a)",
+            "  Filter: (e2.a IS NULL)",
+            "  ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster: a boolean expression
+    # has two distinct values (`get_variable_numdistinct`), so the join
+    # keeps half the pairs. It was a Merge Join of 5000 rows here, over the
+    # 200 distinct values of an expression without statistics (RP-1947).
+    "a join on two boolean expressions takes two distinct values": (
+        "RP-1947:fixed",
+        _ANALYSED,
+        "explain select * from e join e e2 on (e.a > 0) = (e2.a > 0)",
+        [
+            "Hash Join  (cost=27.50..6920.00 rows=500000 width=14)",
+            "  Hash Cond: ((e.a > 0) = (e2.a > 0))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster: EXPLAIN deparses a
+    # CASE on one line (RP-1946).
+    "a case in a filter is printed on one line": (
+        "RP-1946",
+        _ANALYSED,
+        "explain (costs off) select * from e where case when a > 0 then a else 0 end = 5",
+        [
+            "Seq Scan on e",
+            "  Filter: (CASE WHEN (a > 0) THEN a ELSE 0 END = 5)",
         ],
     ),
     # Measured on PostgreSQL 15.19: ANALYZE of an anti join hashed on an
