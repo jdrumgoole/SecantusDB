@@ -7,7 +7,8 @@ that take one (RP-1381), CREATE FOREIGN TABLE IF NOT EXISTS making an
 ordinary table foreign (RP-1382), a foreign table's schema ignored
 (RP-1383), a base type made by a role that is no superuser (RP-1384) and
 two answers of CREATE OR REPLACE VIEW and CREATE MATERIALIZED VIEW IF NOT
-EXISTS (RP-1385). Open: RP-1376 to RP-1380.
+EXISTS (RP-1385). ALTER TABLE ... SET SCHEMA was fixed later (RP-1376).
+Open: RP-1377 to RP-1380.
 
 An answer is the rows for a query, the command tag for a statement that
 returns none, or `(sqlstate, message, detail, hint)` for an error. The
@@ -420,10 +421,10 @@ def test_replace_view_over_another_kind_and_matview_tag(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1376")
+@pytest.mark.backlog_fixed("RP-1376")
 def test_alter_table_set_schema(dsn: str) -> None:
-    """ALTER TABLE ... SET SCHEMA moves a table and its row type, once no
-    relation and then no type holds the name there."""
+    """ALTER TABLE ... SET SCHEMA moved a table and its row type, once no
+    relation and then no type held the name there."""
     got = answers(
         dsn,
         [

@@ -132,6 +132,7 @@ mod scram_binding;
 mod sequences;
 mod serializable;
 mod server;
+mod set_schema;
 mod setop_order;
 mod sql_fn_params;
 mod sql_fn_validator;
@@ -35872,6 +35873,26 @@ impl PgHandler {
                 Self::EXTENSION_COLLECTION.to_string(),
                 Self::FUNCTION_COLLECTION.to_string(),
             ],
+            // A relation moved is a rename of the relation, its owned
+            // sequences and everything keyed by its name.
+            Statement::SetRelationSchema {
+                relation, schema, ..
+            } => {
+                let mut v = vec![
+                    relation.clone(),
+                    Self::moved_relation_key(relation, schema),
+                    CATALOG_COLLECTION.to_string(),
+                    SEQUENCE_COLLECTION.to_string(),
+                    Self::COMPOSITE_COLLECTION.to_string(),
+                    Self::VIEW_COLLECTION.to_string(),
+                    Self::MATVIEW_COLLECTION.to_string(),
+                    triggers::TRIGGER_COLLECTION.to_string(),
+                    rules::RULE_COLLECTION.to_string(),
+                    catalog_objects::STATISTICS_COLLECTION.to_string(),
+                ];
+                v.extend(Self::grant_collections().map(String::from));
+                v
+            }
             Statement::AlterEnum { .. } => vec![Self::ENUM_COLLECTION.to_string()],
             // And every table a value of the type is stored in
             // (`capture_for_savepoints` adds them).
@@ -47263,6 +47284,7 @@ impl PgHandler {
             Statement::Subscription(op) => op.tag(),
             Statement::Transform(op) => op.tag(),
             Statement::AccessMethod(op) => op.tag(),
+            Statement::SetRelationSchema { kind, .. } => kind.tag(),
             Statement::SetObjectSchema { kind, .. } => match *kind {
                 "extension" => "ALTER EXTENSION",
                 "domain" => "ALTER DOMAIN",
@@ -50580,7 +50602,7 @@ impl PgHandler {
                 to,
                 missing_ok,
             } => {
-                let Some(mut def) = self.lookup(&table) else {
+                let Some(def) = self.lookup(&table) else {
                     if missing_ok {
                         return Ok(vec![Response::Execution(Tag::new("ALTER TABLE"))]);
                     }
@@ -50591,35 +50613,7 @@ impl PgHandler {
                     ))));
                 };
                 self.check_relation_rename(&to)?;
-                self.storage
-                    .rename_collection(self.db(), &table, self.db(), &to, false)
-                    .map_err(|e| Self::storage_err("could not rename the table", e))?;
-                // The catalog row is KEYED by the table name, so the rename is
-                // a delete plus an insert rather than an update in place. Its
-                // row type -- which `pg_class` and regclass read the relation's
-                // name and oid from -- follows, as `RenameRelation` renames it.
-                self.delete_catalog(&table)?;
-                self.rename_row_type(&table, &to)?;
-                // The table as it stood: its indexes and TOAST table keep
-                // their oids, as `RenameRelation` renames in place.
-                let before = def.clone();
-                // A primary key named for the table keeps the name it was
-                // made with: the constraint and its index are not renamed.
-                if def.columns.iter().any(|c| c.pk) && def.extra.get_str("pk_name").is_err() {
-                    def.extra.insert("pk_name", pk_constraint_name(&before));
-                }
-                def.name = to.clone();
-                self.rewrite_catalog_from(&to, &def, Some(&before))?;
-                self.note_uncommitted(&table, None);
-                // Views reading the table follow the rename, and so do its
-                // grants.
-                self.rename_relation_in_views(&table, &to)?;
-                self.move_grants(&table, &to)?;
-                // Its partitions follow the new name.
-                for mut child in self.partitions_of(&table)? {
-                    child.extra.insert("partition_of", to.as_str());
-                    self.rewrite_catalog(&child.name.clone(), &child)?;
-                }
+                self.rename_table_to(&table, def, &to)?;
                 Ok(vec![Response::Execution(Tag::new("ALTER TABLE"))])
             }
 
@@ -54653,6 +54647,12 @@ impl PgHandler {
                 schema,
                 written,
             } => self.set_object_schema(kind, &target, &schema, &written),
+            Statement::SetRelationSchema {
+                kind,
+                relation,
+                schema,
+                missing_ok,
+            } => self.set_relation_schema(kind, &relation, &schema, missing_ok),
 
             Statement::Conversion(op) => self.execute_conversion(op),
             Statement::AccessMethod(op) => self.execute_access_method(op),

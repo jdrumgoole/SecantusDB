@@ -577,6 +577,30 @@ impl Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// The kind of relation an `ALTER ... SET SCHEMA` names
+/// (`AlterObjectSchemaStmt.objectType`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelationSchemaKind {
+    Table,
+    View,
+    Sequence,
+    MatView,
+    ForeignTable,
+}
+
+impl RelationSchemaKind {
+    /// The statement's command tag.
+    pub fn tag(self) -> &'static str {
+        match self {
+            RelationSchemaKind::Table => "ALTER TABLE",
+            RelationSchemaKind::View => "ALTER VIEW",
+            RelationSchemaKind::Sequence => "ALTER SEQUENCE",
+            RelationSchemaKind::MatView => "ALTER MATERIALIZED VIEW",
+            RelationSchemaKind::ForeignTable => "ALTER FOREIGN TABLE",
+        }
+    }
+}
+
 /// What the server should do with one statement.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
@@ -1008,6 +1032,15 @@ pub enum Statement {
         schema: String,
         /// The name as written, which a missing type's error echoes.
         written: String,
+    },
+    /// `ALTER TABLE | VIEW | SEQUENCE | MATERIALIZED VIEW | FOREIGN TABLE
+    /// [IF EXISTS] name SET SCHEMA s` (`AlterTableNamespace`): `relation` is
+    /// the relation's catalog key, `kind` the statement's own kind.
+    SetRelationSchema {
+        kind: RelationSchemaKind,
+        relation: String,
+        schema: String,
+        missing_ok: bool,
     },
     /// A small ALTER of an extension, operator or collation.
     MiscAlter(misc_alter::MiscAlter),
@@ -7366,6 +7399,34 @@ fn plan_node(
             if ObjectType::try_from(a.object_type) == Ok(ObjectType::ObjectOperator) =>
         {
             misc_alter::plan_operator_owner(&a)
+        }
+        N::AlterObjectSchemaStmt(a)
+            if matches!(
+                ObjectType::try_from(a.object_type),
+                Ok(ObjectType::ObjectTable
+                    | ObjectType::ObjectView
+                    | ObjectType::ObjectSequence
+                    | ObjectType::ObjectMatview
+                    | ObjectType::ObjectForeignTable)
+            ) =>
+        {
+            let kind = match ObjectType::try_from(a.object_type) {
+                Ok(ObjectType::ObjectView) => RelationSchemaKind::View,
+                Ok(ObjectType::ObjectSequence) => RelationSchemaKind::Sequence,
+                Ok(ObjectType::ObjectMatview) => RelationSchemaKind::MatView,
+                Ok(ObjectType::ObjectForeignTable) => RelationSchemaKind::ForeignTable,
+                _ => RelationSchemaKind::Table,
+            };
+            let relation = a
+                .relation
+                .as_ref()
+                .ok_or_else(|| Error::Parse("SET SCHEMA without a relation".into()))?;
+            Ok(Statement::SetRelationSchema {
+                kind,
+                relation: relation.relname.clone(),
+                schema: a.newschema.clone(),
+                missing_ok: a.missing_ok,
+            })
         }
         N::AlterObjectSchemaStmt(a)
             if matches!(

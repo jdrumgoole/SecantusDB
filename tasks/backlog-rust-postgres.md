@@ -6428,16 +6428,6 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap test is in
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1220.py`.
 
-- [ ] **`ALTER TABLE ... SET SCHEMA` is refused.** `alter table s.t set
-      schema public` (and a view's, a sequence's) is 0A000
-      `AlterObjectSchemaStmt is not supported yet`. PostgreSQL 15.20 moves
-      the relation with its row type, indexes and owned sequences
-      (`AlterTableNamespace`), refusing a name a relation holds (42P07
-      `relation "t" already exists in schema "public"`), then one a type
-      holds (42710 `type "t" already exists in schema "public"`). A type's
-      and a domain's SET SCHEMA work (`move_type`, `renames.rs`).
-      Verify: tests/backlog/test_rp_found_rp1220.py::test_alter_table_set_schema
-      Backlog-ID: RP-1376
 - [ ] **A range's multirange has no name of its own.** It is worked out
       from the range's name (`multirange_name_for`), so `create type r as
       range (subtype = int4, multirange_type_name = mr)` ignores the
@@ -6469,6 +6459,39 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       wrote it, `type "s.sh" is only a shell` (`TypeNameToString`).
       Verify: tests/backlog/test_rp_found_rp1220.py::test_shell_column_type_named_as_written
       Backlog-ID: RP-1380
+
+## Found while working RP-1376 (2026-12-03)
+
+Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
+`tests/backlog/test_rp_found_rp1376.py`.
+
+- [ ] **An unnamed UNIQUE constraint's index keeps its table's schema in
+      its name.** `create table s.u (a int unique)` makes the constraint
+      `u_a_key`, but its index's `pg_class.relname` (and its regclass)
+      is `s.u_a_key` here; PostgreSQL 15.20 names both `u_a_key`
+      (`ChooseConstraintName` over the bare relation name). The
+      `{table}_{cols}_key` names in `secantus-pgplan` are built from the
+      relation's catalog key, schema and all; `pg_constraint` and
+      `pg_indexes` strip it, `pg_class` does not.
+      Verify: tests/backlog/test_rp_found_rp1376.py::test_unique_index_named_without_schema
+      Backlog-ID: RP-1851
+- [ ] **A PL/pgSQL assignment written with `=` assigns the comparison.**
+      `x = 5` (and `new.a = 42` in a trigger) is evaluated as the boolean
+      `x = 5` and assigned: `x int` gets 22P02 `invalid input syntax for
+      type integer: "f"`, and a trigger's `new.a = 42` leaves `a` NULL.
+      PostgreSQL 15.20 takes `=` as `:=` (`assign_operator` in pl_gram.y).
+      `split_assignment` in `plpgsql_fn.rs` splits at either, but `eval`,
+      `assign_field`, `eval_output` and `assign_record` strip only `:=`.
+      Verify: tests/backlog/test_rp_found_rp1376.py::test_plpgsql_assignment_with_equals
+      Backlog-ID: RP-1852
+- [ ] **A relation cannot be moved into `pg_catalog`.** `alter table s.c
+      set schema pg_catalog` is 0A000 `moving a relation into schema
+      "pg_catalog" is not supported` here; PostgreSQL 15.20 moves it for
+      a superuser (`AlterTableNamespace`; it is then `pg_catalog.c`).
+      A relation keyed in `pg_catalog` is not one the catalog readers
+      look for, so it is refused by name until they are.
+      Verify: tests/backlog/test_rp_found_rp1376.py::test_set_schema_into_pg_catalog
+      Backlog-ID: RP-1853
 
 ## Found while working RP-1240 (2026-11-29)
 

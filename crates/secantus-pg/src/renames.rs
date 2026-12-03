@@ -519,7 +519,7 @@ impl PgHandler {
     }
 
     /// `ALTER SEQUENCE s RENAME TO t`, and every column drawing on it.
-    fn rename_sequence(
+    pub(crate) fn rename_sequence(
         &self,
         name: &str,
         to: &str,

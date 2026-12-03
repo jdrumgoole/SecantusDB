@@ -1749,6 +1749,19 @@ pub fn qualify(node: &mut N) -> Result<()> {
                 qualify_by_name(r, &ctes, &path, s.missing_ok)?;
             }
         }
+        // A relation's SET SCHEMA (RP-1376): the walk does not reach it.
+        N::AlterObjectSchemaStmt(a) => {
+            if let Some(r) = a.relation.as_mut() {
+                if !r.schemaname.is_empty() && !explicit_schema_exists(&r.schemaname) {
+                    // `LookupExplicitNamespace`: 3F000, or under IF EXISTS
+                    // the relation skipped, as `check_drop_kinds` reads it.
+                    r.relname = missing_schema_key(&r.schemaname, &r.relname);
+                    r.schemaname.clear();
+                } else {
+                    qualify_by_name(r, &ctes, &path, a.missing_ok)?;
+                }
+            }
+        }
         N::RenameStmt(rn) => {
             if let Some(r) = rn.relation.as_mut() {
                 // `rename_policy` looks its table up without `missing_ok`.
@@ -1979,6 +1992,7 @@ fn node_mentions_schema(node: &N) -> bool {
         | N::CreateStatsStmt(_)
         | N::CreatePublicationStmt(_)
         | N::AlterPublicationStmt(_) => true,
+        N::AlterObjectSchemaStmt(a) => a.relation.is_some(),
         _ => false,
     }
 }

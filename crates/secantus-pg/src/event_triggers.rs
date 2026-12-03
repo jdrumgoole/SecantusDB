@@ -699,6 +699,22 @@ impl PgHandler {
             }
             Statement::AlterTable { table, .. } => vec![("table", table.clone())],
             Statement::RenameTable { to, .. } => vec![("table", to.clone())],
+            Statement::SetRelationSchema {
+                kind,
+                relation,
+                schema,
+                ..
+            } => {
+                use secantus_pgplan::RelationSchemaKind as K;
+                let what = match kind {
+                    K::Table => "table",
+                    K::View => "view",
+                    K::Sequence => "sequence",
+                    K::MatView => "materialized view",
+                    K::ForeignTable => "foreign table",
+                };
+                vec![(what, Self::moved_relation_key(relation, schema))]
+            }
             Statement::RenameColumn { table, to, .. } => {
                 vec![("table column", format!("{table}.{to}"))]
             }
