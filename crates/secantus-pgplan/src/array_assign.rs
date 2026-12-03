@@ -117,7 +117,7 @@ fn size_exceeded() -> Error {
 
 /// `ArrayGetNItems`: the element count of `dims`, refused past
 /// `MaxArraySize` (a negative dimension is an overflowed one).
-fn n_items(dims: &[i64]) -> Result<i64> {
+pub(crate) fn n_items(dims: &[i64]) -> Result<i64> {
     let mut product: i64 = 1;
     for &d in dims {
         if !(0..=MAX_ARRAY_SIZE).contains(&d) {
