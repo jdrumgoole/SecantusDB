@@ -29813,6 +29813,9 @@ impl PgHandler {
                     }
                     None => defs.iter().collect(),
                 };
+                // Whether the key named a table's own oid, which no TOAST
+                // relation shares.
+                let mut keyed_table = false;
                 for t in candidates {
                     let relid = match (&named, &oids) {
                         (Some((_, k)), _) => match self.relation_oid(&t.name) {
@@ -29825,6 +29828,7 @@ impl PgHandler {
                     if !wanted(relid) {
                         continue;
                     }
+                    keyed_table |= key.is_some();
                     for (i, c) in t.columns.iter().enumerate() {
                         // A domain column's type is the DOMAIN.
                         let declared = c.extra.get_str("domain_type").unwrap_or(&c.pg_type);
@@ -29965,8 +29969,11 @@ impl PgHandler {
                 };
                 // A TOAST table's three columns and its system columns, and
                 // its index's two, as `create_toast_table` makes them: every
-                // one stored plain (RP-1140).
-                for t in defs.iter() {
+                // one stored plain (RP-1140). Keyed by a table's oid, no
+                // TOAST relation can match: looking for one walked every
+                // definition, which grew the first `attrelid` read after
+                // DDL with the schema (RP-1100).
+                for t in defs.iter().filter(|_| !keyed_table) {
                     let Some(toast) = Self::toast_relid(t) else {
                         continue;
                     };
