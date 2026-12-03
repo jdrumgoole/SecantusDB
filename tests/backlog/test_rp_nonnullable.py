@@ -1,6 +1,6 @@
 """Which WHERE conjuncts make an outer join an inner one
 (`find_nonnullable_rels`; RP-1243, RP-1414, RP-1433), and the gaps found
-while porting it (RP-1427..RP-1431, and RP-1434, fixed here).
+while porting it (RP-1428..RP-1431, and RP-1427 and RP-1434, fixed here).
 
 Every join kind, count and error was measured on a private, freshly
 initdb'd PostgreSQL 15.20 cluster with `_SETUP`'s objects. A conjunct wrongly
@@ -44,6 +44,8 @@ _SETUP = [
     " $$ begin return coalesce(length($1), 99); end $$",
     "create function uvar(variadic text[]) returns int language plpgsql immutable strict as"
     " $$ begin return cardinality($1); end $$",
+    "create function uvar2(int, variadic text[]) returns int language plpgsql immutable"
+    " strict as $$ begin return cardinality($2); end $$",
     "create function usql(int) returns int language sql immutable as 'select $1 * 2'",
     "create function length(int) returns int language plpgsql immutable as"
     " $$ begin return 7; end $$",
@@ -231,13 +233,40 @@ def test_only_an_operator_is_read_as_one_in_a_two_table_join(
     assert len(answer[1]) == NAMED_LIKE_EQUALS[join]
 
 
-@pytest.mark.backlog("RP-1427")
+@pytest.mark.backlog_fixed("RP-1427")
 def test_strict_variadic_packs_before_the_null_test(conn: psycopg.Connection) -> None:
-    """PostgreSQL 15.20: packed arguments are an array, not NULL."""
+    """A STRICT VARIADIC function tested its arguments for NULL before it
+    packed them, so all three were NULL. PostgreSQL 15.20: packed arguments
+    are an array, not NULL."""
     assert pg_answer(
         conn,
         "select uvar(null, 'x'), uvar(null::text), uvar(variadic null::text[])",
     ) == ("ok", [(2, 1, None)])
+
+
+@pytest.mark.backlog_fixed("RP-1427")
+def test_strict_variadic_with_fixed_arguments_and_explicit_arrays(
+    conn: psycopg.Connection,
+) -> None:
+    """Only a NULL fixed argument, or a NULL array passed with VARIADIC,
+    skips the call; an explicit array with a NULL element is an array
+    (PostgreSQL 15.20)."""
+    assert pg_answer(
+        conn,
+        "select uvar(variadic array['a', null]), uvar(variadic array[]::text[]),"
+        " uvar2(1, null), uvar2(null, 'x'), uvar2(1, variadic array[null]::text[]),"
+        " uvar2(1, variadic null::text[])",
+    ) == ("ok", [(2, 0, 1, None, 1, None)])
+    assert pg_answer(conn, "select * from uvar(null, 'x')") == ("ok", [(2,)])
+
+
+@pytest.mark.backlog_fixed("RP-1427")
+def test_a_strict_variadic_where_keeps_the_null_extended_rows(
+    conn: psycopg.Connection,
+) -> None:
+    """The NULL-extended rows' `uvar(s.b, 'x')` is 2, so the LEFT join keeps
+    all of them (PostgreSQL 15.20: a Hash Left Join, 1000 rows)."""
+    assert _join_and_count(conn, "uvar(s.b, 'x') = 2") == ("left", 1000)
 
 
 @pytest.mark.backlog("RP-1428")
