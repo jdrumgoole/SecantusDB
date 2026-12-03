@@ -662,9 +662,10 @@ impl PgHandler {
                 _ => return None,
             }
         }
-        // An expression key is built of operators and casts over the one
-        // column (`expr_equalities`), each strict: the ON is strict in
-        // that column too (RP-981).
+        // An expression key over the one column is strict in it where its
+        // operators, casts and calls are (`ExprEquality::right_strict`):
+        // the ON is strict in that column too (RP-981). A COALESCE, a CASE
+        // or a NULLIF is not (RP-1393).
         // A column other than the key: the ON is strict in it where a
         // conjunct over the nullable side alone, run in its scan, compares
         // it (`e2.b = 'v1'`), or a join filter does -- a `<`, `<=`, `>` or
@@ -674,7 +675,8 @@ impl PgHandler {
             equi.iter().any(|(l, r)| l == k || r == k)
                 || (equi.is_empty()
                     && matches!(expr_keys.as_slice(), [e]
-                        if expr_key_pair(e).is_some_and(|(l, r, _)| r == *k && l != *k)))
+                        if e.right_strict
+                            && expr_key_pair(e).is_some_and(|(l, r, _)| r == *k && l != *k)))
                 || (on.is_some()
                     && on_filters.iter().any(|f| match &f.kind {
                         FilterKind::NotEqual(l, r) => l == k || r == k,
@@ -6424,6 +6426,7 @@ impl PgHandler {
             key_index,
             key_index_name,
             key_ops: 0.0,
+            key_expr: false,
             default_nd,
             group_nd: (nd, default_nd),
             no_stats: key.is_none(),
@@ -9758,6 +9761,8 @@ mod join_class_tests {
             right_column: None,
             position,
             reversed,
+            left_strict: true,
+            right_strict: true,
         }
     }
 
@@ -11744,7 +11749,14 @@ pub(crate) fn has_expr_join_key(sel: &secantus_pgplan::Select) -> bool {
 /// unique and in no index's order (RP-981, RP-411).
 fn key_is_expression(h: &mut HashSide, ops: f64, pg_type: &str) {
     h.group_nd = (h.stats.0, h.default_nd);
-    let (ndistinct, default_nd) = if h.tuples > 0.0 && h.tuples < 200.0 {
+    // A boolean expression has two values (`get_variable_numdistinct`'s
+    // BOOLOID case, RP-1393).
+    let (ndistinct, default_nd) = if matches!(
+        pg_type.trim_start_matches("pg_catalog."),
+        "bool" | "boolean"
+    ) {
+        (2.0, false)
+    } else if h.tuples > 0.0 && h.tuples < 200.0 {
         (costsize::clamp_row_est(h.tuples), false)
     } else {
         (200.0, true)
@@ -11765,6 +11777,7 @@ fn key_is_expression(h: &mut HashSide, ops: f64, pg_type: &str) {
         h.collation = None;
     }
     h.key_ops = ops;
+    h.key_expr = true;
     h.default_nd = default_nd;
 }
 
@@ -12472,6 +12485,9 @@ struct HashSide {
     /// its distinct count is the 200 default: an expression's, which has
     /// no statistics (RP-981).
     key_ops: f64,
+    /// Its key is an expression, whatever it costs: a COALESCE over the
+    /// column evaluates no operator, and still has no statistics (RP-1393).
+    key_expr: bool,
     default_nd: bool,
     /// The distinct count `estimate_num_groups` finds for the key (a
     /// Memoize's cache keys): its column's, and over an expression still
@@ -13325,7 +13341,7 @@ fn hash_anti_join_of(
     // merge reads both sorted inputs whole: their totals bound it (RP-981).
     let sort = |s: &HashSide| {
         let (startup, total) = joincost::cost_sort(s.scan.1, s.scan.2, s.scan.3, None);
-        if a.key_ops > 0.0 || b.key_ops > 0.0 {
+        if a.key_expr || b.key_expr {
             total
         } else {
             startup
@@ -13340,7 +13356,7 @@ fn hash_anti_join_of(
     // `sort_inner_and_outer` sorts both sides' cheapest paths. An anti
     // join is never run the other way round, so over a preserved side with
     // no such index every merge sorts the nullable one (RP-1295).
-    let scansel = if a.key_ops > 0.0 || b.key_ops > 0.0 || a.no_stats || b.no_stats {
+    let scansel = if a.key_expr || b.key_expr || a.no_stats || b.no_stats {
         None
     } else if a.key_indexed || b.key_indexed {
         joincost::mergejoinscansel(&merge_column(&a)?, &merge_column(&b)?)
@@ -13380,7 +13396,7 @@ fn hash_anti_join_of(
     // both inputs' rows.
     let merge = if a.key_indexed || b.key_indexed || !more.is_empty() || filter.count != 0 {
         None
-    } else if a.key_ops > 0.0 || b.key_ops > 0.0 || a.no_stats || b.no_stats {
+    } else if a.key_expr || b.key_expr || a.no_stats || b.no_stats {
         Some((0.0, 1.0))
     } else {
         merge_column(&a)
@@ -13649,7 +13665,7 @@ fn hash_join_of_with(
             mcv: &s.stats.2,
         }
     }
-    let expr_key = a.key_ops > 0.0 || b.key_ops > 0.0;
+    let expr_key = a.key_expr || b.key_expr;
     // `cost_qual_eval` over every hash clause: each side's operators in
     // each, an expression key's beside a column pair's (RP-1058).
     let ops_a = a.key_ops + more.iter().map(|(x, _)| x.key_ops).sum::<f64>();
@@ -13790,7 +13806,7 @@ fn hash_join_of_with(
     let scansel_of = |x: &HashSide, y: &HashSide| -> Option<(f64, f64, f64, f64)> {
         // Over an expression key `mergejoinscansel` finds no range and
         // keeps its defaults: each side read whole (RP-981).
-        if x.key_ops > 0.0 || y.key_ops > 0.0 || x.no_stats || y.no_stats {
+        if x.key_expr || y.key_expr || x.no_stats || y.no_stats {
             Some((0.0, 1.0, 0.0, 1.0))
         } else {
             joincost::mergejoinscansel(&merge_column(x)?, &merge_column(y)?)
@@ -14683,7 +14699,7 @@ fn probe_paths(
     // The Memoize over it is keyed on the other side's column: its
     // statistics, or a table never analysed's defaults (RP-1019); over an
     // expression the column it reads (RP-1032).
-    if !other.no_stats && other.key_ops == 0.0 {
+    if !other.no_stats && !other.key_expr {
         other.column.as_ref()?;
     }
     // `get_parameterized_baserel_size`: the WHERE's selectivity and the

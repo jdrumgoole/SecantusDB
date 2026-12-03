@@ -130,6 +130,12 @@ pub struct ExprEquality {
     /// another clause leaves (RP-1117).
     pub position: usize,
     pub reversed: bool,
+    /// Whether each side's operand is NULL whenever its column is
+    /// (`find_nonnullable_vars`): a COALESCE, a CASE or a NULLIF key is
+    /// not, so an ON over one does not make `IS NULL` above a LEFT join an
+    /// anti join (RP-1393).
+    pub left_strict: bool,
+    pub right_strict: bool,
 }
 
 /// The equalities of a two-table join's ON and WHERE as PostgreSQL's
@@ -1398,8 +1404,8 @@ fn finish_join_source(
                         kind,
                         ops,
                         startup_ops: qual_startup_operators(c),
-                        bounds: key_bounds(c),
-                        inequality_keys: inequality_keys(c),
+                        bounds: key_bounds(c, &scope, params),
+                        inequality_keys: inequality_keys(c, &scope, params),
                         operands: op_operands(c, &scope, params),
                         restrict: None,
                     })
@@ -3404,6 +3410,8 @@ fn build_join(
                         right_column: bare_key(r),
                         position,
                         reversed: written_first.is_some_and(|w| std::ptr::eq(w, r)),
+                        left_strict: crate::nonnullable::strict_operand(l),
+                        right_strict: crate::nonnullable::strict_operand(r),
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -3432,8 +3440,8 @@ fn build_join(
                         kind,
                         ops,
                         startup_ops: qual_startup_operators(c),
-                        bounds: key_bounds(c),
-                        inequality_keys: inequality_keys(c),
+                        bounds: key_bounds(c, &side_scope, params),
+                        inequality_keys: inequality_keys(c, &side_scope, params),
                         operands: op_operands(c, &side_scope, params),
                         restrict: restriction_filter(c, [&left, &right], lookup, params),
                     });
@@ -3461,6 +3469,8 @@ fn build_join(
                 right_column: e.left_column,
                 position: e.position,
                 reversed: !e.reversed,
+                left_strict: e.right_strict,
+                right_strict: e.left_strict,
             })
             .collect();
         (JoinKind::Left, right, left, right_keys, left_keys)
@@ -3915,19 +3925,89 @@ fn operand_coercions(
     if !reads_column(n) {
         return Some(0);
     }
+    let untyped = |x: &pg_query::protobuf::Node| {
+        use pg_query::protobuf::a_const::Val;
+        matches!(x.node.as_ref(), Some(N::AConst(c))
+            if c.isnull || matches!(c.val, Some(Val::Sval(_))))
+    };
+    // Each of `xs`' own coercions, and the one that makes an operand
+    // reading a column `target` (a COALESCE's or a CASE's result type,
+    // `select_common_type`).
+    let to_common = |xs: &[&pg_query::protobuf::Node]| -> Option<usize> {
+        let target = operand_type(n, scope, params)?;
+        let mut total = 0;
+        for x in xs {
+            total += operand_coercions(x, scope, params)?;
+            if reads_column(x) {
+                total += crate::pg_casts::coercion_cost(operand_type(x, scope, params)?, target)?;
+            }
+        }
+        Some(total)
+    };
     match n.node.as_ref()? {
         N::ColumnRef(_) | N::TypeCast(_) => Some(0),
-        N::AExpr(e) if e.kind == pg_query::protobuf::AExprKind::AexprOp as i32 => {
+        // A call's arguments are coerced to the parameter types of the
+        // overload they select (`make_fn_arguments`).
+        N::FuncCall(f) => {
+            let name = crate::func_name(f)?;
+            let types = f
+                .args
+                .iter()
+                .map(|a| {
+                    if untyped(a) {
+                        Some("unknown".to_string())
+                    } else {
+                        crate::pgtypes::name_of_oid(operand_type(a, scope, params)?)
+                            .map(str::to_string)
+                    }
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let (inputs, _) = crate::funcsig::call_overload(&name, &types)?;
+            let mut total = 0;
+            for (a, p) in f.args.iter().zip(&inputs) {
+                total += operand_coercions(a, scope, params)?;
+                if reads_column(a) {
+                    total += crate::pg_casts::coercion_cost(
+                        operand_type(a, scope, params)?,
+                        crate::pgtypes::oid_of_name(p)?,
+                    )?;
+                }
+            }
+            Some(total)
+        }
+        N::CoalesceExpr(c) => to_common(&c.args.iter().collect::<Vec<_>>()),
+        N::MinMaxExpr(m) => to_common(&m.args.iter().collect::<Vec<_>>()),
+        // A searched CASE: its conditions' own coercions, and its results
+        // made its result type. A `CASE x WHEN` is not priced here.
+        N::CaseExpr(c) if c.arg.is_none() => {
+            let mut results = Vec::new();
+            let mut total = 0;
+            for w in &c.args {
+                let Some(N::CaseWhen(w)) = w.node.as_ref() else {
+                    return None;
+                };
+                total += operand_coercions(w.expr.as_deref()?, scope, params)?;
+                results.push(w.result.as_deref()?);
+            }
+            results.extend(c.defresult.as_deref());
+            Some(total + to_common(&results)?)
+        }
+        N::NullTest(t) => operand_coercions(t.arg.as_deref()?, scope, params),
+        N::BoolExpr(b) => b
+            .args
+            .iter()
+            .map(|a| operand_coercions(a, scope, params))
+            .sum(),
+        // NULLIF is its `=` operator's (`make_op`).
+        N::AExpr(e)
+            if e.kind == pg_query::protobuf::AExprKind::AexprOp as i32
+                || e.kind == pg_query::protobuf::AExprKind::AexprNullif as i32 =>
+        {
             let r = e.rexpr.as_deref()?;
             let Some(l) = e.lexpr.as_deref() else {
                 return operand_coercions(r, scope, params);
             };
             let below = operand_coercions(l, scope, params)? + operand_coercions(r, scope, params)?;
-            let untyped = |x: &pg_query::protobuf::Node| {
-                use pg_query::protobuf::a_const::Val;
-                matches!(x.node.as_ref(), Some(N::AConst(c))
-                    if c.isnull || matches!(c.val, Some(Val::Sval(_))))
-            };
             if operator_name(e).ok()? == "||" {
                 return concat_coercions(l, r, &untyped, scope, params).map(|c| below + c);
             }
@@ -4432,11 +4512,41 @@ pub(crate) fn bound_operand_cost(n: &pg_query::protobuf::Node) -> Option<f64> {
     Some(qual_operators(n) + procost)
 }
 
+/// [`bound_operand_cost`] of `n`, where `n` may cast a column of the
+/// other side (`(e.a)::bigint + 1`): the cast's function and the
+/// coercions `n`'s operators add are charged as [`cast_cost`] and
+/// [`operand_coercions`] charge them, over the operators and calls of `n`
+/// with those casts taken off (RP-1392). `None` where any of them is not
+/// priced.
+fn cast_bound_operand_cost(
+    n: &pg_query::protobuf::Node,
+    scope: &Scope,
+    params: &[Bson],
+) -> Option<f64> {
+    let mut bare = n.clone();
+    let mut casts = false;
+    let _ = walk_expr(&mut bare, &mut |x| {
+        if let Some(N::TypeCast(tc)) = x.node.as_ref() {
+            if let Some(arg) = tc.arg.as_deref().filter(|a| reads_column(a)) {
+                *x = arg.clone();
+                casts = true;
+            }
+        }
+        Ok(())
+    });
+    let ops = bound_operand_cost(&bare)?;
+    if !casts {
+        return Some(ops);
+    }
+    Some(ops + (cast_cost(n, scope, params)? + operand_coercions(n, scope, params)?) as f64)
+}
+
 /// [`JoinFilter::bounds`] of `n`. The other operand must read no column
 /// of the key's table (`match_clause_to_indexcol` refuses one that does)
 /// and be built only of what [`bound_operand_cost`] prices: a VOLATILE
-/// call is never an index qual, and other calls cost their `procost`.
-fn key_bounds(n: &pg_query::protobuf::Node) -> Vec<KeyBound> {
+/// call is never an index qual, and other calls cost their `procost`. Nor
+/// is a key the operator coerces ([`operator_coerces`]).
+fn key_bounds(n: &pg_query::protobuf::Node, scope: &Scope, params: &[Bson]) -> Vec<KeyBound> {
     use pg_query::protobuf::AExprKind;
     let Some(N::AExpr(e)) = n.node.as_ref() else {
         return Vec::new();
@@ -4461,17 +4571,19 @@ fn key_bounds(n: &pg_query::protobuf::Node) -> Vec<KeyBound> {
         _ => None,
     };
     let mut out = Vec::new();
-    for (own, other, op) in [(l, r, op), (r, l, commuted)] {
+    for (own, other, op, own_left) in [(l, r, op, true), (r, l, commuted, false)] {
         let Some(key) = bare(own) else {
             continue;
         };
         let Some((alias, _)) = key.split_once(SEP) else {
             continue;
         };
-        if key_aliases(other).iter().any(|a| a == alias) {
+        if key_aliases(other).iter().any(|a| a == alias)
+            || operator_coerces(e, own_left, scope, params)
+        {
             continue;
         }
-        let Some(arg_ops) = bound_operand_cost(other) else {
+        let Some(arg_ops) = cast_bound_operand_cost(other, scope, params) else {
             continue;
         };
         out.push(KeyBound {
@@ -4483,8 +4595,56 @@ fn key_bounds(n: &pg_query::protobuf::Node) -> Vec<KeyBound> {
     out
 }
 
-/// [`JoinFilter::inequality_keys`] of `n`.
-fn inequality_keys(n: &pg_query::protobuf::Node) -> Vec<String> {
+/// Does the operator `e` coerce its operand `own` (its left one where
+/// `own_left`) to an input type that is neither its own nor binary
+/// coercible from it, as `make_op` resolves it (`oper_select_candidate`)?
+/// Such an operand is a FuncExpr or CoerceViaIO over the key, which
+/// `match_index_to_operand` does not match to an index on it (it strips
+/// only a RelabelType): `e.a + 1.5 < k.a` is `numeric < numeric`, and no
+/// index on the integer `k.a` serves `(k.a)::numeric` (RP-1392). `false`
+/// where a type or the operator is not resolved, as before.
+fn operator_coerces(
+    e: &pg_query::protobuf::AExpr,
+    own_left: bool,
+    scope: &Scope,
+    params: &[Bson],
+) -> bool {
+    use pg_query::protobuf::a_const::Val;
+    let (Some(l), Some(r)) = (e.lexpr.as_deref(), e.rexpr.as_deref()) else {
+        return false;
+    };
+    let other = if own_left { r } else { l };
+    if matches!(other.node.as_ref(), Some(N::AConst(c))
+        if c.isnull || matches!(c.val, Some(Val::Sval(_))))
+    {
+        return false;
+    }
+    let (Ok(op), Some(lt), Some(rt)) = (
+        operator_name(e),
+        operand_type(l, scope, params),
+        operand_type(r, scope, params),
+    ) else {
+        return false;
+    };
+    let (Some(ln), Some(rn)) = (
+        crate::pgtypes::name_of_oid(lt),
+        crate::pgtypes::name_of_oid(rt),
+    ) else {
+        return false;
+    };
+    let Some((li, ri)) = crate::funcsig::operator_inputs(op, ln, rn) else {
+        return false;
+    };
+    let (from, input) = if own_left { (lt, li) } else { (rt, ri) };
+    let Some(to) = crate::pgtypes::oid_of_name(&input) else {
+        return false;
+    };
+    crate::pg_casts::coercion_cost(from, to) != Some(0)
+}
+
+/// [`JoinFilter::inequality_keys`] of `n`: not a key the operator coerces
+/// ([`operator_coerces`]).
+fn inequality_keys(n: &pg_query::protobuf::Node, scope: &Scope, params: &[Bson]) -> Vec<String> {
     use pg_query::protobuf::AExprKind;
     let Some(N::AExpr(e)) = n.node.as_ref() else {
         return Vec::new();
@@ -4494,29 +4654,38 @@ fn inequality_keys(n: &pg_query::protobuf::Node) -> Vec<String> {
     {
         return Vec::new();
     }
-    // A cast of a key counts as the key: a binary-coercible one is a
-    // `RelabelType` the index still matches.
-    fn key(mut x: Option<&pg_query::protobuf::Node>) -> Option<String> {
+    // A cast of a key counts as the key where it is binary coercible: a
+    // `RelabelType` the index still matches. A cast that is a function
+    // (`(e.a)::bigint`, `int8(int4)`) or an I/O conversion is an
+    // expression no index on the key matches, so the key is not one.
+    let key = |mut x: Option<&pg_query::protobuf::Node>| -> Option<String> {
         while let Some(N::TypeCast(tc)) = x?.node.as_ref() {
+            if cast_key_target(tc, scope)
+                .is_some_and(|(from, to)| crate::pg_casts::coercion_cost(from, to) != Some(0))
+            {
+                return None;
+            }
             x = tc.arg.as_deref();
         }
         match x?.node.as_ref()? {
             N::ColumnRef(c) if c.fields.len() == 1 => column_ref_name(c),
             _ => None,
         }
-    }
+    };
     // Nor one whose other operand reads its own table, which no index on
     // it can take (`match_clause_to_indexcol`): `e.a + k.a < k.a` is the
     // join's filter whatever indexes `k` has.
     let (Some(l), Some(r)) = (e.lexpr.as_deref(), e.rexpr.as_deref()) else {
         return Vec::new();
     };
-    [(l, r), (r, l)]
+    [(l, r, true), (r, l, false)]
         .into_iter()
-        .filter_map(|(own, other)| {
+        .filter_map(|(own, other, own_left)| {
             let k = key(Some(own))?;
             let (alias, _) = k.split_once(SEP)?;
-            (!key_aliases(other).iter().any(|a| a == alias)).then_some(k)
+            (!key_aliases(other).iter().any(|a| a == alias)
+                && !operator_coerces(e, own_left, scope, params))
+            .then_some(k)
         })
         .collect()
 }
@@ -4616,15 +4785,22 @@ fn equalities(
 
 /// `left expr = right expr` conjuncts of an ON that `equalities` does not
 /// take (one side or both an expression), each operand reading only one
-/// side's keys, as `(left operand, right operand)`. Only operators, casts,
-/// constants and columns: anything that could be volatile is left to `on`.
+/// side's keys, as `(left operand, right operand)`. Operators, casts,
+/// constants and columns, and what `check_hashjoinable` takes beside them
+/// as long as no function in it is VOLATILE (`contain_volatile_functions`):
+/// a call of a built-in ([`hashable_call`]), COALESCE, CASE, NULLIF,
+/// GREATEST / LEAST, a null test and AND / OR / NOT (RP-1393). Anything
+/// else is left to `on`.
 fn expr_equalities<'a>(
     node: &'a pg_query::protobuf::Node,
     left: &[String],
     right: &[String],
 ) -> Vec<(&'a pg_query::protobuf::Node, &'a pg_query::protobuf::Node)> {
-    use pg_query::protobuf::BoolExprType;
+    use pg_query::protobuf::{AExprKind, BoolExprType};
     fn refs(n: &pg_query::protobuf::Node, out: &mut Vec<String>) -> bool {
+        let all = |xs: &[pg_query::protobuf::Node], out: &mut Vec<String>| {
+            xs.iter().all(|x| refs(x, out))
+        };
         match n.node.as_ref() {
             Some(N::ColumnRef(c)) if c.fields.len() == 1 => match column_ref_name(c) {
                 Some(k) => {
@@ -4635,9 +4811,28 @@ fn expr_equalities<'a>(
             },
             Some(N::AConst(_)) | Some(N::ParamRef(_)) => true,
             Some(N::TypeCast(t)) => t.arg.as_deref().is_some_and(|a| refs(a, out)),
-            Some(N::AExpr(e)) if e.kind == pg_query::protobuf::AExprKind::AexprOp as i32 => {
+            Some(N::AExpr(e))
+                if e.kind == AExprKind::AexprOp as i32
+                    || e.kind == AExprKind::AexprNullif as i32 =>
+            {
                 e.lexpr.as_deref().is_none_or(|x| refs(x, out))
                     && e.rexpr.as_deref().is_none_or(|x| refs(x, out))
+            }
+            Some(N::FuncCall(f)) => hashable_call(f) && all(&f.args, out),
+            Some(N::CoalesceExpr(c)) => all(&c.args, out),
+            Some(N::MinMaxExpr(m)) => all(&m.args, out),
+            Some(N::NullTest(t)) => t.arg.as_deref().is_some_and(|a| refs(a, out)),
+            Some(N::BoolExpr(b)) => all(&b.args, out),
+            Some(N::CaseExpr(c)) => {
+                c.arg.as_deref().is_none_or(|x| refs(x, out))
+                    && c.defresult.as_deref().is_none_or(|x| refs(x, out))
+                    && c.args.iter().all(|w| match w.node.as_ref() {
+                        Some(N::CaseWhen(w)) => {
+                            w.expr.as_deref().is_some_and(|x| refs(x, out))
+                                && w.result.as_deref().is_some_and(|x| refs(x, out))
+                        }
+                        _ => false,
+                    })
             }
             _ => false,
         }
@@ -4691,32 +4886,94 @@ fn bare_key(n: &pg_query::protobuf::Node) -> Option<String> {
 }
 
 /// What a join key's expression costs `cost_qual_eval`, in
-/// `cpu_operator_cost` units: its operators, its casts ([`cast_cost`])
-/// and the coercions its operators add ([`operand_coercions`]; one not
-/// resolved is not charged, as in a join filter). `None` where a cast is
-/// not priced.
+/// `cpu_operator_cost` units: its operators, its casts ([`cast_cost`]),
+/// its calls' `procost` ([`call_cost`]) and the coercions its operators and
+/// calls add ([`operand_coercions`]; one not resolved is not charged, as in
+/// a join filter). `None` where a cast or a call is not priced.
 fn key_expr_ops(n: &pg_query::protobuf::Node, scope: &Scope, params: &[Bson]) -> Option<u32> {
     let casts = u32::try_from(cast_cost(n, scope, params)?).ok()?;
+    // Each call's `procost` (`length(e.b)` is one, RP-1393).
+    let calls = call_cost(n)?;
+    if calls.fract() != 0.0 {
+        return None;
+    }
     // The coercions its own operators add (`e.a + 1.5` is `(e.a)::numeric
     // + 1.5`, `e.a || 'x'` the inlined `(e.a)::text || 'x'::text`).
     let coerced = u32::try_from(operand_coercions(n, scope, params).unwrap_or(0)).ok()?;
-    Some(expr_ops(n) + casts + coerced)
+    Some(expr_ops(n) + casts + calls as u32 + coerced)
 }
 
 /// The operators an expression evaluates, each a `cpu_operator_cost`: none
 /// for a part that reads no column, folded to a constant (`e.a + 2 * 3` is
-/// one).
+/// one). `cost_qual_eval_walker` charges an OpExpr or a NullIfExpr its
+/// function's `procost` (1 for the operators a key takes) and a
+/// MinMaxExpr one; a CoalesceExpr, a CaseExpr, a NullTest and a BoolExpr
+/// nothing of their own, only what they hold. A call's `procost` is
+/// [`call_cost`]'s, its arguments' operators counted here.
 fn expr_ops(n: &pg_query::protobuf::Node) -> u32 {
     if !reads_column(n) {
         return 0;
     }
+    let sum = |xs: &[pg_query::protobuf::Node]| xs.iter().map(expr_ops).sum::<u32>();
+    let opt = |x: Option<&pg_query::protobuf::Node>| x.map_or(0, expr_ops);
     match n.node.as_ref() {
-        Some(N::TypeCast(t)) => t.arg.as_deref().map_or(0, expr_ops),
-        Some(N::AExpr(e)) => {
-            1 + e.lexpr.as_deref().map_or(0, expr_ops) + e.rexpr.as_deref().map_or(0, expr_ops)
+        Some(N::TypeCast(t)) => opt(t.arg.as_deref()),
+        Some(N::AExpr(e)) => 1 + opt(e.lexpr.as_deref()) + opt(e.rexpr.as_deref()),
+        Some(N::FuncCall(f)) => sum(&f.args),
+        Some(N::CoalesceExpr(c)) => sum(&c.args),
+        Some(N::MinMaxExpr(m)) => 1 + sum(&m.args),
+        Some(N::NullTest(t)) => opt(t.arg.as_deref()),
+        Some(N::BoolExpr(b)) => sum(&b.args),
+        Some(N::CaseExpr(c)) => {
+            // `CASE x WHEN v ...` compares `x` with each `v` by `=`, one
+            // operator a WHEN.
+            let compares = if c.arg.as_deref().is_some_and(reads_column) {
+                c.args.len() as u32
+            } else {
+                0
+            };
+            compares
+                + opt(c.arg.as_deref())
+                + opt(c.defresult.as_deref())
+                + c.args
+                    .iter()
+                    .map(|w| match w.node.as_ref() {
+                        Some(N::CaseWhen(w)) => opt(w.expr.as_deref()) + opt(w.result.as_deref()),
+                        _ => 0,
+                    })
+                    .sum::<u32>()
         }
         _ => 0,
     }
+}
+
+/// A call `check_hashjoinable` lets a join key hold: a plain call of a
+/// built-in that is not VOLATILE (`contain_volatile_functions`), and not
+/// one the executor answers itself or a correlated subquery's per-row
+/// call. A user's function's volatility is not read here, so a call of
+/// one stays in the join's `on`.
+fn hashable_call(f: &pg_query::protobuf::FuncCall) -> bool {
+    if f.agg_star
+        || f.agg_distinct
+        || f.func_variadic
+        || f.over.is_some()
+        || f.agg_filter.is_some()
+        || !f.agg_order.is_empty()
+        || f.args
+            .iter()
+            .any(|a| matches!(a.node.as_ref(), Some(N::NamedArgExpr(_))))
+        || crate::correlated::is_correlated(f)
+    {
+        return false;
+    }
+    let Some(name) = crate::func_name(f) else {
+        return false;
+    };
+    crate::funcsig::is_builtin_function_name(&name)
+        && !crate::funcsig::always_returns_set(&name)
+        && crate::correlated::user_function_for(&name, &f.args).is_none()
+        && !crate::correlated::volatile_builtin(&name, f.args.len())
+        && !crate::correlated::executor_answers(name.as_str())
 }
 
 fn names_of(c: &pg_query::protobuf::ColumnRef) -> Option<Vec<String>> {

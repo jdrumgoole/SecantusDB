@@ -41778,16 +41778,28 @@ fn user_base_type_name(oid: i64) -> Option<String> {
     })
 }
 
-/// Is `name` -- or the element of `name[]` -- a SHELL type? The bare name,
-/// for the `type "x" is only a shell` message.
+/// Is the type `name` names a SHELL? The name as `parseTypeString` prints
+/// it (`TypeNameToString`: the parts as written, quotes gone), for the
+/// `type "x" is only a shell` message. A shell has no array type, so
+/// `x[]` is not one: it does not exist. A bare name is looked up as
+/// [`text_type_oid`] looks it up, the way `TypenameGetTypid` walks the
+/// search path: the first schema on the path holding a type of the name
+/// (RP-1400), and none when no schema on it does -- a `public` shell is
+/// not found with `public` off the path.
 fn shell_type_named(name: &str) -> Option<String> {
-    let trimmed = name.trim();
-    let element = trimmed
-        .strip_suffix("[]")
-        .map(str::trim_end)
-        .unwrap_or(trimmed);
-    match user_base_type(element) {
-        Some((name, _, false)) => Some(name),
+    let (parts, array) = parsed_type_name(name)?;
+    if array {
+        return None;
+    }
+    let key = match parts.as_slice() {
+        [one] => {
+            let key = pgtypes::user_type_key(one);
+            schemas::relation_key(&schemas::type_schema_of(&key)?, &key)
+        }
+        _ => name.trim().to_string(),
+    };
+    match user_base_type(&key) {
+        Some((_, _, false)) => Some(parts.join(".")),
         _ => None,
     }
 }

@@ -1895,24 +1895,52 @@ pub(crate) fn expr_merge_key_texts(left: &PlanNode, cond: &str) -> Option<(Strin
     if b.contains(" = ") {
         return None;
     }
-    let qual = |o: &str| {
-        o.trim_start_matches('(')
-            .split_once('.')
-            .map(|(q, _)| q.to_string())
-    };
     let mut names = Vec::new();
     relation_names(left, &mut names);
-    let text = |o: &str| {
-        if o.starts_with('(') {
-            format!("({o})")
-        } else {
-            o.to_string()
-        }
-    };
-    match (names.contains(&qual(a)?), names.contains(&qual(b)?)) {
+    let text = merge_operand_text;
+    match (
+        names.contains(&first_qualifier(a)?),
+        names.contains(&first_qualifier(b)?),
+    ) {
         (true, false) => Some((text(a), text(b))),
         (false, true) => Some((text(b), text(a))),
         _ => None,
+    }
+}
+
+/// The qualifier of the first qualified column in `o`, an operand's text:
+/// `e2` of `upper(e2.b)` or of `((e2.a + 1))`. A `.` after anything but an
+/// identifier (`1.5`) is not one.
+fn first_qualifier(o: &str) -> Option<String> {
+    let bytes = o.as_bytes();
+    for (i, _) in o.match_indices('.') {
+        let start = o[..i]
+            .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .map_or(0, |p| p + 1);
+        let ident = &o[start..i];
+        if ident.starts_with(|c: char| c.is_alphabetic() || c == '_')
+            && bytes
+                .get(i + 1)
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_' || *b == b'"')
+        {
+            return Some(ident.to_string());
+        }
+    }
+    None
+}
+
+/// A merge join key's text as a Merge Cond or a Sort Key prints it: a
+/// column bare, anything else in parentheses, as `get_special_variable`
+/// prints a reference to a non-Var entry of the Sort's target list --
+/// `((e.a + 1))`, `(upper(e.b))`, `(COALESCE(e.a, 1))` (RP-1393).
+fn merge_operand_text(o: &str) -> String {
+    let column = !o.is_empty()
+        && o.chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '"' | '$'));
+    if column {
+        o.to_string()
+    } else {
+        format!("({o})")
     }
 }
 
@@ -2026,14 +2054,7 @@ fn merge_cond_text(c: &str) -> String {
     else {
         return c.to_string();
     };
-    let wrap = |o: &str| {
-        if o.starts_with('(') {
-            format!("({o})")
-        } else {
-            o.to_string()
-        }
-    };
-    format!("({} = {})", wrap(a), wrap(b))
+    format!("({} = {})", merge_operand_text(a), merge_operand_text(b))
 }
 
 /// Make the `Hash Join` this server drew the merge join PostgreSQL keeps
@@ -4949,6 +4970,30 @@ mod merge_cond_text_tests {
         assert_eq!(
             merge_keys_texts(&left, "((e.a = e2.a) AND (e.a < e2.a))"),
             None
+        );
+    }
+
+    /// A call or COALESCE key is parenthesised as any computed key is, and
+    /// its side is found by the column it reads (RP-1393).
+    #[test]
+    fn call_keys() {
+        assert_eq!(
+            merge_cond_text("(e.b = upper(e2.b))"),
+            "(e.b = (upper(e2.b)))"
+        );
+        assert_eq!(
+            merge_cond_text("(COALESCE(e.a, 1) = e2.a)"),
+            "((COALESCE(e.a, 1)) = e2.a)"
+        );
+        let mut left = PlanNode::new("Seq Scan on e");
+        left.props.push(("Alias".into(), "e".into()));
+        assert_eq!(
+            merge_keys_texts(&left, "(upper(e2.b) = e.b)"),
+            Some(("e.b".into(), "(upper(e2.b))".into()))
+        );
+        assert_eq!(
+            merge_keys_texts(&left, "((1.5 + e.a) = e2.a)"),
+            Some(("((1.5 + e.a))".into(), "e2.a".into()))
         );
     }
 }

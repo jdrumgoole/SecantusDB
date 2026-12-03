@@ -1,6 +1,6 @@
 """`pg_catalog` as the creation namespace (RP-1222) and what was found
 while working it: RP-1404..RP-1407, fixed with it, and the gap tests of
-RP-1394..RP-1403 (RP-1394 and RP-1396..RP-1398 since fixed).
+RP-1394..RP-1403 (RP-1394, RP-1396..RP-1398 and RP-1402 since fixed).
 
 Each scenario's statements run in one autocommit connection and clean up
 after themselves. An answer is the rows for a query, the command tag for a
@@ -679,9 +679,10 @@ def test_comment_on_a_schema_type_is_read_back(rust_pg: Any) -> None:
     )
 
 
-@pytest.mark.backlog("RP-1400")
+@pytest.mark.backlog_fixed("RP-1400")
 def test_shell_regtype_on_the_path(rust_pg: Any) -> None:
-    """`regtype` of a shell type on a non-public path says it is only a shell."""
+    """`regtype` of a shell type on a non-public path said it did not exist;
+    it is only a shell."""
     check(
         rust_pg,
         [
@@ -695,9 +696,68 @@ def test_shell_regtype_on_the_path(rust_pg: Any) -> None:
     )
 
 
-@pytest.mark.backlog("RP-1401")
+@pytest.mark.backlog_fixed("RP-1944")
+def test_shell_regtype_as_parse_type_string_finds_it(rust_pg: Any) -> None:
+    """`regtype` of a shell named the type as stored and found it off the
+    path and as an array. `parseTypeString` names it as written
+    (`public.sh`), does not find a `public` shell with `public` off the
+    path, and finds no array of a shell: each was `type "sh" is only a
+    shell`."""
+    check(
+        rust_pg,
+        [
+            ("create schema s22y", "CREATE SCHEMA"),
+            ("create type public.sh22y", "CREATE TYPE"),
+            ('create type s22y."Qs22y"', "CREATE TYPE"),
+            ("select 'sh22y[]'::regtype::text", ("42704", 'type "sh22y[]" does not exist', "8")),
+            (
+                "select 'public.sh22y[]'::regtype::text",
+                ("42704", 'type "public.sh22y[]" does not exist', "8"),
+            ),
+            ("set search_path = s22y", "SET"),
+            ("select 'sh22y'::regtype::text", ("42704", 'type "sh22y" does not exist', "8")),
+            (
+                "select 'public.sh22y'::regtype::text",
+                ("42704", 'type "public.sh22y" is only a shell', "8"),
+            ),
+            ("""select '"Qs22y"'::regtype::text""", ("42704", 'type "Qs22y" is only a shell', "8")),
+            (
+                """select '"Qs22y"[]'::regtype::text""",
+                ("42704", 'type "Qs22y[]" does not exist', "8"),
+            ),
+            ("set search_path = s22y, public", "SET"),
+            ("select 'sh22y'::regtype::text", ("42704", 'type "sh22y" is only a shell', "8")),
+            ("reset search_path", "RESET"),
+            ("drop schema s22y cascade", "DROP SCHEMA"),
+            ("drop type sh22y", "DROP TYPE"),
+        ],
+    )
+
+
+@pytest.mark.backlog("RP-1945")
+def test_drop_cascade_detail_quotes_names(rust_pg: Any) -> None:
+    """DROP SCHEMA ... CASCADE names its dependents unquoted here
+    (`type s22z.Qy`, `table s22z.T`). PostgreSQL's `getObjectDescription`
+    quotes each part as an identifier needs (`quote_qualified_identifier`):
+    `type s22z."Qy"`, `table s22z."T"`."""
+    notices: list[str] = []
+    with psycopg.connect(_dsn(rust_pg) + " dbname=postgres", autocommit=True) as c:
+        c.add_notice_handler(
+            lambda d: notices.append(f"{d.message_primary}\n{d.message_detail or ''}")
+        )
+        c.execute("create schema s22z")
+        c.execute('create type s22z."Qy"')
+        c.execute('create table s22z."T" (a int)')
+        c.execute("drop schema s22z cascade")
+    assert notices == [
+        'drop cascades to 2 other objects\ndrop cascades to type s22z."Qy"\n'
+        'drop cascades to table s22z."T"'
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1401")
 def test_regprocedure_on_the_path(rust_pg: Any) -> None:
-    """`regprocedure` finds a function of a non-public path."""
+    """`regprocedure` found a function of a non-public path (42883)."""
     check(
         rust_pg,
         [
@@ -711,9 +771,87 @@ def test_regprocedure_on_the_path(rust_pg: Any) -> None:
     )
 
 
-@pytest.mark.backlog("RP-1402")
+@pytest.mark.backlog_fixed("RP-1401")
+def test_regprocedure_walks_the_path(rust_pg: Any) -> None:
+    """`regprocedurein` and `regprocedureout` follow the search path as
+    `FuncnameGetCandidates` and `FunctionIsVisible` do: a bare name finds
+    the first schema holding the signature, a qualified one looks only in
+    its schema (which must exist), and a function prints bare only when
+    its bare name finds it. (A bare name found `public`'s off the path, a
+    qualified one any schema's built-in, and every `public` function
+    printed bare.)"""
+    check(
+        rust_pg,
+        [
+            ("create schema s22y", "CREATE SCHEMA"),
+            ("create schema s22z", "CREATE SCHEMA"),
+            (
+                "create function public.h22y(int) returns int language sql as 'select 1'",
+                "CREATE FUNCTION",
+            ),
+            (
+                "create function s22y.h22y(int) returns int language sql as 'select 2'",
+                "CREATE FUNCTION",
+            ),
+            (
+                "create function s22y.g22y(int) returns int language sql as 'select 3'",
+                "CREATE FUNCTION",
+            ),
+            (
+                "create function s22z.g22y(int) returns int language sql as 'select 4'",
+                "CREATE FUNCTION",
+            ),
+            ("set search_path = s22y", "SET"),
+            (
+                "select 'g22y(int)'::regprocedure = 's22y.g22y(int)'::regprocedure",
+                [(True,)],
+            ),
+            (
+                "select 'public.h22y(int)'::regprocedure::text,"
+                " 's22y.h22y(int)'::regprocedure::text, 's22z.g22y(int)'::regprocedure::text",
+                [("public.h22y(integer)", "h22y(integer)", "s22z.g22y(integer)")],
+            ),
+            (
+                "select 'nosuch22y.abs(int)'::regprocedure",
+                ("3F000", 'schema "nosuch22y" does not exist', "8"),
+            ),
+            (
+                "select 's22y.abs(int)'::regprocedure",
+                ("42883", 'function "s22y.abs(int)" does not exist', "8"),
+            ),
+            ("select 'pg_catalog.abs(int)'::regprocedure::text", [("abs(integer)",)]),
+            ("select 'postgres.s22y.g22y(int)'::regprocedure::text", [("g22y(integer)",)]),
+            (
+                "select 'other22y.s22y.g22y(int)'::regprocedure",
+                ("0A000", "cross-database references are not implemented: other22y.s22y.g22y", "8"),
+            ),
+            ("select to_regprocedure('nosuch22y.abs(int)')", [(None,)]),
+            ("select to_regprocedure('s22z.g22y(int)')::text", [("s22z.g22y(integer)",)]),
+            ("set search_path = public, s22y", "SET"),
+            (
+                "select 'public.h22y(int)'::regprocedure::text,"
+                " 's22y.h22y(int)'::regprocedure::text",
+                [("h22y(integer)", "s22y.h22y(integer)")],
+            ),
+            ("set search_path = s22z, s22y", "SET"),
+            (
+                "select 'g22y(int)'::regprocedure = 's22z.g22y(int)'::regprocedure",
+                [(True,)],
+            ),
+            ("select 'h22y(int)'::regprocedure::text", [("h22y(integer)",)]),
+            ("select 'public.h22y(int)'::regprocedure::text", [("public.h22y(integer)",)]),
+            ("reset search_path", "RESET"),
+            ("drop schema s22y cascade", "DROP SCHEMA"),
+            ("drop schema s22z cascade", "DROP SCHEMA"),
+            ("drop function public.h22y(int)", "DROP FUNCTION"),
+        ],
+    )
+
+
+@pytest.mark.backlog_fixed("RP-1402")
 def test_schema_create_refusal_is_positioned(rust_pg: Any) -> None:
-    """CREATE TABLE's 42501 for its schema is at the relation's name."""
+    """CREATE TABLE's 42501 for its schema is at the relation's name (it was
+    unpositioned)."""
     check(
         rust_pg,
         [
@@ -727,6 +865,53 @@ def test_schema_create_refusal_is_positioned(rust_pg: Any) -> None:
             ("reset role", "RESET"),
             ("drop schema s22x", "DROP SCHEMA"),
             ("drop role r22x", "DROP ROLE"),
+        ],
+    )
+
+
+@pytest.mark.backlog_fixed("RP-1402")
+def test_schema_create_refusal_positions_only_create_table(rust_pg: Any) -> None:
+    """Every form of CREATE TABLE, qualified or not, is positioned at its
+    relation name; CREATE TABLE AS, SELECT INTO, a view, a sequence and a
+    composite type check their schema with no location (15.20)."""
+    check(
+        rust_pg,
+        [
+            ("create role r22w", "CREATE ROLE"),
+            ("create schema s22w", "CREATE SCHEMA"),
+            ("grant usage on schema s22w to r22w", "GRANT"),
+            ("set role r22w", "SET"),
+            (
+                "create   unlogged table   s22w.t (a int)",
+                ("42501", "permission denied for schema s22w", "27"),
+            ),
+            (
+                "create table if not exists s22w.t (a int)",
+                ("42501", "permission denied for schema s22w", "28"),
+            ),
+            (
+                "create table s22w.t as select 1 a",
+                ("42501", "permission denied for schema s22w", None),
+            ),
+            (
+                "select 1 a into s22w.t",
+                ("42501", "permission denied for schema s22w", None),
+            ),
+            (
+                "create view s22w.v as select 1 a",
+                ("42501", "permission denied for schema s22w", None),
+            ),
+            ("create sequence s22w.q", ("42501", "permission denied for schema s22w", None)),
+            (
+                "create type s22w.c as (a int)",
+                ("42501", "permission denied for schema s22w", None),
+            ),
+            ("set search_path = s22w", "SET"),
+            ("create table t (a int)", ("42501", "permission denied for schema s22w", "14")),
+            ("reset search_path", "RESET"),
+            ("reset role", "RESET"),
+            ("drop schema s22w", "DROP SCHEMA"),
+            ("drop role r22w", "DROP ROLE"),
         ],
     )
 

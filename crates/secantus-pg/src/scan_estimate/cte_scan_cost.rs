@@ -386,6 +386,7 @@ fn cte_hash_side(
         key_index: None,
         key_index_name: None,
         key_ops: 0.0,
+        key_expr: false,
         default_nd,
         group_nd: (nd, default_nd),
         no_stats: true,

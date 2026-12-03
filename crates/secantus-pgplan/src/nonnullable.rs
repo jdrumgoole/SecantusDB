@@ -38,6 +38,36 @@ pub(crate) fn strict_aliases(
     w.walk(clause, true, false).into_iter().collect()
 }
 
+/// Is `operand`, a join key's expression over joined-row keys, NULL
+/// whenever a key it reads is (`find_nonnullable_vars` of the clause it is
+/// an operand of)? A column or a strict operator, cast or call over one
+/// is; a COALESCE, a CASE, a NULLIF or a GREATEST / LEAST is not (RP-1393).
+pub(crate) fn strict_operand(operand: &Node) -> bool {
+    let w = Walker {
+        owner: &|name| Some(name.to_string()),
+        type_of: &|_| None,
+    };
+    let proven = w.walk(operand, false, false);
+    let mut reads = Vec::new();
+    collect_keys(operand, &mut reads);
+    !reads.is_empty() && reads.iter().all(|k| proven.contains(k))
+}
+
+/// The single-part column names under `n`.
+fn collect_keys(n: &Node, out: &mut Vec<String>) {
+    let mut copy = n.clone();
+    let _ = walk_expr(&mut copy, &mut |x| {
+        if let Some(N::ColumnRef(c)) = x.node.as_ref() {
+            if let [f] = c.fields.as_slice() {
+                if let Some(N::String(s)) = f.node.as_ref() {
+                    out.push(s.sval.clone());
+                }
+            }
+        }
+        Ok(())
+    });
+}
+
 struct Walker<'a> {
     owner: &'a dyn Fn(&str) -> Option<String>,
     type_of: &'a dyn Fn(&Node) -> Option<String>,
@@ -478,6 +508,40 @@ fn builtin_strictness() -> impl Iterator<Item = (&'static str, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A join key's operand is strict in its column through operators,
+    /// casts and strict calls, and not through COALESCE, CASE, NULLIF or
+    /// GREATEST (RP-1393).
+    #[test]
+    fn strict_join_key_operands() {
+        let operand = |sql: &str| -> Node {
+            let parsed = pg_query::parse(&format!("select {sql}")).unwrap();
+            let Some(N::SelectStmt(sel)) = parsed.protobuf.stmts[0]
+                .stmt
+                .as_ref()
+                .and_then(|n| n.node.as_ref())
+            else {
+                panic!("{sql}");
+            };
+            match sel.target_list[0].node.as_ref() {
+                Some(N::ResTarget(r)) => r.val.as_deref().unwrap().clone(),
+                _ => panic!("{sql}"),
+            }
+        };
+        for strict in ["a", "a + 1", "a::bigint", "length(b)", "abs(a) * 2"] {
+            assert!(strict_operand(&operand(strict)), "{strict}");
+        }
+        for lax in [
+            "coalesce(a, 0)",
+            "nullif(a, 0)",
+            "greatest(a, 1)",
+            "case when a > 0 then a else 0 end",
+            "coalesce(a, 0) + 1",
+            "1",
+        ] {
+            assert!(!strict_operand(&operand(lax)), "{lax}");
+        }
+    }
 
     /// The aliases the WHERE `cond` proves non-NULL over `e` and `s`, where
     /// `s.b` and `e.b` are text and every column named `ar` a text array.

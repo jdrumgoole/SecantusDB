@@ -375,37 +375,40 @@ pub fn text(kind: &str, oid: i64) -> String {
                 t.borrow()
                     .iter()
                     .find(|(_, o, _)| *o == oid)
-                    .map(|(n, _, args)| {
-                        // `pg_catalog` is searched first: a built-in of the same
-                        // name and arguments hides a public function, which then
-                        // prints qualified (`public.gen_random_uuid()`).
-                        let wanted: Vec<&str> = args.split(',').filter(|a| !a.is_empty()).collect();
-                        let hidden = !n.contains('.')
-                            && builtin_proc_oids(n).iter().any(|b| {
-                                builtin_regprocedures()
-                                    .get(b)
-                                    .is_some_and(|p| p.2.iter().copied().eq(wanted.iter().copied()))
-                            });
-                        // `format_procedure`: each part of the name quoted
-                        // where it needs it (`"Q f567"(integer)`).
-                        let (schema, bare) = crate::schemas::split_key(n);
-                        if n.contains('.') && schema == "public" {
-                            // A name already qualified by its owner (an
-                            // extension's schema) prints as it is kept.
-                            return format!("{n}({args})");
-                        }
-                        let bare = crate::scalar::quote_identifier(&bare);
-                        if hidden {
-                            format!("public.{bare}({args})")
-                        } else if schema != "public" {
-                            format!(
-                                "{}.{bare}({args})",
-                                crate::scalar::quote_identifier(&schema)
-                            )
-                        } else {
-                            format!("{bare}({args})")
-                        }
-                    })
+                    .map(|(n, _, args)| (n.clone(), args.clone()))
+            })
+            .map(|(n, args)| {
+                // `format_procedure`: each part of the name quoted where it
+                // needs it (`"Q f567"(integer)`).
+                let (schema, bare) = crate::schemas::split_key(&n);
+                if n.contains('.') && schema == "public" {
+                    // A name already qualified by its owner (an
+                    // extension's schema) prints as it is kept.
+                    return format!("{n}({args})");
+                }
+                // Bare when `FunctionIsVisible`: the bare name and these
+                // arguments find this function along the path -- its
+                // schema is on the path and no earlier one (`pg_catalog`
+                // first unless placed) holds the signature, so a public
+                // function hidden by a built-in prints qualified
+                // (`public.gen_random_uuid()`), as does one whose schema
+                // is off the path (RP-1401).
+                let wanted: Vec<String> = args
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|a| !a.is_empty())
+                    .map(String::from)
+                    .collect();
+                let visible = first_on_path(&bare, &wanted) == Some(oid);
+                let bare = crate::scalar::quote_identifier(&bare);
+                if visible {
+                    format!("{bare}({args})")
+                } else {
+                    format!(
+                        "{}.{bare}({args})",
+                        crate::scalar::quote_identifier(&schema)
+                    )
+                }
             })
             .or_else(|| builtin_regprocedures().get(&oid).map(|p| p.0.to_string())),
     };
@@ -444,6 +447,55 @@ fn unquote(name: &str) -> String {
         Some(inner) => inner.replace("\"\"", "\""),
         None => t.to_ascii_lowercase(),
     }
+}
+
+/// The function `bare(wanted)` in `schema`, `wanted` as `regprocedure`
+/// prints argument types: a user function (`PROCS`), or in `pg_catalog`
+/// a built-in.
+fn proc_in_schema(schema: &str, bare: &str, wanted: &[String]) -> Option<i64> {
+    let wanted = || wanted.iter().map(String::as_str);
+    let key = crate::schemas::relation_key(schema, bare);
+    PROCS
+        .with(|t| {
+            t.borrow()
+                .iter()
+                .find(|(n, _, a)| {
+                    *n == key
+                        && a.split(',')
+                            .map(str::trim)
+                            .filter(|x| !x.is_empty())
+                            .eq(wanted())
+                })
+                .map(|(_, o, _)| *o)
+        })
+        .or_else(|| {
+            builtin_proc_oids(bare).iter().copied().find(|oid| {
+                builtin_regprocedures().get(oid).is_some_and(|p| {
+                    builtin_proc_schema(p.0) == schema && p.2.iter().copied().eq(wanted())
+                })
+            })
+        })
+}
+
+/// The schema of a built-in function, from its `regprocedure` text:
+/// `pg_catalog`'s print bare, and the few in `information_schema`
+/// (`_pg_truetypid`, ...) qualified, as `format_procedure` prints a
+/// function off the default path.
+fn builtin_proc_schema(text: &str) -> String {
+    let name = text.split_once('(').map_or(text, |(n, _)| n);
+    match crate::split_relation_name(name).as_deref() {
+        Ok([schema, _]) => schema.clone(),
+        _ => "pg_catalog".to_string(),
+    }
+}
+
+/// The function a bare `bare(wanted)` finds: the first schema along the
+/// routine search path holding that signature (`FuncnameGetCandidates`,
+/// where an earlier schema's function hides a later one's).
+fn first_on_path(bare: &str, wanted: &[String]) -> Option<i64> {
+    crate::schemas::routine_search_path()
+        .iter()
+        .find_map(|s| proc_in_schema(s, bare, wanted))
 }
 
 /// The oid a name of `kind` resolves to (a number stands for itself).
@@ -588,34 +640,50 @@ pub fn resolve(kind: &str, input: &str) -> Result<i64> {
                 })
         }
         _ => {
-            // `name(argtypes)`, each type in any spelling (`int`, `integer`).
-            let (name, wanted) = name_and_args(input)?;
-            let bare = name.rsplit('.').next().unwrap_or(&name);
-            let builtin = || {
-                builtin_proc_oids(bare).iter().copied().find(|oid| {
-                    builtin_regprocedures()
-                        .get(oid)
-                        .is_some_and(|p| p.2.iter().copied().eq(wanted.iter().map(String::as_str)))
-                })
+            // `regprocedurein`: `name(argtypes)`, each type in any spelling
+            // (`int`, `integer`), and the function of exactly those
+            // argument types among `FuncnameGetCandidates`' -- a bare name
+            // searched along the path (pg_catalog first unless placed), the
+            // first schema holding the signature winning; a qualified one
+            // only in its schema, which must exist (RP-1401).
+            let (_, wanted) = name_and_args(input)?;
+            let written = input.trim().split_once('(').map_or("", |(n, _)| n);
+            let parts = crate::split_relation_name(written)?;
+            // `DeconstructQualifiedName`: a database part names the
+            // session's own database, and no more than three parts.
+            let joined = parts.join(".");
+            let (schema, bare) = match parts.as_slice() {
+                [bare] => (None, bare.as_str()),
+                [schema, bare] => (Some(schema.as_str()), bare.as_str()),
+                [db, schema, bare] => {
+                    let current = crate::session_database();
+                    if !current.is_empty() && *db != current {
+                        return Err(Error::FeatureNotSupported(format!(
+                            "cross-database references are not implemented: {joined}"
+                        )));
+                    }
+                    (Some(schema.as_str()), bare.as_str())
+                }
+                _ => {
+                    return Err(Error::Sqlstate(
+                        "42601",
+                        format!("improper qualified name (too many dotted names): {joined}"),
+                    ))
+                }
             };
-            PROCS
-                .with(|t| {
-                    t.borrow()
-                        .iter()
-                        .find(|(n, _, a)| {
-                            *n == name
-                                && a.split(',')
-                                    .map(str::trim)
-                                    .filter(|x| !x.is_empty())
-                                    .collect::<Vec<_>>()
-                                    == wanted.iter().map(String::as_str).collect::<Vec<_>>()
-                        })
-                        .map(|(_, o, _)| *o)
-                })
-                .or_else(builtin)
-                .ok_or_else(|| {
-                    Error::UndefinedFunction(format!("function \"{input}\" does not exist"))
-                })
+            let hit = match schema {
+                None => first_on_path(bare, &wanted),
+                Some(s) if !crate::schemas::explicit_schema_exists(s) => {
+                    return Err(Error::Sqlstate(
+                        "3F000",
+                        format!("schema \"{s}\" does not exist"),
+                    ))
+                }
+                Some(s) => proc_in_schema(s, bare, &wanted),
+            };
+            hit.ok_or_else(|| {
+                Error::UndefinedFunction(format!("function \"{input}\" does not exist"))
+            })
         }
     }
 }
