@@ -657,6 +657,39 @@ impl<'a> Printer<'a> {
     // Name resolution and types
     // ------------------------------------------------------------------
 
+    /// The collation a bare reference to a table's string column compares
+    /// under: the column's declared one, else the database's `default`.
+    /// `None` for any other expression (RP-1502).
+    fn column_ref_collation(&self, n: &Node) -> Option<(String, String)> {
+        let Some(N::ColumnRef(c)) = n.node.as_ref() else {
+            return None;
+        };
+        let (scope, rte, col) = self.lookup_entry(&names(&c.fields))?;
+        let r = self.scopes.get(scope)?.get(rte)?;
+        if r.kind != RteKind::Relation || r.relname.is_empty() || r.join.is_some() {
+            return None;
+        }
+        let name = r
+            .real
+            .get(col)
+            .or_else(|| r.columns.get(col).map(|c| &c.0))?;
+        let def = (self.cat.lookup)(&r.relname)?;
+        let column = def.columns.iter().find(|c| c.name == *name)?;
+        if column.extra.get_str("domain_type").is_ok() {
+            return None;
+        }
+        let ty = match base_type(&column.pg_type).as_str() {
+            "text" | "varchar" | "character varying" => "text",
+            "bpchar" | "character" => "bpchar",
+            _ => return None,
+        };
+        let collation = crate::collation::column_collation(column).map_or_else(
+            || "default".to_string(),
+            |c| c.trim_matches('"').to_string(),
+        );
+        Some((ty.to_string(), collation))
+    }
+
     /// A relation's columns: a table, a view (its own output), a CTE.
     fn relation_columns(&mut self, name: &str) -> Option<Vec<(String, String)>> {
         if let Some((_, cols)) = self.ctes.iter().rev().find(|(n, _)| n == name) {
@@ -6455,6 +6488,52 @@ fn column_coercions(text: &str, types: &dyn Fn(&str) -> Option<String>) -> usize
     count
 }
 
+/// An inner join's equality as its equivalence class leaves it
+/// (`canonicalize_ec_expression`): a member whose collation is not the
+/// class's is relabelled to it, a RelabelType an operator's operand
+/// prints (`(a.a)::text = b.t` over a `default` and a `"C"` column,
+/// RP-1502). The class's collation is `select_common_collation`'s: the
+/// default yields to any other implicit collation.
+fn ec_relabelled(p: &mut Printer<'_>, part: &Node, text: String) -> Option<String> {
+    let Some(N::AExpr(a)) = part.node.as_ref() else {
+        return Some(text);
+    };
+    let equality = a.kind == AExprKind::AexprOp as i32
+        && matches!(a.name.as_slice(),
+            [one] if matches!(one.node.as_ref(), Some(N::String(op)) if op.sval == "="));
+    if !equality {
+        return Some(text);
+    }
+    let (Some(l), Some(r)) = (a.lexpr.as_deref(), a.rexpr.as_deref()) else {
+        return Some(text);
+    };
+    let (Some((lt, lc)), Some((rt, rc))) = (p.column_ref_collation(l), p.column_ref_collation(r))
+    else {
+        return Some(text);
+    };
+    let left = match (lc.as_str(), rc.as_str()) {
+        _ if lc == rc || lt != rt => return Some(text),
+        ("default", _) => true,
+        (_, "default") => false,
+        _ => return Some(text),
+    };
+    p.buf.clear();
+    p.expr(if left { l } else { r })?;
+    let operand = std::mem::take(&mut p.buf);
+    let relabelled = format!("({operand})::{lt}");
+    Some(if left {
+        match text.strip_prefix(&format!("({operand} = ")) {
+            Some(rest) => format!("({relabelled} = {rest}"),
+            None => text,
+        }
+    } else {
+        match text.strip_suffix(&format!(" = {operand})")) {
+            Some(rest) => format!("{rest} = {relabelled})"),
+            None => text,
+        }
+    })
+}
+
 /// Each JOIN's ON condition in a SELECT's FROM, post-order (a left-deep
 /// join's inner joins first), printed as EXPLAIN does (qualified).
 pub fn join_conditions(
@@ -6570,7 +6649,7 @@ pub fn join_conditions_split(
                 Some(q) => {
                     p.buf.clear();
                     p.expr(q)?;
-                    let whole = std::mem::take(&mut p.buf);
+                    let mut whole = std::mem::take(&mut p.buf);
                     let (mut left, mut right) = (Vec::new(), Vec::new());
                     refnames(j.larg.as_deref()?, &mut left);
                     refnames(j.rarg.as_deref()?, &mut right);
@@ -6584,6 +6663,14 @@ pub fn join_conditions_split(
                         p.expr(part)?;
                         let text = std::mem::take(&mut p.buf);
                         if hashable(p, part, &left, &right) {
+                            if let Ok(JoinType::JoinInner) = JoinType::try_from(j.jointype) {
+                                let relabelled = ec_relabelled(p, part, text.clone())?;
+                                if relabelled != text {
+                                    whole = whole.replacen(&text, &relabelled, 1);
+                                    hash.push(relabelled);
+                                    continue;
+                                }
+                            }
                             hash.push(text);
                         } else {
                             // A cancel stops the walk; it stays pending
@@ -7089,6 +7176,43 @@ pub fn comma_join_conds(
         [one] => vec![one.clone()],
         many => vec![format!("({})", many.join(" AND "))],
     })
+}
+
+/// A comma join's clauses ([`comma_join_conds`]) as their equivalence
+/// classes leave them: each WHERE equality between two string columns
+/// under two collations relabelled as an ON's is ([`ec_relabelled`],
+/// RP-1502).
+pub fn comma_join_relabelled(
+    s: &pg_query::protobuf::SelectStmt,
+    cat: &Catalog<'_>,
+    conds: &mut [String],
+) -> Option<()> {
+    if conds.is_empty() {
+        return Some(());
+    }
+    let w = s.where_clause.as_deref()?;
+    let mut p = Printer::new(cat, 0);
+    p.legacy_joins = true;
+    p.fold_consts = true;
+    p.push_statement_ctes(s)?;
+    let mut rtes = Vec::new();
+    p.collect_rtes(&s.from_clause, &mut rtes)?;
+    p.scopes.push(rtes);
+    let mut parts = Vec::new();
+    and_clauses(w, &mut parts);
+    for part in &parts {
+        let part: &Node = part;
+        p.buf.clear();
+        p.expr(part)?;
+        let text = std::mem::take(&mut p.buf);
+        let relabelled = ec_relabelled(&mut p, part, text.clone())?;
+        if relabelled != text {
+            for c in conds.iter_mut() {
+                *c = c.replacen(&text, &relabelled, 1);
+            }
+        }
+    }
+    Some(())
 }
 
 /// The operators a qual's casts of a column to text add: a cast from a
@@ -8696,6 +8820,115 @@ mod comma_join_conds_tests {
         let mut quals = vec![q("(e.b = k.b)", None)];
         assert!(comma_join_conds(&s, &mut quals).unwrap().is_empty());
         assert_eq!(quals.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod ec_relabel_tests {
+    use super::*;
+    use secantus_pgcatalog::Column;
+
+    fn stmt(sql: &str) -> pg_query::protobuf::SelectStmt {
+        let p = pg_query::parse(sql).unwrap();
+        let Some(N::SelectStmt(s)) = p.protobuf.stmts[0].stmt.as_ref().unwrap().node.as_ref()
+        else {
+            panic!("{sql}")
+        };
+        (**s).clone()
+    }
+
+    // `a.a` a default-collation text, `b.t` a `"C"` one, `b.u` an ICU one.
+    fn lookup(n: &str) -> Option<TableDef> {
+        let collated = |name: &str, collation: &str| {
+            let mut c = Column::new(name, "text", false);
+            c.extra.insert("collation", collation);
+            c
+        };
+        match n {
+            "a" => Some(TableDef::new(
+                "a",
+                vec![
+                    Column::new("a", "text", true),
+                    Column::new("b", "int4", false),
+                ],
+            )),
+            "b" => Some(TableDef::new(
+                "b",
+                vec![
+                    collated("t", "C"),
+                    Column::new("b", "int4", false),
+                    collated("u", "en-x-icu"),
+                ],
+            )),
+            _ => None,
+        }
+    }
+
+    fn conds(sql: &str) -> Vec<String> {
+        let none = |_: &str| None;
+        let cat = Catalog {
+            lookup: &lookup,
+            view_sql: &none,
+        };
+        join_conditions(&stmt(sql), &cat).unwrap()
+    }
+
+    #[test]
+    fn an_inner_join_relabels_its_default_collation_member() {
+        // RP-1502, PostgreSQL 15.20: `canonicalize_ec_expression` relabels
+        // the member whose collation is not the class's, whichever side.
+        assert_eq!(
+            conds("select 1 from a join b on a.a = b.t"),
+            ["((a.a)::text = b.t)"]
+        );
+        assert_eq!(
+            conds("select 1 from b join a on b.t = a.a"),
+            ["(b.t = (a.a)::text)"]
+        );
+        assert_eq!(
+            conds("select 1 from a join b on a.a = b.t and a.b = b.b"),
+            ["(((a.a)::text = b.t) AND (a.b = b.b))"]
+        );
+    }
+
+    #[test]
+    fn what_no_class_holds_is_printed_as_written() {
+        // An outer join's clause makes no class (15.20: `Hash Right Join`,
+        // `(b.t = a.a)`), nor does an inequality; two collations neither
+        // of them the default conflict, and one collation needs no relabel.
+        assert_eq!(
+            conds("select 1 from a left join b on a.a = b.t"),
+            ["(a.a = b.t)"]
+        );
+        assert_eq!(
+            conds("select 1 from a full join b on a.a = b.t"),
+            ["(a.a = b.t)"]
+        );
+        assert_eq!(
+            conds("select 1 from a join b on a.a < b.t"),
+            ["(a.a < b.t)"]
+        );
+        assert_eq!(
+            conds("select 1 from b join b c on b.t = c.u"),
+            ["(b.t = c.u)"]
+        );
+        assert_eq!(
+            conds("select 1 from b join b c on b.t = c.t"),
+            ["(b.t = c.t)"]
+        );
+    }
+
+    #[test]
+    fn a_comma_joins_equality_is_relabelled_too() {
+        let none = |_: &str| None;
+        let cat = Catalog {
+            lookup: &lookup,
+            view_sql: &none,
+        };
+        let s = stmt("select 1 from a, b where a.a = b.t and b.b = 5");
+        let mut conds = vec!["(a.a = b.t)".to_string()];
+        comma_join_relabelled(&s, &cat, &mut conds);
+        assert_eq!(conds, ["((a.a)::text = b.t)"]);
     }
 }
 

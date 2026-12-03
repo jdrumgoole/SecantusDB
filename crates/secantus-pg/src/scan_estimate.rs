@@ -12786,6 +12786,7 @@ fn hash_semi_join_of(
     use secantus_pgplan::joincost::{self, JoinSide, KeyStats};
     const CPU_OPERATOR_COST: f64 = 0.0025;
     const CPU_TUPLE_COST: f64 = 0.01;
+    let (a, b) = under_clause_collation(a, b)?;
     if !hash_key_types_match(&a, &b) || a.index.is_some() || a.key_indexed || b.key_indexed {
         return None;
     }
@@ -12921,6 +12922,7 @@ fn hash_full_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option
     use secantus_pgplan::joincost::{
         self, base_pathlist, InPath, JoinMethod, JoinRel, JoinSide, KeyStats, RelPaths,
     };
+    let (a, b) = under_clause_collation(a, b)?;
     if !hash_key_types_match(&a, &b) || (a.key_ops == 0.0 && b.key_ops == 0.0) {
         return None;
     }
@@ -13084,6 +13086,7 @@ fn hash_full_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option
 /// finds no match.
 fn hash_anti_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option<JoinEstimate> {
     use secantus_pgplan::joincost::{self, InPath, JoinSide, KeyStats};
+    let (a, b) = under_clause_collation(a, b)?;
     if !hash_key_types_match(&a, &b) || a.index.is_some() {
         return None;
     }
@@ -13321,18 +13324,54 @@ fn nest_loop_kept(nest: (f64, f64), kept: &[(f64, f64)]) -> bool {
 /// kept and keyed as the `float8` it widens to.
 ///
 /// An index serves a clause only under the clause's own collation
-/// (`IndexCollMatchesExprColl`), so a side's index on its key may not be
-/// read for a join of two collations; which side's may is not modelled
-/// (RP-1070).
+/// (`IndexCollMatchesExprColl`, RP-1070): a side still holding an index
+/// on its key under another ([`under_clause_collation`] drops it) is not
+/// priced, nor a clause whose collation is indeterminate.
 fn hash_key_types_match(a: &HashSide, b: &HashSide) -> bool {
-    let mixed = matches!((&a.collation, &b.collation), (Some(x), Some(y)) if x != y);
-    if mixed && (a.key_indexed || b.key_indexed) {
+    let Ok(clause) = clause_collation(a, b) else {
+        return false;
+    };
+    let foreign = |s: &HashSide| s.collation.is_some() && s.collation.as_deref() != clause;
+    if (a.key_indexed && foreign(a)) || (b.key_indexed && foreign(b)) {
         return false;
     }
     let integer = |t: &str| matches!(t, "int2" | "int4" | "int8");
     let float = |t: &str| matches!(t, "float4" | "float8");
     let pair = |family: &dyn Fn(&str) -> bool| family(&a.pg_type) && family(&b.pg_type);
     a.pg_type == b.pg_type || pair(&integer) || pair(&float)
+}
+
+/// The collation a join clause over these two keys compares under, as
+/// `select_common_collation` derives it from two implicit collations
+/// (`merge_collation_state`): the one they share, or else the one that is
+/// not the database default, which yields to any other (RP-1502). `Err`
+/// where two others conflict: the clause's collation is indeterminate.
+/// `Ok(None)` for keys of a type with none.
+fn clause_collation<'s>(a: &'s HashSide, b: &'s HashSide) -> Result<Option<&'s str>, ()> {
+    match (a.collation.as_deref(), b.collation.as_deref()) {
+        (Some(x), Some(y)) if x == y || y == "default" => Ok(Some(x)),
+        (Some("default"), Some(y)) => Ok(Some(y)),
+        (Some(_), Some(_)) => Err(()),
+        (x, y) => Ok(x.or(y)),
+    }
+}
+
+/// The two sides of a join clause as the clause compares (RP-1502): an
+/// index serves a clause only under the clause's own collation
+/// (`IndexCollMatchesExprColl`), so a side whose key is of another keeps
+/// no index on its key -- no parameterized path probes it and no merge
+/// reads it presorted -- while the other side's index is weighed as
+/// over any join. `None` where the clause's collation is indeterminate.
+fn under_clause_collation(mut a: HashSide, mut b: HashSide) -> Option<(HashSide, HashSide)> {
+    let clause = clause_collation(&a, &b).ok()?.map(str::to_string);
+    for s in [&mut a, &mut b] {
+        if s.collation.is_some() && s.collation != clause {
+            s.key_indexed = false;
+            s.key_index = None;
+            s.key_index_name = None;
+        }
+    }
+    Some((a, b))
 }
 
 /// `cost_hashjoin` over two priced sides, the hashed one PostgreSQL's
@@ -13375,6 +13414,7 @@ fn hash_join_of_with(
     paths: Option<&mut KeyedPaths>,
 ) -> Option<JoinEstimate> {
     use secantus_pgplan::joincost::{self, JoinSide, KeyStats};
+    let (a, b) = under_clause_collation(a, b)?;
     // Beside a redundant clause, a LEFT join's `IS NULL` tests of its
     // nullable side scale its rows; an ON's own filter is not modelled.
     if (filter.ops != 0.0 && redundant)
@@ -13931,6 +13971,7 @@ fn fixed_outer_join_of(
 ) -> Option<JoinEstimate> {
     use secantus_pgplan::joincost::{self, InPath, JoinSide, KeyStats};
     filter.costly?;
+    let (a, b) = under_clause_collation(a, b)?;
     if !hash_key_types_match(&a, &b)
         || more.iter().any(|(x, y)| !hash_key_types_match(x, y))
         || (b.key_indexed && b.scan.2 > 1.0)
