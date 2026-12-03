@@ -679,9 +679,10 @@ def test_comment_on_a_schema_type_is_read_back(rust_pg: Any) -> None:
     )
 
 
-@pytest.mark.backlog("RP-1400")
+@pytest.mark.backlog_fixed("RP-1400")
 def test_shell_regtype_on_the_path(rust_pg: Any) -> None:
-    """`regtype` of a shell type on a non-public path says it is only a shell."""
+    """`regtype` of a shell type on a non-public path said it did not exist;
+    it is only a shell."""
     check(
         rust_pg,
         [
@@ -693,6 +694,65 @@ def test_shell_regtype_on_the_path(rust_pg: Any) -> None:
             ("drop schema s22x cascade", "DROP SCHEMA"),
         ],
     )
+
+
+@pytest.mark.backlog_fixed("RP-1944")
+def test_shell_regtype_as_parse_type_string_finds_it(rust_pg: Any) -> None:
+    """`regtype` of a shell named the type as stored and found it off the
+    path and as an array. `parseTypeString` names it as written
+    (`public.sh`), does not find a `public` shell with `public` off the
+    path, and finds no array of a shell: each was `type "sh" is only a
+    shell`."""
+    check(
+        rust_pg,
+        [
+            ("create schema s22y", "CREATE SCHEMA"),
+            ("create type public.sh22y", "CREATE TYPE"),
+            ('create type s22y."Qs22y"', "CREATE TYPE"),
+            ("select 'sh22y[]'::regtype::text", ("42704", 'type "sh22y[]" does not exist', "8")),
+            (
+                "select 'public.sh22y[]'::regtype::text",
+                ("42704", 'type "public.sh22y[]" does not exist', "8"),
+            ),
+            ("set search_path = s22y", "SET"),
+            ("select 'sh22y'::regtype::text", ("42704", 'type "sh22y" does not exist', "8")),
+            (
+                "select 'public.sh22y'::regtype::text",
+                ("42704", 'type "public.sh22y" is only a shell', "8"),
+            ),
+            ("""select '"Qs22y"'::regtype::text""", ("42704", 'type "Qs22y" is only a shell', "8")),
+            (
+                """select '"Qs22y"[]'::regtype::text""",
+                ("42704", 'type "Qs22y[]" does not exist', "8"),
+            ),
+            ("set search_path = s22y, public", "SET"),
+            ("select 'sh22y'::regtype::text", ("42704", 'type "sh22y" is only a shell', "8")),
+            ("reset search_path", "RESET"),
+            ("drop schema s22y cascade", "DROP SCHEMA"),
+            ("drop type sh22y", "DROP TYPE"),
+        ],
+    )
+
+
+@pytest.mark.backlog("RP-1945")
+def test_drop_cascade_detail_quotes_names(rust_pg: Any) -> None:
+    """DROP SCHEMA ... CASCADE names its dependents unquoted here
+    (`type s22z.Qy`, `table s22z.T`). PostgreSQL's `getObjectDescription`
+    quotes each part as an identifier needs (`quote_qualified_identifier`):
+    `type s22z."Qy"`, `table s22z."T"`."""
+    notices: list[str] = []
+    with psycopg.connect(_dsn(rust_pg) + " dbname=postgres", autocommit=True) as c:
+        c.add_notice_handler(
+            lambda d: notices.append(f"{d.message_primary}\n{d.message_detail or ''}")
+        )
+        c.execute("create schema s22z")
+        c.execute('create type s22z."Qy"')
+        c.execute('create table s22z."T" (a int)')
+        c.execute("drop schema s22z cascade")
+    assert notices == [
+        'drop cascades to 2 other objects\ndrop cascades to type s22z."Qy"\n'
+        'drop cascades to table s22z."T"'
+    ]
 
 
 @pytest.mark.backlog("RP-1401")

@@ -6599,12 +6599,16 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       `type_oid_by_name`.
       Verify: tests/backlog/test_rp_found_rp1396.py::test_public_type_off_the_path_prints_qualified
       Backlog-ID: RP-1929
-- [ ] **A shell type on a non-public path is missing to `regtype`.** With
-      `sh` a shell of `s` and `s` on the path, `'sh'::regtype` is 42704
-      `type "sh" does not exist`; PostgreSQL 15.20 says `type "sh" is
-      only a shell`.
-      Verify: tests/backlog/test_rp_found_rp1222.py::test_shell_regtype_on_the_path
-      Backlog-ID: RP-1400
+- [ ] **DROP ... CASCADE's notice names its dependents unquoted.** `drop
+      schema s cascade` over `s."Qy"` and `s."T"` notices `drop cascades to
+      type s.Qy` / `table s.T`; PostgreSQL 15.20 quotes each part as an
+      identifier needs (`getObjectDescription`,
+      `quote_qualified_identifier`): `type s."Qy"`, `table s."T"`. The
+      dependents' descriptions are built in `secantus-pg` (DROP SCHEMA's
+      walk), each kind by its own `format!`, so every object kind's
+      description needs the quoting, not only these two.
+      Verify: tests/backlog/test_rp_found_rp1222.py::test_drop_cascade_detail_quotes_names
+      Backlog-ID: RP-1945
 - [ ] **`regprocedure` does not find a function of a non-public schema on
       the path.** With `f(int)` in `s` (`pg_catalog` too) and `s` on the
       path, `'f(int)'::regprocedure` is 42883; PostgreSQL 15.20 answers
