@@ -52539,34 +52539,32 @@ impl PgHandler {
                                     }
                                 }
                                 if let Some((e, path)) = presorted {
-                                    // The index scan in place of the Sort.
-                                    // Its WHERE split into an `Index Cond`
-                                    // and a `Filter` is not drawn here: such
-                                    // a plan stays unpriced.
-                                    if sel.filter.is_empty() {
-                                        let mut scan = if sort_limited {
-                                            tree.children[0].children.remove(0)
-                                        } else {
-                                            tree.children.remove(0)
-                                        };
-                                        explain::scan_path_node(&mut scan, Some(path), &sel.table);
-                                        if !kept[0].ascending {
-                                            scan.name = scan.name.replacen(
-                                                " Scan using ",
-                                                " Scan Backward using ",
-                                                1,
-                                            );
-                                        }
-                                        scan.estimate = Some(e);
-                                        presorted_drawn = true;
-                                        if sort_limited {
-                                            tree.estimate = Some(scan_estimate::limit_estimate(
-                                                e, sel.offset, count,
-                                            ));
-                                            tree.children[0] = scan;
-                                        } else {
-                                            tree = scan;
-                                        }
+                                    // The index scan in place of the Sort, its WHERE
+                                    // split into an `Index Cond` and a `Filter` by
+                                    // `attach_scan_quals` below, as
+                                    // `fix_indexqual_references` splits it (RP-1066).
+                                    let mut scan = if sort_limited {
+                                        tree.children[0].children.remove(0)
+                                    } else {
+                                        tree.children.remove(0)
+                                    };
+                                    explain::scan_path_node(&mut scan, Some(path), &sel.table);
+                                    if !kept[0].ascending {
+                                        scan.name = scan.name.replacen(
+                                            " Scan using ",
+                                            " Scan Backward using ",
+                                            1,
+                                        );
+                                    }
+                                    scan.estimate = Some(e);
+                                    presorted_drawn = true;
+                                    if sort_limited {
+                                        tree.estimate = Some(scan_estimate::limit_estimate(
+                                            e, sel.offset, count,
+                                        ));
+                                        tree.children[0] = scan;
+                                    } else {
+                                        tree = scan;
                                     }
                                 } else if kept.is_empty() {
                                     // Every key fixed: the cheapest path,

@@ -13396,6 +13396,97 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  Index Cond: (a < 50)",
         ],
     ),
+    # PostgreSQL 15.20 (RP-1066): the WHERE's other quals are the index
+    # scan's Filter.
+    "an order by an index gives under a where keeps the rest as a filter": (
+        "RP-1066",
+        _ANALYSED,
+        "explain select * from k where a < 50 and b = 'v1' order by a",
+        [
+            "Index Scan using k_pkey on k  (cost=0.28..9.26 rows=5 width=7)",
+            "  Index Cond: (a < 50)",
+            "  Filter: (b = 'v1'::text)",
+        ],
+    ),
+    # PostgreSQL 15.20 (RP-1066): read backwards for a descending key.
+    "a descending order by an index gives under a where reads it backwards": (
+        "RP-1066",
+        _ANALYSED,
+        "explain select * from k where a < 50 order by a desc",
+        [
+            "Index Scan Backward using k_pkey on k  (cost=0.28..9.13 rows=49 width=7)",
+            "  Index Cond: (a < 50)",
+        ],
+    ),
+    # PostgreSQL 15.20 (RP-1066): under a Limit, and index-only where the
+    # index holds every column read.
+    "an order by an index gives under a where and a limit": (
+        "RP-1066",
+        _ANALYSED,
+        "explain select * from k where a < 50 order by a limit 5",
+        [
+            "Limit  (cost=0.28..1.18 rows=5 width=7)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..9.13 rows=49 width=7)",
+            "        Index Cond: (a < 50)",
+        ],
+    ),
+    "an order by an index gives under a where is index only": (
+        "RP-1066",
+        _ANALYSED,
+        "explain select a from k where a < 50 order by a",
+        [
+            "Index Only Scan using k_pkey on k  (cost=0.28..9.13 rows=49 width=4)",
+            "  Index Cond: (a < 50)",
+        ],
+    ),
+    # PostgreSQL 15.20 (RP-1066): every column of a two-column index's
+    # quals is its Index Cond.
+    "an order by a two column index gives under a where on both": (
+        "RP-1066",
+        _ANALYSED
+        + [
+            "create table m (a int, b int, c text)",
+            "insert into m select g, g % 100, 'v' || (g % 10) from generate_series(1, 1000) g",
+            "create index m_ab on m (a, b)",
+            "create index m_b on m (b)",
+            "analyze m",
+        ],
+        "explain select * from m where a < 50 and b = 3 order by a",
+        [
+            "Index Scan using m_ab on m  (cost=0.28..8.78 rows=1 width=11)",
+            "  Index Cond: ((a < 50) AND (b = 3))",
+        ],
+    ),
+    # PostgreSQL 15.20 (RP-1066): EXPLAIN ANALYZE counts the scan's rows
+    # and those its Filter removed.
+    "analyze of an order by an index gives under a where": (
+        "RP-1066",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off)"
+        " select * from k where a < 50 and b = 'v1' order by a",
+        [
+            "Index Scan using k_pkey on k (actual rows=5 loops=1)",
+            "  Index Cond: (a < 50)",
+            "  Filter: (b = 'v1'::text)",
+            "  Rows Removed by Filter: 44",
+        ],
+    ),
+    # A private PostgreSQL 15.20 cluster (found while working RP-1066): an
+    # index scan under a Limit counts the rows it read before the Limit
+    # stopped it.
+    "analyze of a filtered index scan under a limit": (
+        "RP-1844",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off)"
+        " select * from k where a < 50 and b = 'v1' order by a limit 2",
+        [
+            "Limit (actual rows=2 loops=1)",
+            "  ->  Index Scan using k_pkey on k (actual rows=2 loops=1)",
+            "        Index Cond: (a < 50)",
+            "        Filter: (b = 'v1'::text)",
+            "        Rows Removed by Filter: 9",
+        ],
+    ),
     # PostgreSQL 15.20: `cost_sort` adds `disable_cost` (RP-1315).
     "a sort under enable sort off carries the disable cost": (
         "RP-1315",
@@ -23990,6 +24081,8 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1066",
+        "RP-1544",
         "RP-1543",
         "RP-1310",
         "RP-1790",
