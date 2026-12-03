@@ -1501,6 +1501,13 @@ one beside it.
       passed. Ruled out: a stale `try_index_relations` memo across the
       CREATE INDEX's commit, since `planner_generation()` is `None` while
       an index-catalog write is uncommitted, so nothing is memoised then.
+      An instrumented build (run 47195740339 on the never-merged
+      `rp-1652-diag`, 2026-12-03) logged every `am_shapes` derivation that
+      found a GIN index stored but no GIN shape, while
+      `test_rp_btree_gin_types.py` and `test_rp_1514.py` ran 12 times on
+      each of two runners beside two CPU spinners (`-n 4`): no 40001 in 24
+      passes, and every one of the 48 logged derivations was RP-287's
+      unmodelled enum index (`rp287_e`), not this.
       Verify: none -- two failures on Linux runners, not reproduced; RP-287's and RP-1514's regression tests stay in CI
       Backlog-ID: RP-1652
 
@@ -5820,15 +5827,41 @@ a bare expression. The gap tests are in
 
 ## Found while working RP-1242 (2026-11-30)
 
-- [ ] **A row comparison in a scan's WHERE is unpriced.** `explain select *
-      from e where (a, b) = (3, 'x')`, or `(a, b) in ((3, 'x'))`, is in
-      PostgreSQL 15.20 `Seq Scan on e (cost=0.00..20.00 rows=1 width=7)`,
-      `Filter: ((a = 3) AND (b = 'x'::text))`: `make_row_comparison_op`
-      makes an AND of the columns' comparisons. Here the Filter is right
-      and every cost zero. `in_single.rs` leaves a row alone, so both forms
-      want the one rewrite.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a row comparison], tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a row in list of one]
-      Backlog-ID: RP-1415
+- [ ] **An ordering of rows in a scan's WHERE is unpriced.** `explain
+      select * from e where (a, b) < (3, 'x')` is in PostgreSQL 15.20 `Seq
+      Scan on e (cost=0.00..20.00 rows=2 width=7)`, `Filter: (ROW(a, b) <
+      ROW(3, 'x'::text))`: `make_row_comparison_op` keeps any operator but
+      `=` / `<>` over rows of two or more columns as a `RowCompareExpr`,
+      which `clause_selectivity` prices by its first columns' operator
+      (`rowcomparesel`). Here the Filter is right and every cost zero. (A
+      row `=` / `<>` and a row's IN list are the columns' comparisons since
+      RP-1415.)
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by an ordering of rows]
+      Backlog-ID: RP-1959
+
+- [ ] **IS DISTINCT FROM in a scan's WHERE is unpriced, and over rows is
+      drawn as `(...)`.** `explain select * from e where (a is distinct
+      from 3) or (b is distinct from 'x')` is in PostgreSQL 15.20 `Seq
+      Scan on e (cost=0.00..20.00 rows=1000 width=7)`; here every cost is
+      zero (`NOT (a IS DISTINCT FROM 3)` alike). `(a, b) is not distinct
+      from (3, 'x')` is there `Filter: ((NOT (a IS DISTINCT FROM 3)) AND
+      (NOT (b IS DISTINCT FROM 'x'::text)))` (`make_row_distinct_op`, an OR
+      of the columns' DistinctExprs, under a NOT that `negate_clause`
+      pushes down), `rows=1`; here `Filter: (...)` and every cost zero, and
+      `(a, b) is distinct from (3, 'x')` alike. The rows' answers are
+      right (1 and 999 rows over `(3, 'v3')`).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by is distinct from], tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by rows not distinct]
+      Backlog-ID: RP-1960
+
+- [ ] **A row compared within a compared row is drawn as its columns.**
+      `explain select * from e where ((a, b), a) = ((3, 'x'), 3)` is in
+      PostgreSQL 15.20 `Filter: ((ROW(a, b) = '(3,x)'::record) AND (a =
+      3))`, `cost=0.00..20.00 rows=1 width=7`: `make_row_comparison_op`
+      compares the inner rows with `record_eq`, once, and does not recurse
+      (`in_single.rs` keeps it so since RP-1415). Here `Filter: (((a = 3)
+      AND (b = 'x'::text)) AND (a = 3))` and every cost zero.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a row compared within a row]
+      Backlog-ID: RP-1961
 
 - [ ] **A scan filtered by a numeric, timestamp or float8 comparison that
       lowers to several arms is unpriced, and so is a join over it.** Over
@@ -6758,19 +6791,6 @@ Measured on PostgreSQL 15.20. The gap tests are in
 Measured on PostgreSQL 15.20 (a private cluster, as each needs DDL). The
 gap tests are in `tests/backlog/test_rp_found_rp1229.py`.
 
-- [ ] **A partition key column whose name starts with `(` is read as an
-      expression.** `create table k ("(x" int) partition by list ("(x")`
-      is a table on PostgreSQL, and `pg_get_partkeydef` prints `LIST
-      ("(x")`; here it is 42601. `partition_by.columns` in the catalog
-      keeps a column's bare name or an expression's parenthesised SQL, and
-      nine places in `partitions.rs` and `partition.rs` tell them apart
-      with `starts_with('(')`. PostgreSQL keeps the two apart (`partattrs`
-      is 0 for an expression, whose tree is in `partexprs`), so the catalog
-      should too. That changes what is stored, so a table partitioned
-      before must still be read.
-      Verify: tests/backlog/test_rp_found_rp1229.py::test_a_key_column_may_start_with_a_parenthesis
-      Backlog-ID: RP-1449
-
 - [ ] **`DROP SCHEMA ... CASCADE` lists a partition as an object of its
       own.** For a partitioned table `k` with a partition `k2`, PostgreSQL
       sends one notice, `drop cascades to table s.k`: the partition goes
@@ -6779,6 +6799,44 @@ gap tests are in `tests/backlog/test_rp_found_rp1229.py`.
       skipping`, as the parent's drop has already taken the partition.
       Verify: tests/backlog/test_rp_found_rp1229.py::test_drop_schema_cascade_drops_a_partition_with_its_parent
       Backlog-ID: RP-1451
+
+## Found while working RP-1449 (2026-12-03)
+
+Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
+`tests/backlog/test_rp_found_rp1449.py`.
+
+- [ ] **ALTER TABLE on a partition is refused as an ALTER VIEW.** `alter
+      table p1449a drop column y` (and `alter column y type bigint`) on a
+      partition of `p1449` is 0A000 `ALTER VIEW ... this action is not
+      supported yet` here; PostgreSQL 15.20 says 42P16 `cannot drop
+      inherited column "y"` (`cannot alter inherited column "y"`).
+      `refuse_partition_shape_change` in `partition.rs` has those messages,
+      but the statement never reaches it: the planner sees the partition as
+      the view over its parent it is installed as.
+      Verify: tests/backlog/test_rp_found_rp1449.py::test_a_partitions_inherited_column_is_refused_by_name
+      Backlog-ID: RP-1963
+
+- [ ] **ALTER COLUMN TYPE to a type that does not exist is 42804.** `alter
+      table t alter column x type nosuchtype` is 42804 `column "x" cannot
+      be cast automatically to type nosuchtype` here; PostgreSQL 15.20
+      looks the type up in `ATPrepAlterColumnType` and says 42704 `type
+      "nosuchtype" does not exist`. The lookup comes after the inherited
+      and partition-key checks there, so over a partition key column the
+      42P16 wins (`refuse_partition_key_change` runs in the executor, after
+      the planner's 42804 today). The shell-type case is RP-1380's find
+      beside it.
+      Verify: tests/backlog/test_rp_found_rp1449.py::test_alter_column_type_to_an_unknown_type_is_42704
+      Backlog-ID: RP-1964
+
+- [ ] **`pg_partitioned_table.partexprs` is always NULL.** For `partition
+      by range (x, (x + y))`, PostgreSQL's `partexprs` is the expression's
+      `nodeToString` tree, and `pg_get_expr(partexprs, partrelid)` prints
+      `(x + y)`; here the column is NULL. The catalog keeps each key
+      expression's SQL in `partition_by.columns` (flagged by
+      `partition_by.expression`), so the text is there; the tree, and
+      `pg_get_expr` over it, are what is missing.
+      Verify: tests/backlog/test_rp_found_rp1449.py::test_partexprs_holds_a_key_expression
+      Backlog-ID: RP-1965
 
 ## Found while working RP-1295 (2026-11-30)
 

@@ -45,14 +45,14 @@ pub(crate) fn partkey_text(def: &TableDef) -> Option<String> {
         "hash" => "HASH",
         _ => return None,
     };
-    let keys: Vec<String> = key_names(def)
+    let keys: Vec<String> = partitions::table_key_entries(def)
         .into_iter()
         .enumerate()
-        .map(|(i, k)| {
+        .map(|(i, (k, expression))| {
             // Then the key's COLLATE and operator class, where they are not
             // its own (RP-1091).
             let decoration = secantus_pgplan::partitions::key_decoration(def, i, &k);
-            let shown = if k.starts_with('(') {
+            let shown = if expression {
                 secantus_pgplan::ruleutils::partkey_expr_def(&k, def).unwrap_or(k)
             } else {
                 secantus_pgplan::scalar::quote_identifier(&k)
@@ -76,19 +76,6 @@ fn strategy(def: &TableDef) -> &str {
         .unwrap_or_default()
 }
 
-fn key_names(def: &TableDef) -> Vec<String> {
-    def.extra
-        .get_document("partition_by")
-        .ok()
-        .and_then(|p| p.get_array("columns").ok())
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 /// The key in DECLARED order -- a range bound compares its values
 /// position by position, so table-column order would pair the wrong ones --
 /// each a column or a parenthesised expression, with its type.
@@ -100,32 +87,38 @@ fn key_of(parent: &TableDef) -> Key<'_> {
             .unwrap_or_default()
     };
     let (names, types) = (strs("columns"), strs("key_types"));
+    let expressions = partitions::key_expressions(by);
     Key {
         columns: names
             .iter()
             .enumerate()
             .filter_map(|(i, n)| {
-                let ty = types
-                    .get(i)
-                    .copied()
-                    .or_else(|| parent.column(n).map(|c| c.pg_type.as_str()))?;
+                let expression = expressions.get(i).copied().unwrap_or(false);
+                let ty = types.get(i).copied().or_else(|| {
+                    parent
+                        .column(n)
+                        .filter(|_| !expression)
+                        .map(|c| c.pg_type.as_str())
+                })?;
                 Some(KeyColumn {
                     name: n,
+                    expression,
                     ty,
-                    collation: partitions::key_comparison(parent, i, n, ty),
-                    typmod: partitions::key_typmod(parent, n),
+                    collation: partitions::key_comparison(parent, i, n, expression, ty),
+                    typmod: partitions::key_typmod(parent, n, expression),
                 })
             })
             .collect(),
     }
 }
 
-/// The key in DECLARED order, with its types.
-fn ordered_key(parent: &TableDef) -> Vec<(String, String)> {
+/// The key in DECLARED order, with its types and which keys are
+/// expressions.
+fn ordered_key(parent: &TableDef) -> Vec<(String, String, bool)> {
     key_of(parent)
         .columns
         .into_iter()
-        .map(|c| (c.name.to_string(), c.ty.to_string()))
+        .map(|c| (c.name.to_string(), c.ty.to_string(), c.expression))
         .collect()
 }
 
@@ -911,9 +904,9 @@ impl PgHandler {
                     // `pg_get_partkeydef_columns` prints it, and its value,
                     // an expression's computed over the row.
                     let (mut names, mut values) = (Vec::new(), Vec::new());
-                    for (n, _) in ordered_key(&level) {
+                    for (n, _, expression) in ordered_key(&level) {
                         // Each value by its type's output function (RP-1438).
-                        values.push(if n.starts_with('(') {
+                        values.push(if expression {
                             let expr = secantus_pgplan::plan_check_expression(&n, def)
                                 .map_err(|e| Self::err(&e))?;
                             let v = secantus_pgplan::apply_row_expr(&expr, row)
@@ -926,7 +919,7 @@ impl PgHandler {
                                 column.and_then(|c| row.get(c.field())),
                             )
                         });
-                        names.push(if n.starts_with('(') {
+                        names.push(if expression {
                             // Pretty-printed: no parentheses of its own.
                             secantus_pgplan::ruleutils::expr_def(&n, &level).unwrap_or(n)
                         } else {
@@ -1395,6 +1388,26 @@ impl PgHandler {
         self.insert_shaped(name, rows)
     }
 
+    /// `has_partition_attrs`: a column of the partitioned table `def`'s key,
+    /// named or inside a key expression, can be neither dropped nor
+    /// retyped (`verb`: "drop" or "alter").
+    pub(crate) fn refuse_partition_key_change(
+        def: &TableDef,
+        column: &str,
+        verb: &str,
+    ) -> PgWireResult<()> {
+        if !partitions::key_uses_column(def, column) {
+            return Ok(());
+        }
+        Err(user_err(
+            "42P16",
+            format!(
+                "cannot {verb} column \"{column}\" because it is part of the partition key of relation \"{}\"",
+                secantus_pgplan::schemas::split_key(&def.name).1
+            ),
+        ))
+    }
+
     /// A partition's columns are its parent's: the structural ALTERs are
     /// refused on it, as PostgreSQL does.
     pub(crate) fn refuse_partition_shape_change(
@@ -1425,14 +1438,16 @@ impl PgHandler {
         let Ok(by) = def.extra.get_document_mut("partition_by") else {
             return Ok(());
         };
+        let expressions = partitions::key_expressions(Some(by));
         let Ok(columns) = by.get_array_mut("columns") else {
             return Ok(());
         };
-        for c in columns.iter_mut() {
+        for (i, c) in columns.iter_mut().enumerate() {
             let Some(text) = c.as_str() else { continue };
-            let renamed = if text == old {
+            let expression = expressions.get(i).copied().unwrap_or(false);
+            let renamed = if !expression && text == old {
                 new.to_string()
-            } else if text.starts_with('(') {
+            } else if expression {
                 let inner = secantus_pgplan::rename_column_in_expression(text, &before, old, new)
                     .map_err(|e| user_err("XX000", e.to_string()))?;
                 if inner == text {
@@ -1509,12 +1524,12 @@ impl PgHandler {
             _ => return None,
         };
         // An expression key is attribute 0, as in `pg_partitioned_table`.
-        let attrs = key_names(def)
+        let attrs = partitions::table_key_entries(def)
             .iter()
-            .map(|n| {
+            .map(|(n, expression)| {
                 def.columns
                     .iter()
-                    .position(|c| c.name == *n)
+                    .position(|c| !expression && c.name == *n)
                     .map_or(0, |i| (i + 1) as i16)
             })
             .collect();
