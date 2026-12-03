@@ -1,0 +1,92 @@
+# DIAGNOSTIC ONLY -- never merged. RP-1100: RP-1073's 3,200-table check
+# keeps failing on CI's runner (#3466, #3492) but not on the Linux box.
+# Profile the first collation query after DDL on this runner, empty against
+# 3,200 tables, and print the symbols that gain; then run the check itself
+# five times with its ratios printed.
+name: rp1100-diag
+
+on:
+  push:
+    branches: [rp-1100-diag3]
+
+permissions:
+  contents: read
+
+jobs:
+  loop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [profile]
+    env:
+      UV_PYTHON: "3.10"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Checkout the WiredTiger submodule
+        shell: bash
+        run: >-
+          git submodule update --init --depth 1 vendor/wiredtiger ||
+          git submodule update --init vendor/wiredtiger
+      - name: Install toolchain
+        uses: ./.github/actions/apt-install
+        with:
+          packages: swig liblz4-dev
+      - name: Point bindgen at the image's libclang
+        uses: ./.github/actions/image-libclang
+      - name: Install uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78  # v7.6.0
+        with:
+          enable-cache: true
+      - name: Set up Python 3.10
+        uses: ./.github/actions/uv-python
+        with:
+          version: "3.10"
+      - name: Pin the build interpreter so the cache can actually be reused
+        id: pybuild
+        shell: bash
+        run: |
+          p=$(uv python find 3.10 2>/dev/null || uv python find)
+          echo "SKBUILD_CMAKE_DEFINE=Python3_EXECUTABLE=$p" >> "$GITHUB_ENV"
+          echo "path=$p" >> "$GITHUB_OUTPUT"
+      - name: Compute WiredTiger build-cache key
+        id: wtkey
+        shell: bash
+        run: |
+          echo "wt=$(git rev-parse HEAD:vendor/wiredtiger)" >> "$GITHUB_OUTPUT"
+          echo "py=$(printf %s '${{ steps.pybuild.outputs.path }}' | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+          echo "cfg=$(cat CMakeLists.txt cmake/*.py cmake/*.cmake pyproject.toml | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo "img=${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+      - name: Restore the WiredTiger build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: build
+          key: wtbuild-${{ runner.os }}-${{ steps.wtkey.outputs.img }}-py3.10-engineoff-wt${{ steps.wtkey.outputs.wt }}-cfg${{ steps.wtkey.outputs.cfg }}-py${{ steps.wtkey.outputs.py }}
+      - name: Sync dependencies
+        run: uv sync --extra dev
+      - name: Cache cargo registry + target
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        with:
+          shared-key: pg-oracle
+          workspaces: |
+            crates/secantus-pg
+          save-if: false
+      - name: Build secantusd-pg
+        shell: bash
+        run: |
+          WT="$PWD/$(ls -d build/*/wt-build | head -1)"
+          export SECANTUS_WT_INCLUDE="$WT/include" SECANTUS_WT_LIB="$WT"
+          (cd crates/secantus-pg && RUSTFLAGS=-Cforce-frame-pointers=yes cargo build --bin secantusd-pg)
+          test -x crates/secantus-pg/target/debug/secantusd-pg
+      - name: Install perf
+        shell: bash
+        run: |
+          sudo apt-get update -o Acquire::Retries=3 > /dev/null
+          sudo apt-get install -y -o Acquire::Retries=3 "linux-tools-$(uname -r)" linux-tools-common \
+            || sudo apt-get install -y -o Acquire::Retries=3 linux-tools-azure linux-tools-common
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          perf --version
+      - name: Profile the first query after DDL, 0 against 3,200 tables
+        shell: bash
+        run: RP1100_QUERY_ONLY=1 RP1100_QUERIES=600 uv run python .github/diag/rp1100_profile.py
