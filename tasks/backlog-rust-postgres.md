@@ -5157,21 +5157,38 @@ gap tests are in `tests/backlog/test_rp_found_rp1437.py`.
       Verify: tests/backlog/test_rp_found_rp1437.py::test_a_bound_is_coerced_to_the_keys_typmod
       Backlog-ID: RP-1758
 
-## Found while working RP-1228 (2026-11-30)
+## Found while working RP-1436 (2026-12-03)
 
-Measured on PostgreSQL 15.20 (a private cluster, as each needs DDL). The
-gap tests are in `tests/backlog/test_rp_found_rp1228.py`.
+Measured on PostgreSQL 15.20 (ICU 79, a private cluster, as each needs
+DDL). The gap tests are in `tests/backlog/test_rp_found_rp1436.py`.
 
-- [ ] **Hash partitioning ignores a nondeterministic collation.** Under
-      `partition by hash (t collate ci)`, `ci` case-insensitive, `'a'` and
-      `'A'` are equal and land in one partition on PostgreSQL
-      (`hashtextextended` hashes `ucol_getSortKey`'s bytes); here
-      `hashpart` hashes the text's own bytes, so equal keys can be in two
-      partitions. The same partition as PostgreSQL's needs ICU4C's sort
-      key bytes, which ICU4X's collator may not produce: compare the two
-      before choosing.
-      Verify: tests/backlog/test_rp_found_rp1228.py::test_a_hash_key_hashes_under_its_collation
-      Backlog-ID: RP-1436
+- [ ] **The hash functions ignore a nondeterministic collation.**
+      `hashtext('A' collate ci)` equals `hashtext('a' collate ci)` on
+      PostgreSQL, `ci` case-insensitive: `hashtext` / `hashtextextended`
+      / `hashbpchar` take the call's collation (`PG_GET_COLLATION`) and
+      hash ICU's sort key (`collation::hash_key`, which a hash partition
+      key uses since RP-1436). `hashfn::call` gets the argument's type but
+      not its collation, so it hashes the bytes. The fix carries the
+      call's input collation to the builtin.
+      Verify: tests/backlog/test_rp_found_rp1436.py::test_the_hash_functions_hash_under_a_nondeterministic_collation
+      Backlog-ID: RP-1836
+
+- [ ] **A hash index is planned as an Index Only Scan.** A hash index
+      returns no tuples (`hashhandler` leaves `amcanreturn` NULL), so
+      `select t from h where t = 'A'` over `using hash (t)` is an `Index
+      Scan` on PostgreSQL; here `EXPLAIN` prints `Index Only Scan`.
+      Verify: tests/backlog/test_rp_found_rp1436.py::test_a_hash_index_scan_is_never_index_only
+      Backlog-ID: RP-1837
+
+- [ ] **A hash index under a nondeterministic collation is never used.**
+      PostgreSQL's hash index over a `collate ci` column hashes ICU's sort
+      key, so `t = 'A'` is an Index Scan that finds `'a'`. Here the plan is
+      a Seq Scan at `cost=0.00..0.00 rows=0` (the rows are right):
+      `hash_index.rs` keys by `hashpart::standard_hash`, the bytes, so it
+      cannot serve the collation's equality. Keying it by
+      `collation::hash_key` would.
+      Verify: tests/backlog/test_rp_found_rp1436.py::test_a_hash_index_serves_a_nondeterministic_collation
+      Backlog-ID: RP-1838
 
 ## Found while working RP-1054 (2026-11-25)
 

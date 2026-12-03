@@ -12,12 +12,17 @@ import pytest
 from tests.backlog.test_rp_batch26 import _dsn
 
 _CI = "create collation ci1228 (provider = icu, locale = 'und-u-ks-level2', deterministic = false)"
+_KC = (
+    "create collation kc1228 (provider = icu, locale = 'und-u-ks-level1-kc-true',"
+    " deterministic = false)"
+)
 _RESET = [
     "drop view if exists v1228",
     "drop table if exists p1228, q1228 cascade",
     "drop domain if exists d1228",
     "drop type if exists mood1228",
     "drop collation if exists ci1228",
+    "drop collation if exists kc1228",
 ]
 
 
@@ -402,10 +407,10 @@ def test_a_checks_collation_conflict_points_at_the_clause(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1436")
+@pytest.mark.backlog_fixed("RP-1436")
 def test_a_hash_key_hashes_under_its_collation(dsn: str) -> None:
     """Values the key's collation calls equal share a partition, whatever
-    their bytes; here each is hashed by its bytes."""
+    their bytes; each was hashed by its bytes."""
     assert _run(
         dsn,
         [
@@ -421,6 +426,94 @@ def test_a_hash_key_hashes_under_its_collation(dsn: str) -> None:
             " group by 1 order by 1",
         ],
     )[-2:] == ["INSERT 0 6", [("a", 1), ("b", 1), ("c", 1)]]
+
+
+@pytest.mark.backlog_fixed("RP-1436")
+def test_a_collated_hash_key_lands_where_postgresql_puts_it(dsn: str) -> None:
+    """`hashtextextended` / `hashbpcharextended` hash ICU4C's sort key,
+    NUL included, under a nondeterministic collation: each row is in the
+    partition PostgreSQL 15.20 (ICU 79) puts it in, a NULL key skipped, a
+    `char(n)` key's padding ignored, and a case-level collation's `a` and
+    `á` together but `A` apart."""
+    hash_partitions = [
+        f"create table {t}{r}1228 partition of {t}1228 for values with (modulus {m}, remainder {r})"
+        for t, m in (("p", 3), ("q", 2))
+        for r in range(m)
+    ]
+    answer = _run(
+        dsn,
+        [
+            _CI,
+            _KC,
+            "create table p1228 (t text, n int) partition by hash (t collate ci1228, n)",
+            "create table q1228 (c char(4) collate ci1228, s varchar(5))"
+            " partition by hash (c, s collate kc1228)",
+            *hash_partitions,
+            "insert into p1228 values ('a', 1), ('A', 1), ('b', 2), ('B', 2),"
+            " ('straße', 3), ('STRASSE', 3), (null, 4), ('é', null)",
+            "insert into q1228 values ('x', 'a'), ('X ', 'á'), ('y', 'A'), ('Y', 'b'), ('z', 'B')",
+            'select tableoid::regclass::text, t, n from p1228 order by t collate "C", n',
+            'select tableoid::regclass::text, c, s from q1228 order by c collate "C", s',
+        ],
+    )
+    assert answer[-2:] == [
+        [
+            ("p01228", "A", 1),
+            ("p21228", "B", 2),
+            ("p11228", "STRASSE", 3),
+            ("p01228", "a", 1),
+            ("p21228", "b", 2),
+            ("p21228", "straße", 3),
+            ("p01228", "é", None),
+            ("p01228", None, 4),
+        ],
+        [
+            ("q11228", "X   ", "á"),
+            ("q11228", "Y   ", "b"),
+            ("q11228", "x   ", "a"),
+            ("q01228", "y   ", "A"),
+            ("q11228", "z   ", "B"),
+        ],
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1831")
+def test_an_icu_case_level_tells_case_apart(dsn: str) -> None:
+    """`kc-true` adds the case level: at level 1 it tells `a` from `A` but
+    not from `á`, and lowercase sorts first. The keyword was ignored, so
+    `a` and `A` were equal. Measured on PostgreSQL 15.20."""
+    assert _run(
+        dsn,
+        [
+            _KC,
+            "select 'a' = 'A' collate kc1228, 'a' = 'á' collate kc1228,"
+            " 'a' < 'A' collate kc1228, 'b' > 'A' collate kc1228",
+        ],
+    ) == ["CREATE COLLATION", [(False, True, True, True)]]
+
+
+@pytest.mark.backlog_fixed("RP-1832")
+def test_a_literal_against_a_char_n_drops_its_blanks(dsn: str) -> None:
+    """An untyped literal against a `char(n)` is a `bpchar`, so `bpchareq`
+    / `bpcharcmp` compare it without its trailing blanks under a locale
+    collation too, in `IN` as well; a `text` one keeps them. The literal
+    was keyed with its blanks: `k = 'R  '` was false. Measured on
+    PostgreSQL 15.20."""
+    assert _run(
+        dsn,
+        [
+            _CI,
+            "create table p1228 (k char(3) collate ci1228)",
+            "insert into p1228 values ('r')",
+            "select k = 'R  ', 'R  ' = k, k < 'r ', k in ('R  ', 'x'),"
+            " k >= 'r  ' collate \"und-x-icu\", k = 'R '::text from p1228",
+        ],
+    ) == [
+        "CREATE COLLATION",
+        "CREATE TABLE",
+        "INSERT 0 1",
+        [(True, True, False, True, True, False)],
+    ]
 
 
 @pytest.mark.backlog_fixed("RP-1437")

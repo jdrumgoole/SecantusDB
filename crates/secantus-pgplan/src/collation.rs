@@ -7,8 +7,8 @@
 //! ICU one -- a `<language tag>-x-icu` name, or a `CREATE COLLATION` with
 //! `provider = icu` -- evaluated with ICU4X over the same CLDR data ICU4C
 //! uses. Its locale's `-u-` keywords are honoured: `ks` (strength), `kn`
-//! (numeric ordering), `kf` (case first), `co` (the collation type) and `ka`
-//! (alternate handling).
+//! (numeric ordering), `kf` (case first), `kc` (the case level), `co` (the
+//! collation type) and `ka` (alternate handling).
 //!
 //! Order-sensitive operations over a collated value read its SORT KEY
 //! (`__coll_key(collation, text)`, see `enum_order`), whose string order is
@@ -21,7 +21,7 @@
 //! hand the value back (`__coll_value`).
 
 use super::*;
-use icu_collator::options::{AlternateHandling, CollatorOptions, Strength};
+use icu_collator::options::{AlternateHandling, CaseLevel, CollatorOptions, Strength};
 use icu_collator::{Collator, CollatorBorrowed, CollatorPreferences};
 
 /// One collation `CREATE COLLATION` made.
@@ -518,6 +518,23 @@ fn keyword<'a>(locale: &'a str, key: &str) -> Option<&'a str> {
     rest.get(i + 1).copied().filter(|v| v.len() > 2)
 }
 
+/// The `kc` keyword: on for `true` or `yes`, or with no value at all
+/// (`-u-kc`, BCP 47's `true`).
+fn case_level(locale: &str) -> bool {
+    let parts: Vec<&str> = locale.split(['-', '_']).collect();
+    let Some(u) = parts.iter().position(|p| p.eq_ignore_ascii_case("u")) else {
+        return false;
+    };
+    let rest = &parts[u + 1..];
+    let Some(i) = rest.iter().position(|p| p.eq_ignore_ascii_case("kc")) else {
+        return false;
+    };
+    match rest.get(i + 1) {
+        Some(v) if v.len() > 2 => v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes"),
+        _ => true,
+    }
+}
+
 /// Language and script pairs that PostgreSQL's ICU orders as the language
 /// alone. ICU4C has no tailoring for them, and its fallback drops the
 /// script (`az-Cyrl` -> `az`). ICU4X falls back to the root instead. Each
@@ -554,6 +571,17 @@ const DEVANAGARI_CONJUNCTS: &[(&str, &str)] = &[("क्ष", "ह\u{fffd}"), ("
 const BENGALI_CONJUNCTS: &[(&str, &str)] = &[("ক্ষ", "হ\u{fffd}")];
 
 impl Built {
+    /// The strength and case level the collator keys to: what levels its
+    /// sort key holds ([`icu4c_layout`]).
+    fn levels(&self) -> (Strength, bool) {
+        let options = match self {
+            Built::Compiled(c) => c.resolved_options(),
+            Built::Generated(c) => c.as_borrowed().resolved_options(),
+            Built::Rewritten(inner, _) => return inner.levels(),
+        };
+        (options.strength, options.case_level == CaseLevel::On)
+    }
+
     fn write_sort_key_to(&self, text: &str, key: &mut Vec<u8>) {
         match self {
             Built::Compiled(c) => {
@@ -629,6 +657,11 @@ fn build(locale: &str) -> Option<Built> {
     if keyword(locale, "ka").is_some_and(|v| v.eq_ignore_ascii_case("shifted")) {
         options.alternate_handling = Some(AlternateHandling::Shifted);
     }
+    // `kc`: the case level, between the secondary and tertiary levels, so
+    // `und-u-ks-level1-kc-true` tells `a` from `A` but not from `á`.
+    if case_level(locale) {
+        options.case_level = Some(CaseLevel::On);
+    }
     let built = if crate::icu_data::covers(parsed.id.language.as_str()) {
         Built::Generated(Box::new(crate::icu_data::collator(prefs, options)?))
     } else {
@@ -642,8 +675,8 @@ fn build(locale: &str) -> Option<Built> {
     })
 }
 
-/// The sort key of `text` under ICU `locale`, as bytes.
-fn icu_key(locale: &str, text: &str) -> Result<Vec<u8>> {
+/// `f` over the collator for ICU `locale`, built once per thread.
+fn with_collator<T>(locale: &str, f: impl FnOnce(&Built) -> T) -> Result<T> {
     COLLATORS.with(|c| {
         let mut cache = c.borrow_mut();
         if !cache.contains_key(locale) {
@@ -652,9 +685,92 @@ fn icu_key(locale: &str, text: &str) -> Result<Vec<u8>> {
             })?;
             cache.insert(locale.to_string(), collator);
         }
+        Ok(f(&cache[locale]))
+    })
+}
+
+/// The sort key of `text` under ICU `locale`, as bytes.
+fn icu_key(locale: &str, text: &str) -> Result<Vec<u8>> {
+    with_collator(locale, |collator| {
         let mut key = Vec::new();
-        cache[locale].write_sort_key_to(text, &mut key);
-        Ok(key)
+        collator.write_sort_key_to(text, &mut key);
+        key
+    })
+}
+
+/// ICU4C's `ucol_getSortKey` bytes for `text` under ICU `locale`,
+/// terminating NUL included: what PostgreSQL's `hashtext` hashes under a
+/// nondeterministic collation ([`hash_key`]).
+fn icu4c_key(locale: &str, text: &str) -> Result<Vec<u8>> {
+    with_collator(locale, |collator| {
+        let mut key = Vec::new();
+        collator.write_sort_key_to(text, &mut key);
+        let (strength, case_level) = collator.levels();
+        icu4c_layout(&key, strength, case_level)
+    })
+}
+
+/// An ICU4X sort key laid out as ICU4C lays its out. Both write the same
+/// weights (ICU4X's writer is a port of `CollationKeys::
+/// writeSortKeyUpToQuaternary`), but ICU4X keeps the `01` that ends each
+/// level after the primary, where ICU4C drops it (`SortKeyLevel::appendTo`
+/// writes all but its trailing NO_CE byte), and ICU4X writes no
+/// terminating `00`. The case level ends without one in both, and the
+/// identical level is last. Measured against ICU4C 79 (the reference
+/// PostgreSQL 15.20's) at every strength, shifted and not, and with `kc`.
+fn icu4c_layout(key: &[u8], strength: Strength, case_level: bool) -> Vec<u8> {
+    // The levels after the primary, each with whether it ends in a `01`.
+    let mut levels: Vec<bool> = Vec::new();
+    if strength != Strength::Primary {
+        levels.push(true);
+    }
+    if case_level {
+        levels.push(false);
+    }
+    if !matches!(strength, Strength::Primary | Strength::Secondary) {
+        levels.push(true);
+    }
+    if matches!(strength, Strength::Quaternary | Strength::Identical) {
+        levels.push(true);
+    }
+    if strength == Strength::Identical {
+        levels.push(false);
+    }
+    // No level holds a `01` but as a separator or its end: weights avoid
+    // bytes 00..02, and case nibbles and BOCSU bytes are above them.
+    let mut out = Vec::with_capacity(key.len() + 1);
+    let mut rest = key;
+    let primary = rest.iter().position(|b| *b == 1).unwrap_or(rest.len());
+    out.extend_from_slice(&rest[..primary]);
+    rest = &rest[primary..];
+    for ends in levels {
+        // The separator.
+        let Some((&1, after)) = rest.split_first() else {
+            break;
+        };
+        out.push(1);
+        let len = after.iter().position(|b| *b == 1).unwrap_or(after.len());
+        out.extend_from_slice(&after[..len]);
+        rest = &after[len..];
+        if ends {
+            rest = rest.get(1..).unwrap_or_default();
+        }
+    }
+    out.push(0);
+    out
+}
+
+/// The bytes PostgreSQL's `hashtext` / `hashbpchar` hash for `text` under
+/// `collation`: the ICU sort key under a nondeterministic collation, so
+/// that values it calls equal hash alike; `None` under any other, whose
+/// hash is of the text's own bytes.
+pub fn hash_key(collation: &str, text: &str) -> Result<Option<Vec<u8>>> {
+    Ok(match resolve(collation)? {
+        Resolved::Icu {
+            locale,
+            deterministic: false,
+        } => Some(icu4c_key(&locale, text)?),
+        _ => None,
     })
 }
 
@@ -1199,5 +1315,42 @@ mod tests {
         assert!(key("Z") < key("a"), "uppercase before lowercase");
         assert!(key(" ") < key("!"), "space first");
         assert!(key("~") > key("z"), "'~' (0x7E) sorts after letters");
+    }
+
+    /// RP-1436: the key PostgreSQL's `hashtext` hashes under a
+    /// nondeterministic collation, `ucol_getSortKey`'s bytes with their NUL,
+    /// as ICU4C 79 writes them (PostgreSQL 15.20, Homebrew), at each
+    /// strength and with `ka` and `kc`.
+    #[test]
+    fn icu4c_keys_are_icu4cs_bytes() {
+        let key = |locale: &str, text: &str| hex(&icu4c_key(locale, text).unwrap());
+        for (locale, text, icu4c) in [
+            ("und-u-ks-level1", "a", "2b00"),
+            ("und-u-ks-level1", "", "00"),
+            ("und-u-ks-level2", "A", "2b010500"),
+            ("und-u-ks-level2", "", "0100"),
+            ("und-u-ks-level2", "a b-c", "2b042d050e2f010900"),
+            ("und-u-ks-level3", "A", "2b010501dc00"),
+            ("und-u-ks-level3", "", "010100"),
+            ("und-u-ks-level4", "a b-c", "2b042d050e2f010901090100"),
+            ("und-u-ks-level4-ka-shifted", "-", "010101050e00"),
+            ("und-u-ks-level4-ka-shifted", "a", "2b01050105011c00"),
+            ("und-u-ks-identic", "a", "2b0105010501019200"),
+            ("und-u-ks-identic", "", "0101010100"),
+            ("und-u-ks-identic-ka-shifted", "-", "010101050e015e00"),
+            ("und-u-ks-level1-kc-true", "a", "2b0100"),
+            ("und-u-ks-level1-kc-true", "A", "2b01f000"),
+            ("und-u-ks-level2-kc-true", "A", "2b010501f000"),
+            ("und-u-ks-level3-kc", "a", "2b010501010500"),
+            ("und-u-ks-level3-kc", "A", "2b010501f001dc00"),
+        ] {
+            assert_eq!(key(locale, text), icu4c, "{locale} {text:?}");
+        }
+        // `hashtextextended('a' COLLATE ci, 0)` there, `ci` level 2.
+        let a = icu4c_key("und-u-ks-level2", "a").unwrap();
+        assert_eq!(
+            crate::hashpart::hash_bytes_extended(&a, 0) as i64,
+            6_114_878_613_555_879_726
+        );
     }
 }
