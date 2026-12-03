@@ -6084,21 +6084,6 @@ a bare expression. The gap tests are in
       Verify: none -- an intermittent start stall under load, not reproduced; tests/test_rust_pgserver_slice.py::_Server's start deadline is the check
       Backlog-ID: RP-1136
 
-## Found while working RP-1126 (2026-11-28)
-
-- [ ] **An error at an operator expression is placed at the operator, not
-      at the expression's start.** `select distinct a from (values (1))
-      v(a) order by a+0` is 42P10 at position 52 here, the `+`;
-      PostgreSQL 15.19 says 51, the `a`: `exprLocation` of an `A_Expr` is
-      the leftmost of its operator's location and its left operand's
-      (`leftmostLoc`), where `expr_location` (secantus-pgplan) takes the
-      operator's alone. `a * 2 desc` is 53 against 51. `expr_location`
-      has about 26 callers, so the other errors placed through it move
-      too; each is worth checking against the reference when this is
-      fixed.
-      Verify: tests/backlog/test_rp_found_rp1126.py::test_an_unlisted_order_by_expression_is_refused_at_its_start
-      Backlog-ID: RP-1293
-
 ## Found while working RP-290 (2026-11-26)
 
 - [ ] **A table with a `text` column has no TOAST table.** `create table

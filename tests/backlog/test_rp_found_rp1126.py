@@ -92,7 +92,7 @@ def test_a_distinct_sorts_on_every_column_after_its_order_by(
     assert _answer(dsn, query) == expected
 
 
-@pytest.mark.backlog("RP-1293")
+@pytest.mark.backlog_fixed("RP-1293")
 @pytest.mark.parametrize(
     ("query", "position"),
     [
@@ -106,5 +106,5 @@ def test_an_unlisted_order_by_expression_is_refused_at_its_start(
 ) -> None:
     """PostgreSQL 15.19 refuses each as 42P10 at the expression's
     leftmost token: `exprLocation` of an `A_Expr` is the leftmost of its
-    operator and its left operand. Here the position is the operator's."""
+    operator and its left operand. The position was the operator's."""
     assert _answer(dsn, query) == ("error", "42P10", position)
