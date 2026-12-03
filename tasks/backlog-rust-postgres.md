@@ -6609,12 +6609,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       description needs the quoting, not only these two.
       Verify: tests/backlog/test_rp_found_rp1222.py::test_drop_cascade_detail_quotes_names
       Backlog-ID: RP-1945
-- [ ] **`regprocedure` does not find a function of a non-public schema on
-      the path.** With `f(int)` in `s` (`pg_catalog` too) and `s` on the
-      path, `'f(int)'::regprocedure` is 42883; PostgreSQL 15.20 answers
-      `f(integer)`. `regproc` finds it.
-      Verify: tests/backlog/test_rp_found_rp1222.py::test_regprocedure_on_the_path
-      Backlog-ID: RP-1401
 - [ ] **CREATE TABLE's schema refusal carries no position.** A role without
       CREATE on `s` gets 42501 `permission denied for schema s` for
       `create table s.t (a int)`, at position 14 on PostgreSQL 15.20 and

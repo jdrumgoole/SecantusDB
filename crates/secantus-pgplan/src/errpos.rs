@@ -847,11 +847,13 @@ pub fn error_position(sql: &str, sqlstate: &str, message: &str) -> Option<usize>
         {
             let name = m.split_once('"')?.1.split_once('"')?.0;
             let lit = format!("'{}'", name.replace('\'', "''"));
-            // A schema named first in a `'s.t'::regtype` literal.
+            // A schema named first in a `'s.t'::regtype` literal, or a
+            // `'s.f(int)'::regprocedure` one (RP-1401).
             if m.starts_with("schema ") {
                 if let Some(i) = toks.windows(3).position(|w| {
                     w[1].text == "::"
-                        && w[2].text.eq_ignore_ascii_case("regtype")
+                        && (w[2].text.eq_ignore_ascii_case("regtype")
+                            || w[2].text.eq_ignore_ascii_case("regprocedure"))
                         && w[0].text.starts_with('\'')
                         && w[0].text[1..].trim_start_matches('"').starts_with(name)
                 }) {
@@ -1021,6 +1023,14 @@ pub fn error_position(sql: &str, sqlstate: &str, message: &str) -> Option<usize>
                         || crate::domains::user_domain(w[2].text).is_some())
             })?;
             pos(toks[i].start)
+        }
+        // `'db.s.f(int)'::regprocedure` naming another database: at the
+        // literal, as its other input errors are (RP-1401).
+        "0A000"
+            if m.starts_with("cross-database references are not implemented: ")
+                && reg_literal(&toks).is_some() =>
+        {
+            reg_literal(&toks).and_then(pos)
         }
         // `'(1,x)'::record`: at the literal.
         "0A000" if m == "input of anonymous composite types is not implemented" => {

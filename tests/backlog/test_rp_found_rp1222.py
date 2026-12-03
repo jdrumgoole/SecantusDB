@@ -755,9 +755,9 @@ def test_drop_cascade_detail_quotes_names(rust_pg: Any) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1401")
+@pytest.mark.backlog_fixed("RP-1401")
 def test_regprocedure_on_the_path(rust_pg: Any) -> None:
-    """`regprocedure` finds a function of a non-public path."""
+    """`regprocedure` found a function of a non-public path (42883)."""
     check(
         rust_pg,
         [
@@ -767,6 +767,83 @@ def test_regprocedure_on_the_path(rust_pg: Any) -> None:
             ("select 'f22x(int)'::regprocedure::text", [("f22x(integer)",)]),
             ("reset search_path", "RESET"),
             ("drop schema s22x cascade", "DROP SCHEMA"),
+        ],
+    )
+
+
+@pytest.mark.backlog_fixed("RP-1401")
+def test_regprocedure_walks_the_path(rust_pg: Any) -> None:
+    """`regprocedurein` and `regprocedureout` follow the search path as
+    `FuncnameGetCandidates` and `FunctionIsVisible` do: a bare name finds
+    the first schema holding the signature, a qualified one looks only in
+    its schema (which must exist), and a function prints bare only when
+    its bare name finds it. (A bare name found `public`'s off the path, a
+    qualified one any schema's built-in, and every `public` function
+    printed bare.)"""
+    check(
+        rust_pg,
+        [
+            ("create schema s22y", "CREATE SCHEMA"),
+            ("create schema s22z", "CREATE SCHEMA"),
+            (
+                "create function public.h22y(int) returns int language sql as 'select 1'",
+                "CREATE FUNCTION",
+            ),
+            (
+                "create function s22y.h22y(int) returns int language sql as 'select 2'",
+                "CREATE FUNCTION",
+            ),
+            (
+                "create function s22y.g22y(int) returns int language sql as 'select 3'",
+                "CREATE FUNCTION",
+            ),
+            (
+                "create function s22z.g22y(int) returns int language sql as 'select 4'",
+                "CREATE FUNCTION",
+            ),
+            ("set search_path = s22y", "SET"),
+            (
+                "select 'g22y(int)'::regprocedure = 's22y.g22y(int)'::regprocedure",
+                [(True,)],
+            ),
+            (
+                "select 'public.h22y(int)'::regprocedure::text,"
+                " 's22y.h22y(int)'::regprocedure::text, 's22z.g22y(int)'::regprocedure::text",
+                [("public.h22y(integer)", "h22y(integer)", "s22z.g22y(integer)")],
+            ),
+            (
+                "select 'nosuch22y.abs(int)'::regprocedure",
+                ("3F000", 'schema "nosuch22y" does not exist', "8"),
+            ),
+            (
+                "select 's22y.abs(int)'::regprocedure",
+                ("42883", 'function "s22y.abs(int)" does not exist', "8"),
+            ),
+            ("select 'pg_catalog.abs(int)'::regprocedure::text", [("abs(integer)",)]),
+            ("select 'postgres.s22y.g22y(int)'::regprocedure::text", [("g22y(integer)",)]),
+            (
+                "select 'other22y.s22y.g22y(int)'::regprocedure",
+                ("0A000", "cross-database references are not implemented: other22y.s22y.g22y", "8"),
+            ),
+            ("select to_regprocedure('nosuch22y.abs(int)')", [(None,)]),
+            ("select to_regprocedure('s22z.g22y(int)')::text", [("s22z.g22y(integer)",)]),
+            ("set search_path = public, s22y", "SET"),
+            (
+                "select 'public.h22y(int)'::regprocedure::text,"
+                " 's22y.h22y(int)'::regprocedure::text",
+                [("h22y(integer)", "s22y.h22y(integer)")],
+            ),
+            ("set search_path = s22z, s22y", "SET"),
+            (
+                "select 'g22y(int)'::regprocedure = 's22z.g22y(int)'::regprocedure",
+                [(True,)],
+            ),
+            ("select 'h22y(int)'::regprocedure::text", [("h22y(integer)",)]),
+            ("select 'public.h22y(int)'::regprocedure::text", [("public.h22y(integer)",)]),
+            ("reset search_path", "RESET"),
+            ("drop schema s22y cascade", "DROP SCHEMA"),
+            ("drop schema s22z cascade", "DROP SCHEMA"),
+            ("drop function public.h22y(int)", "DROP FUNCTION"),
         ],
     )
 
