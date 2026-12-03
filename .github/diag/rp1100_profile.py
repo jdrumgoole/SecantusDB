@@ -31,12 +31,28 @@ QUERIES = int(os.environ.get("RP1100_QUERIES", "300"))
 TABLES = 3200
 
 
+CTL = None
+
+
+def perf_ctl(cmd: str) -> None:
+    """Switch perf's sampling on or off, waiting for its ack."""
+    if CTL is None:
+        return
+    ctl, ack = CTL
+    ctl.write(cmd + "\n")
+    ctl.flush()
+    ack.readline()
+
+
 def first_collation(conn, table: str) -> float:
     conn.execute(f'CREATE TABLE {table} (v text COLLATE "C")')
     query = COLLATION_QUERY.replace("'rp_cx'", f"'{table}'")
+    perf_ctl("enable")
     start = time.monotonic()
     assert conn.execute(query).fetchall() == [("v", "C")]
-    return time.monotonic() - start
+    took = time.monotonic() - start
+    perf_ctl("disable")
+    return took
 
 
 def stacks(data: Path) -> list[list[str]]:
@@ -89,15 +105,28 @@ def profile(name: str, tables: int, root: Path) -> tuple[Path, list[float]]:
         for i in range(10):
             first_collation(conn, f"w_{i}")
         pid = server.proc.pid
+        # Sampling only while the timed query runs (`--control`, started
+        # disabled), when RP1100_QUERY_ONLY is set; else the whole round.
+        query_only = os.environ.get("RP1100_QUERY_ONLY") == "1"
+        extra = []
+        if query_only:
+            ctl_path, ack_path = root / f"{name}.ctl", root / f"{name}.ack"
+            os.mkfifo(ctl_path)
+            os.mkfifo(ack_path)
+            extra = ["-D", "-1", "--control", f"fifo:{ctl_path},{ack_path}"]
         perf = subprocess.Popen(
-            ["perf", "record", "-F", "4000", "--call-graph", "fp",
+            ["perf", "record", "-F", "4000", "--call-graph", "fp", *extra,
              "-p", str(pid), "-o", str(data)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
         )
         time.sleep(2)
+        global CTL
+        if query_only:
+            CTL = (open(ctl_path, "w"), open(ack_path))
         times = [first_collation(conn, f"p_{i}") for i in range(QUERIES)]
+        CTL = None
         perf.send_signal(signal.SIGINT)
         _, err = perf.communicate(timeout=300)
         print(f"perf {name}: {err.strip()[-300:]}", flush=True)

@@ -89,4 +89,4 @@ jobs:
           perf --version
       - name: Profile the first query after DDL, 0 against 3,200 tables
         shell: bash
-        run: RP1100_QUERIES=600 uv run python .github/diag/rp1100_profile.py
+        run: RP1100_QUERY_ONLY=1 RP1100_QUERIES=600 uv run python .github/diag/rp1100_profile.py
