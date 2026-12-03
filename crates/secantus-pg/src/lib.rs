@@ -11755,8 +11755,12 @@ impl PgHandler {
         self.cost_indexes_with(table, def, entries, true)
     }
 
-    /// [`Self::cost_indexes`], leaving out the partial indexes (an SQL
-    /// predicate's) unless `partial`.
+    /// [`Self::cost_indexes`], leaving out the indexes of other access
+    /// methods unless `partial`. A partial index (an SQL predicate's) is
+    /// never listed: PostgreSQL builds no path through one whose predicate
+    /// the query does not imply (`check_index_predicates`' `predOK`) and
+    /// reads no column's range through it (`get_actual_variable_range`);
+    /// the callers that model an implied one add it themselves (RP-1412).
     pub(crate) fn cost_indexes_with(
         &self,
         table: &str,
@@ -11836,15 +11840,17 @@ impl PgHandler {
                 .and_then(|o| o.get_bool("unique").ok())
                 .or_else(|| ix.get_bool("unique").ok())
                 .unwrap_or(false);
-            let sql_predicate = has_sql_predicate(&ix);
-            // Without `partial` (SSI's scan choice), only full B-trees: the
+            if has_sql_predicate(&ix) {
+                continue;
+            }
+            // Without `partial` (SSI's scan choice), only B-trees: the
             // other kinds are costed as what they are by the caller.
             let method = ix.get_str("sqlMethod").ok().or_else(|| {
                 ix.get_document("options")
                     .ok()
                     .and_then(|o| o.get_str("sqlMethod").ok())
             });
-            if !partial && (sql_predicate || method.is_some_and(|m| m != "btree")) {
+            if !partial && method.is_some_and(|m| m != "btree") {
                 continue;
             }
             if let Ok(key) = ix.get_document("key") {

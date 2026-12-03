@@ -74,6 +74,10 @@ pub(crate) struct PlanNode {
     /// `Filter` takes the other scan's constant, over this column. One for
     /// each class that adds it one (RP-1320).
     pub implied_filters: Vec<ImpliedFilter>,
+    /// An index scan of a partial index: its predicate's conjuncts, which
+    /// the WHERE's clauses equal to one are not checked against
+    /// (`ScanIndex::predicate`, RP-1412).
+    pub index_predicate: Vec<String>,
     /// A LEFT or anti join's clause whose outer key the WHERE fixes, which
     /// orders the clauses the join prints (RP-1495).
     pub fixed_clause: Option<FixedClause>,
@@ -274,6 +278,7 @@ impl PlanNode {
             memo: None,
             skip_cond: false,
             implied_filters: Vec::new(),
+            index_predicate: Vec::new(),
             fixed_clause: None,
             param_cond: None,
             param_above: false,
@@ -2636,6 +2641,10 @@ fn name_two_scans(
             }
             _ => name_scan_index(scan, &index.as_ref().map(|ix| (ix.name.clone(), ix.only))),
         }
+        scan.index_predicate = index
+            .as_ref()
+            .map(|ix| ix.predicate.clone())
+            .unwrap_or_default();
     }
 }
 
@@ -3741,6 +3750,24 @@ pub(crate) fn quals_on_scan(
     index_columns: &dyn Fn(&str) -> Vec<String>,
 ) {
     drop_filter_placeholder(scan);
+    // A clause a partial index's predicate implies is neither an index
+    // qual nor a filter of its scan (`check_index_predicates`, RP-1412):
+    // each one equal to a conjunct of the predicate, which names the
+    // scanned relation's columns bare.
+    let alias = scan
+        .name
+        .rsplit_once(" on ")
+        .and_then(|(_, rel)| rel.rsplit(' ').next())
+        .unwrap_or_default()
+        .to_string();
+    let implied = |text: &String| scan.index_predicate.contains(&unqualify(text, &alias));
+    let predicate = scan.index_predicate.clone();
+    let quals: Vec<(String, Option<String>)> = quals
+        .iter()
+        .filter(|(text, _)| !implied(text))
+        .cloned()
+        .collect();
+    let quals = quals.as_slice();
     let bitmap = scan.name.starts_with("Bitmap Heap Scan on ");
     let index_node = if bitmap {
         scan.children.first()
@@ -3791,7 +3818,26 @@ pub(crate) fn quals_on_scan(
     // A Bitmap Heap Scan rechecks its index quals on each heap row
     // (`Recheck Cond`, its `bitmapqualorig`); its Bitmap Index Scan child
     // holds them as `Index Cond` (`create_bitmap_scan_plan`).
-    if !cond.is_empty() {
+    // A bitmap heap scan rechecks the predicate after its index quals,
+    // each conjunct of it they do not imply (`create_bitmap_subplan` adds
+    // it to `bitmapqualorig`): an `IS NOT NULL` of a column an index qual
+    // bounds is.
+    let bounded: Vec<String> = quals
+        .iter()
+        .filter_map(|(_, c)| c.as_ref())
+        .filter(|c| keys.contains(c))
+        .map(|c| format!("({c} IS NOT NULL)"))
+        .collect();
+    let rechecked: Vec<&String> = predicate.iter().filter(|p| !bounded.contains(p)).collect();
+    if bitmap && !rechecked.is_empty() {
+        let all: Vec<&String> = cond.iter().copied().chain(rechecked).collect();
+        scan.details.push(("Recheck Cond".into(), join(&all)));
+        if !cond.is_empty() {
+            if let Some(child) = scan.children.first_mut() {
+                child.details.push(("Index Cond".into(), join(&index_cond)));
+            }
+        }
+    } else if !cond.is_empty() {
         if bitmap {
             scan.details.push(("Recheck Cond".into(), join(&cond)));
             if let Some(child) = scan.children.first_mut() {
@@ -3906,6 +3952,7 @@ pub(crate) fn index_path_node(
     table: &str,
 ) {
     tree.name = index.node_name(table);
+    tree.index_predicate = index.predicate.clone();
     tree.props.retain(|(k, _)| k != "Index Name");
     tree.children.clear();
     match index.bitmap {
@@ -7700,6 +7747,42 @@ mod bitmap_scan_tests {
             .map(|c| c.details[0].1.as_str())
             .collect();
         assert_eq!(conds, ["(a = 5)", "(a = 6)"]);
+    }
+
+    /// A partial index's scan neither seeks nor checks the clauses its
+    /// predicate is (`check_index_predicates`); a bitmap heap scan over it
+    /// rechecks the predicate after its index quals (RP-1412).
+    #[test]
+    fn a_partial_index_scan_leaves_out_its_predicate() {
+        let mut scan = PlanNode::new("Index Scan using q_part on q");
+        scan.props.push(("Index Name".into(), "q_part".into()));
+        scan.index_predicate = vec!["(b = 'v3'::text)".into()];
+        let quals = vec![
+            ("(a < 100)".to_string(), Some("a".to_string())),
+            ("(b = 'v3'::text)".to_string(), None),
+        ];
+        let columns = |_: &str| vec!["a".to_string(), "c".to_string()];
+        attach_scan_quals(&mut scan, &quals, &Vec::new(), &columns);
+        assert_eq!(
+            scan.details,
+            vec![("Index Cond".to_string(), "(a < 100)".to_string())]
+        );
+        let mut heap = PlanNode::new("Bitmap Heap Scan on q");
+        heap.children
+            .push(bitmap_index_scan("q_part", (0.0, 4.22, 10.0, 0)));
+        heap.index_predicate = vec!["(b = 'v3'::text)".into()];
+        attach_scan_quals(&mut heap, &quals, &Vec::new(), &columns);
+        assert_eq!(
+            heap.details,
+            vec![(
+                "Recheck Cond".to_string(),
+                "((a < 100) AND (b = 'v3'::text))".to_string()
+            )]
+        );
+        assert_eq!(
+            heap.children[0].details,
+            vec![("Index Cond".to_string(), "(a < 100)".to_string())]
+        );
     }
 
     /// A Bitmap Heap Scan rechecks its index quals and its Bitmap Index

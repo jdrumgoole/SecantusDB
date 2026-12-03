@@ -195,6 +195,12 @@ impl IndexShape {
         )
     }
 
+    /// A partial index: one with a predicate, a storage filter's or a
+    /// computed one.
+    pub(crate) fn is_partial(&self) -> bool {
+        self.predicate.is_some() || self.computed.is_some()
+    }
+
     pub(crate) fn is_plain(&self) -> bool {
         self.predicate.is_none()
             && self.computed.is_none()

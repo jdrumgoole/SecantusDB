@@ -169,6 +169,17 @@ _PARTIAL_INDEX = _ANALYSED + [
     "create index p_part on p (a) where b = 'v1'",
     "analyze p",
 ]
+# Those, and a table with three partial indexes and a full one: a
+# predicate's equality, a unique one, and an `IS NOT NULL` (RP-1412).
+_PARTIAL_INDEXES = _ANALYSED + [
+    "create table q (a int, b text, c int)",
+    "insert into q select g, 'v' || (g % 10), g % 7 from generate_series(1, 2000) g",
+    "create index q_c on q (c)",
+    "create index q_part on q (a, c) where b = 'v3'",
+    "create unique index q_u on q (a) where c = 0",
+    "create index q_nn on q (b) where a is not null",
+    "analyze q",
+]
 _INDEXED_TEXT = _ANALYSED + [
     "create table i (a int, b text)",
     "insert into i select g, 'v' || (g % 10) from generate_series(1, 1000) g",
@@ -15555,6 +15566,93 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        ->  Index Scan using p_part on p  (cost=0.14..13.64 rows=100 width=7)",
         ],
     ),
+    "a scan not implying a partial index's predicate is no path of it": (
+        "RP-1948:fixed",
+        _PARTIAL_INDEX,
+        "explain select * from p where a = 5",
+        [
+            "Seq Scan on p  (cost=0.00..17.50 rows=1 width=7)",
+            "  Filter: (a = 5)",
+        ],
+    ),
+    "a partial index's own key bounds its scan": (
+        "RP-1412",
+        _PARTIAL_INDEX,
+        "explain select * from p where a = 11 and b = 'v1'",
+        [
+            "Index Scan using p_part on p  (cost=0.14..8.16 rows=1 width=7)",
+            "  Index Cond: (a = 11)",
+        ],
+    ),
+    "a partial index read for an order its keys give": (
+        "RP-1412",
+        _PARTIAL_INDEX,
+        "explain select * from p where b = 'v1' order by a",
+        [
+            "Index Scan using p_part on p  (cost=0.14..13.64 rows=100 width=7)",
+        ],
+    ),
+    "a partial index's bitmap scan rechecks its predicate": (
+        "RP-1412",
+        _PARTIAL_INDEXES,
+        "explain select * from q where b = 'v3' and a < 100",
+        [
+            "Bitmap Heap Scan on q  (cost=4.22..15.62 rows=10 width=11)",
+            "  Recheck Cond: ((a < 100) AND (b = 'v3'::text))",
+            "  ->  Bitmap Index Scan on q_part  (cost=0.00..4.22 rows=10 width=0)",
+            "        Index Cond: (a < 100)",
+        ],
+    ),
+    "a partial unique index beside a full one's bitmap path": (
+        "RP-1412",
+        _PARTIAL_INDEXES,
+        "explain select * from q where c = 0",
+        [
+            "Index Scan using q_u on q  (cost=0.15..17.42 rows=285 width=11)",
+        ],
+    ),
+    "a strict clause implies an is not null predicate": (
+        "RP-1412",
+        _PARTIAL_INDEXES,
+        "explain select * from q where c = 0 and a = 7",
+        [
+            "Index Scan using q_u on q  (cost=0.15..8.17 rows=1 width=11)",
+            "  Index Cond: (a = 7)",
+        ],
+    ),
+    "a join side whose or refutes a partial index's predicate": (
+        "RP-1412",
+        _PARTIAL_INDEX,
+        "explain select * from e join p on e.a = p.a where (p.b = 'v2' or p.b = 'v3')",
+        [
+            "Hash Join  (cost=22.38..43.02 rows=190 width=14)",
+            "  Hash Cond: (e.a = p.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=20.00..20.00 rows=190 width=7)",
+            "        ->  Seq Scan on p  (cost=0.00..20.00 rows=190 width=7)",
+            "              Filter: ((b = 'v2'::text) OR (b = 'v3'::text))",
+        ],
+    ),
+    "a clause a partial index's predicate implies by its operator": (
+        "RP-1949",
+        _PARTIAL_INDEX,
+        "explain select * from p where b = 'v1' and b <> 'v2'",
+        [
+            "Index Scan using p_part on p  (cost=0.14..13.64 rows=90 width=7)",
+        ],
+    ),
+    "a join side keyed by a partial index its where implies": (
+        "RP-1950",
+        _PARTIAL_INDEX,
+        "explain select * from k join p on k.a = p.a where p.b = 'v1'",
+        [
+            "Hash Join  (cost=14.89..34.64 rows=100 width=14)",
+            "  Hash Cond: (k.a = p.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=13.64..13.64 rows=100 width=7)",
+            "        ->  Index Scan using p_part on p  (cost=0.14..13.64 rows=100 width=7)",
+        ],
+    ),
     "a hash join side read through a bitmap or": (
         "RP-1413",
         _INDEXED_TEXT,
@@ -25256,6 +25354,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1412",
         "RP-1392",
         "RP-1390",
         "RP-1936",
