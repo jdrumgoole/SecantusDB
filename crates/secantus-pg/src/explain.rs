@@ -2058,6 +2058,8 @@ pub(crate) fn price_merge_join(
         "Hash Left Join" => "Merge Left Join",
         // Either side outer (RP-1297).
         "Hash Full Join" => "Merge Full Join",
+        // The preserved side outer (RP-1389).
+        "Hash Anti Join" if !b_outer => "Merge Anti Join",
         _ => return,
     };
     if root.children.len() != 2

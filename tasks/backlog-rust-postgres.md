@@ -5585,15 +5585,6 @@ a bare expression. The gap tests are in
 
 ## Found while working RP-1241 (2026-11-30)
 
-- [ ] **An anti join whose cheapest path is a merge on an expression is
-      unpriced.** `explain select * from e left join e e2 on e.a = e2.a +
-      1 + 1 where e2.a is null` is in PostgreSQL 15.20 (a private cluster,
-      the gap tests' analysed `e`) `Merge Anti Join (cost=129.66..159.66
-      rows=500 width=14)`, as is the same join on `(e2.a + 1)::bigint`;
-      here an unpriced `Nested Loop Anti Join`. With one operator in the
-      key (`e2.a + 1`) PostgreSQL hashes it, and that is priced.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an anti join on a costlier expression key is a merge anti join]
-      Backlog-ID: RP-1389
 - [ ] **EXPLAIN loses a condition that concatenates an integer with a
       literal.** `explain select * from e join e e2 on e.a || 'x' = e2.b`
       prints no join condition at all, under an unpriced Hash Join, and
@@ -5643,6 +5634,33 @@ a bare expression. The gap tests are in
       `expr_key_pair` takes an expression over one column.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on a call is a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a join on a cast of a call is a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a join on a coalesce is a hash join]
       Backlog-ID: RP-1393
+
+## Found while working RP-1389 (2026-12-03)
+
+- [ ] **An anti join on an expression key beside a second merge clause is
+      unpriced.** `explain select * from e left join e e2 on e.a = e2.a +
+      1 + 1 and e.b = e2.b where e2.b is null` is in PostgreSQL 15.20 (the
+      gap tests' analysed `e`) `Merge Anti Join (cost=129.66..155.66
+      rows=500 width=14)`, `Merge Cond: ((e.a = (((e2.a + 1) + 1))) AND
+      (e.b = e2.b))`, both inputs sorted on both keys; here an unpriced
+      `Hash Anti Join`. `hash_anti_join_of` prices a merge on one clause
+      only (RP-1389): over several, `sort_inner_and_outer` leads with each
+      clause in turn, each with its own `mergejoinscansel`. With `where
+      e2.a is null` it is not an anti join here at all (RP-1924).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an anti join on an expression key and a second clause is a merge anti join]
+      Backlog-ID: RP-1930
+- [ ] **An anti join on an expression key whose preserved side's key
+      leads a B-tree is unpriced.** `explain select * from k left join e
+      on k.a = e.a + 1 + 1 where e.a is null` is in PostgreSQL 15.20 (the
+      gap tests' analysed `e` and `k`) `Merge Anti Join
+      (cost=65.10..135.60 rows=500 width=14)`, reading `k_pkey` presorted
+      (`match_unsorted_outer`) against a Sort of `e` on the expression;
+      with one operator (`e.a + 1`), `(cost=65.10..130.60 rows=500
+      width=14)`. Here both are an unpriced `Nested Loop Anti Join`:
+      `hash_anti_join_of` weighs a merge only where neither key leads an
+      index (RP-1389).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an anti join on an expression key from a primary key is a merge reading its index]
+      Backlog-ID: RP-1931
 
 ## Found while working RP-1388 (2026-12-03)
 
