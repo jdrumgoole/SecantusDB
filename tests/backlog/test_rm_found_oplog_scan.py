@@ -303,10 +303,11 @@ def test_a_cursor_that_lost_its_place_in_a_capped_collection_dies(
     assert ours == theirs
 
 
-@pytest.mark.backlog("RM-1064")
+@pytest.mark.backlog_fixed("RM-1064")
 def test_a_limit_under_a_subplan_is_not_worked_at_its_end(rust_mongo: Any) -> None:
     """mongod 8.2.11's SUBPLAN finds its filled LIMIT at its end without
-    working it: the SUBPLAN works 6 times and the LIMIT 5."""
+    working it, and this server came to do the same: the SUBPLAN worked 6
+    times and the LIMIT 5 (RM-1064, fixed)."""
     coll = rust_mongo.oplog_scan.limited
     coll.drop()
     coll.insert_many([{"_id": i, "a": i} for i in range(6)])

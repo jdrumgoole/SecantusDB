@@ -376,12 +376,19 @@ fn union_adds_no_sort_key(stages: &[Bson], at: usize) -> bool {
         // New documents: those are refused whatever this stage added.
         return false;
     }
-    let sub_drops = stages[at]
+    let sub: &[Bson] = stages[at]
         .as_document()
         .and_then(|d| d.get_document("$unionWith").ok())
         .and_then(|spec| spec.get_array("pipeline").ok())
-        .is_some_and(|sub| sub.iter().any(|s| DROPS_SORT_KEY.contains(&name(s))));
-    sub_drops || !between.iter().any(|s| mentions(s, "sortKey"))
+        .map_or(&[], |sub| sub.as_slice());
+    let sub_drops = sub.iter().any(|s| DROPS_SORT_KEY.contains(&name(s)));
+    // A reader at the end of the sub-pipeline gives its documents the empty
+    // key as one between does, and it is where mongod moves a reader that
+    // followed the `$unionWith` (8.2.11, 2026-12-03, RM-1007:
+    // `[{$unionWith: {coll, pipeline: [{$addFields: {m: {$meta:
+    // "sortKey"}}}]}}, rank]` ties).
+    let read = |s: &Bson| mentions(s, "sortKey");
+    sub_drops || !(between.iter().any(read) || sub.iter().any(read))
 }
 
 /// Whether no stage writes a sort key because mongod's dependency analysis
@@ -649,6 +656,14 @@ pub(crate) fn rewrite_sort_metadata(
         let mut stage = stage;
         let name = name(&stage).to_string();
         let keeps = KEEPS_SORT_METADATA.contains(&name.as_str());
+        // The key an outer rewrite gave a `$unionWith`'s documents
+        // ([`key_union_documents`]) is in place behind it, for a reader
+        // mongod moved into the sub-pipeline (RM-1007).
+        if name == "$_secantusSortKey" && !keyless {
+            out.push(stage);
+            sort_live = true;
+            continue;
+        }
         // With no key at all, `{$meta: "sortKey"}` is missing in every stage
         // (a `$group`'s `_id` null, a `$push` of it nothing), behind a later
         // `$sort` too; and a rank is refused, for which the documents are

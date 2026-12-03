@@ -288,28 +288,46 @@ pub(crate) fn coll_mod_index_fields(doc: &Document) -> Result<(), CommandError> 
     let Ok(index) = doc.get_document("index") else {
         return Ok(());
     };
-    if let Some(unknown) = index.keys().find(|k| !KNOWN.contains(&k.as_str())) {
+    // mongod's IDL parser walks the fields in the order they were sent and
+    // refuses the first unknown or mistyped one; a null is an absent field.
+    for (key, value) in index {
+        if !KNOWN.contains(&key.as_str()) {
+            return Err(CommandError::new(
+                40415,
+                "IDLUnknownField",
+                format!("BSON field 'collMod.index.{key}' is an unknown field."),
+            ));
+        }
+        let expected = match (key.as_str(), value) {
+            (_, Bson::Null) => continue,
+            ("name", Bson::String(_)) | ("keyPattern", Bson::Document(_)) => continue,
+            ("name", _) => "type 'string'",
+            ("keyPattern", _) => "type 'object'",
+            (
+                "expireAfterSeconds",
+                Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) | Bson::Decimal128(_),
+            ) => continue,
+            ("expireAfterSeconds", _) => "types '[long, int, decimal, double]'",
+            (
+                _,
+                Bson::Boolean(_)
+                | Bson::Int32(_)
+                | Bson::Int64(_)
+                | Bson::Double(_)
+                | Bson::Decimal128(_),
+            ) => continue,
+            _ => "types '[double, long, int, bool, decimal]'",
+        };
         return Err(CommandError::new(
-            40415,
-            "IDLUnknownField",
-            format!("BSON field 'collMod.index.{unknown}' is an unknown field."),
-        ));
-    }
-    match index.get("expireAfterSeconds") {
-        None
-        | Some(
-            Bson::Null | Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) | Bson::Decimal128(_),
-        ) => Ok(()),
-        Some(other) => Err(CommandError::new(
             14,
             "TypeMismatch",
             format!(
-                "BSON field 'collMod.index.expireAfterSeconds' is the wrong type '{}', expected \
-                 types '[long, int, decimal, double]'",
-                bson_type_name(other)
+                "BSON field 'collMod.index.{key}' is the wrong type '{}', expected {expected}",
+                bson_type_name(value)
             ),
-        )),
+        ));
     }
+    Ok(())
 }
 
 /// What mongod 8.2.11 refuses of a parsed `collMod` before it looks for the
@@ -514,6 +532,41 @@ mod tests {
         assert_eq!(
             code(doc! {"create": "c", "changeStreamPreAndPostImages": {"enabled": true}}),
             None
+        );
+    }
+
+    #[test]
+    fn coll_mod_index_fields_are_typed_in_order() {
+        let first = |index: Document| {
+            coll_mod_index_fields(&doc! {"collMod": "c", "index": index})
+                .err()
+                .map(|e| e.errmsg)
+        };
+        assert_eq!(
+            first(doc! {"name": "a", "hidden": 1.5, "keyPattern": Bson::Null}),
+            None
+        );
+        assert_eq!(
+            first(doc! {"hidden": "x", "name": 5}).as_deref(),
+            Some(
+                "BSON field 'collMod.index.hidden' is the wrong type 'string', expected types \
+                 '[double, long, int, bool, decimal]'"
+            )
+        );
+        assert_eq!(
+            first(doc! {"name": 5, "foo": 1}).as_deref(),
+            Some("BSON field 'collMod.index.name' is the wrong type 'int', expected type 'string'")
+        );
+        assert_eq!(
+            first(doc! {"foo": 1, "name": 5}).as_deref(),
+            Some("BSON field 'collMod.index.foo' is an unknown field.")
+        );
+        assert_eq!(
+            first(doc! {"keyPattern": [1]}).as_deref(),
+            Some(
+                "BSON field 'collMod.index.keyPattern' is the wrong type 'array', expected type \
+                 'object'"
+            )
         );
     }
 }
