@@ -17296,13 +17296,67 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        ->  Seq Scan on w (actual rows=1000 loops=1)",
         ],
     ),
-    # Still open: an ORDER BY expression, computed into the scan's target
-    # list (RP-1296).
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1296): an ORDER BY
+    # expression is computed into the scan's target list, a column of the
+    # expression's type after the select list's (`prepare_sort_from_pathkeys`),
+    # and a stored key after it is laid out after it. It printed no counts.
     "analyze of a sort on an expression key": (
-        "RP-1296",
+        "RP-1296:fixed",
         _WIDE,
         "explain (analyze, costs off, timing off, summary off)"
         " select * from w order by a % 7 limit 3",
+        [
+            "Limit (actual rows=3 loops=1)",
+            "  ->  Sort (actual rows=3 loops=1)",
+            "        Sort Key: ((a % 7))",
+            "        Sort Method: top-N heapsort  Memory: 25kB",
+            "        ->  Seq Scan on w (actual rows=1000 loops=1)",
+        ],
+    ),
+    "analyze of a quicksort on an expression key": (
+        "RP-1296:fixed",
+        _WIDE,
+        "explain (analyze, costs off, timing off, summary off) select b from w order by a % 7",
+        [
+            "Sort (actual rows=1000 loops=1)",
+            "  Sort Key: ((a % 7))",
+            "  Sort Method: quicksort  Memory: 133kB",
+            "  ->  Seq Scan on w (actual rows=1000 loops=1)",
+        ],
+    ),
+    "analyze of a sort on a key a column follows": (
+        "RP-1296:fixed",
+        _WIDE,
+        "explain (analyze, costs off, timing off, summary off)"
+        " select a from w where a > 100 order by -a, b limit 20 offset 5",
+        [
+            "Limit (actual rows=20 loops=1)",
+            "  ->  Sort (actual rows=25 loops=1)",
+            "        Sort Key: ((- a)), b",
+            "        Sort Method: top-N heapsort  Memory: 32kB",
+            "        ->  Seq Scan on w (actual rows=900 loops=1)",
+            "              Filter: (a > 100)",
+            "              Rows Removed by Filter: 100",
+        ],
+    ),
+    "analyze of a sort on two expression keys": (
+        "RP-1296:fixed",
+        _WIDE,
+        "explain (analyze, costs off, timing off, summary off)"
+        " select * from w order by length(b) desc, a % 3",
+        [
+            "Sort (actual rows=1000 loops=1)",
+            "  Sort Key: (length(b)) DESC, ((a % 3))",
+            "  Sort Method: quicksort  Memory: 141kB",
+            "  ->  Seq Scan on w (actual rows=1000 loops=1)",
+        ],
+    ),
+    # Still open: a select list with a computed column (RP-1296).
+    "analyze of a sort on a computed output column": (
+        "RP-1296",
+        _WIDE,
+        "explain (analyze, costs off, timing off, summary off)"
+        " select a % 7 as m, b from w order by 1 limit 3",
         [
             "Limit (actual rows=3 loops=1)",
             "  ->  Sort (actual rows=3 loops=1)",
