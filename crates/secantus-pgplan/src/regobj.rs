@@ -469,16 +469,24 @@ fn proc_in_schema(schema: &str, bare: &str, wanted: &[String]) -> Option<i64> {
                 .map(|(_, o, _)| *o)
         })
         .or_else(|| {
-            (schema == "pg_catalog")
-                .then(|| {
-                    builtin_proc_oids(bare).iter().copied().find(|oid| {
-                        builtin_regprocedures()
-                            .get(oid)
-                            .is_some_and(|p| p.2.iter().copied().eq(wanted()))
-                    })
+            builtin_proc_oids(bare).iter().copied().find(|oid| {
+                builtin_regprocedures().get(oid).is_some_and(|p| {
+                    builtin_proc_schema(p.0) == schema && p.2.iter().copied().eq(wanted())
                 })
-                .flatten()
+            })
         })
+}
+
+/// The schema of a built-in function, from its `regprocedure` text:
+/// `pg_catalog`'s print bare, and the few in `information_schema`
+/// (`_pg_truetypid`, ...) qualified, as `format_procedure` prints a
+/// function off the default path.
+fn builtin_proc_schema(text: &str) -> String {
+    let name = text.split_once('(').map_or(text, |(n, _)| n);
+    match crate::split_relation_name(name).as_deref() {
+        Ok([schema, _]) => schema.clone(),
+        _ => "pg_catalog".to_string(),
+    }
 }
 
 /// The function a bare `bare(wanted)` finds: the first schema along the
