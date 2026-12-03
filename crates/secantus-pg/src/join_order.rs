@@ -1607,7 +1607,7 @@ impl PgHandler {
             }
             if full {
                 rel.paths
-                    .add_full_paths_general(combo, a_class, b_class, &ra, &rb, rows, None);
+                    .add_full_paths_general(combo, a_class, b_class, &ra, &rb, rows, None, None);
             } else {
                 rel.paths.add_paths_general(
                     combo,

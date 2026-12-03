@@ -3186,14 +3186,14 @@ impl PgHandler {
         let left_join = *kind == JoinKind::Left;
         // A FULL join's WHERE is applied above it, where it can reduce the
         // join (`reduce_outer_joins`): priced with none, on one expression
-        // equality (RP-1297), beside a join filter or not (RP-1240).
+        // equality (RP-1297), beside a join filter or not (RP-1240), or on
+        // one equality between two columns (RP-1356).
         let full_join = *kind == JoinKind::Full;
         if full_join
             && (!full
                 || !sel.filter.is_empty()
                 || sel.residual.is_some()
-                || !equi.is_empty()
-                || expr_keys.len() != 1)
+                || equi.len() + expr_keys.len() != 1)
         {
             return None;
         }
@@ -6241,11 +6241,16 @@ impl PgHandler {
             }
             // No index path won: the sequential scan, where it is the
             // cheaper path (`set_cheapest`, RP-926) -- a bound on the key
-            // that keeps most rows (RP-978).
+            // that keeps most rows (RP-978) -- or an Index Only Scan of
+            // one index, where that index holds every column the side
+            // reads (`check_index_only`, RP-1356).
             match found {
                 Some(f) => f,
                 None => match self.user_scan_path_reading(table, filter, read, &[])? {
                     (scan, None) => (scan, None),
+                    (scan, Some(ix)) if ix.only && ix.bitmap.is_none() && ix.or_arms.is_empty() => {
+                        (scan, Some(ix))
+                    }
                     _ => return None,
                 },
             }
@@ -12995,8 +13000,9 @@ fn hash_semi_join_of(
 /// paths `add_path` keeps (`set_cheapest`). A FULL merge reads both inputs
 /// whole (`initial_cost_mergejoin` takes no `mergejoinscansel` for it), and
 /// the join keeps at least every row of either side
-/// (`calc_joinrel_size_estimate`). An expression key has no MCV list, so
-/// `eqjoinsel` is its formula without lists, as `JoinRel` prices it.
+/// (`calc_joinrel_size_estimate`). The clause's selectivity is
+/// `eqjoinsel` over both keys' statistics, their MCV lists matched where a
+/// column key has one (RP-1356); an expression key has none.
 /// Beside a join filter (`filter`, RP-1240) only the hash joins are paths
 /// (`select_mergejoin_clauses`), which check it on each tuple the clause
 /// passes, and it scales the rows before they are clamped to a side's.
@@ -13005,7 +13011,7 @@ fn hash_full_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option
         self, base_pathlist, InPath, JoinMethod, JoinRel, JoinSide, KeyStats, RelPaths,
     };
     let (a, b) = under_clause_collation(a, b)?;
-    if !hash_key_types_match(&a, &b) || (a.key_ops == 0.0 && b.key_ops == 0.0) {
+    if !hash_key_types_match(&a, &b) {
         return None;
     }
     // The join clause's class (`Search`'s numbering, as
@@ -13087,7 +13093,16 @@ fn hash_full_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option
     let mut rel = JoinRel::new(false);
     let join_filter = (filter.count != 0)
         .then_some((filter.ops * costsize::CPU_OPERATOR_COST, filter.selectivity));
-    rel.add_full_paths_general(0, Some(CLASS), Some(CLASS), &ra, &rb, rows, join_filter);
+    rel.add_full_paths_general(
+        0,
+        Some(CLASS),
+        Some(CLASS),
+        &ra,
+        &rb,
+        rows,
+        join_filter,
+        Some(selectivity),
+    );
     let (cheapest, _) = rel.set_cheapest()?;
     let best = rel.pathlist().get(cheapest).copied()?;
     let width = a.above + b.above;

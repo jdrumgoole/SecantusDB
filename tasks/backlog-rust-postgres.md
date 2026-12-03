@@ -5520,27 +5520,45 @@ a bare expression. The gap tests are in
       Backlog-ID: RP-1296
 
 
-## Found while working RP-1297 (2026-11-29)
+## Found while working RP-1356 (2026-12-03)
 
-- [ ] **A FULL JOIN on a column key over analysed tables is unpriced.**
-      `explain select * from e full join e e2 on e.a = e2.a` is `Hash Full
-      Join (cost=27.50..56.25 rows=1000 width=14)` in PostgreSQL 15.20 (a
-      private cluster, the gap tests' analysed `e`); here the same plan
-      with every cost zero, and EXPLAIN ANALYZE prints no counts below it
-      (`count_hash_join` reads the hashed scan's estimate). Since RP-1297
-      a FULL join on an expression key is priced (`hash_full_join_of`,
-      over `JoinRel::add_full_paths_general`), but that path prices a
-      clause's selectivity by `join_selectivity`, without the keys' MCV
-      lists `eqjoinsel` matches, so a pair of columns is declined
-      (`joined_sides_of`). Over tables never analysed the same plans
-      print a Hash Full Join where PostgreSQL merges (`g1 full join g2 on
-      g1.a = g2.a`, 300 rows a side: `Merge Full Join
-      (cost=176.34..303.67 rows=8064 width=72)`). Unpriced, the join
-      hashes its right side as written and scans each table sequentially:
-      one filtered by `a < 10` (`e full join (select a as x from k where a
-      < 10) s on s.x = e.a`) is an Index Only Scan there.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a full join on a column key over analysed tables is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a full join to a subquery bounded on its key]
-      Backlog-ID: RP-1356
+- [ ] **A join to a subquery that keeps its columns' names draws the
+      subquery's alias and drops its scan's qual.** `explain select * from
+      e left join (select * from k where b = 'v1') s on s.a = e.a` is in
+      PostgreSQL 15.20 (a private cluster, the gap tests' analysed `e` and
+      `k`) `Hash Cond: (e.a = k.a)` over `Seq Scan on k` with `Filter: (b
+      = 'v1'::text)`; here `Hash Cond: (e.a = s.a)` over `Seq Scan on k s`
+      and no Filter, though the costs are PostgreSQL's. The same for `(select
+      a from k where a < 10) s`, whose `Index Cond: (a < 10)` is lost, and
+      for any join kind. A subquery that renames its column (`select a as
+      x from k where a < 10`) is drawn as PostgreSQL draws it.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join to a subquery keeping its column names draws its table]
+      Backlog-ID: RP-1854
+- [ ] **EXPLAIN ANALYZE of a join to a pulled-up subquery draws a
+      Subquery Scan with no counts.** `explain (analyze, costs off, timing
+      off, summary off) select e.b, s.x from e left join (select a as x
+      from e where a < 10) s on s.x = e.a` is in PostgreSQL 15.20 (a
+      private cluster) the plain EXPLAIN's plan with counts: `Hash Cond:
+      (e.a = e_1.a)`, the Hash's `Buckets` line, and `Seq Scan on e e_1
+      (actual rows=9 loops=1)` with its Filter and `Rows Removed by
+      Filter: 991`. Here `Hash Cond: (e.a = s.x)` over `Subquery Scan on
+      s` over `Seq Scan on e`, no counts below the join and no Filter,
+      though the plain EXPLAIN is PostgreSQL's (since RP-1356 for an
+      indexed key's bound too).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a left join to a pulled-up subquery]
+      Backlog-ID: RP-1855
+- [ ] **An inner join of two subqueries each bounding an indexed key is
+      an unpriced hash join.** `explain select * from (select a from k
+      where a < 10) s join (select a from k where a > 990) s2 on s.a =
+      s2.a` is in PostgreSQL 15.20 (a private cluster, the gap tests'
+      analysed `k`) `Merge Join (cost=0.55..16.94 rows=1 width=8)` of two
+      Index Only Scans of `k_pkey`, each in the key's order; here a Hash
+      Join with every cost zero. Since RP-1356 one such side joined to an
+      unbounded table is priced (a Hash Join over its Index Only Scan);
+      two bounded sides are declined, and the merge of two presorted
+      index paths under `mergejoinscansel` is not weighed there.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an inner join of two subqueries bounded on an indexed key merges]
+      Backlog-ID: RP-1856
 
 
 ## Found while working RP-1130 (2026-11-28)
@@ -6923,14 +6941,13 @@ rows each, `k.a` the primary key).
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an aggregate over a three-table chain is searched]
       Backlog-ID: RP-1568
 
-- [ ] **An aggregate over a join is unpriced where it reads an expression,
-      or the join an index range.** `explain select sum(e.a + k.a) from e
-      join k on e.a = k.a` prices the Hash Join but prints the Aggregate at
-      zero, `(cost=50.14..50.15 rows=1 width=8)` there:
-      `agg_clause_costs` declines an expression argument. `select count(*)
-      ... where e.b = 'v1' and k.a < 50` prices no node, and reads `k` by a
-      Seq Scan rather than the Index Only Scan PostgreSQL hashes.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an aggregate of an expression over a join is priced], tests/backlog/test_rp_explain_costs.py::test_plan[an aggregate over a join of an index range is priced]
+- [ ] **An aggregate over a join is unpriced where it reads an
+      expression.** `explain select sum(e.a + k.a) from e join k on e.a =
+      k.a` prices the Hash Join but prints the Aggregate at zero,
+      `(cost=50.14..50.15 rows=1 width=8)` there: `agg_clause_costs`
+      declines an expression argument. (One over a join of an index range
+      is priced since RP-1356.)
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an aggregate of an expression over a join is priced]
       Backlog-ID: RP-1569
 
 - [ ] **An aggregate over one table filtered by an expression prints a

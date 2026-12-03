@@ -7740,7 +7740,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "an aggregate over a join of an index range is priced": (
-        "RP-1569",
+        "RP-1569:fixed",
         _ANALYSED,
         "explain select count(*) from e join k on e.a = k.a where e.b = 'v1' and k.a < 50",
         [
@@ -17560,6 +17560,90 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              Output: k.a, k.b",
         ],
     ),
+    # Measured on a private PostgreSQL 15.20 cluster (2026-12-03): a join
+    # to a subquery that keeps its column names, EXPLAIN ANALYZE of one to
+    # a pulled-up subquery, and two subqueries bounding an indexed key
+    # (found while working RP-1356).
+    "a join to a subquery keeping its column names draws its table": (
+        "RP-1854",
+        _ANALYSED,
+        "explain select * from e left join (select * from k where b = 'v1') s on s.a = e.a",
+        [
+            "Hash Left Join  (cost=18.75..36.39 rows=1000 width=14)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "analyze of a left join to a pulled-up subquery": (
+        "RP-1855",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) select e.b, s.x from e "
+        "left join (select a as x from e where a < 10) s on s.x = e.a",
+        [
+            "Hash Left Join (actual rows=1000 loops=1)",
+            "  Hash Cond: (e.a = e_1.a)",
+            "  ->  Seq Scan on e (actual rows=1000 loops=1)",
+            "  ->  Hash (actual rows=9 loops=1)",
+            "        Buckets: 1024  Batches: 1  Memory Usage: 9kB",
+            "        ->  Seq Scan on e e_1 (actual rows=9 loops=1)",
+            "              Filter: (a < 10)",
+            "              Rows Removed by Filter: 991",
+        ],
+    ),
+    "an inner join of two subqueries bounded on an indexed key merges": (
+        "RP-1856",
+        _ANALYSED,
+        "explain select * from (select a from k where a < 10) s join "
+        "(select a from k where a > 990) s2 on s.a = s2.a",
+        [
+            "Merge Join  (cost=0.55..16.94 rows=1 width=8)",
+            "  Merge Cond: (k.a = k_1.a)",
+            "  ->  Index Only Scan using k_pkey on k  (cost=0.28..8.43 rows=9 width=4)",
+            "        Index Cond: (a < 10)",
+            "  ->  Index Only Scan using k_pkey on k k_1  (cost=0.28..8.45 rows=10 width=4)",
+            "        Index Cond: (a > 990)",
+        ],
+    ),
+    # A join to a subquery whose WHERE bounds an indexed key reads it
+    # through an Index Only Scan, on any join kind (RP-1356).
+    "a left join to a subquery bounded on its key": (
+        "RP-1356",
+        _ANALYSED,
+        "explain select e.b, s.x from e left join (select a as x from k where a < 10) s "
+        "on s.x = e.a",
+        [
+            "Hash Left Join  (cost=8.54..26.18 rows=1000 width=7)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=8.43..8.43 rows=9 width=4)",
+            "        ->  Index Only Scan using k_pkey on k  (cost=0.28..8.43 rows=9 width=4)",
+            "              Index Cond: (a < 10)",
+        ],
+    ),
+    # Half of `sk`'s rows are one key, its MCV: each path's tuples are
+    # `eqjoinsel`'s over the MCV lists, which makes the merge rescan the
+    # repeated key and lose to the hash (RP-1356).
+    "a full join on a skewed key is priced by its mcv list": (
+        "RP-1356",
+        _ANALYSED
+        + [
+            "create table sk (a int, b text)",
+            "insert into sk select case when g <= 500 then 1 else g end, 'x'"
+            " from generate_series(1, 1000) g",
+            "analyze sk",
+        ],
+        "explain select * from sk full join sk sk2 on sk.a = sk2.a",
+        [
+            "Hash Full Join  (cost=27.50..3175.00 rows=250500 width=12)",
+            "  Hash Cond: (sk.a = sk2.a)",
+            "  ->  Seq Scan on sk  (cost=0.00..15.00 rows=1000 width=6)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=6)",
+            "        ->  Seq Scan on sk sk2  (cost=0.00..15.00 rows=1000 width=6)",
+        ],
+    ),
     # Measured on a private PostgreSQL 15.20 cluster: a FULL join on a
     # column key over analysed tables (found while working RP-1297).
     "a full join on a column key over analysed tables is priced": (
@@ -24249,6 +24333,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1356",
         "RP-1066",
         "RP-1544",
         "RP-1543",
