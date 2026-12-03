@@ -3654,16 +3654,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       Verify: tests/backlog/test_rm_found_rm917.py::test_a_near_update_reports_its_works
       Backlog-ID: RM-984
 
-## Found working RM-1048, oplog scans (2026-12-01)
-
-- [ ] **A LIMIT under a SUBPLAN is worked once too often.** `explain` of a
-      `find` with a limit and a rooted `$or` no index serves counts the
-      LIMIT's works one past mongod 8.2.11's: the SUBPLAN above it finds it
-      at its end without working it, and this server counts that work for
-      both stages (5 and 6 under a SUBPLAN of 6 works, `limit: 2` filled).
-      Verify: tests/backlog/test_rm_found_oplog_scan.py::test_a_limit_under_a_subplan_is_not_worked_at_its_end
-      Backlog-ID: RM-1064
-
 ## Found working RM-903, a `$limit` copied ahead of an `$unwind` (2026-12-02)
 
 - [ ] **A `$limit` is not copied ahead of an `$unwind` that keeps every
