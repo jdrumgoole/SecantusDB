@@ -5827,15 +5827,41 @@ a bare expression. The gap tests are in
 
 ## Found while working RP-1242 (2026-11-30)
 
-- [ ] **A row comparison in a scan's WHERE is unpriced.** `explain select *
-      from e where (a, b) = (3, 'x')`, or `(a, b) in ((3, 'x'))`, is in
-      PostgreSQL 15.20 `Seq Scan on e (cost=0.00..20.00 rows=1 width=7)`,
-      `Filter: ((a = 3) AND (b = 'x'::text))`: `make_row_comparison_op`
-      makes an AND of the columns' comparisons. Here the Filter is right
-      and every cost zero. `in_single.rs` leaves a row alone, so both forms
-      want the one rewrite.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a row comparison], tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a row in list of one]
-      Backlog-ID: RP-1415
+- [ ] **An ordering of rows in a scan's WHERE is unpriced.** `explain
+      select * from e where (a, b) < (3, 'x')` is in PostgreSQL 15.20 `Seq
+      Scan on e (cost=0.00..20.00 rows=2 width=7)`, `Filter: (ROW(a, b) <
+      ROW(3, 'x'::text))`: `make_row_comparison_op` keeps any operator but
+      `=` / `<>` over rows of two or more columns as a `RowCompareExpr`,
+      which `clause_selectivity` prices by its first columns' operator
+      (`rowcomparesel`). Here the Filter is right and every cost zero. (A
+      row `=` / `<>` and a row's IN list are the columns' comparisons since
+      RP-1415.)
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by an ordering of rows]
+      Backlog-ID: RP-1959
+
+- [ ] **IS DISTINCT FROM in a scan's WHERE is unpriced, and over rows is
+      drawn as `(...)`.** `explain select * from e where (a is distinct
+      from 3) or (b is distinct from 'x')` is in PostgreSQL 15.20 `Seq
+      Scan on e (cost=0.00..20.00 rows=1000 width=7)`; here every cost is
+      zero (`NOT (a IS DISTINCT FROM 3)` alike). `(a, b) is not distinct
+      from (3, 'x')` is there `Filter: ((NOT (a IS DISTINCT FROM 3)) AND
+      (NOT (b IS DISTINCT FROM 'x'::text)))` (`make_row_distinct_op`, an OR
+      of the columns' DistinctExprs, under a NOT that `negate_clause`
+      pushes down), `rows=1`; here `Filter: (...)` and every cost zero, and
+      `(a, b) is distinct from (3, 'x')` alike. The rows' answers are
+      right (1 and 999 rows over `(3, 'v3')`).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by is distinct from], tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by rows not distinct]
+      Backlog-ID: RP-1960
+
+- [ ] **A row compared within a compared row is drawn as its columns.**
+      `explain select * from e where ((a, b), a) = ((3, 'x'), 3)` is in
+      PostgreSQL 15.20 `Filter: ((ROW(a, b) = '(3,x)'::record) AND (a =
+      3))`, `cost=0.00..20.00 rows=1 width=7`: `make_row_comparison_op`
+      compares the inner rows with `record_eq`, once, and does not recurse
+      (`in_single.rs` keeps it so since RP-1415). Here `Filter: (((a = 3)
+      AND (b = 'x'::text)) AND (a = 3))` and every cost zero.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a row compared within a row]
+      Backlog-ID: RP-1961
 
 - [ ] **A scan filtered by a numeric, timestamp or float8 comparison that
       lowers to several arms is unpriced, and so is a join over it.** Over

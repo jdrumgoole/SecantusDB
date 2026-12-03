@@ -15840,6 +15840,100 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  Filter: ((a = 3) AND (b = 'x'::text))",
         ],
     ),
+    "a scan filtered by a row inequality": (
+        "RP-1415",
+        _ANALYSED,
+        "explain select * from e where (a, b) <> (3, 'x')",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=1000 width=7)",
+            "  Filter: ((a <> 3) OR (b <> 'x'::text))",
+        ],
+    ),
+    "a scan filtered by a row in list of two": (
+        "RP-1415",
+        _ANALYSED,
+        "explain select * from e where (a, b) in ((3, 'x'), (4, 'y'))",
+        [
+            "Seq Scan on e  (cost=0.00..25.00 rows=1 width=7)",
+            "  Filter: (((a = 3) AND (b = 'x'::text)) OR ((a = 4) AND (b = 'y'::text)))",
+        ],
+    ),
+    "a scan filtered by a row not in list of two": (
+        "RP-1415",
+        _ANALYSED,
+        "explain select * from e where (a, b) not in ((3, 'x'), (4, 'y'))",
+        [
+            "Seq Scan on e  (cost=0.00..25.00 rows=1000 width=7)",
+            "  Filter: (((a <> 3) OR (b <> 'x'::text)) AND ((a <> 4) OR (b <> 'y'::text)))",
+        ],
+    ),
+    "a scan filtered by a row comparison and a range": (
+        "RP-1415",
+        _ANALYSED,
+        "explain select * from e where (a, b) = (3, 'x') and a > 1",
+        [
+            "Seq Scan on e  (cost=0.00..22.50 rows=1 width=7)",
+            "  Filter: ((a > 1) AND (a = 3) AND (b = 'x'::text))",
+        ],
+    ),
+    "a key's index scan under a row comparison": (
+        "RP-1415",
+        _ANALYSED,
+        "explain select * from k where (a, b) = (3, 'x')",
+        [
+            "Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "  Index Cond: (a = 3)",
+            "  Filter: (b = 'x'::text)",
+        ],
+    ),
+    "a join on a row comparison": (
+        "RP-1415",
+        _ANALYSED,
+        "explain select * from e join k on (e.a, e.b) = (k.a, k.b)",
+        [
+            "Hash Join  (cost=30.00..50.25 rows=100 width=14)",
+            "  Hash Cond: ((e.a = k.a) AND (e.b = k.b))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a scan filtered by an ordering of rows": (
+        "RP-1959",
+        _ANALYSED,
+        "explain select * from e where (a, b) < (3, 'x')",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=2 width=7)",
+            "  Filter: (ROW(a, b) < ROW(3, 'x'::text))",
+        ],
+    ),
+    "a scan filtered by is distinct from": (
+        "RP-1960",
+        _ANALYSED,
+        "explain select * from e where (a is distinct from 3) or (b is distinct from 'x')",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=1000 width=7)",
+            "  Filter: ((a IS DISTINCT FROM 3) OR (b IS DISTINCT FROM 'x'::text))",
+        ],
+    ),
+    "a scan filtered by rows not distinct": (
+        "RP-1960",
+        _ANALYSED,
+        "explain select * from e where (a, b) is not distinct from (3, 'x')",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=1 width=7)",
+            "  Filter: ((NOT (a IS DISTINCT FROM 3)) AND (NOT (b IS DISTINCT FROM 'x'::text)))",
+        ],
+    ),
+    "a scan filtered by a row compared within a row": (
+        "RP-1961",
+        _ANALYSED,
+        "explain select * from e where ((a, b), a) = ((3, 'x'), 3)",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=1 width=7)",
+            "  Filter: ((ROW(a, b) = '(3,x)'::record) AND (a = 3))",
+        ],
+    ),
     "a scan filtered by a numeric equality": (
         "RP-1416",
         _SEVERAL_ARMS,
@@ -25492,6 +25586,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1415",
         "RP-1412",
         "RP-1413",
         "RP-1951",
