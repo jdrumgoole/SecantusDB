@@ -573,6 +573,13 @@ pub fn multirange_name_for(range: &str) -> String {
     }
 }
 
+/// The multirange a range type goes with: a custom range's is the one its
+/// catalog row names (installed by the wire layer), which the range keeps
+/// through a rename; a builtin's is [`multirange_name_for`]'s.
+pub fn multirange_of(range: &str) -> String {
+    crate::user_range_multirange(range).unwrap_or_else(|| multirange_name_for(range))
+}
+
 /// The range type a multirange is built from. A builtin multirange comes
 /// from the table; a custom range's auto-created companion (`testmultirange`
 /// for `testrange`) from the registry the wire layer installs.

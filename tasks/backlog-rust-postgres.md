@@ -1586,16 +1586,11 @@ per query.
       Also slow, not only large: `count(*)` over that chain of 2,000 and 10
       rows (4,994,835 joined) takes 48 s in a debug build, where PostgreSQL
       takes 0.4 s.
-      The streamed four-table select sits close to the file's 64 MB bound
-      on CI: `test_a_select_over_four_searched_tables_does_not_hold_its_rows`
-      (RP-1227's regression test for the streamed last join) rose 66 MB
-      (208 -> 274 MB) returning its 208,980 rows on PR #3487 (`9aa459dc`,
-      run 47018232982, 2026-12-03). The snapshot's commit was RP-1077's
-      `pg_relation_filenode`, and the 13 snapshots before it passed. The
-      joins below the last make about 4,600 rows and the last hands on
-      256 left rows' matches (about 11,500) at a time, so what holds the
-      rest is not yet known: measure the rise per stage on a fresh debug
-      server before changing the bound.
+      The streamed four-table select's 64 to 72 MB on CI (PRs #3487,
+      #3494) was its plan's top join, a nested loop over a parameterized
+      inner side, collecting every joined row before handing any on;
+      PR #3494 hands them on as the loop makes them, and five runs on CI's
+      runner then rose 31 to 32 MB.
       Verify: tests/backlog/test_rp_join_memory.py::test_a_sorted_select_over_a_join_does_not_hold_its_rows, tests/backlog/test_rp_join_memory.py::test_array_agg_over_a_join_holds_only_its_values, tests/backlog/test_rp_join_memory.py::test_a_money_sum_over_a_join_does_not_hold_its_rows
       Backlog-ID: RP-1227
 
@@ -2835,20 +2830,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a comma item beside a left join is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a comma item beside a join using is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a comma item beside an on filter is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a comma item joined on two columns is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a comma item no clause joins is materialized], tests/backlog/test_rp_explain_costs.py::test_plan[a three-way comma join with an or filter is searched]
       Backlog-ID: RP-1671
 
-- [ ] **A three-way join with a range on an indexed join key is run in its
-      written order.** `select e.a, k.a, k2.a from e join k on e.b = k.b
-      join k k2 on k2.a = e.a where k2.a < 3 and k.a < 25` (`e`, `k`
-      analysed, 1000 rows, `k.a` the primary key) hashes `k` and then `k2`
-      onto `e`, both read by a Seq Scan, and returns `(1, 1, 1), (1, 11,
-      1), (1, 21, 1), ...`; a private PostgreSQL 15.20 cluster probes
-      `k`'s Index Scan (`Index Cond: (a < 25)`) with a Hash of `e` joined
-      to `k2`'s Index Only Scan, and returns `(1, 1, 1), (2, 2, 2), (1,
-      11, 1), ...`. `three_table_plan` declines such a join, so neither
-      the rows nor EXPLAIN follow its order; the comma form is alike.
-      Found while working RP-1322.
-      Verify: tests/backlog/test_rp_found_rp1322.py::test_a_range_on_a_join_key_is_searched
-      Backlog-ID: RP-1672
-
 - [ ] **A class-constant join is still unpriced under a small LIMIT, where
       an index holds a further ON equality's column, where two equalities
       share a member, and beside a third table.**
@@ -3198,7 +3179,11 @@ a regression test.
       2026-12-02 working RP-1312 (a change to EXPLAIN's printing only): a
       3-worker run of 20 files, load average 3-3.5, the same file's module
       server held past 30 s and then 10 s more after SIGTERM, 1 teardown
-      error beside 3,662 passes; the test alone stops in 0.5 s.
+      error beside 3,662 passes; the test alone stops in 0.5 s. Seen
+      again 2026-12-03 working RP-1364 (a change to EXPLAIN's costing
+      only): `tools/backlog.py verify --regressions` over 11 files, 3
+      workers, load average 4-5, the same file's module server held past
+      30 s and 10 s more, 1 teardown error beside 2,561 passes.
       Verify: none -- a stop time under load; no test can hold a budget on a shared machine
       Backlog-ID: RP-1756
 
@@ -4494,9 +4479,10 @@ rolls back.
       Backlog-ID: RP-1664
 - [ ] **`ALTER TABLE | SEQUENCE IF EXISTS` of a missing relation sends no
       notice.** `alter table if exists nosuch add column y int` (and
-      `rename to`, `rename column`) and `alter sequence if exists nosuch
-      restart` send `relation "nosuch" does not exist, skipping` on
-      PostgreSQL 15.20, the name without its schema; here nothing.
+      `rename to`, `rename column`, and each as `alter foreign table`)
+      and `alter sequence if exists nosuch restart` send `relation
+      "nosuch" does not exist, skipping` on PostgreSQL 15.20, the name
+      without its schema; here nothing.
       Verify: tests/backlog/test_rp_found_rp1363.py::test_alter_if_exists_notice
       Backlog-ID: RP-1665
 - [ ] **A `DROP ... IF EXISTS` notice loses the schema its table was
@@ -5109,8 +5095,7 @@ answers all pass on that cluster.
         derives the oids of defaults (`attrdef_oid`), of some constraints
         and of the RI triggers from names, so those lines come out of
         place (`drop table t` of `(a int default 1 check (a > 0))`: the
-        default after the constraint); a table's toast table and its
-        index are not reported, having no catalog rows (RP-1140);
+        default after the constraint);
       - a DROP of a function, trigger, rule, policy, extension or any
         other kind than a relation, type, domain or schema, or a column
         or constraint of a table, does not run the walk;
@@ -5509,141 +5494,97 @@ a bare expression. The gap tests are in
       the loop's 60.16).
       Verify: none -- no shape measured reaches it: PostgreSQL hashes every join of an expression key against a unique column built so far, up to 100,000 rows a side and at the smallest work_mem
       Backlog-ID: RP-1128
-- [ ] **EXPLAIN ANALYZE of a Sort on an expression, past `work_mem`, or
-      over a join or an aggregate prints no `Sort Method`, and no counts
-      below it.** Since RP-1296 a Sort over one table's Seq Scan (bare or
-      with its Filter), on column keys, at the top of the plan or under
-      its Limit, prints them as a private PostgreSQL 15.20 cluster does
+- [ ] **EXPLAIN ANALYZE of a Sort under a computed select list, past
+      `work_mem`, or over a join or an aggregate prints no `Sort Method`,
+      and no counts below it.** Since RP-1296 a Sort over one table's Seq
+      Scan (bare or with its Filter), at the top of the plan or under its
+      Limit, prints them as a private PostgreSQL 15.20 cluster does
       (`join_analyze::analyze_plain_sort`: the quicksort, the bounded
-      heap under a LIMIT, WITH TIES' extra row). Still bare: an ORDER BY
-      expression (`select * from w order by a % 7 limit 3`, PostgreSQL
-      `top-N heapsort  Memory: 25kB`), which the scan's target list
-      computes as a column of its own (the `computed` argument of
-      `heap::minimal_tuple_len_with`, its type the expression's); a select
-      list with a computed column; a sort past `work_mem` (`set work_mem
-      = '64kB'`, 5,000 rows: `Sort Method: external merge  Disk: 328kB`,
-      the tapes not modelled); and a Sort over a join or an aggregate.
+      heap under a LIMIT, WITH TIES' extra row), on column keys and on
+      ORDER BY expressions, each computed into the Sort's tuple as a
+      column of the expression's type after the select list's (2026-12-03).
+      Still bare: a select list with a computed column (`select a % 7 as m,
+      b from w order by 1 limit 3`, PostgreSQL `top-N heapsort  Memory:
+      25kB`; `count_plain_sort` declines any `sel.casts` entry, whose
+      value and type the tuple would carry in its select-list place); a
+      volatile or correlated ORDER BY expression, which the count would
+      evaluate a second time; a sort past `work_mem` (`set work_mem =
+      '64kB'`, 5,000 rows: `Sort Method: external merge  Disk: 328kB`, the
+      tapes not modelled); and a Sort over a join or an aggregate.
       Found while working RP-1033.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a sort on an expression key]
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a sort on a computed output column]
       Backlog-ID: RP-1296
 
 
-## Found while working RP-1297 (2026-11-29)
+## Found while working RP-1356 (2026-12-03)
 
-- [ ] **A FULL JOIN on a column key over analysed tables is unpriced.**
-      `explain select * from e full join e e2 on e.a = e2.a` is `Hash Full
-      Join (cost=27.50..56.25 rows=1000 width=14)` in PostgreSQL 15.20 (a
-      private cluster, the gap tests' analysed `e`); here the same plan
-      with every cost zero, and EXPLAIN ANALYZE prints no counts below it
-      (`count_hash_join` reads the hashed scan's estimate). Since RP-1297
-      a FULL join on an expression key is priced (`hash_full_join_of`,
-      over `JoinRel::add_full_paths_general`), but that path prices a
-      clause's selectivity by `join_selectivity`, without the keys' MCV
-      lists `eqjoinsel` matches, so a pair of columns is declined
-      (`joined_sides_of`). Over tables never analysed the same plans
-      print a Hash Full Join where PostgreSQL merges (`g1 full join g2 on
-      g1.a = g2.a`, 300 rows a side: `Merge Full Join
-      (cost=176.34..303.67 rows=8064 width=72)`). Unpriced, the join
-      hashes its right side as written and scans each table sequentially:
-      one filtered by `a < 10` (`e full join (select a as x from k where a
-      < 10) s on s.x = e.a`) is an Index Only Scan there.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a full join on a column key over analysed tables is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a full join to a subquery bounded on its key]
-      Backlog-ID: RP-1356
+- [ ] **EXPLAIN ANALYZE of a join to a pulled-up subquery draws a
+      Subquery Scan with no counts.** `explain (analyze, costs off, timing
+      off, summary off) select e.b, s.x from e left join (select a as x
+      from e where a < 10) s on s.x = e.a` is in PostgreSQL 15.20 (a
+      private cluster) the plain EXPLAIN's plan with counts: `Hash Cond:
+      (e.a = e_1.a)`, the Hash's `Buckets` line, and `Seq Scan on e e_1
+      (actual rows=9 loops=1)` with its Filter and `Rows Removed by
+      Filter: 991`. Here `Hash Cond: (e.a = s.x)` over `Subquery Scan on
+      s` over `Seq Scan on e`, no counts below the join and no Filter,
+      though the plain EXPLAIN is PostgreSQL's (since RP-1356 for an
+      indexed key's bound too).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a left join to a pulled-up subquery]
+      Backlog-ID: RP-1855
+- [ ] **An inner join of two subqueries each bounding an indexed key is
+      an unpriced hash join.** `explain select * from (select a from k
+      where a < 10) s join (select a from k where a > 990) s2 on s.a =
+      s2.a` is in PostgreSQL 15.20 (a private cluster, the gap tests'
+      analysed `k`) `Merge Join (cost=0.55..16.94 rows=1 width=8)` of two
+      Index Only Scans of `k_pkey`, each in the key's order; here a Hash
+      Join with every cost zero. Since RP-1356 one such side joined to an
+      unbounded table is priced (a Hash Join over its Index Only Scan);
+      two bounded sides are declined, and the merge of two presorted
+      index paths under `mergejoinscansel` is not weighed there.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an inner join of two subqueries bounded on an indexed key merges]
+      Backlog-ID: RP-1856
 
-
-## Found while working RP-1130 (2026-11-28)
-
-- [ ] **A LEFT join on two hash clauses whose WHERE tests one `IS NULL`
-      is an unpriced anti join.** `explain select * from e left join e e2
-      on e.a = e2.a and e.b = e2.b where e2.b is null` is in PostgreSQL
-      15.20 (a private cluster, the gap tests' analysed `e`) `Hash Anti
-      Join (cost=30.00..52.50 rows=1 width=14)` with `Hash Cond: ((e.a =
-      e2.a) AND (e.b = e2.b))`; here the same shape prints zeros. The
-      anti join is recognised (`left_anti_tests`), but `hash_join_estimate`
-      prices an anti join on one hash clause only (`more` must be empty):
-      over two, `compute_semi_anti_join_factors` multiplies the clauses'
-      `eqjoinsel_semi` (both 1 here, so `rows=1`), and `cost_hashjoin` pays
-      both clauses a built and a probed row (`startup 15 + (2 x 0.0025 +
-      0.01) x 1000 = 30`) and the bucket on the smaller of their
-      `estimate_hash_bucket_stats`, as `hash_join_of`'s `more` does for an
-      inner join.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join on two hash clauses whose where tests one is null is an anti join]
-      Backlog-ID: RP-1237
 
 ## Found while working RP-1237 (2026-11-29)
 
-- [ ] **A LEFT join to a filtered subquery or view, tested `IS NULL` on
-      the filtered column, is unpriced, and the view's plan loses its Hash
-      Cond.** `explain select * from e left join (select * from e where b
-      = 'v1') e2 on e.a = e2.a where e2.b is null` is in PostgreSQL 15.20
-      (a private cluster, the gap tests' analysed `e`) `Hash Left Join
-      (cost=18.75..38.50 rows=1 width=14)`, `Hash Cond: (e.a = e_1.a)`,
-      `Filter: (e_1.b IS NULL)`, over `Seq Scan on e e_1` with `Filter: (b
-      = 'v1'::text)`; through a view `ev` of that subquery the same. The
-      subquery's WHERE is no ON qual, so `reduce_outer_joins` leaves the
-      join outer (an ON's `e2.b = 'v1'` would make it the anti join,
-      RP-1237). Here the subquery prints zeros, the relation `e2` rather
-      than PostgreSQL's `e_1`, and no Filter on the nullable scan; the view
-      prints no Hash Cond and no Filter at all. `left_null_filter` refuses
-      both, as it does any leaf filter naming the tested column.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a filtered subquery tested is null on that column is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a filtered view tested is null on that column is priced]
-      Backlog-ID: RP-1358
-
-## Found while working RP-1238 (2026-11-29)
-
-- [ ] **A join side's WHERE test of its own join key `IS NULL` is
-      unpriced.** `explain select * from e join e e2 on e.a = e2.a where
-      e.a is null` is in PostgreSQL 15.20 (a private cluster, the gap
-      tests' analysed `e`) `Hash Join (cost=15.01..33.77 rows=1
-      width=14)`, the test `e`'s scan filter (`rows=1`, `Filter: (a IS
-      NULL)`) and that scan hashed; the LEFT join's form (`e left join e
-      e2 ... where e.a is null`) is the same plan as a `Hash Right Join`.
-      Here both draw that filter on the scan but print every cost zero:
-      `hash_join_estimate_over`'s `priced` refuses a side filter naming
-      the join key (unless `keeps_join_clause`), as a restriction of the
-      key changes the key's statistics `eqjoinsel` and the bucket size
-      read. Found while working RP-1238. A LEFT join a strict conjunct
-      makes inner (`e left join e2 ... where length(e2.b) > 1 and e2.a is
-      null`, RP-1243) is drawn as PostgreSQL's plan and unpriced for the
-      same reason.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an inner join whose where tests one side's key is null is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join whose where tests its preserved key is null is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join made inner beside a null test of its key is priced]
-      Backlog-ID: RP-1364
+- [ ] **A LEFT join on two hash clauses to, or from, a side keyed by a
+      B-tree, whose WHERE tests one `IS NULL`, is an unpriced anti join.**
+      `explain select * from e left join k on e.a = k.a and e.b = k.b
+      where k.b is null` is in PostgreSQL 15.20 (a private cluster, the
+      gap tests' analysed `e` and `k`) `Hash Anti Join (cost=30.00..52.50
+      rows=1 width=14)` over two Seq Scans, `k` hashed; with `k`
+      preserved (`k left join e ... where e.b is null`) the same costs.
+      Here both print zeros: `hash_anti_join_of` prices several hash
+      clauses (RP-1237) only where no key is a B-tree's, since over them
+      `match_unsorted_outer` weighs a loop probing `k_pkey` on its one
+      indexed clause with the other a qual of the probe, and a merge
+      reading `k_pkey` presorted on its first clause, neither modelled
+      for more than one clause.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an anti join on two hash clauses to a primary key is priced], tests/backlog/test_rp_explain_costs.py::test_plan[an anti join on two hash clauses from a primary key is priced]
+      Backlog-ID: RP-1859
 
 ## Found while working RP-1071 (2026-11-26)
 
 
-## Found while working RP-1131 (2026-11-28)
+## Found while working RP-1387 (2026-12-03)
 
-- [ ] **An ORDER BY a column of a merge's second clause sorts the join.**
-      `explain select * from e join e e2 on e.a + 1 = e2.a + 2 and e.b =
-      e2.b order by e.b` is in PostgreSQL 15.20 (a private cluster, the gap
-      tests' analysed `e`) the `Merge Join (cost=129.66..159.66 rows=500
-      width=14)` with no Sort over it: `select_outer_pathkeys_for_merge`
-      adopts the query's pathkeys, so the merge leads with the ordered
-      clause, `Merge Cond: ((e.b = e2.b) AND (((e.a + 1)) = ((e2.a + 2))))`
-      and `Sort Key: e.b, ((e.a + 1))`. Here an unpriced Sort over an
-      unpriced Hash Join: `joined_merge_order_select` clears the ORDER BY
-      only for a join on one clause, and the merge on several draws its
-      clauses in the ON's order (found while working RP-1239).
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on an expression pair and a column pair ordered by the column]
-      Backlog-ID: RP-1367
+- [ ] **A domain column cast to its base type is planned as no cast.**
+      `explain select * from dd join e on dd.a::int = e.a`, `dd.a` of a
+      domain over `int`, is in PostgreSQL 15.20 (a private cluster, the gap
+      tests' analysed `e` and `dd`) `Hash Join (cost=27.50..56.25 rows=1000
+      width=14)`, `Hash Cond: ((dd.a)::integer = e.a)`: the cast is a
+      RelabelType, which EXPLAIN prints and `examine_variable` looks
+      through to the column's statistics. Here an unpriced Nested Loop
+      (`explicit_cast_cost` prices no same-oid cast, and the column's
+      `pg_type` is the base type). A WHERE prints `Filter: (a = 5)` for
+      PostgreSQL's `Filter: ((a)::integer = 5)`, unpriced; a cast to the
+      domain itself (`a::dint`) prints the same. RP-1387's EXPLAIN pass
+      treats a domain column as of its domain, so it leaves these casts in.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on a domain column cast to its base type is a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a domain column cast to its base type prints the cast]
+      Backlog-ID: RP-1920
 
 ## Found while working RP-1241 (2026-11-30)
 
-- [ ] **A join on a cast that adds no work is unpriced.** A cast to the
-      operand's own type builds no node (`e join e e2 on e.a::int =
-      e2.a`), and a binary-coercible one is a RelabelType that costs
-      nothing (`(e.b || 'x')::varchar = e2.b`). PostgreSQL 15.20 (a private
-      cluster, the gap tests' analysed `e`) plans the first as `Hash Join
-      (cost=27.50..56.25 rows=1000 width=14)`, `Hash Cond: (e.a = e2.a)`.
-      Here each is an unpriced Nested Loop whose Join Filter is printed
-      without the cast, as PostgreSQL prints it: `explicit_cast_cost`
-      answers `None` for both. Charging nothing is not the whole fix: an
-      operand cast to its own type is the same equivalence class member as
-      the operand, and `join_classes` compares the expressions with the
-      cast still in them.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on a cast of a column to its own type is a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a join on a cast of an expression to its own type is a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a join on a binary coercible cast of an expression is a merge join]
-      Backlog-ID: RP-1387
 - [ ] **A join on a cast key beside a column pair is unpriced.**
       `explain select * from e join e e2 on e.a::bigint = e2.a and e.b =
       e2.b` is in PostgreSQL 15.20 (a private cluster, the gap tests'
@@ -6106,6 +6047,11 @@ a bare expression. The gap tests are in
       min): pids 64465 and 64467, started together, printed nothing in 30
       s, 1 failure and 1 error beside 2,131 passes, and `sample` timed out
       after 60 s on each. Both passed alone (6.2 s together).
+      And while working RP-1140 (2026-12-03, the M1, the `pg-suites` list
+      less the corpora at `-n 3` beside another lane, load average about
+      3, the run 48 min): two servers printed nothing in 30 s, 1 failure
+      and 1 error beside 1,809 passes, and `sample` timed out after 60 s
+      on each. Both passed alone (29.6 s together).
       Verify: none -- an intermittent start stall under load, not reproduced; tests/test_rust_pgserver_slice.py::_Server's start deadline is the check
       Backlog-ID: RP-1136
 
@@ -6164,21 +6110,24 @@ a bare expression. The gap tests are in
       Verify: tests/backlog/test_rp_found_rp1293.py::test_integer_equals_text_is_an_undefined_operator
       Backlog-ID: RP-1843
 
-## Found while working RP-290 (2026-11-26)
+## Found while working RP-1140 (2026-12-03)
 
-- [ ] **A table with a `text` column has no TOAST table.** `create table
-      t (a int, b text)` gives PostgreSQL 15 a TOAST table
-      (`needs_toast_table`, `create_toast_table`): `reltoastrelid` set, a
-      `pg_class` row `pg_toast.pg_toast_<oid>` of relkind `t`, and its
-      index `pg_toast_<oid>_index`. Here `reltoastrelid` is 0 and neither
-      relation exists, so a client reading `pg_class` sees two rows fewer
-      a table, and a sequential scan of `pg_class` counts that many fewer
-      tuples in `pg_stat_sys_tables` (the hash join scenario of
-      `test_a_catalog_joins_method_decides_its_reads` compares without
-      `pg_class`'s counts for that reason). A table of fixed-width columns
-      has none on either server. Measured on a private 15.20 cluster.
-      Verify: tests/backlog/test_rp_found_rp290.py::test_a_table_with_a_text_column_has_a_toast_table
-      Backlog-ID: RP-1140
+- [ ] **A TOAST table cannot be named.** Since RP-1140 a table that needs
+      one has its TOAST table and index in `pg_class`, `pg_index`,
+      `pg_attribute` and `pg_depend`, but nothing resolves the name
+      `pg_toast.pg_toast_<oid>`: `reltoastrelid::regclass` prints the bare
+      oid where PostgreSQL 15.20 prints `pg_toast.pg_toast_<oid>`,
+      `to_regclass` of that name is NULL, and a superuser's `select
+      count(*) from pg_toast.pg_toast_<oid>` is 42P01 (`relation
+      "pg_toast_<oid>" does not exist`, the schema dropped) where
+      PostgreSQL returns 0. `resolve_regclass` (secantus-pgplan) finds
+      only PostgreSQL's own relations in `pg_toast`, and the planner's
+      user relations do not include TOAST tables. Also left: a table a
+      store created before RP-1140 has no TOAST table recorded, so it
+      keeps `reltoastrelid` 0. Its oid would have come from the counter
+      when the table was made.
+      Verify: tests/backlog/test_rp_found_rp1140.py::test_a_toast_table_is_named_by_regclass_and_readable
+      Backlog-ID: RP-1845
 
 ## Found while working RP-1104 (2026-11-27)
 
@@ -6285,22 +6234,6 @@ a bare expression. The gap tests are in
       a different reason.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a group key a where constant fixes is a group aggregate], tests/backlog/test_rp_explain_costs.py::test_plan[a group key a where constant fixes is ordered without a sort]
       Backlog-ID: RP-1165
-
-## Found while working RP-1122 (2026-11-28)
-
-- [ ] **A `$` in a table's WHERE also matches before a final newline.**
-      `select id from r where x ~ 'a$'` over the rows `'a'`, `E'a\n'`,
-      `E'a\nb'` returns 1 and 2 (`x !~ 'a$'` only 3), where PostgreSQL
-      15.20 returns 1 (and 2, 3): a regex that is not newline-sensitive
-      reads `$` as the end of the text alone. Outside a WHERE (`select
-      E'a\n' ~ 'a$'`) the answer is right, `f`. The scan lowers the
-      regex to a `$regex` filter that `secantus-core` compiles as mongod's
-      PCRE (`regexutil::pcre_rewrite` spells a `$` without `m` as
-      `(?=\n?\z)`), so the PG lowering needs to hand over a `$` that keeps
-      its PostgreSQL meaning (`\z` where `REG_NLANCH` is off), or a filter
-      the core does not read as PCRE.
-      Verify: tests/backlog/test_rp_found_rp1122.py::test_a_dollar_in_a_where_is_the_end_of_the_text
-      Backlog-ID: RP-1235
 
 ## Found while working RP-411 (2026-11-29)
 
@@ -6423,52 +6356,105 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap test is in
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an expression class beside a where fixing its column takes the constant], tests/backlog/test_rp_explain_costs.py::test_plan[an expression class beside a where in list orders the list last]
       Backlog-ID: RP-1347
 
-## Found while working RP-1220 (2026-11-29)
+## Found while working RP-1380 (2026-12-03)
 
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
-`tests/backlog/test_rp_found_rp1220.py`.
+`tests/backlog/test_rp_found_rp1380.py`.
 
-- [ ] **`ALTER TABLE ... SET SCHEMA` is refused.** `alter table s.t set
-      schema public` (and a view's, a sequence's) is 0A000
-      `AlterObjectSchemaStmt is not supported yet`. PostgreSQL 15.20 moves
-      the relation with its row type, indexes and owned sequences
-      (`AlterTableNamespace`), refusing a name a relation holds (42P07
-      `relation "t" already exists in schema "public"`), then one a type
-      holds (42710 `type "t" already exists in schema "public"`). A type's
-      and a domain's SET SCHEMA work (`move_type`, `renames.rs`).
-      Verify: tests/backlog/test_rp_found_rp1220.py::test_alter_table_set_schema
-      Backlog-ID: RP-1376
-- [ ] **A range's multirange has no name of its own.** It is worked out
-      from the range's name (`multirange_name_for`), so `create type r as
-      range (subtype = int4, multirange_type_name = mr)` ignores the
-      option and makes `r_multirange`, where PostgreSQL 15.20 makes `mr`;
-      and after `alter type r rename to r2` the multirange is
-      `r2_multirange`, where PostgreSQL keeps `r_multirange`. The name
-      belongs in the range's catalog row, read at each call of
-      `multirange_name_for`.
-      Verify: tests/backlog/test_rp_found_rp1220.py::test_multirange_keeps_its_name
-      Backlog-ID: RP-1377
-- [ ] **A SQL function takes a shell type as a parameter.** `create type
-      s.c` then `create function s.f(s.c) returns int language sql as
-      'select 1'` makes the function; on PostgreSQL 15.20 it is 42P13
-      `SQL function cannot accept shell type s.c`
-      (`interpret_function_parameter_list`).
-      Verify: tests/backlog/test_rp_found_rp1220.py::test_sql_function_refuses_a_shell_parameter
-      Backlog-ID: RP-1378
-- [ ] **A foreign table cannot be renamed or commented on.** `alter
-      foreign table f rename to g` is 0A000 `this RENAME is not supported
-      yet` and `comment on foreign table f is 'x'` is 0A000; `alter
-      foreign table f rename column a to b` works but answers `ALTER
-      TABLE`. PostgreSQL 15.20 runs each, the renames as `ALTER FOREIGN
-      TABLE`.
-      Verify: tests/backlog/test_rp_found_rp1220.py::test_foreign_table_rename_and_comment
-      Backlog-ID: RP-1379
-- [ ] **A table column of a shell type names it without its schema.**
-      `create table s.t (x s.sh)` over a shell `s.sh` is 42704 `type "sh"
-      is only a shell`; PostgreSQL 15.20 names the type as the statement
-      wrote it, `type "s.sh" is only a shell` (`TypeNameToString`).
-      Verify: tests/backlog/test_rp_found_rp1220.py::test_shell_column_type_named_as_written
-      Backlog-ID: RP-1380
+- [ ] **ALTER COLUMN TYPE and CREATE TYPE AS take a shell type.**
+      `alter table t alter column a type s.sh` over a shell `s.sh` is 42804
+      `column "a" cannot be cast automatically to type s.sh` here, and
+      `create type s.co as (a s.sh)` succeeds. PostgreSQL 15.20 looks both
+      types up (`ATPrepAlterColumnType`, `BuildDescForRelation` through
+      `DefineCompositeType`) and refuses the shell with no position: 42704
+      `type "s.sh" is only a shell`, and `s.sh[]` is 42704 `type "s.sh[]"
+      does not exist`. `refuse_shell_column_type` in `secantus-pgplan` is
+      the CREATE TABLE / ADD COLUMN check, positioned; these two want it
+      unpositioned, ALTER COLUMN TYPE's in the prep pass (before any
+      command runs).
+      Verify: tests/backlog/test_rp_found_rp1380.py::test_shell_type_refused_by_alter_column_type_and_composite
+      Backlog-ID: RP-1869
+- [ ] **A type named `database.schema.type` does not exist.**
+      `1::postgres.pg_catalog.int4` and a column `x postgres.pg_catalog.int4`
+      are 42704 `type "postgres.pg_catalog.int4" does not exist` here.
+      PostgreSQL 15.20 takes the current database's name
+      (`DeconstructQualifiedName`) and refuses another's with 0A000
+      `cross-database references are not implemented: other.pg_catalog.int4`;
+      a shell named so is `type "postgres.s.sh" is only a shell`. DROP TYPE
+      already deconstructs the three parts (`drop_type_target`); the type
+      lookups in casts and column definitions do not.
+      Verify: tests/backlog/test_rp_found_rp1380.py::test_three_part_type_name
+      Backlog-ID: RP-1870
+- [ ] **CREATE TABLE resolves `LIKE` ahead of the columns before it.**
+      `create table t (x s.sh, like nosuch)` is 42P01 `relation "nosuch"
+      does not exist` here; PostgreSQL 15.20 transforms the table elements
+      in order (`transformCreateStmt`), so the shell column is refused
+      first, 42704 `type "s.sh" is only a shell`.
+      Verify: tests/backlog/test_rp_found_rp1380.py::test_like_expanded_in_place
+      Backlog-ID: RP-1871
+- [ ] **A later ALTER TABLE command's planning error loses an earlier
+      command's skip notice.** `alter table t add column if not exists a
+      s.sh, add column b s.sh` with `a` present: PostgreSQL 15.20 runs the
+      commands in turn, so the first raises its NOTICE 42701 `column "a"
+      of relation "t" already exists, skipping` and then the second fails,
+      42704 `type "s.sh" is only a shell`. Here the second's error is
+      raised while planning, before any command runs, so the notice is
+      never sent. The skip is decided in the executor
+      (`check_alter_action`); the planner's notices
+      (`fts::planner_notice`) carry no SQLSTATE.
+      Verify: tests/backlog/test_rp_found_rp1380.py::test_later_command_keeps_an_earlier_skip_notice
+      Backlog-ID: RP-1872
+
+## Found while working RP-1377 (2026-12-03)
+
+Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
+`tests/backlog/test_rp_found_rp1377.py`.
+
+- [ ] **A range's constructors are renamed with it.** They are functions
+      `DefineRange` names when the range is made, in the range's schema:
+      after `alter type s.r rename to r2`, PostgreSQL 15.20 still runs
+      `s.r(1, 3)` and lists `r` in `pg_proc`, and `s.r2(1, 3)` is 42883.
+      This server resolves a constructor call by the type's current name
+      (`range_constructor_type`) and lists `pg_proc` from it
+      (`range_constructors`), so the old name is 42883 and the new one
+      runs. The multirange's constructors keep their name the same way
+      through an `alter type ... rename` of the multirange. The names
+      belong in the range's catalog row, as the multirange's name now is.
+      Verify: tests/backlog/test_rp_found_rp1377.py::test_range_constructors_keep_their_names
+      Backlog-ID: RP-1858
+
+## Found while working RP-1376 (2026-12-03)
+
+Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
+`tests/backlog/test_rp_found_rp1376.py`.
+
+- [ ] **An unnamed UNIQUE constraint's index keeps its table's schema in
+      its name.** `create table s.u (a int unique)` makes the constraint
+      `u_a_key`, but its index's `pg_class.relname` (and its regclass)
+      is `s.u_a_key` here; PostgreSQL 15.20 names both `u_a_key`
+      (`ChooseConstraintName` over the bare relation name). The
+      `{table}_{cols}_key` names in `secantus-pgplan` are built from the
+      relation's catalog key, schema and all; `pg_constraint` and
+      `pg_indexes` strip it, `pg_class` does not.
+      Verify: tests/backlog/test_rp_found_rp1376.py::test_unique_index_named_without_schema
+      Backlog-ID: RP-1851
+- [ ] **A PL/pgSQL assignment written with `=` assigns the comparison.**
+      `x = 5` (and `new.a = 42` in a trigger) is evaluated as the boolean
+      `x = 5` and assigned: `x int` gets 22P02 `invalid input syntax for
+      type integer: "f"`, and a trigger's `new.a = 42` leaves `a` NULL.
+      PostgreSQL 15.20 takes `=` as `:=` (`assign_operator` in pl_gram.y).
+      `split_assignment` in `plpgsql_fn.rs` splits at either, but `eval`,
+      `assign_field`, `eval_output` and `assign_record` strip only `:=`.
+      Verify: tests/backlog/test_rp_found_rp1376.py::test_plpgsql_assignment_with_equals
+      Backlog-ID: RP-1852
+- [ ] **A relation cannot be moved into `pg_catalog`.** `alter table s.c
+      set schema pg_catalog` is 0A000 `moving a relation into schema
+      "pg_catalog" is not supported` here; PostgreSQL 15.20 moves it for
+      a superuser (`AlterTableNamespace`; it is then `pg_catalog.c`).
+      A relation keyed in `pg_catalog` is not one the catalog readers
+      look for, so it is refused by name until they are.
+      Verify: tests/backlog/test_rp_found_rp1376.py::test_set_schema_into_pg_catalog
+      Backlog-ID: RP-1853
 
 ## Found while working RP-1240 (2026-11-29)
 
@@ -6508,16 +6494,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1222.py`.
 
-- [ ] **An `information_schema` written first on the path is not where an
-      unqualified CREATE lands.** After `set search_path =
-      information_schema`, `create type t as enum ('a')` (a domain, a table
-      too) is made there on PostgreSQL 15.20; here it is 3F000 `no schema
-      has been selected to create in`, or it goes to the path's next schema.
-      `creation_schema_on` (`schemas.rs`) skips it: a relation's key has no
-      place there yet (`split_key` reads `information_schema.t` as a
-      `public` name).
-      Verify: tests/backlog/test_rp_found_rp1222.py::test_information_schema_is_creation_namespace
-      Backlog-ID: RP-1394
 - [ ] **A role that is not a superuser cannot read a system catalog by its
       bare name.** After `set role r`, `select count(*) from pg_class`
       (`pg_type`, `pg_namespace`, under any path) is 42501 `permission
@@ -6578,6 +6554,36 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       is looked up as a bare one.
       Verify: tests/backlog/test_rp_found_rp1222.py::test_pg_catalog_call_does_not_reach_public
       Backlog-ID: RP-1403
+
+## Found while working RP-1394 (2026-12-03)
+
+Measured on PostgreSQL 15.20. The gap tests are in
+`tests/backlog/test_rp_found_rp1394.py`.
+
+- [ ] **A function of `information_schema` is not found by its qualified
+      name.** `create function information_schema.f() returns int language
+      sql as 'select 1'` is made there, but `select information_schema.f()`
+      is 42883 `function information_schema.f() does not exist` and `drop
+      function information_schema.f()` 42883 `function f() does not
+      exist`; PostgreSQL 15.20 calls and drops it. Unqualified, with
+      `information_schema` on the path, both work. `routine_name`
+      (`schemas.rs`) drops the `information_schema.` qualifier, as that
+      schema was taken to hold only built-ins (RP-143), so the lookup asks
+      for a bare `f` the function is not stored under; keeping it needs
+      the built-ins of that schema (`_pg_expandarray`, ...) told apart.
+      Verify: tests/backlog/test_rp_found_rp1394.py::test_information_schema_function_by_qualified_name
+      Backlog-ID: RP-1874
+- [ ] **A view of `information_schema` is not found by its bare name on the
+      path.** After `set search_path = information_schema` (or `public,
+      information_schema`), `select count(*) > 0 from tables` is 42P01
+      `relation "tables" does not exist`; PostgreSQL 15.20 reads the view.
+      `resolve_unqualified` (`schemas.rs`) looks only for user relation
+      keys on the path, and `path_is_trivial` reads `public,
+      information_schema` as a path with nothing to rewrite; the system
+      view is reached only as `information_schema.tables`. Resolving it has
+      to keep the path's order (a `public.tables` first on the path wins).
+      Verify: tests/backlog/test_rp_found_rp1394.py::test_information_schema_view_by_bare_name
+      Backlog-ID: RP-1875
 
 ## Found while working RP-1244 (2026-11-30)
 
@@ -6916,14 +6922,13 @@ rows each, `k.a` the primary key).
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an aggregate over a three-table chain is searched]
       Backlog-ID: RP-1568
 
-- [ ] **An aggregate over a join is unpriced where it reads an expression,
-      or the join an index range.** `explain select sum(e.a + k.a) from e
-      join k on e.a = k.a` prices the Hash Join but prints the Aggregate at
-      zero, `(cost=50.14..50.15 rows=1 width=8)` there:
-      `agg_clause_costs` declines an expression argument. `select count(*)
-      ... where e.b = 'v1' and k.a < 50` prices no node, and reads `k` by a
-      Seq Scan rather than the Index Only Scan PostgreSQL hashes.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an aggregate of an expression over a join is priced], tests/backlog/test_rp_explain_costs.py::test_plan[an aggregate over a join of an index range is priced]
+- [ ] **An aggregate over a join is unpriced where it reads an
+      expression.** `explain select sum(e.a + k.a) from e join k on e.a =
+      k.a` prices the Hash Join but prints the Aggregate at zero,
+      `(cost=50.14..50.15 rows=1 width=8)` there: `agg_clause_costs`
+      declines an expression argument. (One over a join of an index range
+      is priced since RP-1356.)
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an aggregate of an expression over a join is priced]
       Backlog-ID: RP-1569
 
 - [ ] **An aggregate over one table filtered by an expression prints a
@@ -7098,8 +7103,16 @@ gap tests' analysed `e` and `k` (1000 rows, `k.a` the primary key) and an
       too, as an outer join's ON makes no equivalence class (`e.a = f.a
       and e.a = f.a` is `cost=30.00..52.51`, `Hash Cond: ((e.a = f.a) AND
       (e.a = f.a))`). `hash_join_of_with` declines further clauses beside
-      `left_join`. The anti join of this shape is RP-1237.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join on two hash clauses is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's on equality written twice is priced]
+      `left_join`. The anti join of this shape is RP-1237. Its merge on
+      an expression pair and a column pair (`e left join e e2 on e.a + 1
+      = e2.a + 2 and e.b = e2.b`) is `Merge Left Join (cost=129.66..159.66
+      rows=1000 width=14)`, led by an ORDER BY of the preserved side's
+      clause (`order by e.b`: `Merge Cond: ((e.b = e2.b) AND (((e.a + 1))
+      = ((e2.a + 2))))`, no Sort over it, as RP-1367 draws an inner
+      join's) and sorted over for the nullable side's (`order by e2.b`,
+      `Sort (cost=209.49..211.99 rows=1000 width=14)`); here a Hash Left
+      Join with every cost zero.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join on two hash clauses is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's on equality written twice is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join on an expression pair and a column pair ordered by the column], tests/backlog/test_rp_explain_costs.py::test_plan[a left join on an expression pair and a column pair ordered by the inner column]
       Backlog-ID: RP-1633
 - [ ] **An UPDATE's FROM join is joined before the target.** `explain
       (costs off) update e set b = 'x' from k join f on k.a = f.a where
@@ -7275,7 +7288,8 @@ C.UTF-8).
       match any character in PostgreSQL's `MatchText`, and the pattern
       spans the whole text. `like_to_regex` writes them as `.*` and `.`,
       which stop at a newline, and ends the pattern with `$`, which the
-      `$regex` filter reads as PCRE (RP-1235 is the same `$` for `~`). The
+      `$regex` filter reads as PCRE (RP-1235 was the same `$` for `~`, fixed
+      by spelling it `\z`, `regex_flavour::end_anchors`). The
       lowered regex also reaches `ScanPattern` and the storage layer's
       prefix scan, so a new spelling (`(?s)`, `\z`) has to keep those
       reading its fixed prefix; `like_match::like_match` is already the port
@@ -7450,3 +7464,67 @@ Measured against PostgreSQL 15.20 (port 5415).
       file moves) is part of that design.
       Verify: tests/backlog/test_rp_storage_model.py::test_a_rewrite_moves_the_relfilenode
       Backlog-ID: RP-1829
+
+## Found while working RP-1378 (2026-12-03)
+
+Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
+`tests/backlog/test_rp_found_rp1220.py`.
+
+- [ ] **A PL/pgSQL function takes or returns a pseudo-type.** `create
+      function f(cstring) returns int language plpgsql as 'begin return
+      1; end'` makes the function, as does `returns cstring`, and a shell
+      type (whose `typtype` is `p`) passes the same way; on PostgreSQL
+      15.20 each is 0A000 `PL/pgSQL functions cannot accept type cstring`
+      / `cannot return type cstring` (`plpgsql_validator`: a pseudo-type
+      argument only when polymorphic, a pseudo-type result only for
+      `trigger`, `event_trigger`, `record`, `void` or a polymorphic one).
+      A shell is first a NOTICE 42809
+      `argument type s.c is only a shell` (`return type ...` for the
+      result) from `interpret_function_parameter_list` /
+      `compute_return_type`, which the planner has no way to send.
+      Verify: tests/backlog/test_rp_found_rp1220.py::test_plpgsql_function_refuses_a_pseudo_type
+      Backlog-ID: RP-1860
+
+## Found while working RP-1358 (2026-12-03)
+
+Measured on a private PostgreSQL 15.20 cluster, the gap tests' analysed
+`e` and `k`; the gap tests are in `tests/backlog/test_rp_explain_costs.py`.
+
+- [ ] **A filtered subquery or view in a comma FROM list is not pulled
+      up.** `explain select e.a, s.b from e, (select * from k where b =
+      'v1') s where s.a = e.a` is in PostgreSQL 15.20 a `Hash Join` with
+      `Hash Cond: (e.a = k.a)` over `Seq Scan on k` with `Filter: (b =
+      'v1'::text)`; through a view `ev` (`select * from e where b =
+      'v1'`) the same over `Seq Scan on e e_1`. Here the costs are
+      PostgreSQL's, but the scan is drawn `Seq Scan on k s` (`e s` for the
+      view), with no Hash Cond and no Filter: `pull_up_join_sides`
+      (`subquery_pullup.rs`) takes only a JOIN's sides
+      (`take_side`), so a comma item is left as written.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a comma join to a filtered subquery is pulled up], tests/backlog/test_rp_explain_costs.py::test_plan[a comma join to a filtered view is pulled up]
+      Backlog-ID: RP-1864
+
+- [ ] **A LEFT join's ON repeating a restriction of its nullable side
+      filters its scan twice.** `explain select * from e left join k on
+      k.a = e.a and k.b = 'v1' and k.b = 'v1'` is in PostgreSQL 15.20
+      `Hash Left Join (cost=18.75..36.39 rows=1000 width=14)` over `Seq
+      Scan on k (cost=0.00..17.50 rows=100 width=7)` with `Filter: (b =
+      'v1'::text)`: both are one equivalence class, one clause. Here the
+      scan's Filter is the AND of both, `rows=10` (each selectivity
+      applied again) and `cost=0.00..20.00`. The same where a pulled-up
+      subquery's WHERE (`(select * from k where b = 'v1') s`) and the ON's
+      `s.b = 'v1'` say it once each, which with `where s.b is null` is
+      PostgreSQL's `Hash Anti Join (cost=18.75..45.49 rows=900)`; here
+      `rows=990`.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's on repeating its nullable side's restriction filters once], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's on repeating a filtered subquery's where filters once]
+      Backlog-ID: RP-1865
+
+- [ ] **A LEFT join's ON conjunct over its nullable side that is not a
+      plain comparison stays a Join Filter.** `explain select * from e
+      left join e e2 on e.a = e2.a and coalesce(e2.b, 'x') = 'v1'` is in
+      PostgreSQL 15.20 `Hash Left Join (cost=17.56..36.36 rows=1000
+      width=14)` with the conjunct as `Filter: (COALESCE(b,
+      'x'::text) = 'v1'::text)` on `Seq Scan on e e2 (rows=5)`, as any
+      conjunct reading only the nullable side runs in its scan. Here it is
+      a `Join Filter` on the join, and every cost zero.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join on a coalesce of its nullable side runs it in that side's scan]
+      Backlog-ID: RP-1866

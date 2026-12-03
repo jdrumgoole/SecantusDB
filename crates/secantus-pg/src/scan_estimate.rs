@@ -696,9 +696,14 @@ impl PgHandler {
     /// (`calc_joinrel_size_estimate`'s `pselec`). Each conjunct must be
     /// such a test or, beside them, a restriction of the preserved side
     /// pushed to its scan (as [`Self::left_anti_key`]'s), so no other qual
-    /// moves the join. Where the ON reads a tested column it is strict in
-    /// it, and the join is the anti join `reduce_outer_joins` makes of it:
-    /// not this shape.
+    /// moves the join. Where the ON reads a tested column in its join
+    /// clause or a join filter, or is strict in it in a conjunct its
+    /// nullable side's scan runs, the join is the anti join
+    /// `reduce_outer_joins` makes of it: not this shape. That scan's
+    /// filter also holds what the ON reads without being strict in it
+    /// (`e2.b IS NULL`), and the side's own WHERE, a pulled-up subquery's
+    /// or a view's, which is no qual of the join's (RP-1358): neither
+    /// moves the join.
     pub(crate) fn left_null_filter(sel: &secantus_pgplan::Select) -> Option<Vec<String>> {
         use secantus_pgplan::joins::{JoinKind, JoinNode};
         use secantus_pgplan::Statement;
@@ -751,11 +756,11 @@ impl PgHandler {
                 || expr_keys.iter().any(|e| {
                     e.left_column.as_deref() == Some(k) || e.right_column.as_deref() == Some(k)
                 })
-                || columns
+                || j.nullable_strict.iter().any(|s| s == k)
+                || !columns
                     .iter()
                     .find(|(ck, _)| ck == k)
-                    .and_then(|(_, out)| leaf.columns.iter().find(|(o, _)| o == out))
-                    .is_none_or(|(_, f)| filter_names(&leaf.filter, f))
+                    .is_some_and(|(_, out)| leaf.columns.iter().any(|(o, _)| o == out))
         };
         let prefix = format!("{}{}", def.name, secantus_pgplan::joins::SEP);
         let mut keys = Vec::new();
@@ -2829,13 +2834,11 @@ impl PgHandler {
             return Some(est);
         }
         if anti {
-            // A join filter beside the hash clause is one more of the
+            // A join filter beside the hash clauses is one more of the
             // anti join's quals (RP-1237), priced where its JOIN_ANTI
-            // selectivity is.
-            if !more.is_empty() || filter.anti_selectivity.is_none() {
-                return None;
-            }
-            let mut est = hash_anti_join_of(priced(&a)?, priced(&b)?, filter)?;
+            // selectivity is; so is each further hash clause.
+            filter.anti_selectivity?;
+            let mut est = hash_anti_join_of(priced(&a)?, priced(&b)?, &more, filter)?;
             est.2 .3 += target_width;
             return Some(est);
         }
@@ -3186,14 +3189,14 @@ impl PgHandler {
         let left_join = *kind == JoinKind::Left;
         // A FULL join's WHERE is applied above it, where it can reduce the
         // join (`reduce_outer_joins`): priced with none, on one expression
-        // equality (RP-1297), beside a join filter or not (RP-1240).
+        // equality (RP-1297), beside a join filter or not (RP-1240), or on
+        // one equality between two columns (RP-1356).
         let full_join = *kind == JoinKind::Full;
         if full_join
             && (!full
                 || !sel.filter.is_empty()
                 || sel.residual.is_some()
-                || !equi.is_empty()
-                || expr_keys.len() != 1)
+                || equi.len() + expr_keys.len() != 1)
         {
             return None;
         }
@@ -5451,9 +5454,10 @@ impl PgHandler {
     /// query's (`pathkeys_contained_in`), and a merge join's are its outer
     /// input's, the merge clause's equivalence class. So `e join e e2 on
     /// e.b = e2.b || 'x' order by e.b` is the Merge Join alone. Modelled
-    /// for one ORDER BY column that is a bare column of the join's only
-    /// clause and that no WHERE names, with the suffix its direction adds
-    /// to each merge input's Sort Key (`select_outer_pathkeys_for_merge`
+    /// for one ORDER BY column that is a bare column of one of the join's
+    /// clauses (the merge then leads with it, RP-1367) and that no WHERE
+    /// names, with the suffix its direction adds to each merge input's
+    /// lead Sort Key (`select_outer_pathkeys_for_merge`
     /// adopts the query's pathkeys: `e.b DESC`, `((e2.b || 'x'::text))
     /// DESC`); one past the default direction only over two Sorts, an
     /// input read presorted through its index being a forward scan's
@@ -5504,20 +5508,32 @@ impl PgHandler {
         if !merged.is_empty() {
             return None;
         }
-        // The one clause's bare columns, `[left, right]`.
-        let members: [Option<&String>; 2] = match (&equi[..], &expr_keys[..]) {
-            ([(l, r)], []) => [Some(l), Some(r)],
-            ([], [e]) => [e.left_column.as_ref(), e.right_column.as_ref()],
-            _ => return None,
-        };
-        let ordered = match kind {
-            JoinKind::Inner => members.iter().flatten().any(|m| **m == k.field),
-            JoinKind::Left => members[0] == Some(&k.field),
+        // Each clause's bare columns, `[left, right]`.
+        let clauses: Vec<[Option<&String>; 2]> = equi
+            .iter()
+            .map(|(l, r)| [Some(l), Some(r)])
+            .chain(
+                expr_keys
+                    .iter()
+                    .map(|e| [e.left_column.as_ref(), e.right_column.as_ref()]),
+            )
+            .collect();
+        // On several clauses (RP-1367) the ORDER BY's class leads the
+        // merge's pathkeys (`select_outer_pathkeys_for_merge` adopts the
+        // query's when it names one merge clause's class), the rest in the
+        // ON's order: one of `sort_inner_and_outer`'s orderings, which
+        // cost the same where every clause reads its inputs in the same
+        // fractions ([`hash_join_of_with`] prices the merge only then).
+        // Modelled where exactly one clause holds the column.
+        let ordered = |m: &[Option<&String>; 2]| match kind {
+            JoinKind::Inner => m.iter().flatten().any(|c| **c == k.field),
+            JoinKind::Left => m[0] == Some(&k.field),
             _ => false,
         };
-        if !ordered {
+        if clauses.iter().filter(|m| ordered(m)).count() != 1 {
             return None;
         }
+        let members: Vec<&String> = clauses.iter().flatten().flatten().copied().collect();
         // A WHERE on a member may fix the class to a constant, which
         // leaves no merge clause (RP-363) and the pathkey redundant.
         let leaf_names = |n: &JoinNode, key: &str| -> Option<bool> {
@@ -5533,7 +5549,7 @@ impl PgHandler {
             let (_, field) = leaf.columns.iter().find(|(o, _)| o == out)?;
             Some(filter_names(&leaf.filter, field))
         };
-        for m in members.iter().flatten() {
+        for m in members {
             if filter_names(&sel.filter, m) || leaf_names(left, m)? || leaf_names(right, m)? {
                 return None;
             }
@@ -6241,11 +6257,16 @@ impl PgHandler {
             }
             // No index path won: the sequential scan, where it is the
             // cheaper path (`set_cheapest`, RP-926) -- a bound on the key
-            // that keeps most rows (RP-978).
+            // that keeps most rows (RP-978) -- or an Index Only Scan of
+            // one index, where that index holds every column the side
+            // reads (`check_index_only`, RP-1356).
             match found {
                 Some(f) => f,
                 None => match self.user_scan_path_reading(table, filter, read, &[])? {
                     (scan, None) => (scan, None),
+                    (scan, Some(ix)) if ix.only && ix.bitmap.is_none() && ix.or_arms.is_empty() => {
+                        (scan, Some(ix))
+                    }
                     _ => return None,
                 },
             }
@@ -12091,6 +12112,9 @@ fn key_constant(filter: &Document, field: &str) -> Option<Option<bson::Bson>> {
                     bson::Bson::Document(_)
                         if keeps_join_clause(&bson::doc! { k: v.clone() }, field) => {}
                     bson::Bson::Document(_) | bson::Bson::RegularExpression(_) => *other = true,
+                    // `a IS NULL`, a `NullTest`: a restriction of the key's
+                    // scan, never a member of its class (RP-1364).
+                    bson::Bson::Null => {}
                     v => found.push(v),
                 }
             }
@@ -12995,8 +13019,9 @@ fn hash_semi_join_of(
 /// paths `add_path` keeps (`set_cheapest`). A FULL merge reads both inputs
 /// whole (`initial_cost_mergejoin` takes no `mergejoinscansel` for it), and
 /// the join keeps at least every row of either side
-/// (`calc_joinrel_size_estimate`). An expression key has no MCV list, so
-/// `eqjoinsel` is its formula without lists, as `JoinRel` prices it.
+/// (`calc_joinrel_size_estimate`). The clause's selectivity is
+/// `eqjoinsel` over both keys' statistics, their MCV lists matched where a
+/// column key has one (RP-1356); an expression key has none.
 /// Beside a join filter (`filter`, RP-1240) only the hash joins are paths
 /// (`select_mergejoin_clauses`), which check it on each tuple the clause
 /// passes, and it scales the rows before they are clamped to a side's.
@@ -13005,7 +13030,7 @@ fn hash_full_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option
         self, base_pathlist, InPath, JoinMethod, JoinRel, JoinSide, KeyStats, RelPaths,
     };
     let (a, b) = under_clause_collation(a, b)?;
-    if !hash_key_types_match(&a, &b) || (a.key_ops == 0.0 && b.key_ops == 0.0) {
+    if !hash_key_types_match(&a, &b) {
         return None;
     }
     // The join clause's class (`Search`'s numbering, as
@@ -13087,7 +13112,16 @@ fn hash_full_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option
     let mut rel = JoinRel::new(false);
     let join_filter = (filter.count != 0)
         .then_some((filter.ops * costsize::CPU_OPERATOR_COST, filter.selectivity));
-    rel.add_full_paths_general(0, Some(CLASS), Some(CLASS), &ra, &rb, rows, join_filter);
+    rel.add_full_paths_general(
+        0,
+        Some(CLASS),
+        Some(CLASS),
+        &ra,
+        &rb,
+        rows,
+        join_filter,
+        Some(selectivity),
+    );
     let (cheapest, _) = rel.set_cheapest()?;
     let best = rel.pathlist().get(cheapest).copied()?;
     let width = a.above + b.above;
@@ -13166,10 +13200,33 @@ fn hash_full_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option
 /// selectivity (`clauselist_selectivity` over every joinqual), and
 /// `final_cost_hashjoin` charges their operators on each outer row that
 /// finds no match.
-fn hash_anti_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option<JoinEstimate> {
+///
+/// `more` holds the ON's further hash clauses (RP-1237), each as its two
+/// sides' key columns (`a`'s, `b`'s), as [`hash_join_of`]'s does:
+/// `compute_semi_anti_join_factors` multiplies their JOIN_ANTI
+/// selectivities (`eqjoinsel_semi` each, clamped by its inner one, as
+/// `eqjoinsel` clamps every clause) and their inner ones
+/// (`clauselist_selectivity`), and `cost_hashjoin` pays every clause per
+/// built and per probed row and buckets on the smallest of their
+/// `estimate_hash_bucket_stats`. Over several clauses a side keyed by a
+/// B-tree (an index probe or a presorted merge input) is not priced.
+fn hash_anti_join_of(
+    a: HashSide,
+    b: HashSide,
+    more: &[(HashSide, HashSide)],
+    filter: JoinFilterCost,
+) -> Option<JoinEstimate> {
     use secantus_pgplan::joincost::{self, InPath, JoinSide, KeyStats};
     let (a, b) = under_clause_collation(a, b)?;
     if !hash_key_types_match(&a, &b) || a.index.is_some() {
+        return None;
+    }
+    if more.len() > MORE_HASH_CLAUSES
+        || more.iter().any(|(x, y)| {
+            x.pg_type != y.pg_type || !hash_key_types_match(x, y) || x.key_indexed || y.key_indexed
+        })
+        || (!more.is_empty() && (a.key_indexed || b.key_indexed))
+    {
         return None;
     }
     // A side keyed by a B-tree is priced where the model sizes that index
@@ -13189,8 +13246,15 @@ fn hash_anti_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option
             mcv: &s.stats.2,
         }
     }
-    let (ka, kb) = (key(&a), key(&b));
-    let side = |s: &HashSide| JoinSide {
+    // `cost_qual_eval` over every hash clause: each side's operators in
+    // each, an expression key's beside a column pair's.
+    let ops_a = a.key_ops + more.iter().map(|(x, _)| x.key_ops).sum::<f64>();
+    let ops_b = b.key_ops + more.iter().map(|(_, y)| y.key_ops).sum::<f64>();
+    let extra = joincost::ExtraKeys {
+        n: more.len(),
+        ..joincost::ExtraKeys::default()
+    };
+    let side = |s: &HashSide, key_ops: f64| JoinSide {
         rows: s.scan.2,
         tuples: s.tuples,
         scan: (s.scan.0, s.scan.1),
@@ -13200,27 +13264,37 @@ fn hash_anti_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option
         unique: false,
         ndistinct: s.stats.0,
         default_ndistinct: s.default_nd,
-        key_ops: s.key_ops,
+        key_ops,
         rel_rows: s.scan.2,
         width: Some(s.scan.3),
-        extra: joincost::ExtraKeys::default(),
+        extra,
         null_frac: 0.0,
         mcv_freq: 0.0,
         markable: true,
     };
-    let (outer, inner) = (side(&a), side(&b));
-    let clause_nselec = joincost::eqjoinsel_inner(&ka, &kb);
-    // An expression key has no MCV list, so `eqjoinsel_semi` takes its
-    // formula without lists whatever the other side has (RP-981).
-    let clause_jselec = joincost::clamp_semi_selec(
-        if a.key_ops > 0.0 || b.key_ops > 0.0 {
-            joincost::eqjoinsel_semi(&ka, &kb, inner.rows)
-        } else {
-            joincost::eqjoinsel_semi_no_mcv(&ka, &kb, inner.rows)?
-        },
-        clause_nselec,
-        inner.rows,
-    );
+    let (outer, inner) = (side(&a, ops_a), side(&b, ops_b));
+    // Each clause's inner and JOIN_ANTI selectivity, multiplied over the
+    // clauses (`clauselist_selectivity`); `eqjoinsel` clamps each
+    // clause's semi selectivity by its own inner one.
+    let mut clause_nselec = 1.0;
+    let mut clause_jselec = 1.0;
+    for (x, y) in std::iter::once((&a, &b)).chain(more.iter().map(|(x, y)| (x, y))) {
+        let (kx, ky) = (key(x), key(y));
+        let n = joincost::eqjoinsel_inner(&kx, &ky);
+        // Over two keys' MCV lists the matched outer values are certain;
+        // an expression key has none, so its formula is the one without
+        // lists whatever the other side has (RP-981).
+        let j = joincost::clamp_semi_selec(
+            joincost::eqjoinsel_semi(&kx, &ky, inner.rows),
+            n,
+            inner.rows,
+        );
+        clause_nselec *= n;
+        clause_jselec *= j;
+    }
+    let inner_keys: Vec<KeyStats<'_>> = std::iter::once(key(&b))
+        .chain(more.iter().map(|(_, y)| key(y)))
+        .collect();
     let nselec = clause_nselec * filter.selectivity;
     let jselec = clause_jselec * filter.anti_selectivity?;
     let match_count = if jselec > 0.0 {
@@ -13229,8 +13303,14 @@ fn hash_anti_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option
         1.0
     };
     let qp = filter.ops * costsize::CPU_OPERATOR_COST;
-    let (startup, total) =
-        joincost::hash_anti_join(&outer, &inner, nselec, (jselec, match_count), qp, &[kb]);
+    let (startup, total) = joincost::hash_anti_join(
+        &outer,
+        &inner,
+        nselec,
+        (jselec, match_count),
+        qp,
+        &inner_keys,
+    );
     // Over an expression key `mergejoinscansel` keeps its defaults, so a
     // merge reads both sorted inputs whole: their totals bound it (RP-981).
     let sort = |s: &HashSide| {
@@ -13278,8 +13358,8 @@ fn hash_anti_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option
             sort(&b)
         };
     // The nested loops (`match_unsorted_outer`, the preserved side outer):
-    // each pair pays the join clause, its `=` and each side's operators.
-    let qual = costsize::CPU_OPERATOR_COST * (1.0 + a.key_ops + b.key_ops) + qp;
+    // each pair pays every join clause, its `=` and each side's operators.
+    let qual = costsize::CPU_OPERATOR_COST * (1.0 + more.len() as f64 + ops_a + ops_b) + qp;
     let plain = joincost::cheapest_nest_loop_anti(a.scan, b.scan, qual, (jselec, match_count));
     let rows = costsize::clamp_row_est(outer.rows * (1.0 - jselec));
     // The join's paths in the order `add_paths_to_joinrel` makes them: the
@@ -14883,6 +14963,9 @@ fn keeps_join_clause(filter: &Document, field: &str) -> bool {
             _ => false,
         }),
         ("$or", bson::Bson::Array(items)) => items.len() >= 2,
+        // `a IS NULL`: a `NullTest`, which `distribute_qual_to_rels` makes
+        // no equivalence of (RP-1364).
+        (k, bson::Bson::Null) if k == field => true,
         (k, bson::Bson::Document(d)) if k == field => {
             !d.is_empty()
                 && d.iter().all(|(op, c)| match (op.as_str(), c) {
@@ -15418,6 +15501,29 @@ mod key_bound_tests {
             &doc! { "$and": [{ "a": 5 }, { "b": "v1" }] },
             "a"
         ));
+    }
+
+    #[test]
+    fn a_null_test_of_the_key_is_a_restriction_and_no_constant() {
+        use super::{keeps_join_clause, key_constant};
+        // `a IS NULL` is a `NullTest`, no member of the key's class: the
+        // join clause stays, and the key has no constant (RP-1364).
+        assert!(keeps_join_clause(&doc! { "a": null }, "a"));
+        assert!(keeps_join_clause(
+            &doc! { "$and": [{ "a": null }, { "b": "v1" }] },
+            "a"
+        ));
+        assert_eq!(key_constant(&doc! { "a": null }, "a"), None);
+        // Beside an equality the equality is still the class's constant.
+        assert_eq!(
+            key_constant(&doc! { "$and": [{ "a": null }, { "a": 5 }] }, "a"),
+            Some(Some(bson::Bson::Int32(5)))
+        );
+        // `a = NULL` is no null test.
+        assert_eq!(
+            key_constant(&doc! { "a": { "$eq": null } }, "a"),
+            Some(None)
+        );
     }
 }
 

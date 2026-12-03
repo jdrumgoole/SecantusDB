@@ -445,7 +445,11 @@ impl PgHandler {
                 continue;
             }
             let is_domain = t.builtin.is_none() && domains.iter().any(|d| d.name == t.key);
-            if !is_domain && t.builtin.is_none() && !self.non_domain_type_exists(&t.key)? {
+            if !is_domain
+                && t.builtin.is_none()
+                && !self.non_domain_type_exists(&t.key)?
+                && self.multirange_owner(&t.key)?.is_none()
+            {
                 let missing = format!("type \"{}\" does not exist", t.written);
                 if !if_exists {
                     return Err(Self::user_error("42704", missing));
@@ -510,6 +514,24 @@ impl PgHandler {
                         "cannot drop type {shown}{array} because it is required by the database system"
                     ),
                 ));
+            }
+            // A range's multirange goes with the range: its INTERNAL
+            // dependency is read first, so CASCADE does not drop it either
+            // (15.20).
+            if !t.array && t.builtin.is_none() {
+                if let Some(range) = self.multirange_owner(&t.key)? {
+                    let shown = secantus_pgplan::schemas::type_visible_name(&t.key);
+                    let owner = secantus_pgplan::schemas::type_visible_name(
+                        range.get_str("_id").unwrap_or_default(),
+                    );
+                    let mut info = ErrorInfo::new(
+                        "ERROR".into(),
+                        "2BP01".into(), // dependent_objects_still_exist
+                        format!("cannot drop type {shown} because type {owner} requires it"),
+                    );
+                    info.hint = Some(format!("You can drop type {owner} instead."));
+                    return Err(PgWireError::UserError(Box::new(info)));
+                }
             }
             if t.array {
                 let element = secantus_pgplan::schemas::type_visible_name(&t.key);

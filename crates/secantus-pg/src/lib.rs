@@ -132,6 +132,7 @@ mod scram_binding;
 mod sequences;
 mod serializable;
 mod server;
+mod set_schema;
 mod setop_order;
 mod sql_fn_params;
 mod sql_fn_validator;
@@ -264,6 +265,20 @@ type PasswordLogin = (
 );
 
 /// What `pg_stat_ssl` reports for one backend over TLS.
+/// A custom range type, as its `__sql_ranges__` row records it.
+#[derive(Debug, Clone)]
+pub(crate) struct UserRange {
+    pub(crate) schema: String,
+    /// The bare name (a key: `"int"` for a range named `int`).
+    pub(crate) name: String,
+    pub(crate) oid: i64,
+    pub(crate) subtype: String,
+    /// The multirange's schema and bare name, its own: renaming or moving
+    /// the range leaves them.
+    pub(crate) multirange_schema: String,
+    pub(crate) multirange: String,
+}
+
 #[derive(Clone)]
 struct TlsSession {
     /// `TLSv1.3`, as OpenSSL names it.
@@ -1932,7 +1947,9 @@ fn ids_filter(ids: Vec<Bson>) -> Document {
 /// A `bpchar` key is matched by `bpchareq`, which ignores trailing blanks
 /// (RP-693): the value is trimmed, and a column keeping its values as
 /// written (`Column::keeps_written_bpchar`) is matched with any run of
-/// trailing blanks after it.
+/// trailing blanks after it, and then the end of the text: `\z`, since
+/// `secantus-core` reads the filter as PCRE, whose `$` also matches before a
+/// final newline, which found a key `E'a\n'` equal to `'a'` (RP-1849).
 fn insert_key_eq(def: &TableDef, filter: &mut Document, field: &str, value: &Bson) {
     let bpchar = def
         .columns
@@ -1944,7 +1961,7 @@ fn insert_key_eq(def: &TableDef, filter: &mut Document, field: &str, value: &Bso
             && field == c.field()
             && !secantus_pgplan::is_literal_only_column_field(def, field)
         {
-            let pattern = format!("^{} *$", regex::escape(trimmed));
+            let pattern = format!("^{} *\\z", regex::escape(trimmed));
             filter.insert(field, bson::doc! { "$regex": pattern });
             return;
         }
@@ -7471,30 +7488,46 @@ impl PgHandler {
         // A schema-qualified range resolves as `schema.name`, so
         // `to_regtype('testschema.testrange')` reaches it and a bare
         // `to_regtype('testrange')` reaches only the public one.
-        let ranges_with_schema = self.ranges_with_schema().or_incomplete(&complete);
-        let ranges: Vec<(String, String, i64)> = ranges_with_schema
+        let user_ranges = self.user_ranges().or_incomplete(&complete);
+        let ranges: Vec<(String, String, i64)> = user_ranges
             .iter()
-            .map(|(schema, name, oid, subtype)| {
-                (Self::type_resolution(schema, name), subtype.clone(), *oid)
+            .map(|r| {
+                (
+                    Self::type_resolution(&r.schema, &r.name),
+                    r.subtype.clone(),
+                    r.oid,
+                )
             })
             .collect();
         secantus_pgplan::set_user_ranges(ranges);
-        // Every custom range carries an auto-created multirange companion.
-        // Its resolution name is the range's multirange name (bare in public,
-        // else schema-qualified), so `to_regtype('testmultirange')` and the
-        // schema-qualified form both reach it -- exactly like the range.
-        let multiranges: Vec<(String, i64, String)> = ranges_with_schema
+        // Every custom range carries a multirange companion. Its resolution
+        // name is the name and schema the range's row records for it (bare in
+        // public, else schema-qualified), so `to_regtype('testmultirange')`
+        // and the schema-qualified form both reach it -- exactly like the
+        // range.
+        let multiranges: Vec<(String, i64, String)> = user_ranges
             .iter()
-            .map(|(schema, name, oid, _)| {
-                let mr_name = secantus_pgplan::range::multirange_name_for(name);
+            .map(|r| {
                 (
-                    Self::type_resolution(schema, &mr_name),
-                    oid + Self::MULTIRANGE_TYPE_OID_OFFSET,
-                    Self::type_resolution(schema, name),
+                    Self::type_resolution(&r.multirange_schema, &r.multirange),
+                    r.oid + Self::MULTIRANGE_TYPE_OID_OFFSET,
+                    Self::type_resolution(&r.schema, &r.name),
                 )
             })
             .collect();
         secantus_pgplan::set_user_multiranges(multiranges);
+        secantus_pgplan::set_user_multirange_constructors(
+            user_ranges
+                .iter()
+                .filter(|r| r.multirange_schema != r.schema)
+                .map(|r| {
+                    (
+                        Self::type_resolution(&r.schema, &r.multirange),
+                        Self::type_resolution(&r.multirange_schema, &r.multirange),
+                    )
+                })
+                .collect(),
+        );
         // Base types (shell or defined) resolve by name for casts and regtype;
         // the planner refuses a cast to a shell and hides it from to_regtype.
         let base_types: Vec<(String, i64, bool)> = self
@@ -7911,15 +7944,15 @@ impl PgHandler {
             Some(e) => (e, true),
             None => (pg_type, false),
         };
-        let ranges = self.ranges_with_schema().ok()?;
-        let scalar = ranges.iter().find_map(|(schema, name, oid, subtype)| {
+        let ranges = self.user_ranges().ok()?;
+        let scalar = ranges.iter().find_map(|r| {
+            let (schema, name, oid, subtype) = (&r.schema, &r.name, &r.oid, &r.subtype);
             // Match the name BEFORE resolving the subtype: resolving it
             // re-enters `user_wire_type`, which asks this function again
             // for every non-enum name (`text`), so resolving eagerly for
             // every registered range recursed without bound.
             let is_range = Self::type_resolution(schema, name) == element;
-            let mr_name = secantus_pgplan::range::multirange_name_for(name);
-            if !is_range && Self::type_resolution(schema, &mr_name) != element {
+            if !is_range && Self::type_resolution(&r.multirange_schema, &r.multirange) != element {
                 return None;
             }
             let sub = if subtype == element {
@@ -7938,10 +7971,10 @@ impl PgHandler {
                 return Some(range_ty);
             }
             Some(Type::new(
-                mr_name,
+                r.multirange.clone(),
                 u32::try_from(oid + Self::MULTIRANGE_TYPE_OID_OFFSET).ok()?,
                 postgres_types::Kind::Multirange(range_ty),
-                schema.clone(),
+                r.multirange_schema.clone(),
             ))
         })?;
         if !is_array {
@@ -8031,14 +8064,13 @@ impl PgHandler {
         // A custom range, its multirange companion, and their arrays: the
         // oid psycopg's `register_range` / `register_multirange` dumpers
         // stamp on a bound parameter.
-        if let Ok(rs) = self.ranges_with_schema() {
-            for (schema, name, oid, _) in &rs {
-                let mr_name = secantus_pgplan::range::multirange_name_for(name);
+        if let Ok(rs) = self.user_ranges() {
+            for r in &rs {
                 let named = [
-                    (*oid, Self::type_resolution(schema, name)),
+                    (r.oid, Self::type_resolution(&r.schema, &r.name)),
                     (
-                        *oid + Self::MULTIRANGE_TYPE_OID_OFFSET,
-                        Self::type_resolution(schema, &mr_name),
+                        r.oid + Self::MULTIRANGE_TYPE_OID_OFFSET,
+                        Self::type_resolution(&r.multirange_schema, &r.multirange),
                     ),
                 ];
                 for (base, resolution) in named {
@@ -15523,6 +15555,26 @@ impl PgHandler {
     /// any was drawn.
     fn assign_index_oids(&self, def: &mut TableDef, old: Option<&TableDef>) -> PgWireResult<bool> {
         let mut drew = false;
+        // `create_toast_table` runs before the constraints' indexes are
+        // built: a table that needs a TOAST table draws its oid and its
+        // index's then, and an ALTER that makes it need one
+        // (`AlterTableCreateToastTable`) draws them at that point. Once
+        // made it stays, though a later ALTER drop the column that needed
+        // it, as PostgreSQL's does (RP-1140). A copied definition's oid
+        // (LIKE, a partition's) is another table's, so only `old`'s counts.
+        match old.and_then(Self::toast_relid) {
+            Some(oid) => {
+                def.extra.insert(Self::TOAST_RELID_KEY, oid);
+            }
+            None if Self::wants_toast(def) => {
+                def.extra
+                    .insert(Self::TOAST_RELID_KEY, self.mint_global_oids(2)?);
+                drew = true;
+            }
+            None => {
+                drew |= def.extra.remove(Self::TOAST_RELID_KEY).is_some();
+            }
+        }
         let had_pk = old.is_some_and(|o| !secantus_pgplan::ordered_pk_columns(o).is_empty());
         if secantus_pgplan::ordered_pk_columns(def).is_empty() {
             def.extra.remove("pk_oid");
@@ -16489,6 +16541,29 @@ impl PgHandler {
     /// uses the BARE name (PostgreSQL keeps a range's typname unqualified); only
     /// duplicate-checking and `to_regtype` resolution consult the schema.
     fn ranges_with_schema(&self) -> PgWireResult<Vec<(String, String, i64, String)>> {
+        let mut out: Vec<_> = self
+            .user_ranges()?
+            .into_iter()
+            .map(|r| (r.schema, r.name, r.oid, r.subtype))
+            .collect();
+        out.sort();
+        Ok(out)
+    }
+
+    /// The name `makeMultirangeTypeName` gives the multirange of a range
+    /// named `range` (a catalog key's bare name), as a key.
+    pub(crate) fn derived_multirange_name(range: &str) -> String {
+        secantus_pgplan::pgtypes::user_type_key(&secantus_pgplan::range::multirange_name_for(
+            secantus_pgplan::pgtypes::user_type_catalog_name(range),
+        ))
+    }
+
+    /// Every custom range with its multirange, `(schema, bare name)`, as the
+    /// range's catalog row names it: `DefineRange` gives the multirange a
+    /// name and schema of its own (`multirange_type_name`, or
+    /// `makeMultirangeTypeName` in the range's schema), and renaming or
+    /// moving the range leaves them as they are (PostgreSQL 15.20).
+    pub(crate) fn user_ranges(&self) -> PgWireResult<Vec<UserRange>> {
         let mut out = Vec::new();
         for d in self.type_catalog_docs(Self::RANGE_COLLECTION)?.iter() {
             let name = d.get_str("range").unwrap_or_default().to_string();
@@ -16498,9 +16573,26 @@ impl PgHandler {
                 .or_else(|_| d.get_i32("oid").map(i64::from))
                 .unwrap_or(0);
             let subtype = d.get_str("subtype").unwrap_or_default().to_string();
-            out.push((schema, name, oid, subtype));
+            // A row from before the multirange's name was recorded: the name
+            // it was made with, from the range's.
+            let multirange = d
+                .get_str("multirange")
+                .map(str::to_string)
+                .unwrap_or_else(|_| Self::derived_multirange_name(&name));
+            let multirange_schema = d
+                .get_str("multirange_schema")
+                .map(str::to_string)
+                .unwrap_or_else(|_| schema.clone());
+            out.push(UserRange {
+                schema,
+                name,
+                oid,
+                subtype,
+                multirange_schema,
+                multirange,
+            });
         }
-        out.sort();
+        out.sort_by(|a, b| (&a.schema, &a.name).cmp(&(&b.schema, &b.name)));
         Ok(out)
     }
 
@@ -16664,7 +16756,11 @@ impl PgHandler {
         {
             let name = self.temp_schema_name();
             let oid = Self::index_oid(&format!("ns:{name}"));
+            // `InitTempTableNamespace` makes its TOAST namespace with it.
+            let toast = Self::toast_temp_schema(&name);
+            let toast_oid = Self::index_oid(&format!("ns:{toast}"));
             out.push((name, oid));
+            out.push((toast, toast_oid));
         }
         // Another session's temp namespace, while it holds a table: its
         // tables are in `pg_class` for everyone, as PostgreSQL lists them
@@ -16674,6 +16770,9 @@ impl PgHandler {
                 if let Some((schema, _)) = d.name.split_once('.') {
                     if schema.starts_with("pg_temp_") && !out.iter().any(|(n, _)| n == schema) {
                         out.push((schema.to_string(), Self::index_oid(&format!("ns:{schema}"))));
+                        let toast = Self::toast_temp_schema(schema);
+                        let toast_oid = Self::index_oid(&format!("ns:{toast}"));
+                        out.push((toast, toast_oid));
                     }
                 }
             }
@@ -16940,12 +17039,14 @@ impl PgHandler {
     /// (`m()`, `m(r)`, `m(VARIADIC r[])`).
     pub(crate) fn range_constructors(&self) -> Vec<RangeConstructor> {
         let mut out = Vec::new();
-        for (_, name, oid, subtype) in self.ranges_with_schema().unwrap_or_default() {
+        for r in self.user_ranges().unwrap_or_default() {
+            let (name, oid, subtype) = (r.name, r.oid, r.subtype);
             let sub = secantus_pgplan::pgtypes::oid_of_name(&subtype)
                 .or_else(|| self.type_oid_by_name(&subtype))
                 .unwrap_or(0);
             let multi = oid + Self::MULTIRANGE_TYPE_OID_OFFSET;
-            let multi_name = secantus_pgplan::range::multirange_name_for(&name);
+            let multi_name =
+                secantus_pgplan::pgtypes::user_type_catalog_name(&r.multirange).to_string();
             // Consecutive, in the order PostgreSQL makes them (an ORDER BY
             // a regprocedure is by oid), in a band of their own.
             let fn_oid = |n: usize| {
@@ -17004,18 +17105,19 @@ impl PgHandler {
     /// range, its multirange or its array by their visible names, a
     /// built-in subtype by its own.
     pub(crate) fn range_constructor_type_name(&self, oid: i64) -> String {
-        for (schema, name, r, _) in self.ranges_with_schema().unwrap_or_default() {
-            let shown = |n: &str| {
-                secantus_pgplan::schemas::visible_name(&Self::type_resolution(&schema, n))
+        for range in self.user_ranges().unwrap_or_default() {
+            let shown = |schema: &str, n: &str| {
+                secantus_pgplan::schemas::visible_name(&Self::type_resolution(schema, n))
             };
+            let r = range.oid;
             if oid == r {
-                return shown(&name);
+                return shown(&range.schema, &range.name);
             }
             if oid == r + Self::MULTIRANGE_TYPE_OID_OFFSET {
-                return shown(&secantus_pgplan::range::multirange_name_for(&name));
+                return shown(&range.multirange_schema, &range.multirange);
             }
             if oid == r + Self::USER_TYPE_ARRAY_OID_OFFSET {
-                return format!("{}[]", shown(&name));
+                return format!("{}[]", shown(&range.schema, &range.name));
             }
         }
         secantus_pgplan::regtype_text(oid)
@@ -22380,7 +22482,7 @@ impl PgHandler {
             .map(|l| l.split('\t').collect::<Vec<_>>())
             .find(|c| c.get(1) == Some(&def.name.as_str()) && c.get(2) == Some(&"pg_catalog"))
             .map_or_else(
-                || Self::needs_toast(def),
+                || Self::toast_relid(def).is_some(),
                 |c| c.get(9).is_some_and(|toast| *toast != "0"),
             )
     }
@@ -23209,10 +23311,15 @@ impl PgHandler {
             }
         };
         match kind {
-            "table" => {
+            "table" | "foreign table" => {
                 // A sequence has a definition here too: written back as a
                 // table's, it made a table of its name (RP-1691).
-                check_kind(&Self::comment_relation(names), drop_kind::RelKind::Table)?;
+                let right = if kind == "table" {
+                    drop_kind::RelKind::Table
+                } else {
+                    drop_kind::RelKind::ForeignTable
+                };
+                check_kind(&Self::comment_relation(names), right)?;
                 let (name, mut def) = table_of(names)?;
                 // `CreateComments` of a NULL where there is none writes
                 // nothing.
@@ -25725,7 +25832,11 @@ impl PgHandler {
         // A table with a TOASTable column has a TOAST table, whose index is
         // one page even when empty; `pg_table_size` counts it.
         let toast = match self.lookup(&rel) {
-            Some(def) if Self::virtual_table(&rel).is_none() && Self::needs_toast(&def) => PAGE,
+            Some(def)
+                if Self::virtual_table(&rel).is_none() && Self::toast_relid(&def).is_some() =>
+            {
+                PAGE
+            }
             _ => 0,
         };
         Ok(Bson::Int64(match name {
@@ -25810,6 +25921,101 @@ impl PgHandler {
             }
         }
         bounded > 2032
+    }
+
+    /// The catalog key of a table's TOAST table oid (RP-1140).
+    const TOAST_RELID_KEY: &'static str = "toast_relid";
+
+    /// Would `create_toast_table` make `def` a TOAST table? A relation
+    /// with storage of its own -- a table, a partition, a materialized
+    /// view, not a partitioned or foreign table -- that `needs_toast_table`
+    /// says needs one.
+    fn wants_toast(def: &TableDef) -> bool {
+        !partition::is_partitioned(def)
+            && !secantus_pgplan::fdw::is_foreign(def)
+            && Self::needs_toast(def)
+    }
+
+    /// The oid of `def`'s TOAST table, when it has one; its index's is the
+    /// next, the two drawn together (RP-1140). A table created before
+    /// TOAST tables were recorded has none.
+    pub(crate) fn toast_relid(def: &TableDef) -> Option<i64> {
+        def.extra.get(Self::TOAST_RELID_KEY).and_then(bson_i64)
+    }
+
+    /// The namespace a table's TOAST table is in: `pg_toast`, or for a
+    /// temporary table its session's `pg_toast_temp_N`, which PostgreSQL's
+    /// `InitTempTableNamespace` makes beside `pg_temp_N`.
+    fn toast_namespace_oid(table_key: &str) -> i64 {
+        match table_key.split_once('.') {
+            Some((schema, _)) if schema.starts_with("pg_temp_") => {
+                Self::index_oid(&format!("ns:{}", Self::toast_temp_schema(schema)))
+            }
+            _ => 99,
+        }
+    }
+
+    /// `pg_temp_N`'s TOAST namespace, `pg_toast_temp_N`.
+    fn toast_temp_schema(temp_schema: &str) -> String {
+        format!(
+            "pg_toast_temp_{}",
+            temp_schema.trim_start_matches("pg_temp_")
+        )
+    }
+
+    /// Each TOAST table's index in `pg_index`, as `create_toast_table`
+    /// builds it: unique over `(chunk_id, chunk_seq)` with the `oid_ops`
+    /// and `int4_ops` B-tree classes, marked primary, valid and ready
+    /// (RP-1140).
+    fn toast_index_rows(&self, def: &TableDef) -> Vec<Document> {
+        let mut out = Vec::new();
+        for t in self.shared_table_defs().unwrap_or_default().iter() {
+            let Some(toast) = Self::toast_relid(t) else {
+                continue;
+            };
+            let mut d = Document::new();
+            let mut put = |name: &str, v: Bson| {
+                if let Some(field) = def.field_of(name) {
+                    d.insert(field, v);
+                }
+            };
+            put("indexrelid", Bson::Int64(toast + 1));
+            put("indrelid", Bson::Int64(toast));
+            put("indnatts", Bson::Int32(2));
+            put("indnkeyatts", Bson::Int32(2));
+            for (flag, v) in [
+                ("indisunique", true),
+                ("indnullsnotdistinct", false),
+                ("indisprimary", true),
+                ("indisexclusion", false),
+                ("indimmediate", true),
+                ("indisclustered", false),
+                ("indisvalid", true),
+                ("indcheckxmin", false),
+                ("indisready", true),
+                ("indislive", true),
+                ("indisreplident", false),
+            ] {
+                put(flag, Bson::Boolean(v));
+            }
+            put("indkey", Bson::Array(vec![Bson::Int32(1), Bson::Int32(2)]));
+            put(
+                "indcollation",
+                Bson::Array(vec![Bson::Int64(0), Bson::Int64(0)]),
+            );
+            put(
+                "indclass",
+                Bson::Array(vec![Bson::Int64(1981), Bson::Int64(1978)]),
+            );
+            put(
+                "indoption",
+                Bson::Array(vec![Bson::Int32(0), Bson::Int32(0)]),
+            );
+            put("indexprs", Bson::Null);
+            put("indpred", Bson::Null);
+            out.push(d);
+        }
+        out
     }
 
     /// Every table constraint's comment, under the oid its `pg_constraint`
@@ -27986,15 +28192,19 @@ impl PgHandler {
                     .map(|(n, _, _)| n)
                     .collect();
                 let sizes = self.recorded_sizes();
+                // A read by a TOAST table's name reaches it through its
+                // table, whose oid names it.
+                let toast_pin = name_pin
+                    .as_deref()
+                    .is_some_and(|n| n.starts_with("pg_toast_"));
                 for t in self.shared_table_defs().ok()?.iter() {
-                    if other_name(&t.name) {
+                    let table_wanted = !other_name(&t.name);
+                    if !table_wanted && !(toast_pin && Self::toast_relid(t).is_some()) {
                         continue;
                     }
                     let mut d = Document::new();
-                    d.insert(
-                        f("oid"),
-                        Bson::Int64(self.relation_oid(&t.name).unwrap_or(0)),
-                    );
+                    let table_oid = self.relation_oid(&t.name).unwrap_or(0);
+                    d.insert(f("oid"), Bson::Int64(table_oid));
                     d.insert(f("relname"), t.name.as_str());
                     // What VACUUM, ANALYZE or CREATE INDEX last counted.
                     let (pages, tuples, visible) =
@@ -28068,7 +28278,55 @@ impl PgHandler {
                     {
                         d.insert(field, Bson::Array(options.clone()));
                     }
-                    rows.push(d);
+                    let toast = Self::toast_relid(t);
+                    if let Some(field) = def.field_of("reltoastrelid") {
+                        d.insert(field, Bson::Int64(toast.unwrap_or(0)));
+                    }
+                    let persistence = d.get(f("relpersistence")).cloned();
+                    let owner = d.get(f("relowner")).cloned();
+                    if table_wanted {
+                        rows.push(d);
+                    }
+                    // Its TOAST table and that table's index, as
+                    // `create_toast_table` makes them (RP-1140): named for
+                    // the table's oid, in `pg_toast` (or the session's
+                    // `pg_toast_temp_N`), owned and persisted as the table
+                    // is. A new TOAST table holds no rows yet (-1 tuples,
+                    // as `heap_create_with_catalog` leaves it); its index
+                    // is built over none (one page, 0 tuples).
+                    if let Some(toast) = toast {
+                        let nsp = Self::toast_namespace_oid(&t.name);
+                        let name = format!("pg_toast_{table_oid}");
+                        for (oid, relname, kind, natts, pages, tuples) in [
+                            (toast, name.clone(), "t", 3, 0, -1.0),
+                            (toast + 1, format!("{name}_index"), "i", 2, 1, 0.0),
+                        ] {
+                            if name_pin.as_deref().is_some_and(|n| n != relname) {
+                                continue;
+                            }
+                            let mut d = Document::new();
+                            d.insert(f("oid"), Bson::Int64(oid));
+                            d.insert(f("relname"), relname);
+                            d.insert(f("relnamespace"), Bson::Int64(nsp));
+                            d.insert(f("relkind"), kind);
+                            d.insert(f("relnatts"), Bson::Int32(natts));
+                            d.insert(f("relhasindex"), kind == "t");
+                            d.insert(f("relpages"), Bson::Int32(pages));
+                            d.insert(f("relallvisible"), Bson::Int32(0));
+                            d.insert(f("reltuples"), Bson::Double(tuples));
+                            if let Some(owner) = &owner {
+                                d.insert(f("relowner"), owner.clone());
+                            }
+                            if let Some(p) = &persistence {
+                                d.insert(f("relpersistence"), p.clone());
+                            }
+                            d.insert(f("relrowsecurity"), false);
+                            d.insert(f("relforcerowsecurity"), false);
+                            d.insert(f("relispartition"), false);
+                            d.insert(f("relpartbound"), Bson::Null);
+                            rows.push(d);
+                        }
+                    }
                 }
                 let mut stored_indexes: HashMap<String, Vec<Document>> = HashMap::new();
                 for ix in &indexes {
@@ -28379,6 +28637,7 @@ impl PgHandler {
                         );
                         d
                     })
+                    .chain(self.toast_index_rows(&def))
                     .chain(catalog_meta::index_rows(&def))
                     .collect()
             }
@@ -28730,14 +28989,15 @@ impl PgHandler {
                 // oid is range_oid + offset, its typarray derived from that.
                 // psycopg's MultirangeInfo.fetch reads this row after resolving
                 // `to_regtype('<mrname>')` and joining pg_range.rngmultitypid.
-                let ranges = match user_types {
-                    true => self.ranges().ok()?,
+                let mut ranges = match user_types {
+                    true => self.user_ranges().ok()?,
                     false => Vec::new(),
                 };
-                for (name, oid, _) in ranges
+                ranges.sort_by(|a, b| (&a.name, a.oid).cmp(&(&b.name, b.oid)));
+                for (name, oid, multirange) in ranges
                     .iter()
-                    .filter(|r| want(r.1) || want(r.1 + Self::MULTIRANGE_TYPE_OID_OFFSET))
-                    .cloned()
+                    .filter(|r| want(r.oid) || want(r.oid + Self::MULTIRANGE_TYPE_OID_OFFSET))
+                    .map(|r| (r.name.clone(), r.oid, r.multirange.clone()))
                 {
                     let mut d = Document::new();
                     d.insert(def.field_of("typname").expect("column"), name.clone());
@@ -28752,10 +29012,7 @@ impl PgHandler {
 
                     let mr_oid = oid + Self::MULTIRANGE_TYPE_OID_OFFSET;
                     let mut mr = Document::new();
-                    mr.insert(
-                        def.field_of("typname").expect("column"),
-                        secantus_pgplan::range::multirange_name_for(&name),
-                    );
+                    mr.insert(def.field_of("typname").expect("column"), multirange);
                     mr.insert(def.field_of("oid").expect("column"), Bson::Int64(mr_oid));
                     mr.insert(
                         def.field_of("typarray").expect("column"),
@@ -28939,7 +29196,7 @@ impl PgHandler {
                         .collect(),
                 );
                 let comp_oids = oids(composites.iter().map(|(_, o, _)| *o).collect());
-                let range_oids = oids(ranges.iter().map(|(_, o, _)| *o).collect());
+                let range_oids = oids(ranges.iter().map(|r| r.oid).collect());
                 // A type created in a schema (`create type s.t as (...)`) is
                 // in that schema's namespace, as its catalog doc records.
                 let namespaces = match user_types {
@@ -28968,12 +29225,20 @@ impl PgHandler {
                         if let Some((_, ns)) = namespaces.iter().find(|(n, _)| n == schema) {
                             type_namespace.insert(oid, *ns);
                             type_namespace.insert(oid + Self::USER_TYPE_ARRAY_OID_OFFSET, *ns);
-                            // A range's multirange (and its array) is made
-                            // in the range's namespace (`DefineRange`).
+                            // A range's multirange (and its array) is in the
+                            // namespace its row records: the range's, unless
+                            // `multirange_type_name` named another, and it
+                            // stays there when the range moves (`DefineRange`).
                             if collection == Self::RANGE_COLLECTION {
-                                let mr = oid + Self::MULTIRANGE_TYPE_OID_OFFSET;
-                                type_namespace.insert(mr, *ns);
-                                type_namespace.insert(mr + Self::USER_TYPE_ARRAY_OID_OFFSET, *ns);
+                                let mr_schema = doc.get_str("multirange_schema").unwrap_or(schema);
+                                if let Some((_, mr_ns)) =
+                                    namespaces.iter().find(|(n, _)| n == mr_schema)
+                                {
+                                    let mr = oid + Self::MULTIRANGE_TYPE_OID_OFFSET;
+                                    type_namespace.insert(mr, *mr_ns);
+                                    type_namespace
+                                        .insert(mr + Self::USER_TYPE_ARRAY_OID_OFFSET, *mr_ns);
+                                }
                             }
                         }
                     }
@@ -29754,6 +30019,9 @@ impl PgHandler {
                     }
                     None => defs.iter().collect(),
                 };
+                // Whether the key named a table's own oid, which no TOAST
+                // relation shares.
+                let mut keyed_table = false;
                 for t in candidates {
                     let relid = match (&named, &oids) {
                         (Some((_, k)), _) => match self.relation_oid(&t.name) {
@@ -29766,6 +30034,7 @@ impl PgHandler {
                     if !wanted(relid) {
                         continue;
                     }
+                    keyed_table |= key.is_some();
                     for (i, c) in t.columns.iter().enumerate() {
                         // A domain column's type is the DOMAIN.
                         let declared = c.extra.get_str("domain_type").unwrap_or(&c.pg_type);
@@ -29904,6 +30173,34 @@ impl PgHandler {
                     d.insert(def.field_of("attgenerated").expect("column"), "");
                     d
                 };
+                // A TOAST table's three columns and its system columns, and
+                // its index's two, as `create_toast_table` makes them: every
+                // one stored plain (RP-1140). Keyed by a table's oid, no
+                // TOAST relation can match: looking for one walked every
+                // definition, which grew the first `attrelid` read after
+                // DDL with the schema (RP-1100).
+                for t in defs.iter().filter(|_| !keyed_table) {
+                    let Some(toast) = Self::toast_relid(t) else {
+                        continue;
+                    };
+                    const CHUNK: [(&str, i64); 3] =
+                        [("chunk_id", 26), ("chunk_seq", 23), ("chunk_data", 17)];
+                    for (relid, columns) in [(toast, 3), (toast + 1, 2)] {
+                        if !wanted(relid) {
+                            continue;
+                        }
+                        for (i, (name, atttypid)) in CHUNK.iter().take(columns).enumerate() {
+                            let mut d = plain(relid, name, *atttypid, i + 1);
+                            if let Some(field) = def.field_of("attstorage") {
+                                d.insert(field, "p");
+                            }
+                            rows.push(d);
+                        }
+                        if relid == toast {
+                            rows.extend(Self::system_attribute_rows(&def, relid));
+                        }
+                    }
+                }
                 let views = self
                     .views()
                     .unwrap_or_default()
@@ -35781,6 +36078,26 @@ impl PgHandler {
                 Self::EXTENSION_COLLECTION.to_string(),
                 Self::FUNCTION_COLLECTION.to_string(),
             ],
+            // A relation moved is a rename of the relation, its owned
+            // sequences and everything keyed by its name.
+            Statement::SetRelationSchema {
+                relation, schema, ..
+            } => {
+                let mut v = vec![
+                    relation.clone(),
+                    Self::moved_relation_key(relation, schema),
+                    CATALOG_COLLECTION.to_string(),
+                    SEQUENCE_COLLECTION.to_string(),
+                    Self::COMPOSITE_COLLECTION.to_string(),
+                    Self::VIEW_COLLECTION.to_string(),
+                    Self::MATVIEW_COLLECTION.to_string(),
+                    triggers::TRIGGER_COLLECTION.to_string(),
+                    rules::RULE_COLLECTION.to_string(),
+                    catalog_objects::STATISTICS_COLLECTION.to_string(),
+                ];
+                v.extend(Self::grant_collections().map(String::from));
+                v
+            }
             Statement::AlterEnum { .. } => vec![Self::ENUM_COLLECTION.to_string()],
             // And every table a value of the type is stored in
             // (`capture_for_savepoints` adds them).
@@ -36466,6 +36783,15 @@ impl PgHandler {
                 }
                 if def.column(&column.name).is_some() {
                     if *if_not_exists {
+                        let bare = secantus_pgplan::schemas::split_key(table).1;
+                        self.notice(
+                            "42701",
+                            format!(
+                                "column \"{}\" of relation \"{bare}\" already exists, skipping",
+                                column.name
+                            ),
+                            None,
+                        );
                         return Ok(None);
                     }
                     return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
@@ -37655,11 +37981,22 @@ impl PgHandler {
     /// rest of this transaction. Its row type follows its columns: an ALTER
     /// that adds, drops or retypes one changes what `'(...)'::t` reads.
     fn rewrite_catalog(&self, name: &str, def: &TableDef) -> PgWireResult<()> {
+        let old = self.lookup(name);
+        self.rewrite_catalog_from(name, def, old.as_ref())
+    }
+
+    /// [`Self::rewrite_catalog`] of a table that stood as `old` before the
+    /// statement: a RENAME's, whose old entry is under its old name.
+    fn rewrite_catalog_from(
+        &self,
+        name: &str,
+        def: &TableDef,
+        old: Option<&TableDef>,
+    ) -> PgWireResult<()> {
         self.ensure_collection(CATALOG_COLLECTION)?;
         // A constraint the ALTER added draws its index's oid now.
         let mut def = def.clone();
-        let old = self.lookup(name);
-        self.assign_index_oids(&mut def, old.as_ref())?;
+        self.assign_index_oids(&mut def, old)?;
         let def = &def;
         self.delete_catalog(name)?;
         let bytes = encode_doc(&def.to_document())
@@ -37813,13 +38150,15 @@ impl PgHandler {
 
     /// The catalog key a relation named in TEXT resolves to (`'s.t'`,
     /// `'t'`, `'public.t'`): a user schema keeps its `schema.` prefix, a
-    /// builtin one drops it, and a bare name walks the search_path.
+    /// builtin one drops it, and a bare name walks the search_path. What a
+    /// user made in `information_schema` keeps that schema's prefix too.
     fn relation_text_key(text: &str) -> String {
         let parts: Vec<&str> = text.split('.').map(|p| p.trim_matches('"')).collect();
         match parts.as_slice() {
             [.., schema, name] if secantus_pgplan::schemas::schema_exists(schema) => {
                 secantus_pgplan::schemas::relation_key(
-                    if matches!(*schema, "pg_catalog" | "information_schema")
+                    if (matches!(*schema, "pg_catalog" | "information_schema")
+                        && !secantus_pgplan::schemas::user_in_information_schema(schema, name))
                         || schema.starts_with("pg_temp")
                     {
                         "public"
@@ -47161,6 +47500,7 @@ impl PgHandler {
             Statement::Subscription(op) => op.tag(),
             Statement::Transform(op) => op.tag(),
             Statement::AccessMethod(op) => op.tag(),
+            Statement::SetRelationSchema { kind, .. } => kind.tag(),
             Statement::SetObjectSchema { kind, .. } => match *kind {
                 "extension" => "ALTER EXTENSION",
                 "domain" => "ALTER DOMAIN",
@@ -48003,6 +48343,12 @@ impl PgHandler {
                     // the idiomatic "create it if it isn't there" fixture fail
                     // the second time a session ran it.
                     if if_not_exists {
+                        let bare = secantus_pgplan::schemas::split_key(&def.name).1;
+                        self.notice(
+                            "42P07",
+                            format!("relation \"{bare}\" already exists, skipping"),
+                            None,
+                        );
                         return Ok(vec![Response::Execution(Tag::new("CREATE TABLE"))]);
                     }
                     return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
@@ -49190,6 +49536,7 @@ impl PgHandler {
                 name,
                 schema,
                 subtype,
+                multirange,
             } => {
                 let schema = self.temp_type_schema(schema);
                 // A schema-qualified name (`CREATE TYPE s.t AS RANGE`) is a
@@ -49200,7 +49547,31 @@ impl PgHandler {
                     return Err(Self::type_exists(&name));
                 }
                 let shell = self.check_new_type_name(&schema_name, &name)?;
-                self.check_multirange_name(&schema_name, &name)?;
+                // The multirange: named by `multirange_type_name`, whose
+                // schema must exist (read with the options, 3F000), or named
+                // from the range, in the range's schema.
+                let (multirange_schema, multirange) = match multirange {
+                    Some((mr_schema, mr_name)) => {
+                        let mr_schema = mr_schema.unwrap_or_else(|| "public".to_string());
+                        if mr_schema != "pg_catalog"
+                            && !self.namespaces().iter().any(|(n, _)| *n == mr_schema)
+                        {
+                            return Err(Self::user_error(
+                                "3F000",
+                                format!("schema \"{mr_schema}\" does not exist"),
+                            ));
+                        }
+                        self.check_named_multirange(&schema_name, &name, &mr_schema, &mr_name)?;
+                        let key = secantus_pgplan::pgtypes::user_type_key(
+                            secantus_pgplan::pgtypes::user_type_catalog_name(&mr_name),
+                        );
+                        (mr_schema, key)
+                    }
+                    None => {
+                        self.check_multirange_name(&schema_name, &name)?;
+                        (schema_name.clone(), Self::derived_multirange_name(&name))
+                    }
+                };
                 self.ensure_collection(Self::RANGE_COLLECTION)?;
                 let oid = self.complete_shell(shell, || self.mint_range_oid())?;
                 // `_id` is keyed on (schema, name) so a bare `t` and a `schema.t`
@@ -49213,6 +49584,10 @@ impl PgHandler {
                     "schema": &schema_name,
                     "subtype": &subtype,
                     "oid": oid,
+                    // The multirange keeps these through a rename or a
+                    // SET SCHEMA of the range.
+                    "multirange": &multirange,
+                    "multirange_schema": &multirange_schema,
                 };
                 let bytes = encode_doc(&doc)
                     .map_err(|e| Self::storage_err("could not encode the type", e))?;
@@ -50478,7 +50853,7 @@ impl PgHandler {
                 to,
                 missing_ok,
             } => {
-                let Some(mut def) = self.lookup(&table) else {
+                let Some(def) = self.lookup(&table) else {
                     if missing_ok {
                         return Ok(vec![Response::Execution(Tag::new("ALTER TABLE"))]);
                     }
@@ -50489,27 +50864,7 @@ impl PgHandler {
                     ))));
                 };
                 self.check_relation_rename(&to)?;
-                self.storage
-                    .rename_collection(self.db(), &table, self.db(), &to, false)
-                    .map_err(|e| Self::storage_err("could not rename the table", e))?;
-                // The catalog row is KEYED by the table name, so the rename is
-                // a delete plus an insert rather than an update in place. Its
-                // row type -- which `pg_class` and regclass read the relation's
-                // name and oid from -- follows, as `RenameRelation` renames it.
-                self.delete_catalog(&table)?;
-                self.rename_row_type(&table, &to)?;
-                def.name = to.clone();
-                self.rewrite_catalog(&to, &def)?;
-                self.note_uncommitted(&table, None);
-                // Views reading the table follow the rename, and so do its
-                // grants.
-                self.rename_relation_in_views(&table, &to)?;
-                self.move_grants(&table, &to)?;
-                // Its partitions follow the new name.
-                for mut child in self.partitions_of(&table)? {
-                    child.extra.insert("partition_of", to.as_str());
-                    self.rewrite_catalog(&child.name.clone(), &child)?;
-                }
+                self.rename_table_to(&table, def, &to)?;
                 Ok(vec![Response::Execution(Tag::new("ALTER TABLE"))])
             }
 
@@ -50551,6 +50906,9 @@ impl PgHandler {
                     ));
                 }
                 let Some(old) = def.user_column(&column).cloned() else {
+                    // `renameatt_internal` looks the column up by name,
+                    // outside any expression: no position.
+                    secantus_pgplan::set_error_unpositioned();
                     return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
                         "ERROR".into(),
                         "42703".into(), // undefined_column
@@ -51622,6 +51980,9 @@ impl PgHandler {
                 // is put back on the key PostgreSQL sorts on, or the plan
                 // is the merge join in that order.
                 let mut merge_ordered: Option<&str> = None;
+                // The ON conjunct the merge leads with where its ORDER BY
+                // names a later one's class (RP-1367).
+                let mut merge_lead_at = 0usize;
                 let mut class_sort_key: Option<String> = None;
                 // The Sort Key of an inner join ordered by its key, where
                 // the class's first member in the target list is another
@@ -52051,8 +52412,16 @@ impl PgHandler {
                     && tree.estimate.is_some()
                     && matches!(tree.name.as_str(), "Merge Join" | "Merge Left Join");
                 if merged_in_order {
-                    // Each input sorted in the ORDER BY's direction.
-                    explain::merge_sorts_direction(&mut tree, merge_ordered.unwrap_or(""));
+                    // Each input sorted in the ORDER BY's direction, the
+                    // merge led by its clause (RP-1367).
+                    let suffix = merge_ordered.unwrap_or("");
+                    if let (Some([key]), [cond]) =
+                        (options.sort_keys.as_deref(), options.join_conds.as_slice())
+                    {
+                        let key = key.strip_suffix(suffix).unwrap_or(key);
+                        merge_lead_at = explain::merge_lead_index(cond, key);
+                    }
+                    explain::merge_sorts_direction(&mut tree, suffix, merge_lead_at);
                 }
                 if let Some(mut sort) = narrow_sort.filter(|_| !merged_in_order && !order_redundant)
                 {
@@ -53399,6 +53768,7 @@ impl PgHandler {
                     }
                 }
                 explain::attach_join_conds(&mut tree, &join_conds, &join_cond_splits);
+                explain::merge_cond_lead(&mut tree, merge_lead_at);
                 if let Some(quals) = &chain_where {
                     // Each conjunct over more than one table the class
                     // does not replace is the Join Filter of the lowest
@@ -54543,6 +54913,12 @@ impl PgHandler {
                 schema,
                 written,
             } => self.set_object_schema(kind, &target, &schema, &written),
+            Statement::SetRelationSchema {
+                kind,
+                relation,
+                schema,
+                missing_ok,
+            } => self.set_relation_schema(kind, &relation, &schema, missing_ok),
 
             Statement::Conversion(op) => self.execute_conversion(op),
             Statement::AccessMethod(op) => self.execute_access_method(op),
@@ -68022,7 +68398,7 @@ fn joincost_outer_is_b(method: secantus_pgplan::joincost::JoinMethod) -> bool {
 
 /// `a, f(b, c), 'x,y'` as `["a", "f(b, c)", "'x,y'"]`: the commas outside
 /// parentheses, brackets and quotes.
-fn split_top_level_commas(text: &str) -> Vec<String> {
+pub(crate) fn split_top_level_commas(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let (mut depth, mut quoted, mut current) = (0i32, false, String::new());
     for ch in text.chars() {

@@ -83,8 +83,9 @@ impl PgHandler {
                 return Ok(Some(TypeNameHeld::Defined));
             }
         }
-        let multirange = self.ranges_with_schema()?.iter().any(|(s, range, _, _)| {
-            s == schema && secantus_pgplan::range::multirange_name_for(range) == name
+        let bare = pgtypes::user_type_catalog_name(name);
+        let multirange = self.user_ranges()?.iter().any(|r| {
+            r.multirange_schema == schema && pgtypes::user_type_catalog_name(&r.multirange) == bare
         });
         Ok(multirange.then_some(TypeNameHeld::Defined))
     }
@@ -104,10 +105,14 @@ impl PgHandler {
                 let Some(name) = key.strip_prefix(PREFIX) else {
                     break;
                 };
-                if coll == Self::RANGE_COLLECTION {
-                    out.insert(secantus_pgplan::range::multirange_name_for(name));
-                }
                 out.insert(pgtypes::user_type_catalog_name(name).to_string());
+            }
+        }
+        // A multirange is in the schema its range's row names, which need not
+        // be the range's.
+        for r in self.user_ranges()? {
+            if r.multirange_schema == "pg_catalog" {
+                out.insert(pgtypes::user_type_catalog_name(&r.multirange).to_string());
             }
         }
         Ok(out)
@@ -166,6 +171,52 @@ impl PgHandler {
                 .into(),
         );
         Err(PgWireError::UserError(Box::new(info)))
+    }
+
+    /// A multirange named by `multirange_type_name` (`DefineRange`, 15.20):
+    /// a defined type of the name is 42710 `type "m" already exists`, with
+    /// none of the derived name's detail; a shell is `TypeCreate`'s internal
+    /// error, as it cannot take the multirange's preassigned oid; and the
+    /// range's own name, which `DefineRange` cannot yet see, fails on
+    /// `pg_type`'s unique index.
+    pub(crate) fn check_named_multirange(
+        &self,
+        range_schema: &str,
+        range: &str,
+        schema: &str,
+        name: &str,
+    ) -> PgWireResult<()> {
+        let bare = pgtypes::user_type_catalog_name(name);
+        if schema == range_schema && bare == pgtypes::user_type_catalog_name(range) {
+            let mut info = ErrorInfo::new(
+                "ERROR".into(),
+                "23505".into(),
+                "duplicate key value violates unique constraint \"pg_type_typname_nsp_index\""
+                    .into(),
+            );
+            info.detail = Some(format!(
+                "Key (typname, typnamespace)=({bare}, {}) already exists.",
+                self.namespace_oid(schema)
+            ));
+            info.schema = Some("pg_catalog".into());
+            info.table = Some("pg_type".into());
+            info.constraint = Some("pg_type_typname_nsp_index".into());
+            return Err(PgWireError::UserError(Box::new(info)));
+        }
+        let builtin = schema == "pg_catalog" && pgtypes::oid_of_name(bare).is_some();
+        match self.type_name_held(schema, name)? {
+            None if !builtin => Ok(()),
+            Some(TypeNameHeld::Shell { .. }) => {
+                Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+                    "ERROR".into(),
+                    "XX000".into(),
+                    "cannot assign new OID to existing shell type".into(),
+                ))))
+            }
+            _ => Err(PgWireError::UserError(Box::new(duplicate(format!(
+                "type \"{bare}\" already exists"
+            ))))),
+        }
     }
 
     /// A new relation's name (its catalog key) is free as a type's, or a

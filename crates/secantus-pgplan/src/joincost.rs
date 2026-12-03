@@ -3372,7 +3372,11 @@ impl JoinRel {
     /// hash joins, never a nested loop; the output is in no order. With
     /// `join_filter`, the cost a tuple and the selectivity of the ON's
     /// other conjuncts, only the hash joins: a merge full join cannot
-    /// apply them (`select_mergejoin_clauses`, RP-1240).
+    /// apply them (`select_mergejoin_clauses`, RP-1240). `clause_sel` is
+    /// the join clause's `eqjoinsel` over the keys' statistics, MCV lists
+    /// matched (RP-1356), which every path's `approx_tuple_count` takes:
+    /// the hash join's tuples, and the merge join's with what it rescans
+    /// of an inner key repeated; `None` prices it without them.
     #[allow(clippy::too_many_arguments)]
     pub fn add_full_paths_general(
         &mut self,
@@ -3383,6 +3387,7 @@ impl JoinRel {
         b: &RelPaths<'_>,
         rows: f64,
         join_filter: Option<(f64, f64)>,
+        clause_sel: Option<f64>,
     ) {
         let mergeable = join_filter.is_none();
         let (qp, filter_sel) = join_filter.unwrap_or((0.0, 1.0));
@@ -3435,8 +3440,15 @@ impl JoinRel {
             };
             let (oct, ict) = (outer.cheapest_total, inner.cheapest_total);
             let (os, is) = (outer.sorted_on(oct, o_class), inner.sorted_on(ict, i_class));
+            // `approx_tuple_count`'s clause selectivity, the same for
+            // every path of the pair.
+            let sel =
+                |o: &JoinSide, i: &JoinSide| clause_sel.unwrap_or_else(|| join_selectivity(o, i));
+            let merge_cost = |o: &JoinSide, i: &JoinSide, ob: bool, ib: bool| {
+                merge_join_qp(o, i, ob, ib, 0.0, sel(o, i))
+            };
             if mergeable {
-                if let Some(cost) = merge_join(&outer.at(oct, os), &inner.at(ict, is), os, is) {
+                if let Some(cost) = merge_cost(&outer.at(oct, os), &inner.at(ict, is), os, is) {
                     consider(cost, merge(os, is), ids(oct, ict), None);
                 }
             }
@@ -3448,12 +3460,12 @@ impl JoinRel {
                     continue;
                 }
                 let o = outer.at(oi, true);
-                if let Some(cost) = merge_join(&o, &inner.at(ict, is), true, is) {
+                if let Some(cost) = merge_cost(&o, &inner.at(ict, is), true, is) {
                     consider(cost, merge(true, is), ids(oi, ict), None);
                 }
                 let Some(ic) = i_class else { continue };
                 for ip in inner.presorted_inners(ic, is) {
-                    if let Some(cost) = merge_join(&o, &inner.at(ip, true), true, true) {
+                    if let Some(cost) = merge_cost(&o, &inner.at(ip, true), true, true) {
                         consider(cost, merge(true, true), ids(oi, ip), None);
                     }
                 }
@@ -3467,8 +3479,7 @@ impl JoinRel {
             let i = inner.at(ict, false);
             for o in std::iter::once(cso).chain((oct != cso).then_some(oct)) {
                 let o_side = outer.at(o, false);
-                let sel = join_selectivity(&o_side, &i);
-                let cost = hash_join_core(&o_side, &i, qp, sel, filter_sel, &[], None);
+                let cost = hash_join_core(&o_side, &i, qp, sel(&o_side, &i), filter_sel, &[], None);
                 let rescan = hash_rescan((cost.0, cost.1 + extra), &i);
                 consider(cost, hash, ids(o, ict), Some(rescan));
             }
@@ -5053,7 +5064,7 @@ mod tests {
         let rows = full_join_rows(&ra.side, &rb.side);
         assert_eq!(rows, 8064.0);
         let mut full = JoinRel::new(false);
-        full.add_full_paths_general(0, Some(2), Some(2), &ra, &rb, rows, None);
+        full.add_full_paths_general(0, Some(2), Some(2), &ra, &rb, rows, None, None);
         let (i, _) = full.set_cheapest().expect("paths");
         let best = full.pathlist()[i];
         assert!(
@@ -5075,7 +5086,7 @@ mod tests {
         // (cost=38.58..568.49 rows=2688 width=72)`, RP-1240).
         let mut filtered = JoinRel::new(false);
         let join_filter = Some((CPU_OPERATOR_COST, 1.0 / 3.0));
-        filtered.add_full_paths_general(0, Some(2), Some(2), &ra, &rb, 2688.0, join_filter);
+        filtered.add_full_paths_general(0, Some(2), Some(2), &ra, &rb, 2688.0, join_filter, None);
         assert!(filtered
             .pathlist()
             .iter()

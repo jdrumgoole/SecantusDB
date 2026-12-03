@@ -42,6 +42,14 @@ _ANALYSED = [
     "analyze k",
 ]
 
+# Those, and a table whose key is of a domain over `int` (RP-1920).
+_DOMAIN_ANALYSED = _ANALYSED + [
+    "create domain dint as int",
+    "create table dd (a dint, b text)",
+    "insert into dd select g, 'v' || (g % 10) from generate_series(1, 1000) g",
+    "analyze dd",
+]
+
 # Those, and two smaller tables, one of them repeating its keys, for a
 # comma join's search (RP-1322).
 _COMMA = _ANALYSED + [
@@ -7740,7 +7748,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "an aggregate over a join of an index range is priced": (
-        "RP-1569",
+        "RP-1569:fixed",
         _ANALYSED,
         "explain select count(*) from e join k on e.a = k.a where e.b = 'v1' and k.a < 50",
         [
@@ -15756,10 +15764,10 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              Filter: ((b = 'v1'::text) OR (a = 4))",
         ],
     ),
-    # The reduced join is drawn as PostgreSQL's, its null test of the key
-    # unpriced as an inner join's is.
+    # The reduced join was drawn as PostgreSQL's, its null test of the key
+    # unpriced as an inner join's was (RP-1364, fixed).
     "a left join made inner beside a null test of its key is priced": (
-        "RP-1364",
+        "RP-1364:fixed",
         _ANALYSED,
         "explain select * from e left join e e2 on e.a = e2.a"
         " where length(e2.b) > 1 and e2.a is null",
@@ -16240,8 +16248,8 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (RP-1237): on two
-    # hash clauses the anti join's selectivity is both clauses'
-    # `eqjoinsel_semi`, and each is paid a built and a probed row.
+    # hash clauses the anti join's selectivity was both clauses'
+    # `eqjoinsel_semi`, and each was paid a built and a probed row.
     "a left join on two hash clauses whose where tests one is null is an anti join": (
         "RP-1237",
         _ANALYSED,
@@ -16254,10 +16262,85 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
         ],
     ),
-    # Measured on a private PostgreSQL 15.20 cluster (RP-1358, found
-    # while working RP-1237): a subquery's or a view's own WHERE is no
-    # ON qual, so it leaves the join a LEFT join, the IS NULL its Filter
-    # and the nullable side's scan filtered by that WHERE.
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1237): a
+    # clause's `eqjoinsel_semi` over both keys' MCV lists, `b`'s ten
+    # values on each side, is all of the outer rows matched.
+    "an anti join on a key with mcv lists on both sides is priced": (
+        "RP-1237:fixed",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.b = e2.b where e2.b is null",
+        [
+            "Hash Anti Join  (cost=27.50..47.50 rows=1 width=14)",
+            "  Hash Cond: (e.b = e2.b)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1237): three
+    # hash clauses, one of them over expressions (each side's `+` paid a
+    # probe and a build), the anti join's selectivity the product.
+    "an anti join on three hash clauses one over expressions is priced": (
+        "RP-1237:fixed",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a = e2.a and e.b = e2.b"
+        " and e.a + 1 = e2.a + 1 where e2.b is null",
+        [
+            "Hash Anti Join  (cost=32.50..63.44 rows=500 width=14)",
+            "  Hash Cond: ((e.a = e2.a) AND (e.b = e2.b) AND ((e.a + 1) = (e2.a + 1)))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1237): two hash
+    # clauses and a join filter, its JOIN_ANTI selectivity among theirs.
+    "an anti join on two hash clauses and a join filter is priced": (
+        "RP-1237:fixed",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a = e2.a and e.b = e2.b and e.a < e2.a + 5"
+        " where e2.b is null",
+        [
+            "Hash Anti Join  (cost=30.00..61.00 rows=667 width=14)",
+            "  Hash Cond: ((e.a = e2.a) AND (e.b = e2.b))",
+            "  Join Filter: (e.a < (e2.a + 5))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1859, found
+    # while working RP-1237): a side keyed by a B-tree on one of the two
+    # clauses, preserved or nullable, still hashes.
+    "an anti join on two hash clauses to a primary key is priced": (
+        "RP-1859",
+        _ANALYSED,
+        "explain select * from e left join k on e.a = k.a and e.b = k.b where k.b is null",
+        [
+            "Hash Anti Join  (cost=30.00..52.50 rows=1 width=14)",
+            "  Hash Cond: ((e.a = k.a) AND (e.b = k.b))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "an anti join on two hash clauses from a primary key is priced": (
+        "RP-1859",
+        _ANALYSED,
+        "explain select * from k left join e on k.a = e.a and k.b = e.b where e.b is null",
+        [
+            "Hash Anti Join  (cost=30.00..52.50 rows=1 width=14)",
+            "  Hash Cond: ((k.a = e.a) AND (k.b = e.b))",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1358, fixed;
+    # found while working RP-1237): a subquery's or a view's own WHERE is
+    # no ON qual, so it left the join a LEFT join, the IS NULL its Filter
+    # and the nullable side's scan filtered by that WHERE. Here it was
+    # unpriced, under a star not pulled up, and the view had no Hash Cond.
     "a left join to a filtered subquery tested is null on that column is priced": (
         "RP-1358",
         _ANALYSED,
@@ -16285,6 +16368,180 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
             "        ->  Seq Scan on e e_1  (cost=0.00..17.50 rows=100 width=7)",
             "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1358, fixed):
+    # read by name the subquery was pulled up, its WHERE put in the ON,
+    # which made the join a Hash Anti Join of 900 rows.
+    "a left join to a filtered subquery read by name tested is null stays a left join": (
+        "RP-1358",
+        _ANALYSED,
+        "explain select e.a, s.y from e left join (select a as x, b as y from e where b = 'v1') s"
+        " on s.x = e.a where s.y is null",
+        [
+            "Hash Left Join  (cost=18.75..38.50 rows=1 width=7)",
+            "  Hash Cond: (e.a = e_1.a)",
+            "  Filter: (e_1.b IS NULL)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=4)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on e e_1  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a left join to a filtered view read by name tested is null stays a left join": (
+        "RP-1358",
+        _ANALYSED + ["create view ev as select * from e where b = 'v1'"],
+        "explain select e.a, e2.b from e left join ev e2 on e.a = e2.a where e2.b is null",
+        [
+            "Hash Left Join  (cost=18.75..38.50 rows=1 width=7)",
+            "  Hash Cond: (e.a = e_1.a)",
+            "  Filter: (e_1.b IS NULL)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=4)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on e e_1  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1358, fixed): a
+    # star over a join to a filtered view was not pulled up, so printed no
+    # Hash Cond and no Filter.
+    "a star over a left join to a filtered view draws its hash cond": (
+        "RP-1358",
+        _ANALYSED + ["create view ev as select * from e where b = 'v1'"],
+        "explain select * from e left join ev e2 on e.a = e2.a",
+        [
+            "Hash Left Join  (cost=18.75..38.50 rows=1000 width=14)",
+            "  Hash Cond: (e.a = e_1.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on e e_1  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1358, fixed): an
+    # ON conjunct of the nullable side runs in its scan beside the pulled-
+    # up subquery's WHERE.
+    "a left join on a restriction beside a filtered subquery's where is priced": (
+        "RP-1358",
+        _ANALYSED,
+        "explain select s.b from e left join (select * from k where b = 'v1') s"
+        " on s.a = e.a and s.b > 'a'",
+        [
+            "Hash Left Join  (cost=21.25..38.89 rows=1000 width=3)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=4)",
+            "  ->  Hash  (cost=20.00..20.00 rows=100 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..20.00 rows=100 width=7)",
+            "              Filter: ((b > 'a'::text) AND (b = 'v1'::text))",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1358, fixed): an
+    # ON conjunct reading the column the WHERE tests IS NULL without being
+    # strict in it left the join outer, the test its Filter. Here unpriced:
+    # any ON read of the tested column was taken as strict.
+    "a left join whose on tests the nullable column is null as its where does is priced": (
+        "RP-1358",
+        _ANALYSED,
+        "explain select e.a, e2.b from e left join e e2 on e.a = e2.a and e2.b is null"
+        " where e2.b is null",
+        [
+            "Hash Left Join  (cost=15.01..33.77 rows=1 width=7)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  Filter: (e2.b IS NULL)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=4)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1 width=7)",
+            "              Filter: (b IS NULL)",
+        ],
+    ),
+    "a left join whose on is not distinct from on the column its where tests is priced": (
+        "RP-1358",
+        _ANALYSED,
+        "explain select e.a, e2.b from e left join e e2 on e.a = e2.a"
+        " and e2.b is not distinct from 'v1' where e2.b is null",
+        [
+            "Hash Left Join  (cost=18.75..38.50 rows=1 width=7)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  Filter: (e2.b IS NULL)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=4)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (NOT (b IS DISTINCT FROM 'v1'::text))",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1864, found
+    # while working RP-1358): a filtered subquery or view in a comma FROM
+    # list is pulled up as a JOIN's side is.
+    "a comma join to a filtered subquery is pulled up": (
+        "RP-1864",
+        _ANALYSED,
+        "explain select e.a, s.b from e, (select * from k where b = 'v1') s where s.a = e.a",
+        [
+            "Hash Join  (cost=18.75..36.39 rows=100 width=7)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=4)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a comma join to a filtered view is pulled up": (
+        "RP-1864",
+        _ANALYSED + ["create view ev as select * from e where b = 'v1'"],
+        "explain select e.a, s.b from e, ev s where s.a = e.a",
+        [
+            "Hash Join  (cost=18.75..38.50 rows=100 width=7)",
+            "  Hash Cond: (e.a = e_1.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=4)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on e e_1  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1865, found
+    # while working RP-1358): one restriction of the nullable side written
+    # twice is one equivalence class, one clause on its scan.
+    "a left join's on repeating its nullable side's restriction filters once": (
+        "RP-1865",
+        _ANALYSED,
+        "explain select * from e left join k on k.a = e.a and k.b = 'v1' and k.b = 'v1'",
+        [
+            "Hash Left Join  (cost=18.75..36.39 rows=1000 width=14)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a left join's on repeating a filtered subquery's where filters once": (
+        "RP-1865",
+        _ANALYSED,
+        "explain select * from e left join (select * from k where b = 'v1') s"
+        " on s.a = e.a and s.b = 'v1' where s.b is null",
+        [
+            "Hash Anti Join  (cost=18.75..45.49 rows=900 width=14)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1866, found
+    # while working RP-1358): an ON conjunct over the nullable side alone
+    # runs in its scan whatever its shape.
+    "a left join on a coalesce of its nullable side runs it in that side's scan": (
+        "RP-1866",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a = e2.a and coalesce(e2.b, 'x') = 'v1'",
+        [
+            "Hash Left Join  (cost=17.56..36.36 rows=1000 width=14)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.50..17.50 rows=5 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..17.50 rows=5 width=7)",
+            "              Filter: (COALESCE(b, 'x'::text) = 'v1'::text)",
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (RP-1238, fixed;
@@ -16376,10 +16633,11 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (RP-1364, found
-    # while working RP-1238): a side's NULL test of its own join key is its
-    # scan's filter, one row, which PostgreSQL hashes.
+    # while working RP-1238, fixed): a side's NULL test of its own join key
+    # is its scan's filter, one row, which PostgreSQL hashes. Here it was
+    # refused as though it fixed the key's equivalence class.
     "an inner join whose where tests one side's key is null is priced": (
-        "RP-1364",
+        "RP-1364:fixed",
         _ANALYSED,
         "explain select * from e join e e2 on e.a = e2.a where e.a is null",
         [
@@ -16392,7 +16650,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a left join whose where tests its preserved key is null is priced": (
-        "RP-1364",
+        "RP-1364:fixed",
         _ANALYSED,
         "explain select * from e left join e e2 on e.a = e2.a where e.a is null",
         [
@@ -16661,6 +16919,140 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
         ],
     ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1367): the
+    # ORDER BY's clause leads the merge whichever side it names, and only
+    # its key takes the direction.
+    "a join on an expression pair and a column pair ordered by the inner column": (
+        "RP-1367",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a + 1 = e2.a + 2 and e.b = e2.b order by e2.b",
+        [
+            "Merge Join  (cost=129.66..159.66 rows=500 width=14)",
+            "  Merge Cond: ((e.b = e2.b) AND (((e.a + 1)) = ((e2.a + 2))))",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e.b, ((e.a + 1))",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e2.b, ((e2.a + 2))",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join on an expression pair and a column pair ordered by the column descending": (
+        "RP-1367",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a + 1 = e2.a + 2 and e.b = e2.b order by e.b desc",
+        [
+            "Merge Join  (cost=129.66..159.66 rows=500 width=14)",
+            "  Merge Cond: ((e.b = e2.b) AND (((e.a + 1)) = ((e2.a + 2))))",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e.b DESC, ((e.a + 1))",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e2.b DESC, ((e2.a + 2))",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join on an expression pair and a column pair ordered by the column nulls first": (
+        "RP-1367",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a + 1 = e2.a + 2 and e.b = e2.b"
+        " order by e.b nulls first",
+        [
+            "Merge Join  (cost=129.66..159.66 rows=500 width=14)",
+            "  Merge Cond: ((e.b = e2.b) AND (((e.a + 1)) = ((e2.a + 2))))",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e.b NULLS FIRST, ((e.a + 1))",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e2.b NULLS FIRST, ((e2.a + 2))",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join on a column pair and an expression pair ordered by the column": (
+        "RP-1367",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.b = e2.b and e.a + 1 = e2.a + 2 order by e.b",
+        [
+            "Merge Join  (cost=129.66..159.66 rows=500 width=14)",
+            "  Merge Cond: ((e.b = e2.b) AND (((e.a + 1)) = ((e2.a + 2))))",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e.b, ((e.a + 1))",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e2.b, ((e2.a + 2))",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1367): a LEFT join's merge on several clauses, led by an ORDER BY
+    # of its preserved side's clause, or sorted over for its nullable
+    # side's.
+    "a left join on an expression pair and a column pair ordered by the column": (
+        "RP-1633",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a + 1 = e2.a + 2 and e.b = e2.b order by e.b",
+        [
+            "Merge Left Join  (cost=129.66..159.66 rows=1000 width=14)",
+            "  Merge Cond: ((e.b = e2.b) AND (((e.a + 1)) = ((e2.a + 2))))",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e.b, ((e.a + 1))",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e2.b, ((e2.a + 2))",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join on two expression pairs ordered by a column of one": (
+        "RP-1367",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a + 1 = e2.a + 2 and e.b = e2.b || 'x'"
+        " order by e.b",
+        [
+            "Merge Join  (cost=129.66..159.91 rows=25 width=14)",
+            "  Merge Cond: ((e.b = ((e2.b || 'x'::text))) AND (((e.a + 1)) = ((e2.a + 2))))",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e.b, ((e.a + 1))",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: ((e2.b || 'x'::text)), ((e2.a + 2))",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # An ORDER BY no clause's class holds sorts over the merge (RP-1367).
+    "a join on an expression pair and a column pair ordered by another column": (
+        "RP-1367",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a + 1 = e2.a + 2 and e.b = e2.b order by e.a",
+        [
+            "Sort  (cost=182.07..183.32 rows=500 width=14)",
+            "  Sort Key: e.a",
+            "  ->  Merge Join  (cost=129.66..159.66 rows=500 width=14)",
+            "        Merge Cond: ((((e.a + 1)) = ((e2.a + 2))) AND (e.b = e2.b))",
+            "        ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "              Sort Key: ((e.a + 1)), e.b",
+            "              ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "              Sort Key: ((e2.a + 2)), e2.b",
+            "              ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a left join on an expression pair and a column pair ordered by the inner column": (
+        "RP-1633",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a + 1 = e2.a + 2 and e.b = e2.b order by e2.b",
+        [
+            "Sort  (cost=209.49..211.99 rows=1000 width=14)",
+            "  Sort Key: e2.b",
+            "  ->  Merge Left Join  (cost=129.66..159.66 rows=1000 width=14)",
+            "        Merge Cond: ((((e.a + 1)) = ((e2.a + 2))) AND (e.b = e2.b))",
+            "        ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "              Sort Key: ((e.a + 1)), e.b",
+            "              ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "              Sort Key: ((e2.a + 2)), e2.b",
+            "              ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
     # RP-1239): a merge on several clauses with an ON inequality its join
     # filter.
@@ -16843,7 +17235,8 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
     # RP-1241): a cast to the operand's own type is no node, a binary
-    # coercible one a RelabelType that costs nothing.
+    # coercible one a RelabelType that costs nothing. Each was an unpriced
+    # Nested Loop; EXPLAIN now plans the operand without the cast (RP-1387).
     "a join on a cast of a column to its own type is a hash join": (
         "RP-1387",
         _ANALYSED,
@@ -16881,6 +17274,93 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
             "        Sort Key: e2.b",
             "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1387): a cast of a
+    # cast to one type, an outer join, two clauses, a relabel on both sides
+    # and a WHERE all lose a cast that adds no work.
+    "a join on a cast of a cast to the column's own type is a hash join": (
+        "RP-1387",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a::int::int = e2.a::integer",
+        [
+            "Hash Join  (cost=27.50..56.25 rows=1000 width=14)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a left join on a cast of a column to its own type is a hash left join": (
+        "RP-1387",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a::int = e2.a",
+        [
+            "Hash Left Join  (cost=27.50..56.25 rows=1000 width=14)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join on two columns each cast to its own type is a priced hash join": (
+        "RP-1387",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a::int = e2.a and e.b::text = e2.b",
+        [
+            "Hash Join  (cost=30.00..53.50 rows=100 width=14)",
+            "  Hash Cond: ((e.a = e2.a) AND (e.b = e2.b))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join on two expressions each relabelled is a merge join": (
+        "RP-1387",
+        _ANALYSED,
+        "explain select * from e join e e2 on (e.b || 'x')::varchar = (e2.b || 'y')::varchar",
+        [
+            "Merge Join  (cost=129.66..239.66 rows=5000 width=14)",
+            "  Merge Cond: (((e.b || 'x'::text)) = ((e2.b || 'y'::text)))",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: ((e.b || 'x'::text))",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: ((e2.b || 'y'::text))",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a scan filtered by a cast of an expression to its own type": (
+        "RP-1387",
+        _ANALYSED,
+        "explain select * from e where (a + 1)::int = 5",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=5 width=7)",
+            "  Filter: ((a + 1) = 5)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1387): a domain column cast to its base type is a RelabelType that
+    # EXPLAIN prints and `examine_variable` looks through.
+    "a join on a domain column cast to its base type is a hash join": (
+        "RP-1920",
+        _DOMAIN_ANALYSED,
+        "explain select * from dd join e on dd.a::int = e.a",
+        [
+            "Hash Join  (cost=27.50..56.25 rows=1000 width=14)",
+            "  Hash Cond: ((dd.a)::integer = e.a)",
+            "  ->  Seq Scan on dd  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a scan filtered by a domain column cast to its base type prints the cast": (
+        "RP-1920",
+        _DOMAIN_ANALYSED,
+        "explain select * from dd where a::int = 5",
+        [
+            "Seq Scan on dd  (cost=0.00..17.50 rows=1 width=7)",
+            "  Filter: ((a)::integer = 5)",
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
@@ -17296,13 +17776,67 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        ->  Seq Scan on w (actual rows=1000 loops=1)",
         ],
     ),
-    # Still open: an ORDER BY expression, computed into the scan's target
-    # list (RP-1296).
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1296): an ORDER BY
+    # expression is computed into the scan's target list, a column of the
+    # expression's type after the select list's (`prepare_sort_from_pathkeys`),
+    # and a stored key after it is laid out after it. It printed no counts.
     "analyze of a sort on an expression key": (
-        "RP-1296",
+        "RP-1296:fixed",
         _WIDE,
         "explain (analyze, costs off, timing off, summary off)"
         " select * from w order by a % 7 limit 3",
+        [
+            "Limit (actual rows=3 loops=1)",
+            "  ->  Sort (actual rows=3 loops=1)",
+            "        Sort Key: ((a % 7))",
+            "        Sort Method: top-N heapsort  Memory: 25kB",
+            "        ->  Seq Scan on w (actual rows=1000 loops=1)",
+        ],
+    ),
+    "analyze of a quicksort on an expression key": (
+        "RP-1296:fixed",
+        _WIDE,
+        "explain (analyze, costs off, timing off, summary off) select b from w order by a % 7",
+        [
+            "Sort (actual rows=1000 loops=1)",
+            "  Sort Key: ((a % 7))",
+            "  Sort Method: quicksort  Memory: 133kB",
+            "  ->  Seq Scan on w (actual rows=1000 loops=1)",
+        ],
+    ),
+    "analyze of a sort on a key a column follows": (
+        "RP-1296:fixed",
+        _WIDE,
+        "explain (analyze, costs off, timing off, summary off)"
+        " select a from w where a > 100 order by -a, b limit 20 offset 5",
+        [
+            "Limit (actual rows=20 loops=1)",
+            "  ->  Sort (actual rows=25 loops=1)",
+            "        Sort Key: ((- a)), b",
+            "        Sort Method: top-N heapsort  Memory: 32kB",
+            "        ->  Seq Scan on w (actual rows=900 loops=1)",
+            "              Filter: (a > 100)",
+            "              Rows Removed by Filter: 100",
+        ],
+    ),
+    "analyze of a sort on two expression keys": (
+        "RP-1296:fixed",
+        _WIDE,
+        "explain (analyze, costs off, timing off, summary off)"
+        " select * from w order by length(b) desc, a % 3",
+        [
+            "Sort (actual rows=1000 loops=1)",
+            "  Sort Key: (length(b)) DESC, ((a % 3))",
+            "  Sort Method: quicksort  Memory: 141kB",
+            "  ->  Seq Scan on w (actual rows=1000 loops=1)",
+        ],
+    ),
+    # Still open: a select list with a computed column (RP-1296).
+    "analyze of a sort on a computed output column": (
+        "RP-1296",
+        _WIDE,
+        "explain (analyze, costs off, timing off, summary off)"
+        " select a % 7 as m, b from w order by 1 limit 3",
         [
             "Limit (actual rows=3 loops=1)",
             "  ->  Sort (actual rows=3 loops=1)",
@@ -17504,6 +18038,90 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Output: k.a, k.b",
             "        ->  Seq Scan on public.k  (cost=0.00..15.00 rows=1000 width=7)",
             "              Output: k.a, k.b",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (2026-12-03): a join
+    # to a subquery that keeps its column names, EXPLAIN ANALYZE of one to
+    # a pulled-up subquery, and two subqueries bounding an indexed key
+    # (found while working RP-1356).
+    "a join to a subquery keeping its column names draws its table": (
+        "RP-1854",
+        _ANALYSED,
+        "explain select * from e left join (select * from k where b = 'v1') s on s.a = e.a",
+        [
+            "Hash Left Join  (cost=18.75..36.39 rows=1000 width=14)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.50..17.50 rows=100 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "analyze of a left join to a pulled-up subquery": (
+        "RP-1855",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) select e.b, s.x from e "
+        "left join (select a as x from e where a < 10) s on s.x = e.a",
+        [
+            "Hash Left Join (actual rows=1000 loops=1)",
+            "  Hash Cond: (e.a = e_1.a)",
+            "  ->  Seq Scan on e (actual rows=1000 loops=1)",
+            "  ->  Hash (actual rows=9 loops=1)",
+            "        Buckets: 1024  Batches: 1  Memory Usage: 9kB",
+            "        ->  Seq Scan on e e_1 (actual rows=9 loops=1)",
+            "              Filter: (a < 10)",
+            "              Rows Removed by Filter: 991",
+        ],
+    ),
+    "an inner join of two subqueries bounded on an indexed key merges": (
+        "RP-1856",
+        _ANALYSED,
+        "explain select * from (select a from k where a < 10) s join "
+        "(select a from k where a > 990) s2 on s.a = s2.a",
+        [
+            "Merge Join  (cost=0.55..16.94 rows=1 width=8)",
+            "  Merge Cond: (k.a = k_1.a)",
+            "  ->  Index Only Scan using k_pkey on k  (cost=0.28..8.43 rows=9 width=4)",
+            "        Index Cond: (a < 10)",
+            "  ->  Index Only Scan using k_pkey on k k_1  (cost=0.28..8.45 rows=10 width=4)",
+            "        Index Cond: (a > 990)",
+        ],
+    ),
+    # A join to a subquery whose WHERE bounds an indexed key reads it
+    # through an Index Only Scan, on any join kind (RP-1356).
+    "a left join to a subquery bounded on its key": (
+        "RP-1356",
+        _ANALYSED,
+        "explain select e.b, s.x from e left join (select a as x from k where a < 10) s "
+        "on s.x = e.a",
+        [
+            "Hash Left Join  (cost=8.54..26.18 rows=1000 width=7)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=8.43..8.43 rows=9 width=4)",
+            "        ->  Index Only Scan using k_pkey on k  (cost=0.28..8.43 rows=9 width=4)",
+            "              Index Cond: (a < 10)",
+        ],
+    ),
+    # Half of `sk`'s rows are one key, its MCV: each path's tuples are
+    # `eqjoinsel`'s over the MCV lists, which makes the merge rescan the
+    # repeated key and lose to the hash (RP-1356).
+    "a full join on a skewed key is priced by its mcv list": (
+        "RP-1356",
+        _ANALYSED
+        + [
+            "create table sk (a int, b text)",
+            "insert into sk select case when g <= 500 then 1 else g end, 'x'"
+            " from generate_series(1, 1000) g",
+            "analyze sk",
+        ],
+        "explain select * from sk full join sk sk2 on sk.a = sk2.a",
+        [
+            "Hash Full Join  (cost=27.50..3175.00 rows=250500 width=12)",
+            "  Hash Cond: (sk.a = sk2.a)",
+            "  ->  Seq Scan on sk  (cost=0.00..15.00 rows=1000 width=6)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=6)",
+            "        ->  Seq Scan on sk sk2  (cost=0.00..15.00 rows=1000 width=6)",
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster: a FULL join on a
@@ -24195,6 +24813,12 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1367",
+        "RP-1387",
+        "RP-1358",
+        "RP-1854",
+        "RP-1237",
+        "RP-1356",
         "RP-1066",
         "RP-1544",
         "RP-1543",

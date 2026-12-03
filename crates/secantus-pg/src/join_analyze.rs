@@ -895,7 +895,12 @@ impl PgHandler {
             || !matches!(sel.distinct, secantus_pgplan::Distinct::None)
             || sel.casts.iter().any(Option::is_some)
             || sel.order.is_empty()
-            || sel.order.iter().any(|k| k.expr.is_some())
+            // An expression key is evaluated again here, so one whose value
+            // could differ from the run's is left uncounted.
+            || sel.order.iter().filter_map(|k| k.expr.as_ref()).any(|e| {
+                secantus_pgplan::correlated::is_volatile(e)
+                    || secantus_pgplan::correlated::has_correlated(e)
+            })
             // A Filter the plan prints must be the filter this applies.
             || scan.details.is_empty() != sel.filter.is_empty()
             || sel.limit == Some(0)
@@ -919,6 +924,17 @@ impl PgHandler {
             }
             kept
         };
+        // An expression key is computed into the scan's target list
+        // (`prepare_sort_from_pathkeys`), and the sort compares that column.
+        let mut docs = docs;
+        for k in &sel.order {
+            if let Some(e) = &k.expr {
+                for d in &mut docs {
+                    let v = secantus_pgplan::sort_key_value(e, d).ok()?;
+                    d.insert(k.field.clone(), v);
+                }
+            }
+        }
         let n = docs.len();
         // The rows the Limit fetched from the Sort (`ExecLimit`): its
         // offset and count, or under WITH TIES one more to find the end of
@@ -956,24 +972,45 @@ impl PgHandler {
         } else {
             TupleContext::Generation
         };
+        // The Sort's tuple: the select list's columns, then each ORDER BY
+        // key it does not name, in key order -- a stored column, or an
+        // expression's value as a column of the expression's type. Once a
+        // computed column is laid out, a stored one after it is laid out
+        // as a computed one too, so the order stays the target list's.
         let mut fields: Vec<String> = sel.columns.iter().map(|(_, f)| f.clone()).collect();
+        // Each later column is read from the row by `field`.
+        let mut junk: Vec<(secantus_pgcatalog::Column, &String)> = Vec::new();
         for k in &sel.order {
-            if !fields.contains(&k.field) {
-                fields.push(k.field.clone());
+            if let Some(e) = &k.expr {
+                let ty = secantus_pgplan::column_expr_type(e);
+                junk.push((secantus_pgcatalog::Column::new("", ty, false), &k.field));
+            } else if !fields.contains(&k.field) && !junk.iter().any(|(_, f)| **f == k.field) {
+                if junk.is_empty() {
+                    fields.push(k.field.clone());
+                } else {
+                    let c = def.columns.iter().find(|c| c.field() == k.field)?;
+                    junk.push((c.clone(), &k.field));
+                }
             }
         }
         // One pass-by-value column on one key is a datum sort
         // (`ExecInitSort`): no tuple memory.
-        let datum = fields.len() == 1
-            && sel.order.len() == 1
-            && def
+        let datum = match (fields.as_slice(), junk.as_slice()) {
+            ([f], []) => def
                 .columns
                 .iter()
-                .find(|c| c.field() == fields[0])
-                .is_some_and(|c| heap::type_byval(&c.pg_type));
+                .find(|c| c.field() == *f)
+                .is_some_and(|c| heap::type_byval(&c.pg_type)),
+            ([], [(c, _)]) => heap::type_byval(&c.pg_type),
+            _ => false,
+        } && sel.order.len() == 1;
         let mut spaces = Vec::with_capacity(n);
         for d in &docs {
-            let len = heap::minimal_tuple_len_with(&def, d, &fields, &[])?;
+            let computed: Vec<(secantus_pgcatalog::Column, Option<Bson>)> = junk
+                .iter()
+                .map(|(c, field)| (c.clone(), d.get(field.as_str()).cloned()))
+                .collect();
+            let len = heap::minimal_tuple_len_with(&def, d, &fields, &computed)?;
             spaces.push(if datum { 0 } else { chunk_space(len, ctx) });
         }
         let work_mem = self.kb_setting("work_mem", 4096);

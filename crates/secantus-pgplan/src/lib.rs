@@ -577,6 +577,30 @@ impl Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// The kind of relation an `ALTER ... SET SCHEMA` names
+/// (`AlterObjectSchemaStmt.objectType`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelationSchemaKind {
+    Table,
+    View,
+    Sequence,
+    MatView,
+    ForeignTable,
+}
+
+impl RelationSchemaKind {
+    /// The statement's command tag.
+    pub fn tag(self) -> &'static str {
+        match self {
+            RelationSchemaKind::Table => "ALTER TABLE",
+            RelationSchemaKind::View => "ALTER VIEW",
+            RelationSchemaKind::Sequence => "ALTER SEQUENCE",
+            RelationSchemaKind::MatView => "ALTER MATERIALIZED VIEW",
+            RelationSchemaKind::ForeignTable => "ALTER FOREIGN TABLE",
+        }
+    }
+}
+
 /// What the server should do with one statement.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
@@ -942,6 +966,12 @@ pub enum Statement {
         /// bare name in different schemas are distinct types.
         schema: Option<String>,
         subtype: String,
+        /// `multirange_type_name = [s.]m`: the multirange's schema (`None`
+        /// for an unqualified name, which `DefineRange` puts in the creation
+        /// namespace, as `QualifiedNameGetCreationNamespace` does) and name.
+        /// Absent, the multirange is named from the range
+        /// (`makeMultirangeTypeName`) in the range's schema.
+        multirange: Option<(Option<String>, String)>,
     },
     /// `DROP SCHEMA [IF EXISTS] <names> [CASCADE]`.
     DropSchema {
@@ -1008,6 +1038,15 @@ pub enum Statement {
         schema: String,
         /// The name as written, which a missing type's error echoes.
         written: String,
+    },
+    /// `ALTER TABLE | VIEW | SEQUENCE | MATERIALIZED VIEW | FOREIGN TABLE
+    /// [IF EXISTS] name SET SCHEMA s` (`AlterTableNamespace`): `relation` is
+    /// the relation's catalog key, `kind` the statement's own kind.
+    SetRelationSchema {
+        kind: RelationSchemaKind,
+        relation: String,
+        schema: String,
+        missing_ok: bool,
     },
     /// A small ALTER of an extension, operator or collation.
     MiscAlter(misc_alter::MiscAlter),
@@ -5105,6 +5144,18 @@ fn range_constructor_type(f: &pg_query::protobuf::FuncCall) -> Option<String> {
         [schema, n] => canonical_type_ref(&format!("{schema}.{n}")),
         _ => return None,
     };
+    // A multirange's constructors are in its range's schema, which need not
+    // be the type's: the call names the function, not the type.
+    let moved = PLAN_USER_MULTIRANGE_CONSTRUCTORS.with(|t| {
+        let t = t.borrow();
+        if let Some((_, ty)) = t.iter().find(|(c, _)| *c == name) {
+            return Some(Some(ty.clone()));
+        }
+        t.iter().any(|(_, ty)| *ty == name).then_some(None)
+    });
+    if let Some(found) = moved {
+        return found;
+    }
     (range::is_range_type(&name) || range::is_multirange_type(&name)).then_some(name)
 }
 
@@ -6115,6 +6166,11 @@ fn qualify_type_error(e: Error, node: &pg_query::protobuf::Node) -> Error {
                 })
                 .collect();
             if parts.len() >= 2 && parts.last().map(String::as_str) == Some(bare) {
+                // A name the statement wrote bare, which the search path
+                // has since qualified, is named bare (RP-1380).
+                if written_bare(&tn, bare) {
+                    return e;
+                }
                 let array = if tn.array_bounds.is_empty() { "" } else { "[]" };
                 return Error::UndefinedObject(format!(
                     "type \"{}{array}\" does not exist",
@@ -6134,6 +6190,7 @@ fn rewrite_statement(node: &mut N) -> Result<()> {
     // IN list).
     check_type_schemas(node)?;
     cancel::check()?;
+    note_types_as_written(node);
     schemas::resolve_type_names(node)?;
     cancel::check()?;
     func_cast::check_variadic_arity(node)?;
@@ -7291,10 +7348,51 @@ fn plan_node(
                 })
                 .flatten()
                 .ok_or_else(|| Error::Unsupported("a RANGE type without a subtype".into()))?;
+            // `multirange_type_name` names the multirange, schema and all
+            // (`defGetQualifiedName`); given twice it is 42601
+            // (`errorConflictingDefElem`).
+            let mut multirange = None;
+            for p in &r.params {
+                let Some(N::DefElem(d)) = p.node.as_ref() else {
+                    continue;
+                };
+                if !d.defname.eq_ignore_ascii_case("multirange_type_name") {
+                    continue;
+                }
+                if multirange.is_some() {
+                    set_error_location(d.location);
+                    return Err(Error::Sqlstate(
+                        "42601",
+                        "conflicting or redundant options".into(),
+                    ));
+                }
+                let names: Vec<pg_query::protobuf::Node> =
+                    match d.arg.as_ref().and_then(|a| a.node.as_ref()) {
+                        Some(N::TypeName(t)) => t.names.clone(),
+                        Some(N::List(l)) => l.items.clone(),
+                        Some(other @ N::String(_)) => vec![pg_query::protobuf::Node {
+                            node: Some(other.clone()),
+                        }],
+                        None => {
+                            return Err(Error::Sqlstate(
+                                "42601",
+                                format!("{} requires a parameter", d.defname),
+                            ))
+                        }
+                        Some(_) => {
+                            return Err(Error::Sqlstate(
+                                "42601",
+                                format!("argument of {} must be a name", d.defname),
+                            ))
+                        }
+                    };
+                multirange = Some(creation_type_name(&names)?);
+            }
             Ok(Statement::CreateRange {
                 name,
                 schema,
                 subtype,
+                multirange,
             })
         }
         // `CREATE TYPE name` (shell) and `CREATE TYPE name (input = ..., output
@@ -7366,6 +7464,34 @@ fn plan_node(
             if ObjectType::try_from(a.object_type) == Ok(ObjectType::ObjectOperator) =>
         {
             misc_alter::plan_operator_owner(&a)
+        }
+        N::AlterObjectSchemaStmt(a)
+            if matches!(
+                ObjectType::try_from(a.object_type),
+                Ok(ObjectType::ObjectTable
+                    | ObjectType::ObjectView
+                    | ObjectType::ObjectSequence
+                    | ObjectType::ObjectMatview
+                    | ObjectType::ObjectForeignTable)
+            ) =>
+        {
+            let kind = match ObjectType::try_from(a.object_type) {
+                Ok(ObjectType::ObjectView) => RelationSchemaKind::View,
+                Ok(ObjectType::ObjectSequence) => RelationSchemaKind::Sequence,
+                Ok(ObjectType::ObjectMatview) => RelationSchemaKind::MatView,
+                Ok(ObjectType::ObjectForeignTable) => RelationSchemaKind::ForeignTable,
+                _ => RelationSchemaKind::Table,
+            };
+            let relation = a
+                .relation
+                .as_ref()
+                .ok_or_else(|| Error::Parse("SET SCHEMA without a relation".into()))?;
+            Ok(Statement::SetRelationSchema {
+                kind,
+                relation: relation.relname.clone(),
+                schema: a.newschema.clone(),
+                missing_ok: a.missing_ok,
+            })
         }
         N::AlterObjectSchemaStmt(a)
             if matches!(
@@ -8565,6 +8691,11 @@ fn routine_type_missing(tn: &pg_query::protobuf::TypeName) -> Result<Option<Stri
         }
     }
     let array = !tn.array_bounds.is_empty();
+    // A shell has no array type (`TypeShellMake` makes none), so its `[]`
+    // does not exist (measured on 15.20).
+    if array && is_shell_type_ref(&parts) {
+        return Ok(Some(format!("{}[]", parts.join("."))));
+    }
     if column_type_exists(&type_name_of(tn))
         || pgtypes::catalog_composite_oid(&parts, array).is_some()
     {
@@ -8603,14 +8734,16 @@ fn routine_type_missing(tn: &pg_query::protobuf::TypeName) -> Result<Option<Stri
 /// routine, in `CreateFunction`'s order (RP-566): each parameter's
 /// (`interpret_function_parameter_list`, 42704 `type t does not exist`),
 /// then the declared result's (`compute_return_type`, which quotes the
-/// name, and creates a shell only for a C or internal function).
+/// name, and creates a shell only for a C or internal function). Each
+/// check also refuses a shell type (`typisdefined` false) where it
+/// stands when the routine is `LANGUAGE sql` (RP-1378): 42P13, every
+/// parameter whatever its mode, then the result.
 fn check_routine_types(f: &pg_query::protobuf::CreateFunctionStmt) -> Result<()> {
+    let sql = routine_language(f).as_deref() == Some("sql");
     for p in &f.parameters {
         if let Some(N::FunctionParameter(fp)) = p.node.as_ref() {
             if let Some(tn) = fp.arg_type.as_ref() {
-                if let Some(t) = routine_type_missing(tn)? {
-                    return Err(Error::UndefinedObject(format!("type {t} does not exist")));
-                }
+                check_routine_parameter_type(tn, sql)?;
             }
         }
     }
@@ -8623,8 +8756,171 @@ fn check_routine_types(f: &pg_query::protobuf::CreateFunctionStmt) -> Result<()>
                 "type \"{t}\" does not exist"
             )));
         }
+        if let Some(t) = sql.then(|| routine_shell(tn)).flatten() {
+            return Err(Error::Sqlstate(
+                "42P13",
+                format!("SQL function cannot return shell type {t}"),
+            ));
+        }
     }
     Ok(())
+}
+
+/// One parameter's type, as `interpret_function_parameter_list` checks
+/// it: 42704 when it does not exist, then, for a `LANGUAGE sql` routine,
+/// 42P13 when it is a shell (RP-1378).
+fn check_routine_parameter_type(tn: &pg_query::protobuf::TypeName, sql: bool) -> Result<()> {
+    if let Some(t) = routine_type_missing(tn)? {
+        return Err(Error::UndefinedObject(format!("type {t} does not exist")));
+    }
+    if let Some(t) = sql.then(|| routine_shell(tn)).flatten() {
+        return Err(Error::Sqlstate(
+            "42P13",
+            format!("SQL function cannot accept shell type {t}"),
+        ));
+    }
+    Ok(())
+}
+
+thread_local! {
+    /// The bare type names a CREATE FUNCTION's signature (RP-1378), or a
+    /// CREATE / ALTER TABLE's columns (RP-1380), were written with, by parse
+    /// location, noted before `resolve_type_names` qualifies them through
+    /// the search path: `TypeNameToString` names a type as the statement
+    /// wrote it.
+    static TYPES_AS_WRITTEN: std::cell::RefCell<Vec<(i32, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Note the bare names among a CREATE FUNCTION's parameter and result
+/// types, or a CREATE / ALTER TABLE's column types, replacing the last
+/// statement's.
+fn note_types_as_written(node: &N) {
+    let types: Vec<&pg_query::protobuf::TypeName> = match node {
+        N::CreateFunctionStmt(f) => f
+            .parameters
+            .iter()
+            .filter_map(|p| match p.node.as_ref()? {
+                N::FunctionParameter(fp) => fp.arg_type.as_ref(),
+                _ => None,
+            })
+            .chain(f.return_type.as_ref())
+            .collect(),
+        N::CreateStmt(c) => c
+            .table_elts
+            .iter()
+            .filter_map(|e| match e.node.as_ref()? {
+                N::ColumnDef(cd) => cd.type_name.as_ref(),
+                _ => None,
+            })
+            .collect(),
+        N::AlterTableStmt(a) => a
+            .cmds
+            .iter()
+            .filter_map(|c| match c.node.as_ref()? {
+                N::AlterTableCmd(c) => match c.def.as_deref()?.node.as_ref()? {
+                    N::ColumnDef(cd) => cd.type_name.as_ref(),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect(),
+        _ => return,
+    };
+    let written = types
+        .into_iter()
+        .filter_map(|tn| match type_name_parts(tn).as_slice() {
+            [bare] => Some((tn.location, bare.clone())),
+            _ => None,
+        })
+        .collect();
+    TYPES_AS_WRITTEN.with(|w| *w.borrow_mut() = written);
+}
+
+/// A routine's parameter or result type that is a SHELL (`typisdefined`
+/// false), named as `TypeNameToString` writes it. Its `[]` is not one: a
+/// shell has no array type, so that does not exist at all.
+fn routine_shell(tn: &pg_query::protobuf::TypeName) -> Option<String> {
+    if tn.pct_type || !tn.array_bounds.is_empty() {
+        return None;
+    }
+    shell_as_written(tn)
+}
+
+/// The type a `TypeName` names, or its element's for `t[]`, when that is a
+/// SHELL, named as `TypeNameToString` writes it -- as the statement did,
+/// though the search path has since qualified a bare name -- without the
+/// `[]`.
+fn shell_as_written(tn: &pg_query::protobuf::TypeName) -> Option<String> {
+    if tn.pct_type {
+        return None;
+    }
+    let parts = type_name_parts(tn);
+    if !is_shell_type_ref(&parts) {
+        return None;
+    }
+    let bare = parts.last()?;
+    Some(if written_bare(tn, bare) {
+        bare.clone()
+    } else {
+        parts.join(".")
+    })
+}
+
+/// Whether the statement wrote this `TypeName` as the bare `bare`, before
+/// the search path qualified it ([`note_types_as_written`]).
+fn written_bare(tn: &pg_query::protobuf::TypeName, bare: &str) -> bool {
+    TYPES_AS_WRITTEN.with(|w| {
+        w.borrow()
+            .iter()
+            .any(|(at, name)| *at == tn.location && name == bare)
+    })
+}
+
+/// A column's type that is a SHELL, or a shell's array, refused as
+/// `transformColumnType` refuses it (`typenameType`), at the type's
+/// location: 42704 `type "s.sh" is only a shell`, and for `s.sh[]`, which
+/// a shell does not have, 42704 `type "s.sh[]" does not exist` (RP-1380).
+fn refuse_shell_column_type(tn: &pg_query::protobuf::TypeName) -> Result<()> {
+    let Some(name) = shell_as_written(tn) else {
+        return Ok(());
+    };
+    set_error_location(tn.location);
+    Err(Error::UndefinedObject(if tn.array_bounds.is_empty() {
+        format!("type \"{name}\" is only a shell")
+    } else {
+        format!("type \"{name}[]\" does not exist")
+    }))
+}
+
+/// A `TypeName`'s dotted parts as written (`TypeNameToString`'s, quotes
+/// gone).
+fn type_name_parts(tn: &pg_query::protobuf::TypeName) -> Vec<String> {
+    tn.names
+        .iter()
+        .filter_map(|n| match n.node.as_ref()? {
+            N::String(s) => Some(s.sval.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Does a type reference, as its parts, name a SHELL type? A bare name is
+/// looked up through the search path (`TypenameGetTypid`), a qualified
+/// one in its schema.
+fn is_shell_type_ref(parts: &[String]) -> bool {
+    let key = match parts {
+        [bare] => {
+            let k = pgtypes::user_type_key(bare);
+            match schemas::type_schema_of(&k) {
+                Some(s) => schemas::relation_key(&s, &k),
+                None => return false,
+            }
+        }
+        [schema, bare] => schemas::relation_key(schema, &pgtypes::user_type_key(bare)),
+        _ => return false,
+    };
+    matches!(user_base_type(&key), Some((_, _, false)))
 }
 
 /// A routine's signature with each `%TYPE` resolved to the column's type
@@ -8641,15 +8937,14 @@ fn resolve_routine_types(
     check: bool,
 ) -> Result<pg_query::protobuf::CreateFunctionStmt> {
     let mut f = f.clone();
+    let sql = routine_language(&f).as_deref() == Some("sql");
     for p in &mut f.parameters {
         if let Some(N::FunctionParameter(fp)) = p.node.as_mut() {
             if let Some(tn) = fp.arg_type.as_mut() {
                 if tn.pct_type {
                     *tn = plpgsql_pct_type::routine_percent_type(tn, lookup)?;
                 } else if check {
-                    if let Some(t) = routine_type_missing(tn)? {
-                        return Err(Error::UndefinedObject(format!("type {t} does not exist")));
-                    }
+                    check_routine_parameter_type(tn, sql)?;
                 }
             }
         }
@@ -9587,10 +9882,30 @@ fn plan_alter_table(
     };
 
     let mut actions = Vec::new();
+    // An ADD COLUMN of a name the table already holds, which the executor
+    // refuses before it reaches any later command.
+    let mut collided = false;
     for cmd in &a.cmds {
         let Some(N::AlterTableCmd(cmd)) = cmd.node.as_ref() else {
             return Err(Error::Unsupported("this ALTER TABLE action".into()));
         };
+        // `ATExecAddColumn`, command by command: a name the table holds is
+        // refused (or skipped, IF NOT EXISTS), and only then is the type
+        // looked up, so a shell is 42704 at the type (RP-1380).
+        use pg_query::protobuf::AlterTableType as AT;
+        if AT::try_from(cmd.subtype) == Ok(AT::AtAddColumn) {
+            if let Some(N::ColumnDef(cd)) = cmd.def.as_ref().and_then(|d| d.node.as_ref()) {
+                // A system column's name collides IF NOT EXISTS or not.
+                let system = TableDef::is_system_column_name(&cd.colname);
+                if system || def.column(&cd.colname).is_some() {
+                    collided |= system || !cmd.missing_ok;
+                } else if !collided {
+                    if let Some(tn) = cd.type_name.as_ref() {
+                        refuse_shell_column_type(tn)?;
+                    }
+                }
+            }
+        }
         // `ADD COLUMN c int UNIQUE REFERENCES t` is the column, then each of
         // its constraints added as a table constraint over it.
         let (cmd, constraints) = split_added_column_constraints(cmd);
@@ -14430,6 +14745,9 @@ fn plan_create(c: &pg_query::protobuf::CreateStmt, analyse_defaults: bool) -> Re
                         "type \"{}\" does not exist",
                         pgtypes::user_type_catalog_name(&ty)
                     )));
+                }
+                if let Some(tn) = cd.type_name.as_ref() {
+                    refuse_shell_column_type(tn)?;
                 }
                 // Through a domain over a domain to the innermost base and
                 // its modifier (`getBaseTypeAndTypmod`): a `dc3n` over `dc3
@@ -23458,7 +23776,7 @@ pub fn aggregate_item_type(item: &AggItem) -> String {
             if range::is_multirange_type(&ty) {
                 ty
             } else {
-                range::multirange_name_for(&ty)
+                range::multirange_of(&ty)
             }
         }
         AggFunc::RangeIntersectAgg => item.source_type.clone().unwrap_or_default(),
@@ -30628,6 +30946,7 @@ fn plan_comment(c: &pg_query::protobuf::CommentStmt) -> Result<Statement> {
         Ok(O::ObjectSequence) => "sequence",
         Ok(O::ObjectView) => "view",
         Ok(O::ObjectMatview) => "materialized view",
+        Ok(O::ObjectForeignTable) => "foreign table",
         Ok(O::ObjectTabconstraint) => "constraint",
         Ok(O::ObjectSchema) => "schema",
         Ok(O::ObjectFunction) => "function",
@@ -33226,6 +33545,16 @@ fn plan_join_select(
             // The general join planner (`joins`) binds it per row.
             Some(N::RangeSubselect(rs)) if rs.lateral => {
                 Err(Error::Unsupported("a LATERAL subquery on this path".into()))
+            }
+            // A table read through `(SELECT * FROM k WHERE ...) k`, as the
+            // pull-up leaves an outer join's nullable side filtered below
+            // it (RP-1358): the general join planner scans that table with
+            // the quals as its filter, as PostgreSQL's pulled-up subquery
+            // does, where this path would materialise the subquery.
+            Some(N::RangeSubselect(_))
+                if n.is_some_and(|n| subquery_pullup::filtered_relation(n, lookup).is_some()) =>
+            {
+                Err(Error::Unsupported("a filtered relation on this path".into()))
             }
             // A subquery side: `... JOIN (SELECT ...) a`. Plan it recursively;
             // the executor materialises its rows. Carries `""` as its table.
@@ -39807,7 +40136,11 @@ pub(crate) fn relation_oid(schema: Option<&str>, name: &str) -> Option<i64> {
                 .or_else(|| user(name, Some(true)))
         }
         Some("pg_catalog") => catalog().or_else(|| system_relation("pg_catalog", name)),
-        Some(s @ ("information_schema" | "pg_toast")) => system_relation(s, name),
+        // `information_schema` holds its own views and what a user made
+        // there, stored `information_schema.name`.
+        Some("information_schema") => system_relation("information_schema", name)
+            .or_else(|| user(&format!("information_schema.{name}"), Some(false))),
+        Some(s @ "pg_toast") => system_relation(s, name),
         // A table in another schema is stored under `schema.name`.
         Some(s) => user(&format!("{s}.{name}"), Some(false)),
     }
@@ -40943,6 +41276,21 @@ thread_local! {
     /// ranges. Installed per statement by the wire layer.
     static PLAN_USER_MULTIRANGES: std::cell::RefCell<Vec<(String, i64, String)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+
+    /// Each custom multirange whose constructors are NOT where the type is:
+    /// `(constructor resolution name, multirange resolution name)`.
+    /// `DefineRange` makes them in the RANGE's schema under the
+    /// multirange's name, so `multirange_type_name = other.m` puts the type
+    /// in `other` and its constructors beside the range. Installed per
+    /// statement by the wire layer.
+    static PLAN_USER_MULTIRANGE_CONSTRUCTORS: std::cell::RefCell<Vec<(String, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The multirange constructors that live apart from their type:
+/// `(constructor resolution name, multirange resolution name)`.
+pub fn set_user_multirange_constructors(constructors: Vec<(String, String)>) {
+    PLAN_USER_MULTIRANGE_CONSTRUCTORS.with(|t| *t.borrow_mut() = constructors);
 }
 
 /// A composite type's fields: `(field name, field type name)`, in order.
@@ -41318,6 +41666,22 @@ pub fn user_multirange_member(name: &str) -> Option<String> {
             .iter()
             .find(|(rn, _, _)| *rn == n)
             .map(|(_, _, member)| member.clone())
+    })
+}
+
+/// The multirange a custom range goes with, by the range's name: the one
+/// its catalog row names (`multirange_type_name`, or the name it was given
+/// when the range was made), whatever the range is called now.
+pub fn user_range_multirange(range: &str) -> Option<String> {
+    if PLAN_USER_MULTIRANGES.with(|t| t.borrow().is_empty()) {
+        return None;
+    }
+    let n = canonical_type_ref(range);
+    PLAN_USER_MULTIRANGES.with(|t| {
+        t.borrow()
+            .iter()
+            .find(|(_, _, member)| canonical_type_ref(member) == n)
+            .map(|(rn, _, _)| rn.clone())
     })
 }
 

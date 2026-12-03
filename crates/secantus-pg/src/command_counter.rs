@@ -184,7 +184,7 @@ impl PgHandler {
         self.cci();
         // `create_toast_table`: its heap, its index (two), and the link
         // from the table's `pg_class` row.
-        if Self::needs_toast(def) && !partitioned {
+        if Self::toast_relid(def).is_some() && !partitioned {
             self.catalog_steps(4);
         }
         // Each sequence's ALTER SEQUENCE ... OWNED BY.
@@ -238,7 +238,7 @@ impl PgHandler {
             objects += if constraint { 2 } else { 1 };
         }
         // The toast table and its index.
-        if Self::needs_toast(def) && !partition::is_partitioned(def) {
+        if Self::toast_relid(def).is_some() {
             objects += 2;
         }
         self.catalog_steps(objects);
@@ -251,7 +251,7 @@ impl PgHandler {
     /// takes a new relfilenode, as its toast table does, and
     /// `reindex_relation` rebuilds each index in two steps.
     pub(crate) fn truncate_steps(&self, def: &TableDef, in_place: bool) {
-        let toast = Self::needs_toast(def);
+        let toast = Self::toast_relid(def).is_some();
         let indexes = self
             .index_relations()
             .iter()

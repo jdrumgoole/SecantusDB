@@ -7,7 +7,12 @@ that take one (RP-1381), CREATE FOREIGN TABLE IF NOT EXISTS making an
 ordinary table foreign (RP-1382), a foreign table's schema ignored
 (RP-1383), a base type made by a role that is no superuser (RP-1384) and
 two answers of CREATE OR REPLACE VIEW and CREATE MATERIALIZED VIEW IF NOT
-EXISTS (RP-1385). Open: RP-1376 to RP-1380.
+EXISTS (RP-1385). ALTER TABLE ... SET SCHEMA was fixed later (RP-1376),
+a multirange's own name (RP-1377), and a SQL function's shell parameter
+(RP-1378, with its shell result RP-1861 and a shell's array RP-1862),
+and a foreign table's renames and comment (RP-1379, with RENAME COLUMN's
+unpositioned 42703 RP-1863), and a shell column's type named as
+written (RP-1380). Open: RP-1860.
 
 An answer is the rows for a query, the command tag for a statement that
 returns none, or `(sqlstate, message, detail, hint)` for an error. The
@@ -420,10 +425,10 @@ def test_replace_view_over_another_kind_and_matview_tag(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1376")
+@pytest.mark.backlog_fixed("RP-1376")
 def test_alter_table_set_schema(dsn: str) -> None:
-    """ALTER TABLE ... SET SCHEMA moves a table and its row type, once no
-    relation and then no type holds the name there."""
+    """ALTER TABLE ... SET SCHEMA moved a table and its row type, once no
+    relation and then no type held the name there."""
     got = answers(
         dsn,
         [
@@ -447,10 +452,10 @@ def test_alter_table_set_schema(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1377")
+@pytest.mark.backlog_fixed("RP-1377")
 def test_multirange_keeps_its_name(dsn: str) -> None:
-    """A range's multirange takes `multirange_type_name`, and keeps its
-    name when the range is renamed."""
+    """A range's multirange took `multirange_type_name`, and kept its
+    name when the range was renamed."""
     got = answers(
         dsn,
         [
@@ -464,23 +469,88 @@ def test_multirange_keeps_its_name(dsn: str) -> None:
     assert got[3] == [("mr",), ("q_multirange",)]
 
 
-@pytest.mark.backlog("RP-1378")
+@pytest.mark.backlog_fixed("RP-1378")
 def test_sql_function_refuses_a_shell_parameter(dsn: str) -> None:
-    """A SQL function cannot take a shell type."""
+    """A SQL function could take a shell type: every parameter is checked,
+    whatever its mode, a procedure's too, a bare name through the search
+    path, each where it stands -- before the result's type is looked up."""
+    shell = ("42P13", "SQL function cannot accept shell type s1220.c", None, None)
     got = answers(
         dsn,
         [
             "create type s1220.c",
             "create function s1220.f(s1220.c) returns int language sql as 'select 1'",
-            "drop function if exists s1220.f(s1220.c)",
+            "create function s1220.f(int, out s1220.c) language sql as 'select null'",
+            "create procedure s1220.p(s1220.c) language sql as 'select 1'",
+            "create function s1220.f(s1220.c) returns s1220.nope language sql as 'select 1'",
+            "set search_path = s1220, public",
+            "create function s1220.f(c) returns int language sql as 'select 1'",
+            "reset search_path",
+            "select count(*) from pg_proc where pronamespace = 's1220'::regnamespace",
         ],
     )
-    assert got[1] == ("42P13", "SQL function cannot accept shell type s1220.c", None, None)
+    assert got[1:5] == [shell] * 4
+    assert got[6] == ("42P13", "SQL function cannot accept shell type c", None, None)
+    assert got[8] == [(0,)]
 
 
-@pytest.mark.backlog("RP-1379")
+@pytest.mark.backlog_fixed("RP-1861")
+def test_sql_function_refuses_a_shell_result(dsn: str) -> None:
+    """A SQL function could return a shell type."""
+    got = answers(
+        dsn,
+        [
+            "create type s1220.c",
+            "create function s1220.g() returns s1220.c language sql as 'select null'",
+        ],
+    )
+    assert got[1] == ("42P13", "SQL function cannot return shell type s1220.c", None, None)
+
+
+@pytest.mark.backlog_fixed("RP-1862")
+def test_a_shells_array_is_no_routine_type(dsn: str) -> None:
+    """A shell's `[]` named a routine's parameter or result type; a shell
+    has no array type, so it does not exist (the result's name quoted, as
+    `compute_return_type` writes it)."""
+    got = answers(
+        dsn,
+        [
+            "create type s1220.c",
+            "create function s1220.f(s1220.c[]) returns int language sql as 'select 1'",
+            "create function s1220.h(s1220.c[]) returns int language plpgsql"
+            " as 'begin return 1; end'",
+            "create function s1220.g() returns s1220.c[] language sql as 'select null'",
+        ],
+    )
+    gone = ("42704", "type s1220.c[] does not exist", None, None)
+    assert got[1:3] == [gone, gone]
+    assert got[3] == ("42704", 'type "s1220.c[]" does not exist', None, None)
+
+
+@pytest.mark.backlog("RP-1860")
+def test_plpgsql_function_refuses_a_pseudo_type(dsn: str) -> None:
+    """A PL/pgSQL function takes or returns no pseudo-type but a
+    polymorphic one (and `void`, `record` or a trigger as its result)."""
+    got = answers(
+        dsn,
+        [
+            "create function s1220.f(cstring) returns int language plpgsql"
+            " as 'begin return 1; end'",
+            "create function s1220.g() returns cstring language plpgsql"
+            " as 'begin return null; end'",
+            "create type s1220.c",
+            "create function s1220.h(s1220.c) returns int language plpgsql"
+            " as 'begin return 1; end'",
+        ],
+    )
+    assert got[0] == ("0A000", "PL/pgSQL functions cannot accept type cstring", None, None)
+    assert got[1] == ("0A000", "PL/pgSQL functions cannot return type cstring", None, None)
+    assert got[3] == ("0A000", "PL/pgSQL functions cannot accept type s1220.c", None, None)
+
+
+@pytest.mark.backlog_fixed("RP-1379")
 def test_foreign_table_rename_and_comment(dsn: str) -> None:
-    """A foreign table and its columns are renamed, and it takes a comment."""
+    """A foreign table and its columns were renamed, and it took a comment."""
     got = answers(
         dsn,
         [
@@ -503,8 +573,93 @@ def test_foreign_table_rename_and_comment(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1380")
+@pytest.mark.backlog_fixed("RP-1379")
+def test_foreign_table_statements_check_the_kind(dsn: str) -> None:
+    """COMMENT ON [FOREIGN] TABLE and ALTER FOREIGN TABLE ... RENAME TO
+    refused a relation of the other kind by its bare name; RENAME COLUMN
+    (`renameatt`) took any relation with columns, answered as the
+    statement named it."""
+    got = answers(
+        dsn,
+        [
+            "create foreign data wrapper w1220",
+            "create server sv1220 foreign data wrapper w1220",
+            "create foreign table s1220.f (a int) server sv1220",
+            "create table s1220.t (a int)",
+            "create view s1220.v as select 1 as a",
+            "comment on table s1220.f is 'x'",
+            "comment on foreign table s1220.t is 'x'",
+            "comment on foreign table s1220.nosuch is 'x'",
+            "alter foreign table s1220.t rename to u",
+            "alter foreign table s1220.v rename to w",
+            "alter foreign table s1220.t add column z int",
+            "alter foreign table s1220.t rename column a to b",
+            "alter foreign table s1220.f rename to t",
+            "alter table s1220.f rename to h",
+            "alter table s1220.h rename column a to c",
+            "select relname::text, relkind::text from pg_class"
+            " where relnamespace = 's1220'::regnamespace order by 1",
+        ],
+    )
+    assert got[5:] == [
+        ("42809", '"f" is not a table', None, None),
+        ("42809", '"t" is not a foreign table', None, None),
+        ("42P01", 'relation "s1220.nosuch" does not exist', None, None),
+        ("42809", '"t" is not a foreign table', None, None),
+        ("42809", '"v" is not a foreign table', None, None),
+        ("42809", '"t" is not a foreign table', None, None),
+        "ALTER FOREIGN TABLE",
+        ("42P07", 'relation "t" already exists', None, None),
+        "ALTER TABLE",
+        "ALTER TABLE",
+        [("h", "f"), ("t", "r"), ("v", "v")],
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1863")
+def test_rename_missing_column_unpositioned(dsn: str) -> None:
+    """RENAME COLUMN of a missing column was 42703 with no position
+    (`renameatt_internal` looks the name up outside any expression)."""
+    answers(dsn, ["create table s1220.t (a int)"])
+    with psycopg.connect(dsn, autocommit=True) as c:
+        for q in [
+            "alter table s1220.t rename column nosuch to b",
+            "alter foreign table s1220.t rename column nosuch to b",
+        ]:
+            with pytest.raises(psycopg.errors.UndefinedColumn) as e:
+                c.execute(q)
+            d = e.value.diag
+            assert (d.message_primary, d.statement_position) == (
+                'column "nosuch" does not exist',
+                None,
+            )
+
+
+@pytest.mark.backlog_fixed("RP-1380")
 def test_shell_column_type_named_as_written(dsn: str) -> None:
-    """A column of a shell type names the type as the statement wrote it."""
-    got = answers(dsn, ["create type s1220.sh", "create table s1220.t (x s1220.sh)"])
-    assert got[1] == ("42704", 'type "s1220.sh" is only a shell', None, None)
+    """A column of a shell type named the type as the statement wrote it
+    (`TypeNameToString`), at the type: a shell's array, which it does not
+    have, does not exist. A bare name stays bare though the search path
+    finds it in `s1220`."""
+    cases = [
+        ("create table s1220.t (x s1220.sh)", "s1220.sh", 'type "s1220.sh" is only a shell'),
+        ("create table s1220.t (x s1220.sh[])", "s1220.sh", 'type "s1220.sh[]" does not exist'),
+        ("create table s1220.t (x S1220.SH)", "S1220.SH", 'type "s1220.sh" is only a shell'),
+        ("create table s1220.t (x s1220.sh array)", "s1220.sh", 'type "s1220.sh[]" does not exist'),
+        ('create table s1220.t (x s1220."Sh")', 's1220."Sh"', 'type "s1220.Sh" is only a shell'),
+        ("create table t (a int, x sh)", "sh)", 'type "sh" is only a shell'),
+        ("create table t (x sh[])", "sh[", 'type "sh[]" does not exist'),
+        ("create temp table t (x sh)", "sh)", 'type "sh" is only a shell'),
+    ]
+    answers(dsn, ["create type s1220.sh", 'create type s1220."Sh"'])
+    got = []
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("set search_path = s1220, public")
+        for q, _, _ in cases:
+            try:
+                c.execute(q)
+                got.append(q)
+            except psycopg.Error as e:
+                d = e.diag
+                got.append((e.sqlstate, d.message_primary, d.statement_position))
+    assert got == [("42704", m, str(q.index(at) + 1)) for q, at, m in cases]

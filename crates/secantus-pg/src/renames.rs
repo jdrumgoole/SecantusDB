@@ -519,7 +519,7 @@ impl PgHandler {
     }
 
     /// `ALTER SEQUENCE s RENAME TO t`, and every column drawing on it.
-    fn rename_sequence(
+    pub(crate) fn rename_sequence(
         &self,
         name: &str,
         to: &str,
@@ -639,6 +639,93 @@ impl PgHandler {
         doc.insert("name", to);
         self.insert_type_doc(crate::rules::RULE_COLLECTION, &new, doc)?;
         done("ALTER RULE")
+    }
+
+    /// A range's multirange keeps its name and schema when the range is
+    /// renamed or moved (PostgreSQL 15.20): a row from before they were
+    /// recorded gets the ones it was made with, from the range's old name
+    /// and schema, before either changes.
+    fn keep_range_multirange(doc: &mut Document, schema: &str, bare: &str) {
+        if !doc.contains_key("multirange") {
+            doc.insert("multirange", Self::derived_multirange_name(bare));
+        }
+        if !doc.contains_key("multirange_schema") {
+            doc.insert("multirange_schema", schema);
+        }
+    }
+
+    /// The row of the range whose multirange is `target` (a catalog key):
+    /// a multirange has no row of its own, its name and schema are its
+    /// range's.
+    pub(crate) fn multirange_owner(&self, target: &str) -> PgWireResult<Option<Document>> {
+        let Some(owner) = self
+            .user_ranges()?
+            .into_iter()
+            .find(|r| Self::type_resolution(&r.multirange_schema, &r.multirange) == target)
+        else {
+            return Ok(None);
+        };
+        let key = Self::type_resolution(&owner.schema, &owner.name);
+        Ok(self
+            .type_catalog_docs(Self::RANGE_COLLECTION)?
+            .iter()
+            .find(|d| d.get_str("_id") == Ok(key.as_str()))
+            .map(|d| {
+                let mut doc = Document::clone(d);
+                doc.insert("multirange", owner.multirange.as_str());
+                doc.insert("multirange_schema", owner.multirange_schema.as_str());
+                doc
+            }))
+    }
+
+    /// `ALTER TYPE m RENAME TO n` of a range's multirange
+    /// (`RenameType`, 15.20): the range keeps its name.
+    fn rename_multirange(
+        &self,
+        mut doc: Document,
+        target: &str,
+        to: &str,
+    ) -> PgWireResult<Vec<Response>> {
+        let schema = doc
+            .get_str("multirange_schema")
+            .unwrap_or("public")
+            .to_string();
+        let to = secantus_pgplan::pgtypes::user_type_key(to);
+        if (schema == "pg_catalog" && secantus_pgplan::pgtypes::oid_of_name(&to).is_some())
+            || self.type_name_held(&schema, &to)?.is_some()
+        {
+            return Err(Self::type_exists(&to));
+        }
+        doc.insert("multirange", to.as_str());
+        let key = doc.get_str("_id").unwrap_or_default().to_string();
+        self.delete_type_doc(Self::RANGE_COLLECTION, &key)?;
+        self.insert_type_doc(Self::RANGE_COLLECTION, &key, doc)?;
+        self.retarget_type_references(target, &Self::type_resolution(&schema, &to))?;
+        done("ALTER TYPE")
+    }
+
+    /// `ALTER TYPE m SET SCHEMA s` of a range's multirange: it moves
+    /// alone, the range stays (`AlterTypeNamespace`, 15.20).
+    fn move_multirange(&self, mut doc: Document, target: &str, schema: &str) -> PgWireResult<()> {
+        let name = doc.get_str("multirange").unwrap_or_default().to_string();
+        let new_key = Self::type_resolution(schema, &name);
+        if new_key == target {
+            return Ok(());
+        }
+        if self.type_name_held(schema, &name)?.is_some() {
+            return Err(error(
+                "42710",
+                format!(
+                    "type \"{}\" already exists in schema \"{schema}\"",
+                    secantus_pgplan::pgtypes::user_type_catalog_name(&name)
+                ),
+            ));
+        }
+        doc.insert("multirange_schema", schema);
+        let key = doc.get_str("_id").unwrap_or_default().to_string();
+        self.delete_type_doc(Self::RANGE_COLLECTION, &key)?;
+        self.insert_type_doc(Self::RANGE_COLLECTION, &key, doc)?;
+        self.retarget_type_references(target, &new_key)
     }
 
     /// The type catalogs a user type lives in.
@@ -801,6 +888,11 @@ impl PgHandler {
                 break;
             }
         }
+        if found.is_none() && kind == "type" {
+            if let Some(doc) = self.multirange_owner(target)? {
+                return self.rename_multirange(doc, target, to);
+            }
+        }
         let Some((coll, mut doc)) = found else {
             if missing_ok {
                 self.notice(
@@ -837,6 +929,10 @@ impl PgHandler {
             if self.type_name_held(&schema, &bare)?.is_some() {
                 return Err(Self::type_exists(to));
             }
+        }
+        if coll == Self::RANGE_COLLECTION {
+            let (schema, _) = secantus_pgplan::schemas::split_key(target);
+            Self::keep_range_multirange(&mut doc, &schema, &old_bare);
         }
         doc.insert("_id", new_key.as_str());
         // A name field holds either the bare name (an enum's `enum`) or
@@ -931,6 +1027,12 @@ impl PgHandler {
                 return done(tag);
             }
         }
+        if kind == "type" {
+            if let Some(doc) = self.multirange_owner(target)? {
+                self.move_multirange(doc, target, schema)?;
+                return done(tag);
+            }
+        }
         Err(error(
             "42704",
             format!(
@@ -988,6 +1090,9 @@ impl PgHandler {
                 "42P07",
                 format!("relation \"{shown}\" already exists in schema \"{schema}\""),
             ));
+        }
+        if coll == Self::RANGE_COLLECTION {
+            Self::keep_range_multirange(&mut doc, &old_schema, &bare);
         }
         doc.insert("_id", new_key.as_str());
         if doc.contains_key("schema") {

@@ -81,10 +81,14 @@ pub enum FdwOp {
         server: String,
         options: Vec<String>,
     },
-    /// `ALTER FOREIGN TABLE`: the table alteration it is.
+    /// `ALTER FOREIGN TABLE`: the table alteration it is. `check_kind`:
+    /// `RangeVarCallbackForAlterRelation` refuses a relation of another
+    /// kind (42809) before it runs; a RENAME COLUMN's `renameatt` takes any
+    /// relation with columns, and checks nothing.
     AlterForeignTable {
         alter: Box<Statement>,
         table: String,
+        check_kind: bool,
     },
     /// `DROP FOREIGN TABLE`: the table drop it is.
     DropForeignTables {
@@ -305,10 +309,7 @@ pub(crate) fn plan(
                 .unwrap_or_default();
             if let Some(def) = lookup(&table) {
                 if !is_foreign(&def) {
-                    return Err(Error::Sqlstate(
-                        "42809",
-                        format!("\"{table}\" is not a foreign table"),
-                    ));
+                    return Err(not_foreign(&table));
                 }
             }
             let mut plain = a.clone();
@@ -317,6 +318,33 @@ pub(crate) fn plan(
             FdwOp::AlterForeignTable {
                 alter: Box::new(alter),
                 table,
+                check_kind: true,
+            }
+        }
+        // `ALTER FOREIGN TABLE ... RENAME [COLUMN]`: the table's rename,
+        // answered as the foreign table's (`AlterObjectTypeCommandTag` of
+        // the relation type for a column).
+        N::RenameStmt(r)
+            if r.rename_type == ObjectType::ObjectForeignTable as i32
+                || (r.rename_type == ObjectType::ObjectColumn as i32
+                    && r.relation_type == ObjectType::ObjectForeignTable as i32) =>
+        {
+            let table = r
+                .relation
+                .as_ref()
+                .map(|r| r.relname.clone())
+                .unwrap_or_default();
+            let check_kind = r.rename_type == ObjectType::ObjectForeignTable as i32;
+            let mut plain = r.clone();
+            if check_kind {
+                plain.rename_type = ObjectType::ObjectTable as i32;
+            }
+            plain.relation_type = ObjectType::ObjectTable as i32;
+            let alter = crate::plan_node_public(N::RenameStmt(plain), lookup, params)?;
+            FdwOp::AlterForeignTable {
+                alter: Box::new(alter),
+                table,
+                check_kind,
             }
         }
         N::DropStmt(d) => match ObjectType::try_from(d.remove_type) {
@@ -351,6 +379,14 @@ pub(crate) fn plan(
         _ => return Ok(None),
     };
     Ok(Some(Statement::Fdw(op)))
+}
+
+/// 42809 for a relation of another kind named by a foreign table's
+/// statement: by the name as written, without its schema
+/// (`RangeVarCallbackForAlterRelation`'s `rv->relname`).
+pub fn not_foreign(key: &str) -> Error {
+    let bare = crate::schemas::split_key(key).1;
+    Error::Sqlstate("42809", format!("\"{bare}\" is not a foreign table"))
 }
 
 /// Is `def` a foreign table?

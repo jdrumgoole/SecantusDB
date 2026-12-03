@@ -142,7 +142,7 @@ pub(crate) fn result_type(name: &str, types: &[String]) -> Option<String> {
             return Some(t(1).to_string())
         }
         ("multirange", 1) if crate::range::is_range_type(t(0)) => {
-            return Some(crate::range::multirange_name_for(t(0)));
+            return Some(crate::range::multirange_of(t(0)));
         }
         _ => {
             return crate::typsend::result_type(name, types.len())

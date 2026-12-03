@@ -505,7 +505,22 @@ impl PgHandler {
                 }
                 done()
             }
-            FdwOp::AlterForeignTable { alter, .. } => {
+            FdwOp::AlterForeignTable {
+                alter,
+                table,
+                check_kind,
+            } => {
+                // A view, a sequence or an index the planner's lookup does
+                // not see is refused here, before the alteration runs.
+                if check_kind {
+                    if let Some(kind) = self.relation_kind(&table)? {
+                        let right = crate::drop_kind::RelKind::ForeignTable;
+                        if kind != right {
+                            let bare = secantus_pgplan::schemas::split_key(&table).1;
+                            return Err(Self::user_error("42809", right.nota_msg(&bare)));
+                        }
+                    }
+                }
                 self.execute(*alter, 0)?;
                 done()
             }
