@@ -3694,12 +3694,7 @@ a regression test.
       unpriced `Hash Semi Join` is still drawn: `select * from f where a in
       (select a from e) and b = 'v1'` is 15.20's `Hash Join
       (cost=37.25..53.25 rows=50 width=11)` with the `HashAggregate` outer.
-      A table with a numeric column is unpriced once analysed (RP-1785),
-      so `a in (select a from n)` draws 15.20's `Hash Semi Join
-      (cost=27.50..51.38 rows=500 width=7)` unpriced, and `a in (select a
-      + 1 from n)` (since 2026-12-02 a key, as below) 15.20's `Hash Join
-      (cost=40.00..64.56 rows=500 width=7)` over its `HashAggregate` as an
-      unpriced `Hash Semi Join`. Since 2026-12-02 arithmetic with a float4,
+      Since 2026-12-02 arithmetic with a float4,
       float8 or numeric operand is a key expression
       (`inexact_arithmetic`), each operand coerced to the input of the
       operator `oper_select_candidate` resolves: `a in (select a + 1 from
@@ -3718,7 +3713,7 @@ a regression test.
       scan (`sublink_join::split_where`); one that does not lower is priced
       as an `ExprQual` (`SemiJoin::outer_exprs`).
       Backlog-ID: RP-411
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an in subquery over a numeric column is a priced hash semi join], tests/backlog/test_rp_explain_costs.py::test_plan[an in subquery hashing its outer side under its aggregate]
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an in subquery hashing its outer side under its aggregate]
 - [ ] **Some plans above an InitPlan's scan are still unpriced.** An
       uncorrelated FROM-less scalar subquery a column is
       compared with is an InitPlan (`secantus-pgplan/src/initplan.rs`), and
@@ -5863,17 +5858,25 @@ a bare expression. The gap tests are in
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a row compared within a row]
       Backlog-ID: RP-1961
 
-- [ ] **A scan filtered by a numeric, timestamp or float8 comparison that
-      lowers to several arms is unpriced, and so is a join over it.** Over
-      an analysed `m (c numeric, d timestamp, f float8)`, `explain select *
-      from m where c = 3`, `d > '2020-01-05'` and `f > 3` are each priced
-      by PostgreSQL 15.20; here each prints zero costs. The stored filter
-      is an `$or` of storage forms (a numeric's narrow and wide, a
-      timestamp's companion, a float8's NaN), not one comparison
-      (`where_clauses`). Whoever prices it must keep `keeps_join_clause`
-      from taking such an `$or` on a join key for an OR: a numeric `=` is
-      one, and joins the key's equivalence class.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a numeric equality], tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a timestamp range], tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a float8 range]
+- [ ] **A join whose WHERE restricts its float8, numeric or timestamp key
+      is unpriced.** Over analysed `m (c numeric, d timestamp, f float8)`
+      and a 500-row `j` of the same columns, `explain select * from m join
+      j on m.c = j.c where m.c = 3` is in PostgreSQL 15.20 `Nested Loop
+      (cost=0.00..61.06 rows=2500 width=40)` over `m`'s scan and a
+      `Materialize` of `j`'s, each filtered by `c = '3'::numeric` (the
+      equality joins the key's equivalence class); `m.f = j.f where m.f >
+      3` is `Hash Join (cost=15.25..205.00 rows=15000 width=40)` and `m.d =
+      j.d where m.d > '2020-01-05'` `Hash Join (cost=15.25..176.62
+      rows=12500 width=40)`. Here each is that plan with every cost zero.
+      The scans alone are priced, their stored filter an `$or` of storage
+      forms that `secantus_pgplan::storage_comparison` reads back as the
+      one comparison, and `keeps_join_clause` already takes a numeric `=`
+      as an equality; the same joins without the WHERE are priced, so a
+      join path declines the side's `$or` before it reaches the scan's
+      pricing. Also unpriced: a comparison no value passes by PostgreSQL's
+      order (`f > 'NaN'`, `c > 'NaN'`, `d > 'infinity'`, 15.20's `rows=1`),
+      stored as `{$nor: [{}]}`, which names no column.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join whose where fixes its numeric key], tests/backlog/test_rp_explain_costs.py::test_plan[a join whose where bounds its float8 key], tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered past a float8 nan]
       Backlog-ID: RP-1416
 
 - [ ] **A scan filtered by a comparison over a cast column is unpriced.**
@@ -6950,18 +6953,6 @@ analysed tables.
       its merge order and EXPLAIN ANALYZE's recount read `equi` too.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join coercing a side to float8 is a priced hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a left join coercing a side to float8 is a priced hash join], tests/backlog/test_rp_explain_costs.py::test_plan[an anti join coercing a side to float8 is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a join relabelling a varchar is a priced hash join]
       Backlog-ID: RP-1491
-- [ ] **A join to a table keyed on a float8 is unpriced.** `explain select
-      * from f join fu on f.a = fu.a` (`fu.a` a float8 primary key) is in
-      PostgreSQL `Hash Join (cost=28.50..47.14 rows=1000 width=22)`; here
-      it is the same plan with every cost zero. `select e.* from e join fu
-      on e.a::float8 = fu.a` is there `Hash Join (cost=28.50..46.26
-      rows=1000 width=7)` and here an unpriced Nested Loop with a Join
-      Filter, which is also how `select * from e where a in (select a from
-      fu)`, the same join after `reduce_unique_semijoins`, prints. `select
-      * from fu where a = 5` is an unpriced Index Scan (8.29 there). The
-      same joins to a bigint key are priced.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join to a float8 primary key is a priced hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a join of a cast to a float8 primary key is a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a scan of a float8 primary key is priced]
-      Backlog-ID: RP-1492
 - [ ] **`pg_locks` does not list predicate locks.** In a SERIALIZABLE
       transaction, after `select * from t`, PostgreSQL's `pg_locks` has a
       row with mode `SIReadLock` (locktype `relation`, `page` or `tuple`,
@@ -7602,17 +7593,6 @@ tests are in `tests/backlog/test_rp_found_rp1454.py`.
 Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster, over the
 gap tests' `_COERCED` tables.
 
-- [ ] **A scan of an analysed table with a numeric column is unpriced.**
-      `explain select * from n` over an analysed `n (a numeric, b text)`
-      of 1,000 rows is in PostgreSQL `Seq Scan on n (cost=0.00..15.00
-      rows=1000 width=8)`; here every cost is zero, and so is every plan
-      over it (`where b = 'v1'`, 17.50 rows=100; `where a + 1 > 5`, 20.00
-      rows=333; `a in (select a from n)`, RP-411's numeric case). Never
-      analysed, the same table is priced (18.80 rows=880 there, 22.56
-      rows=1056 here, the heap density RP-028 names). The analysed
-      path declines somewhere for the numeric column's statistics.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a scan of an analysed table with a numeric column]
-      Backlog-ID: RP-1785
 
 ## Found while working RP-1312 (2026-12-02)
 
@@ -7792,3 +7772,23 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       relation) and reads that index.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join side keyed by a partial index its where implies]
       Backlog-ID: RP-1950
+
+## Found while working RP-1416 (2026-12-03)
+
+Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8. The gap
+test is in `tests/backlog/test_rp_found_rp1416.py`.
+
+- [ ] **`pg_stats` has no row for a timestamp or numeric column.** After
+      `analyze m` over `m (c numeric, d timestamp, f float8)` of 1,000 rows
+      (ten values each), PostgreSQL's `pg_stats` has a row per column:
+      `c` with `avg_width` 4, `n_distinct` 10 and `most_common_vals`
+      `{0,...,9}`, `d` with 8, 10 and the ten instants. Here only `f` has
+      one. ANALYZE records both columns' statistics, which the planner
+      reads (RP-1416), but `statistic::operators` names no `=` / `<` for
+      `numeric` (1752 / 1754), `timestamp` (2060 / 2062) or `timestamptz`
+      (1320 / 1322), so `statistic_row` shows none; showing them needs
+      `value_of` to render a key back: a timestamp's in the session's
+      DateStyle and TimeZone, a numeric's with the scale of the value
+      ANALYZE kept, which its key (`numeric_sort_key`) does not hold.
+      Verify: tests/backlog/test_rp_found_rp1416.py::test_pg_stats_has_a_row_for_timestamp_and_numeric_columns
+      Backlog-ID: RP-1969

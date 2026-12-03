@@ -1562,15 +1562,114 @@ fn clause_operators(items: &[WhereClause]) -> Option<f64> {
 /// `where_clauses` before the `OR`s are canonicalized.
 fn lowered_clauses(filter: &Document) -> Option<Vec<WhereClause>> {
     use secantus_pgplan::colstats::Op;
+    // A comparison lowered to its column's storage forms is that one
+    // comparison (`secantus_pgplan::storage_comparison`).
+    fn stored(d: &Document) -> Option<WhereClause> {
+        let (field, op, v) = secantus_pgplan::storage_comparison(d)?;
+        let op = match op {
+            "$eq" => Op::Eq,
+            "$ne" => Op::Ne,
+            "$lt" => Op::Lt,
+            "$lte" => Op::Le,
+            "$gt" => Op::Gt,
+            "$gte" => Op::Ge,
+            _ => return None,
+        };
+        Some(WhereClause::Cmp(field, op, v))
+    }
+    // A list compared over a column whose values are several storage
+    // forms (a timestamp's), as `= ANY` / `<> ALL` and `IN` / `NOT IN`
+    // lower it: the `$or` of each value's `=` (the `$and` of its `<>`s),
+    // then the guard no NULL passes, which a user's own `OR` does not have.
+    fn storage_list(items: &[Bson]) -> Option<WhereClause> {
+        let (guard, arms) = items.split_last()?;
+        let guard = guard.as_document()?;
+        let (field, g) = guard.iter().next()?;
+        if guard.len() != 1 || g.as_document()? != &bson::doc! { "$ne": Bson::Null } {
+            return None;
+        }
+        let same = |d: &Document, want: Op| match stored(d)? {
+            WhereClause::Cmp(f, op, v) if &f == field && op == want => Some(v),
+            _ => None,
+        };
+        if let [one] = arms {
+            let ors = one.as_document()?.get_array("$or").ok()?;
+            let values = ors
+                .iter()
+                .map(|a| same(a.as_document()?, Op::Eq))
+                .collect::<Option<Vec<_>>>()?;
+            return (values.len() > 1).then(|| WhereClause::In(field.clone(), values));
+        }
+        let values = arms
+            .iter()
+            .map(|a| same(a.as_document()?, Op::Ne))
+            .collect::<Option<Vec<_>>>()?;
+        (values.len() > 1).then(|| WhereClause::NotIn(field.clone(), values))
+    }
     fn flatten(doc: &Document, out: &mut Vec<WhereClause>, guards: &mut Vec<String>) -> Option<()> {
+        if let Some(c) = stored(doc) {
+            out.push(c);
+            return Some(());
+        }
+        // A numeric's `IN` / `NOT IN`, one list per storage form.
+        if let Some((field, values, negated)) = secantus_pgplan::storage_in(doc) {
+            out.push(if negated {
+                guards.push(field.clone());
+                WhereClause::NotIn(field, values)
+            } else {
+                WhereClause::In(field, values)
+            });
+            return Some(());
+        }
+        // A timestamp's `=` keeps its column and its companion side by side.
+        let mut paired: Vec<&str> = Vec::new();
         for (key, value) in doc {
+            let companion = secantus_pgplan::companion_field(key);
+            if let Some(rem) = doc.get(&companion) {
+                let pair = bson::doc! { key: value.clone(), &companion: rem.clone() };
+                out.push(stored(&pair)?);
+                paired.push(key);
+            }
+        }
+        for (key, value) in doc {
+            if paired.contains(&key.as_str())
+                || paired
+                    .iter()
+                    .any(|f| secantus_pgplan::companion_field(f) == *key)
+            {
+                continue;
+            }
             match (key.as_str(), value) {
+                // `<>` over a timestamp: not its `=` (the `$ne: null` beside
+                // it is the guard every `<>` has).
+                ("$nor", Bson::Array(items)) if items.len() == 1 => {
+                    match stored(items[0].as_document()?)? {
+                        WhereClause::Cmp(f, Op::Eq, v) => out.push(WhereClause::Cmp(f, Op::Ne, v)),
+                        _ => return None,
+                    }
+                }
                 ("$and", Bson::Array(items)) => {
+                    if let Some(c) = storage_list(items) {
+                        if let WhereClause::NotIn(f, _) = &c {
+                            guards.push(f.clone());
+                        }
+                        out.push(c);
+                        continue;
+                    }
                     for item in items {
                         flatten(item.as_document()?, out, guards)?;
                     }
                 }
                 ("$or", Bson::Array(items)) if items.len() > 1 => {
+                    let alone = bson::doc! { "$or": items.clone() };
+                    if let Some(c) = stored(&alone) {
+                        out.push(c);
+                        continue;
+                    }
+                    if let Some((field, values, false)) = secantus_pgplan::storage_in(&alone) {
+                        out.push(WhereClause::In(field, values));
+                        continue;
+                    }
                     let arms = items
                         .iter()
                         .map(|i| lowered_clauses(i.as_document()?))
@@ -10217,10 +10316,33 @@ impl PgHandler {
     /// string in a collation that compares by bytes (`C`, `POSIX`,
     /// `C.UTF-8`, its own or the database's), which is how `stats_key`
     /// orders them.
+    /// How a column's statistic keys convert to numbers where they are
+    /// neither integers nor strings (`convert_to_scalar`'s `float8` and
+    /// `numeric` cases); `None` for any other type.
+    pub(crate) fn key_scalar(
+        c: &secantus_pgcatalog::Column,
+    ) -> Option<secantus_pgplan::colstats::KeyScalar> {
+        Self::type_key_scalar(&c.pg_type)
+    }
+
+    /// [`Self::key_scalar`] of a column of type `pg_type`.
+    pub(crate) fn type_key_scalar(pg_type: &str) -> Option<secantus_pgplan::colstats::KeyScalar> {
+        match pg_type.trim_start_matches("pg_catalog.") {
+            "float4" | "float8" => Some(secantus_pgplan::colstats::float_of_key),
+            "numeric" | "decimal" => Some(secantus_pgplan::numeric::numeric_of_sort_key),
+            _ => None,
+        }
+    }
+
     pub(crate) fn column_key_order(&self, c: &secantus_pgcatalog::Column) -> (bool, bool) {
         let bytewise = |collation: &str| matches!(collation, "C" | "POSIX" | "C.UTF-8");
         let base = c.pg_type.trim_start_matches("pg_catalog.");
-        let numeric = matches!(base, "int2" | "int4" | "int8" | "oid");
+        // A timestamp's key is its microseconds, an integer's
+        // (`convert_timevalue_to_scalar`).
+        let numeric = matches!(
+            base,
+            "int2" | "int4" | "int8" | "oid" | "timestamp" | "timestamptz"
+        );
         // An array's key orders as `array_cmp` does when its elements'
         // keys order as theirs: an integer's too (whose keys only an
         // array's histogram, never interpolated, would compare).
@@ -10228,6 +10350,9 @@ impl PgHandler {
         let ordered = match elem.unwrap_or(base) {
             "name" | "char" | "\"char\"" => true,
             "int2" | "int4" | "int8" | "oid" => elem.is_some(),
+            // Their keys order as `float8_cmp_internal` and `cmp_numerics`
+            // do (`key_scalar`).
+            "float4" | "float8" | "numeric" | "decimal" => elem.is_none(),
             // A `bpchar`'s keys are trimmed, as `bpcharcmp` compares.
             "text" | "varchar" | "character varying" | "bpchar" | "character" => match c
                 .extra
@@ -10920,6 +11045,7 @@ impl PgHandler {
                 unique: unique.iter().any(|u| u == f),
                 boolean: base == "bool",
                 numeric,
+                scalar: Self::key_scalar(c),
                 ordered,
                 string,
                 c_collation,
@@ -11261,6 +11387,18 @@ impl PgHandler {
                 Some(s.trim_end_matches(' ').as_bytes().to_vec())
             }
             ("bool", Bson::Boolean(b)) => Some(vec![u8::from(*b)]),
+            // A float compared with a number of any type (`float8gt`,
+            // `float84gt`), keyed as ANALYZE keys the column.
+            ("float4" | "float8", v) => Some(secantus_pgplan::colstats::float_key(match v {
+                Bson::Double(x) => *x,
+                Bson::Int32(n) => f64::from(*n),
+                Bson::Int64(n) => *n as f64,
+                Bson::Decimal128(_) => secantus_pgplan::numeric::numeric_text(v)?.parse().ok()?,
+                _ => return None,
+            })),
+            ("timestamp" | "timestamptz" | "numeric" | "decimal", v) => {
+                statistic::element_key(base, v)
+            }
             _ => None,
         }
     }
@@ -11508,7 +11646,14 @@ impl PgHandler {
                 let sized = typlen > 0
                     || matches!(
                         base,
-                        "text" | "varchar" | "character varying" | "bpchar" | "character" | "bytea"
+                        "text"
+                            | "varchar"
+                            | "character varying"
+                            | "bpchar"
+                            | "character"
+                            | "bytea"
+                            | "numeric"
+                            | "decimal"
                     );
                 sized.then(|| ColumnLayout {
                     typlen,
@@ -11550,6 +11695,17 @@ impl PgHandler {
                         Some(elem) => Some(heap::array_datum_len(elem, c.typmod, a)? - 4),
                         None => Some(0),
                     },
+                    // A numeric's packed digits (`NUMERIC_SHORT`), a
+                    // Decimal128 or the wide form alike (RP-1785).
+                    Some(v)
+                        if matches!(
+                            c.pg_type.trim_start_matches("pg_catalog."),
+                            "numeric" | "decimal"
+                        ) =>
+                    {
+                        let text = secantus_pgplan::numeric::numeric_text(v)?;
+                        Some(secantus_pgplan::datum_size::numeric_size(&text) - 4)
+                    }
                     Some(_) => Some(0),
                 };
                 values.push(v);
@@ -22788,7 +22944,26 @@ impl PgHandler {
                     continue;
                 }
                 let field = c.field();
-                let values: Vec<Option<&Bson>> = docs.iter().map(|d| d.get(&field)).collect();
+                // A timestamp is its column and its microsecond companion
+                // (`timestamp_bson_to_pg_micros` reads the two together).
+                let companion = secantus_pgplan::companion_field(&field);
+                let whole: Vec<Option<Bson>> = docs
+                    .iter()
+                    .map(|d| match (d.get(&field), d.get(&companion)) {
+                        (Some(date @ Bson::DateTime(_)), Some(us)) => {
+                            Some(Bson::Document(bson::doc! {
+                                secantus_pgplan::COMPOSITE_DATE: date.clone(),
+                                secantus_pgplan::COMPOSITE_US: us.clone(),
+                            }))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let values: Vec<Option<&Bson>> = docs
+                    .iter()
+                    .zip(&whole)
+                    .map(|(d, w)| w.as_ref().or_else(|| d.get(&field)))
+                    .collect();
                 let entry = Self::stats_entry(c, &values, target as usize, false, totalrows);
                 stats.insert(field, entry);
             }
@@ -23154,14 +23329,30 @@ impl PgHandler {
             }
             // `float8eq`: -0 equals 0, and NaN equals NaN.
             ("float4" | "float8", Bson::Double(x)) => {
-                let x = if *x == 0.0 {
-                    0.0
-                } else if x.is_nan() {
-                    f64::NAN
+                Some(Some((secantus_pgplan::colstats::float_key(*x), 0)))
+            }
+            // `timestamp_cmp`: the instant as microseconds, the infinities
+            // at the ends; fixed width.
+            (
+                "timestamp"
+                | "timestamp without time zone"
+                | "timestamptz"
+                | "timestamp with time zone",
+                v,
+            ) => Some(Some((statistic::element_key(&c.pg_type, v)?, 0))),
+            // `cmp_numerics`: equal whatever its scale (`1.50 = 1.5`), the
+            // datum as `numeric` packs it (`NUMERIC_SHORT`, base-10000
+            // digits).
+            ("numeric" | "decimal", v) => {
+                let text = secantus_pgplan::numeric::numeric_operand_text(v)?;
+                let key = secantus_pgplan::numeric::numeric_sort_key(&text).into_bytes();
+                let len = secantus_pgplan::datum_size::numeric_size(&text) - 4;
+                let size = if len < 127 && !computed {
+                    len + 1
                 } else {
-                    *x
+                    len + 4
                 };
-                Some(Some((x.to_bits().to_be_bytes().to_vec(), 0)))
+                (len + 4 <= 1024).then_some(Some((key, size)))
             }
             ("text" | "varchar" | "character varying", Bson::String(s)) => {
                 varlena(s.as_bytes(), s.len())

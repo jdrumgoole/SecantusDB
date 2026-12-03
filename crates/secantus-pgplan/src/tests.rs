@@ -9071,3 +9071,40 @@ fn a_call_costs_its_resolved_overloads_procost() {
         Some((s(&["text", "int4", "text"]), "text".to_string()))
     );
 }
+
+/// `storage_comparison` reads each storage form back as the one comparison
+/// it lowers (RP-1416), and a user's own `OR` of the same arms as none.
+#[test]
+fn storage_forms_read_back_as_one_comparison() {
+    let at = bson::DateTime::from_millis(1_578_182_400_000);
+    for op in ["$eq", "$ne", "$gt", "$gte", "$lt", "$lte"] {
+        let ts = timestamp_filter("d", op, &Bson::DateTime(at)).unwrap();
+        assert_eq!(
+            storage_comparison(&ts),
+            Some(("d".to_string(), op, Bson::DateTime(at))),
+            "timestamp {op}"
+        );
+        let us = Bson::Document(doc! { COMPOSITE_DATE: at, COMPOSITE_US: 123 });
+        let ts = timestamp_filter("d", op, &us).unwrap();
+        assert_eq!(
+            storage_comparison(&ts),
+            Some(("d".to_string(), op, us)),
+            "{op} µs"
+        );
+        let n = numeric::numeric_filter("c", op, &Bson::Int32(3)).unwrap();
+        let (f, got, _) = storage_comparison(&n).unwrap();
+        assert_eq!((f.as_str(), got), ("c", op), "numeric {op}");
+    }
+    let f = float_nan_filter("f", "$gt", &Bson::Int32(3)).unwrap();
+    assert_eq!(
+        storage_comparison(&f),
+        Some(("f".to_string(), "$gt", Bson::Int32(3)))
+    );
+    // `f > 3 or f = 'NaN'` is two arms, the first its own storage form.
+    let user = doc! { "$or": [f.clone(), { "f": f64::NAN }] };
+    assert_eq!(storage_comparison(&user), None);
+    assert_eq!(storage_comparison(&doc! { "f": { "$gt": 3 } }), None);
+    let list = numeric::numeric_in_filter("c", &[Bson::Int32(3), Bson::Int32(4)], true).unwrap();
+    let (f, values, negated) = storage_in(&list).unwrap();
+    assert_eq!((f.as_str(), values.len(), negated), ("c", 2, true));
+}

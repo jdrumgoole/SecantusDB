@@ -230,6 +230,15 @@ _SEVERAL_ARMS = [
     "analyze m",
 ]
 
+# `_SEVERAL_ARMS` and a second such table of 500 rows, twice the values.
+_SEVERAL_ARMS_JOINED = [
+    *_SEVERAL_ARMS,
+    "create table j (c numeric, d timestamp, f float8)",
+    "insert into j select g % 20, timestamp '2020-01-01' + (g % 20) * interval '1 day', g % 20"
+    " from generate_series(1, 500) g",
+    "analyze j",
+]
+
 # A table of 1,000 rows 72 to 95 bytes wide, the text in no order the
 # scan reads it in (RP-1296).
 _WIDE = [
@@ -15935,7 +15944,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a scan filtered by a numeric equality": (
-        "RP-1416",
+        "RP-1416:fixed",
         _SEVERAL_ARMS,
         "explain select * from m where c = 3",
         [
@@ -15944,7 +15953,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a scan filtered by a timestamp range": (
-        "RP-1416",
+        "RP-1416:fixed",
         _SEVERAL_ARMS,
         "explain select * from m where d > '2020-01-05'",
         [
@@ -15953,12 +15962,47 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a scan filtered by a float8 range": (
-        "RP-1416",
+        "RP-1416:fixed",
         _SEVERAL_ARMS,
         "explain select * from m where f > 3",
         [
             "Seq Scan on m  (cost=0.00..19.50 rows=600 width=20)",
             "  Filter: (f > '3'::double precision)",
+        ],
+    ),
+    "a scan filtered past a float8 nan": (
+        "RP-1416",
+        _SEVERAL_ARMS,
+        "explain select * from m where f > 'NaN'",
+        [
+            "Seq Scan on m  (cost=0.00..19.50 rows=1 width=20)",
+            "  Filter: (f > 'NaN'::double precision)",
+        ],
+    ),
+    "a join whose where fixes its numeric key": (
+        "RP-1416",
+        _SEVERAL_ARMS_JOINED,
+        "explain select * from m join j on m.c = j.c where m.c = 3",
+        [
+            "Nested Loop  (cost=0.00..61.06 rows=2500 width=40)",
+            "  ->  Seq Scan on m  (cost=0.00..19.50 rows=100 width=20)",
+            "        Filter: (c = '3'::numeric)",
+            "  ->  Materialize  (cost=0.00..10.38 rows=25 width=20)",
+            "        ->  Seq Scan on j  (cost=0.00..10.25 rows=25 width=20)",
+            "              Filter: (c = '3'::numeric)",
+        ],
+    ),
+    "a join whose where bounds its float8 key": (
+        "RP-1416",
+        _SEVERAL_ARMS_JOINED,
+        "explain select * from m join j on m.f = j.f where m.f > 3",
+        [
+            "Hash Join  (cost=15.25..205.00 rows=15000 width=40)",
+            "  Hash Cond: (m.f = j.f)",
+            "  ->  Seq Scan on m  (cost=0.00..19.50 rows=600 width=20)",
+            "        Filter: (f > '3'::double precision)",
+            "  ->  Hash  (cost=9.00..9.00 rows=500 width=20)",
+            "        ->  Seq Scan on j  (cost=0.00..9.00 rows=500 width=20)",
         ],
     ),
     "a where repeating the on's equality": (
@@ -22483,7 +22527,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # No statistics are kept of a numeric's values: the semi join is drawn
     # unpriced (RP-411).
     "an in subquery over a numeric column is a priced hash semi join": (
-        "RP-411",
+        "RP-411:fixed",
         _COERCED,
         "explain select * from e where a in (select a from n)",
         [
@@ -25586,6 +25630,8 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1492",
+        "RP-1785",
         "RP-1415",
         "RP-1412",
         "RP-1413",

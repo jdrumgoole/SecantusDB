@@ -11792,6 +11792,7 @@ fn expr_selectivity(quals: &[secantus_pgplan::ExprQual], tuples: f64) -> Option<
             unique: false,
             boolean: false,
             numeric: false,
+            scalar: None,
             ordered: false,
             string: false,
             c_collation: false,
@@ -14858,6 +14859,7 @@ fn merge_column(s: &HashSide) -> Option<secantus_pgplan::colstats::Column<'_>> {
         unique: s.unique,
         boolean: false,
         numeric: s.numeric,
+        scalar: crate::PgHandler::type_key_scalar(&s.pg_type),
         ordered: s.ordered,
         // A string key's place in a bin (`convert_string_to_scalar`) is not
         // read for a merge's scan fractions yet: such a merge stays
@@ -15511,7 +15513,14 @@ fn keeps_join_clause(filter: &Document, field: &str) -> bool {
             bson::Bson::Document(d) => keeps_join_clause(d, field),
             _ => false,
         }),
-        ("$or", bson::Bson::Array(items)) => items.len() >= 2,
+        // An `=` lowered to its storage forms (a numeric's narrow and wide)
+        // is the equality, not an OR (RP-1416).
+        ("$or", bson::Bson::Array(items)) => {
+            match secantus_pgplan::storage_comparison(&bson::doc! { "$or": items.clone() }) {
+                Some((f, op, _)) if f == field => op != "$eq",
+                _ => items.len() >= 2,
+            }
+        }
         // `a IS NULL`: a `NullTest`, which `distribute_qual_to_rels` makes
         // no equivalence of (RP-1364).
         (k, bson::Bson::Null) if k == field => true,
