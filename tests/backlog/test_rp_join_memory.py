@@ -70,12 +70,39 @@ def _rss_mb(pid: int) -> int:
     return int(out.stdout.strip() or 0) // 1024
 
 
+def _reset_peak(pid: int) -> bool:
+    """Reset the kernel's record of `pid`'s peak RSS (`VmHWM`) to its
+    current RSS, where it keeps one (Linux 4.0 and later)."""
+    try:
+        Path(f"/proc/{pid}/clear_refs").write_text("5")
+    except OSError:
+        return False
+    return True
+
+
+def _peak_mb(pid: int) -> int:
+    for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+        if line.startswith("VmHWM:"):
+            return int(line.split()[1]) // 1024
+    raise AssertionError(f"no VmHWM in /proc/{pid}/status")
+
+
 def _rows_and_rise(server: Any, query: str) -> tuple[list[tuple[Any, ...]], int, int]:
     """`query`'s rows, the server's RSS before it, and its peak rise while
-    it ran."""
+    it ran.
+
+    On Linux the peak is the kernel's own (`VmHWM`, reset just before the
+    query), which no spike escapes. Sampling `ps` every 50 ms, as on macOS,
+    missed short ones on CI's runner: `array_agg`'s copy of its values for
+    the function over it briefly doubles what it holds, and the same test
+    read a 95 to 103 MB rise on four snapshots and under 64 MB on the next
+    (PR #3488, 2026-12-03), so its backlog item read FIXED?."""
     pid = server.proc.pid
     with psycopg.connect(_dsn(server) + " dbname=postgres", autocommit=True) as c:
         before = _rss_mb(pid)
+        if _reset_peak(pid):
+            rows = c.execute(query).fetchall()
+            return rows, before, _peak_mb(pid) - before
         peak = [before]
         done = threading.Event()
 
