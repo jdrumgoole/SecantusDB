@@ -14673,6 +14673,28 @@ impl PgHandler {
             front(&docs);
             return Ok(docs);
         }
+        // Inside a transaction block that has written nothing to this
+        // collection, its read through the transaction is the committed
+        // rows, which its own (in `pending.types`) are laid over: read them
+        // as committed, patched from the last read by what commits changed.
+        // Every catalog-changing statement of a block moves the version, and
+        // re-reading and re-decoding the whole collection through the
+        // transaction at each one -- a row type for every table -- made a
+        // block's statements grow with the schema (RP-1765). PostgreSQL
+        // reads a catalog with its latest committed snapshot, which is what
+        // this returns, as the version-current read above already does. A
+        // collection the block wrote is still read through the block (the
+        // event triggers, `may_fill_catalog_cache`).
+        if self.storage.in_user_txn() {
+            let pid = self.backend_pid.load(std::sync::atomic::Ordering::Relaxed);
+            let wrote =
+                row_waits::wrote_collection(pid, |db, coll| coll == collection && db == self.db());
+            if !wrote {
+                return self
+                    .storage
+                    .outside_user_transaction(|| self.committed_type_catalog_docs(collection));
+            }
+        }
         // The key log's position BEFORE the read: a commit landing during it
         // is named again by the next reader's patch.
         let serial = self.storage.catalog_doc_serial();
@@ -58514,13 +58536,41 @@ impl PgHandler {
         // Only the definitions the catalog key log says a commit changed are
         // read again, as PostgreSQL rebuilds only the relcache entries an
         // invalidation names (RP-911).
-        let patched = match (&old_ids, old_serial) {
-            (Some(ids), Some(since)) => self
-                .changed_catalog_ids(since, CATALOG_COLLECTION)
-                .and_then(|(now, changed)| {
-                    self.patch_table_defs(&old_raw, &old_defs, ids, &changed)
-                        .map(|p| (now, p, changed))
-                }),
+        let since_changes = match (&old_ids, old_serial) {
+            (Some(_), Some(since)) => self.changed_catalog_ids(since, CATALOG_COLLECTION),
+            _ => None,
+        };
+        // No committed change to a definition: the version moved for
+        // something else -- every catalog-changing statement of a block
+        // moves it, with nothing committed -- so the previous read is this
+        // version's, the very same definitions. Copying all of them into a
+        // new list made each of a block's statements grow with the schema,
+        // and the new list's address missed every memo keyed on it, the
+        // block's overlay among them (RP-1765), where PostgreSQL's relcache
+        // keeps every entry no invalidation names.
+        if let (Some((now, changed)), Some(ids), Some(special)) =
+            (&since_changes, &old_ids, &old_special)
+        {
+            if changed.is_empty() {
+                let (ids, special) = (Arc::clone(ids), Arc::clone(special));
+                cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                    key,
+                    Entry {
+                        version,
+                        serial: *now,
+                        defs: Arc::clone(&old_defs),
+                        raw: old_raw,
+                        ids: Some(Arc::clone(&ids)),
+                        special: Arc::clone(&special),
+                    },
+                );
+                return Some((old_defs, Some(ids), special));
+            }
+        }
+        let patched = match (&old_ids, since_changes) {
+            (Some(ids), Some((now, changed))) => self
+                .patch_table_defs(&old_raw, &old_defs, ids, &changed)
+                .map(|p| (now, p, changed)),
             _ => None,
         };
         let (serial, defs, kept, ids, special) = match patched {
