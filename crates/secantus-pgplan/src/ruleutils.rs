@@ -6220,7 +6220,11 @@ pub fn explain_conjuncts_costed(
 /// Each top-level `OR` conjunct of a WHERE, by the text
 /// [`explain_conjuncts`] prints for it, with per arm that arm's conjuncts
 /// as [`explain_conjuncts`] prints them (RP-378).
-pub type OrArms = Vec<(String, Vec<Vec<(String, Option<String>)>>)>;
+pub type OrArms = Vec<OrConjunct>;
+
+/// One `OR` conjunct of [`OrArms`]: its text, and per arm that arm's
+/// conjuncts with the column an index could take each on.
+pub type OrConjunct = (String, Vec<Vec<(String, Option<String>)>>);
 
 /// A single-relation WHERE's [`OrArms`]; `None` for a shape the printer
 /// does not know.
@@ -6958,6 +6962,103 @@ pub fn join_where(s: &pg_query::protobuf::SelectStmt, cat: &Catalog<'_>) -> Opti
     }
     order_scan_quals(&mut out, &parts, &types);
     Some(out)
+}
+
+/// A joined SELECT's WHERE `OR` conjuncts that each read one relation, by
+/// that relation's name as [`join_where`] gives a conjunct's home: each
+/// conjunct's text as [`join_where`] prints it, with its arms as
+/// [`explain_or_arms`] gives a lone scan's (RP-1413), so a join side read
+/// through a BitmapOr places them as `create_bitmap_scan_plan` does. A
+/// conjunct the printer does not know, over a renamed column list, or over
+/// anything but a table, is left out.
+pub fn join_or_arms(
+    s: &pg_query::protobuf::SelectStmt,
+    cat: &Catalog<'_>,
+) -> Vec<(String, OrArms)> {
+    let mut out: Vec<(String, OrArms)> = Vec::new();
+    let Some(w) = s.where_clause.as_deref() else {
+        return out;
+    };
+    let mut p = Printer::new(cat, 0);
+    p.legacy_joins = true;
+    p.fold_consts = true;
+    if p.push_statement_ctes(s).is_none() {
+        return out;
+    }
+    let mut rtes = Vec::new();
+    if p.collect_rtes(&s.from_clause, &mut rtes).is_none() {
+        return out;
+    }
+    p.scopes.push(rtes);
+    let mut parts = Vec::new();
+    and_clauses(w, &mut parts);
+    for part in &parts {
+        let part: &Node = part;
+        let Some(N::BoolExpr(b)) = part.node.as_ref() else {
+            continue;
+        };
+        if b.boolop != BoolExprType::OrExpr as i32 {
+            continue;
+        }
+        let mut rels: Vec<String> = Vec::new();
+        let mut copy = part.clone();
+        if crate::walk_expr(&mut copy, &mut |n| {
+            if let Some(N::ColumnRef(c)) = n.node.as_ref() {
+                if let Some((rel, _, _)) = p.resolve(&names(&c.fields)) {
+                    if !rels.contains(&rel) {
+                        rels.push(rel);
+                    }
+                }
+            }
+            Ok(())
+        })
+        .is_err()
+        {
+            continue;
+        }
+        let [rel] = rels.as_slice() else {
+            continue;
+        };
+        let Some(rte) = p.scopes.last().and_then(|scope| {
+            scope.iter().find(|r| {
+                r.refname == *rel
+                    && r.kind == RteKind::Relation
+                    && !r.alias_cols
+                    && !r.relname.is_empty()
+            })
+        }) else {
+            continue;
+        };
+        let Some(def) = (cat.lookup)(&rte.relname) else {
+            continue;
+        };
+        // The text the scan prints, its columns bare (`show_scan_qual`).
+        p.unqualified = true;
+        p.buf.clear();
+        let printed = p.expr(part);
+        p.unqualified = false;
+        let text = std::mem::take(&mut p.buf);
+        if printed.is_none() {
+            continue;
+        }
+        let arms = b
+            .args
+            .iter()
+            .map(|a| {
+                let mut a = a.clone();
+                crate::joins::strip_qualifier(&mut a);
+                explain_conjuncts(&a, &def)
+            })
+            .collect::<Option<Vec<_>>>();
+        let Some(arms) = arms else {
+            continue;
+        };
+        match out.iter_mut().find(|(r, _)| r == rel) {
+            Some((_, list)) => list.push((text, arms)),
+            None => out.push((rel.clone(), vec![(text, arms)])),
+        }
+    }
+    out
 }
 
 /// A join's equivalence classes in the order PostgreSQL 15 creates them
@@ -9159,6 +9260,54 @@ mod join_where_tests {
             .into_iter()
             .map(|(text, home, ..)| (text, home))
             .collect()
+    }
+
+    fn or_arms(sql: &str) -> Vec<(String, OrArms)> {
+        let p = pg_query::parse(sql).unwrap();
+        let Some(N::SelectStmt(s)) = p.protobuf.stmts[0].stmt.as_ref().unwrap().node.as_ref()
+        else {
+            panic!("{sql}")
+        };
+        let none = |_: &str| None;
+        let cat = Catalog {
+            lookup: &lookup,
+            view_sql: &none,
+        };
+        join_or_arms(s, &cat)
+    }
+
+    #[test]
+    fn a_sides_or_has_its_arms_by_its_scans_text() {
+        // RP-1413: the OR's text is the one `join_where` gives the scan,
+        // each arm's conjuncts with the column an index could take them on,
+        // in the order a lone scan's are (`explain_conjuncts`: an equality
+        // to a constant after the rest).
+        let sql = "select * from e join s x on e.a = x.a \
+                   where (x.c = 'v1' or (x.c = 'v2' and x.a < 3)) and e.b = 'y'";
+        let text = homes(sql)
+            .into_iter()
+            .find(|(t, _)| t.contains(" OR "))
+            .unwrap();
+        assert_eq!(text.1.as_deref(), Some("x"));
+        let c = |t: &str, col: &str| (t.to_string(), Some(col.to_string()));
+        assert_eq!(
+            or_arms(sql),
+            vec![(
+                "x".to_string(),
+                vec![(
+                    text.0,
+                    vec![
+                        vec![c("(c = 'v1'::text)", "c")],
+                        vec![c("(a < 3)", "a"), c("(c = 'v2'::text)", "c")],
+                    ]
+                )]
+            )]
+        );
+        // An OR over both relations filters no one scan.
+        assert!(
+            or_arms("select * from e join s on e.a = s.a where e.b = 'v1' or s.c = 'v2'")
+                .is_empty()
+        );
     }
 
     fn ranks(sql: &str) -> Vec<Vec<(String, String)>> {

@@ -2835,7 +2835,15 @@ impl PgHandler {
             let mut h = if below_outer(p) {
                 self.fixed_side(&p.table, &p.filter, &p.exprs, &p.field, &p.read, &p.above)?
             } else {
-                self.hash_side_with(&p.table, &p.filter, &p.exprs, &p.field, &p.read, &p.above)?
+                self.hash_side_or(
+                    &p.table,
+                    &p.filter,
+                    &p.exprs,
+                    &p.field,
+                    &p.read,
+                    &p.above,
+                    over.is_none(),
+                )?
             };
             // An index-only scan must hold what the scan's expression
             // comparisons read too (`check_index_only`).
@@ -4863,8 +4871,8 @@ impl PgHandler {
     /// `set_cheapest` keeps ([`Self::user_scan_path_reading`]), an Index
     /// Only Scan where the index holds every column the scan reads
     /// (`check_index_only`, RP-1065), a Bitmap Heap Scan where that is
-    /// cheaper (RP-1149) -- declined over a BitmapOr, whose quals a join's
-    /// drawing does not place. Where that model
+    /// cheaper (RP-1149) -- declined over a BitmapOr, whose arms only a
+    /// two-table join's hash side places (RP-1413). Where that model
     /// declines, through an index where `index_scan_estimate` prices it
     /// (RP-376), else its sequential scan -- only where no index leads
     /// with a filtered column, as a path the model does not price may win
@@ -6240,6 +6248,26 @@ impl PgHandler {
         read: &[String],
         above: &[String],
     ) -> Option<HashSide> {
+        self.hash_side_or(table, filter, exprs, field, read, above, false)
+    }
+
+    /// [`Self::hash_side_with`], with `bitmap_or` also taking a Bitmap
+    /// Heap Scan over a BitmapOr where that is the side's cheapest path
+    /// (`generate_bitmap_or_paths`, RP-1413). Only a two-table join's
+    /// drawing places its arms (`index_path_node`, `attach_join_where`):
+    /// a semi join's, a chain's and the other consumers of a side name its
+    /// index alone, and decline it.
+    #[allow(clippy::too_many_arguments)]
+    fn hash_side_or(
+        &self,
+        table: &str,
+        filter: &Document,
+        exprs: &[secantus_pgplan::ExprQual],
+        field: &str,
+        read: &[String],
+        above: &[String],
+        bitmap_or: bool,
+    ) -> Option<HashSide> {
         // A partial index whose predicate reads the join key may be one the
         // join clause, strict, implies (`check_index_predicates` takes the
         // join clauses movable to the relation too): not modelled (RP-1412).
@@ -6322,7 +6350,8 @@ impl PgHandler {
             // cheaper path (`set_cheapest`, RP-926) -- a bound on the key
             // that keeps most rows (RP-978) -- or an Index Only Scan of
             // one index, where that index holds every column the side
-            // reads (`check_index_only`, RP-1356).
+            // reads (`check_index_only`, RP-1356), or with `bitmap_or` a
+            // BitmapOr (RP-1413).
             match found {
                 Some(f) => f,
                 None => match self.user_scan_path_reading(table, filter, read, &[])? {
@@ -6334,6 +6363,7 @@ impl PgHandler {
                     {
                         (scan, Some(ix))
                     }
+                    (scan, Some(ix)) if bitmap_or && ix.bitmap.is_some() => (scan, Some(ix)),
                     _ => return None,
                 },
             }
