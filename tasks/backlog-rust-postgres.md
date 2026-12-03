@@ -2540,16 +2540,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a distinct of a bare column is a hashaggregate]
       Backlog-ID: RP-1542
 
-- [ ] **EXPLAIN does not price a GROUP BY over a table with an index.**
-      `explain select b, count(*) from k1000 group by b` (analysed, 1000
-      rows, `a` the primary key) is a HashAggregate and Seq Scan at
-      `cost=0.00..0.00`; a private PostgreSQL 15.20 cluster prices it
-      `cost=21.00..21.40 rows=40 width=12`. The same over `s30`, which has
-      no index, is priced. RP-1503, over an indexed text column, may have
-      the same cause. Found while working RP-1486.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a group by over an indexed table is priced]
-      Backlog-ID: RP-1543
-
 - [ ] **A descending LIMIT over a range does not read the index
       backward.** `explain select a from k1000 where a < 20 order by a desc
       limit 3` (analysed, `a` the primary key) is an unpriced Limit, Sort
@@ -4252,14 +4242,42 @@ EXPLAIN with costs, over analysed tables. The gap tests are in
       differs.
       Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_prices_a_join_filter_on_an_indexed_string_key
       Backlog-ID: RP-1502
-- [ ] **OPEN -- EXPLAIN does not price a GROUP BY of an indexed text
-      column.** Over `p1(t text, b int)` with an index on `t`, 2,000
-      analysed rows `'x'||(i%100)`, `select t, count(*) ... group by t`
-      is a HashAggregate at `cost=39.00..40.00 rows=100 width=11` on
-      15.20; here the plan is the same, unpriced. Not diagnosed. Only the
-      costs differ.
-      Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_prices_a_group_by_of_indexed_text
-      Backlog-ID: RP-1503
+
+## Found while working RP-1503 (2026-12-03)
+
+Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8, full
+EXPLAIN with costs, over analysed tables `g(a int, b int)` of 2,000
+rows (unless the item says otherwise). The gap tests are in
+`tests/backlog/test_rp_found_rp1503.py`.
+
+- [ ] **OPEN -- EXPLAIN keeps a GROUP BY key the primary key makes
+      redundant.** Over `g(a int primary key, b int)`, 1,000 rows,
+      `select b, a, count(*) from g group by b, a` is a HashAggregate
+      with `Group Key: a` at `cost=20.00..30.00 rows=1000 width=16` on
+      15.20 (`remove_useless_groupby_columns`); here the key prints
+      `b, a` and the plan is unpriced. `explain::plan_tree` builds the
+      Group Key with no catalog to read the primary key from; the row
+      order already drops the key (`hash_agg_order_over`).
+      Verify: tests/backlog/test_rp_found_rp1503.py::test_a_key_beside_the_primary_key_is_dropped
+      Backlog-ID: RP-1826
+- [ ] **OPEN -- EXPLAIN draws a GROUP BY over an ordered index range as a
+      HashAggregate.** Indexed on `b`, rows `i/2`, `select b, count(*)
+      from g where b < 100 group by b` is a GroupAggregate
+      (`cost=0.28..15.09 rows=202`) over an Index Only Scan of `g_b` on
+      15.20; here it is an unpriced HashAggregate over an Index Scan. The
+      cost model already declines to price the hash here: the
+      GroupAggregate over the index path wins (`grouping_choice`).
+      Verify: tests/backlog/test_rp_found_rp1503.py::test_a_group_by_over_an_ordered_range_is_a_groupaggregate
+      Backlog-ID: RP-1827
+- [ ] **OPEN -- EXPLAIN does not price a GROUP BY whose first key leads
+      an index alone.** Indexed on `b` only, `select b, a, count(*) from g
+      group by b, a` (rows `i%30, i%50`) is a HashAggregate at
+      `cost=44.00..46.00 rows=200 width=16` on 15.20; here the plan is
+      the same, unpriced. PostgreSQL weighs an Incremental Sort over the
+      index scan (`add_paths_to_grouping_rel`), which `user_paths` does
+      not model, so the pricing declines.
+      Verify: tests/backlog/test_rp_found_rp1503.py::test_a_group_by_led_by_an_index_alone_is_priced
+      Backlog-ID: RP-1828
 
 ## Found while working RP-1499 (2026-12-02)
 
@@ -4587,22 +4605,6 @@ rolls back.
       pg_class.relname` is the same (not in the gap test).
       Verify: tests/backlog/test_rp_found_rp1362.py::test_comment_on_a_catalog
       Backlog-ID: RP-1659
-
-## Found while working RP-1219 (2026-11-29)
-
-Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
-`tests/backlog/test_rp_found_rp1219.py`.
-
-- [ ] **A notice the planner raises is sent after the executor's.** With
-      `public` off the path, `drop table if exists pt, s.nosuch` (and
-      `drop type if exists c, s.nosuch`) sends `table "pt" does not
-      exist, skipping` after `table "nosuch" ...`; PostgreSQL 15.20 sends
-      them in the statement's order, every lookup being made before
-      anything is dropped (`RemoveObjects`). `flush_notices`
-      (`secantus-pg`) appends `fts::take_notices()` to the executor's
-      queue, so an analysis-time notice (RP-011's, RP-1219's) comes last.
-      Verify: tests/backlog/test_rp_found_rp1219.py::test_drop_if_exists_notices_in_order
-      Backlog-ID: RP-1371
 
 ## Found while working RP-1370 (2026-12-01)
 

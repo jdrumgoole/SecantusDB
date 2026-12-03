@@ -81,7 +81,7 @@ impl RelKind {
 
 /// `DropErrorMsgWrongType`: `name` is a `wrong`, the DROP wanted a `right`.
 pub(crate) fn drop_wrong_type(name: &str, wrong: RelKind, right: RelKind) -> PgWireError {
-    let bare = secantus_pgplan::schemas::split_key(name).1;
+    let bare = secantus_pgplan::schemas::relname_of(name);
     let mut info = ErrorInfo::new(
         "ERROR".into(),
         "42809".into(), // wrong_object_type
@@ -105,7 +105,7 @@ fn drop_nonexistent(name: &str, right: RelKind) -> PgWireError {
         format!(
             "{} \"{}\" does not exist",
             right.noun(),
-            secantus_pgplan::schemas::split_key(name).1
+            secantus_pgplan::schemas::relname_of(name)
         ),
     )))
 }
@@ -156,6 +156,22 @@ impl PgHandler {
     ) -> PgWireResult<Vec<String>> {
         let mut present = Vec::with_capacity(names.len());
         for name in names {
+            // A written schema that does not exist: `RangeVarGetRelidExtended`
+            // finds no namespace, so 3F000, or under IF EXISTS its DEBUG1
+            // report and `DropErrorMsgNonExistent`'s notice (RP-1830).
+            if let Some((schema, rel)) = secantus_pgplan::schemas::missing_schema_of(name) {
+                let missing = format!("schema \"{schema}\" does not exist");
+                if !if_exists {
+                    return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+                        "ERROR".into(),
+                        "3F000".into(), // invalid_schema_name
+                        missing,
+                    ))));
+                }
+                self.debug_relation_missing(&format!("{schema}.{rel}"), None);
+                self.notice("00000", format!("{missing}, skipping"), None);
+                continue;
+            }
             // Index names are kept per table: one the DROP INDEX finds is
             // its index, whatever else shares the name.
             if right == RelKind::Index && self.find_index_by_name(name)?.is_some() {
@@ -166,7 +182,10 @@ impl PgHandler {
             // The lookup is `RangeVarGetRelidExtended`'s with `missing_ok`,
             // which reports the name it did not find.
             if kind.is_none() {
-                self.debug_relation_missing(name, None);
+                // A `public` relation the path does not reach is keyed as
+                // `public.t`, and was written bare.
+                let written = name.strip_prefix("public.").unwrap_or(name);
+                self.debug_relation_missing(written, None);
             }
             match kind {
                 None if if_exists => self.notice(
@@ -174,7 +193,7 @@ impl PgHandler {
                     format!(
                         "{} \"{}\" does not exist, skipping",
                         right.noun(),
-                        secantus_pgplan::schemas::split_key(name).1
+                        secantus_pgplan::schemas::relname_of(name)
                     ),
                     None,
                 ),

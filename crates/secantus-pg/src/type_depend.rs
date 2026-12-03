@@ -434,6 +434,15 @@ impl PgHandler {
             if let Some(key) = self.temp_type_key(&t.key) {
                 t.key = key;
                 t.builtin = None;
+            } else if t.unreachable {
+                // `public`'s, with `public` off the path: not found, and
+                // reported here, in its turn among the names (RP-1371).
+                let missing = format!("type \"{}\" does not exist", t.written);
+                if !if_exists {
+                    return Err(Self::user_error("42704", missing));
+                }
+                self.notice("00000", format!("{missing}, skipping"), None);
+                continue;
             }
             let is_domain = t.builtin.is_none() && domains.iter().any(|d| d.name == t.key);
             if !is_domain && t.builtin.is_none() && !self.non_domain_type_exists(&t.key)? {

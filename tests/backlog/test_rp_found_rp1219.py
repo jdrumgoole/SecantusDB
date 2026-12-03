@@ -4,7 +4,7 @@ name in a DDL statement reached `public` when the path did not): RP-1368
 not reach), RP-1369 (a composite `public` holds was still reached as a
 relation with `public` off the path), RP-1370 (`COMMENT ON COLUMN` of a
 composite type's attribute was 42P01) and RP-1371 (a notice the planner
-raises is sent after the executor's).
+raised was sent after the executor's).
 
 An answer is the rows for a query, the command tag for a statement that
 returns none, or `(sqlstate, message, position)` for an error. The
@@ -27,6 +27,7 @@ _DROP = [
     "drop table if exists public.pt1219",
     "drop type if exists public.c1219 cascade",
     "drop type if exists public.e1219 cascade",
+    "drop domain if exists public.d1219",
 ]
 
 
@@ -132,10 +133,11 @@ def test_comment_on_composite_column(dsn: str) -> None:
     assert got == ["CREATE TYPE", "COMMENT", [("the a",)]]
 
 
-@pytest.mark.backlog("RP-1371")
+@pytest.mark.backlog_fixed("RP-1371")
 def test_drop_if_exists_notices_in_order(dsn: str) -> None:
-    """A DROP ... IF EXISTS of several names sends each skipped name's
-    notice in the statement's order."""
+    """A DROP ... IF EXISTS of several names sent each skipped name's
+    notice in the statement's order (a name the path did not reach, which
+    the planner skipped, came last)."""
     notices: list[str] = []
     got = answers(
         dsn,
@@ -154,4 +156,132 @@ def test_drop_if_exists_notices_in_order(dsn: str) -> None:
         'table "nosuch" does not exist, skipping',
         'type "c1219" does not exist, skipping',
         'type "s1219.nosuch" does not exist, skipping',
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1371")
+def test_drop_lookups_in_statement_order(dsn: str) -> None:
+    """Each DROP kind looks its names up in the statement's order: a
+    `public` name the path does not reach after a missing one, and the
+    first missing name is the error without IF EXISTS (the unreachable
+    name's notice came last, and its error first)."""
+    notices: list[str] = []
+    got = answers(
+        dsn,
+        [
+            "create table public.pt1219 (a int)",
+            "create type public.c1219 as (a int)",
+            "create domain public.d1219 as int",
+            "set search_path = s1219",
+            "drop table if exists s1219.nosuch, pt1219",
+            "drop view if exists nosuch, pt1219",
+            "drop sequence if exists pt1219, nosuch",
+            "drop materialized view if exists nosuch, pt1219",
+            "drop type if exists s1219.nosuch, c1219",
+            "drop domain if exists d1219, s1219.nosuch",
+            "drop table s1219.nosuch, pt1219",
+            "drop table pt1219, s1219.nosuch",
+            "drop type s1219.nosuch, c1219",
+            "drop type c1219, s1219.nosuch",
+            "reset search_path",
+            "select count(*) from pg_class where relname = 'pt1219'",
+            "select count(*) from pg_type where typname in ('c1219', 'd1219')",
+        ],
+        notices,
+    )
+    assert got == [
+        "CREATE TABLE",
+        "CREATE TYPE",
+        "CREATE DOMAIN",
+        "SET",
+        "DROP TABLE",
+        "DROP VIEW",
+        "DROP SEQUENCE",
+        "DROP MATERIALIZED VIEW",
+        "DROP TYPE",
+        "DROP DOMAIN",
+        ("42P01", 'table "nosuch" does not exist', None),
+        ("42P01", 'table "pt1219" does not exist', None),
+        ("42704", 'type "s1219.nosuch" does not exist', None),
+        ("42704", 'type "c1219" does not exist', None),
+        "RESET",
+        [(1,)],
+        [(2,)],
+    ]
+    assert notices == [
+        'table "nosuch" does not exist, skipping',
+        'table "pt1219" does not exist, skipping',
+        'view "nosuch" does not exist, skipping',
+        'view "pt1219" does not exist, skipping',
+        'sequence "pt1219" does not exist, skipping',
+        'sequence "nosuch" does not exist, skipping',
+        'materialized view "nosuch" does not exist, skipping',
+        'materialized view "pt1219" does not exist, skipping',
+        'type "s1219.nosuch" does not exist, skipping',
+        'type "c1219" does not exist, skipping',
+        'type "d1219" does not exist, skipping',
+        'type "s1219.nosuch" does not exist, skipping',
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1830")
+def test_drop_missing_schema_in_order(dsn: str) -> None:
+    """A relation's or index's written schema that does not exist is
+    reported in its turn among the DROP's names: its notice, its DEBUG1
+    report, or its 3F000 (the planner skipped it, so its notice came last
+    and its error first)."""
+    notices: list[str] = []
+    got = answers(
+        dsn,
+        [
+            "set search_path = s1219",
+            "drop table if exists nosuch, nosuchschema.x",
+            "drop table if exists nosuchschema.x, nosuch",
+            "drop view if exists nosuchschema.v, nosuch",
+            "drop sequence if exists nosuchschema.q, nosuch",
+            "drop materialized view if exists nosuchschema.m, nosuch",
+            "drop index if exists nosuchschema.i, nosuch",
+            "drop table nosuch, nosuchschema.x",
+            "drop table nosuchschema.x, nosuch",
+            "drop index nosuchschema.i, nosuch",
+            "set client_min_messages = debug1",
+            "drop table if exists nosuchschema.x, s1219.nosuch",
+            "reset client_min_messages",
+        ],
+        notices,
+    )
+    missing = ("3F000", 'schema "nosuchschema" does not exist', None)
+    assert got == [
+        "SET",
+        "DROP TABLE",
+        "DROP TABLE",
+        "DROP VIEW",
+        "DROP SEQUENCE",
+        "DROP MATERIALIZED VIEW",
+        "DROP INDEX",
+        ("42P01", 'table "nosuch" does not exist', None),
+        missing,
+        missing,
+        "SET",
+        "DROP TABLE",
+        "RESET",
+    ]
+    skipped = 'schema "nosuchschema" does not exist, skipping'
+    assert notices == [
+        'table "nosuch" does not exist, skipping',
+        skipped,
+        skipped,
+        'table "nosuch" does not exist, skipping',
+        skipped,
+        'view "nosuch" does not exist, skipping',
+        skipped,
+        'sequence "nosuch" does not exist, skipping',
+        skipped,
+        'materialized view "nosuch" does not exist, skipping',
+        skipped,
+        'index "nosuch" does not exist, skipping',
+        'relation "nosuchschema.x" does not exist',
+        skipped,
+        'relation "s1219.nosuch" does not exist',
+        'table "nosuch" does not exist, skipping',
     ]
