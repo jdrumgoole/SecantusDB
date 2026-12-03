@@ -42,6 +42,14 @@ _ANALYSED = [
     "analyze k",
 ]
 
+# Those, and a table whose key is of a domain over `int` (RP-1920).
+_DOMAIN_ANALYSED = _ANALYSED + [
+    "create domain dint as int",
+    "create table dd (a dint, b text)",
+    "insert into dd select g, 'v' || (g % 10) from generate_series(1, 1000) g",
+    "analyze dd",
+]
+
 # Those, and two smaller tables, one of them repeating its keys, for a
 # comma join's search (RP-1322).
 _COMMA = _ANALYSED + [
@@ -17227,7 +17235,8 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
     # RP-1241): a cast to the operand's own type is no node, a binary
-    # coercible one a RelabelType that costs nothing.
+    # coercible one a RelabelType that costs nothing. Each was an unpriced
+    # Nested Loop; EXPLAIN now plans the operand without the cast (RP-1387).
     "a join on a cast of a column to its own type is a hash join": (
         "RP-1387",
         _ANALYSED,
@@ -17265,6 +17274,93 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
             "        Sort Key: e2.b",
             "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1387): a cast of a
+    # cast to one type, an outer join, two clauses, a relabel on both sides
+    # and a WHERE all lose a cast that adds no work.
+    "a join on a cast of a cast to the column's own type is a hash join": (
+        "RP-1387",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a::int::int = e2.a::integer",
+        [
+            "Hash Join  (cost=27.50..56.25 rows=1000 width=14)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a left join on a cast of a column to its own type is a hash left join": (
+        "RP-1387",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a::int = e2.a",
+        [
+            "Hash Left Join  (cost=27.50..56.25 rows=1000 width=14)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join on two columns each cast to its own type is a priced hash join": (
+        "RP-1387",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a::int = e2.a and e.b::text = e2.b",
+        [
+            "Hash Join  (cost=30.00..53.50 rows=100 width=14)",
+            "  Hash Cond: ((e.a = e2.a) AND (e.b = e2.b))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join on two expressions each relabelled is a merge join": (
+        "RP-1387",
+        _ANALYSED,
+        "explain select * from e join e e2 on (e.b || 'x')::varchar = (e2.b || 'y')::varchar",
+        [
+            "Merge Join  (cost=129.66..239.66 rows=5000 width=14)",
+            "  Merge Cond: (((e.b || 'x'::text)) = ((e2.b || 'y'::text)))",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: ((e.b || 'x'::text))",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: ((e2.b || 'y'::text))",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a scan filtered by a cast of an expression to its own type": (
+        "RP-1387",
+        _ANALYSED,
+        "explain select * from e where (a + 1)::int = 5",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=5 width=7)",
+            "  Filter: ((a + 1) = 5)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1387): a domain column cast to its base type is a RelabelType that
+    # EXPLAIN prints and `examine_variable` looks through.
+    "a join on a domain column cast to its base type is a hash join": (
+        "RP-1920",
+        _DOMAIN_ANALYSED,
+        "explain select * from dd join e on dd.a::int = e.a",
+        [
+            "Hash Join  (cost=27.50..56.25 rows=1000 width=14)",
+            "  Hash Cond: ((dd.a)::integer = e.a)",
+            "  ->  Seq Scan on dd  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a scan filtered by a domain column cast to its base type prints the cast": (
+        "RP-1920",
+        _DOMAIN_ANALYSED,
+        "explain select * from dd where a::int = 5",
+        [
+            "Seq Scan on dd  (cost=0.00..17.50 rows=1 width=7)",
+            "  Filter: ((a)::integer = 5)",
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
@@ -24718,6 +24814,7 @@ def _marked(name: str, item: str) -> Any:
         )
     fixed = item in (
         "RP-1367",
+        "RP-1387",
         "RP-1358",
         "RP-1854",
         "RP-1237",

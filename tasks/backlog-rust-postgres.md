@@ -5566,22 +5566,25 @@ a bare expression. The gap tests are in
 ## Found while working RP-1071 (2026-11-26)
 
 
+## Found while working RP-1387 (2026-12-03)
+
+- [ ] **A domain column cast to its base type is planned as no cast.**
+      `explain select * from dd join e on dd.a::int = e.a`, `dd.a` of a
+      domain over `int`, is in PostgreSQL 15.20 (a private cluster, the gap
+      tests' analysed `e` and `dd`) `Hash Join (cost=27.50..56.25 rows=1000
+      width=14)`, `Hash Cond: ((dd.a)::integer = e.a)`: the cast is a
+      RelabelType, which EXPLAIN prints and `examine_variable` looks
+      through to the column's statistics. Here an unpriced Nested Loop
+      (`explicit_cast_cost` prices no same-oid cast, and the column's
+      `pg_type` is the base type). A WHERE prints `Filter: (a = 5)` for
+      PostgreSQL's `Filter: ((a)::integer = 5)`, unpriced; a cast to the
+      domain itself (`a::dint`) prints the same. RP-1387's EXPLAIN pass
+      treats a domain column as of its domain, so it leaves these casts in.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on a domain column cast to its base type is a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a domain column cast to its base type prints the cast]
+      Backlog-ID: RP-1920
+
 ## Found while working RP-1241 (2026-11-30)
 
-- [ ] **A join on a cast that adds no work is unpriced.** A cast to the
-      operand's own type builds no node (`e join e e2 on e.a::int =
-      e2.a`), and a binary-coercible one is a RelabelType that costs
-      nothing (`(e.b || 'x')::varchar = e2.b`). PostgreSQL 15.20 (a private
-      cluster, the gap tests' analysed `e`) plans the first as `Hash Join
-      (cost=27.50..56.25 rows=1000 width=14)`, `Hash Cond: (e.a = e2.a)`.
-      Here each is an unpriced Nested Loop whose Join Filter is printed
-      without the cast, as PostgreSQL prints it: `explicit_cast_cost`
-      answers `None` for both. Charging nothing is not the whole fix: an
-      operand cast to its own type is the same equivalence class member as
-      the operand, and `join_classes` compares the expressions with the
-      cast still in them.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on a cast of a column to its own type is a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a join on a cast of an expression to its own type is a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a join on a binary coercible cast of an expression is a merge join]
-      Backlog-ID: RP-1387
 - [ ] **A join on a cast key beside a column pair is unpriced.**
       `explain select * from e join e e2 on e.a::bigint = e2.a and e.b =
       e2.b` is in PostgreSQL 15.20 (a private cluster, the gap tests'
