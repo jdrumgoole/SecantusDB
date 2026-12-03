@@ -935,6 +935,15 @@ impl crate::PgHandler {
         } else {
             self.index_relations()
         };
+        let diag_rel: Vec<String> = relations
+            .iter()
+            .map(|ix| {
+                format!(
+                    "{}:{}:ready={}:keys={:?}",
+                    ix.table.name, ix.name, ix.ready, ix.keys
+                )
+            })
+            .collect();
         for ix in relations {
             // Not one a failed CONCURRENTLY build left (RP-1454).
             if ix.primary
@@ -1167,6 +1176,42 @@ impl crate::PgHandler {
                 })
             };
             by_table.entry(def.name.clone()).or_default().push(shape);
+        }
+        if let Ok(path) = std::env::var("SECANTUS_AM_DIAG") {
+            if !by_table.contains_key(table) {
+                let stored = self
+                    .storage
+                    .list_indexes(self.db(), table)
+                    .unwrap_or_default();
+                let gin = stored.iter().any(|d| format!("{d}").contains("gin"));
+                if gin {
+                    use std::io::Write as _;
+                    let bt = std::backtrace::Backtrace::force_capture().to_string();
+                    let frames: Vec<&str> = bt
+                        .lines()
+                        .filter(|l| l.contains("secantus_pg::") && !l.contains("am_shapes"))
+                        .take(8)
+                        .collect();
+                    let line = format!(
+                        "AMDIAG table={table} version={version} now={} mid_ddl={mid_ddl} in_cat_stmt={} in_txn={} gen={:?} thread={:?} rels={:?} stored={:?} stack={:?}\n",
+                        crate::catalog_cache().version.load(std::sync::atomic::Ordering::SeqCst),
+                        self.in_catalog_statement(),
+                        self.storage.in_user_txn(),
+                        secantus_storage::planner_generation(),
+                        std::thread::current().name(),
+                        diag_rel,
+                        stored.iter().map(|d| format!("{d}")).collect::<Vec<_>>(),
+                        frames,
+                    );
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&path)
+                    {
+                        let _ = f.write_all(line.as_bytes());
+                    }
+                }
+            }
         }
         let m = std::sync::Arc::new(by_table);
         if !mid_ddl {
