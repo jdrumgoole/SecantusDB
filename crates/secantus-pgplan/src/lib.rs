@@ -50853,6 +50853,18 @@ fn const_value_inner(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result
                 if is_json_input_error(e) {
                     set_error_location(at);
                 }
+                // `jsonpath_in` quotes none of its input either, and every
+                // error a literal read as a jsonpath (or an array of them)
+                // raises is that input function's, at the literal
+                // (`'$ ?? x'::jsonpath` is 42601 at 8 on 15.20, RP-1236).
+                if tc
+                    .type_name
+                    .as_ref()
+                    .map(type_name_of)
+                    .is_some_and(|t| t.trim_end_matches("[]") == "jsonpath")
+                {
+                    set_error_location(at);
+                }
             }
             if matches!(e.sqlstate(), "23514" | "23502") {
                 if let Some(at) = failing_array_element(tc, params) {

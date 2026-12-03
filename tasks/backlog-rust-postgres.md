@@ -5298,22 +5298,48 @@ from 15.19): every statement is VALUES-only. The gap tests are in
       Verify: tests/backlog/test_rp_found_rp423.py::test_a_regex_too_complex_to_compile
       Backlog-ID: RP-1305
 
-## Found while working RP-1123 (2026-11-28)
+## Found while working RP-1236 (2026-12-02)
 
-- [ ] **A jsonpath literal's input error has no position, and an
-      unrecognized `like_regex` flag's reason is in the message.**
-      `select '$ ?? x'::jsonpath` is 42601 "syntax error at or near "?" of
-      jsonpath input" with no position, where PostgreSQL 15.20 points at
-      the literal (position 8); so is a `like_regex` regex `regcomp`
-      refuses (2201B, position 8 on 15.20). `select '$ ? (@ like_regex "a"
-      flag "z")'::jsonpath` is 42601 with the message "invalid input syntax
-      for type jsonpath\nunrecognized flag character ..." where 15.20's
-      message is "invalid input syntax for type jsonpath" and its DETAIL
-      'Unrecognized flag character "z" in LIKE_REGEX predicate.'. The
-      position is the one a type's input function reports for its literal
-      (`parser_errposition` over the constant's location).
-      Verify: tests/backlog/test_rp_jsonpath_input_errors.py::test_jsonpath_input_error
-      Backlog-ID: RP-1236
+Measured on PostgreSQL 15.20 (port 5415); every statement is VALUES-only or
+a bare expression. The gap tests are in
+`tests/backlog/test_rp_jsonpath_input_errors.py`.
+
+- [ ] **A jsonpath scanner error's text is not `jsonpath_yyerror`'s.**
+      `select '1a'::jsonpath` is 42601 "syntax error, trailing junk after
+      numeric literal at or near "1a" of jsonpath input" where 15.20 has no
+      `syntax error, ` prefix; the scanner's other errors (`'$."\u12"'`
+      invalid unicode sequence, `'$.a."b'` unexpected end of quoted string)
+      add the prefix and quote the WHOLE input where 15.20 quotes the token
+      the scanner was on (`"\u12"`) or says `at end of jsonpath input`.
+      The grammar's errors quote the token text this lexer kept, where
+      15.20 quotes flex's `yytext` for the rule that returned it: a keyword
+      or name ended by a blank is reported at the blank (`'strict lax $'`
+      is at `" "`), and one ended by a special character or the end of the
+      input (`'x'`) at `end of jsonpath input`. A numeric literal
+      `numeric_in` cannot hold (`'$.a[1.5e999999]'`) is 22003 "value
+      overflows numeric format" on 15.20, not a 42601. The fix is a port of
+      `jsonpath_scan.l`'s rules and `jsonpath_yyerror`, each token keeping
+      the `yytext` its rule leaves.
+      Verify: tests/backlog/test_rp_jsonpath_input_errors.py::test_jsonpath_scanner_error_text
+      Backlog-ID: RP-1808
+- [ ] **`jsonpath = unknown` is accepted.** `select '$.a'::jsonpath =
+      '$.b'` is false here; PostgreSQL 15.20 has no `=` (or any comparison)
+      for jsonpath and refuses it, 42883 "operator does not exist: jsonpath
+      = unknown" at the operator (24).
+      Verify: tests/backlog/test_rp_jsonpath_input_errors.py::test_jsonpath_has_no_equality_operator
+      Backlog-ID: RP-1809
+- [ ] **An untyped literal no row reaches is never read by its type's
+      input function.** `select 'x'::int from (values (1)) s(k) where
+      false` is zero rows here; on 15.20 it is 22P02 at the literal (8), as
+      are `k + 'x'`, `'$ ?? x'::jsonpath` and `'{}'::jsonb @? '$ ?? x'`
+      under the same WHERE. `coerce_type` reads an untyped literal with the
+      target's input function during parse analysis, before any plan, so
+      the error does not depend on a row. This is not the planning-time
+      constant-folding scope decision above: that is
+      `eval_const_expressions`, which PostgreSQL's manual calls a quirk;
+      this is the literal's type being decided, which always happens.
+      Verify: tests/backlog/test_rp_jsonpath_input_errors.py::test_untyped_literal_is_read_while_parsing
+      Backlog-ID: RP-1810
 
 ## Found while working RP-966 (2026-11-17)
 
