@@ -52,10 +52,26 @@ def test_a_computed_id_follows_the_included_fields(
     assert fields(rust_mongo) == fields(mongod)
 
 
-@pytest.mark.backlog("RM-1071")
-def test_to_string_is_listed_as_a_convert(rust_mongo: Any, mongod: Any) -> None:
-    """mongod 8.2.11 lists the `$convert` it parses `$toString` into."""
-    spec = {"k": {"$toString": "$a"}}
+@pytest.mark.backlog_fixed("RM-1071")
+@pytest.mark.parametrize(
+    "op",
+    [
+        "$toString",
+        "$toInt",
+        "$toLong",
+        "$toDouble",
+        "$toDecimal",
+        "$toBool",
+        "$toDate",
+        "$toObjectId",
+        "$toUUID",
+    ],
+)
+@pytest.mark.parametrize("arg", ["$a", ["$a"]])
+def test_to_string_is_listed_as_a_convert(rust_mongo: Any, mongod: Any, op: str, arg: Any) -> None:
+    """mongod 8.2.11 listed the `$convert` it parses a `$toX` into; this
+    server had listed the shorthand as written."""
+    spec = {"k": {op: arg}}
     assert _explain(rust_mongo, spec) == _explain(mongod, spec)
 
 

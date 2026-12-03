@@ -267,6 +267,35 @@ fn stage_reads(stage: &Document, deps: &mut Deps) -> Step {
                 _ => Step::Unknown,
             }
         }
+        // A join with a `pipeline` reads its `let` variables (and its
+        // `localField`, when it has one) and writes `as`; the sub-pipeline
+        // sees the local document only through `let` (measured 8.2.11,
+        // RM-1006: `[{$lookup: {from, as, pipeline}}, {$group: {_id: "$a"}}]`
+        // projects `{a: 1, _id: 0}`).
+        ("$lookup", Bson::Document(spec)) => {
+            let Ok(joined) = spec.get_str("as") else {
+                return Step::Unknown;
+            };
+            if let Some(local) = spec.get("localField") {
+                let Bson::String(local) = local else {
+                    return Step::Unknown;
+                };
+                deps.read(vec![local.clone()]);
+            }
+            match spec.get("let") {
+                None => {}
+                Some(Bson::Document(vars)) => {
+                    for v in vars.values() {
+                        if deps.expr(v).is_none() {
+                            return Step::Whole;
+                        }
+                    }
+                }
+                Some(_) => return Step::Unknown,
+            }
+            deps.written.push(joined.to_string());
+            Step::On
+        }
         // An exclusion hides no later read: `[{$unset: "d"}, {$group: {_id:
         // "$d"}}]` reads `d` (measured 8.2.11, RM-827).
         ("$unset", _) => Step::On,
@@ -520,6 +549,21 @@ mod tests {
             assert_eq!(after(stage.clone()), Some(false), "{stage}");
         }
         assert_eq!(after(doc! { "$sample": { "size": 1 } }), None);
+    }
+
+    /// A `$lookup` with a `pipeline` reads only its `let` and `localField`
+    /// (measured 8.2.11, RM-1006).
+    #[test]
+    fn a_pipeline_lookup_reads_its_let() {
+        let group = doc! { "$group": { "_id": "$a" } };
+        let join = doc! { "$lookup": { "from": "f", "as": "j", "pipeline": [] } };
+        assert_eq!(
+            p(vec![join, group.clone()]),
+            Some(doc! { "a": 1, "_id": 0 })
+        );
+        let join = doc! { "$lookup": {
+        "from": "f", "as": "j", "let": { "v": "$$ROOT" }, "pipeline": [] } };
+        assert_eq!(p(vec![join, group]), None);
     }
 
     /// A `$lookup` reads its local field and writes its `as`, and an

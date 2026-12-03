@@ -922,10 +922,10 @@ These are explicit non-goals. Don't add them without a reason.
       `$and: [a, b, a, a, b]` before the copy ahead of the `$redact` (as if
       it copied the first `$match` behind the `$redact`, then the joined
       one; not checked in its source). This server's `copy_matches_ahead_of_redacts` (`explain/hoist.rs`)
-      copies once, `[a, b, a]`. And a `$facet`'s own pipelines list each
-      `$match` apart, where mongod joins them there too. Measured
-      2026-11-30 working RM-360.
-      Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_matches_behind_a_redact_are_copied_as_mongod_copies_them, tests/backlog/test_rm_found_2026_11_30_rm360.py::test_a_facets_matches_side_by_side_are_one
+      copies once, `[a, b, a]`. (A `$facet`'s own pipelines joining their
+      `$match`es was fixed with RM-1005.) Measured 2026-11-30 working
+      RM-360.
+      Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_matches_behind_a_redact_are_copied_as_mongod_copies_them
       Backlog-ID: RM-933
 - [ ] **Operations this server runs another way than mongod's plan say
       less.** Since RM-023 a read or a write's read that a stream runs as
@@ -1404,21 +1404,6 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       joined object. Found 2026-11-26 working RM-683.
       Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_lookup_among_other_pushed_stages_is_explained_as_sbe
       Backlog-ID: RM-827
-- [ ] **A `$facet`'s own pipelines are not reordered in `explain`.**
-      mongod 8.2.11 moves a `$match` or a `$skip` ahead of a `$project` in
-      a `$facet`'s pipeline too (and then merges the exclusions on each
-      side of it); this server's `optimized_sub_pipeline`
-      (`explain/hoist.rs`) leaves them where they were written. Found
-      2026-12-01 working RM-941.
-      Verify: tests/backlog/test_rm_exclusion_listing.py::test_a_facets_stages_are_reordered
-      Backlog-ID: RM-1005
-- [ ] **The fields read through a `$lookup` with a `pipeline` are not
-      worked out.** For `[{$lookup: {from, as, pipeline}}, {$group: {_id:
-      "$a"}}]` mongod 8.2.11's query projects `{a: 1, _id: 0}`; this
-      server's reads the whole document, as `explain/deps.rs` models only
-      a `$lookup` on join fields. Found 2026-12-01 working RM-941.
-      Verify: tests/backlog/test_rm_exclusion_listing.py::test_a_group_behind_a_pipeline_lookup_projects_its_fields
-      Backlog-ID: RM-1006
 - [ ] **A `$set` behind a `$unionWith` is not moved into both its sides.**
       mongod 8.2.11 lists `[{$unionWith: {coll, pipeline}}, {$set: {q:
       1}}]` with the `$set` ahead of the `$unionWith` and again at the end
@@ -2036,14 +2021,6 @@ Still different, all 77:
       RM-909.
       Verify: tests/backlog/test_rm_found_2026_12_01_rm909.py::test_exists_over_a_multikey_sparse_index_is_exact, tests/backlog/test_rm_found_2026_12_01_rm909.py::test_a_sparse_dotted_multikey_index_holds_mongods_keys
       Backlog-ID: RM-993
-- [ ] **A count over a descending, then a range-bounded field examines one key
-      more than mongod's.** For a count of `{a: {$gte: 3}, b: {$lt: 5}}` over
-      `{a: -1, b: 1}`,
-      mongod 8.2.11 examines 107 keys and this server 108, over the same
-      IXSCAN bounds; over `a_1_b_1` both examine 107. Not traced. Found
-      2026-12-01 working RM-909.
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm909.py::test_a_descending_scan_examines_mongods_keys
-      Backlog-ID: RM-996
 - [ ] **An object-form `$elemMatch` in an `$or` branch gets fewer plans than
       mongod's.** For `{$or: [{d: {$elemMatch: {e: {$lt: 3}}}}, {b: 5}], z:
       null}` over `a_1`, `b_1`, `d.e_1`, `a_1_d.e_1` and `b_1_d.e_1`, mongod
@@ -3572,15 +3549,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       Verify: tests/backlog/test_rm_found_rm915.py::test_a_collated_descending_sort_reads_as_mongod
       Backlog-ID: RM-1039
 
-- [ ] **A `$natural` hint on a clustered collection adds a SORT for a sort on
-      `_id` that the scan returns.** mongod 8.2.11 explains `{_id: {$gt:
-      1}}` sorted `{_id: 1}` with `hint: {$natural: 1}` as the
-      `CLUSTERED_IXSCAN` alone, with or without a collation; this server puts
-      a `SORT` over it (`clustered_scan` reports no sort where a direction
-      is given).
-      Verify: tests/backlog/test_rm_found_rm915.py::test_a_natural_hint_on_a_bounded_scan_keeps_its_sort
-      Backlog-ID: RM-1040
-
 - [ ] **`explain` miscounts a collated comparison to a document holding a
       string.** Under `{locale: "en", strength: 2}`, `{v: {$gte: {a:
       "x"}}}` over `{a: "X"}`, `{a: "x"}` and `{b: 1}` returns 2
@@ -3685,15 +3653,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       2026-12-01).
       Verify: tests/backlog/test_rm_found_rm917.py::test_a_near_update_reports_its_works
       Backlog-ID: RM-984
-
-- [ ] **`explain` lists `$toString` as written.** mongod 8.2.11 prints
-      `{$toString: "$a"}` in a `$project` as the `$convert` it parses it
-      into (`{$convert: {input: "$a", to: {$const: "string"}, format:
-      {$const: "auto"}}}`); this server prints `{$toString: ["$a"]}`. The
-      other `$to...` operators were not measured. Measured 2026-12-01
-      working RM-920.
-      Verify: tests/backlog/test_rm_found_rm920.py::test_to_string_is_listed_as_a_convert
-      Backlog-ID: RM-1071
 
 ## Found working RM-1048, oplog scans (2026-12-01)
 

@@ -188,11 +188,25 @@ def test_a_count_over_empty_bounds_examines_no_key(rust_mongo: Any, mongod: Any)
     assert _count(rust_mongo, q) == _count(mongod, q)
 
 
-@pytest.mark.backlog("RM-996")
-def test_a_descending_scan_examines_mongods_keys(rust_mongo: Any, mongod: Any) -> None:
-    """mongod 8.2.11 examines 107 keys for this count over `{a: -1, b: 1}`,
-    and this server 108."""
+@pytest.mark.backlog_fixed("RM-996")
+@pytest.mark.parametrize(
+    ("keys", "q"),
+    [
+        ([("a", -1), ("b", 1)], {"a": {"$gte": 3}, "b": {"$lt": 5}}),
+        ([("a", 1), ("b", 1)], {"a": {"$lte": 5}, "b": {"$lt": 5}}),
+        ([("a", 1), ("b", 1)], {"a": {"$gte": 2, "$lte": 5}, "b": {"$lt": 5}}),
+        ([("a", 1), ("b", 1)], {"a": {"$gte": 2, "$lt": 5}, "b": {"$lt": 5}}),
+        ([("a", 1), ("b", 1)], {"a": {"$lte": 5}, "b": {"$gt": 2}}),
+        ([("a", 1), ("b", -1)], {"a": {"$lte": 5}, "b": {"$lt": 5}}),
+    ],
+)
+def test_a_descending_scan_examines_mongods_keys(
+    rust_mongo: Any, mongod: Any, keys: list, q: dict
+) -> None:
+    """mongod 8.2.11 ends a scan at a key past a later field's bounds when
+    the earlier field is on the inclusive end of its last range; this server
+    ended there only on a point, and examined one key more (108 against 107
+    for the first case)."""
     for client in (rust_mongo, mongod):
-        _fill(client, PLAIN, [("a", -1), ("b", 1)])
-    q = {"a": {"$gte": 3}, "b": {"$lt": 5}}
+        _fill(client, PLAIN, keys)
     assert _count(rust_mongo, q) == _count(mongod, q)

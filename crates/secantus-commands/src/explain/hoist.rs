@@ -960,19 +960,12 @@ pub(crate) fn hoist_matches(pipeline: &[Bson]) -> Vec<Bson> {
 }
 
 /// A `$facet` sub-pipeline as mongod's optimizer leaves it, for `explain`
-/// to list: without a `$replaceRoot` of the document itself, with each
-/// `$limit` its `$sort` takes behind it (RM-538), and with exclusions in a
-/// row as one (RM-941).
+/// to list: reordered as a pipeline is ([`hoist`]), so a `$match` or a
+/// `$skip` moves ahead of a `$project` (measured 8.2.11, RM-1005), without
+/// a `$replaceRoot` of the document itself, with each `$limit` its `$sort`
+/// takes behind it (RM-538), and with exclusions in a row as one (RM-941).
 pub(crate) fn optimized_sub_pipeline(stages: &[Bson]) -> Vec<Bson> {
-    let mut out: Vec<Bson> = stages
-        .iter()
-        .filter(|s| !replaces_with_itself(s))
-        .cloned()
-        .collect();
-    limits_pass_unwinds(&mut out);
-    sorts_take_limits(&mut out);
-    merge_exclusions(&mut out);
-    out
+    runnable(hoist(stages))
 }
 
 /// The fields a stage drops, when it is an exclusion (`$project` or

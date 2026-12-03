@@ -280,10 +280,11 @@ def test_matches_behind_a_redact_are_copied_as_mongod_copies_them(
     assert _listed(rust_mongo, pipeline) == _listed(mongod, pipeline)
 
 
-@pytest.mark.backlog("RM-933")
+@pytest.mark.backlog_fixed("RM-933")
 def test_a_facets_matches_side_by_side_are_one(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 joins the `$match`es of a `$facet`'s own pipeline; this
-    server lists each (2026-11-30)."""
+    server listed each (2026-11-30), until RM-1005 ran the sub-pipeline
+    through the pipeline's own reordering."""
 
     def matches(client: Any) -> list[dict]:
         (facet,) = _listed(client, [{"$facet": {"a": [_ADD, _OVER, _UNDER]}}], "executionStats")

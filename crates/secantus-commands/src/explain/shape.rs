@@ -581,6 +581,28 @@ pub(super) fn constified(v: &Bson) -> Bson {
         Bson::Document(d) if d.len() == 1 && d.contains_key("$sigmoid") => constified(
             &secantus_core::expressions::sigmoid_form(d.get("$sigmoid").unwrap_or(&Bson::Null)),
         ),
+        // mongod parses a `$toX` shorthand over a non-constant input into
+        // the `$convert` it stands for, and prints that (8.2.11, RM-1071).
+        Bson::Document(d) if d.len() == 1 && to_shorthand(d).is_some() => {
+            let (op, input) = to_shorthand(d).unwrap_or_default();
+            let (to, format) = match op.as_str() {
+                "$toString" => (Bson::String("string".into()), Some("auto")),
+                "$toUUID" => (
+                    Bson::Document(doc! { "type": "binData", "subtype": 4 }),
+                    Some("uuid"),
+                ),
+                other => (Bson::String(other[3..].to_ascii_lowercase()), None),
+            };
+            let to = match to {
+                Bson::String(s) if s == "objectid" => Bson::String("objectId".into()),
+                to => to,
+            };
+            let mut out = doc! { "input": constified(&input), "to": { "$const": to } };
+            if let Some(f) = format {
+                out.insert("format", doc! { "$const": f });
+            }
+            Bson::Document(doc! { "$convert": out })
+        }
         Bson::Document(d) if d.keys().next().is_some_and(|k| k.starts_with('$')) => Bson::Document(
             d.iter()
                 .map(|(op, arg)| {
@@ -611,6 +633,32 @@ pub(super) fn constified(v: &Bson) -> Bson {
         }
         other => Bson::Document(doc! { "$const": other.clone() }),
     }
+}
+
+/// A `$toX` shorthand's operator and its one input, when that input is not
+/// a constant (a constant one folds, which this explain does not model).
+fn to_shorthand(d: &Document) -> Option<(String, Bson)> {
+    let (op, arg) = d.iter().next()?;
+    if !matches!(
+        op.as_str(),
+        "$toBool"
+            | "$toDate"
+            | "$toDecimal"
+            | "$toDouble"
+            | "$toInt"
+            | "$toLong"
+            | "$toObjectId"
+            | "$toString"
+            | "$toUUID"
+    ) {
+        return None;
+    }
+    let input = match arg {
+        Bson::Array(items) if items.len() == 1 => items[0].clone(),
+        Bson::Array(_) => return None,
+        other => other.clone(),
+    };
+    (!is_constant(&input)).then(|| (op.clone(), input))
 }
 
 /// Whether an array's item is a value rather than an expression.

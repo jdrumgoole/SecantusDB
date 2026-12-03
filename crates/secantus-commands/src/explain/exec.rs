@@ -693,12 +693,13 @@ impl Scan {
         }
     }
 
-    /// Whether every field before `field` holds its last interval, and that
-    /// interval is a point: no later key can fall inside the bounds again.
+    /// Whether every field before `field` holds the inclusive end of its
+    /// last interval (a point, or a range's end): no later key can fall
+    /// inside the bounds again (mongod's checker ends the scan there, RM-996).
     fn on_last_points(&self, key: &[Vec<u8>], field: usize) -> bool {
         key[..field].iter().zip(&self.ranges).all(|(part, list)| {
             list.last()
-                .is_some_and(|r| r.0 == r.2 && r.1 && r.3 && inside(part, r))
+                .is_some_and(|r| r.3 && part == &r.2 && inside(part, r))
         })
     }
 
@@ -735,7 +736,7 @@ impl Scan {
             // `IndexBoundsChecker::checkKey`: past the last interval of a
             // field, the scan is over when no earlier field can move on to
             // another key -- the first field, or earlier fields each on the
-            // point that is their last interval.
+            // inclusive end of their last interval.
             if !ahead && self.on_last_points(&key, field) {
                 self.done = true;
                 return Step::End;
