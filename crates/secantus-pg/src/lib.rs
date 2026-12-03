@@ -331,6 +331,28 @@ impl RelationSources {
         self.temps.contains(table)
     }
 
+    /// Does [`Self::list`] hold a name that starts with `prefix`? Asked
+    /// without listing every relation.
+    fn any_starting(&self, prefix: &str) -> bool {
+        let in_docs = self.docs.as_ref().is_some_and(|docs| {
+            // `_id`-sorted, committed and overlaid alike: the names under
+            // the prefix are one run, from the first not below it.
+            let id = |d: &Document| d.get_str("_id").unwrap_or_default().to_string();
+            let at = docs.partition_point(|d| id(d).as_str() < prefix);
+            docs[at..]
+                .iter()
+                .take_while(|d| id(d).starts_with(prefix))
+                .any(|d| d.get_str("_id").is_ok() && PgHandler::composite_relid(d).is_some())
+        });
+        in_docs
+            || self
+                .indexes
+                .iter()
+                .any(|ix| Self::index_key(ix).starts_with(prefix))
+            || self.views.iter().any(|(n, _)| n.starts_with(prefix))
+            || self.sequences.iter().any(|(n, _)| n.starts_with(prefix))
+    }
+
     /// Every relation, `(stored name, oid, temp)`: the standalone and
     /// table composites, then the indexes, the views and the sequences.
     fn list(&self) -> Vec<(String, i64, bool)> {
@@ -7498,10 +7520,18 @@ impl PgHandler {
         // An index the open block created is a relation in that block (its
         // tables reach planning through the overlay; indexes do not).
         if self.block_wrote_catalog() {
-            let relations = self
-                .in_open_transaction(|| Ok(self.relations()))
-                .unwrap_or_else(|_| self.relations());
-            secantus_pgplan::set_user_relations(relations);
+            // Read through the block's transaction now and listed only when
+            // a statement needs every relation, as outside a block: listing
+            // them for each statement of a block grew its DDL with the
+            // schema (RP-1765). Whether a temp relation lies outside the
+            // relation keys is what `set_user_relations` finds in the list.
+            let (sources, _) = self
+                .in_open_transaction(|| Ok(self.relation_sources()))
+                .unwrap_or_else(|_| self.relation_sources());
+            let temp_outside_keys = secantus_pgplan::schemas::temp_schema()
+                .is_some_and(|t| sources.any_starting(&format!("{t}.")));
+            let (build, find, temp_outside_keys) = Self::relations_from(sources, temp_outside_keys);
+            secantus_pgplan::defer_user_relations(build, find, temp_outside_keys);
         } else {
             let (build, find, temp_outside_keys) = self.relations_derivation();
             secantus_pgplan::defer_user_relations(build, find, temp_outside_keys);
@@ -15238,6 +15268,30 @@ impl PgHandler {
         impl Fn(&str, Option<bool>) -> Option<i64> + 'static,
         bool,
     ) {
+        let (sources, temp_outside_keys) = self.relation_sources();
+        Self::relations_from(sources, temp_outside_keys)
+    }
+
+    /// [`Self::relations_derivation`]'s closures over `sources`.
+    #[allow(clippy::type_complexity)]
+    fn relations_from(
+        sources: Rc<RelationSources>,
+        temp_outside_keys: bool,
+    ) -> (
+        impl FnOnce() -> Vec<(String, i64, bool)> + 'static,
+        impl Fn(&str, Option<bool>) -> Option<i64> + 'static,
+        bool,
+    ) {
+        let listed = Rc::clone(&sources);
+        let build = move || listed.list();
+        let find = move |name: &str, temp: Option<bool>| sources.find(name, temp);
+        (build, find, temp_outside_keys)
+    }
+
+    /// What [`Self::relations_derivation`] derives the relations from, read
+    /// now, with whether a temp sequence or a standalone temp composite is
+    /// among them.
+    fn relation_sources(&self) -> (Rc<RelationSources>, bool) {
         let docs = self.type_catalog_docs(Self::COMPOSITE_COLLECTION).ok();
         let defs = self.shared_table_defs().unwrap_or_default();
         let temps: std::collections::HashSet<String> = self
@@ -15285,10 +15339,7 @@ impl PgHandler {
             views,
             sequences,
         });
-        let listed = Rc::clone(&sources);
-        let build = move || listed.list();
-        let find = move |name: &str, temp: Option<bool>| sources.find(name, temp);
-        (build, find, temp_outside_keys)
+        (sources, temp_outside_keys)
     }
 
     /// A composite's RELATION oid (`pg_class.oid`, `pg_type.typrelid`). A
