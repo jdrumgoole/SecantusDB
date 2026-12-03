@@ -5444,18 +5444,42 @@ a bare expression. The gap tests are in
 
 ## Found while working RP-966 (2026-11-17)
 
-- [ ] **`enable_sort = off` does not disable a Sort.** After `set
-      enable_sort = off`, `explain select * from e order by a` (`e`
-      unindexed, 1,000 rows, analysed) prints `Sort (cost=64.83..67.33
-      rows=1000 width=7)`; a private PostgreSQL 15.20 cluster prints
-      `Sort (cost=10000000064.83..10000000067.33 ...)`, `cost_sort` adding
-      `disable_cost` to the startup when `enable_sort` is off. No Sort
-      this server prices reads the setting (19 call sites of
-      `sort_estimate` / `bounded_sort_estimate`, a Merge Join's Sorts
-      among them), so where an index or a hash would then win, the plan
-      chosen differs too. Found while working RP-1066.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a sort under enable sort off carries the disable cost]
+- [ ] **A merge join's input Sorts do not read `enable_sort`.** After
+      `set enable_sort = off`, a Sort over one table's rows, above a join,
+      under a WindowAgg or a Limit carries `disable_cost`, as PostgreSQL
+      15.20's `cost_sort` adds it (`SortGucs`, `join_sort_cost`), and an
+      index read in the ORDER BY's order wins over it. The Sorts
+      `secantus-pgplan`'s join search prices for a merge join's inputs
+      (`joincost::cost_sort` in `joincost.rs`, and the semi- and
+      anti-join merges in scan_estimate.rs) read no setting, as that
+      search reads no `work_mem` either (`WORK_MEM_BYTES`). Weighed
+      against those, a join ordered by its key prints unpriced
+      (`cost=0.00..0.00`) where PostgreSQL's plan is priced: `explain
+      select * from e join k on e.a = k.a order by e.a` (`e`, `k` 1,000
+      rows, `k.a` the primary key, analysed) is `Nested Loop
+      (cost=0.28..15060.77 rows=1000 width=14)` with `Join Filter: (e.a =
+      k.a)` over `Index Scan using k_pkey on k` and a `Materialize` of
+      `e`, every Sort avoided; `select * from e e1 join e e2 on e1.a =
+      e2.a order by e1.a` is `Sort (cost=10000000106.08..10000000108.58
+      rows=1000 width=14)` over the Hash Join. Found while working RP-1066.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join ordered by its key under enable sort off reads the primary key], tests/backlog/test_rp_explain_costs.py::test_plan[a sort above a join ordered by its key under enable sort off carries the disable cost]
       Backlog-ID: RP-1315
+
+## Found while working RP-1315 (2026-12-03)
+
+- [ ] **A window ordered by a primary-key column prints `Sort Key: _id`.**
+      `explain (costs off) select b, row_number() over (order by a) from k
+      where b = 'v1'` (`k.a` the primary key) prints `Sort Key: _id`, the
+      stored field; PostgreSQL 15.20 prints `Sort Key: a`. A PARTITION BY
+      it is the same. ORDER BY's Sort maps the field back only through the
+      select list (`order_key_text`), a window's not at all
+      (`sort_key_text`, explain.rs), and neither knows the table's
+      primary-key column. Unfiltered, `select a, sum(a) over (order by a)
+      from k` is a `WindowAgg` over `Index Only Scan using k_pkey on k` on
+      PostgreSQL; this server Sorts a Seq Scan by `_id`, and prices
+      neither plan.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a window ordered by a primary key column sorts by its name], tests/backlog/test_rp_explain_costs.py::test_plan[a window ordered by a primary key column reads its index]
+      Backlog-ID: RP-1847
 
 - [ ] **A merge reading a unique index presorted against a sorted
       expression key is not drawn.** Since RP-1032 a join of an expression

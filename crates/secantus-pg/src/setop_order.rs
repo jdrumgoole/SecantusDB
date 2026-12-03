@@ -387,7 +387,7 @@ impl PgHandler {
         // The input's own cost is common to both and cancels; start at 0.
         let hashed = hashed_agg_cost(input_rows, width, groups, ncols, hash_mem);
         let (sort_startup, sort_total, _, _) =
-            scan_estimate::sort_estimate((0.0, 0.0, input_rows, width), work_mem);
+            scan_estimate::sort_estimate((0.0, 0.0, input_rows, width), self.sort_gucs());
         // `cost_group`: one comparison per column of each input row.
         let sorted = (
             sort_startup,

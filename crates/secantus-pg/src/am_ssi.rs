@@ -1177,6 +1177,33 @@ impl crate::PgHandler {
         m.get(table).cloned().unwrap_or_default()
     }
 
+    /// The settings `cost_sort` reads: `work_mem` and `enable_sort`
+    /// (RP-1315).
+    pub(crate) fn sort_gucs(&self) -> crate::scan_estimate::SortGucs {
+        crate::scan_estimate::SortGucs {
+            work_mem_kb: self.kb_setting("work_mem", 4096),
+            enabled: !self.setting_is("enable_sort", "off"),
+        }
+    }
+
+    /// `cost_sort` of a join's rows ([`secantus_pgplan::joincost::cost_sort`]),
+    /// with `disable_cost` when `enable_sort` is off (RP-1315).
+    pub(crate) fn join_sort_cost(
+        &self,
+        input_total: f64,
+        tuples: f64,
+        width: i64,
+        limit: Option<f64>,
+    ) -> (f64, f64) {
+        secantus_pgplan::joincost::cost_sort_disabled(
+            input_total,
+            tuples,
+            width,
+            limit,
+            self.sort_gucs().disable_cost(),
+        )
+    }
+
     /// A kB setting of this session, or its default.
     pub(crate) fn kb_setting(&self, name: &str, default: usize) -> usize {
         let v = self
