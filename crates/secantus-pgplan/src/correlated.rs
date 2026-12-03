@@ -2686,6 +2686,7 @@ pub(crate) const SEQUENCE_FUNCTIONS: &[&str] = &[
     "pg_walfile_name",
     "pg_wal_lsn_diff",
     "pg_relation_filepath",
+    "pg_relation_filenode",
     // The role graph lives in the executor's catalog.
     "pg_has_role",
     // Large objects live in the store.
@@ -2739,6 +2740,7 @@ pub fn executor_function_type(name: &str) -> Option<&'static str> {
         "pg_current_wal_lsn" | "pg_current_wal_insert_lsn" | "pg_current_wal_flush_lsn" => "pg_lsn",
         "pg_walfile_name" | "pg_relation_filepath" => "text",
         "pg_wal_lsn_diff" => "numeric",
+        "pg_relation_filenode" => "oid",
         "pg_safe_snapshot_blocking_pids" => "int4[]",
         "pg_isolation_test_session_is_blocked" => "bool",
         _ => return None,

@@ -150,13 +150,16 @@ def test_each_sequence_has_its_own_file(pg: Any) -> None:
         pg.execute("drop sequence fp_s1, fp_s2")
 
 
-@pytest.mark.backlog("RP-1077")
+@pytest.mark.backlog_fixed("RP-1077")
 def test_relation_filenode(pg: Any) -> None:
     """PostgreSQL 15.19's `pg_relation_filenode` is the relation's
-    `pg_class.relfilenode` (an `oid`), NULL for a view; this server refuses
-    the function."""
+    `pg_class.relfilenode` (an `oid`), the relation mapper's filenode for a
+    mapped catalog (whose `relfilenode` is 0: `pg_class` is 1259), and NULL
+    for a relation without storage (a view, a partitioned table) or an oid
+    `pg_class` does not hold; this server refused the function (0A000)."""
     pg.execute("create table fp_t (id int primary key)")
     pg.execute("create view fp_v as select 1")
+    pg.execute("create table fp_p (a int) partition by range (a)")
     try:
         assert pg_answer(
             pg,
@@ -164,9 +167,38 @@ def test_relation_filenode(pg: Any) -> None:
             " = (select relfilenode from pg_class where relname = 'fp_t'),"
             " pg_relation_filenode('fp_v') is null",
         ) == ("ok", [(True, True)])
+        assert pg_answer(
+            pg,
+            "select pg_relation_filenode('pg_class'),"
+            " pg_relation_filenode('pg_namespace'),"
+            " pg_relation_filenode('pg_class_oid_index'),"
+            " pg_relation_filenode('fp_p'), pg_relation_filenode(0),"
+            " pg_typeof(pg_relation_filenode('fp_t'))::text",
+        ) == ("ok", [(1259, 2615, 2662, None, None, "oid")])
     finally:
+        pg.execute("drop table fp_p")
         pg.execute("drop view fp_v")
         pg.execute("drop table fp_t")
+
+
+@pytest.mark.backlog("RP-1829")
+def test_a_rewrite_moves_the_relfilenode(pg: Any) -> None:
+    """PostgreSQL 15.20 gives a relation a new filenode when it rewrites it
+    (`RelationSetNewRelfilenode`): after `TRUNCATE` a table's
+    `relfilenode`, and `pg_relation_filenode`, is no longer its oid, and
+    after `REINDEX` its index's is not either. This server computes
+    `relfilenode` from the oid, so it never moves."""
+    pg.execute("create table rf_t (id int primary key)")
+    try:
+        pg.execute("truncate rf_t")
+        pg.execute("reindex table rf_t")
+        assert pg_answer(
+            pg,
+            "select relname, oid = relfilenode, pg_relation_filenode(oid) = oid"
+            " from pg_class where relname in ('rf_t', 'rf_t_pkey') order by 1",
+        ) == ("ok", [("rf_t", False, False), ("rf_t_pkey", False, False)])
+    finally:
+        pg.execute("drop table rf_t")
 
 
 @pytest.mark.backlog_fixed("RP-1135")
