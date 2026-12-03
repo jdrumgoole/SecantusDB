@@ -17562,6 +17562,48 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1391): the folded constant makes the comparison an index qual, and
+    # an IN list's folded members one array constant.
+    "an index key compared with a folded constant is its index condition": (
+        "RP-1391",
+        _ANALYSED,
+        "explain select * from k where a = 2 * 3 and b = 'v6'",
+        [
+            "Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "  Index Cond: (a = 6)",
+            "  Filter: (b = 'v6'::text)",
+        ],
+    ),
+    "an IN list's folded constant member is in its array constant": (
+        "RP-1391",
+        _ANALYSED,
+        "explain select * from k where a in (2 * 3, 7)",
+        [
+            "Index Scan using k_pkey on k  (cost=0.28..12.59 rows=2 width=7)",
+            "  Index Cond: (a = ANY ('{6,7}'::integer[]))",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1391): numeric and text operators over constants fold too.
+    "a filter's numeric constant operand is folded": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a < 1.5 * 2",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=333 width=7)",
+            "  Filter: ((a)::numeric < 3.0)",
+        ],
+    ),
+    "a filter's text constant operand is folded": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where b = 'v' || '1'",
+        [
+            "Seq Scan on e  (cost=0.00..17.50 rows=100 width=7)",
+            "  Filter: (b = 'v1'::text)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
     # RP-1241): the comparison is numeric's, `(k.a)::numeric`, which no index
     # on `k.a` serves.
     "a join inequality that coerces an indexed key does not probe its index": (
@@ -24917,6 +24959,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1391",
         "RP-1389",
         "RP-1388",
         "RP-1367",
@@ -25189,21 +25232,28 @@ def test_expression_group_key_is_printed(query: str, key: str, rust_pg: Any) -> 
     [
         (
             "select * from e join e e2 on e.a + 2 * 3 = e2.a",
-            "Hash Join  (cost=27.50..57.50 rows=1000 width=14)",
+            [
+                "Hash Join  (cost=27.50..57.50 rows=1000 width=14)",
+                "  Hash Cond: ((e.a + 6) = e2.a)",
+            ],
         ),
         (
             "select * from e join e e2 on (e.a + 2 * 3)::bigint = e2.a",
-            "Hash Join  (cost=27.50..58.75 rows=1000 width=14)",
+            [
+                "Hash Join  (cost=27.50..58.75 rows=1000 width=14)",
+                "  Hash Cond: (((e.a + 6))::bigint = e2.a)",
+            ],
         ),
     ],
 )
-def test_join_key_is_not_charged_for_a_folded_operator(query: str, top: str, rust_pg: Any) -> None:
-    """A join key's `2 * 3` was charged as an operator a row; PostgreSQL
-    15.20 (a private cluster) folds it before the plan is priced. The
-    condition still prints it unfolded (RP-1391), so only the join's line
-    is compared."""
+def test_join_key_is_not_charged_for_a_folded_operator(
+    query: str, top: list[str], rust_pg: Any
+) -> None:
+    """A join key's `2 * 3` was charged as an operator a row, and printed
+    unfolded (RP-1391); PostgreSQL 15.20 (a private cluster) folds it to
+    `6` before the plan is priced and printed."""
     plan = run(fresh_db(_dsn(rust_pg)), _ANALYSED, "explain " + query)
-    assert plan[0] == top
+    assert plan[:2] == top
 
 
 # Run in autocommit, as VACUUM cannot run in a transaction block.

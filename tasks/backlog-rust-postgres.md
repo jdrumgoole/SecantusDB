@@ -5597,17 +5597,19 @@ a bare expression. The gap tests are in
       `anynonarray || text` is inlined.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on an integer concatenated with a literal prints its condition], tests/backlog/test_rp_explain_costs.py::test_plan[a filter on an integer concatenated with a literal is printed]
       Backlog-ID: RP-1390
-- [ ] **EXPLAIN does not fold a constant operand of a condition.**
-      `explain select * from e join e e2 on e.a + 2 * 3 = e2.a` prints
-      `Hash Cond: ((e.a + (2 * 3)) = e2.a)`; PostgreSQL 15.20 (a private
-      cluster, the gap tests' analysed `e`) prints `((e.a + 6) = e2.a)`, as
-      `eval_const_expressions` has folded it. A Seq Scan's `Filter` is the
-      same. A join key's cost does not charge the folded operator since
-      RP-1241 (`expr_ops`); a join filter's does: `e.b = e2.b and e.a + 2 *
-      3 < e2.a` costs 1920.00 here and 1670.00 in PostgreSQL
-      (`operator_count`).
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join key's constant operand is folded], tests/backlog/test_rp_explain_costs.py::test_plan[a join filter's constant operand is folded], tests/backlog/test_rp_explain_costs.py::test_plan[a filter's constant operand is folded]
-      Backlog-ID: RP-1391
+- [ ] **EXPLAIN does not fold a numeric or text operator over constants.**
+      `explain select * from e where a < 1.5 * 2` prints `Filter:
+      ((a)::numeric < (1.5 * '2'::numeric))` under an unpriced `Seq Scan
+      on e (cost=0.00..0.00 rows=0 width=0)`, and `... where b = 'v' ||
+      '1'` prints `Filter: (b = ('v'::text || '1'::text))`. PostgreSQL
+      15.20 (a private cluster, the gap tests' analysed `e`) prints
+      `((a)::numeric < 3.0)` (cost=0.00..20.00 rows=333 width=7) and `(b =
+      'v1'::text)`: `eval_const_expressions` folds any immutable operator
+      over constants. Integer arithmetic is folded since RP-1391
+      (`int_fold.rs`); `numeric_mul`'s scale rules, float output and `||`
+      are not modelled there.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a filter's numeric constant operand is folded], tests/backlog/test_rp_explain_costs.py::test_plan[a filter's text constant operand is folded]
+      Backlog-ID: RP-1937
 - [ ] **A join inequality that coerces an indexed key is priced as a probe
       of its index.** `explain select * from e join k on e.a + 1.5 < k.a`
       (`k.a` the integer primary key) is in PostgreSQL 15.20 (a private

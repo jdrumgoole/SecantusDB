@@ -56,6 +56,7 @@ pub mod colstats;
 pub mod costsize;
 mod expr_memo;
 mod expr_typmod;
+mod int_fold;
 pub use expr_typmod::{analysed_typmods, with_analysed_typmods};
 mod expr_where;
 mod filter_sublink;
