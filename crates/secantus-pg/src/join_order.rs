@@ -1988,7 +1988,31 @@ impl PgHandler {
                 nulls_first: merge_in_order && search.order_nulls_first,
             };
             let on = clause.on.and_then(|i| chain.ons.get(i).copied().flatten());
-            let mut rows = Vec::new();
+            let Some(quals) = join_quals(search, chain, built) else {
+                return Ok(None);
+            };
+            // The joined rows are handed on a chunk at a time as the loop
+            // makes them, as `ExecNestLoop` returns each joined tuple:
+            // holding every one first held a four-table join's 208,980
+            // rows at once (RP-1227). An inner side that declines does so
+            // for its shape, at the first outer row; one that declined
+            // once rows had gone would leave the caller's fallback to
+            // repeat them, so that is an error, never a second answer.
+            const CHUNK: usize = 256;
+            let mut pending: Vec<Document> = Vec::new();
+            let mut emitted = false;
+            let mut stopped = false;
+            let declined = |emitted: bool| -> PgWireResult<Option<Vec<String>>> {
+                if emitted {
+                    Err(Self::user_error(
+                        "XX000",
+                        "a nested loop's inner side could not be planned after it returned rows"
+                            .to_string(),
+                    ))
+                } else {
+                    Ok(None)
+                }
+            };
             let mut keys = None;
             for o in outer.rows {
                 let mut bound = bind.clone();
@@ -1998,7 +2022,7 @@ impl PgHandler {
                 let Some(inner) =
                     self.run_searched(search, chain, inner_rel, inner_pick, &bound, leaves)?
                 else {
-                    return Ok(None);
+                    return declined(emitted);
                 };
                 let one = Input {
                     rows: vec![o],
@@ -2006,10 +2030,25 @@ impl PgHandler {
                 };
                 let (a, b) = if b_outer { (inner, one) } else { (one, inner) };
                 let Some(joined) = self.run_step(&step, a, b, None, None, on)? else {
-                    return Ok(None);
+                    return declined(emitted);
                 };
-                rows.extend(joined.rows);
+                pending.extend(joined.rows);
                 keys = Some(joined.keys);
+                while pending.len() >= CHUNK {
+                    let rest = pending.split_off(CHUNK);
+                    let chunk = std::mem::replace(&mut pending, rest);
+                    emitted = true;
+                    if !emit(keep_rows(chunk, &quals)?)? {
+                        stopped = true;
+                        break;
+                    }
+                }
+                if stopped {
+                    break;
+                }
+            }
+            if !stopped && !pending.is_empty() {
+                emit(keep_rows(pending, &quals)?)?;
             }
             let keys = match keys {
                 Some(k) => k,
@@ -2019,12 +2058,6 @@ impl PgHandler {
                     k
                 }
             };
-            let Some(quals) = join_quals(search, chain, built) else {
-                return Ok(None);
-            };
-            crate::join_search::feed_chunks(&mut rows.into_iter(), &mut |docs| {
-                emit(keep_rows(docs, &quals)?)
-            })?;
             return Ok(Some(keys));
         }
         let (Some(a), Some(b)) = (

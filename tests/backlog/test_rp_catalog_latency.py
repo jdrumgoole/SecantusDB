@@ -560,7 +560,7 @@ def test_ten_create_tables_in_one_block_cost_what_they_do_one_at_a_time(pg: Any)
     )
 
 
-@pytest.mark.backlog("RP-1765")
+@pytest.mark.backlog_fixed("RP-1765")
 def test_a_create_table_in_a_block_costs_the_same_at_400_tables(
     pg_pair: tuple[Any, Any],
 ) -> None:
@@ -586,7 +586,16 @@ def test_a_create_table_in_a_block_costs_the_same_at_400_tables(
     measurement and decided by chance: main's backlog lane passed it
     (run 46916864555) where backlog-long failed it. The tighter bound
     (11.1 ms there) is what PostgreSQL meets, and what the open item
-    misses by 2.5 ms."""
+    misses by 2.5 ms.
+
+    Fixed (PR #3494), profiled on CI's runner: placing each new table
+    listed every row type to find its own, a transaction's end read every
+    catalog page with an unsettled deleter, and each statement of a block
+    walked every definition for the special tables, re-keyed the whole
+    type catalog to lay the block's own rows over it, and listed every
+    relation. Ten runs on CI's runner then measured 7.2 to 7.6 ms with no
+    other table against 7.3 to 7.9 ms with 400, all within the bound
+    (before: 7.1 to 7.8 against 9.8 to 11.8, none)."""
     small, large = pg_pair
     _grow(large, "rp_bg", GROWTH_TABLES)
     rounds: dict[int, list[list[float]]] = {0: [], 1: []}
