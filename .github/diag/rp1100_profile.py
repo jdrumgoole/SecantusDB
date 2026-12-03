@@ -42,23 +42,28 @@ def first_collation(conn, table: str) -> float:
 def stacks(data: Path) -> list[list[str]]:
     """Each sample's stack, leaf first, from `perf script`."""
     out = subprocess.run(
-        ["perf", "script", "-i", str(data), "-F", "ip,sym", "--no-inline"],
+        ["perf", "script", "-i", str(data), "-F", "tid,ip,sym,dso", "--no-inline"],
         capture_output=True,
         text=True,
         check=True,
     ).stdout
     result, cur = [], []
     for line in out.splitlines():
-        line = line.strip()
-        if not line:
+        if not line.strip():
+            continue
+        if not line[0].isspace():
+            # A sample's header line (its tid): a new stack starts.
             if cur:
                 result.append(cur)
             cur = []
             continue
-        parts = line.split(None, 1)
+        parts = line.strip().split(None, 1)
         sym = parts[1] if len(parts) > 1 else "[unknown]"
-        sym = sym.split("+0x")[0]
-        cur.append(sym)
+        name, _, dso = sym.rpartition(" (")
+        name = name.split("+0x")[0]
+        if name == "[unknown]":
+            name = f"[unknown] ({dso}"
+        cur.append(name)
     if cur:
         result.append(cur)
     return result
@@ -85,7 +90,7 @@ def profile(name: str, tables: int, root: Path) -> tuple[Path, list[float]]:
             first_collation(conn, f"w_{i}")
         pid = server.proc.pid
         perf = subprocess.Popen(
-            ["perf", "record", "-F", "1000", "--call-graph", "dwarf,32768",
+            ["perf", "record", "-F", "4000", "--call-graph", "fp",
              "-p", str(pid), "-o", str(data)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
