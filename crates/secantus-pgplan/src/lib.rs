@@ -5139,24 +5139,109 @@ fn range_constructor_type(f: &pg_query::protobuf::FuncCall) -> Option<String> {
             _ => None,
         })
         .collect();
-    let name = match parts.as_slice() {
-        [n] | ["pg_catalog", n] => (*n).to_string(),
-        [schema, n] => canonical_type_ref(&format!("{schema}.{n}")),
-        _ => return None,
+    match parts.as_slice() {
+        // A built-in range's constructors are `pg_catalog`'s.
+        [n] | ["pg_catalog", n] if is_builtin_range_constructor(n) => Some((*n).to_string()),
+        _ if PLAN_USER_RANGES.with(|t| t.borrow().is_empty()) => None,
+        [n] => bare_range_constructor_type(f, n),
+        [schema, n] => constructor_in(&canonical_type_ref(&format!("{schema}.{n}"))),
+        _ => None,
+    }
+}
+
+/// The user range or multirange a BARE constructor call `n(...)` names. A
+/// user range's constructors are in its schema under its name, so the call
+/// is looked up as a function is, on the routine search path (`pg_catalog`
+/// first unless the path places it; `FuncnameGetCandidates`): `r(1, 2)`
+/// with `s` on the path is `s.r`'s (RP-1397). When more than one schema on
+/// the path has one, `func_get_detail` chooses among them by the
+/// arguments' types ([`funcsig::select_routine`]): `pr(1, 2)` with
+/// `s.pr` over `int8` ahead of `public.pr` over `int4` is `public.pr`'s;
+/// left undecided, the earliest schema's.
+fn bare_range_constructor_type(f: &pg_query::protobuf::FuncCall, n: &str) -> Option<String> {
+    let found: Vec<String> = schemas::routine_search_path()
+        .iter()
+        .filter_map(|schema| constructor_in(&canonical_type_ref(&format!("{schema}.{n}"))))
+        .collect();
+    if found.len() < 2 {
+        return found.into_iter().next();
+    }
+    let args: Vec<String> = f
+        .args
+        .iter()
+        .map(|a| match a.node.as_ref() {
+            Some(N::AConst(c)) if c.isnull || matches!(c.val, Some(a_const::Val::Sval(_))) => {
+                "unknown".to_string()
+            }
+            _ => static_type(a, &Bson::Null),
+        })
+        .collect();
+    // Each candidate's parameters at the call's arity: a range's
+    // `(sub, sub)` and `(sub, sub, text)`, a multirange's `()`, `(r)` and
+    // `(VARIADIC r[])`. A type not known before planning leaves it to the
+    // earliest schema's, as does a type with no category here.
+    if args.iter().any(String::is_empty) {
+        return found.into_iter().next();
+    }
+    let params = |ty: &str| -> Option<Vec<String>> {
+        if let Some(member) = range::multirange_member(ty) {
+            return Some(vec![member; args.len()]);
+        }
+        let (sub, _) = range::range_element(ty)?;
+        match args.len() {
+            2 => Some(vec![sub.clone(), sub]),
+            3 => Some(vec![sub.clone(), sub, "text".into()]),
+            _ => None,
+        }
     };
+    let (types, cands): (Vec<&String>, Vec<Vec<String>>) = found
+        .iter()
+        .filter_map(|ty| Some((ty, params(ty)?)))
+        .unzip();
+    match funcsig::select_routine(&cands, &args) {
+        funcsig::RoutineChoice::One(i) => Some(types[i].clone()),
+        _ => found.into_iter().next(),
+    }
+}
+
+/// A built-in range's or multirange's name: its constructors are
+/// `pg_catalog`'s, where no user range can be made under its name.
+fn is_builtin_range_constructor(name: &str) -> bool {
+    matches!(
+        name,
+        "int4range"
+            | "int8range"
+            | "numrange"
+            | "tsrange"
+            | "tstzrange"
+            | "daterange"
+            | "int4multirange"
+            | "int8multirange"
+            | "nummultirange"
+            | "tsmultirange"
+            | "tstzmultirange"
+            | "datemultirange"
+    )
+}
+
+/// The range or multirange type whose constructor the function keyed `key`
+/// (a type's resolution name: bare in `public`, else `schema.name`) is,
+/// if any. A multirange whose constructors are in its range's schema
+/// instead has none where it is.
+fn constructor_in(key: &str) -> Option<String> {
     // A multirange's constructors are in its range's schema, which need not
     // be the type's: the call names the function, not the type.
     let moved = PLAN_USER_MULTIRANGE_CONSTRUCTORS.with(|t| {
         let t = t.borrow();
-        if let Some((_, ty)) = t.iter().find(|(c, _)| *c == name) {
+        if let Some((_, ty)) = t.iter().find(|(c, _)| *c == key) {
             return Some(Some(ty.clone()));
         }
-        t.iter().any(|(_, ty)| *ty == name).then_some(None)
+        t.iter().any(|(_, ty)| *ty == key).then_some(None)
     });
     if let Some(found) = moved {
         return found;
     }
-    (range::is_range_type(&name) || range::is_multirange_type(&name)).then_some(name)
+    (range::is_range_type(key) || range::is_multirange_type(key)).then(|| key.to_string())
 }
 
 /// `int4range('[1,3)')` / `int4multirange('{[1,3)}')`: a constructor called
