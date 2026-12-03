@@ -1494,6 +1494,16 @@ impl<'a> Printer<'a> {
 
     /// `get_rule_expr_paren`: `n` inside `parent`, coerced to `want`.
     fn child(&mut self, n: &Node, want: &str, parent: Parent<'_>) -> Option<()> {
+        // Integer arithmetic over constants is folded by
+        // `eval_const_expressions` into one constant (`e.a + 2 * 3` plans
+        // as `e.a + 6`), and so is its coercion to the operator's type
+        // (RP-1391).
+        if self.fold_consts {
+            if let Some(text) = self.folded_int_text(n, want) {
+                self.buf.push_str(&text);
+                return Some(());
+            }
+        }
         if !want.is_empty() {
             // A domain coerced to its base is a RelabelType that prints.
             let own = self.typ_dom(n)?;
@@ -1779,6 +1789,33 @@ impl<'a> Printer<'a> {
     /// `get_const_expr` for a number: bare when it reads back as its type,
     /// quoted and labelled otherwise (a `bigint`, `smallint` or integral
     /// `numeric` too, RP-1601).
+    /// The constant an integer operator tree over constants folds to
+    /// ([`crate::int_fold`]), coerced to `want` (its own type when empty),
+    /// as `get_const_expr` prints it: `6`, `'6'::bigint`, `'-6'::integer`.
+    /// `None` when `n` does not fold, or `want` is a type its coercion is
+    /// not reproduced for.
+    fn folded_int_text(&self, n: &Node, want: &str) -> Option<String> {
+        let (v, own) = crate::int_fold::folded_int_op(n)?;
+        let t = if want.is_empty() { own.name() } else { want };
+        let text = match t {
+            "int2" => i16::try_from(v).ok()?.to_string(),
+            "int4" => i32::try_from(v).ok()?.to_string(),
+            "int8" | "numeric" => v.to_string(),
+            "float8" => float8_text(v as f64),
+            _ => return None,
+        };
+        let bare = match t {
+            "int4" => true,
+            "numeric" => text.contains(['.', 'e', 'E']),
+            _ => false,
+        };
+        Some(if bare && !text.starts_with('-') {
+            text
+        } else {
+            format!("'{text}'::{}", display_type(t))
+        })
+    }
+
     fn const_number(&mut self, text: &str, t: &str) {
         let label = display_type(t);
         let bare = match t {
@@ -6255,11 +6292,14 @@ fn qual_column(p: &Node) -> Option<String> {
 
 /// An operand the planner holds as a constant: a literal, a cast, a
 /// parameter, or an `ARRAY[...]` of them, which `eval_const_expressions`
-/// folds to one `Const` (`'{1,1}'::integer[]`, RP-1501).
+/// folds to one `Const` (`'{1,1}'::integer[]`, RP-1501), and integer
+/// arithmetic over constants (`a = 2 * 3` is `a = 6`, an `Index Cond`,
+/// RP-1391).
 fn folded_constant(n: &Node) -> bool {
     match n.node.as_ref() {
         Some(N::AConst(_) | N::TypeCast(_) | N::ParamRef(_)) => true,
         Some(N::AArrayExpr(a)) => a.elements.iter().all(folded_constant),
+        Some(N::AExpr(_)) => crate::int_fold::folded_int_op(n).is_some(),
         _ => false,
     }
 }
@@ -7260,6 +7300,8 @@ fn qual_operators(n: &Node) -> crate::Result<usize> {
     let mut count = 0;
     let mut copy = n.clone();
     crate::walk_expr(&mut copy, &mut |x| {
+        // A folded constant subtree costs nothing (RP-1391).
+        crate::int_fold::replace_folded(x);
         if let Some(N::AExpr(a)) = x.node.as_ref() {
             if a.kind == pg_query::protobuf::AExprKind::AexprOp as i32
                 || a.kind == pg_query::protobuf::AExprKind::AexprDistinct as i32
@@ -7352,6 +7394,21 @@ fn folded_array_values(items: &[Node], elem: &str, typmod: i32) -> Option<Vec<Op
     };
     let mut out = Vec::with_capacity(items.len());
     for item in items {
+        // Integer arithmetic over constants is folded first (RP-1391):
+        // `a in (2 * 3, 7)` is `'{6,7}'::integer[]`.
+        if let Some((v, _)) = crate::int_fold::folded_int_op(item) {
+            let fits = match elem {
+                "int2" => i16::try_from(v).is_ok(),
+                "int4" => i32::try_from(v).is_ok(),
+                "int8" | "numeric" => true,
+                _ => false,
+            };
+            if !fits || length.is_some() {
+                return None;
+            }
+            out.push(Some(v.to_string()));
+            continue;
+        }
         let mut item = item;
         if let Some(N::TypeCast(tc)) = item.node.as_ref() {
             let tn = tc.type_name.as_ref()?;

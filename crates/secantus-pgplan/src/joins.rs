@@ -4162,6 +4162,9 @@ fn operator_count(n: &pg_query::protobuf::Node) -> usize {
     let mut count = 0;
     let mut node = n.clone();
     let _ = walk_expr(&mut node, &mut |x| {
+        // A constant subtree `eval_const_expressions` folds costs nothing
+        // (RP-1391).
+        crate::int_fold::replace_folded(x);
         if let Some(N::AExpr(e)) = x.node.as_ref() {
             count += match AExprKind::try_from(e.kind) {
                 Ok(
@@ -6734,6 +6737,19 @@ mod tests {
         assert_eq!(ops("a not between 1 and 2"), 2);
         assert_eq!(ops("a between symmetric 1 and 2"), 4);
         assert_eq!(ops("a <> b and a between 1 and 2"), 3);
+    }
+
+    #[test]
+    fn a_folded_constant_operand_costs_nothing() {
+        // `eval_const_expressions` folds `2 * 3` to `6` (RP-1391):
+        // PostgreSQL 15.20 prices `e.b = e2.b and e.a + 2 * 3 < e2.a` as two
+        // operators of join filter.
+        let ops = |w: &str| operator_count(&where_of(&format!("select 1 from t where {w}")));
+        assert_eq!(ops("a + 2 * 3 < b"), 2);
+        assert_eq!(ops("a + (2 * 3 - 1) < b"), 2);
+        assert_eq!(ops("a + 2 < b * 3"), 3);
+        // Not folded: an overflow is PostgreSQL's planning-time error.
+        assert_eq!(ops("a < 2147483647 + 1"), 2);
     }
 
     #[test]
