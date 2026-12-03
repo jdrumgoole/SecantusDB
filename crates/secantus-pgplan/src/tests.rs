@@ -3996,6 +3996,7 @@ fn a_bound_condition_compares_under_the_keys_collation() {
                 name: "t",
                 ty: "text",
                 collation: collation.map(str::to_string),
+                typmod: -1,
             }],
         };
         partitions::bound_condition(&key, &doc! {"kind": "list", "values": ["a"]}, &[])

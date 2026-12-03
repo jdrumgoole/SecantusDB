@@ -1174,6 +1174,41 @@ impl Rewriter<'_> {
         }
     }
 
+    /// Is `node` statically a `char(n)`?
+    fn padded(&self, node: &pg_query::protobuf::Node) -> bool {
+        self.static_type(node).is_some_and(|t| {
+            let base = t.split('(').next().unwrap_or_default().trim();
+            matches!(base, "bpchar" | "char" | "character")
+        })
+    }
+
+    /// One side of a string comparison against `peer`, as its sort key. An
+    /// untyped string literal against a `char(n)` resolves to `bpchar`
+    /// (the operator is `bpchareq`, `bpcharlt`, ...), so its trailing blanks
+    /// take no part either: `k = 'r  '` holds for a `char(3)` `'r'`
+    /// (RP-1832).
+    fn coll_side_against(
+        &self,
+        node: &pg_query::protobuf::Node,
+        peer: &pg_query::protobuf::Node,
+        collation: &str,
+    ) -> pg_query::protobuf::Node {
+        // The literal's own COLLATE has done its work: `collation` is the
+        // comparison's.
+        let bare = match node.node.as_ref() {
+            Some(N::CollateClause(cc)) => cc.arg.as_deref().unwrap_or(node),
+            _ => node,
+        };
+        let untyped = matches!(
+            bare.node.as_ref(),
+            Some(N::AConst(c)) if matches!(c.val, Some(a_const::Val::Sval(_)))
+        );
+        if untyped && self.padded(peer) {
+            return self.coll_side(&Self::cast_to(bare, "bpchar"), collation);
+        }
+        self.coll_side(node, collation)
+    }
+
     /// One side of a string comparison as its sort key. A `char(n)`'s
     /// padding takes no part (`bpcharcmp` compares `bcTruelen` bytes), and
     /// its cast to `text` drops it.
@@ -1182,11 +1217,7 @@ impl Rewriter<'_> {
         node: &pg_query::protobuf::Node,
         collation: &str,
     ) -> pg_query::protobuf::Node {
-        let padded = self.static_type(node).is_some_and(|t| {
-            let base = t.split('(').next().unwrap_or_default().trim();
-            matches!(base, "bpchar" | "char" | "character")
-        });
-        if !padded {
+        if !self.padded(node) {
             return Self::coll_key(node, collation);
         }
         let bare = match node.node.as_ref() {
@@ -1756,7 +1787,10 @@ impl Rewriter<'_> {
                                 self.coll_array_side(r, &collation),
                             )
                         } else {
-                            (self.coll_side(l, &collation), self.coll_side(r, &collation))
+                            (
+                                self.coll_side_against(l, r, &collation),
+                                self.coll_side_against(r, l, &collation),
+                            )
                         };
                         if let Some(N::AExpr(e)) = node.node.as_mut() {
                             e.lexpr = Some(Box::new(nl));
@@ -1857,7 +1891,7 @@ impl Rewriter<'_> {
                             if arrays {
                                 self.coll_array_side(n, &collation)
                             } else {
-                                self.coll_side(n, &collation)
+                                self.coll_side_against(n, l, &collation)
                             }
                         };
                         let items: Vec<pg_query::protobuf::Node> =

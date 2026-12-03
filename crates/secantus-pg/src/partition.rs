@@ -113,6 +113,7 @@ fn key_of(parent: &TableDef) -> Key<'_> {
                     name: n,
                     ty,
                     collation: partitions::key_comparison(parent, i, n, ty),
+                    typmod: partitions::key_typmod(parent, n),
                 })
             })
             .collect(),

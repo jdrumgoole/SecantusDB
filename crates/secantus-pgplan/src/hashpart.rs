@@ -239,35 +239,69 @@ pub fn supported_type(ty: &str) -> bool {
     )
 }
 
-/// `compute_partition_hash_value` over `(value, type)` keys, NULLs skipped.
-pub fn row_hash(keys: &[(Bson, String)]) -> Option<u64> {
-    let mut hash = 0u64;
-    for (v, ty) in keys {
-        if *v == Bson::Null {
-            continue;
-        }
-        hash = hash_combine64(hash, hash_value(v, ty)?);
-    }
-    Some(hash)
-}
-
 /// The internal `secantus_hash_partition(modulus, remainder, type, value,
-/// type, value, ...)` a hash partition's condition calls.
+/// type, value, ...)` a hash partition's condition calls. A `char(n)` key's
+/// type carries its width, `bpchar(n)`, and a collatable key's its
+/// collation, `text COLLATE <name>`.
 pub fn satisfies(args: &[Bson]) -> crate::Result<Bson> {
     let int = |v: &Bson| int_of(v).unwrap_or(0);
     let (modulus, remainder) = (int(&args[0]), int(&args[1]));
-    let keys: Vec<(Bson, String)> = args[2..]
-        .chunks(2)
-        .filter_map(|p| match p {
-            [t, v] => Some((v.clone(), crate::value_text(t))),
-            _ => None,
-        })
-        .collect();
-    let hash = row_hash(&keys)
-        .ok_or_else(|| crate::Error::Unsupported("hash partitioning over this key type".into()))?;
+    let unsupported = || crate::Error::Unsupported("hash partitioning over this key type".into());
+    // `compute_partition_hash_value`: NULLs are skipped.
+    let mut hash = 0u64;
+    for pair in args[2..].chunks(2) {
+        let [ty, v] = pair else { continue };
+        if *v == Bson::Null {
+            continue;
+        }
+        let ty = crate::value_text(ty);
+        let (ty, collation) = match ty.split_once(" COLLATE ") {
+            Some((ty, collation)) => (ty, Some(collation)),
+            None => (ty.as_str(), None),
+        };
+        let (ty, width) = match ty.strip_prefix("bpchar(").and_then(|w| w.strip_suffix(')')) {
+            Some(w) => ("bpchar", w.parse::<usize>().ok()),
+            None => (ty, None),
+        };
+        let one = match collation {
+            Some(collation) => collated_hash(v, ty, width, collation)?,
+            None => hash_value(v, ty),
+        };
+        hash = hash_combine64(hash, one.ok_or_else(unsupported)?);
+    }
     Ok(Bson::Boolean(
         modulus > 0 && hash % modulus as u64 == remainder as u64,
     ))
+}
+
+/// A string key's hash under `collation`: `hashtextextended` and
+/// `hashbpcharextended` hash the ICU sort key under a nondeterministic
+/// collation, and the text's bytes under any other. PostgreSQL 15's
+/// `hashbpcharextended` keys a `char(n)` WITH its padding to `width`
+/// (`VARSIZE_ANY_EXHDR`, where its deterministic branch takes
+/// `bcTruelen`); this server stores it trimmed. `name` and the other types
+/// ignore the collation.
+fn collated_hash(
+    v: &Bson,
+    ty: &str,
+    width: Option<usize>,
+    collation: &str,
+) -> crate::Result<Option<u64>> {
+    if !matches!(
+        ty,
+        "text" | "varchar" | "character varying" | "bpchar" | "character" | "char"
+    ) {
+        return Ok(hash_value(v, ty));
+    }
+    let mut text = crate::value_text(v);
+    if let Some(n) = width {
+        let len = text.chars().count();
+        text.push_str(&" ".repeat(n.saturating_sub(len)));
+    }
+    Ok(match crate::collation::hash_key(collation, &text)? {
+        Some(key) => Some(hash_bytes_extended(&key, HASH_PARTITION_SEED)),
+        None => hash_value(v, ty),
+    })
 }
 
 #[cfg(test)]

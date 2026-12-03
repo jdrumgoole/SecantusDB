@@ -712,6 +712,19 @@ pub struct KeyColumn<'a> {
     /// The collation its values compare under (`partcollation`, see
     /// [`key_comparison`]); `None` where a plain comparison already does.
     pub collation: Option<String>,
+    /// A column key's type modifier ([`key_typmod`]): a `char(n)` key's
+    /// values are stored trimmed, and a hash under a nondeterministic
+    /// collation keys them padded.
+    pub typmod: i32,
+}
+
+/// The type modifier of key `name` of `def`: its column's, -1 for an
+/// expression.
+pub fn key_typmod(def: &TableDef, name: &str) -> i32 {
+    if name.starts_with('(') {
+        return -1;
+    }
+    def.column(name).map_or(-1, |c| c.typmod)
 }
 
 /// The partition key, as bound conditions need it.
@@ -850,10 +863,24 @@ pub fn bound_condition(key: &Key<'_>, bound: &Document, siblings: &[Document]) -
         }
         // The row's hash, as PostgreSQL routes it (see `hashpart`).
         "hash" => {
+            // A collatable key hashes under its collation (`partcollation`).
             let keys: Vec<String> = key
                 .columns
                 .iter()
-                .map(|c| format!("'{}', {}", c.ty, kq(c.name)))
+                .map(|c| {
+                    // A `char(n)` key carries its width, `bpchar(n)`.
+                    let ty = match c.ty {
+                        "bpchar" | "character" if c.typmod > 4 => {
+                            format!("bpchar({})", c.typmod - 4)
+                        }
+                        ty => ty.to_string(),
+                    };
+                    let ty = match c.collation.as_deref() {
+                        Some(collation) => format!("{ty} COLLATE {collation}"),
+                        None => ty,
+                    };
+                    format!("{}, {}", scalar::quote_literal(&ty), kq(c.name))
+                })
                 .collect();
             format!(
                 "secantus_hash_partition({}, {}, {})",
@@ -1503,6 +1530,7 @@ fn comparison_key(parent: &TableDef) -> Key<'_> {
                     name: n,
                     ty,
                     collation: key_comparison(parent, i, n, ty),
+                    typmod: key_typmod(parent, n),
                 })
             })
             .collect(),
