@@ -4,7 +4,7 @@ name: rp1765-diag-3511
 
 on:
   push:
-    branches: [rp-1765-diag-3511]
+    branches: [rp-1765-diag-r2]
 
 permissions:
   contents: read
@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        sha: [392316eacf8776f6a3da24d2cc6cf2dded434a77, 56b1e4714]
+        sha: [f33d773898099d30801874a0b89917ceea7d703c, 4fb0e780185883ea9c8cc7009d7846cab6924061]
     env:
       UV_PYTHON: "3.10"
     steps:
