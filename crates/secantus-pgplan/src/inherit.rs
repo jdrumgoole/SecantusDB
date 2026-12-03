@@ -234,6 +234,21 @@ pub(crate) fn merge_parents(
     let mut checks = Vec::new();
     for p in parents {
         let pdef = lookup(p).ok_or_else(|| Error::UndefinedTable(p.clone()))?;
+        // `MergeAttributes`: neither a partitioned table nor a partition
+        // can be inherited from, named bare (`RelationGetRelationName`).
+        let bare = crate::schemas::split_key(&pdef.name).1;
+        if pdef.extra.contains_key("partition_by") {
+            return Err(Error::Sqlstate(
+                "42809",
+                format!("cannot inherit from partitioned table \"{bare}\""),
+            ));
+        }
+        if pdef.extra.contains_key("partition_of") {
+            return Err(Error::Sqlstate(
+                "42809",
+                format!("cannot inherit from partition \"{bare}\""),
+            ));
+        }
         for c in &pdef.columns {
             if let Some(existing) = columns.iter().find(|x| x.name == c.name) {
                 if existing.pg_type != c.pg_type {

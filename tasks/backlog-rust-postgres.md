@@ -6786,19 +6786,25 @@ Measured on PostgreSQL 15.20. The gap tests are in
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a nested loop over an index equality beside an or of its column is priced]
       Backlog-ID: RP-1445
 
-## Found while working RP-1229 (2026-11-30)
+## Found while working RP-1451 (2026-12-03)
 
-Measured on PostgreSQL 15.20 (a private cluster, as each needs DDL). The
-gap tests are in `tests/backlog/test_rp_found_rp1229.py`.
+Measured on PostgreSQL 15.20. The gap tests are in
+`tests/backlog/test_rp_found_rp1451.py`.
 
-- [ ] **`DROP SCHEMA ... CASCADE` lists a partition as an object of its
-      own.** For a partitioned table `k` with a partition `k2`, PostgreSQL
-      sends one notice, `drop cascades to table s.k`: the partition goes
-      with its parent. Here it is `drop cascades to 2 other objects`, with
-      `s.k2` in the detail, after a notice `table "k2" does not exist,
-      skipping`, as the parent's drop has already taken the partition.
-      Verify: tests/backlog/test_rp_found_rp1229.py::test_drop_schema_cascade_drops_a_partition_with_its_parent
-      Backlog-ID: RP-1451
+- [ ] **DROP TABLE of a partitioned table reports each partition's
+      dependants on their own.** With a view `xv` over `xk` and `xv2` over
+      its partition `xk2`, PostgreSQL's RESTRICT `drop table xk` is one
+      refusal, `cannot drop table xk because other objects depend on it`,
+      DETAIL `view xv2 depends on table xk2` then `view xv depends on table
+      xk`, and CASCADE is one notice, `drop cascades to 2 other objects`.
+      Here the RESTRICT refusal is the partition's own (`cannot drop table
+      xk2`, `xv` unnamed), and CASCADE sends one notice per table: the DROP
+      TABLE arm drops each partition by a DROP TABLE of its own before it
+      walks the parent's dependants. The fix walks the whole tree first, as
+      DROP SCHEMA now does through `partitions_of` (RP-1451), and settles
+      the order PostgreSQL's `findDependentObjects` reaches them in.
+      Verify: tests/backlog/test_rp_found_rp1451.py::test_drop_table_reports_its_partitions_dependants_once
+      Backlog-ID: RP-1968
 
 ## Found while working RP-1449 (2026-12-03)
 

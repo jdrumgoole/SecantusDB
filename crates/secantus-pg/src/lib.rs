@@ -49492,6 +49492,34 @@ impl PgHandler {
                     relations: Vec<(&'static str, String)>,
                     descs: Vec<String>,
                 }
+                // Every relation the schemas hold. A partition whose parent
+                // is among them goes with that parent, and a sequence a
+                // column owns with its table: each depends on it with
+                // DEPENDENCY_AUTO, which `reportDependentObjects` reports
+                // at DEBUG2 only, so neither the notice nor a RESTRICT
+                // refusal names it (RP-1451).
+                let mut dropped_relations: HashSet<String> = HashSet::new();
+                let mut in_schemas: Vec<(&'static str, String)> = Vec::new();
+                for name in &present {
+                    in_schemas.extend(self.schema_relations(name)?);
+                }
+                dropped_relations.extend(in_schemas.iter().map(|(_, k)| k.clone()));
+                let mut goes_with_owner: HashSet<String> = HashSet::new();
+                for (kind, key) in &in_schemas {
+                    let owner: Option<String> = if *kind == "sequence" {
+                        self.sequence_doc(key)?
+                            .and_then(|d| d.get_str("owned_by").ok().map(str::to_string))
+                            .and_then(|o| o.rsplit_once('.').map(|(t, _)| t.to_string()))
+                    } else {
+                        self.lookup(key)
+                            .as_ref()
+                            .and_then(partition::parent_of)
+                            .map(str::to_string)
+                    };
+                    if owner.is_some_and(|o| dropped_relations.contains(&o)) {
+                        goes_with_owner.insert(key.clone());
+                    }
+                }
                 let mut held: Vec<(&String, Held)> = Vec::new();
                 for name in present.iter().rev() {
                     let name: &String = name;
@@ -49572,7 +49600,11 @@ impl PgHandler {
                             .unwrap_or_else(|| format!("function {name}.{}()", f.name))
                     }));
                     // The relations it holds, stored as `schema.name`.
-                    let relations = self.schema_relations(name)?;
+                    let relations: Vec<(&'static str, String)> = self
+                        .schema_relations(name)?
+                        .into_iter()
+                        .filter(|(_, k)| !goes_with_owner.contains(k))
+                        .collect();
                     descs.extend(relations.iter().map(|(kind, key)| format!("{kind} {key}")));
                     // PostgreSQL lists them in the order pg_depend holds
                     // them, which is the order they were made: by oid, one
@@ -49618,10 +49650,10 @@ impl PgHandler {
                 // (a routine in the schema over a member's row type) is
                 // named at its last place, as `last_reached` settles it
                 // (RP-560).
-                let members: Vec<String> = held
-                    .iter()
-                    .flat_map(|(_, h)| h.relations.iter().map(|(_, k)| k.clone()))
-                    .collect();
+                // The partitions that go with their parents are members too,
+                // and what depends on one is reached through it, under the
+                // parent (`view s2.v depends on table s.k2`).
+                let members: Vec<String> = dropped_relations.iter().cloned().collect();
                 let mut tree: Vec<(String, String)> = Vec::new();
                 for (name, h) in &held {
                     for d in &h.descs {
@@ -49629,14 +49661,22 @@ impl PgHandler {
                         if let Some((kind, key)) =
                             h.relations.iter().find(|(k, r)| format!("{k} {r}") == *d)
                         {
-                            tree.extend(
-                                self.member_dependants(kind, key, &members)?
-                                    .into_iter()
-                                    .map(|(o, on)| {
-                                        let line = format!("{o} depends on {on}");
-                                        (o, line)
-                                    }),
-                            );
+                            let mut reached = self.member_dependants(kind, key, &members)?;
+                            let mut stack: Vec<String> = vec![key.clone()];
+                            while let Some(parent) = stack.pop() {
+                                for p in self.partitions_of(&parent)?.into_iter().rev() {
+                                    stack.push(p.name.clone());
+                                }
+                                if parent != *key {
+                                    reached.extend(
+                                        self.member_dependants("table", &parent, &members)?,
+                                    );
+                                }
+                            }
+                            tree.extend(reached.into_iter().map(|(o, on)| {
+                                let line = format!("{o} depends on {on}");
+                                (o, line)
+                            }));
                         }
                     }
                 }

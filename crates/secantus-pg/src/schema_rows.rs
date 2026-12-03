@@ -164,6 +164,20 @@ impl PgHandler {
         relations: &[(&'static str, String)],
     ) -> pgwire::error::PgWireResult<()> {
         for (kind, key) in relations {
+            // One taken already by an earlier member's CASCADE (an
+            // inheritance child with its parent) is gone with no notice:
+            // PostgreSQL's is one deletion, which drops it once.
+            let gone = match *kind {
+                "table" | "foreign table" => self.lookup(key).is_none(),
+                "sequence" => !self
+                    .all_sequence_docs()?
+                    .iter()
+                    .any(|d| d.get_str("_id") == Ok(key.as_str())),
+                _ => false,
+            };
+            if gone {
+                continue;
+            }
             let quoted = format!("\"{}\"", key.replace('"', "\"\""));
             let sql = match *kind {
                 "view" => format!("DROP VIEW IF EXISTS {quoted} CASCADE"),

@@ -117,11 +117,11 @@ def test_a_constraint_error_names_the_tables_own_schema(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1451")
+@pytest.mark.backlog_fixed("RP-1451")
 def test_drop_schema_cascade_drops_a_partition_with_its_parent(dsn: str) -> None:
     """The cascade names the partitioned table alone, its partition going
-    with it; here it lists both, after a notice that the partition does
-    not exist."""
+    with it; it listed both, after a notice that the partition did not
+    exist."""
     notices: list[str | None] = []
     with psycopg.connect(dsn, autocommit=True) as c:
         c.execute("create schema s1451")
@@ -130,6 +130,76 @@ def test_drop_schema_cascade_drops_a_partition_with_its_parent(dsn: str) -> None
         c.add_notice_handler(lambda d: notices.append(d.message_primary))
         c.execute("drop schema s1451 cascade")
     assert notices == ["drop cascades to table s1451.k"]
+
+
+@pytest.mark.backlog_fixed("RP-1451")
+def test_drop_schema_reaches_a_partitions_dependants_through_its_parent(
+    dsn: str,
+) -> None:
+    """A partition (a nested one too) depends on its parent with
+    DEPENDENCY_AUTO, so neither the RESTRICT refusal nor the CASCADE notice
+    names it; a view in another schema over it is reached through the
+    parent. Each partition was listed, and the CASCADE warned that each
+    was already gone."""
+    notices: list[tuple[str | None, str | None]] = []
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("set client_min_messages = notice")
+        for q in [
+            "create schema y1451",
+            "create schema y1451b",
+            "create table y1451.k (x int) partition by list (x)",
+            "create table y1451.k2 partition of y1451.k for values in (1) partition by list (x)",
+            "create table y1451.k3 partition of y1451.k2 for values in (1)",
+            "create view y1451b.v as select * from y1451.k3",
+            "create view y1451.w as select * from y1451.k2",
+            "create table y1451.r (z int)",
+        ]:
+            c.execute(q)
+        try:
+            assert _answers(dsn, ["drop schema y1451"]) == [
+                (
+                    "2BP01",
+                    "cannot drop schema y1451 because other objects depend on it",
+                    "table y1451.k depends on schema y1451\n"
+                    "view y1451b.v depends on table y1451.k3\n"
+                    "view y1451.w depends on schema y1451\n"
+                    "table y1451.r depends on schema y1451",
+                    None,
+                    None,
+                )
+            ]
+            c.add_notice_handler(lambda d: notices.append((d.message_primary, d.message_detail)))
+            c.execute("drop schema y1451 cascade")
+        finally:
+            c.execute("drop schema if exists y1451 cascade")
+            c.execute("drop schema if exists y1451b cascade")
+    assert notices[0] == (
+        "drop cascades to 4 other objects",
+        "drop cascades to table y1451.k\n"
+        "drop cascades to view y1451b.v\n"
+        "drop cascades to view y1451.w\n"
+        "drop cascades to table y1451.r",
+    )
+
+
+@pytest.mark.backlog_fixed("RP-1451")
+def test_drop_schema_cascade_drops_an_inheritance_child_once(dsn: str) -> None:
+    """An inheritance child is named, as it depends on its parent normally,
+    but its parent's drop takes it: there was a notice that it did not
+    exist."""
+    notices: list[tuple[str | None, str | None]] = []
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("create schema i1451")
+        c.execute("create table i1451.p (x int)")
+        c.execute("create table i1451.c () inherits (i1451.p)")
+        c.add_notice_handler(lambda d: notices.append((d.message_primary, d.message_detail)))
+        c.execute("drop schema i1451 cascade")
+    assert notices == [
+        (
+            "drop cascades to 2 other objects",
+            "drop cascades to table i1451.p\ndrop cascades to table i1451.c",
+        )
+    ]
 
 
 @pytest.mark.backlog_fixed("RP-1449")
