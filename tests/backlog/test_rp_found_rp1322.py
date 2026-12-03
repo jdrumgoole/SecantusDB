@@ -54,10 +54,13 @@ def test_a_comma_joins_rows_come_out_in_the_searched_order(
     assert _rows(_dsn(rust_pg), query) == rows
 
 
-@pytest.mark.backlog("RP-1672")
+@pytest.mark.backlog_fixed("RP-1672")
 def test_a_range_on_a_join_key_is_searched(rust_pg: Any) -> None:
-    """With a range on a join key that has an index, a three-way join is not
-    searched: it runs as written, and its rows come out in that order."""
+    """With a range on a join key that has an index, a three-way join was
+    not searched: it ran as written, and its rows came out in that order.
+    Fixed by RP-1356's change (a side bounded on an indexed key is the Index
+    Only Scan PostgreSQL hashes): the rows come out in PostgreSQL 15.20's
+    order, as `backlog.py verify` found on snapshot PR #3495."""
     query = (
         "select e.a, k.a, k2.a from e join k on e.b = k.b join k k2 on k2.a = e.a "
         "where k2.a < 3 and k.a < 25"

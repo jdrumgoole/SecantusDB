@@ -2806,20 +2806,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a comma item beside a left join is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a comma item beside a join using is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a comma item beside an on filter is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a comma item joined on two columns is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a comma item no clause joins is materialized], tests/backlog/test_rp_explain_costs.py::test_plan[a three-way comma join with an or filter is searched]
       Backlog-ID: RP-1671
 
-- [ ] **A three-way join with a range on an indexed join key is run in its
-      written order.** `select e.a, k.a, k2.a from e join k on e.b = k.b
-      join k k2 on k2.a = e.a where k2.a < 3 and k.a < 25` (`e`, `k`
-      analysed, 1000 rows, `k.a` the primary key) hashes `k` and then `k2`
-      onto `e`, both read by a Seq Scan, and returns `(1, 1, 1), (1, 11,
-      1), (1, 21, 1), ...`; a private PostgreSQL 15.20 cluster probes
-      `k`'s Index Scan (`Index Cond: (a < 25)`) with a Hash of `e` joined
-      to `k2`'s Index Only Scan, and returns `(1, 1, 1), (2, 2, 2), (1,
-      11, 1), ...`. `three_table_plan` declines such a join, so neither
-      the rows nor EXPLAIN follow its order; the comma form is alike.
-      Found while working RP-1322.
-      Verify: tests/backlog/test_rp_found_rp1322.py::test_a_range_on_a_join_key_is_searched
-      Backlog-ID: RP-1672
-
 - [ ] **A class-constant join is still unpriced under a small LIMIT, where
       an index holds a further ON equality's column, where two equalities
       share a member, and beside a third table.**
