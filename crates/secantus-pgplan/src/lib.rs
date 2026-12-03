@@ -16615,30 +16615,50 @@ fn check_assigned_literal(
     }
 }
 
-/// Where an expression starts, as PostgreSQL's `exprLocation` reports it.
+/// Where an expression starts, as PostgreSQL's `exprLocation` reports it
+/// (`nodeFuncs.c`): an operator expression, a function call, a boolean or
+/// a test is placed at the leftmost of its own location and its leading
+/// operand's (`leftmostLoc`), so `a + 0` is at the `a`, not the `+`
+/// (RP-1293). A node led by its keyword is at the keyword. An indirection
+/// is at its argument, as the `SubscriptingRef` / `FieldSelect` it is
+/// analysed into is.
 fn expr_location(node: &pg_query::protobuf::Node) -> Option<i32> {
-    let loc = match node.node.as_ref()? {
+    let at = |l: i32| (l >= 0).then_some(l);
+    let leftmost = |a: Option<i32>, b: Option<i32>| match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, None) => a,
+        (None, b) => b,
+    };
+    // `exprLocation` of a List: its first member with a known location.
+    let first = |l: &[pg_query::protobuf::Node]| l.iter().find_map(expr_location);
+    let of = |n: &Option<Box<pg_query::protobuf::Node>>| n.as_deref().and_then(expr_location);
+    match node.node.as_ref()? {
         // `leftmostLoc` of the cast and its operand: `65::int2` is reported
         // at the `65`.
-        N::TypeCast(t) => {
-            let inner = t.arg.as_deref().and_then(expr_location);
-            return match inner {
-                Some(i) if t.location < 0 || i < t.location => Some(i),
-                _ => (t.location >= 0).then_some(t.location),
-            };
-        }
-        N::FuncCall(f) => f.location,
-        N::AExpr(e) => e.location,
-        N::AConst(c) => c.location,
-        N::ColumnRef(c) => c.location,
-        N::ParamRef(p) => p.location,
-        N::RowExpr(r) => r.location,
-        N::AArrayExpr(a) => a.location,
-        N::SqlvalueFunction(f) => f.location,
-        N::SubLink(s) => s.location,
-        _ => return None,
-    };
-    (loc >= 0).then_some(loc)
+        N::TypeCast(t) => leftmost(of(&t.arg), at(t.location)),
+        N::FuncCall(f) => leftmost(at(f.location), first(&f.args)),
+        N::AExpr(e) => leftmost(at(e.location), of(&e.lexpr)),
+        N::BoolExpr(b) => leftmost(at(b.location), first(&b.args)),
+        N::NullTest(t) => leftmost(at(t.location), of(&t.arg)),
+        N::BooleanTest(t) => leftmost(at(t.location), of(&t.arg)),
+        N::SubLink(s) => leftmost(of(&s.testexpr), at(s.location)),
+        N::NamedArgExpr(n) => leftmost(at(n.location), of(&n.arg)),
+        N::XmlExpr(x) => leftmost(at(x.location), first(&x.args)),
+        N::CollateClause(c) => of(&c.arg),
+        N::AIndirection(i) => of(&i.arg),
+        N::AConst(c) => at(c.location),
+        N::ColumnRef(c) => at(c.location),
+        N::ParamRef(p) => at(p.location),
+        N::RowExpr(r) => at(r.location),
+        N::AArrayExpr(a) => at(a.location),
+        N::SqlvalueFunction(f) => at(f.location),
+        N::CaseExpr(c) => at(c.location),
+        N::CoalesceExpr(c) => at(c.location),
+        N::MinMaxExpr(m) => at(m.location),
+        N::GroupingFunc(g) => at(g.location),
+        N::SetToDefault(d) => at(d.location),
+        _ => None,
+    }
 }
 
 fn check_assignment_type_at(column: &Column, node: &pg_query::protobuf::Node) -> Result<()> {

@@ -6084,20 +6084,60 @@ a bare expression. The gap tests are in
       Verify: none -- an intermittent start stall under load, not reproduced; tests/test_rust_pgserver_slice.py::_Server's start deadline is the check
       Backlog-ID: RP-1136
 
-## Found while working RP-1126 (2026-11-28)
+## Found while working RP-1293 (2026-12-03)
 
-- [ ] **An error at an operator expression is placed at the operator, not
-      at the expression's start.** `select distinct a from (values (1))
-      v(a) order by a+0` is 42P10 at position 52 here, the `+`;
-      PostgreSQL 15.19 says 51, the `a`: `exprLocation` of an `A_Expr` is
-      the leftmost of its operator's location and its left operand's
-      (`leftmostLoc`), where `expr_location` (secantus-pgplan) takes the
-      operator's alone. `a * 2 desc` is 53 against 51. `expr_location`
-      has about 26 callers, so the other errors placed through it move
-      too; each is worth checking against the reference when this is
-      fixed.
-      Verify: tests/backlog/test_rp_found_rp1126.py::test_an_unlisted_order_by_expression_is_refused_at_its_start
-      Backlog-ID: RP-1293
+- [ ] **An INSERT or UPDATE of a mistyped expression is accepted, and a
+      boolean is written as an integer.** `update pt set a = 1 < 0` over
+      an `int` column writes 0 here; PostgreSQL 15.20 refuses it before
+      any row is read as 42804 ("column "a" is of type integer but
+      expression is of type boolean") at the column (19). `insert into
+      pt (a) values (1 > 0)` is written too (PostgreSQL: 42804 at 28),
+      where `insert ... select t || 'x'` is already refused. `set a = t
+      || 'x'` is tried as an integer row by row here (22P02, or nothing
+      over an empty table), and `set (a, b) = (1, t || 'x')` likewise
+      (PostgreSQL: 42804 at 28).
+      Verify: tests/backlog/test_rp_found_rp1293.py::test_an_assignment_of_a_mistyped_expression_is_refused
+      Backlog-ID: RP-1839
+
+- [ ] **A LIMIT / OFFSET with a column reference or a text argument is
+      refused with the wrong error.** `select * from pt limit a+1` is 0A000
+      "ColumnRef is not supported yet" here; PostgreSQL 15.20 says 42P10
+      "argument of LIMIT must not contain variables" at 24
+      (`transformLimitClause` / `checkExprIsVarFree`). `offset 'x' || 'y'`
+      and `offset 'x'::text` are 22P02 with no position here, 42804
+      "argument of OFFSET must be type bigint, not type text" at 33 there
+      (`coerce_to_specific_type`).
+      Verify: tests/backlog/test_rp_found_rp1293.py::test_a_limit_with_a_variable_or_a_text_argument_is_refused
+      Backlog-ID: RP-1840
+
+- [ ] **VALUES rows and ARRAY elements of types `select_common_type`
+      cannot match are cast row by row instead of refused.** `values (1),
+      (1 + 1.5), ('a' || 'b')` is 22P02 (`invalid input syntax for type
+      numeric: "ab"`) here; PostgreSQL 15.20 refuses it in parse analysis
+      as 42804 "VALUES types numeric and text cannot be matched" at 25.
+      `select array[a, t || 'x'] from pt` is 22P02 over a row and no error
+      over an empty table here, 42804 "ARRAY types integer and text cannot
+      be matched" at 17 there either way.
+      Verify: tests/backlog/test_rp_found_rp1293.py::test_values_and_array_of_unmatched_types_are_refused
+      Backlog-ID: RP-1841
+
+- [ ] **A CASE/WHEN condition that is not boolean is accepted.** `select
+      case when a then 1 end from pt` (`a int`) returns a NULL per row
+      here; PostgreSQL 15.20 refuses it as 42804 "argument of CASE/WHEN
+      must be type boolean, not type integer" at 18 (`coerce_to_boolean`
+      in `transformCaseExpr`).
+      Verify: tests/backlog/test_rp_found_rp1293.py::test_a_case_when_condition_that_is_not_boolean_is_refused
+      Backlog-ID: RP-1842
+
+- [ ] **`integer = text` is not refused as an undefined operator in a row
+      comparison, an IN list or `= ANY(array)`.** PostgreSQL 15.20 has no
+      such operator: `select row(1,2) = row(1, 'x'||1)` is 42883 at 17,
+      `where a in (1, 'x' || 'y')` and `where a = any(array['x'||'y'])`
+      42883 at 26. Here the row comparison is 0A000 ("comparing int32 with
+      string using = is not supported yet"), the IN list casts the text to
+      integer (22P02), and `= ANY` compares and returns no row.
+      Verify: tests/backlog/test_rp_found_rp1293.py::test_integer_equals_text_is_an_undefined_operator
+      Backlog-ID: RP-1843
 
 ## Found while working RP-290 (2026-11-26)
 
