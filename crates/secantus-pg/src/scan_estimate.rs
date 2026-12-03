@@ -12094,6 +12094,9 @@ fn key_constant(filter: &Document, field: &str) -> Option<Option<bson::Bson>> {
                     bson::Bson::Document(_)
                         if keeps_join_clause(&bson::doc! { k: v.clone() }, field) => {}
                     bson::Bson::Document(_) | bson::Bson::RegularExpression(_) => *other = true,
+                    // `a IS NULL`, a `NullTest`: a restriction of the key's
+                    // scan, never a member of its class (RP-1364).
+                    bson::Bson::Null => {}
                     v => found.push(v),
                 }
             }
@@ -14942,6 +14945,9 @@ fn keeps_join_clause(filter: &Document, field: &str) -> bool {
             _ => false,
         }),
         ("$or", bson::Bson::Array(items)) => items.len() >= 2,
+        // `a IS NULL`: a `NullTest`, which `distribute_qual_to_rels` makes
+        // no equivalence of (RP-1364).
+        (k, bson::Bson::Null) if k == field => true,
         (k, bson::Bson::Document(d)) if k == field => {
             !d.is_empty()
                 && d.iter().all(|(op, c)| match (op.as_str(), c) {
@@ -15477,6 +15483,29 @@ mod key_bound_tests {
             &doc! { "$and": [{ "a": 5 }, { "b": "v1" }] },
             "a"
         ));
+    }
+
+    #[test]
+    fn a_null_test_of_the_key_is_a_restriction_and_no_constant() {
+        use super::{keeps_join_clause, key_constant};
+        // `a IS NULL` is a `NullTest`, no member of the key's class: the
+        // join clause stays, and the key has no constant (RP-1364).
+        assert!(keeps_join_clause(&doc! { "a": null }, "a"));
+        assert!(keeps_join_clause(
+            &doc! { "$and": [{ "a": null }, { "b": "v1" }] },
+            "a"
+        ));
+        assert_eq!(key_constant(&doc! { "a": null }, "a"), None);
+        // Beside an equality the equality is still the class's constant.
+        assert_eq!(
+            key_constant(&doc! { "$and": [{ "a": null }, { "a": 5 }] }, "a"),
+            Some(Some(bson::Bson::Int32(5)))
+        );
+        // `a = NULL` is no null test.
+        assert_eq!(
+            key_constant(&doc! { "a": { "$eq": null } }, "a"),
+            Some(None)
+        );
     }
 }
 

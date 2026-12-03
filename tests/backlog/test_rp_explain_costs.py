@@ -15756,10 +15756,10 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              Filter: ((b = 'v1'::text) OR (a = 4))",
         ],
     ),
-    # The reduced join is drawn as PostgreSQL's, its null test of the key
-    # unpriced as an inner join's is.
+    # The reduced join was drawn as PostgreSQL's, its null test of the key
+    # unpriced as an inner join's was (RP-1364, fixed).
     "a left join made inner beside a null test of its key is priced": (
-        "RP-1364",
+        "RP-1364:fixed",
         _ANALYSED,
         "explain select * from e left join e e2 on e.a = e2.a"
         " where length(e2.b) > 1 and e2.a is null",
@@ -16450,10 +16450,11 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (RP-1364, found
-    # while working RP-1238): a side's NULL test of its own join key is its
-    # scan's filter, one row, which PostgreSQL hashes.
+    # while working RP-1238, fixed): a side's NULL test of its own join key
+    # is its scan's filter, one row, which PostgreSQL hashes. Here it was
+    # refused as though it fixed the key's equivalence class.
     "an inner join whose where tests one side's key is null is priced": (
-        "RP-1364",
+        "RP-1364:fixed",
         _ANALYSED,
         "explain select * from e join e e2 on e.a = e2.a where e.a is null",
         [
@@ -16466,7 +16467,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a left join whose where tests its preserved key is null is priced": (
-        "RP-1364",
+        "RP-1364:fixed",
         _ANALYSED,
         "explain select * from e left join e e2 on e.a = e2.a where e.a is null",
         [

@@ -3155,7 +3155,11 @@ a regression test.
       2026-12-02 working RP-1312 (a change to EXPLAIN's printing only): a
       3-worker run of 20 files, load average 3-3.5, the same file's module
       server held past 30 s and then 10 s more after SIGTERM, 1 teardown
-      error beside 3,662 passes; the test alone stops in 0.5 s.
+      error beside 3,662 passes; the test alone stops in 0.5 s. Seen
+      again 2026-12-03 working RP-1364 (a change to EXPLAIN's costing
+      only): `tools/backlog.py verify --regressions` over 11 files, 3
+      workers, load average 4-5, the same file's module server held past
+      30 s and 10 s more, 1 teardown error beside 2,561 passes.
       Verify: none -- a stop time under load; no test can hold a budget on a shared machine
       Backlog-ID: RP-1756
 
@@ -5563,26 +5567,6 @@ a bare expression. The gap tests are in
       for more than one clause.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an anti join on two hash clauses to a primary key is priced], tests/backlog/test_rp_explain_costs.py::test_plan[an anti join on two hash clauses from a primary key is priced]
       Backlog-ID: RP-1859
-
-## Found while working RP-1238 (2026-11-29)
-
-- [ ] **A join side's WHERE test of its own join key `IS NULL` is
-      unpriced.** `explain select * from e join e e2 on e.a = e2.a where
-      e.a is null` is in PostgreSQL 15.20 (a private cluster, the gap
-      tests' analysed `e`) `Hash Join (cost=15.01..33.77 rows=1
-      width=14)`, the test `e`'s scan filter (`rows=1`, `Filter: (a IS
-      NULL)`) and that scan hashed; the LEFT join's form (`e left join e
-      e2 ... where e.a is null`) is the same plan as a `Hash Right Join`.
-      Here both draw that filter on the scan but print every cost zero:
-      `hash_join_estimate_over`'s `priced` refuses a side filter naming
-      the join key (unless `keeps_join_clause`), as a restriction of the
-      key changes the key's statistics `eqjoinsel` and the bucket size
-      read. Found while working RP-1238. A LEFT join a strict conjunct
-      makes inner (`e left join e2 ... where length(e2.b) > 1 and e2.a is
-      null`, RP-1243) is drawn as PostgreSQL's plan and unpriced for the
-      same reason.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an inner join whose where tests one side's key is null is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join whose where tests its preserved key is null is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join made inner beside a null test of its key is priced]
-      Backlog-ID: RP-1364
 
 ## Found while working RP-1071 (2026-11-26)
 
