@@ -138,6 +138,9 @@ pub(crate) fn lower_create(
             _ => return Err(Error::Unsupported("this partitioning strategy".into())),
         };
         let mut columns = Vec::new();
+        // Which keys are expressions (`partattrs` 0): a column's name may
+        // look like an expression's text (RP-1449).
+        let mut expression = Vec::new();
         // Each key's COLLATE and operator class as written, resolved once
         // the table's columns are (`key_types`): the element's own COLLATE,
         // and the one a key expression carries at its top.
@@ -179,11 +182,18 @@ pub(crate) fn lower_create(
                             if c.fields.len() == 1 && column_ref_name(c).is_some() =>
                         {
                             columns.push(Bson::String(column_ref_name(c).unwrap_or_default()));
+                            expression.push(Bson::Boolean(false));
                         }
-                        _ => columns.push(Bson::String(format!("({})", deparse_expr(inner)?))),
+                        _ => {
+                            columns.push(Bson::String(format!("({})", deparse_expr(inner)?)));
+                            expression.push(Bson::Boolean(true));
+                        }
                     }
                 }
-                None if !e.name.is_empty() => columns.push(Bson::String(e.name.clone())),
+                None if !e.name.is_empty() => {
+                    columns.push(Bson::String(e.name.clone()));
+                    expression.push(Bson::Boolean(false));
+                }
                 None => return Err(Error::Parse("an empty partition key".into())),
             }
             key_collate.push(name_of(&e.collation).pop().unwrap_or(Bson::Null));
@@ -206,6 +216,7 @@ pub(crate) fn lower_create(
             bson::doc! {
                 "strategy": strategy,
                 "columns": columns,
+                "expression": expression,
                 "key_collate": key_collate,
                 "expr_collate": expr_collate,
                 "key_opclass": key_opclass,
@@ -308,20 +319,74 @@ pub(crate) fn apply_column_options(
     Ok(())
 }
 
+/// Which of `by`'s keys (`partition_by`) are expressions, in declared
+/// order: `partattrs` 0, the expression's tree being in `partexprs`. A
+/// table partitioned before RP-1449 recorded none, and its expression keys
+/// are the parenthesised entries: no key column could then start with `(`.
+pub fn key_expressions(by: Option<&Document>) -> Vec<bool> {
+    let Some(by) = by else {
+        return Vec::new();
+    };
+    let columns = by
+        .get_array("columns")
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    match by.get_array("expression") {
+        Ok(flags) => columns
+            .iter()
+            .enumerate()
+            .map(|(i, _)| flags.get(i).and_then(Bson::as_bool).unwrap_or(false))
+            .collect(),
+        Err(_) => columns
+            .iter()
+            .map(|c| c.as_str().is_some_and(|c| c.starts_with('(')))
+            .collect(),
+    }
+}
+
+/// The partition key of `by` (`partition_by`) in declared order: each a
+/// column's name or an expression's parenthesised SQL, and whether it is
+/// an expression ([`key_expressions`]).
+pub fn key_entries(by: &Document) -> Vec<(String, bool)> {
+    let flags = key_expressions(Some(by));
+    by.get_array("columns")
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .zip(flags)
+        .map(|(c, e)| (c.as_str().unwrap_or_default().to_string(), e))
+        .collect()
+}
+
+/// The partition key of the partitioned table `def`, as [`key_entries`];
+/// empty for a table that is not partitioned.
+pub fn table_key_entries(def: &TableDef) -> Vec<(String, bool)> {
+    def.extra
+        .get_document("partition_by")
+        .map(key_entries)
+        .unwrap_or_default()
+}
+
+/// `has_partition_attrs`: is `column` of the partitioned table `def` part
+/// of its partition key, as a key column or inside a key expression? Such a
+/// column can be neither dropped nor retyped.
+pub fn key_uses_column(def: &TableDef, column: &str) -> bool {
+    table_key_entries(def).iter().any(|(n, expression)| {
+        if !expression {
+            return n == column;
+        }
+        parse_select_target(&format!("SELECT {n}"))
+            .is_some_and(|node| columns_referenced(&node, def).iter().any(|c| c == column))
+    })
+}
+
 /// Each partition key's type, in declared order: a column's own, an
 /// expression's as it types over the table. Recorded as `key_types`.
 pub(crate) fn key_types(def: &mut TableDef) -> Result<()> {
     let Ok(by) = def.extra.get_document("partition_by").cloned() else {
         return Ok(());
     };
-    let names: Vec<String> = by
-        .get_array("columns")
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
+    let names = key_entries(&by);
     let written = |field: &str, i: usize| -> Option<Bson> {
         by.get_array(field)
             .ok()
@@ -334,8 +399,9 @@ pub(crate) fn key_types(def: &mut TableDef) -> Result<()> {
         "btree"
     };
     let (mut types, mut collations, mut opclasses) = (Vec::new(), Vec::new(), Vec::new());
-    for (i, n) in names.iter().enumerate() {
-        let ty = if n.starts_with('(') {
+    for (i, (n, expression)) in names.iter().enumerate() {
+        let expression = *expression;
+        let ty = if expression {
             match plan_check_expression(n, def)? {
                 ColumnExpr::Row { result_type, .. } if !result_type.is_empty() => result_type,
                 _ => "text".to_string(),
@@ -359,7 +425,7 @@ pub(crate) fn key_types(def: &mut TableDef) -> Result<()> {
                 })
             });
             (
-                key_collation(i, n, &ty, key_collate, expr_collate, def)?,
+                key_collation(i, n, expression, &ty, key_collate, expr_collate, def)?,
                 key_opclass(method, &ty, parts.as_deref())?,
             )
         };
@@ -381,7 +447,8 @@ pub(crate) fn key_types(def: &mut TableDef) -> Result<()> {
     Ok(())
 }
 
-/// The collation partition key `i` (`n`, of type `ty`) compares under, as
+/// The collation partition key `i` (`n`, an expression's text when
+/// `expression`, of type `ty`) compares under, as
 /// `ComputePartitionAttrs` settles it: the expression's own (the COLLATE at
 /// its top, else the one it derives) must exist for a collatable type, then
 /// the element's COLLATE overrides it -- 42804 for a type that takes none,
@@ -389,6 +456,7 @@ pub(crate) fn key_types(def: &mut TableDef) -> Result<()> {
 fn key_collation(
     i: usize,
     n: &str,
+    expression: bool,
     ty: &str,
     key_collate: Option<String>,
     expr_collate: Option<String>,
@@ -397,10 +465,10 @@ fn key_collation(
     let collatable = collation::collatable(ty);
     let mut chosen = match expr_collate {
         Some(c) => Some(c),
-        None => natural_collation(n, def),
+        None => natural_collation(n, expression, def),
     };
     // `CheckAttributeType`, before the element's COLLATE is looked at.
-    if n.starts_with('(')
+    if expression
         && collatable
         && chosen
             .as_deref()
@@ -478,12 +546,13 @@ fn default_opclass(method: &str, ty: &str) -> Option<misc_alter::OpClass> {
         .cloned()
 }
 
-/// The collation partition key `n` has of itself (`exprCollation`, or the
-/// column's): a column's declared one, else its type's; an expression's as
-/// parse analysis assigns it. `None` for a type that takes none;
+/// The collation partition key `n` (an expression's text when
+/// `expression`) has of itself (`exprCollation`, or the column's): a
+/// column's declared one, else its type's; an expression's as parse
+/// analysis assigns it. `None` for a type that takes none;
 /// [`collation::INDETERMINATE`] for implicit collations that conflict.
-pub fn natural_collation(n: &str, def: &TableDef) -> Option<String> {
-    if !n.starts_with('(') {
+pub fn natural_collation(n: &str, expression: bool, def: &TableDef) -> Option<String> {
+    if !expression {
         let col = def.column(n)?;
         return match col.extra.get_str("collation") {
             Ok(c) => Some(c.to_string()),
@@ -610,6 +679,7 @@ pub fn key_decoration(def: &TableDef, i: usize, n: &str) -> String {
     let Ok(by) = def.extra.get_document("partition_by") else {
         return String::new();
     };
+    let expression = key_entries(by).get(i).is_some_and(|(_, e)| *e);
     let mut out = String::new();
     let collation = by
         .get_array("collations")
@@ -617,7 +687,8 @@ pub fn key_decoration(def: &TableDef, i: usize, n: &str) -> String {
         .and_then(|a| a.get(i))
         .and_then(Bson::as_str)
         .unwrap_or_default();
-    if !collation.is_empty() && natural_collation(n, def).as_deref() != Some(collation) {
+    if !collation.is_empty() && natural_collation(n, expression, def).as_deref() != Some(collation)
+    {
         out.push_str(&format!(" COLLATE {}", scalar::quote_identifier(collation)));
     }
     let opclass = by
@@ -708,6 +779,9 @@ pub fn render_datum(text: &str, pg_type: &str, typmod: i32) -> String {
 /// One key column or (parenthesised) expression, as bounds need it.
 pub struct KeyColumn<'a> {
     pub name: &'a str,
+    /// Whether `name` is an expression's parenthesised SQL rather than a
+    /// column's name (RP-1449).
+    pub expression: bool,
     pub ty: &'a str,
     /// The collation its values compare under (`partcollation`, see
     /// [`key_comparison`]); `None` where a plain comparison already does.
@@ -720,8 +794,8 @@ pub struct KeyColumn<'a> {
 
 /// The type modifier of key `name` of `def`: its column's, -1 for an
 /// expression.
-pub fn key_typmod(def: &TableDef, name: &str) -> i32 {
-    if name.starts_with('(') {
+pub fn key_typmod(def: &TableDef, name: &str, expression: bool) -> i32 {
+    if expression {
         return -1;
     }
     def.column(name).map_or(-1, |c| c.typmod)
@@ -740,8 +814,12 @@ impl KeyColumn<'_> {
     fn operand(&self) -> String {
         match self.collation.as_deref() {
             // citext's own operators already compare so.
-            None | Some(collation::CITEXT) => kq(self.name),
-            Some(c) => format!("{} COLLATE {}", kq(self.name), scalar::quote_identifier(c)),
+            None | Some(collation::CITEXT) => kq(self.name, self.expression),
+            Some(c) => format!(
+                "{} COLLATE {}",
+                kq(self.name, self.expression),
+                scalar::quote_identifier(c)
+            ),
         }
     }
 
@@ -770,9 +848,16 @@ impl KeyColumn<'_> {
     }
 }
 
-/// What key `i` (`name`, of type `ty`) of the partitioned table `def`
-/// compares under, for [`KeyColumn::collation`].
-pub fn key_comparison(def: &TableDef, i: usize, name: &str, ty: &str) -> Option<String> {
+/// What key `i` (`name`, an expression's text when `expression`, of type
+/// `ty`) of the partitioned table `def` compares under, for
+/// [`KeyColumn::collation`].
+pub fn key_comparison(
+    def: &TableDef,
+    i: usize,
+    name: &str,
+    expression: bool,
+    ty: &str,
+) -> Option<String> {
     if collation::is_citext_type(ty) {
         return Some(collation::CITEXT.to_string());
     }
@@ -780,7 +865,7 @@ pub fn key_comparison(def: &TableDef, i: usize, name: &str, ty: &str) -> Option<
     let chosen = match by.get_array("collations") {
         Ok(a) => a.get(i)?.as_str()?.to_string(),
         // A table of before RP-1091 recorded none: the key's own.
-        Err(_) => natural_collation(name, def)?,
+        Err(_) => natural_collation(name, expression, def)?,
     };
     if chosen.is_empty() || chosen == collation::INDETERMINATE {
         return None;
@@ -802,7 +887,7 @@ pub fn key_comparison(def: &TableDef, i: usize, name: &str, ty: &str) -> Option<
         return Some(if pattern { "C".into() } else { chosen });
     }
     // Byte order: said only over a key that may carry another collation.
-    let plain = !name.starts_with('(')
+    let plain = !expression
         && def
             .column(name)
             .is_some_and(|c| collation::column_collation(c).is_none())
@@ -837,7 +922,7 @@ pub fn bound_condition(key: &Key<'_>, bound: &Document, siblings: &[Document]) -
                 parts.push(format!("{} IN ({})", col.operand(), listed.join(", ")));
             }
             if values.iter().any(Option::is_none) {
-                parts.push(format!("{} IS NULL", kq(col.name)));
+                parts.push(format!("{} IS NULL", kq(col.name, col.expression)));
             }
             if parts.is_empty() {
                 "false".into()
@@ -851,7 +936,7 @@ pub fn bound_condition(key: &Key<'_>, bound: &Document, siblings: &[Document]) -
             let mut parts: Vec<String> = key
                 .columns
                 .iter()
-                .map(|c| format!("{} IS NOT NULL", kq(c.name)))
+                .map(|c| format!("{} IS NOT NULL", kq(c.name, c.expression)))
                 .collect();
             if let Some(lo) = lexicographic(key, &from, ">") {
                 parts.push(lo);
@@ -879,7 +964,11 @@ pub fn bound_condition(key: &Key<'_>, bound: &Document, siblings: &[Document]) -
                         Some(collation) => format!("{ty} COLLATE {collation}"),
                         None => ty,
                     };
-                    format!("{}, {}", scalar::quote_literal(&ty), kq(c.name))
+                    format!(
+                        "{}, {}",
+                        scalar::quote_literal(&ty),
+                        kq(c.name, c.expression)
+                    )
                 })
                 .collect();
             format!(
@@ -949,8 +1038,8 @@ fn lexicographic(key: &Key<'_>, bound: &[Option<String>], op: &str) -> Option<St
 
 /// A key in a bound condition: a column by its quoted name, an expression
 /// key (stored parenthesised) as written.
-fn kq(c: &str) -> String {
-    if c.starts_with('(') {
+fn kq(c: &str, expression: bool) -> String {
+    if expression {
         c.to_string()
     } else {
         scalar::quote_identifier(c)
@@ -1012,7 +1101,8 @@ pub fn qual_keys(parent: &TableDef) -> Vec<QualKey> {
             })
             .unwrap_or_default()
     };
-    let (names, types, collations) = (strs("columns"), strs("key_types"), strs("collations"));
+    let names = key_entries(by);
+    let (types, collations) = (strs("key_types"), strs("collations"));
     let opclasses: Vec<i64> = by
         .get_array("opclasses")
         .map(|a| a.iter().map(|v| v.as_i64().unwrap_or(0)).collect())
@@ -1021,8 +1111,8 @@ pub fn qual_keys(parent: &TableDef) -> Vec<QualKey> {
     names
         .iter()
         .enumerate()
-        .map(|(i, n)| {
-            let expression = n.starts_with('(');
+        .map(|(i, (n, expression))| {
+            let expression = *expression;
             // `parttypid` / `parttypmod`: a domain or enum column is of its
             // domain or enum, which carries no modifier.
             let (ty, typmod) = match parent.column(n).filter(|_| !expression) {
@@ -1042,7 +1132,7 @@ pub fn qual_keys(parent: &TableDef) -> Vec<QualKey> {
             };
             let collation = collations.get(i).filter(|c| !c.is_empty()).cloned();
             let type_collation =
-                natural_collation(n, parent).filter(|c| c != collation::INDETERMINATE);
+                natural_collation(n, expression, parent).filter(|c| c != collation::INDETERMINATE);
             let class = opclasses
                 .get(i)
                 .and_then(|oid| all_classes.iter().find(|c| c.oid == *oid));
@@ -1517,20 +1607,25 @@ fn comparison_key(parent: &TableDef) -> Key<'_> {
             .unwrap_or_default()
     };
     let (names, types) = (strs("columns"), strs("key_types"));
+    let expressions = key_expressions(by);
     Key {
         columns: names
             .iter()
             .enumerate()
             .filter_map(|(i, n)| {
-                let ty = types
-                    .get(i)
-                    .copied()
-                    .or_else(|| parent.column(n).map(|c| c.pg_type.as_str()))?;
+                let expression = expressions.get(i).copied().unwrap_or(false);
+                let ty = types.get(i).copied().or_else(|| {
+                    parent
+                        .column(n)
+                        .filter(|_| !expression)
+                        .map(|c| c.pg_type.as_str())
+                })?;
                 Some(KeyColumn {
                     name: n,
+                    expression,
                     ty,
-                    collation: key_comparison(parent, i, n, ty),
-                    typmod: key_typmod(parent, n),
+                    collation: key_comparison(parent, i, n, expression, ty),
+                    typmod: key_typmod(parent, n, expression),
                 })
             })
             .collect(),
@@ -1882,6 +1977,30 @@ pub(crate) fn rewrite_tableoid(
 mod tests {
     use super::*;
 
+    /// A key column's name may look like an expression's text: the stored
+    /// flag tells them apart, and a table partitioned before it was kept
+    /// reads its parenthesised entries as expressions (RP-1449).
+    #[test]
+    fn key_entries_tell_a_column_from_an_expression() {
+        let flagged = bson::doc! {
+            "columns": ["(x", "(a + 1)", "a"],
+            "expression": [false, true, false],
+        };
+        assert_eq!(
+            key_entries(&flagged),
+            vec![
+                ("(x".to_string(), false),
+                ("(a + 1)".to_string(), true),
+                ("a".to_string(), false),
+            ]
+        );
+        let legacy = bson::doc! { "columns": ["a", "(a + 1)"] };
+        assert_eq!(
+            key_entries(&legacy),
+            vec![("a".to_string(), false), ("(a + 1)".to_string(), true)]
+        );
+    }
+
     /// The collation a partition key has of itself, which decides whether
     /// `pg_get_partkeydef` prints its COLLATE, each measured on PostgreSQL
     /// 15.19 (RP-1091): a column's declared one, `name`'s "C", a cast's
@@ -1916,7 +2035,12 @@ mod tests {
             ("((t || u) COLLATE \"default\")", Some("default")),
             ("(length(t))", None),
         ] {
-            assert_eq!(natural_collation(key, &def).as_deref(), want, "{key}");
+            let expression = key.starts_with('(');
+            assert_eq!(
+                natural_collation(key, expression, &def).as_deref(),
+                want,
+                "{key}"
+            );
         }
     }
 }

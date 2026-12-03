@@ -132,10 +132,10 @@ def test_drop_schema_cascade_drops_a_partition_with_its_parent(dsn: str) -> None
     assert notices == ["drop cascades to table s1451.k"]
 
 
-@pytest.mark.backlog("RP-1449")
+@pytest.mark.backlog_fixed("RP-1449")
 def test_a_key_column_may_start_with_a_parenthesis(dsn: str) -> None:
-    """A key column named `(x` is a column, not an expression; here the
-    CREATE is 42601."""
+    """A key column named `(x` is a column, not an expression; the CREATE
+    was 42601, the key read as an expression's text."""
     answer = _answers(
         dsn,
         [

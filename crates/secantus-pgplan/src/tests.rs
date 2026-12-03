@@ -3994,6 +3994,7 @@ fn a_bound_condition_compares_under_the_keys_collation() {
         let key = partitions::Key {
             columns: vec![partitions::KeyColumn {
                 name: "t",
+                expression: false,
                 ty: "text",
                 collation: collation.map(str::to_string),
                 typmod: -1,

@@ -6791,19 +6791,6 @@ Measured on PostgreSQL 15.20. The gap tests are in
 Measured on PostgreSQL 15.20 (a private cluster, as each needs DDL). The
 gap tests are in `tests/backlog/test_rp_found_rp1229.py`.
 
-- [ ] **A partition key column whose name starts with `(` is read as an
-      expression.** `create table k ("(x" int) partition by list ("(x")`
-      is a table on PostgreSQL, and `pg_get_partkeydef` prints `LIST
-      ("(x")`; here it is 42601. `partition_by.columns` in the catalog
-      keeps a column's bare name or an expression's parenthesised SQL, and
-      nine places in `partitions.rs` and `partition.rs` tell them apart
-      with `starts_with('(')`. PostgreSQL keeps the two apart (`partattrs`
-      is 0 for an expression, whose tree is in `partexprs`), so the catalog
-      should too. That changes what is stored, so a table partitioned
-      before must still be read.
-      Verify: tests/backlog/test_rp_found_rp1229.py::test_a_key_column_may_start_with_a_parenthesis
-      Backlog-ID: RP-1449
-
 - [ ] **`DROP SCHEMA ... CASCADE` lists a partition as an object of its
       own.** For a partitioned table `k` with a partition `k2`, PostgreSQL
       sends one notice, `drop cascades to table s.k`: the partition goes
@@ -6812,6 +6799,44 @@ gap tests are in `tests/backlog/test_rp_found_rp1229.py`.
       skipping`, as the parent's drop has already taken the partition.
       Verify: tests/backlog/test_rp_found_rp1229.py::test_drop_schema_cascade_drops_a_partition_with_its_parent
       Backlog-ID: RP-1451
+
+## Found while working RP-1449 (2026-12-03)
+
+Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
+`tests/backlog/test_rp_found_rp1449.py`.
+
+- [ ] **ALTER TABLE on a partition is refused as an ALTER VIEW.** `alter
+      table p1449a drop column y` (and `alter column y type bigint`) on a
+      partition of `p1449` is 0A000 `ALTER VIEW ... this action is not
+      supported yet` here; PostgreSQL 15.20 says 42P16 `cannot drop
+      inherited column "y"` (`cannot alter inherited column "y"`).
+      `refuse_partition_shape_change` in `partition.rs` has those messages,
+      but the statement never reaches it: the planner sees the partition as
+      the view over its parent it is installed as.
+      Verify: tests/backlog/test_rp_found_rp1449.py::test_a_partitions_inherited_column_is_refused_by_name
+      Backlog-ID: RP-1963
+
+- [ ] **ALTER COLUMN TYPE to a type that does not exist is 42804.** `alter
+      table t alter column x type nosuchtype` is 42804 `column "x" cannot
+      be cast automatically to type nosuchtype` here; PostgreSQL 15.20
+      looks the type up in `ATPrepAlterColumnType` and says 42704 `type
+      "nosuchtype" does not exist`. The lookup comes after the inherited
+      and partition-key checks there, so over a partition key column the
+      42P16 wins (`refuse_partition_key_change` runs in the executor, after
+      the planner's 42804 today). The shell-type case is RP-1380's find
+      beside it.
+      Verify: tests/backlog/test_rp_found_rp1449.py::test_alter_column_type_to_an_unknown_type_is_42704
+      Backlog-ID: RP-1964
+
+- [ ] **`pg_partitioned_table.partexprs` is always NULL.** For `partition
+      by range (x, (x + y))`, PostgreSQL's `partexprs` is the expression's
+      `nodeToString` tree, and `pg_get_expr(partexprs, partrelid)` prints
+      `(x + y)`; here the column is NULL. The catalog keeps each key
+      expression's SQL in `partition_by.columns` (flagged by
+      `partition_by.expression`), so the text is there; the tree, and
+      `pg_get_expr` over it, are what is missing.
+      Verify: tests/backlog/test_rp_found_rp1449.py::test_partexprs_holds_a_key_expression
+      Backlog-ID: RP-1965
 
 ## Found while working RP-1295 (2026-11-30)
 

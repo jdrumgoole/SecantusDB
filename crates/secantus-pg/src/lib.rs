@@ -37104,6 +37104,8 @@ impl PgHandler {
                     }
                     return Err(missing_column(name));
                 };
+                // `ATExecDropColumn`: a partition key's column stays.
+                Self::refuse_partition_key_change(def, name, "drop")?;
                 let column = i64::from(def.attnum(at));
                 self.report_auto_cascades(|| self.column_addresses(table, column))?;
             }
@@ -37112,6 +37114,10 @@ impl PgHandler {
             | A::AlterType { column, .. } => {
                 if def.column(column).is_none() {
                     return Err(missing_column(column));
+                }
+                if matches!(action, A::AlterType { .. }) {
+                    // `ATPrepAlterColumnType`, before the type is looked up.
+                    Self::refuse_partition_key_change(def, column, "alter")?;
                 }
             }
             A::AddCheck(check) => {
@@ -48637,9 +48643,8 @@ impl PgHandler {
                     def.extra.insert("partition_bound", bound);
                 }
                 if let Ok(spec) = def.extra.get_document("partition_by") {
-                    for c in spec.get_array("columns").into_iter().flatten() {
-                        let c = c.as_str().unwrap_or_default();
-                        if !c.starts_with('(') && def.column(c).is_none() {
+                    for (c, expression) in secantus_pgplan::partitions::key_entries(spec) {
+                        if !expression && def.column(&c).is_none() {
                             return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
                                 "ERROR".into(),
                                 "42703".into(),
