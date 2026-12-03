@@ -3670,15 +3670,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       Verify: tests/backlog/test_rm_found_rm917.py::test_a_near_update_reports_its_works
       Backlog-ID: RM-984
 
-- [ ] **`explain` lists `$toString` as written.** mongod 8.2.11 prints
-      `{$toString: "$a"}` in a `$project` as the `$convert` it parses it
-      into (`{$convert: {input: "$a", to: {$const: "string"}, format:
-      {$const: "auto"}}}`); this server prints `{$toString: ["$a"]}`. The
-      other `$to...` operators were not measured. Measured 2026-12-01
-      working RM-920.
-      Verify: tests/backlog/test_rm_found_rm920.py::test_to_string_is_listed_as_a_convert
-      Backlog-ID: RM-1071
-
 ## Found working RM-1048, oplog scans (2026-12-01)
 
 - [ ] **A LIMIT under a SUBPLAN is worked once too often.** `explain` of a
