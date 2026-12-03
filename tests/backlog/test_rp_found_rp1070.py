@@ -24,7 +24,8 @@ was made to price its index scans (each test names its table's rows):
   ICU collation (RP-1500, fixed), or an indexed array's `=` ANDed with
   a filter (RP-1501, fixed), and does not price a join filter on an
   indexed string key (RP-1502; its hash join of keys of two collations,
-  fixed), or a GROUP BY of an indexed text column (RP-1503).
+  fixed). It did not price a GROUP BY of an indexed text column
+  (RP-1503, fixed).
 
 And, measured the same way on 2026-12-02 while working RP-1499:
 
@@ -663,9 +664,12 @@ def test_an_indeterminate_collation_carries_its_hint(dsn: str) -> None:
     )
 
 
-@pytest.mark.backlog("RP-1503")
+@pytest.mark.backlog_fixed("RP-1503")
 def test_explain_prices_a_group_by_of_indexed_text(dsn: str) -> None:
-    """A HashAggregate over an indexed text key is priced."""
+    """A HashAggregate over an indexed text key was unpriced: an index on
+    a table refused the pricing, where PostgreSQL weighs the
+    GroupAggregate over the index scan in the keys' order and keeps the
+    hash."""
     plan = _explain(
         dsn,
         {

@@ -52772,12 +52772,12 @@ impl PgHandler {
                     }
                 }
                 // A GROUP BY with counts, straight over one user table's
-                // sequential scan, hashed (RP-322): the scan's estimate,
-                // then `cost_agg` (AGG_HASHED). Priced only where
-                // PostgreSQL keeps the HashAggregate over a Sort +
-                // GroupAggregate (`sorted_grouping_wins`), with no index on
-                // the table to offer presorted input, every key projected
-                // at most once, and few enough groups that the hash table fits
+                // scan, hashed (RP-322): the scan's estimate, then
+                // `cost_agg` (AGG_HASHED). Priced only where PostgreSQL
+                // keeps the HashAggregate over a Sort + GroupAggregate and
+                // over a GroupAggregate of each index scan already in the
+                // keys' order (RP-1503), every key projected at most once,
+                // and few enough groups that the hash table fits
                 // `hash_mem` (past about 50,000 the planner prices its
                 // spilling, which is not modelled). A key may be an
                 // expression over the table's columns (RP-1310): the scan
@@ -52788,7 +52788,7 @@ impl PgHandler {
                     && tree.details.len() == 1
                     && tree.children.len() == 1
                     && tree.children[0].children.is_empty()
-                    && tree.children[0].name.starts_with("Seq Scan on ")
+                    && explain::is_relation_scan(&tree.children[0].name)
                 {
                     if let Statement::Aggregate(agg) = inner.as_ref() {
                         let indexed = self
@@ -52809,10 +52809,29 @@ impl PgHandler {
                         });
                         let keys = &agg.group_by;
                         let parts = scan_estimate::group_key_parts(keys, |f| Some(f.to_string()));
-                        if let Some(parts) = parts.filter(|_| {
+                        // `remove_useless_groupby_columns`: keys holding
+                        // the whole primary key and more group by that key
+                        // alone, which the Group Key does not yet print.
+                        let pk_and_more = |parts: &scan_estimate::GroupKeyParts| {
+                            self.shared_table_defs().is_ok_and(|defs| {
+                                defs.iter().any(|d| {
+                                    let pk: Vec<String> = d
+                                        .columns
+                                        .iter()
+                                        .filter(|c| c.pk)
+                                        .map(|c| c.field())
+                                        .collect();
+                                    d.name == agg.table
+                                        && !pk.is_empty()
+                                        && keys.len() > pk.len()
+                                        && pk.iter().all(|f| parts.plain.contains(f))
+                                })
+                            })
+                        };
+                        if let Some(parts) = parts.filter(|parts| {
                             counts
-                                && !indexed
                                 && !keys.is_empty()
+                                && !pk_and_more(parts)
                                 && (1..keys.len()).all(|i| {
                                     !keys[..i]
                                         .iter()
@@ -52836,8 +52855,60 @@ impl PgHandler {
                                 parts.plain.clone(),
                                 agg.items.iter().filter_map(|it| it.field.clone()),
                             );
-                            if let (Some((mut scan, None)), Some((keyed, None)), Some(groups)) = (
-                                self.scan_estimate(&agg.table, &agg.filter, &fields),
+                            // Over an indexed table, the path the scan
+                            // takes, and each index scan already in the
+                            // keys' order: a GroupAggregate's input with no
+                            // Sort (`add_paths_to_grouping_rel`; RP-1503,
+                            // RP-1543). Their correlation, where not
+                            // measured, is priced at its floor: the
+                            // HashAggregate is drawn only where it beats
+                            // them even so. Paths not modelled (an
+                            // Incremental Sort over an index leading with
+                            // the first key alone, a partial index) are
+                            // declined, as is an expression key where an
+                            // index is over an expression (its order is
+                            // not modelled) or where an index leads with
+                            // the bare first key.
+                            let first_plain = keys.first().filter(|k| k.expr.is_none());
+                            let input =
+                                if !indexed {
+                                    match self.scan_estimate(&agg.table, &agg.filter, &fields) {
+                                        Some((e, None)) => Some((e, None, Vec::new())),
+                                        _ => None,
+                                    }
+                                } else if parts.plain.len() < keys.len()
+                                    && (self.index_relations().iter().any(|ix| {
+                                        ix.table.name == agg.table && ix.keys.contains(&0)
+                                    }) || first_plain.is_some_and(|k| {
+                                        self.index_leads_with(&agg.table, &k.field)
+                                    }))
+                                {
+                                    None
+                                } else {
+                                    let want = scan_estimate::PathWant {
+                                        limit: None,
+                                        order: if parts.plain.len() == keys.len() {
+                                            parts.plain.clone()
+                                        } else {
+                                            Vec::new()
+                                        },
+                                        floor: true,
+                                    };
+                                    self.upper_scan(&agg.table, &agg.filter, &fields, &want)
+                                        .map(|(e, index, ordered)| {
+                                            let presorted = ordered
+                                                .iter()
+                                                .map(|((s, t), _)| (*s, *t, e.2))
+                                                .collect::<Vec<(f64, f64, f64)>>();
+                                            (e, index, presorted)
+                                        })
+                                };
+                            if let (
+                                Some((mut scan, index, presorted)),
+                                Some((keyed, _)),
+                                Some(groups),
+                            ) = (
+                                input,
                                 self.scan_estimate(&agg.table, &agg.filter, &parts.plain),
                                 self.distinct_groups(&agg.table, &agg.filter, &parts.vars),
                             ) {
@@ -52846,15 +52917,21 @@ impl PgHandler {
                                 let aggs =
                                     secantus_pgplan::costsize::AggCosts::simple(agg.items.len(), 0);
                                 if groups <= 50_000.0
-                                    && !secantus_pgplan::costsize::sorted_grouping_wins(
+                                    && !secantus_pgplan::costsize::sorted_grouping_wins_over(
                                         scan.1,
                                         scan.2,
                                         groups,
                                         keys.len(),
                                         Some(aggs),
                                         false,
+                                        &presorted,
                                     )
                                 {
+                                    explain::scan_path_node(
+                                        &mut tree.children[0],
+                                        index,
+                                        &agg.table,
+                                    );
                                     tree.children[0].estimate = Some(scan);
                                     let (startup, total, rows, width) =
                                         scan_estimate::hashed_count_agg_estimate(
