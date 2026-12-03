@@ -5709,14 +5709,6 @@ a bare expression. The gap tests are in
 
 ## Found while working RP-1243 (2026-11-30)
 
-- [ ] **`malformed array literal` has no DETAIL.** `select
-      'x'::text::int[]` in PostgreSQL 15.20 is 22P02 with `DETAIL:  Array
-      value must start with "{" or dimension information.` (`array_in`
-      names what is wrong for each malformed shape). Here the message is
-      right and the DETAIL is missing.
-      Verify: tests/backlog/test_rp_nonnullable.py::test_malformed_array_literal_detail
-      Backlog-ID: RP-1428
-
 - [ ] **EXPLAIN of a join whose WHERE selects a field of a user cast's
       result is 42P01.** With `create cast (text as box2) with function
       tobox(text)`, `explain select count(*) from e left join s on e.a =

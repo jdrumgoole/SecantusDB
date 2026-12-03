@@ -16,6 +16,7 @@ use bson::{doc, Bson, Document};
 pub mod acl;
 mod agg_hoist;
 mod agg_support;
+mod array_in;
 mod barrier_view;
 pub mod deferred;
 mod distinct_query;
@@ -43293,10 +43294,6 @@ fn array_rectangular(items: &[Bson]) -> bool {
     subs.iter().all(|a| a.len() == len0) && subs.iter().all(|a| array_rectangular(a))
 }
 
-/// The marker `ArrayParser` raises for a structurally broken literal, which
-/// `parse_array` turns into the 22P02 the whole text earns.
-const STRUCTURAL: &str = "unexpected";
-
 fn parse_array(text: &str, element_type: &str) -> Result<Bson> {
     parse_array_with(text, element_type, None)
 }
@@ -43304,281 +43301,25 @@ fn parse_array(text: &str, element_type: &str) -> Result<Bson> {
 /// [`parse_array`] reading each element, the NULL one included, with
 /// `input` instead of the element type's own cast: `array_in` calls the
 /// element's input function per element, in order, and `domain_in` is one
-/// that also runs on a NULL (RP-570).
+/// that also runs on a NULL (RP-570). The parse itself is `array_in`'s
+/// (`array_in.rs`).
 fn parse_array_with(
     text: &str,
     element_type: &str,
     input: Option<&dyn Fn(Bson) -> Result<Bson>>,
 ) -> Result<Bson> {
-    // `array_in` checks the literal's structure before it reads an element
-    // (`'{1,{2,x}}'::int[]` is `malformed array literal`, not `"x"`): the
-    // same parse with text elements, which only the structure can fail.
-    if !matches!(element_type, "text" | "varchar" | "bpchar" | "name") {
-        match parse_array(text, "text") {
-            Err(e @ Error::InvalidText(_))
-                if e.to_string().starts_with("malformed array literal") =>
-            {
-                return Err(e);
-            }
-            // `ArrayCheckBounds` runs before the first element is read.
-            Err(e @ Error::Sqlstate("54000", _)) => return Err(e),
-            _ => {}
+    let mut read = |value: Bson| match input {
+        Some(input) => input(value),
+        // `domain_in` runs on a NULL element too, which a NOT NULL
+        // domain refuses (`'{NULL}'::nnint[]` is 23502 on 15.19,
+        // RP-946); any other type's NULL is the null element.
+        None if value == Bson::Null => {
+            domains::domain_check(element_type, &value)?;
+            Ok(Bson::Null)
         }
-    }
-    let malformed = || Error::InvalidText(format!("malformed array literal: \"{text}\""));
-    let mut p = ArrayParser {
-        chars: text.chars().collect(),
-        pos: 0,
-        element_type,
-        delim: pgtypes::typdelim(element_type),
-        input,
+        None => cast_value(value, element_type),
     };
-    p.skip_space();
-    // An optional dimension decoration, `[lo:hi]...=` (`[hi]` alone means
-    // `[1:hi]`), checked against the contents and kept as the value's lower
-    // bounds. A wrong bound count is the same 22P02 as any other malformed
-    // literal; bounds in the wrong order are PostgreSQL's own 2202E.
-    let mut declared: Vec<usize> = Vec::new();
-    let mut lower: Vec<i64> = Vec::new();
-    while p.peek() == Some('[') {
-        p.pos += 1;
-        let first = p.take_int().ok_or_else(malformed)?;
-        let (lo, hi) = if p.peek() == Some(':') {
-            p.pos += 1;
-            (first, p.take_int().ok_or_else(malformed)?)
-        } else {
-            (1, first)
-        };
-        if p.peek() != Some(']') {
-            return Err(malformed());
-        }
-        if hi < lo {
-            return Err(Error::Sqlstate(
-                "2202E",
-                "upper bound cannot be less than lower bound".into(),
-            ));
-        }
-        p.pos += 1;
-        declared.push(usize::try_from(hi - lo + 1).map_err(|_| malformed())?);
-        lower.push(lo);
-    }
-    if !declared.is_empty() {
-        p.skip_space();
-        if p.peek() != Some('=') {
-            return Err(malformed());
-        }
-        p.pos += 1;
-        p.skip_space();
-    }
-    if p.peek() != Some('{') {
-        return Err(malformed());
-    }
-    // A structural failure is the array's own 22P02; an element that fails
-    // to parse keeps its type's error (`'{"[5,1]"}'::int4range[]` is the
-    // range's 22000 on PostgreSQL, not "malformed array literal").
-    let items = p.parse_braced().map_err(|e| match e {
-        Error::InvalidText(ref m) if m == STRUCTURAL => malformed(),
-        other => other,
-    })?;
-    p.skip_space();
-    if p.pos != p.chars.len() {
-        return Err(malformed());
-    }
-    if !array_rectangular(&items) {
-        return Err(malformed());
-    }
-    if !declared.is_empty() && array_dims(&items) != declared {
-        return Err(malformed());
-    }
-    // `ArrayCheckBounds`: once the decoration matches the contents, each
-    // dimension's lower bound plus its length must fit an `int4`
-    // (`'[2147483647:2147483647]={1}'` is 54000).
-    let dims: Vec<i64> = declared
-        .iter()
-        .map(|&d| i64::try_from(d).unwrap_or(i64::MAX))
-        .collect();
-    array_assign::check_bounds(&dims, &lower)?;
-    Ok(arrays::bounded(Bson::Array(items), &lower))
-}
-
-/// The lengths of a (rectangular) array along each dimension, outermost first.
-/// `{}` is zero dimensions, as in PostgreSQL.
-fn array_dims(items: &[Bson]) -> Vec<usize> {
-    if items.is_empty() {
-        return Vec::new();
-    }
-    let mut dims = vec![items.len()];
-    if let Some(Bson::Array(inner)) = items.first() {
-        dims.extend(array_dims(inner));
-    }
-    dims
-}
-
-/// PostgreSQL's `array_isspace`: the six ASCII whitespace characters and
-/// nothing else. Rust's `char::is_whitespace` also strips U+0085 and U+00A0,
-/// which PostgreSQL keeps -- a text array carrying either round-tripped to the
-/// EMPTY ARRAY -- and `is_ascii_whitespace` omits the vertical tab.
-fn array_isspace(c: char) -> bool {
-    matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{0b}' | '\u{0c}')
-}
-
-/// A cursor over one array literal. Mirrors PostgreSQL's `array_in` scanner:
-/// an unquoted element runs to the next `,` or `}` with surrounding whitespace
-/// dropped; a quoted one keeps everything between the quotes; a backslash
-/// escapes the next character in both; an unquoted `NULL` is the null element.
-struct ArrayParser<'a> {
-    chars: Vec<char>,
-    pos: usize,
-    element_type: &'a str,
-    /// The element type's `typdelim`: `,` except for `box`, which uses `;`.
-    delim: char,
-    /// The element input in place of `element_type`'s cast, when the
-    /// element is a domain's (`parse_array_with`).
-    input: Option<&'a dyn Fn(Bson) -> Result<Bson>>,
-}
-
-impl ArrayParser<'_> {
-    fn peek(&self) -> Option<char> {
-        self.chars.get(self.pos).copied()
-    }
-
-    fn skip_space(&mut self) {
-        while self.peek().is_some_and(array_isspace) {
-            self.pos += 1;
-        }
-    }
-
-    fn take_int(&mut self) -> Option<i64> {
-        let start = self.pos;
-        if matches!(self.peek(), Some('-' | '+')) {
-            self.pos += 1;
-        }
-        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-            self.pos += 1;
-        }
-        self.chars[start..self.pos]
-            .iter()
-            .collect::<String>()
-            .parse()
-            .ok()
-    }
-
-    /// Parse `{ ... }` with the cursor on the opening brace, leaving it just
-    /// past the closing one.
-    fn parse_braced(&mut self) -> Result<Vec<Bson>> {
-        let unexpected = || Error::InvalidText(STRUCTURAL.into());
-        self.pos += 1; // the `{`
-        let mut items = Vec::new();
-        self.skip_space();
-        // `{}` is the empty array; `{{}}` is not a literal at all.
-        if self.peek() == Some('}') {
-            self.pos += 1;
-            return Ok(items);
-        }
-        loop {
-            self.skip_space();
-            match self.peek() {
-                Some('{') => {
-                    let sub = self.parse_braced()?;
-                    if sub.is_empty() {
-                        return Err(unexpected());
-                    }
-                    items.push(Bson::Array(sub));
-                }
-                Some(c) if c == self.delim || c == '}' => return Err(unexpected()),
-                None => return Err(unexpected()),
-                Some(_) => items.push(self.parse_element()?),
-            }
-            self.skip_space();
-            match self.peek() {
-                Some(c) if c == self.delim => self.pos += 1,
-                Some('}') => {
-                    self.pos += 1;
-                    return Ok(items);
-                }
-                _ => return Err(unexpected()),
-            }
-        }
-    }
-
-    /// One scalar element, quoted or not, with the cursor on its first
-    /// character.
-    fn parse_element(&mut self) -> Result<Bson> {
-        let unexpected = || Error::InvalidText(STRUCTURAL.into());
-        let mut raw = String::new();
-        let mut was_quoted = false;
-        // Whitespace inside an unquoted element is kept when more content
-        // follows (`{a b}` is `a b`); trailing whitespace is dropped.
-        let mut pending_space = String::new();
-        loop {
-            match self.peek() {
-                None => return Err(unexpected()),
-                Some('"') => {
-                    // A quote may not follow element text, nor text a quote.
-                    if was_quoted || !raw.is_empty() {
-                        return Err(unexpected());
-                    }
-                    was_quoted = true;
-                    self.pos += 1;
-                    loop {
-                        match self.peek() {
-                            None => return Err(unexpected()),
-                            Some('"') => {
-                                self.pos += 1;
-                                break;
-                            }
-                            Some('\\') => {
-                                self.pos += 1;
-                                raw.push(self.peek().ok_or_else(unexpected)?);
-                                self.pos += 1;
-                            }
-                            Some(c) => {
-                                raw.push(c);
-                                self.pos += 1;
-                            }
-                        }
-                    }
-                }
-                Some(c) if c == self.delim || c == '}' => break,
-                Some('{') => return Err(unexpected()),
-                Some(c) if array_isspace(c) => {
-                    pending_space.push(c);
-                    self.pos += 1;
-                }
-                Some(c) => {
-                    if was_quoted {
-                        return Err(unexpected());
-                    }
-                    raw.push_str(&pending_space);
-                    pending_space.clear();
-                    if c == '\\' {
-                        self.pos += 1;
-                        raw.push(self.peek().ok_or_else(unexpected)?);
-                    } else {
-                        raw.push(c);
-                    }
-                    self.pos += 1;
-                }
-            }
-        }
-        // An UNQUOTED `NULL` is the null element; a quoted one is the string.
-        let value = if !was_quoted && raw.eq_ignore_ascii_case("null") {
-            Bson::Null
-        } else {
-            Bson::String(raw)
-        };
-        match self.input {
-            Some(input) => input(value),
-            // `domain_in` runs on a NULL element too, which a NOT NULL
-            // domain refuses (`'{NULL}'::nnint[]` is 23502 on 15.19,
-            // RP-946); any other type's NULL is the null element.
-            None if value == Bson::Null => {
-                domains::domain_check(self.element_type, &value)?;
-                Ok(Bson::Null)
-            }
-            None => cast_value(value, self.element_type),
-        }
-    }
+    array_in::array_in(text, pgtypes::typdelim(element_type), &mut read)
 }
 
 /// A `numeric` rounded to a whole number, as PostgreSQL rounds it.

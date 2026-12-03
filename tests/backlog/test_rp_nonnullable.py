@@ -269,9 +269,10 @@ def test_a_strict_variadic_where_keeps_the_null_extended_rows(
     assert _join_and_count(conn, "uvar(s.b, 'x') = 2") == ("left", 1000)
 
 
-@pytest.mark.backlog("RP-1428")
+@pytest.mark.backlog_fixed("RP-1428")
 def test_malformed_array_literal_detail(conn: psycopg.Connection) -> None:
-    """PostgreSQL 15.20's DETAIL beside the 22P02."""
+    """PostgreSQL 15.20's DETAIL beside the 22P02, which `secantusd-pg`
+    left out until 2026-12-03."""
     answer: tuple = ()
     try:
         conn.execute("select 'x'::text::int[]")
