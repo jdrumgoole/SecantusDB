@@ -27,3 +27,9 @@ PostgreSQL 15.20 takes 3.0 and 3.2 ms.
 - Each statement of a block that wrote the catalog listed every relation
   for the planner; the list is now built only when a statement needs it,
   as outside a block.
+- A select over a join of four to eight tables whose plan put a nested
+  loop over a parameterized inner side on top held every joined row before
+  returning the first (RP-1227's `test_a_select_over_four_searched_tables_does_not_hold_its_rows`
+  measured 64 to 72 MB for 208,980 rows on CI's runner, over its 64 MB
+  bound). The rows are now returned a chunk at a time as the loop makes
+  them, as `ExecNestLoop` returns each joined tuple.
