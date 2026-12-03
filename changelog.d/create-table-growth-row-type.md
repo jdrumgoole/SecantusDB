@@ -1,17 +1,29 @@
-### A `CREATE TABLE` no longer lists every table's row type to place its own
+### A `CREATE TABLE`, alone or in a transaction block, costs the same however many tables there are
 
-Profiled on CI's x86_64 runner (RP-1100's diagnostic run), the time a
-`CREATE TABLE` gained at 3,200 tables over an empty database was mostly
-two walks over the whole catalog.
+Fixes RP-1765
+(`tests/backlog/test_rp_catalog_latency.py::test_a_create_table_in_a_block_costs_the_same_at_400_tables`).
+Profiled on CI's x86_64 runner, the time a `CREATE TABLE` gained with the
+schema was a handful of walks over the whole catalog, each now gone. Ten
+runs of the block test measured 7.2 to 7.6 ms a statement with no other
+table and 7.3 to 7.9 ms with 400 (before: 7.1 to 7.8 against 9.8 to 11.8).
+PostgreSQL 15.20 takes 3.0 and 3.2 ms.
 
 #### Fixed
 
-- Placing a new table in the catalog page model looked up its row type's
-  oid by building the list of every composite and row type, each with its
-  fields, about 70% of what the statement gained with the schema. It is
-  now found by a binary search of the `_id`-sorted type catalog, as
+- Placing a new table in the catalog page model found its row type's oid
+  by listing every composite and row type with its fields; it is now
+  found by a binary search of the `_id`-sorted type catalog, as
   `TypeCreate` reads `pg_type`'s name index.
 - A transaction's end settled its deletions by reading every catalog page
-  that held an unsettled deleter, which the catalog collects as it grows.
-  It now reads only the pages that transaction marked (RP-1765 in part,
-  RP-1100).
+  that held an unsettled deleter; it now reads only the pages that
+  transaction marked.
+- Each statement of a transaction block walked every table definition
+  for the partitions, partitioned, inheriting, temporary and collating
+  tables; they now come from the committed version's lists with the
+  block's own definitions laid over them.
+- Each row a block noted in the type catalog re-keyed every committed row
+  by a copy of its `_id` to lay the block's own over them; they are now
+  placed by binary search in the sorted committed rows.
+- Each statement of a block that wrote the catalog listed every relation
+  for the planner; the list is now built only when a statement needs it,
+  as outside a block.

@@ -431,32 +431,6 @@ one beside it.
   GIN test 40 of 40 each.
   Verify: none -- intermittent, not reproduced; RP-254's isolation test is the check
   Backlog-ID: RP-848
-- [ ] **A `CREATE TABLE` inside a transaction block still costs more the
-  more tables the database has, though far less than it did.** Found by
-  the Linux plan's Phase 2: a debug `secantusd-pg` (Ubuntu 24.04 / WSL2,
-  `8db35e7a8`, 2026-12-02) took 23.7 ms against 111.6 ms for the last
-  four of sixteen in a block, with no other table and with 400.
-  PostgreSQL 15.20 takes 3.0 and 3.2 ms. PR #3462 made a block's reads of
-  what it has not written come from the shared caches. Those are the
-  table definitions with its own laid over them, the type catalogs, and
-  the storage's index lists, descriptions and options. Placing a new
-  table in the page model now reads only that table's index list. After
-  it, the same build measured 32.8 ms against 35.8 ms on WSL2 (the gap
-  test passes there). Linux CI's backlog-long lane (run 46905183233,
-  2026-12-02) measured 10.1 ms against 13.6 ms, just over the test's
-  then limit of a tenth more plus 2 ms (13.1 ms), so the gap test flipped
-  either way on CI (main's run 46916864555 passed it). The bound is now
-  a twentieth more plus 0.5 ms (11.1 ms there), which PostgreSQL's
-  3.0 / 3.2 ms meets. Its first CI run (PR #3472, pg-oracle
-  backlog lane) measured 7.4 ms against 8.7 ms with a limit of 8.27 ms.
-  The test fails as it should, but by only 0.4 ms. It may still flip
-  until the growth itself is fixed. What still grows is not yet traced. A WT
-  lookup count per statement, the method the earlier growth was found
-  with (`secantus_collections`, `secantus_indexes`, `secantus_idents`
-  lookups at 0 and 400 tables), is the next step. Migration tools
-  (Alembic, Django) run their DDL this way.
-  Verify: tests/backlog/test_rp_catalog_latency.py::test_a_create_table_in_a_block_costs_the_same_at_400_tables
-  Backlog-ID: RP-1765
 - [ ] **NOT REPRODUCED -- left open as a watch item. `CREATE TABLE`s late in
   a transaction block cost over twice the first ones, once, on Linux CI
   (2026-11-30).** RP-1112's regression test
@@ -475,7 +449,7 @@ one beside it.
   quarter against the first 34.6 to 34.3 ms at 16 statements, 46.0 to
   43.2 at 32, 69.4 to 62.1 at 64. But each larger block ran on a schema
   the smaller ones had grown (0, 48, then 144 tables), and its
-  statements cost more with every table: that is RP-1765, a block's
+  statements cost more with every table: that was RP-1765 (fixed in PR #3494), a block's
   DDL growing with the SCHEMA, which a module-scoped server holding
   hundreds of tables would show as late statements costing twice.
   Verify: none -- one failure on a Linux runner, not reproduced; the regression test stays in CI
@@ -1388,6 +1362,18 @@ one beside it.
       (#3459 to #3465) passed. So CI's runner still sits at the bound after
       `eba474be7`'s fix: the growth listed above (`publish_user_types`,
       `CatalogRows::filtered`) is what is left to remove.
+      Profiled on CI's own runner (2026-12-03, branches `rp-1100-diag2`
+      and `rp-1100-diag3`, `.github/diag/rp1100_profile.py`: perf with
+      frame pointers, sampling only the timed statement). With RP-1140's
+      TOAST tables (every `text` table has one) the 3,200-table check
+      failed at a ratio of 1.22 on snapshot #3495: the keyed
+      `pg_attribute` read walked every definition for a TOAST relation.
+      Skipped when the key is a table's own oid (on `pg-batch`), the
+      timed query measured 18.99 ms against 19.51 ms. What the query still
+      gains (+1,600 of 47,500 samples): `publish_user_types` (+820),
+      `derive_index_relations` walking every definition (+520), and the
+      catalog versions' copies of whole lists (`patch_table_defs`' `to_vec`
+      of the raw bytes and definitions, `patched_type_catalog`'s clone).
       Verify: none -- measured only on CI's x86_64 runner (the diagnostic workflow on `rp-1100-diag`); RP-715's, RP-911's and RP-1073's tests are the check
       Backlog-ID: RP-1100
 
