@@ -201,6 +201,12 @@ impl PgHandler {
             || info.code == "42704" && info.message.starts_with("type ")
             || info.code == "42809" && info.message.ends_with(" is not a domain")
             || info.code == "42501" && info.message.starts_with("permission denied to create \"")
+            // `LookupFuncWithArgs` names a routine written with no argument
+            // list by `NameListToString`, schema and all (RP-1403).
+            || info.code == "42883" && info.message.starts_with("could not find a ")
+            || info.code == "42725"
+                && info.message.contains(" name \"")
+                && info.message.ends_with("\" is not unique")
         {
             return pgwire::error::PgWireError::UserError(info);
         }

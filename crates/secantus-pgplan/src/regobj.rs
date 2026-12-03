@@ -544,14 +544,11 @@ pub fn resolve(kind: &str, input: &str) -> Result<i64> {
                 .ok_or_else(|| Error::UndefinedObject(format!("role \"{name}\" does not exist")))
         }
         "regproc" => {
-            // `stringToQualifiedNameList`: a quoted part keeps its case.
+            // `regprocin`: `stringToQualifiedNameList` (a quoted part keeps
+            // its case), then `FuncnameGetCandidates` -- a qualified name
+            // only in its schema, which must exist, built-ins included for
+            // `pg_catalog` (RP-1403); its errors print the input as given.
             let parts = crate::split_relation_name(input)?;
-            // `pg_catalog.array_in`: the built-ins live in pg_catalog.
-            let (name, qualified_builtin) = match parts.as_slice() {
-                [schema, bare] if schema == "pg_catalog" => (bare.clone(), true),
-                [schema, bare] => (crate::schemas::relation_key(schema, bare), false),
-                _ => (parts.join("."), false),
-            };
             let named = |key: &str| -> Vec<i64> {
                 PROCS.with(|t| {
                     t.borrow()
@@ -561,29 +558,46 @@ pub fn resolve(kind: &str, input: &str) -> Result<i64> {
                         .collect()
                 })
             };
-            let mut hits: Vec<i64> = if qualified_builtin {
-                Vec::new()
-            } else if parts.len() == 1 {
-                // A bare name: the first schema on the search path holding it.
-                crate::schemas::routine_search_path()
-                    .iter()
-                    .map(|s| named(&crate::schemas::relation_key(s, &name)))
-                    .find(|h| !h.is_empty())
-                    .unwrap_or_default()
-            } else {
-                named(&name)
+            let hits: Vec<i64> = match parts.as_slice() {
+                [schema, bare] => {
+                    if !crate::schemas::explicit_schema_exists(schema) {
+                        return Err(Error::Sqlstate(
+                            "3F000",
+                            format!("schema \"{schema}\" does not exist"),
+                        ));
+                    }
+                    let mut hits = named(&crate::schemas::relation_key(schema, bare));
+                    hits.extend(builtin_proc_oids(bare).iter().copied().filter(|oid| {
+                        builtin_regprocedures()
+                            .get(oid)
+                            .is_some_and(|p| builtin_proc_schema(p.0) == *schema)
+                    }));
+                    hits
+                }
+                [name] => {
+                    // A bare name: the first schema on the search path
+                    // holding it.
+                    let hits = crate::schemas::routine_search_path()
+                        .iter()
+                        .map(|s| named(&crate::schemas::relation_key(s, name)))
+                        .find(|h| !h.is_empty())
+                        .unwrap_or_default();
+                    if hits.is_empty() {
+                        builtin_proc_oids(name).to_vec()
+                    } else {
+                        hits
+                    }
+                }
+                _ => named(&parts.join(".")),
             };
-            if hits.is_empty() {
-                hits = builtin_proc_oids(&name).to_vec();
-            }
             match hits.as_slice() {
                 [one] => Ok(*one),
                 [] => Err(Error::UndefinedFunction(format!(
-                    "function \"{name}\" does not exist"
+                    "function \"{input}\" does not exist"
                 ))),
                 _ => Err(Error::Sqlstate(
                     "42725",
-                    format!("more than one function named \"{name}\""),
+                    format!("more than one function named \"{input}\""),
                 )),
             }
         }

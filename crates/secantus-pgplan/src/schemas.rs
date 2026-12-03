@@ -344,12 +344,19 @@ pub fn key_sql(key: &str) -> String {
 
 /// A routine named by its parts (`[schema.]name`): `schema.name` as
 /// written -- `public`, a user schema, or one that does not exist (3F000
-/// once looked up) -- and the bare name for `pg_catalog` and
-/// `information_schema`, which hold only built-ins (RP-143).
+/// once looked up) -- and the bare name for a built-in reached through
+/// `pg_catalog` and for `information_schema`, which hold only built-ins
+/// (RP-143). Any other name qualified with `pg_catalog` keeps the
+/// qualifier: `LookupExplicitNamespace` searches that schema alone, so it
+/// reaches a user routine made there (RP-1222) and never one of `public`
+/// (RP-1403).
 pub fn routine_name<'a>(parts: impl DoubleEndedIterator<Item = &'a str>) -> Option<String> {
     let mut parts = parts.rev();
     let name = parts.next()?;
     Some(match parts.next() {
+        Some("pg_catalog") if !crate::funcsig::is_builtin_function_name(name) => {
+            format!("pg_catalog.{name}")
+        }
         Some(schema) if !matches!(schema, "pg_catalog" | "information_schema") => {
             format!("{schema}.{name}")
         }
@@ -2217,6 +2224,30 @@ mod tests {
         set_user_relations(Vec::new());
         set_session_context("db", std::collections::HashMap::new());
         out
+    }
+
+    /// A `pg_catalog` qualifier is kept on a name no built-in has, so the
+    /// lookup searches that schema alone (RP-1403); a built-in reached
+    /// through it, and `information_schema`, stay bare.
+    #[test]
+    fn routine_name_keeps_pg_catalog_for_a_user_name() {
+        let name = |parts: &[&str]| routine_name(parts.iter().copied());
+        assert_eq!(
+            name(&["pg_catalog", "f22x"]).as_deref(),
+            Some("pg_catalog.f22x")
+        );
+        assert_eq!(name(&["pg_catalog", "upper"]).as_deref(), Some("upper"));
+        assert_eq!(
+            name(&["information_schema", "f22x"]).as_deref(),
+            Some("f22x")
+        );
+        assert_eq!(name(&["public", "f22x"]).as_deref(), Some("public.f22x"));
+        assert_eq!(name(&["f22x"]).as_deref(), Some("f22x"));
+        assert_eq!(routine_rank("pg_catalog.f22x", "public", "f22x", &[]), None);
+        assert_eq!(
+            routine_rank("pg_catalog.f22x", "pg_catalog", "f22x", &[]),
+            Some(0)
+        );
     }
 
     fn deparsed(sql: &str) -> String {
