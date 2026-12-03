@@ -79,23 +79,17 @@ jobs:
           export SECANTUS_WT_INCLUDE="$WT/include" SECANTUS_WT_LIB="$WT"
           (cd crates/secantus-pg && RUSTFLAGS=-Cforce-frame-pointers=yes cargo build --bin secantusd-pg)
           test -x crates/secantus-pg/target/debug/secantusd-pg
-      - name: Install perf
+      - name: RP-1227's four-table select, five times, its rise printed
         shell: bash
         run: |
-          sudo apt-get update -o Acquire::Retries=3 > /dev/null
-          sudo apt-get install -y -o Acquire::Retries=3 "linux-tools-$(uname -r)" linux-tools-common \
-            || sudo apt-get install -y -o Acquire::Retries=3 linux-tools-azure linux-tools-common
-          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-          perf --version
-      - name: Profile RP-1765's block, 0 against 400 tables
-        shell: bash
-        run: RP1100_MODE=block RP1100_QUERY_ONLY=1 RP1100_QUERIES=60 uv run python .github/diag/rp1100_profile.py
-      - name: RP-1765's block test, ten times, its medians printed
-        shell: bash
-        run: |
-          sed -i 's/^    assert late\[1\] < 1.05/    print(f"RP1765 late {late[0]*1000:.2f} ms vs {late[1]*1000:.2f} ms", flush=True)\n    assert late[1] < 1.05/' tests/backlog/test_rp_catalog_latency.py
-          for i in $(seq 10); do
+          sed -i 's/^def _assert_bounded(before: int, rise: int, what: str) -> None:/&\n    print(f"RP1227 rise {rise} MB ({before} MB before) {what}", flush=True)/' tests/backlog/test_rp_join_memory.py
+          for i in 1 2 3 4 5; do
             uv run python -m pytest -o addopts= -m "backlog or backlog_fixed or not backlog" -n0 -q -s -p no:cacheprovider \
-              "tests/backlog/test_rp_catalog_latency.py::test_a_create_table_in_a_block_costs_the_same_at_400_tables" \
-              2>&1 | grep -E "RP1765 late|passed in|failed in" || true
+              "tests/backlog/test_rp_join_memory.py::test_a_select_over_four_searched_tables_does_not_hold_its_rows" \
+              2>&1 | grep -E "RP1227 rise|passed in|failed in" || true
           done
+      - name: The join memory file and the join-order tests
+        shell: bash
+        run: |
+          uv run python -m pytest -o addopts= -m "backlog_fixed or not backlog" -n 4 -q -p no:cacheprovider \
+            tests/backlog/test_rp_join_memory.py $(ls tests/backlog/test_rp_join_order*.py tests/test_rust_pg*join*.py 2>/dev/null) 2>&1 | tail -15
