@@ -265,6 +265,20 @@ type PasswordLogin = (
 );
 
 /// What `pg_stat_ssl` reports for one backend over TLS.
+/// A custom range type, as its `__sql_ranges__` row records it.
+#[derive(Debug, Clone)]
+pub(crate) struct UserRange {
+    pub(crate) schema: String,
+    /// The bare name (a key: `"int"` for a range named `int`).
+    pub(crate) name: String,
+    pub(crate) oid: i64,
+    pub(crate) subtype: String,
+    /// The multirange's schema and bare name, its own: renaming or moving
+    /// the range leaves them.
+    pub(crate) multirange_schema: String,
+    pub(crate) multirange: String,
+}
+
 #[derive(Clone)]
 struct TlsSession {
     /// `TLSv1.3`, as OpenSSL names it.
@@ -7401,30 +7415,46 @@ impl PgHandler {
         // A schema-qualified range resolves as `schema.name`, so
         // `to_regtype('testschema.testrange')` reaches it and a bare
         // `to_regtype('testrange')` reaches only the public one.
-        let ranges_with_schema = self.ranges_with_schema().or_incomplete(&complete);
-        let ranges: Vec<(String, String, i64)> = ranges_with_schema
+        let user_ranges = self.user_ranges().or_incomplete(&complete);
+        let ranges: Vec<(String, String, i64)> = user_ranges
             .iter()
-            .map(|(schema, name, oid, subtype)| {
-                (Self::type_resolution(schema, name), subtype.clone(), *oid)
+            .map(|r| {
+                (
+                    Self::type_resolution(&r.schema, &r.name),
+                    r.subtype.clone(),
+                    r.oid,
+                )
             })
             .collect();
         secantus_pgplan::set_user_ranges(ranges);
-        // Every custom range carries an auto-created multirange companion.
-        // Its resolution name is the range's multirange name (bare in public,
-        // else schema-qualified), so `to_regtype('testmultirange')` and the
-        // schema-qualified form both reach it -- exactly like the range.
-        let multiranges: Vec<(String, i64, String)> = ranges_with_schema
+        // Every custom range carries a multirange companion. Its resolution
+        // name is the name and schema the range's row records for it (bare in
+        // public, else schema-qualified), so `to_regtype('testmultirange')`
+        // and the schema-qualified form both reach it -- exactly like the
+        // range.
+        let multiranges: Vec<(String, i64, String)> = user_ranges
             .iter()
-            .map(|(schema, name, oid, _)| {
-                let mr_name = secantus_pgplan::range::multirange_name_for(name);
+            .map(|r| {
                 (
-                    Self::type_resolution(schema, &mr_name),
-                    oid + Self::MULTIRANGE_TYPE_OID_OFFSET,
-                    Self::type_resolution(schema, name),
+                    Self::type_resolution(&r.multirange_schema, &r.multirange),
+                    r.oid + Self::MULTIRANGE_TYPE_OID_OFFSET,
+                    Self::type_resolution(&r.schema, &r.name),
                 )
             })
             .collect();
         secantus_pgplan::set_user_multiranges(multiranges);
+        secantus_pgplan::set_user_multirange_constructors(
+            user_ranges
+                .iter()
+                .filter(|r| r.multirange_schema != r.schema)
+                .map(|r| {
+                    (
+                        Self::type_resolution(&r.schema, &r.multirange),
+                        Self::type_resolution(&r.multirange_schema, &r.multirange),
+                    )
+                })
+                .collect(),
+        );
         // Base types (shell or defined) resolve by name for casts and regtype;
         // the planner refuses a cast to a shell and hides it from to_regtype.
         let base_types: Vec<(String, i64, bool)> = self
@@ -7833,15 +7863,15 @@ impl PgHandler {
             Some(e) => (e, true),
             None => (pg_type, false),
         };
-        let ranges = self.ranges_with_schema().ok()?;
-        let scalar = ranges.iter().find_map(|(schema, name, oid, subtype)| {
+        let ranges = self.user_ranges().ok()?;
+        let scalar = ranges.iter().find_map(|r| {
+            let (schema, name, oid, subtype) = (&r.schema, &r.name, &r.oid, &r.subtype);
             // Match the name BEFORE resolving the subtype: resolving it
             // re-enters `user_wire_type`, which asks this function again
             // for every non-enum name (`text`), so resolving eagerly for
             // every registered range recursed without bound.
             let is_range = Self::type_resolution(schema, name) == element;
-            let mr_name = secantus_pgplan::range::multirange_name_for(name);
-            if !is_range && Self::type_resolution(schema, &mr_name) != element {
+            if !is_range && Self::type_resolution(&r.multirange_schema, &r.multirange) != element {
                 return None;
             }
             let sub = if subtype == element {
@@ -7860,10 +7890,10 @@ impl PgHandler {
                 return Some(range_ty);
             }
             Some(Type::new(
-                mr_name,
+                r.multirange.clone(),
                 u32::try_from(oid + Self::MULTIRANGE_TYPE_OID_OFFSET).ok()?,
                 postgres_types::Kind::Multirange(range_ty),
-                schema.clone(),
+                r.multirange_schema.clone(),
             ))
         })?;
         if !is_array {
@@ -7953,14 +7983,13 @@ impl PgHandler {
         // A custom range, its multirange companion, and their arrays: the
         // oid psycopg's `register_range` / `register_multirange` dumpers
         // stamp on a bound parameter.
-        if let Ok(rs) = self.ranges_with_schema() {
-            for (schema, name, oid, _) in &rs {
-                let mr_name = secantus_pgplan::range::multirange_name_for(name);
+        if let Ok(rs) = self.user_ranges() {
+            for r in &rs {
                 let named = [
-                    (*oid, Self::type_resolution(schema, name)),
+                    (r.oid, Self::type_resolution(&r.schema, &r.name)),
                     (
-                        *oid + Self::MULTIRANGE_TYPE_OID_OFFSET,
-                        Self::type_resolution(schema, &mr_name),
+                        r.oid + Self::MULTIRANGE_TYPE_OID_OFFSET,
+                        Self::type_resolution(&r.multirange_schema, &r.multirange),
                     ),
                 ];
                 for (base, resolution) in named {
@@ -16392,6 +16421,29 @@ impl PgHandler {
     /// uses the BARE name (PostgreSQL keeps a range's typname unqualified); only
     /// duplicate-checking and `to_regtype` resolution consult the schema.
     fn ranges_with_schema(&self) -> PgWireResult<Vec<(String, String, i64, String)>> {
+        let mut out: Vec<_> = self
+            .user_ranges()?
+            .into_iter()
+            .map(|r| (r.schema, r.name, r.oid, r.subtype))
+            .collect();
+        out.sort();
+        Ok(out)
+    }
+
+    /// The name `makeMultirangeTypeName` gives the multirange of a range
+    /// named `range` (a catalog key's bare name), as a key.
+    pub(crate) fn derived_multirange_name(range: &str) -> String {
+        secantus_pgplan::pgtypes::user_type_key(&secantus_pgplan::range::multirange_name_for(
+            secantus_pgplan::pgtypes::user_type_catalog_name(range),
+        ))
+    }
+
+    /// Every custom range with its multirange, `(schema, bare name)`, as the
+    /// range's catalog row names it: `DefineRange` gives the multirange a
+    /// name and schema of its own (`multirange_type_name`, or
+    /// `makeMultirangeTypeName` in the range's schema), and renaming or
+    /// moving the range leaves them as they are (PostgreSQL 15.20).
+    pub(crate) fn user_ranges(&self) -> PgWireResult<Vec<UserRange>> {
         let mut out = Vec::new();
         for d in self.type_catalog_docs(Self::RANGE_COLLECTION)?.iter() {
             let name = d.get_str("range").unwrap_or_default().to_string();
@@ -16401,9 +16453,26 @@ impl PgHandler {
                 .or_else(|_| d.get_i32("oid").map(i64::from))
                 .unwrap_or(0);
             let subtype = d.get_str("subtype").unwrap_or_default().to_string();
-            out.push((schema, name, oid, subtype));
+            // A row from before the multirange's name was recorded: the name
+            // it was made with, from the range's.
+            let multirange = d
+                .get_str("multirange")
+                .map(str::to_string)
+                .unwrap_or_else(|_| Self::derived_multirange_name(&name));
+            let multirange_schema = d
+                .get_str("multirange_schema")
+                .map(str::to_string)
+                .unwrap_or_else(|_| schema.clone());
+            out.push(UserRange {
+                schema,
+                name,
+                oid,
+                subtype,
+                multirange_schema,
+                multirange,
+            });
         }
-        out.sort();
+        out.sort_by(|a, b| (&a.schema, &a.name).cmp(&(&b.schema, &b.name)));
         Ok(out)
     }
 
@@ -16850,12 +16919,14 @@ impl PgHandler {
     /// (`m()`, `m(r)`, `m(VARIADIC r[])`).
     pub(crate) fn range_constructors(&self) -> Vec<RangeConstructor> {
         let mut out = Vec::new();
-        for (_, name, oid, subtype) in self.ranges_with_schema().unwrap_or_default() {
+        for r in self.user_ranges().unwrap_or_default() {
+            let (name, oid, subtype) = (r.name, r.oid, r.subtype);
             let sub = secantus_pgplan::pgtypes::oid_of_name(&subtype)
                 .or_else(|| self.type_oid_by_name(&subtype))
                 .unwrap_or(0);
             let multi = oid + Self::MULTIRANGE_TYPE_OID_OFFSET;
-            let multi_name = secantus_pgplan::range::multirange_name_for(&name);
+            let multi_name =
+                secantus_pgplan::pgtypes::user_type_catalog_name(&r.multirange).to_string();
             // Consecutive, in the order PostgreSQL makes them (an ORDER BY
             // a regprocedure is by oid), in a band of their own.
             let fn_oid = |n: usize| {
@@ -16914,18 +16985,19 @@ impl PgHandler {
     /// range, its multirange or its array by their visible names, a
     /// built-in subtype by its own.
     pub(crate) fn range_constructor_type_name(&self, oid: i64) -> String {
-        for (schema, name, r, _) in self.ranges_with_schema().unwrap_or_default() {
-            let shown = |n: &str| {
-                secantus_pgplan::schemas::visible_name(&Self::type_resolution(&schema, n))
+        for range in self.user_ranges().unwrap_or_default() {
+            let shown = |schema: &str, n: &str| {
+                secantus_pgplan::schemas::visible_name(&Self::type_resolution(schema, n))
             };
+            let r = range.oid;
             if oid == r {
-                return shown(&name);
+                return shown(&range.schema, &range.name);
             }
             if oid == r + Self::MULTIRANGE_TYPE_OID_OFFSET {
-                return shown(&secantus_pgplan::range::multirange_name_for(&name));
+                return shown(&range.multirange_schema, &range.multirange);
             }
             if oid == r + Self::USER_TYPE_ARRAY_OID_OFFSET {
-                return format!("{}[]", shown(&name));
+                return format!("{}[]", shown(&range.schema, &range.name));
             }
         }
         secantus_pgplan::regtype_text(oid)
@@ -28792,14 +28864,15 @@ impl PgHandler {
                 // oid is range_oid + offset, its typarray derived from that.
                 // psycopg's MultirangeInfo.fetch reads this row after resolving
                 // `to_regtype('<mrname>')` and joining pg_range.rngmultitypid.
-                let ranges = match user_types {
-                    true => self.ranges().ok()?,
+                let mut ranges = match user_types {
+                    true => self.user_ranges().ok()?,
                     false => Vec::new(),
                 };
-                for (name, oid, _) in ranges
+                ranges.sort_by(|a, b| (&a.name, a.oid).cmp(&(&b.name, b.oid)));
+                for (name, oid, multirange) in ranges
                     .iter()
-                    .filter(|r| want(r.1) || want(r.1 + Self::MULTIRANGE_TYPE_OID_OFFSET))
-                    .cloned()
+                    .filter(|r| want(r.oid) || want(r.oid + Self::MULTIRANGE_TYPE_OID_OFFSET))
+                    .map(|r| (r.name.clone(), r.oid, r.multirange.clone()))
                 {
                     let mut d = Document::new();
                     d.insert(def.field_of("typname").expect("column"), name.clone());
@@ -28814,10 +28887,7 @@ impl PgHandler {
 
                     let mr_oid = oid + Self::MULTIRANGE_TYPE_OID_OFFSET;
                     let mut mr = Document::new();
-                    mr.insert(
-                        def.field_of("typname").expect("column"),
-                        secantus_pgplan::range::multirange_name_for(&name),
-                    );
+                    mr.insert(def.field_of("typname").expect("column"), multirange);
                     mr.insert(def.field_of("oid").expect("column"), Bson::Int64(mr_oid));
                     mr.insert(
                         def.field_of("typarray").expect("column"),
@@ -29001,7 +29071,7 @@ impl PgHandler {
                         .collect(),
                 );
                 let comp_oids = oids(composites.iter().map(|(_, o, _)| *o).collect());
-                let range_oids = oids(ranges.iter().map(|(_, o, _)| *o).collect());
+                let range_oids = oids(ranges.iter().map(|r| r.oid).collect());
                 // A type created in a schema (`create type s.t as (...)`) is
                 // in that schema's namespace, as its catalog doc records.
                 let namespaces = match user_types {
@@ -29030,12 +29100,20 @@ impl PgHandler {
                         if let Some((_, ns)) = namespaces.iter().find(|(n, _)| n == schema) {
                             type_namespace.insert(oid, *ns);
                             type_namespace.insert(oid + Self::USER_TYPE_ARRAY_OID_OFFSET, *ns);
-                            // A range's multirange (and its array) is made
-                            // in the range's namespace (`DefineRange`).
+                            // A range's multirange (and its array) is in the
+                            // namespace its row records: the range's, unless
+                            // `multirange_type_name` named another, and it
+                            // stays there when the range moves (`DefineRange`).
                             if collection == Self::RANGE_COLLECTION {
-                                let mr = oid + Self::MULTIRANGE_TYPE_OID_OFFSET;
-                                type_namespace.insert(mr, *ns);
-                                type_namespace.insert(mr + Self::USER_TYPE_ARRAY_OID_OFFSET, *ns);
+                                let mr_schema = doc.get_str("multirange_schema").unwrap_or(schema);
+                                if let Some((_, mr_ns)) =
+                                    namespaces.iter().find(|(n, _)| n == mr_schema)
+                                {
+                                    let mr = oid + Self::MULTIRANGE_TYPE_OID_OFFSET;
+                                    type_namespace.insert(mr, *mr_ns);
+                                    type_namespace
+                                        .insert(mr + Self::USER_TYPE_ARRAY_OID_OFFSET, *mr_ns);
+                                }
                             }
                         }
                     }
@@ -49316,6 +49394,7 @@ impl PgHandler {
                 name,
                 schema,
                 subtype,
+                multirange,
             } => {
                 let schema = self.temp_type_schema(schema);
                 // A schema-qualified name (`CREATE TYPE s.t AS RANGE`) is a
@@ -49326,7 +49405,31 @@ impl PgHandler {
                     return Err(Self::type_exists(&name));
                 }
                 let shell = self.check_new_type_name(&schema_name, &name)?;
-                self.check_multirange_name(&schema_name, &name)?;
+                // The multirange: named by `multirange_type_name`, whose
+                // schema must exist (read with the options, 3F000), or named
+                // from the range, in the range's schema.
+                let (multirange_schema, multirange) = match multirange {
+                    Some((mr_schema, mr_name)) => {
+                        let mr_schema = mr_schema.unwrap_or_else(|| "public".to_string());
+                        if mr_schema != "pg_catalog"
+                            && !self.namespaces().iter().any(|(n, _)| *n == mr_schema)
+                        {
+                            return Err(Self::user_error(
+                                "3F000",
+                                format!("schema \"{mr_schema}\" does not exist"),
+                            ));
+                        }
+                        self.check_named_multirange(&schema_name, &name, &mr_schema, &mr_name)?;
+                        let key = secantus_pgplan::pgtypes::user_type_key(
+                            secantus_pgplan::pgtypes::user_type_catalog_name(&mr_name),
+                        );
+                        (mr_schema, key)
+                    }
+                    None => {
+                        self.check_multirange_name(&schema_name, &name)?;
+                        (schema_name.clone(), Self::derived_multirange_name(&name))
+                    }
+                };
                 self.ensure_collection(Self::RANGE_COLLECTION)?;
                 let oid = self.complete_shell(shell, || self.mint_range_oid())?;
                 // `_id` is keyed on (schema, name) so a bare `t` and a `schema.t`
@@ -49339,6 +49442,10 @@ impl PgHandler {
                     "schema": &schema_name,
                     "subtype": &subtype,
                     "oid": oid,
+                    // The multirange keeps these through a rename or a
+                    // SET SCHEMA of the range.
+                    "multirange": &multirange,
+                    "multirange_schema": &multirange_schema,
                 };
                 let bytes = encode_doc(&doc)
                     .map_err(|e| Self::storage_err("could not encode the type", e))?;

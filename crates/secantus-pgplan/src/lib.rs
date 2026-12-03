@@ -966,6 +966,12 @@ pub enum Statement {
         /// bare name in different schemas are distinct types.
         schema: Option<String>,
         subtype: String,
+        /// `multirange_type_name = [s.]m`: the multirange's schema (`None`
+        /// for an unqualified name, which `DefineRange` puts in the creation
+        /// namespace, as `QualifiedNameGetCreationNamespace` does) and name.
+        /// Absent, the multirange is named from the range
+        /// (`makeMultirangeTypeName`) in the range's schema.
+        multirange: Option<(Option<String>, String)>,
     },
     /// `DROP SCHEMA [IF EXISTS] <names> [CASCADE]`.
     DropSchema {
@@ -5138,6 +5144,18 @@ fn range_constructor_type(f: &pg_query::protobuf::FuncCall) -> Option<String> {
         [schema, n] => canonical_type_ref(&format!("{schema}.{n}")),
         _ => return None,
     };
+    // A multirange's constructors are in its range's schema, which need not
+    // be the type's: the call names the function, not the type.
+    let moved = PLAN_USER_MULTIRANGE_CONSTRUCTORS.with(|t| {
+        let t = t.borrow();
+        if let Some((_, ty)) = t.iter().find(|(c, _)| *c == name) {
+            return Some(Some(ty.clone()));
+        }
+        t.iter().any(|(_, ty)| *ty == name).then_some(None)
+    });
+    if let Some(found) = moved {
+        return found;
+    }
     (range::is_range_type(&name) || range::is_multirange_type(&name)).then_some(name)
 }
 
@@ -7324,10 +7342,51 @@ fn plan_node(
                 })
                 .flatten()
                 .ok_or_else(|| Error::Unsupported("a RANGE type without a subtype".into()))?;
+            // `multirange_type_name` names the multirange, schema and all
+            // (`defGetQualifiedName`); given twice it is 42601
+            // (`errorConflictingDefElem`).
+            let mut multirange = None;
+            for p in &r.params {
+                let Some(N::DefElem(d)) = p.node.as_ref() else {
+                    continue;
+                };
+                if !d.defname.eq_ignore_ascii_case("multirange_type_name") {
+                    continue;
+                }
+                if multirange.is_some() {
+                    set_error_location(d.location);
+                    return Err(Error::Sqlstate(
+                        "42601",
+                        "conflicting or redundant options".into(),
+                    ));
+                }
+                let names: Vec<pg_query::protobuf::Node> =
+                    match d.arg.as_ref().and_then(|a| a.node.as_ref()) {
+                        Some(N::TypeName(t)) => t.names.clone(),
+                        Some(N::List(l)) => l.items.clone(),
+                        Some(other @ N::String(_)) => vec![pg_query::protobuf::Node {
+                            node: Some(other.clone()),
+                        }],
+                        None => {
+                            return Err(Error::Sqlstate(
+                                "42601",
+                                format!("{} requires a parameter", d.defname),
+                            ))
+                        }
+                        Some(_) => {
+                            return Err(Error::Sqlstate(
+                                "42601",
+                                format!("argument of {} must be a name", d.defname),
+                            ))
+                        }
+                    };
+                multirange = Some(creation_type_name(&names)?);
+            }
             Ok(Statement::CreateRange {
                 name,
                 schema,
                 subtype,
+                multirange,
             })
         }
         // `CREATE TYPE name` (shell) and `CREATE TYPE name (input = ..., output
@@ -23519,7 +23578,7 @@ pub fn aggregate_item_type(item: &AggItem) -> String {
             if range::is_multirange_type(&ty) {
                 ty
             } else {
-                range::multirange_name_for(&ty)
+                range::multirange_of(&ty)
             }
         }
         AggFunc::RangeIntersectAgg => item.source_type.clone().unwrap_or_default(),
@@ -41004,6 +41063,21 @@ thread_local! {
     /// ranges. Installed per statement by the wire layer.
     static PLAN_USER_MULTIRANGES: std::cell::RefCell<Vec<(String, i64, String)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+
+    /// Each custom multirange whose constructors are NOT where the type is:
+    /// `(constructor resolution name, multirange resolution name)`.
+    /// `DefineRange` makes them in the RANGE's schema under the
+    /// multirange's name, so `multirange_type_name = other.m` puts the type
+    /// in `other` and its constructors beside the range. Installed per
+    /// statement by the wire layer.
+    static PLAN_USER_MULTIRANGE_CONSTRUCTORS: std::cell::RefCell<Vec<(String, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The multirange constructors that live apart from their type:
+/// `(constructor resolution name, multirange resolution name)`.
+pub fn set_user_multirange_constructors(constructors: Vec<(String, String)>) {
+    PLAN_USER_MULTIRANGE_CONSTRUCTORS.with(|t| *t.borrow_mut() = constructors);
 }
 
 /// A composite type's fields: `(field name, field type name)`, in order.
@@ -41379,6 +41453,22 @@ pub fn user_multirange_member(name: &str) -> Option<String> {
             .iter()
             .find(|(rn, _, _)| *rn == n)
             .map(|(_, _, member)| member.clone())
+    })
+}
+
+/// The multirange a custom range goes with, by the range's name: the one
+/// its catalog row names (`multirange_type_name`, or the name it was given
+/// when the range was made), whatever the range is called now.
+pub fn user_range_multirange(range: &str) -> Option<String> {
+    if PLAN_USER_MULTIRANGES.with(|t| t.borrow().is_empty()) {
+        return None;
+    }
+    let n = canonical_type_ref(range);
+    PLAN_USER_MULTIRANGES.with(|t| {
+        t.borrow()
+            .iter()
+            .find(|(_, _, member)| canonical_type_ref(member) == n)
+            .map(|(rn, _, _)| rn.clone())
     })
 }
 

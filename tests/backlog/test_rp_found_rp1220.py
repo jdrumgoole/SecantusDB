@@ -7,8 +7,8 @@ that take one (RP-1381), CREATE FOREIGN TABLE IF NOT EXISTS making an
 ordinary table foreign (RP-1382), a foreign table's schema ignored
 (RP-1383), a base type made by a role that is no superuser (RP-1384) and
 two answers of CREATE OR REPLACE VIEW and CREATE MATERIALIZED VIEW IF NOT
-EXISTS (RP-1385). ALTER TABLE ... SET SCHEMA was fixed later (RP-1376).
-Open: RP-1377 to RP-1380.
+EXISTS (RP-1385). ALTER TABLE ... SET SCHEMA was fixed later (RP-1376),
+and a multirange's own name (RP-1377). Open: RP-1378 to RP-1380.
 
 An answer is the rows for a query, the command tag for a statement that
 returns none, or `(sqlstate, message, detail, hint)` for an error. The
@@ -448,10 +448,10 @@ def test_alter_table_set_schema(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1377")
+@pytest.mark.backlog_fixed("RP-1377")
 def test_multirange_keeps_its_name(dsn: str) -> None:
-    """A range's multirange takes `multirange_type_name`, and keeps its
-    name when the range is renamed."""
+    """A range's multirange took `multirange_type_name`, and kept its
+    name when the range was renamed."""
     got = answers(
         dsn,
         [
