@@ -218,8 +218,36 @@ impl PgHandler {
                 ),
             )
         };
-        let source_oid = type_oid(&cast.source).ok_or_else(|| missing(&cast.source))?;
-        let target_oid = type_oid(&cast.target).ok_or_else(|| missing(&cast.target))?;
+        // `CreateCast` looks up both types first (a pseudo-type is a type
+        // like any other there), then refuses a pseudo-type source, then
+        // target, before anything else (42809, the name as written).
+        let lookup = |t: &str| {
+            // `any` is a keyword, so the pseudo-type table keeps it as
+            // written, quoted; the cast holds the bare name.
+            let bare = t.strip_prefix("pg_catalog.").unwrap_or(t);
+            let pseudo = if bare == "any" { "\"any\"" } else { t };
+            type_oid(t)
+                .or_else(|| secantus_pgplan::pgtypes::pseudo_type_oid(pseudo))
+                .ok_or_else(|| missing(t))
+        };
+        let source_oid = lookup(&cast.source)?;
+        let target_oid = lookup(&cast.target)?;
+        let pseudo = |oid: i64| {
+            secantus_pgplan::pgtypes::PSEUDO_TYPES
+                .iter()
+                .any(|(o, _)| *o == oid)
+        };
+        for (side, oid, written) in [
+            ("source", source_oid, &cast.written.0),
+            ("target", target_oid, &cast.written.1),
+        ] {
+            if pseudo(oid) {
+                return Err(Self::user_error(
+                    "42809",
+                    format!("{side} data type {written} is a pseudo-type"),
+                ));
+            }
+        }
         let invalid = |m: &str| Self::user_error("42P17", m.to_string());
         if source_oid == target_oid {
             return Err(invalid(
@@ -508,6 +536,7 @@ fn cast_of(d: &Document) -> UserCast {
         method: c("method"),
         context: c("context"),
         oid: i("oid"),
+        ..Default::default()
     }
 }
 

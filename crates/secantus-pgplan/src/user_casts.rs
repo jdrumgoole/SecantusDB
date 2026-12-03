@@ -27,6 +27,9 @@ pub struct UserCast {
     pub context: char,
     /// Assigned by the executor; 0 at plan time.
     pub oid: i64,
+    /// `CREATE CAST`'s types as `TypeNameToString` writes them, for its
+    /// pseudo-type refusals; empty on a stored cast.
+    pub written: (String, String),
 }
 
 thread_local! {
@@ -210,6 +213,16 @@ pub(crate) fn plan_create(c: &pg_query::protobuf::CreateCastStmt) -> Result<Stat
         function,
         method,
         context,
+        written: (
+            c.sourcetype
+                .as_ref()
+                .map(type_name_to_string)
+                .unwrap_or_default(),
+            c.targettype
+                .as_ref()
+                .map(type_name_to_string)
+                .unwrap_or_default(),
+        ),
         ..Default::default()
     }))
 }

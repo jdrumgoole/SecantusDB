@@ -6252,21 +6252,6 @@ a bare expression. The gap tests are in
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a group key a where constant fixes is a group aggregate], tests/backlog/test_rp_explain_costs.py::test_plan[a group key a where constant fixes is ordered without a sort]
       Backlog-ID: RP-1165
 
-## Found while working RP-1086 (2026-11-27)
-
-Measured on PostgreSQL 15.19. The gap tests are in
-`tests/backlog/test_rp_found_rp1086.py`.
-
-- [ ] **`CREATE CAST` naming a pseudo-type is "does not exist".** `create
-      cast (record as int) with inout` is 42809 `source data type record is
-      a pseudo-type` on PostgreSQL 15.19, and a pseudo-type target (`int
-      as record`, `int as void`) is the same with `target`; `anyelement`
-      is refused alike. `CreateCast` looks the types up first, then checks
-      `typtype` before anything else. Here each is 42704 `type "record"
-      does not exist`, as the cast's type lookup knows no pseudo-type.
-      Verify: tests/backlog/test_rp_found_rp1086.py::test_create_cast_pseudo_type
-      Backlog-ID: RP-1175
-
 ## Found while working RP-1122 (2026-11-28)
 
 - [ ] **A `$` in a table's WHERE also matches before a final newline.**
