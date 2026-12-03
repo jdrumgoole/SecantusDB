@@ -5454,9 +5454,10 @@ impl PgHandler {
     /// query's (`pathkeys_contained_in`), and a merge join's are its outer
     /// input's, the merge clause's equivalence class. So `e join e e2 on
     /// e.b = e2.b || 'x' order by e.b` is the Merge Join alone. Modelled
-    /// for one ORDER BY column that is a bare column of the join's only
-    /// clause and that no WHERE names, with the suffix its direction adds
-    /// to each merge input's Sort Key (`select_outer_pathkeys_for_merge`
+    /// for one ORDER BY column that is a bare column of one of the join's
+    /// clauses (the merge then leads with it, RP-1367) and that no WHERE
+    /// names, with the suffix its direction adds to each merge input's
+    /// lead Sort Key (`select_outer_pathkeys_for_merge`
     /// adopts the query's pathkeys: `e.b DESC`, `((e2.b || 'x'::text))
     /// DESC`); one past the default direction only over two Sorts, an
     /// input read presorted through its index being a forward scan's
@@ -5507,20 +5508,32 @@ impl PgHandler {
         if !merged.is_empty() {
             return None;
         }
-        // The one clause's bare columns, `[left, right]`.
-        let members: [Option<&String>; 2] = match (&equi[..], &expr_keys[..]) {
-            ([(l, r)], []) => [Some(l), Some(r)],
-            ([], [e]) => [e.left_column.as_ref(), e.right_column.as_ref()],
-            _ => return None,
-        };
-        let ordered = match kind {
-            JoinKind::Inner => members.iter().flatten().any(|m| **m == k.field),
-            JoinKind::Left => members[0] == Some(&k.field),
+        // Each clause's bare columns, `[left, right]`.
+        let clauses: Vec<[Option<&String>; 2]> = equi
+            .iter()
+            .map(|(l, r)| [Some(l), Some(r)])
+            .chain(
+                expr_keys
+                    .iter()
+                    .map(|e| [e.left_column.as_ref(), e.right_column.as_ref()]),
+            )
+            .collect();
+        // On several clauses (RP-1367) the ORDER BY's class leads the
+        // merge's pathkeys (`select_outer_pathkeys_for_merge` adopts the
+        // query's when it names one merge clause's class), the rest in the
+        // ON's order: one of `sort_inner_and_outer`'s orderings, which
+        // cost the same where every clause reads its inputs in the same
+        // fractions ([`hash_join_of_with`] prices the merge only then).
+        // Modelled where exactly one clause holds the column.
+        let ordered = |m: &[Option<&String>; 2]| match kind {
+            JoinKind::Inner => m.iter().flatten().any(|c| **c == k.field),
+            JoinKind::Left => m[0] == Some(&k.field),
             _ => false,
         };
-        if !ordered {
+        if clauses.iter().filter(|m| ordered(m)).count() != 1 {
             return None;
         }
+        let members: Vec<&String> = clauses.iter().flatten().flatten().copied().collect();
         // A WHERE on a member may fix the class to a constant, which
         // leaves no merge clause (RP-363) and the pathkey redundant.
         let leaf_names = |n: &JoinNode, key: &str| -> Option<bool> {
@@ -5536,7 +5549,7 @@ impl PgHandler {
             let (_, field) = leaf.columns.iter().find(|(o, _)| o == out)?;
             Some(filter_names(&leaf.filter, field))
         };
-        for m in members.iter().flatten() {
+        for m in members {
             if filter_names(&sel.filter, m) || leaf_names(left, m)? || leaf_names(right, m)? {
                 return None;
             }

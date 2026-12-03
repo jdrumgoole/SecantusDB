@@ -16911,6 +16911,140 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
         ],
     ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1367): the
+    # ORDER BY's clause leads the merge whichever side it names, and only
+    # its key takes the direction.
+    "a join on an expression pair and a column pair ordered by the inner column": (
+        "RP-1367",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a + 1 = e2.a + 2 and e.b = e2.b order by e2.b",
+        [
+            "Merge Join  (cost=129.66..159.66 rows=500 width=14)",
+            "  Merge Cond: ((e.b = e2.b) AND (((e.a + 1)) = ((e2.a + 2))))",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e.b, ((e.a + 1))",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e2.b, ((e2.a + 2))",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join on an expression pair and a column pair ordered by the column descending": (
+        "RP-1367",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a + 1 = e2.a + 2 and e.b = e2.b order by e.b desc",
+        [
+            "Merge Join  (cost=129.66..159.66 rows=500 width=14)",
+            "  Merge Cond: ((e.b = e2.b) AND (((e.a + 1)) = ((e2.a + 2))))",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e.b DESC, ((e.a + 1))",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e2.b DESC, ((e2.a + 2))",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join on an expression pair and a column pair ordered by the column nulls first": (
+        "RP-1367",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a + 1 = e2.a + 2 and e.b = e2.b"
+        " order by e.b nulls first",
+        [
+            "Merge Join  (cost=129.66..159.66 rows=500 width=14)",
+            "  Merge Cond: ((e.b = e2.b) AND (((e.a + 1)) = ((e2.a + 2))))",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e.b NULLS FIRST, ((e.a + 1))",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e2.b NULLS FIRST, ((e2.a + 2))",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join on a column pair and an expression pair ordered by the column": (
+        "RP-1367",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.b = e2.b and e.a + 1 = e2.a + 2 order by e.b",
+        [
+            "Merge Join  (cost=129.66..159.66 rows=500 width=14)",
+            "  Merge Cond: ((e.b = e2.b) AND (((e.a + 1)) = ((e2.a + 2))))",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e.b, ((e.a + 1))",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e2.b, ((e2.a + 2))",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1367): a LEFT join's merge on several clauses, led by an ORDER BY
+    # of its preserved side's clause, or sorted over for its nullable
+    # side's.
+    "a left join on an expression pair and a column pair ordered by the column": (
+        "RP-1633",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a + 1 = e2.a + 2 and e.b = e2.b order by e.b",
+        [
+            "Merge Left Join  (cost=129.66..159.66 rows=1000 width=14)",
+            "  Merge Cond: ((e.b = e2.b) AND (((e.a + 1)) = ((e2.a + 2))))",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e.b, ((e.a + 1))",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e2.b, ((e2.a + 2))",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join on two expression pairs ordered by a column of one": (
+        "RP-1367",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a + 1 = e2.a + 2 and e.b = e2.b || 'x'"
+        " order by e.b",
+        [
+            "Merge Join  (cost=129.66..159.91 rows=25 width=14)",
+            "  Merge Cond: ((e.b = ((e2.b || 'x'::text))) AND (((e.a + 1)) = ((e2.a + 2))))",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e.b, ((e.a + 1))",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: ((e2.b || 'x'::text)), ((e2.a + 2))",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # An ORDER BY no clause's class holds sorts over the merge (RP-1367).
+    "a join on an expression pair and a column pair ordered by another column": (
+        "RP-1367",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a + 1 = e2.a + 2 and e.b = e2.b order by e.a",
+        [
+            "Sort  (cost=182.07..183.32 rows=500 width=14)",
+            "  Sort Key: e.a",
+            "  ->  Merge Join  (cost=129.66..159.66 rows=500 width=14)",
+            "        Merge Cond: ((((e.a + 1)) = ((e2.a + 2))) AND (e.b = e2.b))",
+            "        ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "              Sort Key: ((e.a + 1)), e.b",
+            "              ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "              Sort Key: ((e2.a + 2)), e2.b",
+            "              ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a left join on an expression pair and a column pair ordered by the inner column": (
+        "RP-1633",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a + 1 = e2.a + 2 and e.b = e2.b order by e2.b",
+        [
+            "Sort  (cost=209.49..211.99 rows=1000 width=14)",
+            "  Sort Key: e2.b",
+            "  ->  Merge Left Join  (cost=129.66..159.66 rows=1000 width=14)",
+            "        Merge Cond: ((((e.a + 1)) = ((e2.a + 2))) AND (e.b = e2.b))",
+            "        ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "              Sort Key: ((e.a + 1)), e.b",
+            "              ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "              Sort Key: ((e2.a + 2)), e2.b",
+            "              ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
     # RP-1239): a merge on several clauses with an ON inequality its join
     # filter.
@@ -24583,6 +24717,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1367",
         "RP-1358",
         "RP-1854",
         "RP-1237",

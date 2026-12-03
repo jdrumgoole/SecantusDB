@@ -51980,6 +51980,9 @@ impl PgHandler {
                 // is put back on the key PostgreSQL sorts on, or the plan
                 // is the merge join in that order.
                 let mut merge_ordered: Option<&str> = None;
+                // The ON conjunct the merge leads with where its ORDER BY
+                // names a later one's class (RP-1367).
+                let mut merge_lead_at = 0usize;
                 let mut class_sort_key: Option<String> = None;
                 // The Sort Key of an inner join ordered by its key, where
                 // the class's first member in the target list is another
@@ -52409,8 +52412,16 @@ impl PgHandler {
                     && tree.estimate.is_some()
                     && matches!(tree.name.as_str(), "Merge Join" | "Merge Left Join");
                 if merged_in_order {
-                    // Each input sorted in the ORDER BY's direction.
-                    explain::merge_sorts_direction(&mut tree, merge_ordered.unwrap_or(""));
+                    // Each input sorted in the ORDER BY's direction, the
+                    // merge led by its clause (RP-1367).
+                    let suffix = merge_ordered.unwrap_or("");
+                    if let (Some([key]), [cond]) =
+                        (options.sort_keys.as_deref(), options.join_conds.as_slice())
+                    {
+                        let key = key.strip_suffix(suffix).unwrap_or(key);
+                        merge_lead_at = explain::merge_lead_index(cond, key);
+                    }
+                    explain::merge_sorts_direction(&mut tree, suffix, merge_lead_at);
                 }
                 if let Some(mut sort) = narrow_sort.filter(|_| !merged_in_order && !order_redundant)
                 {
@@ -53757,6 +53768,7 @@ impl PgHandler {
                     }
                 }
                 explain::attach_join_conds(&mut tree, &join_conds, &join_cond_splits);
+                explain::merge_cond_lead(&mut tree, merge_lead_at);
                 if let Some(quals) = &chain_where {
                     // Each conjunct over more than one table the class
                     // does not replace is the Join Filter of the lowest
@@ -68386,7 +68398,7 @@ fn joincost_outer_is_b(method: secantus_pgplan::joincost::JoinMethod) -> bool {
 
 /// `a, f(b, c), 'x,y'` as `["a", "f(b, c)", "'x,y'"]`: the commas outside
 /// parentheses, brackets and quotes.
-fn split_top_level_commas(text: &str) -> Vec<String> {
+pub(crate) fn split_top_level_commas(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let (mut depth, mut quoted, mut current) = (0i32, false, String::new());
     for ch in text.chars() {

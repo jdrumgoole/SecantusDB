@@ -1930,12 +1930,39 @@ fn merge_keys_texts(left: &PlanNode, cond: &str) -> Option<(String, String)> {
     Some((ls.join(", "), rs.join(", ")))
 }
 
-/// Append `suffix` (` DESC`, ` NULLS FIRST`) to the Sort Key of each
-/// Sort under merge join `root`, through a Materialize over the inner
+/// The position of the conjunct of merge join ON `cond` comparing `key`,
+/// the ORDER BY's column: the clause whose class
+/// `select_outer_pathkeys_for_merge` puts first where the query's pathkeys
+/// name it, the rest in the ON's order (RP-1367). `0` where none does.
+pub(crate) fn merge_lead_index(cond: &str, key: &str) -> usize {
+    let conds = split_conjuncts(cond);
+    if conds.len() < 2 {
+        return 0;
+    }
+    conds
+        .iter()
+        .position(|c| comparison_operands(c).is_some_and(|(l, r)| l == key || r == key))
+        .unwrap_or(0)
+}
+
+/// `items` with the one at `at` moved first, where there is one.
+fn lead_first(mut items: Vec<String>, at: usize) -> Vec<String> {
+    if at > 0 && at < items.len() {
+        let led = items.remove(at);
+        items.insert(0, led);
+    }
+    items
+}
+
+/// Append `suffix` (` DESC`, ` NULLS FIRST`) to the lead Sort Key of
+/// each Sort under merge join `root`, through a Materialize over the inner
 /// one: the direction of an ORDER BY the merge's pathkeys adopt
-/// (`select_outer_pathkeys_for_merge`, RP-1131).
-pub(crate) fn merge_sorts_direction(root: &mut PlanNode, suffix: &str) {
-    if suffix.is_empty() {
+/// (`select_outer_pathkeys_for_merge`, RP-1131). On several clauses the
+/// key of clause `at` (from [`merge_lead_index`]) leads each Sort Key, the
+/// rest in the ON's order, and only it takes the direction: `e.b DESC,
+/// ((e.a + 1))` (RP-1367).
+pub(crate) fn merge_sorts_direction(root: &mut PlanNode, suffix: &str, at: usize) {
+    if suffix.is_empty() && at == 0 {
         return;
     }
     for c in &mut root.children {
@@ -1949,9 +1976,35 @@ pub(crate) fn merge_sorts_direction(root: &mut PlanNode, suffix: &str) {
         }
         for (k, v) in &mut sort.details {
             if k == "Sort Key" {
-                v.push_str(suffix);
+                let mut keys = lead_first(crate::split_top_level_commas(v), at);
+                if let Some(first) = keys.first_mut() {
+                    first.push_str(suffix);
+                }
+                *v = keys.join(", ");
             }
         }
+    }
+}
+
+/// The `Merge Cond` of the merge join under `root` led by its clause `at`
+/// (RP-1367), as [`merge_sorts_direction`] leads its Sorts.
+pub(crate) fn merge_cond_lead(root: &mut PlanNode, at: usize) {
+    if at == 0 {
+        return;
+    }
+    if root.name.starts_with("Merge") && root.name.ends_with("Join") {
+        for (k, v) in &mut root.details {
+            if k == "Merge Cond" {
+                let conds = split_conjuncts(v);
+                if at < conds.len() {
+                    *v = format!("({})", lead_first(conds, at).join(" AND "));
+                }
+            }
+        }
+        return;
+    }
+    for c in &mut root.children {
+        merge_cond_lead(c, at);
     }
 }
 
@@ -4900,7 +4953,7 @@ mod merge_cond_text_tests {
 
 #[cfg(test)]
 mod merge_sorts_direction_tests {
-    use super::{merge_sorts_direction, PlanNode};
+    use super::{merge_cond_lead, merge_lead_index, merge_sorts_direction, PlanNode};
 
     fn sort(key: &str) -> PlanNode {
         let mut s = PlanNode::over("Sort", PlanNode::new("Seq Scan on e"));
@@ -4916,14 +4969,39 @@ mod merge_sorts_direction_tests {
         root.children.push(sort("e.b"));
         root.children
             .push(PlanNode::over("Materialize", sort("((e2.b || 'x'::text))")));
-        merge_sorts_direction(&mut root, " DESC");
+        merge_sorts_direction(&mut root, " DESC", 0);
         assert_eq!(root.children[0].details[0].1, "e.b DESC");
         assert_eq!(
             root.children[1].children[0].details[0].1,
             "((e2.b || 'x'::text)) DESC"
         );
-        merge_sorts_direction(&mut root, "");
+        merge_sorts_direction(&mut root, "", 0);
         assert_eq!(root.children[0].details[0].1, "e.b DESC");
+    }
+
+    /// On several clauses the ORDER BY's leads the Merge Cond and each
+    /// Sort Key, and only its key takes the direction (RP-1367).
+    #[test]
+    fn the_ordered_clause_leads() {
+        let on = "(((e.a + 1) = (e2.a + 2)) AND (e.b = e2.b))";
+        assert_eq!(merge_lead_index(on, "e2.b"), 1);
+        assert_eq!(merge_lead_index(on, "e.a"), 0);
+        assert_eq!(merge_lead_index("(e.b = e2.b)", "e.b"), 0);
+        let mut root = PlanNode::new("Merge Join");
+        root.details.push((
+            "Merge Cond".into(),
+            "((((e.a + 1)) = ((e2.a + 2))) AND (e.b = e2.b))".into(),
+        ));
+        root.children.push(sort("((e.a + 1)), e.b"));
+        root.children.push(sort("((e2.a + 2)), e2.b"));
+        merge_sorts_direction(&mut root, " DESC", 1);
+        merge_cond_lead(&mut root, 1);
+        assert_eq!(
+            root.details[0].1,
+            "((e.b = e2.b) AND (((e.a + 1)) = ((e2.a + 2))))"
+        );
+        assert_eq!(root.children[0].details[0].1, "e.b DESC, ((e.a + 1))");
+        assert_eq!(root.children[1].details[0].1, "e2.b DESC, ((e2.a + 2))");
     }
 }
 

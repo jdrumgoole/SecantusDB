@@ -5566,22 +5566,6 @@ a bare expression. The gap tests are in
 ## Found while working RP-1071 (2026-11-26)
 
 
-## Found while working RP-1131 (2026-11-28)
-
-- [ ] **An ORDER BY a column of a merge's second clause sorts the join.**
-      `explain select * from e join e e2 on e.a + 1 = e2.a + 2 and e.b =
-      e2.b order by e.b` is in PostgreSQL 15.20 (a private cluster, the gap
-      tests' analysed `e`) the `Merge Join (cost=129.66..159.66 rows=500
-      width=14)` with no Sort over it: `select_outer_pathkeys_for_merge`
-      adopts the query's pathkeys, so the merge leads with the ordered
-      clause, `Merge Cond: ((e.b = e2.b) AND (((e.a + 1)) = ((e2.a + 2))))`
-      and `Sort Key: e.b, ((e.a + 1))`. Here an unpriced Sort over an
-      unpriced Hash Join: `joined_merge_order_select` clears the ORDER BY
-      only for a join on one clause, and the merge on several draws its
-      clauses in the ON's order (found while working RP-1239).
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on an expression pair and a column pair ordered by the column]
-      Backlog-ID: RP-1367
-
 ## Found while working RP-1241 (2026-11-30)
 
 - [ ] **A join on a cast that adds no work is unpriced.** A cast to the
@@ -7116,8 +7100,16 @@ gap tests' analysed `e` and `k` (1000 rows, `k.a` the primary key) and an
       too, as an outer join's ON makes no equivalence class (`e.a = f.a
       and e.a = f.a` is `cost=30.00..52.51`, `Hash Cond: ((e.a = f.a) AND
       (e.a = f.a))`). `hash_join_of_with` declines further clauses beside
-      `left_join`. The anti join of this shape is RP-1237.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join on two hash clauses is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's on equality written twice is priced]
+      `left_join`. The anti join of this shape is RP-1237. Its merge on
+      an expression pair and a column pair (`e left join e e2 on e.a + 1
+      = e2.a + 2 and e.b = e2.b`) is `Merge Left Join (cost=129.66..159.66
+      rows=1000 width=14)`, led by an ORDER BY of the preserved side's
+      clause (`order by e.b`: `Merge Cond: ((e.b = e2.b) AND (((e.a + 1))
+      = ((e2.a + 2))))`, no Sort over it, as RP-1367 draws an inner
+      join's) and sorted over for the nullable side's (`order by e2.b`,
+      `Sort (cost=209.49..211.99 rows=1000 width=14)`); here a Hash Left
+      Join with every cost zero.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join on two hash clauses is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's on equality written twice is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join on an expression pair and a column pair ordered by the column], tests/backlog/test_rp_explain_costs.py::test_plan[a left join on an expression pair and a column pair ordered by the inner column]
       Backlog-ID: RP-1633
 - [ ] **An UPDATE's FROM join is joined before the target.** `explain
       (costs off) update e set b = 'x' from k join f on k.a = f.a where
