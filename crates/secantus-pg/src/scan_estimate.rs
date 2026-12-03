@@ -13579,10 +13579,13 @@ fn hash_join_of_with(
     let (a, b) = under_clause_collation(a, b)?;
     // Beside a redundant clause, a LEFT join's `IS NULL` tests of its
     // nullable side scale its rows; an ON's own filter is not modelled.
+    // A further clause is typed as the first is: `e.a::bigint = e2.a`
+    // beside `e.b = e2.b` is `int84eq`, hashed as any clause of one
+    // family is (RP-1388).
     if (filter.ops != 0.0 && redundant)
         || !hash_key_types_match(&a, &b)
         || more.len() > MORE_HASH_CLAUSES
-        || more.iter().any(|(x, y)| x.pg_type != y.pg_type)
+        || more.iter().any(|(x, y)| !hash_key_types_match(x, y))
         || (!more.is_empty() && (left_join || redundant))
     {
         return None;

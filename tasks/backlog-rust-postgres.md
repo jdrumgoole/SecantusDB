@@ -5585,15 +5585,6 @@ a bare expression. The gap tests are in
 
 ## Found while working RP-1241 (2026-11-30)
 
-- [ ] **A join on a cast key beside a column pair is unpriced.**
-      `explain select * from e join e e2 on e.a::bigint = e2.a and e.b =
-      e2.b` is in PostgreSQL 15.20 (a private cluster, the gap tests'
-      analysed `e`) `Hash Join (cost=30.00..54.75 rows=100 width=14)`;
-      here the same Hash Join with every cost zero, as with a cast of an
-      expression (`(e.a + 1)::bigint`, 30.00..56.00). Both casts are priced
-      as the only clause, and `e.a + 1 = e2.a` is priced beside the pair.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on a cast key beside a column pair is a hash join]
-      Backlog-ID: RP-1388
 - [ ] **An anti join whose cheapest path is a merge on an expression is
       unpriced.** `explain select * from e left join e e2 on e.a = e2.a +
       1 + 1 where e2.a is null` is in PostgreSQL 15.20 (a private cluster,
@@ -5652,6 +5643,25 @@ a bare expression. The gap tests are in
       `expr_key_pair` takes an expression over one column.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on a call is a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a join on a cast of a call is a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a join on a coalesce is a hash join]
       Backlog-ID: RP-1393
+
+## Found while working RP-1388 (2026-12-03)
+
+- [ ] **An anti join on a cast or expression key beside a column pair is
+      a LEFT join, unpriced.** `explain select * from e left join e e2 on
+      e.a::bigint = e2.a and e.b = e2.b where e2.a is null` is in
+      PostgreSQL 15.20 (a private cluster, the gap tests' analysed `e`)
+      `Hash Anti Join (cost=30.00..57.06 rows=500 width=14)`, as is `e.a
+      + 1 = e2.a` in the cast's place; here a `Hash Left Join` with
+      `Filter: (e2.a IS NULL)` and every cost zero. `left_anti_tests`
+      takes an expression key as strict in the tested column only where it
+      is the ON's one clause (`equi.is_empty()`), and `left_anti_key` is
+      read by the executor's plan as well as EXPLAIN, so widening it moves
+      more than the estimate. `hash_anti_join_of` also still declines a
+      further clause of two types (`x.pg_type != y.pg_type`), which the
+      inner join's `hash_join_of_with` no longer does (RP-1388). The
+      column-pair form is priced (RP-1237).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an anti join on a cast key beside a column pair is a hash anti join], tests/backlog/test_rp_explain_costs.py::test_plan[an anti join on an expression key beside a column pair is a hash anti join]
+      Backlog-ID: RP-1924
 
 ## Found while working RP-980 (2026-11-17)
 
