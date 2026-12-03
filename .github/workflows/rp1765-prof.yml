@@ -4,7 +4,7 @@ name: rp1765-prof
 
 on:
   push:
-    branches: [rp-1765-diag-profile]
+    branches: [rp-1765-diag-prof2]
 
 permissions:
   contents: read
@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tables: ["400", "1600"]
+        tables: ["1600"]
     env:
       UV_PYTHON: "3.10"
     steps:
