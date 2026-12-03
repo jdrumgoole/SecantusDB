@@ -90,3 +90,9 @@ jobs:
       - name: Profile the first query after DDL, 0 against 3,200 tables
         shell: bash
         run: RP1100_QUERY_ONLY=1 RP1100_QUERIES=600 uv run python .github/diag/rp1100_profile.py
+      - name: The catalog and TOAST regression tests
+        shell: bash
+        run: |
+          uv run python -m pytest -o addopts= -m "backlog_fixed or not backlog" -n 4 -q -p no:cacheprovider \
+            tests/backlog/test_rp_found_rp1140.py tests/backlog/test_rp_catalog_reads.py \
+            tests/backlog/test_rp_catalog_latency.py tests/backlog/test_rp_found_rp290.py 2>&1 | tail -30
