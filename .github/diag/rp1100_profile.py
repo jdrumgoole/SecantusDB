@@ -51,7 +51,7 @@ def stacks(data: Path) -> list[list[str]]:
     for line in out.splitlines():
         if not line.strip():
             continue
-        if not line[0].isspace():
+        if line.strip().isdigit():
             # A sample's header line (its tid): a new stack starts.
             if cur:
                 result.append(cur)

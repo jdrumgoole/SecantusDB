@@ -89,21 +89,4 @@ jobs:
           perf --version
       - name: Profile the first query after DDL, 0 against 3,200 tables
         shell: bash
-        run: uv run python .github/diag/rp1100_profile.py
-      - name: RP-1073's check, five times quiet and five with three CPU hogs, ratios printed
-        shell: bash
-        run: |
-          nproc
-          check() {
-          for i in 1 2 3 4 5; do
-            uv run python -m pytest -o addopts= -m "backlog or backlog_fixed or not backlog" \
-              -n0 -q -s -p no:cacheprovider \
-              "tests/backlog/test_rp_catalog_latency.py::test_the_first_catalog_query_after_ddl_costs_the_same_at_3200_tables_within_a_tenth" \
-              2>&1 | grep -E "first query after DDL|passed|failed" || true
-          done
-          }
-          echo "== quiet"; check
-          for i in 1 2 3; do (while :; do :; done) & done
-          echo "== three CPU hogs"; check
-          RP1100_QUERIES=300 uv run python .github/diag/rp1100_profile.py
-          kill $(jobs -p) || true
+        run: RP1100_QUERIES=600 uv run python .github/diag/rp1100_profile.py
