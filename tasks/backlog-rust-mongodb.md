@@ -1404,13 +1404,6 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       joined object. Found 2026-11-26 working RM-683.
       Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_lookup_among_other_pushed_stages_is_explained_as_sbe
       Backlog-ID: RM-827
-- [ ] **The fields read through a `$lookup` with a `pipeline` are not
-      worked out.** For `[{$lookup: {from, as, pipeline}}, {$group: {_id:
-      "$a"}}]` mongod 8.2.11's query projects `{a: 1, _id: 0}`; this
-      server's reads the whole document, as `explain/deps.rs` models only
-      a `$lookup` on join fields. Found 2026-12-01 working RM-941.
-      Verify: tests/backlog/test_rm_exclusion_listing.py::test_a_group_behind_a_pipeline_lookup_projects_its_fields
-      Backlog-ID: RM-1006
 - [ ] **A `$set` behind a `$unionWith` is not moved into both its sides.**
       mongod 8.2.11 lists `[{$unionWith: {coll, pipeline}}, {$set: {q:
       1}}]` with the `$set` ahead of the `$unionWith` and again at the end

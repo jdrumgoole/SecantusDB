@@ -200,10 +200,10 @@ def test_a_facets_matches_move_as_a_pipelines_do(rust_mongo: Any, mongod: Any) -
     _compare(rust_mongo, mongod, [[{"$facet": {"f": p}}] for p in pipelines])
 
 
-@pytest.mark.backlog("RM-1006")
+@pytest.mark.backlog_fixed("RM-1006")
 def test_a_group_behind_a_pipeline_lookup_projects_its_fields(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 projects `{a: 1, _id: 0}` in the query; this server
-    reads the whole document."""
+    read the whole document."""
 
     def answer(client: Any) -> Any:
         client.drop_database("rmexl")
@@ -219,6 +219,31 @@ def test_a_group_behind_a_pipeline_lookup_projects_its_fields(rust_mongo: Any, m
     theirs = mongo_answer(lambda: answer(mongod))
     assert theirs == ("ok", {"a": 1, "_id": 0})
     assert mongo_answer(lambda: answer(rust_mongo)) == theirs
+
+
+@pytest.mark.backlog_fixed("RM-1006")
+def test_a_pipeline_lookup_reads_its_let_and_local_field(rust_mongo: Any, mongod: Any) -> None:
+    """A `$lookup` with a `pipeline` reads its `let` variables and its
+    `localField`, and writes its `as`, as mongod 8.2.11 projects."""
+
+    def answer(client: Any, lookup: dict) -> Any:
+        client.drop_database("rmexl")
+        db = client.rmexl
+        db.c.insert_one({"_id": 1, "a": 1, "b": 2, "k": 3})
+        pipeline = [
+            {"$lookup": {"from": "c", "as": "j", "pipeline": [{"$project": {"b": 0}}], **lookup}},
+            {"$group": {"_id": "$a", "n": {"$sum": {"$size": "$j"}}}},
+        ]
+        reply = db.command("aggregate", "c", pipeline=pipeline, explain=True)
+        return reply["stages"][0]["$cursor"]["queryPlanner"]["winningPlan"].get("transformBy")
+
+    for lookup in (
+        {"let": {"v": "$b"}},
+        {"localField": "k", "foreignField": "k"},
+        {"let": {"r": "$$ROOT"}},
+    ):
+        theirs = mongo_answer(lambda lookup=lookup: answer(mongod, lookup))
+        assert mongo_answer(lambda lookup=lookup: answer(rust_mongo, lookup)) == theirs, lookup
 
 
 @pytest.mark.backlog("RM-1007")
