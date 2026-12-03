@@ -847,13 +847,15 @@ pub fn error_position(sql: &str, sqlstate: &str, message: &str) -> Option<usize>
         {
             let name = m.split_once('"')?.1.split_once('"')?.0;
             let lit = format!("'{}'", name.replace('\'', "''"));
-            // A schema named first in a `'s.t'::regtype` literal, or a
-            // `'s.f(int)'::regprocedure` one (RP-1401).
+            // A schema named first in a `'s.t'::regtype` literal, a
+            // `'s.f(int)'::regprocedure` one (RP-1401) or a `'s.f'::regproc`
+            // one (RP-1957).
             if m.starts_with("schema ") {
                 if let Some(i) = toks.windows(3).position(|w| {
                     w[1].text == "::"
-                        && (w[2].text.eq_ignore_ascii_case("regtype")
-                            || w[2].text.eq_ignore_ascii_case("regprocedure"))
+                        && ["regtype", "regprocedure", "regproc"]
+                            .iter()
+                            .any(|k| w[2].text.eq_ignore_ascii_case(k))
                         && w[0].text.starts_with('\'')
                         && w[0].text[1..].trim_start_matches('"').starts_with(name)
                 }) {

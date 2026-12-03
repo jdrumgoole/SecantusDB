@@ -1,6 +1,7 @@
 """`pg_catalog` as the creation namespace (RP-1222) and what was found
 while working it: RP-1404..RP-1407, fixed with it, and the gap tests of
-RP-1394..RP-1403 (RP-1394, RP-1396..RP-1398 and RP-1402 since fixed).
+RP-1394..RP-1403 (RP-1394, RP-1396..RP-1398, RP-1402 and RP-1403 since
+fixed), and RP-1957 and RP-1958, found and fixed with RP-1403.
 
 Each scenario's statements run in one autocommit connection and clean up
 after themselves. An answer is the rows for a query, the command tag for a
@@ -916,9 +917,10 @@ def test_schema_create_refusal_positions_only_create_table(rust_pg: Any) -> None
     )
 
 
-@pytest.mark.backlog("RP-1403")
+@pytest.mark.backlog_fixed("RP-1403")
 def test_pg_catalog_call_does_not_reach_public(rust_pg: Any) -> None:
-    """A call qualified with `pg_catalog` does not reach a function of `public`."""
+    """A call qualified with `pg_catalog` no longer reached a function of
+    `public` (`schemas::routine_name` dropped the qualifier)."""
     check(
         rust_pg,
         [
@@ -931,5 +933,168 @@ def test_pg_catalog_call_does_not_reach_public(rust_pg: Any) -> None:
                 ("42883", "function pg_catalog.f22x() does not exist", "8"),
             ),
             ("drop function public.f22x()", "DROP FUNCTION"),
+        ],
+    )
+
+
+@pytest.mark.backlog_fixed("RP-1403")
+def test_pg_catalog_qualifier_reaches_only_pg_catalog(rust_pg: Any) -> None:
+    """Every statement naming a routine `pg_catalog.x` looked in `pg_catalog`
+    alone: CALL, ALTER, GRANT, COMMENT and DROP each reached `public`'s
+    routine of the name (DROP dropped it), and a routine made in
+    `pg_catalog` is still found by either name."""
+    check(
+        rust_pg,
+        [
+            (
+                "create function public.f22y() returns int language sql as 'select 1'",
+                "CREATE FUNCTION",
+            ),
+            ("create procedure public.p22y() language sql as 'select 1'", "CREATE PROCEDURE"),
+            (
+                "create function public.g22y(int) returns int language sql as 'select $1'",
+                "CREATE FUNCTION",
+            ),
+            (
+                "select pg_catalog.g22y(1)",
+                ("42883", "function pg_catalog.g22y(integer) does not exist", "8"),
+            ),
+            (
+                "select pg_catalog.nosuch22y()",
+                ("42883", "function pg_catalog.nosuch22y() does not exist", "8"),
+            ),
+            (
+                "call pg_catalog.p22y()",
+                ("42883", "procedure pg_catalog.p22y() does not exist", "6"),
+            ),
+            (
+                "alter function pg_catalog.f22y() immutable",
+                ("42883", "function pg_catalog.f22y() does not exist", None),
+            ),
+            (
+                "grant execute on function pg_catalog.f22y() to public",
+                ("42883", "function pg_catalog.f22y() does not exist", None),
+            ),
+            (
+                "comment on function pg_catalog.f22y() is 'x'",
+                ("42883", "function pg_catalog.f22y() does not exist", None),
+            ),
+            (
+                "drop function pg_catalog.f22y()",
+                ("42883", "function pg_catalog.f22y() does not exist", None),
+            ),
+            ("drop function if exists pg_catalog.f22y()", "DROP FUNCTION"),
+            (
+                "drop function pg_catalog.f22y",
+                ("42883", 'could not find a function named "pg_catalog.f22y"', None),
+            ),
+            (
+                "drop procedure pg_catalog.p22y()",
+                ("42883", "procedure pg_catalog.p22y() does not exist", None),
+            ),
+            ("select public.f22y()", [(1,)]),
+            ("call public.p22y()", "CALL"),
+            ("select pg_catalog.upper('a')", [("A",)]),
+            (
+                "create function pg_catalog.h22y() returns int language sql as 'select 2'",
+                "CREATE FUNCTION",
+            ),
+            (
+                "create function public.h22y() returns int language sql as 'select 3'",
+                "CREATE FUNCTION",
+            ),
+            ("select pg_catalog.h22y(), h22y(), public.h22y()", [(2, 2, 3)]),
+            ("drop function public.h22y()", "DROP FUNCTION"),
+            ("drop function pg_catalog.h22y()", "DROP FUNCTION"),
+            ("drop function public.f22y()", "DROP FUNCTION"),
+            ("drop procedure public.p22y()", "DROP PROCEDURE"),
+            ("drop function public.g22y(int)", "DROP FUNCTION"),
+        ],
+    )
+
+
+@pytest.mark.backlog_fixed("RP-1957")
+def test_regproc_qualified_name_is_searched_in_its_schema(rust_pg: Any) -> None:
+    """`regprocin` looked a qualified name up in its schema alone, built-ins
+    included for `pg_catalog`, and its errors print the input as written at
+    the literal: `'pg_catalog.h'::regproc` missed a function made there,
+    `'public.upper'` found the built-in, a missing schema was 42883, and
+    `'public.f'` and `'pg_catalog.f'` printed `"f"` with no position."""
+    check(
+        rust_pg,
+        [
+            ("select 'nosuch22z'::regproc", ("42883", 'function "nosuch22z" does not exist', "8")),
+            (
+                "select 'public.nosuch22z'::regproc",
+                ("42883", 'function "public.nosuch22z" does not exist', "8"),
+            ),
+            (
+                "select 'pg_catalog.nosuch22z'::regproc",
+                ("42883", 'function "pg_catalog.nosuch22z" does not exist', "8"),
+            ),
+            (
+                "select 'public.upper'::regproc",
+                ("42883", 'function "public.upper" does not exist', "8"),
+            ),
+            (
+                "select 'nosuch22s.f'::regproc",
+                ("3F000", 'schema "nosuch22s" does not exist', "8"),
+            ),
+            ("select 'pg_catalog.now'::regproc::text", [("now",)]),
+            (
+                "select 'Pg_catalog.upper'::regproc",
+                ("42725", 'more than one function named "Pg_catalog.upper"', "8"),
+            ),
+            (
+                "create function public.f22z() returns int language sql as 'select 1'",
+                "CREATE FUNCTION",
+            ),
+            (
+                "select 'pg_catalog.f22z'::regproc",
+                ("42883", 'function "pg_catalog.f22z" does not exist', "8"),
+            ),
+            (
+                "create function pg_catalog.h22z() returns int language sql as 'select 2'",
+                "CREATE FUNCTION",
+            ),
+            ("select 'pg_catalog.h22z'::regproc::text, 'h22z'::regproc::text", [("h22z", "h22z")]),
+            ("drop function pg_catalog.h22z()", "DROP FUNCTION"),
+            ("drop function public.f22z()", "DROP FUNCTION"),
+        ],
+    )
+
+
+@pytest.mark.backlog_fixed("RP-1958")
+def test_routine_lookup_errors_name_the_schema(rust_pg: Any) -> None:
+    """A routine named with no argument list is named as written, schema and
+    all (`LookupFuncWithArgs`, `NameListToString`): a user schema's was
+    printed bare in its 42883 and 42725."""
+    check(
+        rust_pg,
+        [
+            ("create schema s22z", "CREATE SCHEMA"),
+            (
+                "drop function s22z.nosuch",
+                ("42883", 'could not find a function named "s22z.nosuch"', None),
+            ),
+            (
+                "drop function public.nosuch22z",
+                ("42883", 'could not find a function named "public.nosuch22z"', None),
+            ),
+            (
+                "create function s22z.k(int) returns int language sql as 'select 1'",
+                "CREATE FUNCTION",
+            ),
+            (
+                "create function s22z.k(text) returns int language sql as 'select 1'",
+                "CREATE FUNCTION",
+            ),
+            ("drop function s22z.k", ("42725", 'function name "s22z.k" is not unique', None)),
+            (
+                "alter function s22z.k immutable",
+                ("42725", 'function name "s22z.k" is not unique', None),
+            ),
+            ("drop procedure s22z.k", ("42883", 'could not find a procedure named "s22z.k"', None)),
+            ("drop schema s22z cascade", "DROP SCHEMA"),
         ],
     )

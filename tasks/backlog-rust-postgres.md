@@ -6680,12 +6680,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       description needs the quoting, not only these two.
       Verify: tests/backlog/test_rp_found_rp1222.py::test_drop_cascade_detail_quotes_names
       Backlog-ID: RP-1945
-- [ ] **A call qualified with `pg_catalog` reaches a function of `public`.** `select pg_catalog.f()` over `public.f` answers it; PostgreSQL 15.20
-      is 42883 `function pg_catalog.f() does not exist`.
-      `schemas::routine_name` drops a `pg_catalog` qualifier, so the call
-      is looked up as a bare one.
-      Verify: tests/backlog/test_rp_found_rp1222.py::test_pg_catalog_call_does_not_reach_public
-      Backlog-ID: RP-1403
 
 ## Found while working RP-1394 (2026-12-03)
 
