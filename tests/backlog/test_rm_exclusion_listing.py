@@ -246,10 +246,10 @@ def test_a_pipeline_lookup_reads_its_let_and_local_field(rust_mongo: Any, mongod
         assert mongo_answer(lambda lookup=lookup: answer(rust_mongo, lookup)) == theirs, lookup
 
 
-@pytest.mark.backlog("RM-1007")
+@pytest.mark.backlog_fixed("RM-1007")
 def test_a_set_moves_into_both_sides_of_a_union(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 lists the `$set` ahead of the `$unionWith`; this server
-    lists it behind."""
+    listed it behind."""
     pipeline = [
         {"$unionWith": {"coll": "c", "pipeline": [{"$project": {"b": 0}}]}},
         {"$set": {"q": 1}},

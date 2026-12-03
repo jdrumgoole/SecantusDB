@@ -1404,14 +1404,6 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       joined object. Found 2026-11-26 working RM-683.
       Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_lookup_among_other_pushed_stages_is_explained_as_sbe
       Backlog-ID: RM-827
-- [ ] **A `$set` behind a `$unionWith` is not moved into both its sides.**
-      mongod 8.2.11 lists `[{$unionWith: {coll, pipeline}}, {$set: {q:
-      1}}]` with the `$set` ahead of the `$unionWith` and again at the end
-      of its pipeline; this server lists it behind the `$unionWith`. Other
-      stages that may move were not measured. Found 2026-12-01 working
-      RM-941.
-      Verify: tests/backlog/test_rm_exclusion_listing.py::test_a_set_moves_into_both_sides_of_a_union
-      Backlog-ID: RM-1007
 - [ ] **A null match on an array position matches an array without it.**
       `find({"w.0": null})` returns `{w: []}` here and not on mongod 8.2.11,
       nor does `{"w.0.y": null}` return `{w: []}`, `{w: [5]}`, `{w: [null]}`
