@@ -1519,6 +1519,24 @@ one beside it.
 
 ## Found by a CI run (2026-12-03)
 
+- [ ] **A REPEATABLE READ write that waited out a holder's rollback can
+      fail with 40001 when anything else committed meanwhile.** PostgreSQL
+      15's `heap_update` waits for the row's holder and, when it aborts,
+      goes on (TM_Ok): no other transaction's commit matters. This server
+      moves the whole transaction onto a new snapshot (`move_snapshot`)
+      and lets it go on only when `Storage::no_commit_since` says no write
+      transaction committed in the process since its snapshot -- a count
+      that includes background bookkeeping (autovacuum's statistics, the
+      xid and oid reservations, statistics saves). Seen once:
+      `tests/test_rust_pgserver_slice.py::test_batch50_repeatable_read_waits_and_goes_on_when_the_holder_rolls_back`
+      answered 40001 on PR #3548's CI run 47362594512 (2026-12-04). Next:
+      log which commit moved `COMMITS_STARTED` inside the wait, then narrow
+      the check to commits a snapshot move could make visible to the
+      transaction (`no_commit_touching_since`, as the READ COMMITTED path
+      already does for the oid counter).
+      Verify: none -- one intermittent CI failure; the slice test is the regression test once fixed
+      Backlog-ID: RP-2001
+
 - [ ] **A `CREATE TABLE` waits on the disk before it returns, even inside a
       transaction block.** Under disk load on CI's runner (two `dd ...
       oflag=dsync` loops beside two CPU hogs, diagnostic run 47102775135 on
@@ -6802,18 +6820,20 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 Measured on a private PostgreSQL 15.20 cluster over the gap tests'
 analysed `e` and `k`.
 
-- [ ] **An anti join probing a primary key beside a join filter is
-      unpriced.** `explain select * from e left join k on k.a = e.a and
-      k.b <> e.b where k.a is null and e.a < 5` is in PostgreSQL `Nested
-      Loop Anti Join (cost=0.28..42.72 rows=1 width=14)` whose `Index
-      Scan using k_pkey on k (cost=0.28..6.30 ...)` takes the `<>` as its
-      `Filter: (b <> e.b)`; a filter over the outer side alone (`and e.b
-      = 'v1'`) stays the join's `Join Filter`. Here both are an unpriced
-      `Hash Anti Join`. `hash_anti_join_of` refuses a keyed nullable side
-      beside a join filter: a filter that moves into the scan makes
-      `has_indexed_join_quals` false, so `final_cost_nestloop` charges
-      unmatched rows the whole probe, and the scan pays the filter.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an anti join probing a primary key beside a join filter is priced]
+- [ ] **An anti join probing a primary key beside an ON filter of its
+      preserved side alone is unpriced.** `explain select * from e left
+      join k on k.a = e.a and e.b = 'v1' where k.a is null and e.a < 5` is
+      in PostgreSQL `Nested Loop Anti Join (cost=0.28..42.72 rows=4
+      width=14)` with `Join Filter: (e.b = 'v1'::text)` over `Index Scan
+      using k_pkey on k (cost=0.28..6.29 rows=1 width=7)`: the clause reads
+      no column of `k`, so it cannot move into the probe, stays the loop's
+      qual, and leaves `has_indexed_join_quals` false; its `eqsel` is in
+      the JOIN_ANTI selectivity (`rows=4`). Here an unpriced `Hash Anti
+      Join`, the hash path unpriced too, so the clause is refused before
+      `hash_anti_join_of` (which also still refuses a probe beside it:
+      `nullable_reads != count`). A join filter reading `k` moves into
+      the probe as its `Filter` and is priced since RP-1465's first part.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an anti join probing a primary key beside a filter of its outer side is priced]
       Backlog-ID: RP-1465
 
 - [ ] **An anti join under an Aggregate or a LIMIT is drawn as a LEFT
@@ -6825,17 +6845,6 @@ analysed `e` and `k`.
       select alone, whose join is the tree's root.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an anti join under an aggregate is an anti join], tests/backlog/test_rp_explain_costs.py::test_plan[an anti join under a limit is an anti join]
       Backlog-ID: RP-1466
-
-- [ ] **An anti join probing an index of repeated values is unpriced.**
-      Over `kx (a int, b text)` of 1000 rows, `a` each of 0 to 99 ten
-      times, indexed and analysed, `explain select * from e left join kx
-      on kx.a = e.a where kx.a is null and e.a < 5` is in PostgreSQL
-      `Nested Loop Anti Join (cost=0.28..23.34 rows=4 width=14)` over
-      `Index Scan using kx_a on kx (cost=0.28..8.43 rows=10 width=7)`;
-      here an unpriced `Hash Anti Join`. Which step of
-      `hash_anti_join_of` refuses it is not yet known.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an anti join probing an index of repeated values is priced]
-      Backlog-ID: RP-1467
 
 - [ ] **A Merge Anti Join of two primary keys is unpriced.** Over `k9 (a
       int primary key, b text)` of 9000 rows, `explain select * from k

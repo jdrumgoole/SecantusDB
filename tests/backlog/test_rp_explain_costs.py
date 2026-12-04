@@ -21150,9 +21150,10 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        ->  Seq Scan on k (actual rows=1000 loops=1)",
         ],
     ),
-    # It is unpriced.
+    # The `<>` moves into the probe as its `Filter`, which is no index
+    # qual, so `has_indexed_join_quals` is false. It was unpriced.
     "an anti join probing a primary key beside a join filter is priced": (
-        "RP-1465",
+        "RP-1465:fixed",
         _ANALYSED_ANTI,
         "explain select * from e left join k on k.a = e.a and k.b <> e.b"
         " where k.a is null and e.a < 5",
@@ -21163,6 +21164,73 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  ->  Index Scan using k_pkey on k  (cost=0.28..6.30 rows=1 width=7)",
             "        Index Cond: (a = e.a)",
             "        Filter: (b <> e.b)",
+        ],
+    ),
+    # ------------- RP-1465 its neighbours, measured on a private 15.20
+    # cluster over `_ANALYSED_ANTI`.
+    # An inequality moves into the probe too, `DEFAULT_INEQ_SEL` at
+    # JOIN_ANTI in the join's rows.
+    "an anti join probing a primary key beside an inequality join filter": (
+        "RP-1465:fixed",
+        _ANALYSED_ANTI,
+        "explain select * from e left join k on k.a = e.a and k.b < e.b"
+        " where k.a is null and e.a < 5",
+        [
+            "Nested Loop Anti Join  (cost=0.28..42.72 rows=3 width=14)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=4 width=7)",
+            "        Filter: (a < 5)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..6.30 rows=1 width=7)",
+            "        Index Cond: (a = e.a)",
+            "        Filter: (b < e.b)",
+        ],
+    ),
+    # The probe reads `k.b` for its filter, so it is no index-only scan
+    # though the join returns only `e.a`.
+    "an anti join probing a primary key beside a join filter returns the outer side": (
+        "RP-1465:fixed",
+        _ANALYSED_ANTI,
+        "explain select e.a from e left join k on k.a = e.a and k.b <> e.b"
+        " where k.a is null and e.a < 3",
+        [
+            "Nested Loop Anti Join  (cost=0.28..34.11 rows=1 width=4)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=2 width=7)",
+            "        Filter: (a < 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = e.a)",
+            "        Filter: (b <> e.b)",
+        ],
+    ),
+    # Past the crossover hashing `k` is the cheaper, the filter the hash
+    # join's.
+    "an anti join beside a join filter past the probe's crossover is a hash anti join": (
+        "RP-1465:fixed",
+        _ANALYSED_ANTI,
+        "explain select * from e left join k on k.a = e.a and k.b <> e.b"
+        " where k.a is null and e.a < 20",
+        [
+            "Hash Anti Join  (cost=27.50..45.07 rows=1 width=14)",
+            "  Hash Cond: (e.a = k.a)",
+            "  Join Filter: (k.b <> e.b)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=19 width=7)",
+            "        Filter: (a < 20)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # A filter over the preserved side alone reads no column of `k`, so it
+    # cannot move into the probe and stays the loop's `Join Filter`.
+    "an anti join probing a primary key beside a filter of its outer side is priced": (
+        "RP-1465",
+        _ANALYSED_ANTI,
+        "explain select * from e left join k on k.a = e.a and e.b = 'v1'"
+        " where k.a is null and e.a < 5",
+        [
+            "Nested Loop Anti Join  (cost=0.28..42.72 rows=4 width=14)",
+            "  Join Filter: (e.b = 'v1'::text)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=4 width=7)",
+            "        Filter: (a < 5)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..6.29 rows=1 width=7)",
+            "        Index Cond: (a = e.a)",
         ],
     ),
     # It is drawn as a Hash Left Join filtered by the null test.
@@ -21197,9 +21265,13 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              Index Cond: (a = e.a)",
         ],
     ),
-    # It is unpriced.
+    # The bitmap probe of `kx_a` is the cheaper in total, the index scan
+    # the cheaper to start: an anti join's nullable side considers its
+    # parameterized paths' startup (`consider_param_startup`), so both are
+    # kept, and the loop over the index scan, paying only part of its run
+    # a row, wins. It was unpriced: the index scan was dropped.
     "an anti join probing an index of repeated values is priced": (
-        "RP-1467",
+        "RP-1467:fixed",
         _ANALYSED_ANTI,
         "explain select * from e left join kx on kx.a = e.a where kx.a is null and e.a < 5",
         [
@@ -21208,6 +21280,62 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Filter: (a < 5)",
             "  ->  Index Scan using kx_a on kx  (cost=0.28..8.43 rows=10 width=7)",
             "        Index Cond: (a = e.a)",
+        ],
+    ),
+    # ------------- RP-1467 its neighbours, measured on a private 15.20
+    # cluster over `_ANALYSED_ANTI`.
+    # More outer rows, each probe cheaper for the index pages cached.
+    "an anti join probing an index of repeated values for many rows": (
+        "RP-1467:fixed",
+        _ANALYSED_ANTI,
+        "explain select * from e left join kx on kx.a = e.a where kx.a is null and e.a < 30",
+        [
+            "Nested Loop Anti Join  (cost=0.28..29.98 rows=26 width=14)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=29 width=7)",
+            "        Filter: (a < 30)",
+            "  ->  Index Scan using kx_a on kx  (cost=0.28..1.69 rows=10 width=7)",
+            "        Index Cond: (a = e.a)",
+        ],
+    ),
+    "an anti join reading only an index of repeated values probes it index-only": (
+        "RP-1467:fixed",
+        _ANALYSED_ANTI,
+        "explain select e.* from e left join kx on kx.a = e.a where kx.a is null and e.a < 5",
+        [
+            "Nested Loop Anti Join  (cost=0.28..23.34 rows=4 width=7)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=4 width=7)",
+            "        Filter: (a < 5)",
+            "  ->  Index Only Scan using kx_a on kx  (cost=0.28..8.43 rows=10 width=4)",
+            "        Index Cond: (a = e.a)",
+        ],
+    ),
+    "an anti join probing an index of repeated values on an expression": (
+        "RP-1467:fixed",
+        _ANALYSED_ANTI,
+        "explain select * from e left join kx on kx.a = e.a - 1 where kx.a is null and e.a < 5",
+        [
+            "Nested Loop Anti Join  (cost=0.28..23.24 rows=2 width=14)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=4 width=7)",
+            "        Filter: (a < 5)",
+            "  ->  Index Scan using kx_a on kx  (cost=0.28..8.43 rows=10 width=7)",
+            "        Index Cond: (a = (e.a - 1))",
+        ],
+    ),
+    # Every probe finds nothing, so every outer row is returned.
+    "analyze of an anti join probing an index of repeated values": (
+        "RP-1467:fixed",
+        _ANALYSED_ANTI,
+        "explain (analyze, costs off, timing off, summary off)"
+        " select e.* from e left join kx on kx.a = e.a - 98"
+        " where kx.a is null and e.a < 5",
+        [
+            "Nested Loop Anti Join (actual rows=4 loops=1)",
+            "  ->  Seq Scan on e (actual rows=4 loops=1)",
+            "        Filter: (a < 5)",
+            "        Rows Removed by Filter: 996",
+            "  ->  Index Only Scan using kx_a on kx (actual rows=0 loops=4)",
+            "        Index Cond: (a = (e.a - 98))",
+            "        Heap Fetches: 0",
         ],
     ),
     # It is unpriced.
