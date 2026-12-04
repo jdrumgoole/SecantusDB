@@ -2213,6 +2213,17 @@ a regression test.
       its relations as `pg_relation_size` already pages them.
       Verify: tests/backlog/test_rp_database_size.py::test_another_database_has_its_own_size
       Backlog-ID: RP-2004
+- [ ] **`pg_terminate_backend` and `pg_cancel_backend` work only as a bare
+      select-list call.** PostgreSQL 15.19 (2026-12-04): the idiomatic
+      `select pg_terminate_backend(pid) from pg_stat_activity where ...`
+      signals each row's backend, and a call inside an expression
+      (`select pg_terminate_backend(pid) is true`) answers too. Here both
+      are 0A000 `function pg_terminate_backend(integer) is not supported
+      yet`: the call is answered by the executor (`ConstCol::
+      TerminateBackend` / `CancelBackend`), which only the FROM-less select
+      list reaches. Found while working RP-1537.
+      Verify: tests/backlog/test_rp_catalog_reads.py::test_a_signal_function_over_rows
+      Backlog-ID: RP-2006
 - [ ] **`pg_terminate_backend` ignores its `timeout` argument.** PostgreSQL
       15.20 (private cluster, 2026-11-30) refuses a negative one before
       it signals anything (22003 `"timeout" must not be negative`, the
@@ -2224,6 +2235,16 @@ a regression test.
       argument (positional or named) to the executor and waits there,
       interruptibly, for a client backend's or a launcher's exit; found
       while working RP-1323.
+      A fix (`476e0ef13`, 2026-12-04) was reverted from pg-batch: its
+      snapshot PR #3555 failed the psycopg gauge (run 47416943624), with
+      `test_concurrency_async.py::test_type_error_shadow` timing out at
+      20 s in the clear and over TLS and `test_concurrent_close[asyncio]`
+      over 2 s over TLS. Both passed on every earlier run of that job. The
+      suspect is the pgwire hunk that drops the connection's handlers
+      before `lingering_close`: `PgHandler`'s `Drop` (temp tables, locks,
+      storage) then runs inside the connection's task while a statement of
+      the session may still be running. Run `./inv validate-psycopg-rust
+      --tls` (or `psycopg-tls.yml`) on any next attempt.
       Verify: tests/backlog/test_rp_catalog_reads.py::test_a_negative_terminate_timeout_is_refused
       Backlog-ID: RP-1537
 - [ ] **The ICU collations, and every later `initdb` object, keep the
@@ -2285,9 +2306,15 @@ a regression test.
       67001 and 167001, so the array sorts after the row type. A visible
       answer moves with it: after a plain ANALYZE, `pg_type.oid`'s
       correlation over the heap's order is 0.9796509 on PostgreSQL, here
-      0.979651 (found while working RP-358). Constraint oids are this
-      server's own numbers by a scope decision; whether that extends to
-      types and relations is not decided.
+      0.979651 (found while working RP-358). Decided, and scheduled:
+      RP-1075's plan (`tasks/plan-rp1075-catalog-relations.md`, section
+      2.5, Joe 2026-12-02) mints `typarray` (`AssignTypeArrayOid`), stores
+      it in `pg_type` and starts user oids at 16,384, in its phase 4
+      (`pg_type`, format 18), which retires the offset at its ~38 sites.
+      Not a standalone fix: minting the array alone means storing
+      `typarray` beside today's derived one ahead of that phase's format
+      move, then rebuilding it there (2026-12-04, a fix-one session
+      stopped here). Work it as part of phase 4.
       Verify: tests/backlog/test_rp_catalog_reads.py::test_a_new_tables_array_type_oid_comes_before_its_row_types
       Backlog-ID: RP-1098
 - [ ] **A chain of inequality joins under a LIMIT runs far past the rows

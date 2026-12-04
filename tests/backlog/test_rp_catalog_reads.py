@@ -4434,3 +4434,33 @@ def test_a_fresh_servers_collations_and_comments_are_the_recorded_ones(tmp_path:
             for name in ("pg_collation", "pg_description")
         }
     assert {n: rows for n, (_, rows) in got.items()} == {n: rec for n, (rec, _) in got.items()}
+
+
+# The idiomatic `select pg_terminate_backend(pid) from pg_stat_activity
+# where ...` signals each row's backend; so does a call inside an
+# expression. Here both are 0A000 "is not supported yet".
+@pytest.mark.backlog("RP-2006")
+def test_a_signal_function_over_rows(rust_pg: Any) -> None:
+    def ask(conn: Any, sql: str) -> Any:
+        try:
+            return conn.execute(sql).fetchall()
+        except psycopg.Error as e:
+            return (e.sqlstate, e.diag.message_primary)
+
+    got = []
+    with rust_pg.connect() as conn:
+        conn.autocommit = True
+        for call in (
+            "select pg_terminate_backend(pid, 5000) from pg_stat_activity where pid = {v}",
+            "select pg_terminate_backend({v}) is true",
+        ):
+            with rust_pg.connect() as victim:
+                victim.autocommit = True
+                answer = ask(conn, call.format(v=victim.info.backend_pid))
+                try:
+                    victim.execute("select 1")
+                    victim_saw = None
+                except psycopg.Error as e:
+                    victim_saw = e.sqlstate
+            got.append((answer, victim_saw))
+    assert got == [([(True,)], "57P01")] * 2
