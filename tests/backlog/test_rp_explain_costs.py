@@ -10730,18 +10730,77 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
-    # RP-1107): the one-row subqueries the pull-up leaves as written.
+    # RP-1107): the one-row subqueries the pull-up left as written. A star
+    # over one is its constants beside the other items' columns, and a
+    # WHERE of constants in one is the query's (RP-1161, fixed: each was a
+    # Nested Loop over `Subquery Scan on x`).
     "a one-row subquery under a star is pulled up": (
-        "RP-1161",
+        "RP-1161:fixed",
         _ANALYSED,
         "explain (costs off) select * from e, (select 1 c) x",
         ["Seq Scan on e"],
     ),
+    "a one-row subquery under a star outputs its constant": (
+        "RP-1161:fixed",
+        _ANALYSED,
+        "explain (verbose, costs off) select * from e, (select 1 c) x",
+        ["Seq Scan on public.e", "  Output: e.a, e.b, 1"],
+    ),
+    "a one-row subquery's qualified star is its constants": (
+        "RP-1161:fixed",
+        _ANALYSED,
+        "explain (verbose, costs off) select x.*, e.b from e, (select 1 c, 2 d) x",
+        ["Seq Scan on public.e", "  Output: 1, 2, e.b"],
+    ),
+    "a one-row subquery under a star beside a join is pulled up": (
+        "RP-1161:fixed",
+        _ANALYSED,
+        "explain (costs off) select * from (select 1 c) x, e join k on k.a = e.a",
+        [
+            "Hash Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+        ],
+    ),
     "a one-row subquery with a false where is a one-time filter": (
-        "RP-1161",
+        "RP-1161:fixed",
         _ANALYSED,
         "explain (costs off) select e.b, count(*) from e, (select 1 where false) x group by e.b",
         ["HashAggregate", "  Group Key: e.b", "  ->  Result", "        One-Time Filter: false"],
+    ),
+    "a one-row subquery with a null where is a one-time filter": (
+        "RP-1161:fixed",
+        _ANALYSED,
+        "explain (costs off) select e.b from e, (select 1 c where null) x",
+        ["Result", "  One-Time Filter: false"],
+    ),
+    "a one-row subquery with a true where is pulled up": (
+        "RP-1161:fixed",
+        _ANALYSED,
+        "explain (costs off) select e.b from e, (select 1 c where 1 > 0) x",
+        ["Seq Scan on e"],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1161): a relation a constant-false WHERE makes dummy is priced
+    # under an aggregate, and its Result has its targets' width.
+    "an aggregate over a false where is priced": (
+        "RP-1984",
+        _ANALYSED,
+        "explain select e.b, count(*) from e where false group by e.b",
+        [
+            "HashAggregate  (cost=0.00..0.01 rows=1 width=40)",
+            "  Group Key: b",
+            "  ->  Result  (cost=0.00..0.00 rows=0 width=0)",
+            "        One-Time Filter: false",
+        ],
+    ),
+    "a constant over a false where has its width": (
+        "RP-1984",
+        _ANALYSED,
+        "explain select 1 from e where false",
+        ["Result  (cost=0.00..0.00 rows=0 width=4)", "  One-Time Filter: false"],
     ),
     "a volatile one-row subquery is a result under the nested loop": (
         "RP-1161",
