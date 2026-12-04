@@ -41191,6 +41191,7 @@ impl PgHandler {
                         | TransactionControl::CommitPrepared(_)
                         | TransactionControl::RollbackPrepared(_)
                 );
+            let mut bumped = false;
             let out = match control {
                 TransactionControl::Savepoint(_)
                 | TransactionControl::Release(_)
@@ -41222,6 +41223,19 @@ impl PgHandler {
                             | TransactionControl::Rollback { .. }
                             | TransactionControl::Prepare(_)
                     ) {
+                        // The invalidation goes out BEFORE the locks are
+                        // released, as PostgreSQL's `CommitTransaction` runs
+                        // `AtEOXact_Inval` before `ProcReleaseLocks`: a
+                        // session woken from a wait on this block's rows read
+                        // the catalog cache of the version before, so a second
+                        // CREATE TABLE of the same name found the table
+                        // missing and its row type present (42710 where
+                        // PostgreSQL's is 23505, PR #3541's CI run
+                        // 47314281704).
+                        if catalog_touched {
+                            bump_catalog_version();
+                            bumped = true;
+                        }
                         let pid = self.backend_pid.load(std::sync::atomic::Ordering::Relaxed);
                         advisory::release_xact(pid);
                         table_locks::release(pid);
@@ -41245,7 +41259,7 @@ impl PgHandler {
             // planner's catalog view from every table definition -- a
             // `select; commit` loop over a store of a few hundred tables ran
             // at seconds a statement (psycopg's `test_commit_concurrency`).
-            if catalog_touched {
+            if catalog_touched && !bumped {
                 bump_catalog_version();
             }
             return out;
@@ -43848,12 +43862,14 @@ impl PgHandler {
         }
         self.xact_start();
         let pid = self.backend_pid.load(Relaxed);
+        // The invalidation before the locks go, as `CommitTransaction`
+        // orders them (see `run`'s block end).
+        bump_catalog_version();
         advisory::release_xact(pid);
         table_locks::release(pid);
         row_waits::forget(pid);
         self.ssi_end(false);
         xids::end(&self.storage, pid);
-        bump_catalog_version();
         let handle = self.open_transaction_handle()?;
         *self.txn.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
         self.in_transaction.store(block, Relaxed);
