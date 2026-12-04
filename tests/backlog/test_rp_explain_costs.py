@@ -14385,7 +14385,8 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
-    # RP-1244): an `OR` with an arm no index serves is a filter.
+    # RP-1244; fixed, RP-1445): an `OR` with an arm no index serves is a
+    # filter, never a BitmapOr.
     "a nested loop over an index equality beside an or of its column is priced": (
         "RP-1445",
         _ANALYSED,
@@ -27348,6 +27349,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1445",
         "RP-1443",
         "RP-1444",
         "RP-1374",
