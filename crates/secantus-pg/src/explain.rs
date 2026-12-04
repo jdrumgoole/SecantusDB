@@ -81,6 +81,14 @@ pub(crate) struct PlanNode {
     /// A LEFT or anti join's clause whose outer key the WHERE fixes, which
     /// orders the clauses the join prints (RP-1495).
     pub fixed_clause: Option<FixedClause>,
+    /// A nested loop redrawn from its hash join under a LIMIT (RP-1375):
+    /// `Some(true)` where its Join Filter lists the ON's other conjuncts
+    /// before its equalities -- `build_joinrel_restrictlist` takes the
+    /// relations' `joininfo` before `generate_join_implied_equalities`,
+    /// and an outer join's clause is distributed again after
+    /// `reconsider_outer_join_clauses` -- and `Some(false)` where
+    /// `order_qual_clauses` puts the cheaper equalities first.
+    pub filters_first: Option<bool>,
     /// Under ANALYZE, an index-only scan's `Heap Fetches`
     /// (`ioss_HeapFetches`), printed after its quals (RP-360).
     pub heap_fetches: Option<usize>,
@@ -280,6 +288,7 @@ impl PlanNode {
             implied_filters: Vec::new(),
             index_predicate: Vec::new(),
             fixed_clause: None,
+            filters_first: None,
             param_cond: None,
             param_above: false,
             init_plans: Vec::new(),
@@ -1449,7 +1458,10 @@ pub(crate) fn apply_join_pick(
         // A LEFT join's nested loop over the two scans (RP-1103), or an
         // inner join's (RP-1171): the Hash removed, the ON its Join Filter
         // (`attach_join_conds`).
-        crate::scan_estimate::JoinPick::Nest { plan } => {
+        crate::scan_estimate::JoinPick::Nest {
+            plan,
+            filters_first,
+        } => {
             let name = match tree.name.as_str() {
                 "Hash Left Join" => Some("Nested Loop Left Join"),
                 "Hash Anti Join" => Some("Nested Loop Anti Join"),
@@ -1463,6 +1475,7 @@ pub(crate) fn apply_join_pick(
             }) {
                 let mut hash = tree.children.pop().expect("two children");
                 tree.children.push(hash.children.pop().expect("one child"));
+                tree.filters_first = filters_first;
                 tree.name = name.into();
                 price_nest_loop(tree, &plan, a, b, join);
             }
@@ -4447,6 +4460,20 @@ pub(crate) fn attach_join_conds(
                 (None, _) => (and_conjuncts(&keys), None),
             })
         });
+        // A nested loop's other conjuncts and its equalities, in the order
+        // the cost model gave (RP-1375).
+        let ordered = match (ordered, split, n.filters_first) {
+            (None, Some((hash, rest)), Some(first)) if label == "Join Filter" => {
+                let (rest, hash) = (split_conjuncts(rest), split_conjuncts(hash));
+                let all = if first {
+                    [rest, hash].concat()
+                } else {
+                    [hash, rest].concat()
+                };
+                Some((and_conjuncts(&all), None))
+            }
+            (ordered, _, _) => ordered,
+        };
         let split = match &ordered {
             Some((_, split)) => split.as_ref(),
             None => split,
@@ -6186,6 +6213,32 @@ mod join_type_tests {
     /// A LEFT join's clause whose outer key is fixed comes before its other
     /// equalities, and in a nested loop's `Join Filter` after the ON's
     /// other conjuncts, unless those cost more (RP-1495).
+    /// A nested loop redrawn from its hash join under a LIMIT (RP-1375):
+    /// its Join Filter's other conjuncts before its equalities, or after
+    /// them where they cost more; with no order given, the ON's.
+    #[test]
+    fn a_limited_nested_loop_orders_its_join_filter() {
+        let on = "((e.b = e2.b) AND (e.a < e2.a))".to_string();
+        let split = Some(("(e.b = e2.b)".to_string(), "(e.a < e2.a)".to_string()));
+        let details = |filters_first| {
+            let mut root = PlanNode::new("Nested Loop");
+            root.filters_first = filters_first;
+            attach_join_conds(
+                &mut root,
+                std::slice::from_ref(&on),
+                std::slice::from_ref(&split),
+            );
+            root.details
+        };
+        let line = |v: &str| vec![("Join Filter".to_string(), v.to_string())];
+        assert_eq!(details(Some(true)), line("((e.a < e2.a) AND (e.b = e2.b))"));
+        assert_eq!(
+            details(Some(false)),
+            line("((e.b = e2.b) AND (e.a < e2.a))")
+        );
+        assert_eq!(details(None), line("((e.b = e2.b) AND (e.a < e2.a))"));
+    }
+
     #[test]
     fn a_fixed_clause_orders_an_outer_joins_conditions() {
         let keys = "((e.b = k.b) AND (k.a = e.a))".to_string();

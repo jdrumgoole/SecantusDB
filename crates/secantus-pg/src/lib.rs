@@ -52495,6 +52495,12 @@ impl PgHandler {
                 // reads every row the join gives. Elsewhere the tree is left
                 // as it was.
                 let mut limit_lifted: Option<(explain::PlanNode, explain::PlanNode)> = None;
+                // A plain two-table join with no ORDER BY under a LIMIT
+                // (RP-1375): the join's path the one the LIMIT's fraction
+                // picks, lifted off the same way and drawn from this
+                // estimate, the Limit put back over it whatever its count.
+                let mut limited_join: Option<scan_estimate::JoinEstimate> = None;
+                let mut limit_priced = false;
                 let limit_free: Option<Statement> = match inner.as_ref() {
                     Statement::Select(sel)
                         if !options.analyze
@@ -52523,7 +52529,23 @@ impl PgHandler {
                                 self.class_join(s, false).is_some()
                                     || self.joined_left_implied(s).is_some()
                             });
-                        fixed.then(|| {
+                        if !fixed {
+                            // `preprocess_limit` counts a LIMIT 0 as 1.
+                            limited_join = sel.limit.and_then(|n| {
+                                let count = n.max(1) as f64;
+                                self.limited_join_estimate(&cleared, count, sel.offset as f64)
+                            });
+                        }
+                        // An OFFSET with no LIMIT reads the whole join, its
+                        // cheapest path in total (`preprocess_limit` leaves
+                        // the top level's `tuple_fraction` at 0): priced as
+                        // the join with none (RP-1998).
+                        let offset_only = !fixed
+                            && sel.limit.is_none()
+                            && cleared.order.is_empty()
+                            && (self.hash_join_estimate(&cleared).is_some()
+                                || self.join_select_hash_estimate(&cleared).is_some());
+                        (fixed || limited_join.is_some() || offset_only).then(|| {
                             let saved = tree.clone();
                             let mut shell =
                                 std::mem::replace(&mut tree, explain::PlanNode::new(""));
@@ -52907,10 +52929,18 @@ impl PgHandler {
                 if hash_of_two_scans(&tree) {
                     if let Statement::Select(sel) = stmt {
                         let sel = joined_sort.as_ref().unwrap_or(sel);
-                        if let Some((a, b, join, pick, indexes)) = self
-                            .hash_join_estimate(sel)
-                            .or_else(|| self.join_select_hash_estimate(sel))
-                        {
+                        let limited = limited_join.take();
+                        let whole = || {
+                            self.hash_join_estimate(sel)
+                                .or_else(|| self.join_select_hash_estimate(sel))
+                        };
+                        if let Some((a, b, join, pick, indexes)) = match limited {
+                            Some(est) => {
+                                limit_priced = true;
+                                Some(est)
+                            }
+                            None => whole(),
+                        } {
                             // A LEFT join whose WHERE fixes its outer key:
                             // the nullable side's scan is filtered by the
                             // constant too (RP-364; planned as joined rows,
@@ -53043,7 +53073,9 @@ impl PgHandler {
                     // (`class_join_order`, RP-1320).
                     let class_ordered = class_sort_key.is_some();
                     let whole = |j: &scan_estimate::Estimate| {
-                        if sorted || class_ordered {
+                        if limit_priced {
+                            true
+                        } else if sorted || class_ordered {
                             tree.estimate.is_some()
                         } else {
                             count == 0 || (count + offset) as f64 >= j.2
