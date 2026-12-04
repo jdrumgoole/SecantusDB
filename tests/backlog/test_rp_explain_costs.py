@@ -50,6 +50,14 @@ _DOMAIN_ANALYSED = _ANALYSED + [
     "analyze dd",
 ]
 
+# Those, and a table of 20,000 rows in 200 groups, half of them under one
+# `b`, which a HashAggregate below a Sort groups (RP-1165).
+_FEW_GROUPS = _ANALYSED + [
+    "create table h (a int, b text)",
+    "insert into h select g % 100, 'v' || (g % 2) from generate_series(1, 20000) g",
+    "analyze h",
+]
+
 # Those, and two smaller tables, one of them repeating its keys, for a
 # comma join's search (RP-1322).
 _COMMA = _ANALYSED + [
@@ -5344,7 +5352,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # Measured on a private PostgreSQL 15.20 cluster (found while working
     # RP-1108): a group key a WHERE constant fixes needs no sort.
     "a group key a where constant fixes is a group aggregate": (
-        "RP-1165:fixed",
+        "RP-1165",
         _ANALYSED,
         "explain (costs off) select e.b, count(*) from e where e.b = 'v1' group by e.b",
         [
@@ -5354,6 +5362,10 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Filter: (b = 'v1'::text)",
         ],
     ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1165, fixed): under
+    # an ORDER BY a key a WHERE constant fixes is no pathkey either. The
+    # Sort below a GroupAggregate omits it, as does the Sort above a
+    # HashAggregate, which goes where it fixes every ORDER BY key.
     "a group key a where constant fixes is ordered without a sort": (
         "RP-1165",
         _ANALYSED,
@@ -5366,10 +5378,130 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Filter: (b = 'v1'::text)",
         ],
     ),
-    # Measured on PostgreSQL 15.20 (RP-1165 in part, by RP-1162): one row
+    "a group key a where constant fixes under its order by is priced": (
+        "RP-1165",
+        _ANALYSED,
+        "explain select e.b, count(*) from e where e.b = 'v1' group by e.b order by e.b",
+        [
+            "GroupAggregate  (cost=0.00..18.10 rows=10 width=11)",
+            "  Group Key: b",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=100 width=3)",
+            "        Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "an ordered group aggregate sorts by the keys no constant fixes": (
+        "RP-1165",
+        _ANALYSED,
+        "explain select e.a, e.b, count(*) from e where e.b = 'v1' group by e.a, e.b "
+        "order by e.b, e.a",
+        [
+            "GroupAggregate  (cost=20.82..22.82 rows=100 width=15)",
+            "  Group Key: b, a",
+            "  ->  Sort  (cost=20.82..21.07 rows=100 width=7)",
+            "        Sort Key: a",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=100 width=7)",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a verbose ordered group aggregate sorts by the keys no constant fixes": (
+        "RP-1165",
+        _ANALYSED,
+        "explain verbose select e.a, e.b, count(*) from e where e.b = 'v1' "
+        "group by e.a, e.b order by e.b, e.a",
+        [
+            "GroupAggregate  (cost=20.82..22.82 rows=100 width=15)",
+            "  Output: a, b, count(*)",
+            "  Group Key: e.b, e.a",
+            "  ->  Sort  (cost=20.82..21.07 rows=100 width=7)",
+            "        Output: a, b",
+            "        Sort Key: e.a",
+            "        ->  Seq Scan on public.e  (cost=0.00..17.50 rows=100 width=7)",
+            "              Output: a, b",
+            "              Filter: (e.b = 'v1'::text)",
+        ],
+    ),
+    "an order by of fixed keys alone leaves the hash aggregate unsorted": (
+        "RP-1165",
+        _ANALYSED,
+        "explain select e.a, e.b, count(*) from e where e.b = 'v1' group by e.a, e.b order by e.b",
+        [
+            "HashAggregate  (cost=18.25..19.25 rows=100 width=15)",
+            "  Group Key: b, a",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=100 width=7)",
+            "        Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a sort above a hash aggregate omits the key a constant fixes": (
+        "RP-1165",
+        _FEW_GROUPS,
+        "explain select h.a, h.b, count(*) from h where h.b = 'v1' group by h.a, h.b "
+        "order by h.b, h.a",
+        [
+            "Sort  (cost=423.64..424.14 rows=200 width=15)",
+            "  Sort Key: a",
+            "  ->  HashAggregate  (cost=414.00..416.00 rows=200 width=15)",
+            "        Group Key: b, a",
+            "        ->  Seq Scan on h  (cost=0.00..339.00 rows=10000 width=7)",
+            "              Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a verbose sort above a hash aggregate omits the key a constant fixes": (
+        "RP-1165",
+        _FEW_GROUPS,
+        "explain verbose select h.a, h.b, count(*) from h where h.b = 'v1' "
+        "group by h.a, h.b order by h.b, h.a",
+        [
+            "Sort  (cost=423.64..424.14 rows=200 width=15)",
+            "  Output: a, b, (count(*))",
+            "  Sort Key: h.a",
+            "  ->  HashAggregate  (cost=414.00..416.00 rows=200 width=15)",
+            "        Output: a, b, count(*)",
+            "        Group Key: h.b, h.a",
+            "        ->  Seq Scan on public.h  (cost=0.00..339.00 rows=10000 width=7)",
+            "              Output: a, b",
+            "              Filter: (h.b = 'v1'::text)",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20 (found while working RP-1165).
+    "a group by ordered by its aggregate is a sort over the aggregate": (
+        "RP-1992",
+        _ANALYSED,
+        "explain select e.b, count(*) from e group by e.b order by count(*)",
+        [
+            "Sort  (cost=20.27..20.29 rows=10 width=11)",
+            "  Sort Key: (count(*))",
+            "  ->  HashAggregate  (cost=20.00..20.10 rows=10 width=11)",
+            "        Group Key: b",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=3)",
+        ],
+    ),
+    "a group by ordered by a key an index leads with reads the index": (
+        "RP-1993",
+        _ANALYSED,
+        "explain select k.a, count(*) from k where k.a < 900 group by k.a order by k.a",
+        [
+            "GroupAggregate  (cost=0.28..57.49 rows=899 width=12)",
+            "  Group Key: a",
+            "  ->  Index Only Scan using k_pkey on k  (cost=0.28..44.01 rows=899 width=4)",
+            "        Index Cond: (a < 900)",
+        ],
+    ),
+    "analyze of a group by counts the rows below the aggregate": (
+        "RP-1994",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) "
+        "select e.b, count(*) from e group by e.b",
+        [
+            "HashAggregate (actual rows=10 loops=1)",
+            "  Group Key: b",
+            "  Batches: 1  Memory Usage: 24kB",
+            "  ->  Seq Scan on e (actual rows=1000 loops=1)",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20 (RP-1165, drawn by RP-1162): one row
     # sorts by the key no constant fixes below the GroupAggregate.
     "a group by of one row ordered by its key sorts below a group aggregate": (
-        "RP-1165:fixed",
+        "RP-1165",
         _ANALYSED,
         "explain select e.b, count(*) from e where e.a = 3 group by e.b order by e.b",
         [
@@ -26453,6 +26585,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1165",
         "RP-1162",
         "RP-1163",
         "RP-1151",

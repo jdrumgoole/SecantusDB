@@ -6438,27 +6438,6 @@ a bare expression. The gap tests are in
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an aliased delete names its alias], tests/backlog/test_rp_explain_costs.py::test_plan[a verbose update prints its scan's output and filter]
       Backlog-ID: RP-1990
 
-- [ ] **A GROUP BY under an ORDER BY of its keys keeps a Sort over a
-      HashAggregate where the sorted path wins.** `explain (costs off)
-      select e.b, count(*) from e where e.b = 'v1' group by e.b order by
-      e.b` (`e` analysed, 1000 rows, 100 of them `v1`) prints a `Sort`
-      over a `HashAggregate` here, unpriced; a private PostgreSQL 15.20
-      cluster prints a `GroupAggregate` straight over the filtered `Seq
-      Scan`, no Sort (the key's pathkey is redundant). (With `where e.a =
-      3`, one row, it is a `GroupAggregate` over a `Sort` by `b`, drawn
-      since RP-1162.) Without the ORDER BY both are drawn since RP-1160
-      (`group_keys_fixed`, `grouping_choice` in the RP-322 block of
-      `lib.rs`). With the ORDER BY that block's `ordered_agg` branch
-      weighs both paths since RP-1162, but declines a key a WHERE
-      constant fixes (`group_keys_fixed`), whose pathkey PostgreSQL drops
-      from the Sort below the GroupAggregate and from the one above the
-      HashAggregate: with a second key, `select e.b, e.a % 3, count(*)
-      from e where e.b = 'v1' group by e.b, e.a % 3 order by 2, 1` is a
-      `GroupAggregate (cost=21.07..23.32 rows=100 width=15)`, `Group Key:
-      ((a % 3)), b`, over a `Sort` whose `Sort Key: ((a % 3))`.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a group key a where constant fixes is ordered without a sort]
-      Backlog-ID: RP-1165
-
 ## Found while working RP-411 (2026-11-29)
 
 Measured on PostgreSQL 15.20 (a private cluster). The gap test is in
@@ -7968,3 +7947,49 @@ Measured on PostgreSQL 15.20.
       the sorted path by its first rows (`limited_grouping_sorted`).
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a limit over a sort above a hash aggregate is priced]
       Backlog-ID: RP-1988
+
+## Found while working RP-1165 (2026-12-04)
+
+Measured on PostgreSQL 15.20 (port 5415), with the objects of
+`tests/backlog/test_rp_explain_costs.py`'s `_ANALYSED`.
+
+- [ ] **EXPLAIN of a GROUP BY ordered by an aggregate draws a Subquery
+      Scan, unpriced.** `explain select e.b, count(*) from e group by e.b
+      order by count(*)` prints a `Sort` over `Subquery Scan on __agg`
+      over the `HashAggregate`, every node zeros; PostgreSQL prints `Sort
+      (cost=20.27..20.29 rows=10 width=11)`, `Sort Key: (count(*))`,
+      straight over `HashAggregate (cost=20.00..20.10 rows=10 width=11)`.
+      The executor runs such an ORDER BY over the aggregate as a FROM
+      subquery, which PostgreSQL's plan has no node for; the pricing of
+      the ordered grouping (the RP-322 block's `ordered_agg` branch in
+      `lib.rs`) reads only a Sort straight over the HashAggregate. Under
+      a WHERE constant fixing the key (`where e.b = 'v1'`) PostgreSQL
+      draws the Sort over a `GroupAggregate (cost=0.00..18.10 ...)`.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a group by ordered by its aggregate is a sort over the aggregate]
+      Backlog-ID: RP-1992
+
+- [ ] **A GROUP BY ordered by a key an index leads with is not drawn as a
+      GroupAggregate over the index.** `explain select k.a, count(*) from
+      k where k.a < 900 group by k.a order by k.a` (`k.a` the primary
+      key) prints an unpriced `Sort` over a `HashAggregate` over a
+      filtered `Seq Scan`; PostgreSQL prints `GroupAggregate
+      (cost=0.28..57.49 rows=899 width=12)` straight over `Index Only Scan
+      using k_pkey on k (cost=0.28..44.01 rows=899 width=4)`, `Index
+      Cond: (a < 900)`. The `ordered_agg` branch declines an index leading
+      with the ORDER BY's first key (no Sort, or an Incremental Sort, is
+      then the sorted path), and an index whose leading keys a WHERE
+      constant fixes (in the order of the next key).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a group by ordered by a key an index leads with reads the index]
+      Backlog-ID: RP-1993
+
+- [ ] **EXPLAIN ANALYZE of a GROUP BY over one table counts nothing below
+      the aggregate.** `explain (analyze, costs off, timing off, summary
+      off) select e.b, count(*) from e group by e.b` prints the
+      HashAggregate's `(actual rows=10 loops=1)` over a bare `Seq Scan on
+      e`; PostgreSQL also prints `Batches: 1  Memory Usage: 24kB` on the
+      HashAggregate and `(actual rows=1000 loops=1)` on the scan. A
+      GroupAggregate's Sort (`Sort Method`, actual rows) and a Sort above
+      the aggregate's children are bare the same way. The join case is
+      RP-1675.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a group by counts the rows below the aggregate]
+      Backlog-ID: RP-1994

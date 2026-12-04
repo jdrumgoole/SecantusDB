@@ -746,11 +746,17 @@ fn agg_sort_key_text(
 /// from the scan's output, so a computed one prints parenthesised.
 /// `order_texts`, where it holds one text per ORDER BY key, is each key as
 /// the parse tree prints it (`explain_sort_keys`), direction included.
+/// A key a WHERE constant fixes (`fixed`, by GROUP BY position) is no
+/// pathkey: the Group Key still prints it, the Sort omits it, and where
+/// every key is fixed there is no Sort, the GroupAggregate straight over
+/// `scan` (RP-1165).
 pub(crate) fn group_aggregate_over_sort(
     agg: &secantus_pgplan::Aggregate,
     order_texts: Option<&[String]>,
+    fixed: &[bool],
     scan: PlanNode,
 ) -> PlanNode {
+    let fixed = |i: usize| fixed.get(i).copied().unwrap_or(false);
     let plain = |g: &secantus_pgplan::GroupKey| match (&g.explain, &g.expr) {
         (Some((alone, _)), Some(_)) => format!("({alone})"),
         _ => agg_sort_key_text(g, true, secantus_pgplan::Nulls::Last),
@@ -768,13 +774,17 @@ pub(crate) fn group_aggregate_over_sort(
                     .find_map(|d| text.strip_suffix(d))
                     .unwrap_or(text);
                 group_keys.push(bare.to_string());
-                sort_keys.push(text.clone());
+                if !fixed(o.group_index) {
+                    sort_keys.push(text.clone());
+                }
             }
             None => {
                 let text = plain(g);
                 let direction = agg_sort_key_text(g, o.ascending, o.nulls);
                 let bare = agg_sort_key_text(g, true, secantus_pgplan::Nulls::Last);
-                sort_keys.push(format!("{text}{}", &direction[bare.len()..]));
+                if !fixed(o.group_index) {
+                    sort_keys.push(format!("{text}{}", &direction[bare.len()..]));
+                }
                 group_keys.push(text);
             }
         }
@@ -782,12 +792,19 @@ pub(crate) fn group_aggregate_over_sort(
     for (i, g) in agg.group_by.iter().enumerate() {
         if !agg.order.iter().any(|o| o.group_index == i) {
             group_keys.push(plain(g));
-            sort_keys.push(plain(g));
+            if !fixed(i) {
+                sort_keys.push(plain(g));
+            }
         }
     }
-    let mut sort = PlanNode::over("Sort", scan);
-    sort.details.push(("Sort Key".into(), sort_keys.join(", ")));
-    let mut node = PlanNode::over("GroupAggregate", sort);
+    let input = if sort_keys.is_empty() {
+        scan
+    } else {
+        let mut sort = PlanNode::over("Sort", scan);
+        sort.details.push(("Sort Key".into(), sort_keys.join(", ")));
+        sort
+    };
+    let mut node = PlanNode::over("GroupAggregate", input);
     node.details
         .push(("Group Key".into(), group_keys.join(", ")));
     node
@@ -6778,11 +6795,13 @@ fn attach_verbose_sorted_agg(agg: &mut PlanNode, v: &secantus_pgplan::ruleutils:
         .find(|(k, _)| k == "Group Key")
         .and_then(|(_, value)| reword(value, false));
     let sort = &agg.children[0];
+    // The Sort omits a key a WHERE constant fixes (RP-1165): its keys are
+    // grouping keys, not each of them.
     let sort_key = sort
         .details
         .iter()
         .find(|(k, _)| k == "Sort Key")
-        .and_then(|(_, value)| reword(value, true));
+        .and_then(|(_, value)| reword_keys(value, &forms, true, false));
     let plain = format!(" on {}", v.scan.plain);
     let (Some(group_key), Some(sort_key)) = (group_key, sort_key) else {
         return;
