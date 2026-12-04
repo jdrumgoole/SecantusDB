@@ -53946,14 +53946,23 @@ impl PgHandler {
                                     // with it (an Incremental Sort, or no
                                     // Sort) or over an expression is not
                                     // modelled; otherwise the Sort is over
-                                    // the cheapest path.
+                                    // the cheapest path. Where a WHERE
+                                    // constant fixes every key, every path
+                                    // is in their (empty) order and the
+                                    // GroupAggregate is over the cheapest;
+                                    // where it fixes some, an index whose
+                                    // leading keys it fixes is in the order
+                                    // of the next, which is not modelled
+                                    // (RP-1165).
                                     let first = &keys[agg.order[0].group_index];
                                     let leads = first.expr.is_none()
                                         && self.index_leads_with(&agg.table, &first.field);
                                     let over_expression = self.index_relations().iter().any(|ix| {
                                         ix.table.name == agg.table && ix.keys.contains(&0)
                                     });
-                                    if leads || over_expression {
+                                    if !all_fixed
+                                        && (leads || over_expression || fixed.contains(&true))
+                                    {
                                         None
                                     } else {
                                         self.upper_scan(
@@ -54002,9 +54011,17 @@ impl PgHandler {
                                     secantus_pgplan::costsize::AggCosts::simple(agg.items.len(), 0);
                                 if ordered_agg {
                                     // A key a WHERE constant fixes is no
-                                    // pathkey, which the Sort then omits
-                                    // (RP-1165): not modelled under an ORDER BY.
-                                    if groups <= 50_000.0 && !fixed.contains(&true) {
+                                    // pathkey (RP-1165): the Sort below the
+                                    // GroupAggregate omits it, as does the
+                                    // one above the HashAggregate, which
+                                    // goes where it fixes every ORDER BY key
+                                    // (`create_ordered_paths` then needs no
+                                    // Sort, and the two paths are weighed
+                                    // as without the ORDER BY).
+                                    let resort: Vec<bool> =
+                                        agg.order.iter().map(|o| !fixed[o.group_index]).collect();
+                                    let ordered = resort.contains(&true);
+                                    if groups <= 50_000.0 {
                                         let (startup, total, rows, width) =
                                             scan_estimate::hashed_count_agg_estimate(
                                                 scan,
@@ -54017,9 +54034,10 @@ impl PgHandler {
                                             (startup, total + parts.cost * groups, rows, width);
                                         let gucs = self.sort_gucs();
                                         let sort = scan_estimate::sort_estimate(scan, gucs);
+                                        let below = if all_fixed { scan } else { sort };
                                         let (gs, gt) = secantus_pgplan::costsize::presorted_group(
-                                            sort.0,
-                                            sort.1,
+                                            below.0,
+                                            below.1,
                                             scan.2,
                                             groups,
                                             keys.len(),
@@ -54034,19 +54052,53 @@ impl PgHandler {
                                             (hashed.0, hashed.1),
                                             &[(grouped.0, grouped.1)],
                                             groups,
-                                            true,
+                                            ordered,
                                         )
                                         .is_some()
                                         {
                                             let mut node = explain::group_aggregate_over_sort(
                                                 agg,
                                                 options.sort_keys.as_deref(),
+                                                &fixed,
                                                 scan_node,
                                             );
-                                            node.children[0].estimate = Some(sort);
+                                            if !all_fixed {
+                                                node.children[0].estimate = Some(sort);
+                                            }
                                             node.estimate = Some(grouped);
                                             tree = node;
+                                        } else if !ordered {
+                                            hash_node.children.push(scan_node);
+                                            hash_node.estimate = Some(hashed);
+                                            tree = hash_node;
                                         } else {
+                                            if resort.contains(&false) {
+                                                // The Sort Key the select
+                                                // list plans narrowed the
+                                                // same way (`attach_sort_keys`).
+                                                order_kept = Some((
+                                                    (0..resort.len())
+                                                        .filter(|i| resort[*i])
+                                                        .collect(),
+                                                    resort.len(),
+                                                ));
+                                                for d in tree
+                                                    .details
+                                                    .iter_mut()
+                                                    .filter(|(k, _)| k == "Sort Key")
+                                                {
+                                                    let all = split_top_level_commas(&d.1);
+                                                    if all.len() == resort.len() {
+                                                        d.1 = all
+                                                            .into_iter()
+                                                            .zip(&resort)
+                                                            .filter(|(_, r)| **r)
+                                                            .map(|(t, _)| t)
+                                                            .collect::<Vec<_>>()
+                                                            .join(", ");
+                                                    }
+                                                }
+                                            }
                                             hash_node.children.push(scan_node);
                                             hash_node.estimate = Some(hashed);
                                             tree.children.push(hash_node);

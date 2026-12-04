@@ -9205,3 +9205,24 @@ fn a_repeated_order_by_key_is_dropped() {
         other => panic!("wrong statement: {other:?}"),
     }
 }
+
+/// EXPLAIN analyses its statement's sublinks as running the statement
+/// does: one over a relation that does not exist is 42P01 before anything
+/// is planned (RP-1306), and one over a relation that does is planned.
+#[test]
+fn explain_raises_a_sublinks_missing_relation() {
+    for sql in [
+        "EXPLAIN SELECT * FROM t WHERE n IN (SELECT n FROM nosuch)",
+        "EXPLAIN SELECT * FROM t WHERE EXISTS (SELECT 1 FROM nosuch)",
+        "EXPLAIN SELECT (SELECT n FROM nosuch) FROM t",
+    ] {
+        match plan(sql, &lookup) {
+            Err(Error::UndefinedTable(name)) => assert_eq!(name, "nosuch", "{sql}"),
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+    assert!(matches!(
+        plan_ok("EXPLAIN SELECT * FROM t WHERE n IN (SELECT n FROM t)"),
+        Statement::Explain { .. }
+    ));
+}

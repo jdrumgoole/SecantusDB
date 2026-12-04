@@ -1255,7 +1255,7 @@ pub fn grouping_choice(
         _ => {
             let g = groups.max(2.0);
             let resort_startup = h.1 + 2.0 * CPU_OPERATOR_COST * g * pg_log2(g);
-            let resort_total = resort_startup + CPU_OPERATOR_COST * groups;
+            let resort_total = resort_startup + CPU_OPERATOR_COST * g;
             if resort_total > s.1 * f {
                 true
             } else if s.1 > resort_total * f {

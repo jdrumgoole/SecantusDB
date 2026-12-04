@@ -7021,7 +7021,7 @@ fn plan_node(
         N::CreateSeqStmt(c) => plan_create_sequence(&c),
         N::IndexStmt(i) => plan_create_index(&i, lookup, params),
         N::ViewStmt(v) => plan_create_view(&v),
-        N::ExplainStmt(e) => plan_explain(&e, lookup, params),
+        N::ExplainStmt(e) => plan_explain_analysed(&e, lookup, params),
         N::AlterSeqStmt(a) => plan_alter_sequence(&a),
         N::CreateAmStmt(c) => misc_alter::plan_create_am(&c),
         N::DropStmt(d)
@@ -13677,6 +13677,59 @@ fn nullable_side_scan_quals(
         out.extend(ruleutils::join_where(&alone, cat).unwrap_or_default());
     }
     out
+}
+
+/// [`plan_explain`], after the explained statement's sublinks are analysed
+/// as the statement run unexplained analyses them (RP-1306). Parse
+/// analysis (`transformExplainStmt`) resolves every subquery's names before
+/// anything is planned, so `explain ... where a in (select a from nosuch)`
+/// is 42P01 as the statement itself is; the EXPLAIN planner prints a
+/// sublink it does not plan, and would otherwise draw a `Filter` over a
+/// relation that does not exist. The sublinks are resolved with a runner
+/// that runs nothing (each answers no rows), outside the plan that
+/// executes. An error of the explain planner's own parse analysis stands
+/// first; only the sublinks' analysis errors are raised from this pass, and
+/// a planner error (a folded `1/0`) stays behind them.
+fn plan_explain_analysed(
+    e: &pg_query::protobuf::ExplainStmt,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+    params: &[Bson],
+) -> Result<Statement> {
+    let planned = plan_explain(e, lookup, params);
+    if matches!(&planned, Err(err) if raised_by_analysis(err)) {
+        return planned;
+    }
+    let Some(query) = e.query.as_deref().and_then(|q| q.node.as_ref()) else {
+        return planned;
+    };
+    if !query
+        .nodes()
+        .iter()
+        .any(|(n, _, _, _)| matches!(n, pg_query::NodeRef::SubLink(_)))
+    {
+        return planned;
+    }
+    // The explain planner's error, if it raised one, keeps its position.
+    let saved = (
+        ERROR_LOCATION.with(std::cell::Cell::get),
+        ERROR_UNPOSITIONED.with(std::cell::Cell::get),
+        REGCLASS_LITERAL_LOCATION.with(std::cell::Cell::get),
+    );
+    take_error_location();
+    let mut node = pg_query::protobuf::Node {
+        node: Some(query.clone()),
+    };
+    let mut params = params.to_vec();
+    let run_nothing = |_: &Statement| -> Result<Vec<Vec<Bson>>> { Ok(Vec::new()) };
+    match analysing_only(|| resolve_sublinks(&mut node, lookup, &mut params, &run_nothing)) {
+        Err(err) if raised_by_analysis(&err) => Err(err),
+        _ => {
+            ERROR_LOCATION.with(|l| l.set(saved.0));
+            ERROR_UNPOSITIONED.with(|u| u.set(saved.1));
+            REGCLASS_LITERAL_LOCATION.with(|l| l.set(saved.2));
+            planned
+        }
+    }
 }
 
 /// `EXPLAIN`. The statement is planned as it would run; the server renders
