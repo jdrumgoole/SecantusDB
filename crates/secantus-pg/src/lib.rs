@@ -26725,23 +26725,6 @@ impl PgHandler {
             .filter_map(|(field, oid)| Some((oid, 0, d.get_str(field).ok()?.to_string())))
     }
 
-    /// Mint an enum / composite oid the way PostgreSQL mints an OID: from a
-    /// counter OUTSIDE the user's transaction, under one process-wide lock.
-    /// Advanced inside the block, the counter row was one key that two open
-    /// `CREATE TYPE` blocks both rewrote, and the second failed with a
-    /// WiredTiger write conflict where PostgreSQL runs them independently
-    /// (2026-09-09). An oid minted by a block that rolls back is simply
-    /// skipped, as PostgreSQL skips one. The lock makes the read-rewrite of
-    /// the counter atomic across connections.
-    fn mint_oid_outside_transaction(
-        &self,
-        mint: impl FnOnce() -> PgWireResult<i64>,
-    ) -> PgWireResult<i64> {
-        static OID_MINT: Mutex<()> = Mutex::new(());
-        let _serial = OID_MINT.lock().unwrap_or_else(|e| e.into_inner());
-        self.storage.outside_user_transaction(mint)
-    }
-
     fn mint_enum_oid(&self) -> PgWireResult<i64> {
         self.mint_global_oids(1)
     }
@@ -26785,41 +26768,72 @@ impl PgHandler {
     }
 
     pub(crate) fn mint_global_oids(&self, n: usize) -> PgWireResult<i64> {
+        let n = i64::try_from(n.max(1)).unwrap_or(i64::MAX);
+        let key = Arc::as_ptr(&self.storage) as usize;
+        // One process-wide lock makes the counter's read and advance atomic
+        // across connections, as PostgreSQL's `OidGenLock` does.
+        let mut all = oid_counters().lock().unwrap_or_else(|e| e.into_inner());
+        let live = all.get(&key).is_some_and(|c| {
+            c.storage
+                .upgrade()
+                .is_some_and(|s| Arc::ptr_eq(&s, &self.storage))
+        });
+        if !live {
+            // A store whose server has gone is dropped from the table; its
+            // address may be reused by the next one.
+            all.retain(|_, c| c.storage.strong_count() > 0);
+            let next = self.stored_oid_counter()?;
+            all.insert(
+                key,
+                OidCounter {
+                    storage: Arc::downgrade(&self.storage),
+                    next,
+                    reserved: next,
+                },
+            );
+        }
+        let Some(c) = all.get_mut(&key) else {
+            return Err(Self::user_error(
+                "XX000",
+                "the oid counter is missing".into(),
+            ));
+        };
+        let oid = c.next;
+        let end = oid.saturating_add(n);
+        if end > c.reserved {
+            // `GetNewObjectId` when `oidCount` runs out:
+            // `XLogPutNextOid(nextOid + VAR_OID_PREFETCH)`. The store's row
+            // says where the next run starts after a crash.
+            let upto = end.max(oid.saturating_add(OID_PREFETCH));
+            write_oid_counter(&self.storage, upto)
+                .map_err(|e| Self::storage_err("could not advance the oid counter", e))?;
+            c.reserved = upto;
+        }
+        c.next = end;
+        Ok(oid)
+    }
+
+    /// Where the store's counter resumes: its row (written as the end of
+    /// the last reservation, or the exact next oid at a clean shutdown), or,
+    /// for a store that has none, above every oid the per-kind bands handed
+    /// out.
+    fn stored_oid_counter(&self) -> PgWireResult<i64> {
         let ns = Self::OID_COUNTER_NAMESPACE;
         let coll = Self::OID_COUNTER_COLLECTION;
-        self.mint_oid_outside_transaction(|| {
-            let err = |e| Self::storage_err("could not advance the oid counter", e);
-            if !self.storage.collection_exists(ns, coll).map_err(err)? {
-                self.storage.create_collection(ns, coll).map_err(err)?;
-            }
-            let found = self
-                .storage
-                .find_matching(ns, coll, &bson::doc! {"_id": "next"})
-                .map_err(err)?;
-            let oid = match found.first() {
-                Some(bytes) => decode_doc(bytes)
-                    .ok()
-                    .and_then(|d| d.get("next").and_then(bson_i64))
-                    .unwrap_or(Self::COMPOSITE_TYPE_OID_BASE),
-                None => self.highest_banded_oid() + 1,
-            };
-            self.storage
-                .delete_matching(
-                    ns,
-                    coll,
-                    &bson::doc! {"_id": "next"},
-                    0,
-                    &secantus_core::vars::Vars::new(),
-                    None,
-                )
-                .map_err(err)?;
-            let doc = bson::doc! {"_id": "next", "next": oid + n.max(1) as i64};
-            let bytes = encode_doc(&doc)
-                .map_err(|e| Self::storage_err("could not encode the oid counter", e))?;
-            self.storage
-                .insert(ns, coll, vec![bytes], true)
-                .map_err(err)?;
-            Ok(oid)
+        let err = |e| Self::storage_err("could not read the oid counter", e);
+        let found = self
+            .storage
+            .outside_user_transaction(|| {
+                self.storage
+                    .find_matching(ns, coll, &bson::doc! {"_id": "next"})
+            })
+            .map_err(err)?;
+        Ok(match found.first() {
+            Some(bytes) => decode_doc(bytes)
+                .ok()
+                .and_then(|d| d.get("next").and_then(bson_i64))
+                .unwrap_or(Self::COMPOSITE_TYPE_OID_BASE),
+            None => self.highest_banded_oid() + 1,
         })
     }
 
@@ -43066,9 +43080,9 @@ impl PgHandler {
                             // The oid counter is read and advanced only
                             // outside the block (`mint_global_oids`), as
                             // PostgreSQL's `GetNewObjectId` reads shared
-                            // memory, never a snapshot: its commits, one or
-                            // two for every relation, type or constraint a
-                            // statement creates, change no answer. Counted,
+                            // memory, never a snapshot: its commits (one for
+                            // every 8192 oids since RP-1876) change no
+                            // answer. Counted,
                             // each DDL statement in a block replayed every
                             // write the block had made (RP-1112).
                             if db == Self::OID_COUNTER_NAMESPACE
@@ -69328,5 +69342,80 @@ mod assignment_target_oid_tests {
         assert!(!casts::assignment_path(25, 1007));
         assert!(casts::assignment_path(1016, 1007));
         set_user_domains(Vec::new());
+    }
+}
+
+/// How many oids one write of the counter reserves: PostgreSQL's
+/// `VAR_OID_PREFETCH`.
+const OID_PREFETCH: i64 = 8192;
+
+/// One store's oid counter, PostgreSQL's `nextOid` and the end of its
+/// logged prefetch, kept in memory as PostgreSQL keeps it in shared memory
+/// (RP-1876). Each oid once cost two commits of the counter's row, each
+/// syncing the log under `transaction_sync`: four disk waits for every
+/// `CREATE TABLE`, inside a transaction block too, where PostgreSQL writes
+/// one WAL record for every 8192 oids and flushes none. The store is held
+/// WEAKLY, so this table never keeps a store open past its server.
+struct OidCounter {
+    storage: std::sync::Weak<Storage>,
+    next: i64,
+    reserved: i64,
+}
+
+fn oid_counters() -> &'static Mutex<std::collections::HashMap<usize, OidCounter>> {
+    static C: std::sync::OnceLock<Mutex<std::collections::HashMap<usize, OidCounter>>> =
+        std::sync::OnceLock::new();
+    C.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Write the counter's row: oids below `next` may have been handed out.
+/// Outside any user transaction, as PostgreSQL's `GetNewObjectId` reads
+/// and advances shared memory, never a snapshot: an oid minted by a block
+/// that rolls back is simply skipped, and two open `CREATE TYPE` blocks
+/// never rewrite one row in two transactions (a write conflict where
+/// PostgreSQL runs them independently, 2026-09-09).
+fn write_oid_counter(storage: &Storage, next: i64) -> secantus_storage::Result<()> {
+    let ns = PgHandler::OID_COUNTER_NAMESPACE;
+    let coll = PgHandler::OID_COUNTER_COLLECTION;
+    storage.outside_user_transaction(|| {
+        if !storage.collection_exists(ns, coll)? {
+            storage.create_collection(ns, coll)?;
+        }
+        storage
+            .update_matching(
+                ns,
+                coll,
+                &bson::doc! {"_id": "next"},
+                &bson::doc! {"$set": {"next": next}},
+                false,
+                true,
+                &[],
+                &secantus_core::vars::Vars::new(),
+                None,
+                None,
+                false,
+            )
+            .map(|_| ())
+    })
+}
+
+/// At a clean shutdown, the exact next oid, as PostgreSQL's shutdown
+/// checkpoint records `nextOid` without the prefetch: a clean restart skips
+/// none, a crash skips the rest of the last reservation.
+pub(crate) fn save_oid_counter(storage: &Arc<Storage>) -> secantus_storage::Result<()> {
+    let key = Arc::as_ptr(storage) as usize;
+    let next = {
+        let all = oid_counters().lock().unwrap_or_else(|e| e.into_inner());
+        all.get(&key)
+            .filter(|c| {
+                c.storage
+                    .upgrade()
+                    .is_some_and(|s| Arc::ptr_eq(&s, storage))
+            })
+            .map(|c| c.next)
+    };
+    match next {
+        Some(next) => write_oid_counter(storage, next),
+        None => Ok(()),
     }
 }

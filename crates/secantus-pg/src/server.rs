@@ -402,6 +402,11 @@ impl Teardown {
         if let Some(storage) = self.storage.take() {
             // The heaps' last changes reach the store (RP-193).
             crate::heap::flush_store(&storage, true);
+            // The oid counter's exact next, as a shutdown checkpoint
+            // records it (RP-1876).
+            if let Err(e) = crate::save_oid_counter(&storage) {
+                eprintln!("secantusd-pg: could not write the oid counter: {e}");
+            }
             // The cumulative statistics survive a clean shutdown (RP-070).
             if let Err(e) = crate::pgstat::save_store(&storage) {
                 eprintln!("secantusd-pg: could not write the statistics: {e}");
