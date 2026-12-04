@@ -20,8 +20,8 @@ KEYS = ['"$regex" text, "$options" text', '"$binary" text, "$type" text', '"$dat
 
 
 def _clean(c: psycopg.Connection) -> None:
-    c.execute("drop view if exists kv, sv")
-    c.execute("drop table if exists k, s, r")
+    c.execute("drop view if exists kv, sv, lv, gv")
+    c.execute("drop table if exists k, s, r, u")
 
 
 @pytest.fixture(scope="module")
@@ -211,12 +211,13 @@ def _join_tables(c: psycopg.Connection) -> None:
 JOIN_BODIES = ["sv", "(select s.n, r.m from s {kind} r on s.a = r.x) q"]
 
 
-@pytest.mark.backlog("RP-1619")
+@pytest.mark.backlog_fixed("RP-1619")
 @pytest.mark.parametrize("source", JOIN_BODIES)
 def test_for_update_over_a_join_body_locks_its_rows(
     conn: psycopg.Connection, dsn: str, source: str
 ) -> None:
-    """A view or FROM-subquery whose body is a join locks no row."""
+    """A view or FROM-subquery whose body is a join locked no row: the
+    body's join took the narrow path, whose rows carry no base row ids."""
     _join_tables(conn)
     got = _run(
         conn,
@@ -234,12 +235,12 @@ def test_for_update_over_a_join_body_locks_its_rows(
     assert seen == [[(2,)], []]
 
 
-@pytest.mark.backlog("RP-1619")
+@pytest.mark.backlog_fixed("RP-1619")
 @pytest.mark.parametrize("source", JOIN_BODIES)
 def test_for_update_over_an_outer_join_body_is_refused(
     conn: psycopg.Connection, source: str
 ) -> None:
-    """An outer join inside the body is not refused, as a direct one is."""
+    """An outer join inside the body was not refused, as a direct one is."""
     _join_tables(conn)
     got = _run(
         conn,
@@ -250,3 +251,106 @@ def test_for_update_over_an_outer_join_body_is_refused(
         "0A000",
         "FOR UPDATE cannot be applied to the nullable side of an outer join",
     )
+
+
+def _lock_tables(c: psycopg.Connection) -> None:
+    _join_tables(c)
+    _run(
+        c,
+        "insert into r values (2, 5)",
+        "create table u (p int, q int)",
+        "insert into u values (1, 0), (1, 0), (2, 1)",
+        "create view sv as select s.n, r.m from s join r on s.a = r.x",
+        "create view lv as select s.n, r.m from s left join r on s.a = r.x",
+        "create view gv as select n from s group by n",
+    )
+
+
+@pytest.mark.backlog_fixed("RP-1619")
+@pytest.mark.parametrize(
+    ("query", "free"),
+    [
+        # Through a view inside a FROM-subquery.
+        ("select * from (select * from sv) z where n = 0 for update", [[(2,)], [(2,)]]),
+        # A body's table with no primary key: only the joined row's.
+        (
+            "select * from (select s.n, u.q from s join u on s.a = u.p) q where n = 0 for update",
+            [[(2,)], [(1,), (2,)], [(2,)]],
+        ),
+        # The comma form of the join.
+        (
+            "select * from (select s.n, r.m from s, r where s.a = r.x) q where n = 0 for share",
+            [[(2,)], [(2,)]],
+        ),
+        # SKIP LOCKED over a join body, under a LIMIT.
+        (
+            "select * from (select s.n, r.m from s join r on s.a = r.x) q"
+            " where n = 0 limit 1 for update skip locked",
+            [[(2,)], [(2,)]],
+        ),
+        # OF names another relation: the body is not locked.
+        (
+            "select q.n, u.p from (select s.n, r.m from s join r on s.a = r.x) q, u"
+            " where q.n = u.q and u.p = 2 for update of u",
+            [[(1,), (2,)], [(1,), (2,)], [(1,), (1,)]],
+        ),
+    ],
+)
+def test_a_lock_through_a_join_body_takes_its_rows(
+    conn: psycopg.Connection, dsn: str, query: str, free: list[object]
+) -> None:
+    """Measured on PostgreSQL 15.20: which rows of each base table another
+    session can still lock (s, r, then u when the query reads it)."""
+    _lock_tables(conn)
+    assert _run(conn, "begin")[0] == "BEGIN"
+    assert isinstance(_run(conn, query)[0], list)
+    with psycopg.connect(dsn, autocommit=True) as other:
+        seen = _run(
+            other,
+            *(
+                f"select {c} from {t} order by 1 for update skip locked"
+                for t, c in [("s", "a"), ("r", "x"), ("u", "p")][: len(free)]
+            ),
+        )
+    assert seen == free
+
+
+@pytest.mark.backlog_fixed("RP-2003")
+@pytest.mark.parametrize(
+    ("query", "error"),
+    [
+        (
+            "select * from (select * from (select n from s group by n) a) z for update",
+            "FOR UPDATE is not allowed with GROUP BY clause",
+        ),
+        (
+            "select * from (select * from gv) z for update",
+            "FOR UPDATE is not allowed with GROUP BY clause",
+        ),
+        (
+            "select * from (select * from (select distinct n from s) a) z for share",
+            "FOR SHARE is not allowed with DISTINCT clause",
+        ),
+        (
+            "select * from (select * from (select s.n from s left join r on s.a = r.x) a) z"
+            " for update",
+            "FOR UPDATE cannot be applied to the nullable side of an outer join",
+        ),
+        (
+            "select * from (select * from lv) z for update",
+            "FOR UPDATE cannot be applied to the nullable side of an outer join",
+        ),
+    ],
+)
+def test_locking_checks_reach_every_level(conn: psycopg.Connection, query: str, error: str) -> None:
+    """A locking clause's checks stopped one FROM-subquery down, and missed
+    a view read inside one; PostgreSQL pushes the clause through every
+    level and checks each."""
+    _lock_tables(conn)
+    assert _run(conn, query) == [("0A000", error)]
+    # Not when the clause names another relation.
+    assert _run(
+        conn,
+        "select z.n from (select * from (select n from s group by n) a) z, r"
+        " where z.n = r.m for update of r",
+    ) == [[(0,)]]
