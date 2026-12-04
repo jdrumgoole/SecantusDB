@@ -227,6 +227,9 @@ struct Printer<'a> {
     /// A scan's own relation, whose columns its quals print bare while
     /// another relation's print prefixed (`show_scan_qual`, RP-966).
     bare_rel: Option<String>,
+    /// A USING join's merged columns over joined rows, by their row key,
+    /// as EXPLAIN prints each (`joins::merged_column_texts`, RP-1338).
+    merged: Vec<(String, String)>,
     /// EXPLAIN prints the planned expression, whose constants
     /// `eval_const_expressions` has folded: an integer literal coerced to
     /// `oid` is the constant `'1259'::oid`, not `(1259)::oid`.
@@ -588,6 +591,7 @@ impl<'a> Printer<'a> {
             pretty: false,
             unqualified: false,
             bare_rel: None,
+            merged: Vec::new(),
             fold_consts: false,
             markers: false,
             legacy_joins: false,
@@ -1858,6 +1862,22 @@ impl<'a> Printer<'a> {
                 }
                 let fields = names(&c.fields);
                 let (rel, col, _) = self.resolve(&fields)?;
+                // A joined row's column, `alias<US>column`, is a Var of
+                // that relation, which `get_variable` qualifies, the plan's
+                // range table holding more than one (RP-1338). A USING
+                // join's merged column (no alias) is no Var printed here.
+                if let Some((alias, name)) = col.split_once(crate::joins::SEP) {
+                    if alias.is_empty() {
+                        let (_, text) = self.merged.iter().find(|(k, _)| *k == col)?;
+                        self.buf.push_str(text);
+                        return Some(());
+                    }
+                    if name.contains(crate::joins::SEP) {
+                        return None;
+                    }
+                    self.buf.push_str(&format!("{}.{}", q(alias), q(name)));
+                    return Some(());
+                }
                 if self.unqualified || rel.is_empty() || self.bare_rel.as_ref() == Some(&rel) {
                     self.buf.push_str(&q(&col));
                 } else {
@@ -7786,6 +7806,32 @@ pub fn explain_expr(n: &Node, def: &TableDef) -> Option<String> {
     expr_node_planned(n, def)
 }
 
+/// [`explain_expr`] and [`explain_qualified_expr`] of a grouping key over
+/// joined rows, whose USING joins' merged columns print as `merged` gives
+/// them (`joins::merged_column_texts`, RP-1338).
+pub fn explain_joined_expr(
+    n: &Node,
+    def: &TableDef,
+    merged: &[(String, String)],
+) -> Option<(String, String)> {
+    let one = |unqualified: bool| {
+        let none_lookup = |_: &str| None;
+        let none_views = |_: &str| None;
+        let cat = Catalog {
+            lookup: &none_lookup,
+            view_sql: &none_views,
+        };
+        let mut p = Printer::new(&cat, 0);
+        p.unqualified = unqualified;
+        p.fold_consts = true;
+        p.merged = merged.to_vec();
+        p.scopes.push(vec![def_rte(def)]);
+        p.expr(n)?;
+        Some(p.buf)
+    };
+    one(true).zip(one(false))
+}
+
 /// An expression over one relation as EXPLAIN prints it once the plan's
 /// range table holds more than one relation: its columns qualified by
 /// `def.name`, constants folded (a semi join's hash clause, RP-411).
@@ -7838,7 +7884,14 @@ fn expr_node_printed_with(
     let mut p = Printer::new(&cat, 0);
     p.unqualified = unqualified;
     p.fold_consts = fold_consts;
-    p.scopes.push(vec![Rte {
+    p.scopes.push(vec![def_rte(def)]);
+    p.expr(n)?;
+    Some(p.buf)
+}
+
+/// The one range table entry of a relation `def` describes.
+fn def_rte(def: &TableDef) -> Rte {
+    Rte {
         refname: def.name.clone(),
         name: def.name.clone(),
         columns: def
@@ -7848,9 +7901,7 @@ fn expr_node_printed_with(
             .collect(),
         qualified_only: false,
         ..Default::default()
-    }]);
-    p.expr(n)?;
-    Some(p.buf)
+    }
 }
 
 /// A single-relation SELECT's ORDER BY as its Sort's `Sort Key` prints

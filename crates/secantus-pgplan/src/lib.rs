@@ -24173,6 +24173,7 @@ fn resolve_group_key(
     params: &[Bson],
     sample: &Document,
     s: &pg_query::protobuf::SelectStmt,
+    merged: &[(String, String)],
 ) -> Result<(GroupKey, String)> {
     // A name that is no column of the source but IS an output alias names
     // that target (`select length(data) as n ... group by n`); an input
@@ -24234,8 +24235,14 @@ fn resolve_group_key(
                     name: expression_column_name(node),
                     field: String::new(),
                     expr: Some(expr),
-                    explain: ruleutils::explain_expr(node, def)
-                        .zip(ruleutils::explain_qualified_expr(node, def)),
+                    // Over joined rows a USING join's merged column prints
+                    // as the expression it stands for (RP-1338).
+                    explain: if merged.is_empty() {
+                        ruleutils::explain_expr(node, def)
+                            .zip(ruleutils::explain_qualified_expr(node, def))
+                    } else {
+                        ruleutils::explain_joined_expr(node, def, merged)
+                    },
                     pg_type,
                     typmod: -1,
                 },
@@ -34633,6 +34640,11 @@ fn finish_aggregate(
     for c in &def.columns {
         sample.insert(c.field(), sample_value_for_type(&c.pg_type));
     }
+    // A USING join's merged columns, for the keys EXPLAIN prints.
+    let merged = match sub.as_deref().map(|sub| sub.plan.as_ref()) {
+        Some(Statement::JoinRows(j)) => joins::merged_column_texts(&j.tree),
+        _ => Vec::new(),
+    };
     let mut group_by: Vec<GroupKey> = Vec::new();
     let mut group_prints: Vec<String> = Vec::new();
     let mut elements: Vec<GroupElement> = Vec::new();
@@ -34675,7 +34687,7 @@ fn finish_aggregate(
             }
             _ => node,
         };
-        let (key, print) = resolve_group_key(node, &def, &fields, params, &sample, s)?;
+        let (key, print) = resolve_group_key(node, &def, &fields, params, &sample, s, &merged)?;
         // A key named twice is ONE key: `rollup (a, a)` and a select list
         // mentioning `a` must agree on which index they mean.
         if let Some(i) = group_prints.iter().position(|p| *p == print) {

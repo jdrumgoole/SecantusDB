@@ -448,9 +448,16 @@ pub(crate) fn plan_tree(stmt: &Statement, scan: &ScanChooser<'_>) -> PlanNode {
                     (0..agg.group_by.len())
                         .filter(|i| !agg.order.iter().any(|o| o.group_index == *i)),
                 );
+                let joined = source_sub.as_ref().and_then(|sub| match sub.plan.as_ref() {
+                    Statement::JoinRows(j) => Some(&j.tree),
+                    _ => None,
+                });
                 let keys: Vec<String> = at
                     .iter()
-                    .map(|&i| group_key_text(&agg.group_by[i]))
+                    .map(|&i| match joined {
+                        Some(tree) => joined_group_key_text(&agg.group_by[i], tree),
+                        None => group_key_text(&agg.group_by[i]),
+                    })
                     .collect();
                 n.details.push(("Group Key".into(), keys.join(", ")));
                 n
@@ -5120,6 +5127,22 @@ pub(crate) fn group_key_text(k: &secantus_pgplan::GroupKey) -> String {
             .join("."),
         None => k.name.clone(),
     }
+}
+
+/// [`group_key_text`] for a grouping over the joined rows of `tree`: a
+/// bare key reading a USING join's merged column is the Var
+/// `buildMergedJoinVar` made of it, the `COALESCE` of both sides' columns
+/// under a FULL join and the preserved side's column otherwise (RP-1338).
+pub(crate) fn joined_group_key_text(
+    k: &secantus_pgplan::GroupKey,
+    tree: &secantus_pgplan::joins::JoinNode,
+) -> String {
+    if k.expr.is_none() && k.explain.is_none() {
+        if let Some(text) = secantus_pgplan::joins::merged_column_text(&k.field, tree) {
+            return text;
+        }
+    }
+    group_key_text(k)
 }
 
 #[cfg(test)]

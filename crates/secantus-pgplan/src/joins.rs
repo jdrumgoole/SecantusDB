@@ -1569,6 +1569,64 @@ pub fn node_keys(node: &JoinNode) -> Vec<String> {
     keys_of(node)
 }
 
+/// A USING join's merged column `key` of `tree` as EXPLAIN prints the Var
+/// `buildMergedJoinVar` made of it: the `COALESCE` of both sides' columns
+/// under a FULL join, the preserved side's column otherwise, each side's
+/// column qualified by its relation (RP-1338). `None` when no join of the
+/// tree merges it.
+pub fn merged_column_text(key: &str, tree: &JoinNode) -> Option<String> {
+    let JoinNode::Join {
+        kind,
+        left,
+        right,
+        merged,
+        ..
+    } = tree
+    else {
+        return None;
+    };
+    let side = |field: &str, below: &JoinNode| {
+        merged_column_text(field, below).unwrap_or_else(|| {
+            field
+                .split(SEP)
+                .map(crate::scalar::quote_identifier)
+                .collect::<Vec<_>>()
+                .join(".")
+        })
+    };
+    match merged.iter().find(|(m, _, _)| m == key) {
+        Some((_, l, r)) if *kind == JoinKind::Full => {
+            Some(format!("COALESCE({}, {})", side(l, left), side(r, right)))
+        }
+        Some((_, l, _)) => Some(side(l, left)),
+        None => merged_column_text(key, left).or_else(|| merged_column_text(key, right)),
+    }
+}
+
+/// Each merged column of `tree`, with its [`merged_column_text`].
+pub fn merged_column_texts(tree: &JoinNode) -> Vec<(String, String)> {
+    fn walk(node: &JoinNode, root: &JoinNode, out: &mut Vec<(String, String)>) {
+        if let JoinNode::Join {
+            left,
+            right,
+            merged,
+            ..
+        } = node
+        {
+            for (m, _, _) in merged {
+                if let Some(text) = merged_column_text(m, root) {
+                    out.push((m.clone(), text));
+                }
+            }
+            walk(left, root, out);
+            walk(right, root, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(tree, tree, &mut out);
+    out
+}
+
 fn keys_of(node: &JoinNode) -> Vec<String> {
     match node {
         JoinNode::Leaf { columns, .. } => columns.iter().map(|(k, _)| k.clone()).collect(),
@@ -3269,7 +3327,13 @@ fn build_join(
                 l.key.clone()
             }
         } else {
-            let key = join_key(&format!("{SEP}{}", merged.len()), name);
+            // Named by the two columns it merges, so it is unique in the
+            // statement: numbered per join, a merged column of a join over
+            // another USING join (`x1 full join x2 using (a) full join x3
+            // using (a)`) took the inner one's key, and the row held one
+            // of the two values (RP-1995).
+            let merges = format!("{}\u{1d}{}", l.key, r.key).replace(SEP, "\u{1e}");
+            let key = join_key(&format!("{SEP}{merges}"), name);
             merged.push((key.clone(), l.key.clone(), r.key.clone()));
             key
         };
