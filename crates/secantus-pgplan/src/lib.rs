@@ -8495,6 +8495,26 @@ fn plan_create_aggregate(d: &pg_query::protobuf::DefineStmt) -> Result<Statement
             _ => None,
         };
         let key = e.defname.to_ascii_lowercase();
+        // A function option is a function's name, not a type's: `s.f` keeps
+        // its schema, which `user_agg` looks the function up in, and
+        // `pg_catalog.f` is the built-in `f`.
+        let value = match e.arg.as_ref().and_then(|a| a.node.as_ref()) {
+            Some(N::TypeName(t)) if matches!(key.as_str(), "sfunc" | "sfunc1" | "finalfunc") => {
+                let parts: Vec<&str> = t
+                    .names
+                    .iter()
+                    .filter_map(|n| match n.node.as_ref()? {
+                        N::String(s) => Some(s.sval.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                match parts.as_slice() {
+                    ["pg_catalog", n] => Some((*n).to_string()),
+                    _ => Some(parts.join(".")),
+                }
+            }
+            _ => value,
+        };
         match key.as_str() {
             "sfunc" | "sfunc1" => def.sfunc = value.unwrap_or_default(),
             "stype" | "stype1" => def.stype = value.unwrap_or_default(),

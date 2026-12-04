@@ -4,7 +4,8 @@ numeric NaN or infinity is NaN (RP-1508), and a float variance or regression
 that overflows is an error (RP-1509). Those three, and the order of a
 streamed join over a searched one (RP-1510), interval arithmetic past its
 range (RP-1511), a timestamp `array_agg` collects (RP-1512) and a qualified
-state function (RP-1513, open) were found working RP-1227. Every answer is
+state function (RP-1513) were found working RP-1227; a user aggregate
+with no schema of its own (RP-2002, open) was found working RP-1513. Every answer is
 PostgreSQL 15.20's, measured on a private cluster."""
 
 from __future__ import annotations
@@ -201,10 +202,10 @@ def test_array_agg_of_a_stored_timestamp_keeps_its_microseconds(pg: Any) -> None
         pg.execute("drop table rp1512_t")
 
 
-@pytest.mark.backlog("RP-1513")
+@pytest.mark.backlog_fixed("RP-1513")
 def test_create_aggregate_takes_a_qualified_state_function(pg: Any) -> None:
     """PostgreSQL 15.20 creates the aggregate and answers 14; `rp1.addsq`
-    is 42883 here, as only the bare name is looked for."""
+    was 42883 here, as only the bare name was looked for."""
     pg.execute("drop schema if exists rp1513 cascade")
     pg.execute("create schema rp1513")
     try:
@@ -222,3 +223,57 @@ def test_create_aggregate_takes_a_qualified_state_function(pg: Any) -> None:
         assert got == ("ok", [(14,)])
     finally:
         pg.execute("drop schema rp1513 cascade")
+
+
+@pytest.mark.backlog_fixed("RP-1513")
+def test_a_qualified_state_or_final_function_is_a_dependency(pg: Any) -> None:
+    """With `sfunc = s.f` and `finalfunc = s.g`, PostgreSQL 15.20 answers
+    `fin 14`, names both in `pg_aggregate`, and refuses to drop either
+    function (2BP01) while the aggregate stands."""
+    pg.execute("drop schema if exists rp1513b cascade")
+    pg.execute("create schema rp1513b")
+    try:
+        pg.execute(
+            "create function rp1513b.addsq(int, int) returns int language sql"
+            " as 'select $1 + $2 * $2'"
+        )
+        pg.execute(
+            "create function rp1513b.fin(int) returns text language sql as 'select ''fin '' || $1'"
+        )
+        made = pg_answer(
+            pg,
+            "create aggregate rp1513b.sumdep(int) (sfunc = rp1513b.addsq,"
+            " stype = int, initcond = '0', finalfunc = rp1513b.fin)",
+        )
+        assert made == ("ok", "CREATE AGGREGATE")
+        got = pg_answer(pg, "select rp1513b.sumdep(x) from (values (1), (2), (3)) v(x)")
+        assert got == ("ok", [("fin 14",)])
+        named = pg_answer(
+            pg,
+            "select aggtransfn::text, aggfinalfn::text from pg_aggregate"
+            " where aggtransfn::text = 'rp1513b.addsq'",
+        )
+        assert named == ("ok", [("rp1513b.addsq", "rp1513b.fin")])
+        for fn in ("rp1513b.addsq(int, int)", "rp1513b.fin(int)"):
+            dropped = pg_answer(pg, f"drop function {fn}")
+            assert dropped[:2] == ("err", "2BP01"), (fn, dropped)
+    finally:
+        pg.execute("drop schema rp1513b cascade")
+
+
+@pytest.mark.backlog("RP-2002")
+def test_a_user_aggregate_lives_in_its_schema(pg: Any) -> None:
+    """PostgreSQL 15.20 finds `rp1513c.agg` by `regproc`, and `DROP SCHEMA
+    ... CASCADE` drops the aggregate with its schema, so it can be made
+    again. Here an aggregate has no schema: the cast is 42883, and the
+    aggregate outlives its schema, so making it again is 42723."""
+    pg.execute("drop schema if exists rp1513c cascade")
+    make = "create aggregate rp1513c.agg(int) (sfunc = int4pl, stype = int, initcond = '0')"
+    for _ in range(2):
+        pg.execute("create schema rp1513c")
+        try:
+            assert pg_answer(pg, make) == ("ok", "CREATE AGGREGATE")
+            got = pg_answer(pg, "select 'rp1513c.agg'::regproc::text")
+            assert got == ("ok", [("rp1513c.agg",)])
+        finally:
+            pg.execute("drop schema rp1513c cascade")

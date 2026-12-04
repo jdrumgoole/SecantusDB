@@ -1656,16 +1656,27 @@ per query.
       Verify: tests/backlog/test_rp_join_memory.py::test_a_sorted_select_over_a_join_does_not_hold_its_rows, tests/backlog/test_rp_join_memory.py::test_array_agg_over_a_join_holds_only_its_values, tests/backlog/test_rp_join_memory.py::test_a_money_sum_over_a_join_does_not_hold_its_rows
       Backlog-ID: RP-1227
 
-- [ ] **`CREATE AGGREGATE` refuses a schema-qualified state function.**
-      `create aggregate rp1.sumsq(int) (sfunc = rp1.addsq, stype = int,
-      initcond = '0')` is 42883 (`function rp1.addsq(integer, integer) does
-      not exist`) for a function that exists; PostgreSQL 15.20 creates the
-      aggregate, and `rp1.sumsq` of 1, 2, 3 is 14. `user_agg.rs` finds a
-      state or final function by its bare name (`user_fn`), so it works
-      only unqualified, with the schema on the `search_path`. Found working
-      RP-1227 (2026-11-30).
-      Verify: tests/backlog/test_rp_aggregate_states.py::test_create_aggregate_takes_a_qualified_state_function
-      Backlog-ID: RP-1513
+- [ ] **A user aggregate has no schema.** `create aggregate s.agg(int)
+      (sfunc = int4pl, stype = int, initcond = '0')` stores the aggregate
+      by its bare name (`plan_create_aggregate` drops the schema
+      `split_qualified_type_name` reads), so `'s.agg'::regproc` is 42883,
+      `pg_aggregate.aggfnoid::text` prints a number, and `drop schema s
+      cascade` leaves the aggregate behind: making it again is 42723
+      `function "agg" already exists`. PostgreSQL 15.20 finds it, prints
+      `s.agg`, and drops it with its schema. The same cascade drops an
+      aggregate's state or final function in that schema and leaves the
+      aggregate naming a function that is gone (`aggtransfn::text` then the
+      stored text); PostgreSQL drops the aggregate with it. A dependency
+      message names an aggregate, and a function off the path, bare
+      (`function addsq(integer,integer)`) where PostgreSQL qualifies it
+      (`q2.addsq(integer,integer)`, `getObjectDescription`). And a bare
+      `sfunc = f` is found in any schema, on the path or not: PostgreSQL's
+      `LookupFuncName` searches the path (42883 otherwise) and records the
+      function's oid, so a later `search_path` does not move it; the
+      faithful fix keys the aggregate, and its state and final functions,
+      by schema as `pg_proc` does. Found working RP-1513 (2026-12-04).
+      Verify: tests/backlog/test_rp_aggregate_states.py::test_a_user_aggregate_lives_in_its_schema
+      Backlog-ID: RP-2002
 
 ## Found by a CI run (2026-11-07)
 

@@ -130,12 +130,19 @@ pub fn result_type(agg: &UserAggregate, source: Option<&str>) -> String {
     }
 }
 
-/// The user function `name` taking these argument types.
+/// The user function `name` taking these argument types. A qualified name
+/// (`s.f`, as `sfunc = s.f` writes it) is the function of that name in that
+/// schema only, as `LookupFuncName` finds it.
 fn user_fn(name: &str, arg_types: &[String]) -> Option<UserFn> {
     let fns = user_functions();
+    let named = |u: &UserFn| match crate::schemas::split_routine_name(name) {
+        _ if u.name.starts_with("pg_temp.") || name.starts_with("pg_temp.") => u.name == name,
+        (Some(schema), bare) => u.schema == schema && u.name == bare,
+        (None, bare) => u.name == bare,
+    };
     let candidates: Vec<&UserFn> = fns
         .iter()
-        .filter(|u| u.name == name && u.arg_types.len() == arg_types.len())
+        .filter(|u| named(u) && u.arg_types.len() == arg_types.len())
         .collect();
     candidates
         .iter()
