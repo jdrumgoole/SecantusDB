@@ -664,6 +664,8 @@ PostgreSQL too.
   `__sql_type_owners__`.
 - **Tests:** RP-927 and RP-970 latency tests (type keys built alone), enum
   and range corpora, and an array type's oid equal to the row's `typarray`.
+  RP-1098's gap test (a new table's array type drawn before its row type,
+  `pg_type.oid`'s correlation 0.9796509) closes here.
 - **Risk:** oid churn in pinned expectations (section 5).
 
 ### Phase 5: functions and operators (format 19)

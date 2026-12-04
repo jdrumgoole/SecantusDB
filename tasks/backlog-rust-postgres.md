@@ -2283,9 +2283,15 @@ a regression test.
       67001 and 167001, so the array sorts after the row type. A visible
       answer moves with it: after a plain ANALYZE, `pg_type.oid`'s
       correlation over the heap's order is 0.9796509 on PostgreSQL, here
-      0.979651 (found while working RP-358). Constraint oids are this
-      server's own numbers by a scope decision; whether that extends to
-      types and relations is not decided.
+      0.979651 (found while working RP-358). Decided, and scheduled:
+      RP-1075's plan (`tasks/plan-rp1075-catalog-relations.md`, section
+      2.5, Joe 2026-12-02) mints `typarray` (`AssignTypeArrayOid`), stores
+      it in `pg_type` and starts user oids at 16,384, in its phase 4
+      (`pg_type`, format 18), which retires the offset at its ~38 sites.
+      Not a standalone fix: minting the array alone means storing
+      `typarray` beside today's derived one ahead of that phase's format
+      move, then rebuilding it there (2026-12-04, a fix-one session
+      stopped here). Work it as part of phase 4.
       Verify: tests/backlog/test_rp_catalog_reads.py::test_a_new_tables_array_type_oid_comes_before_its_row_types
       Backlog-ID: RP-1098
 - [ ] **A chain of inequality joins under a LIMIT runs far past the rows
