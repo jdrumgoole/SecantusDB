@@ -4980,6 +4980,130 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        ->  Seq Scan on e",
         ],
     ),
+    # Measured on PostgreSQL 15.20 (RP-1162, fixed): the GroupAggregate
+    # over a Sort ties the Sort over the HashAggregate on total cost and
+    # starts sooner; its keys put the ORDER BY's first, in its directions.
+    "a group by ordered by its keys is priced as a group aggregate": (
+        "RP-1162",
+        _ANALYSED,
+        "explain select e.b, e.a % 3, count(*) from e group by e.b, e.a % 3 order by 2, 1",
+        [
+            "GroupAggregate  (cost=67.33..89.83 rows=1000 width=15)",
+            "  Group Key: ((a % 3)), b",
+            "  ->  Sort  (cost=67.33..69.83 rows=1000 width=7)",
+            "        Sort Key: ((a % 3)), b",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=1000 width=7)",
+        ],
+    ),
+    "a group by ordered by a prefix of its keys sorts by them all": (
+        "RP-1162",
+        _ANALYSED,
+        "explain select e.b, e.a % 3, count(*) from e group by e.b, e.a % 3 order by 2 desc",
+        [
+            "GroupAggregate  (cost=67.33..89.83 rows=1000 width=15)",
+            "  Group Key: ((a % 3)), b",
+            "  ->  Sort  (cost=67.33..69.83 rows=1000 width=7)",
+            "        Sort Key: ((a % 3)) DESC, b",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=1000 width=7)",
+        ],
+    ),
+    "a group by of a column ordered by it under a where": (
+        "RP-1162",
+        _ANALYSED,
+        "explain select e.a, count(*) from e where e.a < 500 group by e.a order by 1",
+        [
+            "GroupAggregate  (cost=39.86..48.59 rows=499 width=12)",
+            "  Group Key: a",
+            "  ->  Sort  (cost=39.86..41.11 rows=499 width=4)",
+            "        Sort Key: a",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=499 width=4)",
+            "              Filter: (a < 500)",
+        ],
+    ),
+    "a group by ordered by its keys over an indexed table": (
+        "RP-1162",
+        _ANALYSED,
+        "explain select k.b, k.a % 3, count(*) from k group by k.b, k.a % 3 order by 2, 1",
+        [
+            "GroupAggregate  (cost=67.33..89.83 rows=1000 width=15)",
+            "  Group Key: ((a % 3)), b",
+            "  ->  Sort  (cost=67.33..69.83 rows=1000 width=7)",
+            "        Sort Key: ((a % 3)), b",
+            "        ->  Seq Scan on k  (cost=0.00..17.50 rows=1000 width=7)",
+        ],
+    ),
+    "a sort above a hash aggregate of few groups is priced": (
+        "RP-1162",
+        _ANALYSED,
+        "explain select upper(e.b), count(*) from e group by upper(e.b) order by 1",
+        [
+            "Sort  (cost=22.79..22.82 rows=10 width=40)",
+            "  Sort Key: (upper(b))",
+            "  ->  HashAggregate  (cost=22.50..22.62 rows=10 width=40)",
+            "        Group Key: upper(b)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=1000 width=32)",
+        ],
+    ),
+    "a verbose group aggregate over a sort prints each node's output": (
+        "RP-1162",
+        _ANALYSED,
+        "explain (costs off, verbose) select upper(e.b), e.a, count(*) from e "
+        "group by upper(e.b), e.a order by 2 desc, 1",
+        [
+            "GroupAggregate",
+            "  Output: (upper(b)), a, count(*)",
+            "  Group Key: e.a, (upper(e.b))",
+            "  ->  Sort",
+            "        Output: (upper(b)), a",
+            "        Sort Key: e.a DESC, (upper(e.b))",
+            "        ->  Seq Scan on public.e",
+            "              Output: upper(b), a",
+        ],
+    ),
+    "a hash aggregate under an order by prefix lists its keys in that order": (
+        "RP-1162",
+        _ANALYSED,
+        "explain (costs off) select e.b, e.a % 3, count(*) from e "
+        "group by e.b, e.a % 3 order by 2 desc limit 12",
+        [
+            "Limit",
+            "  ->  Sort",
+            "        Sort Key: ((a % 3)) DESC",
+            "        ->  HashAggregate",
+            "              Group Key: (a % 3), b",
+            "              ->  Seq Scan on e",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20 (found while working RP-1162): a LIMIT
+    # over the Sort above a HashAggregate is unpriced here.
+    "a limit over a sort above a hash aggregate is priced": (
+        "RP-1988",
+        _ANALYSED,
+        "explain select e.b, count(*) from e group by e.b order by 1 limit 3",
+        [
+            "Limit  (cost=20.23..20.24 rows=3 width=11)",
+            "  ->  Sort  (cost=20.23..20.25 rows=10 width=11)",
+            "        Sort Key: b",
+            "        ->  HashAggregate  (cost=20.00..20.10 rows=10 width=11)",
+            "              Group Key: b",
+            "              ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=3)",
+        ],
+    ),
+    "a verbose group aggregate of a column reads only that column": (
+        "RP-1162",
+        _ANALYSED,
+        "explain (costs off, verbose) select e.a, count(*) from e group by e.a order by 1",
+        [
+            "GroupAggregate",
+            "  Output: a, count(*)",
+            "  Group Key: e.a",
+            "  ->  Sort",
+            "        Output: a",
+            "        Sort Key: e.a",
+            "        ->  Seq Scan on public.e",
+            "              Output: a",
+        ],
+    ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
     # RP-1108): a key the ORDER BY repeats is a redundant pathkey, printed
     # once, over one relation, a join and an aggregate; it printed every
@@ -5240,6 +5364,21 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  Group Key: b",
             "  ->  Seq Scan on e",
             "        Filter: (b = 'v1'::text)",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20 (RP-1165 in part, by RP-1162): one row
+    # sorts by the key no constant fixes below the GroupAggregate.
+    "a group by of one row ordered by its key sorts below a group aggregate": (
+        "RP-1165:fixed",
+        _ANALYSED,
+        "explain select e.b, count(*) from e where e.a = 3 group by e.b order by e.b",
+        [
+            "GroupAggregate  (cost=17.51..17.53 rows=1 width=11)",
+            "  Group Key: b",
+            "  ->  Sort  (cost=17.51..17.52 rows=1 width=3)",
+            "        Sort Key: b",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=3)",
+            "              Filter: (a = 3)",
         ],
     ),
     # Measured on PostgreSQL 15.19 (found while working RP-966): a LEFT
@@ -26314,6 +26453,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1162",
         "RP-1163",
         "RP-1151",
         "RP-1160",

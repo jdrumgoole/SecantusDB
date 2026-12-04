@@ -6416,18 +6416,6 @@ a bare expression. The gap tests are in
 
 ## Found while working RP-1108 (2026-11-27)
 
-- [ ] **A GROUP BY of a column and a computed key ordered by both is a
-      HashAggregate.** `explain (costs off) select e.b, e.a % 3, count(*)
-      from e group by e.b, e.a % 3 order by 2, 1` (`e` analysed, 1000
-      rows): a private PostgreSQL 15.20 cluster draws a `GroupAggregate`
-      whose `Group Key: ((a % 3)), b` is in the ORDER BY's order, over a
-      `Sort` by the same keys, where this server keeps the `HashAggregate`
-      under a `Sort` (whose `Sort Key: ((a % 3)), b` already matches,
-      RP-1108). A computed key prints as its expression since 2026-11-29
-      (`GroupKey::explain`; it printed its output column's name).
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a group by of a column and a computed key ordered by both]
-      Backlog-ID: RP-1162
-
 - [ ] **EXPLAIN of an UPDATE or DELETE drops its alias, and under VERBOSE
       its Output, schema and Filter.** `explain (costs off) delete from e
       as x where x.a = 3` prints `Delete on e` over `Seq Scan on e` here;
@@ -6450,13 +6438,18 @@ a bare expression. The gap tests are in
       e.b` (`e` analysed, 1000 rows, 100 of them `v1`) prints a `Sort`
       over a `HashAggregate` here, unpriced; a private PostgreSQL 15.20
       cluster prints a `GroupAggregate` straight over the filtered `Seq
-      Scan`, no Sort (the key's pathkey is redundant). With `where e.a =
-      3` (one row) it is a `GroupAggregate` over a `Sort` (`Sort Key: b`).
-      Without the ORDER BY both are drawn since RP-1160
+      Scan`, no Sort (the key's pathkey is redundant). (With `where e.a =
+      3`, one row, it is a `GroupAggregate` over a `Sort` by `b`, drawn
+      since RP-1162.) Without the ORDER BY both are drawn since RP-1160
       (`group_keys_fixed`, `grouping_choice` in the RP-322 block of
-      `lib.rs`); the plan with a Sort on top goes through another block,
-      which prices only the hashed path (`grouping_choice` with
-      `ordered`).
+      `lib.rs`). With the ORDER BY that block's `ordered_agg` branch
+      weighs both paths since RP-1162, but declines a key a WHERE
+      constant fixes (`group_keys_fixed`), whose pathkey PostgreSQL drops
+      from the Sort below the GroupAggregate and from the one above the
+      HashAggregate: with a second key, `select e.b, e.a % 3, count(*)
+      from e where e.b = 'v1' group by e.b, e.a % 3 order by 2, 1` is a
+      `GroupAggregate (cost=21.07..23.32 rows=100 width=15)`, `Group Key:
+      ((a % 3)), b`, over a `Sort` whose `Sort Key: ((a % 3))`.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a group key a where constant fixes is ordered without a sort]
       Backlog-ID: RP-1165
 
@@ -7941,3 +7934,31 @@ Measured on PostgreSQL 15.20 (port 5415) with the objects of
       collation.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a sort key under an explicit collate prints the collation]
       Backlog-ID: RP-1986
+
+## Found while working RP-1162 (2026-12-04)
+
+Measured on PostgreSQL 15.20.
+
+- [ ] **A GROUP BY ordered by a prefix of its keys returns the rest in
+      hash order.** `select e.b, e.a % 3, count(*) from e group by e.b,
+      e.a % 3 order by 2` (`e` analysed, 1000 rows into an estimated 1000
+      groups): PostgreSQL 15.20 runs a GroupAggregate over a Sort by
+      `((a % 3)), b`, so each `a % 3` comes back ordered by `b`; here the
+      rows of each come back in the HashAggregate's order. EXPLAIN draws
+      the GroupAggregate since RP-1162, but the executor's choice
+      (`hash_agg_order_over`, which weighs the sorted plan for bare-column
+      keys only) does not follow it for an expression key.
+      Verify: tests/backlog/test_rp_found_rp1162.py::test_an_order_by_prefix_of_the_group_keys_orders_the_rest
+      Backlog-ID: RP-1987
+
+- [ ] **A LIMIT over a GROUP BY's ORDER BY is unpriced.** `explain
+      select e.b, count(*) from e group by e.b order by 1 limit 3` is
+      `Limit (cost=20.23..20.24 rows=3 width=11)` over a `Sort
+      (cost=20.23..20.25 rows=10 width=11)` (a top-N heap sort) over the
+      `HashAggregate (cost=20.00..20.10 rows=10 width=11)` on PostgreSQL
+      15.20; here every node prints zeros. The ordered grouping is priced
+      without a LIMIT since RP-1162 (the `ordered_agg` branch of the
+      HashAggregate pricing in `lib.rs`); under one PostgreSQL also weighs
+      the sorted path by its first rows (`limited_grouping_sorted`).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a limit over a sort above a hash aggregate is priced]
+      Backlog-ID: RP-1988

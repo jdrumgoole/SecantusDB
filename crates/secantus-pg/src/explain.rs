@@ -435,7 +435,23 @@ pub(crate) fn plan_tree(stmt: &Statement, scan: &ScanChooser<'_>) -> PlanNode {
                 PlanNode::over("Aggregate", source)
             } else {
                 let mut n = PlanNode::over("HashAggregate", source);
-                let keys: Vec<String> = agg.group_by.iter().map(group_key_text).collect();
+                // The keys as `preprocess_groupclause` reorders them: the
+                // ORDER BY's first, then the rest in their own order
+                // (RP-1162).
+                let mut at: Vec<usize> = Vec::new();
+                for o in &agg.order {
+                    if o.group_index < agg.group_by.len() && !at.contains(&o.group_index) {
+                        at.push(o.group_index);
+                    }
+                }
+                at.extend(
+                    (0..agg.group_by.len())
+                        .filter(|i| !agg.order.iter().any(|o| o.group_index == *i)),
+                );
+                let keys: Vec<String> = at
+                    .iter()
+                    .map(|&i| group_key_text(&agg.group_by[i]))
+                    .collect();
                 n.details.push(("Group Key".into(), keys.join(", ")));
                 n
             };
@@ -721,6 +737,60 @@ fn agg_sort_key_text(
         (false, secantus_pgplan::Nulls::First) => format!("{name} DESC"),
         (false, secantus_pgplan::Nulls::Last) => format!("{name} DESC NULLS LAST"),
     }
+}
+
+/// A GroupAggregate over a Sort over `scan`, the sorted path PostgreSQL
+/// keeps for a grouping under an ORDER BY of its keys (RP-1162): the group
+/// keys reordered with the ORDER BY's first, in its directions, then the
+/// rest ascending (`preprocess_groupclause`). Both nodes read the keys
+/// from the scan's output, so a computed one prints parenthesised.
+/// `order_texts`, where it holds one text per ORDER BY key, is each key as
+/// the parse tree prints it (`explain_sort_keys`), direction included.
+pub(crate) fn group_aggregate_over_sort(
+    agg: &secantus_pgplan::Aggregate,
+    order_texts: Option<&[String]>,
+    scan: PlanNode,
+) -> PlanNode {
+    let plain = |g: &secantus_pgplan::GroupKey| match (&g.explain, &g.expr) {
+        (Some((alone, _)), Some(_)) => format!("({alone})"),
+        _ => agg_sort_key_text(g, true, secantus_pgplan::Nulls::Last),
+    };
+    let texts = order_texts.filter(|t| t.len() == agg.order.len());
+    let mut group_keys: Vec<String> = Vec::new();
+    let mut sort_keys: Vec<String> = Vec::new();
+    for (i, o) in agg.order.iter().enumerate() {
+        let g = &agg.group_by[o.group_index];
+        match texts {
+            Some(t) => {
+                let text = &t[i];
+                let bare = [" DESC NULLS LAST", " NULLS FIRST", " NULLS LAST", " DESC"]
+                    .iter()
+                    .find_map(|d| text.strip_suffix(d))
+                    .unwrap_or(text);
+                group_keys.push(bare.to_string());
+                sort_keys.push(text.clone());
+            }
+            None => {
+                let text = plain(g);
+                let direction = agg_sort_key_text(g, o.ascending, o.nulls);
+                let bare = agg_sort_key_text(g, true, secantus_pgplan::Nulls::Last);
+                sort_keys.push(format!("{text}{}", &direction[bare.len()..]));
+                group_keys.push(text);
+            }
+        }
+    }
+    for (i, g) in agg.group_by.iter().enumerate() {
+        if !agg.order.iter().any(|o| o.group_index == i) {
+            group_keys.push(plain(g));
+            sort_keys.push(plain(g));
+        }
+    }
+    let mut sort = PlanNode::over("Sort", scan);
+    sort.details.push(("Sort Key".into(), sort_keys.join(", ")));
+    let mut node = PlanNode::over("GroupAggregate", sort);
+    node.details
+        .push(("Group Key".into(), group_keys.join(", ")));
+    node
 }
 
 /// One WindowAgg of a SELECT's stack: the window functions it computes
@@ -6541,14 +6611,32 @@ pub(crate) fn attach_verbose_agg(
     {
         return;
     }
-    // The plain plan's Group Key is the keys unqualified, or there is
-    // none to print.
-    let plain_keys: Vec<&str> = v.group_keys.iter().map(|(u, _)| u.as_str()).collect();
-    match n.details.iter().find(|(k, _)| k == "Group Key") {
-        Some((_, value)) if *value == plain_keys.join(", ") => {}
-        None if plain_keys.is_empty() => {}
-        _ => return,
+    if n.name == "GroupAggregate" && n.children[0].name == "Sort" {
+        let above: Vec<String> = v.entries.iter().map(|e| e.above(false)).collect();
+        let mut node = root;
+        let mut keys = sort_keys.into_iter();
+        while upper(node) {
+            if let Some(Some(k)) = keys.next() {
+                if let Some(d) = node.details.iter_mut().find(|(k, _)| k == "Sort Key") {
+                    d.1 = k;
+                }
+            }
+            node.details.insert(0, ("Output".into(), above.join(", ")));
+            node = &mut node.children[0];
+        }
+        attach_verbose_sorted_agg(node, v);
+        return;
     }
+    // The plain plan's Group Key is the keys unqualified, in the order
+    // `preprocess_groupclause` leaves them, or there is none to print.
+    let group_key = match n.details.iter().find(|(k, _)| k == "Group Key") {
+        Some((_, value)) => match reword_keys(value, &v.group_keys, false, true) {
+            Some(k) => Some(k),
+            None => return,
+        },
+        None if v.group_keys.is_empty() => None,
+        None => return,
+    };
     let scan = &n.children[0];
     let plain = format!(" on {}", v.scan.plain);
     if !is_scan_name(&scan.name) || !scan.children.is_empty() || !scan.name.ends_with(&plain) {
@@ -6591,13 +6679,11 @@ pub(crate) fn attach_verbose_agg(
         node.details.insert(0, ("Output".into(), above.join(", ")));
         node = &mut node.children[0];
     }
-    if let Some(d) = node.details.iter_mut().find(|(k, _)| k == "Group Key") {
-        d.1 = v
-            .group_keys
-            .iter()
-            .map(|(_, p)| p.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
+    if let (Some(d), Some(k)) = (
+        node.details.iter_mut().find(|(k, _)| k == "Group Key"),
+        group_key,
+    ) {
+        d.1 = k;
     }
     node.details.insert(0, ("Output".into(), at_agg.join(", ")));
     let scan = &mut node.children[0];
@@ -6608,6 +6694,142 @@ pub(crate) fn attach_verbose_agg(
     prefix_quals(scan, &v.scan.quals);
     scan.details
         .insert(0, ("Output".into(), scan_output.join(", ")));
+}
+
+/// A key list read key by key from its start, each key the plain form of
+/// one of `forms` (`(plain, verbose)`), with a direction after it where
+/// `directions`: the list in the verbose forms, or `None` where some key
+/// is none of them or `every` and the keys are not each form once.
+fn reword_keys(
+    value: &str,
+    forms: &[(String, String)],
+    directions: bool,
+    every: bool,
+) -> Option<String> {
+    let mut rest = value;
+    let mut out: Vec<String> = Vec::new();
+    let mut used: Vec<usize> = Vec::new();
+    while !rest.is_empty() {
+        let (i, (plain, verbose)) = forms
+            .iter()
+            .enumerate()
+            .filter(|(_, (plain, _))| rest.starts_with(plain.as_str()))
+            .max_by_key(|(_, (plain, _))| plain.len())?;
+        used.push(i);
+        rest = &rest[plain.len()..];
+        let mut direction = "";
+        if directions {
+            for d in [" DESC NULLS LAST", " NULLS FIRST", " NULLS LAST", " DESC"] {
+                if rest.starts_with(d) {
+                    direction = d;
+                    break;
+                }
+            }
+            rest = &rest[direction.len()..];
+        }
+        out.push(format!("{verbose}{direction}"));
+        if rest.is_empty() {
+            break;
+        }
+        rest = rest.strip_prefix(", ")?;
+    }
+    if every {
+        used.sort_unstable();
+        if used != (0..forms.len()).collect::<Vec<_>>() {
+            return None;
+        }
+    }
+    Some(out.join(", "))
+}
+
+/// [`attach_verbose_agg`] for a GroupAggregate over a Sort over the
+/// relation's scan (RP-1162). Both nodes read each grouping expression
+/// from the scan's output, so its keys print it parenthesised, prefixed;
+/// the Sort returns the group input target (`make_group_input_target`),
+/// a computed key parenthesised, and the scan below it computes that
+/// target alone (`CP_SMALL_TLIST`), its relation schema-qualified. Left as
+/// it is where a key does not parse as one of the grouping keys.
+fn attach_verbose_sorted_agg(agg: &mut PlanNode, v: &secantus_pgplan::ruleutils::VerboseAgg) {
+    use secantus_pgplan::ruleutils::AggEntryKind;
+    let Some(input) = &v.group_input else {
+        return;
+    };
+    let is_expr = |u: &str| {
+        v.entries
+            .iter()
+            .any(|e| e.unqualified == u && matches!(e.kind, AggEntryKind::GroupRef))
+    };
+    // Each key as the plain plan prints it and as VERBOSE does.
+    let forms: Vec<(String, String)> = v
+        .group_keys
+        .iter()
+        .map(|(u, p)| {
+            if is_expr(u) {
+                (format!("({u})"), format!("({p})"))
+            } else {
+                (u.clone(), p.clone())
+            }
+        })
+        .collect();
+    let reword = |value: &str, directions: bool| reword_keys(value, &forms, directions, true);
+    let group_key = agg
+        .details
+        .iter()
+        .find(|(k, _)| k == "Group Key")
+        .and_then(|(_, value)| reword(value, false));
+    let sort = &agg.children[0];
+    let sort_key = sort
+        .details
+        .iter()
+        .find(|(k, _)| k == "Sort Key")
+        .and_then(|(_, value)| reword(value, true));
+    let plain = format!(" on {}", v.scan.plain);
+    let (Some(group_key), Some(sort_key)) = (group_key, sort_key) else {
+        return;
+    };
+    if sort.children.len() != 1 {
+        return;
+    }
+    let scan = &sort.children[0];
+    if !is_scan_name(&scan.name)
+        || scan.name.starts_with("Index Only Scan")
+        || !scan.children.is_empty()
+        || !scan.name.ends_with(&plain)
+    {
+        return;
+    }
+    let at_agg: Vec<String> = v
+        .entries
+        .iter()
+        .map(secantus_pgplan::ruleutils::AggEntry::at_agg)
+        .collect();
+    let sort_output: Vec<String> = input
+        .iter()
+        .map(|c| {
+            if is_expr(c) {
+                format!("({c})")
+            } else {
+                c.clone()
+            }
+        })
+        .collect();
+    if let Some(d) = agg.details.iter_mut().find(|(k, _)| k == "Group Key") {
+        d.1 = group_key;
+    }
+    agg.details.insert(0, ("Output".into(), at_agg.join(", ")));
+    let sort = &mut agg.children[0];
+    if let Some(d) = sort.details.iter_mut().find(|(k, _)| k == "Sort Key") {
+        d.1 = sort_key;
+    }
+    sort.details
+        .insert(0, ("Output".into(), sort_output.join(", ")));
+    let scan = &mut sort.children[0];
+    let Some(head) = scan.name.strip_suffix(&plain) else {
+        return;
+    };
+    scan.name = format!("{head} on {}", v.scan.relation);
+    prefix_quals(scan, &v.scan.quals);
+    scan.details.insert(0, ("Output".into(), input.join(", ")));
 }
 
 /// A scan's quals as VERBOSE prints them: each conjunct the plain plan
