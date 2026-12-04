@@ -35,6 +35,29 @@ pub(crate) fn in_worker() -> bool {
     IN_WORKER.with(Cell::get)
 }
 
+/// The workers holding a table's lock for their work, by pid: whom a
+/// session waiting on that lock cancels (RP-1991).
+fn holding() -> &'static std::sync::Mutex<std::collections::HashMap<i32, Arc<crate::BackendEntry>>>
+{
+    static H: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<i32, Arc<crate::BackendEntry>>>,
+    > = std::sync::OnceLock::new();
+    H.get_or_init(Default::default)
+}
+
+/// `ProcSleep`'s "blocking autovacuum": a session that has waited
+/// `deadlock_timeout` on a lock `pid` holds cancels `pid` when it is an
+/// autovacuum worker at work on that table. Anyone else is left alone.
+pub(crate) fn cancel_worker(pid: i32) {
+    if let Some(backend) = holding()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&pid)
+    {
+        backend.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Start the launcher over `storage`. It runs until `stop` is set; the
 /// handle is joined before the store closes.
 pub(crate) fn launch(
@@ -310,8 +333,23 @@ impl PgHandler {
                 continue;
             }
             // The worker's `ConditionalLockRelationOid` of SHARE UPDATE
-            // EXCLUSIVE: a table another session holds is skipped.
-            if !self.table_lock_free(&def.name, 4) {
+            // EXCLUSIVE: a table another session holds is skipped. The lock
+            // is HELD through the work (RP-1991): only checked, a DROP that
+            // began after the check ran beside the worker's writes, and one
+            // of the two failed with a write conflict (40001) where
+            // PostgreSQL's DROP waits and cancels the worker.
+            let pid = self.backend_pid.load(Ordering::Relaxed);
+            let locked = crate::table_locks::acquire::<()>(
+                &def.name,
+                pid,
+                crate::table_locks::SHARE_UPDATE_EXCLUSIVE,
+                true,
+                true,
+                || Ok(()),
+                || (),
+            )
+            .unwrap_or(false);
+            if !locked {
                 continue;
             }
             let target = quoted_name(&def.name);
@@ -320,7 +358,19 @@ impl PgHandler {
                 (true, false) => format!("VACUUM {target}"),
                 _ => format!("ANALYZE {target}"),
             };
-            if let Err(e) = self.run_internal_statement(&sql) {
+            holding()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(pid, Arc::clone(&self.backend));
+            let out = self.run_internal_statement(&sql);
+            holding()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&pid);
+            // A cancel aimed at this table's work ends with it.
+            self.backend.cancel.store(false, Ordering::Relaxed);
+            crate::table_locks::release(pid);
+            if let Err(e) = out {
                 eprintln!("secantusd-pg: autovacuum of \"{}\" failed: {e}", def.name);
             }
         }
@@ -340,13 +390,6 @@ impl PgHandler {
             Some(bson::Bson::Double(f)) => Some(*f),
             _ => None,
         }
-    }
-
-    /// Could this session take `mode` on `table` without waiting?
-    fn table_lock_free(&self, table: &str, mode: i32) -> bool {
-        let pid = self.backend_pid.load(Ordering::Relaxed);
-        crate::table_locks::acquire::<()>(table, pid, mode, false, true, || Ok(()), || ())
-            .unwrap_or(false)
     }
 
     /// Run one statement as this session, outside any block.

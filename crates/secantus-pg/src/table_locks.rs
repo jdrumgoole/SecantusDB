@@ -7,8 +7,8 @@
 //! The eight modes and their conflict table are PostgreSQL's (lock.c's
 //! `LockConflicts`); a session never conflicts with itself. A wait that
 //! closes a cycle of sessions waiting on each other is PostgreSQL's 40P01.
-//! An autocommit statement takes no hold (it waits on the others' holds),
-//! so a `LOCK` does not wait for one that is IN FLIGHT.
+//! An autocommit statement holds its locks to the statement's end, as
+//! PostgreSQL's implicit transaction does (RP-271).
 
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
@@ -16,6 +16,7 @@ use std::time::Duration;
 pub const ACCESS_SHARE: i32 = 1;
 pub const ROW_SHARE: i32 = 2;
 pub const ROW_EXCLUSIVE: i32 = 3;
+pub const SHARE_UPDATE_EXCLUSIVE: i32 = 4;
 pub const SHARE: i32 = 5;
 pub const ACCESS_EXCLUSIVE: i32 = 8;
 
@@ -175,6 +176,14 @@ pub fn acquire<E>(
                     drop(holds);
                     unwait();
                     return Err(deadlock());
+                }
+                // ... and, finding an autovacuum worker in its way, cancels
+                // it (`ProcSleep`'s "blocking autovacuum": "canceling
+                // autovacuum task"), RP-1991.
+                if polls == 20 {
+                    for holder in blockers(&holds, table_name, pid, mode) {
+                        crate::autovacuum::cancel_worker(holder);
+                    }
                 }
                 polls += 1;
                 let (guard_holds, _) = t
