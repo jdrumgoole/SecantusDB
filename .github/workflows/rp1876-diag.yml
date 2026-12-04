@@ -78,9 +78,9 @@ jobs:
       - name: Install strace
         uses: ./.github/actions/apt-install
         with:
-          packages: strace
+          packages: strace binutils
       - name: Count the syncs per CREATE TABLE
         shell: bash
         run: |
           strace -V | head -1
-          uv run python .github/diag/rp1876_syncs.py "$RUNNER_TEMP/rp1876" 2>&1 | tail -400
+          uv run python .github/diag/rp1876_stacks.py "$RUNNER_TEMP/rp1876" 2>&1 | tail -600
