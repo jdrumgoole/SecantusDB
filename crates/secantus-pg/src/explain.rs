@@ -648,7 +648,14 @@ pub(crate) fn constant_equalities(filter: &Document, out: &mut Vec<String>) {
 }
 /// A window's sort key as EXPLAIN's `Sort Key` prints it.
 fn sort_key_text(k: &secantus_pgplan::OrderKey) -> String {
-    let name = display_alias(&k.field);
+    // A joined row's key is `alias.column` (`useprefix`), each part quoted
+    // as `get_variable` quotes it: the alias alone named no column.
+    let name = k
+        .field
+        .split(secantus_pgplan::joins::SEP)
+        .map(secantus_pgplan::scalar::quote_identifier)
+        .collect::<Vec<_>>()
+        .join(".");
     match (k.ascending, k.nulls) {
         (true, secantus_pgplan::Nulls::Last) => name,
         (true, secantus_pgplan::Nulls::First) => format!("{name} NULLS FIRST"),

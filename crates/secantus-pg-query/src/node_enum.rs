@@ -392,18 +392,79 @@ impl NodeEnum {
                     }
                 }
                 NodeRef::SubLink(l) => {
-                    if let Some(n) = &l.subselect {
-                        if let Some(n) = n.node.as_ref() {
-                            iter.push_back((n.to_ref(), depth, context, has_filter_columns));
-                        }
-                    }
+                    // The test expression (`x IN (...)`'s `x`) is the
+                    // outer query's, as `raw_expression_tree_walker` walks
+                    // it (SecantusDB, RP-1429).
+                    [&l.testexpr, &l.subselect]
+                        .into_iter()
+                        .flatten()
+                        .for_each(|n| {
+                            if let Some(n) = n.node.as_ref() {
+                                iter.push_back((n.to_ref(), depth, context, has_filter_columns));
+                            }
+                        });
                 }
                 NodeRef::FuncCall(c) => {
-                    c.args.iter().for_each(|n| {
+                    // An aggregate's ORDER BY and FILTER, and a window
+                    // call's PARTITION BY and ORDER BY, are read as its
+                    // arguments are (SecantusDB, RP-1429).
+                    c.args.iter().chain(c.agg_order.iter()).for_each(|n| {
                         if let Some(n) = n.node.as_ref() {
                             iter.push_back((n.to_ref(), depth, context, has_filter_columns));
                         }
                     });
+                    if let Some(n) = c.agg_filter.as_ref().and_then(|n| n.node.as_ref()) {
+                        iter.push_back((n.to_ref(), depth, context, has_filter_columns));
+                    }
+                    if let Some(w) = &c.over {
+                        w.partition_clause
+                            .iter()
+                            .chain(w.order_clause.iter())
+                            .for_each(|n| {
+                                if let Some(n) = n.node.as_ref() {
+                                    iter.push_back((
+                                        n.to_ref(),
+                                        depth,
+                                        context,
+                                        has_filter_columns,
+                                    ));
+                                }
+                            });
+                    }
+                }
+                // A field selection or subscript, `(x).f` / `x[i]`, reads
+                // its argument and its subscripts' expressions; an ARRAY[]
+                // constructor its elements; a COLLATE its argument
+                // (SecantusDB, RP-1429: a column read only there was taken
+                // for one nothing read).
+                NodeRef::AIndirection(n) => {
+                    if let Some(n) = n.arg.as_ref().and_then(|n| n.node.as_ref()) {
+                        iter.push_back((n.to_ref(), depth, context, has_filter_columns));
+                    }
+                    n.indirection.iter().for_each(|n| {
+                        if let Some(n) = n.node.as_ref() {
+                            iter.push_back((n.to_ref(), depth, context, has_filter_columns));
+                        }
+                    });
+                }
+                NodeRef::AIndices(n) => {
+                    [&n.lidx, &n.uidx].into_iter().flatten().for_each(|n| {
+                        if let Some(n) = n.node.as_ref() {
+                            iter.push_back((n.to_ref(), depth, context, has_filter_columns));
+                        }
+                    });
+                }
+                NodeRef::AArrayExpr(e) => {
+                    e.elements.iter().for_each(|n| {
+                        if let Some(n) = n.node.as_ref() {
+                            iter.push_back((n.to_ref(), depth, context, has_filter_columns));
+                        }
+                    });
+                }
+                NodeRef::CollateClause(c) => {
+                    if let Some(n) = c.arg.as_ref().and_then(|n| n.node.as_ref()) {
+                        iter.push_back((n.to_ref(), depth, context, has_filter_columns));
+                    }
                 }
                 NodeRef::CaseExpr(c) => {
                     c.args.iter().for_each(|n| {

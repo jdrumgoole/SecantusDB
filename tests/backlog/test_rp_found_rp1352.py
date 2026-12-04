@@ -185,8 +185,11 @@ def test_a_subscripted_field_of_a_composite(dsn: str) -> None:
     assert got == [[(7,)], [([6],)], [(2,)]]
 
 
-@pytest.mark.backlog("RP-1606")
+@pytest.mark.backlog_fixed("RP-1606")
 def test_pg_get_viewdef_of_a_composite_field(dsn: str) -> None:
+    """PostgreSQL 15.20 qualifies the column under the field selection.
+    The printer typed only a built-in call's field, so this one fell back
+    to the stored text, `(c).a`."""
     got = _view(dsn, "select (c).a as x from t1352")[2]
     assert got == _printed("(t1352.c).a AS x")
 
