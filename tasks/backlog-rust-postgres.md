@@ -2199,27 +2199,6 @@ a regression test.
       are 15.19's page for page, which is what this slice was measured on.
       Backlog-ID: RP-291
       Verify: tests/backlog/test_rp_catalog_reads.py::test_a_placed_row_is_read_from_the_heap_after_a_restart
-- [ ] **An untyped literal for a catalog function's parameter of a type
-      other than `oid` is not coerced.** PostgreSQL 15.20 reads it with the
-      parameter type's input function as the call is analysed:
-      `col_description('1259', 'x')` is 22P02 for type integer and
-      `pg_get_indexdef('2662', 0, 'x')` 22P02 for type boolean, at the
-      literal, where this server answers NULL and the definition. A call
-      its unknown arguments leave ambiguous is 42725
-      (`pg_size_pretty('5')`, `pg_get_viewdef('abc', null)`); here they
-      answer. `funcsig.rs`'s `select_candidates`, `unknown_resolution` and
-      `polymorphic_args` pass over every `pg_*` name and catalog reader
-      because the catalog columns' types once only approximated
-      PostgreSQL's. They no longer do: of 1,956 columns in the 202 catalog
-      relations both servers read, 7 differ (2026-11-30: four of
-      `pg_statistic_ext_data`'s, three of `pg_stats_ext`'s), so the
-      exclusion can go. `oid` parameters are judged already (`oid_call`,
-      RP-1319). The check of a SQL function's body at CREATE misses the
-      same for any function, `select abs('x')::int` among them: it types a
-      constant as the parameter that would stand in its place, and
-      `infer_param_types` takes only an `oid` from a function's signature.
-      Verify: tests/backlog/test_rp_oid_literal.py::test_a_literal_for_a_parameter_of_another_type_is_coerced, tests/backlog/test_rp_oid_literal.py::test_a_function_body_reads_a_literal_argument
-      Backlog-ID: RP-1534
 - [ ] **A catalog function given the name of an object that does not exist
       answers.** PostgreSQL 15.20: `pg_database_size('nosuchdb')` is 3D000
       `database "nosuchdb" does not exist`; here a size. It takes the
@@ -3327,6 +3306,21 @@ a regression test.
       `test_range_parameter_matches_postgres` case, 3 errors beside 1,734
       passes. The three pass alone (9.0 s), and 6 starts alone took 2.32 s
       (median). RP-1500's change is to planning and ANALYZE only.
+      Seen an eleventh time while working RP-1534 (2026-12-04, the M1, the
+      full `gate_pg.sh`'s `pg-suites` at `-n 4`, load average about 3):
+      `test_rust_pgserver_slice.py::test_ctes_match_postgres[WITH c AS
+      (SELECT id FROM sq_dept WHERE budget > 400) SELECT count(*) FROM
+      c-expected3]`, 1 failure beside 2,132 passes. This time `sample` ran,
+      at 30.2 s after launch, and the main thread was ALREADY in `main.rs`'s
+      `rx.recv()`, past the readiness `println!`, in all 723 samples: the
+      start had finished, by 30 s or within the sample's first
+      millisecond, so the line was written (or about to be) and
+      `_Server._readline` returned `''` without it. Its reader thread is a
+      daemon left blocked in `readline()`, which takes a late line itself,
+      so the failure cannot show whether it came at 30.1 s or was never
+      read; recording what that thread got after the timeout would. The 9
+      cases pass alone (64 s), and three starts on empty stores took
+      4.6-4.9 s with and without RP-1534's change (load about 3).
       Found while working RP-1158.
       Verify: none -- a start's duration under load; no gap test reproduces it on demand
       Backlog-ID: RP-1334

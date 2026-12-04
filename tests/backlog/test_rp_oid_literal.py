@@ -1,8 +1,9 @@
 """An untyped literal given to an `oid` parameter is read by `oidin` as the
 call is analysed (RP-1319), with what was found while working it: the
 clauses whose calls' literals were not coerced (RP-1531), an error in
-RETURNING that left its write committed (RP-1532), and `oidin` itself
-(RP-1533).
+RETURNING that left its write committed (RP-1532), `oidin` itself
+(RP-1533), and a literal for a parameter of another type, in a catalog
+function or a SQL function's body (RP-1534).
 
 An answer is `(sqlstate, message, position)`, or the rows of a statement
 that succeeds. Each was measured on PostgreSQL 15.20 (a private cluster,
@@ -365,8 +366,11 @@ def test_a_string_cast_to_oid_is_read_by_oidin(rust_pg: Any) -> None:
     assert answers(rust_pg, OIDIN) == OIDIN
 
 
-@pytest.mark.backlog("RP-1534")
+@pytest.mark.backlog_fixed("RP-1534")
 def test_a_literal_for_a_parameter_of_another_type_is_coerced(rust_pg: Any) -> None:
+    """Fixed: a catalog function's untyped literal was not read by its
+    parameter type's input function, and a call its literals left
+    ambiguous answered instead of 42725."""
     expected: dict[str, object] = {
         "select col_description('1259', 'x')": (
             "22P02",
@@ -392,8 +396,10 @@ def test_a_literal_for_a_parameter_of_another_type_is_coerced(rust_pg: Any) -> N
     assert answers(rust_pg, expected) == expected
 
 
-@pytest.mark.backlog("RP-1534")
+@pytest.mark.backlog_fixed("RP-1534")
 def test_a_function_body_reads_a_literal_argument(rust_pg: Any) -> None:
+    """Fixed: the check of a SQL function's body at CREATE did not type a
+    function's literal argument by the parameter it is given to."""
     query = "create function rp1534() returns int language sql as $$select abs('x')::int$$"
     assert answers(rust_pg, [query]) == {
         query: ("22P02", 'invalid input syntax for type double precision: "x"', "67")
