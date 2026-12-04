@@ -1529,10 +1529,27 @@ one beside it.
       server's `createCollection` would wait the same way). The disk waits
       made the catalog latency tests' timings scatter by milliseconds when
       they ran beside other workers, which is why that file now runs alone
-      (PR #3499). Next: count the fsyncs one `CREATE TABLE` makes
-      (`strace -f -e fsync,fdatasync`), then weigh a `cmake/patch_wt_*.py`
-      change against the durability WiredTiger's create relies on.
-      Verify: none -- timing under disk load on CI's runner only; the fsync count is the next measurement
+      (PR #3499).
+      Traced with `strace -k` on CI's runner (2026-12-04, the never-merged
+      `rp-1876-diag`): eight `CREATE TABLE`s in one block made 161 syncs,
+      about 20 each. Four of each were the oid counter's own commits, gone
+      since the counter is PostgreSQL's in-memory `nextOid` with an 8192
+      prefetch (113 syncs left). What remains is WiredTiger's, for each of
+      the statement's two tables (the table and its `_id` index):
+      `__wt_metadata_insert`'s internal commits (three per table, each
+      syncing the log because the PG server opens with `transaction_sync`
+      on), `__wt_meta_track_off`'s forced log sync after every schema
+      operation (WT_TXN_LOG_CKPT_SYNC, whatever `transaction_sync` says, so
+      `mongod`'s `createCollection` pays it too), and
+      `__wt_block_manager_create`'s sync of each new file and its directory.
+      The file and directory syncs must stay: without them a crash can
+      leave metadata naming a file that is not there. Dropping the log
+      syncs of a CREATE's metadata would be a `cmake/patch_wt_*.py` change
+      to the schema durability both Rust servers share (the user's COMMIT
+      would sync them, the log being written in order; a crash before it
+      would leave an orphan file, never a missing one). Drop and rename
+      must keep theirs. That is a decision for Joe.
+      Verify: none -- timing under disk load on CI's runner only; the remaining syncs are WiredTiger's
       Backlog-ID: RP-1876
 
 ## Found by a CI run (2026-11-28)
