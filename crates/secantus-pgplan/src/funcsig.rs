@@ -781,10 +781,12 @@ fn unknown_resolution(
         .filter(|s| !s.variadic && s.args.len() == args.len() && sig_accepts(s, args))
         .collect();
     // A polymorphic candidate is judged only when every argument is
-    // untyped, and only for ambiguity: its parameters' category is the
-    // pseudo-types' `P`, so `unnest('{1,2}')` (anyarray, anymultirange,
-    // tsvector) has candidates of two categories and is 42725, while one
-    // left standing would need the polymorphic rules, not modelled here.
+    // untyped: its parameters' category is the pseudo-types' `P`, so
+    // `unnest('{1,2}')` (anyarray, anymultirange, tsvector) has candidates
+    // of two categories and is 42725, and `upper('x')` (text, anyrange,
+    // anymultirange) keeps the string category's `upper(text)` alone
+    // (RP-1535). A polymorphic one left standing would need the
+    // polymorphic rules, not modelled here.
     let polymorphic = cands
         .iter()
         .flat_map(|s| s.args.iter())
@@ -799,7 +801,12 @@ fn unknown_resolution(
         .collect();
     match cands.as_slice() {
         [_, _, ..] => Some(Err(())),
-        _ if polymorphic => None,
+        [s] if s.args.iter().any(|p| {
+            p.starts_with("any") || matches!(p.as_str(), "record" | "internal" | "cstring")
+        }) =>
+        {
+            None
+        }
         [s] => Some(Ok(*s)),
         [] => None,
     }
@@ -1305,6 +1312,23 @@ mod tests {
     /// float8` the preferred `float8ne`).
     /// The types whose `||` takes an untyped literal as their own
     /// (`binary_oper_exact`) rather than as `anytextcat`'s text (RP-1390).
+    /// An untyped literal over a text overload and polymorphic ones:
+    /// `func_select_candidate` keeps the string category's overload, as
+    /// PostgreSQL 15.20 answers `pg_typeof(upper('x'))` text (RP-1535);
+    /// all polymorphic is still not resolved here.
+    #[test]
+    fn unknown_prefers_text_over_polymorphic_overloads() {
+        assert_eq!(
+            resolved_result_type("upper", &v(&["unknown"])).as_deref(),
+            Some("text")
+        );
+        assert_eq!(
+            resolved_result_type("lower", &v(&["unknown"])).as_deref(),
+            Some("text")
+        );
+        assert_eq!(resolved_result_type("cardinality", &v(&["unknown"])), None);
+    }
+
     #[test]
     fn own_concatenations() {
         for t in ["bytea", "varbit", "tsvector", "tsquery", "jsonb", "text"] {

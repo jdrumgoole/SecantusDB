@@ -3081,7 +3081,10 @@ fn call_arg_type(a: &pg_query::protobuf::Node, scope: &Scope) -> Option<String> 
                 crate::funcsig::selected_result_type(&name, &args)
             })
         }
-        _ => operand_type(a, scope),
+        // An `ARRAY[...]` constructor is its elements' common type's array
+        // (`transformArrayExpr`): `pg_get_userbyid(array[1])` is looked up
+        // for `integer[]` (RP-1535).
+        _ => operand_type(a, scope).or_else(|| array_operand_type(a, scope)),
     }
 }
 

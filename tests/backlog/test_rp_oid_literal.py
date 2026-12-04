@@ -400,8 +400,11 @@ def test_a_function_body_reads_a_literal_argument(rust_pg: Any) -> None:
     }
 
 
-@pytest.mark.backlog("RP-1535")
+@pytest.mark.backlog_fixed("RP-1535")
 def test_an_expression_argument_is_looked_up_by_its_type(rust_pg: Any) -> None:
+    """An argument analysis typed only through `upper`'s text overload, or
+    an ARRAY constructor, reached the function untyped; the call is now
+    looked up by that type, 42883 at the call."""
     expected: dict[str, object] = {
         "select pg_get_userbyid(upper('x'))": (
             "42883",
@@ -413,6 +416,17 @@ def test_an_expression_argument_is_looked_up_by_its_type(rust_pg: Any) -> None:
             "function pg_get_userbyid(integer[]) does not exist",
             "8",
         ),
+        "select pg_get_userbyid(lower('x'))": (
+            "42883",
+            "function pg_get_userbyid(text) does not exist",
+            "8",
+        ),
+        "select pg_get_userbyid(array['a'])": (
+            "42883",
+            "function pg_get_userbyid(text[]) does not exist",
+            "8",
+        ),
+        "select pg_typeof(upper('x')), pg_typeof(lower('x'))": [("text", "text")],
     }
     assert answers(rust_pg, expected) == expected
 
