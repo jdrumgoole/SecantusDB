@@ -6551,6 +6551,98 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  ->  Seq Scan on s30  (cost=0.00..1.30 rows=30 width=4)",
         ],
     ),
+    # Over a table of one row the Sort and Unique cost what the
+    # HashAggregate does within `add_path`'s fuzz, and the sorted path's
+    # order wins (`create_distinct_paths`), measured on a private 15.20
+    # cluster.
+    "a distinct over one row is a unique over a sort": (
+        "RP-1542",
+        [
+            "create table one (a int, b int)",
+            "insert into one values (1, 1)",
+            "analyze one",
+        ],
+        "explain select distinct b from one",
+        [
+            "Unique  (cost=1.02..1.03 rows=1 width=4)",
+            "  ->  Sort  (cost=1.02..1.02 rows=1 width=4)",
+            "        Sort Key: b",
+            "        ->  Seq Scan on one  (cost=0.00..1.01 rows=1 width=4)",
+        ],
+    ),
+    # Over an indexed table, the HashAggregate over the scan PostgreSQL
+    # keeps, and the primary key by its column's name (measured on a
+    # private 15.20 cluster).
+    "a distinct of an indexed table's column is a hashaggregate": (
+        "RP-1542",
+        _ANALYSED_CHAIN,
+        "explain select distinct a from k1000",
+        [
+            "HashAggregate  (cost=18.50..28.50 rows=1000 width=4)",
+            "  Group Key: a",
+            "  ->  Seq Scan on k1000  (cost=0.00..16.00 rows=1000 width=4)",
+        ],
+    ),
+    "a distinct over an index range is a hashaggregate": (
+        "RP-1542",
+        [
+            "create table i3000 (a int primary key, b int, c text)",
+            "create index i3000_b on i3000 (b)",
+            "insert into i3000 select g, g % 50, 'c' || (g % 7) from generate_series(1, 3000) g",
+            "analyze i3000",
+        ],
+        "explain select distinct c from i3000 where a < 20",
+        [
+            "HashAggregate  (cost=8.66..8.73 rows=7 width=3)",
+            "  Group Key: c",
+            "  ->  Index Scan using i3000_pkey on i3000  (cost=0.28..8.61 rows=19 width=3)",
+            "        Index Cond: (a < 20)",
+        ],
+    ),
+    "a distinct over an expression filter is a hashaggregate": (
+        "RP-2008",
+        _ANALYSED_CHAIN,
+        "explain select distinct b from s30 where length(c) > 1",
+        [
+            "HashAggregate  (cost=1.47..1.54 rows=7 width=4)",
+            "  Group Key: b",
+            "  ->  Seq Scan on s30  (cost=0.00..1.45 rows=10 width=4)",
+            "        Filter: (length(c) > 1)",
+        ],
+    ),
+    "a distinct of two columns an index orders in part is a hashaggregate": (
+        "RP-2009",
+        [
+            "create table i3000 (a int primary key, b int, c text)",
+            "create index i3000_b on i3000 (b)",
+            "insert into i3000 select g, g % 50, 'c' || (g % 7) from generate_series(1, 3000) g",
+            "analyze i3000",
+        ],
+        "explain select distinct a, b from i3000",
+        [
+            "HashAggregate  (cost=62.00..92.00 rows=3000 width=8)",
+            "  Group Key: a, b",
+            "  ->  Seq Scan on i3000  (cost=0.00..47.00 rows=3000 width=8)",
+        ],
+    ),
+    "a distinct over a where an index reaches is a hashaggregate": (
+        "RP-1542",
+        [
+            "create table i3000 (a int primary key, b int, c text)",
+            "create index i3000_b on i3000 (b)",
+            "insert into i3000 select g, g % 50, 'c' || (g % 7) from generate_series(1, 3000) g",
+            "analyze i3000",
+        ],
+        "explain select distinct c from i3000 where b = 3",
+        [
+            "HashAggregate  (cost=22.64..22.71 rows=7 width=3)",
+            "  Group Key: c",
+            "  ->  Bitmap Heap Scan on i3000  (cost=4.75..22.50 rows=60 width=3)",
+            "        Recheck Cond: (b = 3)",
+            "        ->  Bitmap Index Scan on i3000_b  (cost=0.00..4.73 rows=60 width=0)",
+            "              Index Cond: (b = 3)",
+        ],
+    ),
     "a group by over an indexed table is priced": (
         "RP-1543",
         _ANALYSED_CHAIN,
@@ -27621,6 +27713,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1542",
         "RP-1540",
         "RP-1541",
         "RP-1466",

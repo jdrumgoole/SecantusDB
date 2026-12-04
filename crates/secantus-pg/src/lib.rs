@@ -53847,6 +53847,134 @@ impl PgHandler {
                         }
                     }
                 }
+                // A SELECT DISTINCT with no ORDER BY straight over one user
+                // table's scan (RP-1542): `create_distinct_paths` offers a
+                // HashAggregate grouping by the distinct columns over the
+                // cheapest path, a Unique over a Sort of that path, and a
+                // Unique over each index scan already in the columns'
+                // order, and `add_path` keeps the cheapest. A Unique
+                // straight over the unsorted scan is no plan PostgreSQL
+                // makes, so the shape is settled here too.
+                // The scan beneath may be an index scan the executor reads
+                // by; the path drawn is the one priced.
+                if tree.name == "Unique"
+                    && tree.children.len() == 1
+                    && tree.children[0].children.is_empty()
+                    && explain::is_relation_scan(&tree.children[0].name)
+                {
+                    if let Statement::Select(sel) = inner.as_ref() {
+                        let indexed = self
+                            .index_relations()
+                            .iter()
+                            .any(|ix| ix.table.name == sel.table);
+                        let fields: Vec<String> =
+                            sel.columns.iter().map(|(_, f)| f.clone()).collect();
+                        let distinct_fields = {
+                            let mut seen = std::collections::HashSet::new();
+                            fields.iter().all(|f| seen.insert(f))
+                        };
+                        // Over an indexed table, a column the WHERE may fix
+                        // by an equality sorts by fewer keys
+                        // (`pathkey_is_redundant`): not modelled.
+                        let unfixed = !indexed || {
+                            let mut named = Vec::new();
+                            filter_fields(&sel.filter, &mut named).is_some()
+                                && fields.iter().all(|f| !named.contains(f))
+                        };
+                        if !fields.is_empty()
+                            && distinct_fields
+                            && unfixed
+                            && sel.residual.is_none()
+                            && sel.sub.is_none()
+                            && sel.series.is_none()
+                            && sel.join.is_none()
+                            && sel.windows.is_empty()
+                            && sel.limit.is_none()
+                            && sel.offset == 0
+                            && sel.order.is_empty()
+                            && matches!(sel.distinct, secantus_pgplan::Distinct::All)
+                            && !sel.with_ties
+                            && sel.casts.iter().all(Option::is_none)
+                        {
+                            let want = scan_estimate::PathWant {
+                                order: fields.clone(),
+                                ..Default::default()
+                            };
+                            if let (Some((scan, index, ordered)), Some(groups)) = (
+                                self.upper_scan(&sel.table, &sel.filter, &fields, &want),
+                                self.distinct_groups(&sel.table, &sel.filter, &fields),
+                            ) {
+                                let (_, _, rows, width) = scan;
+                                let sort = scan_estimate::sort_estimate(scan, self.sort_gucs());
+                                let hashed = scan_estimate::hashed_distinct_estimate(
+                                    scan,
+                                    fields.len(),
+                                    groups,
+                                );
+                                // The Unique over the Sort, then over each
+                                // index scan in the columns' order.
+                                let uniques: Vec<scan_estimate::Estimate> = std::iter::once(sort)
+                                    .chain(ordered.iter().map(|((s, t), _)| (*s, *t, rows, width)))
+                                    .map(|input| {
+                                        scan_estimate::unique_estimate(input, fields.len(), groups)
+                                    })
+                                    .collect();
+                                let costs: Vec<(f64, f64)> =
+                                    uniques.iter().map(|u| (u.0, u.1)).collect();
+                                // Each key by its column's name: a primary
+                                // key is stored as `_id`.
+                                let defs = self.shared_table_defs().ok();
+                                let def = defs
+                                    .as_ref()
+                                    .and_then(|defs| defs.iter().find(|d| d.name == sel.table));
+                                let keys: Vec<String> = fields
+                                    .iter()
+                                    .map(|f| {
+                                        let name = def
+                                            .and_then(|d| {
+                                                d.columns.iter().find(|c| c.field() == *f)
+                                            })
+                                            .map_or(f.as_str(), |c| c.name.as_str());
+                                        secantus_pgplan::scalar::quote_identifier(name)
+                                    })
+                                    .collect();
+                                let mut node = tree.children.remove(0);
+                                match secantus_pgplan::costsize::grouping_choice(
+                                    (hashed.0, hashed.1),
+                                    &costs,
+                                    groups,
+                                    false,
+                                ) {
+                                    None => {
+                                        explain::scan_path_node(&mut node, index, &sel.table);
+                                        node.estimate = Some(scan);
+                                        tree.name = "HashAggregate".into();
+                                        tree.details.push(("Group Key".into(), keys.join(", ")));
+                                        tree.estimate = Some(hashed);
+                                    }
+                                    Some(0) => {
+                                        explain::scan_path_node(&mut node, index, &sel.table);
+                                        node.estimate = Some(scan);
+                                        let mut sort_node = explain::PlanNode::over("Sort", node);
+                                        sort_node
+                                            .details
+                                            .push(("Sort Key".into(), keys.join(", ")));
+                                        sort_node.estimate = Some(sort);
+                                        node = sort_node;
+                                        tree.estimate = Some(uniques[0]);
+                                    }
+                                    Some(i) => {
+                                        let ((s, t), path) = ordered[i - 1].clone();
+                                        explain::scan_path_node(&mut node, Some(path), &sel.table);
+                                        node.estimate = Some((s, t, rows, width));
+                                        tree.estimate = Some(uniques[i]);
+                                    }
+                                }
+                                tree.children.insert(0, node);
+                            }
+                        }
+                    }
+                }
                 // A plain Aggregate of `count` straight over one relation's
                 // sequential scan (RP-321): the scan's estimate, then
                 // `cost_agg` (AGG_PLAIN). Only `count(*)` / `count(col)`,
