@@ -12438,12 +12438,15 @@ impl PgHandler {
                             secantus_pgplan::stored_bpchar_cell(v.unwrap_or(Bson::Null), c),
                         );
                     }
-                    let id = if sel.sub.is_some() {
-                        d.get(LOCK_ROW_ID).cloned()
-                    } else {
-                        stored_row_id(d)
-                    };
-                    if let Some(id) = id {
+                    if sel.sub.is_some() {
+                        // Passed up from below: one id, or one per table of
+                        // a join body (`alias<SEP>LOCK_ROW_ID`, RP-1619).
+                        for (k, v) in d {
+                            if k.ends_with(LOCK_ROW_ID) {
+                                out.insert(k.clone(), v.clone());
+                            }
+                        }
+                    } else if let Some(id) = stored_row_id(d) {
                         out.insert(LOCK_ROW_ID, id);
                     }
                     Ok(out)

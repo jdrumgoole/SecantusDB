@@ -1959,6 +1959,21 @@ thread_local! {
     static PLAN_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The current top-level statement's locking clauses were checked.
     static LOCKING_CHECKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A locking clause reaches the FROM-subquery (or view body) being
+    /// planned: PostgreSQL pushes it down onto the body's relations
+    /// (`transformLockingClause`), so a join there is planned on the general
+    /// path, whose rows carry each base row's id for the lock (RP-1619).
+    static LOCK_PUSHED_DOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Plan `f` (a FROM-subquery's body) with a lock pushed down into it when
+/// `locked`, or when one already is.
+fn with_lock_pushed_down<T>(locked: bool, f: impl FnOnce() -> T) -> T {
+    let prev = LOCK_PUSHED_DOWN.with(|c| c.get());
+    LOCK_PUSHED_DOWN.with(|c| c.set(prev || locked));
+    let out = f();
+    LOCK_PUSHED_DOWN.with(|c| c.set(prev));
+    out
 }
 
 /// One `plan_select` frame; the outermost one's end forgets the check.
@@ -2024,12 +2039,40 @@ fn check_select_locking(s: &pg_query::protobuf::SelectStmt, name: &str) -> Resul
     Ok(())
 }
 
-/// The names (alias, else table) a FROM item makes visible, and with each
-/// whether an outer join makes it nullable.
+/// A relation a FROM list makes visible: its name (alias, else table),
+/// whether an outer join makes it nullable, and the SELECT behind it.
+type FromRel = (String, bool, Option<pg_query::protobuf::SelectStmt>);
+
+/// The relations `s`'s FROM list makes visible (see `from_rels`), its own
+/// WITH queries' names shadowing views.
+fn select_rels(s: &pg_query::protobuf::SelectStmt) -> Vec<FromRel> {
+    let ctes: Vec<&str> = s
+        .with_clause
+        .iter()
+        .flat_map(|w| &w.ctes)
+        .filter_map(|c| match c.node.as_ref() {
+            Some(N::CommonTableExpr(c)) => Some(c.ctename.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut rels = Vec::new();
+    for item in &s.from_clause {
+        from_rels(item, false, &ctes, &mut rels);
+    }
+    rels
+}
+
+/// The relations (alias, else table) a FROM item makes visible, each with
+/// whether an outer join makes it nullable and the SELECT behind it: a
+/// FROM-subquery's, or a view's body (one not expanded yet, inside a
+/// FROM-subquery: the rewriter expands every view before PostgreSQL's
+/// locking checks run). `ctes` are the WITH queries in scope, whose names
+/// are no view's.
 fn from_rels(
     node: &pg_query::protobuf::Node,
     nullable: bool,
-    out: &mut Vec<(String, bool, Option<pg_query::protobuf::SelectStmt>)>,
+    ctes: &[&str],
+    out: &mut Vec<FromRel>,
 ) {
     match node.node.as_ref() {
         Some(N::RangeVar(rv)) => {
@@ -2038,7 +2081,17 @@ fn from_rels(
                 .as_ref()
                 .map(|a| a.aliasname.clone())
                 .unwrap_or_else(|| rv.relname.clone());
-            out.push((name, nullable, None));
+            let body = (rv.catalogname.is_empty()
+                && (rv.schemaname.is_empty() || rv.schemaname == "public")
+                && !ctes.contains(&rv.relname.as_str()))
+            .then(|| view_definition(&rv.relname))
+            .flatten()
+            .and_then(|d| match parse_one(&d) {
+                Ok(N::SelectStmt(body)) => Some(*body),
+                // Planning the view raises what its definition holds.
+                _ => None,
+            });
+            out.push((name, nullable, body));
         }
         Some(N::RangeSubselect(rs)) => {
             let name = rs
@@ -2071,10 +2124,10 @@ fn from_rels(
                 _ => (false, false),
             };
             if let Some(l) = j.larg.as_deref() {
-                from_rels(l, nullable || ln, out);
+                from_rels(l, nullable || ln, ctes, out);
             }
             if let Some(r) = j.rarg.as_deref() {
-                from_rels(r, nullable || rn, out);
+                from_rels(r, nullable || rn, ctes, out);
             }
             if let Some(a) = j.alias.as_ref() {
                 out.push((a.aliasname.clone(), nullable, None));
@@ -2195,10 +2248,7 @@ fn locking_past_ctes(
 /// in the FROM list (42P01), and no clause on the nullable side of an outer
 /// join (0A000).
 fn check_locking(s: &pg_query::protobuf::SelectStmt) -> Result<()> {
-    let mut rels = Vec::new();
-    for item in &s.from_clause {
-        from_rels(item, false, &mut rels);
-    }
+    let rels = select_rels(s);
     for c in &s.locking_clause {
         let Some(N::LockingClause(lc)) = c.node.as_ref() else {
             continue;
@@ -2227,7 +2277,7 @@ fn check_locking(s: &pg_query::protobuf::SelectStmt) -> Result<()> {
                 continue;
             }
             if let Some(inner) = inner {
-                check_select_locking(inner, name)?;
+                check_pushed_locking(inner, name, 0)?;
             }
         }
     }
@@ -2245,14 +2295,54 @@ fn check_locking(s: &pg_query::protobuf::SelectStmt) -> Result<()> {
                 _ => None,
             })
             .collect();
-        if rels
-            .iter()
-            .any(|(n, nullable, _)| *nullable && (names.is_empty() || names.contains(&n.as_str())))
-        {
+        if locks_nullable_side(&rels, &names, 0) {
             return Err(Error::FeatureNotSupported(format!(
                 "{} cannot be applied to the nullable side of an outer join",
                 lock_strength_name(lc.strength)
             )));
+        }
+    }
+    Ok(())
+}
+
+/// Does a locking clause over `rels` (every one when `names` is empty) reach
+/// a relation on the nullable side of an outer join: one of them, or one in
+/// the FROM list of a FROM-subquery (or view) it reaches? PostgreSQL pushes
+/// the clause down into the subquery, onto every relation there
+/// (`transformLockingClause`, a view's body by `markQueryForLocking`), and
+/// its planner refuses one on a nullable side at that level too
+/// (`make_outerjoininfo`).
+fn locks_nullable_side(rels: &[FromRel], names: &[&str], depth: usize) -> bool {
+    rels.iter().any(|(n, nullable, inner)| {
+        (names.is_empty() || names.contains(&n.as_str()))
+            && (*nullable
+                || inner.as_ref().is_some_and(|inner| {
+                    depth < MAX_PUSHED_DEPTH
+                        && locks_nullable_side(&select_rels(inner), &[], depth + 1)
+                }))
+    })
+}
+
+/// How deep the locking checks follow subqueries and views: a view that
+/// reaches itself (only through OR REPLACE) is 42P17 when it is planned.
+const MAX_PUSHED_DEPTH: usize = 32;
+
+/// The shape checks of a FROM-subquery (or view body) a locking clause is
+/// pushed down into, and of every one below it: PostgreSQL's
+/// `transformLockingClause` recurses into each with all its relations, and
+/// checks each level's shape as it goes (`CheckSelectLocking`).
+fn check_pushed_locking(
+    inner: &pg_query::protobuf::SelectStmt,
+    name: &str,
+    depth: usize,
+) -> Result<()> {
+    check_select_locking(inner, name)?;
+    if depth >= MAX_PUSHED_DEPTH {
+        return Ok(());
+    }
+    for (_, _, below) in select_rels(inner) {
+        if let Some(below) = below {
+            check_pushed_locking(&below, name, depth + 1)?;
         }
     }
     Ok(())
@@ -2454,6 +2544,12 @@ fn output_lock_targets(
                     // `LOCK_ROW_ID`), whatever the projection outputs.
                     if carry && base == "_id" && (k == "_id" || k == LOCK_ROW_ID) {
                         return Some((LOCK_ROW_ID.to_string(), base.clone()));
+                    }
+                    // A join leaf's row id (`alias<SEP>LOCK_ROW_ID`) rides
+                    // out of a subquery whose body is the join the same way,
+                    // one per table (RP-1619).
+                    if carry && base == "_id" && k.ends_with(LOCK_ROW_ID) {
+                        return Some((k.clone(), base.clone()));
                     }
                     let i = sel.columns.iter().enumerate().position(|(i, (_, f))| {
                         f == k && sel.casts.get(i).is_none_or(|c| c.is_none())
@@ -32145,7 +32241,7 @@ fn plan_select(
     let planned = if is_join {
         // A locking JOIN takes the general path, whose rows carry what the
         // executor needs to find the base rows to lock (`lock_targets`).
-        let narrow = if !s.locking_clause.is_empty() {
+        let narrow = if !s.locking_clause.is_empty() || LOCK_PUSHED_DOWN.with(|c| c.get()) {
             Err(Error::Unsupported("a locking join".into()))
         } else if from_calls_volatile(s) {
             // The narrow path plans a subquery side -- running its calls --
@@ -32862,7 +32958,13 @@ fn plan_select_rest(
             (String::new(), src.def.clone(), Some(Box::new(src)))
         }
         Some(N::RangeSubselect(rs)) => {
-            let src = plan_from_subquery(rs, lookup, params)?;
+            let name = rs
+                .alias
+                .as_ref()
+                .map(|a| a.aliasname.as_str())
+                .unwrap_or("");
+            let locked = lock_for(&lock_clauses_of(s), &[name]).is_some();
+            let src = with_lock_pushed_down(locked, || plan_from_subquery(rs, lookup, params))?;
             (String::new(), src.def.clone(), Some(Box::new(src)))
         }
         Some(N::RangeVar(r)) if joins::planned_join(&r.relname).is_some() => {
