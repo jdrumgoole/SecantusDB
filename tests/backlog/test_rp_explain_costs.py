@@ -6481,7 +6481,9 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  Index Cond: (a < 20)",
         ],
     ),
-    # Measured as above, found while working RP-1486.
+    # Measured as above, found while working RP-1486 (RP-1540, fixed): the
+    # removed join's ON needs `x.b` at `w` too, outside `x`'s own join, so `x`
+    # stays; it was removed.
     "a left join a removed join's on ties to a third table is kept": (
         "RP-1540",
         _ANALYSED_CHAIN,
@@ -6506,6 +6508,37 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         "on n.oid = c.relnamespace",
         [
             "Seq Scan on pg_class c",
+        ],
+    ),
+    "a left join fixing a catalog's two-column key is removed": (
+        "RP-1541",
+        _ANALYSED_CHAIN,
+        "explain (costs off) select c.relname from pg_class c left join pg_attribute a "
+        "on a.attrelid = c.oid and a.attnum = 1",
+        [
+            "Seq Scan on pg_class c",
+        ],
+    ),
+    "an in over a catalog unique on its column is an inner join": (
+        "RP-1541",
+        _ANALYSED_CHAIN,
+        "explain (costs off) select c.relname from pg_class c "
+        "where c.relnamespace in (select oid from pg_namespace)",
+        [
+            "Hash Join",
+            "  Hash Cond: (c.relnamespace = pg_namespace.oid)",
+            "  ->  Seq Scan on pg_class c",
+            "  ->  Hash",
+            "        ->  Seq Scan on pg_namespace",
+        ],
+    ),
+    "verbose names a catalog's schema pg_catalog": (
+        "RP-2007",
+        _ANALYSED_CHAIN,
+        "explain (costs off, verbose) select relname from pg_class",
+        [
+            "Seq Scan on pg_catalog.pg_class",
+            "  Output: relname",
         ],
     ),
     "a distinct of a bare column is a hashaggregate": (
@@ -27588,6 +27621,8 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1540",
+        "RP-1541",
         "RP-1466",
         "RP-1445",
         "RP-1443",

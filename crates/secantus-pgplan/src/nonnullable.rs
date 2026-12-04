@@ -238,7 +238,7 @@ fn classify(
 }
 
 /// The column references under `n`, not inside a subquery of its own.
-fn column_refs(n: &Node) -> Vec<pg_query::protobuf::ColumnRef> {
+pub(crate) fn column_refs(n: &Node) -> Vec<pg_query::protobuf::ColumnRef> {
     let found = std::cell::RefCell::new(Vec::new());
     expr_any(n, &|x| {
         if let Some(N::ColumnRef(c)) = x.node.as_ref() {
@@ -252,7 +252,7 @@ fn column_refs(n: &Node) -> Vec<pg_query::protobuf::ColumnRef> {
 /// The qualified column references inside `n`'s subqueries that no level
 /// of them binds: `n`'s own level's, or one further out (`pull_varnos`
 /// counts a level's Vars inside its sublinks too).
-fn escaping_refs(n: &Node) -> Vec<pg_query::protobuf::ColumnRef> {
+pub(crate) fn escaping_refs(n: &Node) -> Vec<pg_query::protobuf::ColumnRef> {
     let bodies = std::cell::RefCell::new(Vec::new());
     expr_any(n, &|x| {
         if let Some(N::SubLink(sl)) = x.node.as_ref() {

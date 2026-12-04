@@ -435,6 +435,11 @@ pub(crate) struct SystemIndex {
     /// The table is shared across databases: its tablespace is `pg_global`.
     pub shared: bool,
     pub def: String,
+    /// `indisunique`. Every system index is immediate (`indimmediate`),
+    /// has no predicate and keys only plain columns.
+    pub unique: bool,
+    /// The columns it keys, in order.
+    pub columns: Vec<String>,
 }
 
 /// Every system index's definition, built from the dumped catalogs: all
@@ -461,11 +466,8 @@ pub(crate) fn system_indexes() -> &'static [SystemIndex] {
                     .split_whitespace()
                     .map(|n| column(c[1], n))
                     .collect::<Option<_>>()?;
-                let unique = if c.get(4) == Some(&"1") {
-                    "UNIQUE "
-                } else {
-                    ""
-                };
+                let is_unique = c.get(4) == Some(&"1");
+                let unique = if is_unique { "UNIQUE " } else { "" };
                 Some(SystemIndex {
                     oid: c[0].parse().ok()?,
                     schema: table[2].to_string(),
@@ -479,6 +481,8 @@ pub(crate) fn system_indexes() -> &'static [SystemIndex] {
                         table[1],
                         columns.join(", ")
                     ),
+                    unique: is_unique,
+                    columns,
                 })
             })
             .collect()

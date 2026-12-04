@@ -6809,7 +6809,7 @@ fn equivalence_classes(
 /// (`pull_up_sublinks_jointree_recurse`): either side of an inner join
 /// (`None`), the nullable side alone of an outer one, and nothing of a FULL
 /// join.
-fn on_sublink_reach(j: &pg_query::protobuf::JoinExpr) -> Option<Vec<String>> {
+pub(crate) fn on_sublink_reach(j: &pg_query::protobuf::JoinExpr) -> Option<Vec<String>> {
     use pg_query::protobuf::JoinType;
     let side = |n: Option<&pg_query::protobuf::Node>| {
         let mut names = Vec::new();
@@ -6828,7 +6828,7 @@ fn on_sublink_reach(j: &pg_query::protobuf::JoinExpr) -> Option<Vec<String>> {
 
 /// The aliases of the FROM items below `item`: tables and subqueries, through
 /// its joins.
-fn subtree_aliases(item: &pg_query::protobuf::Node, out: &mut Vec<String>) {
+pub(crate) fn subtree_aliases(item: &pg_query::protobuf::Node, out: &mut Vec<String>) {
     match item.node.as_ref() {
         Some(N::RangeVar(r)) => out.push(
             r.alias

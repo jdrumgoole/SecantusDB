@@ -69,6 +69,13 @@
 //! they make it; no join above it carries them (RP-1486,
 //! [`removed_reads`]). A join to one row is gone before any of that
 //! (`remove_useless_result_rtes`) and leaves none.
+//!
+//! What such a column is needed by is the removed join's `ojscope`, its
+//! `min_lefthand` and `min_righthand` (`make_outerjoininfo`), less the
+//! removed relation. A join of that column's relation is removable only
+//! when what is left lies inside its own minimum sides (`join_is_removable`
+//! asks `attr_needed` to be a subset of them): a removed ON that tied it to
+//! a third table keeps it (RP-1540, [`outer_join_infos`]).
 
 use super::*;
 use pg_query::protobuf::{ColumnRef, CommonTableExpr, JoinExpr, JoinType, Node, SelectStmt};
@@ -106,6 +113,11 @@ thread_local! {
     static REMOVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static REMOVED_READS: std::cell::RefCell<Vec<(String, String)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Each column a removed join's ON read, with the relations that ON
+    /// still needs it at (`attr_needed` once `remove_rel_from_query` has
+    /// taken the removed relation out).
+    static REMOVED_NEEDS: std::cell::RefCell<Vec<(String, String, Vec<String>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Whether the EXPLAIN being planned is one with a join removed: its range
@@ -121,9 +133,25 @@ pub(crate) fn removed_reads() -> Vec<(String, String)> {
 }
 
 /// `f`, planned as a query with a join removed whose ON read `reads` of its
-/// outer side, beside what those removed before it read.
-pub(crate) fn with_joins_removed<R>(reads: &[(String, String)], f: impl FnOnce() -> R) -> R {
+/// outer side, beside what those removed before it read. `scope` is the
+/// relations that ON needs them at: its `ojscope`, less the removed
+/// relation.
+pub(crate) fn with_joins_removed<R>(
+    reads: &[(String, String)],
+    scope: &[String],
+    f: impl FnOnce() -> R,
+) -> R {
     let was = REMOVED.with(|r| r.replace(true));
+    let needs_before = REMOVED_NEEDS.with(|n| {
+        let mut n = n.borrow_mut();
+        let before = n.clone();
+        n.extend(
+            reads
+                .iter()
+                .map(|(rel, col)| (rel.clone(), col.clone(), scope.to_vec())),
+        );
+        before
+    });
     let before = REMOVED_READS.with(|r| {
         let mut r = r.borrow_mut();
         let before = r.clone();
@@ -135,6 +163,7 @@ pub(crate) fn with_joins_removed<R>(reads: &[(String, String)], f: impl FnOnce()
         before
     });
     let out = f();
+    REMOVED_NEEDS.with(|n| *n.borrow_mut() = needs_before);
     REMOVED_READS.with(|r| *r.borrow_mut() = before);
     REMOVED.with(|r| r.set(was));
     out
@@ -156,6 +185,9 @@ pub(crate) struct Candidate {
     pub(crate) fixed: Vec<String>,
     /// What its ON reads of its outer side ([`removed_reads`]).
     pub(crate) reads: Vec<(String, String)>,
+    /// The relations its ON needs those at once it is removed: its
+    /// `ojscope` less its inner relation ([`with_joins_removed`]).
+    pub(crate) scope: Vec<String>,
     pub(crate) query: N,
     /// Why; only [`Proof::Index`] asks an index, and names a `table`.
     pub(crate) proof: Proof,
@@ -192,6 +224,12 @@ pub(crate) fn candidates(query: &N, lookup: &dyn Fn(&str) -> Option<TableDef>) -
     for item in &s.from_clause {
         collect_joins(item, &mut written);
     }
+    let infos = outer_join_infos(&reduced, &written, &cte_exprs, lookup);
+    let mut present = Vec::new();
+    for item in &reduced.from_clause {
+        joins::subtree_aliases(item, &mut present);
+    }
+    let needs = REMOVED_NEEDS.with(|n| n.borrow().clone());
     let mut out = Vec::new();
     for (i, j) in joins.iter().enumerate() {
         // A FULL USING join's merged column is `COALESCE` of its sides
@@ -201,6 +239,7 @@ pub(crate) fn candidates(query: &N, lookup: &dyn Fn(&str) -> Option<TableDef>) -
             .get(i)
             .is_some_and(|w| w.jointype == JoinType::JoinFull as i32);
         let Some(Removable {
+            inner,
             table,
             fixed,
             reads,
@@ -213,6 +252,39 @@ pub(crate) fn candidates(query: &N, lookup: &dyn Fn(&str) -> Option<TableDef>) -
         if proof == Proof::OneRow && JOINS_PHASE.with(std::cell::Cell::get) {
             continue;
         }
+        let info = infos.get(i).and_then(Option::as_ref);
+        // What a removed join's ON read of the inner relation is needed at
+        // the relations its `ojscope` left, less those removed since
+        // (`remove_rel_from_query`): all must lie inside this join's own
+        // minimum sides (`join_is_removable`).
+        if proof != Proof::OneRow {
+            let joinrelids = info.map(|o| [o.min_left.as_slice(), &o.min_right].concat());
+            let needed_outside =
+                needs
+                    .iter()
+                    .filter(|(rel, _, _)| *rel == inner)
+                    .any(|(_, _, scope)| {
+                        scope
+                            .iter()
+                            .filter(|r| present.contains(r))
+                            .any(|r| !joinrelids.as_ref().is_some_and(|ids| ids.contains(r)))
+                    });
+            if needed_outside {
+                continue;
+            }
+        }
+        // Its `ojscope` less its inner relation; when that cannot be told,
+        // every relation of the query, which only ever keeps a join.
+        let scope: Vec<String> = match info {
+            Some(o) => o
+                .min_left
+                .iter()
+                .chain(&o.min_right)
+                .filter(|r| **r != inner)
+                .cloned()
+                .collect(),
+            None => present.iter().filter(|r| **r != inner).cloned().collect(),
+        };
         let keep_right = j.jointype == JoinType::JoinRight as i32;
         let mut rewritten: SelectStmt = s.clone();
         if let Some(targets) = targets {
@@ -249,6 +321,7 @@ pub(crate) fn candidates(query: &N, lookup: &dyn Fn(&str) -> Option<TableDef>) -
             table,
             fixed,
             reads,
+            scope,
             query: N::SelectStmt(Box::new(rewritten)),
             proof,
         });
@@ -1092,8 +1165,251 @@ fn literal_type(c: &pg_query::protobuf::AConst) -> Option<String> {
     }
 }
 
+/// A LEFT or FULL join's `SpecialJoinInfo`, as much of it as join removal
+/// reads: the fewest relations of each side the join must have below it
+/// (`min_lefthand`, `min_righthand`). A RIGHT join is the LEFT join of its
+/// sides swapped.
+#[derive(Debug, Clone, PartialEq)]
+struct OuterJoin {
+    full: bool,
+    min_left: Vec<String>,
+    min_right: Vec<String>,
+    /// Whether its ON is strict for a relation of its outer side.
+    lhs_strict: bool,
+}
+
+/// `make_outerjoininfo` for each join of `s`'s FROM, by its place in
+/// [`collect_joins`]' order, built as `deconstruct_jointree` builds them:
+/// bottom up, each seeing the outer joins built before it
+/// (`join_info_list`). `None` for an inner join, and for an outer join
+/// whose ON reads a column this cannot place, or that a join this cannot
+/// tell overlaps. `written` is the FROM's joins as written, whose kind
+/// says what a sublink in an ON may read. The PlaceHolderVars of a
+/// pulled-up subquery's expressions, which can widen a minimum side, are
+/// not modelled.
+fn outer_join_infos(
+    s: &SelectStmt,
+    written: &[&JoinExpr],
+    ctes: &[&CommonTableExpr],
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+) -> Vec<Option<OuterJoin>> {
+    let mut walk = InfoWalk {
+        written,
+        ctes,
+        lookup,
+        built: Vec::new(),
+        out: Vec::new(),
+    };
+    for item in &s.from_clause {
+        walk.item(item);
+    }
+    walk.out
+}
+
+struct InfoWalk<'a> {
+    written: &'a [&'a JoinExpr],
+    ctes: &'a [&'a CommonTableExpr],
+    lookup: &'a dyn Fn(&str) -> Option<TableDef>,
+    /// The outer joins built so far, each with its sides' relations.
+    built: Vec<(Vec<String>, Vec<String>, Option<OuterJoin>)>,
+    out: Vec<Option<OuterJoin>>,
+}
+
+fn overlaps(a: &[String], b: &[String]) -> bool {
+    a.iter().any(|x| b.contains(x))
+}
+
+fn add_all(to: &mut Vec<String>, from: &[String]) {
+    for r in from {
+        if !to.contains(r) {
+            to.push(r.clone());
+        }
+    }
+}
+
+impl InfoWalk<'_> {
+    /// Builds the joins of `n`, returning its relations an inner join
+    /// joins below its top (`inner_join_rels`).
+    fn item(&mut self, n: &Node) -> Vec<String> {
+        let Some(N::JoinExpr(j)) = n.node.as_ref() else {
+            return Vec::new();
+        };
+        let index = self.out.len();
+        self.out.push(None);
+        let (Some(l), Some(r)) = (j.larg.as_deref(), j.rarg.as_deref()) else {
+            return Vec::new();
+        };
+        let mut inner_join_rels = self.item(l);
+        add_all(&mut inner_join_rels, &self.item(r));
+        let kind = JoinType::try_from(j.jointype).ok();
+        let (outer, inner) = match kind {
+            Some(JoinType::JoinLeft | JoinType::JoinFull) => (l, r),
+            Some(JoinType::JoinRight) => (r, l),
+            _ => {
+                let mut all = Vec::new();
+                joins::subtree_aliases(n, &mut all);
+                return all;
+            }
+        };
+        let mut left = Vec::new();
+        joins::subtree_aliases(outer, &mut left);
+        let mut right = Vec::new();
+        joins::subtree_aliases(inner, &mut right);
+        let info = if kind == Some(JoinType::JoinFull) {
+            Some(OuterJoin {
+                full: true,
+                min_left: left.clone(),
+                min_right: right.clone(),
+                lhs_strict: false,
+            })
+        } else {
+            self.make_outerjoininfo(j, index, outer, inner, &left, &right, &inner_join_rels)
+        };
+        self.built.push((left, right, info.clone()));
+        self.out[index] = info;
+        inner_join_rels
+    }
+
+    /// `make_outerjoininfo` for the LEFT join `j` of `outer` to `inner`,
+    /// whose relations are `left` and `right`.
+    #[allow(clippy::too_many_arguments)]
+    fn make_outerjoininfo(
+        &self,
+        j: &JoinExpr,
+        index: usize,
+        outer: &Node,
+        inner: &Node,
+        left: &[String],
+        right: &[String],
+        inner_join_rels: &[String],
+    ) -> Option<OuterJoin> {
+        let all = [left, right].concat();
+        let shown_of =
+            |side: &Node| from_columns::of_item(&mut side.clone(), self.ctes, self.lookup);
+        let (outer_shown, inner_shown) = (shown_of(outer), shown_of(inner));
+        // The relation a column of `shown` by that name is of.
+        let source = |shown: &[from_columns::Shown], name: &str| {
+            let (rel, _) = from_columns::named(shown, name)?.source.clone()?;
+            all.contains(&rel).then_some(rel)
+        };
+        let both: Option<Vec<from_columns::Shown>> = outer_shown
+            .clone()
+            .zip(inner_shown.clone())
+            .map(|(o, i)| [o, i].concat());
+        let owner = |name: &str| source(both.as_deref()?, name);
+        // `pull_varnos` of the ON, and of the equalities a USING makes.
+        let mut clause: Vec<String> = Vec::new();
+        let mut strict: Vec<String> = Vec::new();
+        for u in string_names(&j.using_clause) {
+            for shown in [&outer_shown, &inner_shown] {
+                let rel = source(shown.as_deref()?, &u)?;
+                add_all(&mut clause, std::slice::from_ref(&rel));
+                add_all(&mut strict, &[rel]);
+            }
+        }
+        if let Some(q) = j.quals.as_deref() {
+            let refs = nonnullable::column_refs(q)
+                .into_iter()
+                .chain(nonnullable::escaping_refs(q));
+            for c in refs {
+                let rel = match parts(&c)?.as_slice() {
+                    [.., Some(q), _] => q.to_string(),
+                    [Some(name)] => {
+                        owner(name).or_else(|| all.iter().find(|r| r == name).cloned())?
+                    }
+                    _ => return None,
+                };
+                if !all.contains(&rel) {
+                    return None;
+                }
+                add_all(&mut clause, &[rel]);
+            }
+            // `find_nonnullable_rels` of the ON.
+            let item = Node {
+                node: Some(N::JoinExpr(Box::new(j.clone()))),
+            };
+            let type_of =
+                |n: &Node| optype::type_in_from(std::slice::from_ref(&item), n, self.lookup);
+            let reach = self
+                .written
+                .get(index)
+                .and_then(|w| joins::on_sublink_reach(w));
+            let mut conjuncts = Vec::new();
+            and_conjuncts(q, &mut conjuncts);
+            for c in conjuncts {
+                let proven =
+                    nonnullable::strict_aliases(c, &owner, &type_of, self.lookup, reach.as_deref());
+                add_all(&mut strict, &proven);
+            }
+        }
+        let mut min_left: Vec<String> = left
+            .iter()
+            .filter(|r| clause.contains(r))
+            .cloned()
+            .collect();
+        let mut min_right: Vec<String> = right
+            .iter()
+            .filter(|r| clause.contains(r) || inner_join_rels.contains(r))
+            .cloned()
+            .collect();
+        for (syn_left, syn_right, other) in &self.built {
+            let touches = overlaps(left, syn_left)
+                || overlaps(left, syn_right)
+                || overlaps(right, syn_left)
+                || overlaps(right, syn_right);
+            let Some(other) = other else {
+                if touches {
+                    return None;
+                }
+                continue;
+            };
+            let syn = [syn_left.as_slice(), syn_right].concat();
+            // A FULL join is a barrier: a side it overlaps takes it whole.
+            if other.full {
+                if overlaps(left, syn_left) || overlaps(left, syn_right) {
+                    add_all(&mut min_left, &syn);
+                }
+                if overlaps(right, syn_left) || overlaps(right, syn_right) {
+                    add_all(&mut min_right, &syn);
+                }
+                continue;
+            }
+            // A lower outer join in the outer side whose nullable side the
+            // ON reads, not strictly, keeps its place below this one.
+            if overlaps(left, syn_right)
+                && overlaps(&clause, syn_right)
+                && !overlaps(&strict, &other.min_right)
+            {
+                add_all(&mut min_left, &syn);
+            }
+            // One in the inner side this join cannot commute with.
+            if overlaps(right, syn_right)
+                && (overlaps(&clause, syn_right)
+                    || !overlaps(&clause, &other.min_left)
+                    || !other.lhs_strict)
+            {
+                add_all(&mut min_right, &syn);
+            }
+        }
+        if min_left.is_empty() {
+            min_left = left.to_vec();
+        }
+        if min_right.is_empty() {
+            min_right = right.to_vec();
+        }
+        Some(OuterJoin {
+            full: false,
+            min_left,
+            min_right,
+            lhs_strict: overlaps(&strict, left),
+        })
+    }
+}
+
 /// What [`removable`] finds of a join.
 struct Removable {
+    /// The inner relation's name in the query.
+    inner: String,
     /// The inner table; empty when its inner side is not one.
     table: String,
     /// The table's columns the ON fixes ([`JoinRemoval::fixed`]).
@@ -1108,8 +1424,9 @@ struct Removable {
 
 impl Removable {
     /// A join to one row: its ON leaves nothing read.
-    fn one_row(targets: Option<Vec<Node>>) -> Self {
+    fn one_row(inner: &str, targets: Option<Vec<Node>>) -> Self {
         Removable {
+            inner: inner.to_string(),
             table: String::new(),
             fixed: Vec::new(),
             reads: Vec::new(),
@@ -1223,12 +1540,13 @@ fn removable(
             return None;
         };
         rest.target_list = targets.clone();
-        return (!read_by(&N::SelectStmt(rest))).then(|| Removable::one_row(Some(targets)));
+        return (!read_by(&N::SelectStmt(rest)))
+            .then(|| Removable::one_row(&refname, Some(targets)));
     }
     let (base, shown, restricted) = match pulled {
         // `remove_useless_result_rtes`: nothing reads a row that is always
         // there, so the join returns each outer row once.
-        Pulled::OneRow(_) => return Some(Removable::one_row(None)),
+        Pulled::OneRow(_) => return Some(Removable::one_row(&refname, None)),
         Pulled::Table {
             def,
             shown,
@@ -1350,6 +1668,7 @@ fn removable(
         }
     }
     Some(Removable {
+        inner: refname,
         table,
         fixed,
         reads,
@@ -2434,6 +2753,85 @@ mod rp1060_join_removal {
             let mut want = want;
             got.iter_mut().chain(want.iter_mut()).for_each(|r| r.sort());
             assert_eq!(got, want, "{sql}");
+        }
+    }
+    /// The inner relation of each join removable once the first candidate
+    /// of `sql` is removed, and that candidate's `ojscope` less its inner
+    /// relation.
+    fn after_first(sql: &str) -> (Vec<String>, Vec<Vec<(String, String)>>) {
+        let lookup = |name: &str| -> Option<TableDef> {
+            let cols: &[&str] = match name {
+                "e" => &["a", "b", "c"],
+                "k" => &["a", "d"],
+                _ => return None,
+            };
+            Some(TableDef::new(
+                name,
+                cols.iter()
+                    .map(|c| secantus_pgcatalog::Column::new(c, "int4", false))
+                    .collect(),
+            ))
+        };
+        let tree = pg_query::parse(sql).unwrap();
+        let stmt = tree.protobuf.stmts[0].stmt.as_ref().unwrap();
+        let first = candidates(stmt.node.as_ref().unwrap(), &lookup)
+            .into_iter()
+            .next()
+            .unwrap();
+        let mut scope = first.scope.clone();
+        scope.sort();
+        let then = with_joins_removed(&first.reads, &first.scope, || {
+            candidates(&first.query, &lookup)
+                .into_iter()
+                .map(|c| c.reads)
+                .collect()
+        });
+        (scope, then)
+    }
+
+    /// A column a removed join's ON read stays needed at that ON's other
+    /// relations (`attr_needed`, less the removed one): its relation's
+    /// join is removable only when they lie inside its own minimum sides
+    /// (`join_is_removable`, RP-1540). The minimum outer side is what the
+    /// ON reads of it, and a lower outer join whose nullable side it reads
+    /// not strictly besides (`make_outerjoininfo`).
+    #[test]
+    fn a_removed_joins_on_keeps_a_join_it_ties_to_a_third_table() {
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let x_d = vec![vec![("y".to_string(), "a".to_string())]];
+        for (sql, scope, then) in [
+            (
+                "select y.c from e y left join k x on x.a = y.a join e w on w.a = y.b \
+                 left join k z on z.a = w.b and z.d = x.d",
+                names(&["w", "x"]),
+                vec![],
+            ),
+            (
+                "select y.c from e y left join k x on x.a = y.a join e w on w.a = y.b \
+                 left join k z on z.a = x.d",
+                names(&["x"]),
+                x_d.clone(),
+            ),
+            (
+                "select y.c from e y left join k x on x.a = y.a \
+                 left join k z on z.a = y.b and z.d = x.d",
+                names(&["x", "y"]),
+                x_d.clone(),
+            ),
+            (
+                "select y.c from e y join e w on w.a = y.b left join k x on x.a = y.a \
+                 left join k z on z.a = coalesce(x.d, 0)",
+                names(&["w", "x", "y"]),
+                vec![],
+            ),
+            (
+                "select y.c from e y join e w on w.a = y.b left join k x on x.a = y.a \
+                 left join k z on z.a = x.d",
+                names(&["x"]),
+                x_d,
+            ),
+        ] {
+            assert_eq!(after_first(sql), (scope, then), "{sql}");
         }
     }
 }

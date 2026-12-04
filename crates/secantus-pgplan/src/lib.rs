@@ -14063,7 +14063,9 @@ fn plan_explain_statement(
         if let Some(pulled) = dml_pullup::pull_up_select_constant_subqueries(&query) {
             let mut alt = e.clone();
             alt.query = Some(Box::new(pg_query::protobuf::Node { node: Some(pulled) }));
-            return join_removal::with_joins_removed(&[], || plan_explain(&alt, lookup, params));
+            return join_removal::with_joins_removed(&[], &[], || {
+                plan_explain(&alt, lookup, params)
+            });
         }
     }
     // One with a FROM item left is planned as the join it is (RP-435).
@@ -14114,7 +14116,7 @@ fn plan_explain_statement(
             alt.query = Some(Box::new(pg_query::protobuf::Node {
                 node: Some(c.query.clone()),
             }));
-            return join_removal::with_joins_removed(&c.reads, || {
+            return join_removal::with_joins_removed(&c.reads, &c.scope, || {
                 join_removal::after(c.proof, || plan_explain(&alt, lookup, params))
             });
         }
@@ -14133,7 +14135,7 @@ fn plan_explain_statement(
             alt.query = Some(Box::new(pg_query::protobuf::Node {
                 node: Some(c.query),
             }));
-            let removed = join_removal::with_joins_removed(&c.reads, || {
+            let removed = join_removal::with_joins_removed(&c.reads, &c.scope, || {
                 join_removal::after(c.proof, || plan_explain(&alt, lookup, params))
             })?;
             options.join_removals.push(JoinRemoval {

@@ -597,8 +597,20 @@ impl PgHandler {
 
     /// Whether `table` has a unique index that is immediate, has no WHERE
     /// and keys only plain columns, every one in `fixed`
-    /// (`relation_has_unique_index_for`; RP-353).
+    /// (`relation_has_unique_index_for`; RP-353). A system catalog's own
+    /// unique indexes count as a table's do: `pg_namespace_oid_index`
+    /// proves `pg_namespace` unique on `oid` (RP-1541). `pg_catalog` is
+    /// searched first, so an unqualified catalog name is the catalog.
     pub(crate) fn unique_index_fixed(&self, table: &str, fixed: &[String]) -> bool {
+        if crate::catalog_meta::system_indexes().iter().any(|ix| {
+            ix.unique
+                && ix.schema == "pg_catalog"
+                && ix.table == table
+                && !ix.columns.is_empty()
+                && ix.columns.iter().all(|c| fixed.contains(c))
+        }) {
+            return true;
+        }
         let relations = self.planner_index_relations();
         let defs = self.index_defs();
         relations.iter().any(|ix| {
