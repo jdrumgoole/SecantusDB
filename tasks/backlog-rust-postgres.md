@@ -6722,19 +6722,6 @@ Measured on PostgreSQL 15.20. The gap tests are in
 
 ## Found while working RP-1244 (2026-11-30)
 
-- [ ] **A nested loop whose join bound reads a later index column, the
-      leading one held by a constant, is unpriced.** With an index on `c2
-      (x, y)`, `explain select e.b from e join c2 on e.a < c2.y where c2.x
-      = 5` prints zero costs; PostgreSQL 15.20 (a private cluster) prints
-      `Nested Loop (cost=4.59..631.19 rows=13333 width=3)` over `Seq Scan
-      on e` and a Materialize of a Bitmap Heap Scan on c2. Its scan
-      parameterized by the join takes both quals (`Index Cond: ((x = 5) AND
-      (y > e.a))`), bounded by both (`btcostestimate`'s `indexBoundQuals`),
-      and loses. `param_range_index_scan` refuses a qual on any index
-      column but the one the join bounds, so the estimate is unmodelled.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a nested loop bounding a later index column is priced]
-      Backlog-ID: RP-1444
-
 - [ ] **A nested loop over an index equality beside an `OR` that reads the
       index's column is unpriced.** `explain select e.b from e join k on
       e.a < k.a where k.a = 5 and (k.a = 7 or k.b = 'v5')` prints zero
@@ -6747,6 +6734,25 @@ Measured on PostgreSQL 15.20. The gap tests are in
       BitmapOr, as its second arm has no index qual.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a nested loop over an index equality beside an or of its column is priced]
       Backlog-ID: RP-1445
+
+## Found while working RP-1444 (2026-12-04)
+
+- [ ] **The join planner ignores `enable_hashjoin`, `enable_mergejoin`,
+      `enable_nestloop` and `enable_material`.** Over `e` and `k` (1,000
+      analysed rows each), `set enable_hashjoin = off; explain select e.b
+      from e join k on e.b = k.b` still prints a `Hash Join (cost=27.50..
+      1170.00 ...)`; PostgreSQL 15.20 (a private cluster) prints `Merge Join
+      (cost=129.66..1634.66 rows=100000 width=3)` over two Sorts. With
+      `enable_material = off`, `explain select e.b from e join c2 on e.a <
+      c2.y where c2.x = 5` keeps its Materialize over a Bitmap Heap Scan;
+      PostgreSQL makes no Materialize path at all (`match_unsorted_outer`
+      tests `enable_material`) and takes the parameterized `Index Only
+      Scan using c2_xy`, `Index Cond: ((x = 5) AND (y > e.a))`, `Nested
+      Loop (cost=0.28..758.50 rows=13333 width=3)`. `enable_hashjoin`,
+      `enable_mergejoin` and `enable_nestloop` add `disable_cost` to their
+      paths (`initial_cost_*`); no join costing here reads any of the four.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[enable_hashjoin off makes a merge join], tests/backlog/test_rp_explain_costs.py::test_plan[enable_material off makes no materialize]
+      Backlog-ID: RP-1999
 
 ## Found while working RP-1451 (2026-12-03)
 

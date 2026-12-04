@@ -2308,9 +2308,9 @@ impl PgHandler {
             if index_only {
                 ki.index.visible = ki.allvisfrac;
             }
-            let own_sel = leaf.index_sel.get(&field).copied().unwrap_or(1.0);
+            let own_sel = |f: &str| leaf.index_sel.get(f).copied().unwrap_or(1.0);
             let Some((startup, total)) = costsize::param_range_index_scan(
-                &ki.rel, &ki.index, &field, &rest, &bounds, own_sel, arg_ops, outer_rows,
+                &ki.rel, &ki.index, &field, &rest, &bounds, &own_sel, arg_ops, outer_rows,
             ) else {
                 return ParamFound::Unmodelled;
             };
