@@ -15,9 +15,13 @@
 //!
 //! A wrong proof loses rows, so what cannot be told proves nothing. A
 //! function is strict as PostgreSQL 15's `proisstrict` says
-//! (`pg15_function_defs.tsv`) or as its CREATE FUNCTION does. Each rule was
+//! (`pg15_function_defs.tsv`) or as its CREATE FUNCTION does. A call of a
+//! `LANGUAGE sql` function `inline_function` inlines is its body, the
+//! arguments in place of its parameters, as `eval_const_expressions` has
+//! made it before `reduce_outer_joins` runs (RP-1430). Each rule was
 //! measured on PostgreSQL 15.20.
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::OnceLock;
 
@@ -34,7 +38,11 @@ pub(crate) fn strict_aliases(
     owner: &dyn Fn(&str) -> Option<String>,
     type_of: &dyn Fn(&Node) -> Option<String>,
 ) -> Vec<String> {
-    let w = Walker { owner, type_of };
+    let w = Walker {
+        owner,
+        type_of,
+        inlining: RefCell::default(),
+    };
     w.walk(clause, true, false).into_iter().collect()
 }
 
@@ -46,6 +54,7 @@ pub(crate) fn strict_operand(operand: &Node) -> bool {
     let w = Walker {
         owner: &|name| Some(name.to_string()),
         type_of: &|_| None,
+        inlining: RefCell::default(),
     };
     let proven = w.walk(operand, false, false);
     let mut reads = Vec::new();
@@ -71,6 +80,9 @@ fn collect_keys(n: &Node, out: &mut Vec<String>) {
 struct Walker<'a> {
     owner: &'a dyn Fn(&str) -> Option<String>,
     type_of: &'a dyn Fn(&Node) -> Option<String>,
+    /// The catalog keys of the functions whose bodies are being walked: a
+    /// function is not inlined inside its own body (`active_fns_list`).
+    inlining: RefCell<Vec<String>>,
 }
 
 /// An AND's (`all`) or OR's arms: either arm of an AND rejects the row at
@@ -112,7 +124,7 @@ impl Walker<'_> {
                 .map(|a| self.walk(a, top && !negated, false))
                 .unwrap_or_default(),
             Some(N::NamedArgExpr(a)) => self.operand(a.arg.as_deref()),
-            Some(N::FuncCall(f)) => self.call(f),
+            Some(N::FuncCall(f)) => self.call(f, top, negated),
             Some(N::BoolExpr(b)) => self.boolean(b, top, negated),
             Some(N::NullTest(t)) => {
                 let not_null = t.nulltesttype == NullTestType::IsNotNull as i32;
@@ -170,7 +182,9 @@ impl Walker<'_> {
     /// A strict function's arguments. Those a VARIADIC function packs are
     /// elements of an array (`ArrayExpr`), which is not NULL when they are;
     /// an array passed as `VARIADIC array` is an argument as any other.
-    fn call(&self, f: &pg_query::protobuf::FuncCall) -> Rels {
+    /// A call `inline_function` inlines is its body, walked where the call
+    /// stands.
+    fn call(&self, f: &pg_query::protobuf::FuncCall, top: bool, negated: bool) -> Rels {
         let plain = f.over.is_none()
             && f.agg_filter.is_none()
             && f.agg_order.is_empty()
@@ -179,6 +193,12 @@ impl Walker<'_> {
         let Some(name) = func_name(f).filter(|_| plain) else {
             return Rels::new();
         };
+        if let Some((key, body)) = self.inlined(&name, f) {
+            self.inlining.borrow_mut().push(key);
+            let proven = self.walk(&body, top, negated);
+            self.inlining.borrow_mut().pop();
+            return proven;
+        }
         let (strict, packed_from) = correlated::user_strictness(&name).unwrap_or_else(|| {
             (
                 builtin_strict(&name, f.args.len()),
@@ -197,6 +217,90 @@ impl Walker<'_> {
             .take(own)
             .flat_map(|a| self.walk(a, false, false))
             .collect()
+    }
+
+    /// The function `name` a call reaches and the expression
+    /// `inline_function` replaces the call by: its SQL body with each
+    /// parameter the call's argument -- the trailing ones a VARIADIC
+    /// function packs an array of them, a left-out one its DEFAULT. `None`
+    /// when it is not inlined: not a `LANGUAGE sql` function whose body is
+    /// one expression ([`UserFn::inline_body`]), one being inlined already,
+    /// an IMMUTABLE or STABLE one whose body calls a VOLATILE function (one
+    /// calling only STABLE ones from an IMMUTABLE body is not told apart),
+    /// or one whose parameter used more than once is handed an argument
+    /// dearer than ten operators, holding a subquery or a VOLATILE call. A
+    /// call with named arguments is not served for a user function at all.
+    fn inlined(&self, name: &str, f: &pg_query::protobuf::FuncCall) -> Option<(String, Node)> {
+        if f.args
+            .iter()
+            .any(|a| matches!(a.node.as_ref(), Some(N::NamedArgExpr(_))))
+        {
+            return None;
+        }
+        let u = correlated::user_function_for(name, &f.args)?;
+        let sql = u.inline_body.as_deref()?;
+        if self.inlining.borrow().contains(&u.key) {
+            return None;
+        }
+        let parsed = pg_query::parse(sql).ok()?;
+        // A name the body's binding left is no parameter, and there is no
+        // FROM for it to be a column of.
+        if parsed
+            .protobuf
+            .nodes()
+            .iter()
+            .any(|(n, ..)| matches!(n, pg_query::NodeRef::ColumnRef(_)))
+        {
+            return None;
+        }
+        let body = select_target(&parsed.protobuf)?;
+        if !u.volatile && correlated::has_volatile_call(&body) {
+            return None;
+        }
+        let nparams = u.arg_types.len();
+        let mut args: Vec<Node> = if u.variadic && !f.func_variadic {
+            let fixed = nparams.checked_sub(1)?;
+            let packed = f.args.get(fixed..)?.to_vec();
+            let mut args = f.args[..fixed].to_vec();
+            args.push(Node {
+                node: Some(N::AArrayExpr(pg_query::protobuf::AArrayExpr {
+                    elements: packed,
+                    location: -1,
+                })),
+            });
+            args
+        } else {
+            f.args.clone()
+        };
+        for i in args.len()..nparams {
+            let default = u.defaults.get(i)?.as_deref()?;
+            let parsed = pg_query::parse(&format!("select {default}")).ok()?;
+            args.push(select_target(&parsed.protobuf)?);
+        }
+        if args.len() != nparams {
+            return None;
+        }
+        let mut uses = vec![0usize; nparams];
+        let mut copy = body.clone();
+        let _ = walk_expr(&mut copy, &mut |n| {
+            if let Some(N::ParamRef(p)) = n.node.as_ref() {
+                if let Some(u) = usize::try_from(p.number - 1)
+                    .ok()
+                    .and_then(|i| uses.get_mut(i))
+                {
+                    *u += 1;
+                }
+            }
+            Ok(())
+        });
+        if uses
+            .iter()
+            .zip(&args)
+            .any(|(&n, arg)| n > 1 && dear_argument(arg))
+        {
+            return None;
+        }
+        Some((u.key.clone(), substitute(body, &args)))
     }
 
     fn boolean(&self, b: &pg_query::protobuf::BoolExpr, top: bool, negated: bool) -> Rels {
@@ -430,6 +534,86 @@ impl Walker<'_> {
     }
 }
 
+/// The one target of a parsed `SELECT <expression>`.
+fn select_target(parsed: &pg_query::protobuf::ParseResult) -> Option<Node> {
+    let Some(N::SelectStmt(sel)) = parsed.stmts.first()?.stmt.as_ref()?.node.as_ref() else {
+        return None;
+    };
+    match sel.target_list.as_slice() {
+        [t] => match t.node.as_ref()? {
+            N::ResTarget(r) => r.val.as_deref().cloned(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Is `arg` too dear to evaluate once a use of its parameter
+/// (`inline_function`: a subquery, a VOLATILE call, or a cost above ten
+/// `cpu_operator_cost`s)? An operator or a built-in function costs one, a
+/// user function its `COST`.
+fn dear_argument(arg: &Node) -> bool {
+    if correlated::has_volatile_call(arg) {
+        return true;
+    }
+    let mut cost = 0.0;
+    let mut copy = arg.clone();
+    let _ = walk_expr(&mut copy, &mut |n| {
+        match n.node.as_ref() {
+            Some(N::SubLink(_)) => cost = f64::INFINITY,
+            Some(N::AExpr(_)) => cost += 1.0,
+            Some(N::FuncCall(f)) => {
+                cost += func_name(f)
+                    .and_then(|name| correlated::user_function_for(&name, &f.args))
+                    .map_or(1.0, |u| u.cost);
+            }
+            _ => {}
+        }
+        Ok(())
+    });
+    cost > 10.0
+}
+
+/// `body` with each `$n` the argument `args[n - 1]`. A parameter is first
+/// marked by a name no column can have, so a `$n` of the statement's own
+/// inside an argument is left alone.
+fn substitute(mut body: Node, args: &[Node]) -> Node {
+    const MARK: &str = "\0param";
+    let _ = walk_expr(&mut body, &mut |n| {
+        if let Some(N::ParamRef(p)) = n.node.as_ref() {
+            let field = Node {
+                node: Some(N::String(pg_query::protobuf::String {
+                    sval: format!("{MARK}{}", p.number),
+                })),
+            };
+            *n = Node {
+                node: Some(N::ColumnRef(pg_query::protobuf::ColumnRef {
+                    fields: vec![field],
+                    location: -1,
+                })),
+            };
+        }
+        Ok(())
+    });
+    let _ = walk_expr(&mut body, &mut |n| {
+        let Some(N::ColumnRef(c)) = n.node.as_ref() else {
+            return Ok(());
+        };
+        let number = match c.fields.as_slice() {
+            [f] => match f.node.as_ref() {
+                Some(N::String(s)) => s.sval.strip_prefix(MARK).and_then(|d| d.parse().ok()),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(arg) = number.and_then(|k: usize| args.get(k.checked_sub(1)?)) {
+            *n = arg.clone();
+        }
+        Ok(())
+    });
+    body
+}
+
 fn list_items(n: &Node) -> Option<&[Node]> {
     match n.node.as_ref() {
         Some(N::List(l)) => Some(&l.items),
@@ -629,6 +813,66 @@ mod tests {
         // A column of an unknown type may be an array.
         assert!(proven("s.c || 'x' = 'y'").is_empty());
         assert!(proven("s.b || e.c = 'y'").is_empty());
+    }
+
+    /// A `LANGUAGE sql` function's call is its body where PostgreSQL 15.20
+    /// inlines it, and proves what its strictness does where it does not
+    /// (RP-1430).
+    #[test]
+    fn an_inlined_sql_functions_body_is_walked() {
+        let sql = |name: &str, args: usize, body: &str, volatile: bool| UserFn {
+            name: name.into(),
+            volatile,
+            schema: "public".into(),
+            arg_types: vec!["int4".into(); args],
+            return_type: "int4".into(),
+            returns_set: false,
+            columns: Vec::new(),
+            variadic: false,
+            key: name.into(),
+            strict: false,
+            defaults: vec![None; args],
+            cost: 100.0,
+            inline_body: Some(body.into()),
+        };
+        correlated::set_user_functions(vec![
+            sql("usql", 1, "select $1 * 2", false),
+            sql("ubool", 1, "select $1 > 5", true),
+            sql("uisnn", 1, "select $1 is not null", true),
+            sql("ucoal", 1, "select coalesce($1, 0)", true),
+            sql("uvolbody", 1, "select $1 + (random() * 0)::int", false),
+            sql("utwice", 1, "select $1 + $1", true),
+            sql("utwo", 2, "select $2 * 2", true),
+            sql("uouter", 1, "select usql($1) + 1", true),
+            sql(
+                "urec",
+                1,
+                "select case when $1 > 0 then urec($1 - 1) else 0 end",
+                true,
+            ),
+            UserFn {
+                inline_body: None,
+                ..sql("uplpgsql", 1, "", true)
+            },
+        ]);
+        assert_eq!(proven("usql(s.a) > 5"), ["s"]);
+        assert_eq!(proven("ubool(s.a)"), ["s"]);
+        assert_eq!(proven("not ubool(s.a)"), ["s"]);
+        assert!(proven("ubool(s.a) is not true").is_empty());
+        assert_eq!(proven("uisnn(s.a)"), ["s"]);
+        assert!(proven("ucoal(s.a) > 5").is_empty());
+        assert!(proven("uvolbody(s.a) > 5").is_empty());
+        assert_eq!(proven("utwice(s.a) > 5"), ["s"]);
+        assert_eq!(proven("utwice(length(s.b)) > 1"), ["s"]);
+        assert!(proven("utwice(uplpgsql(s.a)) > 1").is_empty());
+        assert_eq!(proven("utwo(e.a, s.a) > 5"), ["s"]);
+        assert_eq!(proven("utwo(s.a, e.a) > 5"), ["e"]);
+        assert_eq!(proven("uouter(s.a) > 5"), ["s"]);
+        assert!(proven("urec(s.a) >= 0").is_empty());
+        assert!(proven("usql(s.a) is null").is_empty());
+        // A `$n` of the statement's own inside an argument stays itself.
+        assert_eq!(proven("usql($1 + s.a) > 5"), ["s"]);
+        correlated::set_user_functions(Vec::new());
     }
 
     #[test]

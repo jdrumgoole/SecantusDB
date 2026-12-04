@@ -2463,7 +2463,7 @@ fn user_fn_of(d: &Document) -> secantus_pgplan::UserFn {
     } else {
         name.to_string()
     };
-    secantus_pgplan::UserFn {
+    let mut u = secantus_pgplan::UserFn {
         name,
         volatile: !matches!(
             d.get_str("volatility")
@@ -2487,7 +2487,48 @@ fn user_fn_of(d: &Document) -> secantus_pgplan::UserFn {
             .unwrap_or_default(),
         // What `pg_proc.procost` shows for it (`catalog_fill`).
         cost: d.get_f64("cost").unwrap_or(100.0),
+        inline_body: None,
+    };
+    u.inline_body = inline_body_of(d, &u);
+    u
+}
+
+/// The body `inline_function` replaces a call of this `LANGUAGE sql`
+/// function by -- one `SELECT` of one expression, as
+/// [`PgHandler::sql_function_inlined`] decides it statically -- with its
+/// parameter names bound to `$n`. `None` for any other function. A body
+/// without FROM has no column for a name to mean, so the lookups that tell
+/// a column from a parameter answer that nothing is one.
+fn inline_body_of(d: &Document, u: &secantus_pgplan::UserFn) -> Option<String> {
+    if d.get_str("language").ok()? != "sql" || d.get_str("call_sql").is_ok() || u.returns_set {
+        return None;
     }
+    let body = d.get_str("body").ok()?;
+    let statements = pg_query::split_with_parser(body).ok()?;
+    if !PgHandler::sql_function_inlined(d, u, &statements) {
+        return None;
+    }
+    let names: Vec<String> = d
+        .get_array("params")
+        .map(|a| {
+            a.iter()
+                .map(|v| v.as_str().unwrap_or_default().to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
+    let fname = d.get_str("name").unwrap_or_default();
+    let look = sql_fn_params::Lookups {
+        table_has_column: &|_, _| None,
+        function_columns: &|_| sql_fn_params::FnColumns::Unknown,
+        type_has_field: &|_, _| false,
+    };
+    Some(sql_fn_params::bind_parameter_names(
+        statements[0],
+        fname,
+        &names,
+        &u.arg_types,
+        &look,
+    ))
 }
 
 /// The server as the PL/pgSQL interpreter's host.

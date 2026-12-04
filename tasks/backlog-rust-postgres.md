@@ -5900,15 +5900,6 @@ a bare expression. The gap tests are in
 
 ## Found while working RP-1243 (2026-11-30)
 
-- [ ] **A WHERE on an inlinable SQL function does not reduce an outer
-      join.** With `create function usql(int) ... language sql immutable
-      as 'select $1 * 2'`, `... e left join s on e.a = s.a where usql(s.a)
-      > 5` is in PostgreSQL 15.20 a Hash Join: `inline_function` makes
-      the call `s.a * 2`, which is strict, before `reduce_outer_joins`
-      runs. Here it is a Hash Left Join (the rows are the same), as
-      `nonnullable.rs` reads the call and the function is not STRICT.
-      Verify: tests/backlog/test_rp_nonnullable.py::test_an_inlined_function_reduces_the_join
-      Backlog-ID: RP-1430
 
 - [ ] **A WHERE's `IN (SELECT ...)` or EXISTS over the nullable side does
       not reduce an outer join.** `... e left join s on e.a = s.a where
@@ -7811,3 +7802,32 @@ test is in `tests/backlog/test_rp_found_rp1416.py`.
       EXPLAIN never gets as far.
       Verify: tests/backlog/test_rp_nonnullable.py::test_explain_refuses_a_row_cast_of_the_wrong_width
       Backlog-ID: RP-1972
+
+## Found while working RP-1430 (2026-12-03)
+
+Measured on PostgreSQL 15.20 (port 5415) with the objects of
+`tests/backlog/test_rp_nonnullable.py`'s `_SETUP`.
+
+- [ ] **A user function called with named arguments is 0A000.** With
+      `create function unamed(x int) returns int language sql as 'select x
+      * 2'`, `select unamed(x => 3)` is 6 in PostgreSQL 15.20 and
+      `NamedArgExpr is not supported yet` here, in a select list or a
+      WHERE alike. A built-in's named arguments are served
+      (`make_interval(days => ...)`); a user function's are not bound to
+      its parameter names. The non-NULL walk (`nonnullable.rs`) does not
+      inline such a call either, and should once it is served: PostgreSQL
+      makes `unamed(x => s.a) > 5` an inner join.
+      Verify: tests/backlog/test_rp_nonnullable.py::test_a_user_function_called_with_named_arguments
+      Backlog-ID: RP-1974
+
+- [ ] **A SQL function recursing more than 200 deep is 54001.** `create
+      function urec(int) returns int language sql as 'select case when $1
+      > 0 then urec($1 - 1) else 0 end'`: `select urec(2000)` is 0 in
+      PostgreSQL 15.20, whose `max_stack_depth` of 2MB refuses
+      `urec(10000)` but not `urec(2000)`; here `with_call_depth` refuses
+      past 200 nested user-function calls on every build, with the CONTEXT
+      `SQL function "urec" during inlining` where PostgreSQL's frames are `SQL function "urec"
+      statement 1`. PostgreSQL's limit is the bytes of stack its frames
+      take (`check_stack_depth`), which no fixed count models.
+      Verify: tests/backlog/test_rp_nonnullable.py::test_a_sql_function_recursing_two_thousand_deep
+      Backlog-ID: RP-1975

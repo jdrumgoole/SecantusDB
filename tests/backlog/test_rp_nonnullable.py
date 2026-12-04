@@ -1,7 +1,8 @@
 """Which WHERE conjuncts make an outer join an inner one
 (`find_nonnullable_rels`; RP-1243, RP-1414, RP-1433), and the gaps found
 while porting it (RP-1428..RP-1431, and RP-1427 and RP-1434, fixed here;
-RP-1429 and RP-1973 fixed later, RP-1970..RP-1972 found then).
+RP-1429, RP-1430 and RP-1973 fixed later; RP-1970..RP-1972 found with
+RP-1429, and RP-1974 and RP-1975 with RP-1430).
 
 Every join kind, count and error was measured on a private, freshly
 initdb'd PostgreSQL 15.20 cluster with `_SETUP`'s objects. A conjunct wrongly
@@ -48,6 +49,20 @@ _SETUP = [
     "create function uvar2(int, variadic text[]) returns int language plpgsql immutable"
     " strict as $$ begin return cardinality($2); end $$",
     "create function usql(int) returns int language sql immutable as 'select $1 * 2'",
+    "create function ubool(int) returns bool language sql as 'select $1 > 5'",
+    "create function ucoal(int) returns int language sql as 'select coalesce($1, 0)'",
+    "create function uvolbody(int) returns int language sql immutable as"
+    " 'select $1 + (random() * 0)::int'",
+    "create function unamed(x int) returns int language sql as 'select x * 2'",
+    "create function utwice(int) returns int language sql as 'select $1 + $1'",
+    "create function udef(int, int default 3) returns int language sql as 'select $1 + $2'",
+    "create function uouter(int) returns int language sql as 'select usql($1) + 1'",
+    "create function uvsql(variadic int[]) returns int language sql as 'select $1[1]'",
+    "create function uisnn(int) returns bool language sql as 'select $1 is not null'",
+    "create function usecdef(int) returns int language sql security definer as 'select $1 * 2'",
+    "create function utwo(int, int) returns int language sql as 'select $2 * 2'",
+    "create function urec(int) returns int language sql as"
+    " 'select case when $1 > 0 then urec($1 - 1) else 0 end'",
     "create function length(int) returns int language plpgsql immutable as"
     " $$ begin return 7; end $$",
     "analyze e",
@@ -300,10 +315,59 @@ def test_explain_of_a_user_casts_field(conn: psycopg.Connection) -> None:
     assert "Filter: (((s.b)::box2).w > 0)" in [r[0].strip() for r in answer[1]]
 
 
-@pytest.mark.backlog("RP-1430")
-def test_an_inlined_function_reduces_the_join(conn: psycopg.Connection) -> None:
-    """PostgreSQL 15.20 inlines the SQL function first."""
-    assert _join_and_count(conn, "usql(s.a) > 5") == ("inner", 299)
+# A `LANGUAGE sql` function's call in the WHERE, the join it leaves and the
+# rows it gives on PostgreSQL 15.20: `inline_function` makes a call its body
+# before `reduce_outer_joins` runs, and one it does not inline is judged by
+# its strictness.
+INLINED = {
+    "usql(s.a) > 5": ("inner", 299),
+    # A boolean body stands where the call does: at the top level, or NOT'd.
+    "ubool(s.a)": ("inner", 298),
+    "not ubool(s.a)": ("inner", 2),
+    "ubool(s.a) is not true": ("left", 702),
+    "uisnn(s.a)": ("inner", 300),
+    "usql(s.a) is null": ("left", 700),
+    # A body that is not strict proves nothing.
+    "ucoal(s.a) > 5": ("left", 298),
+    # A parameter named in the body, a DEFAULT, and a body calling another.
+    "unamed(s.a) > 5": ("inner", 299),
+    "udef(s.a) > 5": ("inner", 299),
+    "uouter(s.a) > 5": ("inner", 299),
+    # Only the parameter the body reads is proven.
+    "utwo(e.a, s.a) > 5": ("inner", 299),
+    "utwo(s.a, e.a) > 5": ("left", 998),
+    # A parameter used twice is inlined over a cheap argument only: a
+    # plpgsql function's COST of 100 is too dear.
+    "utwice(s.a) > 5": ("inner", 299),
+    "utwice(length(s.b)) > 1": ("inner", 240),
+    "utwice(ustrict(s.b)) > 5": ("left", 0),
+    # Not inlined: an IMMUTABLE function with a VOLATILE body, SECURITY
+    # DEFINER, and a VARIADIC one whose array subscript proves nothing.
+    "uvolbody(s.a) > 5": ("left", 298),
+    "usecdef(s.a) > 5": ("left", 299),
+    "uvsql(s.a) > 5": ("left", 298),
+}
+
+
+@pytest.mark.backlog_fixed("RP-1430")
+@pytest.mark.parametrize("cond", list(INLINED))
+def test_an_inlined_function_reduces_the_join(cond: str, conn: psycopg.Connection) -> None:
+    """PostgreSQL 15.20 inlined the SQL function first; the walk once read
+    only the call, and a SQL function is not STRICT by default."""
+    assert _join_and_count(conn, cond) == INLINED[cond]
+
+
+@pytest.mark.backlog("RP-1974")
+def test_a_user_function_called_with_named_arguments(conn: psycopg.Connection) -> None:
+    """PostgreSQL 15.20 binds `x => s.a` to the parameter named `x`."""
+    assert _join_and_count(conn, "unamed(x => s.a) > 5") == ("inner", 299)
+    assert pg_answer(conn, "select unamed(x => 3)") == ("ok", [(6,)])
+
+
+@pytest.mark.backlog("RP-1975")
+def test_a_sql_function_recursing_two_thousand_deep(conn: psycopg.Connection) -> None:
+    """PostgreSQL 15.20, at its default `max_stack_depth` of 2MB, runs it."""
+    assert pg_answer(conn, "select urec(2000)") == ("ok", [(0,)])
 
 
 @pytest.mark.backlog("RP-1431")
