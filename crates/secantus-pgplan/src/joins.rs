@@ -741,7 +741,7 @@ pub(crate) fn plan_join_source(
     WHOLE_ROW_REFS.with(|p| *p.borrow_mut() = outer_whole);
     let (tree, scope) = built?;
     if moved.is_empty() {
-        return finish_join_source(s, tree, scope, params, &placed, nullable_strict);
+        return finish_join_source(s, tree, scope, lookup, params, &placed, nullable_strict);
     }
     // The moved conjuncts ran in their leaves; the WHERE keeps the rest,
     // and `placed` the rest's marks, in the same order. `moved` is in WHERE
@@ -775,7 +775,7 @@ pub(crate) fn plan_join_source(
         .filter(|(i, _)| moved.binary_search(i).is_err())
         .map(|(_, p)| *p)
         .collect();
-    finish_join_source(&rest, tree, scope, params, &placed, nullable_strict)
+    finish_join_source(&rest, tree, scope, lookup, params, &placed, nullable_strict)
 }
 
 /// The names of `s`'s FROM that `checkNameSpaceConflicts` lets two items
@@ -1286,6 +1286,7 @@ fn finish_join_source(
     s: &pg_query::protobuf::SelectStmt,
     tree: JoinNode,
     scope: Scope,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
     params: &[Bson],
     placed: &[bool],
     nullable_strict: Vec<String>,
@@ -1385,6 +1386,8 @@ fn finish_join_source(
         }
         None => Vec::new(),
     };
+    let mut tree_leaves = Vec::new();
+    leaf_nodes(&tree, &mut tree_leaves);
     let where_filters: Vec<JoinFilter> = match out.where_clause.as_deref() {
         Some(w) => {
             let mut conjuncts = Vec::new();
@@ -1408,6 +1411,7 @@ fn finish_join_source(
                         inequality_keys: inequality_keys(c, &scope, params),
                         operands: op_operands(c, &scope, params),
                         restrict: None,
+                        or_arms: or_restrictions(c, &tree_leaves, lookup, params),
                     })
                 })
                 .collect()
@@ -3443,7 +3447,8 @@ fn build_join(
                         bounds: key_bounds(c, &side_scope, params),
                         inequality_keys: inequality_keys(c, &side_scope, params),
                         operands: op_operands(c, &side_scope, params),
-                        restrict: restriction_filter(c, [&left, &right], lookup, params),
+                        restrict: restriction_filter(c, &[&left, &right], lookup, params),
+                        or_arms: or_restrictions(c, &[&left, &right], lookup, params),
                     });
                 }
             }
@@ -3675,6 +3680,12 @@ pub struct JoinFilter {
     /// statistics (an ON conjunct over a LEFT join's preserved side stays
     /// the join's filter, RP-354). `None` for anything else.
     pub restrict: Option<Restriction>,
+    /// An OR over two or more tables each of whose arms reads one stored
+    /// table's columns alone: each arm's table alias and restriction, which
+    /// `clause_selectivity` estimates from that table's statistics and
+    /// `clauselist_selectivity_or` combines `s1 + s2 - s1 * s2` (RP-1432).
+    /// Empty for anything else.
+    pub or_arms: Vec<(String, Restriction)>,
 }
 
 /// One operand of [`JoinFilter::operands`]: its type's oid (`exprType`),
@@ -3748,22 +3759,58 @@ pub struct Restriction {
     pub exprs: Vec<crate::ExprQual>,
 }
 
+/// [`JoinFilter::or_arms`] of `c`: empty unless it is an OR each of whose
+/// arms is a restriction of one stored table among `sides`' leaves
+/// ([`restriction_filter`]).
+fn or_restrictions(
+    c: &pg_query::protobuf::Node,
+    sides: &[&JoinNode],
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+    params: &[Bson],
+) -> Vec<(String, Restriction)> {
+    let Some(N::BoolExpr(b)) = c.node.as_ref() else {
+        return Vec::new();
+    };
+    if b.boolop != pg_query::protobuf::BoolExprType::OrExpr as i32 {
+        return Vec::new();
+    }
+    b.args
+        .iter()
+        .map(|a| {
+            let [alias] = <[String; 1]>::try_from(key_aliases(a)).ok()?;
+            Some((alias, restriction_filter(a, sides, lookup, params)?))
+        })
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
+}
+
+/// The leaves of `n`, left to right.
+fn leaf_nodes<'a>(n: &'a JoinNode, out: &mut Vec<&'a JoinNode>) {
+    match n {
+        JoinNode::Leaf { .. } => out.push(n),
+        JoinNode::Join { left, right, .. } => {
+            leaf_nodes(left, out);
+            leaf_nodes(right, out);
+        }
+        _ => {}
+    }
+}
+
 /// `c`, a conjunct over joined keys, as the WHERE of the one stored
 /// table among `sides`' leaves whose keys it reads: each key renamed to
 /// the table's column, then lowered over the table's stored fields
 /// ([`JoinFilter::restrict`]). `None` when it reads more than one leaf, a
 /// leaf that is not a plain scan of a stored table, or is neither priced
 /// by its operators ([`priced_by_operator_count`]) and lowered to a
-/// filter, nor a comparison of an expression with a constant
-/// ([`crate::expr_qual`]).
+/// filter, nor a clause [`crate::expr_quals`] estimates.
 fn restriction_filter(
     c: &pg_query::protobuf::Node,
-    sides: [&JoinNode; 2],
+    sides: &[&JoinNode],
     lookup: &dyn Fn(&str) -> Option<TableDef>,
     params: &[Bson],
 ) -> Option<Restriction> {
     let [alias] = key_aliases(c).try_into().ok()?;
-    let (plan, def, columns) = sides.into_iter().find_map(|n| match n {
+    let (plan, def, columns) = sides.iter().find_map(|n| match n {
         JoinNode::Leaf { plan, def, columns } if def.name == alias => Some((plan, def, columns)),
         _ => None,
     })?;
@@ -3806,7 +3853,7 @@ fn restriction_filter(
         return Some(Restriction {
             filter: Document::new(),
             patterns: Vec::new(),
-            exprs: vec![crate::expr_qual(&node, &table)?],
+            exprs: crate::expr_quals(&node, &table)?,
         });
     }
     Some(Restriction {
@@ -6885,6 +6932,8 @@ fn alias_of(
             Some(N::BoolExpr(b)) => b.args.iter().all(&mut rec),
             Some(N::NullTest(t)) => t.arg.as_deref().is_some_and(&mut rec),
             Some(N::BooleanTest(t)) => t.arg.as_deref().is_some_and(&mut rec),
+            // COALESCE is immutable, as its arguments here are (RP-1432).
+            Some(N::CoalesceExpr(c)) => c.args.iter().all(&mut rec),
             Some(N::List(l)) => l.items.iter().all(&mut rec),
             Some(N::AArrayExpr(a)) => a.elements.iter().all(&mut rec),
             // An IMMUTABLE built-in: the pushed copy and the one left in the

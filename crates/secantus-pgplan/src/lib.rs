@@ -56675,6 +56675,43 @@ pub struct ExprQual {
     /// (`get_restriction_variable`) and answers `DEFAULT_EQ_SEL`, `neqsel`
     /// its complement, `scalarineqsel` `DEFAULT_INEQ_SEL`.
     pub no_constant: bool,
+    /// A clause `clause_selectivity` estimates as one of its own, not a
+    /// comparison of `expr` (RP-1432): a null test, a boolean test or an
+    /// OR. `operators` is then the whole clause's and `expr` the text of
+    /// the expression it tests, empty where there is none.
+    pub clause: Option<ExprClause>,
+}
+
+/// How an [`ExprQual::clause`] is estimated (`clause_selectivity`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExprClause {
+    /// A selectivity of its own: `nulltestsel` of an expression with no
+    /// statistics, `DEFAULT_UNK_SEL` or its complement, as `booltestsel`'s
+    /// IS UNKNOWN and IS NOT UNKNOWN of a clause.
+    Fixed(f64),
+    /// Conjuncts lowered to the table's filter, estimated from its
+    /// statistics as one `clauselist_selectivity`.
+    Lowered(Document),
+    /// `booltestsel` of a clause with no statistics of its own:
+    /// `clause_selectivity` of the clause, the product of these quals,
+    /// or its complement for IS FALSE and IS NOT TRUE.
+    Group { quals: Vec<ExprQual>, negated: bool },
+    /// An OR, each arm the product of its quals, combined `s1 + s2 - s1 *
+    /// s2` (`clauselist_selectivity_or`).
+    Or(Vec<Vec<ExprQual>>),
+}
+
+impl ExprQual {
+    /// Whether this qual, or a clause within it, compares or tests the
+    /// expression printed `text` (an expression index's key).
+    pub fn mentions(&self, text: &str) -> bool {
+        self.expr == text
+            || match &self.clause {
+                Some(ExprClause::Group { quals, .. }) => quals.iter().any(|q| q.mentions(text)),
+                Some(ExprClause::Or(arms)) => arms.iter().flatten().any(|q| q.mentions(text)),
+                _ => false,
+            }
+    }
 }
 
 /// A single-relation statement's WHERE as [`ExprQual`]s: `Some` only when
@@ -56717,11 +56754,16 @@ fn explain_scan_expr_quals(
         match lower_where_nonvolatile(p, &def, &[]) {
             Ok(_) => continue,
             Err(Error::Unsupported(_)) => {
-                let qual = expr_qual(p, &def)?;
-                if qual.no_constant && qual.op == colstats::Op::Eq && merges_class(&parts, i) {
-                    return None;
+                for qual in expr_quals(p, &def)? {
+                    if qual.clause.is_none()
+                        && qual.no_constant
+                        && qual.op == colstats::Op::Eq
+                        && merges_class(&parts, i)
+                    {
+                        return None;
+                    }
+                    out.push(qual);
                 }
-                out.push(qual);
             }
             Err(_) => return None,
         }
@@ -56841,15 +56883,15 @@ fn explain_join_expr_quals(
         let def = &defs.iter().find(|(a, _)| a == alias)?.1;
         let qual = match lower_where_nonvolatile(p, def, &[]) {
             Ok(_) => continue,
-            Err(Error::Unsupported(_)) => expr_qual(p, def),
+            Err(Error::Unsupported(_)) => expr_quals(p, def),
             Err(_) => None,
         };
         match out.iter_mut().find(|(a, _)| a == alias) {
             Some((_, quals)) => match (quals.as_mut(), qual) {
-                (Some(q), Some(x)) => q.push(x),
+                (Some(q), Some(x)) => q.extend(x),
                 _ => *quals = None,
             },
-            None => out.push((alias.to_string(), qual.map(|q| vec![q]))),
+            None => out.push((alias.to_string(), qual)),
         }
     }
     Some(out)
@@ -56865,6 +56907,10 @@ struct ExprSide {
     operators: u32,
     ty: String,
     fields: Vec<String>,
+    /// A bare column, or one under a binary-coercible cast (a
+    /// `RelabelType`): `examine_variable` finds its statistics, so a clause
+    /// over it is the lowered filter's, not an [`ExprQual`].
+    var: bool,
 }
 
 impl ExprSide {
@@ -56918,6 +56964,7 @@ fn coerce_side(s: &ExprSide, to: &str) -> Option<ExprSide> {
             operators: 0,
             ty: to.to_string(),
             fields: Vec::new(),
+            var: false,
         });
     }
     let cast = pg_casts::coercion_cost(pgtypes::oid_of_name(&s.ty)?, pgtypes::oid_of_name(to)?)?;
@@ -56926,6 +56973,7 @@ fn coerce_side(s: &ExprSide, to: &str) -> Option<ExprSide> {
         operators: s.operators + cast as u32,
         ty: to.to_string(),
         fields: s.fields.clone(),
+        var: s.var && cast == 0,
     })
 }
 
@@ -56973,6 +57021,7 @@ fn inexact_arithmetic(op: &str, l: Option<&ExprSide>, r: &ExprSide) -> Option<Op
             operators: below + 1,
             ty,
             fields,
+            var: false,
         })
     })())
 }
@@ -57014,6 +57063,7 @@ fn anynonarray_concat(l: &ExprSide, r: &ExprSide) -> Option<Option<ExprSide>> {
             operators: s.operators + u32::try_from(cast).ok()?,
             ty: "text".to_string(),
             fields: s.fields.clone(),
+            var: false,
         })
     };
     Some((|| {
@@ -57029,6 +57079,7 @@ fn anynonarray_concat(l: &ExprSide, r: &ExprSide) -> Option<Option<ExprSide>> {
             operators: l.operators + r.operators + 1,
             ty: "text".to_string(),
             fields,
+            var: false,
         })
     })())
 }
@@ -57049,6 +57100,7 @@ fn expr_side(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprSide> {
                 operators: 0,
                 ty: builtin_type_name(&col.pg_type)?,
                 fields: vec![col.field()],
+                var: true,
             }
         }
         N::AConst(c) => match c.val.as_ref()? {
@@ -57057,12 +57109,14 @@ fn expr_side(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprSide> {
                 operators: 0,
                 ty: "int4".to_string(),
                 fields: Vec::new(),
+                var: false,
             },
             Val::Sval(s) => ExprSide {
                 text: format!("'{}'", s.sval.replace('\'', "''")),
                 operators: 0,
                 ty: "unknown".to_string(),
                 fields: Vec::new(),
+                var: false,
             },
             _ => return None,
         },
@@ -57115,6 +57169,7 @@ fn expr_side(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprSide> {
                 operators: if fields.is_empty() { 0 } else { below + 1 },
                 ty,
                 fields,
+                var: false,
             }
         }
         // A call of a built-in (RP-423): `cost_qual_eval` charges a
@@ -57180,6 +57235,7 @@ fn expr_side(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprSide> {
                 },
                 ty: ret,
                 fields,
+                var: false,
             }
         }
         // A cast (RP-354, RP-423): the cast's function, or its output and
@@ -57229,6 +57285,59 @@ fn expr_side(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprSide> {
                 operators: arg.operators + cast as u32,
                 ty,
                 fields: arg.fields,
+                var: arg.var && cast == 0,
+            }
+        }
+        // COALESCE (RP-1432): `cost_qual_eval` charges its arguments'
+        // operators and nothing of its own, and it is an expression with
+        // no statistics even over one column. Its type is
+        // `select_common_type`'s, modelled where the arguments are all of
+        // one type, an untyped literal beside `text` or `varchar` taking
+        // it; a COALESCE reading no column is folded, not modelled.
+        N::CoalesceExpr(c) => {
+            let mut args = Vec::with_capacity(c.args.len());
+            for a in &c.args {
+                args.push(expr_side(a, def)?);
+            }
+            let mut ty: Option<&str> = None;
+            for a in &args {
+                if a.ty == "unknown" {
+                    continue;
+                }
+                match ty {
+                    Some(t) if t != a.ty => return None,
+                    _ => ty = Some(&a.ty),
+                }
+            }
+            let ty = ty?.to_string();
+            if args.iter().any(|a| a.ty == "unknown") && !matches!(ty.as_str(), "text" | "varchar")
+            {
+                return None;
+            }
+            let mut fields: Vec<String> = Vec::new();
+            for a in &args {
+                for f in &a.fields {
+                    if !fields.contains(f) {
+                        fields.push(f.clone());
+                    }
+                }
+            }
+            if fields.is_empty() {
+                return None;
+            }
+            let texts: Vec<String> = args
+                .iter()
+                .map(|a| match a.ty.as_str() {
+                    "unknown" => format!("{}::{}", a.text, display_type(&ty)),
+                    _ => a.text.clone(),
+                })
+                .collect();
+            ExprSide {
+                text: format!("COALESCE({})", texts.join(", ")),
+                operators: args.iter().map(|a| a.operators).sum(),
+                ty,
+                fields,
+                var: false,
             }
         }
         _ => return None,
@@ -57295,7 +57404,7 @@ fn expr_qual(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprQual> {
             return None;
         };
         // A bare column is a statistics-backed clause, not this one.
-        if expr.family() != Some(false) || expr.operators == 0 || expr.fields.is_empty() {
+        if expr.family() != Some(false) || expr.var || expr.fields.is_empty() {
             return None;
         }
         return Some(ExprQual {
@@ -57305,8 +57414,362 @@ fn expr_qual(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprQual> {
             fields: expr.fields,
             pattern: Some((pat.sval.clone(), insensitive, negated, regex)),
             no_constant: false,
+            clause: None,
         });
     }
+    if AExprKind::try_from(e.kind) != Ok(AExprKind::AexprOp) {
+        return None;
+    }
+    let (op, l, r) = comparison_sides(e, def)?;
+    // Both sides read the relation, one of them an expression (`(a)::text
+    // || 'x'::text = b`): `get_restriction_variable` finds no
+    // pseudo-constant side, so `eqsel` answers `DEFAULT_EQ_SEL`, `neqsel`
+    // its complement and `scalarineqsel` `DEFAULT_INEQ_SEL` (RP-1390).
+    // Two bare columns are left to the lowered filter.
+    if !l.fields.is_empty() && !r.fields.is_empty() {
+        if l.var && r.var {
+            return None;
+        }
+        let mut fields = l.fields;
+        for f in r.fields {
+            if !fields.contains(&f) {
+                fields.push(f);
+            }
+        }
+        return Some(ExprQual {
+            expr: String::new(),
+            op,
+            operators: l.operators + r.operators + 1,
+            fields,
+            pattern: None,
+            no_constant: true,
+            clause: None,
+        });
+    }
+    // The expression on the left; the other side a constant.
+    let (expr, op) = match (l.fields.is_empty(), r.fields.is_empty()) {
+        (false, true) => (l, op),
+        (true, false) => (
+            r,
+            match op {
+                Op::Lt => Op::Gt,
+                Op::Le => Op::Ge,
+                Op::Gt => Op::Lt,
+                Op::Ge => Op::Le,
+                o => o,
+            },
+        ),
+        _ => return None,
+    };
+    // A bare column is a statistics-backed clause, not this one.
+    if expr.var {
+        return None;
+    }
+    Some(ExprQual {
+        expr: expr.text,
+        op,
+        operators: expr.operators + 1,
+        fields: expr.fields,
+        pattern: None,
+        no_constant: false,
+        clause: None,
+    })
+}
+
+/// `DEFAULT_UNK_SEL`: `nulltestsel` of an expression with no statistics,
+/// IS NULL, and `booltestsel`'s IS UNKNOWN of a clause.
+const DEFAULT_UNK_SEL: f64 = 0.005;
+
+/// `n`, a conjunct that does not lower to its table's filter, as the
+/// [`ExprQual`]s `clause_selectivity` estimates it by: a comparison of an
+/// expression ([`expr_qual`]), a BETWEEN of any form over one (the clause
+/// [`between_tree`] makes of it), or
+/// one clause of its own (RP-1432): a null test of an expression, a
+/// boolean test of a clause, or an OR. `None` for anything else.
+fn expr_quals(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<Vec<ExprQual>> {
+    use pg_query::protobuf::{BoolExprType, BoolTestType, NullTestType};
+    let own = |operators: u32, fields: Vec<String>, expr: String, clause: ExprClause| ExprQual {
+        expr,
+        op: colstats::Op::Eq,
+        operators,
+        fields,
+        pattern: None,
+        no_constant: false,
+        clause: Some(clause),
+    };
+    Some(match n.node.as_ref()? {
+        N::AExpr(e) if between_tree(e).is_some() => {
+            let tree = between_tree(e)?;
+            let mut parts = Vec::new();
+            split_conjuncts(&tree, &mut parts);
+            let mut out = Vec::new();
+            for p in parts {
+                out.extend(expr_quals(p, def)?);
+            }
+            out
+        }
+        // `nulltestsel`: an expression has no statistics (a column's are
+        // the lowered filter's), so `DEFAULT_UNK_SEL` or its complement;
+        // the test itself costs nothing (`cost_qual_eval`).
+        N::NullTest(t) => {
+            let arg = expr_side(t.arg.as_deref()?, def)?;
+            if arg.var || arg.fields.is_empty() {
+                return None;
+            }
+            let sel = match NullTestType::try_from(t.nulltesttype).ok()? {
+                NullTestType::IsNull => DEFAULT_UNK_SEL,
+                NullTestType::IsNotNull => 1.0 - DEFAULT_UNK_SEL,
+                NullTestType::Undefined => return None,
+            };
+            vec![own(
+                arg.operators,
+                arg.fields,
+                arg.text,
+                ExprClause::Fixed(sel),
+            )]
+        }
+        // `booltestsel` of a clause, which has no statistics of its own
+        // (a boolean column's are, and are not modelled here): IS TRUE and
+        // IS NOT FALSE the clause's selectivity, IS FALSE and IS NOT TRUE
+        // its complement, IS [NOT] UNKNOWN `DEFAULT_UNK_SEL` or its
+        // complement. The test costs nothing.
+        N::BooleanTest(t) => {
+            let arg = t.arg.as_deref()?;
+            if !matches!(
+                arg.node.as_ref()?,
+                N::AExpr(_) | N::BoolExpr(_) | N::NullTest(_)
+            ) {
+                return None;
+            }
+            let (operators, fields) = clause_reads(arg, def)?;
+            let group = |negated: bool| -> Option<ExprClause> {
+                Some(ExprClause::Group {
+                    quals: conjunction_quals(arg, def)?,
+                    negated,
+                })
+            };
+            let clause = match BoolTestType::try_from(t.booltesttype).ok()? {
+                BoolTestType::IsTrue | BoolTestType::IsNotFalse => group(false)?,
+                BoolTestType::IsFalse | BoolTestType::IsNotTrue => group(true)?,
+                BoolTestType::IsUnknown => ExprClause::Fixed(DEFAULT_UNK_SEL),
+                BoolTestType::IsNotUnknown => ExprClause::Fixed(1.0 - DEFAULT_UNK_SEL),
+                BoolTestType::Undefined => return None,
+            };
+            vec![own(operators, fields, String::new(), clause)]
+        }
+        // An OR with an arm the filter does not lower: each arm's
+        // `clause_selectivity`, combined arm by arm.
+        N::BoolExpr(b) if BoolExprType::try_from(b.boolop) == Ok(BoolExprType::OrExpr) => {
+            let (operators, fields) = clause_reads(n, def)?;
+            let arms = b
+                .args
+                .iter()
+                .map(|a| conjunction_quals(a, def))
+                .collect::<Option<Vec<_>>>()?;
+            vec![own(operators, fields, String::new(), ExprClause::Or(arms))]
+        }
+        _ => vec![expr_qual(n, def)?],
+    })
+}
+
+/// `n` as the conjunction of [`ExprQual`]s its `clauselist_selectivity`
+/// multiplies: its conjuncts that lower to the table's filter as one
+/// [`ExprClause::Lowered`], the rest each by [`expr_quals`].
+fn conjunction_quals(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<Vec<ExprQual>> {
+    let mut parts = Vec::new();
+    split_conjuncts(n, &mut parts);
+    let mut lowered: Vec<Bson> = Vec::new();
+    let mut operators = 0;
+    let mut fields: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for p in parts {
+        match lower_where_nonvolatile(p, def, &[]) {
+            Ok(doc) => {
+                let (ops, read) = clause_reads(p, def)?;
+                operators += ops;
+                for f in read {
+                    if !fields.contains(&f) {
+                        fields.push(f);
+                    }
+                }
+                lowered.push(Bson::Document(doc));
+            }
+            Err(Error::Unsupported(_)) => out.extend(expr_quals(p, def)?),
+            Err(_) => return None,
+        }
+    }
+    if !lowered.is_empty() {
+        let filter = match lowered.len() {
+            1 => match lowered.pop() {
+                Some(Bson::Document(d)) => d,
+                _ => return None,
+            },
+            _ => doc! { "$and": lowered },
+        };
+        out.insert(
+            0,
+            ExprQual {
+                expr: String::new(),
+                op: colstats::Op::Eq,
+                operators,
+                fields,
+                pattern: None,
+                no_constant: false,
+                clause: Some(ExprClause::Lowered(filter)),
+            },
+        );
+    }
+    Some(out)
+}
+
+/// The clause `transformAExprBetween` makes of a BETWEEN: `x >= lo AND x
+/// <= hi`; NOT BETWEEN `x < lo OR x > hi`; SYMMETRIC the OR of both
+/// orders, `(x >= lo AND x <= hi) OR (x >= hi AND x <= lo)`, and NOT
+/// BETWEEN SYMMETRIC the AND of both orders' NOT BETWEEN, `x` evaluated in
+/// each comparison. `None` for any other node.
+fn between_tree(e: &pg_query::protobuf::AExpr) -> Option<pg_query::protobuf::Node> {
+    use pg_query::protobuf::BoolExprType;
+    let kind = AExprKind::try_from(e.kind).ok()?;
+    if !matches!(
+        kind,
+        AExprKind::AexprBetween
+            | AExprKind::AexprNotBetween
+            | AExprKind::AexprBetweenSym
+            | AExprKind::AexprNotBetweenSym
+    ) {
+        return None;
+    }
+    let Some(N::List(bounds)) = e.rexpr.as_deref()?.node.as_ref() else {
+        return None;
+    };
+    let [lo, hi] = bounds.items.as_slice() else {
+        return None;
+    };
+    let compare = |op: &str, bound: &pg_query::protobuf::Node| pg_query::protobuf::Node {
+        node: Some(N::AExpr(Box::new(pg_query::protobuf::AExpr {
+            kind: AExprKind::AexprOp as i32,
+            name: vec![pg_query::protobuf::Node {
+                node: Some(N::String(pg_query::protobuf::String {
+                    sval: op.to_string(),
+                })),
+            }],
+            lexpr: e.lexpr.clone(),
+            rexpr: Some(Box::new(bound.clone())),
+            location: e.location,
+        }))),
+    };
+    let bool_expr =
+        |op: BoolExprType, args: Vec<pg_query::protobuf::Node>| pg_query::protobuf::Node {
+            node: Some(N::BoolExpr(Box::new(pg_query::protobuf::BoolExpr {
+                boolop: op as i32,
+                args,
+                location: e.location,
+                ..Default::default()
+            }))),
+        };
+    let between = |lo, hi| {
+        bool_expr(
+            BoolExprType::AndExpr,
+            vec![compare(">=", lo), compare("<=", hi)],
+        )
+    };
+    let not_between = |lo, hi| {
+        bool_expr(
+            BoolExprType::OrExpr,
+            vec![compare("<", lo), compare(">", hi)],
+        )
+    };
+    Some(match kind {
+        AExprKind::AexprBetween => between(lo, hi),
+        AExprKind::AexprNotBetween => not_between(lo, hi),
+        AExprKind::AexprBetweenSym => {
+            bool_expr(BoolExprType::OrExpr, vec![between(lo, hi), between(hi, lo)])
+        }
+        _ => bool_expr(
+            BoolExprType::AndExpr,
+            vec![not_between(lo, hi), not_between(hi, lo)],
+        ),
+    })
+}
+
+/// `n`'s conjuncts, a nested AND flattened.
+fn split_conjuncts<'n>(
+    n: &'n pg_query::protobuf::Node,
+    out: &mut Vec<&'n pg_query::protobuf::Node>,
+) {
+    use pg_query::protobuf::BoolExprType;
+    match n.node.as_ref() {
+        Some(N::BoolExpr(b)) if BoolExprType::try_from(b.boolop) == Ok(BoolExprType::AndExpr) => {
+            for a in &b.args {
+                split_conjuncts(a, out);
+            }
+        }
+        _ => out.push(n),
+    }
+}
+
+/// The operators `cost_qual_eval` charges a row for clause `n` (a
+/// comparison, pattern match, BETWEEN, null test or boolean test over
+/// `def`'s columns and constants, or an AND, OR or NOT of them), and the
+/// stored fields it reads; `None` for any other node, or a comparison
+/// whose types [`comparison_sides`] does not resolve.
+fn clause_reads(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<(u32, Vec<String>)> {
+    let merge = |into: &mut Vec<String>, from: Vec<String>| {
+        for f in from {
+            if !into.contains(&f) {
+                into.push(f);
+            }
+        }
+    };
+    Some(match n.node.as_ref()? {
+        N::BoolExpr(b) => {
+            let mut operators = 0;
+            let mut fields = Vec::new();
+            for a in &b.args {
+                let (ops, read) = clause_reads(a, def)?;
+                operators += ops;
+                merge(&mut fields, read);
+            }
+            (operators, fields)
+        }
+        N::NullTest(t) => {
+            let arg = expr_side(t.arg.as_deref()?, def)?;
+            (arg.operators, arg.fields)
+        }
+        N::BooleanTest(t) => clause_reads(t.arg.as_deref()?, def)?,
+        N::AExpr(e) => match AExprKind::try_from(e.kind).ok()? {
+            AExprKind::AexprBetween
+            | AExprKind::AexprNotBetween
+            | AExprKind::AexprBetweenSym
+            | AExprKind::AexprNotBetweenSym => clause_reads(&between_tree(e)?, def)?,
+            AExprKind::AexprLike | AExprKind::AexprIlike => {
+                let x = expr_side(e.lexpr.as_deref()?, def)?;
+                let pattern = expr_side(e.rexpr.as_deref()?, def)?;
+                if x.family() != Some(false) || !pattern.fields.is_empty() {
+                    return None;
+                }
+                (x.operators + 1, x.fields)
+            }
+            _ => {
+                let (_, l, r) = comparison_sides(e, def)?;
+                let mut fields = l.fields;
+                merge(&mut fields, r.fields);
+                (l.operators + r.operators + 1, fields)
+            }
+        },
+        _ => return None,
+    })
+}
+
+/// A comparison's operator and its two sides, typed as
+/// `oper_select_candidate` resolves it: of one family (integer or
+/// string), or numeric with a float or numeric side, each side coerced to
+/// the operator's input. `None` for any other operator or types.
+fn comparison_sides(
+    e: &pg_query::protobuf::AExpr,
+    def: &TableDef,
+) -> Option<(colstats::Op, ExprSide, ExprSide)> {
+    use colstats::Op;
     if AExprKind::try_from(e.kind) != Ok(AExprKind::AexprOp) {
         return None;
     }
@@ -57332,57 +57795,7 @@ fn expr_qual(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprQual> {
     } else {
         (l, r)
     };
-    // Both sides read the relation, one of them an expression (`(a)::text
-    // || 'x'::text = b`): `get_restriction_variable` finds no
-    // pseudo-constant side, so `eqsel` answers `DEFAULT_EQ_SEL`, `neqsel`
-    // its complement and `scalarineqsel` `DEFAULT_INEQ_SEL` (RP-1390).
-    // Two bare columns are left to the lowered filter.
-    if !l.fields.is_empty() && !r.fields.is_empty() {
-        if l.operators + r.operators == 0 {
-            return None;
-        }
-        let mut fields = l.fields;
-        for f in r.fields {
-            if !fields.contains(&f) {
-                fields.push(f);
-            }
-        }
-        return Some(ExprQual {
-            expr: String::new(),
-            op,
-            operators: l.operators + r.operators + 1,
-            fields,
-            pattern: None,
-            no_constant: true,
-        });
-    }
-    // The expression on the left; the other side a constant.
-    let (expr, op) = match (l.fields.is_empty(), r.fields.is_empty()) {
-        (false, true) => (l, op),
-        (true, false) => (
-            r,
-            match op {
-                Op::Lt => Op::Gt,
-                Op::Le => Op::Ge,
-                Op::Gt => Op::Lt,
-                Op::Ge => Op::Le,
-                o => o,
-            },
-        ),
-        _ => return None,
-    };
-    // A bare column is a statistics-backed clause, not this one.
-    if expr.operators == 0 {
-        return None;
-    }
-    Some(ExprQual {
-        expr: expr.text,
-        op,
-        operators: expr.operators + 1,
-        fields: expr.fields,
-        pattern: None,
-        no_constant: false,
-    })
+    Some((op, l, r))
 }
 
 /// A single-relation statement's table and WHERE.

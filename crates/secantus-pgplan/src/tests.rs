@@ -9108,3 +9108,60 @@ fn storage_forms_read_back_as_one_comparison() {
     let (f, values, negated) = storage_in(&list).unwrap();
     assert_eq!((f.as_str(), values.len(), negated), ("c", 2, true));
 }
+
+#[test]
+fn a_null_test_boolean_test_or_and_coalesce_are_clauses_of_their_own() {
+    // RP-1432, measured on PostgreSQL 15.20: a null test of an expression
+    // is `nulltestsel`'s default, the test itself free; a boolean test of
+    // a clause is the clause's selectivity; an OR with an expression arm
+    // combines its arms; BETWEEN is two comparisons; COALESCE costs
+    // nothing of its own and is an expression with no statistics.
+    let q = scan_expr_quals("select * from t where length(name) is not null").expect("priced");
+    assert_eq!(q.len(), 1);
+    assert_eq!(q[0].operators, 1);
+    assert_eq!(q[0].clause, Some(ExprClause::Fixed(0.995)));
+    let q = scan_expr_quals("select * from t where (n > 4) is true").expect("priced");
+    assert_eq!(q[0].operators, 1);
+    let Some(ExprClause::Group {
+        quals,
+        negated: false,
+    }) = &q[0].clause
+    else {
+        panic!("{q:?}");
+    };
+    assert!(matches!(quals[0].clause, Some(ExprClause::Lowered(_))));
+    let q = scan_expr_quals("select * from t where (n > 4) is not true").expect("priced");
+    assert!(matches!(
+        q[0].clause,
+        Some(ExprClause::Group { negated: true, .. })
+    ));
+    let q = scan_expr_quals("select * from t where (length(name) > 1 or n > 590)").expect("priced");
+    assert_eq!(q[0].operators, 3);
+    let Some(ExprClause::Or(arms)) = &q[0].clause else {
+        panic!("{q:?}");
+    };
+    assert_eq!(arms.len(), 2);
+    assert!(arms[0][0].clause.is_none());
+    assert!(matches!(arms[1][0].clause, Some(ExprClause::Lowered(_))));
+    let q = scan_expr_quals("select * from t where (length(name) > 1 and n < 10) or name = 'v3'")
+        .expect("priced");
+    assert_eq!(q[0].operators, 4);
+    // NOT BETWEEN is an OR of two comparisons; SYMMETRIC an OR of both
+    // orders, each expression comparison evaluating the expression.
+    let q =
+        scan_expr_quals("select * from t where length(name) not between 1 and 3").expect("priced");
+    assert_eq!(q[0].operators, 4);
+    assert!(matches!(&q[0].clause, Some(ExprClause::Or(arms)) if arms.len() == 2));
+    let q = scan_expr_quals("select * from t where length(name) between symmetric 3 and 1")
+        .expect("priced");
+    assert_eq!(q[0].operators, 8);
+    let q = scan_expr_quals("select * from t where length(name) between 1 and 3").expect("priced");
+    assert_eq!(q.len(), 2);
+    assert_eq!((q[0].op, q[0].operators), (colstats::Op::Ge, 2));
+    assert_eq!((q[1].op, q[1].operators), (colstats::Op::Le, 2));
+    let q = scan_expr_quals("select * from t where coalesce(name, 'zz') = 'zz'").expect("priced");
+    assert_eq!((q[0].op, q[0].operators), (colstats::Op::Eq, 1));
+    assert!(q[0].clause.is_none());
+    // A bare column's null test is the lowered filter's, from statistics.
+    assert!(scan_expr_quals("select * from t where name is not null").is_none());
+}
