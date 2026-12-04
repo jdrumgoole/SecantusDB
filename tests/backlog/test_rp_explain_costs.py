@@ -6510,6 +6510,37 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "Seq Scan on pg_class c",
         ],
     ),
+    "a left join fixing a catalog's two-column key is removed": (
+        "RP-1541",
+        _ANALYSED_CHAIN,
+        "explain (costs off) select c.relname from pg_class c left join pg_attribute a "
+        "on a.attrelid = c.oid and a.attnum = 1",
+        [
+            "Seq Scan on pg_class c",
+        ],
+    ),
+    "an in over a catalog unique on its column is an inner join": (
+        "RP-1541",
+        _ANALYSED_CHAIN,
+        "explain (costs off) select c.relname from pg_class c "
+        "where c.relnamespace in (select oid from pg_namespace)",
+        [
+            "Hash Join",
+            "  Hash Cond: (c.relnamespace = pg_namespace.oid)",
+            "  ->  Seq Scan on pg_class c",
+            "  ->  Hash",
+            "        ->  Seq Scan on pg_namespace",
+        ],
+    ),
+    "verbose names a catalog's schema pg_catalog": (
+        "RP-2007",
+        _ANALYSED_CHAIN,
+        "explain (costs off, verbose) select relname from pg_class",
+        [
+            "Seq Scan on pg_catalog.pg_class",
+            "  Output: relname",
+        ],
+    ),
     "a distinct of a bare column is a hashaggregate": (
         "RP-1542",
         _ANALYSED_CHAIN,
@@ -27591,6 +27622,7 @@ def _marked(name: str, item: str) -> Any:
         )
     fixed = item in (
         "RP-1540",
+        "RP-1541",
         "RP-1466",
         "RP-1445",
         "RP-1443",

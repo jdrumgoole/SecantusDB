@@ -2564,15 +2564,18 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a three-way join merges a nested loop in its outer order]
       Backlog-ID: RP-1059
 
-- [ ] **A LEFT JOIN to a system catalog nothing reads is not removed.**
-      `explain (costs off) select c.relname from pg_class c left join
-      pg_namespace n on n.oid = c.relnamespace` is a Hash Left Join here; a
-      private PostgreSQL 15.20 cluster prints `Seq Scan on pg_class c`,
-      `pg_namespace_oid_index` proving `n` unique. The removal is taken
-      only where `PgHandler::unique_index_fixed` finds a unique index of
-      the inner table. Found while working RP-1486.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a catalog nothing reads is removed]
-      Backlog-ID: RP-1541
+- [ ] **EXPLAIN VERBOSE names a system catalog's schema `public`.**
+      `explain (costs off, verbose) select relname from pg_class` prints
+      `Seq Scan on public.pg_class`; a private PostgreSQL 15.20 cluster
+      prints `Seq Scan on pg_catalog.pg_class` (`ExplainScanTarget`'s
+      `get_namespace_name_or_temp`). A catalog's storage key is its bare
+      name, and `schemas::split_key` gives a bare key the schema `public`
+      (`explain::name_relations` takes its `Schema` from it; where the
+      scan's name gets its `public.` was not traced). A bare key naming a
+      catalog is the catalog, since `public` cannot hold one (RP-1657).
+      Found while working RP-1541.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[verbose names a catalog's schema pg_catalog]
+      Backlog-ID: RP-2007
 
 - [ ] **EXPLAIN draws a DISTINCT with no ORDER BY as a Unique.** `explain
       select distinct b from s30` (analysed, 30 rows, no index) is an
