@@ -669,6 +669,10 @@ pub(crate) fn plan_join_source(
     lookup: &dyn Fn(&str) -> Option<TableDef>,
     params: &[Bson],
 ) -> Result<pg_query::protobuf::SelectStmt> {
+    // A WHERE on a USING join's merged column is on the side's column it
+    // is, as parse analysis binds it (RP-1337).
+    let on_sides = crate::using_on::where_on_sides(s, lookup);
+    let s = on_sides.as_ref().unwrap_or(s);
     // A constant TRUE ON conjunct is folded away (RP-394), and an inner
     // join's ON conjunct over one table is that table's restriction, as a
     // WHERE conjunct is (RP-391).
@@ -3206,6 +3210,8 @@ fn build_join(
             .collect()
     };
     let mut merged = Vec::new();
+    // Each USING column's `(left key, right key)`: the join's equalities.
+    let mut pairs: Vec<(String, String)> = Vec::new();
     let mut merged_cols = Vec::new();
     let mut hidden: Vec<String> = Vec::new();
     for (i, name) in using.iter().enumerate() {
@@ -3237,16 +3243,35 @@ fn build_join(
         };
         let l = side(&lscope, "left")?;
         let r = side(&rscope, "right")?;
-        let key = join_key(&format!("{SEP}{}", merged.len()), name);
-        merged.push((key.clone(), l.key.clone(), r.key.clone()));
+        pairs.push((l.key.clone(), r.key.clone()));
         hidden.push(l.key.clone());
         hidden.push(r.key.clone());
         // The merged column is the left side's (the right's under a RIGHT
         // join); a FULL join's is a COALESCE of both, read from neither.
-        let source = match pg_query::protobuf::JoinType::try_from(j.jointype) {
+        let written = pg_query::protobuf::JoinType::try_from(j.jointype);
+        let source = match written {
             Ok(pg_query::protobuf::JoinType::JoinFull) => None,
             Ok(pg_query::protobuf::JoinType::JoinRight) => r.source,
             _ => l.source,
+        };
+        // `buildMergedJoinVar`: outside a FULL join, a merged column of
+        // two sides of one type is the Var of the side it reads, so the
+        // planner sees the join as its ON form (RP-1337): its key is that
+        // side's, and nothing is computed for it. A FULL join's COALESCE,
+        // and a column whose sides differ in type, is a value of its own.
+        let key = if l.pg_type == r.pg_type
+            && l.typmod == r.typmod
+            && !matches!(written, Ok(pg_query::protobuf::JoinType::JoinFull))
+        {
+            if matches!(written, Ok(pg_query::protobuf::JoinType::JoinRight)) {
+                r.key.clone()
+            } else {
+                l.key.clone()
+            }
+        } else {
+            let key = join_key(&format!("{SEP}{}", merged.len()), name);
+            merged.push((key.clone(), l.key.clone(), r.key.clone()));
+            key
         };
         // `buildMergedJoinVar`: whichever side the merged column reads, it
         // is relabelled to the two sides' common modifier
@@ -3326,21 +3351,18 @@ fn build_join(
 
     // The ON clause, over this join's own two sides; USING is its column
     // equalities. A merged column is not visible inside ON, as in PostgreSQL.
-    let mut equi: Vec<(String, String)> = merged
-        .iter()
-        .map(|(_, l, r)| (l.clone(), r.clone()))
-        .collect();
+    let mut equi: Vec<(String, String)> = pairs.clone();
     let mut equi_reversed = vec![false; equi.len()];
     let mut expr_keys = Vec::new();
     let mut on_aliases = Vec::new();
     let mut on_other = false;
     let mut on_filters = Vec::new();
     let on = match j.quals.as_deref() {
-        None if merged.is_empty() => None,
+        None if pairs.is_empty() => None,
         None => {
-            let parts: Vec<String> = merged
+            let parts: Vec<String> = pairs
                 .iter()
-                .map(|(_, l, r)| format!("\"{l}\" = \"{r}\""))
+                .map(|(l, r)| format!("\"{l}\" = \"{r}\""))
                 .collect();
             let N::SelectStmt(sel) = parse_one(&format!("SELECT {}", parts.join(" AND ")))? else {
                 return Err(Error::Internal("USING did not parse".into()));
@@ -3353,6 +3375,9 @@ fn build_join(
                     _ => None,
                 })
                 .ok_or_else(|| Error::Internal("USING did not parse".into()))?;
+            // The tables its equalities read, as an ON's (RP-1337).
+            on_aliases = key_aliases(&expr);
+            on_aliases.retain(|a| !a.is_empty());
             Some(on_expr(&expr, &scope, params)?)
         }
         Some(quals) => {
@@ -3428,7 +3453,7 @@ fn build_join(
                 }
                 _ => 1,
             };
-            on_other = conjuncts > equi.len() - merged.len() + expr_keys.len();
+            on_other = conjuncts > equi.len() - pairs.len() + expr_keys.len();
             if on_other {
                 let mut parts = Vec::new();
                 split_and(&q, &mut parts);

@@ -2850,22 +2850,20 @@ a regression test.
       e.a`: PostgreSQL joins `e` and `s` first, under a Nested Loop Left
       Join), where `join_is_legal` limits the orders and a strict WHERE
       can reduce the join;
-      (2) beside a JOIN USING or NATURAL, whose merged column is not
-      mapped to its left one;
-      (3) beside an ON that holds more than its equality (`on e.a = k.a
+      (2) beside an ON that holds more than its equality (`on e.a = k.a
       and e.b <> k.b`), whose filter is not placed with the WHERE's;
-      (4) with two clauses between two tables (`k2.a = e.a and k2.b =
+      (3) with two clauses between two tables (`k2.a = e.a and k2.b =
       k.b` over `e join k on e.a = k.a`): a join takes one clause;
-      (5) with a table no clause joins (`from e, s, f where e.a = s.a and
+      (4) with a table no clause joins (`from e, s, f where e.a = s.a and
       f.a < 3 and s.c = 1`): no clauseless join is weighed, and the inner
       side's Materialize is not drawn. Over tables never analysed its rows
       come out in another order too;
-      (6) with a filter holding an OR arm that compares a column of an
+      (5) with a filter holding an OR arm that compares a column of an
       analysed table with a constant (`f.c <> s.c or f.c = 3`), whose
       `eqsel` the search does not read. A filter beside a nested loop is
       searched and run, but drawn as written.
       Found while working RP-1322.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a comma item beside a left join is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a comma item beside a join using is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a comma item beside an on filter is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a comma item joined on two columns is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a comma item no clause joins is materialized], tests/backlog/test_rp_explain_costs.py::test_plan[a three-way comma join with an or filter is searched]
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a comma item beside a left join is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a comma item beside an on filter is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a comma item joined on two columns is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a comma item no clause joins is materialized], tests/backlog/test_rp_explain_costs.py::test_plan[a three-way comma join with an or filter is searched]
       Backlog-ID: RP-1671
 
 - [ ] **A class-constant join is still unpriced under a small LIMIT, where
@@ -6469,31 +6467,6 @@ a bare expression. The gap tests are in
       log or `secantus-panic.log` names the file and errno.
       Verify: none -- intermittent, not reproduced on demand; the crash reports' `parentProc` and the store's `secantus-panic.log` are the check
       Backlog-ID: RP-1344
-
-- [ ] **A USING join is planned unlike the same join written with ON.**
-      `e`, `k` analysed (1000 rows, `k.a` the primary key); each shape's
-      ON form plans as a private PostgreSQL 15.20 cluster does, and
-      PostgreSQL plans the USING form as its ON form, since parse
-      analysis makes the ON (`transformJoinUsingClause`). `select * from
-      e right join k using (a)` is there a `Hash Right Join` over `e`
-      hashing `k`; here a `Hash Left Join` over `k` hashing `e`. `select
-      * from e join k using (b) where k.a > 3` there scans the filtered
-      `k` outer and hashes `e`; here the reverse. `select * from e join
-      k using (a) where a = 5` there is a `Nested Loop` over `Seq Scan on
-      e` (`Filter: (a = 5)`) and `Index Scan using k_pkey on k` (`Index
-      Cond: (a = 5)`), the class giving both sides the constant; here a
-      `Hash Join`. `select e.b from e join (select a, b from k where b =
-      'v1') s using (a)` there pulls the subquery up (`Hash Cond: (e.a =
-      k.a)`, `k` filtered); here `Seq Scan on k s`, unfiltered, with no
-      Hash Cond (`subquery_pullup::pull_up_join_sides` and
-      `using_on::using_as_on` leave a USING join's subquery side as
-      written). The planner keeps USING joins apart in several places
-      (`reduce_outer_joins`' `fixed`, the join order search, the
-      pull-ups); RP-1167 rewrote USING to ON only for EXPLAIN's printed
-      quals, not for the plan, since the plan's output columns are the
-      merged ones (`select *` has one `a`).
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a right using join hashes its preserved side as its on form does], tests/backlog/test_rp_explain_costs.py::test_plan[a using join with a where on one side is joined in its on form's order], tests/backlog/test_rp_explain_costs.py::test_plan[a using join's merged column constant reaches both sides], tests/backlog/test_rp_explain_costs.py::test_plan[a using join's filtered subquery side is pulled up]
-      Backlog-ID: RP-1337
 
 - [ ] **A FULL join's merged column as a Group Key prints a joined-row
       key.** `explain (costs off) select a, count(*) from e full join k

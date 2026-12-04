@@ -1450,6 +1450,17 @@ pub(crate) fn pull_up_join_sides(query: &mut N, lookup: &dyn Fn(&str) -> Option<
         }
         (s, filtered)
     };
+    // A USING join is its ON form, which parse analysis makes it, so a
+    // subquery side of one pulls up as an ON join's does (RP-1337): written
+    // so only when that pulls something up, and leaves no FULL join's side
+    // filtered below it.
+    if let Some(on) = crate::using_on::using_as_on_whole(s, lookup) {
+        let (pulled, filtered) = pull_up(&on);
+        if pulled != on && filtered.is_empty() {
+            **s = pulled;
+            return;
+        }
+    }
     let (mut pulled, mut filtered) = pull_up(s);
     // A FULL join the WHERE reduces takes the quals as the join it becomes
     // does (`reduce_outer_joins`).
@@ -1657,15 +1668,31 @@ mod rp1157_join_side_pullup {
         );
     }
 
+    /// A USING join is its ON form, which parse analysis makes it, so its
+    /// subquery side pulls up as an ON join's does (RP-1337).
+    #[test]
+    fn a_using_joins_subquery_side_pulls_up_as_its_on_form() {
+        assert_eq!(
+            pulled("select * from e left join (select * from k) s using (a)"),
+            "SELECT e.a AS a, e.b AS b, k.b AS b FROM e LEFT JOIN k ON e.a = k.a"
+        );
+        assert_eq!(
+            pulled("select s.b from e left join (select * from k) s using (a)"),
+            "SELECT k.b AS b FROM e LEFT JOIN k ON e.a = k.a"
+        );
+        assert_eq!(
+            pulled("select * from (e join u using (a)) left join (select * from k) s on s.a = e.a"),
+            "SELECT e.a AS a, e.b AS b, u.b AS b, k.a AS a, k.b AS b FROM e \
+             JOIN u ON e.a = u.a LEFT JOIN k ON k.a = e.a"
+        );
+    }
+
     #[test]
     fn what_it_cannot_prove_is_left_as_written() {
         for sql in [
             "select b from e left join (select a as x, b from k) s on s.x = e.a",
-            "select * from e left join (select * from k) s using (a)",
-            "select * from (e join u using (a)) left join (select * from k) s on s.a = e.a",
             "select s.b from e left join (select * from k) s on s.a = e.a \
              where exists (select 1 from u)",
-            "select s.b from e left join (select * from k) s using (a)",
             "select s.b from e left join (select distinct a, b from k) s on s.a = e.a",
             "select s.b from e left join (select a, b from k limit 1) s on s.a = e.a",
             "select s.b from e left join (select a + 1 as a, b from k) s on s.a = e.a",
