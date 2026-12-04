@@ -6468,18 +6468,6 @@ a bare expression. The gap tests are in
       Verify: none -- intermittent, not reproduced on demand; the crash reports' `parentProc` and the store's `secantus-panic.log` are the check
       Backlog-ID: RP-1344
 
-- [ ] **An IN sublink over a removable LEFT JOIN is not a semi join.**
-      `explain (costs off) select e.b from e left join k on e.a = k.a
-      where e.a in (select a from s)` (`e`, `k` 1000 rows, `s` 30, all
-      analysed, `k.a` the primary key) prints a `Hash Left Join` with the
-      sublink as `e`'s `Filter: (a IN (SELECT s.a FROM s))`; a private
-      PostgreSQL 15.20 cluster removes the join to `k` and prints `Hash
-      Semi Join`, `Hash Cond: (e.a = s.a)`, over `Seq Scan on e` and a
-      Hash of `Seq Scan on s`. The same query written `using (a)`, and
-      the ON form with a 1000-row `m` for `s`, match PostgreSQL.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an in sublink over a removable left join is a semi join]
-      Backlog-ID: RP-1339
-
 ## Found while working RP-1171 (2026-11-29)
 
 - [ ] **An expression class beside a WHERE over one of its columns, or

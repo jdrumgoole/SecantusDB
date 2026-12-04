@@ -3531,7 +3531,8 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured there too: the LEFT JOIN nothing reads is removed and the IN
-    # sublink pulled up into a semi join.
+    # sublink pulled up into a semi join. The server counted the sublink's
+    # own `a` (`s.a`) as a read of `k.a` until RP-1339 was fixed.
     "an in sublink over a removable left join is a semi join": (
         "RP-1339",
         _ANALYSED_THIRTY,
@@ -26656,6 +26657,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1339",
         "RP-1338",
         "RP-1165",
         "RP-1162",

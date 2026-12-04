@@ -1185,9 +1185,13 @@ fn removable(
     // A USING column the outer side's alone, unless the join was written
     // FULL: then it is `COALESCE` of both sides.
     let outer_using: &[String] = if merged_reads_both { &[] } else { &using };
+    // A subquery's own column is never the inner relation's (RP-1339).
     let read_by = |n: &N| {
+        let own = subquery_own_refs(n, ctes, lookup);
         n.nodes().into_iter().any(|(r, _, _, _)| match r {
-            pg_query::NodeRef::ColumnRef(c) => may_read(c, &refname, &def, outer_using),
+            pg_query::NodeRef::ColumnRef(c) => {
+                !own.contains(&std::ptr::from_ref(c)) && may_read(c, &refname, &def, outer_using)
+            }
             _ => false,
         })
     };
@@ -1607,6 +1611,114 @@ fn may_read(c: &ColumnRef, refname: &str, def: &TableDef, using: &[String]) -> b
     }
 }
 
+/// The column references in `root`'s subqueries (a sublink, a FROM
+/// subquery, a CTE) that each resolve in that subquery's own FROM, by
+/// address in `root`: `transformColumnRef` tries the innermost query level
+/// first, so `e.a in (select a from s)` reads `s.a`, never the `a` of a
+/// relation `root` joins (RP-1339). A reference in a subquery's own FROM
+/// subquery or CTE, which cannot see that FROM, is left to its own, and
+/// one this cannot resolve is left to the caller, which counts it as a
+/// read: listing too few only ever keeps a join.
+fn subquery_own_refs(
+    root: &N,
+    ctes: &[(&CommonTableExpr, usize)],
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+) -> std::collections::HashSet<*const ColumnRef> {
+    let refs_in = |n: &N, out: &mut std::collections::HashSet<*const ColumnRef>| {
+        for (r, _, _, _) in n.nodes() {
+            if let pg_query::NodeRef::ColumnRef(c) = r {
+                out.insert(std::ptr::from_ref(c));
+            }
+        }
+    };
+    let mut own = std::collections::HashSet::new();
+    for (r, _, _, _) in root.nodes() {
+        let Some(sub) = subquery(&r).and_then(|n| n.node.as_ref()) else {
+            continue;
+        };
+        let N::SelectStmt(x) = sub else {
+            continue;
+        };
+        let mut visible: Vec<&CommonTableExpr> = ctes.iter().map(|(c, _)| *c).collect();
+        if let Some(with) = x.with_clause.as_ref() {
+            visible.extend(with.ctes.iter().filter_map(|c| match c.node.as_ref() {
+                Some(N::CommonTableExpr(c)) => Some(&**c),
+                _ => None,
+            }));
+        }
+        let mut names = Vec::new();
+        let mut columns = Vec::new();
+        for item in &x.from_clause {
+            from_item_names(item, &mut names);
+            if let Some(shown) = from_columns::of_item(&mut item.clone(), &visible, lookup) {
+                columns.extend(shown.into_iter().map(|c| c.name));
+            }
+        }
+        if names.is_empty() {
+            continue;
+        }
+        let walked = sub.nodes();
+        let mut hidden = std::collections::HashSet::new();
+        for (r, _, _, _) in &walked {
+            if let Some(inner) = subquery(r).and_then(|n| n.node.as_ref()) {
+                if !matches!(r, pg_query::NodeRef::SubLink(_)) {
+                    refs_in(inner, &mut hidden);
+                }
+            }
+        }
+        for (r, _, _, _) in walked {
+            let pg_query::NodeRef::ColumnRef(c) = r else {
+                continue;
+            };
+            let at = std::ptr::from_ref(c);
+            if hidden.contains(&at) {
+                continue;
+            }
+            let resolves = match parts(c).as_deref() {
+                Some([None]) => !names.is_empty(),
+                // A bare name that is no column of this level may be one
+                // of a level outside, which is tried before any relation.
+                Some([Some(n)]) => columns.iter().any(|c| c == n),
+                Some([.., Some(q), _]) => names.iter().any(|m| m == q),
+                _ => false,
+            };
+            if resolves {
+                own.insert(at);
+            }
+        }
+    }
+    own
+}
+
+/// The query a sublink, a FROM subquery or a CTE holds.
+fn subquery<'a>(r: &pg_query::NodeRef<'a>) -> Option<&'a Node> {
+    match *r {
+        pg_query::NodeRef::SubLink(l) => l.subselect.as_deref(),
+        pg_query::NodeRef::RangeSubselect(rs) => rs.subquery.as_deref(),
+        pg_query::NodeRef::CommonTableExpr(c) => c.ctequery.as_deref(),
+        _ => None,
+    }
+}
+
+/// The relation names a FROM item makes visible to its query's columns:
+/// a table's or subquery's alias, a join's alias in place of its sides'.
+fn from_item_names(n: &Node, out: &mut Vec<String>) {
+    match n.node.as_ref() {
+        Some(N::RangeVar(rv)) => out.push(shown_name(rv)),
+        Some(N::RangeSubselect(rs)) => out.extend(rs.alias.iter().map(|a| a.aliasname.clone())),
+        Some(N::RangeFunction(rf)) => out.extend(rf.alias.iter().map(|a| a.aliasname.clone())),
+        Some(N::JoinExpr(j)) => match j.alias.as_ref() {
+            Some(a) => out.push(a.aliasname.clone()),
+            None => {
+                for side in [j.larg.as_deref(), j.rarg.as_deref()].into_iter().flatten() {
+                    from_item_names(side, out);
+                }
+            }
+        },
+        _ => {}
+    }
+}
+
 fn and_conjuncts<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
     match n.node.as_ref() {
         Some(N::BoolExpr(b)) if b.boolop == pg_query::protobuf::BoolExprType::AndExpr as i32 => {
@@ -1757,6 +1869,7 @@ mod rp1060_join_removal {
                 "k" => &[("a", "int4"), ("b", "text")],
                 "h" => &[("a", "int8"), ("b", "text")],
                 "n" => &[("a", "numeric"), ("b", "text")],
+                "s" => &[("a", "int4"), ("c", "text")],
                 _ => return None,
             };
             Some(TableDef::new(
@@ -1956,6 +2069,50 @@ mod rp1060_join_removal {
         }
         crate::set_views(Vec::new());
         crate::set_security_barrier_views(Vec::new());
+    }
+
+    /// A subquery's column resolves in its own FROM first
+    /// (`transformColumnRef`), so a sublink's `a` over a table with an `a`
+    /// does not read the inner relation, nor does a `k` its own FROM
+    /// names (RP-1339; PostgreSQL 15.20).
+    #[test]
+    fn a_subquerys_own_column_does_not_read_the_inner_relation() {
+        let join = "select e.b from e left join k on e.a = k.a where ";
+        for (cond, kept) in [
+            ("e.a in (select a from s)", "e.a IN (SELECT a FROM s)"),
+            (
+                "exists (select * from s where c = e.b)",
+                "EXISTS (SELECT * FROM s WHERE c = e.b)",
+            ),
+            (
+                "exists (select 1 from s k where k.a = e.a)",
+                "EXISTS (SELECT 1 FROM s k WHERE k.a = e.a)",
+            ),
+            (
+                "e.a in (select a from (select a from s) x)",
+                "e.a IN (SELECT a FROM (SELECT a FROM s) x)",
+            ),
+        ] {
+            assert_eq!(
+                removals(&format!("{join}{cond}")),
+                one("k", &["a"], &format!("SELECT e.b FROM e WHERE {kept}")),
+                "{cond}"
+            );
+        }
+        for cond in [
+            // Correlated: it reads the inner relation's row.
+            "exists (select 1 from s where s.a = k.a)",
+            "e.a in (select a from s where c = k.b)",
+            // `b` is no column of `s`: a level outside has it (here
+            // both `e` and `k`, so PostgreSQL raises 42702).
+            "exists (select 1 from s where c = b)",
+            // A FROM subquery sees none of its own level's FROM.
+            "exists (select 1 from s, (select k.a) x)",
+            // A join's alias hides the names of its sides.
+            "exists (select 1 from (s join s s2 using (a)) j where k.a = 1)",
+        ] {
+            assert_eq!(removals(&format!("{join}{cond}")), Vec::new(), "{cond}");
+        }
     }
 
     /// A subquery with no FROM and no WHERE is one row: its join is removed
