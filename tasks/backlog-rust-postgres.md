@@ -1533,7 +1533,13 @@ one beside it.
       log which commit moved `COMMITS_STARTED` inside the wait, then narrow
       the check to commits a snapshot move could make visible to the
       transaction (`no_commit_touching_since`, as the READ COMMITTED path
-      already does for the oid counter).
+      already does for the oid counter). An instrumented build (run
+      47368235460 on the never-merged `rp-2001-diag`) logged every refused
+      move while the REPEATABLE READ wait tests ran 720 times beside CPU
+      load: none failed, and the 90 refusals were all a commit on the
+      test's own table, where refusing is right. The one failure came
+      inside the whole slice suite, so the commit it met is one these tests
+      alone never make.
       Verify: none -- one intermittent CI failure; the slice test is the regression test once fixed
       Backlog-ID: RP-2001
 
