@@ -12513,10 +12513,10 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
-    # RP-1171): the WHERE's constant joins the class, which then needs no
-    # join clause.
+    # RP-1171, fixed): the WHERE's constant joined the class, which then
+    # needed no join clause.
     "an expression class beside a where fixing its column takes the constant": (
-        "RP-1347",
+        "RP-1347:fixed",
         _ANALYSED,
         "explain select e.b from e join k on e.a = k.a - 1 and e.a = k.a where k.a = 3",
         [
@@ -12529,10 +12529,10 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
-    # RP-1171): the IN list costs more than the class's restriction, which
-    # `order_qual_clauses` puts first.
+    # RP-1171, fixed): the IN list cost more than the class's restriction,
+    # which `order_qual_clauses` put first.
     "an expression class beside a where in list orders the list last": (
-        "RP-1347",
+        "RP-1347:fixed",
         _ANALYSED,
         "explain select e.b from e join k on e.a = k.a - 1 and e.a = k.a"
         " where k.b in ('v1', 'v2', 'v3', 'v4', 'v5')",
@@ -12543,6 +12543,314 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  ->  Hash  (cost=26.25..26.25 rows=3 width=4)",
             "        ->  Seq Scan on k  (cost=0.00..26.25 rows=3 width=4)",
             "              Filter: (((a - 1) = a) AND (b = ANY ('{v1,v2,v3,v4,v5}'::text[])))",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1347, fixed): an OR
+    # costs its two operators, a tie the WHERE's conjunct wins.
+    "an expression class beside a where or keeps the or first": (
+        "RP-1347:fixed",
+        _ANALYSED,
+        "explain select e.b from e join k on e.a = k.a - 1 and e.a = k.a where"
+        " k.b = 'v1' or k.b = 'v2'",
+        [
+            "Hash Join  (cost=25.01..42.65 rows=1 width=3)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=25.00..25.00 rows=1 width=4)",
+            "        ->  Seq Scan on k  (cost=0.00..25.00 rows=1 width=4)",
+            "              Filter: (((b = 'v1'::text) OR (b = 'v2'::text)) AND ((a - 1) = a))",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1347, fixed): a null
+    # test costs nothing.
+    "an expression class beside a where null test": (
+        "RP-1347:fixed",
+        _ANALYSED,
+        "explain select e.b from e join k on e.a = k.a - 1 and e.a = k.a where k.b is not null",
+        [
+            "Hash Join  (cost=20.06..37.70 rows=5 width=3)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=20.00..20.00 rows=5 width=4)",
+            "        ->  Seq Scan on k  (cost=0.00..20.00 rows=5 width=4)",
+            "              Filter: ((b IS NOT NULL) AND ((a - 1) = a))",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1347, fixed): a
+    # cheaper conjunct, then the IN list, then the class's restriction.
+    "an expression class beside a where in list of three": (
+        "RP-1347:fixed",
+        _ANALYSED,
+        "explain select e.b from e join k on e.a = k.a - 1 and e.a = k.a where"
+        " k.b in ('v1', 'v2', 'v3') and k.b <> 'v9'",
+        [
+            "Hash Join  (cost=26.26..43.90 rows=1 width=3)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=26.25..26.25 rows=1 width=4)",
+            "        ->  Seq Scan on k  (cost=0.00..26.25 rows=1 width=4)",
+            "              Filter: ((b <> 'v9'::text) AND (b = ANY ('{v1,v2,v3}'::text[]))"
+            " AND ((a - 1) = a))",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1347, fixed).
+    "explain verbose of an expression class beside a where in list": (
+        "RP-1347:fixed",
+        _ANALYSED,
+        "explain verbose select e.b from e join k on e.a = k.a - 1 and e.a = k.a"
+        " where k.b in ('v1', 'v2', 'v3', 'v4', 'v5')",
+        [
+            "Hash Join  (cost=26.29..43.92 rows=3 width=3)",
+            "  Output: e.b",
+            "  Inner Unique: true",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on public.e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        Output: e.a, e.b",
+            "  ->  Hash  (cost=26.25..26.25 rows=3 width=4)",
+            "        Output: k.a",
+            "        ->  Seq Scan on public.k  (cost=0.00..26.25 rows=3 width=4)",
+            "              Output: k.a",
+            "              Filter: (((k.a - 1) = k.a)"
+            " AND (k.b = ANY ('{v1,v2,v3,v4,v5}'::text[])))",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1347, fixed): a range
+    # over a class's column restricts it, adding no constant.
+    "an expression class beside a where range over its column": (
+        "RP-1347:fixed",
+        _ANALYSED,
+        "explain select e.b from e join k on e.a = k.a - 1 and e.a = k.a where k.a > 3",
+        [
+            "Hash Join  (cost=22.56..40.20 rows=5 width=3)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=22.50..22.50 rows=5 width=4)",
+            "        ->  Seq Scan on k  (cost=0.00..22.50 rows=5 width=4)",
+            "              Filter: ((a > 3) AND ((a - 1) = a))",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1347, fixed): the
+    # WHERE's own conjunct before the member's restriction.
+    "an expression class constant beside the where's other conjunct": (
+        "RP-1347:fixed",
+        _ANALYSED,
+        "explain select e.b from e join k on e.a = k.a - 1 and e.a = k.a where"
+        " k.a = 3 and k.b <> 'x'",
+        [
+            "Nested Loop  (cost=0.28..25.81 rows=1 width=3)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.30 rows=1 width=4)",
+            "        Index Cond: (a = 3)",
+            "        Filter: ((b <> 'x'::text) AND ((a - 1) = 3))",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1347, fixed): an
+    # expression member of the other table restricts that table.
+    "an expression class constant restricts the other table by its member": (
+        "RP-1347:fixed",
+        _ANALYSED,
+        "explain select e.b from e join k on e.a - 1 = k.a and e.a = k.a where k.a = 3",
+        [
+            "Nested Loop  (cost=0.28..30.80 rows=1 width=3)",
+            "  ->  Seq Scan on e  (cost=0.00..22.50 rows=1 width=7)",
+            "        Filter: ((a = 3) AND ((a - 1) = 3))",
+            "  ->  Index Only Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=4)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1347, fixed): two
+    # expression members of one table, in the class's order.
+    "an expression class constant with two members of one table": (
+        "RP-1347:fixed",
+        _ANALYSED,
+        "explain select e.b from e join k on e.a = k.a - 1 and e.a = k.a + 1 and"
+        " e.a = k.a where k.a = 3",
+        [
+            "Nested Loop  (cost=0.28..25.81 rows=1 width=3)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Only Scan using k_pkey on k  (cost=0.28..8.30 rows=1 width=4)",
+            "        Index Cond: (a = 3)",
+            "        Filter: (((a - 1) = 3) AND ((a + 1) = 3))",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1347, fixed).
+    "explain verbose of an expression class constant": (
+        "RP-1347:fixed",
+        _ANALYSED,
+        "explain verbose select e.b from e join k on e.a = k.a - 1 and e.a = k.a where k.a = 3",
+        [
+            "Nested Loop  (cost=0.28..25.81 rows=1 width=3)",
+            "  Output: e.b",
+            "  ->  Seq Scan on public.e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Output: e.a, e.b",
+            "        Filter: (e.a = 3)",
+            "  ->  Index Only Scan using k_pkey on public.k  (cost=0.28..8.30 rows=1 width=4)",
+            "        Output: k.a",
+            "        Index Cond: (k.a = 3)",
+            "        Filter: ((k.a - 1) = 3)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1347, fixed).
+    "an aggregate over an expression class constant": (
+        "RP-1347:fixed",
+        _ANALYSED,
+        "explain select count(*) from e join k on e.a = k.a - 1 and e.a = k.a where k.a = 3",
+        [
+            "Aggregate  (cost=25.81..25.82 rows=1 width=8)",
+            "  ->  Nested Loop  (cost=0.28..25.81 rows=1 width=0)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=4)",
+            "              Filter: (a = 3)",
+            "        ->  Index Only Scan using k_pkey on k  (cost=0.28..8.30 rows=1 width=4)",
+            "              Index Cond: (a = 3)",
+            "              Filter: ((a - 1) = 3)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1347, fixed): the
+    # member's restriction under a Sort.
+    "an expression class constant under an order by": (
+        "RP-1347:fixed",
+        _ANALYSED,
+        "explain select e.b from e join k on e.a = k.a - 1 and e.a = k.a where"
+        " k.a = 3 order by e.b",
+        [
+            "Sort  (cost=25.82..25.82 rows=1 width=3)",
+            "  Sort Key: e.b",
+            "  ->  Nested Loop  (cost=0.28..25.81 rows=1 width=3)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "              Filter: (a = 3)",
+            "        ->  Index Only Scan using k_pkey on k  (cost=0.28..8.30 rows=1 width=4)",
+            "              Index Cond: (a = 3)",
+            "              Filter: ((a - 1) = 3)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1347, fixed): and
+    # under a Limit.
+    "an expression class constant under a limit": (
+        "RP-1347:fixed",
+        _ANALYSED,
+        "explain select e.b from e join k on e.a = k.a - 1 and e.a = k.a where k.a = 3 limit 1",
+        [
+            "Limit  (cost=0.28..25.81 rows=1 width=3)",
+            "  ->  Nested Loop  (cost=0.28..25.81 rows=1 width=3)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "              Filter: (a = 3)",
+            "        ->  Index Only Scan using k_pkey on k  (cost=0.28..8.30 rows=1 width=4)",
+            "              Index Cond: (a = 3)",
+            "              Filter: ((a - 1) = 3)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1347, fixed): a
+    # class over text, its expression member's restriction on the scan
+    # it filters, the cheaper side outer.
+    "an expression class constant over text": (
+        "RP-1347:fixed",
+        _ANALYSED,
+        "explain select e.b from e join k on e.b = k.b || 'x' and e.b = k.b where k.b = 'v1'",
+        [
+            "Nested Loop  (cost=0.00..41.00 rows=100 width=3)",
+            "  ->  Seq Scan on k  (cost=0.00..22.50 rows=1 width=3)",
+            "        Filter: ((b = 'v1'::text) AND ((b || 'x'::text) = 'v1'::text))",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=100 width=3)",
+            "        Filter: (b = 'v1'::text)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1347): `<>`
+    # over a class's column restricts it, adding no constant.
+    "an expression class beside a where not equal over its column": (
+        "RP-1347",
+        _ANALYSED,
+        "explain select e.b from e join k on e.a = k.a - 1 and e.a = k.a where k.a <> 3",
+        [
+            "Hash Join  (cost=22.56..40.20 rows=5 width=3)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=22.50..22.50 rows=5 width=4)",
+            "        ->  Seq Scan on k  (cost=0.00..22.50 rows=5 width=4)",
+            "              Filter: ((a <> 3) AND ((a - 1) = a))",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1347): a range
+    # its index serves.
+    "an expression class beside a where range its index serves": (
+        "RP-1347",
+        _ANALYSED,
+        "explain select e.b from e join k on e.a = k.a - 1 and e.a = k.a where"
+        " k.a between 3 and 100",
+        [
+            "Hash Join  (cost=10.74..28.37 rows=1 width=3)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=10.73..10.73 rows=1 width=4)",
+            "        ->  Index Only Scan using k_pkey on k  (cost=0.28..10.73 rows=1 width=4)",
+            "              Index Cond: ((a >= 3) AND (a <= 100))",
+            "              Filter: ((a - 1) = a)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1347): an IN
+    # list over a class's column, its index's.
+    "an expression class beside a where in list over its column": (
+        "RP-1347",
+        _ANALYSED,
+        "explain select e.b from e join k on e.a = k.a - 1 and e.a = k.a where k.a in (3, 4)",
+        [
+            "Hash Join  (cost=12.61..30.24 rows=1 width=3)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=12.60..12.60 rows=1 width=4)",
+            "        ->  Index Only Scan using k_pkey on k  (cost=0.28..12.60 rows=1 width=4)",
+            "              Index Cond: (a = ANY ('{3,4}'::integer[]))",
+            "              Filter: ((a - 1) = a)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1347): an OR
+    # over a class's column, a BitmapOr of its index.
+    "an expression class beside a where or over its column": (
+        "RP-1347",
+        _ANALYSED,
+        "explain select e.b from e join k on e.a = k.a - 1 and e.a = k.a where k.a = 3 or k.a = 4",
+        [
+            "Hash Join  (cost=12.82..30.46 rows=1 width=3)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=12.81..12.81 rows=1 width=4)",
+            "        ->  Bitmap Heap Scan on k  (cost=8.57..12.81 rows=1 width=4)",
+            "              Recheck Cond: ((a = 3) OR (a = 4))",
+            "              Filter: ((a - 1) = a)",
+            "              ->  BitmapOr  (cost=8.57..8.57 rows=2 width=0)",
+            "                    ->  Bitmap Index Scan on k_pkey  (cost=0.00..4.28 rows=1 width=0)",
+            "                          Index Cond: (a = 3)",
+            "                    ->  Bitmap Index Scan on k_pkey  (cost=0.00..4.28 rows=1 width=0)",
+            "                          Index Cond: (a = 4)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1347): a
+    # second constant for a member: two unequal constants in one class
+    # (`generate_base_implied_equalities_const`).
+    "an expression class with two constants is a one-time false filter": (
+        "RP-1347",
+        _ANALYSED,
+        "explain select e.b from e join k on e.a = k.a - 1 and e.a = k.a where"
+        " k.a = 3 and k.a - 1 = 2",
+        [
+            "Result  (cost=0.00..0.00 rows=0 width=3)",
+            "  One-Time Filter: false",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1347): an
+    # index on a member's expression, which the plan does not use.
+    "an expression class constant beside an index on its member": (
+        "RP-1347",
+        _ANALYSED + ["create index on k ((a - 1))"],
+        "explain select e.b from e join k on e.a = k.a - 1 and e.a = k.a where k.a = 3",
+        [
+            "Nested Loop  (cost=0.28..25.81 rows=1 width=3)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Only Scan using k_pkey on k  (cost=0.28..8.30 rows=1 width=4)",
+            "        Index Cond: (a = 3)",
+            "        Filter: ((a - 1) = 3)",
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working

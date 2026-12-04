@@ -4473,6 +4473,39 @@ impl PgHandler {
     /// (RP-1320). Two equalities that share a member are one class, which
     /// is not modelled.
     fn joined_class_sides(&self, sel: &secantus_pgplan::Select) -> Option<ClassSides> {
+        // An equivalence class over expressions that a WHERE constant
+        // fixes (RP-1347): the join of its two columns, each expression
+        // member a restriction of its side.
+        if let Some((reduced, members)) = self.expr_class_constant(sel) {
+            let mut sides = self.joined_class_sides(&reduced)?;
+            if !sides.more.is_empty() {
+                return None;
+            }
+            for (left, quals) in [(true, &mut sides.a), (false, &mut sides.b)] {
+                // A comparison of an expression the WHERE wrote could be
+                // one of the class's members, which would put a second
+                // constant in it: not modelled.
+                if quals
+                    .exprs
+                    .iter()
+                    .any(|q| q.op == secantus_pgplan::colstats::Op::Eq)
+                {
+                    return None;
+                }
+                let mut exprs = (*quals.exprs).clone();
+                for (_, q) in members.iter().filter(|(l, _)| *l == left) {
+                    for f in &q.fields {
+                        if !quals.read.contains(f) {
+                            quals.read.push(f.clone());
+                        }
+                    }
+                    exprs.push(q.clone());
+                }
+                quals.exprs = std::rc::Rc::new(exprs);
+            }
+            sides.expr_members = true;
+            return Some(sides);
+        }
         let (a, b, more, filter, left_join, target_width) = self.joined_sides(sel)?;
         // A self join's two sides are two relations (RP-1242).
         if a.alias == b.alias || filter.count != 0 || left_join {
@@ -4603,7 +4636,113 @@ impl PgHandler {
             more,
             target_width,
             fixed,
+            expr_members: false,
         })
+    }
+
+    /// A two-table inner join whose ON is one equivalence class over
+    /// expressions ([`join_classes`]) holding one bare column of each
+    /// table, one of them fixed by a WHERE constant (RP-1347): `e.a = k.a
+    /// - 1 and e.a = k.a where k.a = 3`. The constant joins the class
+    /// (`process_equivalence`), and `generate_base_implied_equalities_const`
+    /// restricts each member to it: the join of the two columns alone,
+    /// which [`Self::joined_class_sides`] prices with no join clause left,
+    /// and each expression member's equality to the constant a
+    /// restriction of its side, `(left side, qual)`. `None` for any other
+    /// join (and the classes then priced as [`classes_modelled`] says).
+    #[allow(clippy::type_complexity)]
+    fn expr_class_constant(
+        &self,
+        sel: &secantus_pgplan::Select,
+    ) -> Option<(
+        secantus_pgplan::Select,
+        Vec<(bool, secantus_pgplan::ExprQual)>,
+    )> {
+        let (classes, _, exprs) = class_constant_members(sel)?;
+        let mut reduced = sel.clone();
+        let sub = reduced.sub.as_mut()?;
+        let secantus_pgplan::Statement::JoinRows(j) = sub.plan.as_mut() else {
+            return None;
+        };
+        let secantus_pgplan::joins::JoinNode::Join {
+            left,
+            right,
+            equi,
+            equi_reversed,
+            expr_keys,
+            ..
+        } = &mut j.tree
+        else {
+            return None;
+        };
+        let column = |left: bool| {
+            classes
+                .members
+                .iter()
+                .find(|m| m.left == left && m.column.is_some())
+                .and_then(|m| m.column)
+        };
+        let pair = (column(true)?.to_string(), column(false)?.to_string());
+        // Each expression member's fields, as its scan stores them.
+        let stored = |node: &secantus_pgplan::joins::JoinNode, key: &str| -> Option<String> {
+            let secantus_pgplan::joins::JoinNode::Leaf { plan, columns, .. } = node else {
+                return None;
+            };
+            let secantus_pgplan::Statement::Select(leaf) = plan.as_ref() else {
+                return None;
+            };
+            let (_, name) = columns.iter().find(|(k, _)| k == key)?;
+            leaf.columns
+                .iter()
+                .find(|(out, _)| out == name)
+                .map(|(_, f)| f.clone())
+        };
+        let mut quals = Vec::new();
+        for (n, &m) in exprs.iter().enumerate() {
+            let member = &classes.members[m];
+            let mut keys = std::collections::HashSet::new();
+            if !secantus_pgplan::joins::expr_reads(member.expr?, &mut keys) || keys.is_empty() {
+                return None;
+            }
+            let mut keys: Vec<String> = keys.into_iter().collect();
+            keys.sort();
+            let node = if member.left { &**left } else { &**right };
+            let fields = keys
+                .iter()
+                .map(|k| stored(node, k))
+                .collect::<Option<Vec<_>>>()?;
+            // A table with an index on an expression could match one
+            // (`match_clause_to_indexcol`): not modelled.
+            let secantus_pgplan::joins::JoinNode::Leaf { def, .. } = node else {
+                return None;
+            };
+            if self
+                .planner_index_relations()
+                .iter()
+                .any(|r| r.table.name == def.name && r.keys.contains(&0))
+            {
+                return None;
+            }
+            quals.push((
+                member.left,
+                secantus_pgplan::ExprQual {
+                    // No index's expression: a name of its own, so two
+                    // members are two expressions (`clauselist_selectivity`).
+                    expr: format!("\u{1f}class member {n}"),
+                    op: secantus_pgplan::colstats::Op::Eq,
+                    // The expression's operators, and the equality's.
+                    operators: member.ops? + 1,
+                    fields,
+                    pattern: None,
+                    no_constant: false,
+                    clause: None,
+                },
+            ));
+        }
+        *equi = vec![pair];
+        *equi_reversed = vec![false];
+        expr_keys.clear();
+        Some((reduced, quals))
     }
 
     /// For EXPLAIN ANALYZE (RP-1303): the scans of a join whose key a WHERE
@@ -4630,6 +4769,11 @@ impl PgHandler {
             return Some([side(&j.left)?, side(&j.right)?]);
         }
         let sides = self.joined_class_sides(sel)?;
+        // The rows an expression member's restriction removes are not
+        // counted (RP-1347).
+        if sides.expr_members {
+            return None;
+        }
         let scan = |p: &JoinedSide, joined_on: Vec<String>| ClassScan {
             alias: p.alias.clone(),
             table: p.table.clone(),
@@ -4906,6 +5050,7 @@ impl PgHandler {
             more,
             target_width,
             fixed,
+            ..
         } = self.joined_class_sides(sel)?;
         if !more.is_empty() && !self.no_further_index(&a, &b, &more) {
             return None;
@@ -12381,6 +12526,59 @@ pub(crate) fn join_classes<'j>(
     })
 }
 
+/// The one equivalence class of `sel`'s ON where a WHERE constant could
+/// fix it (RP-1347, [`PgHandler::expr_class_constant`]): an inner join
+/// of two tables whose every ON conjunct is an equality of the class, no
+/// join filter beside them, with one bare column of each table among its
+/// members. The class, the two tables' aliases, and its expression
+/// members, in the class's order.
+pub(crate) fn class_constant_members(
+    sel: &secantus_pgplan::Select,
+) -> Option<(JoinClasses<'_>, (&str, &str), Vec<usize>)> {
+    use secantus_pgplan::joins::{JoinKind, JoinNode};
+    let secantus_pgplan::Statement::JoinRows(j) = sel.sub.as_ref()?.plan.as_ref() else {
+        return None;
+    };
+    let JoinNode::Join {
+        kind: JoinKind::Inner,
+        left,
+        right,
+        on: Some(_),
+        on_other: false,
+        on_filters,
+        equi,
+        equi_reversed,
+        merged,
+        expr_keys,
+        ..
+    } = &j.tree
+    else {
+        return None;
+    };
+    if !merged.is_empty() || expr_keys.is_empty() || !on_filters.is_empty() {
+        return None;
+    }
+    let classes = join_classes(equi, equi_reversed, expr_keys)?;
+    let [_] = classes.joins.as_slice() else {
+        return None;
+    };
+    for left in [true, false] {
+        let columns = classes
+            .members
+            .iter()
+            .filter(|m| m.left == left && m.column.is_some())
+            .count();
+        if columns != 1 {
+            return None;
+        }
+    }
+    let exprs = (0..classes.members.len())
+        .filter(|&m| classes.members[m].column.is_none())
+        .collect();
+    let aliases = (leaf_alias(left)?, leaf_alias(right)?);
+    Some((classes, aliases, exprs))
+}
+
 /// The equivalence classes of `sel`'s join where an expression key shares
 /// a member with another clause ([`join_classes`], RP-1117), and the two
 /// tables' aliases, where [`classes_modelled`] says they are modelled.
@@ -12418,9 +12616,14 @@ pub(crate) fn shared_join_classes(
 /// Whether a join's [`JoinClasses`] are modelled: an inner join of two
 /// plain tables (RP-1117), beside its ON's other conjuncts, its join
 /// filter, and a WHERE whose conjuncts each read one table and no column
-/// of a class, each pushed to its table's scan (RP-1171). A WHERE
-/// conjunct over a class's column could add a constant to the class
-/// (`process_equivalence`), which is not modelled.
+/// of a class, each pushed to its table's scan (RP-1171), whatever they
+/// cost: `order_qual_clauses` sorts them among the class's restrictions
+/// ([`crate::explain::attach_scan_filters`], RP-1347). A WHERE conjunct
+/// over a class's column is modelled where it is a range or `<>`
+/// comparison with a constant, a restriction like any other; an equality
+/// adds its constant to the class (`process_equivalence`), which
+/// [`PgHandler::class_join`] models instead
+/// ([`PgHandler::expr_class_constant`]).
 pub(crate) fn classes_modelled(
     sel: &secantus_pgplan::Select,
     j: &secantus_pgplan::joins::JoinRows,
@@ -12454,12 +12657,14 @@ pub(crate) fn classes_modelled(
             (None, None) => return false,
         }
     }
-    let Some(above) = joined_conjuncts(&sel.filter) else {
+    // An OR one side's scan holds whole is that side's (RP-1347), and its
+    // own WHERE is checked below.
+    let Some((above, _)) = conjuncts_above(&sel.filter, &[left, right]) else {
         return false;
     };
     if above
         .iter()
-        .any(|(k, v)| keys.contains(k) || !plain_comparison(v))
+        .any(|(k, v)| keys.contains(k) && !adds_no_constant(v))
     {
         return false;
     }
@@ -12474,49 +12679,49 @@ pub(crate) fn classes_modelled(
         if leaf.residual.is_some() {
             return false;
         }
-        let mut read = Vec::new();
-        if crate::filter_fields(&leaf.filter, &mut read).is_none()
-            || !plain_comparisons(&leaf.filter)
-        {
-            return false;
-        }
-        !columns.iter().any(|(key, name)| {
-            keys.contains(key)
-                && leaf
-                    .columns
+        // The stored fields of the classes' columns.
+        let class_fields: Vec<&str> = columns
+            .iter()
+            .filter(|(key, _)| keys.contains(key))
+            .filter_map(|(_, name)| {
+                leaf.columns
                     .iter()
-                    .any(|(out, field)| out == name && read.contains(field))
+                    .find(|(out, _)| out == name)
+                    .map(|(_, f)| f.as_str())
+            })
+            .collect();
+        let Some(conjuncts) = top_conjuncts(&leaf.filter) else {
+            return false;
+        };
+        conjuncts.iter().all(|c| {
+            c.iter().all(|(k, v)| {
+                let mut read = Vec::new();
+                let one = Document::from_iter([(k.clone(), v.clone())]);
+                crate::filter_fields(&one, &mut read).is_some()
+                    && (!read.iter().any(|f| class_fields.contains(&f.as_str()))
+                        || !k.starts_with('$') && adds_no_constant(v))
+            })
         })
     };
     plain(left) && plain(right)
 }
 
-/// Whether a lowered filter is an AND of [`plain_comparison`]s.
-fn plain_comparisons(filter: &Document) -> bool {
-    filter.iter().all(|(k, v)| match (k.as_str(), v) {
-        ("$and", bson::Bson::Array(items)) => items
-            .iter()
-            .all(|i| i.as_document().is_some_and(plain_comparisons)),
-        (k, _) if k.starts_with('$') => false,
-        (_, v) => plain_comparison(v),
-    })
-}
-
-/// Whether a field's condition is one comparison with a constant, the one
-/// operator `cost_qual_eval` charges a row: the equality a bare value
-/// makes, or one of `$eq`, `$ne`, `$gt`, `$gte`, `$lt` and `$lte`. Not an
-/// IN list or an OR, which charge more (RP-1171).
-fn plain_comparison(v: &bson::Bson) -> bool {
+/// Whether a field's condition is a range or `<>` comparison with a
+/// constant, which restricts a class's column without joining the class
+/// (`process_equivalence` takes only an equality, RP-1347).
+fn adds_no_constant(v: &bson::Bson) -> bool {
     match v {
         bson::Bson::Document(d) => {
-            d.len() == 1
+            !d.is_empty()
                 && d.iter().all(|(op, c)| {
-                    matches!(op.as_str(), "$eq" | "$ne" | "$gt" | "$gte" | "$lt" | "$lte")
-                        && !matches!(c, bson::Bson::Document(_) | bson::Bson::Array(_))
+                    matches!(op.as_str(), "$ne" | "$gt" | "$gte" | "$lt" | "$lte")
+                        && !matches!(
+                            c,
+                            bson::Bson::Document(_) | bson::Bson::Array(_) | bson::Bson::Null
+                        )
                 })
         }
-        bson::Bson::Array(_) | bson::Bson::RegularExpression(_) => false,
-        _ => true,
+        _ => false,
     }
 }
 
@@ -12608,6 +12813,9 @@ struct ClassSides {
     target_width: i64,
     /// The classes a constant fixes, in the ON's order.
     fixed: Vec<FixedClass>,
+    /// Each side's expression comparisons hold an expression class's
+    /// members' equalities to its constant (RP-1347).
+    expr_members: bool,
 }
 
 /// An ON equality's equivalence class that a WHERE constant fixes.

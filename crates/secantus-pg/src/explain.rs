@@ -4245,17 +4245,74 @@ pub(crate) fn class_join_texts(
     Some((cond, filters))
 }
 
+/// The restrictions an equivalence class a WHERE constant fixes gives its
+/// expression members (RP-1347, [`crate::scan_estimate::class_constant_members`]):
+/// `(member = constant)` each, by the scan's alias with the operators it
+/// evaluates, as [`attach_scan_filters`] takes them. Each member's text is
+/// its operand in the ON conjunct that first wrote it (`on`), the
+/// constant's the WHERE equality's on the fixed column `from`, `(alias,
+/// column)`, among `quals`. `None` where `on` is not the class's
+/// conjuncts or no such equality is found.
+#[allow(clippy::type_complexity)]
+pub(crate) fn class_constant_filters(
+    on: &str,
+    classes: &crate::scan_estimate::JoinClasses<'_>,
+    aliases: (&str, &str),
+    exprs: &[usize],
+    from: &(String, String),
+    quals: &[secantus_pgplan::ruleutils::JoinQual],
+) -> Option<Vec<(String, Vec<(u32, String)>)>> {
+    let operands: Vec<(String, String)> = split_conjuncts(on)
+        .iter()
+        .map(|p| comparison_operands(p))
+        .collect::<Option<_>>()?;
+    let (alias, column) = from;
+    let qualified = format!("{alias}.{column}");
+    let constant = quals
+        .iter()
+        .filter(|q| q.1.as_deref() == Some(alias.as_str()))
+        .find_map(|q| {
+            let body = q.0.strip_prefix('(')?.strip_suffix(')')?;
+            let (l, r) = body.split_once(" = ")?;
+            if r.contains(" = ") {
+                return None;
+            }
+            let col = |t: &str| t == column || t == qualified;
+            match (col(l), col(r)) {
+                (true, false) => Some(r.to_string()),
+                (false, true) => Some(l.to_string()),
+                _ => None,
+            }
+        })?;
+    let mut filters: Vec<(String, Vec<(u32, String)>)> = Vec::new();
+    for &m in exprs {
+        let member = classes.members.get(m)?;
+        let (l, r) = operands.get(member.at.0)?;
+        let text = if member.at.1 { r } else { l };
+        let side = if member.left { aliases.0 } else { aliases.1 };
+        let qual = (member.ops? + 1, format!("({text} = {constant})"));
+        match filters.iter_mut().find(|(a, _)| a == side) {
+            Some((_, q)) => q.push(qual),
+            None => filters.push((side.to_string(), vec![qual])),
+        }
+    }
+    Some(filters)
+}
+
 /// Give each scan named in `filters` (by its alias, or its relation's
 /// name) those quals as its `Filter`, cheapest first as
 /// `order_qual_clauses` sorts them (stable, so ties keep their order),
 /// prefixed only under VERBOSE (`show_scan_qual`). A scan with a
-/// `Filter` of its own (its WHERE's comparisons, each one operator or
-/// none, [`crate::scan_estimate::classes_modelled`]) keeps those first:
-/// every class restriction costs two operators or more (RP-1171).
+/// `Filter` of its own (its WHERE's conjuncts) holds those first in its
+/// `baserestrictinfo`, the class's restrictions appended after them
+/// (`generate_base_implied_equalities`), so each class qual goes before
+/// the first of its own that costs more (`cost`, in operators: an IN
+/// list of five, RP-1347), and after one whose cost is not modelled.
 pub(crate) fn attach_scan_filters(
     root: &mut PlanNode,
     filters: &[(String, Vec<(u32, String)>)],
     verbose: bool,
+    cost: &dyn Fn(&str, &str) -> Option<f64>,
 ) {
     let mut own = Vec::new();
     let prop = |k: &str| {
@@ -4271,17 +4328,28 @@ pub(crate) fn attach_scan_filters(
         if let Some((alias, quals)) = filters.iter().find(|(a, _)| own.contains(a)) {
             let mut quals = quals.clone();
             quals.sort_by_key(|(cost, _)| *cost);
-            let mut texts: Vec<String> = Vec::new();
+            // Each of the scan's own conjuncts, and what it costs.
+            let mut texts: Vec<(Option<f64>, String)> = Vec::new();
             let own_filter = root.details.iter().position(|(k, _)| k == "Filter");
             if let Some(i) = own_filter {
                 let (_, text) = root.details.remove(i);
-                texts.extend(split_conjuncts(&text));
+                texts.extend(split_conjuncts(&text).into_iter().map(|t| {
+                    let priced = cost(alias, &t).or_else(|| cost(alias, &unqualify(&t, alias)));
+                    (priced, t)
+                }));
             }
-            texts.extend(
-                quals
-                    .into_iter()
-                    .map(|(_, q)| if verbose { q } else { unqualify(&q, alias) }),
-            );
+            for (ops, q) in quals {
+                let q = if verbose { q } else { unqualify(&q, alias) };
+                let ops = f64::from(ops);
+                // After every conjunct that costs no more, or is not
+                // priced: the last of them.
+                let at = texts
+                    .iter()
+                    .rposition(|(c, _)| c.is_none_or(|c| c <= ops))
+                    .map_or(0, |i| i + 1);
+                texts.insert(at, (Some(ops), q));
+            }
+            let mut texts: Vec<String> = texts.into_iter().map(|(_, t)| t).collect();
             let text = match texts.len() {
                 1 => texts.remove(0),
                 _ => format!("({})", texts.join(" AND ")),
@@ -4291,7 +4359,7 @@ pub(crate) fn attach_scan_filters(
         }
     }
     for c in &mut root.children {
-        attach_scan_filters(c, filters, verbose);
+        attach_scan_filters(c, filters, verbose, cost);
     }
 }
 
@@ -5165,6 +5233,65 @@ mod class_join_cond_tests {
             class_join_cond(&two, false),
             "((e.b = k.b) AND (e.c = k.c))"
         );
+    }
+}
+
+#[cfg(test)]
+mod attach_scan_filters_tests {
+    use super::{attach_scan_filters, PlanNode};
+
+    fn scan(filter: &str) -> PlanNode {
+        let mut k = PlanNode::new("Seq Scan on k");
+        k.props.push(("Relation Name".into(), "k".into()));
+        k.details.push(("Filter".into(), filter.into()));
+        k
+    }
+
+    /// A class's restriction goes before the first of the scan's own
+    /// conjuncts that costs more, after each that costs no more or is not
+    /// priced, as `order_qual_clauses` sorts the list stably (RP-1347).
+    #[test]
+    fn a_class_qual_is_ordered_by_cost_among_the_scans_own() {
+        let list = "(b = ANY ('{v1,v2,v3,v4,v5}'::text[]))";
+        let ne = "(b <> 'v9'::text)";
+        let class = vec![("k".to_string(), vec![(2, "((k.a - 1) = k.a)".to_string())])];
+        for (filter, costs, expected) in [
+            // An IN list of five costs 2.5 operators.
+            (
+                list.to_string(),
+                vec![(list, 2.5)],
+                format!("(((a - 1) = a) AND {list})"),
+            ),
+            // A tie keeps the scan's own first.
+            (
+                "((b = 'v1'::text) OR (b = 'v2'::text))".to_string(),
+                vec![("((b = 'v1'::text) OR (b = 'v2'::text))", 2.0)],
+                "(((b = 'v1'::text) OR (b = 'v2'::text)) AND ((a - 1) = a))".to_string(),
+            ),
+            (
+                format!("({ne} AND {list})"),
+                vec![(ne, 1.0), (list, 2.5)],
+                format!("({ne} AND ((a - 1) = a) AND {list})"),
+            ),
+            // A conjunct whose cost is not modelled keeps its place first.
+            (
+                list.to_string(),
+                vec![],
+                format!("({list} AND ((a - 1) = a))"),
+            ),
+        ] {
+            let mut root = scan(&filter);
+            let cost = |alias: &str, text: &str| {
+                assert_eq!(alias, "k");
+                costs.iter().find(|(t, _)| *t == text).map(|(_, c)| *c)
+            };
+            attach_scan_filters(&mut root, &class, false, &cost);
+            assert_eq!(
+                root.details,
+                vec![("Filter".to_string(), expected)],
+                "{filter}"
+            );
+        }
     }
 }
 
@@ -7619,11 +7746,15 @@ fn attach_verbose_class_join(
         [(k, _)] => k == label,
         _ => false,
     };
+    // An ON over expressions leaves no clause where its one class takes
+    // a constant (RP-1347): each expression member's restriction is
+    // attached after this ([`attach_scan_filters`]).
+    let no_clause = root.name == "Nested Loop" && root.details.is_empty();
     if !clauses
         || root.children.len() != 2
         || v.join_filter
         || !v.all_equal
-        || v.expr_on
+        || (v.expr_on && !no_clause)
         || v.rels.iter().all(|r| r.class_quals.is_empty())
     {
         return false;

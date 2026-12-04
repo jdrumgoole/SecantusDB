@@ -6473,26 +6473,25 @@ a bare expression. The gap tests are in
 
 ## Found while working RP-1171 (2026-11-29)
 
-- [ ] **An expression class beside a WHERE over one of its columns, or
-      beside a WHERE that is not plain comparisons, is unpriced.** `e`,
-      `k` analysed (1000 rows, `k.a` the primary key). An inner join whose
-      expression key shares a class with another clause is priced beside
-      a WHERE whose conjuncts each compare one column of one table, not a
-      class's, with a constant (`classes_modelled`, RP-1171); two shapes
-      are not. A WHERE fixing a class column (`e join k on e.a = k.a - 1
-      and e.a = k.a where k.a = 3`) puts the constant in the class
-      (`process_equivalence`), and PostgreSQL 15.20 drops the join clause
-      for `Nested Loop (cost=0.28..25.81 rows=1 width=3)` over `e`
-      filtered by `(a = 3)` and `k`'s `Index Only Scan using k_pkey` with
-      `Index Cond: (a = 3)` and `Filter: ((a - 1) = 3)`; here an unpriced
-      Hash Join on both ON clauses. An IN list (or an OR) costs more than
-      the class's restriction, which `order_qual_clauses` then puts first:
-      `where k.b in ('v1', 'v2', 'v3', 'v4', 'v5')` is `Hash Join
-      (cost=26.29..43.92 rows=3 width=3)` with `k` filtered by `(((a - 1)
-      = a) AND (b = ANY (...)))`; here unpriced, since
-      `attach_scan_filters` puts the class's quals after a scan's own,
-      which is right only for one-operator comparisons.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an expression class beside a where fixing its column takes the constant], tests/backlog/test_rp_explain_costs.py::test_plan[an expression class beside a where in list orders the list last]
+- [ ] **An expression class beside a WHERE restricting one of its columns
+      other than by one constant is unpriced.** `e`, `k` analysed (1000
+      rows, `k.a` the primary key), `e join k on e.a = k.a - 1 and e.a =
+      k.a`. A WHERE constant fixing a class column, a range over one read
+      sequentially, and a WHERE over other columns of any cost are priced
+      (RP-1347 in part: `expr_class_constant`, `classes_modelled`,
+      `attach_scan_filters`). Still unpriced, each measured on PostgreSQL
+      15.20: `where k.a <> 3` is a Hash Join with `k` filtered by `((a <>
+      3) AND ((a - 1) = a))` (`adds_no_constant` admits a `$ne`; where
+      this one is refused is not yet traced); a range its index serves
+      (`between 3 and 100`), an IN list (`in (3, 4)`: `Index Cond: (a =
+      ANY ('{3,4}'::integer[]))`) and an OR (`k.a = 3 or k.a = 4`: a
+      BitmapOr of `k_pkey`) each put an index path under the Hash; a
+      second constant for a member (`and k.a - 1 = 2`) makes two unequal
+      constants in one class, `Result` with `One-Time Filter: false`; and
+      an index on a member's expression (`create index on k ((a - 1))`),
+      which `expr_class_constant` refuses although PostgreSQL's plan does
+      not use it (the Nested Loop over `k_pkey`).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an expression class beside a where not equal over its column], tests/backlog/test_rp_explain_costs.py::test_plan[an expression class beside a where range its index serves], tests/backlog/test_rp_explain_costs.py::test_plan[an expression class beside a where in list over its column], tests/backlog/test_rp_explain_costs.py::test_plan[an expression class beside a where or over its column], tests/backlog/test_rp_explain_costs.py::test_plan[an expression class with two constants is a one-time false filter], tests/backlog/test_rp_explain_costs.py::test_plan[an expression class constant beside an index on its member]
       Backlog-ID: RP-1347
 
 ## Found while working RP-1380 (2026-12-03)
