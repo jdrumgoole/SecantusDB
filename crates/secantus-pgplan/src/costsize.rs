@@ -686,7 +686,12 @@ pub fn fuzzily_cheaper(new: (f64, f64), old: (f64, f64)) -> bool {
 /// which `match_clause_to_index` matches too but which bounds nothing
 /// (`btcostestimate`'s `indexBoundQuals` stop at the leading column
 /// without a qual), so every scan reads the whole index and checks each
-/// entry against the quals. `(startup, total)`.
+/// entry against the quals -- unless the leading column has an `=` of
+/// its own (`x = 5 and y > e.a`, RP-1444): then both are index quals and
+/// both bound the scan, which reads the rows of `x = 5` a third of them.
+/// `own_sel` gives the selectivity of a column's own restriction, by
+/// stored field (`clauselist_selectivity` over the side's quals on it).
+/// `(startup, total)`.
 #[allow(clippy::too_many_arguments)]
 pub fn param_range_index_scan(
     rel: &Rel,
@@ -694,7 +699,7 @@ pub fn param_range_index_scan(
     column: &str,
     quals: &[(String, Qual)],
     bounds: &[bool],
-    own_sel: f64,
+    own_sel: &dyn Fn(&str) -> f64,
     arg_ops: f64,
     loop_count: f64,
 ) -> Option<(f64, f64)> {
@@ -705,20 +710,23 @@ pub fn param_range_index_scan(
         // each row fetched (RP-918); a constant bound of `column` joins the
         // Index Cond, `own_sel` its selectivity (RP-979), as a join clause
         // never pairs into a range with it (`clauselist_selectivity`). So
-        // does an equality of the leading column (RP-1124), which on a
-        // unique index has the scan read one tuple (`btcostestimate`); one
-        // of a later column is not modelled.
+        // does an equality of the leading column (RP-1124, RP-1444), which
+        // on a unique index has the scan read one tuple (`btcostestimate`);
+        // one of a later column is not modelled.
         || quals.iter().any(|(f, q)| {
             index.columns.contains(f)
                 && !matches!(q, Qual::Ne)
                 && !(f == column && matches!(q, Qual::Range(_)))
-                && !(f == column && column == index.field && matches!(q, Qual::Eq))
+                && !(f == &index.field && matches!(q, Qual::Eq))
         })
     {
         return None;
     }
+    let lead_eq = quals
+        .iter()
+        .any(|(f, q)| f == &index.field && matches!(q, Qual::Eq));
     let mut quals = quals.to_vec();
-    let mut sel = own_sel;
+    let mut sel = own_sel(column);
     for lower in bounds {
         quals.push((column.to_string(), Qual::Range(*lower)));
         sel *= 1.0 / 3.0;
@@ -734,6 +742,10 @@ pub fn param_range_index_scan(
             arg_ops * CPU_OPERATOR_COST,
         );
     }
+    // The leading column's `=` makes it an index qual too, so the later
+    // column's bounds bound the scan (`indexBoundQuals`) and the rows it
+    // reads are both columns' share; without one, the whole index.
+    let lead_sel = if lead_eq { own_sel(&index.field) } else { 1.0 };
     let index = Index {
         later: vec![(column.to_string(), sel)],
         ..index.clone()
@@ -742,7 +754,7 @@ pub fn param_range_index_scan(
         rel,
         &index,
         &quals,
-        ColSel::Given(1.0),
+        ColSel::Given(lead_sel),
         true,
         loop_count,
         arg_ops * CPU_OPERATOR_COST,
@@ -1638,8 +1650,10 @@ mod composite_index_tests {
     }
 
     /// A side's own `=` on the column a join bound parameterizes joins the
-    /// scan's Index Cond (`a = 7 AND a > e.a`, RP-1124); on a later key
-    /// column it is not modelled.
+    /// scan's Index Cond (`a = 7 AND a > e.a`, RP-1124), and so does one
+    /// on the leading column beside a bound of a later one (`a = 7 AND b >
+    /// e.b`, RP-1444), which then bounds the scan; an `=` on the later
+    /// column itself is not modelled.
     #[test]
     fn an_own_equality_joins_a_parameterized_bound() {
         let rel = Rel {
@@ -1648,16 +1662,25 @@ mod composite_index_tests {
         };
         let ix = n_ab(Vec::new());
         let own = vec![("a".to_string(), Qual::Eq)];
-        let bounded = param_range_index_scan(&rel, &ix, "a", &[], &[true], 1.0, 0.0, 30.0)
+        let bounded = param_range_index_scan(&rel, &ix, "a", &[], &[true], &|_| 1.0, 0.0, 30.0)
             .expect("a bound alone");
-        let (_, with_eq) = param_range_index_scan(&rel, &ix, "a", &own, &[true], 0.0002, 0.0, 30.0)
-            .expect("an equality beside the bound");
+        let (_, with_eq) =
+            param_range_index_scan(&rel, &ix, "a", &own, &[true], &|_| 0.0002, 0.0, 30.0)
+                .expect("an equality beside the bound");
         assert!(with_eq < bounded.1);
         let later = vec![("b".to_string(), Qual::Eq)];
         assert_eq!(
-            param_range_index_scan(&rel, &ix, "b", &later, &[true], 0.02, 0.0, 30.0),
+            param_range_index_scan(&rel, &ix, "b", &later, &[true], &|_| 0.02, 0.0, 30.0),
             None
         );
+        // The leading `=` bounds the scan: it reads a third of `a = 7`'s
+        // rows, not every index entry.
+        let whole = param_range_index_scan(&rel, &ix, "b", &[], &[true], &|_| 1.0, 0.0, 30.0)
+            .expect("a later bound alone");
+        let sel = |f: &str| if f == "a" { 0.0002 } else { 1.0 };
+        let (_, led) = param_range_index_scan(&rel, &ix, "b", &own, &[true], &sel, 0.0, 30.0)
+            .expect("a leading equality beside a later bound");
+        assert!(led < whole.1);
     }
 }
 
@@ -2152,14 +2175,15 @@ mod tests {
             later: Vec::new(),
         };
         let (startup, total) =
-            param_range_index_scan(&rel, &ix, "a", &[], &[true], 1.0, 0.0, 100.0).unwrap();
+            param_range_index_scan(&rel, &ix, "a", &[], &[true], &|_| 1.0, 0.0, 100.0).unwrap();
         assert_eq!((startup, total), (0.275, 6.5025));
         // `explain select * from e left join k on e.a < k.a and e.a > k.a`
         // over the same `k` and 1,000 rows of `e`: `Index Cond: ((a >
         // e.a) AND (a < e.a))`, a ninth of the rows a scan, prints
         // `cost=0.28..2.53` on PostgreSQL 15.19 (RP-354).
         let (startup, total) =
-            param_range_index_scan(&rel, &ix, "a", &[], &[true, false], 1.0, 0.0, 1000.0).unwrap();
+            param_range_index_scan(&rel, &ix, "a", &[], &[true, false], &|_| 1.0, 0.0, 1000.0)
+                .unwrap();
         assert_eq!(
             (format!("{startup:.2}"), format!("{total:.2}")),
             ("0.28".to_string(), "2.53".to_string())
@@ -2171,7 +2195,7 @@ mod tests {
         // PostgreSQL 15.19, the loop's 1,000 rescans 2.50 more than `e.a <
         // k.a`'s (RP-354).
         let (startup, total) =
-            param_range_index_scan(&rel, &ix, "a", &[], &[true], 1.0, 1.0, 1000.0).unwrap();
+            param_range_index_scan(&rel, &ix, "a", &[], &[true], &|_| 1.0, 1.0, 1000.0).unwrap();
         assert_eq!(
             (format!("{startup:.2}"), format!("{total:.2}")),
             ("0.28".to_string(), "6.14".to_string())
@@ -2221,12 +2245,14 @@ mod tests {
             later: Vec::new(),
         };
         let (startup, total) =
-            param_range_index_scan(&rel, &ix, "y", &[], &[true], 1.0, 0.0, 1000.0).unwrap();
+            param_range_index_scan(&rel, &ix, "y", &[], &[true], &|_| 1.0, 0.0, 1000.0).unwrap();
         assert_eq!(
             (format!("{startup:.2}"), format!("{total:.2}")),
             ("0.28".to_string(), "11.14".to_string())
         );
         // A column the index does not hold is no index qual.
-        assert!(param_range_index_scan(&rel, &ix, "z", &[], &[true], 1.0, 0.0, 1000.0).is_none());
+        assert!(
+            param_range_index_scan(&rel, &ix, "z", &[], &[true], &|_| 1.0, 0.0, 1000.0).is_none()
+        );
     }
 }

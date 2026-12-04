@@ -14339,6 +14339,51 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "                    Index Cond: (x = 5)",
         ],
     ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1444): two join
+    # bounds of `y` beside the constant of `x` select a ninth of `x = 5`'s
+    # rows, so the parameterized scan wins, its Index Cond in the index's
+    # column order.
+    "a nested loop bounding a later index column below a leading equality": (
+        "RP-1444",
+        _COMPOSITE_BESIDE,
+        "explain select e.b from e join c2 on e.a < c2.y and e.a > c2.y where c2.x = 5",
+        [
+            "Nested Loop  (cost=0.28..498.50 rows=4444 width=3)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Index Only Scan using c2_xy on c2  (cost=0.28..0.44 rows=4 width=4)",
+            "        Index Cond: ((x = 5) AND (y > e.a) AND (y < e.a))",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1444): `enable_hashjoin` off adds `disable_cost` to a hash join.
+    "enable_hashjoin off makes a merge join": (
+        "RP-1999",
+        _ANALYSED + ["set enable_hashjoin = off"],
+        "explain select e.b from e join k on e.b = k.b",
+        [
+            "Merge Join  (cost=129.66..1634.66 rows=100000 width=3)",
+            "  Merge Cond: (e.b = k.b)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=3)",
+            "        Sort Key: e.b",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=3)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=3)",
+            "        Sort Key: k.b",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=3)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1444): `enable_material` off makes no Materialize path at all.
+    "enable_material off makes no materialize": (
+        "RP-1999",
+        _COMPOSITE_BESIDE + ["set enable_material = off"],
+        "explain select e.b from e join c2 on e.a < c2.y where c2.x = 5",
+        [
+            "Nested Loop  (cost=0.28..758.50 rows=13333 width=3)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Index Only Scan using c2_xy on c2  (cost=0.28..0.61 rows=13 width=4)",
+            "        Index Cond: ((x = 5) AND (y > e.a))",
+        ],
+    ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
     # RP-1244): an `OR` with an arm no index serves is a filter.
     "a nested loop over an index equality beside an or of its column is priced": (
@@ -27304,6 +27349,7 @@ def _marked(name: str, item: str) -> Any:
         )
     fixed = item in (
         "RP-1443",
+        "RP-1444",
         "RP-1374",
         "RP-1339",
         "RP-1338",

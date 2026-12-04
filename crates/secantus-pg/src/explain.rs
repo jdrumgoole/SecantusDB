@@ -1680,12 +1680,21 @@ pub(crate) fn move_param_conds(root: &mut PlanNode) {
         _ => &mut root.children[1],
     };
     // The scan's own bound of the column is an index qual beside the
-    // join's, printed after it (RP-979).
+    // join's, printed after it (RP-979). The index quals go in index
+    // column order, each column's join clauses before its own
+    // (`get_join_index_paths`), so an `=` of the leading column the
+    // join's column follows comes first: `((x = 5) AND (y > e.a))`
+    // (RP-1444).
     let mut all = conds.clone();
     match inner.details.iter().position(|(k, _)| k == "Index Cond") {
         Some(i) => {
             let own = inner.details.remove(i).1;
-            all.extend(split_conjuncts(&own));
+            let (earlier, same): (Vec<String>, Vec<String>) = split_conjuncts(&own)
+                .into_iter()
+                .partition(|c| comparison_operands(c).is_some_and(|(l, _)| l != column));
+            all = earlier;
+            all.extend(conds.iter().cloned());
+            all.extend(same);
             inner
                 .details
                 .insert(0, ("Index Cond".into(), format!("({})", all.join(" AND "))));
