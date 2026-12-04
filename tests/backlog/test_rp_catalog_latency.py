@@ -507,8 +507,15 @@ BLOCK_SAMPLE = 4
 #: one side's blocks decide it: once in ten under three CPU hogs on main
 #: and on a fixed build alike, with 0.2 to 0.5 ms of real growth
 #: (2026-12-03, diagnostic runs 47089838700 and 47089825099; main's
-#: backlog-long lane, run 47085345697, 7.3 against 8.3 ms).
-BLOCK_ROUNDS = 5
+#: backlog-long lane, run 47085345697, 7.3 against 8.3 ms). Five still let
+#: one in a few decide it: PR #3525's run 47267858418 (6.8 against 7.9 ms)
+#: and #3556's run 47429921277 (6.8 against 8.0 ms), where each statement
+#: waits on about fourteen of WiredTiger's own syncs (RP-1876) and the real
+#: growth profiled on that runner is about 0.1 ms. Fifteen: twenty runs on
+#: CI's runner each within 0.02 to 0.23 ms (diagnostic run 47434334157,
+#: 2026-12-04), the bound unchanged, so growth like the 3 ms before #3494
+#: still fails every time.
+BLOCK_ROUNDS = 15
 
 
 def _block_costs(conn: Any, prefix: str) -> list[float]:
