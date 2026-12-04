@@ -32,6 +32,10 @@ struct Col {
     /// A USING join's merged column, whose bare name the flattened range
     /// table no longer resolves.
     merged: bool,
+    /// A merged column that is one side's own column (`buildMergedJoinVar`
+    /// outside a FULL join, both sides of one type): the Var of that side,
+    /// which the planner reads as such (RP-1337).
+    var: bool,
 }
 
 fn string(s: &str) -> Node {
@@ -75,6 +79,12 @@ fn bare(c: &pg_query::protobuf::ColumnRef) -> Option<&str> {
 /// Replace each bare reference to a merged column `scope` exposes once
 /// (outside sublink bodies, which `walk_expr` does not enter).
 fn rewrite(n: &mut Node, scope: &[Col]) -> Option<()> {
+    rewrite_merged(n, scope, false)
+}
+
+/// [`rewrite`], of only the merged columns that are a side's own column
+/// when `vars`.
+fn rewrite_merged(n: &mut Node, scope: &[Col], vars: bool) -> Option<()> {
     walk_expr(n, &mut |x| {
         let Some(N::ColumnRef(c)) = x.node.as_ref() else {
             return Ok(());
@@ -84,7 +94,7 @@ fn rewrite(n: &mut Node, scope: &[Col]) -> Option<()> {
         };
         let mut hits = scope.iter().filter(|col| col.name == name);
         if let (Some(col), None) = (hits.next(), hits.next()) {
-            if col.merged {
+            if col.merged && (col.var || !vars) {
                 *x = col.expr.clone();
             }
         }
@@ -134,6 +144,49 @@ fn item(n: &mut Node, lookup: &dyn Fn(&str) -> Option<TableDef>) -> Option<Vec<C
                             ty: c.pg_type.clone(),
                             typmod: c.typmod,
                             merged: false,
+                            var: false,
+                        }
+                    })
+                    .collect(),
+            )
+        }
+        // A FROM subquery, by the columns it shows under its alias.
+        N::RangeSubselect(rs) => {
+            if rs.lateral {
+                return None;
+            }
+            let alias = rs.alias.clone()?;
+            let renames: Vec<String> = alias
+                .colnames
+                .iter()
+                .filter_map(|c| match c.node.as_ref() {
+                    Some(N::String(s)) => Some(s.sval.clone()),
+                    _ => None,
+                })
+                .collect();
+            let mut bare_rs = rs.clone();
+            bare_rs.alias.iter_mut().for_each(|a| a.colnames.clear());
+            let leaf = Node {
+                node: Some(N::RangeSubselect(bare_rs)),
+            };
+            let columns = optype::from_item_columns(&leaf, &[], lookup)?;
+            if renames.len() > columns.len() || columns.iter().any(|c| c.pg_type.is_empty()) {
+                return None;
+            }
+            let refname = alias.aliasname.clone();
+            Some(
+                columns
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        let name = renames.get(i).cloned().unwrap_or(c.name);
+                        Col {
+                            expr: column(&refname, &name),
+                            name,
+                            ty: c.pg_type,
+                            typmod: c.typmod,
+                            merged: false,
+                            var: false,
                         }
                     })
                     .collect(),
@@ -215,12 +268,17 @@ fn item(n: &mut Node, lookup: &dyn Fn(&str) -> Option<TableDef>) -> Option<Vec<C
                     },
                     _ => l.expr.clone(),
                 };
+                let var = kind != JoinType::JoinFull
+                    && plain(l)
+                    && plain(r)
+                    && matches!(expr.node, Some(N::ColumnRef(_)));
                 cols.push(Col {
                     name: u.clone(),
                     expr,
                     ty,
                     typmod,
                     merged: true,
+                    var,
                 });
             }
             if quals.is_empty() {
@@ -264,23 +322,128 @@ pub(crate) fn using_as_on(
     s: &SelectStmt,
     lookup: &dyn Fn(&str) -> Option<TableDef>,
 ) -> Option<SelectStmt> {
-    fn has_using(n: &Node) -> bool {
-        match n.node.as_ref() {
-            Some(N::JoinExpr(j)) => {
-                j.is_natural
-                    || !j.using_clause.is_empty()
-                    || j.larg.as_deref().is_some_and(has_using)
-                    || j.rarg.as_deref().is_some_and(has_using)
-            }
-            _ => false,
+    as_on(s, lookup).map(|(copy, _)| copy)
+}
+
+/// Whether a FROM item holds a USING or NATURAL join.
+fn has_using(n: &Node) -> bool {
+    match n.node.as_ref() {
+        Some(N::JoinExpr(j)) => {
+            j.is_natural
+                || !j.using_clause.is_empty()
+                || j.larg.as_deref().is_some_and(has_using)
+                || j.rarg.as_deref().is_some_and(has_using)
         }
+        _ => false,
     }
+}
+
+/// The columns `s`'s FROM exposes, its joins rewritten on a copy; `None`
+/// when it has no USING or NATURAL join, or one this does not rewrite.
+fn from_scope(s: &SelectStmt, lookup: &dyn Fn(&str) -> Option<TableDef>) -> Option<Vec<Col>> {
     if !s.from_clause.iter().any(has_using)
         || s.op != pg_query::protobuf::SetOperation::SetopNone as i32
         || s.with_clause.is_some()
     {
         return None;
     }
+    let mut scope = Vec::new();
+    for f in &mut s.from_clause.clone() {
+        scope.extend(item(f, lookup)?);
+    }
+    Some(scope)
+}
+
+/// `s` with each bare WHERE reference to a USING join's merged column that
+/// is one side's own column written as that column, as parse analysis
+/// binds it (`buildMergedJoinVar`): the planner then distributes a WHERE
+/// on it as on the column -- `where a = 5` over `e join k using (a)` is
+/// `e.a = 5`, whose class gives `k.a` the constant too (RP-1337). The
+/// joins stay as written, so the merged columns still name the output.
+/// `None` when nothing is rewritten.
+pub(crate) fn where_on_sides(
+    s: &SelectStmt,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+) -> Option<SelectStmt> {
+    s.where_clause.as_ref()?;
+    let scope = from_scope(s, lookup)?;
+    if !scope.iter().any(|c| c.var) {
+        return None;
+    }
+    let mut copy = s.clone();
+    let w = copy.where_clause.as_deref_mut()?;
+    rewrite_merged(w, &scope, true)?;
+    (copy.where_clause != s.where_clause).then_some(copy)
+}
+
+/// `s` as parse analysis leaves it, whole: [`using_as_on`], and its select
+/// list's `*` written out as the columns the FROM exposes (each merged
+/// column's expression under its name) and each bare reference to a merged
+/// column as its expression, so the statement reads the same columns with
+/// no USING join left. For EXPLAIN's pull-up of a join's subquery side,
+/// which reads a join as its ON form (RP-1337). `None` when a sublink
+/// (whose bare names might be the merged columns), a window or DISTINCT ON
+/// leaves it as written.
+pub(crate) fn using_as_on_whole(
+    s: &SelectStmt,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+) -> Option<SelectStmt> {
+    let whole = N::SelectStmt(Box::new(s.clone()));
+    if whole
+        .nodes()
+        .iter()
+        .any(|(n, _, _, _)| matches!(n, pg_query::NodeRef::SubLink(_)))
+        || !s.window_clause.is_empty()
+        || s.distinct_clause.iter().any(|d| d.node.is_some())
+    {
+        return None;
+    }
+    let (mut copy, scope) = as_on(s, lookup)?;
+    let mut targets = Vec::new();
+    for t in std::mem::take(&mut copy.target_list) {
+        let Some(N::ResTarget(mut rt)) = t.node else {
+            return None;
+        };
+        let val = rt.val.as_deref_mut()?;
+        let star = matches!(val.node.as_ref(), Some(N::ColumnRef(c))
+            if c.fields.len() == 1 && matches!(c.fields[0].node, Some(N::AStar(_))));
+        if star {
+            for col in &scope {
+                targets.push(Node {
+                    node: Some(N::ResTarget(Box::new(pg_query::protobuf::ResTarget {
+                        name: col.name.clone(),
+                        val: Some(Box::new(col.expr.clone())),
+                        location: -1,
+                        ..Default::default()
+                    }))),
+                });
+            }
+            continue;
+        }
+        if rt.name.is_empty() {
+            if let Some(N::ColumnRef(c)) = val.node.as_ref() {
+                if let Some(name) = bare(c) {
+                    if scope.iter().any(|col| col.merged && col.name == name) {
+                        rt.name = name.to_string();
+                    }
+                }
+            }
+        }
+        rewrite(val, &scope)?;
+        targets.push(Node {
+            node: Some(N::ResTarget(rt)),
+        });
+    }
+    copy.target_list = targets;
+    Some(copy)
+}
+
+/// [`using_as_on`], with the columns its FROM exposes.
+fn as_on(
+    s: &SelectStmt,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+) -> Option<(SelectStmt, Vec<Col>)> {
+    from_scope(s, lookup)?;
     let mut copy = s.clone();
     let mut scope = Vec::new();
     for f in &mut copy.from_clause {
@@ -341,7 +504,7 @@ pub(crate) fn using_as_on(
             None => rewrite(key, &scope)?,
         }
     }
-    Some(copy)
+    Some((copy, scope))
 }
 
 #[cfg(test)]
@@ -421,13 +584,79 @@ mod tests {
         }
     }
 
+    /// A rewrite of a statement over a catalog.
+    type Rewrite = fn(&SelectStmt, &dyn Fn(&str) -> Option<TableDef>) -> Option<SelectStmt>;
+
+    /// The statement as `f` leaves it, or `None`.
+    fn with(f: Rewrite, sql: &str) -> Option<String> {
+        let mut parsed = pg_query::parse(sql).expect("parses").protobuf;
+        let stmt = parsed.stmts[0].stmt.as_mut().expect("a statement");
+        let Some(N::SelectStmt(s)) = stmt.node.as_mut() else {
+            panic!("a SELECT")
+        };
+        **s = f(s, &lookup)?;
+        Some(pg_query::deparse(&parsed).expect("deparses"))
+    }
+
+    /// A FROM subquery's side is joined by the columns it shows (RP-1337).
+    #[test]
+    fn a_subquery_side_is_joined_by_its_columns() {
+        assert_eq!(
+            rewritten("select * from e join (select a from k) s using (a) where a > 0").as_deref(),
+            Some("SELECT * FROM e JOIN (SELECT a FROM k) s ON e.a = s.a WHERE e.a > 0")
+        );
+    }
+
+    /// The planner reads a WHERE on a merged column that is a side's own
+    /// column as on that column; a FULL join's COALESCE and a column whose
+    /// sides differ in type stay as written (RP-1337).
+    #[test]
+    fn a_where_on_a_merged_column_is_on_its_side() {
+        for (sql, expected) in [
+            (
+                "select * from e join k using (a) where a = 5",
+                Some("SELECT * FROM e JOIN k USING (a) WHERE e.a = 5"),
+            ),
+            (
+                "select * from e right join k using (a) where a = 5",
+                Some("SELECT * FROM e RIGHT JOIN k USING (a) WHERE k.a = 5"),
+            ),
+            ("select * from e full join k using (a) where a = 5", None),
+            ("select * from e join w using (a) where a = 5", None),
+            ("select * from e join k using (a) where e.b = 'x'", None),
+        ] {
+            assert_eq!(with(where_on_sides, sql).as_deref(), expected, "{sql}");
+        }
+    }
+
+    /// The whole statement as parse analysis leaves it: `*` written out
+    /// and a bare merged column read by its expression under its name.
+    #[test]
+    fn a_whole_statement_reads_its_columns_with_no_using_left() {
+        for (sql, expected) in [
+            (
+                "select * from e join k using (a)",
+                Some("SELECT e.a AS a, e.b AS b, k.b AS b FROM e JOIN k ON e.a = k.a"),
+            ),
+            (
+                "select a, e.b from e full join k using (a)",
+                Some("SELECT COALESCE(e.a, k.a) AS a, e.b FROM e FULL JOIN k ON e.a = k.a"),
+            ),
+            (
+                "select a from e join k using (a) where exists (select 1 from m where m.b = b)",
+                None,
+            ),
+        ] {
+            assert_eq!(with(using_as_on_whole, sql).as_deref(), expected, "{sql}");
+        }
+    }
+
     #[test]
     fn a_statement_this_does_not_rewrite_is_left_alone() {
         for sql in [
             "select * from e join k on e.a = k.a",
             "select * from e join k using (a) as j",
             "select * from (e join k using (a)) x",
-            "select * from e join (select a from k) s using (a)",
             "select * from e join nope using (a)",
             "with c as (select 1) select * from e join k using (a)",
         ] {

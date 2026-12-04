@@ -3376,9 +3376,9 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
     # RP-1167): a USING join plans as its ON form, which parse analysis
-    # makes it; each ON form below plans so here too.
+    # makes it. Each planned otherwise until RP-1337 was fixed.
     "a right using join hashes its preserved side as its on form does": (
-        "RP-1337",
+        "RP-1337:fixed",
         _ANALYSED,
         "explain (costs off) select * from e right join k using (a)",
         [
@@ -3390,7 +3390,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a using join with a where on one side is joined in its on form's order": (
-        "RP-1337",
+        "RP-1337:fixed",
         _ANALYSED,
         "explain (costs off) select * from e join k using (b) where k.a > 3",
         [
@@ -3403,7 +3403,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a using join's merged column constant reaches both sides": (
-        "RP-1337",
+        "RP-1337:fixed",
         _ANALYSED,
         "explain (costs off) select * from e join k using (a) where a = 5",
         [
@@ -3415,7 +3415,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a using join's filtered subquery side is pulled up": (
-        "RP-1337",
+        "RP-1337:fixed",
         _ANALYSED,
         "explain (costs off) select e.b from e "
         "join (select a, b from k where b = 'v1') s using (a)",
@@ -12040,7 +12040,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a comma item beside a join using is searched": (
-        "RP-1671",
+        "RP-1671:fixed",
         _COMMA,
         "explain (costs off) select e.b, f.b from e join k using (a), f where f.b = e.b",
         [
