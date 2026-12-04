@@ -2809,10 +2809,10 @@ impl PgHandler {
             self.joined_sides_of(sel, over.is_none())?;
         let anti = left_join && Self::left_anti_key(sel).is_some();
         // Under a LIMIT (RP-1375) only the plain inner or LEFT join's
-        // paths are weighed for its fraction.
+        // paths are weighed for its fraction, and the anti join's
+        // (RP-1466).
         let limited = paths.as_ref().is_some_and(|p| p.limit.is_some());
-        if limited && (anti || full_join || over.is_some() || Self::left_null_filter(sel).is_some())
-        {
+        if limited && (full_join || over.is_some() || Self::left_null_filter(sel).is_some()) {
             return None;
         }
         // A LEFT join whose WHERE fixes its outer key: the nullable side
@@ -2937,7 +2937,8 @@ impl PgHandler {
             // anti join's quals (RP-1237), priced where its JOIN_ANTI
             // selectivity is; so is each further hash clause.
             filter.anti_selectivity?;
-            let mut est = hash_anti_join_of(priced(&a)?, priced(&b)?, &more, filter)?;
+            let limit = paths.as_ref().and_then(|p| p.limit);
+            let mut est = hash_anti_join_of(priced(&a)?, priced(&b)?, &more, filter, limit)?;
             est.2 .3 += target_width;
             return Some(est);
         }
@@ -14274,6 +14275,8 @@ fn hash_full_join_of(a: HashSide, b: HashSide, filter: JoinFilterCost) -> Option
 /// `compute_semi_anti_join_factors` (`eqjoinsel_semi` the outer match
 /// fraction, `eqjoinsel_inner` over the inner rows the match count), its
 /// rows the outer rows matching none (`calc_joinrel_size_estimate`).
+/// Under a LIMIT of `limit`'s `(count, offset)` the path is the one
+/// `get_cheapest_fractional_path` takes of those it weighs (RP-1466).
 ///
 /// Over a nullable side whose key a B-tree leads with (a primary key,
 /// RP-1133), `match_unsorted_outer` probes the index once an outer row, by
@@ -14312,10 +14315,16 @@ fn hash_anti_join_of(
     b: HashSide,
     more: &[(HashSide, HashSide)],
     filter: JoinFilterCost,
+    limit: Option<(f64, f64)>,
 ) -> Option<JoinEstimate> {
     use secantus_pgplan::joincost::{self, InPath, JoinSide, KeyStats};
     let (a, b) = under_clause_collation(a, b)?;
     if !hash_key_types_match(&a, &b) || a.index.is_some() {
+        return None;
+    }
+    // Under a LIMIT (RP-1466), a preserved side whose key's B-tree
+    // presorts it can start a merge at once, which is not weighed.
+    if limit.is_some() && a.key_indexed {
         return None;
     }
     if more.len() > MORE_HASH_CLAUSES
@@ -14570,11 +14579,27 @@ fn hash_anti_join_of(
         .iter()
         .map(|&(_, (s, t))| InPath::scan(s, t, rows, None))
         .collect();
-    let (kept, cheapest, _) = joincost::base_pathlist(&costs, false)?;
-    let (path, (startup, total)) = &paths[*kept.get(cheapest)?];
+    // Under a LIMIT with no ORDER BY (RP-1466) `add_path` keeps a path
+    // for its startup too (`consider_startup`), and the one run is the
+    // cheapest under the Limit (`get_cheapest_fractional_path`); what a
+    // merge must start with bounds what a path costs there.
+    let (kept, cheapest, _) = joincost::base_pathlist(&costs, limit.is_some())?;
+    let (pick, bound) = match limit {
+        Some((count, offset)) => {
+            let kept_costs: Vec<(f64, f64)> = kept.iter().map(|&i| paths[i].1).collect();
+            let at = joincost::limit_choice_of(&kept_costs, rows, count, offset)?;
+            let (_, under_limit, _) = joincost::limit_adjusted(kept_costs[at], rows, count, offset);
+            (*kept.get(at)?, under_limit)
+        }
+        None => {
+            let pick = *kept.get(cheapest)?;
+            (pick, paths[pick].1 .1)
+        }
+    };
+    let (path, (startup, total)) = &paths[pick];
     // Where no merge is priced, a path is answered only where it is
     // cheaper than the inputs a merge must start with.
-    if merge.is_none() && *total >= sorts {
+    if merge.is_none() && bound >= sorts {
         return None;
     }
     let join = (*startup, *total, rows, a.above + b.above);

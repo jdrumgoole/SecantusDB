@@ -3914,19 +3914,8 @@ pub fn ordered_limit_choice(
 pub fn limit_choice(paths: &[JoinChoice], rows: f64, count: f64, offset: f64) -> Option<usize> {
     let mut finals = JoinRel::new(true);
     for (i, p) in paths.iter().enumerate() {
-        let (mut startup, mut total) = (p.startup, p.total);
-        let mut left = rows;
-        if offset > 0.0 {
-            let offset_rows = offset.min(rows);
-            if rows > 0.0 {
-                startup += (p.total - p.startup) * offset_rows / rows;
-            }
-            left = (left - offset_rows).max(1.0);
-        }
-        let count_rows = count.min(left);
-        if rows > 0.0 {
-            total = startup + (p.total - p.startup) * count_rows / rows;
-        }
+        let (startup, total, count_rows) =
+            limit_adjusted((p.startup, p.total), rows, count, offset);
         add_path(
             &mut finals.paths,
             JoinPath {
@@ -3949,6 +3938,26 @@ pub fn limit_choice(paths: &[JoinChoice], rows: f64, count: f64, offset: f64) ->
     }
     let (t, _) = finals.set_cheapest()?;
     Some(finals.paths[t].combo)
+}
+
+/// A Limit of `count` rows after `offset` over a path costing `(startup,
+/// total)` of a relation estimated at `rows` (`adjust_limit_rows_costs`):
+/// its startup, its total and the rows it returns.
+pub fn limit_adjusted(path: (f64, f64), rows: f64, count: f64, offset: f64) -> (f64, f64, f64) {
+    let (mut startup, mut total) = path;
+    let mut left = rows;
+    if offset > 0.0 {
+        let offset_rows = offset.min(rows);
+        if rows > 0.0 {
+            startup += (path.1 - path.0) * offset_rows / rows;
+        }
+        left = (left - offset_rows).max(1.0);
+    }
+    let count_rows = count.min(left);
+    if rows > 0.0 {
+        total = startup + (path.1 - path.0) * count_rows / rows;
+    }
+    (startup, total, count_rows)
 }
 
 #[cfg(test)]

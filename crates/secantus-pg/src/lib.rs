@@ -52781,17 +52781,31 @@ impl PgHandler {
                 // A LEFT join whose WHERE keeps only its NULL-extended rows
                 // is the anti join `reduce_outer_joins` makes of it, the
                 // `IS NULL` absorbed (RP-908).
-                if let Statement::Select(sel) = stmt {
-                    if PgHandler::left_anti_key(sel).is_some() {
-                        match tree.name.as_str() {
-                            "Hash Left Join" => tree.name = "Hash Anti Join".into(),
-                            "Nested Loop Left Join" => tree.name = "Nested Loop Anti Join".into(),
-                            _ => {}
-                        }
-                        if tree.name.ends_with(" Anti Join") {
-                            tree.clear_unique();
-                        }
+                // So is the join under a plain Aggregate, planned first
+                // whatever sits above it (`aggregate_join_select`, RP-1466).
+                fn as_anti_join(node: &mut explain::PlanNode) {
+                    match node.name.as_str() {
+                        "Hash Left Join" => node.name = "Hash Anti Join".into(),
+                        "Nested Loop Left Join" => node.name = "Nested Loop Anti Join".into(),
+                        _ => {}
                     }
+                    if node.name.ends_with(" Anti Join") {
+                        node.clear_unique();
+                    }
+                }
+                match stmt {
+                    Statement::Select(sel) if PgHandler::left_anti_key(sel).is_some() => {
+                        as_anti_join(&mut tree);
+                    }
+                    Statement::Aggregate(agg)
+                        if tree.name == "Aggregate"
+                            && tree.children.len() == 1
+                            && PgHandler::aggregate_join_select(agg)
+                                .is_some_and(|sel| PgHandler::left_anti_key(&sel).is_some()) =>
+                    {
+                        as_anti_join(&mut tree.children[0]);
+                    }
+                    _ => {}
                 }
                 // A join on an expression key is hashed on the expression
                 // where that path prices (RP-981): the right side under a
