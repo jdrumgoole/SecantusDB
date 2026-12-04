@@ -6828,17 +6828,6 @@ analysed `e` and `k`.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an anti join under an aggregate is an anti join], tests/backlog/test_rp_explain_costs.py::test_plan[an anti join under a limit is an anti join]
       Backlog-ID: RP-1466
 
-- [ ] **An anti join probing an index of repeated values is unpriced.**
-      Over `kx (a int, b text)` of 1000 rows, `a` each of 0 to 99 ten
-      times, indexed and analysed, `explain select * from e left join kx
-      on kx.a = e.a where kx.a is null and e.a < 5` is in PostgreSQL
-      `Nested Loop Anti Join (cost=0.28..23.34 rows=4 width=14)` over
-      `Index Scan using kx_a on kx (cost=0.28..8.43 rows=10 width=7)`;
-      here an unpriced `Hash Anti Join`. Which step of
-      `hash_anti_join_of` refuses it is not yet known.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an anti join probing an index of repeated values is priced]
-      Backlog-ID: RP-1467
-
 - [ ] **A Merge Anti Join of two primary keys is unpriced.** Over `k9 (a
       int primary key, b text)` of 9000 rows, `explain select * from k
       left join k9 on k9.a = k.a where k9.a is null` is in PostgreSQL

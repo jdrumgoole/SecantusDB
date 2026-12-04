@@ -14540,9 +14540,15 @@ fn hash_anti_join_of(
             )?,
         ];
         // `set_cheapest` keeps the probes `add_path` kept, so the bitmap's
-        // loop is a path only where its scan is one.
+        // loop is a path only where its scan is one. The nullable side is
+        // an anti join's one base relation, so `set_base_rel_consider_startup`
+        // sets its `consider_param_startup`: `add_path` weighs the probes'
+        // startup too, and keeps an index scan cheaper to start beside a
+        // bitmap scan cheaper in total (RP-1467). The loop over the
+        // index scan pays its startup on every outer row but only a
+        // fraction of its run, so it can be the cheaper join.
         let scans = probes.map(|(s, t)| InPath::scan(s, t, ppi_rows, None));
-        let (kept, ..) = joincost::base_pathlist(&scans, false)?;
+        let (kept, ..) = joincost::base_pathlist(&scans, true)?;
         for i in kept {
             let probe = (probes[i].0, probes[i].1, ppi_rows);
             let nest = joincost::nest_loop_anti_param(
