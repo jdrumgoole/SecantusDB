@@ -1244,14 +1244,29 @@ pub fn grouping_choice(
         Some(false) => true,
         // Each better on something (the hash on cost, the sort on order):
         // both are kept, and the cheaper total is the plan.
+        _ if !ordered => s.1 < h.1,
+        // Under the ORDER BY the hashed path gains a Sort, and the ordered
+        // rel's `add_path` weighs the two as paths of the same order: a
+        // total cheaper past the fuzz wins (both kept where the other
+        // starts cheaper, the cheaper total then the plan), totals equal
+        // within it go to the cheaper startup, and costs equal on both keep
+        // the hashed path, added first (the grouping rel lists its paths by
+        // total cost; RP-1162).
         _ => {
-            let resort = if ordered {
-                let g = groups.max(2.0);
-                2.0 * CPU_OPERATOR_COST * g * pg_log2(g) + CPU_OPERATOR_COST * groups
+            let g = groups.max(2.0);
+            let resort_startup = h.1 + 2.0 * CPU_OPERATOR_COST * g * pg_log2(g);
+            let resort_total = resort_startup + CPU_OPERATOR_COST * groups;
+            if resort_total > s.1 * f {
+                true
+            } else if s.1 > resort_total * f {
+                false
+            } else if resort_startup > s.0 * f {
+                true
+            } else if s.0 > resort_startup * f {
+                false
             } else {
-                0.0
-            };
-            s.1 < h.1 + resort
+                s.1 < resort_total
+            }
         }
     };
     sorted_wins.then_some(b)
@@ -1837,6 +1852,24 @@ mod tests {
         let (_, total) =
             presorted_group(25.8125, 25.8175, 1.0, 1.0, 2, Some(AggCosts::simple(1, 0)));
         assert_eq!(format!("{total:.2}"), "25.84");
+    }
+
+    #[test]
+    fn an_ordered_grouping_tied_on_total_goes_to_the_cheaper_startup() {
+        // RP-1162, PostgreSQL 15.20: `group by e.b, e.a % 3 order by 2, 1`
+        // over 1000 rows into 1000 groups. The Sort over the HashAggregate
+        // (25.00..37.50) ends at 89.83, as does the GroupAggregate over a
+        // Sort (67.33..89.83), which starts sooner and is kept.
+        assert_eq!(
+            grouping_choice((25.0, 37.5), &[(67.33, 89.83)], 1000.0, true),
+            Some(0)
+        );
+        // `group by e.b order by 1`, ten groups: the Sort over the
+        // HashAggregate (20.00..20.10) is far cheaper.
+        assert_eq!(
+            grouping_choice((20.0, 20.1), &[(64.83, 67.43)], 10.0, true),
+            None
+        );
     }
 
     #[test]

@@ -9683,6 +9683,12 @@ pub struct VerboseAgg {
     /// its physical target list (`use_physical_tlist`), which it may
     /// unless a grouping key is an expression.
     pub scan_output: Option<Vec<String>>,
+    /// `make_group_input_target`, unqualified: the grouping entries in
+    /// target-list order, then each column the other entries and the
+    /// HAVING read. A scan under a Sort returns it (`CP_SMALL_TLIST`)
+    /// even where its keys are bare columns (RP-1162). `None` where a
+    /// column it reads is not modelled.
+    pub group_input: Option<Vec<String>>,
 }
 
 /// [`VerboseAgg`] for a SELECT that aggregates over one relation; `None`
@@ -9875,9 +9881,7 @@ pub fn explain_verbose_agg(
         .collect();
     // `make_group_input_target`: the grouping entries in target-list
     // order, then each column the other entries and the HAVING read.
-    let scan_output = if group_exprs.is_empty() {
-        None
-    } else {
+    let group_input = (|| {
         let mut out: Vec<String> = Vec::new();
         for (i, e) in entries.iter().enumerate() {
             if grouped.contains(&i) {
@@ -9911,12 +9915,18 @@ pub fn explain_verbose_agg(
             }
         }
         Some(out)
+    })();
+    let scan_output = if group_exprs.is_empty() {
+        None
+    } else {
+        Some(group_input.clone()?)
     };
     Some(VerboseAgg {
         scan,
         entries,
         group_keys,
         scan_output,
+        group_input,
     })
 }
 
