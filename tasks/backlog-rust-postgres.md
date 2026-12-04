@@ -2213,19 +2213,17 @@ a regression test.
       its relations as `pg_relation_size` already pages them.
       Verify: tests/backlog/test_rp_database_size.py::test_another_database_has_its_own_size
       Backlog-ID: RP-2004
-- [ ] **`pg_terminate_backend` ignores its `timeout` argument.** PostgreSQL
-      15.20 (private cluster, 2026-11-30) refuses a negative one before
-      it signals anything (22003 `"timeout" must not be negative`, the
-      session lives on), and with a positive one waits until the process
-      is gone; when the time passes first, its source answers false with
-      a WARNING (`pg_wait_until_termination`; not measured). Here the
-      planner reads only the first argument, so `pg_terminate_backend(pid, -1)` ends the session and a
-      positive timeout returns at once. The fix carries the second
-      argument (positional or named) to the executor and waits there,
-      interruptibly, for a client backend's or a launcher's exit; found
-      while working RP-1323.
-      Verify: tests/backlog/test_rp_catalog_reads.py::test_a_negative_terminate_timeout_is_refused
-      Backlog-ID: RP-1537
+- [ ] **`pg_terminate_backend` and `pg_cancel_backend` work only as a bare
+      select-list call.** PostgreSQL 15.19 (2026-12-04): the idiomatic
+      `select pg_terminate_backend(pid) from pg_stat_activity where ...`
+      signals each row's backend, and a call inside an expression
+      (`select pg_terminate_backend(pid) is true`) answers too. Here both
+      are 0A000 `function pg_terminate_backend(integer) is not supported
+      yet`: the call is answered by the executor (`ConstCol::
+      TerminateBackend` / `CancelBackend`), which only the FROM-less select
+      list reaches. Found while working RP-1537.
+      Verify: tests/backlog/test_rp_catalog_reads.py::test_a_signal_function_over_rows
+      Backlog-ID: RP-2006
 - [ ] **The ICU collations, and every later `initdb` object, keep the
       reference cluster's oids whatever the host's locales.** A fresh
       server now imports the host's libc locales as `initdb` does

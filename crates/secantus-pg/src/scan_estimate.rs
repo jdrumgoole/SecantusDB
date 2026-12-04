@@ -425,11 +425,10 @@ fn call_cost(col: &secantus_pgplan::ConstCol) -> Option<f64> {
         | C::CurrentDatabase
         | C::Sleep(_)
         | C::PgNotify { .. } => op,
-        C::BlockingPids(a)
-        | C::NextVal(a)
-        | C::CurrVal(a)
-        | C::TerminateBackend(a)
-        | C::CancelBackend(a) => op + call_cost(a)?,
+        C::BlockingPids(a) | C::NextVal(a) | C::CurrVal(a) | C::CancelBackend(a) => {
+            op + call_cost(a)?
+        }
+        C::TerminateBackend { pid, timeout } => op + call_cost(pid)? + call_cost(timeout)?,
         C::SetVal {
             sequence,
             value,

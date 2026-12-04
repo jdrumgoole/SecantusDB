@@ -3946,8 +3946,11 @@ def test_autovacuum_turned_on_again_has_a_new_launcher(tmp_path: Any, name: str)
 
 # Found while working RP-1323: PostgreSQL 15.20, private cluster
 # (2026-11-30), refuses a negative timeout before it signals anything.
-@pytest.mark.backlog("RP-1537")
+@pytest.mark.backlog_fixed("RP-1537")
 def test_a_negative_terminate_timeout_is_refused(rust_pg: Any) -> None:
+    """Fixed: the planner read only the PID, so a negative timeout ended the
+    session; the timeout now reaches the executor, which refuses it first."""
+
     def ask(conn: Any, sql: str) -> Any:
         try:
             return conn.execute(sql).fetchone()
@@ -3959,6 +3962,91 @@ def test_a_negative_terminate_timeout_is_refused(rust_pg: Any) -> None:
         got = ask(conn, f"select pg_terminate_backend({victim.info.backend_pid}, -1)")
         alive = ask(victim, "select 1")
     assert (got, alive) == (("22003", '"timeout" must not be negative'), (1,))
+
+
+# PostgreSQL 15.19 (port 5415, 2026-12-04): with a positive timeout,
+# `pg_terminate_backend` waits until the process has gone and answers true,
+# well inside the timeout (`pg_wait_until_termination` checks for it every
+# 100 ms), whether the timeout is given by position or by name, as an
+# integer or an untyped literal; no WARNING.
+@pytest.mark.backlog_fixed("RP-1537")
+def test_a_terminate_timeout_waits_for_the_exit(rust_pg: Any) -> None:
+    """Fixed: a positive timeout returned at once, with the victim still in
+    the proc array, and its session left there until its client hung up."""
+    calls = [
+        "select pg_terminate_backend({v}, 5000)",
+        "select pg_terminate_backend(timeout => 5000, pid => {v})",
+        "select pg_terminate_backend({v}, timeout => '5000')",
+    ]
+    got = []
+    with rust_pg.connect() as conn:
+        conn.autocommit = True
+        notices: list[str] = []
+        conn.add_notice_handler(lambda d: notices.append(d.message_primary or ""))
+        for call in calls:
+            with rust_pg.connect() as victim:
+                victim.autocommit = True
+                pid = victim.info.backend_pid
+                start = time.monotonic()
+                answer = conn.execute(call.format(v=pid)).fetchone()
+                fast = time.monotonic() - start < 2.5
+                # The answer was true only once the process had gone: its
+                # row is out of `pg_stat_activity` already.
+                listed = conn.execute(
+                    "select count(*) from pg_stat_activity where pid = %s", (pid,)
+                ).fetchone()
+                try:
+                    victim.execute("select 1")
+                    victim_saw = None
+                except psycopg.Error as e:
+                    victim_saw = e.sqlstate
+            got.append((answer, fast, listed, victim_saw))
+    assert (got, notices) == ([((True,), True, (0,), "57P01")] * len(calls), [])
+
+
+# PostgreSQL 15.19 (port 5415, 2026-12-04): the argument types decide the
+# overload, and a call no overload takes is 42883 naming them as written.
+# The function is STRICT: a NULL timeout is a NULL answer, nothing signalled.
+TERMINATE_CALLS = {
+    "select pg_terminate_backend({v}, 1.5)": (
+        "42883",
+        "function pg_terminate_backend(integer, numeric) does not exist",
+    ),
+    "select pg_terminate_backend({v}::int8)": (
+        "42883",
+        "function pg_terminate_backend(bigint) does not exist",
+    ),
+    "select pg_terminate_backend(pid => {v}, nope => 1)": (
+        "42883",
+        "function pg_terminate_backend(pid => integer, nope => integer) does not exist",
+    ),
+    "select pg_terminate_backend({v}, 1, 2)": (
+        "42883",
+        "function pg_terminate_backend(integer, integer, integer) does not exist",
+    ),
+    "select pg_terminate_backend({v}, 'x')": (
+        "22P02",
+        'invalid input syntax for type bigint: "x"',
+    ),
+    "select pg_terminate_backend({v}, NULL)": (None,),
+    "select pg_terminate_backend(NULL, -1)": (None,),
+}
+
+
+@pytest.mark.backlog_fixed("RP-1537")
+def test_a_terminate_call_is_resolved_by_its_argument_types(rust_pg: Any) -> None:
+    """Fixed: the planner took the PID of any call, whatever else it was
+    given, and cast a numeric PID down."""
+    got = {}
+    with rust_pg.connect() as conn, rust_pg.connect() as victim:
+        conn.autocommit = victim.autocommit = True
+        for call in TERMINATE_CALLS:
+            try:
+                got[call] = conn.execute(call.format(v=victim.info.backend_pid)).fetchone()
+            except psycopg.Error as e:
+                got[call] = (e.sqlstate, e.diag.message_primary)
+        alive = victim.execute("select 1").fetchone()
+    assert (got, alive) == (TERMINATE_CALLS, (1,))
 
 
 # A committed invalidation of a relation an init file holds removes the file
@@ -4434,3 +4522,56 @@ def test_a_fresh_servers_collations_and_comments_are_the_recorded_ones(tmp_path:
             for name in ("pg_collation", "pg_description")
         }
     assert {n: rows for n, (_, rows) in got.items()} == {n: rec for n, (rec, _) in got.items()}
+
+
+# Found while working RP-1537: PostgreSQL 15.19 (port 5415, 2026-12-04).
+# A backend that has sent its FATAL exits at once, whether or not its
+# client has read it: right after `pg_terminate_backend(pid)` (no wait) its
+# row leaves `pg_stat_activity` within a few milliseconds.
+@pytest.mark.backlog_fixed("RP-2005")
+def test_a_terminated_backend_leaves_at_once(rust_pg: Any) -> None:
+    """Fixed: the connection lingered up to 5 s for its client to close
+    before the backend was dropped, and stayed in the proc array meanwhile."""
+    with rust_pg.connect() as conn, rust_pg.connect() as victim:
+        conn.autocommit = victim.autocommit = True
+        pid = victim.info.backend_pid
+        sent = conn.execute("select pg_terminate_backend(%s)", (pid,)).fetchone()
+        deadline = time.monotonic() + 1.0
+        listed = 1
+        while listed and time.monotonic() < deadline:
+            (listed,) = conn.execute(
+                "select count(*) from pg_stat_activity where pid = %s", (pid,)
+            ).fetchone()
+            time.sleep(0.01)
+    assert (sent, listed) == ((True,), 0)
+
+
+# Found while working RP-1537: PostgreSQL 15.19 (port 5415, 2026-12-04).
+# The idiomatic `select pg_terminate_backend(pid) from pg_stat_activity
+# where ...` signals each row's backend; so does a call inside an
+# expression. Here both are 0A000 "is not supported yet".
+@pytest.mark.backlog("RP-2006")
+def test_a_signal_function_over_rows(rust_pg: Any) -> None:
+    def ask(conn: Any, sql: str) -> Any:
+        try:
+            return conn.execute(sql).fetchall()
+        except psycopg.Error as e:
+            return (e.sqlstate, e.diag.message_primary)
+
+    got = []
+    with rust_pg.connect() as conn:
+        conn.autocommit = True
+        for call in (
+            "select pg_terminate_backend(pid, 5000) from pg_stat_activity where pid = {v}",
+            "select pg_terminate_backend({v}) is true",
+        ):
+            with rust_pg.connect() as victim:
+                victim.autocommit = True
+                answer = ask(conn, call.format(v=victim.info.backend_pid))
+                try:
+                    victim.execute("select 1")
+                    victim_saw = None
+                except psycopg.Error as e:
+                    victim_saw = e.sqlstate
+            got.append((answer, victim_saw))
+    assert got == [([(True,)], "57P01")] * 2

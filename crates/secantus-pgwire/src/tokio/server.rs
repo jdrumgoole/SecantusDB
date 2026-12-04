@@ -702,6 +702,11 @@ const LINGER_DRAIN_MILLIS: u64 = 5_000;
 /// reads the error and then a clean EOF. Draining reads afterwards keeps the
 /// socket in that half-open state briefly, so the client's in-flight bytes are
 /// consumed rather than answered with a reset.
+///
+/// The handlers are dropped BEFORE this: a PostgreSQL backend that has sent
+/// its FATAL exits at once, and the kernel closes its socket. The linger is
+/// the socket's alone, so the session has left the proc array while it
+/// drains (`pg_terminate_backend(pid, timeout)` waits for exactly that).
 async fn lingering_close<S, C>(socket: &mut Framed<S, C>)
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -855,6 +860,9 @@ where
     socket.set_state(PgWireConnectionState::AwaitingStartup);
 
     process_socket_messages!(socket, startup_timeout, handlers);
+    // The backend exits before its socket closes (SecantusDB local patch):
+    // see `lingering_close`.
+    drop(handlers);
     lingering_close(&mut socket).await;
     Ok(())
 }
@@ -890,6 +898,9 @@ where
     };
 
     process_socket_messages!(socket, startup_timeout, handlers);
+    // The backend exits before its socket closes (SecantusDB local patch):
+    // see `lingering_close`.
+    drop(handlers);
     lingering_close(&mut socket).await;
     Ok(())
 }
