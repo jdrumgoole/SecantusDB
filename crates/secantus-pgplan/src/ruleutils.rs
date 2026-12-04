@@ -7121,12 +7121,16 @@ pub fn join_or_arms(
 /// too), or starts one at the list's end. A clause whose two sides are in
 /// different classes merges the second into the first, which keeps its
 /// place. `generate_base_implied_equalities` gives each scan its classes'
-/// equalities in this order. A LEFT JOIN of two tables on one column
-/// equality is an outer-join clause, never a class: it gives each of its
-/// two columns a class of its own, left operand first
-/// (`initialize_mergeclause_eclasses`, RP-1103), which a WHERE constant
-/// then joins. Empty -- the order unknown -- for any other outer join, a
-/// USING or NATURAL join, or a FROM item other than a table.
+/// equalities in this order. In a LEFT JOIN of two tables, an ON
+/// conjunct equating a column of each side is an outer-join clause, never
+/// a class: it gives each of its two columns a class of its own, left
+/// operand first (`initialize_mergeclause_eclasses`, RP-1103), which a
+/// WHERE constant then joins. An ON conjunct over the nullable side alone
+/// is not delayed past the join, so it is an equivalence like any other
+/// (`distribute_qual_to_rels`' `below_outer_join`, RP-1548), in its place
+/// among the ON's. Empty -- the order unknown -- for any other outer join
+/// or ON conjunct that names the preserved side, a USING or NATURAL join,
+/// or a FROM item other than a table.
 pub fn class_ranks(
     s: &pg_query::protobuf::SelectStmt,
     cat: &Catalog<'_>,
@@ -7138,8 +7142,9 @@ pub fn class_ranks(
         p.collect_rtes(&s.from_clause, &mut rtes)?;
         p.scopes.push(rtes);
         // The quals in the order `deconstruct_recurse` distributes them,
-        // each with whether it is a LEFT JOIN's outer-join clause.
-        type Quals<'n> = Vec<(std::borrow::Cow<'n, Node>, bool)>;
+        // a LEFT JOIN's ON conjunct with the name its nullable side is
+        // visible by.
+        type Quals<'n> = Vec<(std::borrow::Cow<'n, Node>, Option<String>)>;
         fn gather<'n>(n: &'n Node, out: &mut Quals<'n>) -> Option<()> {
             match n.node.as_ref()? {
                 N::RangeVar(_) => Some(()),
@@ -7152,26 +7157,33 @@ pub fn class_ranks(
                     if let Some(q) = j.quals.as_deref() {
                         and_clauses(q, &mut on);
                     }
-                    let outer = match kind {
-                        JoinType::JoinInner => false,
-                        // Two tables on one clause: anything more is a
-                        // class order not modelled.
+                    let nullable = match kind {
+                        JoinType::JoinInner => None,
+                        // Two tables: anything more is a class order not
+                        // modelled.
                         JoinType::JoinLeft
-                            if on.len() == 1
-                                && [&j.larg, &j.rarg].iter().all(|a| {
-                                    matches!(
-                                        a.as_deref().and_then(|a| a.node.as_ref()),
-                                        Some(N::RangeVar(_))
-                                    )
-                                }) =>
+                            if matches!(
+                                j.larg.as_deref().and_then(|a| a.node.as_ref()),
+                                Some(N::RangeVar(_))
+                            ) =>
                         {
-                            true
+                            let Some(N::RangeVar(rv)) =
+                                j.rarg.as_deref().and_then(|a| a.node.as_ref())
+                            else {
+                                return None;
+                            };
+                            Some(
+                                rv.alias
+                                    .as_ref()
+                                    .map(|a| a.aliasname.clone())
+                                    .unwrap_or_else(|| rv.relname.clone()),
+                            )
                         }
                         _ => return None,
                     };
                     gather(j.larg.as_deref()?, out)?;
                     gather(j.rarg.as_deref()?, out)?;
-                    out.extend(on.into_iter().map(|q| (q, outer)));
+                    out.extend(on.into_iter().map(|q| (q, nullable.clone())));
                     Some(())
                 }
                 _ => None,
@@ -7184,7 +7196,7 @@ pub fn class_ranks(
         if let Some(w) = s.where_clause.as_deref() {
             let mut parts = Vec::new();
             and_clauses(w, &mut parts);
-            quals.extend(parts.into_iter().map(|q| (q, false)));
+            quals.extend(parts.into_iter().map(|q| (q, None)));
         }
         // A member: a column as `(relation, column)`, anything else by
         // its tree (`equal()`).
@@ -7221,8 +7233,45 @@ pub fn class_ranks(
                 _ => None,
             }
         };
+        // The relations a qual's columns name, by the name `resolve`
+        // gives them; `None` when a column does not resolve.
+        let relations = |n: &Node| -> Option<Vec<String>> {
+            let mut out: Vec<String> = Vec::new();
+            let mut bare = n.clone();
+            let mut ok = true;
+            let _ = crate::walk_expr(&mut bare, &mut |x| {
+                match x.node.as_ref() {
+                    Some(N::ColumnRef(c)) => match p.resolve(&names(&c.fields)) {
+                        Some((rel, _, _)) if !out.contains(&rel) => out.push(rel),
+                        Some(_) => {}
+                        None => ok = false,
+                    },
+                    // The walk does not enter a subquery.
+                    Some(N::SubLink(_)) => ok = false,
+                    _ => {}
+                }
+                Ok(())
+            });
+            ok.then_some(out)
+        };
         let mut classes: Vec<Vec<Member>> = Vec::new();
-        for (q, outer) in &quals {
+        for (q, nullable) in &quals {
+            // A LEFT JOIN's ON conjunct over its nullable side alone is
+            // distributed as a WHERE's is; any other is the join's own.
+            let outer = match nullable {
+                None => false,
+                Some(name) => {
+                    let side = p.scopes.last().and_then(|scope| {
+                        scope
+                            .iter()
+                            .find(|r| r.kind == RteKind::Relation && r.name == *name)
+                            .map(|r| r.refname.clone())
+                    })?;
+                    let rels = relations(q)?;
+                    !(!rels.is_empty() && rels.iter().all(|r| *r == side))
+                }
+            };
+            let outer = &outer;
             let Some(N::AExpr(e)) = q.node.as_ref() else {
                 // An outer-join clause other than a column equality.
                 if *outer {
@@ -9479,8 +9528,32 @@ mod join_where_tests {
             ranks("select * from e left join s on s.a = e.a where e.a = 3"),
             vec![vec![v("s", "a")], vec![v("e", "a")]]
         );
-        // Any other outer join's order is not modelled.
-        assert!(ranks("select * from e left join s on e.a = s.a and s.b = 'x'").is_empty());
+        // An ON conjunct over the nullable side alone is a class in its
+        // place among the ON's (RP-1548, PostgreSQL 15.20: `on e.a = e2.a
+        // and e.b = 'v3' where e2.a = 3` filters e by `((a = 3) AND (b =
+        // 'v3'::text))`, and by `((b = 'v3'::text) AND (a = 3))` with the
+        // ON's two conjuncts the other way round).
+        assert_eq!(
+            ranks("select * from e left join s on e.a = s.a and s.c = 'x' where e.a = 3"),
+            vec![vec![v("e", "a")], vec![v("s", "a")], vec![v("s", "c")]]
+        );
+        assert_eq!(
+            ranks("select * from e left join s on s.c = 'x' and e.a = s.a where e.a = 3"),
+            vec![vec![v("s", "c")], vec![v("e", "a")], vec![v("s", "a")]]
+        );
+        assert_eq!(
+            ranks("select * from e left join s on e.a = s.a and e.b = s.c and s.c = 'x'"),
+            vec![
+                vec![v("e", "a")],
+                vec![v("s", "a")],
+                vec![v("e", "b")],
+                vec![v("s", "c")]
+            ]
+        );
+        // Any other outer join's order is not modelled: an ON conjunct
+        // naming the preserved side, a comparison across the two, a FULL
+        // join.
+        assert!(ranks("select * from e left join s on e.a = s.a and e.b = 'x'").is_empty());
         assert!(ranks("select * from e left join s on e.a < s.a where e.a = 3").is_empty());
         assert!(ranks("select * from e full join s on e.a = s.a where e.a = 3").is_empty());
     }

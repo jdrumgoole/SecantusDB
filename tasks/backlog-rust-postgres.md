@@ -2604,19 +2604,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a distinct of two columns an index orders in part is a hashaggregate]
       Backlog-ID: RP-2009
 
-- [ ] **A LEFT JOIN's generated equality goes after its ON's own
-      constant.** `explain (costs off) select e2.b, e.b from e2 left join e
-      on e.a = e2.a and e.b = 'v3' where e2.a = 3` (two tables of 1000
-      rows, no index) prints `Filter: ((b = 'v3'::text) AND (a = 3))` on
-      `e`; a private PostgreSQL 15.20 cluster prints `((a = 3) AND (b =
-      'v3'::text))`. With the ON's conjuncts the other way round both put
-      `b` first, so the order is the ON's. `class_ranks` (ruleutils.rs)
-      gives no class order for a LEFT JOIN whose ON has more than one
-      conjunct, so the equality goes last of those costing one operator.
-      Found while working RP-1300.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's class equality goes before its ON's constant]
-      Backlog-ID: RP-1548
-
 - [ ] **A LEFT JOIN whose WHERE fixes its outer key stays a Hash Left Join
       beside an expression qual on its nullable side.** `explain (costs
       off) select e2.b, e.b from e2 left join e on e.a = e2.a and

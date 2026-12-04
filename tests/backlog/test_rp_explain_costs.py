@@ -7915,6 +7915,37 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Filter: ((a = 3) AND (b = 'v3'::text))",
         ],
     ),
+    # An ON conjunct over the nullable side alone is an equivalence class
+    # in its place among the ON's; a join equality makes each of its two
+    # columns a class (RP-1548).
+    "a left join's ON constant before its class equality keeps its place": (
+        "RP-1548",
+        _UNINDEXED_PAIR,
+        "explain (costs off) select e2.b, e.b from e2 left join e on e.b = 'v3'"
+        " and e.a = e2.a where e2.a = 3",
+        [
+            "Nested Loop Left Join",
+            "  Join Filter: (e.a = e2.a)",
+            "  ->  Seq Scan on e2",
+            "        Filter: (a = 3)",
+            "  ->  Seq Scan on e",
+            "        Filter: ((b = 'v3'::text) AND (a = 3))",
+        ],
+    ),
+    "a left join on two equalities puts its class equality before its ON's constant": (
+        "RP-1548",
+        _UNINDEXED_PAIR,
+        "explain (costs off) select e2.b, e.b from e2 left join e on e.a = e2.a"
+        " and e.b = e2.b and e.b = 'v3' where e2.a = 3",
+        [
+            "Nested Loop Left Join",
+            "  Join Filter: ((e.a = e2.a) AND (e.b = e2.b))",
+            "  ->  Seq Scan on e2",
+            "        Filter: (a = 3)",
+            "  ->  Seq Scan on e",
+            "        Filter: ((a = 3) AND (b = 'v3'::text))",
+        ],
+    ),
     "a left join's fixed outer key beside an expression on its nullable side": (
         "RP-1549",
         _UNINDEXED_PAIR,
@@ -27788,6 +27819,7 @@ def _marked(name: str, item: str) -> Any:
         "RP-1555",
         "RP-1300",
         "RP-1547",
+        "RP-1548",
         "RP-1486",
         "RP-1490",
         "RP-1295",
