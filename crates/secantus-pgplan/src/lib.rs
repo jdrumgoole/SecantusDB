@@ -4072,6 +4072,9 @@ pub struct ExplainOptions {
     /// Under VERBOSE, a single-relation SELECT's scan as it prints then
     /// (RP-925).
     pub verbose_scan: Option<ruleutils::VerboseScan>,
+    /// Under VERBOSE, an aggregate over one relation: its Agg's target
+    /// list and keys, and its scan (RP-1152).
+    pub verbose_agg: Option<ruleutils::VerboseAgg>,
     /// Under VERBOSE, a two-relation join's lists as its nodes print them
     /// (RP-966).
     pub verbose_join: Option<ruleutils::VerboseJoin>,
@@ -13726,6 +13729,7 @@ fn plan_explain_statement(
         analyze: false,
         verbose: false,
         verbose_scan: None,
+        verbose_agg: None,
         verbose_join: None,
         verbose_chain: None,
         verbose_nested: None,
@@ -14043,6 +14047,26 @@ fn plan_explain_statement(
             },
             _ => None,
         },
+        _ => None,
+    };
+    // A range table longer than the relation (an InitPlan, a removed
+    // join) prefixes the target lists, which this does not model.
+    options.verbose_agg = match &query {
+        N::SelectStmt(s)
+            if options.verbose
+                && options.init_plans.is_empty()
+                && !join_removal::joins_removed() =>
+        {
+            match s.from_clause.as_slice() {
+                [item] => match item.node.as_ref() {
+                    Some(N::RangeVar(rv)) => {
+                        lookup(&rv.relname).and_then(|def| ruleutils::explain_verbose_agg(s, &def))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
         _ => None,
     };
     options.verbose_join = match &query {

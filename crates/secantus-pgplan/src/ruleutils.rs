@@ -9535,7 +9535,17 @@ pub fn explain_verbose_scan(
         and_clauses(w, &mut parts);
         for part in &parts {
             let part: &Node = part;
-            let plain = expr_node_planned(part, def)?;
+            // A column qualified by the relation's alias is not one
+            // `expr_node_planned` resolves: print it as the plain plan
+            // does, unqualified.
+            let plain = match expr_node_planned(part, def) {
+                Some(text) => text,
+                None => {
+                    let mut p = printer(true);
+                    p.expr(part)?;
+                    p.buf
+                }
+            };
             let mut p = printer(false);
             p.expr(part)?;
             quals.push((plain, p.buf));
@@ -9567,6 +9577,309 @@ pub fn explain_verbose_scan(
         columns: def.columns.iter().map(|c| q(&c.name)).collect(),
         sort_exprs,
         prefixed,
+    })
+}
+
+/// How a node above an Agg sees one of its target-list entries (RP-1152).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggEntryKind {
+    /// A column the scan returns: a Var everywhere, printed bare.
+    Column,
+    /// A grouping key that is an expression: the scan computes it, and
+    /// every node above references it, printing it parenthesised
+    /// (`get_variable` over a non-Var child entry).
+    GroupRef,
+    /// An expression the Agg computes (an aggregate, or one over the
+    /// grouping columns): bare at the Agg, parenthesised above it.
+    Computed,
+}
+
+/// One entry of an Agg's target list under `EXPLAIN VERBOSE`: its text
+/// unqualified and prefixed, before any parentheses its kind adds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AggEntry {
+    pub kind: AggEntryKind,
+    pub unqualified: String,
+    pub prefixed: String,
+}
+
+impl AggEntry {
+    /// The entry as the Agg's own `Output` prints it.
+    pub fn at_agg(&self) -> String {
+        match self.kind {
+            AggEntryKind::GroupRef => format!("({})", self.unqualified),
+            _ => self.unqualified.clone(),
+        }
+    }
+
+    /// The entry as a node above the Agg prints it: `prefixed` as a Sort
+    /// Key does (`show_sort_group_keys`), unqualified as an `Output`.
+    pub fn above(&self, prefixed: bool) -> String {
+        let text = if prefixed {
+            &self.prefixed
+        } else {
+            &self.unqualified
+        };
+        match self.kind {
+            AggEntryKind::Column => text.clone(),
+            _ => format!("({text})"),
+        }
+    }
+}
+
+/// `EXPLAIN VERBOSE` of an aggregate over one relation (RP-1152): the
+/// Agg's target list, its grouping keys, and the scan under it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerboseAgg {
+    /// The scan, its relation and quals as [`explain_verbose_scan`] has
+    /// them.
+    pub scan: VerboseScan,
+    /// The Agg's target list: the select list, then each ORDER BY key and
+    /// then each GROUP BY key the select list lacks (resjunk entries, in
+    /// the order `transformSortClause` and `transformGroupClause` add
+    /// them).
+    pub entries: Vec<AggEntry>,
+    /// Each grouping key, unqualified (the plain plan's `Group Key`) and
+    /// prefixed (`show_sort_group_keys` under VERBOSE).
+    pub group_keys: Vec<(String, String)>,
+    /// The scan's target list where it projects: `None` where it returns
+    /// its physical target list (`use_physical_tlist`), which it may
+    /// unless a grouping key is an expression.
+    pub scan_output: Option<Vec<String>>,
+}
+
+/// [`VerboseAgg`] for a SELECT that aggregates over one relation; `None`
+/// for any other shape, or one this does not model: grouping sets,
+/// DISTINCT, a window, a subquery, a select-list `*`, or an expression
+/// that contains a grouping expression without being it (`setrefs.c`
+/// would replace the inner occurrence by a reference).
+pub fn explain_verbose_agg(
+    s: &pg_query::protobuf::SelectStmt,
+    def: &TableDef,
+) -> Option<VerboseAgg> {
+    if !s.distinct_clause.is_empty()
+        || s.group_distinct
+        || !s.window_clause.is_empty()
+        || s.with_clause.is_some()
+    {
+        return None;
+    }
+    let scan = explain_verbose_scan(s, def, false)?;
+    let none_lookup = |_: &str| None;
+    let none_views = |_: &str| None;
+    let cat = Catalog {
+        lookup: &none_lookup,
+        view_sql: &none_views,
+    };
+    let refname = scan.refname.clone();
+    let print = |n: &Node, unqualified: bool| -> Option<String> {
+        let mut p = Printer::new(&cat, 0);
+        p.unqualified = unqualified;
+        p.fold_consts = true;
+        p.scopes.push(vec![Rte {
+            refname: refname.clone(),
+            name: refname.clone(),
+            columns: def
+                .columns
+                .iter()
+                .map(|c| (c.name.clone(), base_type(&c.pg_type)))
+                .collect(),
+            qualified_only: false,
+            ..Default::default()
+        }]);
+        p.expr(n)?;
+        Some(p.buf)
+    };
+    // Every expression the Agg's input reads: no subquery, window or
+    // grouping set, and whether any aggregate is called.
+    let mut aggregated = !s.group_clause.is_empty();
+    let mut refused = false;
+    let mut inspect = |n: &Node| {
+        let mut copy = n.clone();
+        let mut seen = |x: &mut Node| {
+            match x.node.as_ref() {
+                Some(N::FuncCall(f)) if f.over.is_some() => refused = true,
+                Some(N::FuncCall(f)) if crate::is_aggregate_call(f) => aggregated = true,
+                Some(N::SubLink(_) | N::GroupingSet(_) | N::GroupingFunc(_)) => refused = true,
+                _ => {}
+            }
+            Ok(())
+        };
+        if crate::walk_expr(&mut copy, &mut seen).is_err() {
+            refused = true;
+        }
+    };
+    let mut targets: Vec<(Node, Option<String>)> = Vec::new();
+    for t in &s.target_list {
+        let Some(N::ResTarget(rt)) = t.node.as_ref() else {
+            return None;
+        };
+        let val = rt.val.as_deref()?;
+        if matches!(val.node.as_ref(), Some(N::ColumnRef(c)) if c.fields.iter().any(|f| matches!(f.node.as_ref(), Some(N::AStar(_)))))
+        {
+            return None;
+        }
+        inspect(val);
+        targets.push((val.clone(), (!rt.name.is_empty()).then(|| rt.name.clone())));
+    }
+    for g in &s.group_clause {
+        inspect(g);
+    }
+    if let Some(h) = s.having_clause.as_deref() {
+        inspect(h);
+    }
+    let mut sort_nodes = Vec::new();
+    for sort in &s.sort_clause {
+        let Some(N::SortBy(sb)) = sort.node.as_ref() else {
+            return None;
+        };
+        let key = sb.node.as_deref()?;
+        inspect(key);
+        sort_nodes.push(key.clone());
+    }
+    if refused || !aggregated {
+        return None;
+    }
+    let visible = targets.len();
+    let mut texts: Vec<String> = targets
+        .iter()
+        .map(|(n, _)| print(n, true))
+        .collect::<Option<_>>()?;
+    let bare_name = |n: &Node| match n.node.as_ref() {
+        Some(N::ColumnRef(c)) => match c.fields.as_slice() {
+            [f] => match f.node.as_ref() {
+                Some(N::String(s)) => Some(s.sval.clone()),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    };
+    let is_column = |name: &str| def.columns.iter().any(|c| c.name == name);
+    // `findTargetlistEntrySQL92` then `...SQL99`: a position, an output
+    // name, else an equal expression, else a new resjunk entry.
+    let find = |key: &Node,
+                group: bool,
+                targets: &mut Vec<(Node, Option<String>)>,
+                texts: &mut Vec<String>|
+     -> Option<usize> {
+        if let Some(N::AConst(c)) = key.node.as_ref() {
+            return match c.val.as_ref() {
+                Some(Val::Ival(i)) => {
+                    let i = usize::try_from(i.ival).ok()?;
+                    (1..=visible).contains(&i).then(|| i - 1)
+                }
+                _ => None,
+            };
+        }
+        if let Some(name) = bare_name(key) {
+            // GROUP BY prefers the input column; ORDER BY the output name.
+            if !(group && is_column(&name)) {
+                let named: Vec<usize> = (0..visible)
+                    .filter(|&i| targets[i].1.as_deref() == Some(name.as_str()))
+                    .collect();
+                match named.as_slice() {
+                    [i] => return Some(*i),
+                    [] => {}
+                    _ => return None,
+                }
+                if !is_column(&name) {
+                    return None;
+                }
+            }
+        }
+        let text = print(key, true)?;
+        if let Some(i) = texts.iter().position(|t| *t == text) {
+            return Some(i);
+        }
+        targets.push((key.clone(), None));
+        texts.push(text);
+        Some(targets.len() - 1)
+    };
+    for key in &sort_nodes {
+        find(key, false, &mut targets, &mut texts)?;
+    }
+    let mut grouped: Vec<usize> = Vec::new();
+    for key in &s.group_clause {
+        let i = find(key, true, &mut targets, &mut texts)?;
+        if !grouped.contains(&i) {
+            grouped.push(i);
+        }
+    }
+    let is_ref = |n: &Node| matches!(n.node.as_ref(), Some(N::ColumnRef(_)));
+    let group_exprs: Vec<&String> = grouped
+        .iter()
+        .filter(|&&i| !is_ref(&targets[i].0))
+        .map(|&i| &texts[i])
+        .collect();
+    let mut entries = Vec::new();
+    for (i, (n, _)) in targets.iter().enumerate() {
+        let kind = if is_ref(n) {
+            AggEntryKind::Column
+        } else if grouped.contains(&i) {
+            AggEntryKind::GroupRef
+        } else {
+            // An expression over a grouping expression references it
+            // inside: not modelled.
+            if group_exprs.iter().any(|g| texts[i].contains(g.as_str())) {
+                return None;
+            }
+            AggEntryKind::Computed
+        };
+        entries.push(AggEntry {
+            kind,
+            unqualified: texts[i].clone(),
+            prefixed: print(n, false)?,
+        });
+    }
+    let group_keys = grouped
+        .iter()
+        .map(|&i| (entries[i].unqualified.clone(), entries[i].prefixed.clone()))
+        .collect();
+    // `make_group_input_target`: the grouping entries in target-list
+    // order, then each column the other entries and the HAVING read.
+    let scan_output = if group_exprs.is_empty() {
+        None
+    } else {
+        let mut out: Vec<String> = Vec::new();
+        for (i, e) in entries.iter().enumerate() {
+            if grouped.contains(&i) {
+                out.push(e.unqualified.clone());
+            }
+        }
+        let mut rest: Vec<Node> = (0..targets.len())
+            .filter(|i| !grouped.contains(i))
+            .map(|i| targets[i].0.clone())
+            .collect();
+        rest.extend(s.having_clause.as_deref().cloned());
+        let mut columns: Vec<String> = Vec::new();
+        for mut n in rest {
+            crate::walk_expr(&mut n, &mut |x| {
+                if let Some(N::ColumnRef(c)) = x.node.as_ref() {
+                    if let Some(N::String(s)) = c.fields.last().and_then(|f| f.node.as_ref()) {
+                        columns.push(s.sval.clone());
+                    }
+                }
+                Ok(())
+            })
+            .ok()?;
+        }
+        for c in columns {
+            if !is_column(&c) {
+                return None;
+            }
+            let c = q(&c);
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+        Some(out)
+    };
+    Some(VerboseAgg {
+        scan,
+        entries,
+        group_keys,
+        scan_output,
     })
 }
 
@@ -11367,5 +11680,82 @@ mod verbose_class_constant_tests {
         )
         .unwrap();
         assert!(!c.class_constant);
+    }
+}
+
+#[cfg(test)]
+mod verbose_agg_tests {
+    use super::*;
+    use secantus_pgcatalog::Column;
+
+    fn agg(sql: &str) -> Option<VerboseAgg> {
+        let p = pg_query::parse(sql).unwrap();
+        let Some(N::SelectStmt(s)) = p.protobuf.stmts[0].stmt.as_ref().unwrap().node.as_ref()
+        else {
+            panic!("{sql}")
+        };
+        let def = TableDef::new(
+            "e",
+            vec![
+                Column::new("a", "int4", true),
+                Column::new("b", "text", true),
+            ],
+        );
+        explain_verbose_agg(s, &def)
+    }
+
+    fn at_agg(v: &VerboseAgg) -> Vec<String> {
+        v.entries.iter().map(AggEntry::at_agg).collect()
+    }
+
+    /// The target lists PostgreSQL 15.20 prints under `explain (verbose,
+    /// costs off)` (RP-1152).
+    #[test]
+    fn an_aggregate_over_one_relation_prints_its_target_lists() {
+        let v = agg("select count(*) from e x where x.a > 3").unwrap();
+        assert_eq!(at_agg(&v), ["count(*)"]);
+        assert_eq!(v.scan.relation, "public.e x");
+        assert_eq!(v.scan_output, None);
+
+        let v = agg("select count(*) from e group by b, a % 3").unwrap();
+        assert_eq!(at_agg(&v), ["count(*)", "b", "((a % 3))"]);
+        assert_eq!(
+            v.group_keys,
+            [
+                ("b".to_string(), "e.b".to_string()),
+                ("(a % 3)".to_string(), "(e.a % 3)".to_string())
+            ]
+        );
+        assert_eq!(
+            v.scan_output.as_deref(),
+            Some(&["b".to_string(), "(a % 3)".to_string()][..])
+        );
+
+        let v = agg("select count(*) from e group by b order by upper(b)").unwrap();
+        let above: Vec<String> = v.entries.iter().map(|e| e.above(false)).collect();
+        assert_eq!(above, ["(count(*))", "(upper(b))", "b"]);
+
+        let v = agg("select a % 3, sum(a) from e where b = 'v1' group by 1").unwrap();
+        assert_eq!(at_agg(&v), ["((a % 3))", "sum(a)"]);
+        assert_eq!(
+            v.scan_output.as_deref(),
+            Some(&["(a % 3)".to_string(), "a".to_string()][..])
+        );
+    }
+
+    /// Shapes this does not model print as without VERBOSE.
+    #[test]
+    fn other_shapes_are_not_modelled() {
+        for sql in [
+            "select a from e",
+            "select (a % 3) + 1, count(*) from e group by a % 3",
+            "select count(*) over () from e",
+            "select distinct count(*) from e",
+            "select count(*) from e group by rollup (b)",
+            "select (select 1), count(*) from e",
+            "select *, count(*) from e group by a, b",
+        ] {
+            assert_eq!(agg(sql), None, "{sql}");
+        }
     }
 }

@@ -10410,13 +10410,186 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "                    Index Cond: (a = 3)",
         ],
     ),
-    "explain verbose of an aggregate prints its output": (
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1152): over a
+    # join, each node prints its target list too.
+    "explain verbose of an aggregate over a join prints its output": (
         "RP-1152",
+        _ANALYSED,
+        "explain (verbose, costs off) select count(*) from e join k on e.a = k.a where e.a = 3",
+        [
+            "Aggregate",
+            "  Output: count(*)",
+            "  ->  Nested Loop",
+            "        ->  Seq Scan on public.e",
+            "              Output: e.a, e.b",
+            "              Filter: (e.a = 3)",
+            "        ->  Index Only Scan using k_pkey on public.k",
+            "              Output: k.a",
+            "              Index Cond: (k.a = 3)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1983, fixed):
+    # a WHERE qualified by the relation's alias printed as without VERBOSE.
+    "explain verbose of an aliased relation qualified in its where": (
+        "RP-1983:fixed",
+        _ANALYSED,
+        "explain (verbose, costs off) select a from e x where x.a > 3",
+        ["Seq Scan on public.e x", "  Output: a", "  Filter: (x.a > 3)"],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1152, fixed): an
+    # aggregate over one relation prints each node's target list. The scan
+    # returns its physical target list (an index-only scan's is the
+    # index's columns) unless a grouping key is an expression, when it
+    # returns the keys and then the columns the rest reads
+    # (`make_group_input_target`); the Agg references such a key
+    # parenthesised, and a node above it each entry the Agg computes.
+    "explain verbose of an aggregate prints its output": (
+        "RP-1152:fixed",
         _ANALYSED,
         "explain (verbose, costs off) select count(*) from e",
         [
             "Aggregate",
             "  Output: count(*)",
+            "  ->  Seq Scan on public.e",
+            "        Output: a, b",
+        ],
+    ),
+    "explain verbose of aggregates over a filter": (
+        "RP-1152:fixed",
+        _ANALYSED,
+        "explain (verbose, costs off) select sum(a + 1), max(b) from e where a > 3",
+        [
+            "Aggregate",
+            "  Output: sum((a + 1)), max(b)",
+            "  ->  Seq Scan on public.e",
+            "        Output: a, b",
+            "        Filter: (e.a > 3)",
+        ],
+    ),
+    "explain verbose of an aggregate over an aliased relation": (
+        "RP-1152:fixed",
+        _ANALYSED,
+        "explain (verbose, costs off) select count(*) from e x where x.a > 3",
+        [
+            "Aggregate",
+            "  Output: count(*)",
+            "  ->  Seq Scan on public.e x",
+            "        Output: a, b",
+            "        Filter: (x.a > 3)",
+        ],
+    ),
+    "explain verbose of a group by prefixes its key": (
+        "RP-1152:fixed",
+        _ANALYSED,
+        "explain (verbose, costs off) select sum(a), b from e where a < 500 group by b",
+        [
+            "HashAggregate",
+            "  Output: sum(a), b",
+            "  Group Key: e.b",
+            "  ->  Seq Scan on public.e",
+            "        Output: a, b",
+            "        Filter: (e.a < 500)",
+        ],
+    ),
+    "explain verbose of a sorted group by under a limit": (
+        "RP-1152:fixed",
+        _ANALYSED,
+        "explain (verbose, costs off) select b, count(*) from k group by b order by b limit 3",
+        [
+            "Limit",
+            "  Output: b, (count(*))",
+            "  ->  Sort",
+            "        Output: b, (count(*))",
+            "        Sort Key: k.b",
+            "        ->  HashAggregate",
+            "              Output: b, count(*)",
+            "              Group Key: k.b",
+            "              ->  Seq Scan on public.k",
+            "                    Output: a, b",
+        ],
+    ),
+    "explain verbose of an order by key the select list lacks": (
+        "RP-1152:fixed",
+        _ANALYSED,
+        "explain (verbose, costs off) select count(*) from e group by b order by b",
+        [
+            "Sort",
+            "  Output: (count(*)), b",
+            "  Sort Key: e.b",
+            "  ->  HashAggregate",
+            "        Output: count(*), b",
+            "        Group Key: e.b",
+            "        ->  Seq Scan on public.e",
+            "              Output: a, b",
+        ],
+    ),
+    "explain verbose of a group by expression the select list lacks": (
+        "RP-1152:fixed",
+        _ANALYSED,
+        "explain (verbose, costs off) select count(*) from e group by a % 3",
+        [
+            "HashAggregate",
+            "  Output: count(*), ((a % 3))",
+            "  Group Key: (e.a % 3)",
+            "  ->  Seq Scan on public.e",
+            "        Output: (a % 3)",
+        ],
+    ),
+    "explain verbose of a group by expression projects the scan": (
+        "RP-1152:fixed",
+        _ANALYSED,
+        "explain (verbose, costs off) select a % 3, sum(length(b)) from e group by a % 3",
+        [
+            "HashAggregate",
+            "  Output: ((a % 3)), sum(length(b))",
+            "  Group Key: (e.a % 3)",
+            "  ->  Seq Scan on public.e",
+            "        Output: (a % 3), b",
+        ],
+    ),
+    "explain verbose of a group by a column and an expression": (
+        "RP-1152:fixed",
+        _ANALYSED,
+        "explain (verbose, costs off) select count(*) from e group by b, a % 3",
+        [
+            "HashAggregate",
+            "  Output: count(*), b, ((a % 3))",
+            "  Group Key: e.b, (e.a % 3)",
+            "  ->  Seq Scan on public.e",
+            "        Output: b, (a % 3)",
+        ],
+    ),
+    "explain verbose of a group by a function": (
+        "RP-1152:fixed",
+        _ANALYSED,
+        "explain (verbose, costs off) select upper(b), count(*) from e group by upper(b)",
+        [
+            "HashAggregate",
+            "  Output: (upper(b)), count(*)",
+            "  Group Key: upper(e.b)",
+            "  ->  Seq Scan on public.e",
+            "        Output: upper(b)",
+        ],
+    ),
+    "explain verbose of an aggregate over an index only scan": (
+        "RP-1152:fixed",
+        _ANALYSED,
+        "explain (verbose, costs off) select count(*) from k where a < 10",
+        [
+            "Aggregate",
+            "  Output: count(*)",
+            "  ->  Index Only Scan using k_pkey on public.k",
+            "        Output: a",
+            "        Index Cond: (k.a < 10)",
+        ],
+    ),
+    "explain verbose of an aggregate under a cast": (
+        "RP-1152:fixed",
+        _ANALYSED,
+        "explain (verbose, costs off) select avg(a)::int from e",
+        [
+            "Aggregate",
+            "  Output: (avg(a))::integer",
             "  ->  Seq Scan on public.e",
             "        Output: a, b",
         ],
