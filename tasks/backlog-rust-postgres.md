@@ -6802,18 +6802,20 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 Measured on a private PostgreSQL 15.20 cluster over the gap tests'
 analysed `e` and `k`.
 
-- [ ] **An anti join probing a primary key beside a join filter is
-      unpriced.** `explain select * from e left join k on k.a = e.a and
-      k.b <> e.b where k.a is null and e.a < 5` is in PostgreSQL `Nested
-      Loop Anti Join (cost=0.28..42.72 rows=1 width=14)` whose `Index
-      Scan using k_pkey on k (cost=0.28..6.30 ...)` takes the `<>` as its
-      `Filter: (b <> e.b)`; a filter over the outer side alone (`and e.b
-      = 'v1'`) stays the join's `Join Filter`. Here both are an unpriced
-      `Hash Anti Join`. `hash_anti_join_of` refuses a keyed nullable side
-      beside a join filter: a filter that moves into the scan makes
-      `has_indexed_join_quals` false, so `final_cost_nestloop` charges
-      unmatched rows the whole probe, and the scan pays the filter.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an anti join probing a primary key beside a join filter is priced]
+- [ ] **An anti join probing a primary key beside an ON filter of its
+      preserved side alone is unpriced.** `explain select * from e left
+      join k on k.a = e.a and e.b = 'v1' where k.a is null and e.a < 5` is
+      in PostgreSQL `Nested Loop Anti Join (cost=0.28..42.72 rows=4
+      width=14)` with `Join Filter: (e.b = 'v1'::text)` over `Index Scan
+      using k_pkey on k (cost=0.28..6.29 rows=1 width=7)`: the clause reads
+      no column of `k`, so it cannot move into the probe, stays the loop's
+      qual, and leaves `has_indexed_join_quals` false; its `eqsel` is in
+      the JOIN_ANTI selectivity (`rows=4`). Here an unpriced `Hash Anti
+      Join`, the hash path unpriced too, so the clause is refused before
+      `hash_anti_join_of` (which also still refuses a probe beside it:
+      `nullable_reads != count`). A join filter reading `k` moves into
+      the probe as its `Filter` and is priced since RP-1465's first part.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an anti join probing a primary key beside a filter of its outer side is priced]
       Backlog-ID: RP-1465
 
 - [ ] **An anti join under an Aggregate or a LIMIT is drawn as a LEFT

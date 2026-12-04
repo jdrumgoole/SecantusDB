@@ -1250,15 +1250,21 @@ pub fn cheapest_nest_loop_anti(
 /// `inner_unique` is never proven for JOIN_ANTI, and `get_memoize_path`
 /// refuses an anti join that is not. `factors` as
 /// [`cheapest_nest_loop_anti`]'s. `(startup, total)`.
+///
+/// `indexed` is `has_indexed_join_quals`: false where a join clause moved
+/// into the probe is no index qual (its `Filter`, RP-1465), so an
+/// unmatched outer row reads the whole probe and is counted among the
+/// tuples processed.
 pub fn nest_loop_anti_param(
     outer: (f64, f64, f64),
     inner: (f64, f64, f64),
     factors: (f64, f64),
+    indexed: bool,
 ) -> (f64, f64) {
     let outer = InPath::scan(outer.0, outer.1, outer.2, None);
     let mut inner = InPath::scan(inner.0, inner.1, inner.2, None);
     inner.indexed = true;
-    nestloop_cost(&outer, &inner, Some(factors), true, 0.0)
+    nestloop_cost(&outer, &inner, Some(factors), indexed, 0.0)
 }
 
 fn nest_loop_paths(

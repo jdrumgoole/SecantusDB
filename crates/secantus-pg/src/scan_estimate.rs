@@ -4002,6 +4002,10 @@ impl PgHandler {
                 Some((f, rest)) if f.ops > 1.0 && rest.iter().all(|g| g.ops == f.ops) => Some(true),
                 _ => None,
             },
+            nullable_reads: filters
+                .iter()
+                .filter(|f| f.aliases.contains(&b.alias))
+                .count(),
         };
         Some((a, b, more, filter, left_join, target_width, full_join))
     }
@@ -14494,27 +14498,41 @@ fn hash_anti_join_of(
         paths.push((Path::Merge(m), (m.startup, m.total)));
     }
     paths.push((Path::Plain, (plain.startup, plain.total)));
-    // A parameterized probe keeps the join filter as the loop's qual,
-    // which the probe's pricing does not charge.
-    if b.key_indexed && filter.count != 0 {
+    // A join filter reading the nullable side moves into its probe
+    // (`join_clause_is_movable_into`, RP-1465): the scan's `Filter`,
+    // checked on every row it fetches (`cost_index`'s qpquals), its
+    // JOIN_INNER selectivity in the probe's rows
+    // (`get_parameterized_baserel_size`). The loop then has no qual left,
+    // but the clause is no index qual, so `has_indexed_join_quals` is
+    // false: `final_cost_nestloop` reads the whole probe for an outer row
+    // that finds no match. A filter over the preserved side alone stays
+    // the loop's, which is not priced.
+    let moved = filter.count != 0;
+    if b.key_indexed && filter.nullable_reads != filter.count {
         return None;
     }
     if b.key_indexed {
         let k = b.key_index.as_ref()?;
         let loops = a.scan.2;
+        let mut quals = k.quals.clone();
+        if moved {
+            quals.push((k.index.field.clone(), costsize::Qual::Filter(filter.ops)));
+        }
         // `get_parameterized_baserel_size`, as `unique_key_other_paths`
         // sizes the probe.
-        let ppi_rows = costsize::clamp_row_est(k.rel.tuples * k.where_sel / k.ndistinct.max(1.0))
-            .min(b.scan.2);
+        let ppi_rows = costsize::clamp_row_est(
+            k.rel.tuples * k.where_sel / k.ndistinct.max(1.0) * filter.selectivity,
+        )
+        .min(b.scan.2);
         // The outer operand of the index qual, evaluated once a probe
         // (`genericcostestimate`'s `qual_arg_cost`, RP-1032).
         let arg_ops = a.key_ops;
         let probes = [
-            costsize::param_index_scan(&k.rel, &k.index, &k.quals, k.ndistinct, arg_ops, loops)?,
+            costsize::param_index_scan(&k.rel, &k.index, &quals, k.ndistinct, arg_ops, loops)?,
             costsize::param_bitmap_heap_scan(
                 &k.rel,
                 &k.index,
-                &k.quals,
+                &quals,
                 k.ndistinct,
                 arg_ops,
                 loops,
@@ -14531,6 +14549,7 @@ fn hash_anti_join_of(
                 (a.scan.0, a.scan.1, a.scan.2),
                 probe,
                 (jselec, match_count),
+                !moved,
             );
             let path = if i == 0 {
                 Path::Index(probe)
@@ -16088,6 +16107,11 @@ pub(crate) struct JoinFilterCost {
     /// `order_qual_clauses` puts them after the join clauses: `None` where
     /// only some do, or they cost differently (RP-1495).
     pub(crate) costly: Option<bool>,
+    /// How many of them read the join's right side, a LEFT join's
+    /// nullable one: a clause `join_clause_is_movable_into` an index scan
+    /// of that side parameterized by the other (RP-1465). The rest read
+    /// the left side alone and stay the join's.
+    pub(crate) nullable_reads: usize,
 }
 
 impl Default for JoinFilterCost {
@@ -16099,6 +16123,7 @@ impl Default for JoinFilterCost {
             pushed_selectivity: 1.0,
             anti_selectivity: Some(1.0),
             costly: Some(false),
+            nullable_reads: 0,
         }
     }
 }
