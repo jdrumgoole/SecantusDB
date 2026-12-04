@@ -1519,6 +1519,24 @@ one beside it.
 
 ## Found by a CI run (2026-12-03)
 
+- [ ] **A REPEATABLE READ write that waited out a holder's rollback can
+      fail with 40001 when anything else committed meanwhile.** PostgreSQL
+      15's `heap_update` waits for the row's holder and, when it aborts,
+      goes on (TM_Ok): no other transaction's commit matters. This server
+      moves the whole transaction onto a new snapshot (`move_snapshot`)
+      and lets it go on only when `Storage::no_commit_since` says no write
+      transaction committed in the process since its snapshot -- a count
+      that includes background bookkeeping (autovacuum's statistics, the
+      xid and oid reservations, statistics saves). Seen once:
+      `tests/test_rust_pgserver_slice.py::test_batch50_repeatable_read_waits_and_goes_on_when_the_holder_rolls_back`
+      answered 40001 on PR #3548's CI run 47362594512 (2026-12-04). Next:
+      log which commit moved `COMMITS_STARTED` inside the wait, then narrow
+      the check to commits a snapshot move could make visible to the
+      transaction (`no_commit_touching_since`, as the READ COMMITTED path
+      already does for the oid counter).
+      Verify: none -- one intermittent CI failure; the slice test is the regression test once fixed
+      Backlog-ID: RP-2001
+
 - [ ] **A `CREATE TABLE` waits on the disk before it returns, even inside a
       transaction block.** Under disk load on CI's runner (two `dd ...
       oflag=dsync` loops beside two CPU hogs, diagnostic run 47102775135 on
