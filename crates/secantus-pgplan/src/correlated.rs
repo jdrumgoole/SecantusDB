@@ -2840,6 +2840,9 @@ pub struct UserFn {
     pub defaults: Vec<Option<String>>,
     /// `procost`: its `COST`, 100 by default for `sql` and `plpgsql`.
     pub cost: f64,
+    /// A `LANGUAGE sql` function `inline_function` inlines: its one
+    /// `SELECT <expression>`, parameters as `$n`. `None` for any other.
+    pub inline_body: Option<String>,
 }
 
 impl UserFn {
@@ -3212,6 +3215,7 @@ mod tests {
             strict: true,
             defaults: vec![None],
             cost: 100.0,
+            inline_body: None,
         };
         let hook = |_: &UserFn, a: &[Bson]| -> Result<FnResult> {
             Ok(FnResult::Value(match a {
