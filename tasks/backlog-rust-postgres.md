@@ -2220,16 +2220,6 @@ a regression test.
       `infer_param_types` takes only an `oid` from a function's signature.
       Verify: tests/backlog/test_rp_oid_literal.py::test_a_literal_for_a_parameter_of_another_type_is_coerced, tests/backlog/test_rp_oid_literal.py::test_a_function_body_reads_a_literal_argument
       Backlog-ID: RP-1534
-- [ ] **A function given an argument analysis cannot type is not looked up
-      by its type.** PostgreSQL 15.20: `pg_get_userbyid(upper('x'))` is
-      42883 `function pg_get_userbyid(text) does not exist` and
-      `pg_get_userbyid(array[1])` 42883 for `integer[]`, at the call. Here
-      `call_arg_type` (`optype.rs`) gives no type for `upper`, whose
-      overloads include a polymorphic one, nor for an ARRAY constructor, so
-      the call is not judged and the value reaches the function: 22P02 for
-      `"X"`, and 0A000 `a cast of array to oid`.
-      Verify: tests/backlog/test_rp_oid_literal.py::test_an_expression_argument_is_looked_up_by_its_type
-      Backlog-ID: RP-1535
 - [ ] **A catalog function given the name of an object that does not exist
       answers.** PostgreSQL 15.20: `pg_database_size('nosuchdb')` is 3D000
       `database "nosuchdb" does not exist`; here a size. It takes the
