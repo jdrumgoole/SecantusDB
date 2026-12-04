@@ -171,6 +171,70 @@ pub(crate) fn oid_param_refs(
         .collect()
 }
 
+/// The parameters (from 0) with no type yet in `types` that a call of
+/// constants and parameters gives to a parameter of the overload it
+/// resolves to, each with that type: an unknown `Param` is resolved as an
+/// unknown `Const` is (`abs($1)` is `abs(float8)`), and
+/// `variable_coerce_param_hook` gives it the parameter's type. The types a
+/// literal keeps as written ([`coerce_arguments`]) are left alone.
+pub(crate) fn resolved_param_refs(
+    f: &pg_query::protobuf::FuncCall,
+    types: &[Option<String>],
+) -> Vec<(usize, String)> {
+    let untyped = |n: &pg_query::protobuf::Node| match n.node.as_ref() {
+        Some(N::ParamRef(p)) => usize::try_from(p.number)
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .filter(|i| matches!(types.get(*i), Some(None))),
+        _ => None,
+    };
+    if !f.args.iter().any(|a| untyped(a).is_some()) {
+        return Vec::new();
+    }
+    let Some(name) = func_name(f) else {
+        return Vec::new();
+    };
+    if f.agg_star
+        || f.func_variadic
+        || f.over.is_some()
+        || f.funcname.len() > 2
+        || !f.agg_order.is_empty()
+        || f.agg_within_group
+        || f.agg_filter.is_some()
+        || f.agg_distinct
+        || correlated::user_function_named(&name)
+        || crate::user_agg::is_user_aggregate(&name)
+        || is_aggregate_call(f)
+    {
+        return Vec::new();
+    }
+    let arg_type = |a: &pg_query::protobuf::Node| match a.node.as_ref() {
+        Some(N::ParamRef(_)) if untyped(a).is_some() => Some("unknown".to_string()),
+        Some(N::ParamRef(p)) => usize::try_from(p.number)
+            .ok()
+            .and_then(|n| types.get(n.checked_sub(1)?).cloned().flatten()),
+        _ => const_arg_type(a),
+    };
+    let Some(arg_types) = f.args.iter().map(arg_type).collect::<Option<Vec<_>>>() else {
+        return Vec::new();
+    };
+    let Some(params) = funcsig::resolved_args(&name, &arg_types)
+        .or_else(|| funcsig::polymorphic_args(&name, &arg_types))
+    else {
+        return Vec::new();
+    };
+    f.args
+        .iter()
+        .zip(params)
+        .filter_map(|(a, ty)| {
+            let i = untyped(a)?;
+            let kept =
+                ty == "text" || ty.contains('"') || ty.starts_with("any") || own_reading(&ty);
+            (!kept).then_some((i, ty))
+        })
+        .collect()
+}
+
 fn is_string_literal(n: &pg_query::protobuf::Node) -> bool {
     matches!(n.node.as_ref(), Some(N::AConst(c))
         if matches!(c.val, Some(pg_query::protobuf::a_const::Val::Sval(_))))

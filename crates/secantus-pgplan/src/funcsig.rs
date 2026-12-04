@@ -514,7 +514,7 @@ fn param_at(s: &Sig, i: usize) -> Option<&str> {
 /// modelled here: an argument that is not a known built-in type, or a
 /// candidate with a polymorphic parameter.
 fn select_candidates<'a>(name: &str, args: &[String]) -> Option<Vec<&'a Sig>> {
-    if crate::scalar::is_catalog_reader(name) || name.starts_with("pg_") || args.is_empty() {
+    if args.is_empty() {
         return None;
     }
     let cats = categories();
@@ -615,7 +615,7 @@ pub(crate) fn variadic_any_args(name: &str, n: usize) -> Option<Vec<String>> {
 /// Only the element / array / non-array families; `None` when typed
 /// arguments disagree, which needs PostgreSQL's common-type rules.
 pub(crate) fn polymorphic_args(name: &str, args: &[String]) -> Option<Vec<String>> {
-    if crate::scalar::is_catalog_reader(name) || name.starts_with("pg_") || args.is_empty() {
+    if args.is_empty() {
         return None;
     }
     let cats = categories();
@@ -719,7 +719,7 @@ fn resolved_sig(name: &str, args: &[String]) -> Option<&'static Sig> {
 /// in such a position is an untyped literal, so nothing fixes the type
 /// (`array_length('{1,2,3}', 1)`, measured on 15.19).
 pub(crate) fn unknown_polymorphic(name: &str, args: &[String]) -> bool {
-    if crate::scalar::is_catalog_reader(name) || name.starts_with("pg_") || args.is_empty() {
+    if args.is_empty() {
         return false;
     }
     let cats = categories();
@@ -765,7 +765,7 @@ fn unknown_resolution(
     name: &str,
     args: &[String],
 ) -> Option<std::result::Result<&'static Sig, ()>> {
-    if crate::scalar::is_catalog_reader(name) || name.starts_with("pg_") || args.is_empty() {
+    if args.is_empty() {
         return None;
     }
     let cats = categories();
@@ -1042,12 +1042,12 @@ pub(crate) fn builtin_beats(
 }
 
 /// The result type of a session or catalog reader (`current_setting`,
-/// `current_database`, ...) that overload selection leaves to the server,
-/// read from PG 15's `pg_proc` when every overload of that arity returns
-/// the same concrete type, so no choice between them can change it
-/// (RP-342: `current_setting(...) <> ''` resolves `text <> text`). The
-/// other `pg_` functions, which `select_candidates` leaves alone too, are
-/// read the same way (`pg_sequence_last_value` is `int8`, RP-798).
+/// `current_database`, ...) whose arguments' types are not known, read
+/// from PG 15's `pg_proc` when every overload of that arity returns the
+/// same concrete type, so no choice between them can change it (RP-342:
+/// `current_setting(...) <> ''` resolves `text <> text`). The other `pg_`
+/// functions are read the same way (`pg_sequence_last_value` is `int8`,
+/// RP-798).
 pub(crate) fn session_reader_result_type(name: &str, arity: usize) -> Option<String> {
     if !crate::scalar::is_catalog_reader(name) && !name.starts_with("pg_") {
         return None;
@@ -1303,6 +1303,27 @@ mod tests {
 
     fn v(types: &[&str]) -> Vec<String> {
         types.iter().map(|t| t.to_string()).collect()
+    }
+
+    /// A catalog function's untyped arguments are resolved as any
+    /// built-in's (RP-1534, measured on PostgreSQL 15.20): one overload
+    /// gives each literal its parameter's type, several a 42725.
+    #[test]
+    fn catalog_functions_resolve_unknown_arguments() {
+        assert_eq!(
+            resolved_args("col_description", &v(&["unknown", "unknown"])),
+            Some(v(&["oid", "int4"])),
+        );
+        assert_eq!(
+            resolved_args("pg_get_indexdef", &v(&["unknown", "int4", "unknown"])),
+            Some(v(&["oid", "int4", "bool"])),
+        );
+        assert!(unknown_ambiguous("pg_size_pretty", &v(&["unknown"])));
+        assert!(unknown_ambiguous(
+            "pg_get_viewdef",
+            &v(&["unknown", "unknown"])
+        ));
+        assert!(!unknown_ambiguous("pg_get_viewdef", &v(&["unknown"])));
     }
 
     /// `oper_select_candidate`'s inputs, as PostgreSQL 15.19 resolves

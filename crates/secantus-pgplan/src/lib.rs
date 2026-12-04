@@ -45483,6 +45483,11 @@ fn infer_param_types_uncached(sql: &str, declared: &[Option<String>]) -> Vec<Opt
             for i in unknown_args::oid_param_refs(f, &inferred) {
                 inferred[i] = Some("oid".to_string());
             }
+            // `abs($1)`: the type of the parameter of the overload an
+            // unknown argument resolves to, as for a literal (RP-1534).
+            for (i, ty) in unknown_args::resolved_param_refs(f, &inferred) {
+                inferred[i] = Some(ty);
+            }
             continue;
         }
         // `$1::int4range`: a cast names the parameter's type outright, which
@@ -45649,6 +45654,23 @@ mod values_param_tests {
             infer_param_types("values ($1), ($2)", &[Some("int4".into()), None]),
             [Some("int4".to_string()), None],
         );
+    }
+
+    /// An undeclared parameter given to a built-in takes the type of the
+    /// parameter of the overload it resolves to, as an untyped literal
+    /// does (RP-1534): `abs($1)` is `abs(float8)`, and the catalog
+    /// functions are resolved the same way.
+    #[test]
+    fn a_function_argument_takes_the_parameter_type() {
+        let float8 = Some("float8".to_string());
+        assert_eq!(infer_param_types("select abs($1)", &[None]), [float8]);
+        assert_eq!(
+            infer_param_types("select col_description($1, $2)", &[None, None]),
+            [Some("oid".to_string()), Some("int4".to_string())],
+        );
+        // A text parameter keeps the parameter untyped, as a literal is
+        // left as written.
+        assert_eq!(infer_param_types("select upper($1)", &[None]), [None]);
     }
 
     #[test]
