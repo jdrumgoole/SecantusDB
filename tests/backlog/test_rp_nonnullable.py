@@ -2,7 +2,9 @@
 (`find_nonnullable_rels`; RP-1243, RP-1414, RP-1433), and the gaps found
 while porting it (RP-1428..RP-1431, and RP-1427 and RP-1434, fixed here;
 RP-1429, RP-1430 and RP-1973 fixed later; RP-1970..RP-1972 found with
-RP-1429, and RP-1974 and RP-1975 with RP-1430).
+RP-1429, RP-1974 and RP-1975 with RP-1430; RP-1431, the sublinks
+`pull_up_sublinks` makes semijoins of, fixed later still, and
+RP-1976..RP-1980 found with it).
 
 Every join kind, count and error was measured on a private, freshly
 initdb'd PostgreSQL 15.20 cluster with `_SETUP`'s objects. A conjunct wrongly
@@ -370,7 +372,7 @@ def test_a_sql_function_recursing_two_thousand_deep(conn: psycopg.Connection) ->
     assert pg_answer(conn, "select urec(2000)") == ("ok", [(0,)])
 
 
-@pytest.mark.backlog("RP-1431")
+@pytest.mark.backlog_fixed("RP-1431")
 @pytest.mark.parametrize(
     "cond",
     [
@@ -381,8 +383,164 @@ def test_a_sql_function_recursing_two_thousand_deep(conn: psycopg.Connection) ->
 )
 def test_a_pulled_up_subquery_reduces_the_join(cond: str, conn: psycopg.Connection) -> None:
     """PostgreSQL 15.20 makes a semijoin of the subquery, whose quals
-    prove `s` non-NULL: no Left Join is left in the plan."""
+    prove `s` non-NULL: no Left Join is left in the plan. Here the
+    subquery proved nothing, and the join stayed a Hash Left Join."""
     assert _join_and_count(conn, cond)[0] == "inner"
+
+
+def _kind_and_count(conn: psycopg.Connection, tail: str) -> tuple:
+    """Whether `select 1 <tail>` keeps a LEFT join, and its rows: `tail`
+    is a FROM clause, or a WHERE condition over `e left join s`."""
+    if not tail.startswith("from "):
+        tail = f"from e left join s on e.a = s.a where {tail}"
+    query = f"select 1 {tail}"
+    plan = pg_answer(conn, f"explain (costs off) {query}")
+    if plan[0] != "ok":
+        return plan
+    kind = "left" if any("Left Join" in r[0] for r in plan[1]) else "inner"
+    count = pg_answer(conn, f"select count(*) from ({query}) q")
+    return (kind, count[1][0][0]) if count[0] == "ok" else count
+
+
+# Which sublinks `pull_up_sublinks` makes a semijoin of, whose quals then
+# reduce the join, with the join kind and rows of PostgreSQL 15.20.
+PULLED_UP = {
+    # EXISTS: its WHERE is the semijoin's quals.
+    "exists (select 1 where s.a > 0)": ("inner", 300),
+    "exists (select 1 from s s2 where s2.a = s.a)": ("inner", 300),
+    "exists (select 1 from e e9 where a = s.a)": ("inner", 300),
+    "exists (select 1 from e e9 where e9.a = s.a and e9.b = e.b)": ("inner", 300),
+    "exists (select 1 from e e9 where e9.a = s.a group by e9.b)": ("inner", 300),
+    "exists (select 1 from e e9 where e9.a = s.a limit 1)": ("inner", 300),
+    "exists (select 1 from e e9 where e9.a = s.a limit null)": ("inner", 300),
+    "exists (select 1 from e e9 where e9.a = s.a limit all)": ("inner", 300),
+    # ... but not when the subquery's own `s` is the one read, its quals
+    # are not strict, or `simplify_EXISTS_query` cannot drop its target
+    # list (a LIMIT other than a positive constant, OFFSET, an aggregate,
+    # HAVING, a window, a set-returning target, FOR UPDATE, a set
+    # operation), nor with a WITH, a volatile qual, or an outer column
+    # read outside its WHERE.
+    "exists (select 1 from s where s.a = e.a)": ("left", 300),
+    "exists (select 1 from e e9 where e9.a = coalesce(s.a, 1))": ("left", 1000),
+    "exists (select 1 from e e9 where e9.a = s.a or e9.a = 1)": ("left", 1000),
+    "exists (select 1 from e e9 where e9.a = s.a limit 0)": ("left", 0),
+    "exists (select 1 from e e9 where e9.a = s.a offset 0)": ("left", 300),
+    "exists (select count(*) from e e9 where e9.a = s.a)": ("left", 1000),
+    "exists (select 1 from e e9 where e9.a = s.a having count(*) > 0)": ("left", 300),
+    "exists (select row_number() over () from e e9 where e9.a = s.a)": ("left", 300),
+    "exists (select generate_series(1, 2) from e e9 where e9.a = s.a)": ("left", 300),
+    "exists (select 1 from e e9 where e9.a = s.a for update)": ("left", 300),
+    "exists (select 1 from e e9 where e9.a = s.a union all select 1)": ("left", 1000),
+    "exists (with q as (select a from e) select 1 from q where q.a = s.a)": ("left", 300),
+    "exists (select 1 from e e9 where e9.a = s.a and random() > 2)": ("left", 0),
+    "exists (select s.a from e e9 where e9.a = 1)": ("left", 1000),
+    # The subquery's own relations: a derived table, a function, a join,
+    # a system column, typed by the subquery's FROM.
+    "exists (select 1 from (select a from e) q where q.a = s.a)": ("inner", 300),
+    "exists (select 1 from (select a from e) q where a = s.a)": ("inner", 300),
+    "exists (select 1 from generate_series(1, 600) g where g = s.a)": ("inner", 300),
+    "exists (select 1 from e e9 left join e e8 on e8.a = e9.a where e8.a = s.a)": ("inner", 300),
+    "exists (select 1 from e e9 where ctid = '(0,1)' and e9.a = s.a)": ("inner", 0),
+    "exists (select 1 from e e9 where e9.b || s.b = 'v1v1')": ("inner", 34),
+    "exists (select 1 from e e9 where (e9.a, e9.b) = (s.a, s.b))": ("inner", 26),
+    "exists (select 1 from e e9 where e9.a is not distinct from s.a)": ("left", 300),
+    "exists (select 1 from e e9 where e9.a = s.a)"
+    " and exists (select 1 from e e8 where e8.b = s.b)": ("inner", 240),
+    # A sublink in the semijoin's quals is pulled up in turn when it reads
+    # one level only; one reading both is left a SubPlan.
+    "exists (select 1 from e e9 where exists (select 1 from e e8 where e8.a = s.a))": (
+        "inner",
+        300,
+    ),
+    "exists (select 1 from e e9 where e9.a = e.a and s.b in (select b from e e8))": (
+        "inner",
+        240,
+    ),
+    "exists (select 1 from e e9 where e9.a = e.a and e9.b in (select s.b from e e8))": (
+        "left",
+        26,
+    ),
+    "exists (select 1 from e e9 where exists"
+    " (select 1 from e e8 where e8.a = s.a and e8.a = e9.a))": ("left", 300),
+    # Only a top-level conjunct is pulled up.
+    "exists (select 1 from e e9 where e9.a = s.a) is true": ("left", 300),
+    "not exists (select 1 from e e9 where e9.a = s.a)": ("left", 700),
+    # IN / ANY: the test expression against the subquery's column.
+    "(s.a, s.b) in (select a, b from s s2)": ("inner", 240),
+    "s.a + 0 in (select a from e e9)": ("inner", 300),
+    "s.a = any (select a from e e9)": ("inner", 300),
+    "s.b in (select b from e e9) and e.a > 0": ("inner", 240),
+    "s.b in (select b from e e9 union select 'x')": ("inner", 240),
+    "s.b in (with q as (select b from e) select b from q)": ("inner", 240),
+    "s.b in (select b from e e9 where random() > 2)": ("inner", 0),
+    "s.b in (select x from (select b as x from e) q)": ("inner", 240),
+    "s.b in (select g::text from generate_series(1, 3) g)": ("inner", 0),
+    "s.f in (select true)": ("inner", 100),
+    "row(s.a, s.b) in (select a, b from s s2)": ("inner", 240),
+    # ... but not a correlated subquery, a test that is not strict or is
+    # volatile, or an ALL.
+    "s.b in (select b from e e9 where e9.a = e.a)": ("left", 26),
+    "s.a in (select e9.a from e e9 where e9.a = s.a)": ("left", 300),
+    "s.b in (select e9.b from e e9 where exists (select 1 from e e8 where e8.a = s.a))": (
+        "left",
+        240,
+    ),
+    "coalesce(s.a, 0) in (select a from e e9)": ("left", 300),
+    "s.a + random()::int in (select a from e e9)": ("left", 300),
+    "s.a <> all (select a from e e9)": ("left", 0),
+    # In an ON: an outer join's sublink is pulled up only over its
+    # nullable side, an inner join's over either.
+    "from e left join (s left join e e2 on s.a = e2.a) on e.a = s.a"
+    " and exists (select 1 from e e9 where e9.a = e2.a)": ("left", 1000),
+    "from e left join (s left join e e2 on s.a = e2.a) on e.a = s.a"
+    " and e2.a in (select a from e e9)": ("left", 1000),
+    "from e left join (s left join e e2 on s.a = e2.a) on e.a = s.a"
+    " and exists (select 1 from e e9 where e9.a = e2.a and e9.b = e.b)": ("left", 1000),
+    "from e join (s left join e e2 on s.a = e2.a) on e.a = s.a"
+    " and exists (select 1 from e e9 where e9.a = e2.a and e9.b = e.b)": ("inner", 300),
+    # Each outer join whose nullable side the semijoin's quals read.
+    "from e right join s on e.a = s.a where exists (select 1 from e e9 where e9.b = e.b)": (
+        "inner",
+        300,
+    ),
+    "from s left join e on e.a = s.a left join e e2 on e2.a = e.a"
+    " where exists (select 1 from e e9 where e9.a = e2.a)": ("inner", 300),
+}
+
+# The join below an ON's sublink: PostgreSQL 15.20's plan for each of the
+# first two keeps the outer LEFT join and makes `s left join e2` a Hash
+# Join; the third keeps both outer joins (the lower drawn as a Hash Right
+# Join).
+REDUCED_UNDER_ON = {
+    "from e left join (s left join e e2 on s.a = e2.a) on e.a = s.a"
+    " and exists (select 1 from e e9 where e9.a = e2.a)": 1,
+    "from e left join (s left join e e2 on s.a = e2.a) on e.a = s.a"
+    " and e2.a in (select a from e e9)": 1,
+    "from e left join (s left join e e2 on s.a = e2.a) on e.a = s.a"
+    " and exists (select 1 from e e9 where e9.a = e2.a and e9.b = e.b)": 2,
+}
+
+
+@pytest.mark.backlog_fixed("RP-1431")
+@pytest.mark.parametrize("tail", list(PULLED_UP))
+def test_a_sublink_reduces_the_join_as_pull_up_sublinks_does(
+    tail: str, conn: psycopg.Connection
+) -> None:
+    """The join kind and rows PostgreSQL 15.20 gives: a sublink proves
+    what the quals of the semijoin it is pulled up to do, and nothing when
+    it is not pulled up."""
+    assert _kind_and_count(conn, tail) == PULLED_UP[tail]
+
+
+@pytest.mark.backlog_fixed("RP-1431")
+@pytest.mark.parametrize("tail", list(REDUCED_UNDER_ON))
+def test_an_on_sublink_reduces_the_join_below_it(tail: str, conn: psycopg.Connection) -> None:
+    """How many outer joins PostgreSQL 15.20 leaves: a sublink over the
+    nullable side alone reduces the join below it."""
+    plan = _plan(conn, f"select 1 {tail}")
+    assert isinstance(plan, list), plan
+    outer = ("Left Join", "Right Join", "Full Join")
+    assert sum(any(k in r for k in outer) for r in plan) == REDUCED_UNDER_ON[tail]
 
 
 def _plan(conn: psycopg.Connection, query: str) -> object:
@@ -525,3 +683,67 @@ def test_explain_refuses_a_row_cast_of_the_wrong_width(join: str, conn: psycopg.
         f"explain (costs off) select count(*) from {join} where (row(s.a, s.b)::box2).w > 0",
     )
     assert answer == ("err", "42846", "cannot cast type record to box2")
+
+
+@pytest.mark.backlog("RP-1976")
+def test_a_double_not_exists_is_not_pulled_up(conn: psycopg.Connection) -> None:
+    """`pull_up_sublinks` looks through no NOT but a NOT EXISTS's, and the
+    double NOT is folded only after it: PostgreSQL 15.20 keeps the LEFT
+    join."""
+    tail = "not not exists (select 1 from e e9 where e9.a = s.a)"
+    assert _kind_and_count(conn, tail) == ("left", 300)
+
+
+@pytest.mark.backlog("RP-1977")
+def test_a_subquery_reads_the_outer_row_in_its_on_and_its_where(
+    conn: psycopg.Connection,
+) -> None:
+    """PostgreSQL 15.20's answer; here 42P02 `there is no parameter $1`."""
+    query = (
+        "select count(*) from e where exists"
+        " (select 1 from e e9 join e e8 on e8.a = e.a where e9.a = e.a)"
+    )
+    assert pg_answer(conn, query) == ("ok", [(1000,)])
+
+
+@pytest.mark.backlog("RP-1978")
+@pytest.mark.parametrize(
+    "query, rows",
+    [
+        ("select array['v1'] || null::text", [(["v1", None],)]),
+        (
+            "select count(*) from e left join s on e.a = s.a"
+            " where exists (select 1 from e e9 where e9.ar || s.b = array['v1'])",
+            [(34,)],
+        ),
+    ],
+)
+def test_an_array_appends_a_null_element(query: str, rows: list, conn: psycopg.Connection) -> None:
+    """`text[] || text` is `array_append`, which appends a NULL element
+    (PostgreSQL 15.20); here the array came back unchanged."""
+    assert pg_answer(conn, query) == ("ok", rows)
+
+
+@pytest.mark.backlog("RP-1979")
+@pytest.mark.parametrize(
+    "query",
+    ["select 'v1' like any (select b from e)", "select 'v1' like any (array['v1', 'x'])"],
+)
+def test_like_any(query: str, conn: psycopg.Connection) -> None:
+    """PostgreSQL 15.20's answer; here 42883 `operator does not exist:
+    text ~~ text`."""
+    assert pg_answer(conn, query) == ("ok", [(True,)])
+
+
+@pytest.mark.backlog("RP-1980")
+def test_a_full_join_reduced_to_right_is_drawn_right(conn: psycopg.Connection) -> None:
+    """PostgreSQL 15.20's plan; here a Hash Left Join with the sides
+    swapped."""
+    assert _plan(conn, "select 1 from e full join s on e.a = s.a where s.a > 0") == [
+        "Hash Right Join",
+        "  Hash Cond: (e.a = s.a)",
+        "  ->  Seq Scan on e",
+        "  ->  Hash",
+        "        ->  Seq Scan on s",
+        "              Filter: (a > 0)",
+    ]
