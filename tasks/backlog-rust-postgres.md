@@ -5938,7 +5938,10 @@ a bare expression. The gap tests are in
       Hash Left Join's Filter `where (e2.b = 'v1' or e.b = 'v2')` (61.25,
       rows=190) and `where coalesce(e2.b, 'zz') = 'zz'` (58.75, rows=5).
       An OR whose arms each restrict one table is priced since RP-1432
-      (`JoinFilter::or_arms`) as an inner join's WHERE or ON filter.
+      (`JoinFilter::or_arms`) as an inner join's WHERE or ON filter, and
+      one with an arm joining the two tables since RP-1374 (`OrArm::Join`),
+      in a comma join's WHERE too, beside an inequality there or not; the
+      comma join and the inequality left here are ORs of restrictions.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a hash join filtered by an or with an in list arm is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a hash join filtered by an or beside an inequality is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a comma join filtered by an or over both sides is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join filtered above by an or over both sides is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join filtered above by a coalesce of its nullable side is priced]
       Backlog-ID: RP-1981
 
@@ -6594,19 +6597,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 
 ## Found while working RP-1240 (2026-11-29)
 
-- [ ] **A join on an equality beside an OR in its ON is unpriced.**
-      `explain select * from e join e e2 on e.b = e2.b and (e.a < e2.a or
-      e.b = 'v1')` is in PostgreSQL 15.20 (a private cluster, the gap
-      tests' analysed `e`) `Hash Join (cost=27.50..1670.00 rows=40000
-      width=14)`, `Join Filter: ((e.a < e2.a) OR (e.b = 'v1'::text))`.
-      Here the same plan with every cost zero. On an expression key
-      (`e.b = e2.b || 'x'` beside the same OR) PostgreSQL prints `Merge
-      Join (cost=129.66..249.66 rows=2000 width=14)` and this server an
-      unpriced Nested Loop. `joined_sides_of` prices a join filter only
-      where each conjunct is an inequality or a `<>` (`priced_kind`); an
-      OR's `clauselist_selectivity_or` over its arms is what it needs.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on an equality beside an on or is priced]
-      Backlog-ID: RP-1374
 - [ ] **A LIMIT with no ORDER BY over a two-table join of analysed tables
       is unpriced, over the join it would use without one.** `explain
       select * from e join e e2 on e.b = e2.b limit 5` is in PostgreSQL

@@ -20189,7 +20189,11 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
-    # RP-1240).
+    # RP-1240; RP-1374, fixed): an OR beside a join's equality, one of whose
+    # arms joins the two tables, was unpriced. `clauselist_selectivity_or`
+    # combines its arms, a join arm's `clause_selectivity` that of the join
+    # filter it would be alone (`DEFAULT_INEQ_SEL`, `neqjoinsel`), in an
+    # ON, a WHERE or a comma join's WHERE.
     "a join on an equality beside an on or is priced": (
         "RP-1374",
         _ANALYSED,
@@ -20200,6 +20204,153 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  Join Filter: ((e.a < e2.a) OR (e.b = 'v1'::text))",
             "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
             "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join on an equality beside an or of a <> is priced": (
+        "RP-1374",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.b = e2.b and (e.a <> e2.a or e.b = 'v1')",
+        [
+            "Hash Join  (cost=27.50..1670.00 rows=99910 width=14)",
+            "  Hash Cond: (e.b = e2.b)",
+            "  Join Filter: ((e.a <> e2.a) OR (e.b = 'v1'::text))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join on an equality beside an or of a range of one side is priced": (
+        "RP-1374",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.b = e2.b and (e.a < e2.a or e2.a < 10)",
+        [
+            "Hash Join  (cost=27.50..1670.00 rows=33933 width=14)",
+            "  Hash Cond: (e.b = e2.b)",
+            "  Join Filter: ((e.a < e2.a) OR (e2.a < 10))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join on an equality beside an or of three arms is priced": (
+        "RP-1374",
+        _ANALYSED,
+        "explain select * from e join k on e.b = k.b and (e.a < k.a or e.b = 'v1' or k.a > 900)",
+        [
+            "Hash Join  (cost=27.50..1920.00 rows=46000 width=14)",
+            "  Hash Cond: (e.b = k.b)",
+            "  Join Filter: ((e.a < k.a) OR (e.b = 'v1'::text) OR (k.a > 900))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join on an equality beside an or of an expression inequality is priced": (
+        "RP-1374",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.b = e2.b and (e.a + e2.a < 100 or e.b = 'v1')",
+        [
+            "Hash Join  (cost=27.50..1920.00 rows=40000 width=14)",
+            "  Hash Cond: (e.b = e2.b)",
+            "  Join Filter: (((e.a + e2.a) < 100) OR (e.b = 'v1'::text))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a join on an equality beside a where or is priced": (
+        "RP-1374",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.b = e2.b where e.a < e2.a or e.b = 'v1'",
+        [
+            "Hash Join  (cost=27.50..1670.00 rows=40000 width=14)",
+            "  Hash Cond: (e.b = e2.b)",
+            "  Join Filter: ((e.a < e2.a) OR (e.b = 'v1'::text))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a comma join beside an or is priced": (
+        "RP-1374",
+        _ANALYSED,
+        "explain select * from e, e e2 where e.b = e2.b and (e.a < e2.a or e.b = 'v1')",
+        [
+            "Hash Join  (cost=27.50..1670.00 rows=40000 width=14)",
+            "  Hash Cond: (e.b = e2.b)",
+            "  Join Filter: ((e.a < e2.a) OR (e.b = 'v1'::text))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a left join on an equality beside an on or is priced": (
+        "RP-1374",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.b = e2.b and (e.a < e2.a or e.b = 'v1')",
+        [
+            "Hash Left Join  (cost=27.50..1670.00 rows=40000 width=14)",
+            "  Hash Cond: (e.b = e2.b)",
+            "  Join Filter: ((e.a < e2.a) OR (e.b = 'v1'::text))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a left join on an equality beside an on or of a <> is priced": (
+        "RP-1374",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.b = e2.b and (e.a <> e2.a or e2.b = 'v1')",
+        [
+            "Hash Left Join  (cost=27.50..1670.00 rows=99910 width=14)",
+            "  Hash Cond: (e.b = e2.b)",
+            "  Join Filter: ((e.a <> e2.a) OR (e2.b = 'v1'::text))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a comma join beside an or and an inequality filters the cheaper first": (
+        "RP-1374",
+        _ANALYSED,
+        "explain select * from e, e e2"
+        " where e.b = e2.b and (e.a <> e2.a or e2.a < 10) and e.a < e2.a",
+        [
+            "Hash Join  (cost=27.50..1920.00 rows=33300 width=14)",
+            "  Hash Cond: (e.b = e2.b)",
+            "  Join Filter: ((e.a < e2.a) AND ((e.a <> e2.a) OR (e2.a < 10)))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a comma join beside an or reading one column is priced": (
+        "RP-1374",
+        _ANALYSED,
+        "explain select e.a from e, k where e.b = k.b and (e.a < k.a or k.a > 900)",
+        [
+            "Hash Join  (cost=27.50..1670.00 rows=40000 width=4)",
+            "  Hash Cond: (e.b = k.b)",
+            "  Join Filter: ((e.a < k.a) OR (k.a > 900))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a merge join on an expression key beside an on or is priced": (
+        "RP-1374",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.b = e2.b || 'x' and (e.a < e2.a or e.b = 'v1')",
+        [
+            "Merge Join  (cost=129.66..249.66 rows=2000 width=14)",
+            "  Merge Cond: (e.b = ((e2.b || 'x'::text)))",
+            "  Join Filter: ((e.a < e2.a) OR (e.b = 'v1'::text))",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: e.b",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+            "        Sort Key: ((e2.b || 'x'::text))",
             "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
         ],
     ),
@@ -26657,6 +26808,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1374",
         "RP-1339",
         "RP-1338",
         "RP-1165",
