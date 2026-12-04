@@ -10391,8 +10391,8 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              ->  Seq Scan on k",
         ],
     ),
-    # Measured on a private PostgreSQL 15.20 cluster (2026-11-29): what
-    # RP-1151 leaves -- under a WHERE constant the class fixes, a sorted
+    # Measured on a private PostgreSQL 15.20 cluster (2026-11-29; RP-1151,
+    # fixed): under a WHERE constant the class fixes, a sorted
     # GroupAggregate over the Nested Loop RP-1065 draws.
     "a group by over a join a constant fixes is a sorted group aggregate": (
         "RP-1151",
@@ -10407,6 +10407,94 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              ->  Seq Scan on e",
             "                    Filter: (a = 3)",
             "              ->  Index Only Scan using k_pkey on k",
+            "                    Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (2026-12-04, RP-1151):
+    # the same priced, two keys from both sides -- `cost_agg`'s sum in its
+    # own order makes 25.835 and prints 25.84 -- and keys the class's
+    # constant fixes, which are no pathkey: left out of the Sort, and with
+    # every key fixed no Sort at all.
+    "a group by over a join a constant fixes is priced": (
+        "RP-1151:fixed",
+        _ANALYSED,
+        "explain select count(*) from e join k on e.a = k.a where e.a = 3 group by k.b, e.b",
+        [
+            "GroupAggregate  (cost=25.81..25.84 rows=1 width=14)",
+            "  Group Key: k.b, e.b",
+            "  ->  Sort  (cost=25.81..25.82 rows=1 width=6)",
+            "        Sort Key: k.b, e.b",
+            "        ->  Nested Loop  (cost=0.28..25.80 rows=1 width=6)",
+            "              ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "                    Filter: (a = 3)",
+            "              ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "                    Index Cond: (a = 3)",
+        ],
+    ),
+    "a group by of a key a join's constant fixes sorts by the others": (
+        "RP-1151:fixed",
+        _ANALYSED,
+        "explain select count(*) from e join k on e.a = k.a where e.a = 3 group by e.a, e.b",
+        [
+            "GroupAggregate  (cost=25.81..25.84 rows=1 width=15)",
+            "  Group Key: e.a, e.b",
+            "  ->  Sort  (cost=25.81..25.82 rows=1 width=7)",
+            "        Sort Key: e.b",
+            "        ->  Nested Loop  (cost=0.28..25.80 rows=1 width=7)",
+            "              ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "                    Filter: (a = 3)",
+            "              ->  Index Only Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=4)",
+            "                    Index Cond: (a = 3)",
+        ],
+    ),
+    "a group by of only keys a join's constant fixes is not sorted": (
+        "RP-1151:fixed",
+        _ANALYSED,
+        "explain select count(*) from e join k on e.a = k.a where e.a = 3 group by k.a",
+        [
+            "GroupAggregate  (cost=0.28..25.82 rows=1 width=12)",
+            "  Group Key: k.a",
+            "  ->  Nested Loop  (cost=0.28..25.80 rows=1 width=4)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=4)",
+            "              Filter: (a = 3)",
+            "        ->  Index Only Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=4)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (2026-12-04): what
+    # RP-1151 left -- a GROUP BY over a join's parameterized Nested Loop,
+    # and over a class-constant join by a further join clause's key.
+    "a group by over a parameterized nested loop is a sorted group aggregate": (
+        "RP-1982",
+        _ANALYSED,
+        "explain (costs off) select count(*) from e join k on e.a = k.a where e.a < 3 group by e.b",
+        [
+            "GroupAggregate",
+            "  Group Key: e.b",
+            "  ->  Sort",
+            "        Sort Key: e.b",
+            "        ->  Nested Loop",
+            "              ->  Seq Scan on e",
+            "                    Filter: (a < 3)",
+            "              ->  Index Only Scan using k_pkey on k",
+            "                    Index Cond: (a = e.a)",
+        ],
+    ),
+    "a group by of a further join key over a join a constant fixes": (
+        "RP-1982",
+        _ANALYSED,
+        "explain (costs off) select count(*), max(e.b) from e join k"
+        " on e.a = k.a and e.b = k.b where e.a = 3 group by k.b",
+        [
+            "GroupAggregate",
+            "  Group Key: k.b",
+            "  ->  Sort",
+            "        Sort Key: k.b",
+            "        ->  Nested Loop",
+            "              Join Filter: (e.b = k.b)",
+            "              ->  Seq Scan on e",
+            "                    Filter: (a = 3)",
+            "              ->  Index Scan using k_pkey on k",
             "                    Index Cond: (a = 3)",
         ],
     ),
@@ -25957,6 +26045,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1151",
         "RP-1492",
         "RP-1785",
         "RP-1415",

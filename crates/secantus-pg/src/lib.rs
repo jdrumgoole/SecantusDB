@@ -52668,6 +52668,12 @@ impl PgHandler {
                         }
                     }
                 }
+                // And under a GROUP BY of bare columns (RP-1151): a
+                // HashAggregate over the join, or a GroupAggregate over a
+                // Sort of it, whichever `add_paths_to_grouping_rel` keeps.
+                if let Statement::Aggregate(agg) = stmt {
+                    let _ = self.class_join_grouping(agg, &mut tree);
+                }
                 // A chain whose join keys a WHERE constant's equivalence
                 // class holds (RP-1065): Nested Loops with no join clause,
                 // each scan filtered by the constant. VERBOSE prints its

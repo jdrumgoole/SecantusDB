@@ -1295,18 +1295,21 @@ pub fn presorted_group(
     ncols: usize,
     aggs: Option<AggCosts>,
 ) -> (f64, f64) {
-    let a = aggs.unwrap_or_default();
     let cols = CPU_OPERATOR_COST * ncols as f64 * input_rows;
-    let total = total
-        + cols
-        + match aggs {
-            Some(_) => {
-                a.trans_per_tuple * input_rows
-                    + a.final_per_group * groups
-                    + CPU_TUPLE_COST * groups
-            }
-            None => 0.0,
-        };
+    let total = match aggs {
+        // `cost_agg`'s AGG_SORTED, summed in its order: the last digit
+        // EXPLAIN prints can turn on it (RP-1151: `25.835` there,
+        // `25.834999...` summed otherwise).
+        Some(a) => {
+            let mut total = total;
+            total += a.trans_per_tuple * input_rows;
+            total += cols;
+            total += a.final_per_group * groups;
+            total += CPU_TUPLE_COST * groups;
+            total
+        }
+        None => total + cols,
+    };
     (startup, total)
 }
 
@@ -1337,14 +1340,10 @@ fn grouping_costs(
     let n = rows.max(2.0);
     let sort_startup = input_total + 2.0 * CPU_OPERATOR_COST * n * pg_log2(n);
     let sort_total = sort_startup + CPU_OPERATOR_COST * rows;
-    let group_total = sort_total
-        + cols
-        + match aggs {
-            Some(a) => {
-                a.trans_per_tuple * rows + a.final_per_group * groups + CPU_TUPLE_COST * groups
-            }
-            None => 0.0,
-        };
+    let group_total = match aggs {
+        Some(_) => presorted_group(sort_startup, sort_total, rows, groups, ncols, aggs).1,
+        None => sort_total + cols,
+    };
     ((hash_startup, hash_total), (sort_startup, group_total))
 }
 
@@ -1827,6 +1826,17 @@ mod tests {
         assert!(!sorted_grouping_wins(32.60, 2260.0, 200.0, 1, None, false));
         // tb `group by g, b` over 11 rows into 11 groups: Sort + Group.
         assert!(sorted_grouping_wins(14.97, 11.0, 11.0, 2, None, false));
+    }
+
+    #[test]
+    fn a_group_aggregate_sums_in_cost_aggs_order() {
+        // RP-1151: two keys over a one-row Sort ending at 25.8175, one
+        // count(*). PostgreSQL 15.20 prints `cost=25.81..25.84`: summed
+        // in `cost_agg`'s order the total is 25.835, where the grouped
+        // sum is 25.834999... and prints 25.83.
+        let (_, total) =
+            presorted_group(25.8125, 25.8175, 1.0, 1.0, 2, Some(AggCosts::simple(1, 0)));
+        assert_eq!(format!("{total:.2}"), "25.84");
     }
 
     #[test]

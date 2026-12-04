@@ -6317,16 +6317,23 @@ a bare expression. The gap tests are in
 
 ## Found while working RP-1104 (2026-11-27)
 
-- [ ] **A GROUP BY over a join a WHERE constant fixes keeps its
-      HashAggregate.** `explain (costs off) select count(*) from e join k on
-      e.a = k.a where e.a = 3 group by e.b` (`e`, `k` analysed, 1000 rows)
-      prints `HashAggregate` over a `Hash Join`; a private PostgreSQL 15.20
-      cluster draws a `GroupAggregate` over a `Sort` (`Sort Key: e.b`) over
-      RP-1065's Nested Loop (`Index Only Scan using k_pkey on k`, `Index
-      Cond: (a = 3)`). (The joined-row key `e<U+001F>b` the Group Key
-      printed was fixed with RP-1157.)
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a group by over a join a constant fixes is a sorted group aggregate]
-      Backlog-ID: RP-1151
+- [ ] **A GROUP BY over a join with no constant fixing its key is an
+      unpriced HashAggregate.** RP-1151 prices a GROUP BY of bare columns
+      over a join a WHERE constant's class fixes
+      (`class_join_grouping`). Left, against a private PostgreSQL 15.20
+      cluster (`e`, `k` analysed, 1000 rows): `explain (costs off) select
+      count(*) from e join k on e.a = k.a where e.a < 3 group by e.b` is
+      a `GroupAggregate` over a `Sort` over a Nested Loop whose `Index Only
+      Scan using k_pkey on k` is parameterized (`Index Cond: (a = e.a)`)
+      there, an unpriced HashAggregate over a Hash Join here; and over the
+      class-constant join, a key a further ON equality compares (`... on
+      e.a = k.a and e.b = k.b where e.a = 3 group by k.b`, a GroupAggregate
+      over a Sort over the Nested Loop with `Join Filter: (e.b = k.b)`
+      there) is declined, as are a key an index reads (a path in its
+      order) and keys holding a unique index's columns beside others
+      (RP-1826's `remove_useless_groupby_columns`).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a group by over a parameterized nested loop is a sorted group aggregate], tests/backlog/test_rp_explain_costs.py::test_plan[a group by of a further join key over a join a constant fixes]
+      Backlog-ID: RP-1982
 
 - [ ] **EXPLAIN VERBOSE of an Aggregate over a join prints no `Output`
       lists.** `explain (verbose, costs off) select count(*) from e join k
@@ -6351,7 +6358,8 @@ a bare expression. The gap tests are in
       estimated at one) prints `HashAggregate` over the filtered `Seq Scan
       on e`; a private PostgreSQL 15.20 cluster prints `GroupAggregate`
       over `Sort` (`Sort Key: b`), the sorted path cheaper for one row.
-      RP-1151's `where e.a = 3` over a join is the same choice.
+      The same choice over a join a constant fixes is made since RP-1151
+      (`class_join_grouping`).
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a group by over a one-row filter is a group aggregate]
       Backlog-ID: RP-1160
 
