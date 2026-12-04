@@ -21233,7 +21233,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Index Cond: (a = e.a)",
         ],
     ),
-    # It is drawn as a Hash Left Join filtered by the null test.
+    # It was drawn as a Hash Left Join filtered by the null test.
     "an anti join under an aggregate is an anti join": (
         "RP-1466",
         _ANALYSED_ANTI,
@@ -21263,6 +21263,117 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              Filter: (a < 5)",
             "        ->  Index Scan using k_pkey on k",
             "              Index Cond: (a = e.a)",
+        ],
+    ),
+    # Priced, measured on a private 15.20 cluster: AGG_PLAIN over the
+    # probing loop.
+    "an anti join under an aggregate is priced": (
+        "RP-1466",
+        _ANALYSED_ANTI,
+        "explain select count(*) from e left join k on k.a = e.a where k.a is null and e.a < 5",
+        [
+            "Aggregate  (cost=42.71..42.72 rows=1 width=8)",
+            "  ->  Nested Loop Anti Join  (cost=0.28..42.71 rows=1 width=0)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=4 width=4)",
+            "              Filter: (a < 5)",
+            "        ->  Index Only Scan using k_pkey on k  (cost=0.28..6.29 rows=1 width=4)",
+            "              Index Cond: (a = e.a)",
+        ],
+    ),
+    # Under a LIMIT reading fewer rows than the join gives, the path
+    # `get_cheapest_fractional_path` takes, an OFFSET's rows read first.
+    "an anti join under a limit of fewer rows than it gives is priced": (
+        "RP-1466",
+        _ANALYSED_ANTI,
+        "explain select * from e left join k on k.a = e.a + 1000"
+        " where k.a is null and e.a < 100 limit 3 offset 5",
+        [
+            "Limit  (cost=8.25..13.04 rows=3 width=14)",
+            "  ->  Nested Loop Anti Join  (cost=0.28..80.01 rows=50 width=14)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=99 width=7)",
+            "              Filter: (a < 100)",
+            "        ->  Index Scan using k_pkey on k  (cost=0.28..0.70 rows=1 width=7)",
+            "              Index Cond: (a = (e.a + 1000))",
+        ],
+    ),
+    # The loop over a materialised inner starts at once, where the hash
+    # join the whole result takes must build its table first.
+    "an anti join under a small limit is a nested loop": (
+        "RP-1466",
+        _ANALYSED_ANTI,
+        "explain select * from e left join sm on sm.a = e.a where sm.a is null limit 2",
+        [
+            "Limit  (cost=0.00..0.65 rows=2 width=13)",
+            "  ->  Nested Loop Anti Join  (cost=0.00..316.25 rows=980 width=13)",
+            "        Join Filter: (sm.a = e.a)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Materialize  (cost=0.00..1.30 rows=20 width=6)",
+            "              ->  Seq Scan on sm  (cost=0.00..1.20 rows=20 width=6)",
+        ],
+    ),
+    # Most of its rows, and the hash join is the cheaper again.
+    "an anti join under a large limit is a hash anti join": (
+        "RP-1466",
+        _ANALYSED_ANTI,
+        "explain select * from e left join sm on sm.a = e.a where sm.a is null limit 900",
+        [
+            "Limit  (cost=1.45..26.66 rows=900 width=13)",
+            "  ->  Hash Anti Join  (cost=1.45..28.90 rows=980 width=13)",
+            "        Hash Cond: (e.a = sm.a)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=1.20..1.20 rows=20 width=6)",
+            "              ->  Seq Scan on sm  (cost=0.00..1.20 rows=20 width=6)",
+        ],
+    ),
+    # Counted under the Aggregate (RP-1675): the probes, and the Seq
+    # Scan's rows removed.
+    "analyze of an anti join under an aggregate": (
+        "RP-1675",
+        _ANALYSED_ANTI,
+        "explain (analyze, costs off, timing off, summary off)"
+        " select count(*) from e left join k on k.a = e.a"
+        " where k.a is null and e.a < 5",
+        [
+            "Aggregate (actual rows=1 loops=1)",
+            "  ->  Nested Loop Anti Join (actual rows=0 loops=1)",
+            "        ->  Seq Scan on e (actual rows=4 loops=1)",
+            "              Filter: (a < 5)",
+            "              Rows Removed by Filter: 996",
+            "        ->  Index Only Scan using k_pkey on k (actual rows=1 loops=4)",
+            "              Index Cond: (a = e.a)",
+            "              Heap Fetches: 4",
+        ],
+    ),
+    # Under ANALYZE the join below a Limit is the hash join the executor
+    # runs, a LEFT join's `IS NULL` its Filter, and nothing below the
+    # Limit is counted.
+    "analyze of a left join under a limit": (
+        "RP-2000",
+        _ANALYSED_ANTI,
+        "explain (analyze, costs off, timing off, summary off)"
+        " select * from e left join k on k.a = e.a where e.a < 5 limit 1",
+        [
+            "Limit (actual rows=1 loops=1)",
+            "  ->  Nested Loop Left Join (actual rows=1 loops=1)",
+            "        ->  Seq Scan on e (actual rows=1 loops=1)",
+            "              Filter: (a < 5)",
+            "        ->  Index Scan using k_pkey on k (actual rows=1 loops=1)",
+            "              Index Cond: (a = e.a)",
+        ],
+    ),
+    "analyze of an anti join under a limit": (
+        "RP-2000",
+        _ANALYSED_ANTI,
+        "explain (analyze, costs off, timing off, summary off)"
+        " select * from e left join k on k.a = e.a where k.a is null limit 1",
+        [
+            "Limit (actual rows=0 loops=1)",
+            "  ->  Hash Anti Join (actual rows=0 loops=1)",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e (actual rows=1000 loops=1)",
+            "        ->  Hash (actual rows=1000 loops=1)",
+            "              Buckets: 1024  Batches: 1  Memory Usage: 47kB",
+            "              ->  Seq Scan on k (actual rows=1000 loops=1)",
         ],
     ),
     # The bitmap probe of `kx_a` is the cheaper in total, the index scan
@@ -27477,6 +27588,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1466",
         "RP-1445",
         "RP-1443",
         "RP-1444",

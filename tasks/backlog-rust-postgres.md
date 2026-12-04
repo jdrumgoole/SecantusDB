@@ -2935,7 +2935,12 @@ a regression test.
       and needs the join's row count, which an aggregate's result does not
       give (`count_hash_join`'s `top`). A class-constant Nested Loop is
       counted there (`count_class_loop`). Found while working RP-1320.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of an aggregate over a hash join]
+      The anti join under an Aggregate is drawn since RP-1466, `Nested
+      Loop Anti Join` over `Index Only Scan using k_pkey` for `select
+      count(*) from e left join k on k.a = e.a where k.a is null and e.a <
+      5`, and is not counted either: 15.20 prints `(actual rows=1
+      loops=4)` and `Heap Fetches: 4` on the probe.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of an aggregate over a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[analyze of an anti join under an aggregate]
       Backlog-ID: RP-1675
 
 - [ ] **EXPLAIN ANALYZE of a hash join sorted on a column of its hashed
@@ -6842,16 +6847,6 @@ analysed `e` and `k`.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an anti join probing a primary key beside a filter of its outer side is priced]
       Backlog-ID: RP-1465
 
-- [ ] **An anti join under an Aggregate or a LIMIT is drawn as a LEFT
-      join.** `explain select count(*) from e left join k on k.a = e.a
-      where k.a is null and e.a < 5` is in PostgreSQL `Aggregate` over
-      RP-1295's `Nested Loop Anti Join`, its inner an `Index Only Scan`;
-      here an unpriced `Hash Left Join` with `Filter: (k.a IS NULL)`. So
-      it is under `limit 1`. `left_anti_key` is asked of a top-level
-      select alone, whose join is the tree's root.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an anti join under an aggregate is an anti join], tests/backlog/test_rp_explain_costs.py::test_plan[an anti join under a limit is an anti join]
-      Backlog-ID: RP-1466
-
 - [ ] **A Merge Anti Join of two primary keys is unpriced.** Over `k9 (a
       int primary key, b text)` of 9000 rows, `explain select * from k
       left join k9 on k9.a = k.a where k9.a is null` is in PostgreSQL
@@ -7935,3 +7930,24 @@ Measured on PostgreSQL 15.20.
       always hashed, unpriced.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a grouping over a join ordered by its key is sorted below the aggregate]
       Backlog-ID: RP-1996
+
+## Found while working RP-1466 (2026-12-04)
+
+Measured on a private PostgreSQL 15.20 cluster over the gap tests'
+analysed `e` and `k` (`k.a` the primary key).
+
+- [ ] **EXPLAIN ANALYZE of a two-table join under a LIMIT prints the
+      hash join the executor runs, and counts nothing below the Limit.**
+      `explain (analyze, costs off, timing off, summary off) select * from
+      e left join k on k.a = e.a where e.a < 5 limit 1` prints `Limit
+      (actual rows=1 loops=1)` over a bare `Hash Left Join`; 15.20 prints
+      the `Nested Loop Left Join` plain EXPLAIN draws here too, each node
+      counted (`Seq Scan on e (actual rows=1 loops=1)`, as the Limit stops
+      it at the first row). Over `where k.a is null` the join is also
+      drawn LEFT with `Filter: (k.a IS NULL)` where 15.20 prints `Hash Anti
+      Join (actual rows=0 loops=1)`. `limit_lifted` (lib.rs), which draws
+      the join's fractional path under a Limit, is skipped under ANALYZE,
+      and the counts must stop where the Limit stops the join. RP-1571 is
+      the class-constant case of this.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a left join under a limit], tests/backlog/test_rp_explain_costs.py::test_plan[analyze of an anti join under a limit]
+      Backlog-ID: RP-2000
