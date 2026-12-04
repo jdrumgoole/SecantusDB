@@ -2564,22 +2564,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a three-way join merges a nested loop in its outer order]
       Backlog-ID: RP-1059
 
-- [ ] **A LEFT JOIN another removed join's ON ties to a third table is
-      removed.** `explain (costs off) select y.c from s30 y left join p20 x
-      on x.a = y.a join s30 w on w.a = y.b left join p20 z on z.a = w.b and
-      z.b = x.b` (analysed) joins `y` to `w` alone; a private PostgreSQL
-      15.20 cluster keeps the left join to `x`. Removing `z` takes only `z`
-      out of `x.b`'s `attr_needed` (`remove_rel_from_query`), leaving the
-      rest of the clause's `ojscope`, `w` among it, which is not inside
-      `x`'s own join (`join_is_removable`'s test against `min_lefthand` and
-      the inner side). With no third table in that ON `x` is removed on
-      both. The faithful fix keeps each removed ON's `ojscope` beside its
-      reads (`join_removal.rs`, `removed_reads`), which needs
-      `make_outerjoininfo`'s `min_lefthand`, strictness included. Found
-      while working RP-1486.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join a removed join's on ties to a third table is kept]
-      Backlog-ID: RP-1540
-
 - [ ] **A LEFT JOIN to a system catalog nothing reads is not removed.**
       `explain (costs off) select c.relname from pg_class c left join
       pg_namespace n on n.oid = c.relnamespace` is a Hash Left Join here; a

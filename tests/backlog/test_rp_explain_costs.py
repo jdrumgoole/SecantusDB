@@ -6481,7 +6481,9 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  Index Cond: (a < 20)",
         ],
     ),
-    # Measured as above, found while working RP-1486.
+    # Measured as above, found while working RP-1486 (RP-1540, fixed): the
+    # removed join's ON needs `x.b` at `w` too, outside `x`'s own join, so `x`
+    # stays; it was removed.
     "a left join a removed join's on ties to a third table is kept": (
         "RP-1540",
         _ANALYSED_CHAIN,
@@ -27588,6 +27590,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1540",
         "RP-1466",
         "RP-1445",
         "RP-1443",
