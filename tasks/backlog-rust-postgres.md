@@ -6438,23 +6438,6 @@ a bare expression. The gap tests are in
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an aliased delete names its alias], tests/backlog/test_rp_explain_costs.py::test_plan[a verbose update prints its scan's output and filter]
       Backlog-ID: RP-1990
 
-## Found while working RP-411 (2026-11-29)
-
-Measured on PostgreSQL 15.20 (a private cluster). The gap test is in
-`tests/backlog/test_rp_found_rp411.py`.
-
-- [ ] **EXPLAIN plans a subquery over a relation that does not exist.**
-      `explain select * from e where a in (select a from nosuch)` prints
-      `Seq Scan on e (cost=0.00..0.00 rows=0 width=0)` with `Filter:
-      (...)`, where PostgreSQL 15.20 raises 42P01 `relation "nosuch" does
-      not exist` at parse analysis, before any planning; the statement
-      itself, unexplained, raises it here too. An `EXISTS` and a scalar
-      subquery (`a = (select a from nosuch)`) are planned alike. EXPLAIN
-      has to run the same name resolution over every sublink that the
-      execution path runs.
-      Verify: tests/backlog/test_rp_found_rp411.py::test_explain_of_a_subquery_over_a_missing_relation
-      Backlog-ID: RP-1306
-
 ## Found while working RP-1167 (2026-11-29)
 
 - [ ] **The four servers of one live gate died of a WiredTiger panic,
