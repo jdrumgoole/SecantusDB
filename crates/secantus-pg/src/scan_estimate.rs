@@ -3958,12 +3958,42 @@ impl PgHandler {
     pub(crate) fn aggregate_join_select(
         agg: &secantus_pgplan::Aggregate,
     ) -> Option<secantus_pgplan::Select> {
+        Self::aggregate_join_select_with(agg, false)
+    }
+
+    /// [`Self::aggregate_join_select`], with `grouped` the select of the
+    /// rows a GROUP BY of bare columns aggregates (RP-1151): the join is
+    /// planned the same, its target list the keys and what the aggregates
+    /// read (`make_group_input_target`), and each key at most once in the
+    /// select list beside the aggregates.
+    pub(crate) fn aggregate_join_select_with(
+        agg: &secantus_pgplan::Aggregate,
+        grouped: bool,
+    ) -> Option<secantus_pgplan::Select> {
         let (sub, filter, residual) = match agg.filtered_join() {
             Some(sel) => (sel.sub.as_ref()?, &sel.filter, &sel.residual),
             None => (agg.sub.as_ref()?, &agg.filter, &None),
         };
+        let select_ok = if grouped {
+            !agg.group_by.is_empty()
+                && agg.group_by.iter().all(|k| k.expr.is_none())
+                && (1..agg.group_by.len()).all(|i| {
+                    !agg.group_by[..i]
+                        .iter()
+                        .any(|k| same_group_key(k, &agg.group_by[i]))
+                })
+                && grouped_select_is_plain(agg)
+        } else {
+            agg.group_by.is_empty()
+                && agg.items.len() == agg.select.len()
+                && agg
+                    .select
+                    .iter()
+                    .enumerate()
+                    .all(|(i, (_, c))| *c == secantus_pgplan::OutputCol::Agg(i))
+        };
         if !matches!(sub.plan.as_ref(), secantus_pgplan::Statement::JoinRows(_))
-            || !agg.group_by.is_empty()
+            || !select_ok
             || agg.grouping_sets.is_some()
             || !agg.groupings.is_empty()
             || agg.having.is_some()
@@ -3976,12 +4006,6 @@ impl PgHandler {
             || agg.series.is_some()
             || agg.join.is_some()
             || agg.items.is_empty()
-            || agg.items.len() != agg.select.len()
-            || !agg
-                .select
-                .iter()
-                .enumerate()
-                .all(|(i, (_, c))| *c == secantus_pgplan::OutputCol::Agg(i))
         {
             return None;
         }
@@ -4608,6 +4632,164 @@ impl PgHandler {
     pub(crate) fn class_join_unique(&self, sel: &secantus_pgplan::Select, b_outer: bool) -> bool {
         self.class_join_scans(sel)
             .is_some_and(|[a, b]| self.class_inner_unique(if b_outer { &a } else { &b }))
+    }
+
+    /// A GROUP BY of bare columns over a class-constant join (RP-1151):
+    /// `grouping_planner` plans the join as [`Self::class_join`] does,
+    /// and `add_paths_to_grouping_rel` weighs a HashAggregate over its
+    /// cheapest path against a GroupAggregate over a Sort of it
+    /// (`grouping_choice`). The join's target list is the keys and what
+    /// the aggregates read; the groups are `estimate_num_groups`', each
+    /// table's keys' distinct count over its filtered rows, multiplied and
+    /// clamped to the join's. Redraws `tree`, a HashAggregate over the
+    /// join's Hash Join. A key the class's constant fixes is no pathkey:
+    /// the Sort leaves it out, and with every key fixed the GroupAggregate
+    /// is straight over the join. `None` where it does not model the
+    /// grouping: a key the WHERE names otherwise, or a further join
+    /// clause (the join's own order), a key an index reads (a path in its
+    /// order), keys holding a unique index's columns beside others, a side
+    /// with expression comparisons, or a hash table past `hash_mem`.
+    pub(crate) fn class_join_grouping(
+        &self,
+        agg: &secantus_pgplan::Aggregate,
+        tree: &mut explain::PlanNode,
+    ) -> Option<()> {
+        let shaped = tree.name == "HashAggregate"
+            && tree.children.len() == 1
+            && tree.children[0].name == "Hash Join"
+            && tree.details.iter().all(|(k, _)| k == "Group Key");
+        if !shaped {
+            return None;
+        }
+        // A Sort is on the keys as the Group Key prints them.
+        let by = tree
+            .details
+            .iter()
+            .find(|(k, _)| k == "Group Key")
+            .map(|(_, v)| v.clone())?;
+        let sel = Self::aggregate_join_select_with(agg, true)?;
+        let class = self.class_join(&sel, false)?;
+        let scans = self.class_join_scans(&sel)?;
+        if scans.iter().any(|s| s.exprs) {
+            return None;
+        }
+        let clause = agg_clause_costs_of(&agg.items)?;
+        let indexes = self.planner_index_relations();
+        let mut side_keys: [Vec<String>; 2] = Default::default();
+        let mut key_width = 0;
+        // Each key, whether a WHERE constant's class fixes it: no pathkey
+        // then (`pathkey_is_redundant`), so the Sort leaves it out, and
+        // where every key is fixed the join's own path is in their order.
+        let mut fixed = Vec::new();
+        for k in &agg.group_by {
+            let (alias, column) = k.field.split_once(secantus_pgplan::joins::SEP)?;
+            let i = scans.iter().position(|s| s.alias == alias)?;
+            let scan = &scans[i];
+            let def = self.lookup(&scan.table)?;
+            let col = def.columns.iter().find(|c| c.name == column)?;
+            let field = col.field();
+            let is_fixed = matches!(
+                key_constant(&scan.filter, &field),
+                Some(Some(v)) if constant_in_class(&col.pg_type, &v)
+            );
+            let mut named = Vec::new();
+            filter_fields(&scan.filter, &mut named)?;
+            let indexed = indexes.iter().any(|ix| {
+                ix.table.name == scan.table
+                    && ix.keys.iter().any(|k| {
+                        usize::try_from(*k)
+                            .ok()
+                            .and_then(|k| k.checked_sub(1))
+                            .and_then(|k| ix.table.columns.get(k))
+                            .is_some_and(|c| c.field() == field)
+                    })
+            });
+            if !is_fixed && (named.contains(&field) || indexed) || scan.joined_on.contains(&field) {
+                return None;
+            }
+            match self.scan_estimate(&scan.table, &Document::new(), std::slice::from_ref(&field))? {
+                (w, None) => key_width += w.3,
+                _ => return None,
+            }
+            side_keys[i].push(field);
+            fixed.push(is_fixed);
+        }
+        // A table's keys that hold a unique index's columns besides others
+        // lose the others (`remove_useless_groupby_columns`): not modelled.
+        for (scan, keys) in scans.iter().zip(&side_keys) {
+            let def = self.lookup(&scan.table)?;
+            let names: Vec<String> = def
+                .columns
+                .iter()
+                .filter(|c| keys.contains(&c.field()))
+                .map(|c| c.name.clone())
+                .collect();
+            if keys.len() > 1 && self.unique_index_fixed(&scan.table, &names) {
+                return None;
+            }
+        }
+        let parts: Vec<&str> = by.split(", ").collect();
+        if parts.len() != agg.group_by.len() {
+            return None;
+        }
+        let sort_by: Vec<&str> = parts
+            .iter()
+            .zip(&fixed)
+            .filter(|(_, f)| !**f)
+            .map(|(p, _)| *p)
+            .collect();
+        let (sa, sb) = class.scans;
+        let mut groups = 1.0;
+        for (i, (scan, rows)) in scans.iter().zip([sa.2, sb.2]).enumerate() {
+            if !side_keys[i].is_empty() {
+                groups *= self.distinct_groups_over(
+                    &scan.table,
+                    &scan.filter,
+                    &side_keys[i],
+                    Some(rows),
+                )?;
+            }
+        }
+        let join = class.join;
+        let rows = join.2;
+        let groups = groups.min(costsize::clamp_row_est(rows)).max(1.0);
+        if groups > 50_000.0 {
+            return None;
+        }
+        let mut aggs = costsize::AggCosts::simple(clause.calls, clause.finals);
+        aggs.trans_per_tuple += costsize::CPU_OPERATOR_COST * f64::from(clause.arg_ops);
+        let nkeys = agg.group_by.len();
+        let hash = costsize::hashed_grouping_cost(join.1, rows, groups, nkeys, Some(aggs));
+        let sort = sort_estimate(join, self.sort_gucs());
+        let input = if sort_by.is_empty() { join } else { sort };
+        let sorted = costsize::presorted_group(input.0, input.1, rows, groups, nkeys, Some(aggs));
+        let choice = costsize::grouping_choice(hash, &[sorted], groups, false);
+        let unique = self.class_join_unique(&sel, class.b_outer());
+        let mut join_node = tree.children.remove(0);
+        explain::draw_class_join(&mut join_node, &class, unique);
+        let w = key_width + clause.width;
+        let (startup, total) = match choice {
+            None => {
+                tree.children.push(join_node);
+                hash
+            }
+            Some(_) => {
+                if sort_by.is_empty() {
+                    tree.children.push(join_node);
+                } else {
+                    let mut sort_node = explain::PlanNode::over("Sort", join_node);
+                    sort_node
+                        .details
+                        .push(("Sort Key".into(), sort_by.join(", ")));
+                    sort_node.estimate = Some(sort);
+                    tree.children.push(sort_node);
+                }
+                tree.name = "GroupAggregate".into();
+                sorted
+            }
+        };
+        tree.estimate = Some((startup, total, groups, w));
+        Some(())
     }
 
     /// Whether a class-constant join with `scan` inner is `inner_unique`:
