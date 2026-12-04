@@ -5077,7 +5077,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # Measured on a private PostgreSQL 15.20 cluster (found while working
     # RP-1108): a group key a WHERE constant fixes needs no sort.
     "a group key a where constant fixes is a group aggregate": (
-        "RP-1165",
+        "RP-1165:fixed",
         _ANALYSED,
         "explain (costs off) select e.b, count(*) from e where e.b = 'v1' group by e.b",
         [
@@ -10729,19 +10729,145 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              Filter: (a = 3)",
         ],
     ),
+    # Measured on a private PostgreSQL 15.19 cluster (RP-1160): the sorted
+    # path's costs, a key a WHERE constant fixes left out of the Sort Key
+    # (or no Sort where every key is), an expression key read back from
+    # below the Sort in parentheses, and an index scan under the Sort.
+    "a group by over a one-row filter prices the sort": (
+        "RP-1160",
+        _ANALYSED,
+        "explain select e.b, count(*) from e where e.a = 3 group by e.b",
+        [
+            "GroupAggregate  (cost=17.51..17.53 rows=1 width=11)",
+            "  Group Key: b",
+            "  ->  Sort  (cost=17.51..17.52 rows=1 width=3)",
+            "        Sort Key: b",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=3)",
+            "              Filter: (a = 3)",
+        ],
+    ),
+    "a group by of a fixed key and another sorts by the other": (
+        "RP-1160",
+        _ANALYSED,
+        "explain select e.a, e.b, count(*) from e where e.a = 3 group by e.a, e.b",
+        [
+            "GroupAggregate  (cost=17.51..17.53 rows=1 width=15)",
+            "  Group Key: a, b",
+            "  ->  Sort  (cost=17.51..17.52 rows=1 width=7)",
+            "        Sort Key: b",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "              Filter: (a = 3)",
+        ],
+    ),
+    "a group by of a fixed key is priced over the scan": (
+        "RP-1160",
+        _ANALYSED,
+        "explain select e.b, count(*) from e where e.b = 'v1' group by e.b",
+        [
+            "GroupAggregate  (cost=0.00..18.10 rows=10 width=11)",
+            "  Group Key: b",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=100 width=3)",
+            "        Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a group by of an expression over few rows sorts by it": (
+        "RP-1160",
+        _ANALYSED,
+        "explain select upper(b), count(*) from e where a < 3 group by upper(b)",
+        [
+            "GroupAggregate  (cost=17.52..17.55 rows=2 width=40)",
+            "  Group Key: (upper(b))",
+            "  ->  Sort  (cost=17.52..17.52 rows=2 width=32)",
+            "        Sort Key: (upper(b))",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=2 width=32)",
+            "              Filter: (a < 3)",
+        ],
+    ),
+    "a group by over an index range sorts the index scan": (
+        "RP-1160",
+        _ANALYSED,
+        "explain select k.b, count(*) from k where k.a < 3 group by k.b",
+        [
+            "GroupAggregate  (cost=8.32..8.36 rows=2 width=11)",
+            "  Group Key: b",
+            "  ->  Sort  (cost=8.32..8.33 rows=2 width=3)",
+            "        Sort Key: b",
+            "        ->  Index Scan using k_pkey on k  (cost=0.28..8.31 rows=2 width=3)",
+            "              Index Cond: (a < 3)",
+        ],
+    ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
-    # RP-1107): the one-row subqueries the pull-up leaves as written.
+    # RP-1107): the one-row subqueries the pull-up left as written. A star
+    # over one is its constants beside the other items' columns, and a
+    # WHERE of constants in one is the query's (RP-1161, fixed: each was a
+    # Nested Loop over `Subquery Scan on x`).
     "a one-row subquery under a star is pulled up": (
-        "RP-1161",
+        "RP-1161:fixed",
         _ANALYSED,
         "explain (costs off) select * from e, (select 1 c) x",
         ["Seq Scan on e"],
     ),
+    "a one-row subquery under a star outputs its constant": (
+        "RP-1161:fixed",
+        _ANALYSED,
+        "explain (verbose, costs off) select * from e, (select 1 c) x",
+        ["Seq Scan on public.e", "  Output: e.a, e.b, 1"],
+    ),
+    "a one-row subquery's qualified star is its constants": (
+        "RP-1161:fixed",
+        _ANALYSED,
+        "explain (verbose, costs off) select x.*, e.b from e, (select 1 c, 2 d) x",
+        ["Seq Scan on public.e", "  Output: 1, 2, e.b"],
+    ),
+    "a one-row subquery under a star beside a join is pulled up": (
+        "RP-1161:fixed",
+        _ANALYSED,
+        "explain (costs off) select * from (select 1 c) x, e join k on k.a = e.a",
+        [
+            "Hash Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Seq Scan on k",
+        ],
+    ),
     "a one-row subquery with a false where is a one-time filter": (
-        "RP-1161",
+        "RP-1161:fixed",
         _ANALYSED,
         "explain (costs off) select e.b, count(*) from e, (select 1 where false) x group by e.b",
         ["HashAggregate", "  Group Key: e.b", "  ->  Result", "        One-Time Filter: false"],
+    ),
+    "a one-row subquery with a null where is a one-time filter": (
+        "RP-1161:fixed",
+        _ANALYSED,
+        "explain (costs off) select e.b from e, (select 1 c where null) x",
+        ["Result", "  One-Time Filter: false"],
+    ),
+    "a one-row subquery with a true where is pulled up": (
+        "RP-1161:fixed",
+        _ANALYSED,
+        "explain (costs off) select e.b from e, (select 1 c where 1 > 0) x",
+        ["Seq Scan on e"],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1161): a relation a constant-false WHERE makes dummy is priced
+    # under an aggregate, and its Result has its targets' width.
+    "an aggregate over a false where is priced": (
+        "RP-1984",
+        _ANALYSED,
+        "explain select e.b, count(*) from e where false group by e.b",
+        [
+            "HashAggregate  (cost=0.00..0.01 rows=1 width=40)",
+            "  Group Key: b",
+            "  ->  Result  (cost=0.00..0.00 rows=0 width=0)",
+            "        One-Time Filter: false",
+        ],
+    ),
+    "a constant over a false where has its width": (
+        "RP-1984",
+        _ANALYSED,
+        "explain select 1 from e where false",
+        ["Result  (cost=0.00..0.00 rows=0 width=4)", "  One-Time Filter: false"],
     ),
     "a volatile one-row subquery is a result under the nested loop": (
         "RP-1161",
@@ -26046,6 +26172,7 @@ def _marked(name: str, item: str) -> Any:
         )
     fixed = item in (
         "RP-1151",
+        "RP-1160",
         "RP-1492",
         "RP-1785",
         "RP-1415",

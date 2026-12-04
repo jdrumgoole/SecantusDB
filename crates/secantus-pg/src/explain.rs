@@ -435,25 +435,7 @@ pub(crate) fn plan_tree(stmt: &Statement, scan: &ScanChooser<'_>) -> PlanNode {
                 PlanNode::over("Aggregate", source)
             } else {
                 let mut n = PlanNode::over("HashAggregate", source);
-                let keys: Vec<String> = agg
-                    .group_by
-                    .iter()
-                    .map(|k| match &k.explain {
-                        Some((alone, _)) => alone.clone(),
-                        // A joined row's column, `alias<US>column`, is
-                        // `alias.column`, as the Sort above prints it.
-                        None if k.expr.is_none()
-                            && k.field.contains(secantus_pgplan::joins::SEP) =>
-                        {
-                            k.field
-                                .split(secantus_pgplan::joins::SEP)
-                                .map(secantus_pgplan::scalar::quote_identifier)
-                                .collect::<Vec<_>>()
-                                .join(".")
-                        }
-                        None => k.name.clone(),
-                    })
-                    .collect();
+                let keys: Vec<String> = agg.group_by.iter().map(group_key_text).collect();
                 n.details.push(("Group Key".into(), keys.join(", ")));
                 n
             };
@@ -4968,6 +4950,23 @@ pub(crate) fn attach_join_where(
             }
             n.details.push((label.into(), combine(&parts)));
         }
+    }
+}
+
+/// A GROUP BY key as the Group Key over one relation prints it, and as the
+/// Sort below a GroupAggregate prints it (`Sort Key`).
+pub(crate) fn group_key_text(k: &secantus_pgplan::GroupKey) -> String {
+    match &k.explain {
+        Some((alone, _)) => alone.clone(),
+        // A joined row's column, `alias<US>column`, is `alias.column`, as
+        // the Sort above prints it.
+        None if k.expr.is_none() && k.field.contains(secantus_pgplan::joins::SEP) => k
+            .field
+            .split(secantus_pgplan::joins::SEP)
+            .map(secantus_pgplan::scalar::quote_identifier)
+            .collect::<Vec<_>>()
+            .join("."),
+        None => k.name.clone(),
     }
 }
 

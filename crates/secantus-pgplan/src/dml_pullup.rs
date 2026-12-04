@@ -11,10 +11,21 @@
 use super::*;
 use pg_query::protobuf::Node;
 
-/// A one-row constant subquery's `(alias, [(column, constant)])`. With
-/// `unnamed`, a target without a name is allowed: it is `?column?` to the
-/// parent, which no reference here rewrites, so its name is left empty.
-fn constant_subquery(n: &Node, unnamed: bool) -> Option<(String, Vec<(String, Node)>)> {
+/// A one-row constant subquery's columns, by its alias.
+type ConstantColumns = (String, Vec<(String, Node)>);
+
+/// A one-row constant subquery's `(alias, [(column, constant)])`, and its
+/// WHERE when it has one. With `unnamed`, a target without a name is
+/// allowed: it is `?column?` to the parent, which no reference here
+/// rewrites, so its name is left empty. With `qualified`, a WHERE of
+/// constants only is allowed (RP-1161): `pull_up_simple_subquery` takes a
+/// subquery's quals into the parent's, where a constant one folds (`where
+/// false` is the parent's `One-Time Filter: false`).
+fn constant_subquery(
+    n: &Node,
+    unnamed: bool,
+    qualified: bool,
+) -> Option<(ConstantColumns, Option<Node>)> {
     let Some(N::RangeSubselect(r)) = n.node.as_ref() else {
         return None;
     };
@@ -29,7 +40,9 @@ fn constant_subquery(n: &Node, unnamed: bool) -> Option<(String, Vec<(String, No
         return None;
     };
     if !s.from_clause.is_empty()
-        || s.where_clause.is_some()
+        || s.where_clause
+            .as_deref()
+            .is_some_and(|w| !qualified || !constant_qual(w))
         || s.having_clause.is_some()
         || !s.group_clause.is_empty()
         || !s.distinct_clause.is_empty()
@@ -70,7 +83,39 @@ fn constant_subquery(n: &Node, unnamed: bool) -> Option<(String, Vec<(String, No
         }
         cols.push((rt.name.clone(), v.clone()));
     }
-    Some((alias.aliasname.clone(), cols))
+    Some((
+        (alias.aliasname.clone(), cols),
+        s.where_clause.as_deref().cloned(),
+    ))
+}
+
+/// A qual of constants only: literals and casts of them under AND / OR /
+/// NOT, a built-in comparison or arithmetic operator, `IS [NOT] NULL` or
+/// `IS [NOT] TRUE` .... No column, function, sublink or user operator,
+/// so nothing volatile and nothing that reads a row (a FROM-less
+/// subquery's WHERE reads no column of its own).
+fn constant_qual(n: &Node) -> bool {
+    let operand = |o: &Option<Box<Node>>| o.as_deref().is_none_or(constant_qual);
+    match n.node.as_ref() {
+        Some(N::AConst(_)) => true,
+        Some(N::TypeCast(tc)) => tc.arg.as_deref().is_some_and(constant_qual),
+        Some(N::BoolExpr(b)) => b.args.iter().all(constant_qual),
+        Some(N::NullTest(t)) => t.arg.as_deref().is_some_and(constant_qual),
+        Some(N::BooleanTest(t)) => t.arg.as_deref().is_some_and(constant_qual),
+        Some(N::AExpr(e)) => {
+            let builtin = matches!(
+                e.name.as_slice(),
+                [Node { node: Some(N::String(op)) }]
+                    if ["=", "<>", "!=", "<", ">", "<=", ">=", "+", "-", "*", "/"]
+                        .contains(&op.sval.as_str())
+            );
+            e.kind == pg_query::protobuf::AExprKind::AexprOp as i32
+                && builtin
+                && operand(&e.lexpr)
+                && operand(&e.rexpr)
+        }
+        _ => false,
+    }
 }
 
 /// Substitute the subquery's columns in `nodes`; false when a reference
@@ -127,7 +172,7 @@ pub(crate) fn pull_up_constant_subqueries(query: &mut N) -> Result<()> {
     if from.len() != 1 || has_returning {
         return Ok(());
     }
-    let Some((alias, cols)) = constant_subquery(&from[0], false) else {
+    let Some(((alias, cols), None)) = constant_subquery(&from[0], false, false) else {
         return Ok(());
     };
     let mut copy = query.clone();
@@ -164,11 +209,13 @@ pub(crate) fn pull_up_constant_subqueries(query: &mut N) -> Result<()> {
 /// is a WHERE conjunct now. `None`: the item was one itself.
 fn strip_constant_items(
     item: &Node,
-    removed: &mut Vec<(String, Vec<(String, Node)>)>,
+    removed: &mut Vec<ConstantColumns>,
     quals: &mut Vec<Node>,
 ) -> Option<Node> {
-    if let Some(c) = constant_subquery(item, true) {
+    if let Some((c, qual)) = constant_subquery(item, true, true) {
         removed.push(c);
+        // Its WHERE is the parent's now.
+        quals.extend(qual);
         return None;
     }
     let Some(N::JoinExpr(j)) = item.node.as_ref() else {
@@ -222,8 +269,10 @@ fn strip_constant_items(
 ///
 /// Only when every reference to one is a qualified name of one of its
 /// columns outside GROUP BY, ORDER BY and DISTINCT ON (where a constant
-/// would read as a column position), no `*` covers it, and at least one
-/// other FROM item is left. `None` leaves the statement as written.
+/// would read as a column position), or a `*` written as its constants
+/// beside the other items' stars, and at least one other FROM item is
+/// left. A WHERE of constants in it is the parent's (RP-1161). `None`
+/// leaves the statement as written.
 pub(crate) fn pull_up_select_constant_subqueries(query: &N) -> Option<N> {
     let N::SelectStmt(s) = query else {
         return None;
@@ -248,6 +297,9 @@ pub(crate) fn pull_up_select_constant_subqueries(query: &N) -> Option<N> {
     }
     let mut copy = s.clone();
     copy.from_clause = from;
+    // A `*` over it is its columns' constants among the other items'
+    // stars (RP-1161), as `expandRTE` wrote it before the pull-up.
+    copy.target_list = expand_stars(&s.target_list, &s.from_clause, &removed)?;
     // A bare column reference in the output keeps its name.
     for t in &mut copy.target_list {
         if let Some(N::ResTarget(rt)) = t.node.as_mut() {
@@ -341,6 +393,131 @@ pub(crate) fn pull_up_select_constant_subqueries(query: &N) -> Option<N> {
         }
     }
     Some(N::SelectStmt(copy))
+}
+
+/// A star's or a qualified star's column reference, `None` for any other.
+fn star_fields(n: &Node) -> Option<Vec<Option<&str>>> {
+    let Some(N::ResTarget(rt)) = n.node.as_ref() else {
+        return None;
+    };
+    let Some(N::ColumnRef(c)) = rt.val.as_deref().and_then(|v| v.node.as_ref()) else {
+        return None;
+    };
+    if !matches!(
+        c.fields.last().and_then(|f| f.node.as_ref()),
+        Some(N::AStar(_))
+    ) {
+        return None;
+    }
+    c.fields[..c.fields.len() - 1]
+        .iter()
+        .map(|f| match f.node.as_ref() {
+            Some(N::String(s)) => Some(Some(s.sval.as_str())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A target of `value` under `name` (unnamed: `?column?`).
+fn res_target(name: &str, value: Node) -> Node {
+    Node {
+        node: Some(N::ResTarget(Box::new(pg_query::protobuf::ResTarget {
+            name: name.to_string(),
+            val: Some(Box::new(value)),
+            location: -1,
+            ..Default::default()
+        }))),
+    }
+}
+
+/// `rel.*` as a target.
+fn qualified_star(rel: &[&str]) -> Node {
+    let mut fields: Vec<Node> = rel
+        .iter()
+        .map(|r| Node {
+            node: Some(N::String(pg_query::protobuf::String {
+                sval: r.to_string(),
+            })),
+        })
+        .collect();
+    fields.push(Node {
+        node: Some(N::AStar(pg_query::protobuf::AStar {})),
+    });
+    let star = Node {
+        node: Some(N::ColumnRef(pg_query::protobuf::ColumnRef {
+            fields,
+            location: -1,
+        })),
+    };
+    res_target("", star)
+}
+
+/// The columns a `*` gives of one FROM item, in order: a `removed`
+/// subquery's constants, and every other item as its own qualified star.
+/// `None` for an item whose star cannot be written so (a join with USING
+/// or NATURAL and no alias, an unaliased function).
+fn star_of_item(item: &Node, removed: &[ConstantColumns], out: &mut Vec<Node>) -> Option<()> {
+    if let Some(((alias, _), _)) = constant_subquery(item, true, true) {
+        if let Some((_, cols)) = removed.iter().find(|(a, _)| *a == alias) {
+            out.extend(cols.iter().map(|(name, v)| res_target(name, v.clone())));
+            return Some(());
+        }
+    }
+    match item.node.as_ref()? {
+        N::RangeVar(r) => {
+            let mut rel = Vec::new();
+            match &r.alias {
+                Some(a) => rel.push(a.aliasname.as_str()),
+                None => {
+                    if !r.schemaname.is_empty() {
+                        rel.push(r.schemaname.as_str());
+                    }
+                    rel.push(r.relname.as_str());
+                }
+            }
+            out.push(qualified_star(&rel));
+        }
+        N::RangeSubselect(r) => out.push(qualified_star(&[r.alias.as_ref()?.aliasname.as_str()])),
+        N::RangeFunction(r) => out.push(qualified_star(&[r.alias.as_ref()?.aliasname.as_str()])),
+        N::JoinExpr(j) => {
+            if j.is_natural || !j.using_clause.is_empty() {
+                return None;
+            }
+            match &j.alias {
+                Some(a) => out.push(qualified_star(&[a.aliasname.as_str()])),
+                None => {
+                    star_of_item(j.larg.as_deref()?, removed, out)?;
+                    star_of_item(j.rarg.as_deref()?, removed, out)?;
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// `targets` with each `*` written as its FROM items' columns, and each
+/// `x.*` of a `removed` subquery `x` as its constants; `None` where a star
+/// cannot be.
+fn expand_stars(targets: &[Node], from: &[Node], removed: &[ConstantColumns]) -> Option<Vec<Node>> {
+    let mut out = Vec::new();
+    for t in targets {
+        match star_fields(t).as_deref() {
+            Some([]) => {
+                for item in from {
+                    star_of_item(item, removed, &mut out)?;
+                }
+            }
+            Some([Some(rel)]) => match removed.iter().find(|(a, _)| a == rel) {
+                Some((_, cols)) => {
+                    out.extend(cols.iter().map(|(name, v)| res_target(name, v.clone())))
+                }
+                None => out.push(t.clone()),
+            },
+            _ => out.push(t.clone()),
+        }
+    }
+    Some(out)
 }
 
 /// The ON clauses of the joins in `item`.
@@ -452,18 +629,47 @@ mod tests {
         );
     }
 
-    /// One a star covers, read bare, in a key clause or a sublink, with a
-    /// WHERE or a non-literal target, or alone in the FROM, is not.
+    /// A star over it is its constants beside the other items' stars, and
+    /// a WHERE of constants in it is the parent's (RP-1161).
+    #[test]
+    fn a_star_and_a_constant_where_are_pulled_up() {
+        assert_eq!(
+            pulled("select * from e, (select 1 c) x").as_deref(),
+            Some("SELECT e.*, 1 AS c FROM e")
+        );
+        assert_eq!(
+            pulled("select * from (select 1 c) x, e join k on k.a = e.a").as_deref(),
+            Some("SELECT 1 AS c, e.*, k.* FROM e JOIN k ON k.a = e.a")
+        );
+        assert_eq!(
+            pulled("select x.*, e.b from e, (select 1 c, 2 d) x").as_deref(),
+            Some("SELECT 1 AS c, 2 AS d, e.b AS b FROM e")
+        );
+        assert_eq!(
+            pulled("select e.b, count(*) from e, (select 1 where false) x group by e.b").as_deref(),
+            Some("SELECT e.b AS b, count(*) FROM e WHERE false GROUP BY e.b")
+        );
+        assert_eq!(
+            pulled("select e.b from e, (select 1 c where 1 > 0) x where e.a = 3").as_deref(),
+            Some("SELECT e.b AS b FROM e WHERE 1 > 0 AND e.a = 3")
+        );
+    }
+
+    /// One read bare, in a key clause or a sublink, with a WHERE that is
+    /// not of constants or a non-literal target, under a star it cannot be
+    /// written into, or alone in the FROM, is not.
     #[test]
     fn a_constant_subquery_read_otherwise_is_left_as_written() {
         for sql in [
-            "select * from e, (select 1 c) x",
             "select e.b, c from e, (select 1 c) x",
             "select e.b from e, (select 1 c) x order by x.c",
             "select e.b from e, (select 1 c) x group by x.c, e.b",
             "select e.b from e, (select 1 c) x where e.a in (select a from k where k.a = x.c)",
-            "select e.b from e, (select 1 where false) x",
+            "select e.b from e, (select 1 where random() > 0.5) x",
+            "select e.b from e, (select 1 where e.a > 0) x",
             "select e.b from e, (select random() r) x",
+            "select * from e join k using (a), (select 1 c) x",
+            "select e.b, x.* from e left join (select 1 c) x on true",
             "select e.b from e, (select 1 + 1 c) x",
             "select x.c from (select 1 c) x",
             "select e.b from e left join (select 1 c) x on true",

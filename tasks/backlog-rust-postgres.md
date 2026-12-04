@@ -6352,36 +6352,50 @@ a bare expression. The gap tests are in
 
 ## Found while working RP-1107 (2026-11-27)
 
-- [ ] **A GROUP BY over the one row a WHERE equality leaves is a
-      HashAggregate.** `explain (costs off) select e.b, count(*) from e
-      where e.a = 3 group by e.b` (`e` analysed, 1000 rows, the filter
-      estimated at one) prints `HashAggregate` over the filtered `Seq Scan
-      on e`; a private PostgreSQL 15.20 cluster prints `GroupAggregate`
-      over `Sort` (`Sort Key: b`), the sorted path cheaper for one row.
-      The same choice over a join a constant fixes is made since RP-1151
-      (`class_join_grouping`).
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a group by over a one-row filter is a group aggregate]
-      Backlog-ID: RP-1160
-
-- [ ] **Some one-row FROM subqueries PostgreSQL pulls up are a Subquery
-      Scan in EXPLAIN.** RP-1107 pulls up a FROM-less subquery of literal
-      targets beside another FROM item (`dml_pullup.rs`,
-      `pull_up_select_constant_subqueries`) only when every reference to
-      it is qualified and outside GROUP BY / ORDER BY / DISTINCT ON. Left
-      as a `Nested Loop` over `Subquery Scan on x` here, against a private
-      PostgreSQL 15.20 cluster: a bare `*` over it (`select * from e,
-      (select 1 c) x` is `Seq Scan on e` there); a WHERE in it (`(select 1
-      where false) x` is a `Result` with `One-Time Filter: false` there); a
-      volatile target (`(select random() r) x` is a `Nested Loop` of a
-      `Result` over `Seq Scan on e` there, not pulled up but not a
-      Subquery Scan either). A target that is not a literal (`select 1 +
-      1`), a bare reference to one of its columns (`select e.b, c from e,
-      (select 1 c) x`), a reference inside a sublink (`where e.a in
-      (select a from k where k.a = x.c)`, a hashed SubPlan with `Index
-      Cond: (a = 1)` there) and one in a key clause are left as written
-      too.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a one-row subquery under a star is pulled up], tests/backlog/test_rp_explain_costs.py::test_plan[a one-row subquery with a false where is a one-time filter], tests/backlog/test_rp_explain_costs.py::test_plan[a volatile one-row subquery is a result under the nested loop]
+- [ ] **A FROM-less subquery left beside a table is a Subquery Scan in
+      the written order, unpriced, in EXPLAIN.** RP-1107 and RP-1161 pull
+      up a FROM-less subquery of literal targets (and a WHERE of
+      constants) beside another FROM item (`dml_pullup.rs`,
+      `pull_up_select_constant_subqueries`). One PostgreSQL does not pull
+      up, a volatile target (`(select random() r) x`, `is_simple_subquery`),
+      is a `Nested Loop` of a bare `Result` (setrefs removes the trivial
+      Subquery Scan) and `Seq Scan on e` there, the cheaper side outer:
+      `select e.b from e, (select random() r) x` is `Nested Loop
+      (cost=0.00..25.02 rows=1000 width=3)` over `Result (cost=0.00..0.01
+      rows=1 width=8)` then the scan, against a private PostgreSQL 15.20
+      cluster; `where e.a = 5` makes the scan one row, and the two orders
+      cost the same, so the written order is kept (`Nested Loop
+      (cost=0.00..17.53 rows=1 width=3)`). Here it is an unpriced `Nested
+      Loop` over `Seq Scan on e` and `Subquery Scan on x` in the written
+      order (`explain::join_tree` renames a Result leaf to a Subquery
+      Scan). A plain two-table cross join (`from e, k`, `e cross join k
+      where e.a = 5`) is unpriced in the written order too, so the side
+      choice belongs to pricing a clauseless two-way nested loop. A WHERE
+      in the subquery that is not of constants (`(select 1 where random()
+      > 0.5) x`, a `Result` with that `One-Time Filter` outer there) is
+      left as written. Not pulled up either, and pulled up there: a target
+      that is not a literal (`select 1 + 1`), a bare reference to one of
+      its columns (`select e.b, c from e, (select 1 c) x`), a reference
+      inside a sublink (`where e.a in (select a from k where k.a = x.c)`,
+      a hashed SubPlan with `Index Cond: (a = 1)` there), one in a key
+      clause, and a star over a join with USING or NATURAL.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a volatile one-row subquery is a result under the nested loop]
       Backlog-ID: RP-1161
+
+- [ ] **A relation a constant-false WHERE makes dummy is mis-priced in
+      EXPLAIN.** `explain select e.b, count(*) from e where false group by
+      e.b` is `HashAggregate (cost=0.00..0.01 rows=1 width=40)` over the
+      `Result` with `One-Time Filter: false` on a private PostgreSQL 15.20
+      cluster; here the HashAggregate is unpriced (`cost=0.00..0.00 rows=0
+      width=0`). `explain select 1 from e where false` is `Result
+      (cost=0.00..0.00 rows=0 width=4)` there and `width=0` here, as is
+      `select *, 1` (`width=40` there), where `select * from e where
+      false` has its width. Reached through RP-1161's pull-up too: `from
+      e, (select 1 where false) x group by e.b` is `HashAggregate
+      (cost=0.00..0.01 rows=1 width=11)` over a `Result` of `width=3`
+      there (`explain::dummy_relation`).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an aggregate over a false where is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a constant over a false where has its width]
+      Backlog-ID: RP-1984
 
 ## Found while working RP-1108 (2026-11-27)
 
@@ -6420,17 +6434,20 @@ a bare expression. The gap tests are in
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a hash aggregate in json is an aggregate of the hashed strategy], tests/backlog/test_rp_explain_costs.py::test_plan[a plain aggregate in json carries its strategy]
       Backlog-ID: RP-1164
 
-- [ ] **A GROUP BY key a WHERE constant fixes is hashed.** `explain (costs
-      off) select e.b, count(*) from e where e.b = 'v1' group by e.b`
-      (`e` analysed, 1000 rows, 100 of them `v1`) prints `HashAggregate`
-      here, and with `order by e.b` a `Sort` over it; a private
-      PostgreSQL 15.20 cluster prints a `GroupAggregate` straight over the
-      filtered `Seq Scan` in both, no Sort: the key's equivalence class
-      holds a constant, so its pathkey is redundant and the scan's rows
-      are already in the group order, which makes the sorted path
-      cheapest. RP-1160 is a GroupAggregate chosen for a one-row estimate,
-      a different reason.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a group key a where constant fixes is a group aggregate], tests/backlog/test_rp_explain_costs.py::test_plan[a group key a where constant fixes is ordered without a sort]
+- [ ] **A GROUP BY under an ORDER BY of its keys keeps a Sort over a
+      HashAggregate where the sorted path wins.** `explain (costs off)
+      select e.b, count(*) from e where e.b = 'v1' group by e.b order by
+      e.b` (`e` analysed, 1000 rows, 100 of them `v1`) prints a `Sort`
+      over a `HashAggregate` here, unpriced; a private PostgreSQL 15.20
+      cluster prints a `GroupAggregate` straight over the filtered `Seq
+      Scan`, no Sort (the key's pathkey is redundant). With `where e.a =
+      3` (one row) it is a `GroupAggregate` over a `Sort` (`Sort Key: b`).
+      Without the ORDER BY both are drawn since RP-1160
+      (`group_keys_fixed`, `grouping_choice` in the RP-322 block of
+      `lib.rs`); the plan with a Sort on top goes through another block,
+      which prices only the hashed path (`grouping_choice` with
+      `ordered`).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a group key a where constant fixes is ordered without a sort]
       Backlog-ID: RP-1165
 
 ## Found while working RP-411 (2026-11-29)

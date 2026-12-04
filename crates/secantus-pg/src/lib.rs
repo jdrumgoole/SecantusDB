@@ -53873,6 +53873,10 @@ impl PgHandler {
                             // not modelled) or where an index leads with
                             // the bare first key.
                             let first_plain = keys.first().filter(|k| k.expr.is_none());
+                            // The keys a WHERE constant fixes: no pathkey,
+                            // so the Sort is by the others (RP-1160).
+                            let fixed = self.group_keys_fixed(&agg.table, &agg.filter, keys);
+                            let all_fixed = fixed.iter().all(|f| *f);
                             let input =
                                 if !indexed {
                                     match self.scan_estimate(&agg.table, &agg.filter, &fields) {
@@ -53888,9 +53892,12 @@ impl PgHandler {
                                 {
                                     None
                                 } else {
+                                    // Where every key is fixed, every path is
+                                    // in the keys' (empty) order, and the
+                                    // GroupAggregate is over the scan kept.
                                     let want = scan_estimate::PathWant {
                                         limit: None,
-                                        order: if parts.plain.len() == keys.len() {
+                                        order: if parts.plain.len() == keys.len() && !all_fixed {
                                             parts.plain.clone()
                                         } else {
                                             Vec::new()
@@ -53898,13 +53905,6 @@ impl PgHandler {
                                         floor: true,
                                     };
                                     self.upper_scan(&agg.table, &agg.filter, &fields, &want)
-                                        .map(|(e, index, ordered)| {
-                                            let presorted = ordered
-                                                .iter()
-                                                .map(|((s, t), _)| (*s, *t, e.2))
-                                                .collect::<Vec<(f64, f64, f64)>>();
-                                            (e, index, presorted)
-                                        })
                                 };
                             if let (
                                 Some((mut scan, index, presorted)),
@@ -53919,33 +53919,136 @@ impl PgHandler {
                                 scan.3 += parts.width;
                                 let aggs =
                                     secantus_pgplan::costsize::AggCosts::simple(agg.items.len(), 0);
-                                if groups <= 50_000.0
-                                    && !secantus_pgplan::costsize::sorted_grouping_wins_over(
-                                        scan.1,
-                                        scan.2,
+                                let rows = scan.2;
+                                let group_over = |(s, t): (f64, f64)| {
+                                    secantus_pgplan::costsize::presorted_group(
+                                        s,
+                                        t,
+                                        rows,
                                         groups,
                                         keys.len(),
                                         Some(aggs),
-                                        false,
-                                        &presorted,
                                     )
-                                {
-                                    explain::scan_path_node(
-                                        &mut tree.children[0],
-                                        index,
-                                        &agg.table,
-                                    );
-                                    tree.children[0].estimate = Some(scan);
-                                    let (startup, total, rows, width) =
-                                        scan_estimate::hashed_count_agg_estimate(
-                                            scan,
-                                            keys.len(),
-                                            agg.items.len(),
-                                            groups,
-                                            keyed.3 + parts.width,
+                                };
+                                // The sorted paths in the order
+                                // `add_paths_to_grouping_rel` adds them: the
+                                // cheapest path sorted by the keys not fixed
+                                // (`cost_sort`), or straight under the
+                                // GroupAggregate where every key is, then
+                                // each index scan already in their order.
+                                let sort = scan_estimate::sort_estimate(scan, self.sort_gucs());
+                                let sorted: Vec<(f64, f64)> =
+                                    std::iter::once(group_over(if all_fixed {
+                                        (scan.0, scan.1)
+                                    } else {
+                                        (sort.0, sort.1)
+                                    }))
+                                    .chain(presorted.iter().map(|((s, t), _)| group_over((*s, *t))))
+                                    .collect();
+                                let hash = secantus_pgplan::costsize::hashed_grouping_cost(
+                                    scan.1,
+                                    rows,
+                                    groups,
+                                    keys.len(),
+                                    Some(aggs),
+                                );
+                                let choice = secantus_pgplan::costsize::grouping_choice(
+                                    hash, &sorted, groups, false,
+                                );
+                                let width = keyed.3 + parts.width + 8 * agg.items.len() as i64;
+                                match choice {
+                                    // Past about 50,000 groups the hash
+                                    // table spills, which is not priced.
+                                    None if groups > 50_000.0 => {}
+                                    None => {
+                                        explain::scan_path_node(
+                                            &mut tree.children[0],
+                                            index,
+                                            &agg.table,
                                         );
-                                    tree.estimate =
-                                        Some((startup, total + parts.cost * groups, rows, width));
+                                        tree.children[0].estimate = Some(scan);
+                                        let (startup, total, rows, width) =
+                                            scan_estimate::hashed_count_agg_estimate(
+                                                scan,
+                                                keys.len(),
+                                                agg.items.len(),
+                                                groups,
+                                                keyed.3 + parts.width,
+                                            );
+                                        tree.estimate = Some((
+                                            startup,
+                                            total + parts.cost * groups,
+                                            rows,
+                                            width,
+                                        ));
+                                    }
+                                    // A GroupAggregate over the cheapest path
+                                    // (RP-1160). Over an indexed table where
+                                    // some keys but not all are fixed, an
+                                    // index in the order of the others alone
+                                    // is not among the paths priced, so the
+                                    // sort is not drawn.
+                                    // An expression key is computed below the
+                                    // Sort and read back as its output, which
+                                    // `get_variable` prints in parentheses;
+                                    // one `ruleutils` does not print is not
+                                    // drawn.
+                                    Some(0)
+                                        if !(indexed && !all_fixed && fixed.contains(&true))
+                                            && keys.iter().all(|k| {
+                                                k.expr.is_none() || k.explain.is_some()
+                                            }) =>
+                                    {
+                                        let text = |k: &secantus_pgplan::GroupKey| {
+                                            let t = explain::group_key_text(k);
+                                            if k.expr.is_some() {
+                                                format!("({t})")
+                                            } else {
+                                                t
+                                            }
+                                        };
+                                        let printed: Vec<String> = keys.iter().map(text).collect();
+                                        for d in tree
+                                            .details
+                                            .iter_mut()
+                                            .filter(|(k, _)| k == "Group Key")
+                                        {
+                                            d.1 = printed.join(", ");
+                                        }
+                                        let mut scan_node = tree.children.remove(0);
+                                        explain::scan_path_node(&mut scan_node, index, &agg.table);
+                                        scan_node.estimate = Some(scan);
+                                        let child = if all_fixed {
+                                            scan_node
+                                        } else {
+                                            let by: Vec<String> = printed
+                                                .iter()
+                                                .zip(&fixed)
+                                                .filter(|(_, f)| !**f)
+                                                .map(|(t, _)| t.clone())
+                                                .collect();
+                                            let mut sort_node =
+                                                explain::PlanNode::over("Sort", scan_node);
+                                            sort_node
+                                                .details
+                                                .push(("Sort Key".into(), by.join(", ")));
+                                            sort_node.estimate = Some(sort);
+                                            sort_node
+                                        };
+                                        tree.name = "GroupAggregate".into();
+                                        tree.children.push(child);
+                                        let (startup, total) = sorted[0];
+                                        tree.estimate = Some((
+                                            startup,
+                                            total + parts.cost * groups,
+                                            groups,
+                                            width,
+                                        ));
+                                    }
+                                    // An index scan in the keys' order may
+                                    // win priced at its correlation's floor
+                                    // (`PathWant::floor`): not drawn.
+                                    Some(_) => {}
                                 }
                             }
                         }
