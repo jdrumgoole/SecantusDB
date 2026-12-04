@@ -11920,6 +11920,10 @@ thread_local! {
     /// RP-423): the join's leaves keep them only as a residual.
     static EXPLAIN_JOIN_EXPRS: std::cell::RefCell<Vec<(String, Option<Vec<secantus_pgplan::ExprQual>>)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// The same of its ONs' conjuncts pushed to one table's scan
+    /// ([`secantus_pgplan::ExplainOptions::join_on_expr_quals`], RP-1549).
+    static EXPLAIN_JOIN_ON_EXPRS: std::cell::RefCell<Vec<(String, Option<Vec<secantus_pgplan::ExprQual>>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Holds an EXPLAIN's join expression quals until it is dropped.
@@ -11928,15 +11932,19 @@ pub(crate) struct JoinExprsGuard(());
 impl Drop for JoinExprsGuard {
     fn drop(&mut self) {
         EXPLAIN_JOIN_EXPRS.with(|c| c.borrow_mut().clear());
+        EXPLAIN_JOIN_ON_EXPRS.with(|c| c.borrow_mut().clear());
     }
 }
 
-/// Make `quals` what this EXPLAIN's joined scans of each alias are
-/// filtered by beside their lowered filter, until the guard is dropped.
+/// Make `quals`, the WHERE's, and `on_quals`, the ONs', what this
+/// EXPLAIN's joined scans of each alias are filtered by beside their
+/// lowered filter, until the guard is dropped.
 pub(crate) fn explain_join_exprs(
     quals: &[(String, Option<Vec<secantus_pgplan::ExprQual>>)],
+    on_quals: &[(String, Option<Vec<secantus_pgplan::ExprQual>>)],
 ) -> JoinExprsGuard {
     EXPLAIN_JOIN_EXPRS.with(|c| *c.borrow_mut() = quals.to_vec());
+    EXPLAIN_JOIN_ON_EXPRS.with(|c| *c.borrow_mut() = on_quals.to_vec());
     JoinExprsGuard(())
 }
 
@@ -12129,14 +12137,22 @@ fn leaf_alias(node: &secantus_pgplan::joins::JoinNode) -> Option<&str> {
 }
 
 /// The expression comparisons a joined scan of `alias` runs as its
-/// residual: `None` where this EXPLAIN models none, or not all, of them.
+/// residual: the WHERE's pushed to it (RP-423), then its ONs' (RP-1549).
+/// `None` where this EXPLAIN models none, or not all, of them.
 fn join_exprs_of(alias: &str) -> Option<Vec<secantus_pgplan::ExprQual>> {
-    EXPLAIN_JOIN_EXPRS.with(|c| {
+    type Quals = Vec<(String, Option<Vec<secantus_pgplan::ExprQual>>)>;
+    let of = |c: &std::cell::RefCell<Quals>| {
         c.borrow()
             .iter()
             .find(|(a, _)| a == alias)
-            .and_then(|(_, q)| q.clone())
-    })
+            .map(|(_, q)| q.clone())
+    };
+    let on = EXPLAIN_JOIN_ON_EXPRS.with(of);
+    match (EXPLAIN_JOIN_EXPRS.with(of), on) {
+        (None, None) => None,
+        (Some(q), None) | (None, Some(q)) => q,
+        (Some(q), Some(o)) => Some(q?.into_iter().chain(o?).collect()),
+    }
 }
 
 /// Holds an EXPLAIN's LIKE patterns until it is dropped.

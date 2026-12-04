@@ -51810,7 +51810,10 @@ impl PgHandler {
                 let _in_lengths = scan_estimate::explain_in_lengths(&options.scan_in_lengths);
                 let _patterns = scan_estimate::explain_patterns(&options.scan_patterns);
                 let _bounds = scan_estimate::explain_bpchar_bounds(&options.bpchar_bounds);
-                let _join_exprs = scan_estimate::explain_join_exprs(&options.join_expr_quals);
+                let _join_exprs = scan_estimate::explain_join_exprs(
+                    &options.join_expr_quals,
+                    &options.join_on_expr_quals,
+                );
                 // What a removed join's ON read stays in its relation's
                 // target list (RP-1486).
                 let single = match inner.as_ref() {
@@ -54901,15 +54904,16 @@ impl PgHandler {
                     );
                 }
                 explain::move_param_conds(&mut tree);
-                // A side's expression comparisons (RP-423) each cost more
-                // than a class equality's one operator (RP-1147).
+                // A side's expression comparisons (RP-423), its ONs' too
+                // (RP-1549), each cost more than a class equality's one
+                // operator (RP-1147).
                 let costly = |alias: &str| {
-                    options
-                        .join_expr_quals
-                        .iter()
-                        .find(|(a, _)| a == alias)
-                        .and_then(|(_, q)| q.as_ref())
-                        .map_or(0, Vec::len)
+                    [&options.join_expr_quals, &options.join_on_expr_quals]
+                        .into_iter()
+                        .flat_map(|quals| quals.iter().find(|(a, _)| a == alias))
+                        .filter_map(|(_, q)| q.as_ref())
+                        .map(Vec::len)
+                        .sum()
                 };
                 // What each conjunct of a scan costs (RP-1300).
                 let cost = |alias: &str, text: &str| {

@@ -2604,17 +2604,61 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a distinct of two columns an index orders in part is a hashaggregate]
       Backlog-ID: RP-2009
 
-- [ ] **A LEFT JOIN whose WHERE fixes its outer key stays a Hash Left Join
-      beside an expression qual on its nullable side.** `explain (costs
-      off) select e2.b, e.b from e2 left join e on e.a = e2.a and
-      length(e.b) > 1 where e2.a = 3` (two tables of 1000 rows, no index)
-      prints a `Hash Left Join`, `e`'s Filter only `(length(b) > 1)`; a
-      private PostgreSQL 15.20 cluster prints `Nested Loop Left Join` with
-      `Join Filter: (e.a = e2.a)` and `Filter: ((a = 3) AND (length(b) >
-      1))`. An expression on the preserved side matches (RP-1149). Found
-      while working RP-1300.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside an expression on its nullable side]
-      Backlog-ID: RP-1549
+- [ ] **A LEFT JOIN's ON conjunct over its preserved side alone leaves
+      the join unpriced.** `explain select e2.b, e.b from e2 left join e
+      on e.a = e2.a and length(e2.b) > 1` (two tables of 1000 rows, no
+      index) prints a Hash Left Join of zero costs; a private PostgreSQL
+      15.20 cluster prints `Hash Left Join (cost=27.50..61.25 rows=1000
+      width=6)` with `Join Filter: (length(e2.b) > 1)`. With `where e2.a
+      = 3` PostgreSQL makes it a `Nested Loop Left Join (cost=0.00..35.02
+      rows=1 width=6)`, `Join Filter: ((e.a = e2.a) AND (length(e2.b) >
+      1))`; here it stays the unpriced Hash Left Join. Such a conjunct is
+      a join filter of one table, which `joined_sides_of`
+      (scan_estimate.rs) prices only between two (`priced_kind`). Found
+      while working RP-1549.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's on expression over its preserved side is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside an on expression over its preserved side]
+      Backlog-ID: RP-2010
+
+- [ ] **A LEFT JOIN whose WHERE tests its nullable side IS NULL stays outer
+      beside an ON operator expression strict in that column.** `explain
+      select e2.b, e.b from e2 left join e on e.a = e2.a and (e.b || 'x')
+      <> 'y' where e.b is null` is PostgreSQL 15.20's `Hash Anti Join
+      (cost=32.44..51.23 rows=5 width=6)`: `textcat` is strict, so the ON
+      is strict in `e.b` (`find_nonnullable_vars`). Here it is an unpriced
+      Hash Left Join with `Filter: (e.b IS NULL)`. `on_strict_columns`
+      (joins.rs) proves an expression operand strict through
+      `nonnullable::strict_operand`, which reads a call's `proisstrict` but
+      no operator's: it has no operand types to resolve `||` by. A call
+      (`length(e.b) > 1`) is proved since RP-1549. Found while working
+      RP-1549.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's on operator expression strict in the column its where tests null]
+      Backlog-ID: RP-2011
+
+- [ ] **A LEFT JOIN's IS NULL filter beside a conjunct its nullable side's
+      scan runs as an expression is unpriced.** `explain select e2.b, e.b
+      from e2 left join e on e.a = e2.a and coalesce(e.b, 'x') <> 'y'
+      where e.b is null` is PostgreSQL 15.20's `Hash Right Join
+      (cost=27.50..58.68 rows=1 width=6)` with `Filter: (e.b IS NULL)`
+      over `Seq Scan on e (rows=995)` filtered by the COALESCE (which
+      proves nothing non-NULL, so the join stays outer). Here the Hash
+      Left Join is unpriced: `left_null_filter` (scan_estimate.rs) refuses
+      a nullable leaf with a residual, which an expression conjunct is.
+      Found while working RP-1549.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's is null filter beside a coalesce on its nullable side is priced]
+      Backlog-ID: RP-2012
+
+- [ ] **An inner join's ON conjunct over one table prints after the
+      WHERE's in that table's Filter.** `explain select e2.b, e.b from e2
+      join e on e.a = e2.a and e.b <> 'x' where e.b < 'v5'` prints `Filter:
+      ((b < 'v5'::text) AND (b <> 'x'::text))`; PostgreSQL 15.20 prints
+      `((b <> 'x'::text) AND (b < 'v5'::text))` (costs agree).
+      `deconstruct_recurse` distributes a JoinExpr's quals before its
+      FromExpr's, and `order_qual_clauses` sorts stably by cost, so
+      among quals of one cost the ON's come first; `hoist_inner_on_conjuncts`
+      (joins.rs) appends the hoisted ones after the WHERE's. Found while
+      working RP-1549.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an inner join's on conjunct over one table precedes the where's in its filter]
+      Backlog-ID: RP-2013
 
 - [ ] **A join a class constant fixes stays a Hash Join beside a `NOT` of
       a boolean column.** `explain (costs off) select d.b, k.b from d join
@@ -7641,17 +7685,6 @@ Measured on a private PostgreSQL 15.20 cluster, the gap tests' analysed
       `rows=990`.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's on repeating its nullable side's restriction filters once], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's on repeating a filtered subquery's where filters once]
       Backlog-ID: RP-1865
-
-- [ ] **A LEFT join's ON conjunct over its nullable side that is not a
-      plain comparison stays a Join Filter.** `explain select * from e
-      left join e e2 on e.a = e2.a and coalesce(e2.b, 'x') = 'v1'` is in
-      PostgreSQL 15.20 `Hash Left Join (cost=17.56..36.36 rows=1000
-      width=14)` with the conjunct as `Filter: (COALESCE(b,
-      'x'::text) = 'v1'::text)` on `Seq Scan on e e2 (rows=5)`, as any
-      conjunct reading only the nullable side runs in its scan. Here it is
-      a `Join Filter` on the join, and every cost zero.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join on a coalesce of its nullable side runs it in that side's scan]
-      Backlog-ID: RP-1866
 
 ## Found while working RP-1397 (2026-12-03)
 

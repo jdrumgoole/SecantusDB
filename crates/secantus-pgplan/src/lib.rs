@@ -4145,6 +4145,11 @@ pub struct ExplainOptions {
     /// (RP-423). `None` for an alias with a conjunct of its own that is
     /// neither lowered nor such a comparison.
     pub join_expr_quals: Vec<(String, Option<Vec<ExprQual>>)>,
+    /// The same of the ON conjuncts a join of plain tables pushes to one
+    /// table's scan: an inner join's over one table, an outer join's over
+    /// its nullable side alone (RP-1549). Kept apart from the WHERE's,
+    /// which a residual above the join re-checks.
+    pub join_on_expr_quals: Vec<(String, Option<Vec<ExprQual>>)>,
     /// A single-relation statement whose WHERE compares an array column
     /// with a constant: the WHERE's conjuncts lowered as though those
     /// comparisons were filters, and whether every conjunct lowered
@@ -13948,6 +13953,7 @@ fn plan_explain_statement(
         bpchar_bounds: Vec::new(),
         scan_expr_quals: None,
         join_expr_quals: Vec::new(),
+        join_on_expr_quals: Vec::new(),
         scan_array_cmp_filter: None,
         setop_quals: Vec::new(),
         join_conds: Vec::new(),
@@ -14297,6 +14303,7 @@ fn plan_explain_statement(
         explain_scan_expr_quals(&query, lookup)
     };
     options.join_expr_quals = explain_join_expr_quals(&query, lookup).unwrap_or_default();
+    options.join_on_expr_quals = explain_join_on_expr_quals(&query, lookup).unwrap_or_default();
     let setop_quals = explain_setop_quals(&query, lookup).unwrap_or_default();
     options.subquery_quals = explain_subquery_quals(&query, lookup).unwrap_or_default();
     let mut join_cond_splits = Vec::new();
@@ -56777,44 +56784,25 @@ fn explain_scan_patterns(
 /// A join's WHERE patterns (RP-423): each LIKE / ILIKE or regex match of
 /// one joined table's column, the column's table found by its qualifier
 /// (or, unqualified, the one FROM table that has it), as that table's
-/// scan reads it once `distribute_qual_to_rels` has pushed it down. `None`
+/// scan reads it once `distribute_qual_to_rels` has pushed it down. The
+/// WHERE is the one the join is planned with (`joins::prepare_on_quals`),
+/// an inner join's one-table ON conjuncts among it, and an outer join's ON
+/// conjuncts over its nullable side are its scan's too (RP-1549). `None`
 /// where the FROM is not two or more plain tables joined.
 fn explain_join_patterns(
     query: &N,
     lookup: &dyn Fn(&str) -> Option<TableDef>,
 ) -> Option<Vec<ScanPattern>> {
-    fn tables(n: &pg_query::protobuf::Node, out: &mut Vec<(String, String)>) -> Option<()> {
-        match n.node.as_ref()? {
-            N::RangeVar(rv) => {
-                let alias = rv
-                    .alias
-                    .as_ref()
-                    .map_or_else(|| rv.relname.clone(), |a| a.aliasname.clone());
-                out.push((alias, rv.relname.clone()));
-            }
-            N::JoinExpr(j) => {
-                tables(j.larg.as_deref()?, out)?;
-                tables(j.rarg.as_deref()?, out)?;
-            }
-            _ => return None,
-        }
-        Some(())
-    }
     let N::SelectStmt(s) = query else {
         return None;
     };
-    let where_clause = s.where_clause.as_deref()?;
-    let mut from = Vec::new();
-    for item in &s.from_clause {
-        tables(item, &mut from)?;
-    }
-    if from.len() < 2 {
+    let prepared = joins::prepare_on_quals(s, lookup);
+    let s = prepared.as_ref().unwrap_or(s);
+    let pushed = joins::nullable_side_on_conjuncts(s).map_or_else(Vec::new, |(_, p)| p);
+    if s.where_clause.is_none() && pushed.is_empty() {
         return None;
     }
-    let defs: Vec<(String, TableDef)> = from
-        .into_iter()
-        .map(|(alias, table)| Some((alias, lookup(&table)?)))
-        .collect::<Option<_>>()?;
+    let defs = join_table_defs(s, lookup)?;
     fn walk(n: &pg_query::protobuf::Node, defs: &[(String, TableDef)], out: &mut Vec<ScanPattern>) {
         match n.node.as_ref() {
             Some(N::BoolExpr(b)) => b.args.iter().for_each(|a| walk(a, defs, out)),
@@ -56849,7 +56837,14 @@ fn explain_join_patterns(
         }
     }
     let mut out = Vec::new();
-    walk(where_clause, &defs, &mut out);
+    for n in s
+        .where_clause
+        .as_deref()
+        .into_iter()
+        .chain(pushed.iter().map(|(_, _, c)| c))
+    {
+        walk(n, &defs, &mut out);
+    }
     Some(out)
 }
 
@@ -57077,12 +57072,62 @@ fn merges_class(parts: &[&pg_query::protobuf::Node], i: usize) -> bool {
 
 /// A join's WHERE conjuncts that each read one plain table's columns
 /// and do not lower to its filter, as [`ExprQual`]s of that table's alias
-/// ([`ExplainOptions::join_expr_quals`], RP-423). `None` where the FROM is
-/// not two or more plain tables joined.
+/// ([`ExplainOptions::join_expr_quals`], RP-423). The WHERE is the one
+/// the join is planned with (`joins::prepare_on_quals`): an inner join's
+/// ON conjunct over one table is among them (RP-391, RP-1549). `None`
+/// where the FROM is not two or more plain tables joined.
 fn explain_join_expr_quals(
     query: &N,
     lookup: &dyn Fn(&str) -> Option<TableDef>,
 ) -> Option<Vec<(String, Option<Vec<ExprQual>>)>> {
+    let N::SelectStmt(s) = query else {
+        return None;
+    };
+    let prepared = joins::prepare_on_quals(s, lookup);
+    let s = prepared.as_ref().unwrap_or(s);
+    let where_clause = s.where_clause.as_deref()?;
+    let defs = join_table_defs(s, lookup)?;
+    let mut parts = Vec::new();
+    split_conjuncts(where_clause, &mut parts);
+    let mut out: Vec<(String, Option<Vec<ExprQual>>)> = Vec::new();
+    for p in parts {
+        let Some(alias) = conjunct_table(p, &defs)? else {
+            continue;
+        };
+        add_join_expr_qual(&mut out, &defs, alias, p)?;
+    }
+    Some(out)
+}
+
+/// The ON conjuncts an outer join of plain tables runs in its nullable
+/// side's scan (`joins::nullable_side_on_conjuncts`, RP-395) that do not
+/// lower to that scan's filter, as [`ExprQual`]s of its alias
+/// ([`ExplainOptions::join_on_expr_quals`], RP-1549). `None` where the
+/// FROM is not two or more plain tables joined.
+fn explain_join_on_expr_quals(
+    query: &N,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+) -> Option<Vec<(String, Option<Vec<ExprQual>>)>> {
+    let N::SelectStmt(s) = query else {
+        return None;
+    };
+    let prepared = joins::prepare_on_quals(s, lookup);
+    let s = prepared.as_ref().unwrap_or(s);
+    let defs = join_table_defs(s, lookup)?;
+    let (_, pushed) = joins::nullable_side_on_conjuncts(s)?;
+    let mut out: Vec<(String, Option<Vec<ExprQual>>)> = Vec::new();
+    for (alias, _, p) in &pushed {
+        add_join_expr_qual(&mut out, &defs, alias, p)?;
+    }
+    Some(out)
+}
+
+/// The plain tables a SELECT's FROM joins, by alias: `None` where it is
+/// not two or more of them.
+fn join_table_defs(
+    s: &pg_query::protobuf::SelectStmt,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+) -> Option<Vec<(String, TableDef)>> {
     fn tables(n: &pg_query::protobuf::Node, out: &mut Vec<(String, String)>) -> Option<()> {
         match n.node.as_ref()? {
             N::RangeVar(rv) => {
@@ -57100,10 +57145,6 @@ fn explain_join_expr_quals(
         }
         Some(())
     }
-    let N::SelectStmt(s) = query else {
-        return None;
-    };
-    let where_clause = s.where_clause.as_deref()?;
     let mut from = Vec::new();
     for item in &s.from_clause {
         tables(item, &mut from)?;
@@ -57111,75 +57152,75 @@ fn explain_join_expr_quals(
     if from.len() < 2 {
         return None;
     }
-    let defs: Vec<(String, TableDef)> = from
-        .into_iter()
+    from.into_iter()
         .map(|(alias, table)| Some((alias, lookup(&table)?)))
-        .collect::<Option<_>>()?;
-    let mut parts = Vec::new();
-    let mut stack = vec![where_clause];
-    while let Some(n) = stack.pop() {
-        match n.node.as_ref() {
-            Some(N::BoolExpr(b))
-                if BoolExprType::try_from(b.boolop) == Ok(BoolExprType::AndExpr) =>
-            {
-                stack.extend(b.args.iter().rev());
-            }
-            _ => parts.push(n),
-        }
-    }
-    let mut out: Vec<(String, Option<Vec<ExprQual>>)> = Vec::new();
-    for p in parts {
-        // The one table the conjunct reads, by each column's qualifier or,
-        // unqualified, the one FROM table that has the column.
-        let mut alias: Option<&str> = None;
-        let mut one_table = true;
-        for (n, _, _, _) in p.node.as_ref()?.nodes() {
-            let pg_query::NodeRef::ColumnRef(c) = n else {
-                continue;
-            };
-            let names: Vec<&str> = c
-                .fields
-                .iter()
-                .filter_map(|f| match f.node.as_ref() {
-                    Some(N::String(s)) => Some(s.sval.as_str()),
-                    _ => None,
-                })
-                .collect();
-            let found = match names.as_slice() {
-                [a, _] => defs.iter().find(|(x, _)| x == a).map(|(x, _)| x.as_str()),
-                [col] => {
-                    let mut has = defs.iter().filter(|(_, d)| d.field_of(col).is_some());
-                    match (has.next(), has.next()) {
-                        (Some((x, _)), None) => Some(x.as_str()),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            };
-            match (found, alias) {
-                (None, _) => one_table = false,
-                (Some(f), Some(a)) if f != a => one_table = false,
-                (Some(f), _) => alias = Some(f),
-            }
-        }
-        let (true, Some(alias)) = (one_table, alias) else {
+        .collect()
+}
+
+/// The one table of `defs` a conjunct reads, by each column's qualifier
+/// or, unqualified, the one table that has the column: `Some(None)` where
+/// it reads none or several, `None` where a column's table cannot be told.
+fn conjunct_table<'d>(
+    p: &pg_query::protobuf::Node,
+    defs: &'d [(String, TableDef)],
+) -> Option<Option<&'d str>> {
+    let mut alias: Option<&str> = None;
+    let mut one_table = true;
+    for (n, _, _, _) in p.node.as_ref()?.nodes() {
+        let pg_query::NodeRef::ColumnRef(c) = n else {
             continue;
         };
-        let def = &defs.iter().find(|(a, _)| a == alias)?.1;
-        let qual = match lower_where_nonvolatile(p, def, &[]) {
-            Ok(_) => continue,
-            Err(Error::Unsupported(_)) => expr_quals(p, def),
-            Err(_) => None,
+        let names: Vec<&str> = c
+            .fields
+            .iter()
+            .filter_map(|f| match f.node.as_ref() {
+                Some(N::String(s)) => Some(s.sval.as_str()),
+                _ => None,
+            })
+            .collect();
+        let found = match names.as_slice() {
+            [a, _] => defs.iter().find(|(x, _)| x == a).map(|(x, _)| x.as_str()),
+            [col] => {
+                let mut has = defs.iter().filter(|(_, d)| d.field_of(col).is_some());
+                match (has.next(), has.next()) {
+                    (Some((x, _)), None) => Some(x.as_str()),
+                    _ => None,
+                }
+            }
+            _ => None,
         };
-        match out.iter_mut().find(|(a, _)| a == alias) {
-            Some((_, quals)) => match (quals.as_mut(), qual) {
-                (Some(q), Some(x)) => q.extend(x),
-                _ => *quals = None,
-            },
-            None => out.push((alias.to_string(), qual)),
+        match (found, alias) {
+            (None, _) => one_table = false,
+            (Some(f), Some(a)) if f != a => one_table = false,
+            (Some(f), _) => alias = Some(f),
         }
     }
-    Some(out)
+    Some(if one_table { alias } else { None })
+}
+
+/// Adds `p`, a conjunct over `alias` alone, to its expression quals in
+/// `out` where it does not lower to the scan's filter: its [`ExprQual`]s,
+/// or `None` for the alias where it is no comparison they model.
+fn add_join_expr_qual(
+    out: &mut Vec<(String, Option<Vec<ExprQual>>)>,
+    defs: &[(String, TableDef)],
+    alias: &str,
+    p: &pg_query::protobuf::Node,
+) -> Option<()> {
+    let def = &defs.iter().find(|(a, _)| a == alias)?.1;
+    let qual = match lower_where_nonvolatile(p, def, &[]) {
+        Ok(_) => return Some(()),
+        Err(Error::Unsupported(_)) => expr_quals(p, def),
+        Err(_) => None,
+    };
+    match out.iter_mut().find(|(a, _)| a == alias) {
+        Some((_, quals)) => match (quals.as_mut(), qual) {
+            (Some(q), Some(x)) => q.extend(x),
+            _ => *quals = None,
+        },
+        None => out.push((alias.to_string(), qual)),
+    }
+    Some(())
 }
 
 /// An expression side of an [`ExprQual`]: its text, its operators, its
