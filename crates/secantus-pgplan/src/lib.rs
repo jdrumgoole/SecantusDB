@@ -1598,6 +1598,39 @@ pub enum Nulls {
     Last,
 }
 
+/// Drop each ORDER BY key an earlier key already sorts by, as
+/// `make_pathkeys_for_sortclauses` does: its equivalence class is in the
+/// list already (`pathkey_is_redundant`), whatever its direction or NULLS
+/// placement, so `order by b desc, b` sorts by `b DESC` alone and EXPLAIN
+/// prints that one key (RP-1163). The rows come back in the same order: a
+/// later key over the same value never decides between two rows. A key
+/// over the same stored field (or output column) is the same class, and so
+/// is a computed key equal to an earlier one: the parser matches it to the
+/// target entry the first one added (`findTargetlistEntrySQL99`, by
+/// `equal()`, a volatile call too) and `addTargetToSortList` adds no second
+/// entry, so `order by random(), random()` sorts by one value.
+fn drop_redundant_order_keys(order: &mut Vec<OrderKey>) {
+    let mut kept: Vec<OrderKey> = Vec::with_capacity(order.len());
+    for k in order.drain(..) {
+        let repeated = kept.iter().any(|e| match (&e.expr, &k.expr) {
+            (None, None) => e.field == k.field,
+            // Equal but for where each was written (`location`).
+            (Some(a), Some(b)) => {
+                static LOCATION: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+                let re = LOCATION.get_or_init(|| {
+                    regex::Regex::new(r"location: -?\d+").expect("a fixed pattern")
+                });
+                re.replace_all(&format!("{a:?}"), "") == re.replace_all(&format!("{b:?}"), "")
+            }
+            _ => false,
+        });
+        if !repeated {
+            kept.push(k);
+        }
+    }
+    *order = kept;
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct OrderKey {
     pub field: String,
@@ -20798,6 +20831,7 @@ fn plan_series_select(
             expr: None,
         });
     }
+    drop_redundant_order_keys(&mut order);
     let (limit, offset) = limit_offset(s, params)?;
     let distinct = plan_distinct(s, &|name| {
         columns
@@ -32941,6 +32975,7 @@ fn plan_select_rest(
     }
 
     order.extend(distinct_sort_tail(s, &columns, &casts, &def, &order));
+    drop_redundant_order_keys(&mut order);
 
     let (limit, offset) = limit_offset(s, params)?;
 
@@ -34956,11 +34991,16 @@ fn finish_aggregate(
             _ if ascending => Nulls::Last,
             _ => Nulls::First,
         };
-        order.push(AggOrderKey {
-            group_index,
-            ascending,
-            nulls,
-        });
+        // A group key an earlier ORDER BY key already sorts by is a
+        // redundant pathkey (`pathkey_is_redundant`), whatever its
+        // direction: the Sort leaves it out (RP-1163).
+        if order.iter().all(|o| o.group_index != group_index) {
+            order.push(AggOrderKey {
+                group_index,
+                ascending,
+                nulls,
+            });
+        }
     }
 
     // HAVING may name an aggregate the SELECT list does not, so it is planned
@@ -37198,6 +37238,7 @@ fn plan_select_srf(
             expr: None,
         });
     }
+    drop_redundant_order_keys(&mut order);
     let (limit, offset) = limit_offset(s, params)?;
     // A `generate_series(...)::type` cast rides as an ordinary per-row cast
     // over the one generated column, exactly as a cast over a stored column

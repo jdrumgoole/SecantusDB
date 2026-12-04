@@ -6411,18 +6411,6 @@ a bare expression. The gap tests are in
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a group by of a column and a computed key ordered by both]
       Backlog-ID: RP-1162
 
-- [ ] **A Sort prints a key the ORDER BY repeats.** `explain (costs off)
-      select a, b from e order by b desc, b` prints `Sort Key: b DESC, b`
-      here; a private PostgreSQL 15.20 cluster prints `Sort Key: b DESC`,
-      the second key a redundant pathkey (`pathkey_is_redundant`: its
-      equivalence class is already in the list). The same over a join
-      (`order by e.b, k.b, e.b desc` is `Sort Key: e.b, k.b` there), over
-      an ordinal (`order by b desc, 2, b` with `b` the second target), and
-      above a HashAggregate (`group by e.b order by e.b desc, e.b`). The
-      rows come back in the same order.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a sort key repeated prints once], tests/backlog/test_rp_explain_costs.py::test_plan[a sort key repeated over a join prints once], tests/backlog/test_rp_explain_costs.py::test_plan[a sort key repeated above a hash aggregate prints once]
-      Backlog-ID: RP-1163
-
 - [ ] **EXPLAIN (FORMAT JSON) of an aggregate prints no Strategy.** `explain
       (costs off, format json) select e.b, count(*) from e group by e.b`
       prints `"Node Type": "HashAggregate"` here; a private PostgreSQL
@@ -7903,3 +7891,31 @@ Measured on PostgreSQL 15.20 (port 5415) with the objects of
       take (`check_stack_depth`), which no fixed count models.
       Verify: tests/backlog/test_rp_nonnullable.py::test_a_sql_function_recursing_two_thousand_deep
       Backlog-ID: RP-1975
+
+## Found while working RP-1163 (2026-12-04)
+
+- [ ] **A Sort prints a key an inner join's ON equates with an earlier
+      one.** `explain (costs off) select e.b, k.b from e join k on e.a =
+      k.a order by e.a, k.a` (both analysed, 1000 rows) prints `Sort Key:
+      e.a, k.a` here; a private PostgreSQL 15.20 cluster prints `Sort
+      Key: e.a`: the ON equality merges `e.a` and `k.a` into one
+      equivalence class, so `k.a` is a redundant pathkey
+      (`pathkey_is_redundant`). A repeated column or an equal expression
+      prints once since RP-1163 (`drop_redundant_order_keys`, the two
+      `explain_*sort_keys`), which compare keys alone and know no join
+      clause. The rows come back in the same order.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a sort key the on equates with an earlier one prints once]
+      Backlog-ID: RP-1985
+
+- [ ] **A Sort Key under an explicit COLLATE prints its synthetic
+      field.** `explain (costs off) select a, b from e order by b collate
+      "C", b` prints `Sort Key: __order0, b` here; a private PostgreSQL
+      15.20 cluster prints `Sort Key: b COLLATE "C", b`
+      (`show_sortorder_options` names a collation that is not the key's
+      type default). `explain_sort_keys` gives up on the `CollateClause`
+      and the plan's own text, the computed key's `__order0`, prints.
+      The second `b` is no redundant pathkey there: its collation makes
+      it another equivalence class. RP-1820 is a column's declared
+      collation.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a sort key under an explicit collate prints the collation]
+      Backlog-ID: RP-1986

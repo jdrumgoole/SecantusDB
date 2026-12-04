@@ -7982,6 +7982,18 @@ pub fn explain_sort_keys(
             }
             _ => {}
         }
+        // A key an earlier one already sorts by -- the same column, the
+        // same target, or an equal expression (`findTargetlistEntrySQL99`)
+        // -- is a redundant pathkey (`pathkey_is_redundant`): the Sort
+        // leaves it out (RP-1163).
+        if used.iter().any(|u| {
+            std::ptr::eq(*u, key)
+                || same_column(u, key)
+                || (!matches!(key.node.as_ref(), Some(N::ColumnRef(_)))
+                    && crate::same_expression(u, key))
+        }) {
+            continue;
+        }
         used.push(key);
         let text = key_text(key, &mut computed)?;
         out.push(format!("{text}{}", sort_key_suffix(sb)));
@@ -8053,6 +8065,7 @@ pub fn explain_join_sort_keys(
         })
         .collect();
     let mut out = Vec::new();
+    let mut seen: Vec<(&Node, String)> = Vec::new();
     for item in &s.sort_clause {
         let Some(N::SortBy(sb)) = item.node.as_ref() else {
             return None;
@@ -8081,9 +8094,33 @@ pub fn explain_join_sort_keys(
             Some(N::ColumnRef(_)) => p.buf.clone(),
             _ => format!("({})", p.buf),
         };
+        // A key an earlier one already sorts by -- the same qualified
+        // column, the same target, or an equal expression -- is a redundant pathkey
+        // (`pathkey_is_redundant`): the Sort leaves it out (RP-1163).
+        let column = matches!(key.node.as_ref(), Some(N::ColumnRef(_)));
+        if seen.iter().any(|(k, t): &(&Node, String)| {
+            std::ptr::eq(*k, key)
+                || (column && *t == text)
+                || (!column && crate::same_expression(k, key))
+        }) {
+            continue;
+        }
+        seen.push((key, text.clone()));
         out.push(format!("{text}{}", sort_key_suffix(sb)));
     }
     Some(out)
+}
+
+/// Whether two ORDER BY keys are bare references to the same column of a
+/// single relation, by its name.
+fn same_column(a: &Node, b: &Node) -> bool {
+    match (a.node.as_ref(), b.node.as_ref()) {
+        (Some(N::ColumnRef(x)), Some(N::ColumnRef(y))) => {
+            x.fields.last().and_then(sval).is_some()
+                && x.fields.last().and_then(sval) == y.fields.last().and_then(sval)
+        }
+        _ => false,
+    }
 }
 
 /// A FROM-less statement's unfolded WHERE as EXPLAIN prints it as the
