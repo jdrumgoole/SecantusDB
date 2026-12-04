@@ -22746,6 +22746,16 @@ impl PgHandler {
         for (t, columns) in &relations {
             if vacuum {
                 next_xact();
+                // `vacuum_rel`'s lock, in the relation's own transaction:
+                // SHARE UPDATE EXCLUSIVE (self-conflicting, so a DROP or
+                // ALTER waits for it), ACCESS EXCLUSIVE for VACUUM FULL
+                // (RP-1991). It took none, and a DROP ran beside it.
+                let mode = if full {
+                    table_locks::ACCESS_EXCLUSIVE
+                } else {
+                    table_locks::SHARE_UPDATE_EXCLUSIVE
+                };
+                self.lock_reached_relation(t, mode)?;
                 self.vacuum_rel(t, full)?;
                 // `vacuum_rel` goes on to the relation's toast table, in a
                 // transaction of its own; VACUUM FULL rebuilt it with the
@@ -22760,6 +22770,8 @@ impl PgHandler {
             }
             if analyze {
                 next_xact();
+                // `analyze_rel`'s SHARE UPDATE EXCLUSIVE (RP-1991).
+                self.lock_reached_relation(t, table_locks::SHARE_UPDATE_EXCLUSIVE)?;
                 self.analyze_rel(t, columns, vacuum)?;
             }
         }

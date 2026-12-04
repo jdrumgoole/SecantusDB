@@ -561,40 +561,6 @@ fn ddl_locks_uncached(sql: &str) -> Vec<(String, i32)> {
                     out.push((raw_key(r), 5));
                 }
             }
-            // `vacuum_rel` / `analyze_rel`: SHARE UPDATE EXCLUSIVE on each
-            // table named (self-conflicting, so two never run on one table,
-            // and a DROP or ALTER waits for one), ACCESS EXCLUSIVE for
-            // VACUUM FULL (RP-1991). An unnamed VACUUM locks each table as
-            // it reaches it, which no statement-level hold here models.
-            N::VacuumStmt(v) => {
-                let on = |name: &str| {
-                    v.options.iter().any(|o| match o.node.as_ref() {
-                        Some(N::DefElem(d)) if d.defname == name => {
-                            match d.arg.as_ref().and_then(|a| a.node.as_ref()) {
-                                None => true,
-                                Some(N::Integer(i)) => i.ival != 0,
-                                Some(N::Boolean(b)) => b.boolval,
-                                Some(N::String(s)) => {
-                                    matches!(
-                                        s.sval.to_ascii_lowercase().as_str(),
-                                        "true" | "on" | "1"
-                                    )
-                                }
-                                Some(_) => false,
-                            }
-                        }
-                        _ => false,
-                    })
-                };
-                let mode = if v.is_vacuumcmd && on("full") { 8 } else { 4 };
-                for r in &v.rels {
-                    if let Some(N::VacuumRelation(vr)) = r.node.as_ref() {
-                        if let Some(rel) = &vr.relation {
-                            out.push((raw_key(rel), mode));
-                        }
-                    }
-                }
-            }
             N::DropStmt(d) if d.remove_type == ObjectType::ObjectTable as i32 => {
                 for o in &d.objects {
                     if let Some(N::List(l)) = o.node.as_ref() {
