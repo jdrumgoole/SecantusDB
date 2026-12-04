@@ -37,4 +37,3 @@ def test_a_clean_restart_skips_no_oid(tmp_path: Path) -> None:
     with _Server(tmp_path) as server, server.connect() as c:
         c.execute("create table rp1876_d (x int)")
         assert _oid(c, "rp1876_d") - _oid(c, "rp1876_c") == step
-
