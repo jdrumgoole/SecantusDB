@@ -54602,6 +54602,34 @@ impl PgHandler {
                     (_, Some(sel)) => Some(sel),
                     _ => None,
                 };
+                if let (Some(sel), [on]) = (class_sel, join_conds.as_slice()) {
+                    // A class a WHERE constant fixes leaves no join clause,
+                    // and restricts each side by its expression members'
+                    // equalities to the constant (RP-1347).
+                    // The join itself, below a Sort or a Limit.
+                    let fixed = scan_estimate::class_constant_members(sel).and_then(|members| {
+                        let mut join = sel.clone();
+                        join.order.clear();
+                        join.limit = None;
+                        join.offset = 0;
+                        let class = self.class_join(&join, false)?;
+                        let [fixed] = class.fixed.as_slice() else {
+                            return None;
+                        };
+                        Some((members, fixed.from.clone()))
+                    });
+                    if let Some(((classes, aliases, exprs), from)) = fixed {
+                        class_filters = explain::class_constant_filters(
+                            on,
+                            &classes,
+                            aliases,
+                            &exprs,
+                            &from,
+                            &options.join_where,
+                        )
+                        .unwrap_or_default();
+                    }
+                }
                 if let (Some(sel), [on]) = (class_sel, join_conds.as_mut_slice()) {
                     if let Some((classes, l, r)) = scan_estimate::shared_join_classes(sel) {
                         let on = match join_cond_splits.first_mut() {
@@ -54701,7 +54729,7 @@ impl PgHandler {
                 explain::attach_verbose_join(&mut tree, &verbose_join);
                 explain::attach_verbose_chain(&mut tree, &options.verbose_chain);
                 explain::attach_verbose_nested_join(&mut tree, &options.verbose_nested);
-                explain::attach_scan_filters(&mut tree, &class_filters, options.verbose);
+                explain::attach_scan_filters(&mut tree, &class_filters, options.verbose, &cost);
                 // The index tuples ANALYZE's scans read, counted before the
                 // statement runs: a scan marks the entries it finds dead to
                 // all as it goes (`_bt_killitems`), and a count taken after it
