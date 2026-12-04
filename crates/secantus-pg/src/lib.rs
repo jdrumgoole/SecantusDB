@@ -42148,7 +42148,26 @@ impl PgHandler {
             .storage
             .rebase_user_transaction_keeping(handle, &|i, _| i < keep)
         {
-            Ok(true) => Ok(secantus_storage::Storage::no_commit_since(epoch)),
+            Ok(true) => {
+                let ok = secantus_storage::Storage::no_commit_since(epoch);
+                if !ok {
+                    if let Ok(path) = std::env::var("SECANTUS_RR_DIAG") {
+                        use std::io::Write as _;
+                        let line = format!(
+                            "RRDIAG epoch={epoch:?} commits={:?}\n",
+                            secantus_storage::Storage::commits_since_diag(epoch)
+                        );
+                        if let Ok(mut f) = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(path)
+                        {
+                            let _ = f.write_all(line.as_bytes());
+                        }
+                    }
+                }
+                Ok(ok)
+            }
             Ok(false) => Err(Self::serialization_failure()),
             Err(e) => {
                 eprintln!("secantusd-pg: could not move a transaction to a new snapshot: {e}");

@@ -14358,6 +14358,17 @@ impl Storage {
     /// known, may have become visible since `epoch`; a commit still in
     /// flight counts as visible. So a snapshot taken at `epoch` still gives
     /// the statement the answer a new one would.
+    /// DIAGNOSTIC ONLY (never merged): the collections with a commit since
+    /// `epoch`, or one in flight.
+    pub fn commits_since_diag(epoch: Option<u64>) -> Vec<String> {
+        let Some(e) = epoch else { return Vec::new() };
+        let map = NS_COMMITS.lock().unwrap_or_else(|e| e.into_inner());
+        map.iter()
+            .filter(|(_, c)| c.inflight > 0 || c.done > e)
+            .map(|((db, coll), c)| format!("{db}.{coll}(done={},inflight={})", c.done, c.inflight))
+            .collect()
+    }
+
     pub fn no_commit_touching_since(
         epoch: Option<u64>,
         reads: &dyn Fn(&str, &str) -> NsRead,
