@@ -9476,7 +9476,9 @@ impl PgHandler {
     /// column, so is only a filter of each row a scan fetches
     /// (`match_clause_to_index`, RP-1038). An index over an expression
     /// could match any qual, and beside a qual on an indexed column an
-    /// `OR` of `filter` reading one could be a BitmapOr ANDed with it.
+    /// `OR` of `filter` each of whose arms reads one could be a BitmapOr
+    /// ANDed with it; an `OR` with an arm reading none is a filter
+    /// (RP-1445).
     fn quals_index_one_column(
         &self,
         table: &str,
@@ -9513,10 +9515,8 @@ impl PgHandler {
             .filter(|(f, q)| indexed.contains(f) && !matches!(q, costsize::Qual::Ne))
             .cloned()
             .collect();
-        let mut or_reads = Vec::new();
         (on_index.is_empty() || own_bounds_only(&on_index))
-            && or_fields(filter, &mut or_reads).is_some()
-            && !or_reads.iter().any(|f| indexed.contains(f))
+            && may_be_bitmap_or(filter, &indexed) == Some(false)
     }
 
     /// [`MeasuredWhere::index_selectivity`](crate::MeasuredWhere) of
@@ -10804,24 +10804,40 @@ mod key_order_tests {
 }
 
 #[cfg(test)]
-mod or_fields_tests {
-    use super::or_fields;
+mod may_be_bitmap_or_tests {
+    use super::may_be_bitmap_or;
     use bson::doc;
 
-    /// Only the columns an `OR` reads, however deep its conjunction (RP-1244).
+    /// An `OR` could be a BitmapOr only where every arm reads an indexed
+    /// column, however deep its conjunction (RP-1244, RP-1445).
     #[test]
-    fn an_or_is_found_through_nested_ands() {
-        let read = |filter| {
-            let mut out = Vec::new();
-            or_fields(&filter, &mut out).map(|()| out)
+    fn an_or_is_a_bitmap_or_only_where_every_arm_reads_an_index() {
+        let indexed = ["_id".to_string()];
+        let may = |filter| may_be_bitmap_or(&filter, &indexed);
+        assert_eq!(may(doc! { "_id": 5, "b": { "$ne": "x" } }), Some(false));
+        let nested = |or| {
+            doc! { "$and": [
+                { "$and": [{ "_id": 5 }, { "b": { "$ne": "x" } }] },
+                { "$and": [{ "$or": or }] },
+            ] }
         };
-        assert_eq!(read(doc! { "a": 5, "b": { "$ne": "x" } }), Some(vec![]));
-        let nested = doc! { "$and": [
-            { "$and": [{ "a": 5 }, { "b": { "$ne": "x" } }] },
-            { "$and": [{ "$or": [{ "b": "y" }, { "c": 1 }] }] },
-        ] };
-        assert_eq!(read(nested), Some(vec!["b".to_string(), "c".to_string()]));
-        assert_eq!(read(doc! { "a": 5, "$expr": { "$gt": ["$b", 1] } }), None);
+        assert_eq!(
+            may(nested(vec![doc! { "b": "y" }, doc! { "c": 1 }])),
+            Some(false)
+        );
+        assert_eq!(
+            may(nested(vec![doc! { "_id": 7 }, doc! { "b": "v5" }])),
+            Some(false)
+        );
+        assert_eq!(
+            may(nested(vec![
+                doc! { "_id": 7 },
+                doc! { "$and": [{ "b": "v5" }, { "_id": 9 }] }
+            ])),
+            Some(true)
+        );
+        assert_eq!(may(doc! { "$nor": [{ "_id": 7 }] }), Some(true));
+        assert_eq!(may(doc! { "_id": 5, "$expr": { "$gt": ["$b", 1] } }), None);
     }
 }
 
@@ -16530,25 +16546,43 @@ fn top_conjuncts(filter: &Document) -> Option<Vec<Document>> {
     Some(out)
 }
 
-/// The stored fields the `OR`s of a filter's conjunction read, added to
-/// `out`; `None` where one is not of plain comparisons.
-fn or_fields(filter: &Document, out: &mut Vec<String>) -> Option<()> {
+/// Whether an `OR` of a filter's conjunction could be a BitmapOr over the
+/// `indexed` stored fields: every arm reads one of them
+/// (`generate_bitmap_or_paths` gives up on the whole `OR` when an arm has
+/// no index path, RP-1445), so an `OR` with an arm reading none is only a
+/// filter of each row a scan fetches. Any other operator reading an
+/// indexed field counts as one that could. `None` where one is not of
+/// plain comparisons.
+fn may_be_bitmap_or(filter: &Document, indexed: &[String]) -> Option<bool> {
+    let reads_index = |d: &Document| -> Option<bool> {
+        let mut reads = Vec::new();
+        crate::filter_fields(d, &mut reads)?;
+        Some(reads.iter().any(|f| indexed.contains(f)))
+    };
+    let mut may = false;
     for (k, v) in filter {
         match (k.as_str(), v) {
             ("$and", bson::Bson::Array(items)) => {
                 for item in items {
-                    or_fields(item.as_document()?, out)?;
+                    may |= may_be_bitmap_or(item.as_document()?, indexed)?;
                 }
             }
+            ("$or", bson::Bson::Array(arms)) => {
+                let mut every = true;
+                for arm in arms {
+                    every &= reads_index(arm.as_document()?)?;
+                }
+                may |= every;
+            }
             (op, _) if op.starts_with('$') => {
-                let mut or = Document::new();
-                or.insert(op, v.clone());
-                crate::filter_fields(&or, out)?;
+                let mut d = Document::new();
+                d.insert(op, v.clone());
+                may |= reads_index(&d)?;
             }
             _ => {}
         }
     }
-    Some(())
+    Some(may)
 }
 
 /// A filter over joined keys as its scan's filter reads it, each key the

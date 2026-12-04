@@ -6720,21 +6720,6 @@ Measured on PostgreSQL 15.20. The gap tests are in
       Verify: tests/backlog/test_rp_found_rp1394.py::test_information_schema_view_by_bare_name
       Backlog-ID: RP-1875
 
-## Found while working RP-1244 (2026-11-30)
-
-- [ ] **A nested loop over an index equality beside an `OR` that reads the
-      index's column is unpriced.** `explain select e.b from e join k on
-      e.a < k.a where k.a = 5 and (k.a = 7 or k.b = 'v5')` prints zero
-      costs; PostgreSQL 15.20 (a private cluster) prints `Nested Loop
-      (cost=0.28..35.80 rows=333 width=3)` over an Index Scan, `Filter:
-      ((a = 7) OR (b = 'v5'::text))`. `quals_index_one_column` refuses an
-      `OR` reading any indexed column: where every arm has an index qual
-      it is a BitmapOr, which `choose_bitmap_and` may AND with the
-      parameterized scan's bitmap, and is not priced there. This one is no
-      BitmapOr, as its second arm has no index qual.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a nested loop over an index equality beside an or of its column is priced]
-      Backlog-ID: RP-1445
-
 ## Found while working RP-1444 (2026-12-04)
 
 - [ ] **The join planner ignores `enable_hashjoin`, `enable_mergejoin`,
