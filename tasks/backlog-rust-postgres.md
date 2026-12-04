@@ -6722,20 +6722,6 @@ Measured on PostgreSQL 15.20. The gap tests are in
 
 ## Found while working RP-1244 (2026-11-30)
 
-- [ ] **A filter the scan's Index Cond implies is still printed.**
-      `explain select a from k where a = 5 and a <> 7` (`k` 1,000 analysed
-      rows, `a` the primary key) prints `Filter: (a <> 7)` under `Index
-      Cond: (a = 5)`; PostgreSQL 15.20 (a private cluster) prints the Index
-      Cond alone. `create_indexscan_plan` and `create_bitmap_scan_plan`
-      drop a clause the index quals imply (`predicate_implied_by`), though
-      it was costed, so the costs agree. It is the same in a nested loop's
-      side, parameterized or not. `move_param_conds` drops only a `<>` of
-      the same two operands as a join's `<` or `>`, by its text; constants
-      need `operator_predicate_proof` over typed values (`5 <> 7`), not
-      their text.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a filter the index condition implies is not printed], tests/backlog/test_rp_explain_costs.py::test_plan[a nested loop side's filter its index condition implies is not printed]
-      Backlog-ID: RP-1443
-
 - [ ] **A nested loop whose join bound reads a later index column, the
       leading one held by a constant, is unpriced.** With an index on `c2
       (x, y)`, `explain select e.b from e join c2 on e.a < c2.y where c2.x

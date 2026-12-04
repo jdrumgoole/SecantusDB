@@ -118,6 +118,7 @@ mod plpgsql_do;
 mod plpgsql_fn;
 mod plpgsql_portals;
 mod portal_stream;
+mod predtest;
 mod procedures;
 mod progress;
 mod renames;
