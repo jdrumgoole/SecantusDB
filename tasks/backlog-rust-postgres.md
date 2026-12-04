@@ -6328,15 +6328,19 @@ a bare expression. The gap tests are in
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a group by over a join a constant fixes is a sorted group aggregate]
       Backlog-ID: RP-1151
 
-- [ ] **EXPLAIN VERBOSE of an Aggregate prints no `Output` lists.**
-      `explain (verbose, costs off) select count(*) from e` prints
-      `Aggregate` over `Seq Scan on e` with no other line; a private
-      PostgreSQL 15.20 cluster prints `Output: count(*)` on the Aggregate
-      and `Seq Scan on public.e` with `Output: a, b`. Over a join (`select
-      count(*) from e join k on e.a = k.a where e.a = 3`) no node prints
-      its `Output` or its quals prefixed either. RP-966 is the joins'
-      lists without an aggregate.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of an aggregate prints its output]
+- [ ] **EXPLAIN VERBOSE of an Aggregate over a join prints no `Output`
+      lists.** `explain (verbose, costs off) select count(*) from e join k
+      on e.a = k.a where e.a = 3` (`e`, `k` analysed, 1000 rows) prints the
+      plain plan; a private PostgreSQL 15.20 cluster prints `Output:
+      count(*)` on the Aggregate, `Seq Scan on public.e` with `Output: e.a,
+      e.b` and `Filter: (e.a = 3)`, and `Index Only Scan using k_pkey on
+      public.k` with `Output: k.a` and `Index Cond: (k.a = 3)`. Grouped
+      over a Hash Join, the Join prints `Output: e.b` (the Agg's input
+      target), the Hash and its scan `Output: k.a`. An aggregate over ONE
+      relation prints its lists since 2026-12-04
+      (`ruleutils::explain_verbose_agg`, `explain::attach_verbose_agg`);
+      RP-966 is the joins' lists without an aggregate.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[explain verbose of an aggregate over a join prints its output]
       Backlog-ID: RP-1152
 
 ## Found while working RP-1107 (2026-11-27)

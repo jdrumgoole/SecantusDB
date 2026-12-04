@@ -54372,6 +54372,7 @@ impl PgHandler {
                     _ => None,
                 };
                 explain::attach_verbose(&mut tree, &options.verbose_scan, verbose_keys.as_deref());
+                explain::attach_verbose_agg(&mut tree, &options.verbose_agg, &index_columns);
                 explain::attach_verbose_join(&mut tree, &verbose_join);
                 explain::attach_verbose_chain(&mut tree, &options.verbose_chain);
                 explain::attach_verbose_nested_join(&mut tree, &options.verbose_nested);
