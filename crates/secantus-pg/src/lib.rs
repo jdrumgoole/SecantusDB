@@ -48723,7 +48723,7 @@ impl PgHandler {
             .functions()
             .unwrap_or_default()
             .into_iter()
-            .find(|f| f.name == name)
+            .find(|f| f.name == name || format!("{}.{}", f.schema, f.name) == name)
         {
             return secantus_pgplan::regobj::value("regproc", self.function_oid(&f.key));
         }
@@ -50937,14 +50937,17 @@ impl PgHandler {
                         self.drop_object_acl("function", id)?;
                     }
                 }
-                // An aggregate depends on its state and final functions.
+                // An aggregate depends on its state and final functions,
+                // named bare or with their schema (`sfunc = s.f`, RP-1513).
+                let qualified = format!("{}.{}", target.schema, target.name);
+                let names_target = |f: &str| f == target.name || f == qualified;
                 let aggs: Vec<secantus_pgplan::user_agg::UserAggregate> = self
                     .user_aggregates()?
                     .into_iter()
                     .filter(|a| {
-                        (a.sfunc == target.name
+                        (names_target(&a.sfunc)
                             && target.param_types.len() == a.arg_types.len() + 1)
-                            || (a.finalfunc.as_deref() == Some(target.name.as_str())
+                            || (a.finalfunc.as_deref().is_some_and(names_target)
                                 && target.param_types.len() == 1)
                     })
                     .collect();
