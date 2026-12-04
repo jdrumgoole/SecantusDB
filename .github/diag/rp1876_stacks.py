@@ -19,11 +19,28 @@ OUT.mkdir(parents=True, exist_ok=True)
 BIN = Path("crates/secantus-pg/target/debug/secantusd-pg").resolve()
 
 
+def _loads() -> list[tuple[int, int, int]]:
+    segs = []
+    for line in subprocess.run(["readelf", "-lW", str(BIN)], capture_output=True, text=True).stdout.splitlines():
+        f = line.split()
+        if f and f[0] == "LOAD":
+            segs.append((int(f[1], 16), int(f[2], 16), int(f[4], 16)))
+    return segs
+
+
 def resolve(addrs: set[str]) -> dict[str, str]:
     if not addrs:
         return {}
+    segs = _loads()
+
+    def vaddr(off: int) -> int:
+        for o, v, size in segs:
+            if o <= off < o + size:
+                return off - o + v - 1
+        return off - 1
+
     order = sorted(addrs)
-    out = subprocess.run(["addr2line", "-f", "-C", "-e", str(BIN), *order], capture_output=True, text=True).stdout.splitlines()
+    out = subprocess.run(["addr2line", "-f", "-C", "-e", str(BIN), *[hex(vaddr(int(a, 16))) for a in order]], capture_output=True, text=True).stdout.splitlines()
     names = out[0::2]
     return {a: re.sub(r"::h[0-9a-f]{16}$", "", n)[:140] for a, n in zip(order, names)}
 
@@ -71,7 +88,7 @@ def run(name: str, body, n_label: str) -> None:
                 if any(k in n for k in ("tokio", "core::ops", "std::", "alloc::", "futures", "pgwire::")):
                     continue
                 parts.append(n)
-            if len(parts) >= 16:
+            if len(parts) >= 22:
                 break
         return "\n        ".join(p for p in parts if p not in ("__posix_file_sync",))
 

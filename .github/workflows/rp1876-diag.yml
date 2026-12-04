@@ -83,4 +83,4 @@ jobs:
         shell: bash
         run: |
           strace -V | head -1
-          uv run python .github/diag/rp1876_stacks.py "$RUNNER_TEMP/rp1876" 2>&1 | tail -600
+          uv run python .github/diag/rp1876_stacks.py "$RUNNER_TEMP/rp1876" 2>&1 | tail -3000
