@@ -3429,7 +3429,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured there too: a FULL join's merged column, and a COALESCE of
-    # its two sides' columns, group as `COALESCE(e.a, k.a)`.
+    # its two sides' columns, group as `COALESCE(e.a, k.a)` (fixed).
     "a full using join's merged group key prints its coalesce": (
         "RP-1338",
         _ANALYSED,
@@ -3457,6 +3457,77 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        ->  Seq Scan on e",
             "        ->  Hash",
             "              ->  Seq Scan on k",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20: an expression key over a
+    # join prints its columns qualified, a merged column inside one as its
+    # COALESCE, and a merged column of a FULL join over another FULL USING
+    # join as the COALESCE of the inner one's (RP-1338, fixed).
+    "an expression group key over a join prints its columns qualified": (
+        "RP-1338",
+        _ANALYSED,
+        "explain (costs off) select e.a + k.a, count(*) from e join k on e.a = k.a group by 1",
+        [
+            "HashAggregate",
+            "  Group Key: (e.a + k.a)",
+            "  ->  Hash Join",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on k",
+        ],
+    ),
+    "an expression group key over a full using join's merged column": (
+        "RP-1338",
+        _ANALYSED,
+        "explain (costs off) select a + 1, count(*) from e full join k using (a) group by 1",
+        [
+            "HashAggregate",
+            "  Group Key: (COALESCE(e.a, k.a) + 1)",
+            "  ->  Hash Full Join",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on k",
+        ],
+    ),
+    "a merged group key over two full using joins nests its coalesce": (
+        "RP-1338",
+        _ANALYSED,
+        "explain (costs off) select a, count(*) from e full join k using (a) "
+        "full join e e2 using (a) group by a",
+        [
+            "HashAggregate",
+            "  Group Key: COALESCE(COALESCE(e.a, k.a), e2.a)",
+            "  ->  Hash Full Join",
+            "        Hash Cond: (COALESCE(e.a, k.a) = e2.a)",
+            "        ->  Hash Full Join",
+            "              Hash Cond: (e.a = k.a)",
+            "              ->  Seq Scan on e",
+            "              ->  Hash",
+            "                    ->  Seq Scan on k",
+            "        ->  Hash",
+            "              ->  Seq Scan on e e2",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20: a grouping over a join
+    # ordered by its key is a GroupAggregate over a Sort of the join; here
+    # a Sort over the HashAggregate.
+    "a grouping over a join ordered by its key is sorted below the aggregate": (
+        "RP-1996",
+        _ANALYSED,
+        "explain (costs off) select e.a, count(*) from e join k on e.a = k.a "
+        "group by e.a order by e.a",
+        [
+            "GroupAggregate",
+            "  Group Key: e.a",
+            "  ->  Sort",
+            "        Sort Key: e.a",
+            "        ->  Hash Join",
+            "              Hash Cond: (e.a = k.a)",
+            "              ->  Seq Scan on e",
+            "              ->  Hash",
+            "                    ->  Seq Scan on k",
         ],
     ),
     # Measured there too: the LEFT JOIN nothing reads is removed and the IN
@@ -26585,6 +26656,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1338",
         "RP-1165",
         "RP-1162",
         "RP-1163",

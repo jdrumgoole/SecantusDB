@@ -6468,17 +6468,6 @@ a bare expression. The gap tests are in
       Verify: none -- intermittent, not reproduced on demand; the crash reports' `parentProc` and the store's `secantus-panic.log` are the check
       Backlog-ID: RP-1344
 
-- [ ] **A FULL join's merged column as a Group Key prints a joined-row
-      key.** `explain (costs off) select a, count(*) from e full join k
-      using (a) group by a` (`e`, `k` analysed) prints `Group Key:
-      ""."0".a`, and its ON form `select coalesce(e.a, k.a), count(*)
-      from e full join k on e.a = k.a group by 1` prints `Group Key:
-      COALESCE("ea", "ka")`; a private PostgreSQL 15.20 cluster prints
-      `Group Key: COALESCE(e.a, k.a)` for both. The Hash Full Join under
-      it prints as PostgreSQL's.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a full using join's merged group key prints its coalesce], tests/backlog/test_rp_explain_costs.py::test_plan[a coalesce group key over a full join prints its columns]
-      Backlog-ID: RP-1338
-
 - [ ] **An IN sublink over a removable LEFT JOIN is not a semi join.**
       `explain (costs off) select e.b from e left join k on e.a = k.a
       where e.a in (select a from s)` (`e`, `k` 1000 rows, `s` 30, all
@@ -7949,3 +7938,21 @@ Measured on PostgreSQL 15.20 (port 5415), with the objects of
       RP-1675.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a group by counts the rows below the aggregate]
       Backlog-ID: RP-1994
+
+## Found while working RP-1338 (2026-12-04)
+
+Measured on PostgreSQL 15.20.
+
+- [ ] **A GROUP BY over a join ordered by its keys is hashed then
+      sorted.** `explain (costs off) select e.a, count(*) from e join k
+      on e.a = k.a group by e.a order by e.a` (`e`, `k` analysed) prints a
+      `Sort` over a `HashAggregate` over the Hash Join; PostgreSQL 15.20
+      prints a `GroupAggregate` over a `Sort` (`Sort Key: e.a`) of the
+      join, and the same over a FULL join and for a FULL USING join's
+      merged key (`Group Key: (COALESCE(e.a, k.a))`, the Sort's output
+      parenthesised). The single-table case weighs the sorted path since
+      RP-1162 (`grouping_choice`); a joined source's grouping
+      (`explain::plan_tree`'s `Statement::Aggregate` over `JoinRows`) is
+      always hashed, unpriced.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a grouping over a join ordered by its key is sorted below the aggregate]
+      Backlog-ID: RP-1996
