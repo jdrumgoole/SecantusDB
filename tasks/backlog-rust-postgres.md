@@ -6428,16 +6428,21 @@ a bare expression. The gap tests are in
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a group by of a column and a computed key ordered by both]
       Backlog-ID: RP-1162
 
-- [ ] **EXPLAIN (FORMAT JSON) of an aggregate prints no Strategy.** `explain
-      (costs off, format json) select e.b, count(*) from e group by e.b`
-      prints `"Node Type": "HashAggregate"` here; a private PostgreSQL
-      15.20 cluster prints `"Node Type": "Aggregate"`, `"Strategy":
-      "Hashed"`, `"Partial Mode": "Simple"` (`ExplainNode` names every
-      `Agg` node `Aggregate` and adds its strategy outside the text
-      format). A plain `select count(*) from e` lacks `"Strategy":
-      "Plain"` and `"Partial Mode": "Simple"`.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a hash aggregate in json is an aggregate of the hashed strategy], tests/backlog/test_rp_explain_costs.py::test_plan[a plain aggregate in json carries its strategy]
-      Backlog-ID: RP-1164
+- [ ] **EXPLAIN of an UPDATE or DELETE drops its alias, and under VERBOSE
+      its Output, schema and Filter.** `explain (costs off) delete from e
+      as x where x.a = 3` prints `Delete on e` over `Seq Scan on e` here;
+      a private PostgreSQL 15.20 cluster prints `Delete on e x` over `Seq
+      Scan on e x` (`ExplainTargetRel` adds the alias that differs from
+      the name; the JSON `Alias` is `x` too). `explain (verbose, costs
+      off) update e set b = 'x' where a = 3` prints `Update on e` over a
+      bare `Seq Scan on e`, the Filter gone; PostgreSQL prints `Update on
+      public.e` over `Seq Scan on public.e` with `Output: 'x'::text,
+      ctid` and `Filter: (e.a = 3)` (the scan's target list is the new
+      values and the row's `ctid`). `plan_tree`'s `Statement::Update` /
+      `Delete` arms in `explain.rs` build both nodes from the table name
+      alone.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an aliased delete names its alias], tests/backlog/test_rp_explain_costs.py::test_plan[a verbose update prints its scan's output and filter]
+      Backlog-ID: RP-1990
 
 - [ ] **A GROUP BY under an ORDER BY of its keys keeps a Sort over a
       HashAggregate where the sorted path wins.** `explain (costs off)

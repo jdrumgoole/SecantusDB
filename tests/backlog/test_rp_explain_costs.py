@@ -5080,7 +5080,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # Measured on a private PostgreSQL 15.20 cluster (found while working
     # RP-1108): JSON names every aggregate `Aggregate`, with its strategy.
     "a hash aggregate in json is an aggregate of the hashed strategy": (
-        "RP-1164",
+        "RP-1164:fixed",
         _ANALYSED,
         "explain (costs off, format json) select e.b, count(*) from e group by e.b",
         [
@@ -5109,7 +5109,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a plain aggregate in json carries its strategy": (
-        "RP-1164",
+        "RP-1164:fixed",
         _ANALYSED,
         "explain (costs off, format json) select count(*) from e",
         [
@@ -5134,6 +5134,87 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "    }\n"
             "  }\n"
             "]"
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1164): a ModifyTable's structured type is `ModifyTable`, its
+    # operation a field of its own (`ExplainNode`).
+    "an insert in json is a modify table": (
+        "RP-1989:fixed",
+        _ANALYSED,
+        "explain (costs off, format json) insert into e values (1, 'x')",
+        [
+            "[\n"
+            "  {\n"
+            '    "Plan": {\n'
+            '      "Node Type": "ModifyTable",\n'
+            '      "Operation": "Insert",\n'
+            '      "Parallel Aware": false,\n'
+            '      "Async Capable": false,\n'
+            '      "Relation Name": "e",\n'
+            '      "Alias": "e",\n'
+            '      "Plans": [\n'
+            "        {\n"
+            '          "Node Type": "Result",\n'
+            '          "Parent Relationship": "Outer",\n'
+            '          "Parallel Aware": false,\n'
+            '          "Async Capable": false\n'
+            "        }\n"
+            "      ]\n"
+            "    }\n"
+            "  }\n"
+            "]"
+        ],
+    ),
+    "a delete in json is a modify table": (
+        "RP-1989:fixed",
+        _ANALYSED,
+        "explain (costs off, format json) delete from e where a = 3",
+        [
+            "[\n"
+            "  {\n"
+            '    "Plan": {\n'
+            '      "Node Type": "ModifyTable",\n'
+            '      "Operation": "Delete",\n'
+            '      "Parallel Aware": false,\n'
+            '      "Async Capable": false,\n'
+            '      "Relation Name": "e",\n'
+            '      "Alias": "e",\n'
+            '      "Plans": [\n'
+            "        {\n"
+            '          "Node Type": "Seq Scan",\n'
+            '          "Parent Relationship": "Outer",\n'
+            '          "Parallel Aware": false,\n'
+            '          "Async Capable": false,\n'
+            '          "Relation Name": "e",\n'
+            '          "Alias": "e",\n'
+            '          "Filter": "(a = 3)"\n'
+            "        }\n"
+            "      ]\n"
+            "    }\n"
+            "  }\n"
+            "]"
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1164): a DML target names its alias as a scan does
+    # (`ExplainTargetRel`), and under VERBOSE its scan prints the new
+    # values and the row's ctid as its output, its filter qualified.
+    "an aliased delete names its alias": (
+        "RP-1990",
+        _ANALYSED,
+        "explain (costs off) delete from e as x where x.a = 3",
+        ["Delete on e x", "  ->  Seq Scan on e x", "        Filter: (a = 3)"],
+    ),
+    "a verbose update prints its scan's output and filter": (
+        "RP-1990",
+        _ANALYSED,
+        "explain (verbose, costs off) update e set b = 'x' where a = 3",
+        [
+            "Update on public.e",
+            "  ->  Seq Scan on public.e",
+            "        Output: 'x'::text, ctid",
+            "        Filter: (e.a = 3)",
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
