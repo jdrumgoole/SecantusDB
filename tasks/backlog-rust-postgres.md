@@ -2577,13 +2577,32 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[verbose names a catalog's schema pg_catalog]
       Backlog-ID: RP-2007
 
-- [ ] **EXPLAIN draws a DISTINCT with no ORDER BY as a Unique.** `explain
-      select distinct b from s30` (analysed, 30 rows, no index) is an
-      unpriced `Unique` over the Seq Scan, which is not sorted; a private
-      PostgreSQL 15.20 cluster prints `HashAggregate (cost=1.38..1.48
-      rows=10 width=4)` with its Group Key. Found while working RP-1486.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a distinct of a bare column is a hashaggregate]
-      Backlog-ID: RP-1542
+- [ ] **EXPLAIN draws a DISTINCT over an expression WHERE as an
+      unpriced Unique.** `explain select distinct b from s30 where
+      length(c) > 1` (analysed, 30 rows, no index) is a `Unique
+      (cost=0.00..0.00 rows=0 width=0)` straight over the unsorted Seq
+      Scan; a private
+      PostgreSQL 15.20 cluster prints `HashAggregate (cost=1.47..1.54
+      rows=7 width=4)`, `Group Key: b`, over the Seq Scan with its Filter.
+      RP-1542 settles a DISTINCT with no ORDER BY only where the select has
+      no residual (lib.rs, beside RP-320's Unique over a Sort). Found while
+      working RP-1542.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a distinct over an expression filter is a hashaggregate]
+      Backlog-ID: RP-2008
+
+- [ ] **EXPLAIN draws a DISTINCT of columns an index orders only in
+      part as an unpriced Unique.** On `i3000` (3000 rows, `a` the primary
+      key, an index on `b`, analysed), `explain select distinct a, b from
+      i3000` and `explain select distinct b, c from i3000 where a < 100`
+      print a `Unique (cost=0.00..0.00 rows=0 width=0)` over the unsorted
+      Seq Scan; a private PostgreSQL 15.20 cluster prints `HashAggregate
+      (cost=62.00..92.00 rows=3000 width=8)` over the Seq Scan and
+      `HashAggregate (cost=10.51..11.37 rows=86 width=7)` over `Index Scan
+      using i3000_pkey`. `user_upper_path` returns `None` for an order an
+      index gives only in part (its doc: an Incremental Sort, not modelled),
+      so RP-1542's block keeps the old node. Found while working RP-1542.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a distinct of two columns an index orders in part is a hashaggregate]
+      Backlog-ID: RP-2009
 
 - [ ] **A LEFT JOIN's generated equality goes after its ON's own
       constant.** `explain (costs off) select e2.b, e.b from e2 left join e
