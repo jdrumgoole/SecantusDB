@@ -40803,6 +40803,15 @@ impl PgHandler {
             ));
         }
         if cancelled {
+            // A session waiting on an autovacuum worker's lock cancels it
+            // (`ProcSleep`), and the worker's error says so
+            // (`StatementCancelHandler`'s `IsAutoVacuumWorkerProcess` case).
+            if crate::autovacuum::in_worker() {
+                return Err(Self::user_error(
+                    "57014",
+                    "canceling autovacuum task".into(),
+                ));
+            }
             return Err(Self::query_canceled());
         }
         let expired = self
