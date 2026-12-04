@@ -5077,7 +5077,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # Measured on a private PostgreSQL 15.20 cluster (found while working
     # RP-1108): a group key a WHERE constant fixes needs no sort.
     "a group key a where constant fixes is a group aggregate": (
-        "RP-1165",
+        "RP-1165:fixed",
         _ANALYSED,
         "explain (costs off) select e.b, count(*) from e where e.b = 'v1' group by e.b",
         [
@@ -10727,6 +10727,73 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Sort Key: b",
             "        ->  Seq Scan on e",
             "              Filter: (a = 3)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.19 cluster (RP-1160): the sorted
+    # path's costs, a key a WHERE constant fixes left out of the Sort Key
+    # (or no Sort where every key is), an expression key read back from
+    # below the Sort in parentheses, and an index scan under the Sort.
+    "a group by over a one-row filter prices the sort": (
+        "RP-1160",
+        _ANALYSED,
+        "explain select e.b, count(*) from e where e.a = 3 group by e.b",
+        [
+            "GroupAggregate  (cost=17.51..17.53 rows=1 width=11)",
+            "  Group Key: b",
+            "  ->  Sort  (cost=17.51..17.52 rows=1 width=3)",
+            "        Sort Key: b",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=3)",
+            "              Filter: (a = 3)",
+        ],
+    ),
+    "a group by of a fixed key and another sorts by the other": (
+        "RP-1160",
+        _ANALYSED,
+        "explain select e.a, e.b, count(*) from e where e.a = 3 group by e.a, e.b",
+        [
+            "GroupAggregate  (cost=17.51..17.53 rows=1 width=15)",
+            "  Group Key: a, b",
+            "  ->  Sort  (cost=17.51..17.52 rows=1 width=7)",
+            "        Sort Key: b",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "              Filter: (a = 3)",
+        ],
+    ),
+    "a group by of a fixed key is priced over the scan": (
+        "RP-1160",
+        _ANALYSED,
+        "explain select e.b, count(*) from e where e.b = 'v1' group by e.b",
+        [
+            "GroupAggregate  (cost=0.00..18.10 rows=10 width=11)",
+            "  Group Key: b",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=100 width=3)",
+            "        Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a group by of an expression over few rows sorts by it": (
+        "RP-1160",
+        _ANALYSED,
+        "explain select upper(b), count(*) from e where a < 3 group by upper(b)",
+        [
+            "GroupAggregate  (cost=17.52..17.55 rows=2 width=40)",
+            "  Group Key: (upper(b))",
+            "  ->  Sort  (cost=17.52..17.52 rows=2 width=32)",
+            "        Sort Key: (upper(b))",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=2 width=32)",
+            "              Filter: (a < 3)",
+        ],
+    ),
+    "a group by over an index range sorts the index scan": (
+        "RP-1160",
+        _ANALYSED,
+        "explain select k.b, count(*) from k where k.a < 3 group by k.b",
+        [
+            "GroupAggregate  (cost=8.32..8.36 rows=2 width=11)",
+            "  Group Key: b",
+            "  ->  Sort  (cost=8.32..8.33 rows=2 width=3)",
+            "        Sort Key: b",
+            "        ->  Index Scan using k_pkey on k  (cost=0.28..8.31 rows=2 width=3)",
+            "              Index Cond: (a < 3)",
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
@@ -26105,6 +26172,7 @@ def _marked(name: str, item: str) -> Any:
         )
     fixed = item in (
         "RP-1151",
+        "RP-1160",
         "RP-1492",
         "RP-1785",
         "RP-1415",

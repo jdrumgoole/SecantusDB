@@ -5446,6 +5446,34 @@ impl PgHandler {
             .collect()
     }
 
+    /// Per GROUP BY key of a one-table aggregate, whether a WHERE equality
+    /// to a constant fixes it (RP-1160), as [`Self::order_keys_fixed`]
+    /// for an ORDER BY: the key's pathkey is redundant, so a
+    /// GroupAggregate's Sort is by the other keys alone, and with every
+    /// key fixed any path is in the keys' order.
+    pub(crate) fn group_keys_fixed(
+        &self,
+        table: &str,
+        filter: &Document,
+        keys: &[secantus_pgplan::GroupKey],
+    ) -> Vec<bool> {
+        let def = self.lookup(table);
+        keys.iter()
+            .map(|k| {
+                k.expr.is_none()
+                    && def
+                        .as_ref()
+                        .and_then(|d| d.columns.iter().find(|c| c.field() == k.field))
+                        .is_some_and(|col| {
+                            matches!(
+                                key_constant(filter, &k.field),
+                                Some(Some(v)) if constant_in_class(&col.pg_type, &v)
+                            )
+                        })
+            })
+            .collect()
+    }
+
     /// [`Self::narrow_order_redundant`] for a join planned as joined rows:
     /// the select with its ORDER BY cleared where every key of that ORDER
     /// BY is one a WHERE constant fixes ([`Self::joined_order_keys_fixed`]),

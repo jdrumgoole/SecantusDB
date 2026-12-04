@@ -6352,17 +6352,6 @@ a bare expression. The gap tests are in
 
 ## Found while working RP-1107 (2026-11-27)
 
-- [ ] **A GROUP BY over the one row a WHERE equality leaves is a
-      HashAggregate.** `explain (costs off) select e.b, count(*) from e
-      where e.a = 3 group by e.b` (`e` analysed, 1000 rows, the filter
-      estimated at one) prints `HashAggregate` over the filtered `Seq Scan
-      on e`; a private PostgreSQL 15.20 cluster prints `GroupAggregate`
-      over `Sort` (`Sort Key: b`), the sorted path cheaper for one row.
-      The same choice over a join a constant fixes is made since RP-1151
-      (`class_join_grouping`).
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a group by over a one-row filter is a group aggregate]
-      Backlog-ID: RP-1160
-
 - [ ] **A FROM-less subquery left beside a table is a Subquery Scan in
       the written order, unpriced, in EXPLAIN.** RP-1107 and RP-1161 pull
       up a FROM-less subquery of literal targets (and a WHERE of
@@ -6445,17 +6434,20 @@ a bare expression. The gap tests are in
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a hash aggregate in json is an aggregate of the hashed strategy], tests/backlog/test_rp_explain_costs.py::test_plan[a plain aggregate in json carries its strategy]
       Backlog-ID: RP-1164
 
-- [ ] **A GROUP BY key a WHERE constant fixes is hashed.** `explain (costs
-      off) select e.b, count(*) from e where e.b = 'v1' group by e.b`
-      (`e` analysed, 1000 rows, 100 of them `v1`) prints `HashAggregate`
-      here, and with `order by e.b` a `Sort` over it; a private
-      PostgreSQL 15.20 cluster prints a `GroupAggregate` straight over the
-      filtered `Seq Scan` in both, no Sort: the key's equivalence class
-      holds a constant, so its pathkey is redundant and the scan's rows
-      are already in the group order, which makes the sorted path
-      cheapest. RP-1160 is a GroupAggregate chosen for a one-row estimate,
-      a different reason.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a group key a where constant fixes is a group aggregate], tests/backlog/test_rp_explain_costs.py::test_plan[a group key a where constant fixes is ordered without a sort]
+- [ ] **A GROUP BY under an ORDER BY of its keys keeps a Sort over a
+      HashAggregate where the sorted path wins.** `explain (costs off)
+      select e.b, count(*) from e where e.b = 'v1' group by e.b order by
+      e.b` (`e` analysed, 1000 rows, 100 of them `v1`) prints a `Sort`
+      over a `HashAggregate` here, unpriced; a private PostgreSQL 15.20
+      cluster prints a `GroupAggregate` straight over the filtered `Seq
+      Scan`, no Sort (the key's pathkey is redundant). With `where e.a =
+      3` (one row) it is a `GroupAggregate` over a `Sort` (`Sort Key: b`).
+      Without the ORDER BY both are drawn since RP-1160
+      (`group_keys_fixed`, `grouping_choice` in the RP-322 block of
+      `lib.rs`); the plan with a Sort on top goes through another block,
+      which prices only the hashed path (`grouping_choice` with
+      `ordered`).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a group key a where constant fixes is ordered without a sort]
       Backlog-ID: RP-1165
 
 ## Found while working RP-411 (2026-11-29)
