@@ -16154,10 +16154,12 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              Filter: ((a IS NULL) AND (length(b) > 1))",
         ],
     ),
-    # Measured on PostgreSQL 15.20: filters and a Join Filter that leave a
-    # hash join unpriced (found while working RP-1243).
+    # Measured on PostgreSQL 15.20: filters and a Join Filter that left a
+    # hash join unpriced (found while working RP-1243; RP-1432, fixed): a
+    # null test, a boolean test, an OR and COALESCE are each a clause of
+    # their own, BETWEEN two comparisons.
     "a hash join beside a between over an expression is priced": (
-        "RP-1432",
+        "RP-1432:fixed",
         _ANALYSED,
         "explain select * from e join e e2 on e.a = e2.a where length(e2.b) between 1 and 3",
         [
@@ -16170,7 +16172,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a hash join beside a not null test of an expression is priced": (
-        "RP-1432",
+        "RP-1432:fixed",
         _ANALYSED,
         "explain select * from e join e e2 on e.a = e2.a where length(e2.b) is not null",
         [
@@ -16183,7 +16185,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a hash join beside a coalesce comparison is priced": (
-        "RP-1432",
+        "RP-1432:fixed",
         _ANALYSED,
         "explain select * from e join e e2 on e.a = e2.a where coalesce(e2.b, 'zz') = 'zz'",
         [
@@ -16196,7 +16198,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a hash join beside an or of an expression is priced": (
-        "RP-1432",
+        "RP-1432:fixed",
         _ANALYSED,
         "explain select * from e join e e2 on e.a = e2.a where (length(e2.b) > 1 or e2.a > 590)",
         [
@@ -16209,7 +16211,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a hash join beside a boolean test is priced": (
-        "RP-1432",
+        "RP-1432:fixed",
         _ANALYSED,
         "explain select * from e join e e2 on e.a = e2.a where (e2.a > 4) is true",
         [
@@ -16222,13 +16224,165 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a hash join filtered by an or over both sides is priced": (
-        "RP-1432",
+        "RP-1432:fixed",
         _ANALYSED,
         "explain select * from e join e e2 on e.a = e2.a where (e2.b = 'v1' or e.b = 'v2')",
         [
             "Hash Join  (cost=27.50..61.25 rows=190 width=14)",
             "  Hash Cond: (e.a = e2.a)",
             "  Join Filter: ((e2.b = 'v1'::text) OR (e.b = 'v2'::text))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20: the same clauses of a single table's
+    # scan (RP-1432, fixed).
+    "a scan beside a not null test of an expression is priced": (
+        "RP-1432:fixed",
+        _ANALYSED,
+        "explain select * from e where length(b) is not null",
+        [
+            "Seq Scan on e  (cost=0.00..17.50 rows=995 width=7)",
+            "  Filter: (length(b) IS NOT NULL)",
+        ],
+    ),
+    "a scan beside a not between over an expression is priced": (
+        "RP-1432:fixed",
+        _ANALYSED,
+        "explain select * from e where length(b) not between 1 and 3",
+        [
+            "Seq Scan on e  (cost=0.00..25.00 rows=556 width=7)",
+            "  Filter: ((length(b) < 1) OR (length(b) > 3))",
+        ],
+    ),
+    "a scan beside a between symmetric over an expression is priced": (
+        "RP-1432:fixed",
+        _ANALYSED,
+        "explain select * from e where length(b) between symmetric 3 and 1",
+        [
+            "Seq Scan on e  (cost=0.00..35.00 rows=10 width=7)",
+            "  Filter: (((length(b) >= 3) AND (length(b) <= 1))"
+            " OR ((length(b) >= 1) AND (length(b) <= 3)))",
+        ],
+    ),
+    "a scan beside an is not true test is priced": (
+        "RP-1432:fixed",
+        _ANALYSED,
+        "explain select * from e where (a > 4) is not true",
+        [
+            "Seq Scan on e  (cost=0.00..17.50 rows=4 width=7)",
+            "  Filter: ((a > 4) IS NOT TRUE)",
+        ],
+    ),
+    "a scan beside an is not false test of an equality is priced": (
+        "RP-1432:fixed",
+        _ANALYSED,
+        "explain select * from e where (b = 'v1') is not false",
+        [
+            "Seq Scan on e  (cost=0.00..17.50 rows=100 width=7)",
+            "  Filter: ((b = 'v1'::text) IS NOT FALSE)",
+        ],
+    ),
+    "a scan beside a boolean test of an expression comparison is priced": (
+        "RP-1432:fixed",
+        _ANALYSED,
+        "explain select * from e where (length(b) > 1) is true",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=333 width=7)",
+            "  Filter: ((length(b) > 1) IS TRUE)",
+        ],
+    ),
+    "a scan beside a coalesce of an integer column is priced": (
+        "RP-1432:fixed",
+        _ANALYSED,
+        "explain select * from e where coalesce(a, 0) = 5",
+        [
+            "Seq Scan on e  (cost=0.00..17.50 rows=5 width=7)",
+            "  Filter: (COALESCE(a, 0) = 5)",
+        ],
+    ),
+    "a scan beside a coalesce of a call is priced": (
+        "RP-1432:fixed",
+        _ANALYSED,
+        "explain select * from e where coalesce(length(b), 0) > 1",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=333 width=7)",
+            "  Filter: (COALESCE(length(b), 0) > 1)",
+        ],
+    ),
+    "a scan beside an or of a mixed conjunction is priced": (
+        "RP-1432:fixed",
+        _ANALYSED,
+        "explain select * from e where (length(b) > 1 and a < 10) or b = 'v3'",
+        [
+            "Seq Scan on e  (cost=0.00..25.00 rows=103 width=7)",
+            "  Filter: (((length(b) > 1) AND (a < 10)) OR (b = 'v3'::text))",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20: an OR over both sides of a hash join
+    # that is still unpriced (found while working RP-1432).
+    "a hash join filtered by an or with an in list arm is priced": (
+        "RP-1981",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a = e2.a where (e2.b in ('v1','v2') or e.b = 'v2')",
+        [
+            "Hash Join  (cost=27.50..61.25 rows=280 width=14)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  Join Filter: ((e2.b = ANY ('{v1,v2}'::text[])) OR (e.b = 'v2'::text))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a hash join filtered by an or beside an inequality is priced": (
+        "RP-1981",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a = e2.a"
+        " where (e2.b = 'v1' or e.b = 'v2') and e2.b > e.b",
+        [
+            "Hash Join  (cost=27.50..63.75 rows=63 width=14)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  Join Filter: ((e2.b > e.b) AND ((e2.b = 'v1'::text) OR (e.b = 'v2'::text)))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a comma join filtered by an or over both sides is priced": (
+        "RP-1981",
+        _ANALYSED,
+        "explain select * from e e1, e e2 where e1.a = e2.a and (e2.b = 'v1' or e1.b = 'v2')",
+        [
+            "Hash Join  (cost=27.50..61.25 rows=190 width=14)",
+            "  Hash Cond: (e1.a = e2.a)",
+            "  Join Filter: ((e2.b = 'v1'::text) OR (e1.b = 'v2'::text))",
+            "  ->  Seq Scan on e e1  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a left join filtered above by an or over both sides is priced": (
+        "RP-1981",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a = e2.a where (e2.b = 'v1' or e.b = 'v2')",
+        [
+            "Hash Left Join  (cost=27.50..61.25 rows=190 width=14)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  Filter: ((e2.b = 'v1'::text) OR (e.b = 'v2'::text))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a left join filtered above by a coalesce of its nullable side is priced": (
+        "RP-1981",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.a = e2.a where coalesce(e2.b, 'zz') = 'zz'",
+        [
+            "Hash Left Join  (cost=27.50..58.75 rows=5 width=14)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  Filter: (COALESCE(e2.b, 'zz'::text) = 'zz'::text)",
             "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
             "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
             "        ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",

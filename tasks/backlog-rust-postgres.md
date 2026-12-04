@@ -4331,13 +4331,6 @@ field (`index_expression_fields`).
       every value as computed.
       Verify: tests/backlog/test_rp_found_rp1070_expr.py::test_a_passed_through_index_expression_keeps_its_width
       Backlog-ID: RP-1794
-- [ ] **OPEN -- A comparison of an indexed `coalesce(t, '')` is unpriced.**
-      `coalesce(t, '') = 'x5'` is an Index Scan at `cost=0.28..8.29` on
-      15.20 and unpriced here: `expression_operators` (`expr_side`) does
-      not model COALESCE, so the expression's cost is unknown and the
-      hidden field is not offered to the cost model.
-      Verify: tests/backlog/test_rp_found_rp1070_expr.py::test_a_coalesce_index_condition_is_priced
-      Backlog-ID: RP-1795
 - [ ] **OPEN -- An expression index's `relpages` is not its B-tree's.**
       Over 5,000 rows inserted after the indexes were made, `pg_class`
       holds 24 pages for an index on `lower(t)` and 16 for one on `(a *
@@ -5913,18 +5906,23 @@ a bare expression. The gap tests are in
       Verify: tests/backlog/test_rp_nonnullable.py::test_a_pulled_up_subquery_reduces_the_join
       Backlog-ID: RP-1431
 
-- [ ] **A hash join beside some one-side filters is unpriced.** `explain
-      select * from e join e e2 on e.a = e2.a where <filter>` is priced
-      in PostgreSQL 15.20 and all zeros here, the filter drawn on the
-      right scan, for `length(e2.b) between 1 and 3` (43.86),
-      `length(e2.b) is not null` (58.68), `coalesce(e2.b, 'zz') = 'zz'`
-      (36.36), `(length(e2.b) > 1 or e2.a > 590)` (54.91) and `(e2.a > 4)
-      is true` (58.70). So is the Join Filter of an OR over both sides,
-      `(e2.b = 'v1' or e.b = 'v2')` (61.25). `length(e2.b) > 1` alone is
-      priced. A LEFT join made inner by one of them (RP-1243) is unpriced
-      for the same reason.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a hash join beside a between over an expression is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a hash join beside a not null test of an expression is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a hash join beside a coalesce comparison is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a hash join beside an or of an expression is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a hash join beside a boolean test is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a hash join filtered by an or over both sides is priced]
-      Backlog-ID: RP-1432
+- [ ] **An OR over both sides of a hash join is unpriced beside an IN
+      list, another join filter, a comma join's or a LEFT join's WHERE.**
+      Measured on PostgreSQL 15.20 (`e` analysed, 1,000 rows), each a
+      Hash Join priced and all zeros here: `where (e2.b in ('v1','v2') or
+      e.b = 'v2')` (61.25, rows=280: the IN arm's `FilterKind` is
+      `Other`); `where (e2.b = 'v1' or e.b = 'v2') and e2.b > e.b`
+      (63.75, rows=63), whose Join Filter PostgreSQL also prints cheaper
+      qual first, `((e2.b > e.b) AND ((e2.b = 'v1'::text) OR ...))`
+      (`order_qual_clauses`), where this server keeps the written order;
+      the comma join `from e e1, e e2 where e1.a = e2.a and (e2.b = 'v1'
+      or e1.b = 'v2')` (61.25, rows=190); and above a LEFT join, the
+      Hash Left Join's Filter `where (e2.b = 'v1' or e.b = 'v2')` (61.25,
+      rows=190) and `where coalesce(e2.b, 'zz') = 'zz'` (58.75, rows=5).
+      An OR whose arms each restrict one table is priced since RP-1432
+      (`JoinFilter::or_arms`) as an inner join's WHERE or ON filter.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a hash join filtered by an or with an in list arm is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a hash join filtered by an or beside an inequality is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a comma join filtered by an or over both sides is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join filtered above by an or over both sides is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join filtered above by a coalesce of its nullable side is priced]
+      Backlog-ID: RP-1981
 
 ## Found on another session's gate (2026-11-26)
 

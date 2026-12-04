@@ -3316,14 +3316,17 @@ impl PgHandler {
         // (`neqjoinsel`, RP-379); any other stays unpriced.
         // A `<>` with an expression or a cast operand is `neqjoinsel` over
         // an operand with no statistics (RP-1039).
+        // An OR each of whose arms restricts one of the tables is the
+        // arms' restriction selectivities combined (RP-1432).
         let priced_kind = |f: &secantus_pgplan::joins::JoinFilter| {
             f.aliases.len() == 2
-                && matches!(
+                && (matches!(
                     f.kind,
                     secantus_pgplan::joins::FilterKind::Inequality
                         | secantus_pgplan::joins::FilterKind::NotEqual(..)
                         | secantus_pgplan::joins::FilterKind::NotEqualCast(..)
-                )
+                ) || (matches!(f.kind, secantus_pgplan::joins::FilterKind::Or(_))
+                    && !f.or_arms.is_empty()))
         };
         if *on_other && (on_filters.is_empty() || !on_filters.iter().all(priced_kind)) {
             return None;
@@ -3558,10 +3561,13 @@ impl PgHandler {
         // (`distribute_qual_to_rels`), as it does a reduced LEFT join's
         // (RP-365). `None` for any other shape of filter.
         // An OR a side's scan already holds is in its filter (RP-1242).
+        // An OR over both tables that is the join's filter (RP-1432) is
+        // above the join, where the executor checks it.
+        let join_ors = filters.iter().filter(|f| !f.or_arms.is_empty()).count();
         let (above_filter, scan_held) = if anti || null_filter.is_some() {
             (Vec::new(), false)
         } else {
-            conjuncts_above(&sel.filter, &[left, right])?
+            conjuncts_above_with(&sel.filter, &[left, right], join_ors)?
         };
         // A column only the Filter reads is evaluated at the join and
         // carried by the nullable side's scan alone (`build_joinrel_tlist`
@@ -3635,6 +3641,7 @@ impl PgHandler {
                     fields,
                     pattern: None,
                     no_constant: true,
+                    clause: None,
                 });
             }
             if leaf.sub.is_some()
@@ -3879,6 +3886,32 @@ impl PgHandler {
                     };
                     let key_columns = [column(&l.key)?, column(&r.key)?];
                     neqjoinsel_cast(self, &key_columns, l, r)?
+                }
+                // An OR whose arms each restrict one table:
+                // `clauselist_selectivity_or`, each arm's
+                // `clause_selectivity` from its table's statistics
+                // (RP-1432).
+                secantus_pgplan::joins::FilterKind::Or(_) => {
+                    let mut s1 = 0.0;
+                    for (alias, r) in &f.or_arms {
+                        let scan = [&left, &right].into_iter().find(|s| {
+                            s.columns
+                                .first()
+                                .and_then(|(k, _)| k.split(secantus_pgplan::joins::SEP).next())
+                                == Some(alias.as_str())
+                        })?;
+                        let table = &scan.leaf.table;
+                        let mut s2 = 1.0;
+                        if !r.filter.is_empty() {
+                            let _patterns = with_explain_patterns(&r.patterns);
+                            s2 *= self.restriction_selectivity(table, &r.filter)?;
+                        }
+                        if !r.exprs.is_empty() {
+                            s2 *= self.restriction_expr_selectivity(table, &r.exprs)?;
+                        }
+                        s1 = s1 + s2 - s1 * s2;
+                    }
+                    s1
                 }
                 _ => {
                     anti_selectivity =
@@ -4359,7 +4392,7 @@ impl PgHandler {
             .iter()
             .flat_map(|ix| &ix.columns)
             .any(|c| match secantus_pgplan::expression_text(&c.sql, &def) {
-                Some(text) => exprs.iter().any(|q| q.expr == text),
+                Some(text) => exprs.iter().any(|q| q.mentions(&text)),
                 None => true,
             })
     }
@@ -7695,7 +7728,8 @@ impl PgHandler {
         let mut selectivity = w.selectivity;
         let mut quals = with_in_lengths(w.quals.clone());
         if !exprs.is_empty() {
-            selectivity *= expr_selectivity(exprs, pt.tuples)?;
+            let lowered = |d: &Document| Some(self.where_selectivity(table, &pt, d, &count)?.0);
+            selectivity *= expr_selectivity(exprs, pt.tuples, &lowered)?;
             quals.extend(exprs.iter().map(expr_filter));
         }
         let rows = costsize::clamp_row_est(pt.tuples * selectivity);
@@ -9003,7 +9037,8 @@ impl PgHandler {
             ));
         }
         if !expr_quals.is_empty() {
-            sel *= expr_selectivity(expr_quals, pt.tuples)?;
+            let lowered = |d: &Document| Some(self.where_selectivity(table, &pt, d, &count)?.0);
+            sel *= expr_selectivity(expr_quals, pt.tuples, &lowered)?;
             quals.extend(expr_quals.iter().map(expr_filter));
         }
         let width = output_width(&pt.def, pt.analyzed.as_ref(), fields)?;
@@ -9217,7 +9252,8 @@ impl PgHandler {
             })
         };
         let pt = self.planner_table_lazy(table, &count)?;
-        expr_selectivity(quals, pt.tuples)
+        let lowered = |d: &Document| Some(self.where_selectivity(table, &pt, d, &count)?.0);
+        expr_selectivity(quals, pt.tuples, &lowered)
     }
 
     /// A built-in catalog of `pg_catalog`, sized and measured as `initdb`
@@ -11773,7 +11809,59 @@ fn expr_filter(q: &secantus_pgplan::ExprQual) -> (String, costsize::Qual) {
 /// constants, none with statistics (`examine_variable`): each expression a
 /// column of `tuples` rows with no `pg_statistic` row, so two bounds on one
 /// expression pair as a range does.
-fn expr_selectivity(quals: &[secantus_pgplan::ExprQual], tuples: f64) -> Option<f64> {
+fn expr_selectivity(
+    quals: &[secantus_pgplan::ExprQual],
+    tuples: f64,
+    lowered: &dyn Fn(&Document) -> Option<f64>,
+) -> Option<f64> {
+    let (clauses, comparisons): (Vec<_>, Vec<_>) =
+        quals.iter().cloned().partition(|q| q.clause.is_some());
+    let mut sel = match comparisons.is_empty() {
+        true => 1.0,
+        false => comparison_selectivity(&comparisons, tuples)?,
+    };
+    for q in &clauses {
+        sel *= clause_selectivity(q.clause.as_ref()?, tuples, lowered)?;
+    }
+    Some(sel)
+}
+
+/// `clause_selectivity` of an [`secantus_pgplan::ExprClause`] (RP-1432):
+/// a null test's or a boolean test's default, a lowered filter's estimate
+/// from the table's statistics (`lowered`), a boolean test's clause or its
+/// complement (`booltestsel` with no statistics), or an OR's arms combined
+/// `s1 + s2 - s1 * s2` (`clauselist_selectivity_or`).
+fn clause_selectivity(
+    clause: &secantus_pgplan::ExprClause,
+    tuples: f64,
+    lowered: &dyn Fn(&Document) -> Option<f64>,
+) -> Option<f64> {
+    use secantus_pgplan::ExprClause;
+    Some(match clause {
+        ExprClause::Fixed(s) => *s,
+        ExprClause::Lowered(filter) => lowered(filter)?,
+        ExprClause::Group { quals, negated } => {
+            let s = expr_selectivity(quals, tuples, lowered)?;
+            if *negated {
+                1.0 - s
+            } else {
+                s
+            }
+        }
+        ExprClause::Or(arms) => {
+            let mut s1 = 0.0;
+            for arm in arms {
+                let s2 = expr_selectivity(arm, tuples, lowered)?;
+                s1 = s1 + s2 - s1 * s2;
+            }
+            s1
+        }
+    })
+}
+
+/// `clauselist_selectivity` over comparisons of expressions with
+/// constants (see [`expr_selectivity`]).
+fn comparison_selectivity(quals: &[secantus_pgplan::ExprQual], tuples: f64) -> Option<f64> {
     use secantus_pgplan::colstats::Column;
     // A restriction with no constant side is `eqsel`'s `DEFAULT_EQ_SEL`
     // (RP-1117), `neqsel`'s complement of it or `scalarineqsel`'s
@@ -15912,18 +16000,54 @@ fn conjuncts_above(
     filter: &Document,
     leaves: &[&secantus_pgplan::joins::JoinNode],
 ) -> Option<(Vec<(String, bson::Bson)>, bool)> {
+    conjuncts_above_with(filter, leaves, 0)
+}
+
+/// [`conjuncts_above`], less `join_ors` conjuncts that are each an OR
+/// reading two or more of the joined tables: the join's filter
+/// ([`secantus_pgplan::joins::JoinFilter::or_arms`], RP-1432); one the
+/// filter does not lower is in the residual instead. `None` where there
+/// are more than that.
+fn conjuncts_above_with(
+    filter: &Document,
+    leaves: &[&secantus_pgplan::joins::JoinNode],
+    join_ors: usize,
+) -> Option<(Vec<(String, bson::Bson)>, bool)> {
+    fn aliases(v: &bson::Bson, out: &mut Vec<String>) {
+        match v {
+            bson::Bson::Document(d) => {
+                for (k, v) in d {
+                    if let Some((a, _)) = k.split_once(secantus_pgplan::joins::SEP) {
+                        if !out.iter().any(|x| x == a) {
+                            out.push(a.to_string());
+                        }
+                    }
+                    aliases(v, out);
+                }
+            }
+            bson::Bson::Array(items) => items.iter().for_each(|i| aliases(i, out)),
+            _ => {}
+        }
+    }
     let mut out = Vec::new();
     let mut held = false;
+    let mut ors = 0;
     for c in top_conjuncts(filter)? {
         if let Some(plain) = joined_conjuncts(&c) {
             out.extend(plain);
         } else if leaves.iter().any(|l| held_by_leaf(l, &c)) {
             held = true;
+        } else if ors < join_ors && c.len() == 1 && c.contains_key("$or") && {
+            let mut read = Vec::new();
+            aliases(&bson::Bson::Document(c.clone()), &mut read);
+            read.len() >= 2
+        } {
+            ors += 1;
         } else {
             return None;
         }
     }
-    Some((out, held))
+    (ors <= join_ors).then_some((out, held))
 }
 
 fn joined_conjuncts(filter: &Document) -> Option<Vec<(String, bson::Bson)>> {

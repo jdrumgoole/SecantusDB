@@ -101,10 +101,11 @@ def test_a_passed_through_index_expression_keeps_its_width(dsn: str) -> None:
     assert rows == [("coalesce", 5)]
 
 
-@pytest.mark.backlog("RP-1795")
+@pytest.mark.backlog_fixed("RP-1795")
 def test_a_coalesce_index_condition_is_priced(dsn: str) -> None:
     """`coalesce(t, '') = 'x5'` over an index on it is an Index Scan at
-    `cost=0.28..8.29` on 15.20; here it is unpriced."""
+    `cost=0.28..8.29` on 15.20; it was unpriced, COALESCE not modelled as
+    an expression (RP-1432)."""
     plan = _plan(
         dsn,
         "create index {t}_c on {t}(coalesce(t, ''))",
