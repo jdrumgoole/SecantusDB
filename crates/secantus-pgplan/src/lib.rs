@@ -5495,7 +5495,7 @@ pub fn set_error_unpositioned() {
 /// (`err_in`, then `positioned`), and every ask must answer none. Cleared
 /// by [`take_error_location`] before a statement is planned, and by
 /// [`set_error_location`] for a later error that has one.
-pub(crate) fn error_unpositioned() -> bool {
+pub fn error_unpositioned() -> bool {
     ERROR_UNPOSITIONED.with(std::cell::Cell::get)
 }
 
@@ -13344,7 +13344,7 @@ pub fn viewdef_call(
         Bson::Int32(i) => i64::from(*i),
         Bson::Int64(i) => *i,
         // The `text` form names the relation, as a regclass would.
-        Bson::String(name) => resolve_regclass(name)?,
+        Bson::String(name) => resolve_relation_text(name)?,
         other => regclass_oid(other).unwrap_or(0),
     };
     // `pg_get_viewdef(v, true)` (or a wrap column) prints pretty.
@@ -40483,6 +40483,15 @@ fn resolve_regclass(text: &str) -> Result<i64> {
     })
 }
 
+/// The oid of the relation a function's `text` argument names, looked up
+/// as the function runs (`convert_table_name`, `pg_get_viewdef_name`:
+/// `RangeVarGetRelid` outside parse analysis), so its errors carry no
+/// position (RP-1536). A `regclass` argument is read by `regclassin` as
+/// the call is analysed instead, at the literal.
+fn resolve_relation_text(text: &str) -> Result<i64> {
+    resolve_regclass(text).inspect_err(|_| set_error_unpositioned())
+}
+
 /// The oid of the relation `[schema.]name` names, as `resolve_regclass`
 /// looks it up (`RangeVarGetRelid` with `missing_ok`): an unqualified name
 /// by the search path, a qualified one in that schema alone. `None` when
@@ -52817,7 +52826,7 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
                     .len()
                     .saturating_sub(if name == "has_column_privilege" { 3 } else { 2 })];
                 let oid = match table {
-                    Bson::String(t) => Some(resolve_regclass(t)?),
+                    Bson::String(t) => Some(resolve_relation_text(t)?),
                     Bson::Int32(i) => Some(i64::from(*i)),
                     Bson::Int64(i) => Some(*i),
                     other => regclass_oid(other),

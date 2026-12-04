@@ -2199,16 +2199,20 @@ a regression test.
       are 15.19's page for page, which is what this slice was measured on.
       Backlog-ID: RP-291
       Verify: tests/backlog/test_rp_catalog_reads.py::test_a_placed_row_is_read_from_the_heap_after_a_restart
-- [ ] **A catalog function given the name of an object that does not exist
-      answers.** PostgreSQL 15.20: `pg_database_size('nosuchdb')` is 3D000
-      `database "nosuchdb" does not exist`; here a size. It takes the
-      `name` overload, whose lookup fails as the function runs, so the
-      error has no position. The same lookups in `pg_get_viewdef('nosuch')`
-      (42P01, NULL here until RP-798), `has_table_privilege('nosuch',
-      'select')` and `pg_has_role('nosuch', 'member')` give the right error
-      here with a position PostgreSQL does not send.
-      Verify: tests/backlog/test_rp_oid_literal.py::test_a_missing_object_named_to_a_catalog_function
-      Backlog-ID: RP-1536
+- [ ] **`pg_database_size` of another database answers the current one's
+      size.** PostgreSQL 15.20 sums each database's own directory
+      (`calculate_database_size`): on a fresh cluster `template0` is
+      7,684,611 bytes and `postgres` 7,847,271, and a table written in
+      `postgres` moves only `postgres`'s. Here `size_call_here` answers
+      every existing database with 7 MiB plus the CURRENT database's
+      tables' encoded bytes in 8 kB pages (`shared_table_defs`), so
+      `template0`, `template1` and `postgres` all read the same, and none
+      follows PostgreSQL's arithmetic (its heap and index pages, the
+      free-space and visibility maps, `pg_internal.init`, `PG_VERSION`).
+      A faithful size reads the named database's own namespace and sums
+      its relations as `pg_relation_size` already pages them.
+      Verify: tests/backlog/test_rp_database_size.py::test_another_database_has_its_own_size
+      Backlog-ID: RP-2004
 - [ ] **`pg_terminate_backend` ignores its `timeout` argument.** PostgreSQL
       15.20 (private cluster, 2026-11-30) refuses a negative one before
       it signals anything (22003 `"timeout" must not be negative`, the
@@ -6647,7 +6651,10 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       PUBLIC SELECT and owner; `privilege_held` also needs the restricted
       catalogs' predefined-role grants (`restricted_system_relation`). It is
       a per-row executor call wherever a catalog scan asks it
-      (`xml_catalog.rs`), so measure that.
+      (`xml_catalog.rs`), so measure that. The same early answer skips the
+      role check: `has_table_privilege('nobody', 'pg_class', 'select')`
+      is true here, 42704 `role "nobody" does not exist` (no position) on
+      PostgreSQL 15.20; a user table's call checks it.
       Verify: tests/backlog/test_rp_found_rp1222.py::test_has_table_privilege_on_catalog
       Backlog-ID: RP-1923
 - [ ] **CREATE / DROP OPERATOR and CREATE / DROP AGGREGATE do not find a
