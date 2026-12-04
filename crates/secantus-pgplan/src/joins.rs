@@ -3113,9 +3113,10 @@ fn build_join(
                 };
                 optype::type_in_from(std::slice::from_ref(&item), n, lookup)
             };
+            let reach = on_sublink_reach(j);
             conjuncts
                 .iter()
-                .flat_map(|c| strict_aliases(c, &|_| None, &type_of))
+                .flat_map(|c| strict_aliases(c, &|_| None, &type_of, lookup, reach.as_deref()))
                 .collect()
         }
     };
@@ -5356,7 +5357,10 @@ fn pushdown_filters(
     }
     let nonnullable: Vec<String> = conjuncts
         .iter()
-        .flat_map(|c| strict_aliases(c, &owner, &|n| optype::type_in_statement(s, n, lookup)))
+        .flat_map(|c| {
+            let type_of = |n: &pg_query::protobuf::Node| optype::type_in_statement(s, n, lookup);
+            strict_aliases(c, &owner, &type_of, lookup, None)
+        })
         .collect();
     let mut preserved = Vec::new();
     for item in &s.from_clause {
@@ -5890,7 +5894,7 @@ pub(crate) fn reduce_outer_joins(
     let type_of = |n: &pg_query::protobuf::Node| optype::type_in_statement(s, n, lookup);
     let nonnull: Vec<String> = conjuncts
         .iter()
-        .flat_map(|c| strict_aliases(c, &|_| None, &type_of))
+        .flat_map(|c| strict_aliases(c, &|_| None, &type_of, lookup, None))
         .collect();
     if nonnull.is_empty() {
         return None;
@@ -5956,21 +5960,19 @@ pub(crate) fn reduced_join_kinds(
 ) -> pg_query::protobuf::SelectStmt {
     use pg_query::protobuf::JoinType;
     let type_of = |n: &pg_query::protobuf::Node| optype::type_in_statement(s, n, lookup);
-    let proved = |q: Option<&pg_query::protobuf::Node>| -> Vec<String> {
+    type Proved<'a> =
+        dyn Fn(Option<&pg_query::protobuf::Node>, Option<&[String]>) -> Vec<String> + 'a;
+    let proved = |q: Option<&pg_query::protobuf::Node>, reach: Option<&[String]>| -> Vec<String> {
         let mut conjuncts = Vec::new();
         if let Some(q) = q {
             split_and(q, &mut conjuncts);
         }
         conjuncts
             .iter()
-            .flat_map(|c| strict_aliases(c, &|_| None, &type_of))
+            .flat_map(|c| strict_aliases(c, &|_| None, &type_of, lookup, reach))
             .collect()
     };
-    fn walk(
-        item: &mut pg_query::protobuf::Node,
-        nonnull: &[String],
-        proved: &dyn Fn(Option<&pg_query::protobuf::Node>) -> Vec<String>,
-    ) {
+    fn walk(item: &mut pg_query::protobuf::Node, nonnull: &[String], proved: &Proved<'_>) {
         let Some(N::JoinExpr(j)) = item.node.as_mut() else {
             return;
         };
@@ -5996,10 +5998,11 @@ pub(crate) fn reduced_join_kinds(
             Ok(k) => k,
             Err(_) => return,
         };
+        let reach = on_sublink_reach(j);
         j.jointype = kind as i32;
         let local = match kind {
             JoinType::JoinFull => Vec::new(),
-            _ => proved(j.quals.as_deref()),
+            _ => proved(j.quals.as_deref(), reach.as_deref()),
         };
         let upper = nonnull.to_vec();
         let (to_left, to_right) = match kind {
@@ -6019,7 +6022,7 @@ pub(crate) fn reduced_join_kinds(
             walk(rarg, &to_right, proved);
         }
     }
-    let nonnull = proved(s.where_clause.as_deref());
+    let nonnull = proved(s.where_clause.as_deref(), None);
     let mut out = s.clone();
     for item in &mut out.from_clause {
         walk(item, &nonnull, &proved);
@@ -6684,6 +6687,28 @@ fn equivalence_classes(
         }
     }
     Some((plan, absorbed, consts))
+}
+
+/// What a sublink in `j`'s ON may read for `pull_up_sublinks` to make a
+/// semijoin of it, by the join's written kind
+/// (`pull_up_sublinks_jointree_recurse`): either side of an inner join
+/// (`None`), the nullable side alone of an outer one, and nothing of a FULL
+/// join.
+fn on_sublink_reach(j: &pg_query::protobuf::JoinExpr) -> Option<Vec<String>> {
+    use pg_query::protobuf::JoinType;
+    let side = |n: Option<&pg_query::protobuf::Node>| {
+        let mut names = Vec::new();
+        if let Some(n) = n {
+            subtree_aliases(n, &mut names);
+        }
+        names
+    };
+    match JoinType::try_from(j.jointype) {
+        Ok(JoinType::JoinInner) => None,
+        Ok(JoinType::JoinLeft) => Some(side(j.rarg.as_deref())),
+        Ok(JoinType::JoinRight) => Some(side(j.larg.as_deref())),
+        _ => Some(Vec::new()),
+    }
 }
 
 /// The aliases of the FROM items below `item`: tables and subqueries, through

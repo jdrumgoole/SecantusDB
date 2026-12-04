@@ -3198,7 +3198,16 @@ a regression test.
       again 2026-12-03 working RP-1364 (a change to EXPLAIN's costing
       only): `tools/backlog.py verify --regressions` over 11 files, 3
       workers, load average 4-5, the same file's module server held past
-      30 s and 10 s more, 1 teardown error beside 2,561 passes.
+      30 s and 10 s more, 1 teardown error beside 2,561 passes. Seen
+      again 2026-12-04 working RP-1431 (a change to the planner's non-NULL
+      proof only): a `verify --regressions` over 10 files, 8 workers, load
+      average 3-4 with the other lane at work, 1 teardown error the same
+      way; then the file alone at 4 workers, twice, every module server's
+      stop took 24-37 s. macOS `sample` of those servers while they
+      stopped puts the time in `Teardown::run`'s drop of `Storage`, the
+      close checkpoint: `__wt_txn_checkpoint`, eviction (`__wt_evict`),
+      `__wt_block_checkpoint` / `__wt_sync_file` / `fsync` and
+      `__wt_conn_dhandle_open`, and not in the drain or a query.
       Verify: none -- a stop time under load; no test can hold a budget on a shared machine
       Backlog-ID: RP-1756
 
@@ -5894,18 +5903,6 @@ a bare expression. The gap tests are in
 ## Found while working RP-1243 (2026-11-30)
 
 
-- [ ] **A WHERE's `IN (SELECT ...)` or EXISTS over the nullable side does
-      not reduce an outer join.** `... e left join s on e.a = s.a where
-      s.b in (select b from e e9 where e9.a < 3)`, `s.b < any (select
-      ...)` and `exists (select 1 from e e9 where e9.a = s.a)` each make
-      the join inner in PostgreSQL 15.20: `pull_up_sublinks` makes a
-      semijoin of the subquery, whose quals prove `s` non-NULL. Here it
-      is a Hash Left Join (the rows are the same). One that is not pulled
-      up -- below an OR or a NOT -- proves nothing there either, which
-      `nonnullable.rs` relies on.
-      Verify: tests/backlog/test_rp_nonnullable.py::test_a_pulled_up_subquery_reduces_the_join
-      Backlog-ID: RP-1431
-
 - [ ] **An OR over both sides of a hash join is unpriced beside an IN
       list, another join filter, a comma join's or a LEFT join's WHERE.**
       Measured on PostgreSQL 15.20 (`e` analysed, 1,000 rows), each a
@@ -5923,6 +5920,54 @@ a bare expression. The gap tests are in
       (`JoinFilter::or_arms`) as an inner join's WHERE or ON filter.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a hash join filtered by an or with an in list arm is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a hash join filtered by an or beside an inequality is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a comma join filtered by an or over both sides is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join filtered above by an or over both sides is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join filtered above by a coalesce of its nullable side is priced]
       Backlog-ID: RP-1981
+
+## Found while working RP-1431 (2026-12-04)
+
+- [ ] **`NOT NOT EXISTS (...)` reduces an outer join.** `... e left join s
+      on e.a = s.a where not not exists (select 1 from e e9 where e9.a =
+      s.a)` stays a Hash Left Join on PostgreSQL 15.20:
+      `pull_up_sublinks_qual_recurse` looks through no NOT but the one of
+      a NOT EXISTS, so the sublink is a SubPlan, and only
+      `eval_const_expressions` folds the double NOT away, after the pull
+      up. Here the WHERE is folded first (`const_quals.rs`), the EXISTS is
+      pulled up and the join made inner (the rows are the same, 300).
+      Verify: tests/backlog/test_rp_nonnullable.py::test_a_double_not_exists_is_not_pulled_up
+      Backlog-ID: RP-1976
+
+- [ ] **A correlated reference in a subquery's JOIN ON beside one in its
+      WHERE raises 42P02.** `select count(*) from e where exists (select
+      1 from e e9 join e e8 on e8.a = e.a where e9.a = e.a)` raises `there
+      is no parameter $1`; PostgreSQL 15.20 answers 1000. Either reference
+      alone is answered.
+      Verify: tests/backlog/test_rp_nonnullable.py::test_a_subquery_reads_the_outer_row_in_its_on_and_its_where
+      Backlog-ID: RP-1977
+
+- [ ] **`anyarray || NULL` of the element type drops the element.**
+      `select array['v1'] || null::text` is `{v1}` here and `{v1,NULL}` on
+      PostgreSQL 15.20: `text[] || text` is `array_append`, which appends
+      a NULL element, as `array_cat` with a NULL array does not. So
+      `select count(*) from e left join s on e.a = s.a where exists
+      (select 1 from e e9 where e9.ar || s.b = array['v1'])` answers 794
+      where PostgreSQL answers 34.
+      Verify: tests/backlog/test_rp_nonnullable.py::test_an_array_appends_a_null_element
+      Backlog-ID: RP-1978
+
+- [ ] **`LIKE ANY` is refused.** `select 'v1' like any (select b from
+      e)` and `select 'v1' like any (array['v1', 'x'])` each raise 42883
+      `operator does not exist: text ~~ text`; PostgreSQL 15.20 answers
+      true to both (`~~` over each element or row).
+      Verify: tests/backlog/test_rp_nonnullable.py::test_like_any
+      Backlog-ID: RP-1979
+
+- [ ] **A FULL join a WHERE reduces to RIGHT is drawn as a LEFT join with
+      its sides swapped.** `explain (costs off) select 1 from e full join
+      s on e.a = s.a where s.a > 0` (`e` 1000 rows, `s` 300, analysed)
+      prints `Hash Left Join` with `Hash Cond: (s.a = e.a)` over `s`'s
+      scan and a Hash of `e`; PostgreSQL 15.20 prints `Hash Right Join`,
+      `Hash Cond: (e.a = s.a)`, over `Seq Scan on e` and a Hash of `s`
+      with its `Filter: (a > 0)`. The rows are the same.
+      Verify: tests/backlog/test_rp_nonnullable.py::test_a_full_join_reduced_to_right_is_drawn_right
+      Backlog-ID: RP-1980
 
 ## Found on another session's gate (2026-11-26)
 

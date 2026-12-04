@@ -6928,7 +6928,8 @@ pub fn join_where(s: &pg_query::protobuf::SelectStmt, cat: &Catalog<'_>) -> Opti
         let owner = |name: &str| p.resolve(&[name.to_string()]).map(|(rel, _, _)| rel);
         let type_of = |n: &Node| crate::optype::type_in_statement(s, n, cat.lookup);
         for part in &parts {
-            for rel in crate::nonnullable::strict_aliases(part, &owner, &type_of) {
+            for rel in crate::nonnullable::strict_aliases(part, &owner, &type_of, cat.lookup, None)
+            {
                 if !nonnull.contains(&rel) {
                     nonnull.push(rel);
                 }
