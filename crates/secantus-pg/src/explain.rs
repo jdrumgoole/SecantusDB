@@ -1681,10 +1681,10 @@ pub(crate) fn move_param_conds(root: &mut PlanNode) {
     };
     // The scan's own bound of the column is an index qual beside the
     // join's, printed after it (RP-979).
+    let mut all = conds.clone();
     match inner.details.iter().position(|(k, _)| k == "Index Cond") {
         Some(i) => {
             let own = inner.details.remove(i).1;
-            let mut all = conds.clone();
             all.extend(split_conjuncts(&own));
             inner
                 .details
@@ -1692,28 +1692,14 @@ pub(crate) fn move_param_conds(root: &mut PlanNode) {
         }
         None => inner.details.insert(0, ("Index Cond".into(), cond)),
     }
-    // A clause an index qual implies is not checked again
+    // A clause the index quals imply is not checked again
     // (`create_indexscan_plan`'s `predicate_implied_by`), though it was
-    // costed: a strict `<` or `>` implies `<>` of the same two operands.
-    let implied = |c: &str| -> bool {
-        let operands = |t: &str, ops: &[&str]| -> Option<(String, String)> {
-            let body = t.strip_prefix('(')?.strip_suffix(')')?;
-            ops.iter().find_map(|op| {
-                let (l, r) = body.split_once(&format!(" {op} "))?;
-                Some((l.to_string(), r.to_string()))
-            })
-        };
-        let Some((l, r)) = operands(c, &["<>"]) else {
-            return false;
-        };
-        conds.iter().any(|q| {
-            matches!(operands(q, &["<", ">"]), Some((cl, cr)) if (l == cl && r == cr) || (l == cr && r == cl))
-        })
-    };
+    // costed: a strict `<` or `>` implies `<>` of the same two operands
+    // (RP-1443).
     let rest: Vec<String> = rest
         .iter()
         .map(|c| unqualify(c, &alias))
-        .filter(|c| !implied(c))
+        .filter(|c| !crate::predtest::implied_by(c, &all))
         .collect();
     if !rest.is_empty() {
         drop_filter_placeholder(inner);
@@ -3990,6 +3976,19 @@ pub(crate) fn quals_on_scan(
         .map(|c| format!("({c} IS NOT NULL)"))
         .collect();
     let rechecked: Vec<&String> = predicate.iter().filter(|p| !bounded.contains(p)).collect();
+    // A clause the index quals imply is not checked again
+    // (`create_indexscan_plan`'s and `create_bitmap_scan_plan`'s
+    // `predicate_implied_by`), though it was costed: `a <> 7` beside an
+    // Index Cond `a = 5` (RP-1443). A bitmap scan's quals include the
+    // predicate it rechecks.
+    let mut proof: Vec<String> = index_cond.iter().map(|s| (*s).clone()).collect();
+    if bitmap {
+        proof.extend(rechecked.iter().map(|s| (*s).clone()));
+    }
+    let filter: Vec<&String> = filter
+        .into_iter()
+        .filter(|f| !crate::predtest::implied_by(f, &proof))
+        .collect();
     if bitmap && !rechecked.is_empty() {
         let all: Vec<&String> = cond.iter().copied().chain(rechecked).collect();
         scan.details.push(("Recheck Cond".into(), join(&all)));
