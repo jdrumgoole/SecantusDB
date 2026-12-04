@@ -3478,7 +3478,8 @@ impl PgHandler {
             .collect();
         let same_pair = |(l, r): &(String, String)| pairs.contains(&(l.as_str(), r.as_str()));
         // Beside them, a comma join's WHERE may hold inequalities between
-        // the two tables: its join filter, as an ON's (RP-375).
+        // the two tables: its join filter, as an ON's (RP-375), and an OR
+        // over both, as an ON's (RP-1374).
         let comma_filters: Vec<&secantus_pgplan::joins::JoinFilter> = j
             .where_filters
             .iter()
@@ -3488,7 +3489,7 @@ impl PgHandler {
                     secantus_pgplan::joins::FilterKind::Inequality
                         | secantus_pgplan::joins::FilterKind::NotEqual(..)
                         | secantus_pgplan::joins::FilterKind::NotEqualCast(..)
-                )
+                ) || priced_kind(f)
             })
             .collect();
         let comma_clause = on.is_none()
@@ -3843,6 +3844,34 @@ impl PgHandler {
         // the share of its left operand not NULL; a cast `<>` is not
         // modelled there.
         let mut anti_selectivity = Some(1.0_f64);
+        // `neqjoinsel` of a `<>` between the joined keys `l` and `r`, and
+        // the share of `l` not NULL.
+        let neqjoinsel = |l: &str, r: &str| -> Option<(f64, f64)> {
+            let stats = |k: &str| {
+                let s = side(&left, k).or_else(|| side(&right, k))?;
+                self.hash_side(
+                    &s.table,
+                    &Document::new(),
+                    &s.field,
+                    std::slice::from_ref(&s.field),
+                    &[],
+                )
+            };
+            let (x, y) = (stats(l)?, stats(r)?);
+            if x.pg_type != y.pg_type {
+                return None;
+            }
+            fn key(s: &HashSide) -> secantus_pgplan::joincost::KeyStats<'_> {
+                secantus_pgplan::joincost::KeyStats {
+                    ndistinct: s.stats.0,
+                    default_ndistinct: false,
+                    null_frac: s.stats.1,
+                    mcv: &s.stats.2,
+                }
+            }
+            let eq = secantus_pgplan::joincost::eqjoinsel_inner(&key(&x), &key(&y));
+            Some((1.0 - eq.clamp(0.0, 1.0), 1.0 - x.stats.1))
+        };
         for f in &filters {
             if !matches!(
                 f.kind,
@@ -3853,31 +3882,9 @@ impl PgHandler {
             }
             selectivity *= match &f.kind {
                 secantus_pgplan::joins::FilterKind::NotEqual(l, r) => {
-                    let stats = |k: &str| {
-                        let s = side(&left, k).or_else(|| side(&right, k))?;
-                        self.hash_side(
-                            &s.table,
-                            &Document::new(),
-                            &s.field,
-                            std::slice::from_ref(&s.field),
-                            &[],
-                        )
-                    };
-                    let (x, y) = (stats(l)?, stats(r)?);
-                    if x.pg_type != y.pg_type {
-                        return None;
-                    }
-                    anti_selectivity = anti_selectivity.map(|s| s * (1.0 - x.stats.1));
-                    fn key(s: &HashSide) -> secantus_pgplan::joincost::KeyStats<'_> {
-                        secantus_pgplan::joincost::KeyStats {
-                            ndistinct: s.stats.0,
-                            default_ndistinct: false,
-                            null_frac: s.stats.1,
-                            mcv: &s.stats.2,
-                        }
-                    }
-                    let eq = secantus_pgplan::joincost::eqjoinsel_inner(&key(&x), &key(&y));
-                    1.0 - eq.clamp(0.0, 1.0)
+                    let (s, not_null) = neqjoinsel(l, r)?;
+                    anti_selectivity = anti_selectivity.map(|a| a * not_null);
+                    s
                 }
                 secantus_pgplan::joins::FilterKind::NotEqualCast(l, r) => {
                     let column = |k: &str| {
@@ -3887,28 +3894,39 @@ impl PgHandler {
                     let key_columns = [column(&l.key)?, column(&r.key)?];
                     neqjoinsel_cast(self, &key_columns, l, r)?
                 }
-                // An OR whose arms each restrict one table:
-                // `clauselist_selectivity_or`, each arm's
-                // `clause_selectivity` from its table's statistics
-                // (RP-1432).
+                // An OR whose arms each restrict one table or join the
+                // two: `clauselist_selectivity_or`, each arm's
+                // `clause_selectivity`, a restriction's from its table's
+                // statistics (RP-1432), a join clause's as the join filter
+                // it would be alone (RP-1374).
                 secantus_pgplan::joins::FilterKind::Or(_) => {
+                    use secantus_pgplan::joins::{FilterKind, OrArm};
                     let mut s1 = 0.0;
-                    for (alias, r) in &f.or_arms {
-                        let scan = [&left, &right].into_iter().find(|s| {
-                            s.columns
-                                .first()
-                                .and_then(|(k, _)| k.split(secantus_pgplan::joins::SEP).next())
-                                == Some(alias.as_str())
-                        })?;
-                        let table = &scan.leaf.table;
-                        let mut s2 = 1.0;
-                        if !r.filter.is_empty() {
-                            let _patterns = with_explain_patterns(&r.patterns);
-                            s2 *= self.restriction_selectivity(table, &r.filter)?;
-                        }
-                        if !r.exprs.is_empty() {
-                            s2 *= self.restriction_expr_selectivity(table, &r.exprs)?;
-                        }
+                    for arm in &f.or_arms {
+                        let s2 = match arm {
+                            OrArm::Restrict(alias, r) => {
+                                let scan = [&left, &right].into_iter().find(|s| {
+                                    s.columns.first().and_then(|(k, _)| {
+                                        k.split(secantus_pgplan::joins::SEP).next()
+                                    }) == Some(alias.as_str())
+                                })?;
+                                let table = &scan.leaf.table;
+                                let mut s2 = 1.0;
+                                if !r.filter.is_empty() {
+                                    let _patterns = with_explain_patterns(&r.patterns);
+                                    s2 *= self.restriction_selectivity(table, &r.filter)?;
+                                }
+                                if !r.exprs.is_empty() {
+                                    s2 *= self.restriction_expr_selectivity(table, &r.exprs)?;
+                                }
+                                s2
+                            }
+                            OrArm::Join(FilterKind::Inequality) => {
+                                secantus_pgplan::colstats::DEFAULT_INEQ_SEL
+                            }
+                            OrArm::Join(FilterKind::NotEqual(l, r)) => neqjoinsel(l, r)?.0,
+                            OrArm::Join(_) => return None,
+                        };
                         s1 = s1 + s2 - s1 * s2;
                     }
                     s1

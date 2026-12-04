@@ -3771,11 +3771,25 @@ pub struct JoinFilter {
     /// the join's filter, RP-354). `None` for anything else.
     pub restrict: Option<Restriction>,
     /// An OR over two or more tables each of whose arms reads one stored
-    /// table's columns alone: each arm's table alias and restriction, which
-    /// `clause_selectivity` estimates from that table's statistics and
-    /// `clauselist_selectivity_or` combines `s1 + s2 - s1 * s2` (RP-1432).
-    /// Empty for anything else.
-    pub or_arms: Vec<(String, Restriction)>,
+    /// table's columns alone (RP-1432) or is a join clause between two of
+    /// them (RP-1374), each arm as [`OrArm`] says, which
+    /// `clauselist_selectivity_or` combines `s1 + s2 - s1 * s2`. Empty for
+    /// anything else.
+    pub or_arms: Vec<OrArm>,
+}
+
+/// One arm of [`JoinFilter::or_arms`], as `clause_selectivity` estimates
+/// it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OrArm {
+    /// A restriction of one stored table: its alias and the restriction,
+    /// estimated from that table's statistics (RP-1432).
+    Restrict(String, Restriction),
+    /// A clause between two of the tables (`treat_as_join_clause`), as the
+    /// join filter it would be alone: [`FilterKind::Inequality`]
+    /// (`scalarineqsel`'s `DEFAULT_INEQ_SEL`) or [`FilterKind::NotEqual`]
+    /// (`neqjoinsel`) (RP-1374).
+    Join(FilterKind),
 }
 
 /// One operand of [`JoinFilter::operands`]: its type's oid (`exprType`),
@@ -3849,15 +3863,16 @@ pub struct Restriction {
     pub exprs: Vec<crate::ExprQual>,
 }
 
-/// [`JoinFilter::or_arms`] of `c`: empty unless it is an OR each of whose
-/// arms is a restriction of one stored table among `sides`' leaves
-/// ([`restriction_filter`]).
+/// [`JoinFilter::or_arms`] of `c`: empty unless it is an OR over two or
+/// more tables each of whose arms is a restriction of one stored table
+/// among `sides`' leaves ([`restriction_filter`]) or an inequality or a
+/// `<>` between two of them ([`OrArm::Join`]).
 fn or_restrictions(
     c: &pg_query::protobuf::Node,
     sides: &[&JoinNode],
     lookup: &dyn Fn(&str) -> Option<TableDef>,
     params: &[Bson],
-) -> Vec<(String, Restriction)> {
+) -> Vec<OrArm> {
     let Some(N::BoolExpr(b)) = c.node.as_ref() else {
         return Vec::new();
     };
@@ -3866,9 +3881,20 @@ fn or_restrictions(
     }
     b.args
         .iter()
-        .map(|a| {
-            let [alias] = <[String; 1]>::try_from(key_aliases(a)).ok()?;
-            Some((alias, restriction_filter(a, sides, lookup, params)?))
+        .map(|a| match <[String; 1]>::try_from(key_aliases(a)) {
+            Ok([alias]) => Some(OrArm::Restrict(
+                alias,
+                restriction_filter(a, sides, lookup, params)?,
+            )),
+            Err(aliases) if aliases.len() == 2 && !crate::correlated::has_volatile_call(a) => {
+                match filter_kind(a) {
+                    kind @ (FilterKind::Inequality | FilterKind::NotEqual(..)) => {
+                        Some(OrArm::Join(kind))
+                    }
+                    _ => None,
+                }
+            }
+            Err(_) => None,
         })
         .collect::<Option<Vec<_>>>()
         .unwrap_or_default()
@@ -7212,6 +7238,40 @@ mod tests {
         // An aliased JOIN shows only its alias.
         let hidden = folded_select("select 1 from (s1.t join s2.u on true) j, s3.t");
         assert!(check_namespace_conflicts(&hidden).is_ok());
+    }
+
+    #[test]
+    fn an_or_arm_joining_two_tables_is_a_join_clause() {
+        // RP-1374: `clauselist_selectivity_or` takes an arm over two
+        // tables as the join clause it would be alone; any other arm over
+        // two tables leaves the OR unpriced.
+        let arms = |w: &str| {
+            let w = w.replace('.', "\u{1f}");
+            or_restrictions(
+                &where_of(&format!("select 1 from t where {w}")),
+                &[],
+                &|_| None,
+                &[],
+            )
+        };
+        assert_eq!(
+            arms(r#""e.a" < "e2.a" or "e.a" + "e2.a" >= 3 or "e.a" <> "e2.a""#),
+            vec![
+                OrArm::Join(FilterKind::Inequality),
+                OrArm::Join(FilterKind::Inequality),
+                OrArm::Join(FilterKind::NotEqual(
+                    "e\u{1f}a".to_string(),
+                    "e2\u{1f}a".to_string()
+                )),
+            ]
+        );
+        for w in [
+            r#""e.a" = "e2.a" or "e.a" < "e2.a""#,
+            r#""e.a" < "e2.a" or random() * "e.a" < "e2.a""#,
+            r#""e.a" < "e2.a" and "e.a" <> "e2.a""#,
+        ] {
+            assert!(arms(w).is_empty(), "{w}");
+        }
     }
 
     #[test]
