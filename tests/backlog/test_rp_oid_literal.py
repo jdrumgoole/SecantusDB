@@ -437,8 +437,12 @@ def test_an_expression_argument_is_looked_up_by_its_type(rust_pg: Any) -> None:
     assert answers(rust_pg, expected) == expected
 
 
-@pytest.mark.backlog("RP-1536")
+@pytest.mark.backlog_fixed("RP-1536")
 def test_a_missing_object_named_to_a_catalog_function(rust_pg: Any) -> None:
+    """A catalog function given a name looked it up as it ran: a missing
+    database was 3D000, and none of these errors had a position (RP-1536).
+    `pg_database_size('nosuchdb')` answered a size, and the others pointed
+    at the literal."""
     expected: dict[str, object] = {
         "select pg_get_viewdef('nosuch')": ("42P01", 'relation "nosuch" does not exist', None),
         "select pg_database_size('nosuchdb')": (
@@ -455,6 +459,52 @@ def test_a_missing_object_named_to_a_catalog_function(rust_pg: Any) -> None:
             "42704",
             'role "nosuch" does not exist',
             None,
+        ),
+    }
+    assert answers(rust_pg, expected) == expected
+
+
+@pytest.mark.backlog_fixed("RP-1536")
+def test_a_name_looked_up_as_the_function_runs_has_no_position(rust_pg: Any) -> None:
+    """The `text` / `name` forms find their object as the function runs
+    (`get_database_oid`, `get_role_oid`, `convert_table_name`), with no
+    position; a `regclass` argument is read by `regclassin` as the call is
+    analysed, at the literal. `pg_database_size(oid)` answers NULL for an
+    oid no database has, and every form is strict (RP-1536)."""
+    missing_relation = ("42P01", 'relation "nosuch" does not exist', None)
+    expected: dict[str, object] = {
+        "select pg_get_viewdef('nosuch', true)": missing_relation,
+        "select pg_get_viewdef('nosuch'::regclass)": (
+            "42P01",
+            'relation "nosuch" does not exist',
+            "23",
+        ),
+        "select has_table_privilege('nosuch'::regclass, 'select')": (
+            "42P01",
+            'relation "nosuch" does not exist',
+            "28",
+        ),
+        "select has_table_privilege('postgres', 'nosuch', 'select')": missing_relation,
+        "select has_column_privilege('nosuch', 'a', 'select')": missing_relation,
+        "select 1 from pg_class where has_table_privilege('nosuch', 'select')": missing_relation,
+        "select has_table_privilege('nosch.t', 'select')": (
+            "3F000",
+            'schema "nosch" does not exist',
+            None,
+        ),
+        "select pg_has_role('postgres', 'nosuch', 'member')": (
+            "42704",
+            'role "nosuch" does not exist',
+            None,
+        ),
+        "select pg_database_size('')": ("3D000", 'database "" does not exist', None),
+        "select pg_database_size(99999::oid), pg_database_size(null::name), "
+        "pg_database_size(null::oid)": [(None, None, None)],
+        "select pg_database_size('template1') > 0, pg_database_size(1) > 0": [(True, True)],
+        "select pg_relation_size('nosuch')": (
+            "42P01",
+            'relation "nosuch" does not exist',
+            "25",
         ),
     }
     assert answers(rust_pg, expected) == expected

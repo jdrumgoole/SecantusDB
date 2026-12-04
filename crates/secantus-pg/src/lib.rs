@@ -4989,6 +4989,8 @@ impl PgHandler {
             [r, t, p] => {
                 let r = text(r);
                 if self.role(&r)?.is_none() && r != self.session_user_name() {
+                    // `get_role_oid` as the function runs: no position.
+                    secantus_pgplan::set_error_unpositioned();
                     return Err(Self::user_error(
                         "42704",
                         format!("role \"{r}\" does not exist"),
@@ -24568,7 +24570,10 @@ impl PgHandler {
                 (name == session || self.role(&name)?.is_some()).then_some(name)
             }
         };
+        // `get_role_oid` runs as the function does, outside parse analysis:
+        // its 42704 has no position (RP-1536).
         found.ok_or_else(|| {
+            secantus_pgplan::set_error_unpositioned();
             Self::user_error(
                 "42704",
                 format!("role \"{}\" does not exist", secantus_pgplan::value_text(v)),
@@ -26198,6 +26203,31 @@ impl PgHandler {
                 .sum())
         };
         if name == "pg_database_size" {
+            // `pg_database_size(name)` looks its database up as it runs
+            // (`get_database_oid`): one that does not exist is 3D000, with
+            // no position. `pg_database_size(oid)` answers NULL for an oid
+            // no database has (`calculate_database_size` finds no
+            // directory), and both are strict (RP-1536).
+            let databases = self.databases.all(&self.storage)?;
+            let exists = match args.first() {
+                None | Some(Bson::Null) => return Ok(Bson::Null),
+                Some(Bson::Int32(oid)) => databases.iter().any(|d| d.oid == i64::from(*oid)),
+                Some(Bson::Int64(oid)) => databases.iter().any(|d| d.oid == *oid),
+                Some(other) => {
+                    let wanted = secantus_pgplan::value_text(other);
+                    if !databases.iter().any(|d| d.name == wanted) {
+                        secantus_pgplan::set_error_unpositioned();
+                        return Err(Self::user_error(
+                            "3D000",
+                            format!("database \"{wanted}\" does not exist"),
+                        ));
+                    }
+                    true
+                }
+            };
+            if !exists {
+                return Ok(Bson::Null);
+            }
             let mut total = 7 * 1024 * 1024;
             for def in self.shared_table_defs()?.iter() {
                 total += pages(table_bytes(&def.name)?);
@@ -31935,6 +31965,13 @@ impl PgHandler {
             let pos = match e {
                 PlanError::UndefinedTable(name) | PlanError::NotOnPath(name) => {
                     let literal = secantus_pgplan::take_regclass_literal_position(Some(sql));
+                    // Looked up as a function ran, outside parse analysis
+                    // (`has_table_privilege('t', ...)`): no position, and
+                    // the mark is left for the callers that ask again
+                    // (RP-1536).
+                    if secantus_pgplan::error_unpositioned() {
+                        return out;
+                    }
                     let _ = secantus_pgplan::take_error_location();
                     if literal.is_some() {
                         literal
