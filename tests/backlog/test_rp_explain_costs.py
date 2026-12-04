@@ -16955,8 +16955,10 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "                                      Index Cond: (b = 'v2'::text)",
         ],
     ),
+    # Priced since RP-1375 weighs a LIMIT's fraction over a two-table
+    # join's paths (RP-1954, in part).
     "a join under a limit over a bitmap side": (
-        "RP-1954",
+        "RP-1954:fixed",
         _INDEXED_TEXT,
         "explain select * from e join i on e.a = i.a where i.b = 'v1' limit 3",
         [
@@ -20663,9 +20665,11 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
-    # RP-1240).
+    # RP-1240): under a LIMIT with no ORDER BY the join's path is the one
+    # the LIMIT's fraction reads least of (`get_cheapest_fractional_path`),
+    # a nested loop over a materialised inner that starts at once (RP-1375).
     "a limit over a join on an expression key is a nested loop": (
-        "RP-1375",
+        "RP-1375:fixed",
         _ANALYSED,
         "explain select * from e join e e2 on e.b = e2.b || 'x' limit 5",
         [
@@ -20678,7 +20682,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a limit over a join on a column key is priced": (
-        "RP-1375",
+        "RP-1375:fixed",
         _ANALYSED,
         "explain select * from e join e e2 on e.b = e2.b limit 5",
         [
@@ -20687,6 +20691,189 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Join Filter: (e.b = e2.b)",
             "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
             "        ->  Materialize  (cost=0.00..20.00 rows=1000 width=7)",
+            "              ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster: the LIMIT's fraction
+    # picks the nested loop beside an ON inequality too, its Join Filter
+    # the ON's other conjuncts before its equality (`build_joinrel_restrictlist`)
+    # unless they cost more (`order_qual_clauses`); over a narrow select
+    # list, past an OFFSET, under a LIMIT 0 (`preprocess_limit` counts it
+    # as 1), a LEFT join and two tables never analysed; and a LIMIT near
+    # the join's rows keeps the hash join (RP-1375).
+    "a limit over a join beside an on inequality is a nested loop": (
+        "RP-1375:fixed",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.b = e2.b and e.a < e2.a limit 5",
+        [
+            "Limit  (cost=0.00..2.63 rows=5 width=14)",
+            "  ->  Nested Loop  (cost=0.00..17532.50 rows=33333 width=14)",
+            "        Join Filter: ((e.a < e2.a) AND (e.b = e2.b))",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Materialize  (cost=0.00..20.00 rows=1000 width=7)",
+            "              ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a limit over a join beside a costlier on inequality puts the equality first": (
+        "RP-1375:fixed",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.b = e2.b and e.a + 1 < e2.a limit 5",
+        [
+            "Limit  (cost=0.00..3.00 rows=5 width=14)",
+            "  ->  Nested Loop  (cost=0.00..20032.50 rows=33333 width=14)",
+            "        Join Filter: ((e.b = e2.b) AND ((e.a + 1) < e2.a))",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Materialize  (cost=0.00..20.00 rows=1000 width=7)",
+            "              ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a limit over a join of a narrow select list": (
+        "RP-1375:fixed",
+        _ANALYSED,
+        "explain select e.a from e join e e2 on e.b = e2.b limit 5",
+        [
+            "Limit  (cost=0.00..0.75 rows=5 width=4)",
+            "  ->  Nested Loop  (cost=0.00..15032.50 rows=100000 width=4)",
+            "        Join Filter: (e.b = e2.b)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Materialize  (cost=0.00..20.00 rows=1000 width=3)",
+            "              ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=3)",
+        ],
+    ),
+    "a limit zero over a join reads one row": (
+        "RP-1375:fixed",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.b = e2.b limit 0",
+        [
+            "Limit  (cost=0.00..0.15 rows=1 width=14)",
+            "  ->  Nested Loop  (cost=0.00..15032.50 rows=100000 width=14)",
+            "        Join Filter: (e.b = e2.b)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Materialize  (cost=0.00..20.00 rows=1000 width=7)",
+            "              ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a limit over a join past an offset": (
+        "RP-1375:fixed",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.b = e2.b limit 5 offset 100",
+        [
+            "Limit  (cost=15.03..15.78 rows=5 width=14)",
+            "  ->  Nested Loop  (cost=0.00..15032.50 rows=100000 width=14)",
+            "        Join Filter: (e.b = e2.b)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Materialize  (cost=0.00..20.00 rows=1000 width=7)",
+            "              ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a limit near a join's rows keeps the hash join": (
+        "RP-1375:fixed",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.a = e2.a limit 900",
+        [
+            "Limit  (cost=27.50..53.38 rows=900 width=14)",
+            "  ->  Hash Join  (cost=27.50..56.25 rows=1000 width=14)",
+            "        Hash Cond: (e.a = e2.a)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "              ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a limit over a left join beside an on inequality": (
+        "RP-1375:fixed",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.b = e2.b and e.a < e2.a limit 5",
+        [
+            "Limit  (cost=0.00..2.63 rows=5 width=14)",
+            "  ->  Nested Loop Left Join  (cost=0.00..17532.50 rows=33333 width=14)",
+            "        Join Filter: ((e.a < e2.a) AND (e.b = e2.b))",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Materialize  (cost=0.00..20.00 rows=1000 width=7)",
+            "              ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a limit over a join of never-analysed tables": (
+        "RP-1375:fixed",
+        _NEVER_ANALYSED,
+        "explain select * from e join e e2 on e.b = e2.b limit 5",
+        [
+            "Limit  (cost=0.00..15.03 rows=5 width=72)",
+            "  ->  Nested Loop  (cost=0.00..24242.08 rows=8064 width=72)",
+            "        Join Filter: (e.b = e2.b)",
+            "        ->  Seq Scan on e  (cost=0.00..22.70 rows=1270 width=36)",
+            "        ->  Materialize  (cost=0.00..29.05 rows=1270 width=36)",
+            "              ->  Seq Scan on e e2  (cost=0.00..22.70 rows=1270 width=36)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1375): an OFFSET with no LIMIT reads the whole join, its cheapest
+    # path in total (RP-1998).
+    "an offset with no limit over a join": (
+        "RP-1998:fixed",
+        _ANALYSED,
+        "explain select * from e join e e2 on e.b = e2.b offset 5",
+        [
+            "Limit  (cost=27.56..1170.00 rows=99995 width=14)",
+            "  ->  Hash Join  (cost=27.50..1170.00 rows=100000 width=14)",
+            "        Hash Cond: (e.b = e2.b)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "              ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1375): the LIMIT's fraction over paths not yet weighed under one
+    # (RP-1997).
+    "a limit over a join probing a primary key": (
+        "RP-1997",
+        _ANALYSED,
+        "explain select * from e join k on e.a = k.a limit 5",
+        [
+            "Limit  (cost=0.28..2.01 rows=5 width=14)",
+            "  ->  Nested Loop  (cost=0.28..347.44 rows=1000 width=14)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Index Scan using k_pkey on k  (cost=0.28..0.33 rows=1 width=7)",
+            "              Index Cond: (a = e.a)",
+        ],
+    ),
+    "a limit over a full join": (
+        "RP-1997",
+        _ANALYSED,
+        "explain select * from e full join e e2 on e.b = e2.b limit 5",
+        [
+            "Limit  (cost=27.50..27.56 rows=5 width=14)",
+            "  ->  Hash Full Join  (cost=27.50..1170.00 rows=100000 width=14)",
+            "        Hash Cond: (e.b = e2.b)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "              ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a limit over a join with filters of different costs": (
+        "RP-1997",
+        _ANALYSED,
+        "explain select * from e join e e2"
+        " on e.b = e2.b and e.a < e2.a and e.a > e2.a - 100 limit 5",
+        [
+            "Limit  (cost=0.00..10.14 rows=5 width=14)",
+            "  ->  Nested Loop  (cost=0.00..22532.50 rows=11111 width=14)",
+            "        Join Filter: ((e.a < e2.a) AND (e.b = e2.b) AND (e.a > (e2.a - 100)))",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Materialize  (cost=0.00..20.00 rows=1000 width=7)",
+            "              ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a limit over a left join with an is null filter": (
+        "RP-1997",
+        _ANALYSED,
+        "explain select * from e left join e e2 on e.b = e2.b where e2.a is null limit 5",
+        [
+            "Limit  (cost=27.50..1170.00 rows=1 width=14)",
+            "  ->  Hash Left Join  (cost=27.50..1170.00 rows=1 width=14)",
+            "        Hash Cond: (e.b = e2.b)",
+            "        Filter: (e2.a IS NULL)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
             "              ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
         ],
     ),

@@ -5803,23 +5803,24 @@ a bare expression. The gap tests are in
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join side its key's constant fixes read through a bitmap or]
       Backlog-ID: RP-1953
 
-- [ ] **A side read through a bitmap scan is unpriced in a semi join, a
-      three-table chain and a join under a Limit.** With an index on
+- [ ] **A side read through a bitmap scan is unpriced in a semi join and
+      a three-table chain.** With an index on
       `i.b`, PostgreSQL 15.20 reads `i` through a Bitmap Heap Scan in
       `explain select * from e where e.a in (select i.a from i where (i.b
       = 'v1' or i.b = 'v2'))` (`Hash Semi Join (cost=20.27..40.01
-      rows=190 width=7)`), in `... from e join i on e.a = i.a join e e3 on
+      rows=190 width=7)`) and in `... from e join i on e.a = i.a join e e3 on
       e3.a = i.a where (i.b = 'v1' or i.b = 'v2')` (`Hash Join
-      (cost=43.30..63.95 rows=190 width=21)`) and under `limit 3`
-      (`Limit (cost=20.27..20.60 rows=3 width=14)`); a single index's
+      (cost=43.30..63.95 rows=190 width=21)`); a single index's
       bitmap (`i.b = 'v1'`) too. Here each is unpriced over a Seq Scan.
+      (A two-table join under a LIMIT over a bitmap side is priced since
+      RP-1375.)
       Only a two-table join's hash side takes a bitmap path
       (`hash_side_or`, RP-1413): the semi join's drawing
       (`name_index_scans`, `inner_quals_on_semi_join`), the chain search's
       scans (`AnalysedSide::scan_index`, `merge_chain_joins`) and the
       nested pair's preserved scan name an index alone, and would draw a
       BitmapOr as `Index Scan using  on i`.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a semi join's inner read through a bitmap or], tests/backlog/test_rp_explain_costs.py::test_plan[a chain's side read through a bitmap or], tests/backlog/test_rp_explain_costs.py::test_plan[a join under a limit over a bitmap side]
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a semi join's inner read through a bitmap or], tests/backlog/test_rp_explain_costs.py::test_plan[a chain's side read through a bitmap or]
       Backlog-ID: RP-1954
 
 - [ ] **A two-table join reading only the other side's columns over a
@@ -6594,25 +6595,34 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       Verify: tests/backlog/test_rp_found_rp1376.py::test_set_schema_into_pg_catalog
       Backlog-ID: RP-1853
 
-## Found while working RP-1240 (2026-11-29)
+## Found while working RP-1375 (2026-12-04)
 
-- [ ] **A LIMIT with no ORDER BY over a two-table join of analysed tables
-      is unpriced, over the join it would use without one.** `explain
-      select * from e join e e2 on e.b = e2.b limit 5` is in PostgreSQL
-      15.20 (a private cluster, the gap tests' analysed `e`) `Limit
-      (cost=0.00..0.75 rows=5 width=14)` over `Nested Loop
-      (cost=0.00..15032.50 rows=100000 width=14)`, `Join Filter: (e.b =
-      e2.b)`, of `e` and a Materialize of `e2`: `set_cheapest`'s
-      fractional path (`get_cheapest_fractional_path`). Here an unpriced
-      Limit over an unpriced Hash Join. On an expression key (`e.b = e2.b
-      || 'x'`) it is `Limit (cost=0.00..17.53 rows=5 width=14)` over the
-      same shape, here unpriced with no Materialize; beside an ON
-      inequality (`and e.a < e2.a`) PostgreSQL keeps a Hash Join (`Limit
-      (cost=27.50..28.49 rows=5 width=14)`), here an unpriced Nested
-      Loop. The estimate declines any LIMIT (`joined_sides_of`). An ORDER
-      BY under the LIMIT is RP-1099.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a limit over a join on an expression key is a nested loop], tests/backlog/test_rp_explain_costs.py::test_plan[a limit over a join on a column key is priced]
-      Backlog-ID: RP-1375
+Measured on a private PostgreSQL 15.20 cluster, over the gap tests'
+analysed `e` and `k`.
+
+- [ ] **A LIMIT with no ORDER BY over a two-table join is still unpriced
+      in four shapes.** Since RP-1375 the LIMIT's fractional path is
+      weighed over the hash, merge and nested-loop paths of a plain inner
+      or LEFT join (`limited_join_estimate`, `hash_join_of_with`'s
+      `KeyedPaths::limit`); these are declined, an unpriced Limit over the
+      join drawn without one. (1) A key a B-tree leads with: `explain
+      select * from e join k on e.a = k.a limit 5` is `Limit
+      (cost=0.28..2.01 rows=5 width=14)` over `Nested Loop
+      (cost=0.28..347.44 rows=1000 width=14)` of `e` and an `Index Scan
+      using k_pkey on k (cost=0.28..0.33 rows=1 width=7)`, `Index Cond: (a
+      = e.a)`; `unique_key_other_paths` gives no startup costs to weigh.
+      (2) A FULL join: `e full join e e2 on e.b = e2.b limit 5` is `Limit
+      (cost=27.50..27.56 rows=5 width=14)` over the Hash Full Join
+      (`hash_full_join_of` takes no limit). (3) Join filters of different
+      costs: `on e.b = e2.b and e.a < e2.a and e.a > e2.a - 100 limit 5`
+      is a Nested Loop whose `Join Filter: ((e.a < e2.a) AND (e.b = e2.b)
+      AND (e.a > (e2.a - 100)))` is `order_qual_clauses`' stable sort by
+      each conjunct's cost; `JoinFilterCost` keeps only their total. (4) A
+      LEFT join's `IS NULL` filter (RP-1130): `e left join e e2 on e.b =
+      e2.b where e2.a is null limit 5` is `Limit (cost=27.50..1170.00
+      rows=1 width=14)` over the Hash Left Join and its `Filter`.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a limit over a join probing a primary key], tests/backlog/test_rp_explain_costs.py::test_plan[a limit over a full join], tests/backlog/test_rp_explain_costs.py::test_plan[a limit over a join with filters of different costs], tests/backlog/test_rp_explain_costs.py::test_plan[a limit over a left join with an is null filter]
+      Backlog-ID: RP-1997
 
 ## Found while working RP-1222 (2026-11-30)
 

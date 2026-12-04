@@ -2745,6 +2745,38 @@ impl PgHandler {
         self.hash_join_estimate_over(sel, None)
     }
 
+    /// [`Self::hash_join_estimate`] of `sel`, a join cleared of the LIMIT
+    /// of `count` rows past `offset` it is under, with no ORDER BY
+    /// (RP-1375): the path `get_cheapest_fractional_path` takes for those
+    /// rows, typically a nested loop over a materialised inner that
+    /// returns its first rows at once. The Limit over it is the caller's.
+    pub(crate) fn limited_join_estimate(
+        &self,
+        sel: &secantus_pgplan::Select,
+        count: f64,
+        offset: f64,
+    ) -> Option<JoinEstimate> {
+        if !sel.order.is_empty() {
+            return None;
+        }
+        let mut paths = KeyedPaths {
+            limit: Some((count, offset)),
+            ..KeyedPaths::default()
+        };
+        if let Some(est) = self.hash_join_estimate_over_with(sel, None, Some(&mut paths)) {
+            return Some(est);
+        }
+        // On the narrow path too, a select list of the two tables' columns.
+        if sel.join.is_none() || self.narrow_sort_column(sel)?.is_some() {
+            return None;
+        }
+        let mut paths = KeyedPaths {
+            limit: Some((count, offset)),
+            ..KeyedPaths::default()
+        };
+        self.join_select_hash_estimate_with(sel, None, Some(&mut paths))
+    }
+
     /// [`Self::hash_join_estimate`] with the side whose key is a column of
     /// `rel.alias` standing for the joined relation `rel` (RP-978): its
     /// cheapest path, rows and width, its key's statistics still its base
@@ -2776,6 +2808,13 @@ impl PgHandler {
         let (mut a, mut b, mut more, filter, left_join, target_width, full_join) =
             self.joined_sides_of(sel, over.is_none())?;
         let anti = left_join && Self::left_anti_key(sel).is_some();
+        // Under a LIMIT (RP-1375) only the plain inner or LEFT join's
+        // paths are weighed for its fraction.
+        let limited = paths.as_ref().is_some_and(|p| p.limit.is_some());
+        if limited && (anti || full_join || over.is_some() || Self::left_null_filter(sel).is_some())
+        {
+            return None;
+        }
         // A LEFT join whose WHERE fixes its outer key: the nullable side
         // is filtered by the constant too, and that ON clause is a
         // redundant join clause (`reconsider_outer_join_clauses`,
@@ -2785,6 +2824,9 @@ impl PgHandler {
             && self
                 .carry_outer_constants(&mut a, &mut b, &mut more)?
                 .is_some();
+        if redundant && limited {
+            return None;
+        }
         if redundant && (anti || !more.is_empty() || filter.ops != 0.0) {
             if more.len() > MORE_HASH_CLAUSES || !self.no_further_index(&a, &b, &more) {
                 return None;
@@ -5113,7 +5155,7 @@ impl PgHandler {
                 let (first, second, mut est, pick, indexes) = keyed?;
                 est.3 += target_width;
                 match pick {
-                    JoinPick::Nest { plan } => nest(plan, est.2),
+                    JoinPick::Nest { plan, .. } => nest(plan, est.2),
                     JoinPick::Hash { .. } | JoinPick::Merge { .. } => (
                         ClassPath::Keyed(Box::new((first, second, est, pick, indexes))),
                         est,
@@ -12967,6 +13009,10 @@ struct KeyedPaths {
     /// so its order is of use above the join (`pathkeys_useful_for_ordering`)
     /// and a path in it stays beside a cheaper one in none.
     ordered: bool,
+    /// Set by the caller: the join is under a LIMIT of `.0` rows past an
+    /// OFFSET of `.1`, with no ORDER BY, and the path picked is the one
+    /// `get_cheapest_fractional_path` takes for them (RP-1375).
+    limit: Option<(f64, f64)>,
 }
 
 /// Whether `add_path` lets a path costing `new`, `(startup, total)`,
@@ -14528,7 +14574,10 @@ fn hash_anti_join_of(
             a.scan,
             b.scan,
             join,
-            JoinPick::Nest { plan: plain },
+            JoinPick::Nest {
+                plan: plain,
+                filters_first: None,
+            },
             [a.index, b.index],
         )),
         Path::Index(_) | Path::Bitmap | Path::Plain => None,
@@ -14919,6 +14968,9 @@ fn hash_join_of_with(
             None
         }
     };
+    // Every path, before `add_path` prunes them: under a LIMIT the
+    // fractional choice weighs them with the nested loops (RP-1375).
+    let all_paths = candidates.clone();
     let mut kept: Vec<(JoinPick, (f64, f64))> = Vec::new();
     for (pick, cost) in candidates {
         // Against each kept path in turn: a better new path removes it, a
@@ -14942,6 +14994,7 @@ fn hash_join_of_with(
     }
     let mut paths = paths;
     let ordered = paths.as_ref().is_some_and(|p| p.ordered);
+    let limit = paths.as_ref().and_then(|p| p.limit);
     if let Some(out) = paths.as_deref_mut() {
         *out = KeyedPaths {
             kept: kept.iter().map(|(_, cost)| *cost).collect(),
@@ -14949,6 +15002,7 @@ fn hash_join_of_with(
             merges,
             keyed: None,
             ordered,
+            limit,
         };
     }
     // Which kept paths are hash paths, and their costs (RP-1171).
@@ -15010,7 +15064,10 @@ fn hash_join_of_with(
                 a.scan,
                 b.scan,
                 (plan.startup, plan.total, rows, width),
-                JoinPick::Nest { plan },
+                JoinPick::Nest {
+                    plan,
+                    filters_first: None,
+                },
                 [a.index.clone(), b.index.clone()],
             ));
         }
@@ -15037,6 +15094,87 @@ fn hash_join_of_with(
     } else {
         None
     };
+    // Under a LIMIT with no ORDER BY (RP-1375): `add_paths_to_joinrel`'s
+    // paths, each direction's merge, then `match_unsorted_outer`'s nested
+    // loop (its cheapest, the inner plain or materialised, which all start
+    // as soon as their scans do), then its hash path; each under the
+    // Limit (`adjust_limit_rows_costs`), and the cheapest of those
+    // (`get_cheapest_fractional_path`). A key a B-tree leads with makes
+    // paths presorted or parameterized by the other side, and a LEFT
+    // join's redundant clause other loops, none weighed here: not priced.
+    if let Some((count, offset)) = limit {
+        if left_fixed || indexed || other_paths.is_some() {
+            return None;
+        }
+        let b_outer = |p: &JoinPick| {
+            matches!(
+                p,
+                JoinPick::Hash { swap: true } | JoinPick::Merge { b_outer: true, .. }
+            )
+        };
+        let mut choices: Vec<(JoinPick, (f64, f64))> = Vec::with_capacity(all_paths.len() + 1);
+        for &(p, c) in &all_paths {
+            if matches!(p, JoinPick::Hash { .. }) && b_outer(&p) == nest.b_outer {
+                let pick = JoinPick::Nest {
+                    plan: nest,
+                    filters_first: None,
+                };
+                choices.push((pick, (nest.startup, nest.total)));
+            }
+            choices.push((p, c));
+        }
+        let costs: Vec<(f64, f64)> = choices.iter().map(|&(_, c)| c).collect();
+        let (pick, (s, t)) = choices[joincost::limit_choice_of(&costs, rows, count, offset)?];
+        if let JoinPick::Nest { plan, .. } = pick {
+            // Its Join Filter: the ON's other conjuncts, then its
+            // equalities (`build_joinrel_restrictlist`: the `joininfo`
+            // clauses before `generate_join_implied_equalities`', and an
+            // outer join's clause distributed again after
+            // `reconsider_outer_join_clauses`), each its operators' cost,
+            // and `order_qual_clauses`' stable sort by cost. Drawn where
+            // the conjuncts cost alike and every equality sorts on one
+            // side of them.
+            let filters_first = if filter.count == 0 {
+                None
+            } else {
+                let each = filter.ops / filter.count as f64;
+                let alike = match filter.costly {
+                    Some(false) => filter.ops == filter.count as f64,
+                    Some(true) => true,
+                    None => false,
+                };
+                let clauses: Vec<f64> = std::iter::once(1.0 + a.key_ops + b.key_ops)
+                    .chain(more.iter().map(|(x, y)| 1.0 + x.key_ops + y.key_ops))
+                    .collect();
+                if !alike {
+                    return None;
+                } else if clauses.iter().all(|&c| c >= each) {
+                    Some(true)
+                } else if clauses.iter().all(|&c| c < each) {
+                    Some(false)
+                } else {
+                    return None;
+                }
+            };
+            let (first, second) = if plan.b_outer { (&b, &a) } else { (&a, &b) };
+            return Some((
+                a.scan,
+                b.scan,
+                (plan.startup, plan.total, rows, width),
+                JoinPick::Nest {
+                    plan,
+                    filters_first,
+                },
+                [first.index.clone(), second.index.clone()],
+            ));
+        }
+        let (o, i, indexes) = if b_outer(&pick) {
+            (b.scan, a.scan, [b.index.clone(), a.index.clone()])
+        } else {
+            (a.scan, b.scan, [a.index.clone(), b.index.clone()])
+        };
+        return Some((o, i, (s, t, rows, width), pick, indexes));
+    }
     // The paths in the join clause's order (RP-1119): with no index on a
     // key, the merges over two Sorts -- an inner join's both, its class
     // holding both keys, a LEFT join's with its preserved side outer;
@@ -15101,7 +15239,10 @@ fn hash_join_of_with(
             a.scan,
             b.scan,
             (nest.startup, nest.total, rows, width),
-            JoinPick::Nest { plan: nest },
+            JoinPick::Nest {
+                plan: nest,
+                filters_first: None,
+            },
             [first.index.clone(), second.index.clone()],
         ));
     }
@@ -15355,7 +15496,10 @@ fn fixed_outer_join_of(
             a.scan,
             b.scan,
             join,
-            JoinPick::Nest { plan },
+            JoinPick::Nest {
+                plan,
+                filters_first: None,
+            },
             [a.index, b.index],
         ),
         1 => (
@@ -15980,6 +16124,11 @@ pub(crate) enum JoinPick {
     /// Material of it.
     Nest {
         plan: secantus_pgplan::joincost::NestLoopPlan,
+        /// Its Join Filter's order where the ON holds other conjuncts
+        /// beside its equalities (RP-1375): `Some(true)` those first,
+        /// `Some(false)` the equalities first (`order_qual_clauses`, they
+        /// costing less); `None` for the order drawn before.
+        filters_first: Option<bool>,
     },
 }
 
