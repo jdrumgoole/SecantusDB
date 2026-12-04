@@ -1508,6 +1508,12 @@ one beside it.
       each of two runners beside two CPU spinners (`-n 4`): no 40001 in 24
       passes, and every one of the 48 logged derivations was RP-287's
       unmodelled enum index (`rp287_e`), not this.
+      A lead from RP-1991 (2026-12-04): VACUUM and ANALYZE took no table
+      lock, and `_conflicts` leaves autovacuum on while its 3000-row insert
+      passes both autovacuum thresholds, so an autovacuum ANALYZE of
+      `rp287_c` could run beside a round, and a DROP beside an autovacuum
+      answered 40001 (PR #3525). Since RP-1991 they hold SHARE UPDATE
+      EXCLUSIVE; a further sighting after it lands rules this out.
       Verify: none -- two failures on Linux runners, not reproduced; RP-287's and RP-1514's regression tests stay in CI
       Backlog-ID: RP-1652
 
