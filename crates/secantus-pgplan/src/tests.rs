@@ -9165,3 +9165,43 @@ fn a_null_test_boolean_test_or_and_coalesce_are_clauses_of_their_own() {
     // A bare column's null test is the lowered filter's, from statistics.
     assert!(scan_expr_quals("select * from t where name is not null").is_none());
 }
+
+/// An ORDER BY key an earlier key already sorts by is a redundant pathkey
+/// (`pathkey_is_redundant`, RP-1163), whatever its direction: the plan
+/// sorts by the first alone. An equal computed key is the same target
+/// entry (`findTargetlistEntrySQL99`), a volatile one too; a different
+/// computed key stays. Measured on PostgreSQL 15.20 by EXPLAIN.
+#[test]
+fn a_repeated_order_by_key_is_dropped() {
+    let keys = |sql: &str| match plan_ok(sql) {
+        Statement::Select(s) => s
+            .order
+            .iter()
+            .map(|k| (k.field.clone(), k.ascending))
+            .collect::<Vec<_>>(),
+        other => panic!("wrong statement: {other:?}"),
+    };
+    assert_eq!(
+        keys("SELECT id, name FROM t ORDER BY name DESC, name, 2"),
+        vec![("name".to_string(), false)]
+    );
+    assert_eq!(
+        keys("SELECT id FROM t ORDER BY n, id, n DESC, id"),
+        vec![("n".to_string(), true), ("_id".to_string(), true)]
+    );
+    assert_eq!(
+        keys("SELECT id FROM t ORDER BY random(), random()").len(),
+        1
+    );
+    assert_eq!(
+        keys("SELECT id FROM t ORDER BY upper(name), lower(name)").len(),
+        2
+    );
+    match plan_ok("SELECT name, count(*) FROM t GROUP BY name ORDER BY name DESC, name, 1") {
+        Statement::Aggregate(a) => {
+            assert_eq!(a.order.len(), 1);
+            assert!(!a.order[0].ascending);
+        }
+        other => panic!("wrong statement: {other:?}"),
+    }
+}

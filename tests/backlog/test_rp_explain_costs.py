@@ -4982,7 +4982,8 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
     # RP-1108): a key the ORDER BY repeats is a redundant pathkey, printed
-    # once, over one relation, a join and an aggregate.
+    # once, over one relation, a join and an aggregate; it printed every
+    # time until RP-1163.
     "a sort key repeated prints once": (
         "RP-1163",
         _ANALYSED,
@@ -5014,6 +5015,67 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Group Key: b",
             "        ->  Seq Scan on e",
         ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1163): a computed
+    # key equal to an earlier one matches the target entry that one added
+    # (`findTargetlistEntrySQL99`, by `equal()`, a volatile call too), so
+    # the ORDER BY holds it once; so does an output name and the
+    # expression it names, and a series column.
+    "a computed sort key repeated prints once": (
+        "RP-1163",
+        _ANALYSED,
+        "explain (costs off) select b, a from e order by upper(b), upper(b) desc",
+        ["Sort", "  Sort Key: (upper(b))", "  ->  Seq Scan on e"],
+    ),
+    "a volatile sort key repeated prints once": (
+        "RP-1163",
+        _ANALYSED,
+        "explain (costs off) select b, a from e order by upper(b), random(), random()",
+        ["Sort", "  Sort Key: (upper(b)), (random())", "  ->  Seq Scan on e"],
+    ),
+    "an output name and its expression as sort keys print once": (
+        "RP-1163",
+        _ANALYSED,
+        "explain (costs off) select a+1 as x, b from e order by x, a+1",
+        ["Sort", "  Sort Key: ((a + 1))", "  ->  Seq Scan on e"],
+    ),
+    "an ordinal repeating a sort key prints once": (
+        "RP-1163",
+        _ANALYSED,
+        "explain (costs off) select a, b from e order by b desc, 2, b",
+        ["Sort", "  Sort Key: b DESC", "  ->  Seq Scan on e"],
+    ),
+    "a series sort key repeated prints once": (
+        "RP-1163",
+        _ANALYSED,
+        "explain (costs off) select g from generate_series(1, 5) g order by g desc, g",
+        ["Sort", "  Sort Key: g DESC", "  ->  Function Scan on generate_series g"],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1163): an inner join's ON equality puts both columns in one
+    # equivalence class, so the second is a redundant pathkey.
+    "a sort key the on equates with an earlier one prints once": (
+        "RP-1985",
+        _ANALYSED,
+        "explain (costs off) select e.b, k.b from e join k on e.a = k.a order by e.a, k.a",
+        [
+            "Sort",
+            "  Sort Key: e.a",
+            "  ->  Hash Join",
+            "        Hash Cond: (e.a = k.a)",
+            "        ->  Seq Scan on e",
+            "        ->  Hash",
+            "              ->  Seq Scan on k",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1163): a key under an explicit COLLATE prints as the column and
+    # its collation, where this server printed its synthetic field.
+    "a sort key under an explicit collate prints the collation": (
+        "RP-1986",
+        _ANALYSED,
+        'explain (costs off) select a, b from e order by b collate "C", b',
+        ["Sort", '  Sort Key: b COLLATE "C", b', "  ->  Seq Scan on e"],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
     # RP-1108): JSON names every aggregate `Aggregate`, with its strategy.
@@ -26171,6 +26233,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1163",
         "RP-1151",
         "RP-1160",
         "RP-1492",
