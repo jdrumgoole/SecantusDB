@@ -229,12 +229,6 @@ pub(crate) fn is_launcher(storage: &Arc<Storage>, pid: i32) -> bool {
     .unwrap_or(false)
 }
 
-/// Is a background process of this server running as `pid`, of any kind
-/// (`kill(pid, 0)` finds it)?
-pub(crate) fn exists(storage: &Arc<Storage>, pid: i32) -> bool {
-    with(storage, |list| list.iter().any(|p| p.pid == pid)).unwrap_or(false)
-}
-
 /// `kill(pid, SIGTERM)` (`terminate`) or `SIGINT` of a launcher: false when
 /// it is no longer running. A terminate ends either. A cancel ends the
 /// logical replication launcher, whose error is its exit
