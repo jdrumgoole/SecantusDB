@@ -482,18 +482,26 @@ pub(crate) fn plan_tree(stmt: &Statement, scan: &ScanChooser<'_>) -> PlanNode {
                 None if ins.rows.len() > 1 => PlanNode::new("Values Scan on \"*VALUES*\""),
                 None => PlanNode::new("Result"),
             };
-            PlanNode::over(format!("Insert on {}", ins.table), child)
+            modify_table("Insert", &ins.table, child)
         }
-        Statement::Update(u) => PlanNode::over(
-            format!("Update on {}", u.table),
-            table_scan(&u.table, &u.filter, scan),
-        ),
-        Statement::Delete(d) => PlanNode::over(
-            format!("Delete on {}", d.table),
-            table_scan(&d.table, &d.filter, scan),
-        ),
+        Statement::Update(u) => {
+            modify_table("Update", &u.table, table_scan(&u.table, &u.filter, scan))
+        }
+        Statement::Delete(d) => {
+            modify_table("Delete", &d.table, table_scan(&d.table, &d.filter, scan))
+        }
         _ => PlanNode::new("Result"),
     }
+}
+
+/// A ModifyTable over `child`: `<operation> on <table>`, naming its target
+/// relation as a scan does (`ExplainModifyTarget` is `ExplainTargetRel`),
+/// so the structured formats print its `Relation Name`, `Schema` and
+/// `Alias` (RP-1989).
+fn modify_table(operation: &str, table: &str, child: PlanNode) -> PlanNode {
+    let mut n = PlanNode::over(format!("{operation} on {table}"), child);
+    n.props.push(("Relation Name".into(), table.to_string()));
+    n
 }
 
 /// A join node's `(Node Type, Join Type)` from the name the text format
@@ -518,6 +526,47 @@ fn join_type_of(name: &str) -> Option<(&'static str, &'static str)> {
         _ => return None,
     };
     Some((pname, jt))
+}
+
+/// A node's structured-format type (`sname` in `ExplainNode`) and the
+/// strategy, partial mode and operation printed beside it, from the text
+/// format's name (`pname`): every `Agg` is an `Aggregate` of the strategy
+/// its text name gives (`HashAggregate` is `Hashed`), with a partial mode
+/// (`Partial` / `Finalize` prefix it, else `Simple`); a ModifyTable's text
+/// name is its operation (`Insert on t`). `node_type` is the name with
+/// its relation and index cut off; any other node keeps it.
+fn structured_node_type(
+    name: &str,
+    node_type: String,
+) -> (
+    String,
+    Option<&'static str>,
+    Option<&'static str>,
+    Option<&'static str>,
+) {
+    let (partial, agg) = if let Some(r) = node_type.strip_prefix("Partial ") {
+        ("Partial", r)
+    } else if let Some(r) = node_type.strip_prefix("Finalize ") {
+        ("Finalize", r)
+    } else {
+        ("Simple", node_type.as_str())
+    };
+    let strategy = match agg {
+        "Aggregate" => Some("Plain"),
+        "GroupAggregate" => Some("Sorted"),
+        "HashAggregate" => Some("Hashed"),
+        "MixedAggregate" => Some("Mixed"),
+        _ => None,
+    };
+    if let Some(s) = strategy {
+        return ("Aggregate".into(), Some(s), Some(partial), None);
+    }
+    for op in ["Insert", "Update", "Delete", "Merge"] {
+        if node_type == op && name.starts_with(&format!("{op} on ")) {
+            return ("ModifyTable".into(), None, None, Some(op));
+        }
+    }
+    (node_type, None, None, None)
 }
 
 /// Decide each join's `inner_unique` (RP-353) as `innerrel_is_unique`
@@ -2909,7 +2958,23 @@ fn structured(
             Some((pname, _)) => pname.to_string(),
             None => node_type,
         };
+        // An Agg node's type is `Aggregate` whatever its strategy, and a
+        // ModifyTable's is `ModifyTable` whatever its operation: the
+        // structured formats print `sname`, and add the strategy and the
+        // partial mode, or the operation, before the parent relationship
+        // (`ExplainNode`).
+        let (node_type, strategy, partial_mode, operation) =
+            structured_node_type(&n.name, node_type);
         fields.push(("Node Type".into(), Value::Str(node_type.clone())));
+        if let Some(s) = strategy {
+            fields.push(("Strategy".into(), Value::Str(s.into())));
+        }
+        if let Some(p) = partial_mode {
+            fields.push(("Partial Mode".into(), Value::Str(p.into())));
+        }
+        if let Some(o) = operation {
+            fields.push(("Operation".into(), Value::Str(o.into())));
+        }
         if let Some(r) = relationship {
             fields.push(("Parent Relationship".into(), Value::Str(r.into())));
         }
@@ -5980,6 +6045,45 @@ mod join_type_tests {
         assert_eq!(join_type_of("Hash"), None);
         assert_eq!(join_type_of("HashAggregate"), None);
         assert_eq!(join_type_of("Seq Scan"), None);
+    }
+
+    #[test]
+    fn an_agg_or_modify_table_name_splits_into_its_structured_type() {
+        // `ExplainNode`'s `sname`, strategy, partial mode and operation
+        // (RP-1164, RP-1989).
+        let t = |name: &str, node_type: &str| structured_node_type(name, node_type.into());
+        assert_eq!(
+            t("HashAggregate", "HashAggregate"),
+            ("Aggregate".into(), Some("Hashed"), Some("Simple"), None)
+        );
+        assert_eq!(
+            t("GroupAggregate", "GroupAggregate"),
+            ("Aggregate".into(), Some("Sorted"), Some("Simple"), None)
+        );
+        assert_eq!(
+            t("Aggregate", "Aggregate"),
+            ("Aggregate".into(), Some("Plain"), Some("Simple"), None)
+        );
+        assert_eq!(
+            t("Partial HashAggregate", "Partial HashAggregate"),
+            ("Aggregate".into(), Some("Hashed"), Some("Partial"), None)
+        );
+        assert_eq!(
+            t("Finalize Aggregate", "Finalize Aggregate"),
+            ("Aggregate".into(), Some("Plain"), Some("Finalize"), None)
+        );
+        assert_eq!(
+            t("Update on e", "Update"),
+            ("ModifyTable".into(), None, None, Some("Update"))
+        );
+        assert_eq!(
+            t("WindowAgg", "WindowAgg"),
+            ("WindowAgg".into(), None, None, None)
+        );
+        assert_eq!(
+            t("Seq Scan on e", "Seq Scan"),
+            ("Seq Scan".into(), None, None, None)
+        );
     }
 
     #[test]
