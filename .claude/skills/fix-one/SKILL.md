@@ -25,7 +25,11 @@ the run does. Never wait with an `until grep ... <log>` loop: once your
 teardown deletes the log, the loop runs to its timeout (RM-997,
 2026-12-03: a 50-minute loop on a deleted `.detached-runs` log held its
 lane 36 minutes after the report). Before the report, stop (`TaskStop`)
-every background task of yours still running.
+every background task of yours still running. **Schedule no wakeup
+(`ScheduleWakeup`)**: the background `detached_run.py wait` already
+brings you back when the gate ends, and a pending wakeup holds the session
+open until it fires (RM-972, 2026-12-05: a 20-minute fallback held its
+lane 13 minutes after the report).
 
 **Integration mode: `into <branch>` in the arguments** (`/fix-one postgres
 into pg-batch`; `scripts/fix_many.sh -i pg-batch` passes it). The fix lands
