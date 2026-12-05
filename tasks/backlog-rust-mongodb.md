@@ -3328,16 +3328,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
 
 ## Found working RM-740, time-series DDL (2026-11-29)
 
-- [ ] **`collMod` checks some options in another order than mongod.** On a
-      time-series collection mongod 8.2.11 looks the index up, and refuses
-      its `prepareUnique`, before it refuses `validator` or a bad
-      `expireAfterSeconds`; this server does the reverse. On a view it
-      refuses `expireAfterSeconds` with "option not supported on a view:
-      expireAfterSeconds", where this server says it is only supported on
-      clustered collections (both 72; measured 2026-12-01).
-      Verify: tests/backlog/test_rm_found_rm905.py::test_collmod_checks_its_options_in_mongods_order
-      Backlog-ID: RM-998
-
 - [ ] **A write's pre-images take no locks of their own.** Each pre-image
       mongod 8.2.11 stores takes the global, replication state transition,
       database and collection locks once more, which a profile entry's

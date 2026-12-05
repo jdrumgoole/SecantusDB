@@ -171,10 +171,12 @@ def test_collmod_checks_the_types_of_its_index_fields(rust_mongo: Any, mongod_rs
     assert answers(rust_mongo) == want
 
 
-@pytest.mark.backlog("RM-998")
+@pytest.mark.backlog_fixed("RM-998")
 def test_collmod_checks_its_options_in_mongods_order(rust_mongo: Any, mongod_rs: Any) -> None:
     """mongod 8.2.11 checks a time-series collection's index change before its
-    other options, and refuses a view's expiry as one a view does not take."""
+    other options, and refuses a view's expiry as one a view does not take;
+    this server refused the other options first, and a view's expiry as one
+    only a clustered collection takes."""
     ts = [
         {"validator": {}, "index": {"name": "ix", "prepareUnique": True}},
         {"expireAfterSeconds": "bad", "index": {"name": "nope", "hidden": True}},

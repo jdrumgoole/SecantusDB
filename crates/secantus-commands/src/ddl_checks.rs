@@ -401,7 +401,9 @@ pub(crate) fn coll_mod_on(doc: &Document, options: &Document) -> Option<CommandE
             }
         }
     }
-    if options.contains_key("timeseries") {
+    // A view refuses a TTL as an option no view takes, and a time-series
+    // collection checks its own later (mongod 8.2.11, RM-998).
+    if options.contains_key("timeseries") || options.contains_key("viewOn") {
         return None;
     }
     match doc.get("expireAfterSeconds") {
