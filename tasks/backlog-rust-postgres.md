@@ -2699,22 +2699,22 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a boolean column equal to false prints as its not], tests/backlog/test_rp_explain_costs.py::test_plan[an is true over a boolean column is priced]
       Backlog-ID: RP-2017
 
-- [ ] **EXPLAIN ANALYZE of a class-constant join counts nothing over an
-      index-only or bitmap scan of a heap with dead versions.** With `k`'s
-      row 3 moved to another key and a new row 3 inserted, `explain
-      (analyze, costs off, timing off, summary off) select e.b from e join
-      k on e.a = k.a where e.a = 3` prints bare scans; a private PostgreSQL
-      15.20 cluster counts both, the Index Only Scan's `Heap Fetches: 2`.
-      How many dead entries such a scan still reads depends on those
-      earlier scans marked (`_bt_killitems`). PostgreSQL's join marks the
-      ones its index scan meets; here the executor joins without reading
-      the index, so nothing is marked (after a committed update, a join
-      through an Index Scan and then this one, 15.20 fetches 1 and the
-      index model gives 2). `count_class_leaf` (join_analyze.rs) declines
-      such a heap until the join's scans mark them, plain SELECTs' too.
-      Found while working RP-1303.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a class constant join over a dead version]
-      Backlog-ID: RP-1572
+- [ ] **A parameterized join's inner index scan never marks the dead
+      entries it meets.** After `update k set b = 'z' where a = 3`
+      (committed), `select k.b from e join k on e.a = k.a where e.a in
+      (3, 4)` is a Nested Loop over `Index Scan using k_pkey on k` with
+      `Index Cond: (a = e.a)`; on a private PostgreSQL 15.20 cluster that
+      scan marks the old version's entry (`kill_prior_tuple`,
+      `_bt_killitems`), and `explain (analyze, costs off, timing off,
+      summary off) select a from k where a = 3` after it prints `Heap
+      Fetches: 1`. This server prints 2: its executor joins without
+      reading any index, and only a class-constant join's scans mark
+      (`class_join_scanned`, join_analyze.rs, RP-1572). Marking needs the
+      loop's plan at execution -- which outer rows ran the inner scan,
+      each with its own parameter -- as `class_join_scanned` takes the
+      class-constant join's from the planner. Found while working RP-1572.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_a_parameterized_join_marks_the_dead_entries_it_meets
+      Backlog-ID: RP-2020
 
 - [ ] **A class-constant join beside an inequality of both tables stays a
       Hash Join.** `explain (costs off) select e.b, k.b from e join k on
