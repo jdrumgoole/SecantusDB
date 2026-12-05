@@ -946,8 +946,8 @@ pub(crate) fn window_stack(sel: &secantus_pgplan::Select) -> Option<Vec<WindowSt
 
 thread_local! {
     /// The CTEs the plan being drawn scans, each drawn once as the InitPlan
-    /// `CTE <name>` (RP-1158), by `CteScan::id`, beside its body's SQL.
-    static CTE_PLANS: std::cell::RefCell<Vec<(u64, PlanNode, String)>> =
+    /// `CTE <name>` (RP-1158).
+    static CTE_PLANS: std::cell::RefCell<Vec<CtePlan>> =
         const { std::cell::RefCell::new(Vec::new()) };
     /// Where the EXPLAIN running leaves its plan tree instead of printing
     /// it, when another EXPLAIN asked for a CTE's plan (RP-1330).
@@ -955,19 +955,43 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// The CTEs drawn so far, set aside: `(id, plan, body SQL)` each.
-pub(crate) fn set_aside_cte_plans() -> Vec<(u64, PlanNode, String)> {
+/// A CTE drawn as the InitPlan `CTE <name>`: its `CteScan::id`, its plan,
+/// and what [`secantus_pgplan::CteScan`] keeps of its body to plan it on
+/// its own (`sql`, `outer`, `own`).
+pub(crate) struct CtePlan {
+    pub(crate) id: u64,
+    pub(crate) plan: PlanNode,
+    pub(crate) sql: String,
+    pub(crate) outer: Vec<String>,
+    pub(crate) own: Vec<String>,
+}
+
+/// The CTEs drawn so far, set aside.
+pub(crate) fn set_aside_cte_plans() -> Vec<CtePlan> {
     CTE_PLANS.with(|p| std::mem::take(&mut *p.borrow_mut()))
 }
 
 /// Put back what [`set_aside_cte_plans`] took.
-pub(crate) fn restore_cte_plans(plans: Vec<(u64, PlanNode, String)>) {
+pub(crate) fn restore_cte_plans(plans: Vec<CtePlan>) {
     CTE_PLANS.with(|p| *p.borrow_mut() = plans);
 }
 
-/// Whether `n` or a node under it is a `CTE Scan`.
-pub(crate) fn scans_cte(n: &PlanNode) -> bool {
-    n.cte_id.is_some() || n.children.iter().chain(&n.init_plans).any(scans_cte)
+/// The `CTE Scan`s of `n` and the nodes under it, as `(id, CTE name)`.
+pub(crate) fn cte_scans(n: &PlanNode) -> Vec<(u64, String)> {
+    let mut out = Vec::new();
+    if let Some(id) = n.cte_id {
+        let name = n
+            .props
+            .iter()
+            .find(|(k, _)| k == "CTE Name")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        out.push((id, name));
+    }
+    for c in n.children.iter().chain(&n.init_plans) {
+        out.extend(cte_scans(c));
+    }
+    out
 }
 
 /// The estimate of the plan of the CTE `id`, once priced.
@@ -975,8 +999,8 @@ pub(crate) fn cte_plan_estimate(id: u64) -> Option<crate::scan_estimate::Estimat
     CTE_PLANS.with(|p| {
         p.borrow()
             .iter()
-            .find(|(i, _, _)| *i == id)
-            .and_then(|(_, n, _)| n.estimate)
+            .find(|c| c.id == id)
+            .and_then(|c| c.plan.estimate)
     })
 }
 
@@ -986,7 +1010,7 @@ pub(crate) fn cte_plans_cost() -> Option<f64> {
     CTE_PLANS.with(|p| {
         p.borrow()
             .iter()
-            .map(|(_, n, _)| n.estimate.map(|e| e.1))
+            .map(|c| c.plan.estimate.map(|e| e.1))
             .sum()
     })
 }
@@ -1039,10 +1063,18 @@ fn cte_scan(c: &secantus_pgplan::CteScan, alias: &str, scan: &ScanChooser<'_>) -
             alias
         },
     ));
-    if !CTE_PLANS.with(|p| p.borrow().iter().any(|(id, _, _)| *id == c.id)) {
+    if !CTE_PLANS.with(|p| p.borrow().iter().any(|p| p.id == c.id)) {
         let mut body = plan_tree(&c.plan, scan);
         body.subplan_name = Some(format!("CTE {}", c.name));
-        CTE_PLANS.with(|p| p.borrow_mut().push((c.id, body, c.sql.clone())));
+        CTE_PLANS.with(|p| {
+            p.borrow_mut().push(CtePlan {
+                id: c.id,
+                plan: body,
+                sql: c.sql.clone(),
+                outer: c.outer.clone(),
+                own: c.own.clone(),
+            });
+        });
     }
     n
 }
@@ -1055,7 +1087,7 @@ pub(crate) fn take_cte_plans() -> Vec<PlanNode> {
     CTE_PLANS
         .with(|p| std::mem::take(&mut *p.borrow_mut()))
         .into_iter()
-        .map(|(_, n, _)| n)
+        .map(|c| c.plan)
         .collect()
 }
 

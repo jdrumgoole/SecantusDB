@@ -3256,22 +3256,19 @@ a regression test.
       Verify: tests/backlog/test_rp_cte_scan.py::test_a_where_constant_fixing_a_cte_scans_order_by_key_drops_it
       Backlog-ID: RP-2050
 
-- [ ] **A CTE that reads another CTE is unpriced, and a WITH inside a
-      CTE is drawn beside it.** `explain with c as materialized (select a
-      from k), d as materialized (select a from c) select * from d`
-      prints zeros on `CTE Scan on d` and on `d`'s plan, `CTE Scan on c`;
-      PostgreSQL (a private 15.20 cluster) prints `CTE Scan on d
-      (cost=35.00..55.00 rows=1000 width=4)` over `CTE Scan on c
-      (cost=0.00..20.00 rows=1000 width=4)`. RP-1330 prices a CTE's plan
-      by planning its body's SQL on its own (`price_cte_plans`), which a
-      body naming a CTE of the statement around it cannot be, so such a
-      body is left as drawn. `with c as materialized (with d as
-      materialized (select a from k) select a from d) select * from c`
-      prints `CTE d` beside `CTE c` under the top node; PostgreSQL prints
-      it under `c`'s own plan, `CTE Scan on d  (cost=15.00..35.00
-      rows=1000 width=4)`. Found while working RP-1330.
-      Verify: tests/backlog/test_rp_cte_scan.py::test_a_cte_reading_another_cte_is_priced
-      Backlog-ID: RP-1736
+- [ ] **A join of CTE Scans with no join clause is unpriced.** `explain
+      with c as materialized (select a from k), d as materialized (select
+      b from e) select * from c, d` prints zeros on the `Nested Loop` and
+      both `CTE Scan`s; PostgreSQL (a private 15.20 cluster) prints `Nested
+      Loop  (cost=30.00..20060.00 rows=1000000 width=36)` over `CTE Scan on
+      c  (cost=0.00..20.00 rows=1000 width=4)` and `CTE Scan on d
+      (cost=0.00..20.00 rows=1000 width=32)`: `initial_cost_nestloop` with
+      the inner side rescanned at `cost_rescan`'s price for a CteScan (its
+      tuplestore re-read, a `cpu_tuple_cost` a row). RP-1330's
+      `cte_join_estimate` prices only a join on one column equality. Found
+      while working RP-1736.
+      Verify: tests/backlog/test_rp_cte_scan.py::test_a_cross_join_of_cte_scans_is_priced
+      Backlog-ID: RP-2052
 
 - [ ] **EXPLAIN does not number a CTE's relation after the query's own
       of the same name.** `explain (costs off) with c as materialized
@@ -3283,7 +3280,11 @@ a regression test.
       Key in the CTE's plan takes the same name: `with c as materialized
       (select * from k order by b) select * from k, c where k.a = c.a
       order by k.b` prints `Sort Key: k.b` in `CTE c` (RP-1331 prefixes
-      it by the scan below) for PostgreSQL's `Sort Key: k_1.b`.
+      it by the scan below) for PostgreSQL's `Sort Key: k_1.b`. A CTE's
+      body reading another CTE the query reads too takes the same rule:
+      `with c as materialized (select a from k), d as materialized (select
+      a from c) select * from d, c` prints `CTE Scan on c c_1` in `CTE d`
+      on PostgreSQL, `CTE Scan on c` here (seen while working RP-1736).
       Verify: tests/backlog/test_rp_cte_scan.py::test_a_cte_bodys_relation_is_numbered_after_the_querys
       Backlog-ID: RP-1737
 

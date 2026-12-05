@@ -97,22 +97,83 @@ impl PgHandler {
 
     /// Draw and price the plan of each CTE `inner` scans, for the `CTE
     /// Scan`s [`explain::plan_tree`] then draws of it.
+    ///
+    /// Each body is planned on its own as [`secantus_pgplan::CteScan::sql`]
+    /// writes it (RP-1736): a CTE of the statement it reads is in that
+    /// SQL's WITH, so its InitPlan, and the charge `SS_charge_for_initplans`
+    /// made for it, come off the plan again -- in PostgreSQL it is the
+    /// statement's, a CTE Scan of the level above (`ctelevelsup`). A CTE
+    /// of the body's own WITH stays under the body's plan, and is no
+    /// longer one of the statement's.
     pub(crate) fn price_cte_plans(&self, inner: &Statement) {
         drop(explain::plan_tree(inner, &|_, _| None));
         let mut plans = explain::set_aside_cte_plans();
-        for (_, plan, sql) in &mut plans {
-            // A body that scans another CTE does not plan on its own as
-            // it does here: its SQL names a CTE of the statement around
-            // it, or holds its own WITH already inlined. It stays as
-            // drawn, unpriced.
-            if sql.is_empty() || explain::scans_cte(plan) {
+        // The CTE Scans of each plan as drawn, of its own WITH's CTEs.
+        let mut nested: Vec<Vec<u64>> = Vec::with_capacity(plans.len());
+        let mut priced = vec![false; plans.len()];
+        for (i, cte) in plans.iter_mut().enumerate() {
+            let scans = explain::cte_scans(&cte.plan);
+            nested.push(
+                scans
+                    .iter()
+                    .filter(|(_, name)| cte.own.contains(name))
+                    .map(|(id, _)| *id)
+                    .collect(),
+            );
+            // A CTE it scans that its SQL does not define (one of a query
+            // around the statement) leaves it as drawn, unpriced.
+            if cte.sql.is_empty()
+                || scans
+                    .iter()
+                    .any(|(_, name)| !cte.outer.contains(name) && !cte.own.contains(name))
+            {
                 continue;
             }
-            if let Some(mut priced) = self.explained_tree(sql) {
-                priced.subplan_name = plan.subplan_name.take();
-                *plan = priced;
+            let Some(mut tree) = self.explained_tree(&cte.sql) else {
+                continue;
+            };
+            if !cte.outer.is_empty() {
+                let is_outer = |n: &explain::PlanNode| {
+                    n.subplan_name
+                        .as_deref()
+                        .and_then(|s| s.strip_prefix("CTE "))
+                        .is_some_and(|name| cte.outer.iter().any(|o| o == name))
+                };
+                let charged: Option<f64> = tree
+                    .init_plans
+                    .iter()
+                    .filter(|n| is_outer(n))
+                    .map(|n| n.estimate.map(|e| e.1))
+                    .sum();
+                let (Some(charged), Some(e)) = (charged, tree.estimate.as_mut()) else {
+                    continue;
+                };
+                e.0 -= charged;
+                e.1 -= charged;
+                tree.init_plans.retain(|n| !is_outer(n));
+            }
+            tree.subplan_name = cte.plan.subplan_name.take();
+            cte.plan = tree;
+            priced[i] = true;
+        }
+        // A CTE of a body's own WITH is drawn under that body's plan, once
+        // the body is priced: under a CTE so drawn, so are its own.
+        let mut dropped: Vec<u64> = Vec::new();
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for (i, cte) in plans.iter().enumerate() {
+                if priced[i] || dropped.contains(&cte.id) {
+                    for id in &nested[i] {
+                        if !dropped.contains(id) {
+                            dropped.push(*id);
+                            grew = true;
+                        }
+                    }
+                }
             }
         }
+        plans.retain(|c| !dropped.contains(&c.id));
         explain::restore_cte_plans(plans);
     }
 
