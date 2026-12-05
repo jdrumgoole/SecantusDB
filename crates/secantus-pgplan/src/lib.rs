@@ -14543,7 +14543,7 @@ fn plan_explain_statement(
             _ => Vec::new(),
         })
     })?;
-    let join_conds = barrier_view::in_from_order(&query, join_conds);
+    let join_conds = barrier_view::in_from_order(&query, join_conds, &mut join_cond_splits);
     // Without ANALYZE the statement is planned and not run.
     let inner = if options.analyze {
         plan_node(query, lookup, params)?

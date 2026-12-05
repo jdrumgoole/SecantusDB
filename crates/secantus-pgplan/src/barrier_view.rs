@@ -148,29 +148,46 @@ fn shown(rel: &str, col: &str) -> String {
     )
 }
 
-/// The one clause of an inner join of two relations (RP-1707), in FROM
+/// The clauses of an inner join of two relations (RP-1707), in FROM
 /// order: `build_join_rel` makes a join relation's clauses once, for the
 /// first pair of sides it is built from, and `create_join_clause` writes
 /// a class's equality as that pair's first side and then its second,
 /// however the ON or the WHERE wrote it and whichever side is the plan's
 /// outer one. (A hash or merge join writes its outer side first itself.)
-/// Only a clause of two bare columns that prints as just that is changed.
-pub(crate) fn in_from_order(query: &N, mut conds: Vec<String>) -> Vec<String> {
-    let swapped = || -> Option<(String, String)> {
+/// Several equalities (RP-1705) are each written so, in the order the ON
+/// gave them, and so are an ON's equalities split from its other
+/// conjuncts (`splits`, a nested loop's Join Filter lists both). Only
+/// clauses of two bare columns that print as just that are changed, and
+/// not where two equalities share a column: one class then joins on its
+/// first members (`class_join_texts`).
+pub(crate) fn in_from_order(
+    query: &N,
+    mut conds: Vec<String>,
+    splits: &mut [Option<(String, String)>],
+) -> Vec<String> {
+    // Each equality's text as written and in FROM order, and whether the
+    // ON (or the WHERE) is those equalities alone.
+    let swapped = || -> Option<(Vec<(String, String)>, bool)> {
         let N::SelectStmt(s) = query else {
             return None;
         };
-        let (left, right, clause) = match s.from_clause.as_slice() {
+        let (left, right, quals, only) = match s.from_clause.as_slice() {
             [item] => match item.node.as_ref()? {
                 N::JoinExpr(j)
                     if j.jointype == JoinType::JoinInner as i32
                         && !j.is_natural
                         && j.using_clause.is_empty() =>
                 {
+                    let mut quals = Vec::new();
+                    and_args(j.quals.as_deref()?.clone(), &mut quals);
+                    let all = quals.len();
+                    quals.retain(|q| equality(q).is_some());
+                    let only = quals.len() == all;
                     (
                         relation(j.larg.as_deref())?,
                         relation(j.rarg.as_deref())?,
-                        j.quals.as_deref()?.clone(),
+                        quals,
+                        only,
                     )
                 }
                 _ => return None,
@@ -179,25 +196,60 @@ pub(crate) fn in_from_order(query: &N, mut conds: Vec<String>) -> Vec<String> {
                 let mut quals = Vec::new();
                 and_args(s.where_clause.as_deref()?.clone(), &mut quals);
                 quals.retain(|q| equality(q).is_some());
-                let [clause] = quals.as_slice() else {
-                    return None;
-                };
-                (relation(Some(l))?, relation(Some(r))?, clause.clone())
+                (relation(Some(l))?, relation(Some(r))?, quals, true)
             }
             _ => return None,
         };
-        let [a, b] = equality(&clause)?;
         let names = [left, right].map(join_removal::shown_name);
-        if a.0 != names[1] || b.0 != names[0] {
-            return None;
+        let mut texts = Vec::new();
+        let mut columns: Vec<(String, String)> = Vec::new();
+        for q in &quals {
+            let [a, b] = equality(q)?;
+            let reversed = match (
+                a.0 == names[1] && b.0 == names[0],
+                a.0 == names[0] && b.0 == names[1],
+            ) {
+                (true, _) => true,
+                (_, true) => false,
+                _ => return None,
+            };
+            for c in [&a, &b] {
+                if columns.contains(c) {
+                    return None;
+                }
+                columns.push(c.clone());
+            }
+            let (a, b) = (shown(&a.0, &a.1), shown(&b.0, &b.1));
+            let written = format!("({a} = {b})");
+            texts.push(if reversed {
+                (written, format!("({b} = {a})"))
+            } else {
+                (written.clone(), written)
+            });
         }
-        let (a, b) = (shown(&a.0, &a.1), shown(&b.0, &b.1));
-        Some((format!("({a} = {b})"), format!("({b} = {a})")))
+        (!texts.is_empty()).then_some((texts, only))
+    };
+    let and = |v: Vec<&String>| match v.as_slice() {
+        [one] => (*one).clone(),
+        many => format!(
+            "({})",
+            many.iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(" AND ")
+        ),
     };
     if let [cond] = conds.as_mut_slice() {
-        if let Some((written, ordered)) = swapped() {
-            if *cond == written {
-                *cond = ordered;
+        if let Some((texts, only)) = swapped() {
+            let written = and(texts.iter().map(|(w, _)| w).collect());
+            let ordered = and(texts.iter().map(|(_, o)| o).collect());
+            if only && *cond == written {
+                *cond = ordered.clone();
+            }
+            if let [Some((hash, _))] = splits {
+                if *hash == written {
+                    *hash = ordered;
+                }
             }
         }
     }
@@ -1028,5 +1080,50 @@ mod rp1704_barrier_read {
         ] {
             assert_eq!(read(sql), None, "{sql}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ordered(sql: &str, cond: &str, split: Option<(&str, &str)>) -> (String, Option<String>) {
+        let parsed = pg_query::parse(sql).unwrap();
+        let stmt = parsed.protobuf.stmts[0].stmt.as_ref().unwrap();
+        let query = stmt.node.clone().unwrap();
+        let mut splits = [split.map(|(h, r)| (h.to_string(), r.to_string()))];
+        let conds = in_from_order(&query, vec![cond.to_string()], &mut splits);
+        let [split] = splits;
+        (conds[0].clone(), split.map(|(h, _)| h))
+    }
+
+    /// Each equality of an inner join's ON is written in FROM order, in
+    /// the ON's order (RP-1705), and so are the equalities split from its
+    /// other conjuncts.
+    #[test]
+    fn several_equalities_are_written_in_from_order() {
+        let sql = "select 1 from o join o o2 on o2.a = o.a and o2.c = o.c";
+        let on = "((o2.a = o.a) AND (o2.c = o.c))";
+        assert_eq!(ordered(sql, on, None).0, "((o.a = o2.a) AND (o.c = o2.c))");
+        let sql = "select 1 from o o2 join o on o.a = o2.a and o2.c = o.c";
+        let on = "((o.a = o2.a) AND (o2.c = o.c))";
+        assert_eq!(ordered(sql, on, None).0, "((o2.a = o.a) AND (o2.c = o.c))");
+        let sql = "select 1 from o, o o2 where o2.a = o.a and o2.c = o.c";
+        let on = "((o2.a = o.a) AND (o2.c = o.c))";
+        assert_eq!(ordered(sql, on, None).0, "((o.a = o2.a) AND (o.c = o2.c))");
+        let sql = "select 1 from o join o o2 on o2.a = o.a and o2.c < o.c";
+        let on = "((o2.a = o.a) AND (o2.c < o.c))";
+        let (cond, hash) = ordered(sql, on, Some(("(o2.a = o.a)", "(o2.c < o.c)")));
+        assert_eq!(cond, on);
+        assert_eq!(hash.as_deref(), Some("(o.a = o2.a)"));
+    }
+
+    /// Two equalities sharing a column make one class, whose clauses
+    /// `class_join_texts` writes: left as the ON wrote them.
+    #[test]
+    fn a_shared_column_is_left_as_written() {
+        let sql = "select 1 from o join o o2 on o2.a = o.a and o2.a = o.c";
+        let on = "((o2.a = o.a) AND (o2.a = o.c))";
+        assert_eq!(ordered(sql, on, None).0, on);
     }
 }

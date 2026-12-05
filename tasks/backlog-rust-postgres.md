@@ -3170,18 +3170,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a view read alone is its table], tests/backlog/test_rp_explain_costs.py::test_plan[a view over a view read alone is its table]
       Backlog-ID: RP-2043
 
-- [ ] **A join of two very small tables on two equalities is a Hash
-      Join.** `explain select o.c, o2.c from o join o o2 on o2.a = o.a and
-      o2.c = o.c` (`o` one analysed row) prints an unpriced `Hash Join`
-      on both; a private PostgreSQL 15.20 cluster prints a `Nested Loop`
-      with both in its `Join Filter`. The same holds beside an inequality
-      (`and o2.c < o.c`), which PostgreSQL lists first. `hash_join_of`
-      declines where a nested loop comes within the fuzz factor of the
-      hash and merge paths beside further clauses or a join filter. Found
-      while working RP-1326.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a nested loop of two one-row tables on two equalities]
-      Backlog-ID: RP-1705
-
 - [ ] **EXPLAIN never prints a parallel plan.** `explain select big.b,
       w.b from big join w on w.a = big.a` (20,000 analysed rows each, 600
       and 900 bytes of text) prints a serial Hash Join, `(cost=3660.00..

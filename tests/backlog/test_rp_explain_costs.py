@@ -5038,6 +5038,64 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  ->  Seq Scan on o o2  (cost=0.00..1.01 rows=1 width=8)",
         ],
     ),
+    # Measured on PostgreSQL 15.20 (2026-12-05, a private cluster): the ON's
+    # other conjunct first (`joininfo` before the class's clauses), each
+    # equality in FROM order whichever way it was written.
+    "a nested loop of two one-row tables on an equality beside an inequality": (
+        "RP-1705",
+        _BARRIER,
+        "explain select o.c, o2.c from o join o o2 on o2.a = o.a and o2.c < o.c",
+        [
+            "Nested Loop  (cost=0.00..2.04 rows=1 width=8)",
+            "  Join Filter: ((o2.c < o.c) AND (o.a = o2.a))",
+            "  ->  Seq Scan on o  (cost=0.00..1.01 rows=1 width=8)",
+            "  ->  Seq Scan on o o2  (cost=0.00..1.01 rows=1 width=8)",
+        ],
+    ),
+    "a nested loop of two one-row tables on two equalities and a <>": (
+        "RP-1705",
+        _BARRIER,
+        "explain select o.c, o2.c from o join o o2 on o2.a = o.a and o2.c = o.c and o2.a <> o.c",
+        [
+            "Nested Loop  (cost=0.00..2.04 rows=1 width=8)",
+            "  Join Filter: ((o2.a <> o.c) AND (o.a = o2.a) AND (o.c = o2.c))",
+            "  ->  Seq Scan on o  (cost=0.00..1.01 rows=1 width=8)",
+            "  ->  Seq Scan on o o2  (cost=0.00..1.01 rows=1 width=8)",
+        ],
+    ),
+    "a nested loop of two one-row tables on two equalities in the ON's order": (
+        "RP-1705",
+        _BARRIER,
+        "explain select o.c, o2.c from o join o o2 on o2.c = o.c and o2.a = o.a",
+        [
+            "Nested Loop  (cost=0.00..2.04 rows=1 width=8)",
+            "  Join Filter: ((o.c = o2.c) AND (o.a = o2.a))",
+            "  ->  Seq Scan on o  (cost=0.00..1.01 rows=1 width=8)",
+            "  ->  Seq Scan on o o2  (cost=0.00..1.01 rows=1 width=8)",
+        ],
+    ),
+    "a nested loop of two one-row tables on two equalities, the alias first": (
+        "RP-1705",
+        _BARRIER,
+        "explain select o.c, o2.c from o o2 join o on o.a = o2.a and o.c = o2.c",
+        [
+            "Nested Loop  (cost=0.00..2.04 rows=1 width=8)",
+            "  Join Filter: ((o2.a = o.a) AND (o2.c = o.c))",
+            "  ->  Seq Scan on o o2  (cost=0.00..1.01 rows=1 width=8)",
+            "  ->  Seq Scan on o  (cost=0.00..1.01 rows=1 width=8)",
+        ],
+    ),
+    "a comma join of two one-row tables on two equalities": (
+        "RP-1705",
+        _BARRIER,
+        "explain select o.c, o2.c from o, o o2 where o2.a = o.a and o2.c = o.c",
+        [
+            "Nested Loop  (cost=0.00..2.04 rows=1 width=8)",
+            "  Join Filter: ((o.a = o2.a) AND (o.c = o2.c))",
+            "  ->  Seq Scan on o  (cost=0.00..1.01 rows=1 width=8)",
+            "  ->  Seq Scan on o o2  (cost=0.00..1.01 rows=1 width=8)",
+        ],
+    ),
     "a join of two large tables is parallel": (
         "RP-1706",
         _LARGE,
@@ -29617,6 +29675,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1705",
         "RP-1617",
         "RP-2037",
         "RP-1598",

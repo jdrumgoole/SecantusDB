@@ -15634,6 +15634,37 @@ fn hash_join_of_with(
             [semi(&a, unique_a), semi(&b, unique_b)],
         )
     };
+    // A nested loop's Join Filter: the ON's other conjuncts, then its
+    // equalities (`build_joinrel_restrictlist`: the `joininfo` clauses
+    // before `generate_join_implied_equalities`', and an outer join's
+    // clause distributed again after `reconsider_outer_join_clauses`),
+    // each its operators' cost, and `order_qual_clauses`' stable sort by
+    // cost: `Some(true)` where the conjuncts come first. Drawn where the
+    // conjuncts cost alike and every equality sorts on one side of them;
+    // `Some(None)` where there are none, `None` where not drawn.
+    let nest_filters_first = || -> Option<Option<bool>> {
+        if filter.count == 0 {
+            return Some(None);
+        }
+        let each = filter.ops / filter.count as f64;
+        let alike = match filter.costly {
+            Some(false) => filter.ops == filter.count as f64,
+            Some(true) => true,
+            None => false,
+        };
+        let clauses: Vec<f64> = std::iter::once(1.0 + a.key_ops + b.key_ops)
+            .chain(more.iter().map(|(x, y)| 1.0 + x.key_ops + y.key_ops))
+            .collect();
+        if !alike {
+            None
+        } else if clauses.iter().all(|&c| c >= each) {
+            Some(Some(true))
+        } else if clauses.iter().all(|&c| c < each) {
+            Some(Some(false))
+        } else {
+            None
+        }
+    };
     // The merges and nested loops over a unique key's index (RP-377).
     let other_paths = if unique_key && !left_fixed {
         Some(unique_key_other_paths(
@@ -15729,36 +15760,8 @@ fn hash_join_of_with(
         let costs: Vec<(f64, f64)> = choices.iter().map(|&(_, c)| c).collect();
         let (pick, (s, t)) = choices[joincost::limit_choice_of(&costs, rows, count, offset)?];
         if let JoinPick::Nest { plan, .. } = pick {
-            // Its Join Filter: the ON's other conjuncts, then its
-            // equalities (`build_joinrel_restrictlist`: the `joininfo`
-            // clauses before `generate_join_implied_equalities`', and an
-            // outer join's clause distributed again after
-            // `reconsider_outer_join_clauses`), each its operators' cost,
-            // and `order_qual_clauses`' stable sort by cost. Drawn where
-            // the conjuncts cost alike and every equality sorts on one
-            // side of them.
-            let filters_first = if filter.count == 0 {
-                None
-            } else {
-                let each = filter.ops / filter.count as f64;
-                let alike = match filter.costly {
-                    Some(false) => filter.ops == filter.count as f64,
-                    Some(true) => true,
-                    None => false,
-                };
-                let clauses: Vec<f64> = std::iter::once(1.0 + a.key_ops + b.key_ops)
-                    .chain(more.iter().map(|(x, y)| 1.0 + x.key_ops + y.key_ops))
-                    .collect();
-                if !alike {
-                    return None;
-                } else if clauses.iter().all(|&c| c >= each) {
-                    Some(true)
-                } else if clauses.iter().all(|&c| c < each) {
-                    Some(false)
-                } else {
-                    return None;
-                }
-            };
+            // Its Join Filter in `order_qual_clauses`' order.
+            let filters_first = nest_filters_first()?;
             let (first, second) = if plan.b_outer { (&b, &a) } else { (&a, &b) };
             return Some((
                 a.scan,
@@ -15816,11 +15819,13 @@ fn hash_join_of_with(
         // already holds and no hash path then replaces it
         // (`compare_path_costs_fuzzily`, RP-1171). Over a unique key, its
         // index's merge and parameterized loop are weighed first. Beside
-        // further clauses, a join filter or an expression key, not
-        // modelled.
-        if multi || filter.count != 0 || expr_key {
+        // further clauses and a join filter (RP-1705) each pair checks
+        // them all, its Join Filter in `order_qual_clauses`' order; over
+        // an expression key, not modelled.
+        if expr_key {
             return None;
         }
+        let filters_first = nest_filters_first()?;
         let n = (nest.startup, nest.total);
         let wins = |new: (f64, f64), old: (f64, f64)| match better(new, old, 1.01) {
             Some(w) => w,
@@ -15845,7 +15850,7 @@ fn hash_join_of_with(
             (nest.startup, nest.total, rows, width),
             JoinPick::Nest {
                 plan: nest,
-                filters_first: None,
+                filters_first,
             },
             [first.index.clone(), second.index.clone()],
         ));
