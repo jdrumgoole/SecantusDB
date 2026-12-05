@@ -401,9 +401,17 @@ pub(crate) fn catalog_findings_after(
                 bson::Bson::Double(d) => Some(*d as i64),
                 _ => None,
             });
-            if version != Some(2) {
+            // Version 1 is keyed in KeyString V0, which this server writes
+            // too, except for `_id_`, whose keys it reads as version 2's.
+            let keyed = match version {
+                Some(2) => true,
+                Some(1) => name != "_id_",
+                _ => false,
+            };
+            if !keyed {
                 out.push(format!(
-                    "{ns}'s index {name} of version {:?} (this server keys version 2)",
+                    "{ns}'s index {name} of version {:?} (this server keys version 2, \
+                     and version 1 but for _id)",
                     spec.get("v")
                 ));
             }

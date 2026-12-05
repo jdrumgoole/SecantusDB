@@ -258,11 +258,12 @@ def test_an_upsert_with_an_expr_is_refused_whatever_matches(rust_mongo: Any, mon
     assert answers[1] == answers[0]
 
 
-@pytest.mark.backlog("RM-1031")
+@pytest.mark.backlog_fixed("RM-1031")
 def test_a_rooted_or_of_one_index_with_an_expr_is_one_scan(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 reads both branches, which share `a: 1`, through one
     scan of `a_1` under a FETCH that tests the `$or` (measured 2026-12-01);
-    this server has an OR of two scans of it."""
+    this server had an OR of two scans of it, and then sorted the `$or`'s
+    filters where mongod keeps them in branch order."""
 
     def plan(client: Any) -> dict:
         db = client[fresh("rooted_or")]
@@ -279,3 +280,29 @@ def test_a_rooted_or_of_one_index_with_an_expr_is_one_scan(rust_mongo: Any, mong
     want = plan(mongod)
     assert want["inputStage"]["stage"] == "FETCH"
     assert plan(rust_mongo) == want
+
+
+@pytest.mark.backlog_fixed("RM-1031")
+def test_a_rooted_or_of_one_index_runs_its_expr_where_mongod_does(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """With the `$expr` failing on one document, a `find` with a `batchSize`
+    of 2 and a delete of many give mongod 8.2.11's answers (measured
+    2026-12-05): both read the one scan, so they test the `$expr` on the
+    same documents."""
+    q = QUERIES["rooted_or"]
+
+    def answers(client: Any) -> list:
+        db = client[fresh("rooted_or_runs")]
+        try:
+            seed(db, 7, ("a",))
+            first = db.command({"find": "g", "filter": q, "batchSize": 2}, check=False)
+            found = failure(first) or [d["_id"] for d in first["cursor"]["firstBatch"]]
+            seed(db, 7, ("a",))
+            deleted = db.command({"delete": "g", "deletes": [{"q": q, "limit": 0}]}, check=False)
+            gone = failure(deleted) and failure(deleted)[0], deleted.get("n")
+            return [found, gone, db.g.count_documents({})]
+        finally:
+            client.drop_database(db.name)
+
+    assert answers(rust_mongo) == answers(mongod)

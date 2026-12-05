@@ -246,6 +246,21 @@ These are explicit non-goals. Don't add them without a reason.
 
 ## 5. Known bugs and edge cases to watch
 
+- [ ] **A collectionless `aggregate` with a correlated `$lookup` counted one
+      global IS too many once on Linux CI.**
+      `test_a_collectionless_aggregate_reads_under_no_lock[pipeline $lookup
+      correlated after its first stage]` (RM-357's regression test) failed
+      in the `mdb-binary (backlog)` job of a gate run of RM-1055 on
+      2026-12-05: ours wrote `Global: {r: 4}` where mongod (time-based
+      yields off) wrote 3. The change under test touched only update /
+      delete / explain filters; the case passed 3 of 3 on macOS and in the
+      immediate CI rerun. Our server's own yields, which load decides (as
+      mongod's did in RM-768), are the first suspect: find what took the
+      extra lock before changing the count. Found 2026-12-05 working RM-1055.
+      Verify: none -- an intermittent miss in RM-357's regression test
+      (tests/backlog/test_rm_355_364.py::test_a_collectionless_aggregate_reads_under_no_lock),
+      which passes when the extra lock is not taken; no deterministic gap test can show it
+      Backlog-ID: RM-1085
 
 
 - [ ] **OPEN — a `mongod_live` interrupt-check case fails when none of
@@ -949,16 +964,6 @@ These are explicit non-goals. Don't add them without a reason.
       Measured 2026-11-30.
       Backlog-ID: RM-363
       Verify: tests/backlog/test_rm_355_364.py::test_a_time_series_group_read_another_way_counts_what_it_examined
-- [ ] **A rooted `$or` whose branches share a predicate and an index is an OR.**
-      For `{$or: [{a: 1, b: {$gt: 2}, $expr}, {b: 3, a: 1}]}` over `a_1`
-      alone, mongod 8.2.11 reads one scan of `a_1` under a FETCH that tests
-      the `$or` of what is left (still under a SUBPLAN); this server plans
-      an OR of two scans. Where the `$expr` fails on a document, they run it
-      on different ones: a `find` with a `batchSize` of 2 answers here and
-      fails there, and a delete of many deletes 400 where mongod deletes
-      none. Found 2026-12-01 (RM-937).
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm937.py::test_a_rooted_or_of_one_index_with_an_expr_is_one_scan
-      Backlog-ID: RM-1031
 - [ ] **A `distinct` does not try an `$or` beside an indexed predicate.** For
       `distinct("b", {$or: [{b: 3, a: 1}, {a: 2, b: 4}], $expr: {$gt: ["$b",
       0]}})` over `a_1` and `b_1`, mongod 8.2.11 reads the `$or`'s branches
@@ -970,16 +975,6 @@ These are explicit non-goals. Don't add them without a reason.
       under its executor's prefix (measured 2026-12-01, RM-937).
       Verify: tests/backlog/test_rm_found_2026_12_01_rm939.py::test_a_distinct_tries_an_or_beside_an_expr, tests/backlog/test_rm_found_2026_12_01_rm937.py::test_a_distinct_beside_a_contained_or_fails_in_its_trial
       Backlog-ID: RM-974
-- [ ] **A time bound on a time-series read does not bound the buckets it
-      counts as examined.** mongod 8.2.11 starts and stops its
-      `CLUSTERED_IXSCAN` at the bucket `_id`s the bound gives: 3 of 5
-      buckets for `t < base + 4h` over one bucket every two hours. A
-      `$natural: -1` hint examines 2 there, and 4 for `t > base + 4h`; the
-      slot-based engine's reads (an inclusion `$project`, a `$group`) count
-      one less at a bound in some shapes. `BucketScan::next_buffer` reads
-      every bucket and counts all 5. Found 2026-12-01 (RM-918).
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm918.py::test_a_time_bound_on_a_time_series_collection_bounds_what_is_examined
-      Backlog-ID: RM-1044
 - [ ] **An `$in` branch of a rooted `$or` is not exploded for the sort.**
       mongod 8.2.11 explodes each branch's scan that needs it and merges
       them all in one `SORT_MERGE`: `{$or: [{a: {$in: [1, 2]}}, {c: 1}]}`
@@ -1776,16 +1771,6 @@ Still different:
       46579348152, found with RM-927, 2026-12-01).
       Verify: tests/backlog/test_rm_040_split.py::test_a_writes_operation_time_is_its_own
       Backlog-ID: RM-969
-- [ ] **A `v: 1` index is stored as version 2.** mongod 8.2.11 keys it in
-      KeyString V0 (`formatVersion` 6 or 13) and its `_mdb_catalog` row says
-      `v: 1`. Here its table is keyed as a version 2 one (`formatVersion` 8
-      or 14) and its row says 2, so a mongod handed the store lists 2;
-      `listIndexes` and `$listCatalog` answer 1 from the registry
-      (`list_asked_versions`). The row must not say 1 before the table is
-      keyed so, and `store_format` refuses a version 1 index. It needs
-      KeyString V0, written and adopted. (Found with RM-928, 2026-12-01.)
-      Verify: tests/backlog/test_rm_storage_model.py::test_mongod_opens_a_version_1_index_as_one
-      Backlog-ID: RM-1063
 
 ### 7.081 Geo queries -- 2026-10-13
 
@@ -2208,14 +2193,6 @@ What is left, all on the RUST MongoDB server:
       stats all come from running the plan. Not a printed stand-in.
       Backlog-ID: RM-071
       Verify: tests/backlog/test_rm_057_084.py::test_explain_of_a_group_pushed_into_the_query
-- [ ] **The explain of a view's `$near` find is not refused with
-      5626500.** mongod 8.2.11 answers 5626500 (`$geoNear, $near, and
-      $nearSphere are not allowed in this context ...`) for `explain` of a
-      `find` on a view with `{a: {$near: [0, 0]}}`; this server answers 291.
-      (A `$near` in a sub-pipeline's `$match` and in a `$geoNear` query was
-      fixed with RM-1036.) Found 2026-12-01 working RM-911.
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm911.py::test_a_near_in_a_views_find_explain_is_refused
-      Backlog-ID: RM-1053
 - [ ] **An undefined variable in some pipeline filters is not refused
       (17276).** mongod 8.2.11 gives `Use of undefined variable: NOPE` for
       `{$expr: "$$NOPE"}` in a `$match` of a `$unionWith` pipeline (2
@@ -2228,16 +2205,6 @@ What is left, all on the RUST MongoDB server:
       parsed, names the argument. Found 2026-12-01 working RM-911.
       Verify: tests/backlog/test_rm_found_2026_12_01_rm911.py::test_an_undefined_variable_in_a_pipeline_filter_is_refused
       Backlog-ID: RM-1054
-- [ ] **An `update` or `delete` does not fold its `let` into its filter.**
-      mongod 8.2.11 refuses `{$expr: {$divide: [1, "$$v"]}}` with `let: {v:
-      0}` as 2 `Failed to optimize expression :: caused by :: can't $divide
-      by zero`, over an empty collection and in an explain too. This server
-      answers `can't $divide by zero` when it meets a document, else `ok`.
-      A 2026-10-24 measurement (`expression_problem_in_filter_with`) has the
-      two answering `n: 0` on an empty collection: find what differed before
-      fixing it. Found 2026-12-01 working RM-911.
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm911.py::test_a_write_folds_its_let_into_its_filter
-      Backlog-ID: RM-1055
 - [ ] **An SBE plan's `InList` is always printed in the command's order.**
       mongod 8.2.11 sorts some lists in place while it canonicalises the
       filter, and `slotBasedPlan` shows it: `{$and: [{a: {$in: [2, 1]}},
@@ -2270,17 +2237,6 @@ What is left, all on the RUST MongoDB server:
       RM-071.
       Verify: tests/backlog/test_rm_found_2026_11_30_rm071_regex.py::test_a_regex_equals_only_one_with_its_options_as_written
       Backlog-ID: RM-929
-- [ ] **`explain` prints the `$not` of a negation as a nested `$not`.**
-      mongod 8.2.11 prints `{c: {$not: {$ne: 3}}}` as `{$nor: [{c: {$not:
-      {$eq: 3}}}]}`, and so the `$not` of a `$nin`, a `$not` or a falsy
-      `$exists`, a `$nor` of one such clause, and any of them in an `$and`
-      or `$or`. This server prints `{c: {$not: {$ne: 3}}}` or `{c: {$not:
-      {$not: ...}}}`. `not_of` and `negate` (`secantus-core`'s
-      `explain.rs`) and `field_clauses`' `$not` build them; inside a value
-      `$elemMatch` mongod does nest the `$not`s. The rows match.
-      Found 2026-12-01 working RM-845.
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm845.py::test_not_of_a_negation_prints_a_nor
-      Backlog-ID: RM-1022
 - [ ] **A `FETCH` over an index scan of intervals that are not all
       points is not run in SBE under a group that reads no field.**
       mongod 8.2.11 runs `count` on a view `{$match: {a: {$gt: 1}}}` with
@@ -3103,16 +3059,17 @@ produce the dump it exists for.
       the planner built.
       Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_sphere_nears_explain_applies_every_predicate_it_absorbs
       Backlog-ID: RM-1056
-- [ ] **A `2dsphere` `$near`'s rings examine a key or so more or fewer
-      than mongod's.** Found closing RM-857 (2026-12-01, mongod 8.2.11).
-      For `{pts: {$near: ...}, t: 2}` over `{t: 1, pts: "2dsphere"}` the
-      rings examine 20, 23, 5, 2, 0 keys on mongod and 21, 23, 5, 2, 1
-      here (the first ring also seeks 9 times there, 10 here). The last
-      ring has one interval; its seek finds no key to examine on mongod. A
-      descending `t` differs more (`{$gt: 1}`: 114 keys, 108 here): the
-      scan's keys ignore the field's direction (`geoorder/scan.rs`).
-      Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_sphere_near_after_an_equality_examines_mongods_keys
-      Backlog-ID: RM-1057
+- [ ] **A `2dsphere` `$near` with low values of the other field searches
+      one ring fewer than mongod.** Found closing RM-1057 (2026-12-05,
+      mongod 8.2.11). For `{pts: {$near: ...}, t: {$lte: 1}}` over `{t: 1,
+      pts: "2dsphere"}` mongod searches six rings (keys examined 16, 52,
+      31, 7, 3, 3) and `secantusd-mdb` five (46, 42, 10, 3, 3): its first
+      ring is wider. The same for `{$lt: 3}` and `{$in: [0, 2]}`, a
+      descending `t`, and `t` after the geo field; `t: 2`, `{$gt: 1}`,
+      `{$gte: 1, $lte: 2}` and `{$in: [1, 3]}` search mongod's rings. The
+      density estimator's scans (`near.rs`) are the first place to look.
+      Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_sphere_near_with_low_values_of_the_other_field_has_mongods_rings
+      Backlog-ID: RM-1084
 - [ ] **A near query on a bare GeoJSON point has no `queryShapeHash`.**
       Found closing RM-847 (2026-12-01, mongod 8.2.11). mongod's explain
       hashes `{p: {$near: {type: "Point", coordinates: [5, 5]}}}` (one hash
@@ -3253,16 +3210,14 @@ Each was measured by running the same writes on mongod 8.2.11 and on
 
 ## Found working RM-740, time-series DDL (2026-11-29)
 
-- [ ] **A write's pre-images take no locks of their own.** Each pre-image
-      mongod 8.2.11 stores takes the global, replication state transition,
-      database and collection locks once more, which a profile entry's
-      `locks` counts: a deleteMany or updateMany of 5 documents from a
-      collection that records pre-images takes each in `w` 6 times. This
-      server takes each once, pre-images or not. A delete of one takes 3,
-      3, 2 and 3 there, 2 each without pre-images. The same with mongod's
-      time-based yields off. Found working RM-914 (2026-12-01).
-      Verify: tests/backlog/test_rm_found_rm914.py::test_each_pre_image_takes_its_locks
-      Backlog-ID: RM-976
+- [ ] **A retryable deleteOne takes the replication state transition
+      lock once too often.** mongod 8.2.11's profile entry of a retryable
+      deleteOne counts the transition lock in IX 2 times, as often as the
+      global, database and collection locks (3 with a pre-image, as the
+      global lock). This server counts 3 (4 with a pre-image). Found
+      working RM-976 (2026-12-05).
+      Verify: tests/backlog/test_rm_found_rm914.py::test_a_retryable_delete_takes_the_transition_lock_per_round
+      Backlog-ID: RM-1083
 
 ## Found working RM-732, hashed indexes (2026-11-23)
 
@@ -3351,7 +3306,8 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       string `_id`s with no collation: the string range ends at `{}`
       included, so `{_id: {$gt: "a"}}` takes an `_id` of `{}` too, in
       `count`, `distinct`, `aggregate`, `update` and `delete` alike (mongod
-      deletes that document, this server keeps it). `nReturned` differs
+      deletes that document, this server keeps it); under a collection
+      collation as well (`{locale: "en", strength: 2}`, RM-1037). `nReturned` differs
       there as well, as this server's range leaves that end out.
       Found fixing RM-822.
       Verify: tests/backlog/test_rm_clustered_explain.py::test_a_read_returns_what_its_id_bounds_decide
@@ -3374,17 +3330,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       Backlog-ID: RM-949
 
 ## Found working RM-915, collated clustered scans (2026-12-01)
-
-- [ ] **A clustered scan under the collection's own collation is not bounded
-      by collation keys.** On a collection created with `{locale: "en",
-      strength: 2}`, mongod 8.2.11 explains `{_id: {$gt: "a"}}` with the
-      key as `minRecord` (`")\x01\x05"`), a string inside a document
-      (`{a: "W\x01\x05"}`) the same. This server prints the string itself
-      and replays the scan in binary order, so `nReturned` and
-      `totalDocsExamined` are wrong too (1 for 3). `find` returns the
-      right strings; mongod's returns an `_id` of `{}` as well (RM-948).
-      Verify: tests/backlog/test_rm_found_rm915.py::test_a_matching_collation_bounds_the_scan_by_its_keys
-      Backlog-ID: RM-1037
 
 - [ ] **A descending sort on a clustered `_id` under another collation.**
       mongod 8.2.11 reads FORWARD and does not sort where the `_id` bounds

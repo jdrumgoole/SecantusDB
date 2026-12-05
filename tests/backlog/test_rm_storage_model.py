@@ -3013,9 +3013,9 @@ def test_secantus_serves_the_config_string_indexes_mongod_wrote(tmp_path: Path) 
         assert rust["cfg"].command("validate", "c", full=True)["valid"] is True
 
 
-@pytest.mark.backlog("RM-1063")
+@pytest.mark.backlog_fixed("RM-1063")
 def test_mongod_opens_a_version_1_index_as_one(tmp_path: Path) -> None:
-    """A `v: 1` index is version 1 in the store: mongod 8.2.11 lists it so
+    """A `v: 1` index was version 1 in the store: mongod 8.2.11 listed it so
     from a store mongod wrote, and from one `secantusd-mdb` wrote."""
 
     def setup(client: Any) -> None:
@@ -3042,3 +3042,94 @@ def test_mongod_opens_a_version_1_index_as_one(tmp_path: Path) -> None:
     want = versions(reference, reference_port, "rs0")
     assert want == [2, 1]
     assert versions(store, port, SECANTUS_SET) == want
+
+
+#: Values whose KeyString V0 bytes differ from V1's (fractions, small and
+#: large doubles, -0.0), and some that do not.
+_V0_VALUES: list[Any] = [
+    -1e300,
+    -123456.789,
+    -2.5,
+    -1,
+    -0.75,
+    -1e-300,
+    -0.0,
+    0,
+    1e-310,
+    0.1,
+    0.5,
+    1,
+    1.5,
+    3.25,
+    255.996,
+    1234567.0000001,
+    4503599627370495.5,
+    2**53,
+    9.3e18,
+    1e300,
+    float("inf"),
+    float("-inf"),
+    "s",
+    [2.5, 7],
+]
+
+
+@pytest.mark.backlog_fixed("RM-1063")
+def test_a_version_1_index_is_keyed_in_keystring_v0(tmp_path: Path) -> None:
+    """A `v: 1` index's entries were KeyString V0 both ways: mongod 8.2.11
+    validated the ones `secantusd-mdb` wrote and read them through the index,
+    and `secantusd-mdb` read through the ones mongod wrote. A Decimal128 was
+    refused with mongod's UnsupportedFormat (12)."""
+    docs = [{"_id": i, "a": v} for i, v in enumerate(_V0_VALUES)]
+    want = sorted(
+        d["_id"] for d in docs if d["a"] != "s" and not isinstance(d["a"], list) and d["a"] > 1.2
+    )
+    want = sorted(set(want) | {23})  # [2.5, 7] matches through 2.5 and 7
+
+    def setup(client: Any) -> None:
+        coll = client["app"]["c"]
+        coll.insert_many(docs)
+        coll.create_index("a", name="a_1", v=1)
+        coll.create_index([("a", -1), ("_id", 1)], name="a_-1__id_1", v=1)
+
+    def hinted(client: Any) -> list[list[int]]:
+        coll = client["app"]["c"]
+        return [
+            sorted(d["_id"] for d in coll.find({"a": {"$gt": 1.2}}).hint(h))
+            for h in ("a_1", "a_-1__id_1")
+        ]
+
+    store = tmp_path / "ours"
+    with rust_mongo_server(store) as client:
+        setup(client)
+        with pytest.raises(pymongo.errors.WriteError) as refused:
+            client["app"]["c"].insert_one({"a": bson.Decimal128("1.5")})
+        assert (refused.value.code, refused.value.details["errmsg"]) == (
+            12,
+            "Index version does not support NumberDecimal",
+        )
+        with pytest.raises(pymongo.errors.WriteError) as refused:
+            client["app"]["c"].update_one({"_id": 0}, {"$set": {"a": bson.Decimal128("3")}})
+        assert (refused.value.code, refused.value.details["errmsg"]) == (
+            12,
+            "Plan executor error during update :: caused by :: "
+            "Index version does not support NumberDecimal",
+        )
+        assert hinted(client) == [want, want]
+        port = client.address[1]
+    proc, client = _mongod_on(store, port, SECANTUS_SET)
+    try:
+        assert client is not None, "mongod refused the store (see its log beside the store)"
+        with _mongod_answers(store):
+            _until_primary(client)
+            result = client["app"].command("validate", "c", full=True)
+            assert (result["valid"], result["nrecords"]) == (True, len(docs)), result
+            assert hinted(client) == [want, want]
+    finally:
+        _stop_mongod(proc, client)
+
+    reference = _mongod_store(tmp_path, setup)
+    with rust_mongo_server(reference) as client:
+        assert hinted(client) == [want, want]
+        result = client["app"].command("validate", "c", full=True)
+        assert result["valid"] is True, result

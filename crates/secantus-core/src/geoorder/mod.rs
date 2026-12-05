@@ -99,6 +99,16 @@ pub struct GeoIndex {
     /// The key pattern's fields in order, and which one is the geo field.
     pub fields: Vec<String>,
     pub geo_at: usize,
+    /// Per field, whether the key pattern orders it high to low (`-1`).
+    pub descending: Vec<bool>,
+}
+
+/// Per field of a key pattern, whether it is descending: a negative
+/// number (a geo or other string field is ascending).
+pub fn descending_fields(key: &Document) -> Vec<bool> {
+    key.values()
+        .map(|v| as_f64(v).is_some_and(|n| n < 0.0))
+        .collect()
 }
 
 /// The values at `path` the way `dps::extractAllElementsAlongPath` finds
@@ -209,6 +219,7 @@ impl GeoIndex {
             kind,
             fields,
             geo_at,
+            descending: descending_fields(key),
         })
     }
 

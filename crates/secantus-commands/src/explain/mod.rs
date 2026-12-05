@@ -4724,12 +4724,14 @@ fn explain_reply(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             .flatten()
             .flat_map(|d| d.keys().cloned())
             .collect();
-        // Only a `findAndModify` folds its `let` in, as when it runs.
-        let found = if lowered == "findandmodify" {
-            crate::argtypes::expression_problem_in_filter_with(&shape.filter, &bound, &vars)
-        } else {
-            crate::argtypes::expression_problem_in_filter(&shape.filter, &bound)
-        };
+        // The `let` (and an update's `c`) is folded in, as when it runs
+        // (RM-1055).
+        let mut stmt_vars = vars.clone();
+        for (name, value) in constants.into_iter().flatten() {
+            stmt_vars.insert(name.clone(), value.clone());
+        }
+        let found =
+            crate::argtypes::expression_problem_in_filter_with(&shape.filter, &bound, &stmt_vars);
         if let Some((code, message)) = found {
             return Err(err(code, &crate::util::error_code_name(code), message));
         }
@@ -4751,6 +4753,14 @@ fn explain_reply(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         }
     }
     let request = if crate::views::is_view(storage, &db, &shape.coll) {
+        // A view's read is an aggregation whose leading `$match` holds the
+        // filter, where a near operator cannot sort: refused as the
+        // aggregation would refuse it (5626500, 8.2.11, RM-1053).
+        if matches!(shape.kind, Kind::Find) {
+            if let Some((code, message)) = crate::near::misplaced_near(&shape.filter) {
+                return Err(err(code, &crate::util::error_code_name(code), message));
+            }
+        }
         let mut own = shape::find_as_pipeline(&shape);
         own.extend(view_tail(&shape.kind));
         let settings = !matches!(shape.kind, Kind::Count);

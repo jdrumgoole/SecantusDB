@@ -900,17 +900,20 @@ pub(crate) fn clustered_reads(
     use super::bounds::cmp;
     use std::cmp::Ordering::{Greater, Less};
     let mut order: Vec<usize> = (0..env.docs.len()).collect();
-    let id = |row: usize| env.docs[row].get("_id").cloned().unwrap_or(Bson::Null);
+    // The RecordId order: the `_id`s' collation keys where the range is
+    // keyed by them (RM-1037).
+    let id = |row: usize| {
+        range
+            .keyed
+            .key(env.docs[row].get("_id").unwrap_or(&Bson::Null))
+    };
     order.sort_by(|&a, &b| cmp(&id(a), &id(b)));
     if backward {
         order.reverse();
     }
     // Whether a row is not before the start of the scan, and not past its end.
-    let (near, far): (&Bson, &Bson) = if backward {
-        (&range.max, &range.min)
-    } else {
-        (&range.min, &range.max)
-    };
+    let (min, max) = (range.keyed.key(&range.min), range.keyed.key(&range.max));
+    let (near, far): (&Bson, &Bson) = if backward { (&max, &min) } else { (&min, &max) };
     let (near_incl, far_incl) = if backward {
         (range.max_incl, range.min_incl)
     } else {
@@ -1322,11 +1325,16 @@ impl<'a> Run<'a> {
                 }
                 self.pos = 1;
                 let field = index.key.keys().next()?;
-                let want = sort_key(value);
+                // Under the index's collation, as its keys are (RM-1037).
+                let key = |v: &Bson| match &index.collation {
+                    Some(c) => sort_key(&secantus_core::collation::comparison_key(v, c)),
+                    None => sort_key(v),
+                };
+                let want = key(value);
                 let row = env
                     .docs
                     .iter()
-                    .position(|d| values_at(d, field).0.iter().any(|v| sort_key(v) == want))?;
+                    .position(|d| values_at(d, field).0.iter().any(|v| key(v) == want))?;
                 self.keys = i64::from(index.clustered.is_none());
                 self.docs = 1;
                 Some(row)
@@ -2197,6 +2205,7 @@ mod clustered_tests {
 
     fn range(min: i32, min_incl: bool, max: i32, max_incl: bool) -> RidRange {
         RidRange {
+            keyed: Default::default(),
             min: Bson::Int32(min),
             min_incl,
             max: Bson::Int32(max),

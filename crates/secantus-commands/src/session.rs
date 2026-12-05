@@ -1567,6 +1567,12 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Whether the running `update` or `delete` is a retryable write's, one
+/// that keeps its session's row per statement.
+pub(crate) fn in_retryable_statement() -> bool {
+    STATEMENT_ROW.with(|r| r.borrow().is_some())
+}
+
 /// The running statement of a retryable `update` or `delete` ends: when it
 /// logged an entry, keep its session's row now, under the statement's own
 /// locks and before its line, as mongod 8.2.11's `performUpdates` /

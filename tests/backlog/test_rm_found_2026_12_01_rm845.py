@@ -50,10 +50,10 @@ def test_all_of_a_value_elem_match_prints_its_operators(rust_mongo: Any, mongod:
     assert _parsed(rust_mongo, filters) == _parsed(mongod, filters)
 
 
-@pytest.mark.backlog("RM-1022")
+@pytest.mark.backlog_fixed("RM-1022")
 def test_not_of_a_negation_prints_a_nor(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 prints the `$not` of a negation as a `$nor` of it; this
-    server nests a `$not` in a `$not`, or keeps the `$ne` / `$nin`."""
+    server nested a `$not` in a `$not`, or kept the `$ne` / `$nin` (fixed)."""
     filters: list[dict[str, Any]] = [
         {"c": {"$not": {"$ne": 3}}},
         {"c": {"$not": {"$nin": [1, 2]}}},

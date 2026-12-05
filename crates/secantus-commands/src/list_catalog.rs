@@ -119,16 +119,13 @@ pub(crate) fn entries(
             views.insert(db.clone(), view_entries(storage, db, &listed)?);
         }
     }
-    let mut collections: Vec<Document> = storage
+    let collections: Vec<Document> = storage
         .catalog_entries()
         .map_err(command_error)?
         .into_iter()
         .filter(|row| row.get_str("ns").is_ok_and(|ns| wanted.contains(ns)))
         .filter_map(collection_entry)
         .collect();
-    for entry in &mut collections {
-        list_asked_versions(storage, entry)?;
-    }
     // mongod reads each database's `system.views` where its scan of the
     // catalog met it.
     let mut listed_views = Vec::new();
@@ -150,43 +147,6 @@ fn collection_entry(row: Document) -> Option<Document> {
     }
     entry.extend(row);
     Some(entry)
-}
-
-/// List each index of `entry` as the version it was asked for. Its row says
-/// 2 whatever that was, as its table is keyed as a version 2 index's is
-/// (RM-1063); mongod keys a version 1 index as one, and its row says so.
-fn list_asked_versions(
-    storage: &dyn crate::storage::Storage,
-    entry: &mut Document,
-) -> Result<(), CommandError> {
-    let (Ok(db), Ok(name)) = (entry.get_str("db"), entry.get_str("name")) else {
-        return Ok(());
-    };
-    let asked: HashMap<String, Bson> = storage
-        .list_indexes(db, name)
-        .map_err(command_error)?
-        .into_iter()
-        .filter_map(|ix| Some((ix.get_str("name").ok()?.to_string(), ix.get("v")?.clone())))
-        .collect();
-    let Some(Bson::Array(indexes)) = entry
-        .get_document_mut("md")
-        .ok()
-        .and_then(|md| md.get_mut("indexes"))
-    else {
-        return Ok(());
-    };
-    for index in indexes {
-        let Some(Ok(spec)) = index
-            .as_document_mut()
-            .map(|ix| ix.get_document_mut("spec"))
-        else {
-            continue;
-        };
-        if let Some(v) = spec.get_str("name").ok().and_then(|n| asked.get(n)) {
-            spec.insert("v", v.clone());
-        }
-    }
-    Ok(())
 }
 
 /// The entries of `db`'s views and time-series collections, from the

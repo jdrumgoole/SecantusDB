@@ -218,20 +218,25 @@ def test_a_meta_sort_of_a_time_series_collection_sorts_its_buckets(
     assert rust == real
 
 
-@pytest.mark.backlog("RM-1044")
+@pytest.mark.backlog_fixed("RM-1044")
 @pytest.mark.parametrize(
     "bound", [{"$lt": BASE + 2 * WINDOW}, {"$gt": BASE + 2 * WINDOW}], ids=["lt", "gt"]
 )
+@pytest.mark.parametrize("hint", [None, BACKWARD], ids=["forward", "backward"])
 def test_a_time_bound_on_a_time_series_collection_bounds_what_is_examined(
-    rust_mongo: Any, mongod: Any, bound: dict
+    rust_mongo: Any, mongod: Any, bound: dict, hint: dict | None
 ) -> None:
     """mongod 8.2.11 starts and stops its clustered scan at the bucket `_id`s
-    the bound gives: 3 of 5 buckets examined. This server counts all 5."""
+    the bound gives: 3 of 5 buckets examined (2 and 4 read backward). This
+    server counted all 5."""
 
     def ask(db: Any) -> Any:
+        command = {"find": "ts", "filter": {"t": bound}, "comment": "rm918"}
+        if hint:
+            command["hint"] = hint
         db.command("profile", 2)
         try:
-            db.command({"find": "ts", "filter": {"t": bound}, "comment": "rm918"})
+            db.command(command)
         finally:
             db.command("profile", 0)
         return _profiled(db, "rm918")
@@ -284,6 +289,41 @@ def test_a_meta_sort_orders_the_buckets_of_one_series(
                 ]
             )
         return _values(db, command)
+
+    rust, real = _both(rust_mongo, mongod, ask)
+    assert rust == real
+
+
+@pytest.mark.backlog_fixed("RM-1044")
+@pytest.mark.parametrize("bound", ["$lt", "$gt"])
+@pytest.mark.parametrize(
+    "stage",
+    [{"$project": {"v": 1}}, {"$group": {"_id": "$m", "n": {"$sum": 1}}}],
+    ids=["project", "group"],
+)
+@pytest.mark.parametrize("hint", [None, BACKWARD], ids=["forward", "backward"])
+def test_a_time_bound_bounds_what_the_slot_based_engine_examines(
+    rust_mongo: Any, mongod: Any, bound: str, stage: dict, hint: dict | None
+) -> None:
+    """mongod 8.2.11's slot-based engine stops its clustered scan at the
+    bound without counting the bucket past it (2 of 5 for `t < base + 4h`).
+    This server counted all 5."""
+
+    def ask(db: Any) -> Any:
+        command = {
+            "aggregate": "ts",
+            "pipeline": [{"$match": {"t": {bound: BASE + 2 * WINDOW}}}, stage],
+            "cursor": {},
+            "comment": "rm1044",
+        }
+        if hint:
+            command["hint"] = hint
+        db.command("profile", 2)
+        try:
+            db.command(command)
+        finally:
+            db.command("profile", 0)
+        return _profiled(db, "rm1044")
 
     rust, real = _both(rust_mongo, mongod, ask)
     assert rust == real

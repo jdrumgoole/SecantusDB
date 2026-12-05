@@ -229,6 +229,48 @@ pub(crate) struct RidRange {
     pub min_incl: bool,
     pub max: Bson,
     pub max_incl: bool,
+    /// The clustered collection's collation, when the query reads under it:
+    /// its RecordIds are then the `_id`s' collation keys, and so are the ends
+    /// mongod prints and scans between (measured 8.2.11, RM-1037).
+    pub keyed: KeyedBy,
+}
+
+/// The collation a clustered scan's RecordIds are keyed under.
+#[derive(Clone, Default)]
+pub(crate) struct KeyedBy(pub Option<Box<Collation>>);
+
+impl PartialEq for KeyedBy {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.same(b),
+            _ => false,
+        }
+    }
+}
+
+impl std::fmt::Debug for KeyedBy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "collated"
+        } else {
+            "simple"
+        })
+    }
+}
+
+impl KeyedBy {
+    /// `v` as the RecordIds order it: its collation key, or itself.
+    pub fn key(&self, v: &Bson) -> Bson {
+        match &self.0 {
+            // The string bracket's start, the empty string, is printed and
+            // scanned from as it is (measured 8.2.11: `{_id: {$lt: "C"}}`
+            // is `minRecord: ""`).
+            Some(_) if matches!(v, Bson::String(s) if s.is_empty()) => v.clone(),
+            Some(c) => secantus_core::collation::comparison_key(v, c),
+            None => v.clone(),
+        }
+    }
 }
 
 /// What a scan of `local.oplog.rs` does that no other collection's does
@@ -469,10 +511,10 @@ impl Node {
                 if let Some(r) = range {
                     // An end `min` / `max` left open is not printed.
                     if r.min != Bson::MinKey {
-                        out.insert("minRecord", r.min.clone());
+                        out.insert("minRecord", r.keyed.key(&r.min));
                     }
                     if r.max != Bson::MaxKey {
-                        out.insert("maxRecord", r.max.clone());
+                        out.insert("maxRecord", r.keyed.key(&r.max));
                     }
                 }
                 if let Some(scan) = oplog {

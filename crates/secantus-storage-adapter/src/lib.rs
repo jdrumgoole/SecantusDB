@@ -1622,6 +1622,12 @@ impl CmdStorage for StorageAdapter {
         self.inner.batches_deletes(db, coll).map_err(map_err)
     }
 
+    fn records_pre_images(&self, db: &str, coll: &str) -> Result<bool, StorageError> {
+        self.inner
+            .pre_post_images_enabled(db, coll)
+            .map_err(map_err)
+    }
+
     fn set_batched_delete_targets(&self, t: secantus_commands::storage::BatchedDeleteTargets) {
         self.inner
             .set_batched_delete_targets(secantus_storage::BatchedDeleteTargets {

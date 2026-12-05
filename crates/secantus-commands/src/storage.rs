@@ -1532,6 +1532,13 @@ pub trait Storage: Send + Sync {
         Ok(self.batched_delete_targets().user_multi_deletes)
     }
 
+    /// Whether a write to `db.coll` stores each document's pre-image in
+    /// `config.system.preimages` (`changeStreamPreAndPostImages` on).
+    /// Default: no pre-images.
+    fn records_pre_images(&self, _db: &str, _coll: &str) -> Result<bool, StorageError> {
+        Ok(false)
+    }
+
     /// Change what ends a batch of the batched deletes that start from now.
     /// Default: nothing to set, a backend with no batched delete.
     fn set_batched_delete_targets(&self, _targets: BatchedDeleteTargets) {}

@@ -1560,6 +1560,8 @@ struct CheckedIndex {
     spec: Document,
     fields: Vec<String>,
     ordering: Ordering,
+    /// The KeyString version its keys are in (V0 for a `v: 1` index).
+    version: Version,
     /// Where the check starts and ends, as KeyString prefixes and as
     /// documents.
     low: Vec<u8>,
@@ -1582,7 +1584,7 @@ impl CheckedIndex {
     /// can decode as another number (RM-892). A collated string is the
     /// collator's sort key already.
     fn decoded_bound(&self, key: &IndexKeyRow) -> Result<Vec<u8>, CommandError> {
-        let mut b = Builder::new(Version::V1, self.ordering);
+        let mut b = Builder::new(self.version, self.ordering);
         for v in &key.values {
             b.append_bson_element(v)
                 .map_err(|e| error(1, format!("a dbCheck bound has no key: {e:?}")))?;
@@ -1933,9 +1935,13 @@ impl Checker<'_> {
             .ok()
             .and_then(secantus_core::collation::parse);
         let ordering = Ordering::from_directions(&directions);
+        let version = match spec.get("v").and_then(crate::util::as_i64) {
+            Some(1) => Version::V0,
+            _ => Version::V1,
+        };
         // A prefix: no end byte.
         let bound = |d: &Document| {
-            let mut b = Builder::new(Version::V1, ordering);
+            let mut b = Builder::new(version, ordering);
             let sort_key = |s: &str| {
                 collation
                     .as_ref()
@@ -1962,6 +1968,7 @@ impl Checker<'_> {
             spec: shown_spec,
             fields,
             ordering,
+            version,
             low,
             high,
             start,

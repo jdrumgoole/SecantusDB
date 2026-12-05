@@ -26,17 +26,44 @@ def _win(db: Any, **fields: Any) -> dict:
     return {**e["queryPlanner"]["winningPlan"], "n": e["executionStats"]["nReturned"]}
 
 
-@pytest.mark.backlog("RM-1037")
+@pytest.mark.backlog_fixed("RM-1037")
 def test_a_matching_collation_bounds_the_scan_by_its_keys(rust_mongo: Any, mongod: Any) -> None:
+    """Under the collection's own collation a clustered scan printed, and
+    replayed, its ends as the strings themselves in binary order; mongod
+    8.2.11 bounds it by their collation keys (`minRecord: ")\x01\x05"`).
+    An `_id` of `{}`, which mongod's range takes too, is RM-948."""
+
     def read(client: Any) -> tuple:
         db = _db(client, collation=_EN)
-        db.c.insert_many([{"_id": i} for i in ("a", "B", "c", {})])
+        db.c.insert_many([{"_id": i} for i in ("a", "B", "c")])
         win = _win(db, filter={"_id": {"$gt": "a"}})
         return win["stage"], win.get("minRecord"), win.get("maxRecord"), win["n"]
 
     expected = read(mongod)
-    assert expected == ("CLUSTERED_IXSCAN", ")\x01\x05", {}, 3), expected
+    assert expected == ("CLUSTERED_IXSCAN", ")\x01\x05", {}, 2), expected
     assert read(rust_mongo) == expected
+
+
+@pytest.mark.backlog_fixed("RM-1037")
+@pytest.mark.parametrize(
+    "flt",
+    [{"$gte": "A"}, {"$lt": "C"}, {"$gt": "A", "$lte": "c"}, {"$in": ["A", "c"]}, {"$eq": "b"}],
+    ids=["gte", "lt", "between", "in", "eq"],
+)
+def test_a_collated_clustered_read_explains_as_mongod(
+    rust_mongo: Any, mongod: Any, flt: dict
+) -> None:
+    """Each end a collation key, the `""` that starts the string bracket as it
+    is, and an `_id` lookup's `nReturned` under the collation (it was 0)."""
+
+    def read(client: Any) -> tuple:
+        db = _db(client, collation=_EN)
+        db.c.insert_many([{"_id": i} for i in ("a", "B", "c", "D", 5)])
+        win = _win(db, filter={"_id": flt})
+        backward = _win(db, filter={"_id": flt}, sort={"_id": -1})
+        return win, backward, [d["_id"] for d in db.c.find({"_id": flt})]
+
+    assert read(rust_mongo) == read(mongod)
 
 
 @pytest.mark.backlog_fixed("RM-1038")

@@ -1069,3 +1069,135 @@ fn generated_values_round_trip_through_a_stored_entry() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Version V0 (a `v: 1` index), from r8.2.11 `key_string.cpp`'s V0 branches.
+// ---------------------------------------------------------------------------
+
+fn key_v0(ordering: Ordering, v: &Bson) -> (Vec<u8>, TypeBits) {
+    let mut b = Builder::new(Version::V0, ordering);
+    b.append_bson_element(v).unwrap();
+    b.finish().unwrap()
+}
+
+fn v0_numbers() -> Vec<f64> {
+    let mut v = vec![
+        f64::NEG_INFINITY,
+        -1e300,
+        -9.3e18,
+        -((1u64 << 53) as f64) - 2.0,
+        -123456.789,
+        -2.5,
+        -1.0,
+        -0.75,
+        -1e-300,
+        -f64::from_bits(1),
+        0.0,
+        f64::from_bits(1),
+        1e-310,
+        1e-300,
+        2f64.powi(-256),
+        0.1,
+        0.5,
+        1.0,
+        1.5,
+        3.25,
+        255.996,
+        1234567.0000001,
+        4503599627370495.5,
+        (1u64 << 53) as f64,
+        9.3e18,
+        1e300,
+        f64::MAX,
+        f64::INFINITY,
+    ];
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v
+}
+
+#[test]
+fn v0_doubles_round_trip_and_order() {
+    for ord in [ASC, desc()] {
+        let keys: Vec<Vec<u8>> = v0_numbers()
+            .into_iter()
+            .map(|x| {
+                let (k, tb) = key_v0(ord, &Bson::Double(x));
+                let back = to_bson(&k, ord, &tb).unwrap();
+                assert!(same(&back[0], &Bson::Double(x)), "{x}: {back:?}");
+                assert_eq!(
+                    get_key_size_v(&k, ord, Version::V0).unwrap(),
+                    k.len(),
+                    "{x}"
+                );
+                k
+            })
+            .collect();
+        for w in keys.windows(2) {
+            let want = if ord == ASC {
+                Ord_::Less
+            } else {
+                Ord_::Greater
+            };
+            assert_eq!(w[0].cmp(&w[1]), want, "{} vs {}", hex(&w[0]), hex(&w[1]));
+        }
+    }
+}
+
+#[test]
+fn v0_fractional_double_keeps_its_mantissa_bytes() {
+    // 1.5: integer part 1 with the fraction bit (0x03), then the 52
+    // fractional mantissa bits in 7 bytes.
+    let (k, _) = key_v0(ASC, &Bson::Double(1.5));
+    assert_eq!(hex(&k), "2b030800000000000004");
+    // A small double is its raw bits; a large one too.
+    let (k, _) = key_v0(ASC, &Bson::Double(0.5));
+    assert_eq!(hex(&k), "2a3fe000000000000004");
+    let (k, _) = key_v0(ASC, &Bson::Double(1e300));
+    assert_eq!(&hex(&k)[..2], "33");
+    assert_eq!(&hex(&k)[2..18], hex(&1e300f64.to_bits().to_be_bytes()));
+}
+
+#[test]
+fn v0_negative_zero_has_a_two_bit_type() {
+    let (k, tb) = key_v0(ASC, &Bson::Double(-0.0));
+    assert_eq!(tb.serialize(), [0x03]);
+    let back = to_bson(&k, ASC, &tb).unwrap();
+    assert!(same(&back[0], &Bson::Double(-0.0)));
+    for v in [
+        Bson::Int32(0),
+        Bson::Int64(0),
+        Bson::Double(0.0),
+        Bson::Int64(i64::MIN),
+    ] {
+        let (k, tb) = key_v0(ASC, &v);
+        assert!(same(&to_bson(&k, ASC, &tb).unwrap()[0], &v), "{v:?}");
+    }
+}
+
+#[test]
+fn v0_refuses_decimal128() {
+    let mut b = Builder::new(Version::V0, ASC);
+    assert!(matches!(
+        b.append_bson_element(&dec("1.5")),
+        Err(Error::UnsupportedFormat(_))
+    ));
+}
+
+#[test]
+fn v0_and_v1_agree_on_everything_but_fractional_numbers() {
+    for v in [
+        Bson::Int32(7),
+        Bson::Int64(-1 << 40),
+        Bson::Double(42.0),
+        Bson::String("abc".into()),
+        Bson::Document(doc! {"a": 1, "b": [1, "x"]}),
+        Bson::Boolean(true),
+        Bson::Null,
+    ] {
+        assert_eq!(key_v0(ASC, &v), {
+            let (k, _) = key(ASC, std::slice::from_ref(&v));
+            let (_, tb) = key_v0(ASC, &v);
+            (k, tb)
+        });
+    }
+}

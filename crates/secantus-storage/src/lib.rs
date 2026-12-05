@@ -1098,7 +1098,7 @@ fn place_new_collection(
             session,
             &mdb_catalog::table_uri(&ident),
             &data_table_cfg(
-                &mdb_catalog::index_table_cfg(false, index_defaults, None, !data_nonlogged),
+                &mdb_catalog::index_table_cfg(false, false, index_defaults, None, !data_nonlogged),
                 data_nonlogged,
             ),
             (!index_defaults.is_empty()).then_some(data_nonlogged),
@@ -1210,7 +1210,9 @@ fn make_index_table(
         None => String::new(),
     };
     let own = mdb_catalog::wired_tiger_config_string(spec.get("storageEngine"));
-    let cfg = mdb_catalog::index_table_cfg(unique, &defaults, Some(&own), !store.data_nonlogged);
+    let v0 = ixkeys::keystring_version(spec) == keystring::Version::V0;
+    let cfg =
+        mdb_catalog::index_table_cfg(unique, v0, &defaults, Some(&own), !store.data_nonlogged);
     create_user_configured_table(
         session,
         &mdb_catalog::table_uri(&ident),
@@ -2559,6 +2561,8 @@ struct IndexDesc {
     /// The BinData order this index's keys are written in (see
     /// [`BINDATA_ORDER_OPT`]).
     key_order: BinDataOrder,
+    /// The KeyString version its entries are keyed in (V0 for `v: 1`).
+    ks_version: keystring::Version,
 }
 
 impl IndexDesc {
@@ -2580,7 +2584,8 @@ impl IndexDesc {
     /// How this index's values become the KeyString its entries are keyed by.
     fn shape(&self) -> KeyShape {
         let shape = KeyShape::new(&self.key_spec, self.collation.clone(), self.key_order)
-            .clustered(self.rid_bytes);
+            .clustered(self.rid_bytes)
+            .version(self.ks_version);
         match &self.wildcard {
             Some(w) => shape.wildcard_at(w.at),
             None => shape,
@@ -2998,6 +3003,7 @@ fn parse_geo_2d(key_spec: &Document, opts: &Document) -> Option<Geo2d> {
                 params.max,
             )),
             fields: key_spec.keys().cloned().collect(),
+            descending: secantus_core::geoorder::descending_fields(key_spec),
             geo_at,
         },
     })
@@ -3066,6 +3072,7 @@ fn parse_geo_sphere(key_spec: &Document, opts: &Document) -> Option<GeoSphere> {
             name: String::new(),
             kind: secantus_core::geoorder::sphere_kind(opts),
             fields: key_spec.keys().cloned().collect(),
+            descending: secantus_core::geoorder::descending_fields(key_spec),
             geo_at,
         },
     })
@@ -4283,6 +4290,7 @@ fn index_desc_from(name: String, key_spec: Document, opts: &Document) -> IndexDe
         clustered: false,
         rid_bytes: false,
         key_order: index_bindata_order(opts),
+        ks_version: ixkeys::keystring_version(opts),
     }
 }
 
@@ -15785,6 +15793,20 @@ impl Storage {
                         }
                         continue;
                     }
+                    // So is a Decimal128 under a `v: 1` index, whose KeyString
+                    // V0 cannot hold one (mongod's UnsupportedFormat, 12).
+                    if self.keystring_v0_problem(doc, &descs)? {
+                        let mut e = Document::new();
+                        e.insert("index", index as i32);
+                        e.insert("code", 12i32);
+                        e.insert("errmsg", "Index version does not support NumberDecimal");
+                        errors.push(e);
+                        if ordered {
+                            stopped = true;
+                            break;
+                        }
+                        continue;
+                    }
                     // Unique-index pre-check (collect a write-error rather than abort).
                     // A document that also repeats an `_id` is reported for
                     // the `_id`, as mongod does: the write below finds it.
@@ -18463,7 +18485,8 @@ impl Storage {
             // multikey so the regular (numeric) pickers skip it.
             stored_options.insert("multikey", Bson::Boolean(true));
             let mut out: Vec<EntryKey> = Vec::new();
-            let shape = KeyShape::new(key_spec, None, build_order);
+            let shape = KeyShape::new(key_spec, None, build_order)
+                .version(ixkeys::keystring_version(options));
             let mut flat_paths: Vec<Vec<String>> = vec![Vec::new(); key_spec.len()];
             let rows = self.scan_docs(session, db, coll)?;
             for (scanned, (rid, blob)) in rows.into_iter().enumerate() {
@@ -18513,7 +18536,8 @@ impl Storage {
                 .entry("2dsphereIndexVersion".to_string())
                 .or_insert(Bson::Int32(3));
             let mut out: Vec<EntryKey> = Vec::new();
-            let shape = KeyShape::new(key_spec, None, build_order);
+            let shape = KeyShape::new(key_spec, None, build_order)
+                .version(ixkeys::keystring_version(options));
             let mut multikey = false;
             let mut sphere_paths: Vec<Vec<String>> = vec![Vec::new(); key_spec.len()];
             let rows = self.scan_docs(session, db, coll)?;
@@ -18575,7 +18599,8 @@ impl Storage {
             // hands us — no `_id` index lookup needed here.
             let mut entries: Vec<EntryKey> = Vec::new();
             let mut seen: HashSet<Vec<u8>> = HashSet::new();
-            let shape = KeyShape::new(key_spec, key_coll.clone(), build_order);
+            let shape = KeyShape::new(key_spec, key_coll.clone(), build_order)
+                .version(ixkeys::keystring_version(options));
             for (scanned, (rid, blob)) in self.scan_docs(session, db, coll)?.into_iter().enumerate()
             {
                 // The scan itself polls, but building the entries is per-document
@@ -20321,6 +20346,33 @@ impl Storage {
     ///
     /// A unique index's keys are claimed BEFORE any entry is written, so a
     /// rejected claim leaves nothing behind ([`Self::claim_unique_key`]).
+    /// Whether a `v: 1` index (KeyString V0) would key a Decimal128 of
+    /// `doc`, which V0 cannot encode.
+    fn keystring_v0_problem(&self, doc: &Document, descs: &[IndexDesc]) -> Result<bool> {
+        fn has_decimal(v: &Bson) -> bool {
+            match v {
+                Bson::Decimal128(_) => true,
+                Bson::Array(a) => a.iter().any(has_decimal),
+                Bson::Document(d) => d.values().any(has_decimal),
+                _ => false,
+            }
+        }
+        for desc in descs {
+            if desc.ks_version != keystring::Version::V0
+                || desc.geo_2d.is_some()
+                || desc.geo_sphere.is_some()
+                || !self.doc_in_partial(doc, desc)?
+            {
+                continue;
+            }
+            let keys = desc.key_values(doc, desc.sparse)?;
+            if keys.iter().any(|(_, vals)| vals.iter().any(has_decimal)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn write_index_entries(
         &self,
         session: &Session,
@@ -21074,6 +21126,7 @@ impl Storage {
                 clustered,
                 rid_bytes: clustered,
                 key_order: BinDataOrder::Format4,
+                ks_version: keystring::Version::V1,
             }),
         )
     }
@@ -27952,6 +28005,15 @@ fn create_spec_order(options: &Document) -> Bson {
     Bson::Array(order)
 }
 
+/// An index's spec version as its catalog row records it: 1 for a `v: 1`
+/// index, keyed in KeyString V0, else 2.
+pub(crate) fn spec_version(options: &Document) -> i32 {
+    match ixkeys::keystring_version(options) {
+        keystring::Version::V0 => 1,
+        keystring::Version::V1 => 2,
+    }
+}
+
 /// `spec` with its fields in [`create_spec_order`]'s order.
 pub(crate) fn ordered_create_spec(spec: &Document) -> Document {
     let mut out = Document::new();
@@ -27998,7 +28060,7 @@ fn index_event_spec(payload: &Document, name: &str) -> Document {
     for field in &order {
         match field.as_str() {
             "v" => {
-                spec.insert("v", 2i32);
+                spec.insert("v", spec_version(&options));
             }
             "key" => {
                 spec.insert("key", Bson::Document(key.clone()));

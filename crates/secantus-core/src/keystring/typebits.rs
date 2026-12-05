@@ -174,6 +174,11 @@ impl TypeBits {
                 self.append_two(z);
                 return;
             }
+            // V0 keeps the 2-bit `kV0NegativeDoubleZero` (0x3).
+            K_NEGATIVE_DOUBLE_ZERO if self.version == Version::V0 => {
+                self.append_two(z);
+                return;
+            }
             K_NEGATIVE_DOUBLE_ZERO => z = K_V1_NEGATIVE_DOUBLE_ZERO,
             K_DECIMAL_ZERO_0XXX..=K_DECIMAL_ZERO_5XXX => {}
             _ => unreachable!("appendZero({zero_type})"),
@@ -204,6 +209,7 @@ impl TypeBits {
             data: &self.data,
             cur_bit: 0,
             all_zeros: self.all_zeros,
+            version: self.version,
         }
     }
 }
@@ -213,6 +219,7 @@ pub(super) struct TypeBitsReader<'a> {
     data: &'a [u8],
     cur_bit: u32,
     all_zeros: bool,
+    version: Version,
 }
 
 impl TypeBitsReader<'_> {
@@ -234,6 +241,10 @@ impl TypeBitsReader<'_> {
         self.read_bit()
     }
 
+    pub(super) fn version(&self) -> Version {
+        self.version
+    }
+
     pub(super) fn read_numeric(&mut self) -> Result<u8> {
         let high = self.read_bit()?;
         Ok((high << 1) | self.read_bit()?)
@@ -241,7 +252,8 @@ impl TypeBitsReader<'_> {
 
     pub(super) fn read_zero(&mut self) -> Result<u8> {
         let mut res = self.read_numeric()?;
-        if res == K_SPECIAL_ZERO_PREFIX {
+        // Only V1 widens a special zero to five bits; V0's 0x3 is -0.0.
+        if self.version != Version::V0 && res == K_SPECIAL_ZERO_PREFIX {
             for _ in 0..3 {
                 res = (res << 1) | self.read_bit()?;
             }
