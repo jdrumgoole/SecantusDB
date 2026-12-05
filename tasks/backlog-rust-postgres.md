@@ -3097,24 +3097,47 @@ a regression test.
       Backlog-ID: RP-1320
 
 - [ ] **A join to a security barrier view is planned with its table in
-      place only for some shapes.** Since RP-1326 `barrier_join_of`
-      (`barrier_view.rs`) takes an inner, LEFT or RIGHT join of one table
-      and the view on one equality of columns of one type, its select list
-      bare columns and constants, its WHERE only on the table's other
-      columns. Any other query keeps the plan it had: no join condition,
-      mostly unpriced, over a Subquery Scan that PostgreSQL removes or a
-      scan named `k kvs`. A private PostgreSQL 15.20 cluster's plans are
-      in the gap tests: (1) a FULL join, `JOIN ... USING` or a third
-      table; (2) a Sort, a LIMIT or an aggregate above the join; (3) an
-      expression in the select list, or VERBOSE's lists; (4) a WHERE
-      constant on the join column, or a qual of the view's own column,
-      each pushed into the subquery where its operator is leakproof
-      (`subquery_push_qual`). A `=` on the key
-      in the view's own WHERE, a WHERE on the nullable side and ANALYZE
-      (which runs the statement as written) are left too. Found while
-      working RP-1326.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a full join to a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[a sort over a join to a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[an aggregate over a join to a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[a join using to a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[a constant on the key joined to a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[an on qual of a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[an expression over a joined security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[a security barrier view beside a third table], tests/backlog/test_rp_explain_costs.py::test_plan[verbose of a join to a security barrier view]
+      place only for some shapes.** Since RP-1326 and RP-1703's first part
+      `barrier_join_of` (`barrier_view.rs`) takes an inner, LEFT, RIGHT or
+      FULL join (`ON` or `USING` one column) of one table and the view on
+      one equality of columns of one type, under an ORDER BY or not, its
+      select list expressions of the two's columns, an ON qual of a view
+      the join null-extends and an inner join's WHERE on the view each
+      pushed into it where its operator is leakproof (`subquery_push_qual`;
+      a comparison with a constant of the column's type). Any other query
+      keeps the plan it had: mostly unpriced, over a Subquery Scan that
+      PostgreSQL removes or a scan named `k kvs`. A private PostgreSQL
+      15.20 cluster's plans are in the gap tests: (1) a third table; (2) a
+      LIMIT or an aggregate above the join (`count(*)` over a LEFT join
+      on `b` is a Merge Left Join over a Sort of the Subquery Scan); (3)
+      an expression in the select list, accepted but only priced as RP-2041
+      prices one; (4) a WHERE constant on a LEFT join's preserved key,
+      which `reconsider_outer_join_clauses` gives the view as `Index Cond:
+      (a = 3)` under a Nested Loop Left Join, accepted but only priced
+      where `barrier_join_priced` prices a hash join; (5) VERBOSE's lists
+      of an unread column (`k.a, NULL::text`) and of a Subquery Scan kept
+      (`Output: sv.c, sv.a`), where the server draws the statement as
+      written instead; (6) a FULL join to a view with a WHERE of its own,
+      which the pull-up leaves as a scan filter. A `=` on the key in the
+      view's own WHERE, a WHERE on the view where an outer join
+      null-extends it and ANALYZE (which runs the statement as written)
+      are left too. Found while working RP-1326.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an aggregate over a join to a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[a constant on the key joined to a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[an expression over a joined security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[a security barrier view beside a third table], tests/backlog/test_rp_explain_costs.py::test_plan[verbose of a security barrier view's unread column], tests/backlog/test_rp_explain_costs.py::test_plan[verbose of a security barrier view's kept subquery scan], tests/backlog/test_rp_explain_costs.py::test_plan[a full join to a filtered security barrier view]
       Backlog-ID: RP-1703
+
+- [ ] **A join with an expression in its select list is unpriced.**
+      `explain select e.b, k.a + 1 from e left join k on k.a = e.a` (both
+      1000 analysed rows) prints `cost=0.00..0.00 rows=0 width=0` on
+      every node; a private PostgreSQL 15.20 cluster prints `Hash Left
+      Join  (cost=27.50..47.64 rows=1000 width=7)`, 2.50 above the same
+      join selecting `k.a`: the `+` is charged `cpu_operator_cost` a row
+      (`cost_qual_eval` of the target list) and its result is an `int4`
+      of the output's width. `joined_sides_of` (`scan_estimate.rs`)
+      prices a constant in the select list and leaves any other computed
+      entry unpriced. RP-1703's expression over a joined security barrier
+      view waits on it. Found while working RP-1703.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join with an expression output is priced]
+      Backlog-ID: RP-2041
 
 - [ ] **A security barrier view read alone under a qual it does not
       push, or reading a column twice, is unpriced.** `explain select *
@@ -3146,18 +3169,6 @@ a regression test.
       RP-1704.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a view read alone is its table], tests/backlog/test_rp_explain_costs.py::test_plan[a view over a view read alone is its table]
       Backlog-ID: RP-2043
-
-- [ ] **A join of two very small tables on two equalities is a Hash
-      Join.** `explain select o.c, o2.c from o join o o2 on o2.a = o.a and
-      o2.c = o.c` (`o` one analysed row) prints an unpriced `Hash Join`
-      on both; a private PostgreSQL 15.20 cluster prints a `Nested Loop`
-      with both in its `Join Filter`. The same holds beside an inequality
-      (`and o2.c < o.c`), which PostgreSQL lists first. `hash_join_of`
-      declines where a nested loop comes within the fuzz factor of the
-      hash and merge paths beside further clauses or a join filter. Found
-      while working RP-1326.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a nested loop of two one-row tables on two equalities]
-      Backlog-ID: RP-1705
 
 - [ ] **EXPLAIN never prints a parallel plan.** `explain select big.b,
       w.b from big join w on w.a = big.a` (20,000 analysed rows each, 600
