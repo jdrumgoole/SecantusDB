@@ -3458,16 +3458,37 @@ a regression test.
       Verify: tests/backlog/test_rp_target_initplans.py::test_an_order_by_a_scalar_subquery_is_an_initplan
       Backlog-ID: RP-2061
 
-- [ ] **EXPLAIN draws a Sort for an ORDER BY of a constant.** `explain
-      (costs off) select a, 1 from e order by 2` prints `Sort` with `Sort
-      Key: (1)` over the scan; PostgreSQL (a private 15.20 cluster) prints
-      `Seq Scan on e` alone: a constant's pathkey is redundant
-      (`pathkey_is_redundant`, `ec_has_const`), so no order is asked for.
-      The same for `select 1 as x from e order by x`, and for an
-      InitPlan's output (`select (select 1) as x from e order by x`,
-      RP-1332), which is as constant. Found while working RP-1332.
-      Verify: tests/backlog/test_rp_target_initplans.py::test_an_order_by_of_a_constant_sorts_nothing
-      Backlog-ID: RP-1747
+- [ ] **EXPLAIN keeps a Sort for a constant key under WITH TIES.**
+      `explain (costs off) select a, 1 as x from e order by x fetch first 1
+      rows with ties` prints `Limit` over `Sort` with `Sort Key: (1)`;
+      PostgreSQL (a private 15.20 cluster) prints `Limit` over `Seq Scan
+      on e`: the constant's pathkey is dropped (RP-1747) while the Limit
+      still compares rows by the key for ties. The planner keeps the key
+      under WITH TIES because the executor's tie test reads the ORDER BY;
+      dropping it needs the tie test to read the sort clause on its own.
+      The rows already match. Found while working RP-1747.
+      Verify: tests/backlog/test_rp_found_rp1747.py::test_with_ties_over_a_constant_key_sorts_nothing
+      Backlog-ID: RP-2071
+
+- [ ] **EXPLAIN draws a DISTINCT ordered by a constant as Unique over a
+      Sort.** `explain (costs off) select distinct a, 1 as x from e order
+      by x` prints `Unique` over `Sort` with `Sort Key: (1), a`; PostgreSQL
+      (a private 15.20 cluster) prints `HashAggregate` with `Group Key: 1,
+      a` over `Seq Scan on e`: with the constant's pathkey dropped
+      (RP-1747) no order is asked for, so the hashed path wins. The planner
+      keeps the key under a DISTINCT. Found while working RP-1747.
+      Verify: tests/backlog/test_rp_found_rp1747.py::test_a_distinct_ordered_by_a_constant_is_a_hashaggregate
+      Backlog-ID: RP-2072
+
+- [ ] **EXPLAIN numbers a select-list InitPlan's own min/max InitPlan
+      twice.** `explain (costs off) select a, (select max(a) from k) as x
+      from e` prints `InitPlan 1 (returns $0)` over a `Result` holding
+      another `InitPlan 1 (returns $0)`; PostgreSQL (a private 15.20
+      cluster) numbers the outer one `InitPlan 2 (returns $1)`: the
+      `build_minmax_path` InitPlan inside is planned first. Found while
+      working RP-1747.
+      Verify: tests/backlog/test_rp_found_rp1747.py::test_a_select_list_minmax_initplan_is_numbered_after_its_own
+      Backlog-ID: RP-2073
 
 - [ ] **EXPLAIN of `SELECT ... FOR UPDATE` draws no LockRows.** `explain
       (costs off) select a from e for update` prints `Seq Scan on e`;
@@ -3509,7 +3530,8 @@ a regression test.
       a, (select 1) from e where a in (select a from k)`. Unpriced, that
       join keeps its written order: with `'x'::text` in the select list
       and `b = 'v1'` on `e`, it hashes `k` where PostgreSQL hashes the
-      filtered `e`. Found while working RP-1332.
+      filtered `e`. So is `select a, 1 as x from e order by x limit 2`,
+      whose Sort RP-1747 dropped. Found while working RP-1332.
       Verify: tests/backlog/test_rp_target_initplans.py::test_a_plan_with_a_constant_target_is_priced
       Backlog-ID: RP-1751
 
@@ -7708,7 +7730,9 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap tests are in
       each is still a Nested Loop over `Subquery Scan on s` (a private
       PostgreSQL 15.20 cluster prints the scan of `e` alone). Closing it
       needs an expression the planner does not fold, sort away or match to
-      an index. Left as well: an aggregate or a sublink over the column, its
+      an index: the ORDER BY lowering drops a key that is a pseudoconstant
+      (`correlated::pseudoconstant`, RP-1747), so the substitute must not
+      plan as a literal there. Left as well: an aggregate or a sublink over the column, its
       whole row, and one with another join above it. Found while working
       RP-1106.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a one-row subquery sorted on is removed], tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a one-row subquery grouped on is removed], tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a one-row subquery a where reads is removed]
