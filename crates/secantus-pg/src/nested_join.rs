@@ -391,10 +391,16 @@ impl PgHandler {
             && tree.children[1].name == "Hash"
             && tree.children[1].children.len() == 1
             && plain_scan(&tree.children[1].children[0]);
+        // A side read through an index for its own restriction is that
+        // restriction's index path, which the two-table estimate weighs
+        // (RP-1068, RP-1596), as over a join of two tables at the top.
         let nest = tree.name == "Nested Loop"
             && tree.details.is_empty()
             && tree.children.len() == 2
-            && tree.children.iter().all(plain_scan);
+            && tree
+                .children
+                .iter()
+                .all(|c| c.children.is_empty() && explain::is_relation_scan(&c.name));
         if hash {
             let est = self.hash_join_estimate(sel)?;
             explain::apply_join_pick(tree, sel, est, join_conds);
