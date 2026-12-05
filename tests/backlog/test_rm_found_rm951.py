@@ -153,9 +153,9 @@ def test_a_text_expression_is_parsed_in_its_place(rust_mongo: Any, mongod: Any) 
     assert _answers(rust_mongo, commands) == want
 
 
-@pytest.mark.backlog("RM-1017")
+@pytest.mark.backlog_fixed("RM-1017")
 def test_explain_of_a_time_series_update_is_refused(rust_mongo: Any, mongod: Any) -> None:
-    """mongod's explain refuses it with the update's own 72."""
+    """mongod's explain refused it with the update's own 72; this server explained it."""
     commands: list[dict] = [
         {"update": "series", "updates": [{"q": {}, "u": {"$set": {"z": 1}}, "multi": multi}]}
         for multi in (False, True)

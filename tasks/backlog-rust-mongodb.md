@@ -3528,16 +3528,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       Verify: tests/backlog/test_rm_found_rm951.py::test_a_text_expression_is_parsed_in_its_place
       Backlog-ID: RM-1016
 
-- [ ] **Explain of an update of a time-series collection is not refused.**
-      mongod 8.2.11 refuses it as it refuses the update: 72 "Cannot perform a
-      non-multi update on a time-series collection", or with `multi` and no
-      `metaField` "Cannot perform an update on a time-series collection that
-      does not have a metaField". This server explains it, or with a `$text`
-      filter answers 2 (measured with a `$text` filter, 2026-12-01; the test
-      asks without one).
-      Verify: tests/backlog/test_rm_found_rm951.py::test_explain_of_a_time_series_update_is_refused
-      Backlog-ID: RM-1017
-
 ## Found working RM-950, a tailable find's plan (2026-12-01)
 
 - [ ] **A tailable find ignores `returnKey` and `showRecordId`.** Of a
