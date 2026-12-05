@@ -177,6 +177,15 @@ pub(crate) struct ScanIndex {
 /// `(startup, total)` and its path.
 pub(crate) type UpperScan = (Estimate, Option<ScanIndex>, Vec<((f64, f64), ScanIndex)>);
 
+/// What filters the scan of a FROM subquery `pull_up_simple_subquery`
+/// merges under a plain aggregate: comparisons with InitPlans' outputs
+/// (RP-440), or of expressions with constants (RP-1551).
+#[derive(Clone, Copy)]
+enum MergedQuals<'a> {
+    Inits(&'a [secantus_pgplan::InitPlan]),
+    Exprs(&'a [secantus_pgplan::ExprQual]),
+}
+
 /// A partial B-tree whose predicate a scan's WHERE implies
 /// ([`PgHandler::implied_partials`]).
 pub(crate) struct ImpliedPartial {
@@ -7364,13 +7373,20 @@ impl PgHandler {
     /// `adjust_limit_rows_costs`. Only where the Seq Scan is the path
     /// PostgreSQL keeps under a LIMIT too: no clause an index could serve
     /// (`get_cheapest_fractional_path` may prefer a cheaper-to-start index
-    /// scan) and no ORDER BY, DISTINCT or other node between them.
+    /// scan) and no ORDER BY, DISTINCT or other node between them. A
+    /// WHERE whose residual is `exprs`, comparisons of expressions with
+    /// constants, filters every path by them (RP-1551).
     pub(crate) fn limit_scan_estimate(
         &self,
         sel: &secantus_pgplan::Select,
+        exprs: Option<&[secantus_pgplan::ExprQual]>,
     ) -> Option<(Estimate, Option<ScanIndex>, Estimate)> {
-        if sel.residual.is_some()
-            || sel.sub.is_some()
+        let exprs = match (&sel.residual, exprs) {
+            (None, _) => &[][..],
+            (Some(_), Some(exprs)) => exprs,
+            (Some(_), None) => return None,
+        };
+        if sel.sub.is_some()
             || sel.series.is_some()
             || sel.join.is_some()
             || !sel.windows.is_empty()
@@ -7392,7 +7408,8 @@ impl PgHandler {
             order: Vec::new(),
             floor: false,
         };
-        let (estimate, index, _) = self.upper_scan(&sel.table, &sel.filter, &fields, &want)?;
+        let (estimate, index, _) =
+            self.upper_scan_beside(&sel.table, &sel.filter, exprs, &fields, &want)?;
         Some((estimate, index, limit_estimate(estimate, sel.offset, count)))
     }
 
@@ -7463,7 +7480,7 @@ impl PgHandler {
             return None;
         }
         // Priced over the sequential scan only.
-        let (scan, None, limit) = self.limit_scan_estimate(isel)? else {
+        let (scan, None, limit) = self.limit_scan_estimate(isel, None)? else {
             return None;
         };
         if !self
@@ -8788,6 +8805,58 @@ impl PgHandler {
         }
     }
 
+    /// [`Self::upper_scan`] of a scan whose WHERE also compares
+    /// expressions with constants (`exprs`, RP-1551): under a Sort, a
+    /// Limit or an Aggregate, the path kept for `want` with every path
+    /// filtering the rows it fetches by `exprs` ([`Self::user_paths`]), or
+    /// the sequential scan where no index path competes
+    /// ([`Self::residual_scan_estimate`]). Declined as
+    /// [`Self::residual_scan_path`] declines: over a table with a partial
+    /// index or an index on an expression one of `exprs` could match.
+    pub(crate) fn upper_scan_beside(
+        &self,
+        table: &str,
+        filter: &Document,
+        exprs: &[secantus_pgplan::ExprQual],
+        fields: &[String],
+        want: &PathWant,
+    ) -> Option<UpperScan> {
+        if exprs.is_empty() {
+            return self.upper_scan(table, filter, fields, want);
+        }
+        // An ORDER BY an index gives is a path beside an empty filter too
+        // (`build_index_paths`' useful pathkeys, RP-1066).
+        let indexed = || {
+            self.planner_index_relations()
+                .iter()
+                .any(|ix| ix.table.name == table)
+        };
+        if want.order.is_empty() || !indexed() {
+            if let Some(est) = self.residual_scan_estimate(table, filter, exprs, fields, &[]) {
+                return Some((est, None, Vec::new()));
+            }
+        }
+        if self.has_partial_index(table)?
+            || !self
+                .shared_table_defs()
+                .ok()?
+                .iter()
+                .any(|d| d.name == table)
+            || self.expression_index_could_match(table, exprs)
+        {
+            return None;
+        }
+        let path = self.user_paths(table, filter, &[], exprs, fields, &[], want)?;
+        let (estimate, index) = match path.chosen {
+            Some(chosen) => chosen,
+            None => (
+                self.user_seq_scan_with(table, filter, fields, &[], exprs, &[])?,
+                None,
+            ),
+        };
+        Some((estimate, index, path.ordered))
+    }
+
     /// [`Self::residual_scan_estimate`] of a join's side keyed on the
     /// stored field `key`: an index leading with it competes as the
     /// side's index paths in the join's search, not here.
@@ -8870,6 +8939,35 @@ impl PgHandler {
         param_quals: &[secantus_pgplan::InitPlan],
         init_cost: f64,
     ) {
+        self.merged_plain_agg(agg, tree, MergedQuals::Inits(param_quals), init_cost);
+    }
+
+    /// Plain aggregates over one user table whose WHERE compares
+    /// expressions with constants (RP-1551, RP-1570): the executor filters
+    /// the table in a FROM subquery of its own name, which
+    /// `pull_up_simple_subquery` merges as for an InitPlan's comparison
+    /// ([`Self::init_plan_count_agg`]), the scan the path kept with every
+    /// path filtering by `exprs` ([`Self::upper_scan_beside`]).
+    pub(crate) fn expr_qual_plain_agg(
+        &self,
+        agg: &secantus_pgplan::Aggregate,
+        tree: &mut explain::PlanNode,
+        exprs: &[secantus_pgplan::ExprQual],
+    ) {
+        if !exprs.is_empty() {
+            self.merged_plain_agg(agg, tree, MergedQuals::Exprs(exprs), 0.0);
+        }
+    }
+
+    /// [`Self::init_plan_count_agg`] and [`Self::expr_qual_plain_agg`]:
+    /// the merged subquery's scan filtered by `quals`.
+    fn merged_plain_agg(
+        &self,
+        agg: &secantus_pgplan::Aggregate,
+        tree: &mut explain::PlanNode,
+        quals: MergedQuals<'_>,
+        init_cost: f64,
+    ) {
         let Some(sub) = agg.sub.as_ref() else { return };
         let Statement::Select(sel) = sub.plan.as_ref() else {
             return;
@@ -8906,9 +9004,20 @@ impl PgHandler {
             && tree.children[0].name.starts_with("Subquery Scan on ")
             && tree.children[0].children.len() == 1
             && tree.children[0].children[0].children.is_empty()
-            && tree.children[0].children[0].name == format!("Seq Scan on {}", sel.table);
+            && match quals {
+                MergedQuals::Inits(_) => {
+                    tree.children[0].children[0].name == format!("Seq Scan on {}", sel.table)
+                }
+                // The scan the executor reads by, which the path kept
+                // replaces.
+                MergedQuals::Exprs(_) => {
+                    explain::is_relation_scan(&tree.children[0].children[0].name)
+                }
+            };
         if simple_sub && !plain_counts {
-            self.init_plan_grouped_aggs(agg, sel, tree, param_quals, init_cost);
+            if let MergedQuals::Inits(param_quals) = quals {
+                self.init_plan_grouped_aggs(agg, sel, tree, param_quals, init_cost);
+            }
             return;
         }
         if !(plain_counts && simple_sub && shaped) {
@@ -8934,14 +9043,24 @@ impl PgHandler {
         }) {
             return;
         }
-        let Some(((scan, index, _), _)) = self.init_plan_scan_path(
-            &sel.table,
-            &sel.filter,
-            param_quals,
-            &reads,
-            &[],
-            &PathWant::default(),
-        ) else {
+        let path = match quals {
+            MergedQuals::Inits(param_quals) => self
+                .init_plan_scan_path(
+                    &sel.table,
+                    &sel.filter,
+                    param_quals,
+                    &reads,
+                    &[],
+                    &PathWant::default(),
+                )
+                .map(|(path, _)| path),
+            // The subquery filters by the expressions as its residual.
+            MergedQuals::Exprs(exprs) if sel.residual.is_some() => {
+                self.upper_scan_beside(&sel.table, &sel.filter, exprs, &reads, &PathWant::default())
+            }
+            MergedQuals::Exprs(_) => None,
+        };
+        let Some((scan, index, _)) = path else {
             return;
         };
         let (startup, total, rows, w) = plain_agg_estimate_of(scan, &clause);

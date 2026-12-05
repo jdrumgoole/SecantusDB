@@ -8335,7 +8335,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Index Cond: (a < 30)",
         ],
     ),
-    # Found likewise, open.
+    # Found likewise, fixed (RP-1551).
     "an expression filter beside an index range under a limit": (
         "RP-1551",
         _ANALYSED_CHAIN,
@@ -8368,6 +8368,114 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  ->  Index Scan using k1000_pkey on k1000  (cost=0.28..8.70 rows=6 width=0)",
             "        Index Cond: (a < 20)",
             "        Filter: (length(c) > 1)",
+        ],
+    ),
+    # Recorded on a private PostgreSQL 15.20 cluster with RP-1551's fix:
+    # the paths an expression residual leaves under a Limit, a Sort or an
+    # Aggregate.
+    "a lone expression filter under a limit": (
+        "RP-1551",
+        _ANALYSED_CHAIN,
+        "explain select a from s30 where length(c) > 1 limit 2",
+        [
+            "Limit  (cost=0.00..0.29 rows=2 width=4)",
+            "  ->  Seq Scan on s30  (cost=0.00..1.45 rows=10 width=4)",
+            "        Filter: (length(c) > 1)",
+        ],
+    ),
+    "a lone expression filter under a sort": (
+        "RP-1551",
+        _ANALYSED_CHAIN,
+        "explain select a from s30 where length(c) > 1 order by b",
+        [
+            "Sort  (cost=1.62..1.64 rows=10 width=8)",
+            "  Sort Key: b",
+            "  ->  Seq Scan on s30  (cost=0.00..1.45 rows=10 width=8)",
+            "        Filter: (length(c) > 1)",
+        ],
+    ),
+    "a lone expression filter under a limit over an index in its order": (
+        "RP-1551",
+        _ANALYSED_CHAIN,
+        "explain select a from k1000 where length(c) > 1 order by a limit 3",
+        [
+            "Limit  (cost=0.28..0.72 rows=3 width=4)",
+            "  ->  Index Scan using k1000_pkey on k1000  (cost=0.28..49.27 rows=333 width=4)",
+            "        Filter: (length(c) > 1)",
+        ],
+    ),
+    "an expression filter beside an index range under a limit and offset": (
+        "RP-1551",
+        _ANALYSED_CHAIN,
+        "explain select a from k1000 where a < 20 and length(c) > 1 limit 2 offset 3",
+        [
+            "Limit  (cost=4.49..7.30 rows=2 width=4)",
+            "  ->  Index Scan using k1000_pkey on k1000  (cost=0.28..8.70 rows=6 width=4)",
+            "        Index Cond: (a < 20)",
+            "        Filter: (length(c) > 1)",
+        ],
+    ),
+    "an expression filter beside an index range under a backward limit": (
+        "RP-1551",
+        _ANALYSED_CHAIN,
+        "explain select a from k1000 where a > 20 and length(c) > 1 order by a desc limit 5",
+        [
+            "Limit  (cost=0.28..1.06 rows=5 width=4)",
+            "  ->  Index Scan Backward using k1000_pkey on k1000"
+            "  (cost=0.28..51.32 rows=327 width=4)",
+            "        Index Cond: (a > 20)",
+            "        Filter: (length(c) > 1)",
+        ],
+    ),
+    "an expression filter beside a bitmap range under a sort": (
+        "RP-1551",
+        _ANALYSED_CHAIN,
+        "explain select b from i3000 where b < 5 and length(c) > 1 order by b",
+        [
+            "Sort  (cost=32.13..32.38 rows=100 width=4)",
+            "  Sort Key: b",
+            "  ->  Bitmap Heap Scan on i3000  (cost=6.56..28.80 rows=100 width=4)",
+            "        Recheck Cond: (b < 5)",
+            "        Filter: (length(c) > 1)",
+            "        ->  Bitmap Index Scan on i3000_b  (cost=0.00..6.53 rows=300 width=0)",
+            "              Index Cond: (b < 5)",
+        ],
+    ),
+    "an expression filter beside a bitmap range under an aggregate": (
+        "RP-1551",
+        _ANALYSED_CHAIN,
+        "explain select avg(b), count(*) from i3000 where b < 3 and length(c) > 1",
+        [
+            "Aggregate  (cost=26.10..26.11 rows=1 width=40)",
+            "  ->  Bitmap Heap Scan on i3000  (cost=5.64..25.79 rows=60 width=4)",
+            "        Recheck Cond: (b < 3)",
+            "        Filter: (length(c) > 1)",
+            "        ->  Bitmap Index Scan on i3000_b  (cost=0.00..5.63 rows=180 width=0)",
+            "              Index Cond: (b < 3)",
+        ],
+    ),
+    "an expression filter beside a key equality under an aggregate": (
+        "RP-1551",
+        _ANALYSED_CHAIN,
+        "explain select count(*) from k1000 where a = 5 and length(c) > 1",
+        [
+            "Aggregate  (cost=8.30..8.31 rows=1 width=8)",
+            "  ->  Index Scan using k1000_pkey on k1000  (cost=0.28..8.30 rows=1 width=0)",
+            "        Index Cond: (a = 5)",
+            "        Filter: (length(c) > 1)",
+        ],
+    ),
+    "an expression filter beside an index range under a limited sort": (
+        "RP-1551",
+        _ANALYSED_CHAIN,
+        "explain select a, b from i3000 where a > 2900 and b + 1 > 3 order by b limit 10",
+        [
+            "Limit  (cost=11.24..11.27 rows=10 width=8)",
+            "  ->  Sort  (cost=11.24..11.33 rows=33 width=8)",
+            "        Sort Key: b",
+            "        ->  Index Scan using i3000_pkey on i3000  (cost=0.28..10.53 rows=33 width=8)",
+            "              Index Cond: (a > 2900)",
+            "              Filter: ((b + 1) > 3)",
         ],
     ),
     "a class constant join with a further equality beside an expression qual": (
@@ -27973,6 +28081,8 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1551",
+        "RP-1570",
         "RP-1550",
         "RP-1549",
         "RP-1866",

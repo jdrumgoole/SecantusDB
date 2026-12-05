@@ -2692,21 +2692,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a boolean column equal to false prints as its not], tests/backlog/test_rp_explain_costs.py::test_plan[an is true over a boolean column is priced]
       Backlog-ID: RP-2017
 
-- [ ] **An expression filter beside an index range is unpriced under a
-      Sort, a LIMIT or an Aggregate.** `explain select a from k1000 where
-      a < 20 and length(c) > 1 limit 2` (analysed, `a` the primary key)
-      prints an unpriced `Limit` over `Seq Scan on k1000`; a private
-      PostgreSQL 15.20 cluster prints `Limit (cost=0.28..3.08 rows=2
-      width=4)` over `Index Scan using k1000_pkey`. `... order by b` is an
-      unpriced Sort over a Seq Scan, and `select count(*) ...` an unpriced
-      Aggregate over a Subquery Scan, each over that Index Scan there.
-      Without `length(c) > 1` all three are right, and the scan alone is
-      right since RP-1301: `user_paths` takes the expression comparisons,
-      but `user_upper_path`, which plans these, passes it none. Found while
-      working RP-1301.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an expression filter beside an index range under a limit], tests/backlog/test_rp_explain_costs.py::test_plan[an expression filter beside an index range under a sort], tests/backlog/test_rp_explain_costs.py::test_plan[an expression filter beside an index range under an aggregate]
-      Backlog-ID: RP-1551
-
 - [ ] **A never-analysed table's filtered scan is never an index path.**
       With `u (a int primary key, b text)` of 100 rows never analysed,
       `explain select b from u where a < 20` prints `Seq Scan on u
@@ -7139,18 +7124,6 @@ rows each, `k.a` the primary key).
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an aggregate of an expression over a join is priced]
       Backlog-ID: RP-1569
 
-- [ ] **An aggregate over one table filtered by an expression prints a
-      Subquery Scan.** `explain select count(*) from e where length(b) > 1`
-      (no index) prints an unpriced `Aggregate` over `Subquery Scan on e`
-      over the Seq Scan; PostgreSQL prints `Aggregate (cost=20.83..20.84
-      rows=1 width=8)` straight over the filtered Seq Scan.
-      `plan_aggregate_direct` filters the table in a select of its own, as
-      `aggregate_where_as_subquery` does a join (RP-1302), but under the
-      table's own name, and `init_plan_count_agg` reads that shape. RP-1551
-      is the same aggregate over an index range.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a lone expression filter under an aggregate]
-      Backlog-ID: RP-1570
-
 ## Found while working RP-1313 (2026-12-01)
 
 Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 over
@@ -7808,7 +7781,8 @@ test is in `tests/backlog/test_rp_found_rp1416.py`.
       plpgsql immutable as ...`, `explain (costs off) select count(*) from
       s where uloose(s.b) > 0` is in PostgreSQL 15.20 `Seq Scan on s` with
       `Filter: (uloose(b) > 0)`; here `Filter: (...)` (under a Subquery
-      Scan, RP-1570). Over an inner join the scan's Filter reads `(...)`
+      Scan: an aggregate over a qual EXPLAIN does not price keeps the FROM
+      subquery the executor filters in). Over an inner join the scan's Filter reads `(...)`
       too, and over a LEFT join (`e left join s ... where uloose(s.b) >
       0`) the join's `Filter: (uloose(s.b) > 0)` is missing outright. A
       field of one, `(tobox(s.b)).w > 0`, is the same. The ruleutils
