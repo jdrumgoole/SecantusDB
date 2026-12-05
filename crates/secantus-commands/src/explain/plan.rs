@@ -1840,14 +1840,39 @@ fn or_access_as(
             .filter(|_| alternatives.is_none())
             .and_then(|trial| {
                 let kept = trial.ranked.replace(Vec::new());
+                // A branch is planned, tried and cached with the query's
+                // sort (measured 8.2.11, 2026-12-05, RM-982: `{$or: [{x:
+                // 1}, {x: 8, y: 1}]}` sorted by `y` caches its branches
+                // under `sort: {y: -1}`, and the second reads `y_1`, which
+                // returns the sort, where unsorted it reads `x_1`). Only
+                // the index the winner reads is kept: the `OR` is built
+                // from the branch's unsorted plan over that index.
+                let sorted = Query {
+                    sort: q.sort,
+                    ..alone.clone()
+                };
                 let found = tried(
                     &parts,
-                    &alone,
+                    &sorted,
                     &usable,
                     branch_cluster,
                     trial,
                     assemble(parts.clone()),
-                );
+                )
+                .map(|won| match (&won.index, q.sort) {
+                    (Some(ix), Some(_)) => candidates(
+                        &parts,
+                        &alone,
+                        std::slice::from_ref(ix),
+                        None,
+                        assemble(parts.clone()),
+                    )
+                    .into_iter()
+                    .map(|(a, _)| a)
+                    .find(|a| a.index.as_ref().is_some_and(|i| Arc::ptr_eq(i, ix)))
+                    .unwrap_or(won),
+                    _ => won,
+                });
                 *trial.ranked.borrow_mut() = kept;
                 found
             });

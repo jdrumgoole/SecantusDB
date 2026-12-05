@@ -115,8 +115,11 @@ def test_an_id_find_and_modify_with_a_projection_is_an_idhack(rust_mongo: Any, m
     assert read(rust_mongo) == expected
 
 
-@pytest.mark.backlog("RM-982")
+@pytest.mark.backlog_fixed("RM-982")
 def test_a_sorted_ors_branch_reads_mongods_index(rust_mongo: Any, mongod: Any) -> None:
+    """A sorted `$or`'s branches were planned without the query's sort, so
+    the second read `x_1` where mongod's reads `y_1`, which returns it."""
+
     def read(client: Any) -> list:
         db = _seeded(client)
         query = {"$or": [{"x": 1}, {"x": 8, "y": 1}]}
@@ -126,6 +129,25 @@ def test_a_sorted_ors_branch_reads_mongods_index(rust_mongo: Any, mongod: Any) -
 
     expected = read(mongod)
     assert sorted(keys for _, _, keys in expected) == [4, 6], expected
+    assert read(rust_mongo) == expected
+
+
+@pytest.mark.backlog_fixed("RM-982")
+def test_a_sorted_ors_branches_are_cached_with_its_sort(rust_mongo: Any, mongod: Any) -> None:
+    """A sorted `$or`'s branches were cached under no sort: mongod 8.2.11
+    keys and creates them with the query's (2026-12-05)."""
+
+    def read(client: Any) -> list:
+        db = _seeded(client)
+        list(db.c.find({"$or": [{"x": 1}, {"x": 8, "y": 1}]}).sort("y", -1).limit(1))
+        entries = db.c.aggregate([{"$planCacheStats": {}}])
+        return sorted(
+            (e["queryHash"], e["createdFromQuery"]["sort"], e["works"], e["cachedPlan"]["stage"])
+            for e in entries
+        )
+
+    expected = read(mongod)
+    assert [sort for _, sort, _, _ in expected] == [{"y": -1}] * 2, expected
     assert read(rust_mongo) == expected
 
 

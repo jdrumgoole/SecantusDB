@@ -87,10 +87,11 @@ def test_a_let_variable_bounds_a_writes_index_scan(
     assert rust == real
 
 
-@pytest.mark.backlog("RM-971")
+@pytest.mark.backlog_fixed("RM-971")
 def test_a_sorted_or_with_an_expr_reads_the_index_mongod_does(rust_mongo: Any, mongod: Any) -> None:
     """Under a sort, mongod 8.2.11 reads both branches through `b` (500 keys,
-    measured 2026-12-01); this server reads the first through `a` (600)."""
+    measured 2026-12-01); this server read the first through `a` (600), as
+    it planned the branches without the sort (RM-982)."""
     first = {"a": 2, "b": {"$lt": 5}, "$expr": {"$gt": ["$b", 0]}}
     query = {"$or": [first, {"a": 1, "b": 5}]}
     rust, real = (

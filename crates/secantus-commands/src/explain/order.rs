@@ -876,7 +876,9 @@ impl plan::CacheHook for ReadCache<'_> {
             return None;
         }
         let parts = super::cache_key::Parts {
-            sort: if top { q.sort } else { None },
+            // A branch is planned and keyed with the query's sort too
+            // (measured 8.2.11, 2026-12-05, RM-982).
+            sort: q.sort,
             // A branch is keyed with the query's projection (measured
             // 8.2.11, 2026-11-08: `find(rooted $or, {b: 1, _id: 0})`).
             projection: self.ask.asked.projection,
@@ -956,10 +958,11 @@ impl plan::CacheHook for ReadCache<'_> {
                     .collect()
             })
             .unwrap_or_default();
-        // A branch is created from its own clause, with no sort, and with
-        // the query's projection.
+        // A branch is created from its own clause, with the sort it was
+        // planned with and the query's projection (RM-982).
         let mut created_from = if l.branch {
-            doc! { "query": q.canonical.clone(), "sort": {}, "projection": projection }
+            let sort = q.sort.cloned().unwrap_or_default();
+            doc! { "query": q.canonical.clone(), "sort": sort, "projection": projection }
         } else {
             doc! {
                 "query": self.ask.filter.clone(),
