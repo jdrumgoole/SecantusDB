@@ -257,7 +257,9 @@ These are explicit non-goals. Don't add them without a reason.
       immediate CI rerun. Our server's own yields, which load decides (as
       mongod's did in RM-768), are the first suspect: find what took the
       extra lock before changing the count. Found 2026-12-05 working RM-1055.
-      Verify: tests/backlog/test_rm_355_364.py::test_a_collectionless_aggregate_reads_under_no_lock
+      Verify: none -- an intermittent miss in RM-357's regression test
+      (tests/backlog/test_rm_355_364.py::test_a_collectionless_aggregate_reads_under_no_lock),
+      which passes when the extra lock is not taken; no deterministic gap test can show it
       Backlog-ID: RM-1085
 
 
@@ -2235,17 +2237,6 @@ What is left, all on the RUST MongoDB server:
       RM-071.
       Verify: tests/backlog/test_rm_found_2026_11_30_rm071_regex.py::test_a_regex_equals_only_one_with_its_options_as_written
       Backlog-ID: RM-929
-- [ ] **`explain` prints the `$not` of a negation as a nested `$not`.**
-      mongod 8.2.11 prints `{c: {$not: {$ne: 3}}}` as `{$nor: [{c: {$not:
-      {$eq: 3}}}]}`, and so the `$not` of a `$nin`, a `$not` or a falsy
-      `$exists`, a `$nor` of one such clause, and any of them in an `$and`
-      or `$or`. This server prints `{c: {$not: {$ne: 3}}}` or `{c: {$not:
-      {$not: ...}}}`. `not_of` and `negate` (`secantus-core`'s
-      `explain.rs`) and `field_clauses`' `$not` build them; inside a value
-      `$elemMatch` mongod does nest the `$not`s. The rows match.
-      Found 2026-12-01 working RM-845.
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm845.py::test_not_of_a_negation_prints_a_nor
-      Backlog-ID: RM-1022
 - [ ] **A `FETCH` over an index scan of intervals that are not all
       points is not run in SBE under a group that reads no field.**
       mongod 8.2.11 runs `count` on a view `{$match: {a: {$gt: 1}}}` with

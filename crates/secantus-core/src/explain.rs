@@ -334,7 +334,14 @@ fn field_clauses(path: &str, value: &Bson) -> Vec<Document> {
                 }
             }
             "$elemMatch" => out.push(canonical_elem_match(path, arg)),
-            "$exists" | "$not" => out.push(one(path, wrap(op, exists_as_bool(op, arg)))),
+            // The `$not` of a negation (`$ne`, `$nin`, `$not`, a falsy
+            // `$exists`) has no path form: mongod prints it as the `$nor` of
+            // the negation (measured 8.2.11).
+            "$not" => match negation_clause(path, arg) {
+                Some(inner) => out.push(one("$nor", Bson::Array(vec![Bson::Document(inner)]))),
+                None => out.push(one(path, wrap(op, exists_as_bool(op, arg)))),
+            },
+            "$exists" => out.push(one(path, wrap(op, exists_as_bool(op, arg)))),
             "$type" => out.push(one(path, wrap("$type", type_codes(arg)))),
             "$regex" => {
                 // `$options` belongs to the same clause as the `$regex` it
@@ -373,6 +380,44 @@ fn canonical_elem_match(path: &str, arg: &Bson) -> Document {
     }
 }
 
+/// `arg`, the one operator under a `$not`, as its clause on `path` when that
+/// clause is itself a negation (`{path: {$not: ...}}`).
+fn negation_clause(path: &str, arg: &Bson) -> Option<Document> {
+    let Bson::Document(d) = arg else {
+        return None;
+    };
+    if d.len() != 1
+        || !matches!(
+            d.keys().next().map(String::as_str),
+            Some("$ne" | "$nin" | "$not" | "$exists")
+        )
+    {
+        return None;
+    }
+    let inner = field_clauses(path, arg);
+    match inner.as_slice() {
+        [only] if is_negation(only) || is_nor_of_one(only) => Some(only.clone()),
+        _ => None,
+    }
+}
+
+/// Whether `clause` is `{path: {$not: ...}}` or a falsy `{path: {$exists:
+/// ...}}`, each a `NotMatchExpression`.
+fn is_negation(clause: &Document) -> bool {
+    clause.len() == 1
+        && clause.iter().next().is_some_and(|(path, pred)| {
+            !path.starts_with('$')
+                && matches!(pred, Bson::Document(p) if p.len() == 1
+                    && (p.contains_key("$not")
+                        || p.get("$exists").is_some_and(|e| !crate::query::true_value(e))))
+        })
+}
+
+/// Whether `clause` is a `$nor` of one child, the `$not` of a negation.
+fn is_nor_of_one(clause: &Document) -> bool {
+    clause.len() == 1 && matches!(clause.get("$nor"), Some(Bson::Array(a)) if a.len() == 1)
+}
+
 /// `op`'s argument with each `$exists` in it given the boolean mongod reads
 /// its own argument as (`BSONElement::trueValue`). Only where `$exists` is
 /// an operator: in `{$eq: {$exists: 1}}` it is a field of a value.
@@ -409,6 +454,15 @@ fn exists_as_bool(op: &str, arg: &Bson) -> Bson {
     match (op, arg) {
         ("$exists", _) => Bson::Boolean(crate::query::true_value(arg)),
         ("$elemMatch", Bson::Document(d)) if !elem_match_is_value(d) => Bson::Document(filter(d)),
+        // Inside a value `$elemMatch` the `$not` of a `$ne` / `$nin` nests
+        // the `$not` of its `$eq` / `$in` (measured 8.2.11).
+        ("$not", Bson::Document(d))
+            if d.len() == 1 && (d.contains_key("$ne") || d.contains_key("$nin")) =>
+        {
+            let (key, value) = d.iter().next().expect("one operator");
+            let positive = if key == "$ne" { "$eq" } else { "$in" };
+            wrap("$not", wrap(positive, value.clone()))
+        }
         ("$not" | "$elemMatch", Bson::Document(d)) => Bson::Document(operators(d)),
         ("$all", Bson::Array(items)) => Bson::Array(
             items
@@ -457,7 +511,7 @@ fn negate(clause: &Document) -> Vec<Document> {
         let Some((path, value)) = sub.iter().next() else {
             continue;
         };
-        if path.starts_with('$') {
+        if path.starts_with('$') || is_negation(&sub) {
             out.push(one("$nor", Bson::Array(vec![Bson::Document(sub.clone())])));
         } else {
             out.push(one(path, wrap("$not", value.clone())));
@@ -883,7 +937,9 @@ fn optimized(kind: &str, children: Vec<Document>) -> Document {
 /// of it (`NotMatchExpression`'s serialisation).
 fn not_of(clause: Document) -> Document {
     match clause.iter().next() {
-        Some((path, pred)) if clause.len() == 1 && !path.starts_with('$') => {
+        Some((path, pred))
+            if clause.len() == 1 && !path.starts_with('$') && !is_negation(&clause) =>
+        {
             one(path, wrap("$not", pred.clone()))
         }
         _ => one("$nor", Bson::Array(vec![Bson::Document(clause)])),
@@ -1210,6 +1266,54 @@ mod match_as_written_tests {
         ];
         for (filter, want) in cases {
             assert_eq!(written(filter.clone()), want, "{filter}");
+        }
+    }
+}
+#[cfg(test)]
+mod not_of_a_negation {
+    use bson::{doc, Bson};
+
+    /// RM-1022: mongod 8.2.11 prints the `$not` of a negation as a `$nor` of
+    /// it (`$exists: false` becomes `$not: {$exists: true}` later), and a
+    /// value `$elemMatch` nests the `$not`s.
+    #[test]
+    fn prints_a_nor() {
+        let cases = [
+            (
+                doc! {"c": {"$not": {"$ne": 3}}},
+                doc! {"$nor": [{"c": {"$not": {"$eq": 3}}}]},
+            ),
+            (
+                doc! {"c": {"$not": {"$nin": [1, 2]}}},
+                doc! {"$nor": [{"c": {"$not": {"$in": [1, 2]}}}]},
+            ),
+            (
+                doc! {"c": {"$not": {"$not": {"$gt": 3}}}},
+                doc! {"$nor": [{"c": {"$not": {"$gt": 3}}}]},
+            ),
+            (
+                doc! {"c": {"$not": {"$exists": false}}},
+                doc! {"$nor": [{"c": {"$exists": false}}]},
+            ),
+            (
+                doc! {"$nor": [{"c": {"$exists": false}}]},
+                doc! {"$nor": [{"c": {"$exists": false}}]},
+            ),
+            (
+                doc! {"c": {"$not": {"$not": {"$ne": 3}}}},
+                doc! {"$nor": [{"$nor": [{"c": {"$not": {"$eq": 3}}}]}]},
+            ),
+            (
+                doc! {"c": {"$elemMatch": {"$not": {"$ne": 3}}}},
+                doc! {"c": {"$elemMatch": {"$not": {"$not": {"$eq": 3}}}}},
+            ),
+            (
+                doc! {"c": {"$not": {"$gt": 3}}},
+                doc! {"c": {"$not": {"$gt": 3}}},
+            ),
+        ];
+        for (filter, want) in cases {
+            assert_eq!(super::canonical_match(&Bson::Document(filter)), want);
         }
     }
 }
