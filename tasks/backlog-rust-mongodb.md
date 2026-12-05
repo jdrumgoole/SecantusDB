@@ -959,24 +959,6 @@ These are explicit non-goals. Don't add them without a reason.
       none. Found 2026-12-01 (RM-937).
       Verify: tests/backlog/test_rm_found_2026_12_01_rm937.py::test_a_rooted_or_of_one_index_with_an_expr_is_one_scan
       Backlog-ID: RM-1031
-- [ ] **A time-series read beside an index of its own names that index.** For
-      `{v: {$gt: 3}}` beside `v_1`, mongod 8.2.11's line and profile entry
-      say `COLLSCAN` (its planner sees the bucket-level filter), and
-      `CLUSTERED_IXSCAN` for a bound on the time field beside `t_1`. This
-      server's name an IXSCAN of the index: `summary::planned` plans the
-      measurement filter, not the buckets' (`explain::bucket_access`, which
-      the read itself uses). Measured 2026-12-01 (RM-938).
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm938.py::test_a_time_series_filter_beside_an_index_names_the_buckets_plan
-      Backlog-ID: RM-985
-- [ ] **An `$or` beside an unindexed clause examines half mongod's
-      documents.** For `{$or: [{b: 3, a: 1}, {a: 2, b: 4}], z: null}` over
-      `a_1` and `b_1`, both read `b_1` for each branch, but mongod 8.2.11
-      counts two documents for each key (`docsExamined` 202 for 101 keys
-      in the first batch, 400 for 200 in all) and this server one. An
-      `$expr` in place of `z` does the same. Likely a FETCH in each branch
-      and one above the `OR` (not checked). Found 2026-12-01 (RM-939).
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm939.py::test_a_contained_or_counts_the_fetch_in_each_branch
-      Backlog-ID: RM-972
 - [ ] **A `distinct` does not try an `$or` beside an indexed predicate.** For
       `distinct("b", {$or: [{b: 3, a: 1}, {a: 2, b: 4}], $expr: {$gt: ["$b",
       0]}})` over `a_1` and `b_1`, mongod 8.2.11 reads the `$or`'s branches
@@ -2331,15 +2313,6 @@ What is left, all on the RUST MongoDB server:
       **Decided 2026-10-16 (Joe):** as RM-071, transcribe and execute.
       Verify: tests/backlog/test_rm_found_2026_11_29_rm831.py::test_count_on_a_view_over_range_intervals_runs_ixscan_generic
       Backlog-ID: RM-861
-- [ ] **A `$count` over a compound, multikey or dotted index is explained
-      in the classic shape.** mongod 8.2.11 explains a group that reads no
-      field over each as SBE: a `GROUP` over a `COUNT_SCAN` (one interval)
-      or a bare `IXSCAN` (several); this server prints the classic `FETCH`
-      over `IXSCAN`. `seekable` (`explain/mod.rs`) takes single-field,
-      undotted indexes that are not multikey. `count` on a view is the
-      same. The counts match. Found 2026-12-01 working RM-862.
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm862.py::test_count_stage_over_other_indexes_runs_in_sbe
-      Backlog-ID: RM-1018
 - [ ] **A fusion's window and group stages report no memory figures.**
       At `executionStats`, mongod 8.2.11 gives each `$_internalSetWindowFields`
       a `$rankFusion` runs (top level and in its input's `$unionWith`) its
@@ -3497,17 +3470,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       Backlog-ID: RM-1008
 
 ## Found working RM-917, the works of a command's stages (2026-12-01)
-
-- [ ] **A `findAndModify` of one `_id` with a projection is explained as an
-      express write.** mongod 8.2.11 plans
-      `{findAndModify: "c", query: {_id: 5}, update: ..., fields: {x: 1}}`
-      as PROJECTION_DEFAULT <- UPDATE <- IDHACK (a DELETE for `remove`),
-      with or without a sort; this server explains EXPRESS_UPDATE or
-      EXPRESS_DELETE. `plan::write_plan` already does this for a clustered
-      collection only (`projects`). The profiler reads the same plan
-      (measured 2026-12-01).
-      Verify: tests/backlog/test_rm_found_rm917.py::test_an_id_find_and_modify_with_a_projection_is_an_idhack
-      Backlog-ID: RM-981
 
 - [ ] **A plan rejected for a blocking one that returned nothing is shown
       saved.** Over indexes of `x` and `y`, `{x: 99}` (no match) sorted by

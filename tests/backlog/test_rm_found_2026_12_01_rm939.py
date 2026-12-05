@@ -101,10 +101,11 @@ def test_a_sorted_or_with_an_expr_reads_the_index_mongod_does(rust_mongo: Any, m
     assert rust == real
 
 
-@pytest.mark.backlog("RM-972")
+@pytest.mark.backlog_fixed("RM-972")
 def test_a_contained_or_counts_the_fetch_in_each_branch(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11's first batch examines 202 documents for 101 keys
-    (measured 2026-12-01); this server's 101."""
+    (measured 2026-12-01): the FETCH above the OR examines each document
+    its branch's FETCH did. This server counted 101."""
     query = {"$or": CONTAINED, "z": None}
     rust, real = (
         planned(c, lambda db: len(list(db.g.find(query))), ["query"]) for c in (rust_mongo, mongod)

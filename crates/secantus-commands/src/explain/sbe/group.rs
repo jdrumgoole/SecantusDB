@@ -312,6 +312,17 @@ pub(super) fn scan(
         query_plan.extend(seek.described.clone());
         let mut env = Vec::new();
         let root = index_seeks(seek, uuid, several, record_id, None, vec![], &mut env);
+        // A multikey index returns a document once for each of its keys
+        // between the ends, counted once (measured 8.2.11, RM-1018).
+        let root = if seek.keys.multikey {
+            Stage::UniqueRoaring {
+                node: 1,
+                slot: record_id,
+                input: Box::new(root),
+            }
+        } else {
+            root
+        };
         return Some(Scanned {
             root,
             // No record is read: nothing may ask for `$$ROOT`.

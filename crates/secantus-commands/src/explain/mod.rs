@@ -3418,15 +3418,14 @@ fn count_seek(plan: &Node) -> Option<sbe::Seek> {
     let Node::IxScan(ix) = &**input else {
         return None;
     };
-    let index = &ix.index;
-    let [(field, _)] = index.fields()[..] else {
-        return None;
-    };
     // A count plans with `IS_COUNT`, under which an equality to null over
     // an index that is not multikey is answered by its null keys: the
     // fetch that tells null from missing is not needed (measured 8.2.11:
     // `{a: null}` over `a_1` is a `COUNT_SCAN` of `[null, null]`).
     let null_only = filter.as_ref().is_none_or(|f| {
+        let [(field, _)] = ix.index.fields()[..] else {
+            return false;
+        };
         f.len() == 1
             && f.get_document(field).is_ok_and(|e| {
                 e.len() == 1
@@ -3438,7 +3437,14 @@ fn count_seek(plan: &Node) -> Option<sbe::Seek> {
     if !null_only {
         return None;
     }
-    if !seekable(ix) {
+    // A null answered by the keys is measured over the indexes `seekable`
+    // takes; with no filter the keys decide over any index `key_seekable`
+    // takes (RM-1018).
+    if !(if filter.is_some() {
+        seekable(ix)
+    } else {
+        key_seekable(ix)
+    }) {
         return None;
     }
     let mut described = Node::CountScan(ix.clone()).to_doc(None);
@@ -3461,7 +3467,7 @@ fn points_seek(plan: &Node) -> Option<sbe::Seek> {
     let Node::IxScan(ix) = &**input else {
         return None;
     };
-    if !seekable(ix) {
+    if !key_seekable(ix) {
         return None;
     }
     let mut described = Node::IxScan(ix.clone()).to_doc(None);
@@ -3474,6 +3480,22 @@ fn points_seek(plan: &Node) -> Option<sbe::Seek> {
 /// index that is not multikey.
 fn seekable(ix: &node::IxScan) -> bool {
     fetchable(ix) && !ix.backward && !ix.index.is_multikey() && ix.index.fields().len() == 1
+}
+
+/// An index's eligibility for an `ixseek` whose keys alone decide a group
+/// that reads no field, with no filter left over them: a forward scan of
+/// a plain index that is not sparse or partial and has no collation or
+/// index filter, compound, multikey (its record ids made unique) and
+/// dotted included (measured 8.2.11, RM-1018).
+fn key_seekable(ix: &node::IxScan) -> bool {
+    let index = &ix.index;
+    !(ix.backward
+        || ix.filter.is_some()
+        || ix.no_bounds
+        || !index.plain
+        || index.sparse
+        || index.partial.is_some()
+        || index.collation.is_some())
 }
 
 /// An index scan's eligibility for an `ixseek` under a `FETCH`: a scan by

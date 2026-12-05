@@ -3597,6 +3597,7 @@ fn write_plan(
     // own collation: under another, a number's bounds still read the index
     // (UPDATE, FETCH, `IXSCAN { _id: 1 }`) and a string's do not (COLLSCAN),
     // an upsert included (measured 8.2.11, 2026-11-09, RM-376).
+    let mut id_hack = None;
     if let (Hint::None, Some(("_id", value))) = (&q.hint, point_lookup(q.canonical)) {
         let id_index = catalog
             .iter()
@@ -3609,6 +3610,10 @@ fn write_plan(
             Some(_) if upsert => {
                 return Node::Update(Box::new(Node::IdHack(value.clone())));
             }
+            // A findAndModify with a projection reads its `_id` by IDHACK
+            // under the write and the projection, sorted or not (measured
+            // 8.2.11, 2026-12-01, RM-981).
+            Some(_) if projects => id_hack = Some(Node::IdHack(value.clone())),
             Some(index) => {
                 return Node::ExpressWrite {
                     index: index.clone(),
@@ -3630,7 +3635,9 @@ fn write_plan(
         limit: i64::from(sorted),
         ..q.clone()
     };
-    let input = if never(q) {
+    let input = if let Some(id_hack) = id_hack {
+        id_hack
+    } else if never(q) {
         Node::Eof("predicateEvalsToFalse")
     } else {
         // The point writes above look a clustered `_id` up by its key; any

@@ -291,6 +291,12 @@ fn plan_info_with(
     if read.plan_tailable(storage, db).is_err() {
         return out;
     }
+    // A filter on measurements is planned over the buckets, as the read
+    // itself plans it (`explain::bucket_access`): mongod's planner sees the
+    // bucket-level filter, not the measurement one (RM-985).
+    let over_buckets = buckets
+        .as_ref()
+        .and_then(|layout| bucket_leaves(storage, db, &s, layout));
     let Some(mut node) = planned(storage, db, &read) else {
         return out;
     };
@@ -298,15 +304,22 @@ fn plan_info_with(
         .ok()
         .flatten();
     // A group that reads no field counts the keys of a plan of one index
-    // scan: mongod names the COUNT_SCAN it runs (RM-494).
-    if name == "aggregate" && super::shape_counts_keys(storage, db, &s, collation.as_ref(), &stages)
+    // scan: mongod names the COUNT_SCAN it runs (RM-494). Not over a
+    // time-series collection's buckets, whose measurements are unpacked to
+    // be counted (RM-496: `IXSCAN { meta.a: 1, control.max.t: -1, ... }`).
+    if name == "aggregate"
+        && buckets.is_none()
+        && super::shape_counts_keys(storage, db, &s, collation.as_ref(), &stages)
     {
         if let Some(scan) = super::count_scan_of(&node) {
             node = scan;
         }
     }
     let mut leaves_of = Vec::new();
-    leaves(&node.to_doc(None), buckets.as_ref(), &mut leaves_of);
+    match over_buckets {
+        Some(found) => leaves_of = found,
+        None => leaves(&node.to_doc(None), buckets.as_ref(), &mut leaves_of),
+    }
     // mongod clusters a time-series collection's buckets by `_id`, whose
     // timestamp is each bucket's start, so a Date bound on the time field
     // bounds the `_id`s a scan reads: it names a CLUSTERED_IXSCAN where
@@ -344,6 +357,77 @@ fn plan_info_with(
     }
     out
 }
+/// The leaves of mongod's plan over the buckets of time-series collection
+/// `s.coll` for a read whose filter names a measurement field: the plan
+/// [`super::bucket_access`] gives for the bucket-level filter over the
+/// indexes the buckets keep, as the read takes it (RM-985; measured 8.2.11,
+/// 2026-12-01: `COLLSCAN` for `{v: {$gt: 3}}` beside `v_1`). `None` where
+/// that planner is not sure, or for a hinted read or one on the meta field
+/// alone, which the measurement-level plan already names.
+fn bucket_leaves(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    s: &Shape,
+    layout: &Layout,
+) -> Option<Vec<String>> {
+    if s.hint.is_some()
+        || !matches!(s.kind, Kind::Find)
+        || !super::ts_engine::filters_measurements(&s.filter, layout.meta.as_deref())
+    {
+        return None;
+    }
+    let ns = crate::ts_store::buckets_ns(&s.coll);
+    let on_buckets = storage.list_indexes(db, &ns).ok()?;
+    let bucket_key = |name: &str| {
+        on_buckets
+            .iter()
+            .find(|spec| spec.get_str("name") == Ok(name))
+            .and_then(|spec| spec.get_document("key").ok())
+    };
+    let fields = storage
+        .get_collection_options(db, &s.coll)
+        .ok()
+        .and_then(|options| crate::timeseries::Fields::of(&options));
+    let mut readable: Vec<String> = storage
+        .list_indexes(db, &s.coll)
+        .ok()?
+        .iter()
+        .filter(|spec| crate::ts_store::built_on_buckets(spec))
+        .filter_map(|spec| spec.get_str("name").ok().map(String::from))
+        .filter(|name| bucket_key(name).is_some())
+        .collect();
+    if let Some((name, _)) = fields.and_then(|f| f.default_index()) {
+        if bucket_key(&name).is_some() && !readable.contains(&name) {
+            readable.push(name);
+        }
+    }
+    let collation = crate::util::effective_collation(storage, db, &s.coll, &s.options)
+        .ok()
+        .flatten();
+    let scan = crate::ts_buckets::BucketScan::of(storage, db, &s.coll, &ns, &s.filter)
+        .ok()
+        .flatten()?;
+    let planned = super::bucket_access(
+        storage,
+        db,
+        &ns,
+        scan.bucket_filter(),
+        &readable,
+        None,
+        collation.as_ref(),
+    )
+    .ok()?;
+    let ixscan = |name: &str| {
+        bucket_key(name).map(|key| format!("IXSCAN {}", bounds::render_key_pattern(key)))
+    };
+    match planned.access {
+        super::BucketAccess::Scan => Some(vec!["COLLSCAN".to_string()]),
+        super::BucketAccess::Index(name, _) => Some(vec![ixscan(&name)?]),
+        super::BucketAccess::Union(children) => children.iter().map(|c| ixscan(&c.index)).collect(),
+        super::BucketAccess::Unsure => None,
+    }
+}
+
 /// Whether `filter` bounds the time field `time` by a Date, in a conjunct
 /// mongod turns into bounds on a time-series collection's clustered `_id`
 /// (measured 8.2.11, 2026-11-17): `$eq` (or an implicit one), `$gt`,
