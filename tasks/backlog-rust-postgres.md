@@ -3490,12 +3490,81 @@ a regression test.
       Verify: tests/backlog/test_rp_found_rp1747.py::test_a_select_list_minmax_initplan_is_numbered_after_its_own
       Backlog-ID: RP-2073
 
-- [ ] **EXPLAIN of `SELECT ... FOR UPDATE` draws no LockRows.** `explain
-      (costs off) select a from e for update` prints `Seq Scan on e`;
-      PostgreSQL (a private 15.20 cluster) prints `LockRows` over it. Found
-      while working RP-1332.
-      Verify: tests/backlog/test_rp_target_initplans.py::test_for_update_is_a_lockrows
-      Backlog-ID: RP-1748
+- [ ] **EXPLAIN sorts by a column a WHERE equates with an InitPlan's
+      output.** `explain (costs off) select a from e where a = (select 1)
+      order by a limit 2` prints a `Sort` by `e.a` under the Limit;
+      PostgreSQL (a private 15.20 cluster) prints the scan alone: the
+      InitPlan's Param is a pseudoconstant member of `e.a`'s equivalence
+      class (`ec_has_const`), so the pathkey is redundant
+      (`pathkey_is_redundant`), as RP-1747 made a constant key's. Found
+      while working RP-1748.
+      Verify: tests/backlog/test_rp_target_initplans.py::test_an_order_by_a_column_equated_with_an_initplan_sorts_nothing
+      Backlog-ID: RP-2094
+
+- [ ] **EXPLAIN of a locking select over a FROM subquery or a view draws
+      its Subquery Scan, priced at zeros.** `explain select * from (select
+      a from e) s for update` and `explain select a from kv for update`
+      (`kv` a plain view over `k`) print `LockRows` over a `Subquery Scan`
+      at `cost=0.00..0.00 rows=0 width=0`; PostgreSQL (a private 15.20
+      cluster) pulls the subquery up, the LockRows straight over the
+      table's priced scan, `ctid` in its width. A subquery that cannot be
+      pulled up (one with a LIMIT) keeps its Subquery Scan, priced, with a
+      LockRows of its own under its Limit: the locking clause is pushed
+      down into it (`transformLockingClause`), so its query has row marks
+      too. This server's planner keeps a locked FROM subquery
+      (`pullup.rs`, `!s.locking_clause.is_empty()`) for its executor's
+      `lock_targets`. Found while working RP-1748.
+      Verify: tests/backlog/test_rp_lock_rows.py::test_a_locked_subquery_is_pulled_up
+      Backlog-ID: RP-2089
+
+- [ ] **EXPLAIN of a locking select whose join takes the general path is
+      priced at zeros.** A semi join (`select a from e where a in (select a
+      from k) for update`) prints `Seq Scan on e` with `Filter: (...)`; a
+      join under ORDER BY and LIMIT prints a Sort over a Hash Join; a join
+      to a function prints it second; each at `cost=0.00..0.00`.
+      PostgreSQL (a private 15.20 cluster) prices each as the unlocked
+      join, `ctid` in the widths: the semi join a Hash Join, the limited
+      join the Nested Loop the Limit's fraction picks (a Sort under the
+      LockRows cannot be bounded by it), the function scan outer under a
+      Materialize. The narrow join path refuses a locking join
+      (`plan_select`, "a locking join"). Found while working RP-1748.
+      Verify: tests/backlog/test_rp_lock_rows.py::test_a_locked_join_is_priced
+      Backlog-ID: RP-2090
+
+- [ ] **EXPLAIN VERBOSE of a locking join prints no `ctid`s.** `explain
+      (verbose, costs off) select e.a from e join k on e.a = k.a for
+      update` prints each node's list without them and `e`'s scan its
+      physical target list `e.a, e.b`; PostgreSQL (a private 15.20
+      cluster) prints `e.a, e.ctid, k.ctid` on the LockRows and the join,
+      `e.a, e.ctid` on `e`'s scan and `k.ctid, k.a` on `k`'s and its Hash:
+      a system column refuses `use_physical_tlist`, and a relation's list
+      takes the final target list's entries before its join clauses'.
+      Only one relation's lists carry the `ctid` (RP-1748). Found while
+      working RP-1748.
+      Verify: tests/backlog/test_rp_lock_rows.py::test_a_locked_joins_lists_carry_each_ctid
+      Backlog-ID: RP-2091
+
+- [ ] **EXPLAIN of a locking join does not widen a CTE Scan by its whole
+      row.** `explain with c as materialized (select a from e) select c.a
+      from c join k on c.a = k.a for update of k` prints the CTE Scan at
+      `width=4` and the join at `width=10`; PostgreSQL (a private 15.20
+      cluster) prints 32 and 38: a relation that is no table is marked
+      `ROW_MARK_COPY`, and its whole-row Var is in the target list (a
+      function scan's too). Found while working RP-1748.
+      Verify: tests/backlog/test_rp_lock_rows.py::test_a_locked_cte_scan_carries_its_whole_row
+      Backlog-ID: RP-2092
+
+- [ ] **EXPLAIN ANALYZE of a locking select's Sort counts nothing.**
+      `explain (analyze, costs off, timing off, summary off) select a from
+      e order by a limit 2 for update` prints no counts on the LockRows,
+      the Sort or the scan; PostgreSQL (a private 15.20 cluster) counts
+      each, the Sort a `quicksort` of every row (`Memory: 79kB`, the tuple
+      holding its `ctid`): `ExecSetTupleBound` passes no bound through the
+      LockRows, though the planner prices the Sort bounded.
+      `count_plain_sort` leaves a locked select uncounted. Found while
+      working RP-1748.
+      Verify: tests/backlog/test_rp_lock_rows.py::test_a_locked_sort_is_counted
+      Backlog-ID: RP-2093
 
 - [ ] **EXPLAIN draws every set operation as a bare Append of its two
       sides.** `plan_tree`'s `Statement::SetOp` arm reads neither the

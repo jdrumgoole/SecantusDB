@@ -52122,6 +52122,10 @@ impl PgHandler {
                 // Each CTE it scans is planned and priced on its own first
                 // (RP-1330), before this statement's own settings are set.
                 self.price_cte_plans(&inner);
+                // A statement that locks its rows reads each relation's
+                // `ctid`: no scan of it is index-only (RP-1748).
+                let row_locks = explain::row_locks(&inner);
+                let _locked = scan_estimate::explain_locked_rows(row_locks.is_some());
                 let _in_lengths = scan_estimate::explain_in_lengths(&options.scan_in_lengths);
                 let _patterns = scan_estimate::explain_patterns(&options.scan_patterns);
                 let _bounds = scan_estimate::explain_bpchar_bounds(&options.bpchar_bounds);
@@ -55578,6 +55582,25 @@ impl PgHandler {
                 // A CTE Scan's own estimate, and the Sort or Aggregate's
                 // over it, from its CTE's plan (RP-1330, RP-1735).
                 self.price_cte_scan(&inner, options.cte_scan_qual.as_ref(), &mut tree);
+                // `FOR UPDATE` / `FOR SHARE`: a LockRows below the Limit
+                // (RP-1748), ahead of the InitPlans the top node takes.
+                if let (Some(skip_locked), Statement::Select(sel)) = (row_locks, inner.as_ref()) {
+                    let ctid = options
+                        .verbose_scan
+                        .as_ref()
+                        .filter(|_| options.verbose)
+                        .map(|v| match v.prefixed {
+                            true => format!("{}.ctid", v.refname),
+                            false => "ctid".to_string(),
+                        });
+                    explain::draw_lock_rows(
+                        &mut tree,
+                        (sel.offset, sel.limit),
+                        skip_locked,
+                        actual,
+                        ctid.as_deref(),
+                    );
+                }
                 // `SS_charge_for_initplans`: the top node pays for each
                 // CTE's plan, in its startup cost too (RP-1330).
                 if let (Some(cost), Some(e)) = (explain::cte_plans_cost(), tree.estimate.as_mut()) {

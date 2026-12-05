@@ -833,7 +833,11 @@ impl PgHandler {
             || sel.sub.is_some()
             || sel.series.is_some()
             || !sel.windows.is_empty()
-            || sel.lock.is_some()
+            // A LockRows over the scan returns each row the scan does, but
+            // for one it skips as locked (RP-1748).
+            || sel
+                .lock
+                .is_some_and(|l| l.wait == secantus_pgplan::RowLockWait::SkipLocked)
             || !matches!(sel.distinct, secantus_pgplan::Distinct::None)
             || self.defined_table(&table).is_none()
         {

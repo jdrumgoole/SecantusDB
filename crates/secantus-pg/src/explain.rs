@@ -541,6 +541,138 @@ pub(crate) fn plan_tree(stmt: &Statement, scan: &ScanChooser<'_>) -> PlanNode {
     }
 }
 
+/// The row locks a planned statement takes (`FOR UPDATE` / `FOR SHARE`):
+/// `None` where it takes none, else whether a clause skips a row another
+/// transaction holds (`SKIP LOCKED`).
+pub(crate) fn row_locks(stmt: &Statement) -> Option<bool> {
+    let Statement::Select(sel) = stmt else {
+        return None;
+    };
+    let mut waits = sel
+        .lock
+        .iter()
+        .map(|l| l.wait)
+        .chain(sel.lock_clauses.iter().map(|c| c.lock.wait))
+        .peekable();
+    waits.peek()?;
+    Some(waits.any(|w| w == secantus_pgplan::RowLockWait::SkipLocked))
+}
+
+/// The scan of a stored table, whose row mark reads its `ctid`.
+fn is_table_scan(name: &str) -> bool {
+    is_scan_name(name) && !name.starts_with("CTE Scan on ")
+}
+
+/// Add each row mark's `ctid` (a `tid`, 6 bytes) to the widths of the
+/// nodes that carry it: every node from a table's scan up. Returns the
+/// marks below `n`.
+fn add_row_mark_widths(n: &mut PlanNode, ctid: Option<&str>) -> usize {
+    let marks = if is_table_scan(&n.name) {
+        1
+    } else {
+        n.children
+            .iter_mut()
+            .map(|c| add_row_mark_widths(c, ctid))
+            .sum()
+    };
+    if marks > 0 {
+        if let Some(e) = n.estimate.as_mut() {
+            e.3 += 6 * marks as i64;
+        }
+        if let Some(ctid) = ctid {
+            add_ctid_output(n, ctid);
+        }
+    }
+    marks
+}
+
+/// Under VERBOSE, the `ctid` junk column at the end of a node's target
+/// list (`preprocess_targetlist` adds it after the resjunk sort keys).
+fn add_ctid_output(n: &mut PlanNode, ctid: &str) {
+    if let Some(d) = n.details.iter_mut().find(|(k, _)| k == "Output") {
+        d.1.push_str(", ");
+        d.1.push_str(ctid);
+    }
+}
+
+/// `SELECT ... FOR UPDATE` / `FOR SHARE` (RP-1748): `grouping_planner`
+/// puts a LockRows over the plan, after its Sort and below its Limit, and
+/// `create_lockrows_path` charges it `cpu_tuple_cost` a row over its
+/// input. Every relation's scan returns its `ctid`, which each node up to
+/// the top carries ([`add_row_mark_widths`]), and the InitPlans are the
+/// LockRows' when it is the top node (`SS_attach_initplans`), charged to
+/// it alone (`SS_charge_for_initplans`). A plan that scans no table (a
+/// FROM-less select) has no row marks and draws none.
+///
+/// `offset` and `limit` are the select's; `ctid` is the `Output` entry
+/// VERBOSE adds, where its lists are drawn for one relation; `actual` the
+/// rows under ANALYZE, which a LockRows returns as its input gives them
+/// unless it skips a locked one.
+pub(crate) fn draw_lock_rows(
+    root: &mut PlanNode,
+    (offset, limit): (i64, Option<i64>),
+    skip_locked: bool,
+    actual: Option<usize>,
+    ctid: Option<&str>,
+) {
+    const CPU_TUPLE_COST: f64 = 0.01;
+    let limited =
+        root.name == "Limit" && root.children.len() == 1 && (limit.is_some() || offset > 0);
+    let init_cost = |n: &PlanNode| -> Option<f64> {
+        n.init_plans.iter().map(|i| i.estimate.map(|e| e.1)).sum()
+    };
+    let slot = if limited {
+        &mut root.children[0]
+    } else {
+        &mut *root
+    };
+    let mut input = std::mem::replace(slot, PlanNode::new("LockRows"));
+    if add_row_mark_widths(&mut input, ctid) == 0 {
+        *slot = input;
+        return;
+    }
+    let lock = slot;
+    // The InitPlans move up to the LockRows, and their cost with them.
+    let charged = init_cost(&input);
+    lock.init_plans = std::mem::take(&mut input.init_plans);
+    match (charged, input.estimate.as_mut()) {
+        (Some(c), Some(e)) => {
+            e.0 -= c;
+            e.1 -= c;
+        }
+        _ => input.estimate = None,
+    }
+    let charged = charged.unwrap_or(0.0);
+    lock.estimate = input
+        .estimate
+        .map(|(s, t, r, w)| (s + charged, t + charged + CPU_TUPLE_COST * r, r, w));
+    if let Some((_, value)) = input.details.iter().find(|(k, _)| k == "Output") {
+        lock.details.push(("Output".into(), value.clone()));
+    }
+    if actual.is_some() {
+        if limited {
+            lock.actual_rows = input.actual_rows;
+            lock.actual_loops = input.actual_loops;
+        } else if input.actual_rows.is_none() && !skip_locked {
+            input.actual_rows = actual;
+        }
+    }
+    lock.children.push(input);
+    if limited {
+        let count = limit.map_or(0, |n| n.max(1));
+        let limit_inits = init_cost(root).unwrap_or(0.0);
+        if let (Some(e), Some(lock_est)) = (root.estimate.as_mut(), root.children[0].estimate) {
+            let (s, t, r, w) = crate::scan_estimate::limit_estimate(lock_est, offset, count);
+            *e = (s + limit_inits, t + limit_inits, r, w);
+        } else {
+            root.estimate = None;
+        }
+        if let Some(ctid) = ctid {
+            add_ctid_output(root, ctid);
+        }
+    }
+}
+
 /// Under VERBOSE, a FROM-less SELECT's `Result` prints its target list
 /// as its `Output`, ahead of its `One-Time Filter` (`show_plan_tlist`,
 /// RP-1744). Nothing where the target list was not deparsed.
@@ -10037,5 +10169,72 @@ mod rp1070_commuted_expression_keys {
             index_key_left("(lower(t) = ANY ('{x1,x2}'::text[]))", f),
             "(lower(t) = ANY ('{x1,x2}'::text[]))"
         );
+    }
+}
+
+#[cfg(test)]
+mod lock_rows_tests {
+    use super::*;
+
+    fn priced(name: &str, e: crate::scan_estimate::Estimate) -> PlanNode {
+        let mut n = PlanNode::new(name);
+        n.estimate = Some(e);
+        n
+    }
+
+    /// PostgreSQL 15.20's `explain select a from e order by a limit 5 for
+    /// update` (RP-1748): the LockRows between the Limit and the Sort, a
+    /// `cpu_tuple_cost` a row over it, every node 6 bytes wider for the
+    /// scan's `ctid`, and the Limit priced over the LockRows.
+    #[test]
+    fn a_lock_rows_goes_below_the_limit() {
+        let mut sort = priced("Sort", (31.61, 34.11, 1000.0, 4));
+        sort.children
+            .push(priced("Seq Scan on e", (0.0, 15.0, 1000.0, 4)));
+        let mut root = priced("Limit", (31.61, 31.62, 5.0, 4));
+        root.children.push(sort);
+        draw_lock_rows(&mut root, (0, Some(5)), false, None, None);
+        let lock = &root.children[0];
+        assert_eq!(lock.name, "LockRows");
+        let (s, t, r, w) = lock.estimate.unwrap();
+        assert_eq!(
+            (format!("{s:.2}..{t:.2}"), r, w),
+            ("31.61..44.11".into(), 1000.0, 10)
+        );
+        assert_eq!(lock.children[0].name, "Sort");
+        assert_eq!(lock.children[0].estimate.unwrap().3, 10);
+        assert_eq!(lock.children[0].children[0].estimate.unwrap().3, 10);
+        let (s, t, _, w) = root.estimate.unwrap();
+        assert_eq!((format!("{s:.2}..{t:.2}"), w), ("31.61..31.67".into(), 10));
+    }
+
+    /// A plan that scans no table has no row marks: no LockRows.
+    #[test]
+    fn no_relation_no_lock_rows() {
+        let mut root = priced("Result", (0.0, 0.01, 1.0, 4));
+        draw_lock_rows(&mut root, (0, None), false, None, None);
+        assert_eq!(root.name, "Result");
+        assert!(root.children.is_empty());
+        assert_eq!(root.estimate.unwrap().3, 4);
+    }
+
+    /// The scan's InitPlan moves up to the LockRows, its cost with it
+    /// (`SS_charge_for_initplans` charges the top node alone).
+    #[test]
+    fn the_init_plans_move_to_the_lock_rows() {
+        let mut scan = priced("Seq Scan on e", (0.01, 17.51, 1.0, 4));
+        let mut init = priced("Result", (0.0, 0.01, 1.0, 4));
+        init.subplan_name = Some("InitPlan 1 (returns $0)".into());
+        scan.init_plans.push(init);
+        draw_lock_rows(&mut scan, (0, None), false, Some(1), None);
+        assert_eq!(scan.name, "LockRows");
+        assert_eq!(scan.init_plans.len(), 1);
+        let (s, t, _, _) = scan.estimate.unwrap();
+        assert_eq!(format!("{s:.2}..{t:.2}"), "0.01..17.52");
+        let child = &scan.children[0];
+        assert!(child.init_plans.is_empty());
+        let (s, t, _, w) = child.estimate.unwrap();
+        assert_eq!((format!("{s:.2}..{t:.2}"), w), ("0.00..17.50".into(), 10));
+        assert_eq!(child.actual_rows, Some(1));
     }
 }
