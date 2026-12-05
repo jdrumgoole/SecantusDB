@@ -2218,16 +2218,13 @@ What is left, all on the RUST MongoDB server:
       stats all come from running the plan. Not a printed stand-in.
       Backlog-ID: RM-071
       Verify: tests/backlog/test_rm_057_084.py::test_explain_of_a_group_pushed_into_the_query
-- [ ] **A misplaced `$near` is not always refused with 5626500.** mongod
-      8.2.11 answers 5626500 (`$geoNear, $near, and $nearSphere are not
-      allowed in this context ...`) for a `$near` in a `$match` of a
-      `$facet`, `$lookup` or `$unionWith` pipeline, over an empty collection
-      too; this server runs the pipeline. So also the explain of a view's
-      `find` (291 here), and `{a: {$near: [0, 0], $foo: 1}}` in a
-      `$geoNear`'s `query` (34413 here). A malformed one in a `$match` is
-      RM-1036, though `{a: {$near: "x"}}` is `near must be first` on mongod
-      there too. Found 2026-12-01 working RM-911.
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm911.py::test_a_near_in_a_sub_pipeline_is_refused
+- [ ] **The explain of a view's `$near` find is not refused with
+      5626500.** mongod 8.2.11 answers 5626500 (`$geoNear, $near, and
+      $nearSphere are not allowed in this context ...`) for `explain` of a
+      `find` on a view with `{a: {$near: [0, 0]}}`; this server answers 291.
+      (A `$near` in a sub-pipeline's `$match` and in a `$geoNear` query was
+      fixed with RM-1036.) Found 2026-12-01 working RM-911.
+      Verify: tests/backlog/test_rm_found_2026_12_01_rm911.py::test_a_near_in_a_views_find_explain_is_refused
       Backlog-ID: RM-1053
 - [ ] **An undefined variable in some pipeline filters is not refused
       (17276).** mongod 8.2.11 gives `Use of undefined variable: NOPE` for
@@ -3138,16 +3135,6 @@ produce the dump it exists for.
       none either.
       Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_bare_geojson_near_has_mongods_query_shape_hash
       Backlog-ID: RM-1035
-- [ ] **A malformed near query is refused for the wrong reason in a
-      `$match`, and with its distance first.** Found closing RM-847
-      (2026-12-01, mongod 8.2.11). In an aggregation's `$match` mongod
-      refuses a near operator (5626500) before reading its operand, so
-      `{$near: {type: "Point"}}` is 5626500; `secantusd-mdb` reads the
-      operand first and answers 2. In a find, `{$maxDistance: 1, $near:
-      <point>}` is 2, "unknown operator: $maxDistance", where
-      `secantusd-mdb` says "near must be first in: ...".
-      Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_malformed_near_is_refused_in_mongods_order
-      Backlog-ID: RM-1036
 
 ## Found making mongod open our stores (storage-model phase 7, 2026-11-21)
 

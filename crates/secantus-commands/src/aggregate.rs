@@ -938,10 +938,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 // in the order mongod's plan returns them is what puts its
                 // ties in mongod's order. mongod moves a `$match` that follows
                 // the `$sort` ahead of it, so that filter is read here too.
-                if crate::near::find_near(&filter)
-                    .map_err(command_error)?
-                    .is_some()
-                {
+                if crate::near::misplaced_near(&filter).is_some() {
                     return Err(CommandError::new(
                         5626500,
                         "Location5626500",
@@ -2482,7 +2479,13 @@ pub(crate) fn validate_parse(pipeline: &[Bson]) -> Result<(), CommandError> {
 /// A stage's filter, each `$expr` in its place: an operator the query
 /// language does not have and a bad argument are parse errors, whether or
 /// not there is a document to test them on (RM-911).
+///
+/// A near operator is refused before its operand is read: a `$match`
+/// cannot sort (5626500, 8.2.11, RM-1036).
 fn filter_parse(filter: &Document) -> Result<(), Fallback> {
+    if let Some((code, message)) = crate::near::misplaced_near(filter) {
+        return Err(Fallback::mongo(code, message));
+    }
     secantus_core::query::filter_parses(filter, &secantus_core::expr_parse::operand)
 }
 
@@ -5188,8 +5191,8 @@ fn geo_near_stage(spec: &Document) -> Result<GeoNearStage<'_>, CommandError> {
     let radians = spherical && !geojson;
     let metres = |d: Option<f64>| d.map(|d| if radians { d * EARTH_RADIUS_METERS } else { d });
     if let Some(q) = query {
-        if crate::near::find_near(q).map_err(command_error)?.is_some() {
-            return Err(fail(5626500, NEAR_NEEDS_A_SORT.to_string()));
+        if let Some((code, message)) = crate::near::misplaced_near(q) {
+            return Err(fail(code, message));
         }
     }
     Ok(GeoNearStage {
@@ -5209,12 +5212,6 @@ fn geo_near_stage(spec: &Document) -> Result<GeoNearStage<'_>, CommandError> {
         multiplier,
     })
 }
-
-const NEAR_NEEDS_A_SORT: &str = "$geoNear, $near, and $nearSphere are not allowed in this \
-    context, as these operators require sorting geospatial data. If you do not need sort, \
-    consider using $geoWithin instead. Check out \
-    https://dochub.mongodb.org/core/near-sort-operation and \
-    https://dochub.mongodb.org/core/nearSphere-sort-operationfor more details.";
 
 /// `$geoNear`: the documents nearest first, each with its distance.
 ///
