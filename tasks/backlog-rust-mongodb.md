@@ -3437,19 +3437,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       Verify: tests/backlog/test_rm_found_rm951.py::test_a_text_expression_is_parsed_in_its_place
       Backlog-ID: RM-1016
 
-## Found working RM-950, a tailable find's plan (2026-12-01)
-
-- [ ] **A tailable find ignores `returnKey` and `showRecordId`.** Of a
-      capped collection, mongod 8.2.11 answers `{returnKey: true}` with an
-      empty document for each match (its plan is a COLLSCAN, which has no
-      key) and `{showRecordId: true}` with each document's `$recordId`;
-      this server returns the documents alone. Its tailable reply is built
-      before either option is read (`find_body`), and the cursor's
-      producer (`TailableFindProducer`), which answers each `getMore`, has
-      neither (measured 2026-12-01 in the first batch).
-      Verify: tests/backlog/test_rm_found_rm950.py::test_a_tailable_find_heeds_return_key_and_show_record_id
-      Backlog-ID: RM-1008
-
 ## Found working RM-903, a `$limit` copied ahead of an `$unwind` (2026-12-02)
 
 - [ ] **A `$limit` is not copied ahead of an `$unwind` that keeps every
