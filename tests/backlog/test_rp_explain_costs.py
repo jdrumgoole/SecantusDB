@@ -5175,8 +5175,13 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  ->  Seq Scan on o o2  (cost=0.00..1.01 rows=1 width=8)",
         ],
     ),
+    # Measured on PostgreSQL 15.20 (2026-12-05, a private cluster): a join of
+    # two tables past `min_parallel_table_scan_size` (8 MB) is a Gather over
+    # the cheapest partial path where that beats the serial plan (RP-1706):
+    # its Parallel Hash fits the participants' combined `hash_mem` in one
+    # batch where the serial Hash takes two.
     "a join of two large tables is parallel": (
-        "RP-1706",
+        "RP-1706:fixed",
         _LARGE,
         "explain select big.b, w.b from big join w on w.a = big.a",
         [
@@ -5187,6 +5192,277 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        ->  Parallel Seq Scan on w  (cost=0.00..2617.65 rows=11765 width=908)",
             "        ->  Parallel Hash  (cost=1784.65..1784.65 rows=11765 width=608)",
             "              ->  Parallel Seq Scan on big  (cost=0.00..1784.65 rows=11765 width=608)",
+        ],
+    ),
+    "a parallel join written the other way round": (
+        "RP-1706:fixed",
+        _LARGE,
+        "explain select w.b, big.b from w join big on big.a = w.a",
+        [
+            "Gather  (cost=2931.71..7662.69 rows=20000 width=1508)",
+            "  Workers Planned: 1",
+            "  ->  Parallel Hash Join  (cost=1931.71..4662.69 rows=11765 width=1508)",
+            "        Hash Cond: (w.a = big.a)",
+            "        ->  Parallel Seq Scan on w  (cost=0.00..2617.65 rows=11765 width=908)",
+            "        ->  Parallel Hash  (cost=1784.65..1784.65 rows=11765 width=608)",
+            "              ->  Parallel Seq Scan on big  (cost=0.00..1784.65 rows=11765 width=608)",
+        ],
+    ),
+    "a parallel join's side keeps its filter": (
+        "RP-1706:fixed",
+        _LARGE,
+        "explain select big.b, w.b from big join w on w.a = big.a where w.b like 'x%'",
+        [
+            "Gather  (cost=2931.71..7692.10 rows=20000 width=1508)",
+            "  Workers Planned: 1",
+            "  ->  Parallel Hash Join  (cost=1931.71..4692.10 rows=11765 width=1508)",
+            "        Hash Cond: (w.a = big.a)",
+            "        ->  Parallel Seq Scan on w  (cost=0.00..2647.06 rows=11765 width=908)",
+            "              Filter: (b ~~ 'x%'::text)",
+            "        ->  Parallel Hash  (cost=1784.65..1784.65 rows=11765 width=608)",
+            "              ->  Parallel Seq Scan on big  (cost=0.00..1784.65 rows=11765 width=608)",
+        ],
+    ),
+    "a large table joined to a small one is serial": (
+        "RP-1706:fixed",
+        _LARGE,
+        "explain select big.b, e.b from big join e on e.a = big.a",
+        [
+            "Hash Join  (cost=27.50..1979.50 rows=1000 width=607)",
+            "  Hash Cond: (big.a = e.a)",
+            "  ->  Seq Scan on big  (cost=0.00..1867.00 rows=20000 width=608)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "two large tables joined on narrow rows are serial": (
+        "RP-1706:fixed",
+        _LARGE,
+        "explain select big.a, w.a from big join w on w.a = big.a",
+        [
+            "Hash Join  (cost=2117.00..5092.00 rows=20000 width=8)",
+            "  Hash Cond: (w.a = big.a)",
+            "  ->  Seq Scan on w  (cost=0.00..2700.00 rows=20000 width=4)",
+            "  ->  Hash  (cost=1867.00..1867.00 rows=20000 width=4)",
+            "        ->  Seq Scan on big  (cost=0.00..1867.00 rows=20000 width=4)",
+        ],
+    ),
+    "a large join one side's filter cuts down is serial": (
+        "RP-1706:fixed",
+        _LARGE,
+        "explain select big.b, w.b from big join w on w.a = big.a where big.a < 100",
+        [
+            "Hash Join  (cost=1918.24..4694.23 rows=99 width=1508)",
+            "  Hash Cond: (w.a = big.a)",
+            "  ->  Seq Scan on w  (cost=0.00..2700.00 rows=20000 width=908)",
+            "  ->  Hash  (cost=1917.00..1917.00 rows=99 width=608)",
+            "        ->  Seq Scan on big  (cost=0.00..1917.00 rows=99 width=608)",
+            "              Filter: (a < 100)",
+        ],
+    ),
+    "a parallel join's verbose lists": (
+        "RP-1706:fixed",
+        _LARGE,
+        "explain (verbose) select big.b, w.b from big join w on w.a = big.a",
+        [
+            "Gather  (cost=2931.71..7662.69 rows=20000 width=1508)",
+            "  Output: big.b, w.b",
+            "  Workers Planned: 1",
+            "  ->  Parallel Hash Join  (cost=1931.71..4662.69 rows=11765 width=1508)",
+            "        Output: big.b, w.b",
+            "        Hash Cond: (w.a = big.a)",
+            "        ->  Parallel Seq Scan on public.w  (cost=0.00..2617.65 rows=11765 width=908)",
+            "              Output: w.a, w.b",
+            "        ->  Parallel Hash  (cost=1784.65..1784.65 rows=11765 width=608)",
+            "              Output: big.b, big.a",
+            "              ->  Parallel Seq Scan on public.big"
+            "  (cost=0.00..1784.65 rows=11765 width=608)",
+            "                    Output: big.b, big.a",
+        ],
+    ),
+    "a parallel join as json": (
+        "RP-1706:fixed",
+        _LARGE,
+        "explain (format json) select big.b, w.b from big join w on w.a = big.a",
+        [
+            "[\n"
+            "  {\n"
+            '    "Plan": {\n'
+            '      "Node Type": "Gather",\n'
+            '      "Parallel Aware": false,\n'
+            '      "Async Capable": false,\n'
+            '      "Startup Cost": 2931.71,\n'
+            '      "Total Cost": 7662.69,\n'
+            '      "Plan Rows": 20000,\n'
+            '      "Plan Width": 1508,\n'
+            '      "Workers Planned": 1,\n'
+            '      "Single Copy": false,\n'
+            '      "Plans": [\n'
+            "        {\n"
+            '          "Node Type": "Hash Join",\n'
+            '          "Parent Relationship": "Outer",\n'
+            '          "Parallel Aware": true,\n'
+            '          "Async Capable": false,\n'
+            '          "Join Type": "Inner",\n'
+            '          "Startup Cost": 1931.71,\n'
+            '          "Total Cost": 4662.69,\n'
+            '          "Plan Rows": 11765,\n'
+            '          "Plan Width": 1508,\n'
+            '          "Inner Unique": false,\n'
+            '          "Hash Cond": "(w.a = big.a)",\n'
+            '          "Plans": [\n'
+            "            {\n"
+            '              "Node Type": "Seq Scan",\n'
+            '              "Parent Relationship": "Outer",\n'
+            '              "Parallel Aware": true,\n'
+            '              "Async Capable": false,\n'
+            '              "Relation Name": "w",\n'
+            '              "Alias": "w",\n'
+            '              "Startup Cost": 0.00,\n'
+            '              "Total Cost": 2617.65,\n'
+            '              "Plan Rows": 11765,\n'
+            '              "Plan Width": 908\n'
+            "            },\n"
+            "            {\n"
+            '              "Node Type": "Hash",\n'
+            '              "Parent Relationship": "Inner",\n'
+            '              "Parallel Aware": true,\n'
+            '              "Async Capable": false,\n'
+            '              "Startup Cost": 1784.65,\n'
+            '              "Total Cost": 1784.65,\n'
+            '              "Plan Rows": 11765,\n'
+            '              "Plan Width": 608,\n'
+            '              "Plans": [\n'
+            "                {\n"
+            '                  "Node Type": "Seq Scan",\n'
+            '                  "Parent Relationship": "Outer",\n'
+            '                  "Parallel Aware": true,\n'
+            '                  "Async Capable": false,\n'
+            '                  "Relation Name": "big",\n'
+            '                  "Alias": "big",\n'
+            '                  "Startup Cost": 0.00,\n'
+            '                  "Total Cost": 1784.65,\n'
+            '                  "Plan Rows": 11765,\n'
+            '                  "Plan Width": 608\n'
+            "                }\n"
+            "              ]\n"
+            "            }\n"
+            "          ]\n"
+            "        }\n"
+            "      ]\n"
+            "    }\n"
+            "  }\n"
+            "]"
+        ],
+    ),
+    "a parallel join without costs": (
+        "RP-1706:fixed",
+        _LARGE,
+        "explain (costs off) select big.b, w.b from big join w on w.a = big.a",
+        [
+            "Gather",
+            "  Workers Planned: 1",
+            "  ->  Parallel Hash Join",
+            "        Hash Cond: (w.a = big.a)",
+            "        ->  Parallel Seq Scan on w",
+            "        ->  Parallel Hash",
+            "              ->  Parallel Seq Scan on big",
+        ],
+    ),
+    "a join with no workers per gather is serial": (
+        "RP-1706:fixed",
+        _LARGE + ["set local max_parallel_workers_per_gather = 0"],
+        "explain select big.b, w.b from big join w on w.a = big.a",
+        [
+            "Hash Join  (cost=3660.00..12750.00 rows=20000 width=1508)",
+            "  Hash Cond: (w.a = big.a)",
+            "  ->  Seq Scan on w  (cost=0.00..2700.00 rows=20000 width=908)",
+            "  ->  Hash  (cost=1867.00..1867.00 rows=20000 width=608)",
+            "        ->  Seq Scan on big  (cost=0.00..1867.00 rows=20000 width=608)",
+        ],
+    ),
+    "a join with parallel hash off is serial": (
+        "RP-1706:fixed",
+        _LARGE + ["set local enable_parallel_hash = off"],
+        "explain select big.b, w.b from big join w on w.a = big.a",
+        [
+            "Hash Join  (cost=3660.00..12750.00 rows=20000 width=1508)",
+            "  Hash Cond: (w.a = big.a)",
+            "  ->  Seq Scan on w  (cost=0.00..2700.00 rows=20000 width=908)",
+            "  ->  Hash  (cost=1867.00..1867.00 rows=20000 width=608)",
+            "        ->  Seq Scan on big  (cost=0.00..1867.00 rows=20000 width=608)",
+        ],
+    ),
+    "a parallel join the leader does not run": (
+        "RP-1706:fixed",
+        _LARGE + ["set local parallel_leader_participation = off"],
+        "explain select big.b, w.b from big join w on w.a = big.a",
+        [
+            "Gather  (cost=3117.00..8092.00 rows=20000 width=1508)",
+            "  Workers Planned: 1",
+            "  ->  Parallel Hash Join  (cost=2117.00..5092.00 rows=20000 width=1508)",
+            "        Hash Cond: (w.a = big.a)",
+            "        ->  Parallel Seq Scan on w  (cost=0.00..2700.00 rows=20000 width=908)",
+            "        ->  Parallel Hash  (cost=1867.00..1867.00 rows=20000 width=608)",
+            "              ->  Parallel Seq Scan on big  (cost=0.00..1867.00 rows=20000 width=608)",
+        ],
+    ),
+    "a parallel join of two workers": (
+        "RP-1706:fixed",
+        _LARGE + ["set local min_parallel_table_scan_size = '1MB'"],
+        "explain select big.b, w.b from big join w on w.a = big.a",
+        [
+            "Gather  (cost=3687.50..7503.80 rows=20000 width=1508)",
+            "  Workers Planned: 2",
+            "  ->  Parallel Hash Join  (cost=2687.50..4503.80 rows=8333 width=1508)",
+            "        Hash Cond: (big.a = w.a)",
+            "        ->  Parallel Seq Scan on big  (cost=0.00..1750.33 rows=8333 width=608)",
+            "        ->  Parallel Hash  (cost=2583.33..2583.33 rows=8333 width=908)",
+            "              ->  Parallel Seq Scan on w  (cost=0.00..2583.33 rows=8333 width=908)",
+        ],
+    ),
+    "a parallel join of two workers by blocks": (
+        "RP-1706:fixed",
+        _LARGE + ["set local min_parallel_table_scan_size = 200"],
+        "explain select big.b, w.b from big join w on w.a = big.a",
+        [
+            "Gather  (cost=3687.50..7503.80 rows=20000 width=1508)",
+            "  Workers Planned: 2",
+            "  ->  Parallel Hash Join  (cost=2687.50..4503.80 rows=8333 width=1508)",
+            "        Hash Cond: (big.a = w.a)",
+            "        ->  Parallel Seq Scan on big  (cost=0.00..1750.33 rows=8333 width=608)",
+            "        ->  Parallel Hash  (cost=2583.33..2583.33 rows=8333 width=908)",
+            "              ->  Parallel Seq Scan on w  (cost=0.00..2583.33 rows=8333 width=908)",
+        ],
+    ),
+    "a parallel join at a dearer setup": (
+        "RP-1706:fixed",
+        _LARGE + ["set local parallel_setup_cost = 5000"],
+        "explain select big.b, w.b from big join w on w.a = big.a",
+        [
+            "Gather  (cost=6931.71..11662.69 rows=20000 width=1508)",
+            "  Workers Planned: 1",
+            "  ->  Parallel Hash Join  (cost=1931.71..4662.69 rows=11765 width=1508)",
+            "        Hash Cond: (w.a = big.a)",
+            "        ->  Parallel Seq Scan on w  (cost=0.00..2617.65 rows=11765 width=908)",
+            "        ->  Parallel Hash  (cost=1784.65..1784.65 rows=11765 width=608)",
+            "              ->  Parallel Seq Scan on big  (cost=0.00..1784.65 rows=11765 width=608)",
+        ],
+    ),
+    # PostgreSQL 15.20 (2026-12-05, a private cluster): a LEFT join's
+    # partial paths (a Parallel Hash Left Join), not modelled (RP-1706).
+    "a left join of two large tables is parallel": (
+        "RP-1706",
+        _LARGE,
+        "explain select big.b, w.b from big left join w on w.a = big.a",
+        [
+            "Gather  (cost=5109.71..12168.69 rows=20000 width=1508)",
+            "  Workers Planned: 1",
+            "  ->  Parallel Hash Left Join  (cost=4109.71..9168.69 rows=11765 width=1508)",
+            "        Hash Cond: (big.a = w.a)",
+            "        ->  Parallel Seq Scan on big  (cost=0.00..1784.65 rows=11765 width=608)",
+            "        ->  Parallel Hash  (cost=2617.65..2617.65 rows=11765 width=908)",
+            "              ->  Parallel Seq Scan on w  (cost=0.00..2617.65 rows=11765 width=908)",
         ],
     ),
     "a materialized cte is a cte scan": (

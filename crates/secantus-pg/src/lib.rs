@@ -106,6 +106,7 @@ mod objaddr;
 mod object_acl;
 mod opclasses;
 mod owned;
+mod parallel_paths;
 mod parameter_acl;
 mod partition;
 mod pg15_settings;
@@ -53295,13 +53296,59 @@ impl PgHandler {
                             self.hash_join_estimate(sel)
                                 .or_else(|| self.join_select_hash_estimate(sel))
                         };
-                        if let Some((a, b, join, pick, indexes)) = match limited {
+                        // The join's partial paths and the Gather over them
+                        // (RP-1706), where the join is the whole plan.
+                        let weighing =
+                            (limited.is_none() && limit_lifted.is_none() && joined_sort.is_none())
+                                .then(|| self.parallel_weighing(inner.as_ref(), &options))
+                                .flatten();
+                        let mut gather = None;
+                        let priced = match limited {
                             Some(est) => {
                                 limit_priced = true;
                                 Some(est)
                             }
                             None => whole(),
-                        } {
+                        };
+                        let priced = match (priced, weighing) {
+                            (Some(est), Some((guard, drawable))) => {
+                                use parallel_paths::{Found, PartialKind};
+                                match guard.finish() {
+                                    Found::Serial => Some(est),
+                                    Found::Unmodelled => None,
+                                    Found::Gather(p) => {
+                                        match parallel_paths::gather_wins(p.gather, est.2 .1) {
+                                            Some(false) => Some(est),
+                                            Some(true)
+                                                if drawable
+                                                    && matches!(
+                                                        p.kind,
+                                                        PartialKind::Hash { .. }
+                                                    ) =>
+                                            {
+                                                let width = est.2 .3;
+                                                gather = Some((
+                                                    p,
+                                                    (p.gather.0, p.gather.1, est.2 .2, width),
+                                                ));
+                                                Some((
+                                                    p.outer,
+                                                    p.inner,
+                                                    (p.join.0, p.join.1, p.join.2, width),
+                                                    scan_estimate::JoinPick::Hash {
+                                                        swap: p.b_outer,
+                                                    },
+                                                    est.4,
+                                                ))
+                                            }
+                                            _ => None,
+                                        }
+                                    }
+                                }
+                            }
+                            (est, _) => est,
+                        };
+                        if let Some((a, b, join, pick, indexes)) = priced {
                             // A LEFT join whose WHERE fixes its outer key:
                             // the nullable side's scan is filtered by the
                             // constant too (RP-364; planned as joined rows,
@@ -53320,6 +53367,9 @@ impl PgHandler {
                                 (a, b, join, pick, indexes),
                                 &options.join_key_conds(),
                             );
+                            if let Some((p, est)) = gather {
+                                explain::mark_partial_hash_join(&mut tree, p, est);
+                            }
                         }
                     }
                 }
@@ -55567,6 +55617,7 @@ impl PgHandler {
                 if explain::capture_tree(&tree) {
                     return Ok(Vec::new());
                 }
+                explain::draw_gather(&mut tree);
                 explain::name_relations(&mut tree, options.verbose);
                 let (ty, lines) = if options.format == "json" {
                     (

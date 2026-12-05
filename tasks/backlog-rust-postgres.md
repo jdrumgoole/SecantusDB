@@ -3170,17 +3170,27 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a view read alone is its table], tests/backlog/test_rp_explain_costs.py::test_plan[a view over a view read alone is its table]
       Backlog-ID: RP-2043
 
-- [ ] **EXPLAIN never prints a parallel plan.** `explain select big.b,
-      w.b from big join w on w.a = big.a` (20,000 analysed rows each, 600
-      and 900 bytes of text) prints a serial Hash Join, `(cost=3660.00..
-      12750.00 rows=20000 width=1508)`; a private PostgreSQL 15.20
-      cluster at its defaults prints `Gather  (cost=2931.71..7662.69
-      rows=20000 width=1508)`, `Workers Planned: 1`, over a Parallel Hash
-      Join of two Parallel Seq Scans. With
-      `max_parallel_workers_per_gather = 0` it prints the serial plan.
-      Partial paths (`create_partial_paths`, `generate_gather_paths`) are
-      not modelled. Found while working RP-1326.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join of two large tables is parallel]
+- [ ] **EXPLAIN prints a parallel plan only for a two-table inner join.**
+      An inner join of two tables on one equality of their columns weighs
+      its partial paths as PostgreSQL does (RP-1706's first part, 2026-12-05):
+      each side's partial sequential scan, both join orders' partial merge,
+      nested loop, Parallel Hash and per-participant hash joins
+      (`add_partial_path`), and the Gather over the cheapest against the
+      serial plan. The rest is not modelled. `explain select big.b, w.b
+      from big left join w on w.a = big.a` (20,000 analysed rows each, 600
+      and 900 bytes of text) prints an unpriced `Hash Left Join`; a private
+      PostgreSQL 15.20 cluster prints `Gather  (cost=5109.71..12168.69
+      rows=20000 width=1508)` over a `Parallel Hash Left Join`. Where a
+      side has a partial path, an anti join, a side read through an index
+      or unique on its key, a join filter, a winning partial merge or
+      nested loop and a side whose own Gather is its cheapest path are
+      left unpriced too, as is a computed select list where the Gather
+      would win. Partial paths under an aggregate (`Finalize Aggregate`),
+      a Sort, a LIMIT or a DISTINCT (`Gather Merge`), a single table's
+      Gather, joins of more tables, and EXPLAIN ANALYZE (`Workers
+      Launched`, each worker's loops) still print the serial plan. Found
+      while working RP-1326.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join of two large tables is parallel]
       Backlog-ID: RP-1706
 
 - [ ] **EXPLAIN scans a join side that a constant FALSE WHERE empties.**

@@ -138,6 +138,14 @@ pub(crate) struct PlanNode {
     pub init_plans: Vec<PlanNode>,
     /// A sub-plan's label: `InitPlan 1 (returns $0)`.
     pub subplan_name: Option<String>,
+    /// The node runs as a parallel-aware part of a partial plan (RP-1706):
+    /// the text format prefixes its name with `Parallel `, the structured
+    /// ones set `Parallel Aware`.
+    pub parallel_aware: bool,
+    /// The plan runs under a Gather of this many workers, at this
+    /// estimate (RP-1706), which [`draw_gather`] puts over it once every
+    /// pass that reads the join at the top has run.
+    pub gather: Option<(u32, crate::scan_estimate::Estimate)>,
     /// A `CTE Scan`'s CTE (`CteScan::id`), whose plan's rows it is priced
     /// from (RP-1330).
     pub cte_id: Option<u64>,
@@ -299,6 +307,8 @@ impl PlanNode {
             init_plans: Vec::new(),
             subplan_name: None,
             cte_id: None,
+            parallel_aware: false,
+            gather: None,
         }
     }
 
@@ -989,6 +999,11 @@ pub(crate) fn capturing_tree(explain: impl FnOnce()) -> Option<PlanNode> {
     tree.flatten()
 }
 
+/// Whether the EXPLAIN running will be asked for its tree.
+pub(crate) fn tree_capture_pending() -> bool {
+    CAPTURED_TREE.with(|c| c.borrow().is_some())
+}
+
 /// Whether the EXPLAIN running was asked for its tree; it then keeps
 /// `tree` for [`capturing_tree`] and prints nothing.
 pub(crate) fn capture_tree(tree: &PlanNode) -> bool {
@@ -1340,6 +1355,46 @@ fn join_select_tree(j: &secantus_pgplan::JoinSelect, scan: &ScanChooser<'_>) -> 
             n
         }
     }
+}
+
+/// Mark a two-table hash join, drawn and priced as its partial path `p`,
+/// as the plan under a Gather at `gather` (RP-1706): its outer scan a
+/// Parallel Seq Scan, and with a Parallel Hash the join, the Hash and the
+/// inner scan parallel-aware too.
+pub(crate) fn mark_partial_hash_join(
+    root: &mut PlanNode,
+    p: crate::parallel_paths::ParallelJoin,
+    gather: crate::scan_estimate::Estimate,
+) {
+    let crate::parallel_paths::PartialKind::Hash { parallel_hash } = p.kind else {
+        return;
+    };
+    let [scan, hash] = root.children.as_mut_slice() else {
+        return;
+    };
+    scan.parallel_aware = true;
+    hash.parallel_aware = parallel_hash;
+    if let Some(inner) = hash.children.first_mut() {
+        inner.parallel_aware = parallel_hash;
+    }
+    root.parallel_aware = parallel_hash;
+    root.gather = Some((p.workers, gather));
+}
+
+/// Put the Gather a plan runs under over it (RP-1706): `Workers Planned`
+/// after its target list, which is its input's.
+pub(crate) fn draw_gather(root: &mut PlanNode) {
+    let Some((workers, est)) = root.gather.take() else {
+        return;
+    };
+    let input = std::mem::replace(root, PlanNode::new("Gather"));
+    if let Some(output) = input.details.iter().find(|(k, _)| k == "Output") {
+        root.details.push(output.clone());
+    }
+    root.details
+        .push(("Workers Planned".into(), workers.to_string()));
+    root.estimate = Some(est);
+    root.children.push(input);
 }
 
 /// Give a `Nested Loop` over two scans the plan the cost model chose
@@ -2937,10 +2992,15 @@ pub(crate) fn render_text(
         actual: Option<usize>,
         out: &mut Vec<String>,
     ) {
-        let mut header = if depth == 0 {
-            n.name.clone()
+        let name = if n.parallel_aware {
+            format!("Parallel {}", n.name)
         } else {
-            format!("{}->  {}", " ".repeat(2 + 6 * (depth - 1) + pad), n.name)
+            n.name.clone()
+        };
+        let mut header = if depth == 0 {
+            name
+        } else {
+            format!("{}->  {}", " ".repeat(2 + 6 * (depth - 1) + pad), name)
         };
         if options.costs {
             header.push_str(&costs_text(n));
@@ -3125,7 +3185,8 @@ fn structured(
         if let Some(name) = &n.subplan_name {
             fields.push(("Subplan Name".into(), Value::Str(name.clone())));
         }
-        fields.push(("Parallel Aware".into(), Value::Num("false".into())));
+        let aware = if n.parallel_aware { "true" } else { "false" };
+        fields.push(("Parallel Aware".into(), Value::Num(aware.into())));
         fields.push(("Async Capable".into(), Value::Num("false".into())));
         // A join names its type after `Async Capable` (`ExplainNode`).
         if let Some((_, jt)) = join_type {
@@ -3187,10 +3248,17 @@ fn structured(
             // A Memoize's key is one text (`show_memoize_info`).
             let value = if k.ends_with("Key") && k != "Cache Key" {
                 Value::Arr(v.split(", ").map(|s| Value::Str(s.to_string())).collect())
+            } else if k == "Workers Planned" {
+                Value::Num(v.clone())
             } else {
                 Value::Str(v.clone())
             };
             fields.push((k.clone(), value));
+            // A Gather's (`ExplainNode`'s T_Gather): the structured
+            // formats say whether it runs a single copy.
+            if k == "Workers Planned" {
+                fields.push(("Single Copy".into(), Value::Num("false".into())));
+            }
             // An index scan's counts after the qual each belongs to
             // (`ExplainNode`'s T_IndexScan); the structured formats print
             // a zero too (RP-384).

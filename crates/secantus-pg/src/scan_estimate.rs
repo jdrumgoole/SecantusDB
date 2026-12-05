@@ -7203,6 +7203,7 @@ impl PgHandler {
             no_stats: key.is_none(),
             key_only_read: false,
             rel_rows: scan.2,
+            partial: self.partial_rel(table),
         })
     }
 
@@ -12426,6 +12427,7 @@ fn barrier_stand_in(alias: &str, h: &mut HashSide) {
         let Some((side, scan)) = c.as_mut().filter(|(side, _)| side.alias == alias) else {
             return;
         };
+        h.partial = crate::parallel_paths::stand_in_partial(h.partial);
         let (startup, total, rows, width) = h.scan;
         // What the join does not read is a NULL of its type, as wide as
         // that type's values are taken to be.
@@ -13814,6 +13816,7 @@ impl JoinedRel {
     /// `h`, its key's table's side, as this relation: its path and width,
     /// and none of the facts only a base relation's scan has.
     fn stand_in(&self, h: &mut HashSide) {
+        h.partial = crate::parallel_paths::stand_in_partial(h.partial);
         h.scan = self.est;
         h.above = self.above;
         h.index = None;
@@ -14051,6 +14054,10 @@ struct HashSide {
     /// joined relation standing as this side ([`JoinedRel`]) still the
     /// base table's, as `examine_variable` finds the column there.
     rel_rows: f64,
+    /// Its relation's partial path, while a parallel weighing runs
+    /// (RP-1706): the side's own table's, `Unknown` for anything standing
+    /// in for it.
+    partial: crate::parallel_paths::PartialRel,
 }
 
 impl HashSide {
@@ -15203,6 +15210,169 @@ fn under_clause_collation(mut a: HashSide, mut b: HashSide) -> Option<(HashSide,
     Some((a, b))
 }
 
+/// A two-table inner join's partial paths and the Gather over the cheapest
+/// (RP-1706), offered to the parallel weighing running: `sides` the left
+/// and right tables' sides, `whole` their join sides as the serial paths
+/// price them, `keys` each one's key statistics, `selectivity` and `rows`
+/// the join's. `scansel` is the merge's `mergejoinscansel` fractions, left
+/// side first, and `None` where the join is not a shape this model prices
+/// -- which offers `Unmodelled` wherever a side has a partial path.
+///
+/// `add_paths_to_joinrel` with each table outer in turn, the left first:
+/// `sort_inner_and_outer`'s partial merge of the outer's partial path,
+/// sorted, with the inner's whole one; `match_unsorted_outer`'s partial
+/// nested loop over the inner's whole path (`consider_parallel_nestloop`;
+/// its partial merge needs a presorted outer, which a Parallel Seq Scan is
+/// not); and `hash_inner_and_outer`'s Parallel Hash over the inner's
+/// partial path, then the hash each participant builds of its whole one.
+/// Each partial path returns its share of the join's rows; `add_partial_path`
+/// keeps them, and the Gather goes over the cheapest. A side whose own
+/// Gather would be its cheapest path (`generate_useful_gather_paths` of a
+/// base relation) makes serial joins over that Gather, not modelled.
+fn offer_partial_paths(
+    sides: [&HashSide; 2],
+    whole: [&secantus_pgplan::joincost::JoinSide; 2],
+    keys: [&[secantus_pgplan::joincost::KeyStats<'_>]; 2],
+    selectivity: f64,
+    rows: f64,
+    scansel: Option<(f64, f64, f64, f64)>,
+) {
+    use crate::parallel_paths::{self as par, Offer, PartialKind, PartialRel};
+    use secantus_pgplan::joincost::{self, JoinSide};
+    let Some(gucs) = par::gucs() else {
+        return;
+    };
+    let states = [sides[0].partial, sides[1].partial];
+    let open = |p: &PartialRel| matches!(p, PartialRel::Some { .. } | PartialRel::Unknown);
+    if !states.iter().any(open) {
+        return;
+    }
+    // A side whose partial paths are not known, or a parallel-restricted
+    // one beside a side with a partial path (whose own Gather a serial
+    // join could read).
+    if states.iter().any(|p| {
+        matches!(
+            p,
+            PartialRel::Unknown | PartialRel::Restricted | PartialRel::NotWeighed
+        )
+    }) {
+        par::offer(Offer::Unmodelled);
+        return;
+    }
+    let partial = |s: &HashSide| match s.partial {
+        PartialRel::Some { pages, workers } => {
+            Some((gucs.partial_scan(s.scan, pages, workers), workers))
+        }
+        _ => None,
+    };
+    let (pa, pb) = (partial(sides[0]), partial(sides[1]));
+    let Some((ls, le, rs, re)) = scansel else {
+        par::offer(Offer::Unmodelled);
+        return;
+    };
+    // A side whose Gather is its cheapest path.
+    for (s, p) in [(sides[0], pa), (sides[1], pb)] {
+        if let Some((est, _)) = p {
+            let g = gucs.gather((est.0, est.1), s.scan.2);
+            if par::gather_wins(g, s.scan.1) != Some(false) {
+                par::offer(Offer::Unmodelled);
+                return;
+            }
+        }
+    }
+    let as_partial = |whole: &JoinSide, est: Estimate| JoinSide {
+        rows: est.2,
+        scan: (est.0, est.1),
+        startup_scan: (est.0, est.1),
+        ..*whole
+    };
+    let mut list: Vec<par::Partial<par::ParallelJoin>> = Vec::new();
+    let orders = [
+        (0usize, 1usize, (ls, le, rs, re), pa, pb),
+        (1, 0, (rs, re, ls, le), pb, pa),
+    ];
+    for (o, i, frac, po, pi) in orders {
+        let Some((outer_est, workers)) = po else {
+            continue;
+        };
+        let outer = as_partial(whole[o], outer_est);
+        let inner = whole[i];
+        let join_rows = costsize::clamp_row_est(rows / gucs.divisor(workers));
+        let path = |kind, inner_est: Estimate, cost: (f64, f64)| par::ParallelJoin {
+            kind,
+            b_outer: o == 1,
+            workers,
+            outer: outer_est,
+            inner: inner_est,
+            join: (cost.0, cost.1, join_rows),
+            gather: gucs.gather(cost, rows),
+        };
+        // `approx_tuple_count` over the participant's outer rows.
+        let tuples = costsize::clamp_row_est(selectivity * outer.rows * inner.rows);
+        let m = joincost::merge_join_sorted(&outer, inner, frac, tuples);
+        par::add_partial_path(
+            &mut list,
+            par::Partial {
+                cost: (m.startup, m.total),
+                keyed: true,
+                path: path(PartialKind::Merge, sides[i].scan, (m.startup, m.total)),
+            },
+        );
+        let n = joincost::nest_loop(&outer, inner, false);
+        par::add_partial_path(
+            &mut list,
+            par::Partial {
+                cost: n,
+                keyed: false,
+                path: path(PartialKind::Nest, sides[i].scan, n),
+            },
+        );
+        if let (true, Some((inner_est, inner_workers))) = (gucs.parallel_hash, pi) {
+            let partial_inner = as_partial(inner, inner_est);
+            let total_rows = inner_est.2 * gucs.divisor(inner_workers);
+            let h = joincost::hash_join_partial(
+                &outer,
+                &partial_inner,
+                selectivity,
+                keys[i],
+                Some((total_rows, workers)),
+            );
+            par::add_partial_path(
+                &mut list,
+                par::Partial {
+                    cost: h,
+                    keyed: false,
+                    path: path(
+                        PartialKind::Hash {
+                            parallel_hash: true,
+                        },
+                        inner_est,
+                        h,
+                    ),
+                },
+            );
+        }
+        let h = joincost::hash_join_partial(&outer, inner, selectivity, keys[i], None);
+        par::add_partial_path(
+            &mut list,
+            par::Partial {
+                cost: h,
+                keyed: false,
+                path: path(
+                    PartialKind::Hash {
+                        parallel_hash: false,
+                    },
+                    sides[i].scan,
+                    h,
+                ),
+            },
+        );
+    }
+    if let Some(cheapest) = list.first() {
+        par::offer(Offer::Priced(cheapest.path));
+    }
+}
+
 /// `cost_hashjoin` over two priced sides, the hashed one PostgreSQL's
 /// `add_path` keeps (RP-330, RP-359): the printed outer scan's, the hashed
 /// scan's and the join's estimates, and whether the left table is hashed.
@@ -15434,6 +15604,7 @@ fn hash_join_of_with(
     } else {
         None
     };
+    let mut merge_scansel = None;
     let merges = if redundant || indexed || (multi && multi_scansel.is_none()) {
         None
     } else {
@@ -15452,6 +15623,7 @@ fn hash_join_of_with(
             ls = 0.0;
             le = 1.0;
         }
+        merge_scansel = Some((ls, le, rs, re));
         let tuples = matched;
         let with_filter = |mut m: joincost::MergePlan| {
             m.total += filter_qual;
@@ -15480,6 +15652,30 @@ fn hash_join_of_with(
     // being considered with no LIMIT -- and between fuzzily equal paths a
     // 1.0000000001 fuzz, RP-364); then `set_cheapest` takes the cheapest
     // total, a tie the cheaper startup.
+    // The partial paths a parallel weighing offers (RP-1706): over the
+    // sides' own scans, a plain inner join on one clause with no filter.
+    if crate::parallel_paths::gucs().is_some() {
+        let modelled = !left_join
+            && !redundant
+            && !multi
+            && filter.count == 0
+            && filter.ops == 0.0
+            && filter.selectivity == 1.0
+            && filter.pushed_selectivity == 1.0
+            && !expr_key
+            && !indexed
+            && a.index.is_none()
+            && b.index.is_none()
+            && !(a.one_row || unique_a || b.one_row || unique_b);
+        offer_partial_paths(
+            [&a, &b],
+            [&outer, &inner],
+            [keys_a.as_slice(), keys_b.as_slice()],
+            selectivity,
+            rows,
+            merge_scansel.filter(|_| modelled),
+        );
+    }
     let mut candidates: Vec<(JoinPick, (f64, f64))> = Vec::new();
     if let Some((m_a, _)) = merges {
         candidates.push((
