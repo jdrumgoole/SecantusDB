@@ -3611,15 +3611,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       Verify: tests/backlog/test_rm_found_rm917.py::test_a_plan_kept_beside_an_empty_sort_is_not_saved
       Backlog-ID: RM-983
 
-- [ ] **`explain` of a write whose query is a `$near` gives its stage no
-      `works`.** An update with `{l: {$near: [0, 0]}}` over a `2d` index
-      reports `works` 4 on its UPDATE on mongod 8.2.11, and `saveState` and
-      `restoreState` 1 on every stage below; this server reports no work
-      counts on the UPDATE and 0 below. `trial::Stage` does not step a
-      GEO_NEAR, so `trial::commanded` declines the plan (measured
-      2026-12-01).
-      Verify: tests/backlog/test_rm_found_rm917.py::test_a_near_update_reports_its_works
-      Backlog-ID: RM-984
 
 ## Found working RM-903, a `$limit` copied ahead of an `$unwind` (2026-12-02)
 
