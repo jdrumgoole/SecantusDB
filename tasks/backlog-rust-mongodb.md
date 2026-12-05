@@ -973,16 +973,6 @@ These are explicit non-goals. Don't add them without a reason.
       under its executor's prefix (measured 2026-12-01, RM-937).
       Verify: tests/backlog/test_rm_found_2026_12_01_rm939.py::test_a_distinct_tries_an_or_beside_an_expr, tests/backlog/test_rm_found_2026_12_01_rm937.py::test_a_distinct_beside_a_contained_or_fails_in_its_trial
       Backlog-ID: RM-974
-- [ ] **A time bound on a time-series read does not bound the buckets it
-      counts as examined.** mongod 8.2.11 starts and stops its
-      `CLUSTERED_IXSCAN` at the bucket `_id`s the bound gives: 3 of 5
-      buckets for `t < base + 4h` over one bucket every two hours. A
-      `$natural: -1` hint examines 2 there, and 4 for `t > base + 4h`; the
-      slot-based engine's reads (an inclusion `$project`, a `$group`) count
-      one less at a bound in some shapes. `BucketScan::next_buffer` reads
-      every bucket and counts all 5. Found 2026-12-01 (RM-918).
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm918.py::test_a_time_bound_on_a_time_series_collection_bounds_what_is_examined
-      Backlog-ID: RM-1044
 - [ ] **An `$in` branch of a rooted `$or` is not exploded for the sort.**
       mongod 8.2.11 explodes each branch's scan that needs it and merges
       them all in one `SORT_MERGE`: `{$or: [{a: {$in: [1, 2]}}, {c: 1}]}`

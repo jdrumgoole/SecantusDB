@@ -344,6 +344,83 @@ fn refill(taken: usize, trial: usize) -> usize {
     }
 }
 
+/// The bounds on the bucket `_id` a bucket-level filter's top-level
+/// predicates give (`timeseries::bucket_filter`): where mongod's
+/// `CLUSTERED_IXSCAN` of the buckets starts and ends (measured 8.2.11,
+/// 2026-12-05: 3 of 5 buckets examined for `t < base + 4h` over a bucket
+/// every two hours, 2 under `{$natural: -1}`, 4 for `t > base + 4h`).
+#[derive(Default)]
+struct IdBounds {
+    /// The lowest `_id`, and whether it is included.
+    lo: Option<([u8; 12], bool)>,
+    hi: Option<([u8; 12], bool)>,
+}
+
+impl IdBounds {
+    fn of(filter: &Document) -> IdBounds {
+        let mut out = IdBounds::default();
+        let clauses: Vec<&Document> = match filter.get("$and") {
+            Some(Bson::Array(items)) if filter.len() == 1 => {
+                items.iter().filter_map(Bson::as_document).collect()
+            }
+            _ => vec![filter],
+        };
+        for clause in clauses {
+            let Some(Bson::Document(ops)) = clause.get("_id") else {
+                continue;
+            };
+            for (op, v) in ops {
+                let Bson::ObjectId(id) = v else { continue };
+                let key = id.bytes();
+                match op.as_str() {
+                    "$gt" | "$gte" => {
+                        let incl = op == "$gte";
+                        if out.lo.is_none_or(|(k, i)| (key, !incl) > (k, !i)) {
+                            out.lo = Some((key, incl));
+                        }
+                    }
+                    "$lt" | "$lte" => {
+                        let incl = op == "$lte";
+                        if out.hi.is_none_or(|(k, i)| (key, incl) < (k, i)) {
+                            out.hi = Some((key, incl));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+
+    fn below(&self, key: &[u8; 12]) -> bool {
+        self.lo
+            .is_some_and(|(lo, incl)| key < &lo || (!incl && key == &lo))
+    }
+
+    fn above(&self, key: &[u8; 12]) -> bool {
+        self.hi
+            .is_some_and(|(hi, incl)| key > &hi || (!incl && key == &hi))
+    }
+
+    /// `key` lies before where a scan in this direction starts.
+    fn before_start(&self, key: &[u8; 12], backward: bool) -> bool {
+        if backward {
+            self.above(key)
+        } else {
+            self.below(key)
+        }
+    }
+
+    /// `key` lies past where a scan in this direction ends.
+    fn past_end(&self, key: &[u8; 12], backward: bool) -> bool {
+        if backward {
+            self.below(key)
+        } else {
+            self.above(key)
+        }
+    }
+}
+
 /// One index scan of a [`BucketScan`], and the last entry it reached.
 struct IndexPosition {
     name: String,
@@ -617,6 +694,7 @@ impl BucketScan {
         if self.backward {
             rows.reverse();
         }
+        let bounds = IdBounds::of(&self.filter);
         let mut out = Buffered {
             docs: Vec::new(),
             exhausted: true,
@@ -641,12 +719,25 @@ impl BucketScan {
             }) {
                 continue;
             }
+            // mongod's clustered scan seeks to the bound it starts at, and
+            // its classic engine examines the bucket past the one it ends
+            // at before it stops; the slot-based engine stops without
+            // counting it (RM-1044).
+            if bounds.before_start(&key, self.backward) {
+                continue;
+            }
+            if self.sbe && bounds.past_end(&key, self.backward) {
+                break;
+            }
             if count >= want || (count > 0 && bytes > max_bytes) {
                 out.exhausted = false;
                 break;
             }
             out.examined += 1;
             self.after = Some(key);
+            if bounds.past_end(&key, self.backward) {
+                break;
+            }
             if !self.filter.is_empty() && !bucket_matches(&document, &self.filter)? {
                 continue;
             }
