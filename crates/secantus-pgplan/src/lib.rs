@@ -35545,15 +35545,25 @@ fn finish_aggregate(
                     let over_keys =
                         grouping_sets.is_some() && group_by.iter().all(|k| k.expr.is_none());
                     // A target that reads no column at all -- `1`, `'x'`,
-                    // `now()` -- is an entry of the Agg's own target list in
+                    // `1 + 2` -- is an entry of the Agg's own target list in
                     // PostgreSQL, computed per output row; split off, it
                     // put a `Subquery Scan on __grp` over the aggregate that
-                    // no plan of PostgreSQL's holds (RP-1745).
+                    // no plan of PostgreSQL's holds (RP-1745). Not one that
+                    // calls a function: the output row's evaluator cannot
+                    // reach what the server answers itself, and
+                    // `pg_relation_size('t') / 8192` beside `max(ctid)` read
+                    // NULL (PR #3598's CI run 47577628404); split off, it is
+                    // computed in full.
                     let reads_nothing = !agg_hoist::contains_sublink(&rewritten)
                         && !rewritten.node.as_ref().is_some_and(|n| {
-                            n.nodes()
-                                .iter()
-                                .any(|(n, ..)| matches!(n, pg_query::NodeRef::ColumnRef(_)))
+                            n.nodes().iter().any(|(n, ..)| {
+                                matches!(
+                                    n,
+                                    pg_query::NodeRef::ColumnRef(_)
+                                        | pg_query::NodeRef::FuncCall(_)
+                                        | pg_query::NodeRef::SqlvalueFunction(_)
+                                )
+                            })
                         });
                     if has_aggregate || over_keys || reads_nothing {
                         for (i, key) in group_by.iter().enumerate() {
