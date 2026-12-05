@@ -54777,7 +54777,12 @@ impl PgHandler {
                         options.function_scan_where.as_deref(),
                     )?;
                 }
-                explain::gate_scan(&mut tree, options.one_time_false);
+                // Its scan returns the relation's target list beneath the
+                // Result (RP-1597).
+                let gated_width = (options.one_time_false > 0)
+                    .then(|| self.gated_scan_width(inner.as_ref()))
+                    .flatten();
+                explain::gate_scan(&mut tree, options.one_time_false, gated_width);
                 explain::gate_named_scan(&mut tree, &options.nullable_gate);
                 if options.dummy_relation {
                     explain::dummy_relation(&mut tree);

@@ -3776,9 +3776,11 @@ fn or_quals_on_scan(
 /// equivalence classes generated (RP-350): a `Result` directly over the
 /// scan, as `create_gating_plan` builds it, printing `One-Time Filter:
 /// false` (one) or `(false AND false ...)`. A constant qual costs nothing,
-/// so the Result carries the scan's estimate. A plan with more than one
-/// scan is left alone.
-pub(crate) fn gate_scan(root: &mut PlanNode, falses: usize) {
+/// so the Result carries the scan's estimate. The scan itself returns its
+/// relation's target list, `scan_width` wide where that is known
+/// (RP-1597), while the Result projects the query's. A plan with more than
+/// one scan is left alone.
+pub(crate) fn gate_scan(root: &mut PlanNode, falses: usize, scan_width: Option<i64>) {
     if falses == 0 {
         return;
     }
@@ -3801,8 +3803,11 @@ pub(crate) fn gate_scan(root: &mut PlanNode, falses: usize) {
     } else {
         format!("({})", vec!["false"; falses].join(" AND "))
     };
-    let child = std::mem::replace(&mut **scan, PlanNode::new("Result"));
+    let mut child = std::mem::replace(&mut **scan, PlanNode::new("Result"));
     scan.estimate = child.estimate;
+    if let (Some(e), Some(width)) = (child.estimate.as_mut(), scan_width) {
+        e.3 = width;
+    }
     scan.details.push(("One-Time Filter".into(), filter));
     scan.children.push(child);
 }

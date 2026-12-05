@@ -11286,6 +11286,12 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        ->  Seq Scan on e",
         ],
     ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1597, fixed): a
+    # contradictory WHERE's gating Result projects the query's target, so
+    # the scan beneath it returns its relation's target list -- the columns
+    # read above it and the removed join's ON key (`remove_rel_from_query`
+    # leaves it there). The scan was as wide as the select list: 3 for the
+    # first, 0 for the count.
     "a removed join's key is in a contradictory scan's width": (
         "RP-1597",
         _ANALYSED,
@@ -11294,6 +11300,55 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "Result  (cost=0.00..17.50 rows=1 width=3)",
             "  One-Time Filter: false",
             "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+        ],
+    ),
+    "a removed join's key is in a contradictory count's scan": (
+        "RP-1597",
+        _ANALYSED,
+        "explain select count(*) from e left join k on e.a = k.a where e.a = 3 and e.a = 4",
+        [
+            "Aggregate  (cost=17.50..17.51 rows=1 width=8)",
+            "  ->  Result  (cost=0.00..17.50 rows=1 width=0)",
+            "        One-Time Filter: false",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=4)",
+            "              Filter: (a = 3)",
+        ],
+    ),
+    "a removed join's key is read once in a contradictory scan": (
+        "RP-1597",
+        _ANALYSED,
+        "explain select e.a from e left join k on e.a = k.a where e.a = 3 and e.a = 4",
+        [
+            "Result  (cost=0.00..17.50 rows=1 width=4)",
+            "  One-Time Filter: false",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=4)",
+            "        Filter: (a = 3)",
+        ],
+    ),
+    "a removed join's key widens a sorted contradictory scan": (
+        "RP-1597",
+        _ANALYSED,
+        "explain select e.b from e left join k on e.a = k.a where e.a = 3 and e.a = 4 order by e.b",
+        [
+            "Sort  (cost=17.51..17.52 rows=1 width=3)",
+            "  Sort Key: e.b",
+            "  ->  Result  (cost=0.00..17.50 rows=1 width=3)",
+            "        One-Time Filter: false",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "              Filter: (a = 3)",
+        ],
+    ),
+    # Measured as above (RP-2025, fixed, found while working RP-1597): the
+    # scan read `e.b` alone; it was as wide as the computed entry, 32.
+    "a contradictory scan under a computed select list returns its columns": (
+        "RP-2025",
+        _ANALYSED,
+        "explain select e.b || 'x' from e where a = 3 and a = 4",
+        [
+            "Result  (cost=0.00..17.50 rows=1 width=32)",
+            "  One-Time Filter: false",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=3)",
             "        Filter: (a = 3)",
         ],
     ),
@@ -28563,6 +28618,8 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-2025",
+        "RP-1597",
         "RP-1572",
         "RP-1553",
         "RP-1571",
