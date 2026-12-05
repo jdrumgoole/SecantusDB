@@ -3027,14 +3027,27 @@ a regression test.
       (4) with a table no clause joins (`from e, s, f where e.a = s.a and
       f.a < 3 and s.c = 1`): no clauseless join is weighed, and the inner
       side's Materialize is not drawn. Over tables never analysed its rows
-      come out in another order too;
-      (5) with a filter holding an OR arm that compares a column of an
-      analysed table with a constant (`f.c <> s.c or f.c = 3`), whose
-      `eqsel` the search does not read. A filter beside a nested loop is
-      searched and run, but drawn as written.
+      come out in another order too.
+      A filter beside a nested loop is searched and run, but drawn as
+      written. (An OR arm comparing an analysed column with a constant is
+      `var_eq_const` over its statistics since 2026-12-05.)
       Found while working RP-1322.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a comma item beside a left join is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a comma item beside an on filter is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a comma item joined on two columns is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a comma item no clause joins is materialized], tests/backlog/test_rp_explain_costs.py::test_plan[a three-way comma join with an or filter is searched]
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a comma item beside a left join is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a comma item beside an on filter is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a comma item joined on two columns is searched], tests/backlog/test_rp_explain_costs.py::test_plan[a comma item no clause joins is materialized]
       Backlog-ID: RP-1671
+
+- [ ] **A three-table comma join with a WHERE conjunct over all three
+      tables is planned, and run, in another order.** `three_table_plan`
+      (`join_search.rs`) places a join filter on the pair that holds its
+      tables, and one over all three on no pair (its cost and selectivity
+      are not charged to the top join either), and the search then picks
+      another pair than PostgreSQL. `select f.a, e.a, s.a from f, e, s
+      where e.a = s.a and f.a = e.a and (f.c < s.c or e.b = 'v3')` over
+      the gap test's analysed tables: a private PostgreSQL 15.20 cluster
+      hashes `e` joined to `s` under a Hash Join of `f` on `(f.a = e.a)`;
+      this server joins `f` and `s` first under `e`, and its rows come
+      out in that order. Found while working RP-1671.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a three-way comma join's filter over all three tables is searched]
+      Backlog-ID: RP-2038
 
 - [ ] **A class-constant join is still unpriced under a small LIMIT, where
       an index holds a further ON equality's column, where two equalities

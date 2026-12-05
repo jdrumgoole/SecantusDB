@@ -13689,7 +13689,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a three-way comma join with an or filter is searched": (
-        "RP-1671",
+        "RP-1671:fixed",
         _COMMA,
         "explain (costs off) select f.a, e.a, s.a from f, e, s "
         "where e.a = s.a and f.a = e.a and (f.c <> s.c or f.c = 3)",
@@ -13697,6 +13697,67 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "Hash Join",
             "  Hash Cond: (f.a = e.a)",
             "  Join Filter: ((f.c <> s.c) OR (f.c = 3))",
+            "  ->  Seq Scan on f",
+            "  ->  Hash",
+            "        ->  Hash Join",
+            "              Hash Cond: (e.a = s.a)",
+            "              ->  Seq Scan on e",
+            "              ->  Hash",
+            "                    ->  Seq Scan on s",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1671 (5)): an OR
+    # arm comparing a column of an analysed table with a constant is
+    # `var_eq_const` over its statistics, a value outside its most common
+    # ones too, whichever arm is written first. (The chain's costs are
+    # RP-1059 (5).)
+    "a three-way comma join's or filter compares a value no mcv holds": (
+        "RP-1671:fixed",
+        _COMMA,
+        "explain (costs off) select f.a, e.a, s.a from f, e, s "
+        "where e.a = s.a and f.a = e.a and (f.c <> s.c or f.c = 300)",
+        [
+            "Hash Join",
+            "  Hash Cond: (f.a = e.a)",
+            "  Join Filter: ((f.c <> s.c) OR (f.c = 300))",
+            "  ->  Seq Scan on f",
+            "  ->  Hash",
+            "        ->  Hash Join",
+            "              Hash Cond: (e.a = s.a)",
+            "              ->  Seq Scan on e",
+            "              ->  Hash",
+            "                    ->  Seq Scan on s",
+        ],
+    ),
+    "a three-way comma join's or filter is searched with its constant arm first": (
+        "RP-1671:fixed",
+        _COMMA,
+        "explain (costs off) select f.a, e.a, s.a from f, e, s "
+        "where e.a = s.a and f.a = e.a and (f.c = 3 or f.c <> s.c)",
+        [
+            "Hash Join",
+            "  Hash Cond: (f.a = e.a)",
+            "  Join Filter: ((f.c = 3) OR (f.c <> s.c))",
+            "  ->  Seq Scan on f",
+            "  ->  Hash",
+            "        ->  Hash Join",
+            "              Hash Cond: (e.a = s.a)",
+            "              ->  Seq Scan on e",
+            "              ->  Hash",
+            "                    ->  Seq Scan on s",
+        ],
+    ),
+    # Measured likewise (found while working RP-1671): a WHERE conjunct
+    # over all three tables is no pair's filter.
+    "a three-way comma join's filter over all three tables is searched": (
+        "RP-2038",
+        _COMMA,
+        "explain (costs off) select f.a, e.a, s.a from f, e, s "
+        "where e.a = s.a and f.a = e.a and (f.c < s.c or e.b = 'v3')",
+        [
+            "Hash Join",
+            "  Hash Cond: (f.a = e.a)",
+            "  Join Filter: ((f.c < s.c) OR (e.b = 'v3'::text))",
             "  ->  Seq Scan on f",
             "  ->  Hash",
             "        ->  Hash Join",

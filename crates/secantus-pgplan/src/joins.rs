@@ -3993,9 +3993,11 @@ pub enum FilterKind {
     /// ([`CastKey`]): `neqjoinsel` as for [`FilterKind::NotEqual`], a cast
     /// key an expression with no statistics (`examine_variable`).
     NotEqualCast(CastKey, CastKey),
-    /// A column equal to a constant: `var_eq_const` with no statistics,
-    /// `1 / nd`.
-    EqualsConst(String),
+    /// A column equal to a constant: `var_eq_const`, with no statistics
+    /// `1 / nd`, with them its MCV list's frequency of the constant (or
+    /// the share of the values outside it). The constant as written, where
+    /// it folds to a value with no parameter (RP-1671).
+    EqualsConst(String, Option<Bson>),
     /// An OR of the above: `s1 + s2 - s1 * s2`, arm by arm
     /// (`clauselist_selectivity_or`).
     Or(Vec<FilterKind>),
@@ -4863,6 +4865,7 @@ fn filter_kind(n: &pg_query::protobuf::Node) -> FilterKind {
     let constant = |x: Option<&pg_query::protobuf::Node>| {
         matches!(x.and_then(|n| n.node.as_ref()), Some(N::AConst(_)))
     };
+    let value = |x: Option<&pg_query::protobuf::Node>| crate::const_value(x?, &[]).ok();
     match n.node.as_ref() {
         Some(N::BoolExpr(b)) if b.boolop == BoolExprType::OrExpr as i32 => {
             let arms: Vec<FilterKind> = b.args.iter().map(filter_kind).collect();
@@ -4889,8 +4892,8 @@ fn filter_kind(n: &pg_query::protobuf::Node) -> FilterKind {
                     _ => FilterKind::Other,
                 },
                 Ok("=") => match (key(l), key(r)) {
-                    (Some(a), None) if constant(r) => FilterKind::EqualsConst(a),
-                    (None, Some(b)) if constant(l) => FilterKind::EqualsConst(b),
+                    (Some(a), None) if constant(r) => FilterKind::EqualsConst(a, value(r)),
+                    (None, Some(b)) if constant(l) => FilterKind::EqualsConst(b, value(l)),
                     _ => FilterKind::Other,
                 },
                 _ => FilterKind::Other,
