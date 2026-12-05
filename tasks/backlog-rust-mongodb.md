@@ -970,15 +970,6 @@ These are explicit non-goals. Don't add them without a reason.
       under its executor's prefix (measured 2026-12-01, RM-937).
       Verify: tests/backlog/test_rm_found_2026_12_01_rm939.py::test_a_distinct_tries_an_or_beside_an_expr, tests/backlog/test_rm_found_2026_12_01_rm937.py::test_a_distinct_beside_a_contained_or_fails_in_its_trial
       Backlog-ID: RM-974
-- [ ] **A time-series read sorted on its meta field sorts measurements, not
-      buckets.** mongod 8.2.11 sorts the buckets on `meta` below
-      `$_internalUnpackBucket`, so each series' measurements stay in their
-      bucket's order (`0, 5, 10, ...` under `sort: {m: 1}`), under a
-      `$natural` hint of either direction too. This server sorts the
-      unpacked measurements (`ts_store::find`, and the aggregate's `$sort`)
-      and leaves equal ones in its sorter's order. Found 2026-12-01 (RM-918).
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm918.py::test_a_meta_sort_of_a_time_series_collection_sorts_its_buckets
-      Backlog-ID: RM-1043
 - [ ] **A time bound on a time-series read does not bound the buckets it
       counts as examined.** mongod 8.2.11 starts and stops its
       `CLUSTERED_IXSCAN` at the bucket `_id`s the bound gives: 3 of 5

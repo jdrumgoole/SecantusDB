@@ -628,7 +628,7 @@ fn bucket_limit(pipeline: &[Bson], meta: Option<&str>) -> Option<usize> {
 }
 
 /// A `$match` whose every path is the meta field or in it (or of none).
-fn matches_meta_only(stage: &Bson, meta: Option<&str>) -> bool {
+pub(crate) fn matches_meta_only(stage: &Bson, meta: Option<&str>) -> bool {
     let Some(Bson::Document(m)) = stage.as_document().and_then(|d| d.get("$match")) else {
         return false;
     };
@@ -849,6 +849,21 @@ fn time_series(
         let distinct = time_series_distinct(storage, ask, fields, fits)?;
         if distinct.is_some() {
             return Ok(distinct);
+        }
+    }
+    // A leading sort on the meta field sorts the buckets, below the
+    // unpacking (RM-1043): the read does it (`ts_store::find`).
+    if let Some(layout) = crate::ts_store::layout_of(storage, ask.db, ask.coll) {
+        let meta = layout.meta.as_deref();
+        let leading = ask
+            .pipeline
+            .iter()
+            .find(|s| !matches_meta_only(s, meta))
+            .and_then(Bson::as_document)
+            .and_then(|d| d.get("$sort"))
+            .and_then(Bson::as_document);
+        if leading.is_some_and(|s| crate::ts_store::meta_sort(&layout, s).is_some()) {
+            return Ok(None);
         }
     }
     let time = fields.as_ref().map(|f| f.time.clone()).unwrap_or_default();

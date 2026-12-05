@@ -1241,6 +1241,23 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                             found,
                             false,
                         )?)?),
+                        // A time-series sort on the meta field sorted the
+                        // buckets, which the read did (RM-1043): its order
+                        // stands.
+                        None if crate::ts_store::layout_of(storage, &ctx.db_name, c)
+                            .zip(first_read.sort)
+                            .is_some_and(|(l, s)| {
+                                crate::ts_store::meta_sort(&l, s).is_some()
+                                    && crate::agg_stream::matches_meta_only(
+                                        &Bson::Document(
+                                            doc! { "$match": first_read.filter.clone() },
+                                        ),
+                                        l.meta.as_deref(),
+                                    )
+                            }) =>
+                        {
+                            Some(decode_docs(bytes.clone())?)
+                        }
                         None => None,
                     };
                     leading_guard = Some(
