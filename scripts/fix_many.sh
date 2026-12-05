@@ -188,6 +188,9 @@ lane() {
             if [[ $inc_gb -gt ${SECANTUS_LANE_INCREMENTAL_MAX_GB:-12} ]]; then
                 rm -rf "$wt"/crates/target/*/incremental "$wt"/crates/*/target/*/incremental
                 echo "$(date '+%F %T') lane $k: ${inc_gb} GB of incremental state over SECANTUS_LANE_INCREMENTAL_MAX_GB (${SECANTUS_LANE_INCREMENTAL_MAX_GB:-12}): cleared" >>"$out/summary.txt"
+                # The item line below reports what is left, not the size
+                # before the clear (it printed 13 GB after one, 2026-12-03).
+                inc_gb=0
             fi
             # A lane still grows item by item (lane 1 of the 2026-11-08
             # batch reached 43 GB after ~8 items). A one-line edit repeated
