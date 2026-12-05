@@ -3142,7 +3142,10 @@ a regression test.
       of the output's width. `joined_sides_of` (`scan_estimate.rs`)
       prices a constant in the select list and leaves any other computed
       entry unpriced. RP-1703's expression over a joined security barrier
-      view waits on it. Found while working RP-1703.
+      view waits on it, as does the inner join an EXISTS over a unique
+      inner side is drawn as (RP-1746): `explain select a, a + 1 from e
+      where exists (select 1 from k where k.a = e.a)`. Found while
+      working RP-1703.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join with an expression output is priced]
       Backlog-ID: RP-2041
 
@@ -3455,26 +3458,37 @@ a regression test.
       Verify: tests/backlog/test_rp_target_initplans.py::test_an_order_by_a_scalar_subquery_is_an_initplan
       Backlog-ID: RP-2061
 
-- [ ] **EXPLAIN draws no semi join when the select list holds a
-      constant.** `explain (costs off) select a, 1 from e where exists
-      (select 1 from k where k.a = e.a)` prints `Seq Scan on e` with
-      `Filter: (...)`; PostgreSQL (a private 15.20 cluster) prints the
-      `Hash Join` on `(e.a = k.a)` it prints without the constant (RP-411
-      draws that one). The same with `a in (select a from k)`. Found while
-      working RP-1332.
-      Verify: tests/backlog/test_rp_target_initplans.py::test_a_semi_join_beside_a_constant_target
-      Backlog-ID: RP-1746
+- [ ] **EXPLAIN keeps a Sort for a constant key under WITH TIES.**
+      `explain (costs off) select a, 1 as x from e order by x fetch first 1
+      rows with ties` prints `Limit` over `Sort` with `Sort Key: (1)`;
+      PostgreSQL (a private 15.20 cluster) prints `Limit` over `Seq Scan
+      on e`: the constant's pathkey is dropped (RP-1747) while the Limit
+      still compares rows by the key for ties. The planner keeps the key
+      under WITH TIES because the executor's tie test reads the ORDER BY;
+      dropping it needs the tie test to read the sort clause on its own.
+      The rows already match. Found while working RP-1747.
+      Verify: tests/backlog/test_rp_found_rp1747.py::test_with_ties_over_a_constant_key_sorts_nothing
+      Backlog-ID: RP-2071
 
-- [ ] **EXPLAIN draws a Sort for an ORDER BY of a constant.** `explain
-      (costs off) select a, 1 from e order by 2` prints `Sort` with `Sort
-      Key: (1)` over the scan; PostgreSQL (a private 15.20 cluster) prints
-      `Seq Scan on e` alone: a constant's pathkey is redundant
-      (`pathkey_is_redundant`, `ec_has_const`), so no order is asked for.
-      The same for `select 1 as x from e order by x`, and for an
-      InitPlan's output (`select (select 1) as x from e order by x`,
-      RP-1332), which is as constant. Found while working RP-1332.
-      Verify: tests/backlog/test_rp_target_initplans.py::test_an_order_by_of_a_constant_sorts_nothing
-      Backlog-ID: RP-1747
+- [ ] **EXPLAIN draws a DISTINCT ordered by a constant as Unique over a
+      Sort.** `explain (costs off) select distinct a, 1 as x from e order
+      by x` prints `Unique` over `Sort` with `Sort Key: (1), a`; PostgreSQL
+      (a private 15.20 cluster) prints `HashAggregate` with `Group Key: 1,
+      a` over `Seq Scan on e`: with the constant's pathkey dropped
+      (RP-1747) no order is asked for, so the hashed path wins. The planner
+      keeps the key under a DISTINCT. Found while working RP-1747.
+      Verify: tests/backlog/test_rp_found_rp1747.py::test_a_distinct_ordered_by_a_constant_is_a_hashaggregate
+      Backlog-ID: RP-2072
+
+- [ ] **EXPLAIN numbers a select-list InitPlan's own min/max InitPlan
+      twice.** `explain (costs off) select a, (select max(a) from k) as x
+      from e` prints `InitPlan 1 (returns $0)` over a `Result` holding
+      another `InitPlan 1 (returns $0)`; PostgreSQL (a private 15.20
+      cluster) numbers the outer one `InitPlan 2 (returns $1)`: the
+      `build_minmax_path` InitPlan inside is planned first. Found while
+      working RP-1747.
+      Verify: tests/backlog/test_rp_found_rp1747.py::test_a_select_list_minmax_initplan_is_numbered_after_its_own
+      Backlog-ID: RP-2073
 
 - [ ] **EXPLAIN of `SELECT ... FOR UPDATE` draws no LockRows.** `explain
       (costs off) select a from e for update` prints `Seq Scan on e`;
@@ -3511,7 +3525,13 @@ a regression test.
       width=4)` and `Hash Join (cost=27.50..45.14 rows=1000 width=4)`. The
       same plans are priced without the constant, or (the join) with an
       uncast `1` or written `e join k on`. An InitPlan's output in that
-      place (RP-1332) is unpriced with them. Found while working RP-1332.
+      place (RP-1332) is unpriced with them, and so is the inner join an
+      IN over a unique inner side is drawn as (RP-1746): `explain select
+      a, (select 1) from e where a in (select a from k)`. Unpriced, that
+      join keeps its written order: with `'x'::text` in the select list
+      and `b = 'v1'` on `e`, it hashes `k` where PostgreSQL hashes the
+      filtered `e`. So is `select a, 1 as x from e order by x limit 2`,
+      whose Sort RP-1747 dropped. Found while working RP-1332.
       Verify: tests/backlog/test_rp_target_initplans.py::test_a_plan_with_a_constant_target_is_priced
       Backlog-ID: RP-1751
 
@@ -7710,7 +7730,9 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap tests are in
       each is still a Nested Loop over `Subquery Scan on s` (a private
       PostgreSQL 15.20 cluster prints the scan of `e` alone). Closing it
       needs an expression the planner does not fold, sort away or match to
-      an index. Left as well: an aggregate or a sublink over the column, its
+      an index: the ORDER BY lowering drops a key that is a pseudoconstant
+      (`correlated::pseudoconstant`, RP-1747), so the substitute must not
+      plan as a literal there. Left as well: an aggregate or a sublink over the column, its
       whole row, and one with another join above it. Found while working
       RP-1106.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a one-row subquery sorted on is removed], tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a one-row subquery grouped on is removed], tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a one-row subquery a where reads is removed]

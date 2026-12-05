@@ -8099,6 +8099,7 @@ pub fn explain_sort_keys(
             return None;
         };
         let mut key = sb.node.as_deref()?;
+        let ordinal = matches!(key.node.as_ref(), Some(N::AConst(_)));
         match key.node.as_ref() {
             Some(N::AConst(c)) => {
                 let Some(Val::Ival(v)) = c.val.as_ref() else {
@@ -8124,6 +8125,10 @@ pub fn explain_sort_keys(
                 || (!matches!(key.node.as_ref(), Some(N::ColumnRef(_)))
                     && crate::same_expression(u, key))
         }) {
+            continue;
+        }
+        // A pseudoconstant key's pathkey is redundant too (RP-1747).
+        if drops_constant_key(s, ordinal) && crate::correlated::pseudoconstant(key) {
             continue;
         }
         used.push(key);
@@ -8203,6 +8208,7 @@ pub fn explain_join_sort_keys(
             return None;
         };
         let mut key = sb.node.as_deref()?;
+        let ordinal = matches!(key.node.as_ref(), Some(N::AConst(_)));
         match key.node.as_ref() {
             Some(N::AConst(c)) => {
                 let Some(Val::Ival(v)) = c.val.as_ref() else {
@@ -8237,10 +8243,31 @@ pub fn explain_join_sort_keys(
         }) {
             continue;
         }
+        // A pseudoconstant key's pathkey is redundant too (RP-1747).
+        if drops_constant_key(s, ordinal) && crate::correlated::pseudoconstant(key) {
+            continue;
+        }
         seen.push((key, text.clone()));
         out.push(format!("{text}{}", sort_key_suffix(sb)));
     }
     Some(out)
+}
+
+/// Whether a SELECT's ORDER BY leaves out a key that is a pseudoconstant
+/// (`make_pathkeys_for_sortclauses`, RP-1747), as its planned ORDER BY
+/// does: not under WITH TIES, which compares rows by every key, nor a
+/// DISTINCT, which sorts by its own. Over a `*` a key's ordinal does not
+/// name its target here (`ordinal`), so that key stays.
+fn drops_constant_key(s: &pg_query::protobuf::SelectStmt, ordinal: bool) -> bool {
+    s.limit_option != pg_query::protobuf::LimitOption::WithTies as i32
+        && s.distinct_clause.is_empty()
+        && !(ordinal
+            && s.target_list.iter().any(|t| {
+                matches!(t.node.as_ref(), Some(N::ResTarget(rt))
+                    if matches!(rt.val.as_deref().and_then(|v| v.node.as_ref()),
+                        Some(N::ColumnRef(c))
+                            if c.fields.iter().any(|f| matches!(f.node, Some(N::AStar(_))))))
+            }))
 }
 
 /// Whether two ORDER BY keys are bare references to the same column of a

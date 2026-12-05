@@ -14281,6 +14281,32 @@ fn explain_analyzes(e: &pg_query::protobuf::ExplainStmt) -> bool {
     analyze
 }
 
+/// The select list's InitPlans `targets` on an EXPLAIN, and on each
+/// statement its execution may draw in its place: the inner join of a
+/// semi join (RP-1746), the plan without a removed join, the join to a
+/// `security_barrier` view. Each is the whole query, so the InitPlans hang
+/// on its top node as on the statement's. (A barrier view read alone is
+/// drawn under a Subquery Scan, the node they belong to, and keeps none.)
+fn with_target_init_plans(planned: &mut Statement, targets: &[initplan::TargetInitPlan]) {
+    let Statement::Explain { options, .. } = planned else {
+        return;
+    };
+    options.target_init_plans = targets.to_vec();
+    if let Some(joined) = options
+        .semi_join
+        .as_mut()
+        .and_then(|sj| sj.inner_join.as_mut())
+    {
+        with_target_init_plans(joined, targets);
+    }
+    for r in &mut options.join_removals {
+        with_target_init_plans(&mut r.removed, targets);
+    }
+    if let Some(b) = options.barrier_join.as_mut() {
+        with_target_init_plans(&mut b.joined, targets);
+    }
+}
+
 /// [`plan_explain`], its `char(n)` range bounds not yet in its options.
 fn plan_explain_statement(
     e: &pg_query::protobuf::ExplainStmt,
@@ -14310,9 +14336,7 @@ fn plan_explain_statement(
             let mut planned = ruleutils::with_param_offset(subplans, || {
                 plan_explain_statement(&alt, lookup, params)
             })?;
-            if let Statement::Explain { options, .. } = &mut planned {
-                options.target_init_plans = targets;
-            }
+            with_target_init_plans(&mut planned, &targets);
             return Ok(planned);
         }
     }
@@ -33537,7 +33561,20 @@ fn plan_select_rest(
     // Row expressions behind any computed sort keys, indexed by the
     // `__orderN` synthetic field names that reference them.
     let mut order_exprs: Vec<ColumnExpr> = Vec::new();
+    // A key that IS a constant of the select list (`select 1 as x ... order
+    // by x`, `order by 2` over `select a, 1`) is a pseudoconstant pathkey,
+    // which `make_pathkeys_for_sortclauses` drops (`pathkey_is_redundant`,
+    // `ec_has_const`): PostgreSQL sorts by the other keys, or not at all
+    // (RP-1747). WITH TIES compares the rows by every key, and a DISTINCT
+    // sorts by its own, so those keep it.
+    let drops_constant_keys = !with_ties(s) && s.distinct_clause.is_empty();
+    // A literal, a select list InitPlan's output parameter (RP-1332), or
+    // any other expression that reads nothing of the row and is not
+    // volatile (`now()`, `1 + 1`).
+    let constant_target =
+        |i: usize| matches!(casts.get(i), Some(Some(e)) if correlated::is_pseudoconstant(e));
     for item in &s.sort_clause {
+        let mut constant = false;
         let Some(N::SortBy(sb)) = item.node.as_ref() else {
             return Err(Error::Unsupported("this ORDER BY item".into()));
         };
@@ -33558,6 +33595,7 @@ fn plan_select_rest(
                             "ORDER BY position {pos} is not in select list"
                         ))
                     })?;
+                constant = constant_target(idx - 1);
                 columns[idx - 1].1.clone()
             }
             Some(N::ColumnRef(c)) => {
@@ -33569,8 +33607,11 @@ fn plan_select_rest(
                 // ... order by d` and `... row_number() over (...) as rn
                 // order by rn` both depend on it, and without it the second
                 // one had no way to sort by the window it had just computed.
-                match columns.iter().find(|(out, _)| *out == col) {
-                    Some((_, field)) => field.clone(),
+                match columns.iter().position(|(out, _)| *out == col) {
+                    Some(i) => {
+                        constant = constant_target(i);
+                        columns[i].1.clone()
+                    }
                     None => def
                         .field_of(&col)
                         .ok_or_else(|| Error::UndefinedColumn(col.clone()))?,
@@ -33647,6 +33688,7 @@ fn plan_select_rest(
                     sample.insert(c.field(), sample_value_for_type(&c.pg_type));
                 }
                 let expr = row_column_expr(node, &fields, params, &sample)?;
+                constant = correlated::is_pseudoconstant(&expr);
                 // Named by POSITION so two expression keys in one ORDER BY
                 // cannot collide, and prefixed so no real column can.
                 order_exprs.push(expr);
@@ -33671,6 +33713,9 @@ fn plan_select_rest(
             .strip_prefix("__order")
             .and_then(|n| n.parse::<usize>().ok())
             .map(|i| order_exprs[i].clone());
+        if constant && drops_constant_keys {
+            continue;
+        }
         order.push(OrderKey {
             jsonb: jsonb_field(&def, &field),
             bpchar: bpchar_field(&def, &field),

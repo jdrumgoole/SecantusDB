@@ -2354,6 +2354,53 @@ pub fn is_volatile(expr: &ColumnExpr) -> bool {
     }
 }
 
+/// Is the select-list expression `node` a pseudoconstant
+/// (`is_pseudo_constant_clause`): no column of the row, no subquery, no
+/// aggregate or window call, and nothing VOLATILE? An ORDER BY key that is
+/// one sits in an equivalence class with a constant (`ec_has_const`), whose
+/// pathkey `pathkey_is_redundant` drops (RP-1747). A node this walk does
+/// not know is not one, and neither is a call the executor answers.
+pub(crate) fn pseudoconstant(node: &pg_query::protobuf::Node) -> bool {
+    !has_volatile_call(node)
+        && !crate::expr_any(node, &|n| match n.node.as_ref() {
+            Some(N::FuncCall(f)) => {
+                f.over.is_some()
+                    || crate::is_aggregate_call(f)
+                    || is_correlated(f)
+                    || func_name(f).is_some_and(|name| executor_answers(name.as_str()))
+            }
+            Some(
+                N::AConst(_)
+                | N::ParamRef(_)
+                | N::TypeCast(_)
+                | N::AExpr(_)
+                | N::BoolExpr(_)
+                | N::CaseExpr(_)
+                | N::CoalesceExpr(_)
+                | N::NullTest(_)
+                | N::BooleanTest(_)
+                | N::MinMaxExpr(_)
+                | N::SqlvalueFunction(_)
+                | N::AArrayExpr(_)
+                | N::RowExpr(_)
+                | N::CollateClause(_)
+                | N::NamedArgExpr(_)
+                | N::List(_),
+            ) => false,
+            _ => true,
+        })
+}
+
+/// [`pseudoconstant`] for a planned select-list column: a literal, or a
+/// row expression that reads no column of the row (RP-1747).
+pub fn is_pseudoconstant(expr: &ColumnExpr) -> bool {
+    match expr {
+        ColumnExpr::Const { .. } => true,
+        ColumnExpr::Row { expr, fields, .. } => fields.is_empty() && pseudoconstant(expr),
+        _ => false,
+    }
+}
+
 /// Does this computed column contain a correlated subquery? Such a column
 /// has to be evaluated where the executor's runner is installed, not lazily
 /// inside a row stream that outlives it.

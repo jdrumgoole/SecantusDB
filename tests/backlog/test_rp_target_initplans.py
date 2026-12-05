@@ -682,7 +682,7 @@ def test_a_constant_beside_an_aggregate_answers(
     assert _rows(rust_pg, query) == expected
 
 
-@pytest.mark.backlog("RP-1746")
+@pytest.mark.backlog_fixed("RP-1746")
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
@@ -706,16 +706,115 @@ def test_a_constant_beside_an_aggregate_answers(
                 "        ->  Seq Scan on k",
             ],
         ),
+        (
+            "explain (costs off) select 1 from e where exists (select 1 from k where k.a = e.a)",
+            [
+                "Hash Join",
+                "  Hash Cond: (e.a = k.a)",
+                "  ->  Seq Scan on e",
+                "  ->  Hash",
+                "        ->  Seq Scan on k",
+            ],
+        ),
+        # An expression over the outer side's columns, `b` named by both.
+        (
+            "explain (costs off) select e.a * 2, upper(b) from e where a in (select a from k)",
+            [
+                "Hash Join",
+                "  Hash Cond: (e.a = k.a)",
+                "  ->  Seq Scan on e",
+                "  ->  Hash",
+                "        ->  Seq Scan on k",
+            ],
+        ),
+        (
+            "explain (costs off) select a, case when a > 1 then b end from e"
+            " where a in (select a from k)",
+            [
+                "Hash Join",
+                "  Hash Cond: (e.a = k.a)",
+                "  ->  Seq Scan on e",
+                "  ->  Hash",
+                "        ->  Seq Scan on k",
+            ],
+        ),
+        (
+            "explain (costs off) select a, 1 from e where a in (select a from k where b = 'v2')",
+            [
+                "Hash Join",
+                "  Hash Cond: (e.a = k.a)",
+                "  ->  Seq Scan on e",
+                "  ->  Hash",
+                "        ->  Seq Scan on k",
+                "              Filter: (b = 'v2'::text)",
+            ],
+        ),
+        (
+            "explain (costs off) select count(*) from e where a in (select a from k)",
+            [
+                "Aggregate",
+                "  ->  Hash Join",
+                "        Hash Cond: (e.a = k.a)",
+                "        ->  Seq Scan on e",
+                "        ->  Hash",
+                "              ->  Seq Scan on k",
+            ],
+        ),
+        # The select list's InitPlan stays on the join drawn.
+        (
+            "explain (costs off) select a, (select 1) from e where a in (select a from k)",
+            [
+                "Hash Join",
+                "  Hash Cond: (e.a = k.a)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result",
+                "  ->  Seq Scan on e",
+                "  ->  Hash",
+                "        ->  Seq Scan on k",
+            ],
+        ),
+        (
+            "explain select a, 1 from e where a in (select a from k)",
+            [
+                "Hash Join  (cost=27.50..45.14 rows=1000 width=8)",
+                "  Hash Cond: (e.a = k.a)",
+                "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=4)",
+                "  ->  Hash  (cost=15.00..15.00 rows=1000 width=4)",
+                "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=4)",
+            ],
+        ),
+        # A reference the written statement cannot resolve stays refused.
+        (
+            "explain (costs off) select a, k.b from e where a in (select a from k)",
+            [
+                'ERROR 42P01: missing FROM-clause entry for table "k"\n'
+                "LINE 1: explain (costs off) select a, k.b from e where a in (select ...\n"
+                "                                      ^",
+            ],
+        ),
     ],
 )
 def test_a_semi_join_beside_a_constant_target(
     query: str, expected: list[str], rust_pg: Any
 ) -> None:
-    """Each prints `Seq Scan on e` with `Filter: (...)` (RP-1746)."""
+    """Each printed `Seq Scan on e` with `Filter: (...)`: the inner join
+    `reduce_unique_semijoins` makes was written only for a select list of
+    the outer side's bare columns (RP-1746)."""
     assert _plan(rust_pg, query) == expected
 
 
-@pytest.mark.backlog("RP-1747")
+@pytest.mark.backlog_fixed("RP-2070")
+def test_an_initplan_survives_a_removed_join(rust_pg: Any) -> None:
+    """The plan without the removed LEFT JOIN dropped the select list's
+    InitPlan (RP-2070)."""
+    assert _plan(rust_pg, "explain select e.a, (select 1) from e left join u on u.a = e.a") == [
+        "Seq Scan on e  (cost=0.01..15.01 rows=1000 width=8)",
+        "  InitPlan 1 (returns $0)",
+        "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1747")
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
@@ -725,13 +824,67 @@ def test_a_semi_join_beside_a_constant_target(
             "explain (costs off) select (select 1) as x from e order by x",
             ["Seq Scan on e", "  InitPlan 1 (returns $0)", "    ->  Result"],
         ),
+        # Any pseudoconstant: a cast, an expression folded or not, a
+        # stable call, and one written in the ORDER BY itself.
+        ("explain (costs off) select a, 'q'::text as x from e order by x", ["Seq Scan on e"]),
+        ("explain (costs off) select a, 1+1 as x from e order by x", ["Seq Scan on e"]),
+        ("explain (costs off) select a, now() as x from e order by x", ["Seq Scan on e"]),
+        ("explain (costs off) select a from e order by 1+1", ["Seq Scan on e"]),
+        # Beside other keys the Sort is by those alone.
+        (
+            "explain (costs off) select a, 1 from e order by 2, a",
+            ["Sort", "  Sort Key: a", "  ->  Seq Scan on e"],
+        ),
+        (
+            "explain (costs off) select a, 1 from e order by a, 2 desc",
+            ["Sort", "  Sort Key: a", "  ->  Seq Scan on e"],
+        ),
+        (
+            "explain (costs off) select *, 1 as x from e order by x, a",
+            ["Sort", "  Sort Key: a", "  ->  Seq Scan on e"],
+        ),
+        (
+            "explain (costs off) select a from e order by 1+1, a desc",
+            ["Sort", "  Sort Key: a DESC", "  ->  Seq Scan on e"],
+        ),
+        (
+            "explain (costs off) select a, (select 1) as x from e order by x, a",
+            [
+                "Sort",
+                "  Sort Key: e.a",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result",
+                "  ->  Seq Scan on e",
+            ],
+        ),
+        # A volatile key is no constant: its Sort stays.
+        (
+            "explain (costs off) select a, random() as x from e order by x",
+            ["Sort", "  Sort Key: (random())", "  ->  Seq Scan on e"],
+        ),
     ],
 )
 def test_an_order_by_of_a_constant_sorts_nothing(
     query: str, expected: list[str], rust_pg: Any
 ) -> None:
-    """Each prints a `Sort` on the constant over the scan (RP-1747)."""
+    """Each printed a `Sort` on the constant over the scan (RP-1747)."""
     assert _plan(rust_pg, query) == expected
+
+
+@pytest.mark.backlog_fixed("RP-1747")
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("select a, 1 from e order by 2, a desc limit 3", [(1000, 1), (999, 1), (998, 1)]),
+        ("select a from e order by 1+1, a desc limit 2", [(1000,), (999,)]),
+        ("select a, 1 as x from e order by x desc, a limit 2 offset 1", [(2, 1), (3, 1)]),
+    ],
+)
+def test_rows_ordered_beside_a_constant_key(
+    query: str, expected: list[tuple[Any, ...]], rust_pg: Any
+) -> None:
+    """The rows keep the other keys' order with the constant's dropped."""
+    assert _rows(rust_pg, query) == expected
 
 
 @pytest.mark.backlog("RP-1748")
@@ -785,6 +938,13 @@ def test_a_view_read_for_a_constant_is_pulled_up(
             "explain select a, 1 from e limit 3",
             [
                 "Limit  (cost=0.00..0.04 rows=3 width=8)",
+                "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=8)",
+            ],
+        ),
+        (
+            "explain select a, 1 as x from e order by x limit 2",
+            [
+                "Limit  (cost=0.00..0.03 rows=2 width=8)",
                 "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=8)",
             ],
         ),
