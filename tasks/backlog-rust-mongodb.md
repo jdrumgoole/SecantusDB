@@ -949,14 +949,6 @@ These are explicit non-goals. Don't add them without a reason.
       Measured 2026-11-30.
       Backlog-ID: RM-363
       Verify: tests/backlog/test_rm_355_364.py::test_a_time_series_group_read_another_way_counts_what_it_examined
-- [ ] **An upsert with an `$expr` updates a document that matches.** mongod
-      8.2.11 refuses `{a: 1, $expr: ...}` in an upsert (224, `$expr is not
-      allowed in the query predicate for an upsert`) before it reads; this
-      server refuses it only when nothing matches, as it seeds the new
-      document (`collect_upsert_seed`), and otherwise updates the match, or
-      fails as its `$expr` does. Found 2026-12-01 (RM-937).
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm937.py::test_an_upsert_with_an_expr_is_refused_whatever_matches
-      Backlog-ID: RM-1030
 - [ ] **A rooted `$or` whose branches share a predicate and an index is an OR.**
       For `{$or: [{a: 1, b: {$gt: 2}, $expr}, {b: 3, a: 1}]}` over `a_1`
       alone, mongod 8.2.11 reads one scan of `a_1` under a FETCH that tests
