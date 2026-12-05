@@ -369,13 +369,9 @@ fn build(
             )
             .map_err(read_error)?;
     }
-    // A `$unionWith`'s read, which mongod counts, is not counted here yet,
-    // as when the pipeline is read whole (RM-966).
-    let ran = if buffered {
-        None
-    } else {
-        crate::explain::order::count_index_use(storage, &order, crate::explain::order::Uses::Find)
-    };
+    // A `$unionWith`'s read counts its plan's indexes too, once (RM-966).
+    let ran =
+        crate::explain::order::count_index_use(storage, &order, crate::explain::order::Uses::Find);
     let indexes = ran.unwrap_or_else(|| crate::explain::order::plan_indexes(storage, &order));
     if sbe && !stages.is_empty() {
         let end = stages.len();

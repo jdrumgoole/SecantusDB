@@ -580,10 +580,10 @@ def test_dropping_the_trials_winner_kills_its_cursor(
     assert run(rust_mongo) == want
 
 
-@pytest.mark.backlog("RM-966")
+@pytest.mark.backlog_fixed("RM-966")
 def test_index_stats_count_a_sub_pipelines_reads(rust_mongo: Any, mongod: Any) -> None:
-    """mongod 8.2.11 counts the index a `$lookup`'s or a `$unionWith`'s
-    reads use."""
+    """A `$lookup`'s or a `$unionWith`'s reads were not counted; they now
+    count the index they use, as mongod 8.2.11 does."""
 
     def lookup(**spec: Any) -> list:
         first = {"$match": {"_id": {"$lt": 3}}}

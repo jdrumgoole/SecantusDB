@@ -1753,16 +1753,6 @@ Still different:
   a `mountId` that differed on every start (721225776, -457801888,
   -1567626192). There is no value to match. Every other entry is mongod's
   (`tests/backlog/test_rm_926_host_info_linux.py::test_extra_is_mongods`).
-- [ ] **`$indexStats` does not count a `$lookup`'s or a `$unionWith`'s
-      reads.** mongod 8.2.11 counts the index each sub-pipeline read uses
-      and caches its plan where one was contested. For three joined
-      documents over `a_1`: 1 for an uncorrelated `pipeline` (its result is
-      kept), 3 for a correlated one, 1 for `localField`/`foreignField` in
-      SBE and 3 in the classic engine; 1 for a `$unionWith`. Here all are
-      0. It needs each engine's executors counted, not each read this
-      server makes. (Found with RM-927, 2026-12-01.)
-      Verify: tests/backlog/test_rm_040_split.py::test_index_stats_count_a_sub_pipelines_reads
-      Backlog-ID: RM-966
 - [ ] **A contested `distinct` does not use the plan cache.** mongod 8.2.11
       caches it with `createdFromQuery.distinct` and runs the active entry's
       plan. Here `distinct_plan` ranks its candidates with `plan::pick`,

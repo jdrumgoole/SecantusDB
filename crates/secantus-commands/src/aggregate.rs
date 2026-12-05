@@ -1205,8 +1205,8 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     );
                 }
                 // The plan the pipeline's first read runs uses its indexes
-                // once. A `$lookup`'s own reads, which mongod counts, are not
-                // counted here yet (RM-966).
+                // once; a `$lookup`'s or `$unionWith`'s own reads count
+                // theirs where they read (RM-966).
                 let first_read = crate::explain::order::Ask {
                     db: &ctx.db_name,
                     coll: c,
@@ -3829,6 +3829,36 @@ pub(crate) fn uses_variable(stage: &Bson, let_spec: Option<&Document>) -> bool {
     }
 }
 
+/// `stage` with each `$$name` of `let_spec` replaced by its value in `vars`,
+/// as a `$literal`; a MISSING one, or one with a path, is left as written.
+fn bind_let_constants(stage: &Bson, let_spec: Option<&Document>, vars: &Vars) -> Bson {
+    let Some(names) = let_spec else {
+        return stage.clone();
+    };
+    match stage {
+        Bson::String(s) => s
+            .strip_prefix("$$")
+            .filter(|v| names.contains_key(*v))
+            .and_then(|v| vars.value(v))
+            .map_or_else(
+                || stage.clone(),
+                |v| Bson::Document(bson::doc! { "$literal": v.clone() }),
+            ),
+        Bson::Document(d) => Bson::Document(
+            d.iter()
+                .map(|(k, v)| (k.clone(), bind_let_constants(v, let_spec, vars)))
+                .collect(),
+        ),
+        Bson::Array(items) => Bson::Array(
+            items
+                .iter()
+                .map(|v| bind_let_constants(v, let_spec, vars))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 /// While alive, the `aggregate` command on `ns` is running.
 pub(crate) struct InCommand(Option<String>);
 
@@ -3988,6 +4018,54 @@ fn apply_storage_stage(
 /// `$lookup` with no `from` reads `<db>.$cmd.aggregate`, as `{aggregate: 1}`
 /// does.
 pub(crate) const COLLECTIONLESS_COLL: &str = "$cmd.aggregate";
+
+/// Count the indexes one read of `from` by a sub-pipeline uses, as mongod
+/// counts each plan its executor runs (`$indexStats`' `accesses.ops`; RM-966,
+/// measured 8.2.11): `stages` is the sub-pipeline whose leading stages make
+/// the read's query.
+fn count_foreign_read(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    from: &str,
+    stages: &[Bson],
+    vars: &Vars,
+    collation: Option<&Collation>,
+) {
+    let q = crate::explain::pipeline_canonical(from, stages);
+    count_foreign_query(
+        storage,
+        db,
+        from,
+        &q.filter,
+        q.sort.as_ref(),
+        vars,
+        collation,
+    );
+}
+
+/// [`count_foreign_read`] for a query already made.
+fn count_foreign_query(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    from: &str,
+    filter: &Document,
+    sort: Option<&Document>,
+    vars: &Vars,
+    collation: Option<&Collation>,
+) {
+    let ask = crate::explain::order::Ask {
+        db,
+        coll: from,
+        filter,
+        sort,
+        hint: None,
+        collation,
+        vars,
+        limit: 0,
+        asked: Default::default(),
+    };
+    crate::explain::order::count_index_use(storage, &ask, crate::explain::order::Uses::Find);
+}
 
 /// `$lookup` — join a foreign collection in: the `localField` /
 /// `foreignField` form, whose query for each outer document is
@@ -4152,6 +4230,42 @@ fn apply_lookup(
         let reads = if correlated { docs.len() } else { 1 };
         for _ in 0..reads {
             unlocked_foreign_read()?;
+        }
+    }
+
+    // Each read of `from` counts the indexes its plan uses (RM-966,
+    // measured 8.2.11, three outer documents over `a_1`): an uncorrelated
+    // sub-pipeline is read once and its result kept (1); a correlated one,
+    // once per outer document (3). The `localField` / `foreignField` form
+    // with no pipeline is one indexed nested-loop join in SBE (1), and a
+    // read per outer document in the classic engine (3).
+    if !docs.is_empty() {
+        let joins = local_field.zip(foreign_field);
+        let correlated = joins.is_some()
+            || written_pipeline
+                .and_then(|p| p.first())
+                .is_some_and(|first| uses_variable(first, let_spec));
+        let once = !correlated || (sub_pipeline.is_none() && secantus_core::sbe::active());
+        let take = if once { 1 } else { docs.len() };
+        for doc in docs.iter().take(take) {
+            let mut stages: Vec<Bson> = Vec::new();
+            if let Some((lf, ff)) = joins {
+                stages.push(Bson::Document(
+                    bson::doc! { "$match": lookup_filter(doc, lf, ff) },
+                ));
+            }
+            if let Some(sub) = sub_pipeline {
+                stages.extend(sub.iter().cloned());
+            }
+            // mongod optimizes the sub-pipeline for each outer document
+            // with its `let` variables bound as constants, so its query
+            // plans over them.
+            let sub_vars = bind(doc)?;
+            let stages: Vec<Bson> = stages
+                .iter()
+                .map(|s| bind_let_constants(s, let_spec, &sub_vars))
+                .collect();
+            count_foreign_read(storage, db, from, &stages, &sub_vars, collation);
         }
     }
 
@@ -4510,6 +4624,15 @@ fn apply_union_with(
     if command_holds_no_lock() {
         unlocked_foreign_read()?;
     }
+    // Its read counts the indexes its plan uses, once (RM-966).
+    count_foreign_read(
+        storage,
+        db,
+        from,
+        sub_pipeline.map_or(&[][..], Vec::as_slice),
+        &sys,
+        collation,
+    );
     let mut foreign: Vec<Document> =
         collection_documents(storage, db, from, &Document::new(), collation)?;
     if let Some(sub) = sub_pipeline {
