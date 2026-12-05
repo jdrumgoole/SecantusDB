@@ -7873,9 +7873,9 @@ impl PgHandler {
     /// index serves (`generate_bitmap_or_paths`, a BitmapOr)
     /// (`create_index_paths`). `None` -- the caller prices the sequential
     /// scan -- where the sequential scan wins, or where the choice is one
-    /// this model does not print or price: a table never analysed, a
-    /// chosen BitmapAnd, a BitmapOr arm that is not one index's scan of
-    /// the whole arm, a partial index, or an index the clauses reach only
+    /// this model does not print or price: a chosen BitmapAnd, a BitmapOr
+    /// arm that is not one index's scan of the whole arm, a partial index
+    /// beside other bitmap paths, or an index the clauses reach only
     /// past its leading column with no index that leads with them
     /// (PostgreSQL prices a full-index path for it, not modelled).
     /// [`Self::user_index_path`] for a user table, the sequential scan
@@ -7906,10 +7906,9 @@ impl PgHandler {
     }
 
     /// The scan the executor reads `filter` over user table `table` with,
-    /// as EXPLAIN prints it for an analysed table (RP-1120): `Some(None)`
-    /// for the sequential scan, `Some(Some(index))` for an index or bitmap
-    /// path, `None` where the table was never analysed or the choice is not
-    /// modelled (the caller falls back to the unanalysed estimate,
+    /// as EXPLAIN prints it (RP-1120; a table never analysed too, RP-1553):
+    /// `Some(None)` for the sequential scan, `Some(Some(index))` for an
+    /// index or bitmap path, `None` where the choice is not modelled (the caller falls back to the unanalysed estimate,
     /// [`Self::priced_scan`]). The select list is not known where the rows
     /// are read, so the scan is priced as reading every column: an index
     /// path that would be index-only for a narrower list is priced as the
@@ -7969,9 +7968,9 @@ impl PgHandler {
 
     /// The paths of one user table's scan through `filter` and its
     /// comparisons with the outputs of `inits` (RP-440), as
-    /// [`Self::user_index_path`] describes them. A scan reading an
-    /// InitPlan is priced over a table never analysed too, from
-    /// PostgreSQL's defaults and an index correlation of 0. The expression
+    /// [`Self::user_index_path`] describes them. A table never analysed
+    /// is priced from PostgreSQL's defaults and an index correlation of 0,
+    /// as the planner weighs its index paths too (RP-1553). The expression
     /// comparisons `exprs` are no index's quals, so every path filters the
     /// rows it fetches by them (RP-1301): the caller has declined a table
     /// with an index that could match one.
@@ -8003,11 +8002,7 @@ impl PgHandler {
         };
         let pt = self.planner_table_lazy(table, &count)?;
         let never = HashMap::new();
-        let stats = match &pt.analyzed {
-            Some(stats) => stats,
-            None if !inits.is_empty() => &never,
-            None => return None,
-        };
+        let stats = pt.analyzed.as_ref().unwrap_or(&never);
         let mut indexes = self.cost_indexes(table, &pt.def, count()? as u64);
         let w = self.analyzed_where_with(
             table, &pt.def, &pt.unique, stats, pt.tuples, filter, inits, &indexes,
