@@ -7566,8 +7566,10 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Filter: (b = 5)",
         ],
     ),
+    # Counted under the Aggregate (fixed, RP-1675): the join's rows, its
+    # scans' and its Hash's buckets and memory.
     "analyze of an aggregate over a hash join": (
-        "RP-1675",
+        "RP-1675:fixed",
         _CLASS_JOINS,
         "explain (analyze, costs off, timing off, summary off) select count(*) "
         "from d1 join d2 on d1.b = d2.b",
@@ -22895,10 +22897,10 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              ->  Seq Scan on sm  (cost=0.00..1.20 rows=20 width=6)",
         ],
     ),
-    # Counted under the Aggregate (RP-1675): the probes, and the Seq
-    # Scan's rows removed.
+    # Counted under the Aggregate (fixed, RP-1675): the probes, and the
+    # Seq Scan's rows removed.
     "analyze of an anti join under an aggregate": (
-        "RP-1675",
+        "RP-1675:fixed",
         _ANALYSED_ANTI,
         "explain (analyze, costs off, timing off, summary off)"
         " select count(*) from e left join k on k.a = e.a"

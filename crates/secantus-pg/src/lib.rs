@@ -55303,6 +55303,13 @@ impl PgHandler {
                         );
                     }
                 }
+                // Any other two-table join under an ungrouped Aggregate,
+                // counted from its own rows (RP-1675).
+                if let (Some(_), Statement::Aggregate(agg), None, None) =
+                    (actual, inner.as_ref(), &class_counts, &chain_counts)
+                {
+                    self.analyze_aggregate_join(&mut tree, agg);
+                }
                 // A class-constant join's, under its Aggregate too, whose
                 // row is not the join's (RP-1303).
                 if let Some(counts) = &class_counts {

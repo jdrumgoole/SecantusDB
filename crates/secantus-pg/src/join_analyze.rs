@@ -711,6 +711,37 @@ impl PgHandler {
         }
     }
 
+    /// An ungrouped Aggregate over a two-table join (RP-1675): the join
+    /// node under it is counted as the join alone would be. The
+    /// Aggregate's one row says nothing of the join's, so the join's
+    /// select (`aggregate_join_select`, the one its plan was drawn from)
+    /// runs again for its row count; `ExecAgg` with AGG_PLAIN pulls every
+    /// row the join returns, so that count is the join's `actual rows`.
+    /// Any other shape is left unannotated.
+    pub(crate) fn analyze_aggregate_join(
+        &self,
+        tree: &mut PlanNode,
+        agg: &secantus_pgplan::Aggregate,
+    ) {
+        if tree.name != "Aggregate" || tree.children.len() != 1 {
+            return;
+        }
+        let join = &mut tree.children[0];
+        if join.children.len() != 2 || !(join.name.ends_with(" Join") || join.name == "Nested Loop")
+        {
+            return;
+        }
+        let Some(sel) = Self::aggregate_join_select(agg) else {
+            return;
+        };
+        let Ok((_, rows)) = self.rows_with_schema(&secantus_pgplan::Statement::Select(sel.clone()))
+        else {
+            return;
+        };
+        join.actual_rows = Some(rows.len());
+        self.analyze_join_children(join, &sel, rows.len());
+    }
+
     fn defined_table(&self, table: &str) -> Option<TableDef> {
         self.all_table_defs()
             .ok()?
