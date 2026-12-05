@@ -3344,19 +3344,26 @@ a regression test.
       Verify: tests/backlog/test_rp_cte_scan.py::test_a_join_with_a_filtered_cte_scan_side_is_priced
       Backlog-ID: RP-2057
 
-- [ ] **EXPLAIN ANALYZE of a statement with a scalar subquery in its
-      select list is refused.** `explain (analyze, costs off, timing off,
-      summary off) select (select 1)` answers 0A000 `SubLink is not
-      supported yet`, as does `select a, (select 1) from e where a < 3`;
-      PostgreSQL (a private 15.20 cluster) prints `Result (actual rows=1
-      loops=1)` over `InitPlan 1 (returns $0)` and its `Result (actual
-      rows=1 loops=1)`. Without ANALYZE the InitPlan is drawn (RP-1332,
-      `initplan::target_init_plans`), by planning the statement with the
-      subquery's output parameter in its place; under ANALYZE the
-      statement runs as written, and EXPLAIN's path does not resolve its
-      subqueries as the statement's own does. Found while working RP-1332.
-      Verify: tests/backlog/test_rp_target_initplans.py::test_analyze_draws_a_select_list_initplan
-      Backlog-ID: RP-1742
+- [ ] **EXPLAIN ANALYZE draws no InitPlan for a qual's scalar subquery,
+      and refuses the statement when a row reaches it.** `explain
+      (analyze, costs off, timing off, summary off) select a from e where
+      a = (select 1)` answers 0A000 `SubLink is not supported yet`, as
+      does `select a, (select 1) as x from e where b = (select
+      'v3'::text) and a < 30`; `... where a < 0 and a = (select 1)` prints
+      `Filter: ((a < 0) AND (a = ( SELECT 1)))` and no InitPlan.
+      PostgreSQL (a private 15.20 cluster) draws the plan EXPLAIN does
+      without ANALYZE (RP-440) with its counts: `Filter: (a = $0)` and
+      `InitPlan 1 (returns $0)` over `Result (actual rows=1 loops=1)`,
+      `Result (never executed)` where the AND's first arm rejected every
+      row before the parameter was read. `plan_explain` skips
+      `initplan::init_plans_of` under ANALYZE; drawing it needs the
+      statement run as written (`ExplainOptions::analyzed`, as RP-1742
+      does for the select list's, which stays unset beside a qual's
+      sublink) and when the qual first reads the parameter
+      (`ExecSetParamPlan`), which an AND's earlier arm can prevent. Found
+      while working RP-1742.
+      Verify: tests/backlog/test_rp_target_initplans.py::test_analyze_draws_a_quals_initplan
+      Backlog-ID: RP-2059
 
 - [ ] **EXPLAIN draws no InitPlan for a scalar subquery that reads a
       table, holds a subquery, or is in a write, a VALUES list or a UNION's
@@ -3364,7 +3371,10 @@ a regression test.
       (select (select 1))`, `select (select 1) union select 2`, `values
       ((select 1))`, `insert into e select 1, (select 'x'::text)` and
       `update e set b = (select 'x'::text)` each answer 0A000 `SubLink is
-      not supported yet`, and `delete from e where a = (select 1)` prints
+      not supported yet`, as does `select (select 1 where false)` (a
+      subquery with a WHERE: PostgreSQL draws its `Result` with `One-Time
+      Filter: false` under the InitPlan), and `delete from e where a =
+      (select 1)` prints
       `Filter: (a = ( SELECT 1))` with no InitPlan. PostgreSQL (a private
       15.20 cluster) draws each subquery's own plan under `InitPlan n
       (returns $m)`: an `Aggregate` over the scan; `InitPlan 2` over a

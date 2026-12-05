@@ -55409,9 +55409,12 @@ impl PgHandler {
                 // ANALYZE runs the statement, as PostgreSQL's does -- a write
                 // is written -- and reports the rows it produced.
                 let actual = if options.analyze {
-                    Some(match inner.as_ref() {
+                    // The statement as written, where the plan drawn holds
+                    // an InitPlan's parameter for its subquery (RP-1742).
+                    let runs = options.analyzed.as_deref().unwrap_or(inner.as_ref());
+                    Some(match runs {
                         Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => {
-                            self.execute_statement(*inner.clone(), 0)?;
+                            self.execute_statement(runs.clone(), 0)?;
                             0
                         }
                         other => self.rows_with_schema(other)?.1.len(),
@@ -55599,6 +55602,16 @@ impl PgHandler {
                             // A CTE's plan takes a number and a parameter.
                             let i = i + ctes;
                             n.subplan_name = Some(format!("InitPlan {} (returns ${i})", i + 1));
+                            // Under ANALYZE, run once where the select list
+                            // was computed, never where no row was (RP-1742).
+                            if let Some(rows) = actual {
+                                let ran = explain::select_list_computed(&tree, rows);
+                                n.actual_loops = Some(usize::from(ran));
+                                n.actual_rows = Some(match plan {
+                                    Statement::SelectConstant(sc) => usize::from(sc.where_true),
+                                    _ => 1,
+                                });
+                            }
                             n
                         })
                         .collect();

@@ -4401,6 +4401,12 @@ pub struct ExplainOptions {
     /// InitPlan run once and numbered ahead of [`Self::init_plans`]
     /// (RP-1332): the subquery planned as EXPLAIN plans it on its own.
     pub target_init_plans: Vec<Statement>,
+    /// Under ANALYZE, the explained statement as it runs (RP-1742): its
+    /// subqueries resolved by the session's runner as the statement run
+    /// unexplained resolves them, where the plan drawn holds each
+    /// [`Self::target_init_plans`] output parameter in their place. `None`
+    /// when the statement drawn is the one that runs.
+    pub analyzed: Option<Box<Statement>>,
 }
 
 impl ExplainOptions {
@@ -7061,6 +7067,13 @@ fn plan_query_node_inner(
     if let Some(e) = sql_json_absent(&node, sql, params) {
         return Err(e);
     }
+    // The statement an EXPLAIN ANALYZE runs, as written, and the
+    // parameters the client bound (RP-1742).
+    let client_params = params;
+    let explained = match node.node.as_ref() {
+        Some(N::ExplainStmt(e)) if explain_analyzes(e) => e.query.as_deref().cloned(),
+        _ => None,
+    };
     cancel::check()?;
     drop_void_out_params(&mut node);
     cancel::check()?;
@@ -7149,7 +7162,46 @@ fn plan_query_node_inner(
     if let Some(w) = write_domains {
         w.apply(&mut st);
     }
+    if let (Some(query), Statement::Explain { options, .. }) = (explained, &mut st) {
+        options.analyzed = plan_explain_run(sql, query, options, lookup, client_params, run)?;
+    }
     Ok(st)
+}
+
+/// The statement an EXPLAIN ANALYZE runs, where it is not the one drawn
+/// (RP-1742): one whose select list's scalar subqueries are drawn as
+/// InitPlans, their output parameters in their place in the plan, is run
+/// as written, its subqueries resolved by the session's runner as the
+/// statement run unexplained resolves them. `None` when the plan drawn
+/// runs, and for one with a sublink the plan drawn still holds -- a qual's
+/// is not drawn as an InitPlan under ANALYZE (RP-2059) -- which runs as
+/// drawn and refuses the sublink as it did.
+///
+/// Planned after the EXPLAIN, so an error of its analysis or its planning
+/// stands before any subquery runs.
+fn plan_explain_run(
+    sql: &str,
+    query: pg_query::protobuf::Node,
+    options: &ExplainOptions,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+    params: &[Bson],
+    run: SubqueryRunner<'_>,
+) -> Result<Option<Box<Statement>>> {
+    if options.target_init_plans.is_empty() {
+        return Ok(None);
+    }
+    let Some(mut lifted) = query.node.clone() else {
+        return Ok(None);
+    };
+    initplan::target_init_plans(&mut lifted, lookup, params)?;
+    if lifted
+        .nodes()
+        .iter()
+        .any(|(n, _, _, _)| matches!(n, pg_query::NodeRef::SubLink(_)))
+    {
+        return Ok(None);
+    }
+    plan_query_node(sql, query, lookup, params, run).map(|st| Some(Box::new(st)))
 }
 
 /// The DECLARE of `inner`, the cursor's planned query.
@@ -14233,22 +14285,21 @@ fn plan_explain_statement(
     }
     // An uncorrelated scalar subquery of the select list is an InitPlan,
     // numbered ahead of the quals' (RP-1332): the statement is planned with
-    // each one's output parameter in its place. Under ANALYZE the statement
-    // runs as written.
-    if !explain_analyzes(e) {
-        if let Some(mut lifted) = analysed.clone() {
-            let targets = initplan::target_init_plans(&mut lifted, lookup, params)?;
-            if !targets.is_empty() {
-                let mut alt = e.clone();
-                alt.query = Some(Box::new(pg_query::protobuf::Node { node: Some(lifted) }));
-                let mut planned = ruleutils::with_param_offset(targets.len(), || {
-                    plan_explain_statement(&alt, lookup, params)
-                })?;
-                if let Statement::Explain { options, .. } = &mut planned {
-                    options.target_init_plans = targets;
-                }
-                return Ok(planned);
+    // each one's output parameter in its place. Under ANALYZE that plan is
+    // drawn too, and the statement runs as written ([`plan_explain_run`],
+    // RP-1742).
+    if let Some(mut lifted) = analysed.clone() {
+        let targets = initplan::target_init_plans(&mut lifted, lookup, params)?;
+        if !targets.is_empty() {
+            let mut alt = e.clone();
+            alt.query = Some(Box::new(pg_query::protobuf::Node { node: Some(lifted) }));
+            let mut planned = ruleutils::with_param_offset(targets.len(), || {
+                plan_explain_statement(&alt, lookup, params)
+            })?;
+            if let Statement::Explain { options, .. } = &mut planned {
+                options.target_init_plans = targets;
             }
+            return Ok(planned);
         }
     }
     let mut options = ExplainOptions {
@@ -14301,6 +14352,7 @@ fn plan_explain_statement(
         removed_reads: join_removal::removed_reads(),
         init_plans: Vec::new(),
         target_init_plans: Vec::new(),
+        analyzed: None,
     };
     let (mut timing, mut summary) = (None, None);
     // `transformExplainStmt` resolves the statement's names and literals
