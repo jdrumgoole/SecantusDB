@@ -7960,6 +7960,187 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Filter: ((a = 3) AND (length(b) > 1))",
         ],
     ),
+    # Measured likewise (RP-1549): an ON conjunct over one table that does
+    # not lower to its scan's filter was in no cost model, so the join was
+    # unpriced -- an outer join's over its nullable side, and an inner
+    # join's, which PostgreSQL treats as a WHERE conjunct.
+    "a left join's fixed outer key beside an expression on its nullable side, priced": (
+        "RP-1549",
+        _UNINDEXED_PAIR,
+        "explain select e2.b, e.b from e2 left join e on e.a = e2.a"
+        " and length(e.b) > 1 where e2.a = 3",
+        [
+            "Nested Loop Left Join  (cost=0.00..40.01 rows=1 width=6)",
+            "  Join Filter: (e.a = e2.a)",
+            "  ->  Seq Scan on e2  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Seq Scan on e  (cost=0.00..22.50 rows=1 width=7)",
+            "        Filter: ((a = 3) AND (length(b) > 1))",
+        ],
+    ),
+    "a left join's on expression over its nullable side is priced": (
+        "RP-1549",
+        _UNINDEXED_PAIR,
+        "explain select e2.b, e.b from e2 left join e on e.a = e2.a and length(e.b) > 1",
+        [
+            "Hash Left Join  (cost=24.16..46.24 rows=1000 width=6)",
+            "  Hash Cond: (e2.a = e.a)",
+            "  ->  Seq Scan on e2  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=20.00..20.00 rows=333 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..20.00 rows=333 width=7)",
+            "              Filter: (length(b) > 1)",
+        ],
+    ),
+    "an inner join's on expression over one table is priced": (
+        "RP-1549",
+        _UNINDEXED_PAIR,
+        "explain select e2.b, e.b from e2 join e on e.a = e2.a and length(e.b) > 1",
+        [
+            "Hash Join  (cost=24.16..46.24 rows=333 width=6)",
+            "  Hash Cond: (e2.a = e.a)",
+            "  ->  Seq Scan on e2  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=20.00..20.00 rows=333 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..20.00 rows=333 width=7)",
+            "              Filter: (length(b) > 1)",
+        ],
+    ),
+    "an inner join's on expression beside a class constant is a nested loop": (
+        "RP-1549",
+        _UNINDEXED_PAIR,
+        "explain select e2.b, e.b from e2 join e on e.a = e2.a and length(e.b) > 1 where e2.a = 3",
+        [
+            "Nested Loop  (cost=0.00..40.01 rows=1 width=6)",
+            "  ->  Seq Scan on e2  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Seq Scan on e  (cost=0.00..22.50 rows=1 width=7)",
+            "        Filter: ((a = 3) AND (length(b) > 1))",
+        ],
+    ),
+    # Found while working RP-1549: a pattern match is its scan's
+    # selectivity only where the WHERE wrote it, so one in the ON of the
+    # nullable side left the join unpriced.
+    "a left join's on regex over its nullable side is priced": (
+        "RP-2014",
+        _UNINDEXED_PAIR,
+        "explain select e2.b, e.b from e2 left join e on e.a = e2.a and e.b ~ 'v'",
+        [
+            "Hash Right Join  (cost=27.50..58.75 rows=1000 width=6)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1000 width=7)",
+            "        Filter: (b ~ 'v'::text)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a left join's fixed outer key beside an on regex over its nullable side": (
+        "RP-2014",
+        _UNINDEXED_PAIR,
+        "explain select e2.b, e.b from e2 left join e on e.a = e2.a and e.b ~ 'v' where e2.a = 3",
+        [
+            "Nested Loop Left Join  (cost=0.00..37.51 rows=1 width=6)",
+            "  Join Filter: (e.a = e2.a)",
+            "  ->  Seq Scan on e2  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Seq Scan on e  (cost=0.00..20.00 rows=1 width=7)",
+            "        Filter: ((b ~ 'v'::text) AND (a = 3))",
+        ],
+    ),
+    # Found likewise: a call strict in the column a WHERE tests IS NULL
+    # makes the ON strict in it (`find_nonnullable_vars`), so the join is
+    # the anti join `reduce_outer_joins` makes of it.
+    "a left join's on call strict in the column its where tests null is an anti join": (
+        "RP-2015",
+        _UNINDEXED_PAIR,
+        "explain select e2.b, e.b from e2 left join e on e.a = e2.a and length(e.b) > 1"
+        " where e.b is null",
+        [
+            "Hash Anti Join  (cost=24.16..48.83 rows=667 width=6)",
+            "  Hash Cond: (e2.a = e.a)",
+            "  ->  Seq Scan on e2  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=20.00..20.00 rows=333 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..20.00 rows=333 width=7)",
+            "              Filter: (length(b) > 1)",
+        ],
+    ),
+    # Found likewise, open: an ON conjunct over the preserved side alone is
+    # a join filter of one table, which no join estimate prices.
+    "a left join's on expression over its preserved side is priced": (
+        "RP-2010",
+        _UNINDEXED_PAIR,
+        "explain select e2.b, e.b from e2 left join e on e.a = e2.a and length(e2.b) > 1",
+        [
+            "Hash Left Join  (cost=27.50..61.25 rows=1000 width=6)",
+            "  Hash Cond: (e2.a = e.a)",
+            "  Join Filter: (length(e2.b) > 1)",
+            "  ->  Seq Scan on e2  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a left join's fixed outer key beside an on expression over its preserved side": (
+        "RP-2010",
+        _UNINDEXED_PAIR,
+        "explain select e2.b, e.b from e2 left join e on e.a = e2.a and length(e2.b) > 1"
+        " where e2.a = 3",
+        [
+            "Nested Loop Left Join  (cost=0.00..35.02 rows=1 width=6)",
+            "  Join Filter: ((e.a = e2.a) AND (length(e2.b) > 1))",
+            "  ->  Seq Scan on e2  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+        ],
+    ),
+    # Found likewise, open: `||` is as strict as `length`, but its
+    # strictness is read from no operator here.
+    "a left join's on operator expression strict in the column its where tests null": (
+        "RP-2011",
+        _UNINDEXED_PAIR,
+        "explain select e2.b, e.b from e2 left join e on e.a = e2.a and (e.b || 'x') <> 'y'"
+        " where e.b is null",
+        [
+            "Hash Anti Join  (cost=32.44..51.23 rows=5 width=6)",
+            "  Hash Cond: (e2.a = e.a)",
+            "  ->  Seq Scan on e2  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=20.00..20.00 rows=995 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..20.00 rows=995 width=7)",
+            "              Filter: ((b || 'x'::text) <> 'y'::text)",
+        ],
+    ),
+    # Found likewise, open: a COALESCE proves nothing non-NULL, so the
+    # join stays outer with its IS NULL as its Filter; that shape is not
+    # priced beside a conjunct its nullable side's scan runs.
+    "a left join's is null filter beside a coalesce on its nullable side is priced": (
+        "RP-2012",
+        _UNINDEXED_PAIR,
+        "explain select e2.b, e.b from e2 left join e on e.a = e2.a"
+        " and coalesce(e.b, 'x') <> 'y' where e.b is null",
+        [
+            "Hash Right Join  (cost=27.50..58.68 rows=1 width=6)",
+            "  Hash Cond: (e.a = e2.a)",
+            "  Filter: (e.b IS NULL)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=995 width=7)",
+            "        Filter: (COALESCE(b, 'x'::text) <> 'y'::text)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # Found likewise, open: `deconstruct_recurse` distributes a join's ON
+    # before its FROM's WHERE, so the ON's conjunct comes first in the
+    # scan's quals.
+    "an inner join's on conjunct over one table precedes the where's in its filter": (
+        "RP-2013",
+        _UNINDEXED_PAIR,
+        "explain select e2.b, e.b from e2 join e on e.a = e2.a and e.b <> 'x' where e.b < 'v5'",
+        [
+            "Hash Join  (cost=26.25..50.00 rows=500 width=6)",
+            "  Hash Cond: (e2.a = e.a)",
+            "  ->  Seq Scan on e2  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=20.00..20.00 rows=500 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..20.00 rows=500 width=7)",
+            "              Filter: ((b <> 'x'::text) AND (b < 'v5'::text))",
+        ],
+    ),
     "a class constant join beside a NOT of a boolean column": (
         "RP-1550",
         _BOOLEAN,
@@ -27744,6 +27925,10 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1549",
+        "RP-1866",
+        "RP-2014",
+        "RP-2015",
         "RP-1542",
         "RP-1540",
         "RP-1541",

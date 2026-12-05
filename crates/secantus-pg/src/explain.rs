@@ -8564,6 +8564,7 @@ mod heap_fetches_tests {
             bpchar_bounds: Vec::new(),
             scan_expr_quals: None,
             join_expr_quals: Vec::new(),
+            join_on_expr_quals: Vec::new(),
             scan_array_cmp_filter: None,
             setop_quals: Vec::new(),
             join_conds: Vec::new(),

@@ -6333,9 +6333,47 @@ fn on_strict_columns(c: &pg_query::protobuf::Node, alias: &str) -> Vec<String> {
     if !strict {
         return Vec::new();
     }
-    let mut out: Vec<String> = column(e.lexpr.as_deref()).into_iter().collect();
+    // An operand that is an expression over the side's columns is strict
+    // in each where its operators, casts and calls are (`length(e.b) >
+    // 1`, RP-1549): `find_nonnullable_vars` descends through a strict
+    // node to the Vars below it.
+    let operand = |n: Option<&pg_query::protobuf::Node>| -> Vec<String> {
+        if let Some(c) = column(n) {
+            return vec![c];
+        }
+        let Some(n) = n else {
+            return Vec::new();
+        };
+        let refs = crate::nonnullable::column_refs(n);
+        let mut names = Vec::new();
+        for r in &refs {
+            let parts: Vec<&str> = r
+                .fields
+                .iter()
+                .filter_map(|f| match f.node.as_ref() {
+                    Some(N::String(s)) => Some(s.sval.as_str()),
+                    _ => None,
+                })
+                .collect();
+            match parts.as_slice() {
+                [q, col] if *q == alias => {
+                    if !names.iter().any(|x| x == col) {
+                        names.push(col.to_string());
+                    }
+                }
+                _ => return Vec::new(),
+            }
+        }
+        let mut bare = n.clone();
+        strip_qualifier(&mut bare);
+        if names.is_empty() || !crate::nonnullable::strict_operand(&bare) {
+            return Vec::new();
+        }
+        names
+    };
+    let mut out: Vec<String> = operand(e.lexpr.as_deref());
     if e.kind == AExprKind::AexprOp as i32 {
-        out.extend(column(e.rexpr.as_deref()));
+        out.extend(operand(e.rexpr.as_deref()));
     }
     out
 }
