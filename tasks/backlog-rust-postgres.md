@@ -1559,6 +1559,13 @@ one beside it.
       would sync them, the log being written in order; a crash before it
       would leave an orphan file, never a missing one). Drop and rename
       must keep theirs. That is a decision for Joe.
+      RP-1765's block comparison still fails in CI's backlog-long lane, where
+      it runs after the 16-minute parallel suite, with each position the
+      fastest of fifteen rounds: 6.5 against 7.5 ms (PR #3598, run
+      47577628404). The same test alone on the same runner held twenty runs
+      within 0.23 ms (run 47434334157). After the suite, a store of 400
+      tables pays about 1 ms more per CREATE TABLE than an empty one,
+      systematically, and the syncs above are the suspect.
       Verify: none -- timing under disk load on CI's runner only; the remaining syncs are WiredTiger's
       Backlog-ID: RP-1876
 
