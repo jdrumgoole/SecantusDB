@@ -959,15 +959,6 @@ These are explicit non-goals. Don't add them without a reason.
       none. Found 2026-12-01 (RM-937).
       Verify: tests/backlog/test_rm_found_2026_12_01_rm937.py::test_a_rooted_or_of_one_index_with_an_expr_is_one_scan
       Backlog-ID: RM-1031
-- [ ] **A time-series read beside an index of its own names that index.** For
-      `{v: {$gt: 3}}` beside `v_1`, mongod 8.2.11's line and profile entry
-      say `COLLSCAN` (its planner sees the bucket-level filter), and
-      `CLUSTERED_IXSCAN` for a bound on the time field beside `t_1`. This
-      server's name an IXSCAN of the index: `summary::planned` plans the
-      measurement filter, not the buckets' (`explain::bucket_access`, which
-      the read itself uses). Measured 2026-12-01 (RM-938).
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm938.py::test_a_time_series_filter_beside_an_index_names_the_buckets_plan
-      Backlog-ID: RM-985
 - [ ] **A `distinct` does not try an `$or` beside an indexed predicate.** For
       `distinct("b", {$or: [{b: 3, a: 1}, {a: 2, b: 4}], $expr: {$gt: ["$b",
       0]}})` over `a_1` and `b_1`, mongod 8.2.11 reads the `$or`'s branches

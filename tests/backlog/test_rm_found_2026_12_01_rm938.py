@@ -22,7 +22,7 @@ def _entry(db: Any, pipeline: list) -> tuple:
     return entry.get("errCode"), entry.get("planSummary"), entry.get("queryFramework")
 
 
-@pytest.mark.backlog("RM-985")
+@pytest.mark.backlog_fixed("RM-985")
 @pytest.mark.parametrize(
     "index, match",
     [("v", {"v": {"$gt": 3}}), ("t", {"t": {"$gte": datetime.datetime(2024, 1, 1, 0, 0, 5)}})],
@@ -33,7 +33,7 @@ def test_a_time_series_filter_beside_an_index_names_the_buckets_plan(
 ) -> None:
     """mongod 8.2.11 says `COLLSCAN` for `{v: {$gt: 3}}` beside `v_1`, and
     `CLUSTERED_IXSCAN` for a bound on the time field beside `t_1` (measured
-    2026-12-01). This server names an IXSCAN of the index for both."""
+    2026-12-01). This server named an IXSCAN of the index for both."""
     answers = []
     for client in (rust_mongo, mongod):
         db = client[fresh("ts_own")]
