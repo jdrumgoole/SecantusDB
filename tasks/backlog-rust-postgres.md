@@ -3448,18 +3448,6 @@ a regression test.
       Verify: tests/backlog/test_rp_target_initplans.py::test_an_order_by_a_scalar_subquery_is_an_initplan
       Backlog-ID: RP-2061
 
-- [ ] **EXPLAIN draws a `Subquery Scan on __grp` over an aggregate with a
-      constant in its select list.** `explain (costs off) select count(*),
-      1 from e` prints `Subquery Scan on __grp` over the `Aggregate`, and
-      `select 1 x from e group by a` one over the `HashAggregate`;
-      PostgreSQL (a private 15.20 cluster) prints the `Aggregate` and the
-      `HashAggregate` with `Group Key: a` as the top node: a constant is
-      an entry of the Agg's own target list. `__grp` is this server's
-      rewrite of the statement, which no plan of PostgreSQL's holds. Found
-      while working RP-1332.
-      Verify: tests/backlog/test_rp_target_initplans.py::test_a_constant_beside_an_aggregate
-      Backlog-ID: RP-1745
-
 - [ ] **EXPLAIN draws no semi join when the select list holds a
       constant.** `explain (costs off) select a, 1 from e where exists
       (select 1 from k where k.a = e.a)` prints `Seq Scan on e` with
@@ -8361,3 +8349,68 @@ Measured on a private PostgreSQL 15.20 cluster.
       the nested pair's estimate (`nested_pair_plan`).
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's nested pair hashes its preserved side]
       Backlog-ID: RP-2046
+
+## Found while working RP-1745 (2026-12-05)
+
+Measured on a private PostgreSQL 15.20 cluster (`initdb --no-locale -E
+UTF8`), with the objects of `tests/backlog/test_rp_explain_costs.py`'s
+`_REMOVABLE`. The rows of every statement here already match; only the
+plan differs.
+
+- [ ] **An aggregate with a computed target entry is unpriced.** `explain
+      select count(*), 1 from e` prints `Aggregate (cost=0.00..0.00 rows=0
+      width=0)` over a zero `Seq Scan on e`; PostgreSQL prints `Aggregate
+      (cost=17.50..17.51 rows=1 width=12)` over `Seq Scan on e
+      (cost=0.00..15.00 rows=1000 width=0)`. The same for `count(*) + 1`
+      (`width=8`) and `select 1 from e group by a` (`HashAggregate
+      (cost=17.50..27.50 rows=1000 width=8)`). Every aggregate pricing
+      site declines an `Aggregate` whose `exprs` is not empty
+      (`agg.exprs.is_empty()`, `grouped_select_is_plain`); a target entry
+      costs its `cost_qual_eval` per output row and adds its type's width
+      (a constant costs nothing). Found while working RP-1745, which put
+      a constant beside an aggregate in `exprs`.
+      Verify: tests/backlog/test_rp_found_rp1745.py::test_a_computed_target_entry_is_priced
+      Backlog-ID: RP-2065
+
+- [ ] **A grouping ordered by its key is a Sort over a HashAggregate when
+      the select list computes, and a GroupAggregate when it aggregates
+      nothing.** `explain (costs off) select a, count(*) + 1 from e group
+      by a order by a` prints `Sort` over `HashAggregate`; PostgreSQL
+      prints `GroupAggregate`, `Group Key: a`, over a `Sort` by `a`, as it
+      does (and this server does) for `select a, count(*)`. `select a, 7
+      from e group by a order by a` prints the same Sort over a
+      HashAggregate, and `select a from e group by a order by a` a
+      `GroupAggregate`; PostgreSQL prints a `Group` node for both, as a
+      grouping with no aggregate is (`create_group_path`). Found while
+      working RP-1745.
+      Verify: tests/backlog/test_rp_found_rp1745.py::test_an_ordered_grouping_node
+      Backlog-ID: RP-2066
+
+- [ ] **An ORDER BY of an aggregate's constant output is a Sort over a
+      `Subquery Scan on __agg`.** `explain (costs off) select count(*), 1
+      c from e order by c` prints `Sort`, `Sort Key: (1)`, over `Subquery
+      Scan on __agg` over the `Aggregate`; PostgreSQL prints the
+      `Aggregate` alone: a constant is no pathkey
+      (`make_pathkeys_for_sortclauses` drops it), and `__agg` is this
+      server's rewrite. Found while working RP-1745.
+      Verify: tests/backlog/test_rp_found_rp1745.py::test_an_order_by_of_a_constant_beside_an_aggregate
+      Backlog-ID: RP-2067
+
+- [ ] **A DISTINCT over a grouping draws a `Subquery Scan on __don`, or no
+      node of its own.** `explain (costs off) select distinct 1 from e
+      group by a` prints `Unique` over `Subquery Scan on __don` over the
+      `HashAggregate`; PostgreSQL prints the `Unique` straight over the
+      `HashAggregate`. `select distinct count(*) from e group by a` prints
+      the `HashAggregate` on `a` alone; PostgreSQL prints a second
+      `HashAggregate`, `Group Key: count(*)`, over it. Found while working
+      RP-1745.
+      Verify: tests/backlog/test_rp_found_rp1745.py::test_a_distinct_over_a_grouping
+      Backlog-ID: RP-2068
+
+- [ ] **EXPLAIN of a ROLLUP draws a HashAggregate.** `explain (costs off)
+      select count(*) from e group by rollup(a)` prints `HashAggregate`,
+      `Group Key: a`; PostgreSQL prints `MixedAggregate` with `Hash Key: a`
+      and `Group Key: ()` (the empty set is the sorted phase,
+      `consider_groupingsets_paths`). Found while working RP-1745.
+      Verify: tests/backlog/test_rp_found_rp1745.py::test_a_rollup_is_a_mixed_aggregate
+      Backlog-ID: RP-2069

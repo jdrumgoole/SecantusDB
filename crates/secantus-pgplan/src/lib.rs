@@ -35544,7 +35544,18 @@ fn finish_aggregate(
                     // key (`rollup(upper(g))`) has no slot to be read from.
                     let over_keys =
                         grouping_sets.is_some() && group_by.iter().all(|k| k.expr.is_none());
-                    if has_aggregate || over_keys {
+                    // A target that reads no column at all -- `1`, `'x'`,
+                    // `now()` -- is an entry of the Agg's own target list in
+                    // PostgreSQL, computed per output row; split off, it
+                    // put a `Subquery Scan on __grp` over the aggregate that
+                    // no plan of PostgreSQL's holds (RP-1745).
+                    let reads_nothing = !agg_hoist::contains_sublink(&rewritten)
+                        && !rewritten.node.as_ref().is_some_and(|n| {
+                            n.nodes()
+                                .iter()
+                                .any(|(n, ..)| matches!(n, pg_query::NodeRef::ColumnRef(_)))
+                        });
+                    if has_aggregate || over_keys || reads_nothing {
                         for (i, key) in group_by.iter().enumerate() {
                             let _ = i;
                             if key.expr.is_none() {

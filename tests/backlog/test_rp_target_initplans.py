@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from tests.backlog.test_rp_cte_scan import _plan
+from tests.backlog.test_rp_cte_scan import _plan, _rows
 
 
 @pytest.mark.backlog_fixed("RP-1332")
@@ -647,7 +647,7 @@ def test_verbose_function_scan(rust_pg: Any) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1745")
+@pytest.mark.backlog_fixed("RP-1745")
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
@@ -659,8 +659,27 @@ def test_verbose_function_scan(rust_pg: Any) -> None:
     ],
 )
 def test_a_constant_beside_an_aggregate(query: str, expected: list[str], rust_pg: Any) -> None:
-    """Each prints `Subquery Scan on __grp` over the aggregate (RP-1745)."""
+    """Each printed `Subquery Scan on __grp` over the aggregate: the constant
+    was split off the Agg's own target list (RP-1745)."""
     assert _plan(rust_pg, query) == expected
+
+
+@pytest.mark.backlog_fixed("RP-1745")
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("select count(*), 1, 'x', null from e", [(1000, 1, "x", None)]),
+        ("select 1 x from e group by a order by a limit 3", [(1,), (1,), (1,)]),
+        ("select count(*), 1 from e where false", [(0, 1)]),
+        ("select a, 7, count(*) * 2 from e group by a order by a limit 2", [(1, 7, 2), (2, 7, 2)]),
+    ],
+)
+def test_a_constant_beside_an_aggregate_answers(
+    query: str, expected: list[tuple[Any, ...]], rust_pg: Any
+) -> None:
+    """The constant, computed in the Agg's own target list per output row,
+    answers as it did through the split (RP-1745)."""
+    assert _rows(rust_pg, query) == expected
 
 
 @pytest.mark.backlog("RP-1746")
