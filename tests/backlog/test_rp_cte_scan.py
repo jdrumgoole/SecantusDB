@@ -480,9 +480,9 @@ def test_a_sort_over_a_cte_scan_keys_a_computed_output_by_its_expression(rust_pg
     ]
 
 
-@pytest.mark.backlog("RP-1736")
+@pytest.mark.backlog_fixed("RP-1736")
 def test_a_cte_reading_another_cte_is_priced(rust_pg: Any) -> None:
-    """The second CTE's plan and its scan print zeros (RP-1736)."""
+    """The second CTE's plan and its scan printed zeros (RP-1736)."""
     query = (
         "explain with c as materialized (select a from k), d as materialized "
         "(select a from c) select * from d"
@@ -493,6 +493,60 @@ def test_a_cte_reading_another_cte_is_priced(rust_pg: Any) -> None:
         "    ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=4)",
         "  CTE d",
         "    ->  CTE Scan on c  (cost=0.00..20.00 rows=1000 width=4)",
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1736")
+def test_a_with_inside_a_cte_is_drawn_under_its_plan(rust_pg: Any) -> None:
+    """The inner WITH's `CTE d` was drawn beside `CTE c`, under the top
+    node, and every cost above `d`'s Seq Scan was zero (RP-1736)."""
+    query = (
+        "explain with c as materialized (with d as materialized (select a from k) "
+        "select a from d) select * from c"
+    )
+    assert _plan(rust_pg, query) == [
+        "CTE Scan on c  (cost=35.00..55.00 rows=1000 width=4)",
+        "  CTE c",
+        "    ->  CTE Scan on d  (cost=15.00..35.00 rows=1000 width=4)",
+        "          CTE d",
+        "            ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=4)",
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1736")
+def test_a_chain_of_ctes_charges_each_plan_once(rust_pg: Any) -> None:
+    """Three CTEs, each reading the one before: each plan pays for none of
+    the CTEs it reads, and the top node for all three (RP-1736)."""
+    query = (
+        "explain with b as materialized (select a from k), c as materialized "
+        "(select a from b), d as materialized (select a from c) select * from d"
+    )
+    assert _plan(rust_pg, query) == [
+        "CTE Scan on d  (cost=55.00..75.00 rows=1000 width=4)",
+        "  CTE b",
+        "    ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=4)",
+        "  CTE c",
+        "    ->  CTE Scan on b  (cost=0.00..20.00 rows=1000 width=4)",
+        "  CTE d",
+        "    ->  CTE Scan on c  (cost=0.00..20.00 rows=1000 width=4)",
+    ]
+
+
+@pytest.mark.backlog("RP-2052")
+def test_a_cross_join_of_cte_scans_is_priced(rust_pg: Any) -> None:
+    """The Nested Loop and both CTE Scans print zeros (RP-2052)."""
+    query = (
+        "explain with c as materialized (select a from k), d as materialized "
+        "(select b from e) select * from c, d"
+    )
+    assert _plan(rust_pg, query) == [
+        "Nested Loop  (cost=30.00..20060.00 rows=1000000 width=36)",
+        "  CTE c",
+        "    ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=4)",
+        "  CTE d",
+        "    ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=3)",
+        "  ->  CTE Scan on c  (cost=0.00..20.00 rows=1000 width=4)",
+        "  ->  CTE Scan on d  (cost=0.00..20.00 rows=1000 width=32)",
     ]
 
 

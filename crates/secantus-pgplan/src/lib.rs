@@ -2966,7 +2966,32 @@ pub struct CteScan {
     pub plan: Box<Statement>,
     /// The body as SQL, which EXPLAIN plans on its own to draw and price
     /// the InitPlan `CTE <name>` (RP-1330); empty when it does not deparse.
+    /// It is the body as written, behind a WITH of the CTEs written
+    /// before it that it reads (`outer`), each as the statement
+    /// materializes it, and of its own WITH's (`own`): `subquery_planner`
+    /// plans the body with the CTEs of the query around it in scope, as
+    /// CTE Scans of their own plans, and its own WITH as InitPlans of its
+    /// plan (RP-1736).
     pub sql: String,
+    /// The CTEs of the statement around the body that `sql` puts in its
+    /// WITH: their InitPlans belong to that statement, not to this plan.
+    pub outer: Vec<String>,
+    /// The CTEs the body's own WITH defines, drawn under its plan.
+    pub own: Vec<String>,
+}
+
+/// What [`register_materialized_ctes`] keeps of a CTE PostgreSQL does not
+/// inline: its name, its body as substituted, its id, and its body as
+/// [`CteScan::sql`] plans it on its own, with that SQL's `outer` and
+/// `own` CTEs.
+#[derive(Debug, Clone)]
+struct MaterializedCte {
+    name: String,
+    body: pg_query::protobuf::SelectStmt,
+    id: u64,
+    sql: String,
+    outer: Vec<String>,
+    own: Vec<String>,
 }
 
 thread_local! {
@@ -2975,7 +3000,7 @@ thread_local! {
     /// subquery whose body is one of these is that CTE's reference
     /// (`plan_from_subquery`); the latest registration wins, as each
     /// planning pass registers its WITH afresh. Cleared per statement.
-    static MATERIALIZED_CTES: std::cell::RefCell<Vec<(String, pg_query::protobuf::SelectStmt, u64)>> =
+    static MATERIALIZED_CTES: std::cell::RefCell<Vec<MaterializedCte>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -3035,8 +3060,15 @@ fn register_materialized_ctes(
     )],
 ) {
     let recursive = s.with_clause.as_ref().is_some_and(|w| w.recursive);
-    for (cte, count) in join_removal::statement_ctes(s) {
-        if count == 0 || join_removal::inlined_cte(cte, count, recursive).is_some() {
+    let ctes = join_removal::statement_ctes(s);
+    let materialized: Vec<bool> = ctes
+        .iter()
+        .map(|(cte, count)| {
+            *count > 0 && join_removal::inlined_cte(cte, *count, recursive).is_none()
+        })
+        .collect();
+    for (i, (cte, _)) in ctes.iter().enumerate() {
+        if !materialized[i] {
             continue;
         }
         let Some((name, body, _)) = defs.iter().find(|(n, _, _)| *n == cte.ctename) else {
@@ -3044,43 +3076,135 @@ fn register_materialized_ctes(
         };
         MATERIALIZED_CTES.with(|m| {
             let mut m = m.borrow_mut();
-            if !m.iter().any(|(n, b, _)| n == name && b == body) {
+            if !m.iter().any(|c| c.name == *name && c.body == *body) {
                 let id = NEXT_CTE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                m.push((name.clone(), body.clone(), id));
+                let (sql, outer, own) =
+                    standalone_cte_sql(&ctes, &materialized, i, recursive).unwrap_or_default();
+                m.push(MaterializedCte {
+                    name: name.clone(),
+                    body: body.clone(),
+                    id,
+                    sql,
+                    outer,
+                    own,
+                });
             }
         });
     }
+}
+
+/// The body of the CTE `ctes[i]` as a statement of its own, for EXPLAIN to
+/// plan and price as `subquery_planner` plans it (RP-1736): behind a WITH
+/// of the CTEs written before it that it reads, directly or through
+/// another (a non-recursive WITH's body sees only those), each marked
+/// MATERIALIZED where the statement does not inline it (`materialized`)
+/// and NOT MATERIALIZED where it does, so the reference count of the
+/// smaller statement does not change the choice; then the body's own WITH
+/// items, then the body. Returns the SQL, the names put in front of it,
+/// and its own WITH's names. `None` where a name of its own WITH is one
+/// of those, or the two WITHs differ in RECURSIVE, or it does not deparse.
+fn standalone_cte_sql(
+    ctes: &[(&pg_query::protobuf::CommonTableExpr, usize)],
+    materialized: &[bool],
+    i: usize,
+    recursive: bool,
+) -> Option<(String, Vec<String>, Vec<String>)> {
+    use pg_query::protobuf::CteMaterialize;
+    let Some(N::SelectStmt(body)) = ctes[i].0.ctequery.as_deref()?.node.as_ref() else {
+        return None;
+    };
+    let names_in = |node: N| -> Vec<String> {
+        node.nodes()
+            .into_iter()
+            .filter_map(|(n, _, _, _)| match n {
+                pg_query::NodeRef::RangeVar(rv) if rv.schemaname.is_empty() => {
+                    Some(rv.relname.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    // The siblings written before it that it reads, through each other too.
+    let mut read = names_in(N::SelectStmt(body.clone()));
+    let mut needed = vec![false; i];
+    for j in (0..i).rev() {
+        if read.contains(&ctes[j].0.ctename) {
+            needed[j] = true;
+            if let Some(q) = ctes[j].0.ctequery.as_deref().and_then(|q| q.node.clone()) {
+                read.extend(names_in(q));
+            }
+        }
+    }
+    let own_with = body.with_clause.as_ref();
+    let own: Vec<String> = own_with
+        .map(|w| {
+            w.ctes
+                .iter()
+                .filter_map(|c| match c.node.as_ref() {
+                    Some(N::CommonTableExpr(c)) => Some(c.ctename.clone()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut items = Vec::new();
+    let mut outer = Vec::new();
+    for j in (0..i).filter(|&j| needed[j]) {
+        let mut cte = ctes[j].0.clone();
+        if own.contains(&cte.ctename) {
+            return None;
+        }
+        cte.ctematerialized = if materialized[j] {
+            CteMaterialize::Always as i32
+        } else {
+            CteMaterialize::Never as i32
+        };
+        outer.push(cte.ctename.clone());
+        items.push(pg_query::protobuf::Node {
+            node: Some(N::CommonTableExpr(Box::new(cte))),
+        });
+    }
+    if !outer.is_empty() && own_with.is_some_and(|w| w.recursive != recursive) {
+        return None;
+    }
+    let mut standalone = (**body).clone();
+    if let Some(w) = own_with {
+        items.extend(w.ctes.iter().cloned());
+    }
+    if !items.is_empty() {
+        standalone.with_clause = Some(pg_query::protobuf::WithClause {
+            ctes: items,
+            recursive: recursive || own_with.is_some_and(|w| w.recursive),
+            location: -1,
+        });
+    }
+    let sql = pg_query::protobuf::Node {
+        node: Some(N::SelectStmt(Box::new(standalone))),
+    }
+    .deparse()
+    .ok()?;
+    Some((sql, outer, own))
 }
 
 /// `plan`, the planned FROM subquery `body`, as the `CTE Scan` it is when
 /// `body` is a CTE PostgreSQL does not inline.
 fn as_cte_scan(body: &pg_query::protobuf::SelectStmt, plan: Statement) -> Statement {
     match materialized_cte(body) {
-        Some((name, id)) => Statement::CteScan(Box::new(CteScan {
-            name,
-            id,
+        Some(c) => Statement::CteScan(Box::new(CteScan {
+            name: c.name,
+            id: c.id,
             plan: Box::new(plan),
-            sql: pg_query::protobuf::Node {
-                node: Some(pg_query::protobuf::node::Node::SelectStmt(Box::new(
-                    body.clone(),
-                ))),
-            }
-            .deparse()
-            .unwrap_or_default(),
+            sql: c.sql,
+            outer: c.outer,
+            own: c.own,
         })),
         None => plan,
     }
 }
 
 /// The CTE whose substituted body `body` is, if PostgreSQL does not inline it.
-fn materialized_cte(body: &pg_query::protobuf::SelectStmt) -> Option<(String, u64)> {
-    MATERIALIZED_CTES.with(|m| {
-        m.borrow()
-            .iter()
-            .rev()
-            .find(|(_, b, _)| b == body)
-            .map(|(n, _, id)| (n.clone(), *id))
-    })
+fn materialized_cte(body: &pg_query::protobuf::SelectStmt) -> Option<MaterializedCte> {
+    MATERIALIZED_CTES.with(|m| m.borrow().iter().rev().find(|c| c.body == *body).cloned())
 }
 
 /// `generate_series(start, stop [, step])`, the only set-returning function
