@@ -12,3 +12,7 @@ them.
 #### Fixed
 
 - `scripts/gate_actions.py`: `gate_base()` for a HEAD already on the branch.
+- `scripts/detached_run.py`: a run started with `--cwd` elsewhere and the
+  default, relative state directory lost its exit code (`rc=-1`): the
+  supervisor wrote the exit file relative to `--cwd`. The state directory
+  is now resolved first (`tests/test_detached_run.py::test_a_relative_state_dir_with_another_cwd_records_the_exit`).

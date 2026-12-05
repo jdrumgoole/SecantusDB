@@ -430,6 +430,10 @@ def main(argv: list[str] | None = None) -> int:
     if raw and raw[0] == "_supervise":
         return _supervise(raw[1:])
     args = parser.parse_args(argv)
+    # Absolute before anything starts: the supervisor runs in `--cwd`, where a
+    # relative exit-file path names a directory that need not exist. Its write
+    # then failed unseen and the run read rc=-1 (a lander, 2026-12-05).
+    args.state_dir = args.state_dir.resolve()
     if args.action == "start" and args.command and args.command[0] == "--":
         args.command = args.command[1:]
     try:

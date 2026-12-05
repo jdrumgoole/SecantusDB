@@ -303,3 +303,32 @@ def test_an_exit_that_came_before_the_state_file_is_recorded(tmp_path: Path) -> 
     recorded = json.loads((tmp_path / "quick.json").read_text())
     assert recorded["exit_code"] == 3
     assert "finished_at" in recorded
+
+
+@pytest.mark.skipif(os.name != "posix", reason="process groups are POSIX")
+def test_a_relative_state_dir_with_another_cwd_records_the_exit(tmp_path: Path) -> None:
+    """``--cwd`` elsewhere and the default, relative ``.detached-runs``: the
+    supervisor runs in ``--cwd``, so a relative exit-file path pointed into a
+    directory that did not exist there, its write failed unseen, and the run
+    read ``rc=-1`` (a batch lander, 2026-12-05). The state dir is resolved
+    before anything is started."""
+    home = tmp_path / "home"
+    elsewhere = tmp_path / "elsewhere"
+    home.mkdir()
+    elsewhere.mkdir()
+
+    def run(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), "--state-dir", "runs", *args],
+            capture_output=True,
+            text=True,
+            cwd=home,
+        )
+
+    started = run(
+        "start", "--name", "away", "--cwd", str(elsewhere), "--", "/bin/sh", "-c", "exit 7"
+    )
+    assert started.returncode == 0, started.stderr
+    wait = run("wait", "--name", "away", "--timeout", "20", "--interval", "0.2")
+    assert "rc=7" in wait.stdout, wait.stdout
+    assert not (elsewhere / "runs").exists()
