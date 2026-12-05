@@ -2318,16 +2318,6 @@ What is left, all on the RUST MongoDB server:
       Found 2026-12-01 working RM-845.
       Verify: tests/backlog/test_rm_found_2026_12_01_rm845.py::test_not_of_a_negation_prints_a_nor
       Backlog-ID: RM-1022
-- [ ] **`explain` echoes `$ne` and `$nin` in a value `$elemMatch`.**
-      mongod 8.2.11 prints `{$elemMatch: {$ne: 3}}` as `{$elemMatch: {$not:
-      {$eq: 3}}}`, and a `$nin` as the `$not` of its `$in`. Two negations in
-      one `$elemMatch` (`{$exists: false, $ne: 3}`) print two `$not` keys,
-      which pymongo shows as one and a `bson::Document` cannot hold, so
-      do not let one replace the other in a tree that is matched with. The
-      rows match.
-      Found 2026-12-01 working RM-845.
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm845.py::test_a_value_elem_match_prints_ne_as_its_not
-      Backlog-ID: RM-1023
 - [ ] **A `FETCH` over an index scan of intervals that are not all
       points is not run in SBE under a group that reads no field.**
       mongod 8.2.11 runs `count` on a view `{$match: {a: {$gt: 1}}}` with
