@@ -461,6 +461,231 @@ pub(crate) fn barrier_join_of(
     Some((N::SelectStmt(Box::new(pulled)), side))
 }
 
+/// An EXPLAINed SELECT of a `security_barrier` view read alone, planned
+/// as the subquery the view stays (RP-1704).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BarrierRead {
+    /// The EXPLAIN of the view's subquery, the query's WHERE pushed into
+    /// it: the plan the Subquery Scan is drawn over.
+    pub read: Box<Statement>,
+    pub scan: BarrierScan,
+}
+
+/// The Subquery Scan of a [`BarrierRead`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct BarrierScan {
+    /// The name the view is read under, which the Subquery Scan prints.
+    pub view: String,
+    /// The name its table's scan prints under that Subquery Scan.
+    pub under: String,
+    /// The select list is the view's columns in order, so the Subquery
+    /// Scan only passes them through and `set_plan_references` removes
+    /// it (`trivial_subqueryscan`).
+    pub trivial: bool,
+    /// The type and typmod of each column of the view the select list
+    /// does not read, which the subquery computes as a NULL
+    /// (`remove_unused_subquery_outputs`).
+    pub unread: Vec<(String, i32)>,
+}
+
+/// Whether `q`, a conjunct of a WHERE over the view `view`, is one
+/// `subquery_push_qual` pushes into a `security_barrier` view's subquery:
+/// one that calls no function not marked leakproof (`contain_leaked_vars`).
+/// Recognised: a comparison of a column of an integer type with an integer
+/// literal, or of a `text` one with a string literal (each operator of
+/// those `proleakproof`, unlike `numeric`'s or `~~`), and IS [NOT] NULL.
+fn pushed_into_barrier(q: &Node, view: &str, type_of: &dyn Fn(&str) -> Option<String>) -> bool {
+    let column = |n: Option<&Node>| -> Option<String> {
+        let Some(N::ColumnRef(c)) = n?.node.as_ref() else {
+            return None;
+        };
+        match string_fields(c)?.as_slice() {
+            [col] => Some(col.clone()),
+            [rel, col] if rel == view => Some(col.clone()),
+            _ => None,
+        }
+    };
+    match q.node.as_ref() {
+        Some(N::NullTest(t)) => !t.argisrow && column(t.arg.as_deref()).is_some(),
+        Some(N::AExpr(e)) => {
+            if e.kind != pg_query::protobuf::AExprKind::AexprOp as i32
+                || !matches!(e.name.as_slice(), [op] if matches!(op.node.as_ref(),
+                    Some(N::String(s)) if matches!(s.sval.as_str(),
+                        "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=")))
+            {
+                return false;
+            }
+            let (l, r) = (e.lexpr.as_deref(), e.rexpr.as_deref());
+            let (col, constant) = match (column(l), column(r)) {
+                (Some(c), None) => (c, r),
+                (None, Some(c)) => (c, l),
+                _ => return false,
+            };
+            // An integer literal cast to an integer type is folded to a
+            // constant before the qual is pushed (`eval_const_expressions`).
+            let (constant, int_cast) = match constant.and_then(|k| k.node.as_ref()) {
+                Some(N::TypeCast(c)) => {
+                    let to = c.type_name.as_ref().and_then(|t| match t.names.last() {
+                        Some(Node {
+                            node: Some(N::String(s)),
+                        }) if t.typmods.is_empty() && t.array_bounds.is_empty() => {
+                            Some(s.sval.as_str())
+                        }
+                        _ => None,
+                    });
+                    if !matches!(to, Some("int2" | "int4" | "int8")) {
+                        return false;
+                    }
+                    (c.arg.as_deref(), true)
+                }
+                _ => (constant, false),
+            };
+            let Some(N::AConst(k)) = constant.and_then(|k| k.node.as_ref()) else {
+                return false;
+            };
+            use pg_query::protobuf::a_const::Val;
+            match (type_of(&col).as_deref(), &k.val) {
+                (Some("int2" | "int4" | "int8"), Some(Val::Ival(_))) => !k.isnull,
+                _ if int_cast => false,
+                (Some("text"), Some(Val::Sval(_))) => !k.isnull,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// `query` as the subquery of the `security_barrier` view it reads alone,
+/// its WHERE pushed into it and the subquery pulled up as any other is;
+/// `None` for any query this does not recognise (RP-1704). PostgreSQL
+/// plans the subquery on its own, then draws a Subquery Scan over it,
+/// `cost_subqueryscan`'s, which `trivial_subqueryscan` removes where it
+/// only passes the view's columns through.
+///
+/// Recognised: a plain SELECT of bare columns of the view, each once, or
+/// its `*`, under a WHERE (if any) whose every conjunct is pushed
+/// ([`pushed_into_barrier`]); the view reads one table's columns, each
+/// once.
+pub(crate) fn barrier_read_of(
+    query: &N,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+) -> Option<(N, BarrierScan)> {
+    let N::SelectStmt(s) = query else {
+        return None;
+    };
+    if !plain(s) {
+        return None;
+    }
+    let [item] = s.from_clause.as_slice() else {
+        return None;
+    };
+    let view = relation(Some(item))?.clone();
+    if !crate::is_security_barrier_view(&view.relname) {
+        return None;
+    }
+    let view_name = join_removal::shown_name(&view);
+    // A `*` is the columns it lists.
+    let mut s = from_columns::resolved(s, &[], lookup);
+
+    // The view's body: one table, each column shown once.
+    let N::SelectStmt(body) = parse_one(&crate::view_definition(&view.relname)?).ok()? else {
+        return None;
+    };
+    let (base, columns, _) = pulled_body(&body, &[], true, lookup)?;
+    let base = relation(Some(&base))?.clone();
+    if crate::is_view(&base.relname)
+        || (base.inh && !crate::inherit::descendants(&base.relname).is_empty())
+    {
+        return None;
+    }
+    let base_def = lookup(&base.relname)?;
+    for (i, (_, (_, col))) in columns.iter().enumerate() {
+        if columns[..i].iter().any(|(_, (_, c))| c == col) {
+            return None;
+        }
+    }
+    let type_of = |shown: &str| -> Option<String> {
+        let (_, (_, col)) = columns.iter().find(|(name, _)| name == shown)?;
+        Some(base_def.column(col)?.pg_type.clone())
+    };
+
+    // Every conjunct of the WHERE is pushed into the subquery; one that
+    // is not would stay on the Subquery Scan as its Filter.
+    if let Some(w) = s.where_clause.as_deref() {
+        let mut quals = Vec::new();
+        and_args(w.clone(), &mut quals);
+        if !quals
+            .iter()
+            .all(|q| pushed_into_barrier(q, &view_name, &type_of))
+        {
+            return None;
+        }
+    }
+
+    // The columns the select list reads, in its order.
+    let mut read: Vec<String> = Vec::new();
+    for t in &s.target_list {
+        let Some(N::ResTarget(rt)) = t.node.as_ref() else {
+            return None;
+        };
+        let Some(N::ColumnRef(c)) = rt.val.as_deref().and_then(|v| v.node.as_ref()) else {
+            return None;
+        };
+        let col = match string_fields(c)?.as_slice() {
+            [col] => col.clone(),
+            [rel, col] if *rel == view_name => col.clone(),
+            _ => return None,
+        };
+        type_of(&col)?;
+        if read.contains(&col) {
+            return None;
+        }
+        read.push(col);
+    }
+    let trivial = read.iter().eq(columns.iter().map(|(name, _)| name));
+    let unread = columns
+        .iter()
+        .filter(|(name, _)| !read.contains(name))
+        .map(|(_, (_, col))| base_def.column(col).map(|c| (c.pg_type.clone(), c.typmod)))
+        .collect::<Option<Vec<_>>>()?;
+
+    // The view as the subquery it is, pulled up as any other.
+    s.from_clause = vec![Node {
+        node: Some(N::RangeSubselect(Box::new(RangeSubselect {
+            lateral: false,
+            subquery: Some(Box::new(Node {
+                node: Some(N::SelectStmt(body)),
+            })),
+            alias: Some(Alias {
+                aliasname: view_name.clone(),
+                colnames: Vec::new(),
+            }),
+        }))),
+    }];
+    let mut pulled = N::SelectStmt(Box::new(s));
+    subquery_pullup::pull_up_simple_subquery(&mut pulled, lookup).ok()?;
+    let N::SelectStmt(p) = &pulled else {
+        return None;
+    };
+    match p.from_clause.as_slice() {
+        [item] if relation(Some(item)).is_some() => {}
+        _ => return None,
+    }
+    let base_name = join_removal::shown_name(&base);
+    let under = std::iter::once(base_name.clone())
+        .chain((1..).map(|i| format!("{base_name}_{i}")))
+        .find(|n| *n != view_name)?;
+    Some((
+        pulled,
+        BarrierScan {
+            view: view_name,
+            under,
+            trivial,
+            unread,
+        },
+    ))
+}
+
 #[cfg(test)]
 mod rp1326_barrier_view {
     use super::*;
@@ -534,6 +759,84 @@ mod rp1326_barrier_view {
             "select e.b from e join k on k.a = e.a",
         ] {
             assert_eq!(joined(sql), None, "{sql}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod rp1704_barrier_read {
+    use super::*;
+
+    /// `sql` as the subquery of the barrier view it reads alone, as SQL,
+    /// and the Subquery Scan over it; table `k (a int, b text)`, the
+    /// barrier views `ks` over it and `kw`, which renames and filters, and
+    /// the plain view `kv`.
+    fn read(sql: &str) -> Option<(String, BarrierScan)> {
+        let lookup = |name: &str| -> Option<TableDef> {
+            (name == "k").then(|| {
+                TableDef::new(
+                    name,
+                    vec![
+                        secantus_pgcatalog::Column::new("a", "int4", false),
+                        secantus_pgcatalog::Column::new("b", "text", false),
+                    ],
+                )
+            })
+        };
+        crate::set_views(vec![
+            ("ks".into(), "select * from k".into()),
+            ("kw".into(), "select a as x, b from k where b = 'v1'".into()),
+            ("kv".into(), "select * from k".into()),
+        ]);
+        crate::set_security_barrier_views(vec!["ks".into(), "kw".into()]);
+        let q = parse_one(sql).unwrap();
+        let out = barrier_read_of(&q, &lookup)
+            .map(|(n, scan)| (Node { node: Some(n) }.deparse().unwrap(), scan));
+        crate::set_views(Vec::new());
+        crate::set_security_barrier_views(Vec::new());
+        out
+    }
+
+    #[test]
+    fn its_columns_in_order_are_its_table() {
+        let (sql, scan) = read("select * from ks").unwrap();
+        assert_eq!(sql, "SELECT k.a AS a, k.b AS b FROM k");
+        assert!(scan.trivial);
+        assert_eq!(scan.unread, Vec::new());
+        let (_, scan) = read("select b, a from ks").unwrap();
+        assert!(!scan.trivial);
+    }
+
+    /// What the query does not read is a NULL of its type, a pushed
+    /// qual's column too; the table is named apart from the view.
+    #[test]
+    fn what_it_does_not_read_is_a_null() {
+        let (sql, scan) = read("select b from ks k where a = 3::bigint").unwrap();
+        assert_eq!(sql, "SELECT k.b AS b FROM k WHERE k.a = 3::bigint");
+        assert_eq!(scan.unread, vec![("int4".to_string(), -1)]);
+        assert_eq!((scan.view.as_str(), scan.under.as_str()), ("k", "k_1"));
+        let (sql, scan) = read("select x from kw where x < 10").unwrap();
+        assert_eq!(sql, "SELECT k.a AS x FROM k WHERE b = 'v1' AND k.a < 10");
+        assert_eq!(scan.unread, vec![("text".to_string(), -1)]);
+    }
+
+    /// A qual that is not pushed stays on the Subquery Scan, and a column
+    /// read twice or an expression is not modelled.
+    #[test]
+    fn what_stays_above_the_view_is_left_as_written() {
+        for sql in [
+            "select * from ks where b like 'v%'",
+            "select * from ks where a = 3.5",
+            "select * from ks where b = 3",
+            "select * from ks where a = '3'::text",
+            "select a, a from ks",
+            "select a + 1 from ks",
+            "select * from ks order by a",
+            "select count(*) from ks",
+            "select * from kv",
+            "select * from k",
+        ] {
+            assert_eq!(read(sql), None, "{sql}");
         }
     }
 }

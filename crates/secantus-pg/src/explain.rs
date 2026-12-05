@@ -3660,6 +3660,105 @@ pub(crate) fn draw_barrier_scan(
     }
 }
 
+thread_local! {
+    /// The Subquery Scan of a `security_barrier` view read alone, drawn
+    /// over the plan of its subquery being rendered (RP-1704).
+    static BARRIER_READ: std::cell::RefCell<Option<secantus_pgplan::BarrierScan>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Holds a view's [`secantus_pgplan::BarrierScan`] until it is dropped.
+pub(crate) struct BarrierReadGuard(());
+
+impl Drop for BarrierReadGuard {
+    fn drop(&mut self) {
+        BARRIER_READ.with(|c| *c.borrow_mut() = None);
+    }
+}
+
+/// Draw `scan` over the next plan rendered, until the guard is dropped.
+pub(crate) fn explain_barrier_read(scan: &secantus_pgplan::BarrierScan) -> BarrierReadGuard {
+    BARRIER_READ.with(|c| *c.borrow_mut() = Some(scan.clone()));
+    BarrierReadGuard(())
+}
+
+/// The Subquery Scan to draw over the plan being rendered, once.
+pub(crate) fn take_barrier_read() -> Option<secantus_pgplan::BarrierScan> {
+    BARRIER_READ.with(|c| c.borrow_mut().take())
+}
+
+/// Draw the Subquery Scan of a `security_barrier` view read alone over
+/// `root`, the plan of its subquery (RP-1704). `set_plan_references`
+/// removes one that only passes the view's columns through
+/// (`trivial_subqueryscan`), leaving that plan as it is. One kept is
+/// `cost_subqueryscan`'s: `cpu_tuple_cost` a row above its subplan, as
+/// wide as what the query reads; the subquery computes each column it
+/// does not read as a NULL of its type (`remove_unused_subquery_outputs`),
+/// as wide as that type's values are taken to be, and its table is named
+/// apart from the view (`set_rtable_names`).
+pub(crate) fn draw_barrier_read(root: &mut PlanNode, scan: &secantus_pgplan::BarrierScan) {
+    fn rename_scan(n: &mut PlanNode, under: &str) -> bool {
+        let rel = n
+            .props
+            .iter()
+            .find(|(k, _)| k == "Relation Name")
+            .map(|(_, v)| v.clone());
+        let Some(rel) = rel else {
+            return n.children.iter_mut().any(|c| rename_scan(c, under));
+        };
+        if let Some(at) = n.props.iter().position(|(k, _)| k == "Alias") {
+            let (_, alias) = n.props.remove(at);
+            if let Some(name) = n.name.strip_suffix(&format!(" {alias}")) {
+                n.name = name.to_string();
+            }
+        }
+        if under != secantus_pgplan::schemas::split_key(&rel).1 {
+            n.name = format!("{} {under}", n.name);
+            n.props.push(("Alias".into(), under.to_string()));
+        }
+        true
+    }
+    let above = |e: crate::scan_estimate::Estimate| {
+        let (startup, total, rows, width) = e;
+        let total = total + secantus_pgplan::costsize::CPU_TUPLE_COST * rows;
+        (startup, total, rows, width)
+    };
+    let unread: i64 = scan
+        .unread
+        .iter()
+        .map(|(t, m)| crate::scan_estimate::type_width(t, *m))
+        .sum();
+    // A WHERE that cannot hold gates the subquery's rel with a Result
+    // (`create_gating_plan`), which projects what the query reads in the
+    // Subquery Scan's place, at its cost: the Subquery Scan is removed
+    // whatever it reads.
+    if root.name == "Result"
+        && root.details.iter().any(|(k, _)| k == "One-Time Filter")
+        && root.children.len() == 1
+    {
+        root.estimate = root.estimate.map(above);
+        if let Some(e) = root.children[0].estimate.as_mut() {
+            e.3 += unread;
+        }
+        return;
+    }
+    if scan.trivial {
+        return;
+    }
+    let mut subplan = std::mem::replace(root, PlanNode::new(""));
+    let estimate = subplan.estimate.map(above);
+    if let Some(e) = subplan.estimate.as_mut() {
+        e.3 += unread;
+    }
+    rename_scan(&mut subplan, &scan.under);
+    let view = display_alias(&scan.view);
+    let shown = secantus_pgplan::scalar::quote_identifier(&view);
+    let mut node = PlanNode::over(format!("Subquery Scan on {shown}"), subplan);
+    node.props.push(("Alias".into(), view));
+    node.estimate = estimate;
+    *root = node;
+}
+
 /// The first node named `name`, depth first.
 pub(crate) fn find_node<'a>(n: &'a mut PlanNode, name: &str) -> Option<&'a mut PlanNode> {
     if n.name == name {
@@ -8755,6 +8854,7 @@ mod heap_fetches_tests {
             semi_join: None,
             join_removals: Vec::new(),
             barrier_join: None,
+            barrier_read: None,
             joins_removed: false,
             removed_reads: Vec::new(),
             init_plans: Vec::new(),

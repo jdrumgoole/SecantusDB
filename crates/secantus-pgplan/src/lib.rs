@@ -38,7 +38,7 @@ mod set_op_locations;
 mod sublink_join;
 mod subquery_pullup;
 mod using_on;
-pub use barrier_view::{BarrierJoin, BarrierSide};
+pub use barrier_view::{BarrierJoin, BarrierRead, BarrierScan, BarrierSide};
 pub use domain_scope::{select_output_domains, select_target_domain};
 pub use initplan::{init_plan_param, Coercion, InitPlan};
 pub use join_removal::JoinRemoval;
@@ -4249,6 +4249,9 @@ pub struct ExplainOptions {
     /// in its place (RP-1326). The server takes that plan where it prices
     /// it.
     pub barrier_join: Option<Box<BarrierJoin>>,
+    /// A `security_barrier` view read alone, planned as its subquery
+    /// (RP-1704). The server draws the Subquery Scan over that plan.
+    pub barrier_read: Option<Box<BarrierRead>>,
     /// This is the plan of a query with a join removed (RP-1060): the
     /// removed relation stays in the range table, so the keys print
     /// qualified (`show_sort_group_keys`'s `useprefix`).
@@ -14105,6 +14108,7 @@ fn plan_explain_statement(
         semi_join: None,
         join_removals: Vec::new(),
         barrier_join: None,
+        barrier_read: None,
         joins_removed: join_removal::joins_removed(),
         removed_reads: join_removal::removed_reads(),
         init_plans: Vec::new(),
@@ -14297,6 +14301,19 @@ fn plan_explain_statement(
             options.barrier_join = Some(Box::new(BarrierJoin {
                 joined: Box::new(joined),
                 side,
+            }));
+        }
+    }
+    // A `security_barrier` view read alone is the subquery it stays, the
+    // WHERE pushed into it where its operators are leakproof (RP-1704).
+    if !options.analyze && !options.verbose && options.modify_table.is_none() {
+        if let Some((read, scan)) = barrier_view::barrier_read_of(&query, lookup) {
+            let mut alt = e.clone();
+            alt.query = Some(Box::new(pg_query::protobuf::Node { node: Some(read) }));
+            let read = plan_explain(&alt, lookup, params)?;
+            options.barrier_read = Some(Box::new(BarrierRead {
+                read: Box::new(read),
+                scan,
             }));
         }
     }

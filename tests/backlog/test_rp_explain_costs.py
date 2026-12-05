@@ -4733,6 +4733,105 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  Index Cond: (a = 3)",
         ],
     ),
+    # Measured on a private PostgreSQL 15.20 cluster (2026-12-05): a
+    # security barrier view read alone is planned as its subquery, the
+    # WHERE pushed into it where its operators are leakproof, under a
+    # Subquery Scan `trivial_subqueryscan` removes unless it reads less
+    # than the view shows or in another order (RP-1704).
+    "a security barrier view read in another order": (
+        "RP-1704",
+        _BARRIER,
+        "explain select b, a from kvs",
+        [
+            "Subquery Scan on kvs  (cost=0.00..25.00 rows=1000 width=7)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a security barrier view read in part under its table's name": (
+        "RP-1704",
+        _BARRIER,
+        "explain select a from kvs k",
+        [
+            "Subquery Scan on k  (cost=0.00..25.00 rows=1000 width=4)",
+            "  ->  Seq Scan on k k_1  (cost=0.00..15.00 rows=1000 width=36)",
+        ],
+    ),
+    "a pushed qual's column is a null of the security barrier view": (
+        "RP-1704",
+        _BARRIER,
+        "explain select b from kvs where a = 3",
+        [
+            "Subquery Scan on kvs  (cost=0.28..8.30 rows=1 width=3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a cast constant is pushed into a security barrier view": (
+        "RP-1704",
+        _BARRIER,
+        "explain select * from kvs where a = 3::bigint",
+        [
+            "Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "  Index Cond: (a = '3'::bigint)",
+        ],
+    ),
+    "a security barrier view's own where is in its subquery": (
+        "RP-1704",
+        _BARRIER,
+        "explain select x from kw1",
+        [
+            "Subquery Scan on kw1  (cost=0.00..18.50 rows=100 width=4)",
+            "  ->  Seq Scan on k  (cost=0.00..17.50 rows=100 width=36)",
+            "        Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a security barrier view read alone under a contradiction": (
+        "RP-1704",
+        _BARRIER,
+        "explain select b from kvs where a = 3 and a = 4",
+        [
+            "Result  (cost=0.28..8.30 rows=1 width=3)",
+            "  One-Time Filter: false",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured beside them (2026-12-05), found while working RP-1704.
+    "a qual not pushed into a security barrier view is its subquery scan's filter": (
+        "RP-2042",
+        _BARRIER,
+        "explain select * from kvs where b like 'v1%'",
+        [
+            "Subquery Scan on kvs  (cost=0.00..27.50 rows=5 width=7)",
+            "  Filter: (kvs.b ~~ 'v1%'::text)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a security barrier view's column read twice": (
+        "RP-2042",
+        _BARRIER,
+        "explain select a, a from kvs",
+        [
+            "Subquery Scan on kvs  (cost=0.00..25.00 rows=1000 width=8)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=36)",
+        ],
+    ),
+    "a view read alone is its table": (
+        "RP-2043",
+        _BARRIER,
+        "explain select a from kv",
+        [
+            "Seq Scan on k  (cost=0.00..15.00 rows=1000 width=4)",
+        ],
+    ),
+    "a view over a view read alone is its table": (
+        "RP-2043",
+        _BARRIER,
+        "explain select z from kv2",
+        [
+            "Seq Scan on k  (cost=0.00..15.00 rows=1000 width=4)",
+        ],
+    ),
     "a nested loop of two one-row tables on two equalities": (
         "RP-1705",
         _BARRIER,
@@ -29395,6 +29494,7 @@ def _marked(name: str, item: str) -> Any:
         "RP-1106",
         "RP-1326",
         "RP-1707",
+        "RP-1704",
         "RP-1322",
         "RP-1325",
         "RP-1552",

@@ -3116,18 +3116,36 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a full join to a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[a sort over a join to a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[an aggregate over a join to a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[a join using to a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[a constant on the key joined to a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[an on qual of a security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[an expression over a joined security barrier view], tests/backlog/test_rp_explain_costs.py::test_plan[a security barrier view beside a third table], tests/backlog/test_rp_explain_costs.py::test_plan[verbose of a join to a security barrier view]
       Backlog-ID: RP-1703
 
-- [ ] **A security barrier view read alone is an unpriced Subquery
-      Scan.** `explain select * from kvs` (`kvs` the view `select * from
-      k` marked `security_barrier`) prints `Subquery Scan on kvs` over
-      `Seq Scan on k`, all zeros; a private PostgreSQL 15.20 cluster
-      prints `Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)`, the
-      trivial scan removed. `select a from kvs` keeps it, `(cost=0.00..
-      25.00 rows=1000 width=4)` over a scan 36 wide (the unread `b` is a
-      NULL), and `where a = 3`, whose operator is leakproof, is pushed
-      into the subquery as `Index Cond: (a = 3)`. Found while working
-      RP-1326.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a security barrier view read alone is its table], tests/backlog/test_rp_explain_costs.py::test_plan[a security barrier view read alone in part], tests/backlog/test_rp_explain_costs.py::test_plan[a leakproof qual is pushed into a security barrier view]
-      Backlog-ID: RP-1704
+- [ ] **A security barrier view read alone under a qual it does not
+      push, or reading a column twice, is unpriced.** `explain select *
+      from kvs where b like 'v1%'` (`kvs` the view `select * from k`
+      marked `security_barrier`) and `explain select a, a from kvs` print
+      an unpriced `Subquery Scan on kvs` over `Seq Scan on k`; a private
+      PostgreSQL 15.20 cluster prints `Subquery Scan on kvs
+      (cost=0.00..27.50 rows=5 width=7)` with `Filter: (kvs.b ~~
+      'v1%'::text)` over `Seq Scan on k  (cost=0.00..15.00 rows=1000
+      width=7)` -- `~~` is not leakproof, so `subquery_push_qual` leaves
+      it above the subquery, priced without the table's statistics -- and
+      `Subquery Scan on kvs  (cost=0.00..25.00 rows=1000 width=8)` over a
+      scan 36 wide. `barrier_read_of` (RP-1704) declines both, as it does
+      any other select-list expression, ORDER BY, aggregate or LIMIT over
+      the view. Found while working RP-1704.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a qual not pushed into a security barrier view is its subquery scan's filter], tests/backlog/test_rp_explain_costs.py::test_plan[a security barrier view's column read twice]
+      Backlog-ID: RP-2042
+
+- [ ] **A view read alone is an unpriced Subquery Scan in EXPLAIN.**
+      `explain select a from kv` (`kv` the view `select * from k`) prints
+      `Subquery Scan on kv` over `Seq Scan on k`, all zeros, and `kv2`
+      (`select a as z from kv`) a Subquery Scan over another; a private
+      PostgreSQL 15.20 cluster pulls the view up (`pull_up_subqueries`)
+      and prints `Seq Scan on k  (cost=0.00..15.00 rows=1000 width=4)`
+      for each. The same view joined to a table is pulled up
+      (`pull_up_join_sides`, RP-1157), and so is the FROM subquery the
+      view is (`select a from (select * from k) kv`): only the view read
+      alone reaches planning before it is expanded. Found while working
+      RP-1704.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a view read alone is its table], tests/backlog/test_rp_explain_costs.py::test_plan[a view over a view read alone is its table]
+      Backlog-ID: RP-2043
 
 - [ ] **A join of two very small tables on two equalities is a Hash
       Join.** `explain select o.c, o2.c from o join o o2 on o2.a = o.a and
@@ -3352,7 +3370,8 @@ a regression test.
       (costs off) select 1 from kv` (`kv` is `select * from k`) prints
       `Subquery Scan on kv` over `Seq Scan on k`; PostgreSQL (a private
       15.20 cluster) prints `Seq Scan on k`, the view pulled up as it is
-      when a column is read. Found while working RP-1332.
+      when a column is read (which this server does not do either,
+      RP-2043). Found while working RP-1332.
       Verify: tests/backlog/test_rp_target_initplans.py::test_a_view_read_for_a_constant_is_pulled_up
       Backlog-ID: RP-1750
 
@@ -3401,7 +3420,11 @@ a regression test.
       stopped puts the time in `Teardown::run`'s drop of `Storage`, the
       close checkpoint: `__wt_txn_checkpoint`, eviction (`__wt_evict`),
       `__wt_block_checkpoint` / `__wt_sync_file` / `fsync` and
-      `__wt_conn_dhandle_open`, and not in the drain or a query.
+      `__wt_conn_dhandle_open`, and not in the drain or a query. Seen
+      again 2026-12-05 working RP-1704 (EXPLAIN's planning and printing
+      only): the fast gate's verify of this file, 4 workers, load average
+      3-4, two module servers held past 30 s and 10 s more, 2 teardown
+      errors beside 2,050 tests that reported.
       Verify: none -- a stop time under load; no test can hold a budget on a shared machine
       Backlog-ID: RP-1756
 
