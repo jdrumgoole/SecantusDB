@@ -161,7 +161,7 @@ pub(crate) fn filter_selectivity(
         // `neqjoinsel`: one minus `eqjoinsel`.
         FilterKind::NotEqual(l, r) => 1.0 - 1.0 / nd_of(l)?.max(nd_of(r)?).max(1.0),
         // `var_eq_const`: one value of the column's distinct ones.
-        FilterKind::EqualsConst(k) => 1.0 / nd_of(k)?.max(1.0),
+        FilterKind::EqualsConst(k, _) => 1.0 / nd_of(k)?.max(1.0),
         FilterKind::Or(arms) => {
             let mut s = 0.0;
             for a in arms {
@@ -859,6 +859,24 @@ fn combo_probers<'k>(
 }
 
 impl PgHandler {
+    /// `column` of `table`, which ANALYZE measured, equal to `value`:
+    /// `var_eq_const` over its statistics, as a WHERE of that one clause
+    /// over the table is estimated (`analyzed_where`). `None` where the
+    /// table has no statistics or the constant's selectivity is not
+    /// modelled.
+    fn analysed_eq_const_sel(&self, table: &str, column: &str, value: &Bson) -> Option<f64> {
+        let count = self
+            .storage
+            .count_matching(self.db(), table, &Document::new(), None)
+            .ok()?;
+        let pt = self.planner_table(table, count)?;
+        let stats = pt.analyzed.as_ref()?;
+        let field = pt.def.field_of(column)?;
+        let filter = bson::doc! { field: { "$eq": value.clone() } };
+        let w = self.analyzed_where(table, &pt.def, &pt.unique, stats, pt.tuples, &filter, &[])?;
+        Some(w.selectivity)
+    }
+
     /// The plan PostgreSQL picks for `node`, a chain of three stored tables
     /// on two column equalities; `None` for any other join.
     pub(crate) fn three_table_plan(&self, node: &JoinNode) -> Option<ThreePlan> {
@@ -1252,7 +1270,29 @@ impl PgHandler {
             self.join_side(&b.table, JoinKey::Column(column_of(key)?), &b.filter, 0)
                 .map(|s| s.ndistinct)
         };
-        let filter_sel = |kind: &secantus_pgplan::joins::FilterKind| -> Option<f64> {
+        // A column of an analysed table equal to a constant is
+        // `var_eq_const` over its statistics (`eqsel`: the clause reads one
+        // table); an OR is `clauselist_selectivity_or` of its arms, each
+        // estimated as a clause of its own (RP-1671).
+        fn filter_sel_of(
+            kind: &secantus_pgplan::joins::FilterKind,
+            any_analysed: bool,
+            leaf: &dyn Fn(&secantus_pgplan::joins::FilterKind) -> Option<f64>,
+        ) -> Option<f64> {
+            use secantus_pgplan::joins::FilterKind;
+            match kind {
+                FilterKind::Or(arms) if any_analysed => {
+                    let mut s = 0.0;
+                    for a in arms {
+                        let x = filter_sel_of(a, any_analysed, leaf)?;
+                        s = s + x - s * x;
+                    }
+                    Some(s)
+                }
+                _ => leaf(kind),
+            }
+        }
+        let leaf_sel = |kind: &secantus_pgplan::joins::FilterKind| -> Option<f64> {
             use secantus_pgplan::joins::FilterKind;
             match kind {
                 FilterKind::NotEqual(l, r) if any_analysed => {
@@ -1262,9 +1302,18 @@ impl PgHandler {
                         None => filter_selectivity(kind, &nd_of),
                     }
                 }
-                FilterKind::EqualsConst(_) | FilterKind::Or(_) if any_analysed => None,
+                FilterKind::EqualsConst(k, value) if any_analysed => {
+                    let t = three.table_of(k)?;
+                    if !analysed[t] {
+                        return filter_selectivity(kind, &nd_of);
+                    }
+                    self.analysed_eq_const_sel(&bases[t].table, column_of(k)?, value.as_ref()?)
+                }
                 _ => filter_selectivity(kind, &nd_of),
             }
+        };
+        let filter_sel = |kind: &secantus_pgplan::joins::FilterKind| -> Option<f64> {
+            filter_sel_of(kind, any_analysed, &leaf_sel)
         };
         // `(filter, selectivity)` of each pair's filters.
         let mut pair_filters: Vec<Vec<(usize, f64)>> = vec![Vec::new(); pairs.len()];
