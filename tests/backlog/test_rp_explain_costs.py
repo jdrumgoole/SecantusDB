@@ -11768,6 +11768,51 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "'7'::smallint",
         ],
     ),
+    # Measured on PostgreSQL 15.20: a literal cast with no modifier folds to
+    # a Const of the cast's type, printed by `get_const_expr`; a number cast
+    # to another type is the explicit coercion `get_coercion_expr` prints.
+    "a string cast to smallint as an integer default prints as its type": (
+        "RP-1599",
+        ["create table ty (a int default '7'::int2)"],
+        "select pg_get_expr(adbin, adrelid) from pg_attrdef",
+        [
+            "'7'::smallint",
+        ],
+    ),
+    "a number cast to bigint as a default prints its coercion": (
+        "RP-1599",
+        ["create table ty (a int8 default 7::int8)"],
+        "select pg_get_expr(adbin, adrelid) from pg_attrdef",
+        [
+            "(7)::bigint",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20: a rule's NEW takes each column an INSERT
+    # leaves out from its DEFAULT, an integer one's too (RP-2030).
+    "a rule's new reads an integer column's default": (
+        "RP-2030",
+        [
+            "create table ty (id int, n int default 7, b bigint default 5, s int2 default '7')",
+            "create table tylog (v text)",
+            "create rule tyr as on insert to ty do also insert into tylog"
+            " values (new.n || ',' || new.b || ',' || new.s || ',' || pg_typeof(new.b))",
+            "insert into ty (id) values (1)",
+        ],
+        "select v from tylog",
+        [
+            "7,5,7,bigint",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20: an integer literal past `int4` is an
+    # `int8` Const, labelled, whatever the column (RP-2031).
+    "an integer column default past int4 prints as a bigint": (
+        "RP-2031",
+        ["create table ty (a int default 5000000000)"],
+        "select pg_get_expr(adbin, adrelid) from pg_attrdef",
+        [
+            "'5000000000'::bigint",
+        ],
+    ),
     # Measured on a private PostgreSQL 15.20 cluster: a WHERE equality
     # written twice is one member of its class, one qual on the scan.
     "a class constant written twice is costed once": (
@@ -28992,6 +29037,8 @@ def _marked(name: str, item: str) -> Any:
     fixed = item in (
         "RP-1598",
         "RP-2026",
+        "RP-2030",
+        "RP-1599",
         "RP-2025",
         "RP-1597",
         "RP-1572",

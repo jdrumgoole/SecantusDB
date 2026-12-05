@@ -2860,15 +2860,18 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a fixed outer key under a computed select list hashes the preserved side]
       Backlog-ID: RP-2029
 
-- [ ] **`pg_get_expr` of a bigint or smallint column default prints a bare
-      number.** After `alter table v alter a set default 5000000000` (`a`
-      a `bigint`), `select pg_get_expr(adbin, adrelid) from pg_attrdef` is
-      `'5000000000'::bigint` on PostgreSQL 15.20 and `5000000000` here; a
-      `smallint` default of `'7'` is `'7'::smallint` there and `7` here.
-      Views, constraints and index predicates print as PostgreSQL does.
-      Found while working RP-1495.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a bigint column default prints as its type], tests/backlog/test_rp_explain_costs.py::test_plan[a smallint column default prints as its type]
-      Backlog-ID: RP-1599
+- [ ] **`pg_get_expr` of an integer column's DEFAULT past `int4`'s range
+      prints a bare number.** `create table ty (a int default 5000000000)`
+      prints `'5000000000'::bigint` on PostgreSQL 15.20 (`make_const` types
+      the literal `int8`, and the assignment coercion to `int4` is not
+      printed) and `5000000000` here. The value does not fold into the
+      column's type, so this server keeps it as an EXPRESSION default
+      (`default_expr`), which `pg_attrdef` prints as stored; RP-1599's
+      `const_default_sql` covers only defaults that folded. An INSERT
+      taking it is `integer out of range` on both. Found while working
+      RP-1599.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an integer column default past int4 prints as a bigint]
+      Backlog-ID: RP-2031
 
 - [ ] **A join that probes a primary key is unpriced beside a second
       equality, and through a Memoize.** RP-1317 draws the `Nested Loop
@@ -3503,6 +3506,29 @@ a regression test.
       `open` (14). So these two were not past the readiness line: the
       start was still creating its first tables, slowed in file I/O. Both
       pass alone. RP-1553's change is to planning only.
+      Seen a thirteenth time while working RP-1599 (2026-12-05, the M1,
+      `gate_pg.sh --fast`'s `touched-tests`, the slice file at `-n 4`
+      beside the other lane's gate, load average about 3-3.5):
+      `test_typed_parameter_compares_equal_in_both_formats[select
+      array['2026-01-01'::date] =-...-binary]`, 1 failure beside 873
+      passes. As in the eleventh, `sample` at 30.2 s after launch found the
+      main thread in `main.rs`'s `rx.recv()` in every sample, past the
+      readiness `println!`, and `_readline` had returned `''`. Its 20 cases
+      pass alone (117 s). RP-1599's change is to DEFAULT rendering only.
+      The same gate after a rebase, an hour later, failed TWO the same
+      way, `test_a_user_table_may_be_called_columns` and
+      `test_an_array_takes_its_type_from_its_elements[binary]`, launched
+      3 s apart and each sampled 30.1 s after launch, both past the
+      `println!` in every sample. `_Server` now records what its reader
+      thread got after the timeout, and when (`the reader got '...' N s
+      after launch`, or `still had no line`). The next gate failed two
+      more, `test_order_by_a_computed_expression` and
+      `test_array_literal_dimension_decoration`, launched together, and
+      the readers got the readiness line 32.2 s and 31.7 s after launch;
+      one sample at 30.1 s was still in `bind_with` (`main.rs:408`). So
+      the starts really take past 30 s under this load (two lanes' gates,
+      load average about 3), against 2.7 s alone: the line is not lost.
+      Where the start spends the time is still the question.
       Found while working RP-1158.
       Verify: none -- a start's duration under load; no gap test reproduces it on demand
       Backlog-ID: RP-1334

@@ -634,11 +634,15 @@ pub fn inherited_default(
         DefaultSpec::Value(v) => (Some(v), None),
         DefaultSpec::Expr(e) => (None, Some(e)),
     };
+    let sql = match &value {
+        Some(v) => constant_default_sql(&raw, pg_type, v),
+        None => ruleutils_default(&raw),
+    };
     Ok(AlterTableAction::SetDefault {
         column: column.to_string(),
         value,
         expr,
-        sql: ruleutils_default(&raw),
+        sql,
         from_domain: true,
     })
 }
