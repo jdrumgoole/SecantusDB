@@ -326,10 +326,15 @@ discount an error").
 git status --short          # read it: no build output, no .scratch/
 git add <paths> && git commit -m "<server>: <headline> (<ID>)"
 git fetch -q origin <branch> && git rebase origin/<branch>
+# the overlap test below goes HERE, before the push
 git push origin HEAD:<branch>   # fast-forward only, never --force
 ```
 
 - One commit per item, so a red batch run can be bisected to it.
+- **Never chain the rebase and the push in one command.** The overlap test
+  between them decides whether you may push at all; a re-gate after the
+  push lands an unchecked combination on `<branch>` first (RM-1038 and
+  RM-985 pushed, then re-gated, on 2026-12-05).
 - If the rebase moved anything (another lane landed first), rerun the gate
   (`--fast`) only when the rebase had a conflict or the commits it brought
   in touch a file yours touches:

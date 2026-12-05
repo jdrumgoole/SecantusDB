@@ -113,10 +113,20 @@ def find_run(repo: str, branch: str, since: float) -> dict | None:
 
 def gate_base() -> str:
     """The commit the change sits on: where it meets `origin/rm-batch`, or
-    `origin/main`. test.yml runs a dispatch with it as a PR's run."""
+    `origin/main`. test.yml runs a dispatch with it as a PR's run.
+
+    When HEAD is already on that branch (a session pushed, then gated the
+    pushed commit), the merge-base is HEAD itself and the change would read
+    as empty, which test.yml's `changes` job treats as reaching everything:
+    the four `pg-oracle` jobs too, 5-10 min more for a MongoDB-only item
+    (RM-1038 and RM-985, 2026-12-05). The change is then HEAD's own commit.
+    """
+    head = git("rev-parse", "HEAD", check=False)
     for ref in ("origin/rm-batch", "origin/main"):
         base = git("merge-base", "HEAD", ref, check=False)
         if base:
+            if base == head:
+                return git("rev-parse", "--verify", "-q", "HEAD^", check=False) or base
             return base
     return ""
 
