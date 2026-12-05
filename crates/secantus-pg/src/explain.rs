@@ -3411,6 +3411,12 @@ fn structured(
                 fields.push((k.into(), Value::Num(v.to_string())));
             }
         }
+        // An Append's members the executor pruned, printed whatever their
+        // number in the structured formats (`ExplainMissingMembers`): none
+        // here, where no table is partitioned.
+        if node_type == "Append" {
+            fields.push(("Subplans Removed".into(), Value::Num("0".into())));
+        }
         if !n.children.is_empty() || !n.init_plans.is_empty() {
             let inits = n
                 .init_plans
@@ -5893,6 +5899,78 @@ mod cost_tests {
 }
 
 #[cfg(test)]
+mod query_relation_names_tests {
+    use super::*;
+
+    fn names(n: &PlanNode, out: &mut Vec<String>) {
+        if n.name.contains(" Scan on ") {
+            out.push(n.name.clone());
+        }
+        for c in &n.children {
+            names(c, out);
+        }
+    }
+
+    fn numbered(mut tree: PlanNode) -> Vec<String> {
+        number_query_relations(&mut tree);
+        let mut out = Vec::new();
+        names(&tree, &mut out);
+        out
+    }
+
+    // A relation's scan, as `plan_tree` draws it: its relation named.
+    fn scan(rel: &str) -> PlanNode {
+        let mut n = PlanNode::new(format!("Seq Scan on {rel}"));
+        n.props.push(("Relation Name".into(), rel.into()));
+        n
+    }
+
+    fn append(arms: Vec<PlanNode>) -> PlanNode {
+        let mut n = PlanNode::new("Append");
+        n.children = arms;
+        n
+    }
+
+    #[test]
+    fn a_union_alls_scans_are_numbered_in_arm_order() {
+        // RP-1749: a nested Append is flattened by `pull_up_simple_union_all`.
+        let tree = append(vec![append(vec![scan("e"), scan("e")]), scan("e")]);
+        assert_eq!(
+            numbered(tree),
+            ["Seq Scan on e", "Seq Scan on e e_1", "Seq Scan on e e_2"]
+        );
+    }
+
+    #[test]
+    fn an_arm_planned_on_its_own_is_named_after_the_pulled_up_ones() {
+        let mut join = PlanNode::new("Hash Join");
+        join.details
+            .push(("Hash Cond".into(), "(e.a = k.a)".into()));
+        join.children.push(scan("e"));
+        join.children.push(PlanNode::over("Hash", scan("k")));
+        let mut tree = append(vec![join, scan("e")]);
+        number_query_relations(&mut tree);
+        let mut out = Vec::new();
+        names(&tree, &mut out);
+        assert_eq!(out, ["Seq Scan on e e_1", "Seq Scan on k", "Seq Scan on e"]);
+        // The join's own condition follows its renamed scan.
+        assert_eq!(tree.children[0].details[0].1, "(e_1.a = k.a)");
+    }
+
+    #[test]
+    fn a_subquery_scans_body_is_named_after_the_query() {
+        let mut join = PlanNode::new("Nested Loop");
+        join.children
+            .push(PlanNode::over("Subquery Scan on kvs", scan("k")));
+        join.children.push(scan("k"));
+        assert_eq!(
+            numbered(join),
+            ["Subquery Scan on kvs", "Seq Scan on k k_1", "Seq Scan on k"]
+        );
+    }
+}
+
+#[cfg(test)]
 mod setop_quals_tests {
     use super::*;
 
@@ -7053,6 +7131,115 @@ fn rtable_refname(n: &PlanNode) -> Option<String> {
     prop("Alias")
         .or_else(|| prop("Relation Name").map(|r| secantus_pgplan::schemas::split_key(&r).1))
         .or_else(|| target.split(' ').next_back().map(str::to_string))
+}
+
+/// Number the relations of the query's own plan `tree` in the order
+/// `set_plan_references` flattens its range table, which
+/// `select_rtable_names_for_explain` names (RP-1749): the query's own
+/// entries first -- among them each UNION ALL arm `pull_up_simple_union_all`
+/// pulled up, in arm order -- and then, as the plan is walked, each
+/// subquery planned on its own (`set_subqueryscan_references`): a Subquery
+/// Scan's, and an arm that is not one relation's scan
+/// (`is_safe_append_member`, `is_simple_subquery`: a join, an aggregate, a
+/// sort, a limit), drawn without its trivial Subquery Scan. A name taken is
+/// tried with `_1`, `_2`, ... (`set_rtable_names`), so the second arm's `e`
+/// of `select a from e union all select a from e` is `e e_1`, and a join
+/// arm's `e` beside a later scan arm's is `e_1`.
+///
+/// The subplans (CTEs, InitPlans) are named after all of these
+/// ([`number_cte_relations`], [`number_subplan_relations`]).
+pub(crate) fn number_query_relations(tree: &mut PlanNode) {
+    #[derive(Default)]
+    struct Names {
+        used: Vec<String>,
+        counters: std::collections::HashMap<String, usize>,
+    }
+    // One arm `pull_up_simple_union_all` pulls up: a relation's scan (with
+    // its bitmap index scans), a Subquery Scan of a view not pulled up, a
+    // FROM-less Result, or a UNION ALL within, whose arms it flattens into
+    // the same Append (`pull_up_union_leaf_queries`).
+    fn pulled_up(n: &PlanNode) -> bool {
+        if n.name.starts_with("Subquery Scan") || n.name == "Append" {
+            return true;
+        }
+        (n.name.contains(" Scan") || n.name.starts_with("Bitmap") || n.name == "Result")
+            && n.children
+                .iter()
+                .filter(|c| c.subplan_name.is_none())
+                .all(pulled_up)
+    }
+    // The children of `n` that are this query level's (`true`), and the
+    // roots of the subqueries planned on their own (`false`), in plan order.
+    fn level_children(n: &PlanNode) -> Vec<(usize, bool)> {
+        let subquery_scan = n.name.starts_with("Subquery Scan");
+        let append = n.name == "Append";
+        n.children
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.subplan_name.is_none())
+            .map(|(i, c)| (i, !subquery_scan && (!append || pulled_up(c))))
+            .collect()
+    }
+    // Name this level's scans, requalifying each renamed scan's own
+    // columns; a subquery's level (`own == false`) requalifies its whole
+    // level, whose joins and keys read those scans.
+    fn name_level(n: &mut PlanNode, names: &mut Names, renamed: &mut Vec<(String, String)>) {
+        if let Some(old) = rtable_refname(n) {
+            if names.used.contains(&old) {
+                let counter = names.counters.entry(old.clone()).or_insert(0);
+                let new = loop {
+                    *counter += 1;
+                    let candidate = format!("{old}_{counter}");
+                    if !names.used.contains(&candidate) {
+                        break candidate;
+                    }
+                };
+                rename_scan(n, &old, &new);
+                for (_, value) in &mut n.details {
+                    *value = requalified(value, &old, &new);
+                }
+                renamed.push((old, new.clone()));
+                names.used.push(new);
+            } else {
+                names.used.push(old);
+            }
+        }
+        for (i, same) in level_children(n) {
+            if same {
+                name_level(&mut n.children[i], names, renamed);
+            }
+        }
+    }
+    fn requalify_level(n: &mut PlanNode, renamed: &[(String, String)]) {
+        for (_, value) in &mut n.details {
+            for (old, new) in renamed {
+                *value = requalified(value, old, new);
+            }
+        }
+        for (i, same) in level_children(n) {
+            if same {
+                requalify_level(&mut n.children[i], renamed);
+            }
+        }
+    }
+    fn subqueries(n: &mut PlanNode, names: &mut Names) {
+        for (i, same) in level_children(n) {
+            if same {
+                subqueries(&mut n.children[i], names);
+            } else {
+                number(&mut n.children[i], false, names);
+            }
+        }
+    }
+    fn number(n: &mut PlanNode, top: bool, names: &mut Names) {
+        let mut renamed = Vec::new();
+        name_level(n, names, &mut renamed);
+        if !top && !renamed.is_empty() {
+            requalify_level(n, &renamed);
+        }
+        subqueries(n, names);
+    }
+    number(tree, true, &mut Names::default());
 }
 
 /// Number each relation of the CTEs' plans `ctes` after the query's own

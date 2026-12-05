@@ -55584,6 +55584,10 @@ impl PgHandler {
                     e.0 += cost;
                     e.1 += cost;
                 }
+                // The query's own relations are named in its flattened
+                // range table's order, a second scan of one table numbered
+                // (RP-1749); the subplans' are named after them, below.
+                explain::number_query_relations(&mut tree);
                 // A CTE PostgreSQL does not inline is an InitPlan of the
                 // top node, ahead of the sublinks' (RP-1158).
                 let mut ctes = explain::take_cte_plans();

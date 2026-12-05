@@ -899,7 +899,7 @@ def test_for_update_is_a_lockrows(query: str, expected: list[str], rust_pg: Any)
     assert _plan(rust_pg, query) == expected
 
 
-@pytest.mark.backlog("RP-1749")
+@pytest.mark.backlog_fixed("RP-1749")
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
@@ -907,12 +907,23 @@ def test_for_update_is_a_lockrows(query: str, expected: list[str], rust_pg: Any)
             "explain (costs off) select a, 1 from e union all select a, 2 from e",
             ["Append", "  ->  Seq Scan on e", "  ->  Seq Scan on e e_1"],
         ),
+        (
+            "explain (costs off) select a from e where a < 5"
+            " union all select a from e where a > 990",
+            [
+                "Append",
+                "  ->  Seq Scan on e",
+                "        Filter: (a < 5)",
+                "  ->  Seq Scan on e e_1",
+                "        Filter: (a > 990)",
+            ],
+        ),
     ],
 )
 def test_a_union_alls_second_scan_is_numbered(
     query: str, expected: list[str], rust_pg: Any
 ) -> None:
-    """It prints `Seq Scan on e` for both arms (RP-1749)."""
+    """It printed `Seq Scan on e` for both arms (RP-1749)."""
     assert _plan(rust_pg, query) == expected
 
 
