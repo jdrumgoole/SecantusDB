@@ -41978,18 +41978,29 @@ impl PgHandler {
         if def.temp {
             return out;
         }
-        let already = matches!(
-            &out,
-            Err(PgWireError::UserError(info)) if info.code == "42P07"
-        );
-        if !already {
-            return out;
-        }
         let schema = Self::schema_of(def);
         let bare = def
             .name
             .split_once('.')
             .map_or(def.name.as_str(), |(_, n)| n);
+        // PostgreSQL's checks of the name ran BEFORE the wait and passed;
+        // what fails after it is the row type's insertion into
+        // `pg_type_typname_nsp_index`. So the name taken when the statement
+        // runs again -- as a relation (42P07) or as the table's own row type
+        // (42710, which one check or the other reports first depending on
+        // which catalog read saw the commit) -- is that duplicate key.
+        // Answering 42710 instead failed PR #3541's and #3561's CI runs.
+        let already = match &out {
+            Err(PgWireError::UserError(info)) => {
+                info.code == "42P07"
+                    || (info.code == "42710"
+                        && info.message == format!("type \"{bare}\" already exists"))
+            }
+            _ => false,
+        };
+        if !already {
+            return out;
+        }
         let mut info = ErrorInfo::new(
             "ERROR".into(),
             "23505".into(),
