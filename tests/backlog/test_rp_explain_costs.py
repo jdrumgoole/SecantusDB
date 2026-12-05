@@ -9161,6 +9161,9 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              Index Cond: (a = 3)",
         ],
     ),
+    # Fixed: the scans of a class-constant join over a dead version printed
+    # bare; its index-only scan reads the dead version's entry, which in
+    # this one transaction is dead to no snapshot yet (RP-1572).
     "analyze of a class constant join over a dead version": (
         "RP-1572",
         _ANALYSED + ["update k set a = 2003 where a = 3", "insert into k values (3, 'x')"],
@@ -28184,6 +28187,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1572",
         "RP-1553",
         "RP-1571",
         "RP-1551",
@@ -28580,6 +28584,131 @@ def test_vacuum_sets_and_a_write_clears_the_visibility_map(rust_pg: Any) -> None
         "Index Only Scan using k_pkey on k (actual rows=1 loops=1)",
         "  Index Cond: (a = 5)",
         "  " + fetches.format(0),
+    ]
+
+
+# A class-constant join's index scans mark the dead entries they meet
+# (RP-1572): each sequence's EXPLAIN ANALYZE steps and the `Heap Fetches`
+# lines they print, in order, measured on a private PostgreSQL 15.20
+# cluster in autocommit, where a committed update's old version is dead
+# to all.
+_CLASS_JOIN = "select e.b from e join k on e.a = k.a where e.a = 3"
+_DEAD_JOIN_RUNS = {
+    # The first run reads the dead entry; it marks it, and the next
+    # does not.
+    "an index-only scan join twice": (
+        ["update k set b = 'z' where a = 3", _ANALYZE + _CLASS_JOIN, _ANALYZE + _CLASS_JOIN],
+        [["Heap Fetches: 2"], ["Heap Fetches: 1"]],
+    ),
+    # A join through an Index Scan marks it too.
+    "after an index scan join": (
+        [
+            "update k set b = 'z' where a = 3",
+            _ANALYZE + "select e.b, k.b from e join k on e.a = k.a where e.a = 3",
+            _ANALYZE + _CLASS_JOIN,
+        ],
+        [[], ["Heap Fetches: 1"]],
+    ),
+    # So does the same join run as a plain SELECT, or under an aggregate.
+    "after a plain join": (
+        ["update k set b = 'z' where a = 3", _CLASS_JOIN, _ANALYZE + _CLASS_JOIN],
+        [["Heap Fetches: 1"]],
+    ),
+    "an aggregate over the join twice": (
+        [
+            "update k set b = 'z' where a = 3",
+            _ANALYZE + "select count(*) from e join k on e.a = k.a where e.a = 3",
+            _ANALYZE + "select count(*) from e join k on e.a = k.a where e.a = 3",
+        ],
+        [["Heap Fetches: 2"], ["Heap Fetches: 1"]],
+    ),
+    "after a plain aggregate over the join": (
+        [
+            "update k set b = 'z' where a = 3",
+            "select count(*) from e join k on e.a = k.a where e.a = 3",
+            _ANALYZE + _CLASS_JOIN,
+        ],
+        [["Heap Fetches: 1"]],
+    ),
+    # The insert's unique check marked it before the join ran.
+    "after an insert of the moved key": (
+        [
+            "update k set a = 2003 where a = 3",
+            "insert into k values (3, 'x')",
+            _ANALYZE + _CLASS_JOIN,
+        ],
+        [["Heap Fetches: 1"]],
+    ),
+    # An outer side that returns no row never runs the inner scan, which
+    # marks nothing.
+    "a join whose inner scan never ran": (
+        [
+            "update k set b = 'z' where a = 3",
+            "delete from e where a = 3",
+            _ANALYZE + _CLASS_JOIN,
+            _ANALYZE + "select a from k where a = 3",
+        ],
+        [["Heap Fetches: 0"], ["Heap Fetches: 2"]],
+    ),
+    # A comma join, planned as joined rows.
+    "a comma join twice": (
+        [
+            "update k set b = 'z' where a = 3",
+            _ANALYZE + "select e.b from e, k where e.a = k.a and e.a = 3",
+            _ANALYZE + "select e.b from e, k where e.a = k.a and e.a = 3",
+        ],
+        [["Heap Fetches: 2"], ["Heap Fetches: 1"]],
+    ),
+    # A chain of three tables marks each index-only scan's entry.
+    "a chain twice": (
+        [
+            "create table k2 (a int primary key, b text)",
+            "insert into k2 select g, 'w' from generate_series(1, 1000) g",
+            "analyze k2",
+            "update k set b = 'z' where a = 3",
+            "update k2 set b = 'z' where a = 3",
+            _ANALYZE + _CLASS_JOIN.replace(" where", " join k2 on k.a = k2.a where"),
+            _ANALYZE + _CLASS_JOIN.replace(" where", " join k2 on k.a = k2.a where"),
+        ],
+        [["Heap Fetches: 2", "Heap Fetches: 2"], ["Heap Fetches: 1", "Heap Fetches: 1"]],
+    ),
+}
+
+
+@pytest.mark.backlog_fixed("RP-1572")
+@pytest.mark.parametrize("name", list(_DEAD_JOIN_RUNS))
+def test_a_class_constant_join_marks_the_dead_entries_it_meets(name: str, rust_pg: Any) -> None:
+    """A class-constant join's Index Scan or Index Only Scan marks the dead
+    entries it meets (`_bt_killitems`), as PostgreSQL 15.20's does; this
+    server's join read no index and marked none, so its scans printed bare
+    over a heap with a dead version (RP-1572)."""
+    steps, expected = _DEAD_JOIN_RUNS[name]
+    got = run_autocommit(fresh_db(_dsn(rust_pg)), _ANALYSED + steps)
+    fetches = [
+        [line.strip() for line in rows if "Heap Fetches" in line]
+        for s, rows in zip(_ANALYSED + steps, got, strict=True)
+        if s.startswith(_ANALYZE)
+    ]
+    assert fetches == expected
+
+
+@pytest.mark.backlog("RP-2020")
+def test_a_parameterized_join_marks_the_dead_entries_it_meets(rust_pg: Any) -> None:
+    """A Nested Loop's inner Index Scan parameterized by the outer row
+    (`Index Cond: (a = e.a)`) marks the dead entries it meets; PostgreSQL
+    15.20 (a private cluster, autocommit) then fetches one heap tuple for
+    the key, where this server's join read no index, marked nothing, and
+    the index-only scan after it fetches two."""
+    steps = _ANALYSED + [
+        "update k set b = 'z' where a = 3",
+        "select k.b from e join k on e.a = k.a where e.a in (3, 4)",
+        _ANALYZE + "select a from k where a = 3",
+    ]
+    got = run_autocommit(fresh_db(_dsn(rust_pg)), steps)
+    assert got[-1] == [
+        "Index Only Scan using k_pkey on k (actual rows=1 loops=1)",
+        "  Index Cond: (a = 3)",
+        "  Heap Fetches: 1",
     ]
 
 

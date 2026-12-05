@@ -2630,6 +2630,122 @@ impl PgHandler {
         })
     }
 
+    /// After a class-constant join of `sel` ran (RP-1572): the dead
+    /// entries its index scans met, marked as PostgreSQL's mark them
+    /// (`kill_prior_tuple`, `_bt_killitems`), so that a later scan, and
+    /// the counts EXPLAIN ANALYZE takes before its join runs, read no
+    /// more of them than PostgreSQL's would. Its Nested Loop runs each
+    /// scan in turn, an inner one only once the scans before it returned
+    /// a row (`ExecNestLoop` asks the inner side for nothing until an
+    /// outer row arrives); an Index Scan or an Index Only Scan marks what
+    /// it met, a Seq Scan or a bitmap scan (`amgetbitmap`) nothing. The
+    /// executor joins without reading any index, so the plan is the
+    /// planner's: the narrow path's ([`Self::join_select_implied_estimate`]),
+    /// the joined rows' Nested Loop ([`Self::class_join`]) or the chain's
+    /// ([`Self::chain_class_constant`]). A join of another shape, or a hash
+    /// or merge join over further equalities, marks nothing here.
+    pub(crate) fn class_join_scanned(&self, sel: &secantus_pgplan::Select) -> PgWireResult<()> {
+        if sel.limit == Some(0) {
+            return Ok(());
+        }
+        // A heap with no dead version has nothing to mark: most joins
+        // stop here, before any planning.
+        let dead = |table: &str| {
+            self.has_heap(table)
+                && self
+                    .with_heap_read(table, |h| h.has_dead_entries())
+                    .unwrap_or(false)
+        };
+        let tables: Vec<String> = match (&sel.join, sel.sub.as_ref().map(|s| s.plan.as_ref())) {
+            (Some(j), _) => vec![j.left.0.clone(), j.right.0.clone()],
+            (None, Some(secantus_pgplan::Statement::JoinRows(j))) => {
+                let mut out = Vec::new();
+                join_leaf_tables(&j.tree, &mut out);
+                out
+            }
+            _ => return Ok(()),
+        };
+        if !tables.iter().any(|t| dead(t)) {
+            return Ok(());
+        }
+        // Each scan in the order the loops run them, with the B-tree an
+        // Index Scan or Index Only Scan of it reads.
+        let marking = |ix: Option<&crate::scan_estimate::ScanIndex>| {
+            ix.filter(|ix| ix.bitmap.is_none() && ix.or_arms.is_empty())
+                .map(|ix| ix.name.clone())
+        };
+        let runs: Vec<(crate::scan_estimate::ClassScan, Option<String>)> = if sel.join.is_some() {
+            let (Some(plan), Some([a, b])) = (
+                self.join_select_implied_estimate(sel),
+                self.class_join_scans(sel),
+            ) else {
+                return Ok(());
+            };
+            let (plan, indexes) = (plan.0, plan.5);
+            let (ia, ib) = (marking(indexes[0].as_ref()), marking(indexes[1].as_ref()));
+            if plan.b_outer {
+                vec![(b, ib), (a, ia)]
+            } else {
+                vec![(a, ia), (b, ib)]
+            }
+        } else if let Some(chain) = self.chain_class_constant(sel) {
+            let mut runs = Vec::new();
+            for scan in chain.scans {
+                let index = chain
+                    .indexes
+                    .iter()
+                    .find(|(alias, _)| *alias == scan.alias)
+                    .and_then(|(_, ix)| ix.as_ref())
+                    .map(|(name, _)| name.clone());
+                runs.push((scan, index));
+            }
+            runs
+        } else {
+            let (Some(class), Some([a, b])) =
+                (self.class_join(sel, false), self.class_join_scans(sel))
+            else {
+                return Ok(());
+            };
+            let crate::scan_estimate::ClassPath::Nest(plan) = &class.path else {
+                return Ok(());
+            };
+            let (ia, ib) = (
+                marking(class.indexes[0].as_ref()),
+                marking(class.indexes[1].as_ref()),
+            );
+            if plan.b_outer {
+                vec![(b, ib), (a, ia)]
+            } else {
+                vec![(a, ia), (b, ib)]
+            }
+        };
+        for (scan, index) in runs {
+            if let Some(name) = index.filter(|_| dead(&scan.table)) {
+                if let Some(shape) = self
+                    .btree_shapes(&scan.table)
+                    .into_iter()
+                    .find(|s| s.name == name)
+                {
+                    self.btree_key_scanned(&scan.table, &shape, &scan.filter, &[])?;
+                }
+            }
+            // An expression comparison is not in the filter, so whether
+            // the scan returned a row is not known: the scans after it
+            // are left unmarked.
+            if scan.exprs {
+                return Ok(());
+            }
+            let returned = self
+                .storage
+                .count_matching(self.db(), &scan.table, &scan.filter, None)
+                .map_err(|e| Self::storage_err("could not read", e))?;
+            if returned == 0 {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
     /// One run of a class-constant join's scan `n`.
     fn count_class_leaf(
         &self,
@@ -2679,13 +2795,9 @@ impl PgHandler {
             Some(index.to_string())
         };
         // An index-only or bitmap scan counts the dead versions' entries
-        // not yet marked so. PostgreSQL's join marks those its own index
-        // scan meets (`_bt_killitems`); this executor's reads no index,
-        // so over a heap with any the count is not known.
-        let uncounted_dead = || {
-            self.with_heap_read(&scan.table, |h| h.has_dead_entries())
-                .unwrap_or(true)
-        };
+        // not yet marked so, read from the index's page model (RP-1572):
+        // the counts are taken before the join runs, and the join's index
+        // scans mark what they meet as they go (`_bt_killitems`).
         // What the index gives is read before the rows are: that read
         // prunes the table's pages.
         let (mut heap_fetches, mut bitmap, mut candidates, mut fetched) = (None, None, None, None);
@@ -2700,7 +2812,7 @@ impl PgHandler {
             (fetched, candidates) = (Some(live), Some(live));
         } else if let Some(index) = index_name(&n.name, "Index Only Scan using ") {
             quals_of(&index, &detail(n, "Index Cond")?)?;
-            if text.is_some() || uncounted_dead() {
+            if text.is_some() {
                 return None;
             }
             let (tids, not_visible) = self.user_index_ctids(&scan.table, &index, &flat)?;
@@ -2710,7 +2822,7 @@ impl PgHandler {
         {
             let index = child.name.strip_prefix("Bitmap Index Scan on ")?;
             quals_of(index, &detail(child, "Index Cond")?)?;
-            if !self.has_heap(&scan.table) || uncounted_dead() {
+            if !self.has_heap(&scan.table) {
                 return None;
             }
             let b = self.user_bitmap_heap(&scan.table, &[(index, &flat)], text.is_some())?;
@@ -2764,6 +2876,24 @@ impl PgHandler {
             heap_fetches,
             bitmap,
         })
+    }
+}
+
+/// The tables a join's leaves scan, in the join's order: each leaf that
+/// is a plain read of one table ([`PgHandler::class_join_scanned`]).
+fn join_leaf_tables(node: &secantus_pgplan::joins::JoinNode, out: &mut Vec<String>) {
+    use secantus_pgplan::joins::JoinNode;
+    match node {
+        JoinNode::Leaf { plan, .. } => {
+            if let secantus_pgplan::Statement::Select(s) = plan.as_ref() {
+                out.push(s.table.clone());
+            }
+        }
+        JoinNode::Join { left, right, .. } => {
+            join_leaf_tables(left, out);
+            join_leaf_tables(right, out);
+        }
+        JoinNode::Lateral { .. } => {}
     }
 }
 

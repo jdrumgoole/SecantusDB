@@ -9257,6 +9257,14 @@ impl PgHandler {
             // A joined subquery, a FROM-subquery or an inlined CTE under the
             // aggregate: its rows, grouped exactly as a table's.
             _ if agg.join.is_some() || agg.sub.is_some() => {
+                // A class-constant join's index scans mark the dead entries
+                // they meet (RP-1572); which rows it returns is not changed
+                // by that, so they are marked before it is read.
+                if let Some(sel) = Self::aggregate_join_select(agg)
+                    .or_else(|| Self::aggregate_join_select_with(agg, true))
+                {
+                    self.class_join_scanned(&sel)?;
+                }
                 // A join under the aggregate is read in bounded memory
                 // where it can be (`stream_join`), into the same bounded
                 // aggregates a stored table's rows go to.
@@ -45830,7 +45838,13 @@ impl PgHandler {
                 GENERAL_JOIN_LIMIT.with(|c| c.set(None));
                 GENERAL_JOIN_ORDER.with(|c| *c.borrow_mut() = None);
                 presorted = GENERAL_JOIN_PRESORTED.with(|c| c.replace(0));
-                (docs?, sub.def.clone())
+                let docs = docs?;
+                if matches!(sub.plan.as_ref(), Statement::JoinRows(_)) {
+                    // Its index scans mark the dead entries they met
+                    // (RP-1572).
+                    self.class_join_scanned(sel)?;
+                }
+                (docs, sub.def.clone())
             }
             // A top-level JOIN source: materialise it, treat its
             // output columns as the table.
@@ -45856,6 +45870,8 @@ impl PgHandler {
                 // WITH TIES finds its ties by the join's sort key.
                 let keep_key = sel.with_ties && sel.order.is_empty();
                 let docs = self.join_docs_with(join, left_rows, right_rows, bound, keep_key)?;
+                // Its index scans mark the dead entries they met (RP-1572).
+                self.class_join_scanned(sel)?;
                 let def = secantus_pgplan::join_output_def(join, &|n| self.lookup(n))
                     .map_err(|e| Self::err(&e))?;
                 (docs, def)
