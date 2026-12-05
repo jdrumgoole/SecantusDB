@@ -8740,6 +8740,82 @@ impl PgHandler {
         }
     }
 
+    /// The width of one relation's scan beneath the gating `Result` of a
+    /// contradictory WHERE (RP-1597). `create_gating_plan` puts the
+    /// query's target on the Result, so the scan returns its relation's
+    /// own target list: the columns read above it, and what a removed
+    /// join's ON read of it (`remove_rel_from_query` leaves those in the
+    /// list). `None` where that list is not modelled: an ORDER BY key
+    /// that is not a plain column of the select list, a grouped or
+    /// non-count aggregate, a computed entry other than a row expression
+    /// or a constant.
+    pub(crate) fn gated_scan_width(&self, stmt: &Statement) -> Option<i64> {
+        use secantus_pgplan::{AggFunc, ColumnExpr};
+        let mut fields: Vec<String> = Vec::new();
+        let table = match stmt {
+            Statement::Select(sel)
+                if sel.sub.is_none()
+                    && sel.join.is_none()
+                    && sel.series.is_none()
+                    && sel.windows.is_empty() =>
+            {
+                for (i, (_, field)) in sel.columns.iter().enumerate() {
+                    match sel.casts.get(i).and_then(Option::as_ref) {
+                        None => fields.push(field.clone()),
+                        Some(ColumnExpr::Const { .. } | ColumnExpr::Row { .. }) => {}
+                        Some(_) => return None,
+                    }
+                }
+                // A Sort above the Result orders by what the list
+                // carries already.
+                if sel
+                    .order
+                    .iter()
+                    .any(|k| k.expr.is_some() || !fields.contains(&k.field))
+                {
+                    return None;
+                }
+                fields.extend(computed_reads(sel));
+                &sel.table
+            }
+            Statement::Aggregate(agg)
+                if agg.sub.is_none()
+                    && agg.join.is_none()
+                    && agg.series.is_none()
+                    && agg.group_by.is_empty()
+                    && agg.grouping_sets.is_none()
+                    && agg.groupings.is_empty()
+                    && agg.having.is_none()
+                    && agg.exprs.is_empty() =>
+            {
+                for it in &agg.items {
+                    let plain = it.expr.is_none()
+                        && it.expr2.is_none()
+                        && it.field2.is_none()
+                        && !it.distinct
+                        && it.filter.is_none()
+                        && it.order.is_empty();
+                    match it.func {
+                        AggFunc::CountStar if plain => {}
+                        AggFunc::Count if plain => fields.extend(it.field.clone()),
+                        _ => return None,
+                    }
+                }
+                &agg.table
+            }
+            _ => return None,
+        };
+        let def = self.lookup(table)?;
+        fields.extend(single_removed_reads(table, &def));
+        let mut unique: Vec<String> = Vec::new();
+        for f in fields {
+            if !unique.contains(&f) {
+                unique.push(f);
+            }
+        }
+        Some(self.scan_estimate(table, &Document::new(), &unique)?.0 .3)
+    }
+
     /// The width of a target computed over one dummy table (RP-420):
     /// `set_pathtarget_cost_width` finds no `attr_widths` on a relation
     /// excluded before `set_rel_width`, so each column is its type's

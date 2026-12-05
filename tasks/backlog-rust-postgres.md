@@ -2801,16 +2801,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's nested pair is gated by its contradictory on]
       Backlog-ID: RP-1596
 
-- [ ] **A contradictory WHERE over a removed LEFT JOIN leaves the join's
-      key out of the scan's width.** `explain select e.b from e left join
-      k on e.a = k.a where e.a = 3 and e.a = 4` prints `Seq Scan on e
-      (... width=3)` under its `Result`; a private PostgreSQL 15.20
-      cluster prints `width=7`, the removed ON's `e.a` still in the scan's
-      target list (RP-1486's rule, not applied under a gate). `count(*)`
-      over it is width 0 here, 4 there. Found while working RP-1495.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a removed join's key is in a contradictory scan's width]
-      Backlog-ID: RP-1597
-
 - [ ] **A LEFT JOIN hashed with a join filter returns each row's matches
       in another order.** `select (array_agg(m2.b))[1:3] from m left join m
       m2 on m.a = m2.a and m.b < m2.b where m.a = 3` (`m` analysed, 1000
