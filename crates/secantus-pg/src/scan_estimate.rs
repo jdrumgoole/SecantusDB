@@ -15811,6 +15811,60 @@ fn hash_join_of_with(
     // loop comes to those.
     let param_wins =
         matches!(&other_paths, Some(Some((other, _, Some(_), _, _))) if other * 1.01 < t0);
+    // So is a merge reading a side presorted through its key's index
+    // (RP-1714) where it is still the cheapest path once the hash paths
+    // join the ones `unique_key_other_paths` kept: `hash_inner_and_outer`
+    // comes after the merges and nested loops of each direction, so each
+    // hash path goes through `add_path` against those, and `set_cheapest`
+    // then takes the cheapest total, a tie the cheaper startup. A LEFT
+    // join's nullable side that its ON's constant restricts, the preserved
+    // side cut to a row by its WHERE, is a `Merge Right Join` stopping
+    // early in that index, where the plain loop and the hash join come
+    // within the fuzz factor of each other; two filtered index scans can
+    // make a `Merge Left Join` within the fuzz factor of the hash join,
+    // its startup lower. Under an ORDER BY a merge's order keeps it
+    // beside a cheaper path (`compare_pathkeys`), not modelled here.
+    let merge_wins = match &other_paths {
+        Some(Some((other, Some(_), _, _, kept_other))) if !ordered && limit.is_none() => {
+            let mut held: Vec<(bool, (f64, f64))> =
+                kept_other.iter().map(|k| (k.2.is_some(), k.0)).collect();
+            for &(pick, cost) in &all_paths {
+                if !matches!(pick, JoinPick::Hash { .. }) {
+                    continue;
+                }
+                // With no LIMIT `compare_path_costs_fuzzily` never finds
+                // them different: the new path removes an old one, or is
+                // rejected.
+                let mut accept = true;
+                while let Some(old) = held.first() {
+                    let wins = match better(cost, old.1, 1.01) {
+                        Some(w) => w,
+                        None => better(cost, old.1, 1.000_000_000_1) == Some(true),
+                    };
+                    if wins {
+                        held.remove(0);
+                    } else {
+                        accept = false;
+                        break;
+                    }
+                }
+                if accept {
+                    held.push((false, cost));
+                }
+            }
+            held.into_iter()
+                .reduce(|best, c| {
+                    if c.1 .1 < best.1 .1 || (c.1 .1 == best.1 .1 && c.1 .0 < best.1 .0) {
+                        c
+                    } else {
+                        best
+                    }
+                })
+                .is_some_and(|(is_merge, (_, total))| is_merge && total == *other)
+        }
+        _ => false,
+    };
+    let param_wins = param_wins || merge_wins;
     if !left_fixed && !param_wins && nest.total <= t0 * 1.01 {
         // The nested loops are `match_unsorted_outer`'s, each direction's
         // (a LEFT join's one, RP-1613) added after its merge paths and
@@ -15887,7 +15941,7 @@ fn hash_join_of_with(
             // A merge reading a side presorted by its key's index, cheaper
             // beyond the fuzz factor, is the plan (RP-401); anything closer,
             // or another method, is not priced.
-            let (plan, b_outer) = merge.filter(|_| other * 1.01 < t0)?;
+            let (plan, b_outer) = merge.filter(|_| other * 1.01 < t0 || merge_wins)?;
             return merge_pick(
                 &a,
                 &b,
