@@ -3349,7 +3349,8 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       string `_id`s with no collation: the string range ends at `{}`
       included, so `{_id: {$gt: "a"}}` takes an `_id` of `{}` too, in
       `count`, `distinct`, `aggregate`, `update` and `delete` alike (mongod
-      deletes that document, this server keeps it). `nReturned` differs
+      deletes that document, this server keeps it); under a collection
+      collation as well (`{locale: "en", strength: 2}`, RM-1037). `nReturned` differs
       there as well, as this server's range leaves that end out.
       Found fixing RM-822.
       Verify: tests/backlog/test_rm_clustered_explain.py::test_a_read_returns_what_its_id_bounds_decide
@@ -3372,17 +3373,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       Backlog-ID: RM-949
 
 ## Found working RM-915, collated clustered scans (2026-12-01)
-
-- [ ] **A clustered scan under the collection's own collation is not bounded
-      by collation keys.** On a collection created with `{locale: "en",
-      strength: 2}`, mongod 8.2.11 explains `{_id: {$gt: "a"}}` with the
-      key as `minRecord` (`")\x01\x05"`), a string inside a document
-      (`{a: "W\x01\x05"}`) the same. This server prints the string itself
-      and replays the scan in binary order, so `nReturned` and
-      `totalDocsExamined` are wrong too (1 for 3). `find` returns the
-      right strings; mongod's returns an `_id` of `{}` as well (RM-948).
-      Verify: tests/backlog/test_rm_found_rm915.py::test_a_matching_collation_bounds_the_scan_by_its_keys
-      Backlog-ID: RM-1037
 
 - [ ] **A descending sort on a clustered `_id` under another collation.**
       mongod 8.2.11 reads FORWARD and does not sort where the `_id` bounds

@@ -3826,12 +3826,14 @@ fn rid_clause(clause: &Document, collated: bool) -> Option<RidClause> {
                 rid_type(v)?
             }
             ("$eq", v) => RidRange {
+                keyed: Default::default(),
                 min: v.clone(),
                 min_incl: true,
                 max: v.clone(),
                 max_incl: true,
             },
             ("$gt" | "$gte" | "$lt" | "$lte", Bson::Null) if !across_types => RidRange {
+                keyed: Default::default(),
                 min: Bson::Null,
                 min_incl: true,
                 max: Bson::Null,
@@ -3843,6 +3845,7 @@ fn rid_clause(clause: &Document, collated: bool) -> Option<RidClause> {
                 let incl = matches!(op, "$gte" | "$lte");
                 let own = if matches!(op, "$gt" | "$gte") {
                     RidRange {
+                        keyed: Default::default(),
                         min: v.clone(),
                         min_incl: incl,
                         max: Bson::MaxKey,
@@ -3850,6 +3853,7 @@ fn rid_clause(clause: &Document, collated: bool) -> Option<RidClause> {
                     }
                 } else {
                     RidRange {
+                        keyed: Default::default(),
                         min: Bson::MinKey,
                         min_incl: true,
                         max: v.clone(),
@@ -3883,6 +3887,7 @@ fn rid_clause(clause: &Document, collated: bool) -> Option<RidClause> {
                         rid_type(item)?
                     } else {
                         RidRange {
+                            keyed: Default::default(),
                             min: item.clone(),
                             min_incl: true,
                             max: item.clone(),
@@ -3970,6 +3975,7 @@ fn rid_bracket(v: &Bson) -> Option<RidRange> {
         min => min,
     };
     Some(RidRange {
+        keyed: Default::default(),
         min,
         min_incl,
         max,
@@ -3981,6 +3987,7 @@ fn rid_bracket(v: &Bson) -> Option<RidRange> {
 /// scan reads the first value of the next type too, and its filter drops it.
 fn rid_type(v: &Bson) -> Option<RidRange> {
     Some(RidRange {
+        keyed: Default::default(),
         min_incl: true,
         max_incl: true,
         ..rid_bracket(v)?
@@ -3991,6 +3998,7 @@ fn rid_type(v: &Bson) -> Option<RidRange> {
 fn widen(a: RidRange, b: RidRange) -> RidRange {
     use std::cmp::Ordering::{Greater, Less};
     RidRange {
+        keyed: Default::default(),
         min: match super::bounds::cmp(&b.min, &a.min) {
             Less => b.min,
             _ => a.min,
@@ -4019,6 +4027,7 @@ fn tighten(a: RidRange, b: RidRange) -> RidRange {
         Equal => (a.max, a.max_incl && b.max_incl),
     };
     RidRange {
+        keyed: Default::default(),
         min,
         min_incl,
         max,
@@ -4070,6 +4079,7 @@ fn clustered_scan(
             .flatten()
             .any(|v| !super::bounds::has_string(v));
         let given = RidRange {
+            keyed: Default::default(),
             min: lo.cloned().unwrap_or(Bson::MinKey),
             min_incl: true,
             max: hi.cloned().unwrap_or(Bson::MaxKey),
@@ -4092,6 +4102,13 @@ fn clustered_scan(
     let backward_by_sort = sort_on_id.map(|d| d < 0);
     if range.is_none() && sort_on_id.is_none() && backward.is_none() {
         return None;
+    }
+    // Under the collection's own collation the RecordIds are the `_id`s'
+    // collation keys: the scan runs, and prints, its ends as keys too.
+    if !collated {
+        if let Some(r) = range.as_mut() {
+            r.keyed = super::node::KeyedBy(cluster.collation.clone().map(Box::new));
+        }
     }
     let filter = match range {
         // Nothing bounds it: the whole of the filter, as any scan's.

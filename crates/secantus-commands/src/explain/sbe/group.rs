@@ -391,8 +391,8 @@ pub(super) fn scan(
         "direction": "forward",
     };
     if let Some((_, _, r)) = bounded {
-        query_plan.insert("minRecord", r.min.clone());
-        query_plan.insert("maxRecord", r.max.clone());
+        query_plan.insert("minRecord", r.keyed.key(&r.min));
+        query_plan.insert("maxRecord", r.keyed.key(&r.max));
     }
     if skip > 0 {
         query_plan = doc! {
