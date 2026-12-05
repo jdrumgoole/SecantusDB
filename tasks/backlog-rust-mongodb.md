@@ -1718,16 +1718,19 @@ Still different:
       (Found with RM-924.)
       Verify: tests/backlog/test_rm_040_split.py::test_latency_stats_count_a_graph_lookups_searches
       Backlog-ID: RM-961
-- [ ] **`top` lists the collections there are, not the ones it has counted.**
-      mongod lists each namespace it has a record of: one read that never
-      existed, `<db>.$cmd.aggregate`, a time-series collection's buckets
-      (counted as they are created, which is not counted here) and what the
-      server itself read; not a collection unused since its record ended
-      (`convertToCapped`). Listing only this server's records would drop the
-      internal collections mongod lists, whose own accesses are not counted
-      here yet. (Found with RM-924.)
-      Verify: tests/backlog/test_rm_040_split.py::test_top_lists_the_namespaces_it_has_counted
-      Backlog-ID: RM-962
+- [ ] **`top` does not list the namespaces the server reads itself.**
+      mongod's `top` lists every namespace it has a record of, its own
+      reads and writes included: on a fresh 8.2.11 replica set
+      `local.oplog.rs`, `local.system.replset`, `config.system.sessions`,
+      `config.transactions`, `admin.system.keys` and more (2026-12-05).
+      Since RM-962 this server lists only what it has counted, and its
+      internal accesses (the oplog, sessions, the replica-set config) are
+      not counted, so none of them is listed. Nor are `<db>.$cmd.aggregate`
+      or a time-series collection's buckets, which mongod counts as they are
+      created. It needs each of these accesses counted where mongod counts
+      it. (Left from RM-962.)
+      Verify: tests/backlog/test_rm_040_split.py::test_top_lists_the_servers_own_reads
+      Backlog-ID: RM-1082
 - [ ] **Under `--auth`, some commands need a login or not where mongod
       differs.** Before any login, mongod 8.2.11 refuses `buildInfo` and
       `whatsmyuri` (13, `Command buildInfo requires authentication`), and
