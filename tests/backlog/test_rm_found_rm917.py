@@ -97,8 +97,12 @@ def test_a_fast_count_skips_what_it_was_asked_to(rust_mongo: Any, mongod: Any) -
     assert read(rust_mongo) == expected
 
 
-@pytest.mark.backlog("RM-981")
+@pytest.mark.backlog_fixed("RM-981")
 def test_an_id_find_and_modify_with_a_projection_is_an_idhack(rust_mongo: Any, mongod: Any) -> None:
+    """A findAndModify of one `_id` with a projection was explained as an
+    express write; mongod 8.2.11 plans PROJECTION_DEFAULT <- UPDATE (or
+    DELETE) <- IDHACK."""
+
     def read(client: Any) -> list:
         db = _seeded(client)
         base = {"findAndModify": "c", "query": {"_id": 5}, "fields": {"x": 1}}

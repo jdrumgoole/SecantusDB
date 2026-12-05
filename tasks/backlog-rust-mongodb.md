@@ -3480,17 +3480,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
 
 ## Found working RM-917, the works of a command's stages (2026-12-01)
 
-- [ ] **A `findAndModify` of one `_id` with a projection is explained as an
-      express write.** mongod 8.2.11 plans
-      `{findAndModify: "c", query: {_id: 5}, update: ..., fields: {x: 1}}`
-      as PROJECTION_DEFAULT <- UPDATE <- IDHACK (a DELETE for `remove`),
-      with or without a sort; this server explains EXPRESS_UPDATE or
-      EXPRESS_DELETE. `plan::write_plan` already does this for a clustered
-      collection only (`projects`). The profiler reads the same plan
-      (measured 2026-12-01).
-      Verify: tests/backlog/test_rm_found_rm917.py::test_an_id_find_and_modify_with_a_projection_is_an_idhack
-      Backlog-ID: RM-981
-
 - [ ] **A plan rejected for a blocking one that returned nothing is shown
       saved.** Over indexes of `x` and `y`, `{x: 99}` (no match) sorted by
       `{y: -1}` picks the SORT, and mongod 8.2.11's `allPlansExecution`
