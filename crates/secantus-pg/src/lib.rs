@@ -578,6 +578,75 @@ thread_local! {
     static GENERAL_JOIN_ORDER: std::cell::RefCell<Option<(String, bool, bool, Vec<(String, bool)>)>> =
         const { std::cell::RefCell::new(None) };
     static GENERAL_JOIN_PRESORTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The nullable side of the two-table LEFT join a select is over, where
+    /// EXPLAIN's estimator picks the Hash Left Join that hashes it and the
+    /// join method the executor weighs declines (an analysed table,
+    /// RP-1598): set while `select_docs` materialises the join, and taken,
+    /// as `GENERAL_JOIN_LIMIT` is, by the first `join_rows` call.
+    static GENERAL_JOIN_HASHED: std::cell::RefCell<Option<HashedInner>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The hashed (inner) side of a join EXPLAIN's estimator plans as a hash
+/// join with the left side outer (RP-1598): its estimated rows and width,
+/// which size the hash table (`ExecChooseHashTableSize`), and the constant
+/// the WHERE fixes the outer key to, if it does, so that its scan keeps
+/// only the rows equal to it (`reconsider_outer_join_clauses`).
+#[derive(Debug, Clone)]
+pub(crate) struct HashedInner {
+    rows: f64,
+    width: i64,
+    constant: Option<Bson>,
+}
+
+/// Set [`GENERAL_JOIN_HASHED`] to `hashed` while `f` runs.
+pub(crate) fn with_general_join_hashed<T>(hashed: Option<HashedInner>, f: impl FnOnce() -> T) -> T {
+    let outer = GENERAL_JOIN_HASHED.with(|c| c.replace(hashed));
+    let out = f();
+    GENERAL_JOIN_HASHED.with(|c| *c.borrow_mut() = outer);
+    out
+}
+
+/// The hashed side [`GENERAL_JOIN_HASHED`] holds, left in place.
+pub(crate) fn general_join_hashed() -> Option<HashedInner> {
+    GENERAL_JOIN_HASHED.with(|c| c.borrow().clone())
+}
+
+/// Put `rows`, the hashed side of a hash join with the left side outer
+/// that `hashed` sizes, in the order a probe finds their matches (RP-1598).
+/// Each hashed tuple is pushed onto the head of its bucket's chain
+/// (`ExecHashTableInsert`), and a probe walks the chain from its head
+/// (`ExecScanHashBucket`), so an outer row's matches come newest first:
+/// the rows reversed. A table that outgrows the buckets
+/// `ExecChooseHashTableSize` sized for the estimate rebuilds its chains
+/// (`ExecHashIncreaseNumBuckets`), and one past `hash_mem` splits into
+/// batches, neither modelled here: the rows are then left as they are.
+/// The tuples PostgreSQL hashes are the rows with a key `key` -- under a
+/// fixed outer key only those equal to its constant.
+pub(crate) fn order_hashed_inner(
+    hashed: &HashedInner,
+    key: &str,
+    rows: &mut [Document],
+    hash_mem: usize,
+) {
+    let ntuples = rows
+        .iter()
+        .filter_map(|d| d.get(key).filter(|v| **v != Bson::Null))
+        .filter(|v| {
+            hashed
+                .constant
+                .as_ref()
+                .is_none_or(|c| secantus_pgplan::compare_values(c, v) == Some(Ordering::Equal))
+        })
+        .count() as u64;
+    let (nbuckets, nbatch) = secantus_pgplan::joincost::hash_table_size(hashed.rows, hashed.width);
+    // HJTUPLE_OVERHEAD, MAXALIGN(SizeofMinimalTupleHeader) and the tuple's
+    // data, at the estimated width.
+    let tupsize = 16 + 16 + (hashed.width.max(0) as u64).div_ceil(8) * 8;
+    if nbatch > 1 || ntuples > nbuckets || ntuples * tupsize + nbuckets * 8 > hash_mem as u64 {
+        return;
+    }
+    rows.reverse();
 }
 
 /// Run `f` with FROM-subquery rows carrying their base row ids.
@@ -9279,6 +9348,13 @@ impl PgHandler {
                     }
                 }
                 let ungrouped = agg.group_by.is_empty() && agg.grouping_sets.is_none();
+                // A join EXPLAIN hashes on its right side over an analysed
+                // table: that side in its hash table's order, streamed or
+                // not (RP-1598).
+                let hashed = Self::aggregate_join_select(agg)
+                    .or_else(|| Self::aggregate_join_select_with(agg, true))
+                    .or_else(|| Self::ungrouped_join_select(agg))
+                    .and_then(|sel| self.hashed_inner_of(&sel));
                 let streamed = match read_once {
                     Some(docs) => Some(Bounded::Small(docs)),
                     // Nothing below would fold its rows: not prepared, which
@@ -9289,7 +9365,9 @@ impl PgHandler {
                     {
                         None
                     }
-                    None => match self.join_aggregate_source(agg)? {
+                    None => match with_general_join_hashed(hashed.clone(), || {
+                        self.join_aggregate_source(agg)
+                    })? {
                         Some(mut feed) if ungrouped => self
                             .ungrouped_in_bounded_memory_from(agg, Some(&mut feed))?
                             .map(|vals| Bounded::Grouped(vec![(Vec::new(), vals)])),
@@ -9321,7 +9399,15 @@ impl PgHandler {
                             }
                             docs
                         }
-                        (None, Some(sub)) => self.sub_source_docs(sub, &agg.filter)?,
+                        (None, Some(sub)) => {
+                            // A select over the join (`filtered_join`)
+                            // finds the plan itself (`select_docs`).
+                            let hashed = hashed
+                                .filter(|_| matches!(sub.plan.as_ref(), Statement::JoinRows(_)));
+                            with_general_join_hashed(hashed, || {
+                                self.sub_source_docs(sub, &agg.filter)
+                            })?
+                        }
                         (None, None) => unreachable!("checked"),
                     },
                 }
@@ -12643,6 +12729,7 @@ impl PgHandler {
         use secantus_pgplan::joins::JoinNode;
         let limit_offset = GENERAL_JOIN_LIMIT.with(|c| c.take());
         let order = GENERAL_JOIN_ORDER.with(|c| c.borrow_mut().take());
+        let hashed = GENERAL_JOIN_HASHED.with(|c| c.borrow_mut().take());
         // A WHERE over several tables is a join filter only the search
         // places, and an ORDER BY a Sort only it weighs; any other plan is
         // made for every row.
@@ -12831,6 +12918,13 @@ impl PgHandler {
                         expr_keys,
                         ec.as_ref(),
                         limit,
+                        hashed.filter(|_| {
+                            matches!(
+                                kind,
+                                secantus_pgplan::joins::JoinKind::Inner
+                                    | secantus_pgplan::joins::JoinKind::Left
+                            )
+                        }),
                         &mut lrows,
                         &mut rrows,
                     )
@@ -13592,6 +13686,7 @@ impl PgHandler {
         expr_keys: &[secantus_pgplan::joins::ExprEquality],
         ec: Option<&secantus_pgplan::joins::JoinEc>,
         limit: Option<usize>,
+        hashed: Option<HashedInner>,
         lrows: &mut Vec<Document>,
         rrows: &mut Vec<Document>,
     ) -> GeneralOrder {
@@ -13721,6 +13816,8 @@ impl PgHandler {
             if joincost_outer_is_b(method) {
                 return GeneralOrder::Swap;
             }
+        } else if let (Some(hashed), false, [(_, rk)]) = (hashed, expr, column_equi) {
+            order_hashed_inner(&hashed, rk, rrows, self.hash_mem_bytes());
         }
         GeneralOrder::Keep
     }
@@ -45830,6 +45927,14 @@ impl PgHandler {
                 GENERAL_JOIN_ORDER
                     .with(|c| *c.borrow_mut() = join_order.filter(|_| join_limit.is_some()));
                 GENERAL_JOIN_PRESORTED.with(|c| c.set(0));
+                // A LEFT join EXPLAIN hashes on its nullable side over an
+                // analysed table: that side in its hash table's order
+                // (RP-1598).
+                let hashed = match sub.plan.as_ref() {
+                    Statement::JoinRows(_) if join_limit.is_none() => self.hashed_inner_of(sel),
+                    _ => None,
+                };
+                GENERAL_JOIN_HASHED.with(|c| *c.borrow_mut() = hashed);
                 let docs = if !sel.lock_clauses.is_empty() && self.storage.in_user_txn() {
                     with_lock_row_ids(|| self.sub_source_docs(sub, &sel.filter))
                 } else {
@@ -45837,6 +45942,7 @@ impl PgHandler {
                 };
                 GENERAL_JOIN_LIMIT.with(|c| c.set(None));
                 GENERAL_JOIN_ORDER.with(|c| *c.borrow_mut() = None);
+                GENERAL_JOIN_HASHED.with(|c| *c.borrow_mut() = None);
                 presorted = GENERAL_JOIN_PRESORTED.with(|c| c.replace(0));
                 let docs = docs?;
                 if matches!(sub.plan.as_ref(), Statement::JoinRows(_)) {

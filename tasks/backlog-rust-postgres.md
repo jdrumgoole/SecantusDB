@@ -2810,14 +2810,55 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a nested pair's column equality carries its on's constant], tests/backlog/test_rp_explain_costs.py::test_plan[a nested pair contradicted through its column equality is dummy]
       Backlog-ID: RP-2024
 
-- [ ] **A LEFT JOIN hashed with a join filter returns each row's matches
-      in another order.** `select (array_agg(m2.b))[1:3] from m left join m
-      m2 on m.a = m2.a and m.b < m2.b where m.a = 3` (`m` analysed, 1000
-      rows, ten keys) is `v993, v983, v973` on a private PostgreSQL 15.20
-      cluster, its Hash Left Join's bucket newest first; here `v33, v43,
-      v53`. The same beside `<>`. Found while working RP-1495.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[rows of a hash left join with a join filter come newest first], tests/backlog/test_rp_explain_costs.py::test_plan[rows of a hash left join with a not-equal filter come newest first]
-      Backlog-ID: RP-1598
+- [ ] **A join of one column equality and nothing else in its ON, over an
+      analysed table, returns its rows as written, not in its plan's
+      order.** With `n` analysed (40 rows, `g % 10` keys), `select n2.b
+      from n join n n2 on n.a = n2.a where n.a < 2` is a `Hash Join` with
+      `n2` outer and `n` hashed on a private PostgreSQL 15.20 cluster, so
+      each `n2` row comes with its matches newest first (`v1`, then `v1`,
+      `v1`, `v1` for `v31`, `v21`, `v11`, `v1`); here the rows of `n` lead,
+      as written. RP-1598 put a join planned as joined rows (any further
+      ON clause or join filter, and every aggregate over a join) in the
+      order of the Hash Join EXPLAIN's estimator picks, through
+      `hashed_inner_of`; a join of one equality alone is a narrow join
+      (`JoinSelect`), executed by `join_docs_with` and streamed by
+      `prepared_narrow`, which consult only `narrow_join_method`, and that
+      declines over an analysed table (`join_side`). EXPLAIN prices the
+      same join through `join_select_hash_estimate`; neither the hashed
+      side's order, nor a hash join with the right side hashed (the swap,
+      `HashOuterB`), nor a merge join's sort is applied there. Found while
+      working RP-1598.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[rows of an analysed narrow hash join follow its plan]
+      Backlog-ID: RP-2027
+
+- [ ] **A LEFT JOIN over an analysed table planned as a Hash Right Join
+      returns its rows as written.** With `m` analysed (1000 rows, ten
+      keys), `select array_agg(m.b || ':' || coalesce(m2.b, '-')) from m
+      left join m m2 on m.a = m2.a and m.b < m2.b where m.a = 3 and m.b >
+      'v97'` is `{v973:v983,v983:v993,v973:v993,v993:-}` on a private
+      PostgreSQL 15.20 cluster: the three preserved rows are hashed, each
+      `m2` row probes them newest first, and the unmatched one follows in
+      the table's order. Here `{v973:v983,v973:v993,v983:v993,v993:-}`,
+      the preserved side outer. RP-1598 applies EXPLAIN's pick
+      (`hashed_inner_of`) only where it hashes the nullable side
+      (`JoinPick::Hash { swap: false }`); the swapped pick, and an inner
+      join's (`HashOuterB`), would take `hash_table_order_on` and
+      `GeneralOrder::SwapRight` / `Swap` as `order_general_join_inputs`
+      does for an unanalysed table. Found while working RP-1598.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[rows of an analysed hash right join follow its plan]
+      Backlog-ID: RP-2028
+
+- [ ] **EXPLAIN of a LEFT JOIN whose WHERE fixes its outer key draws a Hash
+      Left Join under a computed select list where PostgreSQL hashes the
+      preserved side.** `explain (costs off) select m.b || ':' || m2.b
+      from m left join m m2 on m.a = m2.a and m.b < m2.b where m.a = 3 and
+      m.b > 'v97'` (`m` analysed, 1000 rows, ten keys) is a `Hash Right
+      Join` on a private PostgreSQL 15.20 cluster, `Seq Scan on m m2`
+      (`Filter: (a = 3)`) probing a Hash of `m`; here a `Hash Left Join`
+      with `m` outer and no filter on `m2`'s scan. With `select m.b, m2.b`
+      the plan is PostgreSQL's. Found while working RP-1598.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a fixed outer key under a computed select list hashes the preserved side]
+      Backlog-ID: RP-2029
 
 - [ ] **`pg_get_expr` of a bigint or smallint column default prints a bare
       number.** After `alter table v alter a set default 5000000000` (`a`

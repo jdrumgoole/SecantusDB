@@ -11430,6 +11430,10 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Filter: (a = 3)",
         ],
     ),
+    # Measured as above (RP-1598, fixed, found while working RP-1495): the
+    # Hash Left Join's bucket newest first. Over the analysed table the
+    # join came out as written, `v33, v43, v53` (`v13, v23, v33` beside
+    # `<>`), until EXPLAIN's pick ordered its hashed side.
     "rows of a hash left join with a join filter come newest first": (
         "RP-1598",
         _ANALYSED
@@ -11456,6 +11460,125 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         " m2.b where m.a = 3",
         [
             "['v993', 'v983', 'v973']",
+        ],
+    ),
+    # Measured as above (RP-1598, fixed): an ungrouped aggregate over an
+    # expression with a delimiter reads the same Hash Left Join, its
+    # nullable side newest first; it was `v3:v33,v3:v43,...`.
+    "an aggregate of an expression over a hash left join reads it newest first": (
+        "RP-1598",
+        _ANALYSED
+        + [
+            "create table m (a int, b text)",
+            "insert into m select g % 10, 'v' || g from generate_series(1, 1000) g",
+            "analyze m",
+        ],
+        "select left(string_agg(m.b || ':' || coalesce(m2.b, '-'), ','), 31) from m left"
+        " join m m2 on m.a = m2.a and m.b < m2.b where m.a = 3",
+        [
+            "v3:v993,v3:v983,v3:v973,v3:v963",
+        ],
+    ),
+    # Measured as above (RP-2026, fixed, found while working RP-1598): an
+    # inner Hash Join of analysed tables, `m2` hashed; it was `v1, v11, v21`.
+    "rows of an analysed hash join come newest first": (
+        "RP-2026",
+        _ANALYSED
+        + [
+            "create table m (a int, b text)",
+            "insert into m select g % 10, 'v' || g from generate_series(1, 1000) g",
+            "analyze m",
+        ],
+        "select (array_agg(m2.b))[1:3] from m join m m2 on m.a = m2.a where m.a < 3",
+        [
+            "['v991', 'v981', 'v971']",
+        ],
+    ),
+    # Measured as above (RP-2027, found while working RP-1598): a Hash
+    # Join with `n2` outer and `n` hashed, each `n2` row's matches newest
+    # first; here `v1:v1, v1:v11, v1:v21, ...`, the rows as written.
+    "rows of an analysed narrow hash join follow its plan": (
+        "RP-2027",
+        _ANALYSED
+        + [
+            "create table n (a int, b text)",
+            "insert into n select g % 10, 'v' || g from generate_series(1, 40) g",
+            "analyze n",
+        ],
+        "select n.b || ':' || n2.b from n join n n2 on n.a = n2.a where n.a < 2",
+        [
+            "v31:v1",
+            "v21:v1",
+            "v11:v1",
+            "v1:v1",
+            "v40:v10",
+            "v30:v10",
+            "v20:v10",
+            "v10:v10",
+            "v31:v11",
+            "v21:v11",
+            "v11:v11",
+            "v1:v11",
+            "v40:v20",
+            "v30:v20",
+            "v20:v20",
+            "v10:v20",
+            "v31:v21",
+            "v21:v21",
+            "v11:v21",
+            "v1:v21",
+            "v40:v30",
+            "v30:v30",
+            "v20:v30",
+            "v10:v30",
+            "v31:v31",
+            "v21:v31",
+            "v11:v31",
+            "v1:v31",
+            "v40:v40",
+            "v30:v40",
+            "v20:v40",
+            "v10:v40",
+        ],
+    ),
+    # Measured as above (RP-2028, found while working RP-1598): the three
+    # preserved rows hashed, `m2` probing them; here the preserved side
+    # outer, `{v973:v983,v973:v993,v983:v993,v993:-}`.
+    "rows of an analysed hash right join follow its plan": (
+        "RP-2028",
+        _ANALYSED
+        + [
+            "create table m (a int, b text)",
+            "insert into m select g % 10, 'v' || g from generate_series(1, 1000) g",
+            "analyze m",
+        ],
+        "select array_agg(m.b || ':' || coalesce(m2.b, '-')) from m left join m m2 on m.a"
+        " = m2.a and m.b < m2.b where m.a = 3 and m.b > 'v97'",
+        [
+            "['v973:v983', 'v983:v993', 'v973:v993', 'v993:-']",
+        ],
+    ),
+    # Measured as above (RP-2029, found while working RP-1598): with
+    # `select m.b, m2.b` this server draws the same plan.
+    "a fixed outer key under a computed select list hashes the preserved side": (
+        "RP-2029",
+        _ANALYSED
+        + [
+            "create table m (a int, b text)",
+            "insert into m select g % 10, 'v' || g from generate_series(1, 1000) g",
+            "analyze m",
+        ],
+        "explain (costs off) select m.b || ':' || m2.b from m left join m m2 on m.a ="
+        " m2.a and m.b < m2.b where m.a = 3 and m.b > 'v97'",
+        [
+            "Hash Right Join",
+            "  Hash Cond: (m2.a = m.a)",
+            "  Join Filter: (m.b < m2.b)",
+            "  ->  Seq Scan on m m2",
+            "        Filter: (a = 3)",
+            "  ->  Hash",
+            "        ->  Seq Scan on m",
+            "              Filter: ((b > 'v97'::text) AND (a = 3))",
         ],
     ),
     "a bigint column default prints as its type": (
@@ -28696,6 +28819,8 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1598",
+        "RP-2026",
         "RP-2025",
         "RP-1597",
         "RP-1572",

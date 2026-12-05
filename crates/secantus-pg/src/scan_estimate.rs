@@ -3134,6 +3134,58 @@ impl PgHandler {
             .any(|(l, r)| reads(&a.table, &l.field) || reads(&b.table, &r.field))
     }
 
+    /// The hashed side of the two-table LEFT or inner join `sel` is over,
+    /// where EXPLAIN's estimator picks the hash join that hashes the right
+    /// side and a table is analysed, which the executor's own join method
+    /// does not weigh (RP-1598): what sizes its hash table, and the
+    /// constant the WHERE fixes the outer key to. `None` for any other
+    /// plan.
+    pub(crate) fn hashed_inner_of(&self, sel: &secantus_pgplan::Select) -> Option<HashedInner> {
+        use secantus_pgplan::joins::{JoinKind, JoinNode};
+        let Statement::JoinRows(j) = sel.sub.as_ref()?.plan.as_ref() else {
+            return None;
+        };
+        let JoinNode::Join {
+            kind: JoinKind::Inner | JoinKind::Left,
+            left,
+            right,
+            ..
+        } = &j.tree
+        else {
+            return None;
+        };
+        // An analysed table is sized from the pages ANALYZE recorded, so
+        // this reads no row of it.
+        let analysed = |n: &secantus_pgplan::joins::JoinNode| {
+            plain_leaf_table(n).is_some_and(|(table, _)| {
+                self.planner_table_lazy(&table, &|| None)
+                    .is_some_and(|pt| pt.analyzed.is_some())
+            })
+        };
+        if plain_leaf_table(left).is_none()
+            || plain_leaf_table(right).is_none()
+            || !(analysed(left) || analysed(right))
+        {
+            return None;
+        }
+        let (_, inner, _, pick, _) = self.hash_join_estimate(sel)?;
+        if !matches!(pick, JoinPick::Hash { swap: false }) {
+            return None;
+        }
+        // Under a fixed outer key, the constant its one clause is fixed to.
+        let constant = if self.joined_left_implied(sel).is_empty() {
+            None
+        } else {
+            let (outer, ..) = self.joined_sides(sel)?;
+            Some(key_constant(&outer.filter, &outer.field)??)
+        };
+        Some(HashedInner {
+            rows: inner.2,
+            width: inner.3,
+            constant,
+        })
+    }
+
     /// [`Self::join_select_left_implied`] for a LEFT join planned as
     /// joined rows (RP-1149), one for each clause whose outer key the
     /// WHERE fixes (RP-1595): none where nothing is fixed or the join is
@@ -4126,10 +4178,45 @@ impl PgHandler {
         {
             return None;
         }
-        Some(secantus_pgplan::Select {
+        Some(Self::join_rows_select(agg, sub, filter, residual))
+    }
+
+    /// The select of the rows an ungrouped Aggregate reads from a join,
+    /// for that join's plan alone (RP-1598): AGG_PLAIN reads the join
+    /// relation's cheapest total path, whatever the aggregates compute and
+    /// whatever HAVING, ORDER BY or LIMIT sits over their one row, so only
+    /// a grouping (whose sorted input a merge join may feed) is refused.
+    pub(crate) fn ungrouped_join_select(
+        agg: &secantus_pgplan::Aggregate,
+    ) -> Option<secantus_pgplan::Select> {
+        let (sub, filter, residual) = match agg.filtered_join() {
+            Some(sel) => (sel.sub.as_ref()?, &sel.filter, &sel.residual),
+            None => (agg.sub.as_ref()?, &agg.filter, &None),
+        };
+        if !matches!(sub.plan.as_ref(), secantus_pgplan::Statement::JoinRows(_))
+            || !agg.group_by.is_empty()
+            || agg.grouping_sets.is_some()
+            || !agg.groupings.is_empty()
+            || agg.series.is_some()
+            || agg.join.is_some()
+        {
+            return None;
+        }
+        Some(Self::join_rows_select(agg, sub, filter, residual))
+    }
+
+    /// A plain select of `sub`'s joined rows under the WHERE `filter` and
+    /// `residual`, for the plan of the join an Aggregate reads.
+    fn join_rows_select(
+        agg: &secantus_pgplan::Aggregate,
+        sub: &secantus_pgplan::SubSource,
+        filter: &Document,
+        residual: &Option<secantus_pgplan::ColumnExpr>,
+    ) -> secantus_pgplan::Select {
+        secantus_pgplan::Select {
             table: agg.table.clone(),
             windows: Vec::new(),
-            sub: Some(sub.clone()),
+            sub: Some(Box::new(sub.clone())),
             series: None,
             join: None,
             columns: Vec::new(),
@@ -4144,7 +4231,7 @@ impl PgHandler {
             lock: None,
             lock_clauses: Vec::new(),
             sort_input: Vec::new(),
-        })
+        }
     }
 
     /// A chain of three or more tables planned as joined rows, each join

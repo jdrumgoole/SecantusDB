@@ -584,6 +584,25 @@ impl PgHandler {
                                 Ok(true)
                             })?;
                             if !over {
+                                // The top join of a select whose plan
+                                // hashes this side (RP-1598).
+                                if let (Some(hashed), true, [(_, rk)]) = (
+                                    crate::general_join_hashed(),
+                                    planned.is_some_and(|j| std::ptr::eq(node, &j.tree))
+                                        && matches!(
+                                            kind,
+                                            secantus_pgplan::joins::JoinKind::Inner
+                                                | secantus_pgplan::joins::JoinKind::Left
+                                        ),
+                                    equi.as_slice(),
+                                ) {
+                                    crate::order_hashed_inner(
+                                        &hashed,
+                                        rk,
+                                        &mut held,
+                                        self.hash_mem_bytes(),
+                                    );
+                                }
                                 return Ok(Some(Prepared::Join {
                                     node,
                                     left,
@@ -1268,7 +1287,12 @@ impl PgHandler {
                 }
             }
             let every_row = sel.limit.is_none() && sel.order.is_empty();
-            match self.prepared_join_rows(&sub.plan, every_row)? {
+            // A join EXPLAIN hashes on its right side over an analysed
+            // table: that side held in its hash table's order (RP-1598).
+            let hashed = every_row.then(|| self.hashed_inner_of(sel)).flatten();
+            match crate::with_general_join_hashed(hashed, || {
+                self.prepared_join_rows(&sub.plan, every_row)
+            })? {
                 Some(p) => (Source::General(p), sub.def.clone()),
                 None => return Ok(None),
             }
