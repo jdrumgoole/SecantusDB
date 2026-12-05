@@ -4393,27 +4393,28 @@ pub(crate) fn attach_scan_filters(
     }
 }
 
-/// The join clause of a LEFT or anti join whose outer key a WHERE
-/// constant fixes (RP-1495): its two keys, each `alias.column`, and
-/// whether the ON's other conjuncts cost more than an equality.
+/// The join clauses of a LEFT or anti join whose outer keys WHERE
+/// constants fix (RP-1495, RP-1595): their two keys each, `alias.column`,
+/// and whether the ON's other conjuncts cost more than an equality.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct FixedClause {
-    pub keys: (String, String),
+    pub keys: Vec<(String, String)>,
     pub filters_last: bool,
 }
 
 /// An outer join's clauses in the order PostgreSQL holds them:
-/// `reconsider_outer_join_clauses` throws back the one a constant fixes
+/// `reconsider_outer_join_clauses` throws back those a constant fixes
 /// before those nothing does, each kept in the ON's order.
 fn fixed_clause_first(cond: &str, fixed: &FixedClause) -> Vec<String> {
     // A varchar key is compared as text.
     let bare = |c: &str| c.replace(['(', ')'], "").replace("::text", "");
-    let (l, r) = &fixed.keys;
-    let (one, other) = (format!("{l} = {r}"), format!("{r} = {l}"));
     let (mut first, rest): (Vec<String>, Vec<String>) =
         split_conjuncts(cond).into_iter().partition(|c| {
             let c = bare(c);
-            c == one || c == other
+            fixed
+                .keys
+                .iter()
+                .any(|(l, r)| c == format!("{l} = {r}") || c == format!("{r} = {l}"))
         });
     first.extend(rest);
     first
@@ -4605,7 +4606,9 @@ fn apply_class_filter(
     cost: &dyn Fn(&str, &str) -> Option<f64>,
 ) {
     // The class's filters, taken off the nodes: a scan no class text is
-    // found for is left as it is, and never looked at again.
+    // found for is left as it is, and never looked at again. One a node
+    // at a time: a LEFT join's outer key fixed in two ON clauses filters
+    // the nullable side's two keys (RP-1595), placed in turn.
     fn take(n: &mut PlanNode, from: &(String, String), out: &mut Vec<(String, ImpliedFilter)>) {
         let alias = n
             .props
@@ -4613,13 +4616,12 @@ fn apply_class_filter(
             .find(|(k, _)| k == "Alias")
             .or_else(|| n.props.iter().find(|(k, _)| k == "Relation Name"))
             .map(|(_, v)| v.clone());
-        n.implied_filters.retain(|f| {
-            let own = f.1 == *from;
-            if let (true, Some(alias)) = (own, &alias) {
-                out.push((alias.clone(), f.clone()));
+        if let Some(i) = n.implied_filters.iter().position(|f| f.1 == *from) {
+            let f = n.implied_filters.remove(i);
+            if let Some(alias) = &alias {
+                out.push((alias.clone(), f));
             }
-            !own
-        });
+        }
         for c in &mut n.children {
             take(c, from, out);
         }
@@ -4839,6 +4841,10 @@ fn apply_class_filter(
             },
             None => Vec::new(),
         };
+        // A `varchar` key is relabelled as `text`, a `text` one is not: a
+        // LEFT join of the two carries the constant to a key compared as
+        // its own join clause prints it (RP-1595).
+        let cast = join_cond_cast(root, alias, own_col).unwrap_or(cast);
         let generated = format!("({} = {rhs}", class_key(own_col, cast));
         // An index scan over the class's own column takes the generated
         // constant as an index qual (`match_clause_to_indexcol`): its
@@ -4862,6 +4868,30 @@ fn apply_class_filter(
         let at = place(&own, alias, own_col, None).map_or(cheap, |i| i.min(cheap));
         own.insert(at, generated);
         texts.push((alias.clone(), render(&own)));
+    }
+    // Whether a join condition under `n` reads `alias.col` relabelled as
+    // `text` (`(alias.col)::text`), or bare; `None` where none reads it.
+    fn join_cond_cast(n: &PlanNode, alias: &str, col: &str) -> Option<bool> {
+        let name = format!("{alias}.{col}");
+        let ident = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
+        let found = n
+            .details
+            .iter()
+            .filter(|(k, _)| matches!(k.as_str(), "Join Filter" | "Hash Cond" | "Merge Cond"))
+            .find_map(|(_, v)| {
+                v.match_indices(&name).find_map(|(i, _)| {
+                    let (before, after) = (&v[..i], &v[i + name.len()..]);
+                    if before.ends_with(ident) || after.starts_with(ident) {
+                        return None;
+                    }
+                    Some(before.ends_with('(') && after.starts_with(")::text"))
+                })
+            });
+        found.or_else(|| {
+            n.children
+                .iter()
+                .find_map(|c| join_cond_cast(c, alias, col))
+        })
     }
     // The index a leaf reads.
     fn leaf_index(n: &PlanNode) -> Option<&str> {
@@ -6274,7 +6304,7 @@ mod join_type_tests {
         let details = |name: &str, split: &Option<(String, String)>, filters_last| {
             let mut root = PlanNode::new(name);
             root.fixed_clause = Some(FixedClause {
-                keys: ("e.a".into(), "k.a".into()),
+                keys: vec![("e.a".into(), "k.a".into())],
                 filters_last,
             });
             let cond = if split.is_some() { &on } else { &keys };

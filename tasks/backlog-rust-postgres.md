@@ -2735,23 +2735,62 @@ a regression test.
       Backlog-ID: RP-2021
 
 - [ ] **A LEFT JOIN whose WHERE fixes its outer key is still unpriced
-      where two clauses are fixed, an index offers another path, the keys
-      are varchar and text, or an ORDER BY reads a further join key.**
-      Each prints a hash join with every cost zero here. Measured on a
-      private PostgreSQL 15.20 cluster (`e`, `k` analysed, 1000 rows;
-      `k.a` the primary key): `e.a = k.a and e.b = k.b where e.a = 3 and
-      e.b = 'v3'` and `t.a = u.a and t.a = u.c where t.a = 3` filter the
-      nullable side by both constants (`carry_outer_constants` declines
-      several fixed clauses, and a scan holds one `implied_filter`); an
-      index on a further clause's key (`... where e.b = 'v3'` over
-      `k_pkey`) or, where the constant leaves more than one row, on the
-      fixed one (`n_a`, 100 rows a key) makes merges and parameterized
-      scans `fixed_outer_join_of` does not weigh, so it prices nothing; a
-      `varchar` key joined to a `text` one is a Nested Loop Left Join over
-      both filtered scans; and `order by e.b` over `e.a = k.a and e.b =
-      k.b` is a Sort over the loop. Found while working RP-1495.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside another fixed one], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key joined to two inner columns], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside an indexed equality], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside an equality over many indexed rows], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside a join filter over many indexed rows], tests/backlog/test_rp_explain_costs.py::test_plan[an anti join's fixed outer key over many indexed rows], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed varchar outer key and a text inner one], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside an equality under its order by]
+      where an index offers another path, or an ORDER BY reads a further
+      join key.** Each prints a hash join with every cost zero here.
+      Measured on a private PostgreSQL 15.20 cluster (`e`, `k` analysed,
+      1000 rows; `k.a` the primary key): an index on a further clause's
+      key (`e.a = k.a and e.b = k.b where e.b = 'v3'` over `k_pkey`) or,
+      where the constant leaves more than one row, on the fixed one
+      (`n_a`, 100 rows a key) makes merges and parameterized scans
+      `fixed_outer_join_of` does not weigh, so it prices nothing
+      (`no_further_index`, and its `key_indexed` guard); pricing them
+      means `unique_key_other_paths`' parameterized and presorted paths
+      for a join beside a redundant clause. And `order by e.b` over `e.a
+      = k.a and e.b = k.b` is a Sort over the loop (25.82): the Merge
+      Left Join on `e.b = k.b`, each side sorted, is the only other path
+      in that order, and its lower bound ties the Sort to the last digit,
+      so it needs the merge's own cost, `mergejoinscansel` over a text
+      key, which `merge_column` does not read yet (`joined_sort_select`
+      declines a join of more than one clause). Found while working
+      RP-1495; two fixed clauses, an outer key joined to two inner
+      columns and a `varchar` key joined to a `text` one were fixed while
+      working RP-1595.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside an indexed equality], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside an equality over many indexed rows], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside a join filter over many indexed rows], tests/backlog/test_rp_explain_costs.py::test_plan[an anti join's fixed outer key over many indexed rows], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's fixed outer key beside an equality under its order by]
       Backlog-ID: RP-1595
+
+- [ ] **Two keys a WHERE sets equal to one constant print in the order
+      they were written, not their merged class's.** `explain (costs off)
+      select * from t join u on t.a = u.a and t.b = u.b where t.a = 3 and
+      t.b = 3` (`t`, `u` of three `int` columns, 1000 rows, analysed)
+      filters both scans by `((b = 3) AND (a = 3))` on a private
+      PostgreSQL 15.20 cluster; here by `((a = 3) AND (b = 3))`. The ON
+      gives each key a class of its own (`initialize_mergeclause_eclasses`),
+      and `process_equivalence` finds the constant `3` already in `t.a`'s
+      when it reads `t.b = 3`, so it merges that class into `t.b`'s, whose
+      members come first: three keys print `((c = 3) AND (b = 3) AND (a =
+      3))`. A LEFT join's preserved side is filtered in that order too,
+      while its nullable side's equalities are derived one ON clause at a
+      time, in the ON's order (`reconsider_outer_join_clauses`). Distinct
+      constants keep separate classes, which `class_ranks` orders already.
+      Found while working RP-1595.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[two keys equal to one constant print in their merged class's order], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's preserved keys equal to one constant print in their merged class's order]
+      Backlog-ID: RP-2022
+
+- [ ] **A class constant over a `varchar` key joined to a `text` one is an
+      unpriced Hash Join.** `explain select * from vc join tx on vc.a =
+      tx.a where vc.a = 'v3'` (`vc (a varchar, b text)`, `tx (a text, b
+      text)`, 1000 rows each, analysed) is on a private PostgreSQL 15.20
+      cluster a `Nested Loop (cost=0.00..35.01 rows=1 width=12)` of `Seq
+      Scan on vc` (`Filter: ((a)::text = 'v3'::text)`) and `Seq Scan on tx`
+      (`Filter: (a = 'v3'::text)`): `(vc.a)::text` and `tx.a` are one
+      class of `text_ops`. Here it is a Hash Join, every cost zero, and
+      `tx` unfiltered: `joined_class_sides` declines keys of two types. The
+      LEFT join of the two is priced since RP-1595, whose class filter
+      takes the cast as each key's own join clause prints it
+      (`join_cond_cast`); an inner class join prints no join clause, so
+      the cast must come from the key's type. Found while working RP-1595.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class constant on a varchar key joined to a text one]
+      Backlog-ID: RP-2023
 
 - [ ] **A LEFT JOIN whose ON contradicts itself inside a nested nullable
       join has no gate.** `explain (costs off) select * from e left join
@@ -6947,9 +6986,9 @@ analysed tables.
       Join (cost=28.50..58.50 rows=1000 width=7)` on `((e.a)::double
       precision = f.a)`; here it is the same plan with every cost zero, and
       so are the LEFT join and its anti-join form (`where f.a is null`,
-      28.50..52.38 rows=500), a numeric key, and a varchar key against a
-      text one (`s.b = e.b`, 27.50..1170.00 rows=100000, a RelabelType,
-      which keeps its column's statistics). Written with the cast
+      28.50..52.38 rows=500), and a numeric key. (A varchar key against a
+      text one, a RelabelType that keeps its column's statistics, is
+      priced since RP-1595.) Written with the cast
       (`e.a::float8 = f.a`) the float8 joins are priced. The ON's bare
       pair goes to `equi` uncoerced, and `hash_key_types_match` declines
       its two types. Parse analysis casts the operand
@@ -6957,7 +6996,7 @@ analysed tables.
       key (`ExprEquality`) and its class member the cast, as
       `sublink_join::coerced` makes a sublink's; the rows a join returns,
       its merge order and EXPLAIN ANALYZE's recount read `equi` too.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join coercing a side to float8 is a priced hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a left join coercing a side to float8 is a priced hash join], tests/backlog/test_rp_explain_costs.py::test_plan[an anti join coercing a side to float8 is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a join relabelling a varchar is a priced hash join]
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join coercing a side to float8 is a priced hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a left join coercing a side to float8 is a priced hash join], tests/backlog/test_rp_explain_costs.py::test_plan[an anti join coercing a side to float8 is priced]
       Backlog-ID: RP-1491
 - [ ] **`pg_locks` does not list predicate locks.** In a SERIALIZABLE
       transaction, after `select * from t`, PostgreSQL's `pg_locks` has a

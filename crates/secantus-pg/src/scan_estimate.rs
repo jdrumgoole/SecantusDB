@@ -2843,11 +2843,12 @@ impl PgHandler {
         // is filtered by the constant too, and that ON clause is a
         // redundant join clause (`reconsider_outer_join_clauses`,
         // RP-1149), beside further ones and as an anti join too (RP-1495).
-        let redundant = left_join
-            && over.is_none()
-            && self
-                .carry_outer_constants(&mut a, &mut b, &mut more)?
-                .is_some();
+        let fixed = if left_join && over.is_none() {
+            self.carry_outer_constants(&mut a, &mut b, &mut more)?.len()
+        } else {
+            0
+        };
+        let redundant = fixed > 0;
         if redundant && limited {
             return None;
         }
@@ -2865,7 +2866,7 @@ impl PgHandler {
                 .iter()
                 .map(|(l, r)| Some((side(l)?, side(r)?)))
                 .collect::<Option<_>>()?;
-            let mut est = fixed_outer_join_of(side(&a)?, side(&b)?, &more, anti, filter)?;
+            let mut est = fixed_outer_join_of(side(&a)?, side(&b)?, &more, fixed, anti, filter)?;
             est.2 .3 += target_width;
             return Some(est);
         }
@@ -3055,38 +3056,50 @@ impl PgHandler {
     }
 
     /// [`Self::carry_outer_constant`] over every join clause of the ON
-    /// (RP-1495): the one whose outer key the WHERE fixes becomes the
-    /// first pair, as `reconsider_outer_join_clauses` throws it back ahead
-    /// of those nothing fixes, and each pair's nullable side is the one
-    /// scan its constant filters. `None` too where several clauses are
-    /// fixed, or another reads the key the constant is carried to.
+    /// (RP-1495): those whose outer key the WHERE fixes become the first
+    /// pairs, in the ON's order, as `reconsider_outer_join_clauses` throws
+    /// each back ahead of those nothing fixes, and each pair's nullable
+    /// side is the one scan their constants all filter (RP-1595). Returns
+    /// one [`LeftImplied`] for each fixed clause, none where nothing fixes
+    /// a key, and `None` where another clause reads the nullable key a
+    /// constant is carried to.
     fn carry_outer_constants(
         &self,
         a: &mut JoinedSide,
         b: &mut JoinedSide,
         more: &mut Vec<(JoinedSide, JoinedSide)>,
-    ) -> Option<Option<LeftImplied>> {
-        let fixed: Vec<usize> = std::iter::once(&*a)
-            .chain(more.iter().map(|(l, _)| l))
-            .enumerate()
-            .filter(|(_, l)| key_constant(&l.filter, &l.field).is_some())
-            .map(|(i, _)| i)
-            .collect();
-        match fixed.as_slice() {
-            [] => return Some(None),
-            [0] => {}
-            [i] => {
-                let (l, r) = more.remove(i - 1);
-                more.insert(0, (std::mem::replace(a, l), std::mem::replace(b, r)));
-            }
-            _ => return None,
+    ) -> Option<Vec<LeftImplied>> {
+        let fixed_of = |l: &JoinedSide| key_constant(&l.filter, &l.field).is_some();
+        if !fixed_of(a) && !more.iter().any(|(l, _)| fixed_of(l)) {
+            return Some(Vec::new());
         }
-        if more.iter().any(|(_, r)| r.field == b.field) {
+        let mut all = vec![(std::mem::take(a), std::mem::take(b))];
+        all.append(more);
+        let (mut fixed, rest): (Vec<_>, Vec<_>) = all.into_iter().partition(|(l, _)| fixed_of(l));
+        let reads = |field: &str| {
+            fixed
+                .iter()
+                .chain(&rest)
+                .filter(|(_, r)| r.field == field)
+                .count()
+        };
+        if fixed.iter().any(|(_, r)| reads(&r.field) > 1) {
             return None;
         }
-        let implied = self.carry_outer_constant(a, b)?;
+        let mut filter = std::rc::Rc::clone(&fixed[0].1.filter);
+        let mut implied = Vec::new();
+        for (l, r) in fixed.iter_mut() {
+            r.filter = std::rc::Rc::clone(&filter);
+            implied.push(self.carry_outer_constant(l, r)??);
+            filter = std::rc::Rc::clone(&r.filter);
+        }
+        let mut pairs = fixed.into_iter().chain(rest);
+        let (l, r) = pairs.next()?;
+        (*a, *b) = (l, r);
+        more.extend(pairs);
+        b.filter = std::rc::Rc::clone(&filter);
         for (_, r) in more.iter_mut() {
-            r.filter = std::rc::Rc::clone(&b.filter);
+            r.filter = std::rc::Rc::clone(&filter);
         }
         Some(implied)
     }
@@ -3120,18 +3133,23 @@ impl PgHandler {
     }
 
     /// [`Self::join_select_left_implied`] for a LEFT join planned as
-    /// joined rows (RP-1149).
-    pub(crate) fn joined_left_implied(&self, sel: &secantus_pgplan::Select) -> Option<LeftImplied> {
-        let (mut a, mut b, mut more, _, left_join, _) = self.joined_sides(sel)?;
+    /// joined rows (RP-1149), one for each clause whose outer key the
+    /// WHERE fixes (RP-1595): none where nothing is fixed or the join is
+    /// not modelled.
+    pub(crate) fn joined_left_implied(&self, sel: &secantus_pgplan::Select) -> Vec<LeftImplied> {
+        let Some((mut a, mut b, mut more, _, left_join, _)) = self.joined_sides(sel) else {
+            return Vec::new();
+        };
         if !left_join {
-            return None;
+            return Vec::new();
         }
-        self.carry_outer_constants(&mut a, &mut b, &mut more)?
+        self.carry_outer_constants(&mut a, &mut b, &mut more)
+            .unwrap_or_default()
     }
 
-    /// The redundant clause of a LEFT or anti join planned as joined rows
-    /// whose WHERE fixes its outer key, for the order its join clauses
-    /// print in (RP-1495).
+    /// The redundant clauses of a LEFT or anti join planned as joined rows
+    /// whose WHERE fixes their outer keys, for the order its join clauses
+    /// print in (RP-1495, RP-1595).
     pub(crate) fn joined_fixed_clause(
         &self,
         sel: &secantus_pgplan::Select,
@@ -3140,10 +3158,18 @@ impl PgHandler {
         if !left_join {
             return None;
         }
-        self.carry_outer_constants(&mut a, &mut b, &mut more)??;
+        let fixed = self.carry_outer_constants(&mut a, &mut b, &mut more)?.len();
         let dotted = |k: &str| k.replace(secantus_pgplan::joins::SEP, ".");
+        let keys = std::iter::once((&a, &b))
+            .chain(more.iter().map(|(l, r)| (l, r)))
+            .take(fixed)
+            .map(|(l, r)| (dotted(&l.key), dotted(&r.key)))
+            .collect::<Vec<_>>();
+        if keys.is_empty() {
+            return None;
+        }
         Some(explain::FixedClause {
-            keys: (dotted(&a.key), dotted(&b.key)),
+            keys,
             filters_last: filter.costly?,
         })
     }
@@ -13012,6 +13038,7 @@ fn key_is_expression(h: &mut HashSide, ops: f64, pg_type: &str) {
     h.default_nd = default_nd;
 }
 
+#[derive(Default)]
 struct JoinedSide {
     /// Its join key, as the joined rows name it (`alias` SEP `column`).
     key: String,
@@ -13334,10 +13361,12 @@ fn constant_in_class(pg_type: &str, value: &bson::Bson) -> bool {
 }
 
 /// Whether columns of these two types are of one type, or are two integer
-/// types, which `integer_ops` compares with neither cast (RP-1495).
+/// types, which `integer_ops` compares with neither cast (RP-1495), or a
+/// `varchar` and a `text`, which `text_ops` compares once the `varchar`
+/// is relabelled as `text`, a binary-coercible cast (RP-1595).
 pub(crate) fn one_equality_family(a: &str, b: &str) -> bool {
     let both = |family: &[&str]| family.contains(&a) && family.contains(&b);
-    a == b || both(&["int2", "int4", "int8"])
+    a == b || both(&["int2", "int4", "int8"]) || both(&["text", "varchar"])
 }
 
 /// A narrow join's WHERE predicate on stored field `field` as the clause
@@ -14874,8 +14903,11 @@ fn hash_key_types_match(a: &HashSide, b: &HashSide) -> bool {
     }
     let integer = |t: &str| matches!(t, "int2" | "int4" | "int8");
     let float = |t: &str| matches!(t, "float4" | "float8");
+    // A `varchar` is relabelled as `text`, whose `texteq` hashes both
+    // (RP-1595).
+    let text = |t: &str| matches!(t, "text" | "varchar");
     let pair = |family: &dyn Fn(&str) -> bool| family(&a.pg_type) && family(&b.pg_type);
-    a.pg_type == b.pg_type || pair(&integer) || pair(&float)
+    a.pg_type == b.pg_type || pair(&integer) || pair(&float) || pair(&text)
 }
 
 /// The collation a join clause over these two keys compares under, as
@@ -15594,19 +15626,26 @@ fn hash_join_of_with(
 /// join stops reading it at the first match: over an index on the key
 /// that is no gain only where the constant leaves one row
 /// ([`PgHandler::no_further_index`] excludes an index on another key).
+///
+/// The first `fixed - 1` clauses of `more` are fixed too (RP-1595), each
+/// thrown back redundant as the first one is.
 fn fixed_outer_join_of(
     a: HashSide,
     b: HashSide,
     more: &[(HashSide, HashSide)],
+    fixed: usize,
     anti: bool,
     filter: JoinFilterCost,
 ) -> Option<JoinEstimate> {
     use secantus_pgplan::joincost::{self, InPath, JoinSide, KeyStats};
     filter.costly?;
     let (a, b) = under_clause_collation(a, b)?;
+    let (redundant, further) = more.split_at(fixed.checked_sub(1)?.min(more.len()));
     if !hash_key_types_match(&a, &b)
         || more.iter().any(|(x, y)| !hash_key_types_match(x, y))
-        || (b.key_indexed && b.scan.2 > 1.0)
+        || std::iter::once(&b)
+            .chain(redundant.iter().map(|(_, y)| y))
+            .any(|y| y.key_indexed && y.scan.2 > 1.0)
     {
         return None;
     }
@@ -15649,8 +15688,8 @@ fn fixed_outer_join_of(
     let keys_b: Vec<KeyStats<'_>> = std::iter::once(key(&b))
         .chain(more.iter().map(|(_, y)| key(y)))
         .collect();
-    // The join clauses' selectivity, the first one's 1.
-    let selectivity: f64 = more
+    // The join clauses' selectivity, a redundant one's 1.
+    let selectivity: f64 = further
         .iter()
         .map(|(x, y)| joincost::eqjoinsel_inner(&key(x), &key(y)))
         .product();
@@ -15679,7 +15718,12 @@ fn fixed_outer_join_of(
     };
     let qp = filter.ops * costsize::CPU_OPERATOR_COST;
     let qual = costsize::CPU_OPERATOR_COST * (1.0 + more.len() as f64) + qp;
-    let forward = || factors(&mut more.iter().map(|(x, y)| (key(x), key(y))), inner.rows);
+    let forward = || {
+        factors(
+            &mut further.iter().map(|(x, y)| (key(x), key(y))),
+            inner.rows,
+        )
+    };
     let (rows, plan, mut costs);
     if anti {
         let f = forward()?;
@@ -15714,7 +15758,7 @@ fn fixed_outer_join_of(
         costs.push(hash(&outer, &inner, f, &keys_b));
         let back = if outer.unique {
             Some(factors(
-                &mut more.iter().map(|(x, y)| (key(y), key(x))),
+                &mut further.iter().map(|(x, y)| (key(y), key(x))),
                 outer.rows,
             )?)
         } else {
@@ -15730,7 +15774,7 @@ fn fixed_outer_join_of(
     let (kept, cheapest, _) = joincost::base_pathlist(&paths, false)?;
     let won = *kept.get(cheapest)?;
     let (startup, total) = costs[won];
-    if !more.is_empty() {
+    if !further.is_empty() {
         let sort =
             |s: &HashSide| joincost::cost_sort(s.scan.1, s.scan.2.max(1.0), s.scan.3, None).0;
         let sorts = sort(&a) + sort(&b);
