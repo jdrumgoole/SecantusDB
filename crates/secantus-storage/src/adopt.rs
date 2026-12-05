@@ -291,6 +291,10 @@ fn index_payload(ix: &Document, build_seq: i64) -> Option<(String, Document)> {
             options.insert(k.clone(), v.clone());
         }
     }
+    // A version 1 index is keyed in KeyString V0: its registry row says so.
+    if crate::ixkeys::keystring_version(spec) == secantus_core::keystring::Version::V0 {
+        options.insert("v", spec.get("v").cloned().unwrap_or(Bson::Int32(1)));
+    }
     options.insert(crate::BUILD_SEQ, build_seq);
     if options
         .get_document("collation")

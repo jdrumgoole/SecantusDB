@@ -1766,16 +1766,6 @@ Still different:
       46579348152, found with RM-927, 2026-12-01).
       Verify: tests/backlog/test_rm_040_split.py::test_a_writes_operation_time_is_its_own
       Backlog-ID: RM-969
-- [ ] **A `v: 1` index is stored as version 2.** mongod 8.2.11 keys it in
-      KeyString V0 (`formatVersion` 6 or 13) and its `_mdb_catalog` row says
-      `v: 1`. Here its table is keyed as a version 2 one (`formatVersion` 8
-      or 14) and its row says 2, so a mongod handed the store lists 2;
-      `listIndexes` and `$listCatalog` answer 1 from the registry
-      (`list_asked_versions`). The row must not say 1 before the table is
-      keyed so, and `store_format` refuses a version 1 index. It needs
-      KeyString V0, written and adopted. (Found with RM-928, 2026-12-01.)
-      Verify: tests/backlog/test_rm_storage_model.py::test_mongod_opens_a_version_1_index_as_one
-      Backlog-ID: RM-1063
 
 ### 7.081 Geo queries -- 2026-10-13
 

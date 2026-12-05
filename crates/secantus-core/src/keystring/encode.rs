@@ -518,6 +518,27 @@ impl Builder {
                 return;
             }
 
+            if self.version == Version::V0 {
+                debug_assert_eq!(dcm, DCM_EQUAL_TO_DOUBLE);
+                // There is a fractional part: the integer part, its low bit
+                // set, then the mantissa bytes that hold fractional bits.
+                self.append_preshifted_integer_portion(
+                    (integer_part << 1) | 1,
+                    is_negative,
+                    invert,
+                );
+                let fractional_bits = 53 - (64 - integer_part.leading_zeros() as usize);
+                let fractional_bytes = fractional_bits.div_ceil(8);
+                debug_assert!(fractional_bytes > 0);
+                let mantissa = num.to_bits() & !(u64::MAX << fractional_bits);
+                let be = mantissa.to_be_bytes();
+                self.put_bytes(
+                    &be[8 - fractional_bytes..],
+                    if is_negative { !invert } else { invert },
+                );
+                return;
+            }
+
             let fractional_bytes = ((integer_part << 1).leading_zeros() / 8) as usize;
             let ct = if is_negative {
                 ctype::NUMERIC_NEGATIVE_8_BYTE_INT + fractional_bytes as u8
@@ -555,7 +576,10 @@ impl Builder {
         );
 
         let mut encoded: u64;
-        if magnitude >= TINIEST_DOUBLE_WITH_2_BIT_DCM_VALUE {
+        if self.version == Version::V0 {
+            // The raw double, its sign bit kept.
+            encoded = value.to_bits();
+        } else if magnitude >= TINIEST_DOUBLE_WITH_2_BIT_DCM_VALUE {
             // Values in [2**-255, 1) get the prefix 0b11.
             encoded = magnitude.to_bits();
             debug_assert_eq!(encoded & (0x3u64 << 62), 0);
@@ -592,7 +616,9 @@ impl Builder {
         );
 
         let mut encoded = value.to_bits();
-        if value.is_finite() {
+        if self.version == Version::V0 {
+            // V0 keeps the raw double.
+        } else if value.is_finite() {
             encoded <<= 1;
             encoded &= !(1u64 << 63);
             encoded |= u64::from(dcm != DCM_EQUAL_TO_DOUBLE);
@@ -639,6 +665,11 @@ impl Builder {
     }
 
     fn append_number_decimal(&mut self, d128: &Decimal128, invert: bool) -> Result<()> {
+        if self.version < Version::V1 {
+            return Err(Error::UnsupportedFormat(
+                "Index version does not support NumberDecimal".into(),
+            ));
+        }
         let dec = D::from_bson(d128);
         let (neg, coef, bexp) = match dec {
             D::Fin { neg, coef, bexp } => (neg, coef, bexp),

@@ -108,8 +108,23 @@ pub fn is_buckets_collection(coll: &str) -> bool {
 /// `configString` changes. The server's own startup default
 /// (`--wiredTigerIndexConfigString`) is the empty slot before them.
 /// `logged` is the store's logging mode; the caller's data-table mode follows.
-pub fn index_table_cfg(unique: bool, defaults: &str, own: Option<&str>, logged: bool) -> String {
-    let format_version = if unique { 14 } else { 8 };
+///
+/// A `v: 1` index (`keystring_v0`), keyed in KeyString V0, is
+/// `formatVersion=6`, or 13 when unique (mongod 8.2.11's
+/// `kDataFormatV1KeyStringV0IndexVersionV1` / `kDataFormatV3KeyStringV0UniqueIndexVersionV1`).
+pub fn index_table_cfg(
+    unique: bool,
+    keystring_v0: bool,
+    defaults: &str,
+    own: Option<&str>,
+    logged: bool,
+) -> String {
+    let format_version = match (unique, keystring_v0) {
+        (false, false) => 8,
+        (true, false) => 14,
+        (false, true) => 6,
+        (true, true) => 13,
+    };
     let tail = if logged { ",log=(enabled=true)" } else { "" };
     // The empty slots are mongod's: the server-wide default
     // (`--wiredTigerIndexConfigString`) before the collection's, and ones
@@ -126,7 +141,7 @@ pub fn index_table_cfg(unique: bool, defaults: &str, own: Option<&str>, logged: 
 /// An index's table with no user options: `_id_`'s, and every index's of a
 /// collection with no `indexOptionDefaults`.
 pub fn default_index_table_cfg(unique: bool, logged: bool) -> String {
-    index_table_cfg(unique, "", Some(""), logged)
+    index_table_cfg(unique, false, "", Some(""), logged)
 }
 
 /// The `storageEngine.wiredTiger.configString` of a `storageEngine` option

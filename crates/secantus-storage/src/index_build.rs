@@ -211,7 +211,7 @@ impl BuildIndex {
         payload.insert("options", Bson::Document(self.stored.clone()));
         let event = index_event_spec(&payload, &self.name);
         let mut spec = Document::new();
-        spec.insert("v", 2i32);
+        spec.insert("v", crate::spec_version(&self.stored));
         spec.insert("key", Bson::Document(self.key.clone()));
         spec.insert("name", self.name.clone());
         for (k, v) in &event {

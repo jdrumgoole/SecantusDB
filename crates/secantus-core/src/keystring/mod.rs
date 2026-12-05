@@ -1,4 +1,4 @@
-//! MongoDB's KeyString (`mongo/db/storage/key_string`, version V1), ported.
+//! MongoDB's KeyString (`mongo/db/storage/key_string`, versions V0 and V1), ported.
 //!
 //! A KeyString is a BSON-ordered, memcmp-comparable encoding of an index key:
 //! the bytes of two keys compare as the BSON values compare. This is the
@@ -14,8 +14,10 @@
 //! store a real mongod wrote (`tests/fixtures/storage_model/mongod-8.2.11-layout.json`,
 //! checked by `tests/keystring_mongod_fixture.rs`).
 //!
-//! Only version V1 is implemented: it is the only version mongod 8.x creates
-//! indexes with (V0 belongs to index versions that predate Decimal128).
+//! V1 keys every `v: 2` index; V0 keys a `v: 1` index, which mongod 8.x
+//! still builds when asked. V0 differs only in numbers: a fractional double
+//! keeps its raw mantissa bytes, a small or large double its raw bits, `-0.0`
+//! has a 2-bit TypeBits code, and Decimal128 is refused (`UnsupportedFormat`).
 //!
 //! ```
 //! use bson::Bson;
@@ -38,7 +40,7 @@ mod typebits;
 mod tests;
 
 pub use decode::{
-    decode_record_id_long, decode_record_id_str_at_end, get_key_size, to_bson,
+    decode_record_id_long, decode_record_id_str_at_end, get_key_size, get_key_size_v, to_bson,
     without_discriminator_at_end, without_record_id_long_at_end, without_record_id_str_at_end,
 };
 pub use encode::{Builder, StringTransform};
@@ -46,9 +48,10 @@ pub use typebits::TypeBits;
 
 use std::fmt;
 
-/// `key_string::Version`. Only V1 exists here (see the module docs).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// `key_string::Version` (see the module docs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Version {
+    V0,
     V1,
 }
 
@@ -124,6 +127,8 @@ pub enum Error {
     Invariant(String),
     /// A builder method called out of order.
     BadState(String),
+    /// A value this KeyString version cannot hold (a Decimal128 in V0).
+    UnsupportedFormat(String),
 }
 
 impl Error {
@@ -142,6 +147,7 @@ impl fmt::Display for Error {
             Error::CannotBuildIndexKeys(m) => write!(f, "{m}"),
             Error::Invariant(m) => write!(f, "KeyString invariant failed: {m}"),
             Error::BadState(m) => write!(f, "KeyString builder state error: {m}"),
+            Error::UnsupportedFormat(m) => write!(f, "{m}"),
         }
     }
 }

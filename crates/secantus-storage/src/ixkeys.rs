@@ -52,10 +52,34 @@ pub(crate) struct KeyShape {
     /// Key slots whose strings are never put through the collation (a
     /// wildcard index's `$_path`).
     uncollated: Vec<usize>,
+    /// The KeyString version: V0 for a `v: 1` index, V1 for `v: 2`.
+    version: Version,
 }
 
-fn unsupported(_: keystring::Error) -> StorageError {
-    StorageError::UnsupportedValue
+/// The KeyString version an index of spec version `v` is keyed in: V0 for
+/// `v: 1`, V1 otherwise (mongod's `IndexDescriptor::getKeyStringVersion`).
+pub(crate) fn keystring_version(opts: &Document) -> Version {
+    match opts.get("v").and_then(|v| match v {
+        Bson::Int32(n) => Some(i64::from(*n)),
+        Bson::Int64(n) => Some(*n),
+        Bson::Double(f) => Some(*f as i64),
+        _ => None,
+    }) {
+        Some(1) => Version::V0,
+        _ => Version::V1,
+    }
+}
+
+fn unsupported(e: keystring::Error) -> StorageError {
+    match e {
+        // mongod's `UnsupportedFormat` (12), wrapped by an update's executor.
+        keystring::Error::UnsupportedFormat(errmsg) => StorageError::QueryError {
+            code: 12,
+            errmsg,
+            exec: true,
+        },
+        _ => StorageError::UnsupportedValue,
+    }
 }
 
 impl KeyShape {
@@ -76,7 +100,14 @@ impl KeyShape {
             bytes_order: order == BinDataOrder::Bytes,
             clustered: false,
             uncollated: Vec::new(),
+            version: Version::V1,
         }
+    }
+
+    /// This shape for an index keyed in KeyString `version`.
+    pub fn version(mut self, version: Version) -> Self {
+        self.version = version;
+        self
     }
 
     /// This shape with the strings of key slot `at` kept out of the
@@ -114,7 +145,7 @@ impl KeyShape {
     }
 
     fn builder(&self, discriminator: Discriminator) -> Builder {
-        Builder::with_discriminator(Version::V1, self.ordering, discriminator)
+        Builder::with_discriminator(self.version, self.ordering, discriminator)
     }
 
     fn append(&self, b: &mut Builder, v: &Bson) -> Result<()> {
@@ -181,7 +212,7 @@ impl KeyShape {
     pub fn decode_id(&self, key: &[u8], value: &[u8]) -> Result<(Bson, i64)> {
         let bad = || StorageError::Internal("an _id index entry is not a KeyString".into());
         let (rid, used) = keystring::decode_record_id_long(value).map_err(|_| bad())?;
-        let tb = TypeBits::from_buffer(Version::V1, &value[used..]).map_err(|_| bad())?;
+        let tb = TypeBits::from_buffer(self.version, &value[used..]).map_err(|_| bad())?;
         let mut values = keystring::to_bson(key, self.ordering, &tb).map_err(|_| bad())?;
         if values.len() != 1 {
             return Err(bad());
@@ -242,7 +273,7 @@ impl KeyShape {
     /// An entry's values and RecordId.
     pub fn decode(&self, key: &[u8], type_bits: &[u8]) -> Result<(Vec<Bson>, RecordId)> {
         let bad = || StorageError::Internal("an index entry is not a KeyString".into());
-        let tb = TypeBits::from_buffer(Version::V1, type_bits).map_err(|_| bad())?;
+        let tb = TypeBits::from_buffer(self.version, type_bits).map_err(|_| bad())?;
         let (without_rid, rid) = if self.clustered {
             let (p, r) = keystring::without_record_id_str_at_end(key).map_err(|_| bad())?;
             (p, RecordId::Bytes(r.to_vec()))

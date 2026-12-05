@@ -7,7 +7,7 @@ use super::typebits::{
     K_NEGATIVE_DOUBLE_ZERO, K_SYMBOL,
 };
 use super::{
-    ctype, Error, Ordering, Result, DCM_EQUAL_TO_DOUBLE, DCM_EQUAL_TO_DOUBLE_15,
+    ctype, Error, Ordering, Result, Version, DCM_EQUAL_TO_DOUBLE, DCM_EQUAL_TO_DOUBLE_15,
     DCM_LARGER_THAN_15, DCM_LESS_THAN_15, K_END, K_GREATER, K_LESS,
     RECORD_ID_STR_ENCODED_SIZE_MAX_BYTES,
 };
@@ -460,10 +460,18 @@ fn to_bson_value(
                 is_negative = true;
             }
             let original = tb.read_numeric()?;
+            if tb.version() == Version::V0 && original == K_DECIMAL {
+                return Err(Error::format(
+                    "Unexpected decimal encoding for V0 KeyString.",
+                ));
+            }
             let mut encoded = reader.u64_be(inverted)?;
             let mut has_continuation = false;
             let mut bin: f64;
-            if encoded & (1u64 << 63) == 0 {
+            if tb.version() == Version::V0 {
+                // V0 stored the raw double.
+                bin = f64::from_bits(encoded);
+            } else if encoded & (1u64 << 63) == 0 {
                 // In the range of finite doubles.
                 has_continuation = encoded & 1 == 1;
                 encoded >>= 1;
@@ -529,6 +537,13 @@ fn to_bson_value(
             }
             let original = tb.read_numeric()?;
             let mut encoded = reader.u64_be(inverted)?;
+            if tb.version() == Version::V0 {
+                // The raw double was stored intact, sign bit included.
+                if original != K_DOUBLE {
+                    return Err(Error::format("Invalid type bits for small number."));
+                }
+                return Ok(Bson::Double(f64::from_bits(encoded)));
+            }
             match encoded >> 62 {
                 0x0 => {
                     // A decimal smaller in magnitude than 2**-1074.
@@ -646,6 +661,31 @@ fn to_bson_value(
                 };
             }
 
+            // V0: anything fractional is a double, its mantissa bytes kept.
+            if tb.version() == Version::V0 {
+                if original != K_DOUBLE {
+                    return Err(Error::format("Expected type double for fractional part."));
+                }
+                let ip = integer_part as u64;
+                if ip >= 1u64 << 53 {
+                    return Err(Error::format("Integer part is too big to be a double."));
+                }
+                let exponent = u64::from(63 - ip.leading_zeros());
+                let fractional_bits = 52 - exponent;
+                let fractional_bytes = fractional_bits.div_ceil(8);
+                let mut bits = ip << fractional_bits;
+                bits &= !(1u64 << 52); // the implicit leading 1
+                bits |= (exponent + 1023) << 52;
+                if is_negative {
+                    bits |= 1u64 << 63;
+                }
+                for i in 0..fractional_bytes {
+                    let byte = u64::from(reader.u8(inverted)?);
+                    bits |= byte << ((fractional_bytes - i - 1) * 8);
+                }
+                return Ok(Bson::Double(f64::from_bits(bits)));
+            }
+
             // V1: every numeric value with a fraction has at least 8 bytes.
             let frac_bytes = 8 - ctype::num_bytes_for_int(c);
             let mut encoded_fraction = integer_part as u64;
@@ -691,7 +731,7 @@ fn to_bson_value(
 // Skipping values (`filterKeyFromKeyString`) and the key size
 // ---------------------------------------------------------------------------
 
-fn skip_bson(reader: &mut Rd<'_>, inverted: bool) -> Result<()> {
+fn skip_bson(reader: &mut Rd<'_>, inverted: bool, v: Version) -> Result<()> {
     while reader.u8(inverted)? != 0 {
         if inverted {
             reader.inverted_cstring()?;
@@ -699,12 +739,12 @@ fn skip_bson(reader: &mut Rd<'_>, inverted: bool) -> Result<()> {
             reader.cstring()?;
         }
         let ct = reader.u8(inverted)?;
-        skip_value(ct, reader, inverted)?;
+        skip_value(ct, reader, inverted, v)?;
     }
     Ok(())
 }
 
-fn skip_value(ct: u8, reader: &mut Rd<'_>, inverted: bool) -> Result<()> {
+fn skip_value(ct: u8, reader: &mut Rd<'_>, inverted: bool, v: Version) -> Result<()> {
     let mut inverted = inverted;
     match ct {
         ctype::MIN_KEY
@@ -737,7 +777,7 @@ fn skip_value(ct: u8, reader: &mut Rd<'_>, inverted: bool) -> Result<()> {
             } else {
                 reader.cstring_with_nuls()?;
             }
-            skip_bson(reader, inverted)?;
+            skip_bson(reader, inverted, v)?;
         }
         ctype::BIN_DATA => {
             let mut size = reader.u8(inverted)? as usize;
@@ -761,20 +801,20 @@ fn skip_value(ct: u8, reader: &mut Rd<'_>, inverted: bool) -> Result<()> {
             reader.skip(size)?;
             reader.skip(12)?;
         }
-        ctype::OBJECT => skip_bson(reader, inverted)?,
+        ctype::OBJECT => skip_bson(reader, inverted, v)?,
         ctype::ARRAY => loop {
             let et = reader.u8(inverted)?;
             if et == 0 {
                 break;
             }
-            skip_value(et, reader, inverted)?;
+            skip_value(et, reader, inverted, v)?;
         },
         ctype::NUMERIC_NEGATIVE_LARGE_MAGNITUDE | ctype::NUMERIC_POSITIVE_LARGE_MAGNITUDE => {
             if ct == ctype::NUMERIC_NEGATIVE_LARGE_MAGNITUDE {
                 inverted = !inverted;
             }
             let encoded = reader.u64_be(inverted)?;
-            if encoded == !0u64 {
+            if v == Version::V0 || encoded == !0u64 {
                 return Ok(());
             }
             if encoded & (1u64 << 63) == 0 {
@@ -790,6 +830,9 @@ fn skip_value(ct: u8, reader: &mut Rd<'_>, inverted: bool) -> Result<()> {
                 inverted = !inverted;
             }
             let encoded = reader.u64_be(inverted)?;
+            if v == Version::V0 {
+                return Ok(());
+            }
             match encoded >> 62 {
                 0x0 => {
                     reader.skip(8)?;
@@ -824,6 +867,11 @@ fn skip_value(ct: u8, reader: &mut Rd<'_>, inverted: bool) -> Result<()> {
                 return Ok(());
             }
             let integer_part = encoded_integer_part >> 1;
+            if v == Version::V0 {
+                let exponent = 63 - integer_part.leading_zeros() as usize;
+                reader.skip((52 - exponent).div_ceil(8))?;
+                return Ok(());
+            }
             let frac_bytes = 8 - ctype::num_bytes_for_int(c);
             let mut encoded_fraction = integer_part;
             for _ in 0..frac_bytes {
@@ -846,6 +894,11 @@ fn skip_value(ct: u8, reader: &mut Rd<'_>, inverted: bool) -> Result<()> {
 /// `getKeySize`: the number of bytes the key's values and end byte occupy, or
 /// 0 when `data` ends before a complete key.
 pub fn get_key_size(data: &[u8], ordering: Ordering) -> Result<usize> {
+    get_key_size_v(data, ordering, Version::V1)
+}
+
+/// [`get_key_size`] for a key of KeyString version `v`.
+pub fn get_key_size_v(data: &[u8], ordering: Ordering, v: Version) -> Result<usize> {
     if data.is_empty() {
         return Err(Error::invariant("empty KeyString"));
     }
@@ -860,7 +913,7 @@ pub fn get_key_size(data: &[u8], ordering: Ordering) -> Result<usize> {
         if ct == K_END {
             return Ok(data.len() - reader.remaining());
         }
-        skip_value(ct, &mut reader, invert)?;
+        skip_value(ct, &mut reader, invert, v)?;
         i += 1;
     }
 }
