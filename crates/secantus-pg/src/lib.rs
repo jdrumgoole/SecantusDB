@@ -14169,6 +14169,7 @@ impl PgHandler {
         // key's equivalence class: each side is then filtered by it, and an
         // inner join is left with no join clause.
         let (implied, implied_by) = self.narrow_with_implied(join)?;
+        let written = join;
         let join = implied.as_ref();
         // Each side's WHERE as the filter its scan is priced under.
         let mut filters = [Vec::new(), Vec::new()];
@@ -14194,7 +14195,10 @@ impl PgHandler {
             self.join_side(&join.left.0, JoinKey::Column(&lc), &lfilter, 0),
             self.join_side(&join.right.0, JoinKey::Column(&rc), &rfilter, 0),
         ) else {
-            return None;
+            // Over an analysed table: the right join EXPLAIN's estimator
+            // picks, if it does (RP-1617).
+            let (method, a_rows) = self.narrow_analysed_right_join(written, limit)?;
+            return Some((method, lf, rf, a_rows));
         };
         let limit = limit.map(|n| n as f64);
         let method = match implied_by {
@@ -14205,6 +14209,94 @@ impl PgHandler {
             }
         };
         Some((method, lf, rf, a.rows))
+    }
+
+    /// The right join EXPLAIN's estimator picks for the narrow LEFT join
+    /// `join` over an analysed table, which [`PgHandler::join_side`] does
+    /// not price (RP-1617): its Hash Right Join, hashing the preserved side,
+    /// or its Merge Right Join, reading that side as the merge's inner; and
+    /// the preserved side's estimated rows, which size the hash table. The
+    /// estimate is the one `EXPLAIN` draws for the same join
+    /// ([`PgHandler::join_select_hash_estimate`]), over a select of the join
+    /// alone. `None` under a LIMIT, where no table is analysed, for a join
+    /// PostgreSQL removes, and for any other pick: a hash join hashing the
+    /// nullable side or a nested loop keeps the preserved side outer, and
+    /// its rows come as RP-2027 says.
+    fn narrow_analysed_right_join(
+        &self,
+        join: &secantus_pgplan::JoinSelect,
+        limit: Option<usize>,
+    ) -> Option<(secantus_pgplan::joincost::JoinMethod, f64)> {
+        use crate::scan_estimate::JoinPick;
+        use secantus_pgplan::joincost::JoinMethod;
+        if limit.is_some() || !join.left_join {
+            return None;
+        }
+        let analysed = |table: &str| {
+            self.planner_table_lazy(table, &|| None)
+                .is_some_and(|pt| pt.analyzed.is_some())
+        };
+        if !analysed(&join.left.0) && !analysed(&join.right.0) {
+            return None;
+        }
+        // A join nothing reads the nullable side of, unique on its key, is
+        // removed (`remove_useless_joins`, RP-1060): the preserved side's
+        // scan, in its order.
+        let nullable = &join.right.1;
+        let nullable_key = join
+            .on
+            .as_ref()
+            .map(|(a, b)| if a.0 == *nullable { a } else { b });
+        let reads_nullable = join.columns.iter().any(|(_, alias, _)| alias == nullable)
+            || join
+                .order
+                .as_ref()
+                .is_some_and(|(alias, _, _)| alias == nullable);
+        if !reads_nullable
+            && nullable_key.is_some_and(|(alias, col)| {
+                alias == nullable
+                    && self.unique_index_fixed(&join.right.0, std::slice::from_ref(col))
+            })
+        {
+            return None;
+        }
+        let sel = secantus_pgplan::Select {
+            table: String::new(),
+            windows: Vec::new(),
+            sub: None,
+            series: None,
+            join: Some(Box::new(join.clone())),
+            columns: Vec::new(),
+            casts: Vec::new(),
+            filter: Document::new(),
+            residual: None,
+            order: Vec::new(),
+            limit: None,
+            offset: 0,
+            with_ties: false,
+            distinct: secantus_pgplan::Distinct::None,
+            lock: None,
+            lock_clauses: Vec::new(),
+            sort_input: Vec::new(),
+        };
+        // The outer side's estimate first, then the inner's: under a right
+        // join the inner is the preserved side.
+        let (_, inner, _, pick, _) = self.join_select_hash_estimate(&sel)?;
+        match pick {
+            JoinPick::Hash { swap: true } => Some((JoinMethod::HashRightB, inner.2)),
+            JoinPick::Merge {
+                b_outer: true,
+                plan,
+                ..
+            } => Some((
+                JoinMethod::MergeRightB {
+                    a_by_index: plan.presorted.1,
+                    b_by_index: plan.presorted.0,
+                },
+                inner.2,
+            )),
+            _ => None,
+        }
     }
 
     /// A narrow join with the equalities its WHERE implies through the ON
@@ -14437,6 +14529,7 @@ impl PgHandler {
         // so the nested loop below walks the outer side's rows in turn.
         let mut swapped = None;
         let mut right_join_misses: Option<Vec<Document>> = None;
+        let mut merge_right: Option<Vec<MergeRightPart>> = None;
         let limit = if join.order.is_none() { bound } else { None };
         if let Some((method, lf, rf, a_rows)) = self.narrow_join_method(join, limit) {
             // The equalities the WHERE implies filter each side too.
@@ -14485,6 +14578,29 @@ impl PgHandler {
                 j.left_join = false;
                 std::mem::swap(rows, &mut right_rows);
                 swapped = Some(j);
+            } else if let secantus_pgplan::joincost::JoinMethod::MergeRightB {
+                a_by_index,
+                b_by_index,
+            } = method
+            {
+                // A merge right join (RP-1617): both sides in key order, the
+                // preserved side the merge's inner.
+                reorder_join_inputs(
+                    secantus_pgplan::joincost::JoinMethod::MergeOuterB {
+                        a_by_index,
+                        b_by_index,
+                    },
+                    rows,
+                    &lf,
+                    &mut right_rows,
+                    &rf,
+                );
+                merge_right = Some(merge_right_parts(
+                    std::mem::take(rows),
+                    &lf,
+                    &right_rows,
+                    &rf,
+                ));
             } else if joincost_outer_is_b(method) {
                 let mut j = join.clone();
                 std::mem::swap(&mut j.left, &mut j.right);
@@ -14496,20 +14612,52 @@ impl PgHandler {
         let original = join;
         let join = swapped.as_ref().unwrap_or(join);
         let mut out = Vec::new();
-        self.join_docs_core(
-            join,
-            &mut |sink| {
-                if let Some(rows) = left_rows.take() {
-                    sink(rows)?;
-                }
-                Ok(())
-            },
-            right_rows,
-            &mut |docs| {
-                out.extend(docs);
-                Ok(true)
-            },
-        )?;
+        if let Some(parts) = merge_right {
+            // Each key's rows where the merge passes them: a part of
+            // preserved rows each with what it matches, or a key both sides
+            // repeat, its matches outer, each with every preserved row of
+            // the key in turn.
+            let mut inner_join = join.clone();
+            std::mem::swap(&mut inner_join.left, &mut inner_join.right);
+            std::mem::swap(&mut inner_join.left_sub, &mut inner_join.right_sub);
+            inner_join.left_join = false;
+            for part in parts {
+                let (j, outer, inner) = match part {
+                    MergeRightPart::Preserved { rows, matches } => (join, rows, matches),
+                    MergeRightPart::Repeated { matches, rows } => (&inner_join, matches, rows),
+                };
+                let mut outer = Some(outer);
+                self.join_docs_core(
+                    j,
+                    &mut |sink| {
+                        if let Some(rows) = outer.take() {
+                            sink(rows)?;
+                        }
+                        Ok(())
+                    },
+                    inner,
+                    &mut |docs| {
+                        out.extend(docs);
+                        Ok(true)
+                    },
+                )?;
+            }
+        } else {
+            self.join_docs_core(
+                join,
+                &mut |sink| {
+                    if let Some(rows) = left_rows.take() {
+                        sink(rows)?;
+                    }
+                    Ok(())
+                },
+                right_rows,
+                &mut |docs| {
+                    out.extend(docs);
+                    Ok(true)
+                },
+            )?;
+        }
         if let Some(misses) = right_join_misses {
             let mut misses = Some(misses);
             self.join_docs_core(
@@ -69242,6 +69390,56 @@ fn fold_repeated_equalities(
 }
 
 #[cfg(test)]
+mod merge_right_parts_tests {
+    use super::{merge_right_parts, MergeRightPart};
+    use bson::{doc, Bson, Document};
+
+    fn names(rows: &[Document]) -> Vec<&str> {
+        rows.iter().map(|d| d.get_str("b").unwrap()).collect()
+    }
+
+    /// A merge right join's runs (RP-1617): keys at most one side repeats
+    /// stay with the preserved rows, each with its matches; a key both
+    /// sides repeat is its matches outer, the preserved rows inner; a NULL
+    /// key, last in the Sort, matches nothing.
+    #[test]
+    fn a_key_both_sides_repeat_puts_its_matches_outer() {
+        let preserved = vec![
+            doc! {"a": 1, "b": "p1"},
+            doc! {"a": 2, "b": "p2"},
+            doc! {"a": 2, "b": "p2b"},
+            doc! {"a": 3, "b": "p3"},
+            doc! {"a": 4, "b": "p4"},
+            doc! {"a": Bson::Null, "b": "pn"},
+        ];
+        let other = vec![
+            doc! {"a": 1, "b": "o1"},
+            doc! {"a": 1, "b": "o1b"},
+            doc! {"a": 2, "b": "o2"},
+            doc! {"a": 2, "b": "o2b"},
+            doc! {"a": 4, "b": "o4"},
+            doc! {"a": Bson::Null, "b": "on"},
+        ];
+        let parts = merge_right_parts(preserved, "a", &other, "a");
+        let got: Vec<(bool, Vec<&str>, Vec<&str>)> = parts
+            .iter()
+            .map(|p| match p {
+                MergeRightPart::Preserved { rows, matches } => (false, names(rows), names(matches)),
+                MergeRightPart::Repeated { matches, rows } => (true, names(matches), names(rows)),
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (false, vec!["p1"], vec!["o1", "o1b"]),
+                (true, vec!["o2", "o2b"], vec!["p2", "p2b"]),
+                (false, vec!["p3", "p4", "pn"], vec!["o4"]),
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
 mod fold_repeated_equalities_tests {
     use super::fold_repeated_equalities;
     use bson::Bson;
@@ -69306,6 +69504,81 @@ fn reorder_join_inputs(
     rf: &str,
 ) {
     reorder_join_inputs_on(method, left, &[lf.to_string()], right, &[rf.to_string()]);
+}
+
+/// A run of a narrow merge right join's rows (RP-1617), the preserved
+/// side the merge's inner (`ExecMergeJoin` with the preserved side as
+/// `JOIN_RIGHT`'s inner).
+enum MergeRightPart {
+    /// Preserved rows in key order, each joined to `matches` as the LEFT
+    /// join they are: what each matches comes with it, which is the order
+    /// the merge emits where a key repeats on at most one side, and a row
+    /// nothing matches comes in its key's place.
+    Preserved {
+        rows: Vec<Document>,
+        matches: Vec<Document>,
+    },
+    /// A key both sides repeat: each of its `matches` (the outer) in turn,
+    /// with every preserved row of the key (the inner, marked and restored).
+    Repeated {
+        matches: Vec<Document>,
+        rows: Vec<Document>,
+    },
+}
+
+/// Split `preserved`, in key order on `pf`, into the runs a merge right join
+/// over `other`, in key order on `of`, emits them in ([`MergeRightPart`]).
+/// A NULL key matches nothing and sorts last, so its rows end the last run.
+fn merge_right_parts(
+    preserved: Vec<Document>,
+    pf: &str,
+    other: &[Document],
+    of: &str,
+) -> Vec<MergeRightPart> {
+    let index = crate::stream_join::NarrowIndex::new(other, of);
+    let key = |d: &Document| d.get(pf).filter(|v| **v != Bson::Null).cloned();
+    let mut parts: Vec<MergeRightPart> = Vec::new();
+    let (mut rows, mut matched): (Vec<Document>, Vec<usize>) = (Vec::new(), Vec::new());
+    let take = |matched: &mut Vec<usize>| -> Vec<Document> {
+        matched.sort_unstable();
+        matched.drain(..).map(|i| other[i].clone()).collect()
+    };
+    let mut preserved = preserved.into_iter().peekable();
+    while let Some(first) = preserved.next() {
+        let Some(k) = key(&first) else {
+            rows.push(first);
+            continue;
+        };
+        let mut group = vec![first];
+        while let Some(next) = preserved.next_if(|d| {
+            key(d).is_some_and(|v| secantus_pgplan::compare_values(&v, &k) == Some(Ordering::Equal))
+        }) {
+            group.push(next);
+        }
+        let hits = index.matches(other, of, Some(&k));
+        if group.len() > 1 && hits.len() > 1 {
+            if !rows.is_empty() {
+                parts.push(MergeRightPart::Preserved {
+                    rows: std::mem::take(&mut rows),
+                    matches: take(&mut matched),
+                });
+            }
+            parts.push(MergeRightPart::Repeated {
+                matches: hits.into_iter().map(|i| other[i].clone()).collect(),
+                rows: group,
+            });
+        } else {
+            rows.extend(group);
+            matched.extend(hits);
+        }
+    }
+    if !rows.is_empty() {
+        parts.push(MergeRightPart::Preserved {
+            rows,
+            matches: take(&mut matched),
+        });
+    }
+    parts
 }
 
 /// `reorder_join_inputs` for a join on several clauses: each side sorted on

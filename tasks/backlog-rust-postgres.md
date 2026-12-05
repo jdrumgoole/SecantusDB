@@ -2824,10 +2824,12 @@ a regression test.
       (`JoinSelect`), executed by `join_docs_with` and streamed by
       `prepared_narrow`, which consult only `narrow_join_method`, and that
       declines over an analysed table (`join_side`). EXPLAIN prices the
-      same join through `join_select_hash_estimate`; neither the hashed
+      same join through `join_select_hash_estimate`; since RP-1617
+      `narrow_analysed_right_join` asks it for a LEFT join's Hash or Merge
+      Right Join, but an inner join's picks, and a LEFT join's hash join
+      hashing the nullable side, are not applied: neither the hashed
       side's order, nor a hash join with the right side hashed (the swap,
-      `HashOuterB`), nor a merge join's sort is applied there. Found while
-      working RP-1598.
+      `HashOuterB`), nor a merge join's sort. Found while working RP-1598.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[rows of an analysed narrow hash join follow its plan]
       Backlog-ID: RP-2027
 
@@ -2844,7 +2846,11 @@ a regression test.
       (`JoinPick::Hash { swap: false }`); the swapped pick, and an inner
       join's (`HashOuterB`), would take `hash_table_order_on` and
       `GeneralOrder::SwapRight` / `Swap` as `order_general_join_inputs`
-      does for an unanalysed table. Found while working RP-1598.
+      does for an unanalysed table. A two-table join planned as joined
+      rows that is a `Merge Right Join` runs as written whether or not a
+      table is analysed: `order_general_join_inputs` sorts nothing for it,
+      and `plan_orders` streams it (RP-1617 put a narrow join's in its
+      merge order, `merge_right_parts`). Found while working RP-1598.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[rows of an analysed hash right join follow its plan]
       Backlog-ID: RP-2028
 
@@ -2895,7 +2901,11 @@ a regression test.
       scan's read columns (`MemoInfo::read`, which EXPLAIN ANALYZE
       sizes the cache from), and `move_param_conds` prints every Cache
       Mode `binary` (a hashable `=` alone is `logical`,
-      `paraminfo_get_equal_hashops`). Found while working RP-1317.
+      `paraminfo_get_equal_hashops`). Found while working RP-1317. `r`
+      (30 rows, keys `g % 9`, every sixth NULL) `left join k on r.a =
+      k.a`, reading `k.b`, is there the loop into a `Memoize` of `k_pkey`,
+      here a `Merge Right Join`, whose order its rows follow since RP-1617
+      (`r`'s scan order there).
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index beside a second equality], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index through a memoize]
       Backlog-ID: RP-1615
 
@@ -2928,23 +2938,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[verbose of a left join probing the nullable index by an expression], tests/backlog/test_rp_explain_costs.py::test_plan[verbose of a left join probing the nullable index under a limit]
       Backlog-ID: RP-2033
 
-- [ ] **A two-table LEFT JOIN planned as a right join returns its rows
-      grouped by the preserved side.** Over `n (a int, b text)` of 20
-      rows, every odd one's `a` NULL, `select n.b, k.b from n left join k
-      on n.a = k.a` is a Merge Right Join on both servers: PostgreSQL
-      15.20 (a private cluster) returns the ten matched rows in key
-      order, then the NULL keys' rows as its sort leaves them; here the
-      rows are `n`'s, in scan order. `select e.b, ix.b from e left join
-      ix on e.a = ix.a where e.a < 3` (`ix (a int, b text)` of 1000
-      rows, `a` each of 0 to 99 ten times, `ix_a` on `a`) is a
-      Hash Right Join on both, which probes in `ix`'s scan order, so the
-      two keys alternate; here all ten matches of the first key come
-      first. EXPLAIN agrees on both plans; which step of the general
-      join's ordering declines each is not yet known (RP-1335, fixed, was a
-      hash table that outgrows its buckets). Found while working RP-1317.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[rows of a merge right join put null keys last], tests/backlog/test_rp_explain_costs.py::test_plan[rows of a hash right join into a repeated index alternate]
-      Backlog-ID: RP-1617
-
 - [ ] **EXPLAIN ANALYZE of a LEFT join's loop over a bitmap probe prints
       no actuals below the loop.** Over `ix (a int, b text)` of 1000 rows,
       `a` each of 0 to 99 ten times, `ix_a` on `a`, analysed, `explain
@@ -2973,6 +2966,26 @@ a regression test.
       nullable side is weighed since RP-1616. Found while working RP-1616.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an inner join probing a repeated index by a bitmap]
       Backlog-ID: RP-2035
+
+- [ ] **A LEFT join of a few preserved rows into a non-unique index is a
+      Merge Right Join through the index where PostgreSQL hashes them.**
+      `r` holds 30 rows, keys `g % 9` with every sixth NULL, analysed;
+      `ix` as in RP-2034. `explain select r.b from r left join ix on r.a =
+      ix.a where r.a < 2` is on a private PostgreSQL 15.20 cluster a `Hash
+      Right Join (cost=1.45..25.45 rows=50 width=3)` over `Seq Scan on ix`
+      and a Hash of `r`; here a `Merge Right Join (cost=1.73..7.64 rows=50
+      width=3)` over `Index Only Scan using ix_a on ix (cost=0.28..55.11
+      ...)` and a Sort of `r`. It drew the Hash Right Join before RP-1616
+      weighed `ix_a`'s paths for a LEFT join's nullable side, which prices
+      this merge at under a third of the hash join; PostgreSQL keeps the
+      hash join, so its merge path is not that cheap. The rows follow the
+      drawn plan (RP-1617), so they come in the merge's order, not
+      PostgreSQL's (each `ix` row probing `r`'s hashed rows newest first).
+      `select r.b from r left join ix on r.a = ix.a` is there a `Nested
+      Loop Left Join` into a `Memoize` of the `ix_a` index scan, here a
+      Merge Right Join too. Found while working RP-1617.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join of few preserved rows into a repeated index hashes them], tests/backlog/test_rp_explain_costs.py::test_plan[rows of a hash right join probe the preserved side newest first]
+      Backlog-ID: RP-2039
 
 - [ ] **A chain whose class a WHERE constant fixes stays Hash Joins beside
       a further equality a hash join wins, or one its class shares.** Beside
@@ -3537,7 +3550,14 @@ a regression test.
       one sample at 30.1 s was still in `bind_with` (`main.rs:408`). So
       the starts really take past 30 s under this load (two lanes' gates,
       load average about 3), against 2.7 s alone: the line is not lost.
-      Where the start spends the time is still the question.
+      Where the start spends the time is still the question. While working
+      RP-1617 (2026-12-05, the M1, two lanes' `gate_pg.sh --fast` at once,
+      load average 4-5) the backlog step of one fast gate failed 2,037
+      server starts in 182 s, every module of `test_rp_explain_costs.py`'s
+      run (`1813 REGRESSED, 123 BROKEN`): each reader got the readiness line
+      just past 30 s (one at 30.5 s, sampled idle after it). Alone a start
+      took 2.8 s minutes later, and the same step rerun alone passed
+      (955 s), with no code change between.
       Found while working RP-1158.
       Verify: none -- a start's duration under load; no gap test reproduces it on demand
       Backlog-ID: RP-1334

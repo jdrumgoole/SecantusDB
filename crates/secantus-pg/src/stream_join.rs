@@ -125,8 +125,11 @@ impl NarrowIndex {
         let mut buckets: HashMap<NarrowKey, Vec<usize>> = HashMap::new();
         let mut unhashable = Vec::new();
         for (i, r) in rows.iter().enumerate() {
-            // A row without the field never matches.
-            let Some(v) = r.get(field) else { continue };
+            // A row without the field never matches, nor one whose key is
+            // NULL: `=` is strict (RP-2037).
+            let Some(v) = r.get(field).filter(|v| **v != Bson::Null) else {
+                continue;
+            };
             match narrow_key(v) {
                 Some(k) => buckets.entry(k).or_default().push(i),
                 None => unhashable.push(i),
@@ -138,14 +141,15 @@ impl NarrowIndex {
         }
     }
 
-    /// The rows `narrow_eq` matches `value` to, in their order.
+    /// The rows `narrow_eq` matches `value` to, in their order: none for a
+    /// NULL, which `=` matches to nothing (RP-2037).
     pub(crate) fn matches(
         &self,
         rows: &[Document],
         field: &str,
         value: Option<&Bson>,
     ) -> Vec<usize> {
-        let Some(value) = value else {
+        let Some(value) = value.filter(|v| **v != Bson::Null) else {
             return Vec::new();
         };
         let equal = |i: &usize| rows[*i].get(field).is_some_and(|r| narrow_eq(value, r));
@@ -292,7 +296,8 @@ fn hold_or_spool(
 
 /// A narrow join row's key class (`NarrowIndex` buckets): a value with a
 /// `narrow_key` partitions by it (NULL included -- the narrow join decides
-/// NULL itself), any other is compared with every row.
+/// NULL itself, and matches it to nothing), any other is compared with
+/// every row.
 fn narrow_class(d: &Document, field: &str) -> crate::grace_join::KeyClass {
     use crate::grace_join::KeyClass;
     match d.get(field) {
@@ -1048,16 +1053,11 @@ impl PgHandler {
         };
         if join.order.is_some()
             || !self.join_may_stream()
-            // A join whose plan reorders its sides is read whole (RP-028).
+            // A join whose plan reorders its sides is read whole (RP-028),
+            // a merge right join's too (RP-1617).
             || self
                 .narrow_join_method(join, None)
-                .is_some_and(|(m, _, _, _)| {
-                    !matches!(
-                        m,
-                        secantus_pgplan::joincost::JoinMethod::Other
-                            | secantus_pgplan::joincost::JoinMethod::MergeRightB { .. }
-                    )
-                })
+                .is_some_and(|(m, _, _, _)| m != secantus_pgplan::joincost::JoinMethod::Other)
             || !table_or_sub(&join.left_sub, &join.left.0)
             || !table_or_sub(&join.right_sub, &join.right.0)
         {

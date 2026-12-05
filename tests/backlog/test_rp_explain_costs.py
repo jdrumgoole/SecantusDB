@@ -237,6 +237,22 @@ _LEFT_PROBES = (
     + [f"analyze {t}" for t in ("t", "t2", "u", "n", "m", "big", "ix")]
 )
 
+# Those, and 30 rows of keys `g % 9`, every sixth NULL (RP-2039).
+_FEW_PRESERVED = _LEFT_PROBES + [
+    "create table r (a int, b text)",
+    "insert into r select case when g % 6 = 0 then null else g % 9 end, 'r' || g"
+    " from generate_series(1, 30) g",
+    "analyze r",
+]
+
+# Two tables of NULL and repeated join keys, not analysed (RP-2037).
+_NULL_KEYS = [
+    "create table r (a int, b text)",
+    "insert into r values (null, 'r1'), (1, 'r2'), (null, 'r3')",
+    "create table n (a int, b text)",
+    "insert into n values (null, 'n1'), (1, 'n2'), (null, 'n3')",
+]
+
 # A table whose columns' comparisons lower to several arms (RP-1416).
 _SEVERAL_ARMS = [
     "create table m (c numeric, d timestamp, f float8)",
@@ -10243,6 +10259,10 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              Index Cond: (a = e.a)",
         ],
     ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1617): a narrow
+    # LEFT join over analysed tables planned as a right join returned its
+    # rows grouped by the preserved side, as written, whatever plan EXPLAIN
+    # drew; they now come in that plan's order.
     "rows of a merge right join put null keys last": (
         "RP-1617",
         _LEFT_PROBES,
@@ -10296,6 +10316,149 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "v1",
             "v2",
         ],
+    ),
+    # A private PostgreSQL 15.20 cluster hashes `r`'s few rows and probes
+    # them with `ix`'s (RP-2039); the server draws a Merge Right Join through
+    # `ix_a`, and its rows follow that plan (RP-1617).
+    "a left join of few preserved rows into a repeated index hashes them": (
+        "RP-2039",
+        _FEW_PRESERVED,
+        "explain select r.b from r left join ix on r.a = ix.a where r.a < 2",
+        [
+            "Hash Right Join  (cost=1.45..25.45 rows=50 width=3)",
+            "  Hash Cond: (ix.a = r.a)",
+            "  ->  Seq Scan on ix  (cost=0.00..16.00 rows=1000 width=4)",
+            "  ->  Hash  (cost=1.38..1.38 rows=6 width=7)",
+            "        ->  Seq Scan on r  (cost=0.00..1.38 rows=6 width=7)",
+            "              Filter: (a < 2)",
+        ],
+    ),
+    "rows of a hash right join probe the preserved side newest first": (
+        "RP-2039",
+        _FEW_PRESERVED,
+        "select r.b from r left join ix on r.a = ix.a where r.a < 2",
+        [
+            "r28",
+            "r19",
+            "r10",
+            "r1",
+            "r27",
+            "r9",
+            "r28",
+            "r19",
+            "r10",
+            "r1",
+            "r27",
+            "r9",
+            "r28",
+            "r19",
+            "r10",
+            "r1",
+            "r27",
+            "r9",
+            "r28",
+            "r19",
+            "r10",
+            "r1",
+            "r27",
+            "r9",
+            "r28",
+            "r19",
+            "r10",
+            "r1",
+            "r27",
+            "r9",
+            "r28",
+            "r19",
+            "r10",
+            "r1",
+            "r27",
+            "r9",
+            "r28",
+            "r19",
+            "r10",
+            "r1",
+            "r27",
+            "r9",
+            "r28",
+            "r19",
+            "r10",
+            "r1",
+            "r27",
+            "r9",
+            "r28",
+            "r19",
+            "r10",
+            "r1",
+            "r27",
+            "r9",
+            "r28",
+            "r19",
+            "r10",
+            "r1",
+            "r27",
+            "r9",
+        ],
+    ),
+    # A private PostgreSQL 15.20 cluster merges `n` into `ix` in `ix_a`'s
+    # order, as the server does since RP-1616; its rows came as written
+    # (RP-1617).
+    "rows of a left join merging a repeated index follow its plan": (
+        "RP-1617",
+        _LEFT_PROBES,
+        "select ix.b from n left join ix on n.a = ix.a where n.a < 7",
+        [
+            "v2",
+            "v102",
+            "v202",
+            "v302",
+            "v402",
+            "v502",
+            "v602",
+            "v702",
+            "v802",
+            "v902",
+            "v4",
+            "v104",
+            "v204",
+            "v304",
+            "v404",
+            "v504",
+            "v604",
+            "v704",
+            "v804",
+            "v904",
+            "v6",
+            "v106",
+            "v206",
+            "v306",
+            "v406",
+            "v506",
+            "v606",
+            "v706",
+            "v806",
+            "v906",
+        ],
+    ),
+    # A narrow join matched a NULL key to a NULL key (RP-2037); `=` is
+    # strict, as on a private PostgreSQL 15.20 cluster.
+    "a narrow join matches no null key": (
+        "RP-2037",
+        _NULL_KEYS,
+        "select n.b from r join n on r.a = n.a",
+        ["n2"],
+    ),
+    "a narrow left join null-extends a null key": (
+        "RP-2037",
+        _NULL_KEYS,
+        "select r.b from r left join n on r.a = n.a where n.b is null",
+        ["r1", "r3"],
+    ),
+    "a narrow left join counts no null key's match": (
+        "RP-2037",
+        _NULL_KEYS,
+        "select count(n.b) from r left join n on r.a = n.a",
+        ["1"],
     ),
     "a left join's fixed outer key into an unindexed inner": (
         "RP-1149:fixed",
@@ -29160,6 +29323,8 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1617",
+        "RP-2037",
         "RP-1598",
         "RP-2026",
         "RP-2030",
