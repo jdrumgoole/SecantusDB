@@ -16,6 +16,17 @@ running: the work dies with the session (2026-11-01: a run ended mid-gate
 and left its fix uncommitted). Wait for each result before you stop, and
 commit as soon as the fix exists so nothing is lost.
 
+**The other way round: a background task you leave running holds the
+session open.** `fix_one.sh` runs `claude -p` with
+`CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0`, so after your report the session
+waits for every background task of yours to end, however long. Wait on a
+gate with one `scripts/detached_run.py wait --name <run>`, which ends when
+the run does. Never wait with an `until grep ... <log>` loop: once your
+teardown deletes the log, the loop runs to its timeout (RM-997,
+2026-12-03: a 50-minute loop on a deleted `.detached-runs` log held its
+lane 36 minutes after the report). Before the report, stop (`TaskStop`)
+every background task of yours still running.
+
 **Integration mode: `into <branch>` in the arguments** (`/fix-one postgres
 into pg-batch`; `scripts/fix_many.sh -i pg-batch` passes it). The fix lands
 on that integration branch instead of `main`, after the local gate and with
@@ -370,7 +381,8 @@ mode: after your commit is on `origin/<branch>`).
 branch locally and on origin as above, stop the servers and private
 cluster you started, and remove `.scratch/gate` and your probe stores.
 Leave `target/` and `.venv`: the lane's next item builds on them. Delete what you
-put in `.scratch/`. Report: the item, what was wrong, the fix, the test that
+put in `.scratch/`, and stop every background task of yours that is still
+running (see "Headless", above). Report: the item, what was wrong, the fix, the test that
 pins it, the PR number, and anything filed along the way.
 
 ## Stop and report instead of merging when
