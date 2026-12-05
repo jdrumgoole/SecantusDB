@@ -52564,8 +52564,11 @@ impl PgHandler {
                 let mut limited_join: Option<scan_estimate::JoinEstimate> = None;
                 let mut limit_priced = false;
                 let limit_free: Option<Statement> = match inner.as_ref() {
+                    // Under ANALYZE only a class-constant join with no
+                    // ORDER BY, whose counts stop where the Limit stops
+                    // it (RP-1571).
                     Statement::Select(sel)
-                        if !options.analyze
+                        if (!options.analyze || sel.order.is_empty())
                             && !options.verbose
                             && tree.name == "Limit"
                             && tree.details.is_empty()
@@ -52591,7 +52594,7 @@ impl PgHandler {
                                 self.class_join(s, false).is_some()
                                     || self.joined_left_implied(s).is_some()
                             });
-                        if !fixed {
+                        if !fixed && !options.analyze {
                             // `preprocess_limit` counts a LIMIT 0 as 1.
                             limited_join = sel.limit.and_then(|n| {
                                 let count = n.max(1) as f64;
@@ -52603,6 +52606,7 @@ impl PgHandler {
                         // the top level's `tuple_fraction` at 0): priced as
                         // the join with none (RP-1998).
                         let offset_only = !fixed
+                            && !options.analyze
                             && sel.limit.is_none()
                             && cleared.order.is_empty()
                             && (self.hash_join_estimate(&cleared).is_some()
@@ -52821,7 +52825,7 @@ impl PgHandler {
                 // its joins list them (RP-1316).
                 let mut chain_where = None;
                 if let Statement::Select(sel) = stmt {
-                    if tree.name == "Hash Join" && !options.analyze {
+                    if tree.name == "Hash Join" {
                         if let Some((c, quals)) = self
                             .chain_class_constant(sel)
                             .and_then(|c| c.join_where(&options.join_where).map(|q| (c, q)))
@@ -55049,6 +55053,11 @@ impl PgHandler {
                     .analyze
                     .then(|| self.count_class_loop(&tree, inner.as_ref()))
                     .flatten();
+                // A three-table or longer chain's (RP-1571).
+                let chain_counts = options
+                    .analyze
+                    .then(|| self.count_class_chain(&tree, inner.as_ref()))
+                    .flatten();
                 // ANALYZE runs the statement, as PostgreSQL's does -- a write
                 // is written -- and reports the rows it produced.
                 let actual = if options.analyze {
@@ -55171,6 +55180,9 @@ impl PgHandler {
                 if let Some(counts) = &class_counts {
                     let joined = actual.filter(|_| tree.name != "Aggregate");
                     join_analyze::apply_class_loop(&mut tree, counts, joined);
+                }
+                if let (Some(counts), Some(rows)) = (&chain_counts, actual) {
+                    join_analyze::apply_class_chain(&mut tree, counts, rows);
                 }
                 // An UPDATE ... FROM / DELETE ... USING explained as its
                 // join: the ModifyTable over it, costing what the join
