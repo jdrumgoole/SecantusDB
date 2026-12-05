@@ -11269,7 +11269,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a left join's nested pair is gated by its contradictory on": (
-        "RP-1596",
+        "RP-1596:fixed",
         _ANALYSED,
         "explain (costs off) select * from e left join (k join k k2 on k.a = 3 and k.a"
         " = 4) on e.a = k.a",
@@ -11284,6 +11284,84 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        ->  Seq Scan on k k2",
             "  ->  Hash",
             "        ->  Seq Scan on e",
+        ],
+    ),
+    "a left join's nested pair reads its on's constant through an index": (
+        "RP-1596:fixed",
+        _ANALYSED,
+        "explain (costs off) select * from e left join (k join k k2 on k.a = 3) on e.a = k.a",
+        [
+            "Hash Right Join",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Nested Loop",
+            "        ->  Index Scan using k_pkey on k",
+            "              Index Cond: (a = 3)",
+            "        ->  Seq Scan on k k2",
+            "  ->  Hash",
+            "        ->  Seq Scan on e",
+        ],
+    ),
+    "a left join's nested pair reads each table's constant through an index": (
+        "RP-1596:fixed",
+        _ANALYSED,
+        "explain (costs off) select * from e left join (k join k k2 on k.a = 3 and k2.a = 4)"
+        " on e.a = k.a",
+        [
+            "Hash Left Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Nested Loop",
+            "              ->  Index Scan using k_pkey on k",
+            "                    Index Cond: (a = 3)",
+            "              ->  Index Scan using k_pkey on k k2",
+            "                    Index Cond: (a = 4)",
+        ],
+    ),
+    "a left join over a nested pair restricted on its other table": (
+        "RP-978",
+        _ANALYSED,
+        "explain (costs off) select * from e left join (k join k k2 on k2.a = 3) on e.a = k.a",
+        [
+            "Hash Right Join",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Nested Loop",
+            "        ->  Index Scan using k_pkey on k k2",
+            "              Index Cond: (a = 3)",
+            "        ->  Seq Scan on k",
+            "  ->  Hash",
+            "        ->  Seq Scan on e",
+        ],
+    ),
+    "a nested pair's column equality carries its on's constant": (
+        "RP-2024",
+        _ANALYSED,
+        "explain (costs off) select * from e left join (k join k k2 on k.a = k2.a and k.a = 3)"
+        " on e.a = k.a",
+        [
+            "Hash Left Join",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Nested Loop",
+            "              ->  Index Scan using k_pkey on k",
+            "                    Index Cond: (a = 3)",
+            "              ->  Index Scan using k_pkey on k k2",
+            "                    Index Cond: (a = 3)",
+        ],
+    ),
+    "a nested pair contradicted through its column equality is dummy": (
+        "RP-2024",
+        _ANALYSED,
+        "explain (costs off) select * from e left join (k join k k2 on k.a = k2.a and k.a = 3"
+        " and k.a = 4) on e.a = k.a",
+        [
+            "Hash Left Join",
+            "  Hash Cond: (e.a = a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Result",
+            "              One-Time Filter: false",
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (RP-1597, fixed): a

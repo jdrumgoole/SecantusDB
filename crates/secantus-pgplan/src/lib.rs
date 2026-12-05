@@ -58299,9 +58299,9 @@ fn reduce_const_classes(query: &mut N, lookup: &dyn Fn(&str) -> Option<TableDef>
     Some(gates)
 }
 
-/// A two-table LEFT join whose ON equates a column of the nullable side to
-/// two or more distinct constants (RP-400). The ON's conjuncts over that
-/// side alone are its restrictions; `generate_base_implied_equalities_const`
+/// A LEFT join whose ON equates a column of the nullable side to two or
+/// more distinct constants (RP-400). The ON's conjuncts over that side
+/// alone are its restrictions; `generate_base_implied_equalities_const`
 /// keeps the class's first constant as the scan's Filter and turns each
 /// other distinct one into a `false` pseudoconstant, which
 /// `create_gating_plan` puts on a `Result` over the nullable side's scan.
@@ -58309,6 +58309,17 @@ fn reduce_const_classes(query: &mut N, lookup: &dyn Fn(&str) -> Option<TableDef>
 /// Drops the redundant conjuncts from the ON and returns (the nullable
 /// side's name, the number of `false`s). Integer and text constants only,
 /// as [`reduce_const_classes`] models them.
+///
+/// The nullable side may be a tree of plain inner joins of tables
+/// (RP-1596): `e left join (k join k k2 on k.a = 3 and k.a = 4) on e.a =
+/// k.a`. Its inner joins' ON conjuncts are quals below the outer join, and
+/// `deconstruct_jointree` distributes them first, bottom-up, then the LEFT
+/// join's own; a class of one table's column and constants is that table's
+/// restriction (`ec_below_outer_join`, its relids the table's), so the
+/// `false`s gate that table's scan beneath the inner joins. Its columns
+/// are read qualified by a leaf's name. A class a column equality also
+/// joins (`k.a = k2.a`) spans two tables, its `false` a join's, and is not
+/// modelled; nor are `false`s over two tables.
 fn reduce_left_join_on_classes(
     query: &mut N,
     lookup: &dyn Fn(&str) -> Option<TableDef>,
@@ -58327,7 +58338,10 @@ fn reduce_left_join_on_classes(
     if J::try_from(j.jointype) != Ok(J::JoinLeft) || j.is_natural || !j.using_clause.is_empty() {
         return None;
     }
-    let rel = |n: Option<&PNode>| -> Option<(String, TableDef)> {
+    fn rel(
+        n: Option<&PNode>,
+        lookup: &dyn Fn(&str) -> Option<TableDef>,
+    ) -> Option<(String, TableDef)> {
         let Some(N::RangeVar(rv)) = n.and_then(|n| n.node.as_ref()) else {
             return None;
         };
@@ -58338,13 +58352,70 @@ fn reduce_left_join_on_classes(
             .map(|a| a.aliasname.clone())
             .unwrap_or_else(|| rv.relname.clone());
         Some((name, def))
+    }
+    // The leaves of a tree of plain inner joins of tables.
+    fn inner_leaves(
+        n: &PNode,
+        lookup: &dyn Fn(&str) -> Option<TableDef>,
+        out: &mut Vec<(String, TableDef)>,
+    ) -> bool {
+        match n.node.as_ref() {
+            Some(N::RangeVar(_)) => match rel(Some(n), lookup) {
+                Some(r) => {
+                    out.push(r);
+                    true
+                }
+                None => false,
+            },
+            Some(N::JoinExpr(j)) => {
+                j.alias.is_none()
+                    && !j.is_natural
+                    && j.using_clause.is_empty()
+                    && J::try_from(j.jointype) == Ok(J::JoinInner)
+                    && j.larg
+                        .as_deref()
+                        .is_some_and(|l| inner_leaves(l, lookup, out))
+                    && j.rarg
+                        .as_deref()
+                        .is_some_and(|r| inner_leaves(r, lookup, out))
+            }
+            _ => false,
+        }
+    }
+    // Each inner join's ON, bottom-up and left first, as
+    // `deconstruct_recurse` distributes them.
+    fn inner_quals<'a>(n: &'a mut PNode, out: &mut Vec<&'a mut Option<Box<PNode>>>) {
+        if let Some(N::JoinExpr(j)) = n.node.as_mut() {
+            if let Some(l) = j.larg.as_deref_mut() {
+                inner_quals(l, out);
+            }
+            if let Some(r) = j.rarg.as_deref_mut() {
+                inner_quals(r, out);
+            }
+            out.push(&mut j.quals);
+        }
+    }
+    let (lname, ldef) = rel(j.larg.as_deref(), lookup)?;
+    let mut leaves = Vec::new();
+    let nested = match rel(j.rarg.as_deref(), lookup) {
+        Some(r) => {
+            leaves.push(r);
+            false
+        }
+        None => {
+            if !inner_leaves(j.rarg.as_deref()?, lookup, &mut leaves) {
+                return None;
+            }
+            true
+        }
     };
-    let (lname, ldef) = rel(j.larg.as_deref())?;
-    let (rname, rdef) = rel(j.rarg.as_deref())?;
-    if lname == rname {
+    let mut names: Vec<&str> = leaves.iter().map(|(n, _)| n.as_str()).collect();
+    names.push(&lname);
+    names.sort_unstable();
+    names.dedup();
+    if names.len() != leaves.len() + 1 {
         return None;
     }
-    let quals = j.quals.as_deref()?;
     fn flatten(n: &PNode, out: &mut Vec<PNode>) {
         match n.node.as_ref() {
             Some(N::BoolExpr(b)) if b.boolop == BoolExprType::AndExpr as i32 => {
@@ -58355,10 +58426,25 @@ fn reduce_left_join_on_classes(
             _ => out.push(n.clone()),
         }
     }
-    let mut parts = Vec::new();
-    flatten(quals, &mut parts);
-    // A column of the nullable side, with its type.
-    let column = |n: Option<&PNode>| -> Option<(String, String)> {
+    // Every ON whose conjuncts the classes read, in distribution order:
+    // the inner joins' (nested), then the LEFT join's.
+    let mut slots: Vec<&mut Option<Box<PNode>>> = Vec::new();
+    if nested {
+        inner_quals(j.rarg.as_deref_mut()?, &mut slots);
+    }
+    slots.push(&mut j.quals);
+    let ons: Vec<Vec<PNode>> = slots
+        .iter()
+        .map(|q| {
+            let mut parts = Vec::new();
+            if let Some(q) = q.as_deref() {
+                flatten(q, &mut parts);
+            }
+            parts
+        })
+        .collect();
+    // A column of the nullable side, with its table and type.
+    let column = |n: Option<&PNode>| -> Option<(String, String, String)> {
         let Some(N::ColumnRef(c)) = n.and_then(|n| n.node.as_ref()) else {
             return None;
         };
@@ -58371,13 +58457,22 @@ fn reduce_left_join_on_classes(
             })
             .collect::<Option<_>>()?;
         let has = |d: &TableDef, col: &str| d.columns.iter().any(|c| c.name == col);
-        let col = match names.as_slice() {
-            [col] if has(&rdef, col) && !has(&ldef, col) => *col,
-            [t, col] if *t == rname && has(&rdef, col) => *col,
+        let (alias, def, col) = match names.as_slice() {
+            [col] if !nested && has(&leaves[0].1, col) && !has(&ldef, col) => {
+                (&leaves[0].0, &leaves[0].1, *col)
+            }
+            [t, col] => {
+                let (alias, def) = leaves.iter().find(|(a, _)| a == t)?;
+                if !has(def, col) {
+                    return None;
+                }
+                (alias, def, *col)
+            }
             _ => return None,
         };
-        let ty = rdef.columns.iter().find(|c| c.name == col)?.pg_type.clone();
+        let ty = def.columns.iter().find(|c| c.name == col)?.pg_type.clone();
         Some((
+            alias.clone(),
             col.to_string(),
             ty.trim_start_matches("pg_catalog.").to_string(),
         ))
@@ -58404,75 +58499,107 @@ fn reduce_left_join_on_classes(
             _ => return None,
         })
     };
-    let mut classes: Vec<(String, Vec<Value>)> = Vec::new();
-    let mut keep = Vec::with_capacity(parts.len());
-    let mut gates = 0usize;
-    for p in &parts {
-        let member = match p.node.as_ref() {
-            Some(N::AExpr(e))
-                if e.kind == AExprKind::AexprOp as i32 && operator_name(e).ok() == Some("=") =>
-            {
-                let (l, r) = (e.lexpr.as_deref(), e.rexpr.as_deref());
-                match (column(l), column(r)) {
-                    (Some(c), None) => Some((c, r, false)),
-                    (None, Some(c)) => Some((c, l, true)),
-                    _ => None,
+    // Classes by (table, column), and the columns an equality between two
+    // columns joins, which no class here may hold.
+    let mut classes: Vec<((String, String), Vec<Value>, usize)> = Vec::new();
+    let mut joined: Vec<(String, String)> = Vec::new();
+    let mut keeps: Vec<Vec<bool>> = Vec::with_capacity(ons.len());
+    let last = ons.len() - 1;
+    for (at, parts) in ons.iter().enumerate() {
+        let mut keep = Vec::with_capacity(parts.len());
+        for p in parts {
+            let member = match p.node.as_ref() {
+                Some(N::AExpr(e))
+                    if e.kind == AExprKind::AexprOp as i32
+                        && operator_name(e).ok() == Some("=") =>
+                {
+                    let (l, r) = (e.lexpr.as_deref(), e.rexpr.as_deref());
+                    match (column(l), column(r)) {
+                        (Some(c), None) => Some((c, r, false)),
+                        (None, Some(c)) => Some((c, l, true)),
+                        (Some(a), Some(b)) => {
+                            // The LEFT join's own equality is an outer
+                            // join clause, in no class.
+                            if at != last {
+                                joined.push((a.0, a.1));
+                                joined.push((b.0, b.1));
+                            }
+                            None
+                        }
+                        _ => None,
+                    }
                 }
-            }
-            _ => None,
-        };
-        let Some(((col, ty), other, reversed)) = member else {
-            keep.push(true);
-            continue;
-        };
-        let value = match constant(other, &ty) {
-            None => {
+                _ => None,
+            };
+            let Some(((alias, col, ty), other, reversed)) = member else {
                 keep.push(true);
                 continue;
-            }
-            Some(Err(())) => return None,
-            Some(Ok(v)) => v,
-        };
-        match classes.iter_mut().find(|(c, _)| *c == col) {
-            None => {
-                // The kept member is printed as written; a constant on the
-                // left would print commuted, which is not modelled.
-                if reversed {
-                    return None;
+            };
+            let value = match constant(other, &ty) {
+                None => {
+                    keep.push(true);
+                    continue;
                 }
-                classes.push((col, vec![value]));
-                keep.push(true);
-            }
-            Some((_, members)) => {
-                if !members.contains(&value) {
-                    members.push(value);
-                    gates += 1;
+                Some(Err(())) => return None,
+                Some(Ok(v)) => v,
+            };
+            let key = (alias, col);
+            match classes.iter_mut().find(|(c, _, _)| *c == key) {
+                None => {
+                    // The kept member is printed as written; a constant on
+                    // the left would print commuted, which is not modelled.
+                    if reversed {
+                        return None;
+                    }
+                    classes.push((key, vec![value], 0));
+                    keep.push(true);
                 }
-                keep.push(false);
+                Some((_, members, gates)) => {
+                    if !members.contains(&value) {
+                        members.push(value);
+                        *gates += 1;
+                    }
+                    keep.push(false);
+                }
             }
         }
+        keeps.push(keep);
     }
-    if gates == 0 {
+    let mut gated = classes.iter().filter(|(_, _, g)| *g > 0);
+    let ((gate_alias, _), _, _) = gated.next()?;
+    let gate_alias = gate_alias.clone();
+    // Every class with a `false` over one table, and that class in no
+    // column equality.
+    if classes
+        .iter()
+        .any(|(c, _, g)| *g > 0 && (c.0 != gate_alias || joined.contains(c)))
+    {
         return None;
     }
-    let kept: Vec<PNode> = parts
-        .into_iter()
-        .zip(keep)
-        .filter_map(|(p, k)| k.then_some(p))
-        .collect();
-    let new_quals = match <[PNode; 1]>::try_from(kept) {
-        Ok([one]) => one,
-        Err(args) => PNode {
-            node: Some(N::BoolExpr(Box::new(pg_query::protobuf::BoolExpr {
-                xpr: None,
-                boolop: BoolExprType::AndExpr as i32,
-                args,
-                location: -1,
-            }))),
-        },
-    };
-    j.quals = Some(Box::new(new_quals));
-    Some((rname, gates))
+    let gates: usize = classes.iter().map(|(_, _, g)| g).sum();
+    for ((slot, parts), keep) in slots.into_iter().zip(ons).zip(keeps) {
+        if keep.iter().all(|k| *k) {
+            continue;
+        }
+        let kept: Vec<PNode> = parts
+            .into_iter()
+            .zip(keep)
+            .filter_map(|(p, k)| k.then_some(p))
+            .collect();
+        *slot = match kept.len() {
+            0 => None,
+            1 => kept.into_iter().next().map(Box::new),
+            _ => Some(Box::new(PNode {
+                node: Some(N::BoolExpr(Box::new(pg_query::protobuf::BoolExpr {
+                    xpr: None,
+                    boolop: BoolExprType::AndExpr as i32,
+                    args: kept,
+                    location: -1,
+                }))),
+            })),
+        };
+    }
+    Some((gate_alias, gates))
 }
 
 /// A join of relations, one of whose equivalence classes over the

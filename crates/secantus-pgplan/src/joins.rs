@@ -6439,7 +6439,7 @@ pub(crate) fn nullable_side_on_conjuncts(
         };
         // An inner join on the nullable side places its own one-table ON
         // conjuncts in their tables' scans too (RP-393), on RP-391's terms:
-        // a join left with no clause of its own keeps its ON.
+        // a join left with no clause of its own is a cross join (RP-1596).
         let side = match JoinType::try_from(j.jointype) {
             Ok(JoinType::JoinLeft) => j.rarg.as_deref_mut(),
             _ => j.larg.as_deref_mut(),
@@ -6485,7 +6485,7 @@ pub(crate) fn nullable_side_on_conjuncts(
         split_and(quals, &mut conjuncts);
         let (taken, kept): (Vec<_>, Vec<_>) =
             conjuncts.into_iter().partition(|c| mine(c).is_some());
-        if taken.is_empty() || kept.is_empty() {
+        if taken.is_empty() {
             return;
         }
         out.extend(taken.into_iter().map(|c| {
@@ -7738,16 +7738,18 @@ mod tests {
             "SELECT * FROM s LEFT JOIN (e JOIN k ON e.a = k.a) ON true"
         );
         // RP-393: that inner join's own one-table ON conjunct, too; one
-        // whose ON would be left empty keeps it (RP-391's terms).
+        // whose ON is left empty is a cross join (RP-391's terms, RP-1596),
+        // as PostgreSQL 15.20 runs `e left join (k join e e2 on e2.a >
+        // 998) on true`, the Filter on `e2`'s scan.
         let (pushed, _) = nullable_pushed(
             "select * from s left join (e join k on e.a = k.a and e.a > 9) on true",
         )
         .unwrap();
         assert_eq!(pushed, vec!["e: e.a > 9"]);
-        assert_eq!(
-            nullable_pushed("select * from s left join (e join k on e.a > 9) on true"),
-            None
-        );
+        let (pushed, rest) =
+            nullable_pushed("select * from s left join (e join k on e.a > 9) on true").unwrap();
+        assert_eq!(pushed, vec!["e: e.a > 9"]);
+        assert_eq!(rest, "SELECT * FROM s LEFT JOIN (e CROSS JOIN k) ON true");
         // Not through a lower outer join's nullable side.
         assert_eq!(
             nullable_pushed("select * from s left join (e left join k on e.a = k.a) on k.b = 'x'"),

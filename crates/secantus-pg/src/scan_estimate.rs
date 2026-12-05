@@ -2921,7 +2921,9 @@ impl PgHandler {
                 .all(|f| *f == p.field);
             self.mark_key_only(&mut h, key_only);
             if let Some(rel) = over.filter(|r| r.alias == p.alias) {
-                if (h.key_indexed && !rel.weighed) || p.key_expr.is_some() {
+                // A key its ON fixes to a constant below the outer join is
+                // read as a base table's is (RP-1327, RP-1596).
+                if (h.key_indexed && !rel.weighed && !below_outer(p)) || p.key_expr.is_some() {
                     return None;
                 }
                 rel.stand_in(&mut h);

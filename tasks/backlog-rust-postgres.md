@@ -2792,14 +2792,23 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class constant on a varchar key joined to a text one]
       Backlog-ID: RP-2023
 
-- [ ] **A LEFT JOIN whose ON contradicts itself inside a nested nullable
-      join has no gate.** `explain (costs off) select * from e left join
-      (k join k k2 on k.a = 3 and k.a = 4) on e.a = k.a` prints both
-      constants as a `Join Filter`; PostgreSQL 15.20 (a private cluster)
-      prints the gated `Result`. Over one table the gate was printed, and
-      is priced since RP-1327. Found while working RP-1495.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's nested pair is gated by its contradictory on]
-      Backlog-ID: RP-1596
+- [ ] **An inner join nested on a LEFT join's nullable side does not
+      carry its ON's constant through its column equality.** `explain
+      (costs off) select * from e left join (k join k k2 on k.a = k2.a and
+      k.a = 3) on e.a = k.a` is, on a private PostgreSQL 15.20 cluster, a
+      Nested Loop of two `Index Scan using k_pkey` (`Index Cond: (a =
+      3)` on `k` and on `k2`): the class `{k.a, k2.a, 3}` is below the
+      outer join, and `generate_base_implied_equalities_const` restricts
+      both tables by the constant and leaves no join clause. Here a Hash
+      Join on `(k.a = k2.a)` over a Seq Scan of `k2`. With a second
+      constant (`and k.a = 4`) the folded `false`'s relids are both
+      tables, so the pair is dummy: PostgreSQL hashes a bare `Result` with
+      `One-Time Filter: false`, and prints `Hash Cond: (e.a = a)`; here
+      both constants filter `k`'s scan. Found while working RP-1596
+      (`reduce_left_join_on_classes` declines a class a column equality
+      joins).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a nested pair's column equality carries its on's constant], tests/backlog/test_rp_explain_costs.py::test_plan[a nested pair contradicted through its column equality is dummy]
+      Backlog-ID: RP-2024
 
 - [ ] **A LEFT JOIN hashed with a join filter returns each row's matches
       in another order.** `select (array_agg(m2.b))[1:3] from m left join m
@@ -3068,8 +3077,10 @@ a regression test.
       is unpriced too, a bound on the nullable key (`u.a < 4`) as its
       constant (`k left join u on u.a = k.a and u.a = 3 where k.a < 4` is
       a `Merge Left Join  (cost=0.55..16.64 rows=3 width=5)`). Which step
-      of `hash_join_of_with` declines them is not yet known. Found while
-      working RP-1327.
+      of `hash_join_of_with` declines them is not yet known. A nested
+      pair whose ON fixes its key (`e left join (k join k k2 on k.a = 3)
+      on e.a = k.a`) is priced past that merge in the same way, the merge
+      not weighed (RP-1596). Found while working RP-1327.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a merge right join reads its nullable constant in order]
       Backlog-ID: RP-1714
 
@@ -3696,7 +3707,12 @@ a regression test.
         two index scans, and a Materialize over the pair; a pair whose
         cheapest path is a merge sorting an indexed side (RP-1480); a pair
         with no equality (`e join k on k.a < e.a`, a Merge Right Join over
-        a nested loop outer on `k_pkey` too); a key that repeats, one of a
+        a nested loop outer on `k_pkey` too); a pair with no join clause
+        whose key table is indexed on its key and its ON restricts the
+        other table or a non-key column (`e left join (k join k k2 on k2.a
+        = 3) on e.a = k.a`, `... on k.b = 'v3'`; a Hash Right Join probing
+        with the pair, whose parameterized paths `nested_pair_plan` does
+        not weigh without an equality); a key that repeats, one of a
         wider index, or one whose clause's MCV lists move its selectivity.
         RP-1481 has the row order of those;
       - ANALYZE's counts below a `Hash Left Join` that hashes the pair
@@ -3710,7 +3726,7 @@ a regression test.
       The order and method of these plans match PostgreSQL's where they
       are drawn (and the rows already come out in its order).
       Measured on a private 15.20 cluster (found while working RP-393 and RP-397).
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a merge right join over a nested loop in its key's order]
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a merge right join over a nested loop in its key's order], tests/backlog/test_rp_explain_costs.py::test_plan[a left join over a nested pair restricted on its other table]
       Backlog-ID: RP-978
 - [ ] **EXPLAIN prints no estimate for a scan filtered by a comparison or
       arithmetic over a type other than an integer or a string.** Calls
