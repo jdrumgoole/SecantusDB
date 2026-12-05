@@ -3469,20 +3469,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       Verify: tests/backlog/test_rm_found_rm950.py::test_a_tailable_find_heeds_return_key_and_show_record_id
       Backlog-ID: RM-1008
 
-## Found working RM-917, the works of a command's stages (2026-12-01)
-
-- [ ] **A plan rejected for a blocking one that returned nothing is shown
-      saved.** Over indexes of `x` and `y`, `{x: 99}` (no match) sorted by
-      `{y: -1}` picks the SORT, and mongod 8.2.11's `allPlansExecution`
-      gives the rejected plan's stages `saveState` 0, where a SORT that
-      returned documents in its trial leaves them 1. This server always
-      gives 1 (`set_aside`). Finds and writes alike (measured 2026-12-01).
-      Not established: mongod's rule, probably the backup plan it keeps
-      beside a blocking winner.
-      Verify: tests/backlog/test_rm_found_rm917.py::test_a_plan_kept_beside_an_empty_sort_is_not_saved
-      Backlog-ID: RM-983
-
-
 ## Found working RM-903, a `$limit` copied ahead of an `$unwind` (2026-12-02)
 
 - [ ] **A `$limit` is not copied ahead of an `$unwind` that keeps every
