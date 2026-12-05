@@ -3922,6 +3922,39 @@ fn rid_bracket(v: &Bson) -> Option<RidRange> {
             }),
             false,
         ),
+        // Binary data runs from empty generic binary up to the zero
+        // ObjectId, timestamps over every (t, i), code from empty code up to
+        // empty code with scope (mongod 8.2.11, RM-1038).
+        Bson::Binary(_) => (
+            Bson::Binary(bson::Binary {
+                subtype: bson::spec::BinarySubtype::Generic,
+                bytes: vec![],
+            }),
+            true,
+            Bson::ObjectId(bson::oid::ObjectId::from_bytes([0; 12])),
+            false,
+        ),
+        Bson::Timestamp(_) => (
+            Bson::Timestamp(bson::Timestamp {
+                time: 0,
+                increment: 0,
+            }),
+            true,
+            Bson::Timestamp(bson::Timestamp {
+                time: u32::MAX,
+                increment: u32::MAX,
+            }),
+            true,
+        ),
+        Bson::JavaScriptCode(_) => (
+            Bson::JavaScriptCode(String::new()),
+            true,
+            Bson::JavaScriptCodeWithScope(bson::JavaScriptCodeWithScope {
+                code: String::new(),
+                scope: Document::new(),
+            }),
+            false,
+        ),
         v => super::bounds::bracket(v)?,
     };
     // Numbers start at NaN, below minus infinity.

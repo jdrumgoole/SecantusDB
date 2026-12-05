@@ -9,7 +9,7 @@ import uuid
 from typing import Any
 
 import pytest
-from bson import Binary, Timestamp
+from bson import Binary, Code, Timestamp
 
 _EN = {"locale": "en", "strength": 2}
 
@@ -39,9 +39,16 @@ def test_a_matching_collation_bounds_the_scan_by_its_keys(rust_mongo: Any, mongo
     assert read(rust_mongo) == expected
 
 
-@pytest.mark.backlog("RM-1038")
-@pytest.mark.parametrize("value", [Binary(b"a", 5), Timestamp(1, 1)], ids=["binary", "timestamp"])
+@pytest.mark.backlog_fixed("RM-1038")
+@pytest.mark.parametrize(
+    "value",
+    [Binary(b"a", 5), Timestamp(1, 1), Code("f")],
+    ids=["binary", "timestamp", "code"],
+)
 def test_a_comparison_of_any_type_bounds_the_scan(rust_mongo: Any, mongod: Any, value: Any) -> None:
+    """A comparison of a clustered `_id` to a binary, a timestamp or code was
+    a `COLLSCAN`; mongod 8.2.11 bounds it by the type's bracket."""
+
     def read(client: Any) -> tuple:
         db = _db(client)
         db.c.insert_one({"_id": 1})

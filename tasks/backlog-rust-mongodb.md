@@ -3422,7 +3422,10 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       (`$expr` comparisons and `$eq` included); an open end needs a
       representation of its own. Beside it, mongod prints the bracket's
       double for an `$eq` of Decimal128 NaN (`minRecord`) under a
-      collation. Found fixing RM-822.
+      collation. Found fixing RM-822. A clustered `_id` compared to code
+      with scope waits on it too: mongod bounds it from `Code("", {})` to
+      MaxKey, and `rid_bracket` has no bracket for it (RM-1038 closed the
+      binary, timestamp and code ones).
       Verify: tests/backlog/test_rm_clustered_explain.py::test_an_id_against_min_key_or_max_key_is_bounded_by_it
       Backlog-ID: RM-949
 
@@ -3438,16 +3441,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       right strings; mongod's returns an `_id` of `{}` as well (RM-948).
       Verify: tests/backlog/test_rm_found_rm915.py::test_a_matching_collation_bounds_the_scan_by_its_keys
       Backlog-ID: RM-1037
-
-- [ ] **A comparison of a clustered `_id` to a binary, a timestamp or code is
-      a `COLLSCAN`.** mongod 8.2.11 bounds each by its type, whatever the
-      collation: binary from empty binary to the zero ObjectId, timestamps
-      from (0, 0) to (4294967295, 4294967295), code from `Code("")` to
-      `Code("", {})`, code with scope from that to MaxKey. `rid_bracket`
-      has no bracket for them. The code-with-scope end needs RM-949's open
-      end. mongod also returns the next type's first value (RM-948).
-      Verify: tests/backlog/test_rm_found_rm915.py::test_a_comparison_of_any_type_bounds_the_scan
-      Backlog-ID: RM-1038
 
 - [ ] **A descending sort on a clustered `_id` under another collation.**
       mongod 8.2.11 reads FORWARD and does not sort where the `_id` bounds
