@@ -3389,20 +3389,35 @@ a regression test.
       Verify: tests/backlog/test_rp_target_initplans.py::test_an_initplan_of_another_shape_is_drawn
       Backlog-ID: RP-1743
 
-- [ ] **EXPLAIN VERBOSE over an InitPlan does not prefix the columns, and
-      leaves out the InitPlan's Output.** `explain (verbose, costs off)
-      select a, (select 1) from e` prints `Output: a, $0` and no Output
-      under the InitPlan's `Result`; PostgreSQL (a private 15.20 cluster)
-      prints `Output: e.a, $0` and, under the InitPlan, `Output: 1`: the
-      InitPlan's range table entry makes the range table longer than one,
-      so every Var is prefixed (`useprefix`). `select a from e where b =
-      (select 'v3'::text)` (RP-440) prints `Output: a` and `Filter: (b =
-      $0)` for `Output: e.a`, `Filter: (e.b = $0)` and the InitPlan's
-      `Output: 'v3'::text`. A FROM-less `explain (verbose, costs off)
-      select 1` prints `Result` alone for PostgreSQL's `Output: 1` under
-      it. Found while working RP-1332.
-      Verify: tests/backlog/test_rp_target_initplans.py::test_verbose_over_an_initplan
-      Backlog-ID: RP-1744
+- [ ] **EXPLAIN VERBOSE prints no Output on a UNION ALL's FROM-less
+      arms.** `explain (verbose, costs off) select 1 union all select 2`
+      prints `Append` over two bare `Result`s; PostgreSQL (15.20) prints
+      `Output: 1` and `Output: 2` under them (`show_plan_tlist` skips only
+      the Append's own list). The `Result`'s Output is filled where an
+      EXPLAIN plans a FROM-less SELECT itself (RP-1744,
+      `result_output` in `plan_explain_statement`); a set operation's arms
+      are planned inside `plan_node` and get none. Found while working
+      RP-1744.
+      Verify: tests/backlog/test_rp_target_initplans.py::test_verbose_union_all_arms
+      Backlog-ID: RP-2062
+
+- [ ] **EXPLAIN draws no `Limit` over a FROM-less SELECT's `Result`.**
+      `explain (costs off) select 1 limit 1` prints `Result` alone;
+      PostgreSQL (15.20) prints `Limit` over it, and under VERBOSE
+      `Output: 1` on both. The LIMIT is folded into the `SelectConstant`'s
+      `where_true`, so the plan tree has no node for it. Found while
+      working RP-1744.
+      Verify: tests/backlog/test_rp_target_initplans.py::test_a_from_less_limit
+      Backlog-ID: RP-2063
+
+- [ ] **EXPLAIN VERBOSE of a FROM function names it bare, with no Output
+      or Function Call.** `explain (verbose, costs off) select 1 from
+      generate_series(1,2)` prints `Function Scan on generate_series`;
+      PostgreSQL (15.20) prints `Function Scan on
+      pg_catalog.generate_series` with `Output: 1` and `Function Call:
+      generate_series(1, 2)`. Found while working RP-1744.
+      Verify: tests/backlog/test_rp_target_initplans.py::test_verbose_function_scan
+      Backlog-ID: RP-2064
 
 - [ ] **EXPLAIN draws a `Subquery Scan on __grp` over an aggregate with a
       constant in its select list.** `explain (costs off) select count(*),

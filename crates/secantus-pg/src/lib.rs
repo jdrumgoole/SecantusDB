@@ -52427,6 +52427,9 @@ impl PgHandler {
                             if let Statement::SelectConstant(sc) = ip.plan.as_ref() {
                                 n.estimate = scan_estimate::result_estimate(sc);
                             }
+                            if options.verbose {
+                                explain::result_output(&mut n, &ip.plan);
+                            }
                             // Numbered after the select list's (RP-1332).
                             let i = i + options.target_init_plans.len();
                             n.subplan_name = Some(format!("InitPlan {} (returns ${i})", i + 1));
@@ -55599,6 +55602,9 @@ impl PgHandler {
                             if let Statement::SelectConstant(sc) = plan {
                                 n.estimate = scan_estimate::result_estimate(sc);
                             }
+                            if options.verbose {
+                                explain::result_output(&mut n, plan);
+                            }
                             // A CTE's plan takes a number and a parameter.
                             let i = i + ctes;
                             n.subplan_name = Some(format!("InitPlan {} (returns ${i})", i + 1));
@@ -55643,6 +55649,11 @@ impl PgHandler {
                 // A JOIN side made dummy, every detail above it attached
                 // (RP-1730).
                 explain::dummy_sides(&mut tree, &options.dummy_sides);
+                // A FROM-less SELECT's `Result` prints its target list
+                // (RP-1744).
+                if options.verbose {
+                    explain::result_output(&mut tree, &inner);
+                }
                 // Another EXPLAIN asked for this plan (RP-1330).
                 if explain::capture_tree(&tree) {
                     return Ok(Vec::new());

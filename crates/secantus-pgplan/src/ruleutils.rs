@@ -59,6 +59,14 @@ pub(crate) fn with_param_offset<T>(n: usize, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// Whether the statement being planned is one whose select list made
+/// InitPlans ([`with_param_offset`]): their range table entries make the
+/// range table longer than one, so `EXPLAIN VERBOSE` prefixes every Var
+/// (`useprefix`, RP-1744).
+pub(crate) fn select_list_init_plans() -> bool {
+    PARAM_OFFSET.with(std::cell::Cell::get) > 0
+}
+
 /// Run `f` with `plans` printing as their InitPlans' parameters.
 pub fn with_init_plans<T>(plans: &[pg_query::protobuf::SubLink], f: impl FnOnce() -> T) -> T {
     let saved = INIT_PLANS.with(|i| std::mem::replace(&mut *i.borrow_mut(), plans.to_vec()));
@@ -8239,6 +8247,20 @@ pub fn explain_one_time_qual(n: &Node) -> Option<String> {
     p.scopes.push(Vec::new());
     p.expr(n)?;
     Some(p.buf)
+}
+
+/// The target list of a FROM-less SELECT's `Result` as `EXPLAIN VERBOSE`
+/// prints it (`show_plan_tlist`, RP-1744): each entry folded by
+/// `eval_const_expressions` and deparsed with no relation to prefix, its
+/// alias left out. `None` for a target the printer does not know.
+pub fn explain_result_tlist(target_list: &[Node]) -> Option<Vec<String>> {
+    target_list
+        .iter()
+        .map(|t| match t.node.as_ref() {
+            Some(N::ResTarget(rt)) => explain_one_time_qual(rt.val.as_deref()?),
+            _ => None,
+        })
+        .collect()
 }
 
 /// `pg_get_expr(expr, relid)`: an expression over one table's columns, as

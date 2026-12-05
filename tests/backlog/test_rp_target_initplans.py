@@ -345,7 +345,7 @@ def test_an_initplan_of_another_shape_is_drawn(
     assert _plan(rust_pg, query) == expected
 
 
-@pytest.mark.backlog("RP-1744")
+@pytest.mark.backlog_fixed("RP-1744")
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
@@ -374,9 +374,130 @@ def test_an_initplan_of_another_shape_is_drawn(
     ],
 )
 def test_verbose_over_an_initplan(query: str, expected: list[str], rust_pg: Any) -> None:
-    """The columns are unprefixed and the InitPlan's `Result` has no Output;
-    the FROM-less `Result` has none either (RP-1744)."""
+    """The columns were unprefixed and the InitPlan's `Result` had no
+    Output; the FROM-less `Result` had none either (RP-1744)."""
     assert _plan(rust_pg, query) == expected
+
+
+@pytest.mark.backlog_fixed("RP-1744")
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            "explain (verbose, costs off) select 1+1 as two, now()",
+            ["Result", "  Output: 2, now()"],
+        ),
+        (
+            "explain (verbose, costs off) select 2::int8 + 1, 1.5 + 1, 2.0 * 3, 'a' || 'b'",
+            ["Result", "  Output: '3'::bigint, 2.5, 6.0, 'ab'::text"],
+        ),
+        (
+            "explain (verbose, costs off) select true and false, 1 is null, 1 < 2, not true",
+            ["Result", "  Output: false, false, true, false"],
+        ),
+        (
+            "explain (verbose, costs off) select null::int + 1, -(1), 7 / 2, 7 % 3",
+            ["Result", "  Output: NULL::integer, '-1'::integer, 3, 1"],
+        ),
+        (
+            "explain (verbose, costs off) select 'a' || null, 'a' || true, 'a' || 1.5::float8, "
+            "'a' || 2.50, 'a' || '2020-01-01'::date",
+            [
+                "Result",
+                "  Output: NULL::text, 'atrue'::text, 'a1.5'::text, 'a2.50'::text, "
+                "('a'::text || ('2020-01-01'::date)::text)",
+            ],
+        ),
+        (
+            "explain (verbose, costs off) select random(), 'x', 'x'::varchar(3)",
+            ["Result", "  Output: random(), 'x'::text, 'x'::character varying(3)"],
+        ),
+        (
+            "explain (verbose, costs off) select 1 where false",
+            ["Result", "  Output: 1", "  One-Time Filter: false"],
+        ),
+        (
+            "explain (verbose, costs off) select (select 1)",
+            [
+                "Result",
+                "  Output: $0",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result",
+                "          Output: 1",
+            ],
+        ),
+        (
+            "explain (verbose, costs off) select a, (select 1) from e order by b",
+            [
+                "Sort",
+                "  Output: e.a, ($0), e.b",
+                "  Sort Key: e.b",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result",
+                "          Output: 1",
+                "  ->  Seq Scan on public.e",
+                "        Output: e.a, $0, e.b",
+            ],
+        ),
+        (
+            "explain (verbose, costs off) select a from e where b = (select 'v' || '3')",
+            [
+                "Seq Scan on public.e",
+                "  Output: e.a",
+                "  Filter: (e.b = $0)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result",
+                "          Output: 'v3'::text",
+            ],
+        ),
+    ],
+)
+def test_verbose_result_output(query: str, expected: list[str], rust_pg: Any) -> None:
+    """A `Result`'s Output is its target list, an operator over constants
+    folded to the Const it makes (`'a' || 1` too, which inlines to
+    `textcat`; not over a date, whose output is stable), and the Vars
+    beside an InitPlan prefixed (RP-1744)."""
+    assert _plan(rust_pg, query) == expected
+
+
+@pytest.mark.backlog("RP-2062")
+def test_verbose_union_all_arms(rust_pg: Any) -> None:
+    """Each FROM-less arm's `Result` prints no Output under the Append
+    (RP-2062)."""
+    assert _plan(rust_pg, "explain (verbose, costs off) select 1 union all select 2") == [
+        "Append",
+        "  ->  Result",
+        "        Output: 1",
+        "  ->  Result",
+        "        Output: 2",
+    ]
+
+
+@pytest.mark.backlog("RP-2063")
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("explain (costs off) select 1 limit 1", ["Limit", "  ->  Result"]),
+        (
+            "explain (verbose, costs off) select 1 limit 1",
+            ["Limit", "  Output: 1", "  ->  Result", "        Output: 1"],
+        ),
+    ],
+)
+def test_a_from_less_limit(query: str, expected: list[str], rust_pg: Any) -> None:
+    """The plan is the `Result` alone, with no `Limit` over it (RP-2063)."""
+    assert _plan(rust_pg, query) == expected
+
+
+@pytest.mark.backlog("RP-2064")
+def test_verbose_function_scan(rust_pg: Any) -> None:
+    """The scan is `Function Scan on generate_series`, with no schema, no
+    Output and no Function Call (RP-2064)."""
+    assert _plan(rust_pg, "explain (verbose, costs off) select 1 from generate_series(1,2)") == [
+        "Function Scan on pg_catalog.generate_series",
+        "  Output: 1",
+        "  Function Call: generate_series(1, 2)",
+    ]
 
 
 @pytest.mark.backlog("RP-1745")
