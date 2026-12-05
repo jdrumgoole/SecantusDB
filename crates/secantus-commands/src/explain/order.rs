@@ -876,7 +876,9 @@ impl plan::CacheHook for ReadCache<'_> {
             return None;
         }
         let parts = super::cache_key::Parts {
-            sort: if top { q.sort } else { None },
+            // A branch is planned and keyed with the query's sort too
+            // (measured 8.2.11, 2026-12-05, RM-982).
+            sort: q.sort,
             // A branch is keyed with the query's projection (measured
             // 8.2.11, 2026-11-08: `find(rooted $or, {b: 1, _id: 0})`).
             projection: self.ask.asked.projection,
@@ -956,10 +958,11 @@ impl plan::CacheHook for ReadCache<'_> {
                     .collect()
             })
             .unwrap_or_default();
-        // A branch is created from its own clause, with no sort, and with
-        // the query's projection.
+        // A branch is created from its own clause, with the sort it was
+        // planned with and the query's projection (RM-982).
         let mut created_from = if l.branch {
-            doc! { "query": q.canonical.clone(), "sort": {}, "projection": projection }
+            let sort = q.sort.cloned().unwrap_or_default();
+            doc! { "query": q.canonical.clone(), "sort": sort, "projection": projection }
         } else {
             doc! {
                 "query": self.ask.filter.clone(),
@@ -3342,8 +3345,14 @@ pub(crate) fn count_scanned(
     else {
         return Ok(None);
     };
-    let Some(scan) = super::count_scan_of(&plan) else {
-        return Ok(None);
+    // One interval is a COUNT_SCAN; several points, the bare IXSCAN
+    // mongod names, read from the keys alike (RM-1019).
+    let (scan, named) = match super::count_scan_of(&plan) {
+        Some(scan) => (scan.clone(), scan),
+        None => match super::points_scan_of(&plan) {
+            Some(ix) => (Node::CountScan(ix.clone()), Node::IxScan(ix)),
+            None => return Ok(None),
+        },
     };
     let opts = super::stream::Options {
         collation: ask.collation,
@@ -3359,7 +3368,7 @@ pub(crate) fn count_scanned(
     // An empty BSON document: its length, 5, and its terminator.
     let empty = vec![5_u8, 0, 0, 0, 0];
     let mut summary = Vec::new();
-    super::summary::leaves_of(&scan, &mut summary);
+    super::summary::leaves_of(&named, &mut summary);
     Ok(Some((
         Counted {
             docs: vec![empty; all.docs.len()],

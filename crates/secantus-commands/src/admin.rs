@@ -708,6 +708,50 @@ fn given_in<'a>(spec: &'a Document, field: &str) -> Option<&'a Bson> {
     spec.get(field).filter(|v| !matches!(v, Bson::Null))
 }
 
+/// The index a `collMod.index` names, by name or key pattern, or mongod's
+/// refusal when it names none.
+fn find_coll_mod_index(
+    indexes: &[Document],
+    index_spec: &Document,
+    db: &str,
+    coll: &str,
+    time_series: bool,
+) -> Result<Document, CommandError> {
+    let target = if let Ok(want) = index_spec.get_str("name") {
+        indexes.iter().find(|ix| ix.get_str("name") == Ok(want))
+    } else if let Some(Bson::Document(want_key)) = index_spec.get("keyPattern") {
+        indexes.iter().find(|ix| {
+            ix.get_document("key")
+                .map(|k| key_patterns_eq(k, want_key))
+                .unwrap_or(false)
+        })
+    } else {
+        return Err(CommandError::new(
+            72,
+            "InvalidOptions",
+            "Must specify either index name or key pattern.",
+        ));
+    };
+    if let Some(t) = target {
+        return Ok(t.clone());
+    }
+    let wanted = match index_spec.get("name") {
+        Some(Bson::String(n)) => n.clone(),
+        _ => index_spec
+            .get("keyPattern")
+            .map(argtypes::render_stage_value)
+            .unwrap_or_default(),
+    };
+    Err(CommandError::new(
+        27,
+        "IndexNotFound",
+        format!(
+            "cannot find index {wanted} for ns {db}.{}{coll}",
+            if time_series { "system.buckets." } else { "" }
+        ),
+    ))
+}
+
 fn coll_mod_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     argtypes::require_object(doc, "index", "collMod.index")?;
     argtypes::require_object(doc, "validator", "collMod.validator")?;
@@ -826,7 +870,8 @@ fn coll_mod_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let given = |f: &str| !matches!(doc.get(f), None | Some(Bson::Null));
     let new_view_on = doc.get_str("viewOn").ok().map(String::from);
     if is_view {
-        const NOT_ON_A_VIEW: [&str; 5] = [
+        const NOT_ON_A_VIEW: [&str; 6] = [
+            "expireAfterSeconds",
             "validator",
             "validationLevel",
             "validationAction",
@@ -879,6 +924,39 @@ fn coll_mod_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let mut ts_changes = Document::new();
     match ts_now {
         Some(current) => {
+            // mongod looks the index up, and refuses its `prepareUnique`,
+            // before it refuses any other option (8.2.11, RM-998).
+            if let Some(Bson::Document(index_spec)) = doc.get("index") {
+                let indexes = storage
+                    .list_indexes(&ctx.db_name, &coll)
+                    .map_err(command_error)?;
+                let target =
+                    match find_coll_mod_index(&indexes, index_spec, &ctx.db_name, &coll, true) {
+                        Ok(t) => t,
+                        Err(missing) => return Ok(missing.into_reply()),
+                    };
+                // A conversion to unique is checked before `prepareUnique`.
+                if index_spec.get("unique").and_then(Bson::as_bool) == Some(true)
+                    && !target.get_bool("unique").unwrap_or(false)
+                    && !target.get_bool("prepareUnique").unwrap_or(false)
+                {
+                    return Ok(CommandError::new(
+                        72,
+                        "InvalidOptions",
+                        "Cannot make index unique with 'prepareUnique=false'. Run collMod to set \
+                         it first.",
+                    )
+                    .into_reply());
+                }
+                if given_in(index_spec, "prepareUnique").is_some() {
+                    return Ok(CommandError::new(
+                        72,
+                        "InvalidOptions",
+                        "cannot set 'prepareUnique' for indexes of a time-series collection.",
+                    )
+                    .into_reply());
+                }
+            }
             const NOT_ON_TIME_SERIES: [&str; 4] = [
                 "validator",
                 "validationLevel",
@@ -944,51 +1022,15 @@ fn coll_mod_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         let indexes = storage
             .list_indexes(&ctx.db_name, &coll)
             .map_err(command_error)?;
-        // Resolve the target index by name or key pattern.
-        let target = if let Ok(want) = index_spec.get_str("name") {
-            indexes
-                .iter()
-                .find(|ix| ix.get_str("name") == Ok(want))
-                .cloned()
-        } else if let Some(Bson::Document(want_key)) = index_spec.get("keyPattern") {
-            indexes
-                .iter()
-                .find(|ix| {
-                    ix.get_document("key")
-                        .map(|k| key_patterns_eq(k, want_key))
-                        .unwrap_or(false)
-                })
-                .cloned()
-        } else {
-            return Ok(CommandError::new(
-                72,
-                "InvalidOptions",
-                "Must specify either index name or key pattern.",
-            )
-            .into_reply());
-        };
-        let Some(target) = target else {
-            let wanted = match index_spec.get("name") {
-                Some(Bson::String(n)) => n.clone(),
-                _ => index_spec
-                    .get("keyPattern")
-                    .map(argtypes::render_stage_value)
-                    .unwrap_or_default(),
-            };
-            return Ok(CommandError::new(
-                27,
-                "IndexNotFound",
-                format!(
-                    "cannot find index {wanted} for ns {}.{}{coll}",
-                    ctx.db_name,
-                    if ts_now.is_some() {
-                        "system.buckets."
-                    } else {
-                        ""
-                    }
-                ),
-            )
-            .into_reply());
+        let target = match find_coll_mod_index(
+            &indexes,
+            index_spec,
+            &ctx.db_name,
+            &coll,
+            ts_now.is_some(),
+        ) {
+            Ok(t) => t,
+            Err(e) => return Ok(e.into_reply()),
         };
         if !["expireAfterSeconds", "hidden", "unique", "prepareUnique"]
             .iter()

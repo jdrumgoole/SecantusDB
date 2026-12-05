@@ -65,11 +65,11 @@ def test_not_of_a_negation_prints_a_nor(rust_mongo: Any, mongod: Any) -> None:
     assert _parsed(rust_mongo, filters) == _parsed(mongod, filters)
 
 
-@pytest.mark.backlog("RM-1023")
+@pytest.mark.backlog_fixed("RM-1023")
 def test_a_value_elem_match_prints_ne_as_its_not(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 prints `{$elemMatch: {$ne: 3}}` as `{$elemMatch: {$not:
-    {$eq: 3}}}` and a `$nin` as the `$not` of its `$in`; this server echoes
-    the `$ne` / `$nin`."""
+    {$eq: 3}}}` and a `$nin` as the `$not` of its `$in`; this server echoed
+    the `$ne` / `$nin` (fixed)."""
     filters: list[dict[str, Any]] = [
         {"c": {"$elemMatch": {"$ne": 3}}},
         {"c": {"$elemMatch": {"$nin": [3, 4]}}},

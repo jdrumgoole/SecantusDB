@@ -347,6 +347,11 @@ struct IndexScan {
     /// (`CountScan::doWork` counts before it looks; measured 8.2.11: a
     /// count of `{x: {$gt: 3}}` over keys 0 to 11 examines 9).
     count_scan: bool,
+    /// Run as SBE's `ixseek` runs it: a key outside the bounds, which a
+    /// seek per interval never returns, is not examined (RM-1019, measured
+    /// 8.2.11: a `$count` over `b: {$in: [1, 2]}` of `b_-1` examines 13
+    /// keys, the 13 inside).
+    sbe: bool,
     /// The end has been counted.
     ended: bool,
     /// How many entries the next read of the store takes.
@@ -620,8 +625,10 @@ impl IndexScan {
                 self.done = true;
                 return Ok(Step::End);
             }
-            cx.keys += 1;
-            self.t.keys += 1;
+            if !self.sbe {
+                cx.keys += 1;
+                self.t.keys += 1;
+            }
             if !ahead && field == 0 {
                 self.done = true;
                 return Ok(Step::End);
@@ -2146,6 +2153,7 @@ fn index_scan(ix: &IxScan, opts: &Options) -> Result<Option<IndexScan>, StorageE
         distinct: None,
         run: None,
         count_scan: false,
+        sbe: false,
         ended: false,
         chunk: FIRST_CHUNK,
         read: None,
@@ -2855,6 +2863,7 @@ impl Stream {
     pub(crate) fn count_as_sbe(&mut self) {
         if let Stage::Ix(scan) = &mut self.root {
             scan.count_scan = false;
+            scan.sbe = true;
         }
     }
 

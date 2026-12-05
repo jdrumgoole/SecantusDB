@@ -148,16 +148,28 @@ fn operator(mut d: Document, style: Style) -> Document {
             // The value form of `$elemMatch` sorts its operators.
             ("$elemMatch", Bson::Document(inner)) if inner.keys().all(|x| x.starts_with('$')) => {
                 let mut pairs: Vec<(String, Bson)> = operator(inner, style).into_iter().collect();
-                // `$exists: false` beside other operators is a `$not` too,
-                // where no `$not` of its own holds the one key a document
-                // has for it.
-                if !pairs.iter().any(|(op, _)| op == "$not") {
-                    for (op, arg) in &mut pairs {
-                        if op == "$exists" && *arg == Bson::Boolean(false) {
-                            *op = "$not".to_string();
-                            *arg = Bson::Document(doc! { "$exists": true });
-                        }
+                // `$exists: false`, `$ne` and `$nin` beside other operators
+                // are each a `$not` too (`{$ne: 3}` prints `{$not: {$eq:
+                // 3}}`, `{$nin: []}` the `$not` of an `$alwaysFalse`;
+                // measured 8.2.11, 2026-12-05), where no other `$not` holds
+                // the one key a document has for it.
+                let mut has_not = pairs.iter().any(|(op, _)| op == "$not");
+                for (op, arg) in &mut pairs {
+                    if has_not {
+                        break;
                     }
+                    let negated = match (op.as_str(), &*arg) {
+                        ("$exists", Bson::Boolean(false)) => doc! { "$exists": true },
+                        ("$ne", value) => doc! { "$eq": value.clone() },
+                        ("$nin", Bson::Array(items)) if items.is_empty() => {
+                            doc! { "$alwaysFalse": 1 }
+                        }
+                        ("$nin", value) => operator(doc! { "$in": value.clone() }, style),
+                        _ => continue,
+                    };
+                    *op = "$not".to_string();
+                    *arg = Bson::Document(negated);
+                    has_not = true;
                 }
                 if style.sorted {
                     pairs.sort_by_key(|(op, _)| rank(op));
@@ -693,6 +705,32 @@ mod tests {
         );
         let value = doc! {"a": {"$eq": {"$exists": 1}}};
         assert_eq!(parsed_query(&value), value);
+    }
+
+    /// A value `$elemMatch` prints `$ne` and `$nin` as the `$not` of their
+    /// `$eq` / `$in` (RM-1023; measured 8.2.11, 2026-12-05).
+    #[test]
+    fn a_value_elem_match_prints_its_negations_as_not() {
+        for (written, printed) in [
+            (doc! {"$ne": 3}, doc! {"$not": {"$eq": 3}}),
+            (doc! {"$nin": [3, 4]}, doc! {"$not": {"$in": [3, 4]}}),
+            (doc! {"$nin": [3]}, doc! {"$not": {"$eq": 3}}),
+            (doc! {"$nin": []}, doc! {"$not": {"$alwaysFalse": 1}}),
+            (
+                doc! {"$ne": 3, "$gt": 0},
+                doc! {"$gt": 0, "$not": {"$eq": 3}},
+            ),
+            (
+                doc! {"$ne": 3, "$type": "int"},
+                doc! {"$not": {"$eq": 3}, "$type": [16]},
+            ),
+        ] {
+            assert_eq!(
+                parsed_query(&doc! {"c": {"$elemMatch": written.clone()}}),
+                doc! {"c": {"$elemMatch": printed}},
+                "{written}"
+            );
+        }
     }
 
     #[test]

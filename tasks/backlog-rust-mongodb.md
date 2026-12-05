@@ -968,15 +968,6 @@ These are explicit non-goals. Don't add them without a reason.
       the read itself uses). Measured 2026-12-01 (RM-938).
       Verify: tests/backlog/test_rm_found_2026_12_01_rm938.py::test_a_time_series_filter_beside_an_index_names_the_buckets_plan
       Backlog-ID: RM-985
-- [ ] **A sorted `find` of an `$or` with an `$expr` can read the wrong index.** For
-      `{$or: [{a: 2, b: {$lt: 5}, $expr: {$gt: ["$b", 0]}}, {a: 1, b: 5}]}`
-      sorted by an unindexed `c`, over `a_1` and `b_1`, mongod 8.2.11 reads
-      both branches through `b_1` (500 keys); this server reads the first
-      through `a_1` (600), so documents the sort ties can come back in
-      another order. Without the sort, or without the `$expr`, they agree.
-      Cause not found. Found 2026-12-01 (RM-939).
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm939.py::test_a_sorted_or_with_an_expr_reads_the_index_mongod_does
-      Backlog-ID: RM-971
 - [ ] **An `$or` beside an unindexed clause examines half mongod's
       documents.** For `{$or: [{b: 3, a: 1}, {a: 2, b: 4}], z: null}` over
       `a_1` and `b_1`, both read `b_1` for each branch, but mongod 8.2.11
@@ -2327,16 +2318,6 @@ What is left, all on the RUST MongoDB server:
       Found 2026-12-01 working RM-845.
       Verify: tests/backlog/test_rm_found_2026_12_01_rm845.py::test_not_of_a_negation_prints_a_nor
       Backlog-ID: RM-1022
-- [ ] **`explain` echoes `$ne` and `$nin` in a value `$elemMatch`.**
-      mongod 8.2.11 prints `{$elemMatch: {$ne: 3}}` as `{$elemMatch: {$not:
-      {$eq: 3}}}`, and a `$nin` as the `$not` of its `$in`. Two negations in
-      one `$elemMatch` (`{$exists: false, $ne: 3}`) print two `$not` keys,
-      which pymongo shows as one and a `bson::Document` cannot hold, so
-      do not let one replace the other in a tree that is matched with. The
-      rows match.
-      Found 2026-12-01 working RM-845.
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm845.py::test_a_value_elem_match_prints_ne_as_its_not
-      Backlog-ID: RM-1023
 - [ ] **A `FETCH` over an index scan of intervals that are not all
       points is not run in SBE under a group that reads no field.**
       mongod 8.2.11 runs `count` on a view `{$match: {a: {$gt: 1}}}` with
@@ -2359,15 +2340,6 @@ What is left, all on the RUST MongoDB server:
       same. The counts match. Found 2026-12-01 working RM-862.
       Verify: tests/backlog/test_rm_found_2026_12_01_rm862.py::test_count_stage_over_other_indexes_runs_in_sbe
       Backlog-ID: RM-1018
-- [ ] **A `$count` over several points of an index reads its documents.**
-      mongod 8.2.11 runs `{$match: {b: {$in: [1, 2]}}}, {$count: "n"}`
-      over `b_-1` from the keys: the profiler's `docsExamined` is 0 and
-      `keysExamined` 13; this server fetches each document (13, and 14
-      keys). Its explain has been mongod's since RM-862;
-      `order::count_scanned` runs only a `COUNT_SCAN`, of one interval.
-      Found 2026-12-01 working RM-862.
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm862.py::test_count_stage_over_several_points_reads_no_document
-      Backlog-ID: RM-1019
 - [ ] **A fusion's window and group stages report no memory figures.**
       At `executionStats`, mongod 8.2.11 gives each `$_internalSetWindowFields`
       a `$rankFusion` runs (top level and in its input's `$unionWith`) its
@@ -3337,16 +3309,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
 
 ## Found working RM-740, time-series DDL (2026-11-29)
 
-- [ ] **`collMod` checks some options in another order than mongod.** On a
-      time-series collection mongod 8.2.11 looks the index up, and refuses
-      its `prepareUnique`, before it refuses `validator` or a bad
-      `expireAfterSeconds`; this server does the reverse. On a view it
-      refuses `expireAfterSeconds` with "option not supported on a view:
-      expireAfterSeconds", where this server says it is only supported on
-      clustered collections (both 72; measured 2026-12-01).
-      Verify: tests/backlog/test_rm_found_rm905.py::test_collmod_checks_its_options_in_mongods_order
-      Backlog-ID: RM-998
-
 - [ ] **A write's pre-images take no locks of their own.** Each pre-image
       mongod 8.2.11 stores takes the global, replication state transition,
       database and collection locks once more, which a profile entry's
@@ -3460,7 +3422,10 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       (`$expr` comparisons and `$eq` included); an open end needs a
       representation of its own. Beside it, mongod prints the bracket's
       double for an `$eq` of Decimal128 NaN (`minRecord`) under a
-      collation. Found fixing RM-822.
+      collation. Found fixing RM-822. A clustered `_id` compared to code
+      with scope waits on it too: mongod bounds it from `Code("", {})` to
+      MaxKey, and `rid_bracket` has no bracket for it (RM-1038 closed the
+      binary, timestamp and code ones).
       Verify: tests/backlog/test_rm_clustered_explain.py::test_an_id_against_min_key_or_max_key_is_bounded_by_it
       Backlog-ID: RM-949
 
@@ -3476,16 +3441,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       right strings; mongod's returns an `_id` of `{}` as well (RM-948).
       Verify: tests/backlog/test_rm_found_rm915.py::test_a_matching_collation_bounds_the_scan_by_its_keys
       Backlog-ID: RM-1037
-
-- [ ] **A comparison of a clustered `_id` to a binary, a timestamp or code is
-      a `COLLSCAN`.** mongod 8.2.11 bounds each by its type, whatever the
-      collation: binary from empty binary to the zero ObjectId, timestamps
-      from (0, 0) to (4294967295, 4294967295), code from `Code("")` to
-      `Code("", {})`, code with scope from that to MaxKey. `rid_bracket`
-      has no bracket for them. The code-with-scope end needs RM-949's open
-      end. mongod also returns the next type's first value (RM-948).
-      Verify: tests/backlog/test_rm_found_rm915.py::test_a_comparison_of_any_type_bounds_the_scan
-      Backlog-ID: RM-1038
 
 - [ ] **A descending sort on a clustered `_id` under another collation.**
       mongod 8.2.11 reads FORWARD and does not sort where the `_id` bounds
@@ -3553,16 +3508,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       (measured 2026-12-01).
       Verify: tests/backlog/test_rm_found_rm917.py::test_an_id_find_and_modify_with_a_projection_is_an_idhack
       Backlog-ID: RM-981
-
-- [ ] **Which index an `$or`'s branch reads differs when the `$or` is
-      sorted.** With indexes of `x` and `y`, `{$or: [{x: 1}, {x: 8, y: 1}]}`
-      sorted by `{y: -1}` with a limit of 1 reads `y_1` for the second
-      branch on mongod 8.2.11 (IXSCANs of 6 and 4 keys) and `x_1` here (4
-      and 4); without the sort the two agree. A find, an update and a
-      delete alike, so it is the subplanner's choice, not the command's
-      (measured 2026-12-01).
-      Verify: tests/backlog/test_rm_found_rm917.py::test_a_sorted_ors_branch_reads_mongods_index
-      Backlog-ID: RM-982
 
 - [ ] **A plan rejected for a blocking one that returned nothing is shown
       saved.** Over indexes of `x` and `y`, `{x: 99}` (no match) sorted by
