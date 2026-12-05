@@ -4753,6 +4753,14 @@ fn explain_reply(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         }
     }
     let request = if crate::views::is_view(storage, &db, &shape.coll) {
+        // A view's read is an aggregation whose leading `$match` holds the
+        // filter, where a near operator cannot sort: refused as the
+        // aggregation would refuse it (5626500, 8.2.11, RM-1053).
+        if matches!(shape.kind, Kind::Find) {
+            if let Some((code, message)) = crate::near::misplaced_near(&shape.filter) {
+                return Err(err(code, &crate::util::error_code_name(code), message));
+            }
+        }
         let mut own = shape::find_as_pipeline(&shape);
         own.extend(view_tail(&shape.kind));
         let settings = !matches!(shape.kind, Kind::Count);

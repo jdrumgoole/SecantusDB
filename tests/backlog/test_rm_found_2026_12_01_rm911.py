@@ -101,9 +101,10 @@ def test_a_near_in_a_geo_nears_query_is_refused(rust_mongo: Any, mongod: Any) ->
     assert _answer(rust_mongo, cmd) == _answer(mongod, cmd)
 
 
-@pytest.mark.backlog("RM-1053")
+@pytest.mark.backlog_fixed("RM-1053")
 def test_a_near_in_a_views_find_explain_is_refused(rust_mongo: Any, mongod: Any) -> None:
-    """mongod 8.2.11: 5626500 for the explain of a view's near find."""
+    """mongod 8.2.11 answered 5626500 for the explain of a view's near find;
+    this server answered 291."""
 
     def answer(client: Any) -> Any:
         db = client["rm_filter_contexts"]

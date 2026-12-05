@@ -2191,14 +2191,6 @@ What is left, all on the RUST MongoDB server:
       stats all come from running the plan. Not a printed stand-in.
       Backlog-ID: RM-071
       Verify: tests/backlog/test_rm_057_084.py::test_explain_of_a_group_pushed_into_the_query
-- [ ] **The explain of a view's `$near` find is not refused with
-      5626500.** mongod 8.2.11 answers 5626500 (`$geoNear, $near, and
-      $nearSphere are not allowed in this context ...`) for `explain` of a
-      `find` on a view with `{a: {$near: [0, 0]}}`; this server answers 291.
-      (A `$near` in a sub-pipeline's `$match` and in a `$geoNear` query was
-      fixed with RM-1036.) Found 2026-12-01 working RM-911.
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm911.py::test_a_near_in_a_views_find_explain_is_refused
-      Backlog-ID: RM-1053
 - [ ] **An undefined variable in some pipeline filters is not refused
       (17276).** mongod 8.2.11 gives `Use of undefined variable: NOPE` for
       `{$expr: "$$NOPE"}` in a `$match` of a `$unionWith` pipeline (2
