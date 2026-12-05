@@ -6997,6 +6997,188 @@ fn qualify_node_keys(n: &mut PlanNode, alias: &str) {
     }
 }
 
+/// The name a scan of the plan is known by (`set_rtable_names`): its
+/// alias, else its relation's bare name, else the last word of its
+/// target (`CTE Scan on c`, `Subquery Scan on s`, `Function Scan on f`).
+/// `None` for a node that scans no range table entry: a join, a Bitmap
+/// Index Scan (which names its index), a Result.
+fn rtable_refname(n: &PlanNode) -> Option<String> {
+    let (kind, target) = n.name.split_once(" on ")?;
+    if !kind.contains("Scan") || kind.starts_with("Bitmap Index Scan") {
+        return None;
+    }
+    let prop = |key: &str| {
+        n.props
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+    };
+    prop("Alias")
+        .or_else(|| prop("Relation Name").map(|r| secantus_pgplan::schemas::split_key(&r).1))
+        .or_else(|| target.split(' ').next_back().map(str::to_string))
+}
+
+/// Number each relation of the CTEs' plans `ctes` after the query's own
+/// in `tree` (RP-1737), as `select_rtable_names_for_explain` names the
+/// final range table: `set_plan_references` flattens the top query's
+/// entries first and then each subplan's in `glob->subplans` order, the
+/// CTEs' first among them (`SS_process_ctes` plans them before any
+/// sublink), so a CTE body's `k` beside the query's is `k_1`. A subplan
+/// planned inside a CTE's (a WITH within it, its sublinks) is appended
+/// before that CTE's own, so it is named first. A name taken is tried
+/// with `_1`, `_2`, ... from that name's own counter (`set_rtable_names`),
+/// and every qualified column of a renamed scan in its own plan follows
+/// it.
+///
+/// Only the top query's scans are counted before the CTEs: a sublink's
+/// InitPlan or SubPlan of the query is a later subplan, numbered after
+/// them.
+pub(crate) fn number_cte_relations(tree: &PlanNode, ctes: &mut [PlanNode]) {
+    struct Names {
+        used: Vec<String>,
+        counters: std::collections::HashMap<String, usize>,
+    }
+    fn query_names(n: &PlanNode, out: &mut Vec<String>) {
+        if let Some(name) = rtable_refname(n) {
+            out.push(name);
+        }
+        for c in &n.children {
+            if c.subplan_name.is_none() {
+                query_names(c, out);
+            }
+        }
+    }
+    // Name one subplan: each subplan inside it first, then its own scans.
+    fn number_subplan(n: &mut PlanNode, names: &mut Names) {
+        fn nested(n: &mut PlanNode, names: &mut Names) {
+            for p in &mut n.init_plans {
+                number_subplan(p, names);
+            }
+            for c in &mut n.children {
+                if c.subplan_name.is_some() {
+                    number_subplan(c, names);
+                } else {
+                    nested(c, names);
+                }
+            }
+        }
+        fn rename(n: &mut PlanNode, names: &mut Names, renamed: &mut Vec<(String, String)>) {
+            if let Some(old) = rtable_refname(n) {
+                if names.used.contains(&old) {
+                    let counter = names.counters.entry(old.clone()).or_insert(0);
+                    let new = loop {
+                        *counter += 1;
+                        let candidate = format!("{old}_{counter}");
+                        if !names.used.contains(&candidate) {
+                            break candidate;
+                        }
+                    };
+                    rename_scan(n, &old, &new);
+                    renamed.push((old, new.clone()));
+                    names.used.push(new);
+                } else {
+                    names.used.push(old);
+                }
+            }
+            for c in &mut n.children {
+                if c.subplan_name.is_none() {
+                    rename(c, names, renamed);
+                }
+            }
+        }
+        fn requalify(n: &mut PlanNode, renamed: &[(String, String)]) {
+            for (_, value) in &mut n.details {
+                for (old, new) in renamed {
+                    *value = requalified(value, old, new);
+                }
+            }
+            for c in &mut n.children {
+                if c.subplan_name.is_none() {
+                    requalify(c, renamed);
+                }
+            }
+        }
+        nested(n, names);
+        let mut renamed = Vec::new();
+        rename(n, names, &mut renamed);
+        if !renamed.is_empty() {
+            requalify(n, &renamed);
+        }
+    }
+    let mut names = Names {
+        used: Vec::new(),
+        counters: std::collections::HashMap::new(),
+    };
+    query_names(tree, &mut names.used);
+    for cte in ctes {
+        number_subplan(cte, &mut names);
+    }
+}
+
+/// Show the scan `n`, known as `old`, as `new`: `Seq Scan on k` gains the
+/// alias; `Seq Scan on k x` (and `Subquery Scan on s`, whose word is its
+/// alias) changes its last word; `CTE Scan on c`, whose word is the CTE's
+/// name, gains one.
+fn rename_scan(n: &mut PlanNode, old: &str, new: &str) {
+    let relation = n
+        .props
+        .iter()
+        .find(|(k, _)| k == "Relation Name")
+        .map(|(_, v)| v.clone());
+    let last = n.name.rsplit_once(' ').map(|(_, w)| w.to_string());
+    let has_alias_word = last.as_deref() == Some(old)
+        && relation
+            .as_deref()
+            .is_none_or(|r| r != old && secantus_pgplan::schemas::split_key(r).1 != old)
+        && !n.props.iter().any(|(k, v)| k == "CTE Name" && v == old);
+    if has_alias_word {
+        let keep = n.name.len() - old.len();
+        n.name = format!("{}{new}", &n.name[..keep]);
+    } else {
+        n.name = format!("{} {new}", n.name);
+    }
+    match n.props.iter().position(|(k, _)| k == "Alias") {
+        Some(i) => n.props[i].1 = new.to_string(),
+        None => n.props.push(("Alias".into(), new.to_string())),
+    }
+}
+
+/// `text` with each column qualified by `old` (`old.x`) qualified by
+/// `new` instead: an `old.` that starts an identifier, outside a quoted
+/// literal or identifier.
+fn requalified(text: &str, old: &str, new: &str) -> String {
+    let prefix = format!("{old}.");
+    let mut out = String::with_capacity(text.len());
+    let mut quote: Option<char> = None;
+    let mut prev: Option<char> = None;
+    let mut rest = text;
+    while let Some(ch) = rest.chars().next() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                }
+            }
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None => {
+                let starts_word =
+                    prev.is_none_or(|p| !(p.is_alphanumeric() || p == '_' || p == '.' || p == '$'));
+                if starts_word && rest.starts_with(&prefix) {
+                    out.push_str(new);
+                    out.push('.');
+                    rest = &rest[prefix.len()..];
+                    prev = Some('.');
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+        prev = Some(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    out
+}
+
 /// `order_keys`, where given, is every ORDER BY key as an unreduced Sort
 /// Key would list it: a key a WHERE constant fixes is no Sort Key, but is
 /// still a resjunk entry of each target list (RP-1348).
@@ -9245,8 +9427,8 @@ mod placed_join_cond_tests {
 #[cfg(test)]
 mod merge_chain_joins_tests {
     use super::{
-        merge_chain_joins, qualify_keys_by_scan, ChainMerge, ChainMerges, ChainNest, MergeInput,
-        PlanNode,
+        merge_chain_joins, number_cte_relations, qualify_keys_by_scan, requalified, ChainMerge,
+        ChainMerges, ChainNest, MergeInput, PlanNode,
     };
 
     /// The chain `reorder_three_table_chain` draws: `e` against a Hash of
@@ -9505,6 +9687,42 @@ mod merge_chain_joins_tests {
             qualify_keys_by_scan(&mut n);
             assert_eq!(key(&n), text);
         }
+    }
+
+    /// A CTE's relations are named after the query's own (RP-1737).
+    /// PostgreSQL 15.20: `Seq Scan on k k_1` in `CTE c` under a query
+    /// scanning `k`, its Sort Key `k_1.b`; a CTE scanning `k kk` beside a
+    /// query's `kk` is `k kk_1`, the next `k` after `k_1` is `k_2`, and a
+    /// name the query does not use is left as it is.
+    #[test]
+    fn a_ctes_relations_are_numbered_after_the_querys() {
+        let rel = |name: &str, table: &str| {
+            let mut n = PlanNode::new(name);
+            n.props.push(("Relation Name".into(), table.into()));
+            n
+        };
+        let mut tree = PlanNode::over("Hash Join", rel("Seq Scan on k", "k"));
+        tree.children.push(rel("Seq Scan on k kk", "k"));
+        tree.children[1].props.push(("Alias".into(), "kk".into()));
+        let mut sort = PlanNode::over("Sort", rel("Seq Scan on k", "k"));
+        sort.details
+            .push(("Sort Key".into(), "k.b, 'k.x'::text, kk.b".into()));
+        let mut second = rel("Seq Scan on k", "k");
+        second.subplan_name = Some("CTE d".into());
+        let mut aliased = rel("Seq Scan on k kk", "k");
+        aliased.props.push(("Alias".into(), "kk".into()));
+        aliased.subplan_name = Some("CTE e".into());
+        let mut other = rel("Seq Scan on u", "u");
+        other.subplan_name = Some("CTE f".into());
+        let mut ctes = vec![sort, second, aliased, other];
+        number_cte_relations(&tree, &mut ctes);
+        assert_eq!(ctes[0].children[0].name, "Seq Scan on k k_1");
+        assert_eq!(ctes[0].details[0].1, "k_1.b, 'k.x'::text, kk.b");
+        assert_eq!(ctes[1].name, "Seq Scan on k k_2");
+        assert_eq!(ctes[2].name, "Seq Scan on k kk_1");
+        assert!(ctes[2].props.contains(&("Alias".into(), "kk_1".into())));
+        assert_eq!(ctes[3].name, "Seq Scan on u");
+        assert_eq!(requalified("(k.a = kk.a)", "k", "k_1"), "(k_1.a = kk.a)");
     }
 }
 

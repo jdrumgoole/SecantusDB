@@ -3270,23 +3270,43 @@ a regression test.
       Verify: tests/backlog/test_rp_cte_scan.py::test_a_cross_join_of_cte_scans_is_priced
       Backlog-ID: RP-2052
 
-- [ ] **EXPLAIN does not number a CTE's relation after the query's own
-      of the same name.** `explain (costs off) with c as materialized
-      (select a, b from k) select c.b, k.b from c join k on c.a = k.a`
-      prints `Seq Scan on k` for both; PostgreSQL (a private 15.20
-      cluster) prints `Seq Scan on k k_1` in `CTE c`: `select_rtable_names_for_explain`
-      names every range table entry of the plan, its InitPlans' too, the
-      query's own first. Found while working RP-1330. A Sort Key or Group
-      Key in the CTE's plan takes the same name: `with c as materialized
-      (select * from k order by b) select * from k, c where k.a = c.a
-      order by k.b` prints `Sort Key: k.b` in `CTE c` (RP-1331 prefixes
-      it by the scan below) for PostgreSQL's `Sort Key: k_1.b`. A CTE's
-      body reading another CTE the query reads too takes the same rule:
-      `with c as materialized (select a from k), d as materialized (select
-      a from c) select * from d, c` prints `CTE Scan on c c_1` in `CTE d`
-      on PostgreSQL, `CTE Scan on c` here (seen while working RP-1736).
-      Verify: tests/backlog/test_rp_cte_scan.py::test_a_cte_bodys_relation_is_numbered_after_the_querys
-      Backlog-ID: RP-1737
+- [ ] **EXPLAIN draws no semi join over a sublink reading the query's
+      own table or a CTE.** `explain (costs off) select * from e where a
+      in (select a from e where a < 5)` prints `Seq Scan on e` with
+      `Filter: (...)`; PostgreSQL (a private 15.20 cluster) prints `Hash
+      Semi Join` on `(e.a = e_1.a)` over `Seq Scan on e` and a Hash of
+      `Seq Scan on e e_1` filtered `(a < 5)`. `select * from k where a in
+      (select a from k)` is PostgreSQL's `Hash Join` on `(k.a = k_1.a)`,
+      and `with c as materialized (select a from k) select * from e where
+      a in (select a from c)` its `Hash Join` on `(e.a = c.a)` over a
+      `HashAggregate` of `CTE Scan on c` (`Group Key: c.a`). The same
+      sublink over another table (`e` reading `k`) is drawn. Found while
+      working RP-1737.
+      Verify: tests/backlog/test_rp_found_rp1737.py::test_a_sublink_over_its_own_table_or_a_cte_is_a_semi_join
+      Backlog-ID: RP-2053
+
+- [ ] **A three-way join over two CTE Scans is unpriced, and joined in
+      its written order.** `explain with c as materialized (select a, b
+      from k), d as materialized (select a, b from k) select c.b, k.b, d.b
+      from c join k on c.a = k.a join d on d.a = k.a` prints zeros on every
+      node above the CTEs' plans and joins `(c join k) join d`, `d`
+      hashed; PostgreSQL (a private 15.20 cluster) prints `Hash Join
+      (cost=92.64..126.39 rows=5000 width=67)` on `(c.a = k.a)`, `CTE Scan
+      on c` outer over a Hash of `d`'s `Hash Join` to `k` on `(d.a =
+      k.a)`. Found while working RP-1737.
+      Verify: tests/backlog/test_rp_cte_scan.py::test_a_three_way_join_over_cte_scans_is_priced
+      Backlog-ID: RP-2054
+
+- [ ] **EXPLAIN VERBOSE of a plan with a CTE prints no Output and no
+      schema.** `explain (costs off, verbose) with c as materialized
+      (select a, b from k) select * from c` prints `CTE Scan on c` over
+      `Seq Scan on k`; PostgreSQL (a private 15.20 cluster) prints `Output:
+      c.a, c.b` on the CTE Scan, `Seq Scan on public.k` with `Output: k.a,
+      k.b` in `CTE c`. A join over a CTE Scan loses every node's Output
+      likewise; without a CTE (`select e.b, k.b from e join k on e.a =
+      k.a`) they are printed. Found while working RP-1737.
+      Verify: tests/backlog/test_rp_cte_scan.py::test_verbose_with_a_cte_prints_its_outputs
+      Backlog-ID: RP-2055
 
 - [ ] **A join of a CTE Scan and an analysed table is unpriced, and runs
       in its written order.** `explain with c as materialized (select a,
@@ -3300,7 +3320,13 @@ a regression test.
       `cte_join_select_estimate` price a table's side with `hash_side`,
       which declines an analysed table, so neither EXPLAIN nor the executor
       (`cte_general_join_method`, `cte_narrow_join_method`, RP-1738) has a
-      pick. Found while working RP-1738.
+      pick. Found while working RP-1738. The same under an ORDER BY of the
+      table's column: `with c as materialized (select * from k order by b)
+      select * from k, c where k.a = c.a order by k.b` hashes the CTE Scan
+      and prints zeros; PostgreSQL's is `Sort  (cost=167.29..169.79
+      rows=1000 width=43)` over `Hash Join  (cost=27.50..50.14 rows=1000
+      width=43)` on `(c.a = k.a)`, `CTE Scan on c` outer and `k` hashed
+      (seen while working RP-1737).
       Verify: tests/backlog/test_rp_cte_scan.py::test_a_join_of_a_cte_scan_and_an_analysed_table_is_priced, tests/backlog/test_rp_cte_scan.py::test_a_join_of_a_cte_scan_and_an_analysed_table_returns_the_plans_rows
       Backlog-ID: RP-2056
 
