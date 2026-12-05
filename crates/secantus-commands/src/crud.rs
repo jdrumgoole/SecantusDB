@@ -79,6 +79,19 @@ macro_rules! unless_read_fails {
     };
 }
 
+/// The locks the `n` pre-images a statement's write stored took, when
+/// `db.coll` records them; a transaction's are its own (RM-976).
+fn pre_image_rounds(storage: &dyn crate::Storage, db: &str, coll: &str, n: usize) {
+    if n == 0 || crate::lock_manager::in_transaction_command() {
+        return;
+    }
+    if storage.records_pre_images(db, coll).unwrap_or(false) {
+        // The write has stored them; a deadline spent here is the
+        // statement's to report at its next interrupt point.
+        let _ = crate::lock_manager::pre_image_rounds(n, crate::session::in_retryable_statement());
+    }
+}
+
 /// The lock rounds mongod's `insertBatchAndHandleErrors` takes after a
 /// batch of several documents failed as one: it inserts them again a
 /// document at a time, in a round that holds its locks while documents
@@ -1706,6 +1719,7 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         match deleted {
             Ok(deleted) => {
                 n += deleted as i32;
+                pre_image_rounds(storage, &ctx.db_name, &coll, deleted);
                 if let (0, Some(stats)) = (limit, &ctx.top_stats) {
                     stats
                         .status
@@ -3162,6 +3176,7 @@ pub(crate) fn update_in(
             Ok(outcome) => {
                 n += outcome.matched as i32;
                 n_modified += outcome.modified as i32;
+                pre_image_rounds(storage, db_name, &coll, outcome.modified);
                 if let (true, Some(stats)) = (multi, status_counters) {
                     stats.status.many_statement(
                         true,

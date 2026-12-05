@@ -2360,6 +2360,44 @@ pub fn held_write_round(db: &str, coll: &str) -> Result<(), MaxTimeMsExpired> {
     }
 }
 
+/// The rounds `n` pre-images take, written to `config.system.preimages`
+/// inside the running write statement's locks: one each of the transition,
+/// global, `config` database and collection locks in IX per pre-image, as
+/// mongod 8.2.11 takes them (measured 2026-12-05, RM-976: a deleteMany or
+/// updateMany of 5 documents takes each lock in IX 6 times, 1 without
+/// pre-images). A retryable write's statement, which keeps its session's
+/// row under `config` in the same unit of work, takes no `config` database
+/// lock of its own for them (a retryable deleteOne: 3, 3, 2, 3 where it
+/// takes 2 of each without). Nothing when no statement lock is held.
+pub fn pre_image_rounds(n: usize, retryable: bool) -> Result<(), MaxTimeMsExpired> {
+    if n == 0 {
+        return Ok(());
+    }
+    let running = RUNNING.with(|r| r.borrow().clone());
+    let Some((lm, owner)) =
+        running.or_else(|| HELD_TO_END.with(|h| h.borrow().as_ref()?.last().cloned()))
+    else {
+        return Ok(());
+    };
+    let mut round = vec![
+        (Resource::ReplicationStateTransition, Mode::Ix),
+        (Resource::Global, Mode::Ix),
+    ];
+    if !retryable {
+        round.push((Resource::Database("config".to_string()), Mode::Ix));
+    }
+    round.push((
+        Resource::Collection("config.system.preimages".to_string()),
+        Mode::Ix,
+    ));
+    for _ in 0..n {
+        for (res, mode) in &round {
+            lm.acquire(owner, res, *mode)?;
+        }
+    }
+    Ok(())
+}
+
 impl HeldToEnd {
     /// The round a retryable `findAndModify`'s image is written in, inside
     /// the held statement's locks: the transition, global and

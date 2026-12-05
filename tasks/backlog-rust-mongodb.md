@@ -3253,16 +3253,14 @@ Each was measured by running the same writes on mongod 8.2.11 and on
 
 ## Found working RM-740, time-series DDL (2026-11-29)
 
-- [ ] **A write's pre-images take no locks of their own.** Each pre-image
-      mongod 8.2.11 stores takes the global, replication state transition,
-      database and collection locks once more, which a profile entry's
-      `locks` counts: a deleteMany or updateMany of 5 documents from a
-      collection that records pre-images takes each in `w` 6 times. This
-      server takes each once, pre-images or not. A delete of one takes 3,
-      3, 2 and 3 there, 2 each without pre-images. The same with mongod's
-      time-based yields off. Found working RM-914 (2026-12-01).
-      Verify: tests/backlog/test_rm_found_rm914.py::test_each_pre_image_takes_its_locks
-      Backlog-ID: RM-976
+- [ ] **A retryable deleteOne takes the replication state transition
+      lock once too often.** mongod 8.2.11's profile entry of a retryable
+      deleteOne counts the transition lock in IX 2 times, as often as the
+      global, database and collection locks (3 with a pre-image, as the
+      global lock). This server counts 3 (4 with a pre-image). Found
+      working RM-976 (2026-12-05).
+      Verify: tests/backlog/test_rm_found_rm914.py::test_a_retryable_delete_takes_the_transition_lock_per_round
+      Backlog-ID: RM-1083
 
 ## Found working RM-732, hashed indexes (2026-11-23)
 

@@ -194,22 +194,48 @@ def _locks(client: Any, pre_images: bool) -> list:
     return out
 
 
-@pytest.mark.backlog("RM-976")
+@pytest.mark.backlog_fixed("RM-976")
 def test_each_pre_image_takes_its_locks(rust_mongo: Any, mongod_rs: Any) -> None:
     """mongod 8.2.11 takes the locks once more for each pre-image it
-    stores; this server does not."""
+    stores, with no database lock for a retryable write's; this server
+    took them once, pre-images or not."""
 
     def collection(client: Any) -> list:
-        # The global `r` is RM-977's.
+        # The global `r` is RM-977's; a retryable delete's transition lock
+        # is RM-1083's.
         return [
-            (write, locks["Collection"], locks["Global"]["w"])
+            (write, locks["Collection"], locks["Database"], locks["Global"]["w"])
             for write, locks in _locks(client, True)
-            if write != "deleteOne"
         ]
 
     want = collection(mongod_rs)
-    assert want == [("deleteMany", {"w": 6}, 6), ("updateMany", {"w": 6}, 6)], want
+    assert want == [
+        ("deleteMany", {"w": 6}, {"w": 6}, 6),
+        ("deleteOne", {"w": 3}, {"w": 2}, 3),
+        ("updateMany", {"w": 6}, {"w": 6}, 6),
+    ], want
     assert collection(rust_mongo) == want
+
+
+@pytest.mark.backlog("RM-1083")
+def test_a_retryable_delete_takes_the_transition_lock_per_round(
+    rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """mongod 8.2.11: a retryable deleteOne takes the replication state
+    transition lock in IX twice, as often as the global lock; this server
+    takes it three times."""
+
+    def transition(client: Any) -> list:
+        return [
+            (pre_images, write, locks["ReplicationStateTransition"], locks["Global"]["w"])
+            for pre_images in (False, True)
+            for write, locks in _locks(client, pre_images)
+            if write == "deleteOne"
+        ]
+
+    want = transition(mongod_rs)
+    assert want == [(False, "deleteOne", {"w": 2}, 2), (True, "deleteOne", {"w": 3}, 3)], want
+    assert transition(rust_mongo) == want
 
 
 @pytest.mark.backlog_fixed("RM-977")
