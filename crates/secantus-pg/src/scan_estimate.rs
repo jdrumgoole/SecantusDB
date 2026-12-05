@@ -2589,12 +2589,7 @@ impl PgHandler {
             let (outer_def, inner_def) = (def_of(outer_alias)?, def_of(inner_alias)?);
             let outer_key = outer_def.field_of(col(outer_alias)?)?;
             let inner_key = inner_def.field_of(col(inner_alias)?)?;
-            let mut read: Vec<String> = j
-                .columns
-                .iter()
-                .filter(|(_, side, _)| side == inner_alias)
-                .map(|(_, _, c)| inner_def.field_of(c))
-                .collect::<Option<_>>()?;
+            let mut read = join_select_reads(sel, j, inner_alias, &inner_def)?;
             if !read.contains(&inner_key) {
                 read.push(inner_key.clone());
             }
@@ -2646,12 +2641,7 @@ impl PgHandler {
                     .find(|(_, al)| al == alias)?;
                 let def = defs.iter().find(|d| d.name == *t)?;
                 let key = def.field_of(col(alias)?)?;
-                let mut read: Vec<String> = j
-                    .columns
-                    .iter()
-                    .filter(|(_, side, _)| side == alias)
-                    .map(|(_, _, c)| def.field_of(c))
-                    .collect::<Option<_>>()?;
+                let mut read = join_select_reads(sel, j, alias, def)?;
                 if !read.contains(&key) {
                     read.push(key.clone());
                 }
@@ -13520,6 +13510,36 @@ impl HashKey {
     pub(crate) fn field(field: String) -> Self {
         Self { field, expr: None }
     }
+}
+
+/// The stored fields of `alias` a two-table join's target list carries
+/// for the query above it (`build_base_rel_tlists`), in the order
+/// PostgreSQL adds them, each once (`add_vars_to_targetlist`): the select
+/// list's columns, then an ORDER BY column the select list does not
+/// take, a resjunk entry the Sort above the join keys on (RP-1676). A
+/// hashed or sorted side holds those. `None` for an ORDER BY over an
+/// expression, whose columns this does not track.
+fn join_select_reads(
+    sel: &secantus_pgplan::Select,
+    j: &secantus_pgplan::JoinSelect,
+    alias: &str,
+    def: &secantus_pgcatalog::TableDef,
+) -> Option<Vec<String>> {
+    if sel.order.iter().any(|k| k.expr.is_some()) {
+        return None;
+    }
+    let order = j.order.iter().map(|(a, c, _)| (a, c));
+    let mut read: Vec<String> = Vec::new();
+    for (a, c) in j.columns.iter().map(|(_, a, c)| (a, c)).chain(order) {
+        if a != alias {
+            continue;
+        }
+        let f = def.field_of(c)?;
+        if !read.contains(&f) {
+            read.push(f);
+        }
+    }
+    Some(read)
 }
 
 /// `s`'s hash key: its field, or where its side of the join clause is an
