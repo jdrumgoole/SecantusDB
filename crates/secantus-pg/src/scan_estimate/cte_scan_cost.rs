@@ -18,6 +18,55 @@ pub(crate) fn cte_scan_estimate(tuples: f64, width: i64) -> Estimate {
     (0.0, 2.0 * CPU_TUPLE_COST * tuples, tuples, width)
 }
 
+/// `cost_ctescan` of a scan reading `tuples` rows `width` bytes wide
+/// under quals of `ops` operators keeping `selectivity` of them: the
+/// operators a tuple beside the two tuple costs, at no startup cost.
+pub(crate) fn filtered_cte_scan_estimate(
+    tuples: f64,
+    width: i64,
+    ops: u32,
+    selectivity: f64,
+) -> Estimate {
+    use secantus_pgplan::costsize::CPU_OPERATOR_COST;
+    let per_tuple = 2.0 * CPU_TUPLE_COST + CPU_OPERATOR_COST * f64::from(ops);
+    (
+        0.0,
+        per_tuple * tuples,
+        clamp_rows(tuples * selectivity),
+        width,
+    )
+}
+
+/// The estimate of `scan`, a `CTE Scan` leaf, `width` bytes wide: with no
+/// detail and no `qual`, or its one Filter and `qual` priced. `None` for
+/// any other node, or a CTE whose plan is not priced.
+fn cte_leaf_estimate(
+    scan: &explain::PlanNode,
+    qual: Option<&secantus_pgplan::SeriesQual>,
+    width: i64,
+) -> Option<Estimate> {
+    let id = scan.cte_id?;
+    if !scan.children.is_empty() || scan.estimate.is_some() {
+        return None;
+    }
+    let filtered = match scan.details.as_slice() {
+        [] => false,
+        [(label, _)] if label == "Filter" => true,
+        _ => return None,
+    };
+    let (_, _, rows, _) = explain::cte_plan_estimate(id)?;
+    match (filtered, qual) {
+        (false, None) => Some(cte_scan_estimate(rows, width)),
+        (true, Some(q)) => Some(filtered_cte_scan_estimate(
+            rows,
+            width,
+            q.ops,
+            q.selectivity(rows),
+        )),
+        _ => None,
+    }
+}
+
 impl PgHandler {
     /// The plan tree an `EXPLAIN` of `sql` draws, priced where its paths
     /// are modelled. `None` when the statement does not plan on its own
@@ -67,36 +116,146 @@ impl PgHandler {
         explain::restore_cte_plans(plans);
     }
 
-    /// The estimate of a select that is one unfiltered `CTE Scan`, its
-    /// width the type average of each column it returns
-    /// (`set_rel_width` has no statistics for a CTE's outputs).
+    /// Price a plan over one `CTE Scan` (RP-1330, RP-1735): the scan
+    /// alone, under its Filter `qual` (`cost_ctescan` with the quals),
+    /// under a Sort of the columns it returns (`cost_sort`), or under a
+    /// plain Aggregate (`cost_agg`'s AGG_PLAIN). Its width is the type
+    /// average of each column the node above reads (`set_rel_width` has no
+    /// statistics for a CTE's outputs). Any other shape stays unpriced.
     pub(crate) fn price_cte_scan(
         &self,
-        sel: &secantus_pgplan::Select,
+        inner: &Statement,
+        qual: Option<&secantus_pgplan::SeriesQual>,
         tree: &mut explain::PlanNode,
     ) {
-        let (Some(id), Some(sub)) = (tree.cte_id, &sel.sub) else {
+        if tree.estimate.is_some() {
+            return;
+        }
+        match inner {
+            Statement::Select(sel) => self.price_cte_select(sel, qual, tree),
+            Statement::Aggregate(agg) => self.price_cte_aggregate(agg, qual, tree),
+            _ => {}
+        }
+    }
+
+    /// [`Self::price_cte_scan`] of a select: the scan, or a Sort over it.
+    fn price_cte_select(
+        &self,
+        sel: &secantus_pgplan::Select,
+        qual: Option<&secantus_pgplan::SeriesQual>,
+        tree: &mut explain::PlanNode,
+    ) {
+        let Some(sub) = &sel.sub else {
             return;
         };
-        if tree.estimate.is_some()
-            || !tree.details.is_empty()
-            || !tree.children.is_empty()
-            || !sel.filter.is_empty()
-            || sel.residual.is_some()
+        if sel.series.is_some()
+            || sel.join.is_some()
+            || !sel.windows.is_empty()
+            || sel.limit.is_some()
+            || sel.offset != 0
+            || sel.with_ties
+            || !matches!(sel.distinct, secantus_pgplan::Distinct::None)
+            || (qual.is_none() && (!sel.filter.is_empty() || sel.residual.is_some()))
         {
             return;
         }
-        let Some((_, _, rows, _)) = explain::cte_plan_estimate(id) else {
+        // The select list's computed entries are the scan's target list,
+        // evaluated once an output row (`cost_ctescan`'s `pathtarget`
+        // cost), each its type's width; one not priced leaves the scan so.
+        let Some((target_cost, mut width, fields)) = target_cost(sel) else {
             return;
         };
-        let mut width = 0;
-        for (_, field) in &sel.columns {
+        for field in &fields {
             let Some(c) = sub.def.columns.iter().find(|c| &c.field() == field) else {
                 return;
             };
             width += type_width(&c.pg_type, c.typmod);
         }
-        tree.estimate = Some(cte_scan_estimate(rows, width));
+        let sorted = tree.name == "Sort"
+            && !sel.order.is_empty()
+            && sel
+                .order
+                .iter()
+                .all(|k| k.expr.is_none() && sel.columns.iter().any(|(_, f)| *f == k.field));
+        if !(sorted || sel.order.is_empty()) {
+            return;
+        }
+        let scan = if sorted {
+            match tree.children.as_mut_slice() {
+                [scan] => scan,
+                _ => return,
+            }
+        } else {
+            &mut *tree
+        };
+        let Some((startup, total, rows, width)) = cte_leaf_estimate(scan, qual, width) else {
+            return;
+        };
+        let estimate = (startup, total + target_cost * rows, rows, width);
+        scan.estimate = Some(estimate);
+        if sorted {
+            tree.estimate = Some(sort_estimate(estimate, self.sort_gucs()));
+        }
+    }
+
+    /// [`Self::price_cte_scan`] of an ungrouped aggregate of plain
+    /// columns: the scan returns each column an aggregate reads.
+    fn price_cte_aggregate(
+        &self,
+        agg: &secantus_pgplan::Aggregate,
+        qual: Option<&secantus_pgplan::SeriesQual>,
+        tree: &mut explain::PlanNode,
+    ) {
+        let Some(sub) = &agg.sub else {
+            return;
+        };
+        let [scan] = tree.children.as_mut_slice() else {
+            return;
+        };
+        if tree.name != "Aggregate"
+            || agg.series.is_some()
+            || agg.join.is_some()
+            || !agg.group_by.is_empty()
+            || agg.grouping_sets.is_some()
+            || !agg.groupings.is_empty()
+            || agg.having.is_some()
+            || !agg.exprs.is_empty()
+            || !agg.order.is_empty()
+            || agg.limit.is_some()
+            || agg.offset != 0
+            || agg.with_ties
+            || agg.distinct
+            || (qual.is_none() && !agg.filter.is_empty())
+            || agg.items.len() != agg.select.len()
+            || !agg
+                .select
+                .iter()
+                .enumerate()
+                .all(|(i, (_, c))| *c == secantus_pgplan::OutputCol::Agg(i))
+        {
+            return;
+        }
+        let mut read: Vec<&String> = Vec::new();
+        for f in agg.items.iter().filter_map(|it| it.field.as_ref()) {
+            if !read.contains(&f) {
+                read.push(f);
+            }
+        }
+        let mut width = 0;
+        for field in read {
+            let Some(c) = sub.def.columns.iter().find(|c| &c.field() == field) else {
+                return;
+            };
+            width += type_width(&c.pg_type, c.typmod);
+        }
+        let Some(input) = cte_leaf_estimate(scan, qual, width) else {
+            return;
+        };
+        let Some(estimate) = plain_agg_estimate(input, &agg.items) else {
+            return;
+        };
+        scan.estimate = Some(input);
+        tree.estimate = Some(estimate);
     }
 
     /// [`Self::hash_join_estimate`] for a join of joined rows on one
@@ -406,6 +565,16 @@ mod tests {
     #[test]
     fn a_cte_scan_costs_two_tuple_costs_a_row() {
         assert_eq!(cte_scan_estimate(1000.0, 4), (0.0, 20.0, 1000.0, 4));
+    }
+
+    /// `cost_ctescan` with one equality over 1,000 rows: PostgreSQL 15.20
+    /// prints `CTE Scan on c  (cost=0.00..22.50 rows=5 width=0)` under an
+    /// Aggregate, its CTE's plan charged to the top node.
+    #[test]
+    fn a_filtered_cte_scan_pays_for_its_qual_a_tuple() {
+        let (startup, total, rows, width) = filtered_cte_scan_estimate(1000.0, 0, 1, 0.005);
+        assert_eq!((startup, rows, width), (0.0, 5.0, 0));
+        assert!((total - 22.5).abs() < 1e-9);
     }
 
     /// A key of a CTE's output has no statistics: its rows under 200 of
