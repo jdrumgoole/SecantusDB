@@ -568,14 +568,152 @@ def test_a_cte_bodys_relation_is_numbered_after_the_querys(rust_pg: Any) -> None
     ]
 
 
-@pytest.mark.backlog("RP-1738")
+@pytest.mark.backlog_fixed("RP-1738")
 def test_a_merge_join_of_cte_scans_returns_rows_in_key_order(rust_pg: Any) -> None:
-    """The rows come back in the CTE's order, 10, 20, 30 (RP-1738)."""
+    """The rows came back in the CTE's order, 10, 20, 30 (RP-1738): the
+    executor read the left side first wherever a side was a CTE Scan."""
     query = (
         "with c as materialized (select a, b from k order by b, a) select x.a from c x, c y "
         "where x.a = y.a"
     )
-    assert _rows(rust_pg, query)[:5] == [(1,), (2,), (3,), (4,), (5,)]
+    assert _rows(rust_pg, query) == [(a,) for a in range(1, 1001)]
+
+
+# `k`'s rows in a CTE ordered `b, a`: `b` is `'v' || (a % 10)`.
+def _by_b(keys: range) -> list[int]:
+    return sorted(keys, key=lambda a: (a % 10, a))
+
+
+# Measured on a private PostgreSQL 15.20 cluster. A merge join returns
+# its key's order; a hash join its outer side's, the CTE's own order.
+_CTE_JOIN_ROWS = {
+    # A Merge Join of an ON's narrow join, each side a CTE Scan.
+    "merge-on": (
+        "with c as materialized (select a, b from k order by b, a) "
+        "select x.a, y.b from c x join c y on x.a = y.a",
+        [(a, f"v{a % 10}") for a in range(1, 1001)],
+    ),
+    # A Merge Left Join.
+    "merge-left": (
+        "with c as materialized (select a, b from k order by b, a) "
+        "select x.a, y.a from c x left join c y on x.a = y.a",
+        [(a, a) for a in range(1, 1001)],
+    ),
+    # Two CTEs, each in another order.
+    "merge-two-ctes": (
+        "with c as materialized (select a, b from k order by b, a), d as materialized "
+        "(select a from k order by a desc) select c.a from c join d on c.a = d.a",
+        [(a,) for a in range(1, 1001)],
+    ),
+    # A Hash Join hashing the smaller left CTE: the right one outer.
+    "hash-right-outer": (
+        "with c as materialized (select a from k where a < 40 order by a desc), "
+        "d as materialized (select a, b from k order by b, a) "
+        "select c.a from c join d on c.a = d.a",
+        [(a,) for a in _by_b(range(1, 40))],
+    ),
+    # The same as a comma join's WHERE equality.
+    "hash-right-outer-comma": (
+        "with c as materialized (select a from k where a < 40 order by a desc), "
+        "d as materialized (select a, b from k order by b, a) "
+        "select c.a from c, d where c.a = d.a",
+        [(a,) for a in _by_b(range(1, 40))],
+    ),
+    # A LEFT join hashing its preserved side: a Hash Right Join.
+    "hash-right-join": (
+        "with c as materialized (select a from k where a < 40 order by a desc), "
+        "d as materialized (select a, b from k order by b, a) "
+        "select c.a, d.a from c left join d on c.a = d.a",
+        [(a, a) for a in _by_b(range(1, 40))],
+    ),
+}
+
+
+@pytest.mark.backlog_fixed("RP-1738")
+@pytest.mark.parametrize("name", list(_CTE_JOIN_ROWS))
+def test_a_join_of_cte_scans_returns_its_plans_rows(name: str, rust_pg: Any) -> None:
+    """Each returned the left side's rows in its CTE's order (RP-1738)."""
+    query, expected = _CTE_JOIN_ROWS[name]
+    assert _rows(rust_pg, query) == expected
+
+
+@pytest.mark.backlog_fixed("RP-2058")
+def test_cte_initplans_are_drawn_in_with_order(rust_pg: Any) -> None:
+    """`CTE d` was drawn before `CTE c` (RP-2058): in the order the plan's
+    sides first read them, the join's outer side being `d`, where
+    PostgreSQL 15.20 (a private cluster) attaches them in the WITH's order
+    (`SS_process_ctes` over `cteList`)."""
+    query = (
+        "explain with c as materialized (select a from u where a < 40), d as materialized "
+        "(select a, b from k order by b, a) select d.a from d left join c on c.a = d.a"
+    )
+    assert _plan(rust_pg, query) == [
+        "Hash Left Join  (cost=77.55..103.25 rows=1000 width=4)",
+        "  Hash Cond: (d.a = c.a)",
+        "  CTE c",
+        "    ->  Index Only Scan using u_a on u  (cost=0.28..8.96 rows=39 width=4)",
+        "          Index Cond: (a < 40)",
+        "  CTE d",
+        "    ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+        "          Sort Key: k.b, k.a",
+        "          ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        "  ->  CTE Scan on d  (cost=0.00..20.00 rows=1000 width=4)",
+        "  ->  Hash  (cost=0.78..0.78 rows=39 width=4)",
+        "        ->  CTE Scan on c  (cost=0.00..0.78 rows=39 width=4)",
+    ]
+
+
+_ANALYSED_TABLE_JOIN = (
+    "with c as materialized (select a, b from k order by b desc, a) "
+    "select x.a, e.b from e join c x on e.a = x.a"
+)
+
+
+@pytest.mark.backlog("RP-2056")
+def test_a_join_of_a_cte_scan_and_an_analysed_table_is_priced(rust_pg: Any) -> None:
+    """Every node prints zeros, and `e` is outer (RP-2056)."""
+    assert _plan(rust_pg, "explain " + _ANALYSED_TABLE_JOIN) == [
+        "Hash Join  (cost=94.83..128.58 rows=1000 width=7)",
+        "  Hash Cond: (x.a = e.a)",
+        "  CTE c",
+        "    ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+        "          Sort Key: k.b DESC, k.a",
+        "          ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        "  ->  CTE Scan on c x  (cost=0.00..20.00 rows=1000 width=4)",
+        "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+        "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+    ]
+
+
+@pytest.mark.backlog("RP-2056")
+def test_a_join_of_a_cte_scan_and_an_analysed_table_returns_the_plans_rows(
+    rust_pg: Any,
+) -> None:
+    """The rows come in `e`'s order, 1, 2, 3 (RP-2056); PostgreSQL's CTE
+    Scan is outer, so they come in the CTE's, `b` descending."""
+    rows = _rows(rust_pg, _ANALYSED_TABLE_JOIN)
+    assert [r[0] for r in rows] == sorted(range(1, 1001), key=lambda a: (-(a % 10), a))
+
+
+@pytest.mark.backlog("RP-2057")
+def test_a_join_with_a_filtered_cte_scan_side_is_priced(rust_pg: Any) -> None:
+    """The join and both scans print zeros, `c x` outer (RP-2057)."""
+    query = (
+        "explain with c as materialized (select a, b from k order by b, a) "
+        "select x.b, y.b from c x, c y where x.b = y.b and x.a < 3"
+    )
+    assert _plan(rust_pg, query) == [
+        "Hash Join  (cost=93.99..174.39 rows=1665 width=64)",
+        "  Hash Cond: (y.b = x.b)",
+        "  CTE c",
+        "    ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+        "          Sort Key: k.b, k.a",
+        "          ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        "  ->  CTE Scan on c y  (cost=0.00..20.00 rows=1000 width=32)",
+        "  ->  Hash  (cost=22.50..22.50 rows=333 width=32)",
+        "        ->  CTE Scan on c x  (cost=0.00..22.50 rows=333 width=32)",
+        "              Filter: (a < 3)",
+    ]
 
 
 @pytest.mark.backlog_fixed("RP-1331")

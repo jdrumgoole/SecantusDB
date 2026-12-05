@@ -3288,20 +3288,35 @@ a regression test.
       Verify: tests/backlog/test_rp_cte_scan.py::test_a_cte_bodys_relation_is_numbered_after_the_querys
       Backlog-ID: RP-1737
 
-- [ ] **A join of CTE Scans returns its rows in the scan's order, not
-      its plan's.** `with c as materialized (select a, b from k order by
-      b, a) select x.a from c x, c y where x.a = y.a` (`k` 1,000 rows,
-      `b` `'v' || (a % 10)`) returns 10, 20, 30, ...: the first side's
-      rows in the CTE's order. PostgreSQL (a private 15.20 cluster)
-      returns 1, 2, 3, ...: its plan is the `Merge Join` on `(x.a = y.a)`
-      over a Sort of each CTE Scan, which EXPLAIN here now prints too
-      (RP-1330), and a merge join returns rows in its key's order. The
-      executor picks a join's method to return a table join's rows in
-      PostgreSQL's order (`general_join_method`, RP-028) only where both
-      sides are plain tables (`plain_leaf_table`). The rows are the same
-      set. Found while working RP-1330.
-      Verify: tests/backlog/test_rp_cte_scan.py::test_a_merge_join_of_cte_scans_returns_rows_in_key_order
-      Backlog-ID: RP-1738
+- [ ] **A join of a CTE Scan and an analysed table is unpriced, and runs
+      in its written order.** `explain with c as materialized (select a,
+      b from k order by b desc, a) select x.a, e.b from e join c x on e.a
+      = x.a` (`e` and `k` analysed, 1,000 rows each) prints zeros on every
+      node, the CTE's own plan too, and the `Seq Scan on e` outer; PostgreSQL
+      (a private 15.20 cluster) prints `Hash Join  (cost=94.83..128.58
+      rows=1000 width=7)` with the `CTE Scan on c x` outer and `e` hashed,
+      and returns the rows in the CTE's order (9, 19, 29, ...), where this
+      server returns `e`'s (1, 2, 3, ...). `cte_join_estimate` and
+      `cte_join_select_estimate` price a table's side with `hash_side`,
+      which declines an analysed table, so neither EXPLAIN nor the executor
+      (`cte_general_join_method`, `cte_narrow_join_method`, RP-1738) has a
+      pick. Found while working RP-1738.
+      Verify: tests/backlog/test_rp_cte_scan.py::test_a_join_of_a_cte_scan_and_an_analysed_table_is_priced, tests/backlog/test_rp_cte_scan.py::test_a_join_of_a_cte_scan_and_an_analysed_table_returns_the_plans_rows
+      Backlog-ID: RP-2056
+
+- [ ] **A join with a filtered CTE Scan for a side is unpriced, and drawn
+      as written.** `explain with c as materialized (select a, b from k
+      order by b, a) select x.b, y.b from c x, c y where x.b = y.b and x.a
+      < 3` prints zeros on the join and both scans, `c x` (with its `Filter:
+      (a < 3)`) outer; PostgreSQL (a private 15.20 cluster) prints `Hash
+      Join  (cost=93.99..174.39 rows=1665 width=64)`, `Hash Cond: (y.b =
+      x.b)`, `CTE Scan on c y` outer and the filtered `c x` hashed (`rows=333`,
+      `DEFAULT_INEQ_SEL` of a CTE's column). `cte_join_estimate` takes only a
+      join whose WHERE is its one join clause, so a side's own conjunct
+      leaves it unpriced, and the executor runs it as written. Found while
+      working RP-1738.
+      Verify: tests/backlog/test_rp_cte_scan.py::test_a_join_with_a_filtered_cte_scan_side_is_priced
+      Backlog-ID: RP-2057
 
 - [ ] **EXPLAIN ANALYZE of a statement with a scalar subquery in its
       select list is refused.** `explain (analyze, costs off, timing off,

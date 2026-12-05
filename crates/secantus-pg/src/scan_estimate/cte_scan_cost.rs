@@ -325,7 +325,7 @@ impl PgHandler {
     /// `hash_join_of` weighs, a CTE's side as [`cte_hash_side`] makes it.
     /// `None` for any other shape, and where no side is a CTE's.
     pub(crate) fn cte_join_estimate(&self, sel: &secantus_pgplan::Select) -> Option<JoinEstimate> {
-        use secantus_pgplan::joins::{JoinKind, JoinNode, JoinRows};
+        use secantus_pgplan::joins::{JoinKind, JoinNode};
         use secantus_pgplan::Statement;
         let sub = sel.sub.as_ref()?;
         let Statement::JoinRows(j) = sub.plan.as_ref() else {
@@ -367,19 +367,211 @@ impl PgHandler {
         if !on_filters.is_empty() || !merged.is_empty() || !expr_keys.is_empty() {
             return None;
         }
-        // The clause is the ON's, with no WHERE over both sides, or a
-        // comma join's one WHERE equality, which the executor re-checks
-        // above the join as the select's residual.
-        let comma = on.is_none()
-            && *kind == JoinKind::Inner
-            && j.where_filters.len() == 1
-            && matches!(j.where_equalities.as_slice(), [(l, r)]
-                if (l == left_key && r == right_key) || (l == right_key && r == left_key));
-        let on_only = on.is_some() && j.where_filters.is_empty() && !j.where_spans_equality;
-        if !(comma || on_only) || sel.residual.is_some() != comma {
+        let comma = cte_join_clause(
+            *kind,
+            on.is_some(),
+            (left_key, right_key),
+            j.where_filters.len(),
+            &j.where_equalities,
+            j.where_spans_equality,
+        )?;
+        if sel.residual.is_some() != comma {
             return None;
         }
-        let project = j.project.as_deref();
+        self.cte_join_pick(
+            *kind == JoinKind::Left,
+            (left, right),
+            (left_key, right_key),
+            j.project.as_deref(),
+            &j.needed,
+        )
+    }
+
+    /// The order PostgreSQL's plan of `node`, a join with a `CTE Scan` for
+    /// a side, puts each side's rows in (RP-1738): the path
+    /// [`Self::cte_join_estimate`] weighs and EXPLAIN draws, read off the
+    /// join source being read ([`crate::join_search::where_shape`]) rather
+    /// than its select. `None` for any shape that leaves unpriced, under a
+    /// LIMIT (whose fraction of the rows it does not weigh), and outside a
+    /// join source.
+    pub(crate) fn cte_general_join_method(
+        &self,
+        node: &secantus_pgplan::joins::JoinNode,
+        limit: Option<usize>,
+    ) -> Option<crate::GeneralJoinMethod> {
+        use secantus_pgplan::joins::{JoinKind, JoinNode};
+        let JoinNode::Join {
+            kind: kind @ (JoinKind::Inner | JoinKind::Left),
+            left,
+            right,
+            on,
+            on_other: false,
+            on_filters,
+            equi,
+            merged,
+            expr_keys,
+            ec: None,
+            ..
+        } = node
+        else {
+            return None;
+        };
+        let [(left_key, right_key)] = equi.as_slice() else {
+            return None;
+        };
+        if limit.is_some()
+            || !on_filters.is_empty()
+            || !merged.is_empty()
+            || !expr_keys.is_empty()
+            || !(cte_leaf(left) || cte_leaf(right))
+        {
+            return None;
+        }
+        let (modelled, filters, equalities, spans_equality) = crate::join_search::where_shape()?;
+        if !modelled {
+            return None;
+        }
+        cte_join_clause(
+            *kind,
+            on.is_some(),
+            (left_key, right_key),
+            filters,
+            &equalities,
+            spans_equality,
+        )?;
+        let project = crate::join_search::projection();
+        let needed = crate::join_search::needed_keys()?;
+        let left_join = *kind == JoinKind::Left;
+        let (a, b, _, pick, _) = self.cte_join_pick(
+            left_join,
+            (left, right),
+            (left_key, right_key),
+            project.as_deref(),
+            &needed,
+        )?;
+        Some(crate::GeneralJoinMethod {
+            method: picked_method(pick, left_join)?,
+            a_key: left_key.clone(),
+            b_key: right_key.clone(),
+            a_rows: a.2,
+            b_rows: b.2,
+            more: Vec::new(),
+        })
+    }
+
+    /// [`Self::narrow_join_method`] for a narrow join with a `CTE Scan`
+    /// for a side (RP-1738): the path [`Self::cte_join_select_estimate`]
+    /// weighs and EXPLAIN draws, and the field each side's rows are keyed
+    /// by on the join's key -- a subquery side's column name, a table's
+    /// stored field -- with the left side's estimated rows. `None` for any
+    /// shape that leaves unpriced, and under a LIMIT.
+    pub(crate) fn cte_narrow_join_method(
+        &self,
+        join: &secantus_pgplan::JoinSelect,
+        limit: Option<usize>,
+    ) -> Option<(secantus_pgplan::joincost::JoinMethod, String, String, f64)> {
+        let cte = |sub: &Option<Box<secantus_pgplan::Statement>>| {
+            matches!(sub.as_deref(), Some(secantus_pgplan::Statement::CteScan(_)))
+        };
+        if limit.is_some() || !(cte(&join.left_sub) || cte(&join.right_sub)) {
+            return None;
+        }
+        let sel = secantus_pgplan::Select {
+            table: String::new(),
+            windows: Vec::new(),
+            sub: None,
+            series: None,
+            join: Some(Box::new(join.clone())),
+            columns: Vec::new(),
+            casts: Vec::new(),
+            filter: Document::new(),
+            residual: None,
+            order: Vec::new(),
+            limit: None,
+            offset: 0,
+            with_ties: false,
+            distinct: secantus_pgplan::Distinct::None,
+            lock: None,
+            lock_clauses: Vec::new(),
+            sort_input: Vec::new(),
+        };
+        let (a, _, _, pick, _) = self.cte_join_select_estimate(&sel)?;
+        let method = picked_method(pick, join.left_join)?;
+        let (on_a, on_b) = join.on.as_ref()?;
+        let (lc, rc) = if on_a.0 == join.left.1 {
+            (&on_a.1, &on_b.1)
+        } else {
+            (&on_b.1, &on_a.1)
+        };
+        let field = |sub: &Option<Box<secantus_pgplan::Statement>>, table: &str, col: &str| {
+            if sub.is_some() {
+                Some(col.to_string())
+            } else {
+                self.lookup(table)?.field_of(col)
+            }
+        };
+        Some((
+            method,
+            field(&join.left_sub, &join.left.0, lc)?,
+            field(&join.right_sub, &join.right.0, rc)?,
+            a.2,
+        ))
+    }
+
+    /// The rows the plan of the CTE `c` returns, as its `CTE Scan` reads
+    /// them (`set_cte_size_estimates`): the plan EXPLAIN is drawing, or,
+    /// outside one, its body planned on its own as
+    /// [`Self::price_cte_plans`] plans it, once an execution.
+    fn cte_rows(&self, c: &secantus_pgplan::CteScan) -> Option<f64> {
+        if explain::cte_plan_drawn(c.id) {
+            return explain::cte_plan_estimate(c.id).map(|e| e.2);
+        }
+        if let Some(rows) = CTE_BODY_ROWS.with(|r| {
+            r.borrow()
+                .iter()
+                .find(|(id, _)| *id == c.id)
+                .map(|(_, rows)| *rows)
+        }) {
+            return rows;
+        }
+        let rows = if c.sql.is_empty() {
+            None
+        } else {
+            // The body's EXPLAIN draws CTEs of its own: the ones of the
+            // statement around it are set aside meanwhile.
+            let drawn = explain::set_aside_cte_plans();
+            let tree = self.explained_tree(&c.sql);
+            explain::restore_cte_plans(drawn);
+            tree.and_then(|t| t.estimate).map(|e| e.2)
+        };
+        CTE_BODY_ROWS.with(|r| {
+            let mut r = r.borrow_mut();
+            if r.len() >= CTE_BODY_ROWS_KEPT {
+                r.remove(0);
+            }
+            r.push((c.id, rows));
+        });
+        rows
+    }
+
+    /// [`hash_join_of`]'s pick for a join of `sides` on one column
+    /// equality of `keys`, a side a `CTE Scan` and the other one too or a
+    /// table's scan read whole: the hash, merge and nested loop paths, a
+    /// CTE's side as [`cte_hash_side`] makes it. `project` and `needed`
+    /// are the join source's (`JoinRows::project`, `JoinRows::needed`).
+    fn cte_join_pick(
+        &self,
+        left_join: bool,
+        sides: (
+            &secantus_pgplan::joins::JoinNode,
+            &secantus_pgplan::joins::JoinNode,
+        ),
+        keys: (&str, &str),
+        project: Option<&std::collections::HashSet<String>>,
+        needed_keys: &[String],
+    ) -> Option<JoinEstimate> {
+        use secantus_pgplan::joins::{JoinNode, JoinRows};
+        use secantus_pgplan::Statement;
         let side = |node: &JoinNode, key: &str| -> Option<(HashSide, bool)> {
             let JoinNode::Leaf { plan, def, columns } = node else {
                 return None;
@@ -388,11 +580,11 @@ impl PgHandler {
                 .iter()
                 .filter(|(k, _)| JoinRows::carries(project, k))
                 .collect();
-            let needed = |k: &str| project.is_none() || j.needed.iter().any(|n| n == k);
+            let needed = |k: &str| project.is_none() || needed_keys.iter().any(|n| n == k);
             let (_, key_field) = columns.iter().find(|(k, _)| k == key)?;
             match plan.as_ref() {
                 Statement::CteScan(c) => {
-                    let (_, _, rows, _) = explain::cte_plan_estimate(c.id)?;
+                    let rows = self.cte_rows(c)?;
                     let column = |field: &str| def.columns.iter().find(|c| c.field() == field);
                     let width = |fields: &mut dyn Iterator<Item = &String>| -> Option<i64> {
                         fields
@@ -438,7 +630,12 @@ impl PgHandler {
                     };
                     // The scan's target list: what the query reads above
                     // the join, in its order, then the join's key.
-                    let rank = |k: &str| j.needed.iter().position(|n| n == k).unwrap_or(usize::MAX);
+                    let rank = |k: &str| {
+                        needed_keys
+                            .iter()
+                            .position(|n| n == k)
+                            .unwrap_or(usize::MAX)
+                    };
                     let mut ordered = carried.clone();
                     ordered.sort_by_key(|(k, _)| rank(k));
                     let read: Vec<String> = ordered
@@ -458,18 +655,11 @@ impl PgHandler {
                 _ => None,
             }
         };
-        let ((a, a_cte), (b, b_cte)) = (side(left, left_key)?, side(right, right_key)?);
+        let ((a, a_cte), (b, b_cte)) = (side(sides.0, keys.0)?, side(sides.1, keys.1)?);
         if !(a_cte || b_cte) {
             return None;
         }
-        hash_join_of(
-            a,
-            b,
-            &[],
-            *kind == JoinKind::Left,
-            false,
-            JoinFilterCost::default(),
-        )
+        hash_join_of(a, b, &[], left_join, false, JoinFilterCost::default())
     }
 
     /// [`Self::cte_join_estimate`] for a join planned on the narrow
@@ -524,7 +714,7 @@ impl PgHandler {
             match sub.as_deref() {
                 Some(Statement::CteScan(c)) => {
                     ctes += 1;
-                    let (_, _, rows, _) = explain::cte_plan_estimate(c.id)?;
+                    let rows = self.cte_rows(c)?;
                     let def = secantus_pgplan::sub_plan_def(&c.plan, &|n| self.lookup(n)).ok()?;
                     let column = |name: &String| def.columns.iter().find(|c| &c.name == name);
                     let width = |names: &[&String]| -> Option<i64> {
@@ -573,6 +763,88 @@ impl PgHandler {
             JoinFilterCost::default(),
         )
     }
+}
+
+/// How many CTEs' row estimates [`PgHandler::cte_rows`] keeps.
+const CTE_BODY_ROWS_KEPT: usize = 16;
+
+thread_local! {
+    /// The rows estimated for the plans of the CTEs executions here read
+    /// (RP-1738), by `CteScan::id`: each body is planned once however
+    /// many joins read it, and a statement planned again has new ids.
+    static CTE_BODY_ROWS: std::cell::RefCell<Vec<(u64, Option<f64>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The method a two-sided join's `pick` runs as, its left side `a` and
+/// its right `b`: a pick with the right side outer reads it first, as a
+/// right join where the LEFT join keeps the left side. `None` for a
+/// parameterized nested loop with the right side outer, which no CTE's
+/// side takes (a CTE Scan has no index to probe).
+fn picked_method(pick: JoinPick, left_join: bool) -> Option<secantus_pgplan::joincost::JoinMethod> {
+    use secantus_pgplan::joincost::JoinMethod;
+    Some(match pick {
+        JoinPick::Hash { swap: false } => JoinMethod::HashOuterA,
+        JoinPick::Hash { swap: true } if left_join => JoinMethod::HashRightB,
+        JoinPick::Hash { swap: true } => JoinMethod::HashOuterB,
+        JoinPick::Merge {
+            b_outer: false,
+            plan,
+            ..
+        } => JoinMethod::MergeOuterA {
+            a_by_index: plan.presorted.0,
+            b_by_index: plan.presorted.1,
+        },
+        JoinPick::Merge {
+            b_outer: true,
+            plan,
+            ..
+        } if left_join => JoinMethod::MergeRightB {
+            a_by_index: plan.presorted.1,
+            b_by_index: plan.presorted.0,
+        },
+        JoinPick::Merge {
+            b_outer: true,
+            plan,
+            ..
+        } => JoinMethod::MergeOuterB {
+            a_by_index: plan.presorted.1,
+            b_by_index: plan.presorted.0,
+        },
+        // A nested loop over the left side's scan: its rows as read.
+        JoinPick::Nest { .. } | JoinPick::NestParam { b_outer: false, .. } => JoinMethod::Other,
+        JoinPick::NestParam { .. } => return None,
+    })
+}
+
+/// `node` is a `CTE Scan`'s leaf.
+fn cte_leaf(node: &secantus_pgplan::joins::JoinNode) -> bool {
+    matches!(node, secantus_pgplan::joins::JoinNode::Leaf { plan, .. }
+        if matches!(plan.as_ref(), secantus_pgplan::Statement::CteScan(_)))
+}
+
+/// Whether the join clause on `keys` is one [`PgHandler::cte_join_estimate`]
+/// prices, and how: `Some(true)` a comma join's one WHERE equality, which
+/// the executor re-checks above the join as the select's residual;
+/// `Some(false)` an ON's, with no WHERE over both sides; `None` for any
+/// other. The rest are the join source's WHERE (`JoinRows::where_filters`,
+/// `where_equalities`, `where_spans_equality`).
+fn cte_join_clause(
+    kind: secantus_pgplan::joins::JoinKind,
+    on: bool,
+    keys: (&str, &str),
+    where_filters: usize,
+    where_equalities: &[(String, String)],
+    where_spans_equality: bool,
+) -> Option<bool> {
+    let (left_key, right_key) = keys;
+    let comma = !on
+        && kind == secantus_pgplan::joins::JoinKind::Inner
+        && where_filters == 1
+        && matches!(where_equalities, [(l, r)]
+            if (l == left_key && r == right_key) || (l == right_key && r == left_key));
+    let on_only = on && where_filters == 0 && !where_spans_equality;
+    (comma || on_only).then_some(comma)
 }
 
 /// A `CTE Scan` of `rows` rows as a join's side: its scan

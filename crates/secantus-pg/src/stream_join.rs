@@ -1018,16 +1018,22 @@ impl PgHandler {
         }) {
             return PlanOrder::Searched;
         }
-        let method = self.general_join_method(
-            *kind,
-            *on_other,
-            left,
-            right,
-            equi,
-            expr_keys,
-            ec.as_ref(),
-            None,
-        );
+        // A join with a CTE Scan for a side, its pick read off the join
+        // source's WHERE as the run reads it (RP-1738).
+        let method =
+            crate::join_search::with_join_where(join, || self.cte_general_join_method(node, None))
+                .or_else(|| {
+                    self.general_join_method(
+                        *kind,
+                        *on_other,
+                        left,
+                        right,
+                        equi,
+                        expr_keys,
+                        ec.as_ref(),
+                        None,
+                    )
+                });
         if method.is_some_and(|g| {
             !matches!(
                 g.method,
