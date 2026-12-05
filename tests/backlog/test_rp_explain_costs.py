@@ -10960,7 +10960,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a left join's fixed outer key beside another fixed one": (
-        "RP-1595",
+        "RP-1595:fixed",
         _ANALYSED,
         "explain select * from e left join k on e.a = k.a and e.b = k.b where e.a = 3"
         " and e.b = 'v3'",
@@ -10975,7 +10975,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a left join's fixed outer key joined to two inner columns": (
-        "RP-1595",
+        "RP-1595:fixed",
         _ANALYSED
         + [
             "create table t (a int, b int, c int)",
@@ -11074,7 +11074,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a left join's fixed varchar outer key and a text inner one": (
-        "RP-1595",
+        "RP-1595:fixed",
         _ANALYSED
         + [
             "create table vc (a varchar, b text)",
@@ -11107,6 +11107,150 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              Filter: (a = 3)",
             "        ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
             "              Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster while working RP-1595.
+    "a left join's fixed outer keys lead the clause nothing fixes": (
+        "RP-1595:fixed",
+        _ANALYSED
+        + [
+            "create table t (a int, b int, c int)",
+            "create table u (a int, b int, c int)",
+            "insert into t select g, g % 10, g % 100 from generate_series(1, 1000) g",
+            "insert into u select g, g % 10, g % 100 from generate_series(1, 1000) g",
+            "analyze t",
+            "analyze u",
+        ],
+        "explain select * from t left join u on t.b = u.b and t.c = u.c and t.a = u.a"
+        " where t.a = 3 and t.c = 3",
+        [
+            "Nested Loop Left Join  (cost=0.00..42.02 rows=1 width=24)",
+            "  Join Filter: ((t.c = u.c) AND (t.a = u.a) AND (t.b = u.b))",
+            "  ->  Seq Scan on t  (cost=0.00..21.00 rows=1 width=12)",
+            "        Filter: ((c = 3) AND (a = 3))",
+            "  ->  Seq Scan on u  (cost=0.00..21.00 rows=1 width=12)",
+            "        Filter: ((c = 3) AND (a = 3))",
+        ],
+    ),
+    "a left join's fixed outer key joined to three inner columns": (
+        "RP-1595:fixed",
+        _ANALYSED
+        + [
+            "create table t (a int, b int, c int)",
+            "create table u (a int, b int, c int)",
+            "insert into t select g, g % 10, g % 100 from generate_series(1, 1000) g",
+            "insert into u select g, g % 10, g % 100 from generate_series(1, 1000) g",
+            "analyze t",
+            "analyze u",
+        ],
+        "explain select * from t left join u on t.a = u.a and t.a = u.b and t.a = u.c"
+        " where t.a = 3",
+        [
+            "Nested Loop Left Join  (cost=0.00..42.02 rows=1 width=24)",
+            "  Join Filter: ((t.a = u.a) AND (t.a = u.b) AND (t.a = u.c))",
+            "  ->  Seq Scan on t  (cost=0.00..18.50 rows=1 width=12)",
+            "        Filter: (a = 3)",
+            "  ->  Seq Scan on u  (cost=0.00..23.50 rows=1 width=12)",
+            "        Filter: ((a = 3) AND (b = 3) AND (c = 3))",
+        ],
+    ),
+    "an anti join's two fixed outer keys": (
+        "RP-1595:fixed",
+        _ANALYSED,
+        "explain select * from e left join k on e.a = k.a and e.b = k.b where e.a = 3"
+        " and e.b = 'v3' and k.a is null",
+        [
+            "Nested Loop Anti Join  (cost=0.28..28.31 rows=1 width=14)",
+            "  Join Filter: ((e.a = k.a) AND (e.b = k.b))",
+            "  ->  Seq Scan on e  (cost=0.00..20.00 rows=1 width=7)",
+            "        Filter: ((a = 3) AND (b = 'v3'::text))",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+            "        Filter: (b = 'v3'::text)",
+        ],
+    ),
+    "a left join's fixed text outer key and a varchar inner one": (
+        "RP-1595:fixed",
+        _ANALYSED
+        + [
+            "create table vc (a varchar, b text)",
+            "create table tx (a text, b text)",
+            "insert into vc select 'v' || g, 'x' from generate_series(1, 1000) g",
+            "insert into tx select 'v' || g, 'x' from generate_series(1, 1000) g",
+            "analyze vc",
+            "analyze tx",
+        ],
+        "explain select * from tx left join vc on vc.a = tx.a where tx.a = 'v3'",
+        [
+            "Nested Loop Left Join  (cost=0.00..35.01 rows=1 width=12)",
+            "  Join Filter: ((vc.a)::text = tx.a)",
+            "  ->  Seq Scan on tx  (cost=0.00..17.50 rows=1 width=6)",
+            "        Filter: (a = 'v3'::text)",
+            "  ->  Seq Scan on vc  (cost=0.00..17.50 rows=1 width=6)",
+            "        Filter: ((a)::text = 'v3'::text)",
+        ],
+    ),
+    "two keys equal to one constant print in their merged class's order": (
+        "RP-2022",
+        _ANALYSED
+        + [
+            "create table t (a int, b int, c int)",
+            "create table u (a int, b int, c int)",
+            "insert into t select g, g % 10, g % 100 from generate_series(1, 1000) g",
+            "insert into u select g, g % 10, g % 100 from generate_series(1, 1000) g",
+            "analyze t",
+            "analyze u",
+        ],
+        "explain (costs off) select * from t join u on t.a = u.a and t.b = u.b"
+        " where t.a = 3 and t.b = 3",
+        [
+            "Nested Loop",
+            "  ->  Seq Scan on t",
+            "        Filter: ((b = 3) AND (a = 3))",
+            "  ->  Seq Scan on u",
+            "        Filter: ((b = 3) AND (a = 3))",
+        ],
+    ),
+    "a left join's preserved keys equal to one constant print in their merged class's order": (
+        "RP-2022",
+        _ANALYSED
+        + [
+            "create table t (a int, b int, c int)",
+            "create table u (a int, b int, c int)",
+            "insert into t select g, g % 10, g % 100 from generate_series(1, 1000) g",
+            "insert into u select g, g % 10, g % 100 from generate_series(1, 1000) g",
+            "analyze t",
+            "analyze u",
+        ],
+        "explain (costs off) select * from t left join u on t.a = u.a and t.b = u.b"
+        " and t.c = u.c where t.a = 3 and t.b = 3 and t.c = 3",
+        [
+            "Nested Loop Left Join",
+            "  Join Filter: ((t.a = u.a) AND (t.b = u.b) AND (t.c = u.c))",
+            "  ->  Seq Scan on t",
+            "        Filter: ((c = 3) AND (b = 3) AND (a = 3))",
+            "  ->  Seq Scan on u",
+            "        Filter: ((a = 3) AND (b = 3) AND (c = 3))",
+        ],
+    ),
+    "a class constant on a varchar key joined to a text one": (
+        "RP-2023",
+        _ANALYSED
+        + [
+            "create table vc (a varchar, b text)",
+            "create table tx (a text, b text)",
+            "insert into vc select 'v' || g, 'x' from generate_series(1, 1000) g",
+            "insert into tx select 'v' || g, 'x' from generate_series(1, 1000) g",
+            "analyze vc",
+            "analyze tx",
+        ],
+        "explain select * from vc join tx on vc.a = tx.a where vc.a = 'v3'",
+        [
+            "Nested Loop  (cost=0.00..35.01 rows=1 width=12)",
+            "  ->  Seq Scan on vc  (cost=0.00..17.50 rows=1 width=6)",
+            "        Filter: ((a)::text = 'v3'::text)",
+            "  ->  Seq Scan on tx  (cost=0.00..17.50 rows=1 width=6)",
+            "        Filter: (a = 'v3'::text)",
         ],
     ),
     "a left join's contradictory on gates its priced nullable side": (
@@ -25501,7 +25645,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a join relabelling a varchar is a priced hash join": (
-        "RP-1491",
+        "RP-1491:fixed",
         _COERCED,
         "explain select * from s join e on s.b = e.b",
         [

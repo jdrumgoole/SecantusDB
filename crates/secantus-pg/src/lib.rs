@@ -52608,7 +52608,7 @@ impl PgHandler {
                             || self.join_select_left_implied(&cleared).is_some()
                             || joined.as_ref().is_some_and(|s| {
                                 self.class_join(s, false).is_some()
-                                    || self.joined_left_implied(s).is_some()
+                                    || !self.joined_left_implied(s).is_empty()
                             });
                         if !fixed && !options.analyze {
                             // `preprocess_limit` counts a LIMIT 0 as 1.
@@ -52957,7 +52957,7 @@ impl PgHandler {
                                 hash_expr_key(join_node);
                             }
                             if hash_of_two_scans(join_node) {
-                                if let Some((implied, from)) = self.joined_left_implied(&sel) {
+                                for (implied, from) in self.joined_left_implied(&sel) {
                                     explain::mark_implied_filters(join_node, &implied, &from);
                                 }
                                 join_node.fixed_clause = self.joined_fixed_clause(&sel);
@@ -53041,10 +53041,11 @@ impl PgHandler {
                             // the nullable side's scan is filtered by the
                             // constant too (RP-364; planned as joined rows,
                             // RP-1149).
-                            if let Some((implied, from)) = self
-                                .join_select_left_implied(sel)
-                                .or_else(|| self.joined_left_implied(sel))
-                            {
+                            let implied = match self.join_select_left_implied(sel) {
+                                Some(narrow) => vec![narrow],
+                                None => self.joined_left_implied(sel),
+                            };
+                            for (implied, from) in implied {
                                 explain::mark_implied_filters(&mut tree, &implied, &from);
                             }
                             tree.fixed_clause = self.joined_fixed_clause(sel);
