@@ -69,6 +69,10 @@ pub(crate) struct PlanNode {
     /// A join whose clause an equivalence class with a constant replaced
     /// (RP-363): the ON's condition is not printed on it.
     pub skip_cond: bool,
+    /// With `skip_cond`, a class-constant join's Nested Loop (RP-1573):
+    /// its ON's conjuncts beside the equalities are still its `Join
+    /// Filter`; only the equalities the classes replaced are not printed.
+    pub skip_cond_keeps_filter: bool,
     /// A scan a class filters by its constant too (RP-363): `(own key
     /// column, (alias, key column) whose WHERE fixed the other key)`. Its
     /// `Filter` takes the other scan's constant, over this column. One for
@@ -285,6 +289,7 @@ impl PlanNode {
             sort_top_n: false,
             memo: None,
             skip_cond: false,
+            skip_cond_keeps_filter: false,
             implied_filters: Vec::new(),
             index_predicate: Vec::new(),
             fixed_clause: None,
@@ -1888,7 +1893,11 @@ pub(crate) fn draw_class_join(
             let mut hash = root.children.pop().expect("two children");
             root.children.extend(hash.children.pop());
             root.name = "Nested Loop".into();
-            if !class.further.is_empty() {
+            if class.further.is_empty() {
+                // Any other ON conjunct over both tables is its filter
+                // (RP-1573).
+                root.skip_cond_keeps_filter = true;
+            } else {
                 let text = class_join_cond(&class.further, false);
                 root.details.insert(0, ("Join Filter".into(), text));
             }
@@ -4486,6 +4495,15 @@ pub(crate) fn attach_join_conds(
             Some((_, split)) => split.as_ref(),
             None => split,
         };
+        // A class-constant join's ON conjuncts beside its equalities
+        // (RP-1573): its Join Filter, the equalities printed nowhere.
+        if n.skip_cond && n.skip_cond_keeps_filter && label == "Join Filter" {
+            if let Some((_, rest)) = split {
+                n.details.insert(0, (label.into(), rest.clone()));
+            }
+            *next += 1;
+            return;
+        }
         if let (Some((hash, rest)), "Hash Cond" | "Merge Cond") = (split, label) {
             if !n.skip_cond {
                 let c = switched_clauses(n, hash);
@@ -7811,10 +7829,13 @@ fn attach_verbose_class_join(
     // a constant (RP-1347): each expression member's restriction is
     // attached after this ([`attach_scan_filters`]).
     let no_clause = root.name == "Nested Loop" && root.details.is_empty();
+    // Its comparisons over both tables beside the classes' equalities are
+    // its Nested Loop's `Join Filter` (RP-1573), printed prefixed already;
+    // a hash or merge join beside them is not drawn here.
+    let filtered = v.join_filter || !v.all_equal;
     if !clauses
         || root.children.len() != 2
-        || v.join_filter
-        || !v.all_equal
+        || (filtered && root.name != "Nested Loop")
         || (v.expr_on && !no_clause)
         || v.rels.iter().all(|r| r.class_quals.is_empty())
     {
