@@ -2870,27 +2870,60 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a bigint column default prints as its type], tests/backlog/test_rp_explain_costs.py::test_plan[a smallint column default prints as its type]
       Backlog-ID: RP-1599
 
-- [ ] **A LEFT JOIN that probes its nullable side's primary key is
-      unpriced beside another ON clause, an `IS NULL` test or a LIMIT, on
-      an expression key, and through a Memoize.** RP-1317
-      draws the `Nested Loop Left Join` into `k_pkey` for one column
-      equality. With `e`, `k` analysed (1000 rows) and `where e.a < 3`, a
-      private PostgreSQL 15.20 cluster draws the same loop, `Index Cond:
-      (a = e.a)`, where this server prints every cost zero: `on e.a = k.a
-      and k.b <> e.b` (the scan's `Filter: (b <> e.b)`), `and e.b = k.b`
-      (`Filter: (e.b = b)`), `on e.a + 1 = k.a` (`Index Cond: (a = (e.a +
-      1))`), `and k.b is null` in the WHERE (the loop's `Filter`) and
-      `limit 1`. `m left join big on
-      m.a = big.a` (1000 rows of ten keys, a 20,000-row primary key) is
-      there the loop into a Memoize, `Cache Mode: logical`.
-      `hash_join_of_with` takes a parameterized loop only with no further
-      clause, join filter or expression key, and `unique_key_other_paths`
-      answers none for a memoized one; which step declines the `IS NULL`
-      test and the Limit is not yet known. `order by e.a`, a Sort over
-      the loop, is priced since RP-1119's second part. Found while
-      working RP-1317.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index beside a join filter], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index beside a second equality], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index by an expression], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index under its is null filter], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index under a limit], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index through a memoize]
+- [ ] **A join that probes a primary key is unpriced beside a second
+      equality, and through a Memoize.** RP-1317 draws the `Nested Loop
+      Left Join` into `k_pkey` for one column equality, and since
+      RP-1615's first part beside a join filter, an `IS NULL` test above
+      it, on an expression key and under a LIMIT (an inner join's too).
+      With `e`, `k` analysed (1000 rows) and `where e.a < 3`, a private
+      PostgreSQL 15.20 cluster draws the same loop, `Index Cond: (a =
+      e.a)`, for `on e.a = k.a and e.b = k.b` with `Filter: (e.b = b)`;
+      here a LEFT join prints every cost zero and an inner join a priced
+      `Hash Join` on both clauses (`cost=17.53..40.04`), where PostgreSQL
+      draws the loop at `cost=0.28..34.11`. `m left join big on m.a =
+      big.a` (1000 rows of ten keys, a 20,000-row primary key) is there
+      the loop into a Memoize, `Cache Mode: logical`; an inner join's
+      too, under a LIMIT as well. `hash_join_of_with` weighs
+      `unique_key_other_paths` only on one clause (`unique_key` is
+      false when `more` holds another, and a LEFT join with `more`
+      returns at its first test); `unique_key_other_paths` answers no
+      drawn loop for a memoized one (`param_loop`), since
+      `price_param_nest_loop` would need the Memoize's costs and the
+      scan's read columns (`MemoInfo::read`, which EXPLAIN ANALYZE
+      sizes the cache from), and `move_param_conds` prints every Cache
+      Mode `binary` (a hashable `=` alone is `logical`,
+      `paraminfo_get_equal_hashops`). Found while working RP-1317.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index beside a second equality], tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing the nullable index through a memoize]
       Backlog-ID: RP-1615
+
+- [ ] **EXPLAIN ANALYZE of a nested loop into a primary key prints no
+      actuals below the loop beside a join filter, on an expression key,
+      or for a RIGHT join.** With `e`, `k` analysed and `where e.a < 3`,
+      `explain (analyze, costs off, timing off, summary off) select e.b,
+      k.b from e left join k on e.a = k.a and k.b <> e.b where e.a < 3`
+      is on a private PostgreSQL 15.20 cluster the loop with `Seq Scan
+      on e (actual rows=2 loops=1)`, `Rows Removed by Filter: 998`, and
+      `Index Scan using k_pkey on k (actual rows=0 loops=2)`, `Rows
+      Removed by Filter: 1`; here only the loop's own line has actuals.
+      So for `on e.a + 1 = k.a` (`Index Scan ... (actual rows=1
+      loops=2)`) and for `k right join e on e.a = k.a`. The plain LEFT
+      join's loop is counted. Found while working RP-1615.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a left join probing the nullable index beside a join filter], tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a left join probing the nullable index by an expression], tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a right join probing the nullable index]
+      Backlog-ID: RP-2032
+
+- [ ] **EXPLAIN VERBOSE of a nested loop into a primary key prints no
+      Output lists on an expression key, and stays an unpriced hash join
+      under a LIMIT.** `explain (verbose) select e.b, k.b from e left join
+      k on e.a + 1 = k.a where e.a < 3` is the priced loop here, but
+      without PostgreSQL 15.20's `Output: e.b, k.b`, `Output: e.a, e.b`,
+      `Output: k.a, k.b`, schema-qualified relations and `Index Cond:
+      (k.a = (e.a + 1))`. With `limit 1` VERBOSE prints an unpriced `Hash
+      Left Join` under the Limit where PostgreSQL prints the loop at
+      `cost=0.28..34.10` under `Limit (cost=0.28..17.19 ...)`; plain
+      EXPLAIN draws that loop since RP-1615's first part. Found while
+      working RP-1615.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[verbose of a left join probing the nullable index by an expression], tests/backlog/test_rp_explain_costs.py::test_plan[verbose of a left join probing the nullable index under a limit]
+      Backlog-ID: RP-2033
 
 - [ ] **A LEFT JOIN into a non-unique index is priced as a hash join
       where PostgreSQL probes the index by a bitmap.** `ix (a int, b
@@ -6759,27 +6792,24 @@ Measured on a private PostgreSQL 15.20 cluster, over the gap tests'
 analysed `e` and `k`.
 
 - [ ] **A LIMIT with no ORDER BY over a two-table join is still unpriced
-      in four shapes.** Since RP-1375 the LIMIT's fractional path is
+      in three shapes.** Since RP-1375 the LIMIT's fractional path is
       weighed over the hash, merge and nested-loop paths of a plain inner
       or LEFT join (`limited_join_estimate`, `hash_join_of_with`'s
-      `KeyedPaths::limit`); these are declined, an unpriced Limit over the
-      join drawn without one. (1) A key a B-tree leads with: `explain
-      select * from e join k on e.a = k.a limit 5` is `Limit
-      (cost=0.28..2.01 rows=5 width=14)` over `Nested Loop
-      (cost=0.28..347.44 rows=1000 width=14)` of `e` and an `Index Scan
-      using k_pkey on k (cost=0.28..0.33 rows=1 width=7)`, `Index Cond: (a
-      = e.a)`; `unique_key_other_paths` gives no startup costs to weigh.
-      (2) A FULL join: `e full join e e2 on e.b = e2.b limit 5` is `Limit
-      (cost=27.50..27.56 rows=5 width=14)` over the Hash Full Join
-      (`hash_full_join_of` takes no limit). (3) Join filters of different
-      costs: `on e.b = e2.b and e.a < e2.a and e.a > e2.a - 100 limit 5`
-      is a Nested Loop whose `Join Filter: ((e.a < e2.a) AND (e.b = e2.b)
-      AND (e.a > (e2.a - 100)))` is `order_qual_clauses`' stable sort by
-      each conjunct's cost; `JoinFilterCost` keeps only their total. (4) A
-      LEFT join's `IS NULL` filter (RP-1130): `e left join e e2 on e.b =
-      e2.b where e2.a is null limit 5` is `Limit (cost=27.50..1170.00
-      rows=1 width=14)` over the Hash Left Join and its `Filter`.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a limit over a join probing a primary key], tests/backlog/test_rp_explain_costs.py::test_plan[a limit over a full join], tests/backlog/test_rp_explain_costs.py::test_plan[a limit over a join with filters of different costs], tests/backlog/test_rp_explain_costs.py::test_plan[a limit over a left join with an is null filter]
+      `KeyedPaths::limit`), and since RP-1615's first part over a unique
+      key's index paths too (`unique_key_other_paths` with startup
+      costs); these are declined, an unpriced Limit over the join drawn
+      without one. (1) A FULL join: `e full join e e2 on e.b = e2.b limit
+      5` is `Limit (cost=27.50..27.56 rows=5 width=14)` over the Hash Full
+      Join (`hash_full_join_of` takes no limit). (2) Join filters of
+      different costs: `on e.b = e2.b and e.a < e2.a and e.a > e2.a - 100
+      limit 5` is a Nested Loop whose `Join Filter: ((e.a < e2.a) AND
+      (e.b = e2.b) AND (e.a > (e2.a - 100)))` is `order_qual_clauses`'
+      stable sort by each conjunct's cost; `JoinFilterCost` keeps only
+      their total. (3) A LEFT join's `IS NULL` filter (RP-1130): `e left
+      join e e2 on e.b = e2.b where e2.a is null limit 5` is `Limit
+      (cost=27.50..1170.00 rows=1 width=14)` over the Hash Left Join and
+      its `Filter`.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a limit over a full join], tests/backlog/test_rp_explain_costs.py::test_plan[a limit over a join with filters of different costs], tests/backlog/test_rp_explain_costs.py::test_plan[a limit over a left join with an is null filter]
       Backlog-ID: RP-1997
 
 ## Found while working RP-1222 (2026-11-30)

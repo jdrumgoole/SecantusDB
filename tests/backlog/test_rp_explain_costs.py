@@ -9903,7 +9903,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a left join probing the nullable index beside a join filter": (
-        "RP-1615",
+        "RP-1615:fixed",
         _LEFT_PROBES,
         "explain select e.b, k.b from e left join k on e.a = k.a and k.b <> e.b where e.a < 3",
         [
@@ -9929,7 +9929,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a left join probing the nullable index by an expression": (
-        "RP-1615",
+        "RP-1615:fixed",
         _LEFT_PROBES,
         "explain select e.b, k.b from e left join k on e.a + 1 = k.a where e.a < 3",
         [
@@ -9941,7 +9941,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a left join probing the nullable index under its is null filter": (
-        "RP-1615",
+        "RP-1615:fixed",
         _LEFT_PROBES,
         "explain select e.b, k.b from e left join k on e.a = k.a where e.a < 3 and k.b is null",
         [
@@ -9968,7 +9968,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a left join probing the nullable index under a limit": (
-        "RP-1615",
+        "RP-1615:fixed",
         _LEFT_PROBES,
         "explain select e.b, k.b from e left join k on e.a = k.a where e.a < 3 limit 1",
         [
@@ -9978,6 +9978,177 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              Filter: (a < 3)",
             "        ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
             "              Index Cond: (a = e.a)",
+        ],
+    ),
+    "an inner join probing a primary key beside a join filter": (
+        "RP-1615:fixed",
+        _LEFT_PROBES,
+        "explain select e.b, k.b from e join k on e.a = k.a and k.b <> e.b where e.a < 3",
+        [
+            "Nested Loop  (cost=0.28..34.11 rows=2 width=6)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=2 width=7)",
+            "        Filter: (a < 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = e.a)",
+            "        Filter: (b <> e.b)",
+        ],
+    ),
+    "an inner join probing a primary key by an expression": (
+        "RP-1615:fixed",
+        _LEFT_PROBES,
+        "explain select e.b, k.b from e join k on e.a + 1 = k.a where e.a < 3",
+        [
+            "Nested Loop  (cost=0.28..34.11 rows=2 width=6)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=2 width=7)",
+            "        Filter: (a < 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = (e.a + 1))",
+        ],
+    ),
+    "a left join beside a join filter over a repeated index is still hashed": (
+        "RP-1615:fixed",
+        _LEFT_PROBES,
+        "explain select e.b, ix.b from e left join ix on e.a = ix.a and ix.b <> e.b where e.a < 3",
+        [
+            "Hash Right Join  (cost=17.52..37.30 rows=2 width=7)",
+            "  Hash Cond: (ix.a = e.a)",
+            "  Join Filter: (ix.b <> e.b)",
+            "  ->  Seq Scan on ix  (cost=0.00..16.00 rows=1000 width=8)",
+            "  ->  Hash  (cost=17.50..17.50 rows=2 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=2 width=7)",
+            "              Filter: (a < 3)",
+        ],
+    ),
+    "a left join probing the nullable index beside a join filter under a limit": (
+        "RP-1615:fixed",
+        _LEFT_PROBES,
+        "explain select e.b, k.b from e left join k on e.a = k.a and k.b <> e.b"
+        " where e.a < 3 limit 1",
+        [
+            "Limit  (cost=0.28..17.19 rows=1 width=6)",
+            "  ->  Nested Loop Left Join  (cost=0.28..34.11 rows=2 width=6)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=2 width=7)",
+            "              Filter: (a < 3)",
+            "        ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "              Index Cond: (a = e.a)",
+            "              Filter: (b <> e.b)",
+        ],
+    ),
+    "an inner join probing a primary key under a limit": (
+        "RP-1615:fixed",
+        _LEFT_PROBES,
+        "explain select e.b, k.b from e join k on e.a = k.a where e.a < 3 limit 1",
+        [
+            "Limit  (cost=0.28..17.19 rows=1 width=6)",
+            "  ->  Nested Loop  (cost=0.28..34.10 rows=2 width=6)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=2 width=7)",
+            "              Filter: (a < 3)",
+            "        ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "              Index Cond: (a = e.a)",
+        ],
+    ),
+    "a merge join of two primary keys under a limit": (
+        "RP-1615:fixed",
+        _LEFT_PROBES,
+        "explain select k.b, big.b from k join big on k.a = big.a limit 10",
+        [
+            "Limit  (cost=0.56..1.45 rows=10 width=6)",
+            "  ->  Merge Join  (cost=0.56..89.56 rows=1000 width=6)",
+            "        Merge Cond: (k.a = big.a)",
+            "        ->  Index Scan using k_pkey on k  (cost=0.28..43.27 rows=1000 width=7)",
+            "        ->  Index Scan using big_pkey on big  (cost=0.29..620.29 rows=20000 width=7)",
+        ],
+    ),
+    "analyze of a left join probing the nullable index beside a join filter": (
+        "RP-2032",
+        _LEFT_PROBES,
+        "explain (analyze, costs off, timing off, summary off) "
+        "select e.b, k.b from e left join k on e.a = k.a and k.b <> e.b where e.a < 3",
+        [
+            "Nested Loop Left Join (actual rows=2 loops=1)",
+            "  ->  Seq Scan on e (actual rows=2 loops=1)",
+            "        Filter: (a < 3)",
+            "        Rows Removed by Filter: 998",
+            "  ->  Index Scan using k_pkey on k (actual rows=0 loops=2)",
+            "        Index Cond: (a = e.a)",
+            "        Filter: (b <> e.b)",
+            "        Rows Removed by Filter: 1",
+        ],
+    ),
+    "analyze of a left join probing the nullable index by an expression": (
+        "RP-2032",
+        _LEFT_PROBES,
+        "explain (analyze, costs off, timing off, summary off) "
+        "select e.b, k.b from e left join k on e.a + 1 = k.a where e.a < 3",
+        [
+            "Nested Loop Left Join (actual rows=2 loops=1)",
+            "  ->  Seq Scan on e (actual rows=2 loops=1)",
+            "        Filter: (a < 3)",
+            "        Rows Removed by Filter: 998",
+            "  ->  Index Scan using k_pkey on k (actual rows=1 loops=2)",
+            "        Index Cond: (a = (e.a + 1))",
+        ],
+    ),
+    "analyze of a right join probing the nullable index": (
+        "RP-2032",
+        _LEFT_PROBES,
+        "explain (analyze, costs off, timing off, summary off) "
+        "select k.b, e.b from k right join e on e.a = k.a where e.a < 3",
+        [
+            "Nested Loop Left Join (actual rows=2 loops=1)",
+            "  ->  Seq Scan on e (actual rows=2 loops=1)",
+            "        Filter: (a < 3)",
+            "        Rows Removed by Filter: 998",
+            "  ->  Index Scan using k_pkey on k (actual rows=1 loops=2)",
+            "        Index Cond: (a = e.a)",
+        ],
+    ),
+    "verbose of a left join probing the nullable index by an expression": (
+        "RP-2033",
+        _LEFT_PROBES,
+        "explain (verbose) select e.b, k.b from e left join k on e.a + 1 = k.a where e.a < 3",
+        [
+            "Nested Loop Left Join  (cost=0.28..34.11 rows=2 width=6)",
+            "  Output: e.b, k.b",
+            "  Inner Unique: true",
+            "  ->  Seq Scan on public.e  (cost=0.00..17.50 rows=2 width=7)",
+            "        Output: e.a, e.b",
+            "        Filter: (e.a < 3)",
+            "  ->  Index Scan using k_pkey on public.k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Output: k.a, k.b",
+            "        Index Cond: (k.a = (e.a + 1))",
+        ],
+    ),
+    "verbose of a left join probing the nullable index under a limit": (
+        "RP-2033",
+        _LEFT_PROBES,
+        "explain (verbose) select e.b, k.b from e left join k on e.a = k.a where e.a < 3 limit 1",
+        [
+            "Limit  (cost=0.28..17.19 rows=1 width=6)",
+            "  Output: e.b, k.b",
+            "  ->  Nested Loop Left Join  (cost=0.28..34.10 rows=2 width=6)",
+            "        Output: e.b, k.b",
+            "        Inner Unique: true",
+            "        ->  Seq Scan on public.e  (cost=0.00..17.50 rows=2 width=7)",
+            "              Output: e.a, e.b",
+            "              Filter: (e.a < 3)",
+            "        ->  Index Scan using k_pkey on public.k  (cost=0.28..8.29 rows=1 width=7)",
+            "              Output: k.a, k.b",
+            "              Index Cond: (k.a = e.a)",
+        ],
+    ),
+    "a merge join over a primary key beside a join filter": (
+        "RP-1615:fixed",
+        _LEFT_PROBES,
+        "explain select m.b, big.b from m join big on m.a = big.a and big.b <> m.b",
+        [
+            "Merge Join  (cost=66.62..83.92 rows=999 width=7)",
+            "  Merge Cond: (big.a = m.a)",
+            "  Join Filter: (big.b <> m.b)",
+            "  ->  Index Scan using big_pkey on big  (cost=0.29..620.29 rows=20000 width=7)",
+            "  ->  Sort  (cost=65.83..68.33 rows=1000 width=8)",
+            "        Sort Key: m.a",
+            "        ->  Seq Scan on m  (cost=0.00..16.00 rows=1000 width=8)",
         ],
     ),
     "a left join probing the nullable index through a memoize": (
@@ -22102,7 +22273,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # RP-1375): the LIMIT's fraction over paths not yet weighed under one
     # (RP-1997).
     "a limit over a join probing a primary key": (
-        "RP-1997",
+        "RP-1997:fixed",
         _ANALYSED,
         "explain select * from e join k on e.a = k.a limit 5",
         [
