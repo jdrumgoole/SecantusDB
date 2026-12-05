@@ -135,12 +135,19 @@ _CLASS_COUNTS = _ANALYSED + [
     "analyze ix",
 ]
 
-# Those, and a table with a boolean column (RP-1547, RP-1550), or a second
-# one with no index (RP-1300, RP-1548, RP-1549).
+# Those, and a table with a boolean column (RP-1547, RP-1550, RP-2016,
+# RP-2017), or a second one with no index (RP-1300, RP-1548, RP-1549).
 _BOOLEAN = _ANALYSED + [
     "create table d (a int, b text, t bool)",
     "insert into d select g, 'v' || (g % 10), g % 2 = 0 from generate_series(1, 1000) g",
     "analyze d",
+]
+# A boolean column a quarter NULL (RP-2016).
+_BOOLEAN_NULLS = [
+    "create table dn (a int, b text, t bool)",
+    "insert into dn select g, 'v' || (g % 10),"
+    " case when g % 4 = 0 then null else g % 3 = 0 end from generate_series(1, 1000) g",
+    "analyze dn",
 ]
 _UNINDEXED_PAIR = _ANALYSED + [
     "create table e2 (a int, b text)",
@@ -8151,6 +8158,47 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Filter: ((NOT t) AND (a = 3))",
             "  ->  Index Scan using k_pkey on k",
             "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Found while working RP-1550, each measured on a private PostgreSQL
+    # 15.20 cluster: a boolean column and its NOT cost no operator, and a
+    # NOT is the complement of the column, NULLs included.
+    "a bare boolean column costs no operator": (
+        "RP-2016",
+        _BOOLEAN,
+        "explain select b from d where t",
+        [
+            "Seq Scan on d  (cost=0.00..15.00 rows=500 width=3)",
+            "  Filter: t",
+        ],
+    ),
+    "a not of a boolean column with nulls is the complement of the column": (
+        "RP-2016",
+        _BOOLEAN_NULLS,
+        "explain select b from dn where not t",
+        [
+            "Seq Scan on dn  (cost=0.00..15.00 rows=750 width=3)",
+            "  Filter: (NOT t)",
+        ],
+    ),
+    # Found likewise: `= false` is folded to the NOT, and IS TRUE is
+    # `booltestsel`'s.
+    "a boolean column equal to false prints as its not": (
+        "RP-2017",
+        _BOOLEAN,
+        "explain (costs off) select b from d where t = false",
+        [
+            "Seq Scan on d",
+            "  Filter: (NOT t)",
+        ],
+    ),
+    "an is true over a boolean column is priced": (
+        "RP-2017",
+        _BOOLEAN,
+        "explain select b from d where t is true",
+        [
+            "Seq Scan on d  (cost=0.00..15.00 rows=500 width=3)",
+            "  Filter: (t IS TRUE)",
         ],
     ),
     # Found likewise: the expression on the indexed side is its Index
@@ -27925,6 +27973,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1550",
         "RP-1549",
         "RP-1866",
         "RP-2014",

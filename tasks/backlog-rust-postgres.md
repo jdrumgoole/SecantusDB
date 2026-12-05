@@ -2660,16 +2660,37 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an inner join's on conjunct over one table precedes the where's in its filter]
       Backlog-ID: RP-2013
 
-- [ ] **A join a class constant fixes stays a Hash Join beside a `NOT` of
-      a boolean column.** `explain (costs off) select d.b, k.b from d join
-      k on d.a = k.a where k.a = 3 and not d.t` (1000 rows each, `k.a` the
-      primary key, `d.t` boolean) prints a `Hash Join` over `Filter: (NOT
-      t)` and a Seq Scan on `k`; a private PostgreSQL 15.20 cluster prints
-      `Nested Loop` over `Filter: ((NOT t) AND (a = 3))` and `Index Scan
-      using k_pkey on k`. With `and d.t` both print the Nested Loop. Found
-      while working RP-1300.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join beside a NOT of a boolean column]
-      Backlog-ID: RP-1550
+- [ ] **A qual on a boolean column is priced as an equality.**
+      PostgreSQL charges a bare boolean column and its `NOT` no operator
+      (`cost_qual_eval` prices a `Var` and a `BoolExpr` at nothing), and
+      estimates `NOT col` as `1 - ` the selectivity of `col`
+      (`clause_selectivity` of a NOT clause over `boolvarsel`); `col =
+      false` is folded to `NOT col` first (`simplify_boolean_equality`).
+      This server lowers `col` / `NOT col` to `{col: true}` / `{col:
+      false}` and prices each as an equality: one operator a row, and
+      `NOT col` the share of FALSE rows, which leaves out the NULLs. With
+      `d (a int, b text, t bool)` of 1000 rows analysed, `explain select b
+      from d where t` prints `Seq Scan on d (cost=0.00..17.50 rows=500
+      width=3)`, where a private PostgreSQL 15.20 cluster prints
+      `cost=0.00..15.00`; with a quarter of `t` NULL, `explain select b
+      from dn where not t` prints `rows=500` where it prints `rows=750`.
+      Every scan, index scan Filter and join over such a qual is 0.0025 a
+      row too dear. Found while working RP-1550.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a bare boolean column costs no operator], tests/backlog/test_rp_explain_costs.py::test_plan[a not of a boolean column with nulls is the complement of the column]
+      Backlog-ID: RP-2016
+
+- [ ] **`col = true` / `col = false` print as written, and `IS TRUE` /
+      `IS NOT FALSE` over a boolean column are unpriced.** With `d (a int,
+      b text, t bool)` of 1000 rows analysed, `explain select b from d
+      where t = false` prints `Filter: (t = false)`, where a private
+      PostgreSQL 15.20 cluster prints `Filter: (NOT t)`
+      (`simplify_boolean_equality`), and `explain select b from d where t
+      is true` prints an unpriced `Seq Scan on d (cost=0.00..0.00 rows=0
+      width=0)` where it prints `(cost=0.00..15.00 rows=500 width=3)`
+      over `Filter: (t IS TRUE)` (`booltestsel`). Found while working
+      RP-1550.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a boolean column equal to false prints as its not], tests/backlog/test_rp_explain_costs.py::test_plan[an is true over a boolean column is priced]
+      Backlog-ID: RP-2017
 
 - [ ] **An expression filter beside an index range is unpriced under a
       Sort, a LIMIT or an Aggregate.** `explain select a from k1000 where

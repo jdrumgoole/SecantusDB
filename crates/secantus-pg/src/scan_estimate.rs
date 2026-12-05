@@ -6299,10 +6299,9 @@ impl PgHandler {
     }
 
     /// One side's WHERE predicates as its scan's filter (RP-362): the
-    /// predicates naming `alias`, ANDed. `None` for a predicate this does
-    /// not model (`NOT col`), or, unless `indexed` (the caller weighs the
-    /// index paths, RP-369), a filtered table with an index, which an
-    /// index scan may serve.
+    /// predicates naming `alias`, ANDed. `None`, unless `indexed` (the
+    /// caller weighs the index paths, RP-369), for a filtered table with
+    /// an index, which an index scan may serve.
     fn narrow_side_filter(
         &self,
         filter: &[secantus_pgplan::JoinPred],
@@ -6310,7 +6309,6 @@ impl PgHandler {
         alias: &str,
         indexed: bool,
     ) -> Option<Document> {
-        use secantus_pgplan::JoinOp;
         let def = self.lookup(table)?;
         let mut clauses = Vec::new();
         // A WHERE over a table with an index may be an index scan's.
@@ -6324,16 +6322,7 @@ impl PgHandler {
             return None;
         }
         for pred in filter.iter().filter(|p| p.alias == alias) {
-            let op = match pred.op {
-                JoinOp::Eq => "$eq",
-                JoinOp::Gt => "$gt",
-                JoinOp::Ge => "$gte",
-                JoinOp::Lt => "$lt",
-                JoinOp::Le => "$lte",
-                JoinOp::NotTrue => return None,
-            };
-            let field = def.field_of(&pred.col)?;
-            clauses.push(bson::doc! { field: { op: pred.value.clone() } });
+            clauses.push(narrow_pred_clause(pred, def.field_of(&pred.col)?));
         }
         Some(match clauses.len() {
             0 => Document::new(),
@@ -13194,6 +13183,23 @@ fn constant_in_class(pg_type: &str, value: &bson::Bson) -> bool {
 pub(crate) fn one_equality_family(a: &str, b: &str) -> bool {
     let both = |family: &[&str]| family.contains(&a) && family.contains(&b);
     a == b || both(&["int2", "int4", "int8"])
+}
+
+/// A narrow join's WHERE predicate on stored field `field` as the clause
+/// its side's scan is priced under. `NOT col` is the filter the one-table
+/// lowering writes for it (`lower_negated`), `{col: false}`: the scan a
+/// joined-rows plan prices for the same WHERE (RP-1550).
+pub(crate) fn narrow_pred_clause(pred: &secantus_pgplan::JoinPred, field: String) -> Document {
+    use secantus_pgplan::JoinOp;
+    let op = match pred.op {
+        JoinOp::Eq => "$eq",
+        JoinOp::Gt => "$gt",
+        JoinOp::Ge => "$gte",
+        JoinOp::Lt => "$lt",
+        JoinOp::Le => "$lte",
+        JoinOp::NotTrue => return bson::doc! { field: false },
+    };
+    bson::doc! { field: { op: pred.value.clone() } }
 }
 
 /// Filter `p`'s scan by its join key's equality to `value`, the constant

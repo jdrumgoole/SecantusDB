@@ -14040,7 +14040,7 @@ impl PgHandler {
         join: &secantus_pgplan::JoinSelect,
         limit: Option<usize>,
     ) -> Option<(secantus_pgplan::joincost::JoinMethod, String, String, f64)> {
-        use secantus_pgplan::{joincost, JoinOp};
+        use secantus_pgplan::joincost;
         if join.left_sub.is_some() || join.right_sub.is_some() {
             return None;
         }
@@ -14073,18 +14073,10 @@ impl PgHandler {
             } else {
                 (1, &join.right.0)
             };
-            let op = match pred.op {
-                JoinOp::Eq => "$eq",
-                JoinOp::Gt => "$gt",
-                JoinOp::Ge => "$gte",
-                JoinOp::Lt => "$lt",
-                JoinOp::Le => "$lte",
-                JoinOp::NotTrue => return None,
-            };
             let field = self.lookup(table)?.field_of(&pred.col)?;
-            filters[side].push(Bson::Document(
-                bson::doc! { field: { op: pred.value.clone() } },
-            ));
+            filters[side].push(Bson::Document(scan_estimate::narrow_pred_clause(
+                pred, field,
+            )));
         }
         let [lfilter, rfilter] = filters.map(|clauses| {
             if clauses.is_empty() {
