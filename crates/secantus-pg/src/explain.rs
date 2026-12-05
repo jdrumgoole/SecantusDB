@@ -1425,6 +1425,7 @@ pub(crate) fn apply_join_pick(
         crate::scan_estimate::JoinPick::NestParam {
             b_outer,
             index_only,
+            bitmap,
         } => {
             // Over an expression of the outer side (RP-1295), the key is
             // the inner operand of the join's one ON equality.
@@ -1456,6 +1457,7 @@ pub(crate) fn apply_join_pick(
                         index_only,
                         read: Vec::new(),
                         memoize: None,
+                        bitmap,
                     },
                 );
             }
@@ -1544,16 +1546,24 @@ pub(crate) fn param_index_inner(root: &mut PlanNode, p: &crate::scan_estimate::P
     let Some(table) = scanned_table(&inner.name) else {
         return;
     };
-    let kind = if p.index_only {
-        "Index Only Scan"
-    } else {
-        "Index Scan"
-    };
-    inner.name = format!("{kind} using {} on {table}", p.index);
     inner.props.retain(|(k, _)| k != "Index Name");
-    inner
-        .props
-        .insert(0, ("Index Name".into(), p.index.clone()));
+    if let Some((total, rows)) = p.bitmap {
+        // A Bitmap Heap Scan over its Bitmap Index Scan (RP-1616),
+        // [`move_param_conds`] giving the one its `Recheck Cond` and the
+        // other its `Index Cond`.
+        inner.name = format!("Bitmap Heap Scan on {table}");
+        inner.children = vec![bitmap_index_scan(&p.index, (0.0, total, rows, 0))];
+    } else {
+        let kind = if p.index_only {
+            "Index Only Scan"
+        } else {
+            "Index Scan"
+        };
+        inner.name = format!("{kind} using {} on {table}", p.index);
+        inner
+            .props
+            .insert(0, ("Index Name".into(), p.index.clone()));
+    }
     inner.param_cond = Some((p.alias.clone(), p.column.clone()));
     // Under a Memoize (`create_memoize_plan`), its rows and width the
     // scan's; [`move_param_conds`] gives it its cache key.
@@ -1684,6 +1694,29 @@ pub(crate) fn move_param_conds(root: &mut PlanNode) {
         "Memoize" => &mut root.children[1].children[0],
         _ => &mut root.children[1],
     };
+    // A Bitmap Heap Scan (RP-1616) rechecks the join clause as written,
+    // its own columns unqualified (`bitmapqualorig`), and its Bitmap Index
+    // Scan holds it as the `Index Cond` (`create_bitmap_scan_plan`). It
+    // is drawn only where the scan has no index qual or filter of its own.
+    if inner.name.starts_with("Bitmap Heap Scan on ") {
+        if inner.details.iter().any(|(k, _)| k == "Index Cond") || !rest.is_empty() {
+            return;
+        }
+        let recheck: Vec<String> = written
+            .iter()
+            .filter(|c| index_cond_text(c, &own, &column).is_some())
+            .map(|c| unqualify(c, &alias))
+            .collect();
+        let recheck = match recheck.as_slice() {
+            [one] => one.clone(),
+            many => format!("({})", many.join(" AND ")),
+        };
+        inner.details.insert(0, ("Recheck Cond".into(), recheck));
+        if let Some(index) = inner.children.first_mut() {
+            index.details.insert(0, ("Index Cond".into(), cond));
+        }
+        return;
+    }
     // The scan's own bound of the column is an index qual beside the
     // join's, printed after it (RP-979). The index quals go in index
     // column order, each column's join clauses before its own
@@ -6063,6 +6096,7 @@ mod join_type_tests {
                 index_only: false,
                 read: Vec::new(),
                 memoize: None,
+                bitmap: None,
             },
         );
         root.details.push((
@@ -6093,6 +6127,7 @@ mod join_type_tests {
                 index_only: false,
                 read: Vec::new(),
                 memoize: None,
+                bitmap: None,
             },
         );
         root.details.push((
@@ -6121,6 +6156,7 @@ mod join_type_tests {
                 index_only: true,
                 read: Vec::new(),
                 memoize: None,
+                bitmap: None,
             },
         );
         assert_eq!(root.children[1].name, "Index Only Scan using k_pkey on k");
@@ -6154,6 +6190,7 @@ mod join_type_tests {
                     index_only: false,
                     read: Vec::new(),
                     memoize: None,
+                    bitmap: None,
                 },
             );
             root.details.push(("Join Filter".into(), filter.into()));
@@ -7509,7 +7546,7 @@ fn attach_verbose_nested_loop(root: &mut PlanNode, v: &secantus_pgplan::ruleutil
         attach_verbose_materialized_loop(root, v);
         return;
     }
-    if attach_verbose_plain_loop(root, v) {
+    if attach_verbose_plain_loop(root, v) || attach_verbose_bitmap_loop(root, v) {
         return;
     }
     if !root.details.is_empty() || root.children.len() != 2 {
@@ -7697,6 +7734,89 @@ fn attach_verbose_nested_loop(root: &mut PlanNode, v: &secantus_pgplan::ruleutil
     }
     root.details
         .insert(0, ("Output".into(), v.output.join(", ")));
+}
+
+/// `EXPLAIN VERBOSE` of a nested loop whose inner side is a Bitmap Heap
+/// Scan parameterized by the outer row (RP-1616): drawn as the same loop
+/// over an index scan would be, then the heap scan takes that scan's
+/// relation, `Output` and `Filter`, its Bitmap Index Scan the qualified
+/// `Index Cond`, and its `Recheck Cond`, the join clause as written, the
+/// inner column qualified too. `false`, the plan untouched, for any other.
+fn attach_verbose_bitmap_loop(
+    root: &mut PlanNode,
+    v: &secantus_pgplan::ruleutils::VerboseJoin,
+) -> bool {
+    let [_, heap] = root.children.as_slice() else {
+        return false;
+    };
+    let Some(plain) = heap.name.strip_prefix("Bitmap Heap Scan on ") else {
+        return false;
+    };
+    let ([index], Some(("Recheck Cond", recheck))) = (
+        heap.children.as_slice(),
+        heap.details.first().map(|(k, t)| (k.as_str(), t.clone())),
+    ) else {
+        return false;
+    };
+    let (Some(index_name), [(label, _)]) = (
+        index.name.strip_prefix("Bitmap Index Scan on "),
+        index.details.as_slice(),
+    ) else {
+        return false;
+    };
+    if label != "Index Cond"
+        || !index.children.is_empty()
+        || heap.details[1..].iter().any(|(k, _)| k != "Filter")
+    {
+        return false;
+    }
+    let Some(rel) = v.rels.iter().find(|r| r.plain == plain) else {
+        return false;
+    };
+    // The written clause's bare operand is the inner column.
+    let Some((l, r)) = comparison_operands(&recheck) else {
+        return false;
+    };
+    let qualify = |x: &str| {
+        let q = format!("{}.{x}", rel.refname);
+        if !x.contains('.') && rel.columns.contains(&q) {
+            q
+        } else {
+            x.to_string()
+        }
+    };
+    let op = &recheck[1 + l.len()..recheck.len() - 1 - r.len()];
+    let recheck = format!("({}{op}{})", qualify(&l), qualify(&r));
+    let mut drawn = root.clone();
+    let scan = &mut drawn.children[1];
+    scan.name = format!("Index Scan using {index_name} on {plain}");
+    scan.children.clear();
+    scan.details = index.details.clone();
+    scan.details.extend(heap.details[1..].iter().cloned());
+    attach_verbose_nested_loop(&mut drawn, v);
+    if drawn.details.first().map(|(k, _)| k.as_str()) != Some("Output") {
+        return false;
+    }
+    let Some(relation) = drawn.children[1]
+        .name
+        .split_once(" on ")
+        .map(|(_, r)| r.to_string())
+    else {
+        return false;
+    };
+    let mut details = std::mem::take(&mut drawn.children[1].details);
+    let Some(at) = details.iter().position(|(k, _)| k == "Index Cond") else {
+        return false;
+    };
+    let cond = details.remove(at);
+    details.insert(1, ("Recheck Cond".into(), recheck));
+    let mut heap = root.children[1].clone();
+    heap.name = format!("Bitmap Heap Scan on {relation}");
+    heap.details = details;
+    heap.children[0].details = vec![cond];
+    drawn.children[1] = heap;
+    *root = drawn;
+    true
 }
 
 /// The conjuncts of a printed `Filter` or `Index Cond`, each
