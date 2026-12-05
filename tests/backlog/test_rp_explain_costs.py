@@ -4418,6 +4418,104 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              One-Time Filter: false",
         ],
     ),
+    "a left join to a subquery whose where is null": (
+        "RP-1730",
+        _PULLED,
+        "explain (costs off) select e.b, s.b from e left join (select * from k where "
+        "null) s on s.a = e.a",
+        [
+            "Hash Left Join",
+            "  Hash Cond: (e.a = a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Result",
+            "              One-Time Filter: false",
+        ],
+    ),
+    "a left join filtered on a subquery of no rows": (
+        "RP-1730",
+        _PULLED,
+        "explain (costs off) select e.b, s.b from e left join (select * from k where "
+        "b = 'x' and false) s on s.a = e.a and s.b > e.b",
+        [
+            "Hash Left Join",
+            "  Hash Cond: (e.a = a)",
+            "  Join Filter: (b > e.b)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Result",
+            "              One-Time Filter: false",
+        ],
+    ),
+    "a left join to a subquery of no rows is priced": (
+        "RP-2048",
+        _PULLED,
+        "explain select e.b, s.b from e left join (select * from k where false) s on s.a = e.a",
+        [
+            "Hash Left Join  (cost=0.00..17.64 rows=1000 width=3)",
+            "  Hash Cond: (e.a = a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=0.00..0.00 rows=0 width=0)",
+            "        ->  Result  (cost=0.00..0.00 rows=0 width=0)",
+            "              One-Time Filter: false",
+        ],
+    ),
+    "a full join to a subquery of no rows is priced": (
+        "RP-2048",
+        _PULLED,
+        "explain select e.b, s.x from e full join (select a as x from k where false) s "
+        "on s.x = e.a",
+        [
+            "Hash Full Join  (cost=0.00..17.64 rows=1000 width=3)",
+            "  Hash Cond: (e.a = a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=0.00..0.00 rows=0 width=0)",
+            "        ->  Result  (cost=0.00..0.00 rows=0 width=0)",
+            "              One-Time Filter: false",
+        ],
+    ),
+    "a left join over a left join to a subquery of no rows": (
+        "RP-2049",
+        _PULLED,
+        "explain (costs off) select e.b, s.b, u.b from e left join (select * from k "
+        "where false) s on s.a = e.a left join u on u.a = s.a",
+        [
+            "Hash Left Join",
+            "  Hash Cond: (e.a = a)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Result",
+            "              One-Time Filter: false",
+        ],
+    ),
+    "an inner join to a subquery of no rows": (
+        "RP-2047",
+        _PULLED,
+        "explain select e.b, s.b from e join (select * from k where false) s on s.a = e.a",
+        [
+            "Result  (cost=0.00..0.00 rows=0 width=6)",
+            "  One-Time Filter: false",
+        ],
+    ),
+    "an inner join whose on is constant false": (
+        "RP-2047",
+        _PULLED,
+        "explain select e.b, k.b from e join k on k.a = e.a and false",
+        [
+            "Result  (cost=0.00..0.00 rows=0 width=6)",
+            "  One-Time Filter: false",
+        ],
+    ),
+    "a left join made inner over a subquery of no rows": (
+        "RP-2047",
+        _PULLED,
+        "explain select e.b, s.b from e left join (select * from k where false) s on "
+        "s.a = e.a where s.b = 'x'",
+        [
+            "Result  (cost=0.00..0.00 rows=0 width=6)",
+            "  One-Time Filter: false",
+        ],
+    ),
     "a full join to a subquery bounded on its key": (
         "RP-1356",
         _PULLED,
@@ -30030,6 +30128,8 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1730",
+        "RP-2047",
         "RP-1856",
         "RP-1714",
         "RP-1705",

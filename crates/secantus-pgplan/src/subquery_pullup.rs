@@ -792,8 +792,19 @@ pub(crate) type Filtered = Vec<(String, Node)>;
 /// (`distribute_qual_to_rels`), and the rest join the ON of an item that
 /// is an inner join. `None` when one has neither place, or reads no
 /// relation (a pseudoconstant, which gates the plan).
+///
+/// Quals that fold to a constant FALSE or NULL over an item that is one
+/// relation are that relation's `false`: `relation_excluded_by_constraints`
+/// makes it dummy, a `Result` with `One-Time Filter: false` where its scan
+/// would be (RP-1730).
 fn quals_below(item: &Node, quals: &Node) -> Option<(Filtered, Vec<Node>)> {
     use pg_query::protobuf::JoinType;
+    if let Some(N::RangeVar(rv)) = item.node.as_ref() {
+        if const_quals::folds_to_false(quals) {
+            let rel = join_removal::shown_name(rv);
+            return Some((vec![(rel, const_quals::false_node())], Vec::new()));
+        }
+    }
     fn preserved(n: &Node, out: &mut Vec<String>) {
         match n.node.as_ref() {
             Some(N::RangeVar(rv)) => out.push(join_removal::shown_name(rv)),
@@ -1564,6 +1575,37 @@ mod rp1157_join_side_pullup {
         );
     }
 
+    /// A WHERE that folds to constant FALSE or NULL is its relation's
+    /// `false` below an outer join, which EXPLAIN prints as a dummy
+    /// relation (RP-1730), and an inner join's ON conjunct.
+    #[test]
+    fn a_where_of_no_rows_is_its_relations_false() {
+        assert_eq!(
+            pulled("select s.b from e left join (select * from k where false) s on s.a = e.a"),
+            "SELECT k.b AS b FROM e LEFT JOIN (SELECT * FROM k WHERE false) k ON k.a = e.a"
+        );
+        assert_eq!(
+            pulled(
+                "select s.x from e full join (select a as x from k where b = 'v' and null) s \
+                 on s.x = e.a"
+            ),
+            "SELECT k.a AS x FROM e FULL JOIN (SELECT * FROM k WHERE false) k ON k.a = e.a"
+        );
+        assert_eq!(
+            pulled("select s.b from e join (select * from k where false) s on s.a = e.a"),
+            "SELECT k.b AS b FROM e JOIN k ON false AND k.a = e.a"
+        );
+        // A side of two relations is left as written.
+        assert_eq!(
+            pulled(
+                "select s.b from e left join (select k.a, k.b from k join u on u.a = k.a \
+                 where false) s on s.a = e.a"
+            ),
+            "SELECT s.b FROM e LEFT JOIN (SELECT k.a, k.b FROM k JOIN u ON u.a = k.a \
+             WHERE false) s ON s.a = e.a"
+        );
+    }
+
     /// Below a FULL join it filters its own relation (RP-1328), one the
     /// WHERE reduces takes it in its ON, and a qual over two relations
     /// joins the ON of their inner join.
@@ -1594,20 +1636,17 @@ mod rp1157_join_side_pullup {
     }
 
     /// A qual no relation below a FULL join can take leaves the side as
-    /// written: one over a relation its own join null-extends, or none.
+    /// written: one over a relation its own join null-extends. (One that
+    /// folds to FALSE makes its relation dummy, RP-1730.)
     #[test]
     fn a_full_joins_side_with_no_place_for_its_where_stays() {
-        for sql in [
-            "select s.a from e full join (select k.a from k left join u on u.a = k.a \
-             where u.b = 'v') s on s.a = e.a",
-            "select s.a from e full join (select * from k where false) s on s.a = e.a",
-        ] {
-            assert_eq!(
-                pulled(sql),
-                pg_query::parse(sql).unwrap().deparse().unwrap(),
-                "{sql}"
-            );
-        }
+        let sql = "select s.a from e full join (select k.a from k left join u on u.a = k.a \
+                   where u.b = 'v') s on s.a = e.a";
+        assert_eq!(
+            pulled(sql),
+            pg_query::parse(sql).unwrap().deparse().unwrap(),
+            "{sql}"
+        );
     }
 
     /// Two sides of one table are numbered in FROM order, each after the
