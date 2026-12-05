@@ -237,10 +237,10 @@ def test_a_distinct_beside_a_contained_or_fails_in_its_trial(rust_mongo: Any, mo
     assert answers[1] == answers[0]
 
 
-@pytest.mark.backlog("RM-1030")
+@pytest.mark.backlog_fixed("RM-1030")
 def test_an_upsert_with_an_expr_is_refused_whatever_matches(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 refuses it before it reads (224), though a document
-    matches (measured 2026-12-01); this server updates the match."""
+    matches (measured 2026-12-01); this server updated the match."""
     q = {"a": 1, "$expr": {"$gt": ["$b", 2]}}
     answers = []
     for client in (mongod, rust_mongo):

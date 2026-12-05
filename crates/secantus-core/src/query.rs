@@ -1778,6 +1778,11 @@ fn compare_values(
             None => x.cmp(y),
         }));
     }
+    // A document or array compares its strings under the query's collation
+    // (RM-1041): `order::bson_lt` reads the thread's active collation, which
+    // only some callers (a `find`) had set, so `explain`'s matcher compared
+    // `{a: "X"}` with `{a: "x"}` by code point.
+    let _active = coll.map(|c| collation::activate(Some(c)));
     // A document operand: Python's `<` on dicts raises TypeError — i.e. no match —
     // and mongod's range operators ($gt/$lt/…) are type-bracketed, so a
     // document-valued field never satisfies a scalar bound (and a document bound
@@ -3572,6 +3577,19 @@ mod tests {
             doc! {"x": "FOObar"},
             doc! {"x": {"$regex": r"foo(?!baz)", "$options": "i"}}
         ));
+    }
+
+    #[test]
+    fn collation_orders_a_string_inside_a_document() {
+        // RM-1041: with no collation active on the thread, a range compare
+        // of two documents still collates their strings.
+        let coll = collation::parse(&doc! {"locale": "en", "strength": 2}).unwrap();
+        let q = doc! {"v": {"$gte": {"a": "x"}}};
+        let d = doc! {"v": {"a": "X"}};
+        assert!(matches(&d, &q, &Vars::new(), Some(&coll)).unwrap());
+        assert!(!matches(&d, &q, &Vars::new(), None).unwrap());
+        let q = doc! {"v": {"$gte": ["x"]}};
+        assert!(matches(&doc! {"v": ["X"]}, &q, &Vars::new(), Some(&coll)).unwrap());
     }
 
     #[test]

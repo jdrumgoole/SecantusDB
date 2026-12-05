@@ -2051,7 +2051,99 @@ pub(crate) fn run(plan: &Node, env: &Env, tried: i64) -> Stats {
     if let Some(worked) = super::trial::worked_through(plan, env, tried) {
         graft_work(&mut stats, &worked);
     }
+    over_geo_near(plan, env, &mut stats);
     stats
+}
+
+/// The work of a COUNT, UPDATE or DELETE over a `$near`'s GEO_NEAR, which
+/// [`super::trial::commanded`] cannot step (RM-984). mongod 8.2.11 works the
+/// command once per work of its input, a NEED_TIME for each but the one that
+/// ends it, plus the document a findAndModify returns; a write saves and
+/// restores its input around each document it writes, a BATCHED_DELETE's
+/// explain commits no batch.
+fn over_geo_near(plan: &Node, env: &Env, stats: &mut Stats) {
+    let input = match plan {
+        Node::Count(input) | Node::Update(input) | Node::Delete { input, .. } => input,
+        _ => return,
+    };
+    if !matches!(input.as_ref(), Node::GeoNear { .. }) || stats.work.is_some() {
+        return;
+    }
+    let Some(child) = stats.children.first_mut() else {
+        return;
+    };
+    let Some(read) = child.work else {
+        return;
+    };
+    let returned = i64::from(matches!(plan, Node::Update(_) | Node::Delete { .. }) && env.returns);
+    let returned = returned.min(child.n_returned);
+    stats.work = Some(WorkCounts {
+        works: read.works + returned,
+        advanced: returned,
+        need_time: (read.works - 1).max(0),
+        eof: true,
+        ..WorkCounts::default()
+    });
+    if !matches!(plan, Node::Count(_) | Node::Delete { batched: true, .. }) {
+        let wrote = child.n_returned;
+        super::stream::yielded(
+            child,
+            super::stream::Yields {
+                saved: wrote,
+                restored: wrote,
+            },
+        );
+        ring_yields(&mut child.extra);
+    }
+}
+
+/// A yield reaches each ring a GEO_NEAR has opened, so a ring's FETCH and
+/// IXSCAN save and restore once for each document written from it and the
+/// rings after it (mongod 8.2.11, a multi-update over 25 rings).
+fn ring_yields(extra: &mut Document) {
+    let returned: Vec<i64> = match extra.get_array("searchIntervals") {
+        Ok(rings) => rings
+            .iter()
+            .map(|r| {
+                r.as_document()
+                    .and_then(|d| d.get("nReturned"))
+                    .and_then(bson_i64)
+                    .unwrap_or(0)
+            })
+            .collect(),
+        Err(_) => return,
+    };
+    let mut after: Vec<i64> = returned.clone();
+    for i in (0..after.len().saturating_sub(1)).rev() {
+        after[i] += after[i + 1];
+    }
+    fn set(stage: &mut Document, n: i64) {
+        for key in ["saveState", "restoreState"] {
+            if stage.contains_key(key) {
+                stage.insert(key, num(n));
+            }
+        }
+        if let Ok(input) = stage.get_document_mut("inputStage") {
+            set(input, n);
+        }
+    }
+    if let Ok(stage) = extra.get_document_mut("inputStage") {
+        set(stage, after.first().copied().unwrap_or(0));
+    } else if let Ok(stages) = extra.get_array_mut("inputStages") {
+        for (stage, n) in stages.iter_mut().zip(after) {
+            if let Bson::Document(stage) = stage {
+                set(stage, n);
+            }
+        }
+    }
+}
+
+fn bson_i64(b: &Bson) -> Option<i64> {
+    match b {
+        Bson::Int32(n) => Some(i64::from(*n)),
+        Bson::Int64(n) => Some(*n),
+        _ => None,
+    }
 }
 
 /// [`run`], with what the plan had examined, `(keys, docs)`, as it

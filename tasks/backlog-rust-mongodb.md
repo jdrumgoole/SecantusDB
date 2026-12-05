@@ -949,14 +949,6 @@ These are explicit non-goals. Don't add them without a reason.
       Measured 2026-11-30.
       Backlog-ID: RM-363
       Verify: tests/backlog/test_rm_355_364.py::test_a_time_series_group_read_another_way_counts_what_it_examined
-- [ ] **An upsert with an `$expr` updates a document that matches.** mongod
-      8.2.11 refuses `{a: 1, $expr: ...}` in an upsert (224, `$expr is not
-      allowed in the query predicate for an upsert`) before it reads; this
-      server refuses it only when nothing matches, as it seeds the new
-      document (`collect_upsert_seed`), and otherwise updates the match, or
-      fails as its `$expr` does. Found 2026-12-01 (RM-937).
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm937.py::test_an_upsert_with_an_expr_is_refused_whatever_matches
-      Backlog-ID: RM-1030
 - [ ] **A rooted `$or` whose branches share a predicate and an index is an OR.**
       For `{$or: [{a: 1, b: {$gt: 2}, $expr}, {b: 3, a: 1}]}` over `a_1`
       alone, mongod 8.2.11 reads one scan of `a_1` under a FETCH that tests
@@ -3366,15 +3358,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       Verify: tests/backlog/test_rm_found_rm914.py::test_each_pre_image_takes_its_locks
       Backlog-ID: RM-976
 
-- [ ] **A profiled write counts a global `r` lock mongod does not take.**
-      The profile entry of a deleteMany, a delete of one or an updateMany
-      counts `Global: {r: 1}` beside its `w`; mongod 8.2.11's counts no
-      `r`. A findAndModify counts 2 against mongod's 1. Measured with
-      profiling level 2, pre-images on and off, mongod's time-based yields
-      on and off. Found working RM-914 (2026-12-01).
-      Verify: tests/backlog/test_rm_found_rm914.py::test_a_profiled_write_takes_no_global_is
-      Backlog-ID: RM-977
-
 ## Found working RM-732, hashed indexes (2026-11-23)
 
 Each was measured against mongod 8.2.11 beside a hashed-index probe
@@ -3516,15 +3499,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       Verify: tests/backlog/test_rm_found_rm915.py::test_a_collated_descending_sort_reads_as_mongod
       Backlog-ID: RM-1039
 
-- [ ] **`explain` miscounts a collated comparison to a document holding a
-      string.** Under `{locale: "en", strength: 2}`, `{v: {$gte: {a:
-      "x"}}}` over `{a: "X"}`, `{a: "x"}` and `{b: 1}` returns 2
-      documents here and on mongod 8.2.11, but this server's
-      `executionStats.nReturned` is 1. Any collection, clustered or not;
-      `Env::evaluate` in `explain/exec.rs` is where explain matches.
-      Verify: tests/backlog/test_rm_found_rm915.py::test_explain_collates_a_string_inside_a_document
-      Backlog-ID: RM-1041
-
 - [ ] **A collated `find` sort with a limit leaves equal strings in another
       order than mongod.** Under `{locale: "en", strength: 2}`, `"B"`, `"a"`
       and `"b"` inserted in that order, matched by `$in: ["a", "b"]`, sorted
@@ -3553,16 +3527,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       needs the filter parsed in order.
       Verify: tests/backlog/test_rm_found_rm951.py::test_a_text_expression_is_parsed_in_its_place
       Backlog-ID: RM-1016
-
-- [ ] **Explain of an update of a time-series collection is not refused.**
-      mongod 8.2.11 refuses it as it refuses the update: 72 "Cannot perform a
-      non-multi update on a time-series collection", or with `multi` and no
-      `metaField` "Cannot perform an update on a time-series collection that
-      does not have a metaField". This server explains it, or with a `$text`
-      filter answers 2 (measured with a `$text` filter, 2026-12-01; the test
-      asks without one).
-      Verify: tests/backlog/test_rm_found_rm951.py::test_explain_of_a_time_series_update_is_refused
-      Backlog-ID: RM-1017
 
 ## Found working RM-950, a tailable find's plan (2026-12-01)
 
@@ -3611,15 +3575,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       Verify: tests/backlog/test_rm_found_rm917.py::test_a_plan_kept_beside_an_empty_sort_is_not_saved
       Backlog-ID: RM-983
 
-- [ ] **`explain` of a write whose query is a `$near` gives its stage no
-      `works`.** An update with `{l: {$near: [0, 0]}}` over a `2d` index
-      reports `works` 4 on its UPDATE on mongod 8.2.11, and `saveState` and
-      `restoreState` 1 on every stage below; this server reports no work
-      counts on the UPDATE and 0 below. `trial::Stage` does not step a
-      GEO_NEAR, so `trial::commanded` declines the plan (measured
-      2026-12-01).
-      Verify: tests/backlog/test_rm_found_rm917.py::test_a_near_update_reports_its_works
-      Backlog-ID: RM-984
 
 ## Found working RM-903, a `$limit` copied ahead of an `$unwind` (2026-12-02)
 

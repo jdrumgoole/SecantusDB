@@ -4619,6 +4619,25 @@ fn explain_reply(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 shape::delete(&coll, &inner)?
             };
             refuse_view(&coll, ctx)?;
+            // mongod refuses an explained update of a time-series collection
+            // as it refuses the update, ahead of its filter (RM-1017,
+            // measured 8.2.11).
+            if name == "update" {
+                let fields = ctx
+                    .storage()?
+                    .get_collection_options(&db, &coll)
+                    .ok()
+                    .and_then(|o| crate::timeseries::Fields::of(&o));
+                let statement = inner
+                    .get_array("updates")
+                    .ok()
+                    .and_then(|u| u.first()?.as_document());
+                if let (Some(fields), Some(statement)) = (fields, statement) {
+                    if let Some(problem) = crate::timeseries::update_problem(statement, &fields) {
+                        return Err(err(72, "InvalidOptions", problem));
+                    }
+                }
+            }
             s
         }
         _ if lowered == "findandmodify" => {

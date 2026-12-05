@@ -1680,10 +1680,10 @@ fn run_dispatch(
     let slow = ctx.parsed
         && match ctx.slow_log {
             Some(matched) => matched,
-            None => {
+            None => ctx.slow_sampled.get().unwrap_or_else(|| {
                 worked.as_millis() >= shared.slow_ops.slow_ms().max(0) as u128
                     && shared.slow_ops.should_log(worked, rand::random::<f64>())
-            }
+            }),
         };
     if slow {
         // mongod reads the operation's storage statistics for the line

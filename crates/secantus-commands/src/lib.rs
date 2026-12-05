@@ -293,6 +293,11 @@ pub struct CommandContext {
     /// slow-operation log measures, or every idle change stream would log a
     /// slow query a second.
     pub awaited: std::cell::Cell<std::time::Duration>,
+    /// Whether the operation's `Slow query` line is written, when the
+    /// profiler decided it first (it samples, so it is decided once): a
+    /// write's profile entry counts the global IS that line takes only
+    /// when it is written (RM-977).
+    pub slow_sampled: std::cell::Cell<Option<bool>>,
     /// Set by a cursor-producing handler (`find` / `getMore`) to hand the
     /// server the reply's document batch as **pre-encoded blobs** instead of an
     /// owned `Bson::Array` inside the reply document. The reply the handler
@@ -452,6 +457,7 @@ impl CommandContext {
             slow_log: None,
             parsed: false,
             awaited: std::cell::Cell::new(std::time::Duration::ZERO),
+            slow_sampled: std::cell::Cell::new(None),
             pending_batch: None,
             exec_stats: None,
             op_counts: None,
