@@ -765,7 +765,12 @@ fn execution(name: &str, doc: &Document, ok: bool, ctx: &CommandContext, entry: 
         Some(locks) => locks,
         None => {
             let mut locks = ctx.op_locks.clone().unwrap_or_default();
-            if crate::lock_manager::took_global() {
+            // The global IS is the one mongod takes to read the operation's
+            // storage statistics for its `Slow query` line: a write takes it
+            // only when that line is written (measured 8.2.11, RM-977).
+            if crate::lock_manager::took_global()
+                && (!crate::opdebug::wrote(&locks) || command_line_logged(ctx, entry))
+            {
                 bump_global_is(&mut locks);
             }
             locks
@@ -822,6 +827,27 @@ fn failed_planned(name: &str, ok: bool, ctx: &CommandContext) -> bool {
 /// and its `Slow query` line does not (measured 8.2.11: a `find`'s line
 /// has `Global: {r: 1}`, its entry `{r: 2}`), when the operation took the
 /// global lock at all (`killCursors`'s are `{}` in both).
+/// Whether the running command's `Slow query` line is written, decided
+/// here once (it samples) and kept for the server, which writes the line
+/// (RM-977). `entry` holds the profile entry's `millis`.
+fn command_line_logged(ctx: &CommandContext, entry: &Document) -> bool {
+    if let Some(decided) = ctx.slow_sampled.get() {
+        return decided;
+    }
+    let millis = entry.get_i32("millis").unwrap_or(0).max(0) as u64;
+    let worked = std::time::Duration::from_millis(millis).saturating_sub(ctx.awaited.get());
+    let logged = ctx.parsed
+        && match &ctx.slow_ops {
+            Some(slow) => {
+                worked.as_millis() >= slow.slow_ms().max(0) as u128
+                    && slow.should_log(worked, rand::random::<f64>())
+            }
+            None => worked.as_millis() >= crate::slowop::DEFAULT_SLOW_MS as u128,
+        };
+    ctx.slow_sampled.set(Some(logged));
+    logged
+}
+
 fn bump_global_is(locks: &mut Document) {
     let global = match locks.get_document_mut("Global") {
         Ok(g) => g,
@@ -1504,6 +1530,12 @@ impl<'a> Statements<'a> {
             return;
         }
         let mut ran = self.ran(&open, &outcome);
+        // A write statement's entry counts the global IS of its `Slow
+        // query` line only when the line is written (measured 8.2.11,
+        // RM-977).
+        if !logged && crate::opdebug::wrote(&ran.locks) {
+            ran.took_global = false;
+        }
         // mongod prints the keys an update inserted and deleted when it
         // matched a document, the keys an upsert inserted, and the keys a
         // delete deleted (measured 8.2.11).

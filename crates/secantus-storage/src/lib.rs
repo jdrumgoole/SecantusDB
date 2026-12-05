@@ -23934,6 +23934,16 @@ impl Storage {
         want_post_image: bool,
         transform: &dyn Fn(&Document, bool) -> Result<Document>,
     ) -> Result<UpdateOutcome> {
+        // mongod parses an upsert's query without `$expr` allowed, so it is
+        // refused before anything is read, whether a document matches or
+        // not (224, measured 8.2.11, 2026-12-01; RM-1030).
+        if upsert && upsert_query_has_expr(filter) {
+            return Err(StorageError::QueryError {
+                code: 224,
+                errmsg: "$expr is not allowed in the query predicate for an upsert".to_string(),
+                exec: false,
+            });
+        }
         // Route: a multi-update outside a user transaction rewrites an
         // unbounded matched set, so it runs CHUNKED (bounded dirty per
         // statement transaction — the same livelock class the chunked
@@ -30006,6 +30016,21 @@ fn dollar_field_in(value: &Bson, path: &str) -> Option<(String, String)> {
             .find_map(|(i, v)| dollar_field_in(v, &format!("{path}.{i}"))),
         _ => None,
     }
+}
+
+/// Whether an upsert's query holds `$expr` anywhere the parser reads it:
+/// at the top or under `$and` / `$or` / `$nor`.
+fn upsert_query_has_expr(query: &Document) -> bool {
+    query.iter().any(|(key, value)| match key.as_str() {
+        "$expr" => true,
+        "$and" | "$or" | "$nor" => match value {
+            Bson::Array(branches) => branches
+                .iter()
+                .any(|b| matches!(b, Bson::Document(d) if upsert_query_has_expr(d))),
+            _ => false,
+        },
+        _ => false,
+    })
 }
 
 /// Walk `query` and record every equality it implies.

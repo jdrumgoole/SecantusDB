@@ -143,8 +143,11 @@ def test_a_plan_kept_beside_an_empty_sort_is_not_saved(rust_mongo: Any, mongod: 
     assert read(rust_mongo) == expected
 
 
-@pytest.mark.backlog("RM-984")
+@pytest.mark.backlog_fixed("RM-984")
 def test_a_near_update_reports_its_works(rust_mongo: Any, mongod: Any) -> None:
+    """An update over a `$near` gave its UPDATE no work counts and the
+    stages below it no `saveState` / `restoreState`."""
+
     def read(client: Any) -> list:
         db = client[f"w917_{uuid.uuid4().hex[:12]}"]
         db.g.insert_many([{"_id": i, "l": [i, i]} for i in range(5)])
@@ -154,4 +157,39 @@ def test_a_near_update_reports_its_works(rust_mongo: Any, mongod: Any) -> None:
 
     expected = read(mongod)
     assert expected[0][:2] == ["UPDATE", 4], expected
+    assert read(rust_mongo) == expected
+
+
+@pytest.mark.backlog_fixed("RM-984")
+def test_writes_and_counts_over_a_near_report_their_works(rust_mongo: Any, mongod: Any) -> None:
+    """Every command over a `$near`, on a `2d` and a `2dsphere` index: a
+    multi-update's yields reach each ring as it was opened, a batched
+    delete and a count yield none, a findAndModify adds the document it
+    returns (mongod 8.2.11, 2026-12-05)."""
+
+    def read(client: Any) -> list:
+        out = []
+        for kind in ("2d", "2dsphere"):
+            db = client[f"w984_{uuid.uuid4().hex[:12]}"]
+            if kind == "2d":
+                db.g.insert_many([{"_id": i, "l": [i, i]} for i in range(5)])
+                q: dict = {"l": {"$near": [0, 0]}}
+            else:
+                db.g.insert_many(
+                    [{"_id": i, "l": {"type": "Point", "coordinates": [i, i]}} for i in range(5)]
+                )
+                q = {"l": {"$near": {"$geometry": {"type": "Point", "coordinates": [0, 0]}}}}
+            db.g.create_index([("l", kind)])
+            for command in (
+                {"update": "g", "updates": [{"q": q, "u": _SET, "multi": True}]},
+                {"delete": "g", "deletes": [{"q": q, "limit": 1}]},
+                {"delete": "g", "deletes": [{"q": q, "limit": 0}]},
+                {"findAndModify": "g", "query": q, "update": _SET},
+                {"count": "g", "query": q},
+            ):
+                out.append(_stages(_explain(db, command)["executionStages"], *_COUNTS))
+        return out
+
+    expected = read(mongod)
+    assert expected[0][0][:2] == ["UPDATE", 84], expected
     assert read(rust_mongo) == expected
