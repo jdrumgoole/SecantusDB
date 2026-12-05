@@ -192,17 +192,47 @@ def test_explain_refuses_a_bad_natural_hint(rust_mongo: Any, mongod: Any) -> Non
     assert _on_capped(rust_mongo, ask) == want
 
 
-@pytest.mark.backlog("RM-1008")
+@pytest.mark.backlog_fixed("RM-1008")
 @pytest.mark.parametrize("option", ["returnKey", "showRecordId"])
 def test_a_tailable_find_heeds_return_key_and_show_record_id(
     rust_mongo: Any, mongod: Any, option: str
 ) -> None:
     """mongod returns an empty key, or each document with its `$recordId`;
-    this server returns the documents alone."""
+    this server returned the documents alone."""
     find = _tailable(filter={"x": 2}, **{option: True})
-    want = _on_capped(mongod, lambda db: _batch(db, find))
+    want = _on_capped(mongod, lambda db: _later_batch(db, find))
     assert want[0] == "ok", want
-    assert _on_capped(rust_mongo, lambda db: _batch(db, find)) == want
+    assert _on_capped(rust_mongo, lambda db: _later_batch(db, find)) == want
+
+
+def _later_batch(db: Any, find: dict) -> tuple:
+    def run() -> Any:
+        cursor = db.command({**find, "batchSize": 1})["cursor"]
+        db.c.insert_many([{"_id": 9, "x": 2}, {"_id": 8, "x": 1}])
+        out = [cursor["firstBatch"]]
+        while cursor["id"]:
+            cursor = db.command({"getMore": cursor["id"], "collection": "c"})["cursor"]
+            if not cursor["nextBatch"]:
+                db.command({"killCursors": "c", "cursors": [cursor["id"]]})
+                break
+            out.append(cursor["nextBatch"])
+        # Field order too: a dict's `==` ignores it.
+        return [[list(d.items()) for d in batch] for batch in out]
+
+    return mongo_answer(run)
+
+
+@pytest.mark.backlog_fixed("RM-1008")
+@pytest.mark.parametrize("option", ["returnKey", "showRecordId"])
+def test_a_tailable_getmore_heeds_return_key_and_show_record_id(
+    rust_mongo: Any, mongod: Any, option: str
+) -> None:
+    """The queued remainder and a document inserted after the find are
+    shaped as the first batch is; the producer returned them whole."""
+    find = _tailable(filter={"x": 2}, projection={"x": 1}, **{option: True})
+    want = _on_capped(mongod, lambda db: _later_batch(db, find))
+    assert want[0] == "ok", want
+    assert _on_capped(rust_mongo, lambda db: _later_batch(db, find)) == want
 
 
 @pytest.mark.backlog_fixed("RM-1009")

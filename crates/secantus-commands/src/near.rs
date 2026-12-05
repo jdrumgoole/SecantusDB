@@ -66,6 +66,33 @@ fn cond_holds_near(v: &Bson) -> bool {
     })
 }
 
+/// The refusal of a near operator where mongod allows none (a `$match`, a
+/// `$geoNear` query): 5626500, decided before the operand is read -- all
+/// but the check that the condition starts with a near operator holding a
+/// point or a document, which comes first (8.2.11, RM-1036).
+pub(crate) fn misplaced_near(filter: &Document) -> Option<(i32, String)> {
+    if !query_holds_near(filter) {
+        return None;
+    }
+    match find_near(filter) {
+        Err(StorageError::WriteError { code, errmsg, .. })
+            if errmsg.starts_with("near must be first")
+                || errmsg.starts_with("unknown operator") =>
+        {
+            Some((code, errmsg))
+        }
+        _ => Some((5626500, NEAR_NEEDS_A_SORT.to_string())),
+    }
+}
+
+/// mongod's refusal of a near operator in a context that cannot sort.
+pub(crate) const NEAR_NEEDS_A_SORT: &str =
+    "$geoNear, $near, and $nearSphere are not allowed in this \
+    context, as these operators require sorting geospatial data. If you do not need sort, \
+    consider using $geoWithin instead. Check out \
+    https://dochub.mongodb.org/core/near-sort-operation and \
+    https://dochub.mongodb.org/core/nearSphere-sort-operationfor more details.";
+
 fn holds_near(v: &Bson) -> bool {
     match v {
         Bson::Document(d) => query_holds_near(d),

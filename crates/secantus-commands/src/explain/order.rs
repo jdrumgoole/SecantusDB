@@ -91,7 +91,7 @@ fn sorts_documents(node: &Node) -> bool {
 }
 
 /// Whether the plan sorts what its scan returns.
-fn has_sort(node: &Node) -> bool {
+pub(crate) fn has_sort(node: &Node) -> bool {
     match access(node) {
         Node::Sort { .. } => true,
         Node::Fetch { input, .. } => has_sort(input),

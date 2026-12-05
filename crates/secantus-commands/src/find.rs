@@ -59,6 +59,8 @@ struct TailableFindProducer {
     projection: Option<Document>,
     let_vars: Vars,
     collation: Option<secantus_core::collation::Collation>,
+    /// `returnKey` / `showRecordId`, shaped on every batch (RM-1008).
+    shape: TailShape,
     /// The oplog tail when the last scan began. Every insert into the
     /// collection logs an entry, so a document the scan missed has a later
     /// seq: an `awaitData` getMore waits for the oplog to pass this, and
@@ -96,13 +98,12 @@ impl CursorProducer for TailableFindProducer {
         {
             Ok(rows) if !rows.is_empty() => {
                 self.after = Some(rows[rows.len() - 1].0);
-                let blobs: Vec<Vec<u8>> = rows.into_iter().map(|(_rid, doc)| doc).collect();
-                if self.filter.is_empty() && self.projection.is_none() {
-                    return blobs;
+                if self.filter.is_empty() && self.projection.is_none() && !self.shape.any() {
+                    return rows.into_iter().map(|(_rid, doc)| doc).collect();
                 }
                 let _active = secantus_core::collation::activate(self.collation.as_ref());
-                let mut out = Vec::with_capacity(blobs.len());
-                for blob in blobs {
+                let mut out = Vec::with_capacity(rows.len());
+                for (rid, blob) in rows {
                     let Ok(d) = secantus_core::bsondoc::from_bytes(blob.as_slice()) else {
                         continue;
                     };
@@ -115,6 +116,28 @@ impl CursorProducer for TailableFindProducer {
                         )
                         .unwrap_or(false);
                     if !keep {
+                        continue;
+                    }
+                    if self.shape.any() {
+                        let projected = match &self.projection {
+                            Some(spec) if !self.shape.return_key => project_to_docs(
+                                vec![blob],
+                                spec,
+                                &self.filter,
+                                &self.let_vars,
+                                &format!("{}.{}", self.db, self.coll),
+                            )
+                            .ok()
+                            .and_then(|mut v| v.pop()),
+                            _ => Some(d),
+                        };
+                        if let Some(p) = projected {
+                            if let Ok(mut enc) =
+                                crate::util::encode_docs(vec![self.shape.apply(p, Some(rid))])
+                            {
+                                out.append(&mut enc);
+                            }
+                        }
                         continue;
                     }
                     match &self.projection {
@@ -152,6 +175,33 @@ impl CursorProducer for TailableFindProducer {
 
     fn fatal_error(&self) -> Option<CommandError> {
         self.fatal.clone()
+    }
+}
+
+/// What `returnKey` and `showRecordId` make of a tailable cursor's rows. Its
+/// plan is a COLLSCAN, which has no index key: `returnKey` answers an empty
+/// document for each match (and suppresses `showRecordId`), and
+/// `showRecordId` adds the document's `$recordId` after its fields (mongod
+/// 8.2.11, RM-1008).
+#[derive(Clone, Copy, Default)]
+struct TailShape {
+    return_key: bool,
+    show_record_id: bool,
+}
+
+impl TailShape {
+    fn any(self) -> bool {
+        self.return_key || self.show_record_id
+    }
+
+    fn apply(self, mut d: Document, rid: Option<i64>) -> Document {
+        if self.return_key {
+            return Document::new();
+        }
+        if let (true, Some(rid)) = (self.show_record_id, rid) {
+            d.insert("$recordId", Bson::Int64(rid));
+        }
+        d
     }
 }
 
@@ -1076,9 +1126,43 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 "ok": 1.0,
             });
         }
-        // The projection applies to every batch, this one and the producer's.
-        if let Some(spec) = projection {
-            docs = crate::util::encode_docs(project_to_docs(docs, spec, &filter, &let_vars, &ns)?)?;
+        // The projection applies to every batch, this one and the producer's;
+        // so do `returnKey` and `showRecordId` (RM-1008).
+        let shape = TailShape {
+            return_key: bool_field(doc, "returnKey", false),
+            show_record_id: bool_field(doc, "showRecordId", false),
+        };
+        let record_ids = if shape.show_record_id && !shape.return_key {
+            let refs: Vec<&[u8]> = docs.iter().map(Vec::as_slice).collect();
+            storage_arc
+                .record_ids_of(&ctx.db_name, &coll, &refs)
+                .map_err(command_error)?
+        } else {
+            None
+        };
+        match projection {
+            Some(spec) if !shape.return_key => {
+                docs = crate::util::encode_docs(project_to_docs(
+                    docs, spec, &filter, &let_vars, &ns,
+                )?)?;
+            }
+            _ => {}
+        }
+        if shape.any() {
+            let mut shaped = Vec::with_capacity(docs.len());
+            for (i, bytes) in docs.iter().enumerate() {
+                let d = secantus_core::bsondoc::from_bytes(bytes.as_slice())
+                    .map_err(|e| CommandError::new(1, "InternalError", e.to_string()))?;
+                let rid = record_ids
+                    .as_ref()
+                    .and_then(|ids| ids.get(i).cloned().flatten())
+                    .and_then(|r| match r.to_bson() {
+                        Bson::Int64(n) => Some(n),
+                        _ => None,
+                    });
+                shaped.push(shape.apply(d, rid));
+            }
+            docs = crate::util::encode_docs(shaped)?;
         }
         let bs = batch_size.max(0) as usize;
         let split = bs.min(docs.len());
@@ -1095,6 +1179,7 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             let_vars: let_vars.clone(),
             seen_seq: 0,
             collation: collation.clone(),
+            shape,
         });
         let cursor_id = cursors
             .register_tailable(

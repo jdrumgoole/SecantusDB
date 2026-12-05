@@ -192,15 +192,28 @@ def test_a_hinted_geo_near_of_a_missing_collection(rust_mongo: Any, mongod: Any)
     assert rust == real
 
 
-@pytest.mark.backlog("RM-1043")
-@pytest.mark.parametrize("hint", [{}, {"hint": BACKWARD}], ids=["none", "backward"])
+@pytest.mark.backlog_fixed("RM-1043")
+@pytest.mark.parametrize(
+    "command",
+    [
+        {"find": "ts", "sort": {"m": 1}},
+        {"find": "ts", "sort": {"m": 1}, "hint": BACKWARD},
+        {"find": "ts", "sort": {"m": -1}, "filter": {"v": {"$gt": 3}}},
+        {"aggregate": "ts", "pipeline": [{"$sort": {"m": 1}}], "cursor": {}},
+        {
+            "aggregate": "ts",
+            "pipeline": [{"$match": {"m": {"$gte": 2}}}, {"$sort": {"m": -1}}, {"$limit": 9}],
+            "cursor": {},
+        },
+    ],
+    ids=["none", "backward", "descending", "agg", "agg-match"],
+)
 def test_a_meta_sort_of_a_time_series_collection_sorts_its_buckets(
-    rust_mongo: Any, mongod: Any, hint: dict
+    rust_mongo: Any, mongod: Any, command: dict
 ) -> None:
     """mongod 8.2.11 sorts the buckets, below the unpacking, so each series'
     measurements stay in their bucket's order (0, 5, 10, ...). This server
-    sorts the measurements, and leaves equal ones in its sorter's order."""
-    command = {"find": "ts", "sort": {"m": 1}, **hint}
+    sorted the measurements, and left equal ones in its sorter's order."""
     rust, real = _both(rust_mongo, mongod, lambda db: _values(db, command))
     assert rust == real
 
@@ -237,4 +250,40 @@ def test_a_geo_near_of_a_time_series_collection_needs_its_key(rust_mongo: Any, m
         "cursor": {},
     }
     rust, real = _both(rust_mongo, mongod, lambda db: _values(db, command))
+    assert rust == real
+
+
+@pytest.mark.backlog_fixed("RM-1043")
+@pytest.mark.parametrize(
+    "command",
+    [
+        {"find": "ties", "sort": {"m": 1}},
+        {"find": "ties", "sort": {"m": -1}, "hint": BACKWARD},
+        {"aggregate": "ties", "pipeline": [{"$sort": {"m": 1}}], "cursor": {}},
+    ],
+    ids=["none", "backward", "agg"],
+)
+def test_a_meta_sort_orders_the_buckets_of_one_series(
+    rust_mongo: Any, mongod: Any, command: dict
+) -> None:
+    """Three series of four buckets each, written out of time order: mongod
+    8.2.11 orders the buckets of one series as its sort of the buckets does.
+    This server sorted the measurements."""
+
+    def ask(db: Any) -> Any:
+        db.create_collection("ties", timeseries={"timeField": "t", "metaField": "m"})
+        for w in (2, 0, 3, 1):
+            db.ties.insert_many(
+                [
+                    {
+                        "t": BASE + WINDOW * w * 2 + datetime.timedelta(seconds=i),
+                        "m": i % 3,
+                        "v": w * 10 + i,
+                    }
+                    for i in range(6)
+                ]
+            )
+        return _values(db, command)
+
+    rust, real = _both(rust_mongo, mongod, ask)
     assert rust == real

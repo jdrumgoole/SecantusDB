@@ -697,11 +697,11 @@ def test_a_bare_geojson_near_has_mongods_query_shape_hash(mongod: Any, rust_mong
     assert answers[1] == answers[0]
 
 
-@pytest.mark.backlog("RM-1036")
+@pytest.mark.backlog_fixed("RM-1036")
 def test_a_malformed_near_is_refused_in_mongods_order(mongod: Any, rust_mongo: Any) -> None:
     """mongod 8.2.11 refuses a near operator in a `$match` (5626500) before
     it reads the operand, and a `$maxDistance` ahead of a `$near` as an
-    unknown operator; `secantusd-mdb` answers 2 for the operand, and "near
+    unknown operator; `secantusd-mdb` answered 2 for the operand, and "near
     must be first in: ..."."""
 
     def matched(coll: Any, flt: dict) -> list:

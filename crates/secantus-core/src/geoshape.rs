@@ -829,6 +829,16 @@ pub fn near_condition(cond: &Document) -> Parsed<Option<Near>> {
     }
     let whole = || bson_value_repr(&Bson::Document(cond.clone()));
     let Some((_, first)) = cond.iter().next().filter(|(k, _)| is_near(k)) else {
+        // mongod reads a condition's operators in order, and the distance
+        // operators are no operators of their own: one ahead of the near
+        // operator is unknown (2), before the near is read (8.2.11, RM-1036).
+        if let Some(k) = cond
+            .keys()
+            .next()
+            .filter(|k| matches!(k.as_str(), "$maxDistance" | "$minDistance" | "$uniqueDocs"))
+        {
+            return Err(Fallback::mongo(2, format!("unknown operator: {k}")));
+        }
         return bad(format!("near must be first in: {}", whole()));
     };
     if members(first).is_none() {

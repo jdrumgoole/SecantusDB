@@ -513,6 +513,19 @@ impl TopStats {
         }
     }
 
+    /// Every namespace with a record, sorted: what `top` lists. mongod's
+    /// `Top` lists the namespaces it has counted, not the catalog's
+    /// collections (one read that never existed among them, and not a
+    /// collection whose record ended with a drop or `convertToCapped`).
+    pub fn namespaces(&self) -> Vec<String> {
+        let mut names: Vec<String> = match self.inner.lock() {
+            Ok(map) => map.keys().cloned().collect(),
+            Err(_) => Vec::new(),
+        };
+        names.sort();
+        names
+    }
+
     /// Counters for one namespace, or `None` if it has seen no work.
     pub fn snapshot_ns(&self, namespace: &str) -> Option<HashMap<&'static str, Slot>> {
         self.inner

@@ -369,13 +369,9 @@ fn build(
             )
             .map_err(read_error)?;
     }
-    // A `$unionWith`'s read, which mongod counts, is not counted here yet,
-    // as when the pipeline is read whole (RM-966).
-    let ran = if buffered {
-        None
-    } else {
-        crate::explain::order::count_index_use(storage, &order, crate::explain::order::Uses::Find)
-    };
+    // A `$unionWith`'s read counts its plan's indexes too, once (RM-966).
+    let ran =
+        crate::explain::order::count_index_use(storage, &order, crate::explain::order::Uses::Find);
     let indexes = ran.unwrap_or_else(|| crate::explain::order::plan_indexes(storage, &order));
     if sbe && !stages.is_empty() {
         let end = stages.len();
@@ -628,7 +624,7 @@ fn bucket_limit(pipeline: &[Bson], meta: Option<&str>) -> Option<usize> {
 }
 
 /// A `$match` whose every path is the meta field or in it (or of none).
-fn matches_meta_only(stage: &Bson, meta: Option<&str>) -> bool {
+pub(crate) fn matches_meta_only(stage: &Bson, meta: Option<&str>) -> bool {
     let Some(Bson::Document(m)) = stage.as_document().and_then(|d| d.get("$match")) else {
         return false;
     };
@@ -849,6 +845,21 @@ fn time_series(
         let distinct = time_series_distinct(storage, ask, fields, fits)?;
         if distinct.is_some() {
             return Ok(distinct);
+        }
+    }
+    // A leading sort on the meta field sorts the buckets, below the
+    // unpacking (RM-1043): the read does it (`ts_store::find`).
+    if let Some(layout) = crate::ts_store::layout_of(storage, ask.db, ask.coll) {
+        let meta = layout.meta.as_deref();
+        let leading = ask
+            .pipeline
+            .iter()
+            .find(|s| !matches_meta_only(s, meta))
+            .and_then(Bson::as_document)
+            .and_then(|d| d.get("$sort"))
+            .and_then(Bson::as_document);
+        if leading.is_some_and(|s| crate::ts_store::meta_sort(&layout, s).is_some()) {
+            return Ok(None);
         }
     }
     let time = fields.as_ref().map(|f| f.time.clone()).unwrap_or_default();

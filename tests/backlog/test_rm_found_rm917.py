@@ -155,8 +155,12 @@ def test_a_sorted_ors_branches_are_cached_with_its_sort(rust_mongo: Any, mongod:
     assert read(rust_mongo) == expected
 
 
-@pytest.mark.backlog("RM-983")
+@pytest.mark.backlog_fixed("RM-983")
 def test_a_plan_kept_beside_an_empty_sort_is_not_saved(rust_mongo: Any, mongod: Any) -> None:
+    """A blocking winner that returned nothing in its trial keeps a backup
+    plan, and no plan is set aside: every stage's `saveState` is 0. This
+    server gave the rejected plan's stages 1."""
+
     def read(client: Any) -> list:
         db = _seeded(client)
         find = {"find": "c", "filter": {"x": 99}, "sort": {"y": -1}}

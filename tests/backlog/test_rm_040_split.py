@@ -272,11 +272,12 @@ def test_latency_stats_count_a_graph_lookups_searches(rust_mongo: Any, mongod: A
     assert run(rust_mongo) == want
 
 
-@pytest.mark.backlog("RM-962")
+@pytest.mark.backlog_fixed("RM-962")
 def test_top_lists_the_namespaces_it_has_counted(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11's `top` lists each namespace it has a record of: one
     that was read and never existed, and not a collection whose record
-    ended (`convertToCapped`) and has not been used since."""
+    ended (`convertToCapped`) and has not been used since. This server
+    listed the catalog's collections instead."""
 
     def run(client: Any) -> list:
         db = _fresh(client, "rm924top")
@@ -289,6 +290,19 @@ def test_top_lists_the_namespaces_it_has_counted(rust_mongo: Any, mongod: Any) -
     want = run(mongod)
     assert want == ["rm924top.nosuch"]
     assert run(rust_mongo) == want
+
+
+@pytest.mark.backlog("RM-1082")
+def test_top_lists_the_servers_own_reads(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11's `top` lists the namespaces the server itself reads
+    and writes, the oplog among them, with nothing asked of them by a
+    client."""
+
+    def run(client: Any) -> bool:
+        return "local.oplog.rs" in client.admin.command("top")["totals"]
+
+    assert run(mongod) is True
+    assert run(rust_mongo) is True
 
 
 @pytest.mark.backlog_fixed("RM-925")
@@ -566,10 +580,10 @@ def test_dropping_the_trials_winner_kills_its_cursor(
     assert run(rust_mongo) == want
 
 
-@pytest.mark.backlog("RM-966")
+@pytest.mark.backlog_fixed("RM-966")
 def test_index_stats_count_a_sub_pipelines_reads(rust_mongo: Any, mongod: Any) -> None:
-    """mongod 8.2.11 counts the index a `$lookup`'s or a `$unionWith`'s
-    reads use."""
+    """A `$lookup`'s or a `$unionWith`'s reads were not counted; they now
+    count the index they use, as mongod 8.2.11 does."""
 
     def lookup(**spec: Any) -> list:
         first = {"$match": {"_id": {"$lt": 3}}}

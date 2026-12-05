@@ -15,7 +15,6 @@
 use bson::spec::BinarySubtype;
 use bson::{doc, Binary, Bson, Document};
 
-use crate::util::command_error;
 use crate::{CommandContext, HandlerResult};
 
 /// `startSession` — mint a logical session id.
@@ -840,7 +839,9 @@ pub fn host_info(_doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
 
 /// `top` — per-namespace operation counters, mongod-shaped.
 ///
-/// The counts are `crate::topstats`', of each access to a collection. The
+/// The counts are `crate::topstats`', of each access to a collection, and
+/// the namespaces listed are the ones counted, as mongod's `Top` lists them
+/// (RM-962). The
 /// shape is what mongo-tools' decoder requires: a `note` key it skips
 /// explicitly, then one entry per namespace holding
 /// `total`/`readLock`/`writeLock` plus the per-op sections, each `{time,
@@ -855,20 +856,17 @@ pub fn top(_doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         });
     }
     let stats = ctx.top_stats.clone();
-    let storage = ctx.storage()?;
     let mut totals = doc! { "note": "all times in microseconds" };
-    for db in storage.list_databases().map_err(command_error)? {
-        for coll in storage.list_collections(&db).map_err(command_error)? {
-            let name = format!("{db}.{coll}");
-            let recorded = stats.as_ref().and_then(|s| s.snapshot_ns(&name));
-            let mut ns = Document::new();
-            for section in crate::topstats::TOP_SECTIONS {
-                let slot = recorded.as_ref().and_then(|r| r.get(section)).copied();
-                let slot = slot.unwrap_or_default();
-                ns.insert(section, doc! { "time": slot.micros, "count": slot.count });
-            }
-            totals.insert(name, ns);
+    let names = stats.as_ref().map(|s| s.namespaces()).unwrap_or_default();
+    for name in names {
+        let recorded = stats.as_ref().and_then(|s| s.snapshot_ns(&name));
+        let Some(recorded) = recorded else { continue };
+        let mut ns = Document::new();
+        for section in crate::topstats::TOP_SECTIONS {
+            let slot = recorded.get(section).copied().unwrap_or_default();
+            ns.insert(section, doc! { "time": slot.micros, "count": slot.count });
         }
+        totals.insert(name, ns);
     }
     Ok(doc! { "totals": totals, "ok": 1.0 })
 }
@@ -1014,7 +1012,14 @@ mod top_counter_tests {
 
     #[test]
     fn shape_is_unchanged_and_complete() {
-        let totals = run_top(Some(Arc::new(TopStats::new())));
+        let stats = Arc::new(TopStats::new());
+        stats.record(
+            "db.c",
+            crate::topstats::INSERT,
+            crate::status::OpKind::Write,
+            1,
+        );
+        let totals = run_top(Some(stats));
         assert_eq!(totals.get_str("note").unwrap(), "all times in microseconds");
         let ns = totals.get_document("db.c").unwrap();
         for section in crate::topstats::TOP_SECTIONS {
@@ -1026,16 +1031,22 @@ mod top_counter_tests {
     }
 
     #[test]
-    fn without_stats_every_counter_is_zero() {
-        // Off-server (unit-test) contexts have no counters wired; `top` must
-        // still answer with the full mongod shape rather than erroring.
-        let ns = run_top(None).get_document("db.c").unwrap().clone();
-        for section in crate::topstats::TOP_SECTIONS {
-            assert_eq!(
-                ns.get_document(section).unwrap().get_i64("count").unwrap(),
-                0
-            );
-        }
+    fn lists_what_was_counted_not_the_catalog() {
+        // mongod's `Top` lists the namespaces it has a record of (RM-962):
+        // a collection never used is absent, and a namespace read that does
+        // not exist is listed.
+        let stats = Arc::new(TopStats::new());
+        stats.record(
+            "db.nosuch",
+            ("queries", Some("readLock")),
+            crate::status::OpKind::Read,
+            1,
+        );
+        let totals = run_top(Some(stats));
+        let names: Vec<&str> = totals.keys().map(String::as_str).collect();
+        assert_eq!(names, ["note", "db.nosuch"]);
+        // Without counters only the note is left.
+        assert_eq!(run_top(None).len(), 1);
     }
 
     #[test]

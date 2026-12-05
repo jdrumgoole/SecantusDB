@@ -388,6 +388,22 @@ pub(crate) fn find(
         exec: false,
     };
     let backward = crate::argtypes::natural_direction(ask.hint) == Some(-1);
+    // A sort on the meta field alone sorts the buckets, below the
+    // unpacking (RM-1043).
+    // A filter on measurements is applied as they are unpacked, and the
+    // sort is then of the measurements.
+    if let Some(on_buckets) = ask.sort.and_then(|s| {
+        let layout = layout_of(storage, ask.db, ask.coll)?;
+        crate::agg_stream::matches_meta_only(
+            &Bson::Document(doc! { "$match": ask.filter.clone() }),
+            layout.meta.as_deref(),
+        )
+        .then(|| meta_sort(&layout, s))?
+    }) {
+        return by_meta(storage, ask, &on_buckets, backward)
+            .map(Some)
+            .map_err(as_storage);
+    }
     let mut found = measurements(
         storage,
         ask.db,
@@ -428,6 +444,85 @@ pub(crate) fn find(
         .collect::<Result<Vec<_>, _>>()
         .map(Some)
         .map_err(as_storage)
+}
+
+/// `sort` as a sort of the buckets, when it names only the meta field (or
+/// fields within it): mongod 8.2.11 sorts the buckets on `meta` below
+/// `$_internalUnpackBucket`, so each bucket's measurements keep their order.
+pub(crate) fn meta_sort(layout: &Layout, sort: &Document) -> Option<Document> {
+    let meta = layout.meta.as_deref()?;
+    if sort.is_empty() {
+        return None;
+    }
+    let mut out = Document::new();
+    for (k, v) in sort {
+        if matches!(v, Bson::Document(_)) {
+            return None;
+        }
+        let rest = k.strip_prefix(meta)?;
+        if !rest.is_empty() && !rest.starts_with('.') {
+            return None;
+        }
+        out.insert(format!("meta{rest}"), v.clone());
+    }
+    Some(out)
+}
+
+/// The measurements `ask` reads, its buckets sorted by `on_buckets`
+/// ([`meta_sort`]) in the order mongod's sorter leaves ties, each bucket
+/// unpacked in its own order.
+fn by_meta(
+    storage: &dyn Storage,
+    ask: &crate::explain::order::Ask,
+    on_buckets: &Document,
+    backward: bool,
+) -> Result<Vec<Vec<u8>>, CommandError> {
+    let Some(layout) = layout_of(storage, ask.db, ask.coll) else {
+        return Ok(Vec::new());
+    };
+    let bucket_filter = crate::timeseries::bucket_filter(
+        ask.filter,
+        &layout.time,
+        layout.meta.as_deref(),
+        layout.span_ms / 1000,
+    );
+    let mut buckets = stored_buckets(storage, ask.db, ask.coll)?;
+    if backward {
+        buckets.reverse();
+    }
+    let mut kept = Vec::with_capacity(buckets.len());
+    for bucket in buckets {
+        if bucket_filter.is_empty() || crate::ts_buckets::bucket_matches(&bucket, &bucket_filter)? {
+            kept.push(bucket);
+        }
+    }
+    let sizing = secantus_core::sorter::Sizing {
+        beside: None,
+        sizes: None,
+        source: secantus_core::sorter::SortSource::QueryLayer,
+        fields: None,
+        budget: usize::MAX,
+        added: None,
+    };
+    let sorted = secantus_core::sorter::sort_documents(
+        kept,
+        &Bson::Document(on_buckets.clone()),
+        &sizing,
+        None,
+    )
+    .map_err(match_error)?;
+    let mut out = Vec::new();
+    for bucket in sorted {
+        for m in unpack(&bucket, &layout)? {
+            if ask.filter.is_empty()
+                || secantus_core::query::matches(&m, ask.filter, ask.vars, ask.collation)
+                    .map_err(match_error)?
+            {
+                out.push(encode(&m)?);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The `timeseries` section of `collStats`: the bucket namespace, how many

@@ -2281,15 +2281,19 @@ fn command_levels(plan: &Node) -> usize {
 /// its top `levels` stages are the command's, one object every plan shares,
 /// which show the counts of `run`; those below were saved once more when the
 /// plan was set aside.
-fn rejected_stats(st: &mut Stats, run: &Stats, levels: usize) {
+/// `saved`: whether the plan was set aside at all (see `all_plans_entries`).
+fn rejected_stats(st: &mut Stats, run: &Stats, levels: usize, saved: bool) {
     if levels == 0 {
-        return set_aside(st);
+        if saved {
+            set_aside(st);
+        }
+        return;
     }
     st.n_returned = run.n_returned;
     st.extra = run.extra.clone();
     st.work = run.work;
     if let (Some(s), Some(r)) = (st.children.first_mut(), run.children.first()) {
-        rejected_stats(s, r, levels - 1);
+        rejected_stats(s, r, levels - 1, saved);
     }
 }
 
@@ -2406,6 +2410,15 @@ fn all_plans_entries(
     stats: &Stats,
     cached: &dyn Fn(&Node) -> bool,
 ) -> Vec<Bson> {
+    // A blocking winner that returned nothing in its trial keeps the first
+    // plan that does not block as a backup, and then mongod's
+    // `MultiPlanStage` sets no plan aside: none is saved (measured 8.2.11,
+    // RM-983: `{x: 99}` sorted by `{y: -1}` gives every stage `saveState` 0).
+    let backup = tried.first().is_some_and(|(node, _, st)| {
+        order::has_sort(node)
+            && st.n_returned == 0
+            && tried[1..].iter().any(|(n, _, _)| !order::has_sort(n))
+    });
     tried
         .iter()
         .enumerate()
@@ -2416,7 +2429,7 @@ fn all_plans_entries(
             // winner's 0), but not the command's stages over it.
             let mut st = st.clone();
             if at > 0 {
-                rejected_stats(&mut st, stats, command_levels(node));
+                rejected_stats(&mut st, stats, command_levels(node), !backup);
             }
             let (keys, docs) = st.totals();
             let mut stages = doc! { "isCached": cached(node) };
