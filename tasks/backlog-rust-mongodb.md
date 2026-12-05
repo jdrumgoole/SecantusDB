@@ -976,15 +976,6 @@ These are explicit non-goals. Don't add them without a reason.
       the read itself uses). Measured 2026-12-01 (RM-938).
       Verify: tests/backlog/test_rm_found_2026_12_01_rm938.py::test_a_time_series_filter_beside_an_index_names_the_buckets_plan
       Backlog-ID: RM-985
-- [ ] **A sorted `find` of an `$or` with an `$expr` can read the wrong index.** For
-      `{$or: [{a: 2, b: {$lt: 5}, $expr: {$gt: ["$b", 0]}}, {a: 1, b: 5}]}`
-      sorted by an unindexed `c`, over `a_1` and `b_1`, mongod 8.2.11 reads
-      both branches through `b_1` (500 keys); this server reads the first
-      through `a_1` (600), so documents the sort ties can come back in
-      another order. Without the sort, or without the `$expr`, they agree.
-      Cause not found. Found 2026-12-01 (RM-939).
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm939.py::test_a_sorted_or_with_an_expr_reads_the_index_mongod_does
-      Backlog-ID: RM-971
 - [ ] **An `$or` beside an unindexed clause examines half mongod's
       documents.** For `{$or: [{b: 3, a: 1}, {a: 2, b: 4}], z: null}` over
       `a_1` and `b_1`, both read `b_1` for each branch, but mongod 8.2.11
@@ -3580,16 +3571,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       (measured 2026-12-01).
       Verify: tests/backlog/test_rm_found_rm917.py::test_an_id_find_and_modify_with_a_projection_is_an_idhack
       Backlog-ID: RM-981
-
-- [ ] **Which index an `$or`'s branch reads differs when the `$or` is
-      sorted.** With indexes of `x` and `y`, `{$or: [{x: 1}, {x: 8, y: 1}]}`
-      sorted by `{y: -1}` with a limit of 1 reads `y_1` for the second
-      branch on mongod 8.2.11 (IXSCANs of 6 and 4 keys) and `x_1` here (4
-      and 4); without the sort the two agree. A find, an update and a
-      delete alike, so it is the subplanner's choice, not the command's
-      (measured 2026-12-01).
-      Verify: tests/backlog/test_rm_found_rm917.py::test_a_sorted_ors_branch_reads_mongods_index
-      Backlog-ID: RM-982
 
 - [ ] **A plan rejected for a blocking one that returned nothing is shown
       saved.** Over indexes of `x` and `y`, `{x: 99}` (no match) sorted by
