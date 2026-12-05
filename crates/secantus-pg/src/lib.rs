@@ -52075,6 +52075,12 @@ impl PgHandler {
                         return self.execute_statement((*b.joined).clone(), max_rows);
                     }
                 }
+                // A `security_barrier` view read alone: the plan of its
+                // subquery, under the Subquery Scan drawn over it (RP-1704).
+                if let Some(b) = &options.barrier_read {
+                    let _scan = explain::explain_barrier_read(&b.scan);
+                    return self.execute_statement((*b.read).clone(), max_rows);
+                }
                 // Only the CTEs this statement's trees draw (RP-1158).
                 drop(explain::take_cte_plans());
                 // Each CTE it scans is planned and priced on its own first
@@ -55542,6 +55548,9 @@ impl PgHandler {
                 }
                 if let Some((side, scan)) = scan_estimate::priced_barrier_side() {
                     explain::draw_barrier_scan(&mut tree, &side, scan);
+                }
+                if let Some(scan) = explain::take_barrier_read() {
+                    explain::draw_barrier_read(&mut tree, &scan);
                 }
                 // Another EXPLAIN asked for this plan (RP-1330).
                 if explain::capture_tree(&tree) {
