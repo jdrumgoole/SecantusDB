@@ -12372,13 +12372,30 @@ thread_local! {
     > = const { std::cell::RefCell::new(None) };
 }
 
+thread_local! {
+    static BARRIER_VERBOSE_UNMODELLED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 /// Holds an EXPLAIN's `security_barrier` side until it is dropped.
 pub(crate) struct BarrierGuard(());
 
 impl Drop for BarrierGuard {
     fn drop(&mut self) {
         EXPLAIN_BARRIER.with(|c| *c.borrow_mut() = None);
+        BARRIER_VERBOSE_UNMODELLED.with(|c| c.set(false));
     }
+}
+
+/// Note that the plan drawn with a `security_barrier` view's table in its
+/// place has VERBOSE lists this server does not model (RP-1703).
+pub(crate) fn barrier_verbose_unmodelled() {
+    BARRIER_VERBOSE_UNMODELLED.with(|c| c.set(true));
+}
+
+/// Whether [`barrier_verbose_unmodelled`] was noted, cleared.
+pub(crate) fn take_barrier_verbose_unmodelled() -> bool {
+    BARRIER_VERBOSE_UNMODELLED.with(|c| c.replace(false))
 }
 
 /// Make `side` the relation that stands for a `security_barrier` view in

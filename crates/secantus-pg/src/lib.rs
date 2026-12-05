@@ -52072,7 +52072,12 @@ impl PgHandler {
                 if let Some(b) = &options.barrier_join {
                     let _side = scan_estimate::explain_barrier_side(&b.side);
                     if self.barrier_join_priced(&b.joined) {
-                        return self.execute_statement((*b.joined).clone(), max_rows);
+                        let drawn = self.execute_statement((*b.joined).clone(), max_rows)?;
+                        // Drawn where VERBOSE's lists are modelled; else
+                        // the statement as written (RP-1703).
+                        if !scan_estimate::take_barrier_verbose_unmodelled() {
+                            return Ok(drawn);
+                        }
                     }
                 }
                 // A `security_barrier` view read alone: the plan of its
@@ -55547,7 +55552,13 @@ impl PgHandler {
                     tree.init_plans.splice(ctes..ctes, inits);
                 }
                 if let Some((side, scan)) = scan_estimate::priced_barrier_side() {
-                    explain::draw_barrier_scan(&mut tree, &side, scan);
+                    let kept = explain::draw_barrier_scan(&mut tree, &side, scan);
+                    // VERBOSE's lists of a Subquery Scan kept, and of a
+                    // column the view's subquery computes as a NULL, are
+                    // not modelled (RP-1703).
+                    if options.verbose && (kept || !side.unread.is_empty()) {
+                        scan_estimate::barrier_verbose_unmodelled();
+                    }
                 }
                 if let Some(scan) = explain::take_barrier_read() {
                     explain::draw_barrier_read(&mut tree, &scan);

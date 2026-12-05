@@ -4565,7 +4565,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a full join to a security barrier view": (
-        "RP-1703",
+        "RP-1703:fixed",
         _BARRIER,
         "explain (costs off) select e.b, kvs.b from e full join kvs on kvs.a = e.a",
         [
@@ -4577,7 +4577,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a sort over a join to a security barrier view": (
-        "RP-1703",
+        "RP-1703:fixed",
         _BARRIER,
         "explain (costs off) select e.b, kvs.b from e left join kvs on kvs.a = e.a order by e.b",
         [
@@ -4608,7 +4608,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a join using to a security barrier view": (
-        "RP-1703",
+        "RP-1703:fixed",
         _BARRIER,
         "explain (costs off) select e.b, kvs.b from e join kvs using (a)",
         [
@@ -4633,7 +4633,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "an on qual of a security barrier view": (
-        "RP-1703",
+        "RP-1703:fixed",
         _BARRIER,
         "explain (costs off) select e.b from e left join kvs on kvs.a = e.a and kvs.b = 'v1'",
         [
@@ -4692,7 +4692,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "verbose of a join to a security barrier view": (
-        "RP-1703",
+        "RP-1703:fixed",
         _BARRIER,
         "explain (costs off, verbose) select e.b, kvs.b from e left join kvs on kvs.a = e.a",
         [
@@ -4705,6 +4705,201 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Output: e.b, e.a",
             "        ->  Seq Scan on public.e",
             "              Output: e.b, e.a",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (2026-12-05): the
+    # shapes RP-1703 planned with the view's table in its place, priced.
+    "a full join to a security barrier view is priced": (
+        "RP-1703:fixed",
+        _BARRIER,
+        "explain select e.b, kvs.b from e full join kvs on kvs.a = e.a",
+        [
+            "Hash Full Join  (cost=27.50..66.25 rows=1000 width=6)",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a sort on a security barrier view's column over its join": (
+        "RP-1703:fixed",
+        _BARRIER,
+        "explain select e.b, kvs.b from e left join kvs on kvs.a = e.a order by kvs.b",
+        [
+            "Sort  (cost=116.08..118.58 rows=1000 width=6)",
+            "  Sort Key: k.b",
+            "  ->  Hash Right Join  (cost=27.50..66.25 rows=1000 width=6)",
+            "        Hash Cond: (k.a = e.a)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "              ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a left join using to a security barrier view is priced": (
+        "RP-1703:fixed",
+        _BARRIER,
+        "explain select e.b, kvs.b from e left join kvs using (a)",
+        [
+            "Hash Right Join  (cost=27.50..66.25 rows=1000 width=6)",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "an on qual of a security barrier view is priced": (
+        "RP-1703:fixed",
+        _BARRIER,
+        "explain select e.b from e left join kvs on kvs.a = e.a and kvs.b = 'v1'",
+        [
+            "Hash Left Join  (cost=19.75..39.50 rows=1000 width=3)",
+            "  Hash Cond: (e.a = kvs.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=18.50..18.50 rows=100 width=4)",
+            "        ->  Subquery Scan on kvs  (cost=0.00..18.50 rows=100 width=4)",
+            "              ->  Seq Scan on k  (cost=0.00..17.50 rows=100 width=36)",
+            "                    Filter: (b = 'v1'::text)",
+        ],
+    ),
+    "a where on an inner joined security barrier view is pushed into it": (
+        "RP-1703:fixed",
+        _BARRIER,
+        "explain select e.b, kvs.b from e join kvs on kvs.a = e.a where kvs.b < 'v5'",
+        [
+            "Hash Join  (cost=27.50..56.88 rows=500 width=6)",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k  (cost=0.00..17.50 rows=500 width=7)",
+            "        Filter: (b < 'v5'::text)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a where pushed into a hashed security barrier view": (
+        "RP-1703:fixed",
+        _BARRIER,
+        "explain select e.b, kvs.b from e join kvs on kvs.a = e.a where kvs.b = 'v5'",
+        [
+            "Hash Join  (cost=19.75..39.50 rows=100 width=6)",
+            "  Hash Cond: (e.a = kvs.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=18.50..18.50 rows=100 width=7)",
+            "        ->  Subquery Scan on kvs  (cost=0.00..18.50 rows=100 width=7)",
+            "              ->  Seq Scan on k  (cost=0.00..17.50 rows=100 width=7)",
+            "                    Filter: (b = 'v5'::text)",
+        ],
+    ),
+    "a bound on the key preserved beside a security barrier view": (
+        "RP-1703:fixed",
+        _BARRIER,
+        "explain select e.b, kvs.b from e left join kvs on kvs.a = e.a where e.a > 3",
+        [
+            "Hash Right Join  (cost=29.96..68.68 rows=997 width=6)",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=17.50..17.50 rows=997 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=997 width=7)",
+            "              Filter: (a > 3)",
+        ],
+    ),
+    "verbose of a sort over a join to a security barrier view": (
+        "RP-1703:fixed",
+        _BARRIER,
+        "explain (verbose) select e.b, kvs.b from e left join kvs on kvs.a = e.a order by e.b",
+        [
+            "Sort  (cost=116.08..118.58 rows=1000 width=6)",
+            "  Output: e.b, k.b",
+            "  Sort Key: e.b",
+            "  ->  Hash Right Join  (cost=27.50..66.25 rows=1000 width=6)",
+            "        Output: e.b, k.b",
+            "        Hash Cond: (k.a = e.a)",
+            "        ->  Seq Scan on public.k  (cost=0.00..15.00 rows=1000 width=7)",
+            "              Output: k.a, k.b",
+            "        ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "              Output: e.b, e.a",
+            "              ->  Seq Scan on public.e  (cost=0.00..15.00 rows=1000 width=7)",
+            "                    Output: e.b, e.a",
+        ],
+    ),
+    "verbose of a full join to a security barrier view": (
+        "RP-1703:fixed",
+        _BARRIER,
+        "explain (verbose) select e.b, kvs.b from e full join kvs on kvs.a = e.a",
+        [
+            "Hash Full Join  (cost=27.50..66.25 rows=1000 width=6)",
+            "  Output: e.b, k.b",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on public.k  (cost=0.00..15.00 rows=1000 width=7)",
+            "        Output: k.a, k.b",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        Output: e.b, e.a",
+            "        ->  Seq Scan on public.e  (cost=0.00..15.00 rows=1000 width=7)",
+            "              Output: e.b, e.a",
+        ],
+    ),
+    # Left open by RP-1703's first part (2026-12-05): VERBOSE's lists of a
+    # column the view's subquery computes as a NULL and of a Subquery Scan
+    # it keeps, and a FULL join to a view with a WHERE of its own.
+    "verbose of a security barrier view's unread column": (
+        "RP-1703",
+        _BARRIER,
+        "explain (costs off, verbose) select e.b from e left join kvs on kvs.a = e.a",
+        [
+            "Hash Right Join",
+            "  Output: e.b",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on public.k",
+            "        Output: k.a, NULL::text",
+            "  ->  Hash",
+            "        Output: e.b, e.a",
+            "        ->  Seq Scan on public.e",
+            "              Output: e.b, e.a",
+        ],
+    ),
+    "verbose of a security barrier view's kept subquery scan": (
+        "RP-1703",
+        _BARRIER,
+        "explain (costs off, verbose) select k.b, sv.c from k left join sv on k.a = sv.a",
+        [
+            "Hash Left Join",
+            "  Output: k.b, sv.c",
+            "  Hash Cond: (k.a = sv.a)",
+            "  ->  Seq Scan on public.k",
+            "        Output: k.a, k.b",
+            "  ->  Hash",
+            "        Output: sv.c, sv.a",
+            "        ->  Subquery Scan on sv",
+            "              Output: sv.c, sv.a",
+            "              ->  Seq Scan on public.s",
+            "                    Output: s.a, s.c",
+        ],
+    ),
+    "a full join to a filtered security barrier view": (
+        "RP-1703",
+        _BARRIER,
+        "explain (costs off) select e.b, kw1.b from kw1 full join e on e.a = kw1.x",
+        [
+            "Hash Full Join",
+            "  Hash Cond: (e.a = kw1.x)",
+            "  ->  Seq Scan on e",
+            "  ->  Hash",
+            "        ->  Subquery Scan on kw1",
+            "              ->  Seq Scan on k",
+            "                    Filter: (b = 'v1'::text)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (2026-12-05), found
+    # while working RP-1703: a join with an expression in its output is
+    # priced, its expression charged a `cpu_operator_cost` a row.
+    "a join with an expression output is priced": (
+        "RP-2041",
+        _BARRIER,
+        "explain select e.b, k.a + 1 from e left join k on k.a = e.a",
+        [
+            "Hash Left Join  (cost=27.50..47.64 rows=1000 width=7)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=4)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=4)",
         ],
     ),
     "a security barrier view read alone is its table": (

@@ -12,13 +12,17 @@
 //! the view and what the scan's node needs to be drawn. The server, which
 //! has the statistics, takes that plan where it can price it.
 //!
-//! Recognised here: a plain SELECT of one join of a table and such a view,
-//! inner (a comma join too), LEFT or RIGHT, on one equality of a column of
-//! each, where the view reads one table's columns, each once, with no
-//! WHERE on the one joined. The query's own WHERE may restrict only the
-//! table, never by its join column: a restriction of either would reach
-//! into the view's subquery (`subquery_push_qual`), where a leakproof one
-//! is pushed and any other is not.
+//! Recognised here: a SELECT, under an ORDER BY or not, of one join of a
+//! table and such a view, inner (a comma join too), LEFT, RIGHT or FULL,
+//! on one equality of a column of each (`USING` one column, RP-1703),
+//! where the view reads one table's columns, each once, with no `=` on
+//! the joined one in its WHERE. Its outputs are expressions of the two's
+//! columns. A qual of the view's own column reaches into its subquery
+//! (`subquery_push_qual`): one whose operator is leakproof is pushed, and
+//! taken here where the join's ON holds it on a view the join
+//! null-extends, or an inner join's WHERE does; any other is not. The
+//! query's WHERE may otherwise restrict only the table, by its join column
+//! only where the join null-extends the view.
 
 use super::*;
 use pg_query::protobuf::{
@@ -57,15 +61,17 @@ pub struct BarrierSide {
     pub unread: Vec<(String, i32)>,
 }
 
-fn plain(s: &SelectStmt) -> bool {
+/// A SELECT with none of the clauses above a scan or a join, but for an
+/// ORDER BY where `sorted` allows one (RP-1703).
+fn plain(s: &SelectStmt, sorted: bool) -> bool {
     s.op == SetOperation::SetopNone as i32
+        && (sorted || s.sort_clause.is_empty())
         && s.with_clause.is_none()
         && s.group_clause.is_empty()
         && s.having_clause.is_none()
         && s.distinct_clause.is_empty()
         && s.limit_count.is_none()
         && s.limit_offset.is_none()
-        && s.sort_clause.is_empty()
         && s.window_clause.is_empty()
         && s.locking_clause.is_empty()
         && s.into_clause.is_none()
@@ -207,7 +213,7 @@ pub(crate) fn barrier_join_of(
     let N::SelectStmt(s) = query else {
         return None;
     };
-    if !plain(s) {
+    if !plain(s, true) {
         return None;
     }
     let mut s = (**s).clone();
@@ -234,11 +240,7 @@ pub(crate) fn barrier_join_of(
     let Some(N::JoinExpr(join)) = item.node.as_mut() else {
         return None;
     };
-    if join.is_natural
-        || !join.using_clause.is_empty()
-        || join.alias.is_some()
-        || join.join_using_alias.is_some()
-    {
+    if join.is_natural || join.alias.is_some() || join.join_using_alias.is_some() {
         return None;
     }
     let kind = JoinType::try_from(join.jointype).ok()?;
@@ -246,6 +248,17 @@ pub(crate) fn barrier_join_of(
         relation(join.larg.as_deref())?,
         relation(join.rarg.as_deref())?,
     );
+    // `USING (c)` is the equality of each side's `c`, left's first
+    // (`transformJoinUsingClause`). A column it merges read unqualified is
+    // refused below, as every other unqualified reference is.
+    let using = match join.using_clause.as_slice() {
+        [] => None,
+        [c] => match c.node.as_ref()? {
+            N::String(c) => Some(c.sval.clone()),
+            _ => return None,
+        },
+        _ => return None,
+    };
     let barrier = |rv: &RangeVar| crate::is_security_barrier_view(&rv.relname);
     let (view_left, view, other) = match (barrier(left), barrier(right)) {
         (true, false) => (true, left.clone(), right.clone()),
@@ -266,6 +279,7 @@ pub(crate) fn barrier_join_of(
         JoinType::JoinInner => true,
         JoinType::JoinLeft => !view_left,
         JoinType::JoinRight => view_left,
+        JoinType::JoinFull => false,
         _ => return None,
     };
 
@@ -273,6 +287,31 @@ pub(crate) fn barrier_join_of(
     let (mut on, mut restrictions) = (Vec::new(), Vec::new());
     if let Some(q) = join.quals.take() {
         and_args(*q, &mut on);
+    }
+    if let Some(c) = using {
+        if !on.is_empty() {
+            return None;
+        }
+        let names = [left, right].map(join_removal::shown_name);
+        let side = |rel: &str| Node {
+            node: Some(N::ColumnRef(pg_query::protobuf::ColumnRef {
+                fields: vec![
+                    subquery_pullup::string_node(rel),
+                    subquery_pullup::string_node(&c),
+                ],
+                location: -1,
+            })),
+        };
+        on.push(Node {
+            node: Some(N::AExpr(Box::new(pg_query::protobuf::AExpr {
+                kind: pg_query::protobuf::AExprKind::AexprOp as i32,
+                name: vec![subquery_pullup::string_node("=")],
+                lexpr: Some(Box::new(side(&names[0]))),
+                rexpr: Some(Box::new(side(&names[1]))),
+                location: -1,
+            }))),
+        });
+        join.using_clause.clear();
     }
     if let Some(w) = s.where_clause.take() {
         and_args(*w, &mut restrictions);
@@ -282,18 +321,25 @@ pub(crate) fn barrier_join_of(
         let (clauses, others) = on.into_iter().partition(|q| equality(q).is_some());
         (on, restrictions) = (clauses, others);
     }
-    let [clause] = on.as_slice() else {
-        return None;
-    };
-    let [a, b] = equality(clause)?;
-    let (view_key, other_key) = if a.0 == view_name && b.0 == other_name {
+    // The one equality of a column of each; an outer join's ON may hold
+    // more, each a qual of the view pushed into it below.
+    let at = on.iter().position(|q| {
+        equality(q).is_some_and(|[a, b]| {
+            (a.0 == view_name && b.0 == other_name) || (b.0 == view_name && a.0 == other_name)
+        })
+    })?;
+    let [a, b] = equality(&on[at])?;
+    let (view_key, other_key) = if a.0 == view_name {
         (a.1, b.1)
-    } else if b.0 == view_name && a.0 == other_name {
-        (b.1, a.1)
     } else {
-        return None;
+        (b.1, a.1)
     };
-    if !restrictions.is_empty() && !restrictable {
+    // The side a LEFT or RIGHT join null-extends is the view.
+    let nullable = matches!(
+        (kind, view_left),
+        (JoinType::JoinLeft, false) | (JoinType::JoinRight, true)
+    );
+    if (on.len() > 1 && !nullable) || (!restrictions.is_empty() && !restrictable) {
         return None;
     }
 
@@ -360,14 +406,72 @@ pub(crate) fn barrier_join_of(
             return None;
         }
     }
+
+    // A qual of the view's own columns is pushed into its subquery where
+    // its operator is leakproof (`subquery_push_qual`,
+    // `qual_is_pushdown_safe`): here a comparison of a column other than
+    // the join's with a constant of its type, by the type's own operator,
+    // which PostgreSQL 15 marks leakproof for each type above. In the plan
+    // with the table in the view's place it is that table's scan filter,
+    // where it stays as written, and reads nothing of the view's output.
+    let pushable = |q: &Node| -> bool {
+        let Some(N::AExpr(e)) = q.node.as_ref() else {
+            return false;
+        };
+        let op = match e.name.as_slice() {
+            [op] => match op.node.as_ref() {
+                Some(N::String(op)) => op.sval.as_str(),
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let Some((rel, col)) = e.lexpr.as_deref().and_then(qualified) else {
+            return false;
+        };
+        let Some(N::AConst(c)) = e.rexpr.as_deref().and_then(|r| r.node.as_ref()) else {
+            return false;
+        };
+        let Some(base) = (rel == view_name && col != view_key)
+            .then(|| base_of(&col))
+            .flatten()
+        else {
+            return false;
+        };
+        use pg_query::protobuf::a_const::Val;
+        e.kind == pg_query::protobuf::AExprKind::AexprOp as i32
+            && matches!(op, "=" | "<>" | "<" | "<=" | ">" | ">=")
+            && matches!(
+                (
+                    base_def.column(&base).map(|c| c.pg_type.as_str()),
+                    c.val.as_ref()
+                ),
+                (Some("int4"), Some(Val::Ival(_)))
+                    | (
+                        Some("text" | "date" | "timestamp" | "timestamptz" | "uuid"),
+                        Some(Val::Sval(_))
+                    )
+            )
+    };
+    // Of the ON, only on a view the join null-extends: on the preserved
+    // side it is a join filter.
+    if !on.iter().enumerate().all(|(i, q)| i == at || pushable(q)) {
+        return None;
+    }
+    // A restriction of the table's key fixes the view's too where the
+    // join null-extends the view (`reconsider_outer_join_clauses`), and
+    // that is pushed into it, as the table's scan's Index Cond or filter
+    // shows; under an inner join it is the class's, not modelled.
     for q in &restrictions {
+        if kind == JoinType::JoinInner && pushable(q) {
+            continue;
+        }
         let mut own = true;
         let mut copy = q.clone();
         walk_expr(&mut copy, &mut |x| {
             match x.node.as_ref() {
                 Some(N::ColumnRef(c)) => {
                     own &= match string_fields(c).as_deref() {
-                        Some([rel, col]) => *rel == other_name && *col != other_key,
+                        Some([rel, col]) => *rel == other_name && (nullable || *col != other_key),
                         _ => false,
                     };
                 }
@@ -382,24 +486,46 @@ pub(crate) fn barrier_join_of(
         }
     }
 
-    // `build_base_rel_tlists`, then the join clause's: the order the view's
-    // columns are in its relation's target list.
+    // `build_base_rel_tlists`, over the output and then the ORDER BY's
+    // keys (`pull_var_clause` of the final target list, sort keys appended
+    // as resjunk), then the join clause's: the order the view's columns
+    // are in its relation's target list. Each output is an expression of
+    // the two relations' qualified columns, with no aggregate or sublink.
     let mut read: Vec<String> = Vec::new();
+    let mut outputs = Vec::new();
     for t in &s.target_list {
         let Some(N::ResTarget(rt)) = t.node.as_ref() else {
             return None;
         };
-        let val = rt.val.as_deref()?;
-        if matches!(val.node.as_ref(), Some(N::AConst(_))) {
-            continue;
-        }
-        let (rel, col) = qualified(val)?;
-        if rel == view_name {
-            base_of(&col)?;
-            if !read.contains(&col) {
-                read.push(col);
+        outputs.push(rt.val.as_deref()?.clone());
+    }
+    for t in &s.sort_clause {
+        let Some(N::SortBy(sb)) = t.node.as_ref() else {
+            return None;
+        };
+        outputs.push(sb.node.as_deref()?.clone());
+    }
+    for mut val in outputs {
+        let mut ok = true;
+        walk_expr(&mut val, &mut |x| {
+            match x.node.as_ref() {
+                Some(N::ColumnRef(_)) => match qualified(x) {
+                    Some((rel, col)) if rel == view_name => {
+                        ok &= base_of(&col).is_some();
+                        if !read.contains(&col) {
+                            read.push(col);
+                        }
+                    }
+                    Some((rel, _)) => ok &= rel == other_name,
+                    None => ok = false,
+                },
+                Some(N::AConst(_) | N::AExpr(_) | N::TypeCast(_)) => {}
+                _ => ok = false,
             }
-        } else if rel != other_name {
+            Ok(())
+        })
+        .ok()?;
+        if !ok {
             return None;
         }
     }
@@ -573,7 +699,7 @@ pub(crate) fn barrier_read_of(
     let N::SelectStmt(s) = query else {
         return None;
     };
-    if !plain(s) {
+    if !plain(s, false) {
         return None;
     }
     let [item] = s.from_clause.as_slice() else {
@@ -745,17 +871,81 @@ mod rp1326_barrier_view {
         assert!(side.all_in_order);
     }
 
+    /// A FULL join, `USING`, an expression in the output and an ORDER BY
+    /// above the join each plan with the table in the view's place
+    /// (RP-1703).
+    #[test]
+    fn shapes_above_the_join_are_planned_over_its_table() {
+        let (sql, _) = joined("select e.b, ks.b from e full join ks on ks.a = e.a").unwrap();
+        assert_eq!(
+            sql,
+            "SELECT e.b AS b, k.b AS b FROM e FULL JOIN k ON k.a = e.a"
+        );
+        let (sql, side) = joined("select e.b, ks.b from e join ks using (a)").unwrap();
+        assert_eq!(sql, "SELECT e.b AS b, k.b AS b FROM e JOIN k ON e.a = k.a");
+        assert_eq!(side.key, ("ks.a".to_string(), "k.a".to_string()));
+        let (sql, side) = joined("select e.b, ks.a + 1 from e left join ks on ks.a = e.a").unwrap();
+        assert_eq!(
+            sql,
+            "SELECT e.b AS b, k.a + 1 FROM e LEFT JOIN k ON k.a = e.a"
+        );
+        // `a` alone is read, and `b` is a NULL.
+        assert_eq!(side.unread, vec![("text".to_string(), -1)]);
+        let (sql, side) =
+            joined("select e.b from e left join ks on ks.a = e.a order by ks.b").unwrap();
+        assert_eq!(
+            sql,
+            "SELECT e.b AS b FROM e LEFT JOIN k ON k.a = e.a ORDER BY k.b"
+        );
+        // The sort key's `b` before the join clause's `a`.
+        assert!(!side.all_in_order);
+        assert_eq!(side.unread, Vec::new());
+    }
+
+    /// A leakproof qual of the view's own column is pushed into its
+    /// subquery, after the view's own WHERE, and so is the constant a LEFT
+    /// join's preserved key is fixed to (RP-1703).
+    #[test]
+    fn leakproof_quals_are_pushed_into_the_view() {
+        let (sql, side) =
+            joined("select e.b from e left join ks on ks.a = e.a and ks.b = 'v1'").unwrap();
+        assert_eq!(
+            sql,
+            "SELECT e.b AS b FROM e LEFT JOIN k ON k.a = e.a AND k.b = 'v1'"
+        );
+        // Read by the pushed qual alone, `b` is a NULL.
+        assert_eq!(side.unread, vec![("text".to_string(), -1)]);
+        let (sql, _) = joined("select e.b from e join kw on kw.x = e.a where kw.b < 'v5'").unwrap();
+        assert_eq!(
+            sql,
+            "SELECT e.b AS b FROM e JOIN k ON k.b = 'v1' AND k.a = e.a WHERE k.b < 'v5'"
+        );
+        let (sql, _) =
+            joined("select e.b, ks.b from e left join ks on ks.a = e.a where e.a = 3").unwrap();
+        assert_eq!(
+            sql,
+            "SELECT e.b AS b, k.b AS b FROM e LEFT JOIN k ON k.a = e.a WHERE e.a = 3"
+        );
+    }
+
     /// A restriction of the view or of the joined column reaches into its
-    /// subquery, and a FULL join's is not modelled.
+    /// subquery; a column `USING` merges, an aggregate and a sublink are
+    /// not modelled.
     #[test]
     fn what_reaches_into_the_view_is_left_as_written() {
         for sql in [
-            "select e.b from e join ks on ks.a = e.a where ks.b = 'v'",
             "select e.b from e join ks on ks.a = e.a where e.a = 3",
-            "select e.b from e left join ks on ks.a = e.a and ks.b = 'v'",
+            "select e.b from e left join ks on ks.a = e.a where ks.b = 'v'",
+            "select e.b from e left join ks on ks.a = e.a and e.b = 'v'",
+            "select e.b from e left join ks on ks.a = e.a and ks.b = e.b",
+            "select e.b from e left join ks on ks.a = e.a and ks.a = 3",
+            "select e.b from e left join ks on ks.a = e.a and ks.b = 3",
+            "select e.b from ks left join e on ks.a = e.a and ks.b = 'v'",
             "select e.b from e left join kw on kw.b = e.b",
-            "select e.b from e full join ks on ks.a = e.a",
-            "select e.b from e join ks on ks.a = e.a order by e.b",
+            "select e.b from e full join ks on ks.a = e.a where e.b = 'v'",
+            "select a, e.b from e join ks using (a)",
+            "select count(*) from e join ks on ks.a = e.a",
+            "select e.b, (select 1) from e join ks on ks.a = e.a",
             "select e.b from e join k on k.a = e.a",
         ] {
             assert_eq!(joined(sql), None, "{sql}");

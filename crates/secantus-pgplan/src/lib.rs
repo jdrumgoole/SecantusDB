@@ -14287,9 +14287,8 @@ fn plan_explain_statement(
     }
     // A join to a `security_barrier` view, which is never pulled up: its
     // table stands for its subquery's path (RP-1326). Under ANALYZE the
-    // statement runs as written, and VERBOSE's lists over such a plan are
-    // not modelled.
-    if !options.analyze && !options.verbose && options.modify_table.is_none() {
+    // statement runs as written.
+    if !options.analyze && options.modify_table.is_none() {
         if let Some((joined, side)) = barrier_view::barrier_join_of(&query, lookup) {
             let mut alt = e.clone();
             alt.query = Some(Box::new(pg_query::protobuf::Node { node: Some(joined) }));

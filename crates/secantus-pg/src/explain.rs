@@ -3560,12 +3560,12 @@ pub(crate) fn attach_function_scan(root: &mut PlanNode, scan: &Option<String>) {
 /// for a small one (`CP_SMALL_TLIST`) -- a Hash, a Sort, a Materialize, or
 /// a hash join of several batches -- it returns only what the join reads,
 /// and stays unless that is every column in order; the join's clause and
-/// sort keys then name the view's column.
+/// sort keys then name the view's column. Returns whether it stays.
 pub(crate) fn draw_barrier_scan(
     root: &mut PlanNode,
     side: &secantus_pgplan::BarrierSide,
     scan: crate::scan_estimate::Estimate,
-) {
+) -> bool {
     fn prop<'n>(n: &'n PlanNode, name: &str) -> Option<&'n str> {
         n.props
             .iter()
@@ -3655,9 +3655,11 @@ pub(crate) fn draw_barrier_scan(
             rename(c, &(view.clone(), table.clone()));
         }
     }
-    if place(root, side, scan) == Some(true) {
+    let kept = place(root, side, scan) == Some(true);
+    if kept {
         rename(root, &side.key);
     }
+    kept
 }
 
 thread_local! {

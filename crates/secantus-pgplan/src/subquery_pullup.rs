@@ -23,7 +23,7 @@ pub(crate) fn string_fields(c: &ColumnRef) -> Option<Vec<String>> {
         .collect()
 }
 
-fn string_node(s: &str) -> Node {
+pub(crate) fn string_node(s: &str) -> Node {
     Node {
         node: Some(N::String(pg_query::protobuf::String { sval: s.into() })),
     }
