@@ -778,6 +778,22 @@ pub fn param_bitmap_heap_scan(
     loop_count: f64,
     rows: f64,
 ) -> Option<(f64, f64)> {
+    param_bitmap_scan_parts(rel, index, quals, ndistinct, arg_ops, loop_count, rows)
+        .map(|(heap, _)| heap)
+}
+
+/// [`param_bitmap_heap_scan`], and the Bitmap Index Scan under it as
+/// `create_bitmap_subplan` prints it: `(indextotalcost, rows)`, its rows
+/// `clamp_row_est(indexselectivity * tuples)`.
+pub fn param_bitmap_scan_parts(
+    rel: &Rel,
+    index: &Index,
+    quals: &[(String, Qual)],
+    ndistinct: f64,
+    arg_ops: f64,
+    loop_count: f64,
+    rows: f64,
+) -> Option<((f64, f64), (f64, f64))> {
     let mut all = quals.to_vec();
     all.push((index.field.clone(), Qual::Eq));
     let plain = Index {
@@ -803,7 +819,10 @@ pub fn param_bitmap_heap_scan(
     }
     let pages = if pages >= t { t } else { pages.ceil() };
     let cpu = (CPU_TUPLE_COST + qual_cost(all.iter())) * tuples_fetched;
-    Some((startup, startup + bitmap_heap_run(pages, t, cpu)))
+    Some((
+        (startup, startup + bitmap_heap_run(pages, t, cpu)),
+        (index_total, tuples_fetched),
+    ))
 }
 
 /// The cheapest total cost of reading `rel` through `quals`: a sequential

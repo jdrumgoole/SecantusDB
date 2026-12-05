@@ -2928,21 +2928,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[verbose of a left join probing the nullable index by an expression], tests/backlog/test_rp_explain_costs.py::test_plan[verbose of a left join probing the nullable index under a limit]
       Backlog-ID: RP-2033
 
-- [ ] **A LEFT JOIN into a non-unique index is priced as a hash join
-      where PostgreSQL probes the index by a bitmap.** `ix (a int, b
-      text)` holds 1000 rows, `a` each of 0 to 99 ten times, `ix_a` on
-      `a`, analysed: `explain select e.b, ix.b from e left join ix on e.a
-      = ix.a where e.b is null` prints a priced `Hash Right Join
-      (cost=15.01..34.77 ...)`; a private PostgreSQL 15.20 cluster prints
-      `Nested Loop Left Join (cost=4.35..25.58 rows=1 width=7)` over `e`
-      and a `Bitmap Heap Scan on ix`, `Recheck Cond: (e.a = a)`, its
-      `Bitmap Index Scan on ix_a` with `Index Cond: (a = e.a)`.
-      `hash_join_of_with` weighs an index's parameterized paths only
-      where a key is unique (`unique_key`), and no plan draws a
-      parameterized bitmap scan. Found while working RP-1317.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join probing a repeated index by a bitmap]
-      Backlog-ID: RP-1616
-
 - [ ] **A two-table LEFT JOIN planned as a right join returns its rows
       grouped by the preserved side.** Over `n (a int, b text)` of 20
       rows, every odd one's `a` NULL, `select n.b, k.b from n left join k
@@ -2950,7 +2935,8 @@ a regression test.
       15.20 (a private cluster) returns the ten matched rows in key
       order, then the NULL keys' rows as its sort leaves them; here the
       rows are `n`'s, in scan order. `select e.b, ix.b from e left join
-      ix on e.a = ix.a where e.a < 3` (`ix` as in RP-1616) is a
+      ix on e.a = ix.a where e.a < 3` (`ix (a int, b text)` of 1000
+      rows, `a` each of 0 to 99 ten times, `ix_a` on `a`) is a
       Hash Right Join on both, which probes in `ix`'s scan order, so the
       two keys alternate; here all ten matches of the first key come
       first. EXPLAIN agrees on both plans; which step of the general
@@ -2958,6 +2944,35 @@ a regression test.
       hash table that outgrows its buckets). Found while working RP-1317.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[rows of a merge right join put null keys last], tests/backlog/test_rp_explain_costs.py::test_plan[rows of a hash right join into a repeated index alternate]
       Backlog-ID: RP-1617
+
+- [ ] **EXPLAIN ANALYZE of a LEFT join's loop over a bitmap probe prints
+      no actuals below the loop.** Over `ix (a int, b text)` of 1000 rows,
+      `a` each of 0 to 99 ten times, `ix_a` on `a`, analysed, `explain
+      (analyze, costs off, timing off, summary off) select e.b, ix.b from
+      e left join ix on e.a = ix.a where e.a < 2` is on a private
+      PostgreSQL 15.20 cluster `Seq Scan on e (actual rows=1 loops=1)`,
+      `Rows Removed by Filter: 999`, `Bitmap Heap Scan on ix (actual
+      rows=10 loops=1)` with `Heap Blocks: exact=5`, and `Bitmap Index Scan
+      on ix_a (actual rows=10 loops=1)`; here only the loop's own line has
+      actuals. `analyze_param_nest_loop` counts an inner Index Scan only:
+      the bitmap's needs its heap pages over every loop. Found while
+      working RP-1616.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a left join probing a repeated index by a bitmap]
+      Backlog-ID: RP-2034
+
+- [ ] **An inner join into a non-unique index is priced as a hash join
+      where PostgreSQL probes the index by a bitmap.** With `ix` as in the
+      item above, `explain select e.b, ix.b from e join ix on e.a = ix.a
+      where e.b is null` prints a priced `Hash Join (cost=15.01..34.77
+      ...)`; a private PostgreSQL 15.20 cluster prints `Nested Loop
+      (cost=4.35..25.58 rows=1 width=7)` over `e` and a `Bitmap Heap Scan
+      on ix`, `Recheck Cond: (a = e.a)` (the class's clause, inner member
+      first, not the ON as written), its `Bitmap Index Scan on ix_a` with
+      `Index Cond: (a = e.a)`. `hash_join_of_with` weighs the probes of an
+      inner join only where a key is unique (`unique_key`); a LEFT join's
+      nullable side is weighed since RP-1616. Found while working RP-1616.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an inner join probing a repeated index by a bitmap]
+      Backlog-ID: RP-2035
 
 - [ ] **A chain whose class a WHERE constant fixes stays Hash Joins beside
       a further equality a hash join wins, or one its class shares.** Beside

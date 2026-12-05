@@ -1286,7 +1286,7 @@ impl PgHandler {
                     p.qual = kept;
                     p.memo = self.memo_key(outer_leaf, inner_leaf, &movable, outer_rows)?;
                     param[slot] = Some(p);
-                    param_scans[slot] = Some(scan);
+                    param_scans[slot] = Some(*scan);
                 }
             }
         }
@@ -1888,7 +1888,7 @@ impl PgHandler {
                 ParamFound::Unmodelled => return None,
                 ParamFound::Scan(mut p, scan) => {
                     p.memo = self.memo_key(&outer, &inner, &movable, outer_rows)?;
-                    params[i] = Some((other, p, scan));
+                    params[i] = Some((other, p, *scan));
                 }
             }
         }
@@ -2386,14 +2386,15 @@ impl PgHandler {
                 qual: 0.0,
                 memo: None,
             },
-            ParamScan {
+            Box::new(ParamScan {
                 index: name,
                 alias,
                 column: column.clone(),
                 index_only,
                 read: leaf.read.clone(),
                 memoize: None,
-            },
+                bitmap: None,
+            }),
         )
     }
 
@@ -3321,6 +3322,7 @@ impl PgHandler {
                 index_only: hk.key_only_read,
                 read: Vec::new(),
                 memoize: None,
+                bitmap: None,
             },
         })))
     }
@@ -14336,12 +14338,16 @@ pub(crate) struct ParamScan {
     pub read: Vec<String>,
     /// Under a Memoize (RP-916): the Memoize's `(startup, total)`.
     pub memoize: Option<(f64, f64)>,
+    /// Read as a Bitmap Heap Scan over a Bitmap Index Scan (RP-1616): the
+    /// Bitmap Index Scan's `(total, rows)`, as `create_bitmap_subplan`
+    /// prints it; `None` for an index scan.
+    pub bitmap: Option<(f64, f64)>,
 }
 
 enum ParamFound {
     None,
     Unmodelled,
-    Scan(secantus_pgplan::joincost::ParamInner, ParamScan),
+    Scan(secantus_pgplan::joincost::ParamInner, Box<ParamScan>),
 }
 
 /// Whether the built-in type `oid` has hash support (`lookup_type_cache`'s
@@ -15065,6 +15071,7 @@ fn hash_anti_join_of(
             JoinPick::NestParam {
                 b_outer: false,
                 index_only: b.key_only_read,
+                bitmap: None,
             },
             [a.index, b.key_index_name.map(ScanIndex::plain)],
         )),
@@ -15275,9 +15282,10 @@ fn hash_join_of_with(
     // So are they where the nullable side of a LEFT join is read through
     // an index and its key's B-tree is not unique (RP-1327): the probe
     // takes the side's own index quals beside the join's, and can cost
-    // less than the side's scan.
+    // less than the side's scan. So does a nullable side read whole, its
+    // index probed by an index scan or a bitmap heap scan (RP-1616).
     let unique_key =
-        !multi && (a.unique || b.unique || (left_join && b.key_indexed && b.index.is_some()));
+        !multi && (a.unique || b.unique || (left_join && b.key_indexed && b.key_index.is_some()));
     // Over an expression key they are weighed too (RP-1032), the
     // column side's index probed by the expression.
     // A LEFT join whose nullable side is filtered by the constant the
@@ -15638,7 +15646,7 @@ fn hash_join_of_with(
                     };
                     Some((o, i, (s, t, rows, width), pick, indexes))
                 }
-                Err((_, Some((b_outer, index_only, param, _)), _)) if more.is_empty() => {
+                Err((_, Some((b_outer, index_only, param, _, bitmap)), _)) if more.is_empty() => {
                     let (first, second) = if b_outer { (&b, &a) } else { (&a, &b) };
                     Some((
                         first.scan,
@@ -15647,6 +15655,7 @@ fn hash_join_of_with(
                         JoinPick::NestParam {
                             b_outer,
                             index_only,
+                            bitmap,
                         },
                         [
                             first.index.clone(),
@@ -15808,7 +15817,7 @@ fn hash_join_of_with(
         let (other, merge, nest_param, _, _) = paths?;
         // The parameterized nested loop, cheaper beyond the fuzz factor and
         // with no join filter left to check on each pair, is the plan.
-        if let Some((b_outer, index_only, param, startup)) =
+        if let Some((b_outer, index_only, param, startup, bitmap)) =
             nest_param.filter(|_| other * 1.01 < t0 && more.is_empty())
         {
             let (first, second) = if b_outer { (&b, &a) } else { (&a, &b) };
@@ -15819,6 +15828,7 @@ fn hash_join_of_with(
                 JoinPick::NestParam {
                     b_outer,
                     index_only,
+                    bitmap,
                 },
                 [
                     first.index.clone(),
@@ -16116,8 +16126,9 @@ type KeptPath = (
 
 /// A nested loop over a parameterized index scan, as
 /// [`unique_key_other_paths`] finds it: `b_outer`, whether the inner reads
-/// index-only, the inner scan's estimate, the join's startup.
-type ParamLoop = (bool, bool, Estimate, f64);
+/// index-only, the inner scan's estimate, the join's startup, and for a
+/// bitmap heap scan its Bitmap Index Scan's `(total, rows)` (RP-1616).
+type ParamLoop = (bool, bool, Estimate, f64, Option<(f64, f64)>);
 
 /// What [`nested_search`] finds: the pair's cheapest path alone
 /// (`(startup, total, rows)`), and the plan over it.
@@ -16410,9 +16421,23 @@ fn probe_paths(
     other_bit: u32,
     moved: Option<(f64, f64, Option<Option<secantus_pgplan::joincost::MemoKey>>)>,
 ) -> Option<Vec<secantus_pgplan::joincost::InPath>> {
+    probe_paths_with(s, other, other_bit, moved).map(|(paths, _)| paths)
+}
+
+/// [`probe_paths`], and where there are any, the bitmap heap scan's Bitmap
+/// Index Scan, `(total, rows)` as `create_bitmap_subplan` prints it: what
+/// a nested loop over that probe draws under it (RP-1616).
+type ProbePaths = (Vec<secantus_pgplan::joincost::InPath>, Option<(f64, f64)>);
+
+fn probe_paths_with(
+    s: &HashSide,
+    other: &HashSide,
+    other_bit: u32,
+    moved: Option<(f64, f64, Option<Option<secantus_pgplan::joincost::MemoKey>>)>,
+) -> Option<ProbePaths> {
     use secantus_pgplan::joincost::{InPath, MemoKey};
     if !s.key_indexed {
-        return Some(Vec::new());
+        return Some((Vec::new(), None));
     }
     let k = s.key_index.as_ref()?;
     // The Memoize over it is keyed on the other side's column: its
@@ -16469,25 +16494,29 @@ fn probe_paths(
         memo_key,
     };
     let loops = other.scan.2;
-    Some(vec![
-        param(costsize::param_index_scan(
-            &k.rel,
-            &k.index,
-            &quals,
-            k.ndistinct,
-            arg_ops,
-            loops,
-        )?),
-        param(costsize::param_bitmap_heap_scan(
-            &k.rel,
-            &k.index,
-            &quals,
-            k.ndistinct,
-            arg_ops,
-            loops,
-            ppi_rows,
-        )?),
-    ])
+    let (heap, bitmap_index) = costsize::param_bitmap_scan_parts(
+        &k.rel,
+        &k.index,
+        &quals,
+        k.ndistinct,
+        arg_ops,
+        loops,
+        ppi_rows,
+    )?;
+    Some((
+        vec![
+            param(costsize::param_index_scan(
+                &k.rel,
+                &k.index,
+                &quals,
+                k.ndistinct,
+                arg_ops,
+                loops,
+            )?),
+            param(heap),
+        ],
+        Some(bitmap_index),
+    ))
 }
 
 /// A two-table join as the merge join `plan` over a side read presorted
@@ -16569,17 +16598,18 @@ fn unique_key_other_paths(
     // where that key is not known no loop over the probe is drawn.
     let probe_rows_known = (moves_all || filter.nullable_reads == 0)
         && (moved.is_none() || filter.probe_memo.iter().all(Option::is_some));
+    // Each side's paths, and its probe by a bitmap heap scan with that
+    // scan's Bitmap Index Scan (RP-1616).
+    type Bitmap = Option<(secantus_pgplan::joincost::InPath, (f64, f64))>;
     let paths = |s: &HashSide, other: &HashSide, other_bit: u32, memo| {
         let mut out = whole_paths(s, CLASS)?;
-        out.extend(probe_paths(
-            s,
-            other,
-            other_bit,
-            moved.map(|(o, sel)| (o, sel, memo)),
-        )?);
-        Some(out)
+        let (probes, bitmap_index) =
+            probe_paths_with(s, other, other_bit, moved.map(|(o, sel)| (o, sel, memo)))?;
+        let bitmap: Bitmap = probes.get(1).copied().zip(bitmap_index);
+        out.extend(probes);
+        Some((out, bitmap))
     };
-    let (pa, pb) = (
+    let ((pa, bitmap_a), (pb, bitmap_b)) = (
         paths(a, b, 2, filter.probe_memo[1])?,
         paths(b, a, 1, filter.probe_memo[0])?,
     );
@@ -16675,10 +16705,10 @@ fn unique_key_other_paths(
         match p.method {
             JoinMethod::Other | JoinMethod::NestOuterB if !p.memoized && probe_rows_known => {
                 let b_outer = matches!(p.method, JoinMethod::NestOuterB);
-                let (inner, paths, side) = if b_outer {
-                    (a, &pa, p.a_path)
+                let (inner, paths, side, bitmap) = if b_outer {
+                    (a, &pa, p.a_path, bitmap_a)
                 } else {
-                    (b, &pb, p.b_path)
+                    (b, &pb, p.b_path, bitmap_b)
                 };
                 paths
                     .get(side)
@@ -16689,13 +16719,22 @@ fn unique_key_other_paths(
                             .as_ref()
                             .is_some_and(|k| k.index.columns.len() == 1)
                     })
-                    .map(|ip| {
-                        (
+                    .and_then(|ip| {
+                        // The bitmap heap scan probe (RP-1616): drawn over
+                        // its Bitmap Index Scan where the side has no
+                        // restriction of its own and no filter moves into
+                        // the probe, whose quals it would recheck.
+                        let bitmap = bitmap.filter(|(b, _)| b == ip).map(|(_, ix)| ix);
+                        if bitmap.is_some() && (inner.index.is_some() || moved.is_some()) {
+                            return None;
+                        }
+                        Some((
                             b_outer,
-                            inner.key_only_read,
+                            inner.key_only_read && bitmap.is_none(),
                             (ip.startup, ip.total, ip.rows, inner.scan.3),
                             p.startup,
-                        )
+                            bitmap,
+                        ))
                     })
             }
             _ => None,
@@ -16810,6 +16849,9 @@ pub(crate) enum JoinPick {
     NestParam {
         b_outer: bool,
         index_only: bool,
+        /// The inner read as a Bitmap Heap Scan (RP-1616): its Bitmap
+        /// Index Scan's `(total, rows)`; `None` for an index scan.
+        bitmap: Option<(f64, f64)>,
     },
     /// A LEFT join's nested loop over the two scans, the preserved side
     /// outer and the ON its join filter (RP-1103): the plain inner, or a
