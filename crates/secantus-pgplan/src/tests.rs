@@ -9226,3 +9226,37 @@ fn explain_raises_a_sublinks_missing_relation() {
         Statement::Explain { .. }
     ));
 }
+
+/// EXPLAIN ANALYZE draws a select list's scalar subquery as its InitPlan
+/// and runs the statement as written, its subquery resolved by the
+/// session's runner (RP-1742). EXPLAIN alone runs nothing, and a qual's
+/// sublink beside it, not drawn as an InitPlan under ANALYZE, leaves the
+/// statement drawn the one that runs.
+#[test]
+fn explain_analyze_runs_a_select_lists_initplan_as_written() {
+    let ran = std::cell::Cell::new(0);
+    let run = |_: &Statement| -> Result<Vec<Vec<Bson>>> {
+        ran.set(ran.get() + 1);
+        Ok(vec![vec![Bson::Int32(1)]])
+    };
+    let options_of = |sql: &str| match plan_with_subqueries(sql, &lookup, &[], &run) {
+        Ok(Statement::Explain { options, .. }) => options,
+        other => panic!("{sql}: {other:?}"),
+    };
+    let o = options_of("EXPLAIN ANALYZE SELECT n, (SELECT 1) FROM t");
+    assert_eq!(o.target_init_plans.len(), 1);
+    assert!(
+        matches!(o.analyzed.as_deref(), Some(Statement::Select(_))),
+        "{:?}",
+        o.analyzed
+    );
+    // Once, for the statement that runs; the plan drawn runs nothing.
+    assert_eq!(ran.get(), 1);
+    let o = options_of("EXPLAIN SELECT n, (SELECT 1) FROM t");
+    assert_eq!(o.target_init_plans.len(), 1);
+    assert!(o.analyzed.is_none());
+    let o = options_of("EXPLAIN ANALYZE SELECT n, (SELECT 1) FROM t WHERE n = (SELECT 2)");
+    assert_eq!(o.target_init_plans.len(), 1);
+    assert!(o.analyzed.is_none());
+    assert_eq!(ran.get(), 1);
+}

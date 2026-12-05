@@ -113,7 +113,7 @@ def test_a_select_list_initplan_is_numbered_and_charged(
     assert _plan(rust_pg, query) == expected
 
 
-@pytest.mark.backlog("RP-1742")
+@pytest.mark.backlog_fixed("RP-1742")
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
@@ -136,12 +136,134 @@ def test_a_select_list_initplan_is_numbered_and_charged(
                 "    ->  Result (actual rows=1 loops=1)",
             ],
         ),
+        (
+            "explain (analyze, costs off, timing off, summary off) "
+            "select a + (select 1) from e where a < 3",
+            [
+                "Seq Scan on e (actual rows=2 loops=1)",
+                "  Filter: (a < 3)",
+                "  Rows Removed by Filter: 998",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result (actual rows=1 loops=1)",
+            ],
+        ),
+        (
+            "explain (analyze, costs off, timing off, summary off) "
+            "select (select 1), (select 2) from e where a < 2",
+            [
+                "Seq Scan on e (actual rows=1 loops=1)",
+                "  Filter: (a < 2)",
+                "  Rows Removed by Filter: 999",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result (actual rows=1 loops=1)",
+                "  InitPlan 2 (returns $1)",
+                "    ->  Result (actual rows=1 loops=1)",
+            ],
+        ),
+        # No row computed the select list: the InitPlan never ran.
+        (
+            "explain (analyze, costs off, timing off, summary off) "
+            "select a, (select 1) from e where a < 0",
+            [
+                "Seq Scan on e (actual rows=0 loops=1)",
+                "  Filter: (a < 0)",
+                "  Rows Removed by Filter: 1000",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result (never executed)",
+            ],
+        ),
+        (
+            "explain (analyze, costs off, timing off, summary off) "
+            "select a, (select 1) from e where a < 3 limit 0",
+            [
+                "Limit (actual rows=0 loops=1)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result (never executed)",
+                "  ->  Seq Scan on e (never executed)",
+                "        Filter: (a < 3)",
+            ],
+        ),
+        (
+            "explain (analyze, costs off, timing off, summary off) "
+            "select a, (select 1) from e limit 2",
+            [
+                "Limit (actual rows=2 loops=1)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result (actual rows=1 loops=1)",
+                "  ->  Seq Scan on e (actual rows=2 loops=1)",
+            ],
+        ),
+        # The rows an OFFSET skips were computed.
+        (
+            "explain (analyze, costs off, timing off, summary off) "
+            "select a, (select 1) from e offset 2000",
+            [
+                "Limit (actual rows=0 loops=1)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result (actual rows=1 loops=1)",
+                "  ->  Seq Scan on e (actual rows=1000 loops=1)",
+            ],
+        ),
+        # The statement runs with the subquery's value, not a stand-in.
+        (
+            "explain (analyze, costs off, timing off, summary off) select 1/(select 0) from e",
+            ["ERROR 22012: division by zero"],
+        ),
     ],
 )
 def test_analyze_draws_a_select_list_initplan(
     query: str, expected: list[str], rust_pg: Any
 ) -> None:
-    """Each is 0A000 `SubLink is not supported yet` (RP-1742)."""
+    """The first two were 0A000 `SubLink is not supported yet` (RP-1742):
+    under ANALYZE the statement ran as EXPLAIN planned it, its subqueries
+    unresolved."""
+    assert _plan(rust_pg, query) == expected
+
+
+@pytest.mark.backlog("RP-2059")
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            "explain (analyze, costs off, timing off, summary off) "
+            "select a from e where a = (select 1)",
+            [
+                "Seq Scan on e (actual rows=1 loops=1)",
+                "  Filter: (a = $0)",
+                "  Rows Removed by Filter: 999",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result (actual rows=1 loops=1)",
+            ],
+        ),
+        (
+            "explain (analyze, costs off, timing off, summary off) "
+            "select a from e where a < 0 and a = (select 1)",
+            [
+                "Seq Scan on e (actual rows=0 loops=1)",
+                "  Filter: ((a < 0) AND (a = $0))",
+                "  Rows Removed by Filter: 1000",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result (never executed)",
+            ],
+        ),
+        (
+            "explain (analyze, costs off, timing off, summary off) "
+            "select a, (select 1) as x from e where b = (select 'v3'::text) and a < 30",
+            [
+                "Seq Scan on e (actual rows=3 loops=1)",
+                "  Filter: ((a < 30) AND (b = $1))",
+                "  Rows Removed by Filter: 997",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result (actual rows=1 loops=1)",
+                "  InitPlan 2 (returns $1)",
+                "    ->  Result (actual rows=1 loops=1)",
+            ],
+        ),
+    ],
+)
+def test_analyze_draws_a_quals_initplan(query: str, expected: list[str], rust_pg: Any) -> None:
+    """The first and third are 0A000 `SubLink is not supported yet`; the
+    second prints the subquery in its Filter and no InitPlan (RP-2059)."""
     assert _plan(rust_pg, query) == expected
 
 
@@ -194,6 +316,15 @@ def test_analyze_draws_a_select_list_initplan(
             ["Update on e", "  InitPlan 1 (returns $0)", "    ->  Result", "  ->  Seq Scan on e"],
         ),
         (
+            "explain (costs off) select (select 1 where false)",
+            [
+                "Result",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result",
+                "          One-Time Filter: false",
+            ],
+        ),
+        (
             "explain (costs off) delete from e where a = (select 1)",
             [
                 "Delete on e",
@@ -209,7 +340,8 @@ def test_an_initplan_of_another_shape_is_drawn(
     query: str, expected: list[str], rust_pg: Any
 ) -> None:
     """All but the DELETE are 0A000 `SubLink is not supported yet`; the DELETE
-    prints the subquery in its Filter and no InitPlan (RP-1743)."""
+    prints the subquery in its Filter and no InitPlan (RP-1743). A subquery
+    with a WHERE is not one `initplan::sub` recognises."""
     assert _plan(rust_pg, query) == expected
 
 

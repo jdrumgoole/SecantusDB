@@ -3013,6 +3013,26 @@ pub(crate) fn name_relations(n: &mut PlanNode, verbose: bool) {
     }
 }
 
+/// Whether the select list of the plan under `tree` was computed for a
+/// row, `rows` the rows the statement returned (RP-1742): an InitPlan of
+/// the select list runs the first time its parameter is read
+/// (`ExecSetParamPlan`), which is the first row the node projecting the
+/// target list returns. A Limit projects nothing of its own: the node under
+/// it does, for the rows an OFFSET skips too, and never when the Limit
+/// never ran it.
+pub(crate) fn select_list_computed(tree: &PlanNode, rows: usize) -> bool {
+    let mut n = tree;
+    let mut computed = rows;
+    while n.name == "Limit" && n.children.len() == 1 {
+        n = &n.children[0];
+        if n.actual_loops == Some(0) {
+            return false;
+        }
+        computed = n.actual_rows.unwrap_or(computed);
+    }
+    computed > 0
+}
+
 pub(crate) fn render_text(
     root: &PlanNode,
     options: &ExplainOptions,
@@ -9198,6 +9218,7 @@ mod heap_fetches_tests {
             removed_reads: Vec::new(),
             init_plans: Vec::new(),
             target_init_plans: Vec::new(),
+            analyzed: None,
             modify_table: None,
             sort_keys: None,
             series_scan: None,
@@ -9427,8 +9448,8 @@ mod placed_join_cond_tests {
 #[cfg(test)]
 mod merge_chain_joins_tests {
     use super::{
-        merge_chain_joins, number_cte_relations, qualify_keys_by_scan, requalified, ChainMerge,
-        ChainMerges, ChainNest, MergeInput, PlanNode,
+        merge_chain_joins, number_cte_relations, qualify_keys_by_scan, requalified,
+        select_list_computed, ChainMerge, ChainMerges, ChainNest, MergeInput, PlanNode,
     };
 
     /// The chain `reorder_three_table_chain` draws: `e` against a Hash of
@@ -9644,6 +9665,42 @@ mod merge_chain_joins_tests {
         let mut after = Vec::new();
         names(&tree, 0, &mut after);
         assert_eq!(after, before);
+    }
+
+    /// A select list's InitPlan ran where the node computing the list
+    /// returned a row (RP-1742): the statement's own rows, or under a Limit
+    /// its input's, an OFFSET's skipped rows among them; never where the
+    /// Limit never ran its input. PostgreSQL 15.20: `select a, (select 1)
+    /// from e where a < 0` and `... limit 0` never execute it, `... offset
+    /// 2000` does.
+    #[test]
+    fn a_select_list_initplan_runs_where_the_list_was_computed() {
+        let scan = |rows: Option<usize>, loops: Option<usize>| {
+            let mut n = PlanNode::new("Seq Scan on e");
+            n.actual_rows = rows;
+            n.actual_loops = loops;
+            n
+        };
+        assert!(select_list_computed(&scan(None, None), 2));
+        assert!(!select_list_computed(&scan(None, None), 0));
+        assert!(select_list_computed(
+            &PlanNode::over("Sort", scan(None, None)),
+            2
+        ));
+        // OFFSET 2000 over 1,000 rows: the scan computed them all.
+        assert!(select_list_computed(
+            &PlanNode::over("Limit", scan(Some(1000), None)),
+            0
+        ));
+        // LIMIT 0: the scan never ran.
+        assert!(!select_list_computed(
+            &PlanNode::over("Limit", scan(None, Some(0))),
+            0
+        ));
+        assert!(!select_list_computed(
+            &PlanNode::over("Limit", scan(Some(0), None)),
+            0
+        ));
     }
 
     /// A plan with a CTE that is not inlined prefixes every Sort Key and
