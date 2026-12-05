@@ -354,6 +354,31 @@ pub(crate) fn simplify_where(where_clause: &pg_query::protobuf::Node) -> Result<
     })
 }
 
+/// Does `quals` fold to a constant FALSE or NULL, as `eval_const_expressions`
+/// folds a subquery's WHERE before `pull_up_subqueries` moves it: the
+/// relation it filters is then dummy (`relation_excluded_by_constraints`).
+pub(crate) fn folds_to_false(quals: &pg_query::protobuf::Node) -> bool {
+    let mut q = quals.clone();
+    if fold_calls(&mut q).is_err() {
+        return false;
+    }
+    matches!(
+        simplify_where(&q),
+        Ok(Simplified::Constant(ConstQual::False | ConstQual::Null))
+    ) || matches!(bool_const(&q), Some(ConstQual::False | ConstQual::Null))
+}
+
+/// The constant `false`, as a qual that makes its relation dummy prints
+/// (`One-Time Filter: false`).
+pub(crate) fn false_node() -> pg_query::protobuf::Node {
+    const_node(ConstQual::False)
+}
+
+/// Is `n` the constant `false` [`false_node`] writes.
+pub(crate) fn is_false(n: &pg_query::protobuf::Node) -> bool {
+    bool_const(n) == Some(ConstQual::False)
+}
+
 /// `like_escape(pattern, escape)` of two constants, as `MB_do_like_escape`
 /// rewrites the pattern for the default escape `\`; `None` for an escape
 /// that is not one character (which raises at run time instead).

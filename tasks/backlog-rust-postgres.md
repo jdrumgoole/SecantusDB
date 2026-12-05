@@ -3193,18 +3193,37 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join of two large tables is parallel]
       Backlog-ID: RP-1706
 
-- [ ] **EXPLAIN scans a join side that a constant FALSE WHERE empties.**
-      `explain (costs off) select e.b, s.b from e left join (select * from
-      k where false) s on s.a = e.a` prints `Join Filter: false` over a
-      `Seq Scan on k`, and a FULL join to one `Index Scan using k_pkey on
-      k s`; a private PostgreSQL 15.20 cluster makes the side a dummy
-      relation (`set_dummy_rel_pathlist`) and prints `Hash Cond: (e.a =
-      a)` over a Hash of a `Result` with `One-Time Filter: false` for
-      both. RP-1328's `quals_below` leaves a qual that reads no relation
-      where it was written. The rows are right. Found while working
-      RP-1328.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a subquery of no rows], tests/backlog/test_rp_explain_costs.py::test_plan[a full join to a subquery of no rows]
-      Backlog-ID: RP-1730
+- [ ] **A join to a dummy relation is unpriced in EXPLAIN.** `explain
+      select e.b, s.b from e left join (select * from k where false) s on
+      s.a = e.a` prints zeros on every node; a private PostgreSQL 15.20
+      cluster prints `Hash Left Join  (cost=0.00..17.64 rows=1000
+      width=3)` over `Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)`
+      and a Hash and a `Result` of `(cost=0.00..0.00 rows=0 width=0)`, and
+      the same numbers for the FULL join to `(select a as x from k where
+      false)`. The dummy relation's zero rows go through
+      `initial_cost_hashjoin` and `final_cost_hashjoin` (an inner-unique
+      join, its semijoin factors from the key's statistics), and its
+      columns add nothing to the join's width: `set_dummy_rel_pathlist`
+      never sizes them. RP-1730 made the side dummy; the two-table hash
+      estimate refuses its `false` filter, and the path search
+      (hash, merge, nested loop) over an inner side of no rows is not
+      modelled. Found while working RP-1730.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join to a subquery of no rows is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a full join to a subquery of no rows is priced]
+      Backlog-ID: RP-2048
+
+- [ ] **EXPLAIN joins a table to a dummy join side's column.** `explain
+      (costs off) select e.b, s.b, u.b from e left join (select * from k
+      where false) s on s.a = e.a left join u on u.a = s.a` prints a Hash
+      Left Join on `(a = u.a)` over the dummy side's join and a `Seq Scan
+      on u`; a private PostgreSQL 15.20 cluster prints one Hash Left Join
+      on `(e.a = a)` over `Seq Scan on e` and a Hash of a `Result` with
+      `One-Time Filter: false`, and no scan of `u`: the second ON is strict
+      in the dummy side, so the joins reassociate (`make_outerjoininfo`'s
+      identity 3), `k` left join `u` has a dummy preserved side and is dummy
+      (`populate_joinrel_with_paths`), and `e` joins that. The rows are
+      right. Found while working RP-1730.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join over a left join to a subquery of no rows]
+      Backlog-ID: RP-2049
 
 - [ ] **A CTE Scan under a Filter, a Sort or an Aggregate is unpriced.**
       `explain with c as materialized (select a from k) select * from c

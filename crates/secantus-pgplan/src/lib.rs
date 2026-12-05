@@ -4193,6 +4193,12 @@ pub struct ExplainOptions {
     /// more distinct constants: that side's name and how many `false`
     /// pseudoconstants gate its scan as a `Result` (RP-400).
     pub nullable_gate: Option<(String, usize)>,
+    /// A JOIN's side pulled up from a subquery whose WHERE folded to a
+    /// constant FALSE or NULL: the name its relation is read under. The
+    /// relation is dummy (`relation_excluded_by_constraints`), a `Result`
+    /// with `One-Time Filter: false` where its scan would be, and no plan
+    /// node scans it, so its columns print unqualified (RP-1730).
+    pub dummy_sides: Vec<String>,
     /// The WHERE folded to a constant FALSE or NULL: the relation is dummy,
     /// and the plan is a `Result` with `One-Time Filter: false` where its
     /// scan (or join) would be (RP-409).
@@ -14097,6 +14103,7 @@ fn plan_explain_statement(
         subquery_quals: Vec::new(),
         one_time_false: 0,
         nullable_gate: None,
+        dummy_sides: Vec::new(),
         dummy_relation: false,
         modify_table: None,
         sort_keys: None,
@@ -14469,6 +14476,12 @@ fn plan_explain_statement(
                     Some((plain, pushed)) => (plain, pushed.clone()),
                     None => (s, Vec::new()),
                 };
+                // One whose filter is the constant `false` is dummy (RP-1730).
+                options.dummy_sides = scan_pushed
+                    .iter()
+                    .filter(|(_, _, q)| const_quals::is_false(q))
+                    .map(|(alias, _, _)| alias.clone())
+                    .collect();
                 // A constant TRUE ON conjunct is folded away (RP-394), and an
                 // inner join's one-table ON conjunct is printed on its table's
                 // scan, as the planner runs it (RP-391).
@@ -58863,6 +58876,12 @@ fn join_const_contradiction(query: &N, lookup: &dyn Fn(&str) -> Option<TableDef>
     let mut parts = Vec::new();
     for q in quals {
         flatten(q, &mut parts);
+    }
+    // A conjunct of an inner ON that folds to constant FALSE or NULL (a
+    // pulled-up side's WHERE among them) is a pseudoconstant qual of the
+    // join that `restriction_is_constant_false` makes dummy (RP-1730).
+    if parts.iter().any(|p| const_quals::folds_to_false(p)) {
+        return true;
     }
     // A column reference resolved to (relation index, column, its type).
     let column = |n: Option<&PNode>| -> Option<(usize, String, String)> {

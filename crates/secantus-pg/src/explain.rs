@@ -4043,6 +4043,55 @@ pub(crate) fn gate_named_scan(root: &mut PlanNode, gate: &Option<(String, usize)
     scan.children.push(child);
 }
 
+/// Each JOIN side in `sides` is a dummy relation (RP-1730): a subquery
+/// whose WHERE folded to constant FALSE or NULL, pulled up as its table.
+/// `set_dummy_rel_pathlist` leaves it a `Result` costing nothing, with
+/// `One-Time Filter: false` and nothing under it, where its scan would be;
+/// a Hash over it hashes nothing. No plan node scans the relation, so
+/// `select_rtable_names_for_explain` names it nothing and every column of
+/// it prints unqualified (`e.a = a`).
+pub(crate) fn dummy_sides(root: &mut PlanNode, sides: &[String]) {
+    fn scan_of(n: &PlanNode, name: &str) -> bool {
+        is_scan_name(&n.name)
+            && n.name
+                .rsplit_once(" on ")
+                .is_some_and(|(_, r)| r.split_whitespace().last() == Some(name))
+    }
+    fn replace(n: &mut PlanNode, name: &str) -> bool {
+        if let Some(at) = n.children.iter().position(|c| scan_of(c, name)) {
+            let scan = &mut n.children[at];
+            let mut result = PlanNode::new("Result");
+            result.estimate = scan.estimate.map(|_| (0.0, 0.0, 0.0, 0));
+            result.actual_rows = scan.actual_rows;
+            result.actual_loops = scan.actual_loops;
+            result
+                .details
+                .push(("One-Time Filter".into(), "false".into()));
+            *scan = result;
+            if n.name == "Hash" {
+                n.estimate = n.estimate.map(|_| (0.0, 0.0, 0.0, 0));
+            }
+            return true;
+        }
+        n.children.iter_mut().any(|c| replace(c, name))
+    }
+    fn unqualify_all(n: &mut PlanNode, name: &str) {
+        for (_, v) in &mut n.details {
+            *v = unqualify(v, name);
+        }
+        for c in &mut n.children {
+            unqualify_all(c, name);
+        }
+    }
+    for name in sides {
+        // As EXPLAIN prints it, in the scan's name and a qualifier.
+        let name = secantus_pgplan::scalar::quote_identifier(name);
+        if replace(root, &name) {
+            unqualify_all(root, &name);
+        }
+    }
+}
+
 /// A relation whose WHERE folded to constant FALSE or NULL is dummy
 /// (`relation_excluded_by_constraints`, RP-409): where its scan, or the join
 /// of its tables, would be, PostgreSQL prints a `Result` costing nothing
@@ -8920,6 +8969,7 @@ mod heap_fetches_tests {
             subquery_quals: Vec::new(),
             one_time_false: 0,
             nullable_gate: None,
+            dummy_sides: Vec::new(),
             dummy_relation: false,
             semi_join: None,
             join_removals: Vec::new(),

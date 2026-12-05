@@ -55613,6 +55613,9 @@ impl PgHandler {
                 if let Some(scan) = explain::take_barrier_read() {
                     explain::draw_barrier_read(&mut tree, &scan);
                 }
+                // A JOIN side made dummy, every detail above it attached
+                // (RP-1730).
+                explain::dummy_sides(&mut tree, &options.dummy_sides);
                 // Another EXPLAIN asked for this plan (RP-1330).
                 if explain::capture_tree(&tree) {
                     return Ok(Vec::new());
