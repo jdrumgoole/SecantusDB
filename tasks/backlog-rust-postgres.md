@@ -2557,7 +2557,14 @@ a regression test.
       its relations carry no width. So does a chain whose class a WHERE
       constant fixes (RP-1065, `PgHandler::chain_class_constant`), drawn
       as Nested Loops in its written order, which the search does not
-      weigh at all (`three_table_plan` declines a class with a constant):
+      weigh at all (`three_table_plan` declines a class with a constant),
+      so neither its order nor a Materialize is chosen: over `d (a int, b
+      text)` of 200 rows, `g % 50` (4 rows each `a`), 15.20 puts a
+      Materialize over `d2` and `d3` in `d join d d2 on d.a = d2.a join d
+      d3 on d3.a = d2.a where d.a = 3`, and `k`'s one-row Index Scan outer
+      in `d join k on d.a = k.a join d d3 on d3.a = k.a where d.a = 3`;
+      this server draws neither, and EXPLAIN ANALYZE counts the chain as
+      drawn (RP-1571, `count_class_chain`):
       `... join k k2 on k2.a = e.a where e.a = 3` is `0.55..34.10` on a
       private PostgreSQL 15.20 cluster, the lower join `0.28..25.80`.
       The gap test measures (2). Found while working RP-966.
@@ -2706,22 +2713,6 @@ a regression test.
       while working RP-1301.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a range over a never analysed table is a bitmap scan], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join over never analysed tables]
       Backlog-ID: RP-1553
-
-- [ ] **A class-constant join is not drawn under ANALYZE below a LIMIT or
-      in a chain of three tables.** `explain (analyze, costs off, timing
-      off, summary off) select e.b, k.b from e join k on e.a = k.a where
-      e.a = 3 limit 1` (`e`, `k` analysed, 1000 rows, `k.a` the primary
-      key) prints `Limit` over a bare `Hash Join`; a private PostgreSQL
-      15.20 cluster prints the Nested Loop plain EXPLAIN draws here too,
-      `(actual rows=1 loops=1)`, over `Seq Scan on e` (`Rows Removed by
-      Filter: 2`, as the Limit stops the scan) and `Index Scan using
-      k_pkey on k`. `... join k k2 on k2.a = k.a where e.a = 3` prints
-      Hash Joins; 15.20 prints two Nested Loops, each scan counted. Both
-      drawings (`limit_lifted`, `class_constant_chain`) are skipped under
-      ANALYZE, and `count_class_loop` (join_analyze.rs) counts one loop
-      run to its end. Found while working RP-1303.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a class constant join under a limit], tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a three-table class constant chain]
-      Backlog-ID: RP-1571
 
 - [ ] **EXPLAIN ANALYZE of a class-constant join counts nothing over an
       index-only or bitmap scan of a heap with dead versions.** With `k`'s
@@ -7976,8 +7967,44 @@ analysed `e` and `k` (`k.a` the primary key).
       it at the first row). Over `where k.a is null` the join is also
       drawn LEFT with `Filter: (k.a IS NULL)` where 15.20 prints `Hash Anti
       Join (actual rows=0 loops=1)`. `limit_lifted` (lib.rs), which draws
-      the join's fractional path under a Limit, is skipped under ANALYZE,
-      and the counts must stop where the Limit stops the join. RP-1571 is
-      the class-constant case of this.
+      the join's fractional path under a Limit, is skipped under ANALYZE
+      but for a class-constant join with no ORDER BY, whose loop stops
+      where the Limit stops it since RP-1571 (`run_class_loop`'s `stop`);
+      the same counts are wanted here.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a left join under a limit], tests/backlog/test_rp_explain_costs.py::test_plan[analyze of an anti join under a limit]
       Backlog-ID: RP-2000
+
+## Found while working RP-1571 (2026-12-05)
+
+Measured on a private PostgreSQL 15.20 cluster over the gap tests'
+analysed `e` and `k` (`k.a` the primary key).
+
+- [ ] **EXPLAIN ANALYZE of a class-constant join with an ORDER BY under a
+      LIMIT prints the hash join the executor runs, and counts nothing
+      below the Sort.** `explain (analyze, costs off, timing off, summary
+      off) select e.b, k.b from e join k on e.a = k.a where e.a = 3 order
+      by k.b limit 1` prints `Limit (actual rows=1 loops=1)` over a bare
+      `Sort` and `Hash Join`; 15.20 prints the `Nested Loop` plain EXPLAIN
+      already draws, `Sort (actual rows=1 loops=1)` with `Sort Method:
+      quicksort  Memory: 25kB`, and each scan counted to its end (`Rows
+      Removed by Filter: 999`: the Sort reads the whole join). The Limit's
+      lift (`limit_lifted`, lib.rs) runs under ANALYZE only with no ORDER
+      BY since RP-1571, and `count_class_loop` (join_analyze.rs) counts a
+      Limit straight over the loop or a Sort with none above it.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a class constant join ordered under a limit]
+      Backlog-ID: RP-2018
+
+- [ ] **A class-constant chain of three tables under a LIMIT is drawn as
+      Hash Joins.** `explain (costs off) select e.b, k.b, k2.b from e join
+      k on e.a = k.a join k k2 on k2.a = k.a where e.a = 3 limit 1` prints
+      `Limit` over two `Hash Join`s on `(e.a = k.a)` and `(k.a = k2.a)`
+      over Seq Scans; 15.20 prints the two Nested Loops it draws without
+      the LIMIT (RP-1065), `Seq Scan on e` and `Index Scan using k_pkey`
+      on `k` and `k2`, each `Index Cond: (a = 3)`, and under ANALYZE each
+      node counted where the Limit stopped it (`Rows Removed by Filter:
+      2`). `chain_class_constant` (scan_estimate.rs) declines a select
+      with a LIMIT, and the Limit's lift (`limit_lifted`) takes only a
+      two-table join, which it puts back over the join's estimate: the
+      chain has none (RP-1059 (5)).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class constant chain under a limit], tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a class constant chain under a limit]
+      Backlog-ID: RP-2019

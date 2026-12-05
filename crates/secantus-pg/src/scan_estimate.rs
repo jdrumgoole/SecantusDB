@@ -48,6 +48,9 @@ pub(crate) struct ChainConstant {
     pub indexes: Vec<(String, Option<(String, bool)>)>,
     /// The WHERE's conjuncts over more than one table, in its order.
     pub spanning: Vec<ChainQual>,
+    /// Each table's scan, the class's constant in its filter, as EXPLAIN
+    /// ANALYZE counts it (RP-1571).
+    pub scans: Vec<ClassScan>,
 }
 
 /// A chain's WHERE conjunct over more than one table
@@ -4462,11 +4465,22 @@ impl PgHandler {
             }
             indexes.push((s.alias.clone(), index.map(|ix| (ix.name, ix.only))));
         }
+        let scans = sides
+            .into_iter()
+            .map(|s| ClassScan {
+                alias: s.alias,
+                table: s.table,
+                filter: s.filter,
+                exprs: false,
+                joined_on: Vec::new(),
+            })
+            .collect();
         Some(ChainConstant {
             implied,
             from,
             indexes,
             spanning,
+            scans,
         })
     }
 
@@ -13207,6 +13221,7 @@ fn cheaper_merge((first, second): &MergePair) -> (bool, secantus_pgplan::joincos
 
 /// One scan of a class-constant join, as EXPLAIN ANALYZE counts it
 /// (RP-1303).
+#[derive(Debug)]
 pub(crate) struct ClassScan {
     pub(crate) alias: String,
     pub(crate) table: String,
@@ -17091,6 +17106,7 @@ mod chain_qual_tests {
             from: ("e".into(), "a".into()),
             indexes: Vec::new(),
             spanning,
+            scans: Vec::new(),
         };
         let rels = || vec!["e".to_string(), "k".to_string()];
         let span = |ops: f64, kind| ChainQual {

@@ -9025,7 +9025,8 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "]",
         ],
     ),
-    # Found with it, still open.
+    # Found with it, fixed since (RP-1571): the Limit stops the loop at
+    # its row, and a chain of three is drawn and counted.
     "analyze of a class constant join under a limit": (
         "RP-1571",
         _ANALYSED,
@@ -9039,6 +9040,53 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              Rows Removed by Filter: 2",
             "        ->  Index Scan using k_pkey on k (actual rows=1 loops=1)",
             "              Index Cond: (a = 3)",
+        ],
+    ),
+    "analyze of a class constant join under a limit 0": (
+        "RP-1571",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) select e.b, k.b from e"
+        " join k on e.a = k.a where e.a = 3 limit 0",
+        [
+            "Limit (actual rows=0 loops=1)",
+            "  ->  Nested Loop (never executed)",
+            "        ->  Seq Scan on e (never executed)",
+            "              Filter: (a = 3)",
+            "        ->  Index Scan using k_pkey on k (never executed)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "analyze of a class constant join past its offset": (
+        "RP-1571",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) select e.b, k.b from e"
+        " join k on e.a = k.a where e.a = 3 limit 1 offset 1",
+        [
+            "Limit (actual rows=0 loops=1)",
+            "  ->  Nested Loop (actual rows=1 loops=1)",
+            "        ->  Seq Scan on e (actual rows=1 loops=1)",
+            "              Filter: (a = 3)",
+            "              Rows Removed by Filter: 999",
+            "        ->  Index Scan using k_pkey on k (actual rows=1 loops=1)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "analyze of a three-table class constant chain over a seq scan": (
+        "RP-1571",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) select e.b, k.b, k2.b"
+        " from e join k on e.a = k.a join e k2 on k2.a = k.a where e.a = 3",
+        [
+            "Nested Loop (actual rows=1 loops=1)",
+            "  ->  Nested Loop (actual rows=1 loops=1)",
+            "        ->  Seq Scan on e (actual rows=1 loops=1)",
+            "              Filter: (a = 3)",
+            "              Rows Removed by Filter: 999",
+            "        ->  Index Scan using k_pkey on k (actual rows=1 loops=1)",
+            "              Index Cond: (a = 3)",
+            "  ->  Seq Scan on e k2 (actual rows=1 loops=1)",
+            "        Filter: (a = 3)",
+            "        Rows Removed by Filter: 999",
         ],
     ),
     "analyze of a three-table class constant chain": (
@@ -9056,6 +9104,61 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              Index Cond: (a = 3)",
             "  ->  Index Scan using k_pkey on k k2 (actual rows=1 loops=1)",
             "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Found with it, still open: an ORDER BY under the LIMIT (RP-2018),
+    # and a chain of three under one (RP-2019).
+    "analyze of a class constant join ordered under a limit": (
+        "RP-2018",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) select e.b, k.b from e"
+        " join k on e.a = k.a where e.a = 3 order by k.b limit 1",
+        [
+            "Limit (actual rows=1 loops=1)",
+            "  ->  Sort (actual rows=1 loops=1)",
+            "        Sort Key: k.b",
+            "        Sort Method: quicksort  Memory: 25kB",
+            "        ->  Nested Loop (actual rows=1 loops=1)",
+            "              ->  Seq Scan on e (actual rows=1 loops=1)",
+            "                    Filter: (a = 3)",
+            "                    Rows Removed by Filter: 999",
+            "              ->  Index Scan using k_pkey on k (actual rows=1 loops=1)",
+            "                    Index Cond: (a = 3)",
+        ],
+    ),
+    "a class constant chain under a limit": (
+        "RP-2019",
+        _ANALYSED,
+        "explain (costs off) select e.b, k.b, k2.b from e join k on e.a = k.a"
+        " join k k2 on k2.a = k.a where e.a = 3 limit 1",
+        [
+            "Limit",
+            "  ->  Nested Loop",
+            "        ->  Nested Loop",
+            "              ->  Seq Scan on e",
+            "                    Filter: (a = 3)",
+            "              ->  Index Scan using k_pkey on k",
+            "                    Index Cond: (a = 3)",
+            "        ->  Index Scan using k_pkey on k k2",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "analyze of a class constant chain under a limit": (
+        "RP-2019",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) select e.b, k.b, k2.b"
+        " from e join k on e.a = k.a join k k2 on k2.a = k.a where e.a = 3 limit 1",
+        [
+            "Limit (actual rows=1 loops=1)",
+            "  ->  Nested Loop (actual rows=1 loops=1)",
+            "        ->  Nested Loop (actual rows=1 loops=1)",
+            "              ->  Seq Scan on e (actual rows=1 loops=1)",
+            "                    Filter: (a = 3)",
+            "                    Rows Removed by Filter: 2",
+            "              ->  Index Scan using k_pkey on k (actual rows=1 loops=1)",
+            "                    Index Cond: (a = 3)",
+            "        ->  Index Scan using k_pkey on k k2 (actual rows=1 loops=1)",
+            "              Index Cond: (a = 3)",
         ],
     ),
     "analyze of a class constant join over a dead version": (
@@ -28081,6 +28184,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1571",
         "RP-1551",
         "RP-1570",
         "RP-1550",

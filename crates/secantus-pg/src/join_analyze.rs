@@ -2431,8 +2431,11 @@ impl PgHandler {
     /// run over its two scans: each Seq Scan's, index scan's or bitmap
     /// scan's own counts under its filter, the class's constant in it.
     /// Counted before the statement runs, as a lone scan's index tuples
-    /// are (RP-384). `None` for any other plan, and where any count
-    /// cannot be accounted for exactly.
+    /// are (RP-384). Under a bare Limit (RP-1571) the loop runs until the
+    /// Limit has its rows past its offset: `ExecLimit` asks for no row
+    /// after those, so each scan stops where that row was read. `None`
+    /// for any other plan, and where any count cannot be accounted for
+    /// exactly.
     pub(crate) fn count_class_loop(
         &self,
         tree: &PlanNode,
@@ -2440,7 +2443,27 @@ impl PgHandler {
     ) -> Option<ClassLoopCounts> {
         use secantus_pgplan::Statement;
         let node = class_loop(tree)?;
+        // The rows the Limit takes from the join, and its offset.
+        let mut limited = None;
+        let mut offset = 0usize;
         let scans = match stmt {
+            Statement::Select(sel) if tree.name == "Limit" => {
+                if !sel.order.is_empty() || sel.with_ties {
+                    return None;
+                }
+                offset = usize::try_from(sel.offset).ok()?;
+                // A LIMIT 0 reads nothing (`LIMIT_EMPTY`), whatever its
+                // offset.
+                limited = match sel.limit {
+                    Some(0) => Some(0),
+                    Some(n) => Some(offset.checked_add(usize::try_from(n).ok()?)?),
+                    None => None,
+                };
+                let mut cleared = sel.clone();
+                cleared.limit = None;
+                cleared.offset = 0;
+                self.class_join_scans(&cleared)?
+            }
             Statement::Select(sel) => {
                 let cleared = if tree.name == "Sort" {
                     // Ordered by the keys no WHERE constant fixes (RP-1348).
@@ -2486,6 +2509,12 @@ impl PgHandler {
         let outer = self.count_class_leaf(outer_node, outer_scan)?;
         let inner = self.count_class_leaf(inner_node, inner_scan)?;
         let loops = outer.rows.len();
+        // An index's scan gives its rows in the index's order, not the
+        // Seq Scan's they are held in: where the Limit stops one part way,
+        // which rows it read is not known.
+        let partly = |leaf: &LeafCounts, read: usize| {
+            leaf.candidates.is_some_and(|n| n > 1) && (read < leaf.rows.len() || leaf.removed > 0)
+        };
         // `single_match` (`ExecNestLoop`): an inner-unique join leaves its
         // inner side at the first match. The rows are in a Seq Scan's
         // order, so an index's scan is followed only where it reads one.
@@ -2500,6 +2529,7 @@ impl PgHandler {
                 &inner.removed_before,
                 inner.removed,
                 false,
+                limited,
                 |_, _| Some(true),
             )?,
             Some(c) => {
@@ -2526,6 +2556,7 @@ impl PgHandler {
                     &inner.removed_before,
                     inner.removed,
                     single,
+                    limited,
                     |o, i| {
                         let mut pair = outer_rows[o].clone();
                         pair.extend(inner_rows[i].clone());
@@ -2535,12 +2566,67 @@ impl PgHandler {
                 )?
             }
         };
+        if let Some((read, inner_read)) = run.stopped {
+            if partly(&outer, read) || inner_read.is_some_and(|i| partly(&inner, i)) {
+                return None;
+            }
+        }
         Some(ClassLoopCounts {
             outer,
             inner,
+            loops: run.loops,
             run,
-            loops,
             filtered: cond.is_some(),
+            offset,
+        })
+    }
+
+    /// A left-deep chain of three or more tables whose join keys a WHERE
+    /// constant's class holds (RP-1065), drawn as Nested Loops with no
+    /// join clause (`class_constant_chain`), counted for EXPLAIN ANALYZE
+    /// (RP-1571): with no clause every outer row joins every inner one,
+    /// so each join returns the product of its sides' rows and runs its
+    /// inner scan once per outer row, a scan run no times never executed.
+    /// `None` for any other plan, a join with a qual, or a scan whose
+    /// counts are not known.
+    pub(crate) fn count_class_chain(
+        &self,
+        tree: &PlanNode,
+        stmt: &secantus_pgplan::Statement,
+    ) -> Option<ChainCounts> {
+        let secantus_pgplan::Statement::Select(sel) = stmt else {
+            return None;
+        };
+        let (outer_node, inners) = class_chain(tree)?;
+        let chain = self.chain_class_constant(sel)?;
+        let leaf = |n: &PlanNode| {
+            let (table, alias) = node_relation(n)?;
+            let scan = chain
+                .scans
+                .iter()
+                .find(|s| s.alias == alias && s.table == table)?;
+            self.count_class_leaf(n, scan)
+        };
+        let outer = leaf(outer_node)?;
+        let mut rows = outer.rows.len();
+        let mut joins = Vec::new();
+        let mut leaves = Vec::new();
+        for n in inners {
+            let inner = leaf(n)?;
+            let loops = rows;
+            rows = rows.checked_mul(inner.rows.len())?;
+            leaves.push(ChainLeaf {
+                rows: loops.checked_mul(inner.rows.len())?,
+                removed: loops.checked_mul(inner.removed)?,
+                loops,
+                counts: inner,
+            });
+            joins.push(rows);
+        }
+        Some(ChainCounts {
+            outer,
+            leaves,
+            joins,
         })
     }
 
@@ -2687,9 +2773,37 @@ impl PgHandler {
 fn class_loop(tree: &PlanNode) -> Option<&PlanNode> {
     let node = match tree.children.as_slice() {
         [only] if tree.name == "Sort" || tree.name == "Aggregate" => only,
+        [only] if tree.name == "Limit" && tree.details.is_empty() => only,
         _ => tree,
     };
     (node.name == "Nested Loop" && node.skip_cond).then_some(node)
+}
+
+/// A class-constant chain's join under `tree` (RP-1571): its outermost
+/// scan, and its inner scans from the lowest join up. Every join a Nested
+/// Loop with no clause and no qual, its inner side a bare scan, the chain
+/// three tables or more.
+fn class_chain(tree: &PlanNode) -> Option<(&PlanNode, Vec<&PlanNode>)> {
+    let mut inners = Vec::new();
+    let mut node = tree;
+    while node.name == "Nested Loop" {
+        let [outer, inner] = node.children.as_slice() else {
+            return None;
+        };
+        if !node.skip_cond
+            || node.details.iter().any(|(k, _)| k != "Output")
+            || !inner.children.is_empty()
+        {
+            return None;
+        }
+        inners.push(inner);
+        node = outer;
+    }
+    if inners.len() < 2 || !node.children.is_empty() {
+        return None;
+    }
+    inners.reverse();
+    Some((node, inners))
 }
 
 /// A scan's table and alias, a bitmap heap scan's too.
@@ -2736,6 +2850,11 @@ struct LeafCounts {
 /// What running a class-constant join's loop counted, over every loop.
 #[derive(Debug, Default, PartialEq)]
 struct ClassRun {
+    /// The outer rows it read, each one inner scan's run.
+    loops: usize,
+    /// Where a Limit stopped it: the outer rows read, and the inner rows
+    /// the last run read where one did.
+    stopped: Option<(usize, Option<usize>)>,
     joined: usize,
     /// The pairs its Join Filter rejected.
     rejected: usize,
@@ -2753,30 +2872,59 @@ pub(crate) struct ClassLoopCounts {
     run: ClassRun,
     loops: usize,
     filtered: bool,
+    /// The offset of the Limit over the loop, whose rows it returns none
+    /// of.
+    offset: usize,
+}
+
+/// One inner scan of a class-constant chain, over all its runs.
+struct ChainLeaf {
+    counts: LeafCounts,
+    rows: usize,
+    removed: usize,
+    loops: usize,
+}
+
+/// What [`PgHandler::count_class_chain`] counted: the outermost scan, then
+/// each join's inner scan and the rows each join returned, from the
+/// lowest join up.
+pub(crate) struct ChainCounts {
+    outer: LeafCounts,
+    leaves: Vec<ChainLeaf>,
+    joins: Vec<usize>,
 }
 
 /// `ExecNestLoop` over `loops` outer rows: each reads the inner rows (its
 /// scan having rejected `removed_before[i]` by the `i`th, `removed` by
-/// its end) and leaves them at its first match under `single`. `None`
-/// where `holds` errors or a count overflows.
+/// its end) and leaves them at its first match under `single`. A Limit
+/// asks for `stop` rows (RP-1571), and the loop reads nothing past the
+/// one that makes them. `None` where `holds` errors or a count overflows.
 fn run_class_loop(
     loops: usize,
     removed_before: &[usize],
     removed: usize,
     single: bool,
+    stop: Option<usize>,
     holds: impl Fn(usize, usize) -> Option<bool>,
 ) -> Option<ClassRun> {
     let n_inner = removed_before.len();
     let mut run = ClassRun::default();
+    if stop == Some(0) {
+        run.stopped = Some((0, None));
+        return Some(run);
+    }
     for o in 0..loops {
+        run.loops += 1;
         let mut read = (n_inner, removed);
+        let mut halted = false;
         for (i, before) in removed_before.iter().enumerate() {
             if !holds(o, i)? {
                 run.rejected += 1;
                 continue;
             }
             run.joined += 1;
-            if single {
+            halted = stop == Some(run.joined);
+            if single || halted {
                 read = (i + 1, *before);
                 break;
             }
@@ -2784,6 +2932,10 @@ fn run_class_loop(
         run.fetched = run.fetched.checked_add(read.0)?;
         run.removed = run.removed.checked_add(read.1)?;
         run.deepest = run.deepest.max(read);
+        if halted {
+            run.stopped = Some((o + 1, Some(read.0)));
+            break;
+        }
     }
     Some(run)
 }
@@ -2797,21 +2949,30 @@ pub(crate) fn apply_class_loop(
     actual: Option<usize>,
 ) {
     let (run, loops) = (&counts.run, counts.loops);
-    if actual.is_some_and(|n| n != run.joined) || class_loop(tree).is_none() {
+    // A Limit returns the rows the loop gave it past its offset.
+    let returned = run.joined.saturating_sub(counts.offset);
+    if actual.is_some_and(|n| n != returned) || class_loop(tree).is_none() {
         return;
     }
+    // The outer scan's rows, and the Nested Loop's runs: none where a
+    // LIMIT 0 asked for nothing.
+    let (outer_rows, runs) = match run.stopped {
+        Some((0, _)) => ((0, 0), 0),
+        Some((read, _)) => ((read, counts.outer.removed_before[read - 1]), 1),
+        None => ((counts.outer.rows.len(), counts.outer.removed), 1),
+    };
     let node = if tree.name == "Nested Loop" {
         tree
     } else {
         let node = &mut tree.children[0];
         node.actual_rows = Some(run.joined);
+        node.actual_loops = Some(runs);
         node
     };
     if counts.filtered {
         node.join_filter_removed = Some(run.rejected);
     }
-    let returned = (counts.outer.rows.len(), counts.outer.removed);
-    apply_class_leaf(&mut node.children[0], &counts.outer, returned, 1);
+    apply_class_leaf(&mut node.children[0], &counts.outer, outer_rows, runs);
     let inner = &mut node.children[1];
     if inner.name == "Materialize" {
         inner.actual_rows = Some(averaged(run.fetched, loops));
@@ -2825,6 +2986,36 @@ pub(crate) fn apply_class_loop(
         );
     } else {
         apply_class_leaf(inner, &counts.inner, (run.fetched, run.removed), loops);
+    }
+}
+
+/// Print a class-constant chain's counts onto its joins and scans
+/// (RP-1571), where `actual`, the rows the statement returned, are the
+/// rows its top join counted.
+pub(crate) fn apply_class_chain(tree: &mut PlanNode, counts: &ChainCounts, actual: usize) {
+    if counts.joins.last() != Some(&actual) || counts.joins.len() != counts.leaves.len() {
+        return;
+    }
+    fn apply(node: &mut PlanNode, counts: &ChainCounts, level: usize) {
+        node.actual_rows = Some(counts.joins[level]);
+        node.actual_loops = Some(1);
+        let leaf = &counts.leaves[level];
+        apply_class_leaf(
+            &mut node.children[1],
+            &leaf.counts,
+            (leaf.rows, leaf.removed),
+            leaf.loops,
+        );
+        let outer = &mut node.children[0];
+        if level == 0 {
+            let returned = (counts.outer.rows.len(), counts.outer.removed);
+            apply_class_leaf(outer, &counts.outer, returned, 1);
+        } else {
+            apply(outer, counts, level - 1);
+        }
+    }
+    if class_chain(tree).is_some_and(|(_, inners)| inners.len() == counts.joins.len()) {
+        apply(tree, counts, counts.joins.len() - 1);
     }
 }
 
@@ -3051,19 +3242,48 @@ mod tests {
     fn a_unique_inner_side_is_left_at_its_first_match() {
         let before = [2, 5, 9];
         let hit = |o: usize, i: usize| Some(o == i);
-        let run = run_class_loop(2, &before, 11, true, hit).unwrap();
+        let run = run_class_loop(2, &before, 11, true, None, hit).unwrap();
         assert_eq!((run.joined, run.rejected), (2, 1));
         assert_eq!((run.fetched, run.removed), (1 + 2, 2 + 5));
         assert_eq!(run.deepest, (2, 5));
         // An outer row that matches nothing reads to the end.
-        let run = run_class_loop(4, &before, 11, true, hit).unwrap();
+        let run = run_class_loop(4, &before, 11, true, None, hit).unwrap();
         assert_eq!((run.joined, run.deepest), (3, (3, 11)));
         // Any other join reads every row on every loop.
-        let run = run_class_loop(2, &before, 11, false, hit).unwrap();
+        let run = run_class_loop(2, &before, 11, false, None, hit).unwrap();
         assert_eq!((run.joined, run.rejected), (2, 4));
         assert_eq!((run.fetched, run.removed), (6, 22));
-        let none = run_class_loop(0, &before, 11, false, hit).unwrap();
+        let none = run_class_loop(0, &before, 11, false, None, hit).unwrap();
         assert_eq!(none, ClassRun::default());
+    }
+
+    /// A Limit's rows (RP-1571): the loop reads no row past the one that
+    /// makes them, and a LIMIT 0 reads none at all.
+    #[test]
+    fn a_limit_stops_the_loop_at_its_last_row() {
+        let before = [2, 5, 9];
+        let every = |_: usize, _: usize| Some(true);
+        // Four rows of 2 x 3: the first outer row's three, then the
+        // second's first, its scan having rejected 2 rows by then.
+        let run = run_class_loop(2, &before, 11, false, Some(4), every).unwrap();
+        assert_eq!(
+            (run.joined, run.loops, run.stopped),
+            (4, 2, Some((2, Some(1))))
+        );
+        assert_eq!((run.fetched, run.removed), (3 + 1, 11 + 2));
+        // A Limit past the join's rows reads it all.
+        let run = run_class_loop(2, &before, 11, false, Some(7), every).unwrap();
+        assert_eq!((run.joined, run.loops, run.stopped), (6, 2, None));
+        assert_eq!((run.fetched, run.removed), (6, 22));
+        // Exactly its rows: stopped at the last, its rejections after it
+        // unread.
+        let run = run_class_loop(2, &before, 11, false, Some(6), every).unwrap();
+        assert_eq!((run.stopped, run.removed), (Some((2, Some(3))), 11 + 9));
+        let none = run_class_loop(2, &before, 11, false, Some(0), every).unwrap();
+        assert_eq!(
+            (none.joined, none.loops, none.stopped),
+            (0, 0, Some((0, None)))
+        );
     }
 
     #[test]
