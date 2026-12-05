@@ -392,6 +392,8 @@ fn cte_hash_side(
         no_stats: true,
         key_only_read: false,
         rel_rows: rows,
+        // A CTE Scan is parallel-restricted: no partial path (RP-1706).
+        partial: crate::parallel_paths::restricted(),
     }
 }
 

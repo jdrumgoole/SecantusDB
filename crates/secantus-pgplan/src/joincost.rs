@@ -351,11 +351,22 @@ fn maxalign(n: u64) -> u64 {
 /// executor does for an outer key that is a table's column, which a chain's
 /// always is): `(nbuckets, nbatch)`.
 pub fn hash_table_size(rows: f64, width: i64) -> (u64, u64) {
+    hash_table_size_with(rows, width, None)
+}
+
+/// [`hash_table_size`] of a Parallel Hash (`try_combined_hash_mem`, RP-1706):
+/// with `Some(workers)` the participants' `hash_mem` combined -- the
+/// workers' and the leader's -- where that holds the table in one batch,
+/// else each participant's own, as with `None`.
+pub fn hash_table_size_with(rows: f64, width: i64, combined: Option<u32>) -> (u64, u64) {
     // HJTUPLE_OVERHEAD (16), MAXALIGN(SizeofMinimalTupleHeader) (16).
     let ntuples = if rows <= 0.0 { 1000.0 } else { rows };
     let tupsize = 16 + 16 + maxalign(width.max(0) as u64);
     let inner_rel_bytes = ntuples * tupsize as f64;
-    let mut hash_table_bytes = HASH_MEM_BYTES;
+    let mut hash_table_bytes = match combined {
+        Some(workers) => HASH_MEM_BYTES * (u64::from(workers) + 1),
+        None => HASH_MEM_BYTES,
+    };
     // The skew table: 2% of the memory, at a tuple, eight bucket pointers,
     // an int and a HashSkewBucket (16) per most common value.
     let bytes_per_mcv = tupsize + 8 * 8 + 4 + 16;
@@ -368,6 +379,11 @@ pub fn hash_table_size(rows: f64, width: i64) -> (u64, u64) {
     let mut nbuckets = (dbuckets as u64).max(1024).next_power_of_two();
     let mut nbatch = 1;
     if inner_rel_bytes + (8 * nbuckets) as f64 > hash_table_bytes as f64 {
+        // Combined, it would still take batches: each participant's own
+        // `hash_mem` then.
+        if combined.is_some() {
+            return hash_table_size_with(rows, width, None);
+        }
         let bucket_size = tupsize + 8;
         let sbuckets = if hash_table_bytes <= bucket_size {
             1
@@ -742,6 +758,44 @@ fn hash_join_core(
     inner_keys: &[KeyStats<'_>],
     semi_anti: Option<((f64, f64), bool, bool)>,
 ) -> (f64, f64) {
+    hash_join_core_sized(
+        outer, inner, qp, sel, filter_sel, inner_keys, semi_anti, None,
+    )
+}
+
+/// A partial hash join (`try_partial_hashjoin_path`, RP-1706): `outer` a
+/// partial path, each side's `rows` what one participant returns, and
+/// `inner` a partial path too where `parallel_hash` holds `(its rows over
+/// every participant, the outer path's workers)` -- one hash table the
+/// participants build together, sized over all its rows in their combined
+/// `hash_mem` (`initial_cost_hashjoin`) -- or the inner side's whole path,
+/// which each participant hashes for itself, with `None`. `sel` and
+/// `inner_keys` are the clause's, as [`hash_join_stats`] takes them:
+/// `(startup, total)`.
+pub fn hash_join_partial(
+    outer: &JoinSide,
+    inner: &JoinSide,
+    sel: f64,
+    inner_keys: &[KeyStats<'_>],
+    parallel_hash: Option<(f64, u32)>,
+) -> (f64, f64) {
+    hash_join_core_sized(outer, inner, 0.0, sel, 1.0, inner_keys, None, parallel_hash)
+}
+
+/// [`hash_join_core`], the hash table sized over `combined`'s rows in the
+/// participants' combined `hash_mem` where it holds `Some((rows,
+/// workers))` (a Parallel Hash).
+#[allow(clippy::too_many_arguments)]
+fn hash_join_core_sized(
+    outer: &JoinSide,
+    inner: &JoinSide,
+    qp: f64,
+    sel: f64,
+    filter_sel: f64,
+    inner_keys: &[KeyStats<'_>],
+    semi_anti: Option<((f64, f64), bool, bool)>,
+    combined: Option<(f64, u32)>,
+) -> (f64, f64) {
     // The semi or anti join's factors, whether it is an anti join, and
     // whether the inner side is a `UniquePath`.
     let unique_path = semi_anti.is_some_and(|(_, _, u)| u);
@@ -758,7 +812,10 @@ fn hash_join_core(
     // ExecChooseHashTableSize; a side whose width is not known is priced
     // as one batch of a power of two at least the rows, at least 1,024.
     let (nbuckets, nbatch) = match inner.width {
-        Some(w) => hash_table_size(inner.rows, w),
+        Some(w) => match combined {
+            Some((rows, workers)) => hash_table_size_with(rows, w, Some(workers)),
+            None => hash_table_size(inner.rows, w),
+        },
         None => (
             (inner.rows.max(1.0).ceil() as u64)
                 .next_power_of_two()
@@ -4518,6 +4575,35 @@ mod tests {
             ..inner
         };
         assert!(hash_join(&outer, &flat).1 < hash_join(&outer, &inner).1);
+    }
+
+    /// A Parallel Hash Join (RP-1706): PostgreSQL 15.20, `w` (20,000 rows of
+    /// width 908, 2,500 pages) and `big` (20,000 of width 608, 1,667 pages),
+    /// both analysed and unique-valued, one worker: each Parallel Seq Scan
+    /// returns 11,765 rows a participant (`w` 0.00..2617.65, `big`
+    /// 0.00..1784.65), and the hash of `big` that takes two batches alone
+    /// (`Hash Join (cost=3660.00..12750.00)`) fits one in the two
+    /// participants' combined `hash_mem`: `Parallel Hash Join
+    /// (cost=1931.71..4662.69 rows=11765)`.
+    #[test]
+    fn a_parallel_hash_sizes_its_table_in_combined_hash_mem() {
+        assert_eq!(hash_table_size(20_000.0, 608).1, 2);
+        assert_eq!(hash_table_size_with(20_000.5, 608, Some(1)), (32_768, 1));
+        let side = |pages: f64, width: i64| JoinSide {
+            rows: 11_765.0,
+            tuples: 20_000.0,
+            rel_rows: 20_000.0,
+            scan: (0.0, pages + 200.0 / 1.7),
+            startup_scan: (0.0, pages + 200.0 / 1.7),
+            width: Some(width),
+            ndistinct: 20_000.0,
+            default_ndistinct: false,
+            ..plain()
+        };
+        let (w, big) = (side(2500.0, 908), side(1667.0, 608));
+        let (startup, total) =
+            hash_join_partial(&w, &big, 1.0 / 20_000.0, &[], Some((11_765.0 * 1.7, 1)));
+        assert_eq!(format!("{startup:.2}..{total:.2}"), "1931.71..4662.69");
     }
 
     #[test]
