@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from tests.backlog.test_rp_cte_scan import _plan
+from tests.backlog.test_rp_cte_scan import _plan, _rows
 
 
 @pytest.mark.backlog_fixed("RP-1332")
@@ -267,7 +267,7 @@ def test_analyze_draws_a_quals_initplan(query: str, expected: list[str], rust_pg
     assert _plan(rust_pg, query) == expected
 
 
-@pytest.mark.backlog("RP-1743")
+@pytest.mark.backlog_fixed("RP-1743")
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
@@ -290,6 +290,117 @@ def test_analyze_draws_a_quals_initplan(query: str, expected: list[str], rust_pg
                 "            ->  Result",
             ],
         ),
+        (
+            "explain select (select max(a) from e)",
+            [
+                "Result  (cost=17.51..17.52 rows=1 width=4)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Aggregate  (cost=17.50..17.51 rows=1 width=4)",
+                "          ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=4)",
+            ],
+        ),
+        (
+            "explain select (select (select 1)), (select 2), a from e "
+            "where b = (select 'v3'::text)",
+            [
+                "Seq Scan on e  (cost=0.04..17.54 rows=100 width=12)",
+                "  Filter: (b = $3)",
+                "  InitPlan 2 (returns $1)",
+                "    ->  Result  (cost=0.01..0.02 rows=1 width=4)",
+                "          InitPlan 1 (returns $0)",
+                "            ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+                "  InitPlan 3 (returns $2)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+                "  InitPlan 4 (returns $3)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=32)",
+            ],
+        ),
+        (
+            "explain select (select max(a) from e where a > (select 5)), a from e "
+            "where b = (select 'v3'::text)",
+            [
+                "Seq Scan on e  (cost=18.36..35.86 rows=100 width=8)",
+                "  Filter: (b = $2)",
+                "  InitPlan 2 (returns $1)",
+                "    ->  Aggregate  (cost=18.34..18.35 rows=1 width=4)",
+                "          InitPlan 1 (returns $0)",
+                "            ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+                "          ->  Seq Scan on e e_1  (cost=0.00..17.50 rows=333 width=4)",
+                "                Filter: (a > $0)",
+                "  InitPlan 3 (returns $2)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=32)",
+            ],
+        ),
+        (
+            "explain select a, (select b from e order by b limit 1) from e",
+            [
+                "Seq Scan on e  (cost=20.00..35.00 rows=1000 width=36)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Limit  (cost=20.00..20.00 rows=1 width=3)",
+                "          ->  Sort  (cost=20.00..22.50 rows=1000 width=3)",
+                "                Sort Key: e_1.b",
+                "                ->  Seq Scan on e e_1  (cost=0.00..15.00 rows=1000 width=3)",
+            ],
+        ),
+        (
+            "explain with c as materialized (select a from e) "
+            "select (select max(a) from e), a from c",
+            [
+                "CTE Scan on c  (cost=32.51..52.51 rows=1000 width=8)",
+                "  CTE c",
+                "    ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=4)",
+                "  InitPlan 2 (returns $1)",
+                "    ->  Aggregate  (cost=17.50..17.51 rows=1 width=4)",
+                "          ->  Seq Scan on e e_1  (cost=0.00..15.00 rows=1000 width=4)",
+            ],
+        ),
+        (
+            "explain select (select count(*) from e), (select count(*) from e)",
+            [
+                "Result  (cost=35.02..35.03 rows=1 width=16)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Aggregate  (cost=17.50..17.51 rows=1 width=8)",
+                "          ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=0)",
+                "  InitPlan 2 (returns $1)",
+                "    ->  Aggregate  (cost=17.50..17.51 rows=1 width=8)",
+                "          ->  Seq Scan on e e_1  (cost=0.00..15.00 rows=1000 width=0)",
+            ],
+        ),
+        (
+            "explain (costs off) select (select 1 where false)",
+            [
+                "Result",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result",
+                "          One-Time Filter: false",
+            ],
+        ),
+        (
+            "explain select (select a from k where a = 3)",
+            [
+                "Result  (cost=8.29..8.30 rows=1 width=4)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Index Only Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=4)",
+                "          Index Cond: (a = 3)",
+            ],
+        ),
+    ],
+)
+def test_a_select_list_initplan_reading_a_table_or_holding_one(
+    query: str, expected: list[str], rust_pg: Any
+) -> None:
+    """Each was 0A000 `SubLink is not supported yet`: a select list's
+    scalar subquery that reads a table, or holds a subquery of its own,
+    drew no InitPlan. Its plan is priced as its own EXPLAIN's, its own
+    InitPlans numbered first, and its relations named after the query's
+    and the CTEs' (RP-1743)."""
+    assert _plan(rust_pg, query) == expected
+
+
+@pytest.mark.backlog("RP-1743")
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
         (
             "explain (costs off) select (select 1) union select 2",
             [
@@ -316,15 +427,6 @@ def test_analyze_draws_a_quals_initplan(query: str, expected: list[str], rust_pg
             ["Update on e", "  InitPlan 1 (returns $0)", "    ->  Result", "  ->  Seq Scan on e"],
         ),
         (
-            "explain (costs off) select (select 1 where false)",
-            [
-                "Result",
-                "  InitPlan 1 (returns $0)",
-                "    ->  Result",
-                "          One-Time Filter: false",
-            ],
-        ),
-        (
             "explain (costs off) delete from e where a = (select 1)",
             [
                 "Delete on e",
@@ -343,6 +445,51 @@ def test_an_initplan_of_another_shape_is_drawn(
     prints the subquery in its Filter and no InitPlan (RP-1743). A subquery
     with a WHERE is not one `initplan::sub` recognises."""
     assert _plan(rust_pg, query) == expected
+
+
+@pytest.mark.backlog("RP-2060")
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            "explain (costs off) select (select max(a) from k where k.a = e.a) from e",
+            [
+                "Seq Scan on e",
+                "  SubPlan 2",
+                "    ->  Result",
+                "          InitPlan 1 (returns $1)",
+                "            ->  Limit",
+                "                  ->  Index Only Scan using k_pkey on k",
+                "                        Index Cond: ((a IS NOT NULL) AND (a = e.a))",
+            ],
+        ),
+        (
+            "explain (costs off) select a, (select b from k where k.a = e.a) from e",
+            [
+                "Seq Scan on e",
+                "  SubPlan 1",
+                "    ->  Index Scan using k_pkey on k",
+                "          Index Cond: (a = e.a)",
+            ],
+        ),
+    ],
+)
+def test_a_correlated_select_list_subquery_is_a_subplan(
+    query: str, expected: list[str], rust_pg: Any
+) -> None:
+    """Each prints the bare `Seq Scan on e`, no SubPlan (RP-2060)."""
+    assert _plan(rust_pg, query) == expected
+
+
+@pytest.mark.backlog("RP-2061")
+def test_an_order_by_a_scalar_subquery_is_an_initplan(rust_pg: Any) -> None:
+    """A Sort with `Sort Key: (( SELECT 1))` over the scan, and no InitPlan
+    (RP-2061)."""
+    assert _plan(rust_pg, "explain (costs off) select a from e order by (select 1)") == [
+        "Seq Scan on e",
+        "  InitPlan 1 (returns $0)",
+        "    ->  Result",
+    ]
 
 
 @pytest.mark.backlog_fixed("RP-1744")
@@ -500,7 +647,7 @@ def test_verbose_function_scan(rust_pg: Any) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1745")
+@pytest.mark.backlog_fixed("RP-1745")
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
@@ -512,8 +659,27 @@ def test_verbose_function_scan(rust_pg: Any) -> None:
     ],
 )
 def test_a_constant_beside_an_aggregate(query: str, expected: list[str], rust_pg: Any) -> None:
-    """Each prints `Subquery Scan on __grp` over the aggregate (RP-1745)."""
+    """Each printed `Subquery Scan on __grp` over the aggregate: the constant
+    was split off the Agg's own target list (RP-1745)."""
     assert _plan(rust_pg, query) == expected
+
+
+@pytest.mark.backlog_fixed("RP-1745")
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("select count(*), 1, 'x', null from e", [(1000, 1, "x", None)]),
+        ("select 1 x from e group by a order by a limit 3", [(1,), (1,), (1,)]),
+        ("select count(*), 1 from e where false", [(0, 1)]),
+        ("select a, 7, count(*) * 2 from e group by a order by a limit 2", [(1, 7, 2), (2, 7, 2)]),
+    ],
+)
+def test_a_constant_beside_an_aggregate_answers(
+    query: str, expected: list[tuple[Any, ...]], rust_pg: Any
+) -> None:
+    """The constant, computed in the Agg's own target list per output row,
+    answers as it did through the split (RP-1745)."""
+    assert _rows(rust_pg, query) == expected
 
 
 @pytest.mark.backlog("RP-1746")

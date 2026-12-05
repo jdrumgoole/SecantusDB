@@ -40,8 +40,9 @@ mod subquery_pullup;
 mod using_on;
 pub use barrier_view::{BarrierJoin, BarrierRead, BarrierScan, BarrierSide};
 pub use domain_scope::{select_output_domains, select_target_domain};
-pub use initplan::{init_plan_param, Coercion, InitPlan};
+pub use initplan::{init_plan_param, Coercion, InitPlan, TargetInitPlan};
 pub use join_removal::JoinRemoval;
+pub use ruleutils::{subplan_base, with_subplan_base};
 pub use sublink_join::{KeyExpr, SemiJoin};
 mod targetlist_size;
 pub use targetlist_size::MAX_HEAP_ATTRIBUTE_NUMBER;
@@ -4405,7 +4406,7 @@ pub struct ExplainOptions {
     /// The uncorrelated scalar subqueries of the select list, each an
     /// InitPlan run once and numbered ahead of [`Self::init_plans`]
     /// (RP-1332): the subquery planned as EXPLAIN plans it on its own.
-    pub target_init_plans: Vec<Statement>,
+    pub target_init_plans: Vec<TargetInitPlan>,
     /// Under ANALYZE, the explained statement as it runs (RP-1742): its
     /// subqueries resolved by the session's runner as the statement run
     /// unexplained resolves them, where the plan drawn holds each
@@ -4415,6 +4416,12 @@ pub struct ExplainOptions {
 }
 
 impl ExplainOptions {
+    /// How many subplan numbers the select list's InitPlans take, their
+    /// own InitPlans' too (RP-1743): the quals' are numbered after them.
+    pub fn target_subplans(&self) -> usize {
+        initplan::subplans(&self.target_init_plans)
+    }
+
     /// Each of `join_conds` without its join filter: the ON's join clauses
     /// alone where it holds both ([`ExplainOptions::join_cond_splits`]), the
     /// ones a hash or merge join's keys are (RP-1240).
@@ -7198,7 +7205,7 @@ fn plan_explain_run(
     let Some(mut lifted) = query.node.clone() else {
         return Ok(None);
     };
-    initplan::target_init_plans(&mut lifted, lookup, params)?;
+    initplan::target_init_plans(&mut lifted, lookup, params, true)?;
     if lifted
         .nodes()
         .iter()
@@ -14294,11 +14301,13 @@ fn plan_explain_statement(
     // drawn too, and the statement runs as written ([`plan_explain_run`],
     // RP-1742).
     if let Some(mut lifted) = analysed.clone() {
-        let targets = initplan::target_init_plans(&mut lifted, lookup, params)?;
+        let targets =
+            initplan::target_init_plans(&mut lifted, lookup, params, explain_analyzes(e))?;
         if !targets.is_empty() {
             let mut alt = e.clone();
             alt.query = Some(Box::new(pg_query::protobuf::Node { node: Some(lifted) }));
-            let mut planned = ruleutils::with_param_offset(targets.len(), || {
+            let subplans = initplan::subplans(&targets);
+            let mut planned = ruleutils::with_param_offset(subplans, || {
                 plan_explain_statement(&alt, lookup, params)
             })?;
             if let Statement::Explain { options, .. } = &mut planned {
@@ -35535,7 +35544,28 @@ fn finish_aggregate(
                     // key (`rollup(upper(g))`) has no slot to be read from.
                     let over_keys =
                         grouping_sets.is_some() && group_by.iter().all(|k| k.expr.is_none());
-                    if has_aggregate || over_keys {
+                    // A target that reads no column at all -- `1`, `'x'`,
+                    // `1 + 2` -- is an entry of the Agg's own target list in
+                    // PostgreSQL, computed per output row; split off, it
+                    // put a `Subquery Scan on __grp` over the aggregate that
+                    // no plan of PostgreSQL's holds (RP-1745). Not one that
+                    // calls a function: the output row's evaluator cannot
+                    // reach what the server answers itself, and
+                    // `pg_relation_size('t') / 8192` beside `max(ctid)` read
+                    // NULL (PR #3598's CI run 47577628404); split off, it is
+                    // computed in full.
+                    let reads_nothing = !agg_hoist::contains_sublink(&rewritten)
+                        && !rewritten.node.as_ref().is_some_and(|n| {
+                            n.nodes().iter().any(|(n, ..)| {
+                                matches!(
+                                    n,
+                                    pg_query::NodeRef::ColumnRef(_)
+                                        | pg_query::NodeRef::FuncCall(_)
+                                        | pg_query::NodeRef::SqlvalueFunction(_)
+                                )
+                            })
+                        });
+                    if has_aggregate || over_keys || reads_nothing {
                         for (i, key) in group_by.iter().enumerate() {
                             let _ = i;
                             if key.expr.is_none() {

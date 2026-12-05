@@ -7071,6 +7071,18 @@ fn rtable_refname(n: &PlanNode) -> Option<String> {
 /// InitPlan or SubPlan of the query is a later subplan, numbered after
 /// them.
 pub(crate) fn number_cte_relations(tree: &PlanNode, ctes: &mut [PlanNode]) {
+    number_subplan_relations(tree, &[], ctes);
+}
+
+/// Number each relation of the subplans `plans` after the query's own in
+/// `tree` and every one of the subplans `earlier`, named already
+/// ([`number_cte_relations`]): a select list's InitPlans after the CTEs'
+/// (RP-1743), so a subquery's `e` beside the query's is `e_1`.
+pub(crate) fn number_subplan_relations(
+    tree: &PlanNode,
+    earlier: &[PlanNode],
+    plans: &mut [PlanNode],
+) {
     struct Names {
         used: Vec<String>,
         counters: std::collections::HashMap<String, usize>,
@@ -7147,8 +7159,19 @@ pub(crate) fn number_cte_relations(tree: &PlanNode, ctes: &mut [PlanNode]) {
         counters: std::collections::HashMap::new(),
     };
     query_names(tree, &mut names.used);
-    for cte in ctes {
-        number_subplan(cte, &mut names);
+    fn every_name(n: &PlanNode, out: &mut Vec<String>) {
+        if let Some(name) = rtable_refname(n) {
+            out.push(name);
+        }
+        for c in n.children.iter().chain(&n.init_plans) {
+            every_name(c, out);
+        }
+    }
+    for p in earlier {
+        every_name(p, &mut names.used);
+    }
+    for plan in plans {
+        number_subplan(plan, &mut names);
     }
 }
 

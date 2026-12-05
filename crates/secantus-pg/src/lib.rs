@@ -52098,6 +52098,25 @@ impl PgHandler {
                     let _scan = explain::explain_barrier_read(&b.scan);
                     return self.execute_statement((*b.read).clone(), max_rows);
                 }
+                // A select list's InitPlan that reads a relation, or holds
+                // InitPlans of its own, is drawn and priced as its own
+                // EXPLAIN draws it, its subplans numbered from its base
+                // (RP-1743); first, before this statement's own drawing
+                // state is set.
+                let target_trees: Vec<Option<explain::PlanNode>> = options
+                    .target_init_plans
+                    .iter()
+                    .map(|t| {
+                        let e = t.explain.as_deref()?;
+                        secantus_pgplan::with_subplan_base(t.base, || {
+                            explain::capturing_tree(|| {
+                                // A plan that cannot be drawn leaves no
+                                // tree: it is drawn unpriced instead.
+                                drop(self.execute_statement(e.clone(), 0));
+                            })
+                        })
+                    })
+                    .collect();
                 // Only the CTEs this statement's trees draw (RP-1158).
                 drop(explain::take_cte_plans());
                 // Each CTE it scans is planned and priced on its own first
@@ -52430,8 +52449,10 @@ impl PgHandler {
                             if options.verbose {
                                 explain::result_output(&mut n, &ip.plan);
                             }
-                            // Numbered after the select list's (RP-1332).
-                            let i = i + options.target_init_plans.len();
+                            // Numbered after the select list's (RP-1332),
+                            // and after those of a statement around this
+                            // one numbered first (RP-1743).
+                            let i = i + secantus_pgplan::subplan_base() + options.target_subplans();
                             n.subplan_name = Some(format!("InitPlan {} (returns ${i})", i + 1));
                             n
                         })
@@ -55596,24 +55617,28 @@ impl PgHandler {
                     let inits: Vec<explain::PlanNode> = options
                         .target_init_plans
                         .iter()
-                        .enumerate()
-                        .map(|(i, plan)| {
-                            let mut n = explain::plan_tree(plan, &chooser);
-                            if let Statement::SelectConstant(sc) = plan {
-                                n.estimate = scan_estimate::result_estimate(sc);
-                            }
-                            if options.verbose {
-                                explain::result_output(&mut n, plan);
-                            }
+                        .zip(target_trees)
+                        .map(|(t, drawn)| {
+                            let mut n = drawn.unwrap_or_else(|| {
+                                let mut n = explain::plan_tree(&t.plan, &chooser);
+                                if let (Statement::SelectConstant(sc), None) = (&t.plan, &t.explain)
+                                {
+                                    n.estimate = scan_estimate::result_estimate(sc);
+                                }
+                                if options.verbose {
+                                    explain::result_output(&mut n, &t.plan);
+                                }
+                                n
+                            });
                             // A CTE's plan takes a number and a parameter.
-                            let i = i + ctes;
+                            let i = t.id() + ctes;
                             n.subplan_name = Some(format!("InitPlan {} (returns ${i})", i + 1));
                             // Under ANALYZE, run once where the select list
                             // was computed, never where no row was (RP-1742).
                             if let Some(rows) = actual {
                                 let ran = explain::select_list_computed(&tree, rows);
                                 n.actual_loops = Some(usize::from(ran));
-                                n.actual_rows = Some(match plan {
+                                n.actual_rows = Some(match &t.plan {
                                     Statement::SelectConstant(sc) => usize::from(sc.where_true),
                                     _ => 1,
                                 });
@@ -55632,6 +55657,11 @@ impl PgHandler {
                     // Its range table entry makes the range table longer
                     // than one: every Sort Key and Group Key is prefixed.
                     explain::qualify_keys_by_scan(&mut tree);
+                    let mut inits = inits;
+                    // Its relations are named after the query's own and
+                    // the CTEs' (RP-1743).
+                    inits.iter_mut().for_each(explain::qualify_keys_by_scan);
+                    explain::number_subplan_relations(&tree, &tree.init_plans[..ctes], &mut inits);
                     tree.init_plans.splice(ctes..ctes, inits);
                 }
                 if let Some((side, scan)) = scan_estimate::priced_barrier_side() {
