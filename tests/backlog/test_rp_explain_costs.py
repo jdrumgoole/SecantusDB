@@ -9179,8 +9179,12 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Heap Fetches: 2",
         ],
     ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1573, fixed): with
+    # every equality's class fixed by a constant, an inequality over both
+    # tables leaves no hash or merge clause, so the join is a Nested Loop
+    # whose Join Filter it is, wherever the statement wrote it.
     "a class constant join beside an inequality": (
-        "RP-1573",
+        "RP-1573:fixed",
         _ANALYSED,
         "explain (costs off) select e.b, k.b from e join k on e.a = k.a where e.a = 3"
         " and e.b < k.b",
@@ -9194,7 +9198,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a class constant join beside an inequality in its on": (
-        "RP-1573",
+        "RP-1573:fixed",
         _ANALYSED,
         "explain (costs off) select e.b, k.b from e join k on e.a = k.a and e.b < k.b"
         " where e.a = 3",
@@ -9204,6 +9208,234 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  ->  Seq Scan on e",
             "        Filter: (a = 3)",
             "  ->  Index Scan using k_pkey on k",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    # Measured likewise (RP-1573, fixed): priced, each pair paying the
+    # filter's operators and the join's rows its selectivity.
+    "a class constant join beside an inequality is priced": (
+        "RP-1573:fixed",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a where e.a = 3 and e.b < k.b",
+        [
+            "Nested Loop  (cost=0.28..25.80 rows=1 width=6)",
+            "  Join Filter: (e.b < k.b)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a class constant join beside an inequality in its on is priced": (
+        "RP-1573:fixed",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a and e.b < k.b where e.a = 3",
+        [
+            "Nested Loop  (cost=0.28..25.80 rows=1 width=6)",
+            "  Join Filter: (e.b < k.b)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a class constant join beside a not equal": (
+        "RP-1573:fixed",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a where e.a = 3 and e.b <> k.b",
+        [
+            "Nested Loop  (cost=0.28..25.80 rows=1 width=6)",
+            "  Join Filter: (e.b <> k.b)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a class constant comma join beside an inequality": (
+        "RP-1573:fixed",
+        _ANALYSED,
+        "explain select e.b, k.b from e, k where e.a = k.a and e.a = 3 and e.b > k.b",
+        [
+            "Nested Loop  (cost=0.28..25.80 rows=1 width=6)",
+            "  Join Filter: (e.b > k.b)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a class constant join beside inequalities in its on and where": (
+        "RP-1573:fixed",
+        _ANALYSED,
+        "explain select e.b, k.b from e join k on e.a = k.a and e.b < k.b"
+        " where e.a = 3 and e.b > k.b",
+        [
+            "Nested Loop  (cost=0.28..25.81 rows=1 width=6)",
+            "  Join Filter: ((e.b < k.b) AND (e.b > k.b))",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "verbose of a class constant join beside an inequality": (
+        "RP-1573:fixed",
+        _ANALYSED,
+        "explain verbose select e.b, k.b from e join k on e.a = k.a and e.b < k.b where e.a = 3",
+        [
+            "Nested Loop  (cost=0.28..25.80 rows=1 width=6)",
+            "  Output: e.b, k.b",
+            "  Inner Unique: true",
+            "  Join Filter: (e.b < k.b)",
+            "  ->  Seq Scan on public.e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Output: e.a, e.b",
+            "        Filter: (e.a = 3)",
+            "  ->  Index Scan using k_pkey on public.k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Output: k.a, k.b",
+            "        Index Cond: (k.a = 3)",
+        ],
+    ),
+    "a class constant join of many rows beside an inequality": (
+        "RP-1573:fixed",
+        _CLASS_JOINS,
+        "explain select d1.b from d1 join d2 on d1.a = d2.a and d1.b < d2.b where d1.a = 1",
+        [
+            "Nested Loop  (cost=0.00..3786.25 rows=83333 width=4)",
+            "  Join Filter: (d1.b < d2.b)",
+            "  ->  Seq Scan on d1  (cost=0.00..17.50 rows=500 width=8)",
+            "        Filter: (a = 1)",
+            "  ->  Materialize  (cost=0.00..20.00 rows=500 width=8)",
+            "        ->  Seq Scan on d2  (cost=0.00..17.50 rows=500 width=8)",
+            "              Filter: (a = 1)",
+        ],
+    ),
+    "a class constant join beside a not equal of many values": (
+        "RP-1573:fixed",
+        _CLASS_JOINS,
+        "explain select e5.b from e5 join k5 on e5.a = k5.a where e5.a = 3 and e5.b <> k5.b",
+        [
+            "Nested Loop  (cost=0.00..38.52 rows=90 width=3)",
+            "  Join Filter: (e5.b <> k5.b)",
+            "  ->  Seq Scan on e5  (cost=0.00..18.50 rows=10 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Materialize  (cost=0.00..18.55 rows=10 width=7)",
+            "        ->  Seq Scan on k5  (cost=0.00..18.50 rows=10 width=7)",
+            "              Filter: (a = 3)",
+        ],
+    ),
+    "analyze of a class constant join beside an inequality": (
+        "RP-1573:fixed",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) select e.b, k.b from e join k"
+        " on e.a = k.a and e.b < k.b where e.a = 3",
+        [
+            "Nested Loop (actual rows=0 loops=1)",
+            "  Join Filter: (e.b < k.b)",
+            "  Rows Removed by Join Filter: 1",
+            "  ->  Seq Scan on e (actual rows=1 loops=1)",
+            "        Filter: (a = 3)",
+            "        Rows Removed by Filter: 999",
+            "  ->  Index Scan using k_pkey on k (actual rows=1 loops=1)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "analyze of a materialized class constant join beside an inequality": (
+        "RP-1573:fixed",
+        _CLASS_JOINS,
+        "explain (analyze, costs off, timing off, summary off) select e5.b from e5 join k5"
+        " on e5.a = k5.a where e5.a = 3 and e5.c < k5.c",
+        [
+            "Nested Loop (actual rows=42 loops=1)",
+            "  Join Filter: (e5.c < k5.c)",
+            "  Rows Removed by Join Filter: 58",
+            "  ->  Seq Scan on e5 (actual rows=10 loops=1)",
+            "        Filter: (a = 3)",
+            "        Rows Removed by Filter: 990",
+            "  ->  Materialize (actual rows=10 loops=10)",
+            "        ->  Seq Scan on k5 (actual rows=10 loops=1)",
+            "              Filter: (a = 3)",
+            "              Rows Removed by Filter: 990",
+        ],
+    ),
+    "a class constant join beside an inequality under an aggregate": (
+        "RP-1573:fixed",
+        _ANALYSED,
+        "explain select count(*) from e join k on e.a = k.a where e.a = 3 and e.b < k.b",
+        [
+            "Aggregate  (cost=25.81..25.82 rows=1 width=8)",
+            "  ->  Nested Loop  (cost=0.28..25.80 rows=1 width=0)",
+            "        Join Filter: (e.b < k.b)",
+            "        ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "              Filter: (a = 3)",
+            "        ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "              Index Cond: (a = 3)",
+        ],
+    ),
+    "a class constant join beside an inequality under a group by": (
+        "RP-1573:fixed",
+        _CLASS_JOINS,
+        "explain select e5.b, count(*) from e5 join k5 on e5.a = k5.a where e5.a = 3"
+        " and e5.c < k5.c group by e5.b",
+        [
+            "HashAggregate  (cost=38.69..38.75 rows=6 width=11)",
+            "  Group Key: e5.b",
+            "  ->  Nested Loop  (cost=0.00..38.52 rows=33 width=3)",
+            "        Join Filter: (e5.c < k5.c)",
+            "        ->  Seq Scan on e5  (cost=0.00..18.50 rows=10 width=11)",
+            "              Filter: (a = 3)",
+            "        ->  Materialize  (cost=0.00..18.55 rows=10 width=8)",
+            "              ->  Seq Scan on k5  (cost=0.00..18.50 rows=10 width=8)",
+            "                    Filter: (a = 3)",
+        ],
+    ),
+    "verbose of a class constant join beside an expression filter": (
+        "RP-1573:fixed",
+        _ANALYSED,
+        "explain verbose select e.b from e join k on e.a = k.a"
+        " where length(e.b) < length(k.b) and e.a = 3",
+        [
+            "Nested Loop  (cost=0.28..25.81 rows=1 width=3)",
+            "  Output: e.b",
+            "  Inner Unique: true",
+            "  Join Filter: (length(e.b) < length(k.b))",
+            "  ->  Seq Scan on public.e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Output: e.a, e.b",
+            "        Filter: (e.a = 3)",
+            "  ->  Index Scan using k_pkey on public.k  (cost=0.28..8.29 rows=1 width=7)",
+            "        Output: k.a, k.b",
+            "        Index Cond: (k.a = 3)",
+        ],
+    ),
+    # Measured likewise (found while working RP-1573): beside a further
+    # equality the filter is the hash join's Join Filter, and a nested
+    # loop's checks it before that equality.
+    "a class constant join's further equality beside a join filter": (
+        "RP-2021",
+        _CLASS_JOINS,
+        "explain select e5.b from e5 join k5 on e5.a = k5.a and e5.c = k5.c"
+        " where e5.a = 3 and e5.b < k5.b",
+        [
+            "Hash Join  (cost=18.62..37.45 rows=5 width=3)",
+            "  Hash Cond: (e5.c = k5.c)",
+            "  Join Filter: (e5.b < k5.b)",
+            "  ->  Seq Scan on e5  (cost=0.00..18.50 rows=10 width=11)",
+            "        Filter: (a = 3)",
+            "  ->  Hash  (cost=18.50..18.50 rows=10 width=11)",
+            "        ->  Seq Scan on k5  (cost=0.00..18.50 rows=10 width=11)",
+            "              Filter: (a = 3)",
+        ],
+    ),
+    "a class constant nested loop's further equality beside a join filter": (
+        "RP-2021",
+        _ANALYSED,
+        "explain select e.b from e join k on e.a = k.a and e.b = k.b where e.a = 3 and e.b < k.b",
+        [
+            "Nested Loop  (cost=0.28..25.81 rows=1 width=3)",
+            "  Join Filter: ((e.b < k.b) AND (e.b = k.b))",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "        Filter: (a = 3)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
             "        Index Cond: (a = 3)",
         ],
     ),

@@ -4473,6 +4473,7 @@ impl PgHandler {
                 filter: s.filter,
                 exprs: false,
                 joined_on: Vec::new(),
+                filtered: false,
             })
             .collect();
         Some(ChainConstant {
@@ -4560,7 +4561,7 @@ impl PgHandler {
         // member a restriction of its side.
         if let Some((reduced, members)) = self.expr_class_constant(sel) {
             let mut sides = self.joined_class_sides(&reduced)?;
-            if !sides.more.is_empty() {
+            if !sides.more.is_empty() || sides.filter.count != 0 {
                 return None;
             }
             for (left, quals) in [(true, &mut sides.a), (false, &mut sides.b)] {
@@ -4590,7 +4591,7 @@ impl PgHandler {
         }
         let (a, b, more, filter, left_join, target_width) = self.joined_sides(sel)?;
         // A self join's two sides are two relations (RP-1242).
-        if a.alias == b.alias || filter.count != 0 || left_join {
+        if a.alias == b.alias || left_join {
             return None;
         }
         let (left_alias, right_alias) = (a.alias.clone(), b.alias.clone());
@@ -4622,6 +4623,15 @@ impl PgHandler {
             key_constant(&l.filter, &l.field).is_some()
                 || key_constant(&r.filter, &r.field).is_some()
         });
+        // The ON's and WHERE's other conjuncts over both tables are the
+        // join's filter (RP-1573): with every equality's class fixed, no
+        // hash or merge clause is left, so the plan is a Nested Loop that
+        // checks them on each pair. Beside a further equality they join
+        // its clauses in one Join Filter, ordered as `order_qual_clauses`
+        // leaves them: not modelled.
+        if filter.count != 0 && !further.is_empty() {
+            return None;
+        }
         // Another restriction of a further key must leave its clause.
         let leaves = |p: &JoinedSide| {
             !filter_names(&p.filter, &p.field) || keeps_join_clause(&p.filter, &p.field)
@@ -4716,6 +4726,7 @@ impl PgHandler {
             a,
             b,
             more,
+            filter,
             target_width,
             fixed,
             expr_members: false,
@@ -4846,6 +4857,7 @@ impl PgHandler {
                     table: table.clone(),
                     exprs: false,
                     joined_on: Vec::new(),
+                    filtered: false,
                 })
             };
             return Some([side(&j.left)?, side(&j.right)?]);
@@ -4862,6 +4874,7 @@ impl PgHandler {
             filter: (*p.filter).clone(),
             exprs: !p.exprs.is_empty(),
             joined_on,
+            filtered: sides.filter.count != 0,
         };
         let (l, r) = sides
             .more
@@ -5041,9 +5054,10 @@ impl PgHandler {
     /// of the join's or by a constant of the scan's own
     /// (`relation_has_unique_index_for`, which adds the relation's
     /// `baserestrictinfo` equalities). Never with no join clause left
-    /// (`innerrel_is_unique`).
+    /// (`innerrel_is_unique`); a join filter is one, so beside it the
+    /// scan's own constants decide (RP-1573).
     fn class_inner_unique(&self, scan: &ClassScan) -> bool {
-        if scan.joined_on.is_empty() {
+        if scan.joined_on.is_empty() && !scan.filtered {
             return false;
         }
         let Some(def) = self.lookup(&scan.table) else {
@@ -5130,6 +5144,7 @@ impl PgHandler {
             a,
             b,
             more,
+            filter,
             target_width,
             fixed,
             ..
@@ -5149,8 +5164,9 @@ impl PgHandler {
                 _ => None,
             };
         let width = width(&a)? + width(&b)? + target_width;
-        // Each further equality one operator a pair (`cost_qual_eval`).
-        let qual = costsize::CPU_OPERATOR_COST * more.len() as f64;
+        // Each further equality one operator a pair (`cost_qual_eval`),
+        // and the join filter its operators (RP-1573).
+        let qual = costsize::CPU_OPERATOR_COST * (more.len() as f64 + filter.ops);
         let plan = secantus_pgplan::joincost::cheapest_nest_loop(sa, sb, qual);
         let name = |p: &JoinedSide| {
             let def = self.lookup(&p.table)?;
@@ -5167,7 +5183,12 @@ impl PgHandler {
         };
         let mut merges = None;
         let (path, join) = if more.is_empty() {
-            nest(plan, costsize::clamp_row_est(sa.2 * sb.2))
+            // The join filter's selectivity over every pair
+            // (`calc_joinrel_size_estimate`, RP-1573).
+            nest(
+                plan,
+                costsize::clamp_row_est(sa.2 * sb.2 * filter.selectivity),
+            )
         } else {
             // The hash and merge paths over the further equalities, each
             // side its scan under the classes' constants.
@@ -13018,6 +13039,9 @@ struct ClassSides {
     b: JoinedSide,
     /// The ON's further equalities, whose classes hold no constant.
     more: Vec<(JoinedSide, JoinedSide)>,
+    /// The other conjuncts over both tables, the ON's and the WHERE's:
+    /// the Nested Loop's join filter where `more` is empty (RP-1573).
+    filter: JoinFilterCost,
     target_width: i64,
     /// The classes a constant fixes, in the ON's order.
     fixed: Vec<FixedClass>,
@@ -13226,6 +13250,8 @@ pub(crate) struct ClassScan {
     pub(crate) exprs: bool,
     /// Its columns the join's further equalities compare.
     pub(crate) joined_on: Vec<String>,
+    /// The join has a filter over both tables (RP-1573).
+    pub(crate) filtered: bool,
 }
 
 /// A merge join's side, as EXPLAIN ANALYZE recounts the join (RP-1033):

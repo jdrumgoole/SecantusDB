@@ -2716,17 +2716,23 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_a_parameterized_join_marks_the_dead_entries_it_meets
       Backlog-ID: RP-2020
 
-- [ ] **A class-constant join beside an inequality of both tables stays a
-      Hash Join.** `explain (costs off) select e.b, k.b from e join k on
-      e.a = k.a where e.a = 3 and e.b < k.b` (`e`, `k` analysed, 1000 rows,
-      `k.a` the primary key), or with `e.b < k.b` in the ON, prints a `Hash
-      Join` on `(e.a = k.a)`; a private PostgreSQL 15.20 cluster prints a
-      `Nested Loop` (`Join Filter: (e.b < k.b)`) over `Seq Scan on e`
-      (`Filter: (a = 3)`) and `Index Scan using k_pkey on k` (`Index Cond:
-      (a = 3)`). `joined_class_sides` (scan_estimate.rs) declines a join
-      filter (`filter.count != 0`). Found while working RP-1303.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join beside an inequality], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join beside an inequality in its on]
-      Backlog-ID: RP-1573
+- [ ] **A class-constant join's further equality beside a join filter
+      stays a Hash Join on every equality.** With `e`, `k`, `e5`, `k5`
+      analysed (`_ANALYSED`, `_CLASS_JOINS`), `explain select e5.b from e5
+      join k5 on e5.a = k5.a and e5.c = k5.c where e5.a = 3 and e5.b <
+      k5.b` prints an unpriced `Hash Join` on `((e5.a = k5.a) AND (e5.c =
+      k5.c))`; a private PostgreSQL 15.20 cluster hashes on `(e5.c = k5.c)`
+      alone, `Join Filter: (e5.b < k5.b)`, each scan `Filter: (a = 3)`,
+      costed `18.62..37.45 rows=5`. Its Nested Loop form (`e`, `k` on `e.a
+      = k.a and e.b = k.b where e.a = 3 and e.b < k.b`) prints `Join
+      Filter: ((e.b < k.b) AND (e.b = k.b))`, the filter before the
+      further equality. `joined_class_sides` (scan_estimate.rs) declines a
+      join filter beside a further equality (RP-1573 took the one with
+      none): the hash and merge paths over the further equalities need the
+      filter's cost (`hash_join_of_with`'s `JoinFilterCost`), and the
+      Nested Loop's text that order. Found while working RP-1573.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join's further equality beside a join filter], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant nested loop's further equality beside a join filter]
+      Backlog-ID: RP-2021
 
 - [ ] **A LEFT JOIN whose WHERE fixes its outer key is still unpriced
       where two clauses are fixed, an index offers another path, the keys
