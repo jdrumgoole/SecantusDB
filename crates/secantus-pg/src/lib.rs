@@ -14040,7 +14040,7 @@ impl PgHandler {
         join: &secantus_pgplan::JoinSelect,
         limit: Option<usize>,
     ) -> Option<(secantus_pgplan::joincost::JoinMethod, String, String, f64)> {
-        use secantus_pgplan::{joincost, JoinOp};
+        use secantus_pgplan::joincost;
         if join.left_sub.is_some() || join.right_sub.is_some() {
             return None;
         }
@@ -14073,18 +14073,10 @@ impl PgHandler {
             } else {
                 (1, &join.right.0)
             };
-            let op = match pred.op {
-                JoinOp::Eq => "$eq",
-                JoinOp::Gt => "$gt",
-                JoinOp::Ge => "$gte",
-                JoinOp::Lt => "$lt",
-                JoinOp::Le => "$lte",
-                JoinOp::NotTrue => return None,
-            };
             let field = self.lookup(table)?.field_of(&pred.col)?;
-            filters[side].push(Bson::Document(
-                bson::doc! { field: { op: pred.value.clone() } },
-            ));
+            filters[side].push(Bson::Document(scan_estimate::narrow_pred_clause(
+                pred, field,
+            )));
         }
         let [lfilter, rfilter] = filters.map(|clauses| {
             if clauses.is_empty() {
@@ -41986,18 +41978,29 @@ impl PgHandler {
         if def.temp {
             return out;
         }
-        let already = matches!(
-            &out,
-            Err(PgWireError::UserError(info)) if info.code == "42P07"
-        );
-        if !already {
-            return out;
-        }
         let schema = Self::schema_of(def);
         let bare = def
             .name
             .split_once('.')
             .map_or(def.name.as_str(), |(_, n)| n);
+        // PostgreSQL's checks of the name ran BEFORE the wait and passed;
+        // what fails after it is the row type's insertion into
+        // `pg_type_typname_nsp_index`. So the name taken when the statement
+        // runs again -- as a relation (42P07) or as the table's own row type
+        // (42710, which one check or the other reports first depending on
+        // which catalog read saw the commit) -- is that duplicate key.
+        // Answering 42710 instead failed PR #3541's and #3561's CI runs.
+        let already = match &out {
+            Err(PgWireError::UserError(info)) => {
+                info.code == "42P07"
+                    || (info.code == "42710"
+                        && info.message == format!("type \"{bare}\" already exists"))
+            }
+            _ => false,
+        };
+        if !already {
+            return out;
+        }
         let mut info = ErrorInfo::new(
             "ERROR".into(),
             "23505".into(),
@@ -52529,6 +52532,18 @@ impl PgHandler {
                     // On the top plan node (`SS_attach_initplans`).
                     tree.init_plans = inits;
                 }
+                // A plain aggregate over one relation whose WHERE compares
+                // expressions with constants: the executor filters it in a
+                // FROM subquery that `pull_up_simple_subquery` merges, so
+                // the Aggregate is straight over the scan PostgreSQL keeps
+                // (RP-1551, RP-1570).
+                if options.init_plans.is_empty() {
+                    if let (Statement::Aggregate(agg), Some(exprs)) =
+                        (inner.as_ref(), scan_expr_residual(&options, true))
+                    {
+                        self.expr_qual_plain_agg(agg, &mut tree, exprs);
+                    }
+                }
                 // A join a WHERE constant's class fixes, under a bare Limit
                 // (RP-1138): the join and any Sort below the Limit priced as
                 // the select with its LIMIT and OFFSET cleared, the Sort then
@@ -53287,7 +53302,10 @@ impl PgHandler {
                     && explain::is_relation_scan(&tree.children[0].name)
                 {
                     if let Statement::Select(sel) = inner.as_ref() {
-                        if let Some((scan, index, limit)) = self.limit_scan_estimate(sel) {
+                        // A residual of expression comparisons filters
+                        // every path (RP-1551).
+                        let exprs = scan_expr_residual(&options, sel.residual.is_some());
+                        if let Some((scan, index, limit)) = self.limit_scan_estimate(sel, exprs) {
                             explain::scan_path_node(&mut tree.children[0], index, &sel.table);
                             tree.children[0].estimate = Some(scan);
                             tree.estimate = Some(limit);
@@ -53589,8 +53607,11 @@ impl PgHandler {
                                         Nulls::First
                                     }
                         });
+                        // A residual of expression comparisons filters
+                        // every path, the ordered ones too (RP-1551).
+                        let exprs = scan_expr_residual(&options, sel.residual.is_some());
                         if one_way
-                            && sel.residual.is_none()
+                            && (sel.residual.is_none() || exprs.is_some())
                             && sel.sub.is_none()
                             && sel.series.is_none()
                             && sel.join.is_none()
@@ -53632,7 +53653,13 @@ impl PgHandler {
                             ) = (
                                 target,
                                 scan_estimate::sort_key_cost(sel),
-                                self.upper_scan(&sel.table, &sel.filter, &fields, &want),
+                                self.upper_scan_beside(
+                                    &sel.table,
+                                    &sel.filter,
+                                    exprs.unwrap_or_default(),
+                                    &fields,
+                                    &want,
+                                ),
                             ) {
                                 let (startup, total, rows, width) = estimate;
                                 let estimate = (
@@ -69655,6 +69682,20 @@ fn priced_window_func(w: &secantus_pgplan::WindowItem) -> Option<(u32, Vec<Strin
         fields.extend(read);
     }
     Some((ops, fields))
+}
+
+/// The single relation's WHERE residual as comparisons of expressions with
+/// constants (`ExplainOptions::scan_expr_quals`), where it has one and no
+/// array comparison is part of it: each path of the scan filters the rows
+/// it fetches by them, under a Sort, a Limit or an Aggregate as alone
+/// (RP-1301, RP-1551).
+fn scan_expr_residual(
+    options: &secantus_pgplan::ExplainOptions,
+    residual: bool,
+) -> Option<&[secantus_pgplan::ExprQual]> {
+    options.scan_expr_quals.as_deref().filter(|_| {
+        residual && options.scan_array_quals.is_none() && options.scan_array_cmp_filter.is_none()
+    })
 }
 
 /// `start`, then each of `more` not already held, in order: a field list's
