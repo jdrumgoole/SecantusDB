@@ -4096,6 +4096,85 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              Filter: (a < 2)",
         ],
     ),
+    "a merge right join reads its nullable constant index-only": (
+        "RP-1714",
+        _ANALYSED_ANTI,
+        "explain select sm.b, kx.a from sm left join kx on kx.a = sm.a and kx.a = 3 where sm.a < 2",
+        [
+            "Merge Right Join  (cost=1.54..6.36 rows=1 width=6)",
+            "  Merge Cond: (kx.a = sm.a)",
+            "  ->  Index Only Scan using kx_a on kx  (cost=0.28..24.28 rows=10 width=4)",
+            "        Index Cond: (a = 3)",
+            "  ->  Sort  (cost=1.26..1.26 rows=1 width=6)",
+            "        Sort Key: sm.a",
+            "        ->  Seq Scan on sm  (cost=0.00..1.25 rows=1 width=6)",
+            "              Filter: (a < 2)",
+        ],
+    ),
+    # The merge within the fuzz factor of the hash join, its startup lower.
+    "a merge left join reads two filtered index scans": (
+        "RP-1714",
+        _REMOVABLE,
+        "explain select k.b, u.b from k left join u on u.a = k.a and u.a = 3 where k.a < 4",
+        [
+            "Merge Left Join  (cost=0.55..16.64 rows=3 width=5)",
+            "  Merge Cond: (k.a = u.a)",
+            "  ->  Index Scan using k_pkey on k  (cost=0.28..8.33 rows=3 width=7)",
+            "        Index Cond: (a < 4)",
+            "  ->  Index Scan using u_a on u  (cost=0.28..8.29 rows=1 width=6)",
+            "        Index Cond: (a = 3)",
+        ],
+    ),
+    "a merge right join under an order by is sorted": (
+        "RP-2044",
+        _ANALYSED_ANTI,
+        "explain select sm.b, kx.b from sm left join kx on kx.a = sm.a and kx.a = 3 "
+        "where sm.a < 2 order by sm.a",
+        [
+            "Sort  (cost=6.37..6.37 rows=1 width=9)",
+            "  Sort Key: sm.a",
+            "  ->  Merge Right Join  (cost=1.54..6.36 rows=1 width=9)",
+            "        Merge Cond: (kx.a = sm.a)",
+            "        ->  Index Scan using kx_a on kx  (cost=0.28..24.28 rows=10 width=7)",
+            "              Index Cond: (a = 3)",
+            "        ->  Sort  (cost=1.26..1.26 rows=1 width=6)",
+            "              Sort Key: sm.a",
+            "              ->  Seq Scan on sm  (cost=0.00..1.25 rows=1 width=6)",
+            "                    Filter: (a < 2)",
+        ],
+    ),
+    "a left join's where constant against its on's is a false inner": (
+        "RP-2045",
+        _ANALYSED_ANTI,
+        "explain select sm.b, kx.b from sm left join kx on kx.a = sm.a and kx.a = 3 where sm.a = 1",
+        [
+            "Nested Loop Left Join  (cost=4.35..10.74 rows=1 width=5)",
+            "  Join Filter: (kx.a = sm.a)",
+            "  ->  Seq Scan on sm  (cost=0.00..1.25 rows=1 width=6)",
+            "        Filter: (a = 1)",
+            "  ->  Result  (cost=4.35..9.48 rows=1 width=7)",
+            "        One-Time Filter: false",
+            "        ->  Bitmap Heap Scan on kx  (cost=4.35..9.48 rows=1 width=7)",
+            "              Recheck Cond: (a = 3)",
+            "              ->  Bitmap Index Scan on kx_a  (cost=0.00..4.35 rows=10 width=0)",
+            "                    Index Cond: (a = 3)",
+        ],
+    ),
+    "a left join's nested pair hashes its preserved side": (
+        "RP-2046",
+        _ANALYSED,
+        "explain select e.b from e left join (k join k k2 on k.a = 3) on e.a = k.a",
+        [
+            "Hash Right Join  (cost=27.78..74.54 rows=1000 width=3)",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Nested Loop  (cost=0.28..33.29 rows=1000 width=4)",
+            "        ->  Index Only Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=4)",
+            "              Index Cond: (a = 3)",
+            "        ->  Seq Scan on k k2  (cost=0.00..15.00 rows=1000 width=0)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
     "a left join probes its nullable index beside its constant": (
         "RP-1327",
         _ANALYSED_ANTI_ONE,
@@ -9024,7 +9103,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a join of an index range beside an expression qual is priced": (
-        "RP-1565",
+        "RP-1565:fixed",
         _ANALYSED,
         "explain select e.b from e join k on e.a = k.a where e.b || 'x' = 'v1x' and k.a < 50",
         [
@@ -29675,6 +29754,8 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1856",
+        "RP-1714",
         "RP-1705",
         "RP-1617",
         "RP-2037",

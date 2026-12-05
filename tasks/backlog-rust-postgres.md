@@ -3183,24 +3183,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join of two large tables is parallel]
       Backlog-ID: RP-1706
 
-- [ ] **A LEFT join merging its nullable side's scan of its ON's constant
-      is unpriced.** Over `sm` (20 rows) and `kx` (1000 rows, `a` each of
-      0 to 99 ten times, `kx_a` on `a`), analysed, `explain select sm.b,
-      kx.b from sm left join kx on kx.a = sm.a and kx.a = 3 where sm.a <
-      2` prints an unpriced `Hash Left Join`; a private PostgreSQL 15.20
-      cluster prints `Merge Right Join  (cost=1.54..6.36 rows=1 width=5)`,
-      its outer the `Index Scan using kx_a on kx` with `Index Cond: (a =
-      3)`, its inner a Sort of `sm`. A merge of two filtered index scans
-      is unpriced too, a bound on the nullable key (`u.a < 4`) as its
-      constant (`k left join u on u.a = k.a and u.a = 3 where k.a < 4` is
-      a `Merge Left Join  (cost=0.55..16.64 rows=3 width=5)`). Which step
-      of `hash_join_of_with` declines them is not yet known. A nested
-      pair whose ON fixes its key (`e left join (k join k k2 on k.a = 3)
-      on e.a = k.a`) is priced past that merge in the same way, the merge
-      not weighed (RP-1596). Found while working RP-1327.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a merge right join reads its nullable constant in order]
-      Backlog-ID: RP-1714
-
 - [ ] **EXPLAIN scans a join side that a constant FALSE WHERE empties.**
       `explain (costs off) select e.b, s.b from e left join (select * from
       k where false) s on s.a = e.a` prints `Join Filter: false` over a
@@ -5835,19 +5817,6 @@ a bare expression. The gap tests are in
       indexed key's bound too).
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a left join to a pulled-up subquery]
       Backlog-ID: RP-1855
-- [ ] **An inner join of two subqueries each bounding an indexed key is
-      an unpriced hash join.** `explain select * from (select a from k
-      where a < 10) s join (select a from k where a > 990) s2 on s.a =
-      s2.a` is in PostgreSQL 15.20 (a private cluster, the gap tests'
-      analysed `k`) `Merge Join (cost=0.55..16.94 rows=1 width=8)` of two
-      Index Only Scans of `k_pkey`, each in the key's order; here a Hash
-      Join with every cost zero. Since RP-1356 one such side joined to an
-      unbounded table is priced (a Hash Join over its Index Only Scan);
-      two bounded sides are declined, and the merge of two presorted
-      index paths under `mergejoinscansel` is not weighed there.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an inner join of two subqueries bounded on an indexed key merges]
-      Backlog-ID: RP-1856
-
 
 ## Found while working RP-1237 (2026-11-29)
 
@@ -7267,11 +7236,12 @@ rows each, `k.a` the primary key).
       (cost=0.00..4198.33 rows=333000 width=3)` over `k` and a Materialize
       of `e`. `e join k on e.a <> k.a` is the same with its Join Filter;
       `on e.a < k.a` reads `k` by `Index Only Scan using k_pkey`, `Index
-      Cond: (a > e.a)`; `on e.a = k.a where e.b || 'x' = 'v1x' and k.a <
-      50` is a Merge Join; and `e left join k on e.a = k.a where
+      Cond: (a > e.a)`; and `e left join k on e.a = k.a where
       length(e.b) > 1 and k.b is null` is a Hash Right Join. Each is an
       unpriced join in its written order here, under an aggregate too.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a cross join beside an expression qual is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a not-equal join beside an expression qual is priced], tests/backlog/test_rp_explain_costs.py::test_plan[an inequality join beside an expression qual reads the index], tests/backlog/test_rp_explain_costs.py::test_plan[a join of an index range beside an expression qual is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's is null filter beside an expression qual is priced]
+      (`on e.a = k.a where e.b || 'x' = 'v1x' and k.a < 50`, a Merge
+      Join, is priced since RP-1714.)
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a cross join beside an expression qual is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a not-equal join beside an expression qual is priced], tests/backlog/test_rp_explain_costs.py::test_plan[an inequality join beside an expression qual reads the index], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's is null filter beside an expression qual is priced]
       Backlog-ID: RP-1565
 
 - [ ] **A HAVING prints no `Filter`.** `explain (costs off) select count(*)
@@ -8206,3 +8176,50 @@ analysed `e` and `k` (`k.a` the primary key).
       chain has none (RP-1059 (5)).
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class constant chain under a limit], tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a class constant chain under a limit]
       Backlog-ID: RP-2019
+
+## Found while working RP-1714 (2026-12-05)
+
+Measured on a private PostgreSQL 15.20 cluster.
+
+- [ ] **A Merge Right Join under an ORDER BY is unpriced.** Over `sm`
+      (20 rows) and `kx` (1000 rows, `kx_a` on `a`), analysed, `explain
+      select sm.b, kx.b from sm left join kx on kx.a = sm.a and kx.a = 3
+      where sm.a < 2 order by sm.a` prints an unpriced `Sort` over a
+      `Hash Left Join`; 15.20 prints `Sort  (cost=6.37..6.37 rows=1
+      width=9)` over the `Merge Right Join  (cost=1.54..6.36 rows=1
+      width=9)` it draws without the ORDER BY (RP-1714). A merge right
+      join's rows are in no order (`build_join_pathkeys`), so the Sort
+      goes over it; `hash_join_of_with` weighs the merge against the hash
+      paths only with no ORDER BY, since elsewhere a keyed merge's
+      pathkeys keep it beside a cheaper path (`compare_pathkeys`), which
+      `unique_key_other_paths`' kept paths do not record.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a merge right join under an order by is sorted]
+      Backlog-ID: RP-2044
+
+- [ ] **A LEFT join whose WHERE fixes its outer key to a constant other
+      than its ON's is not a one-time false inner.** `explain select sm.b,
+      kx.b from sm left join kx on kx.a = sm.a and kx.a = 3 where sm.a =
+      1` prints an unpriced `Hash Left Join`; 15.20 prints `Nested Loop
+      Left Join  (cost=4.35..10.74 rows=1 width=5)` with `Join Filter:
+      (kx.a = sm.a)`, its inner a `Result` with `One-Time Filter: false`
+      over the `Bitmap Heap Scan on kx` (`Recheck Cond: (a = 3)`, `rows=1`).
+      `reconsider_outer_join_clauses` gives the nullable side `kx.a = 1`
+      beside its ON's `kx.a = 3`: two constants in one class, whose
+      `generate_base_implied_equalities_const` is a constant-false qual.
+      `carry_outer_constants` (scan_estimate.rs) carries the WHERE's
+      constant without weighing the ON's.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's where constant against its on's is a false inner]
+      Backlog-ID: RP-2045
+
+- [ ] **A LEFT join's nested pair's hash join startup rounds a cent
+      low.** `explain select e.b from e left join (k join k k2 on k.a =
+      3) on e.a = k.a` (`e`, `k` 1000 rows analysed) prints `Hash Right
+      Join  (cost=27.77..74.54 rows=1000 width=3)`; 15.20 prints
+      `cost=27.78..74.54`, the rest alike. The startup is the hashed `e`'s
+      15.00, its 1000 rows at `cpu_operator_cost + cpu_tuple_cost`, and
+      the outer Nested Loop's 0.275 (`initial_cost_hashjoin` adds them in
+      that order from the outer's startup); the sum is 27.775, so the
+      order of the additions decides the printed cent. Not yet traced to
+      the nested pair's estimate (`nested_pair_plan`).
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's nested pair hashes its preserved side]
+      Backlog-ID: RP-2046
