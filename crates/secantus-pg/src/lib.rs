@@ -55566,6 +55566,9 @@ impl PgHandler {
                     // Group Key is prefixed (RP-1331).
                     explain::qualify_keys_by_scan(&mut tree);
                     ctes.iter_mut().for_each(explain::qualify_keys_by_scan);
+                    // Their relations are named after the query's own
+                    // (RP-1737).
+                    explain::number_cte_relations(&tree, &mut ctes);
                     ctes.append(&mut tree.init_plans);
                     tree.init_plans = ctes;
                 }

@@ -550,9 +550,9 @@ def test_a_cross_join_of_cte_scans_is_priced(rust_pg: Any) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1737")
+@pytest.mark.backlog_fixed("RP-1737")
 def test_a_cte_bodys_relation_is_numbered_after_the_querys(rust_pg: Any) -> None:
-    """The CTE's `k` prints with no alias (RP-1737)."""
+    """The CTE's `k` printed with no alias (RP-1737)."""
     query = (
         "explain (costs off) with c as materialized (select a, b from k) select c.b, k.b "
         "from c join k on c.a = k.a"
@@ -565,6 +565,121 @@ def test_a_cte_bodys_relation_is_numbered_after_the_querys(rust_pg: Any) -> None
         "  ->  CTE Scan on c",
         "  ->  Hash",
         "        ->  Seq Scan on k",
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1737")
+@pytest.mark.parametrize(
+    ("query", "cte"),
+    [
+        # Its Sort Key follows the scan's new name.
+        (
+            "explain (costs off) with c as materialized (select * from k order by b) "
+            "select * from k, c where k.a = c.a order by k.b",
+            [
+                "  CTE c",
+                "    ->  Sort",
+                "          Sort Key: k_1.b",
+                "          ->  Seq Scan on k k_1",
+            ],
+        ),
+        # Two CTEs over the query's table: `k_1`, then `k_2`.
+        (
+            "explain (costs off) with c as materialized (select a, b from k), d as "
+            "materialized (select a, b from k) select c.b, k.b, d.b from c join k on "
+            "c.a = k.a join d on d.a = k.a",
+            ["  CTE c", "    ->  Seq Scan on k k_1", "  CTE d", "    ->  Seq Scan on k k_2"],
+        ),
+        # A CTE named for the table it reads.
+        (
+            "explain (costs off) with k as materialized (select a, b from k) select * from k",
+            ["  CTE k", "    ->  Seq Scan on k k_1"],
+        ),
+        # An alias the query uses too.
+        (
+            "explain (costs off) with c as materialized (select a, b from k kk) select "
+            "c.b, kk.b from c join k kk on c.a = kk.a",
+            ["  CTE c", "    ->  Seq Scan on k kk_1"],
+        ),
+        # A CTE read by the query and by another CTE's body (RP-1736).
+        (
+            "explain (costs off) with c as materialized (select a from k), d as "
+            "materialized (select a from c) select * from d, c",
+            ["  CTE c", "    ->  Seq Scan on k", "  CTE d", "    ->  CTE Scan on c c_1"],
+        ),
+        # A WITH inside a CTE is planned first, so it is named first.
+        (
+            "explain (costs off) with c as materialized (with d as materialized (select "
+            "a, b from k) select d.a from d join k on d.a = k.a) select * from c join k "
+            "on c.a = k.a",
+            [
+                "  CTE c",
+                "    ->  Hash Join",
+                "          Hash Cond: (d.a = k_2.a)",
+                "          CTE d",
+                "            ->  Seq Scan on k k_1",
+                "          ->  CTE Scan on d",
+                "          ->  Hash",
+                "                ->  Seq Scan on k k_2",
+            ],
+        ),
+        (
+            "explain (costs off) with c as materialized (with d as materialized (select "
+            "a from k) select a from d) select * from c, k where c.a = k.a",
+            [
+                "  CTE c",
+                "    ->  CTE Scan on d",
+                "          CTE d",
+                "            ->  Seq Scan on k k_1",
+            ],
+        ),
+    ],
+)
+def test_a_ctes_relations_take_the_next_free_name(query: str, cte: list[str], rust_pg: Any) -> None:
+    """The CTE's plan named its relations as written (RP-1737)."""
+    plan = _plan(rust_pg, query)
+    at = plan.index(cte[0]) if cte[0] in plan else 0
+    assert plan[at : at + len(cte)] == cte, plan
+
+
+@pytest.mark.backlog("RP-2054")
+def test_a_three_way_join_over_cte_scans_is_priced(rust_pg: Any) -> None:
+    """Every node above the CTEs' plans prints zeros, joined `(c join k)
+    join d` (RP-2054)."""
+    query = (
+        "explain with c as materialized (select a, b from k), d as materialized "
+        "(select a, b from k) select c.b, k.b, d.b from c join k on c.a = k.a join d "
+        "on d.a = k.a"
+    )
+    assert _plan(rust_pg, query) == [
+        "Hash Join  (cost=92.64..126.39 rows=5000 width=67)",
+        "  Hash Cond: (c.a = k.a)",
+        "  CTE c",
+        "    ->  Seq Scan on k k_1  (cost=0.00..15.00 rows=1000 width=7)",
+        "  CTE d",
+        "    ->  Seq Scan on k k_2  (cost=0.00..15.00 rows=1000 width=7)",
+        "  ->  CTE Scan on c  (cost=0.00..20.00 rows=1000 width=36)",
+        "  ->  Hash  (cost=50.14..50.14 rows=1000 width=43)",
+        "        ->  Hash Join  (cost=27.50..50.14 rows=1000 width=43)",
+        "              Hash Cond: (d.a = k.a)",
+        "              ->  CTE Scan on d  (cost=0.00..20.00 rows=1000 width=36)",
+        "              ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+        "                    ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+    ]
+
+
+@pytest.mark.backlog("RP-2055")
+def test_verbose_with_a_cte_prints_its_outputs(rust_pg: Any) -> None:
+    """No Output, and `Seq Scan on k` unqualified (RP-2055)."""
+    query = (
+        "explain (costs off, verbose) with c as materialized (select a, b from k) select * from c"
+    )
+    assert _plan(rust_pg, query) == [
+        "CTE Scan on c",
+        "  Output: c.a, c.b",
+        "  CTE c",
+        "    ->  Seq Scan on public.k",
+        "          Output: k.a, k.b",
     ]
 
 
@@ -670,19 +785,49 @@ _ANALYSED_TABLE_JOIN = (
 
 
 @pytest.mark.backlog("RP-2056")
-def test_a_join_of_a_cte_scan_and_an_analysed_table_is_priced(rust_pg: Any) -> None:
-    """Every node prints zeros, and `e` is outer (RP-2056)."""
-    assert _plan(rust_pg, "explain " + _ANALYSED_TABLE_JOIN) == [
-        "Hash Join  (cost=94.83..128.58 rows=1000 width=7)",
-        "  Hash Cond: (x.a = e.a)",
-        "  CTE c",
-        "    ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
-        "          Sort Key: k.b DESC, k.a",
-        "          ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
-        "  ->  CTE Scan on c x  (cost=0.00..20.00 rows=1000 width=4)",
-        "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
-        "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
-    ]
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            "explain " + _ANALYSED_TABLE_JOIN,
+            [
+                "Hash Join  (cost=94.83..128.58 rows=1000 width=7)",
+                "  Hash Cond: (x.a = e.a)",
+                "  CTE c",
+                "    ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+                "          Sort Key: k.b DESC, k.a",
+                "          ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+                "  ->  CTE Scan on c x  (cost=0.00..20.00 rows=1000 width=4)",
+                "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+                "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            ],
+        ),
+        # Under an ORDER BY of the table's column (seen while working
+        # RP-1737): the CTE Scan is hashed here.
+        (
+            "explain with c as materialized (select * from k order by b) select * from k, c "
+            "where k.a = c.a order by k.b",
+            [
+                "Sort  (cost=167.29..169.79 rows=1000 width=43)",
+                "  Sort Key: k.b",
+                "  CTE c",
+                "    ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+                "          Sort Key: k_1.b",
+                "          ->  Seq Scan on k k_1  (cost=0.00..15.00 rows=1000 width=7)",
+                "  ->  Hash Join  (cost=27.50..50.14 rows=1000 width=43)",
+                "        Hash Cond: (c.a = k.a)",
+                "        ->  CTE Scan on c  (cost=0.00..20.00 rows=1000 width=36)",
+                "        ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+                "              ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            ],
+        ),
+    ],
+)
+def test_a_join_of_a_cte_scan_and_an_analysed_table_is_priced(
+    query: str, expected: list[str], rust_pg: Any
+) -> None:
+    """Every node prints zeros, and the table's side is outer (RP-2056)."""
+    assert _plan(rust_pg, query) == expected
 
 
 @pytest.mark.backlog("RP-2056")
