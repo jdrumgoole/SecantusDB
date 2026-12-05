@@ -2128,6 +2128,15 @@ pub struct JoinRel {
     /// (`final_cost_nestloop`'s `restrict_qual_cost`), a hash or merge join
     /// on each tuple its clause passes.
     filter: f64,
+    /// The part of `filter` a scan parameterized by the clause's outer
+    /// table takes into itself, its `Filter` (`join_clause_is_movable_into`,
+    /// costed by `cost_index` and left out of the loop's
+    /// `restrict_qual_cost` by `create_nestloop_path`), and whether the
+    /// join still has quals of its own beside it (a LEFT join's ON
+    /// restriction of its preserved side, a WHERE test delayed to it): then
+    /// `has_indexed_join_quals` is false, and an `inner_unique` loop gets no
+    /// Memoize (`get_memoize_path`) -- RP-1615.
+    param_filter: (f64, bool),
     /// Each parameterization's rows, as the first pair of input paths to
     /// make it sized them (`ParamPathInfo::ppi_rows`).
     ppi_rows: Vec<(u32, f64)>,
@@ -2165,6 +2174,7 @@ impl JoinRel {
             startup_counts,
             extra: 0.0,
             filter: 0.0,
+            param_filter: (0.0, false),
             ppi_rows: Vec::new(),
             no_hash: false,
             scansel: WHOLE,
@@ -2199,6 +2209,14 @@ impl JoinRel {
     /// their cost a tuple (`cost_qual_eval`).
     pub fn set_filter_cost(&mut self, per_tuple: f64) {
         self.filter = per_tuple;
+    }
+
+    /// Of the filters [`JoinRel::set_filter_cost`] set, the cost a tuple of
+    /// those a scan parameterized by the clause's outer table evaluates
+    /// itself, already in that scan's cost, and whether the join keeps
+    /// quals of its own beside them (RP-1615).
+    pub fn set_param_filter(&mut self, moved_per_tuple: f64, join_quals: bool) {
+        self.param_filter = (moved_per_tuple, join_quals);
     }
 
     /// `mergejoinscansel`'s fractions of its one clause, `(a start, a end,
@@ -3101,6 +3119,7 @@ impl JoinRel {
         let no_hash = self.no_hash;
         let extra = self.extra;
         let qp = self.filter;
+        let (moved, join_quals) = self.param_filter;
         let scansels = [
             self.oriented_scansel(false, left),
             self.oriented_scansel(true, left),
@@ -3252,8 +3271,11 @@ impl JoinRel {
                         // table of the class leaves the clause a join qual
                         // (`create_nestloop_path` moves only the clauses it
                         // can evaluate into it).
-                        let (q, indexed) = if ip.req_outer != 0 && ip.req_outer == outer.key_table {
-                            (qp, ip.indexed && qp == 0.0)
+                        // The filters it takes into itself are its own
+                        // cost (RP-1615).
+                        let by_key = ip.req_outer != 0 && ip.req_outer == outer.key_table;
+                        let (q, indexed) = if by_key {
+                            (qp - moved, ip.indexed && qp == 0.0 && !join_quals)
                         } else {
                             (qual, false)
                         };
@@ -3270,7 +3292,10 @@ impl JoinRel {
                         let memo = ip.memo_key.filter(|_| {
                             ip.req_outer != 0
                                 && outer.side.rows >= 2.0
-                                && !(unique.is_some() && (qp > 0.0 || multi))
+                                && !(unique.is_some()
+                                    && (multi
+                                        || join_quals
+                                        || if by_key { qp - moved > 0.0 } else { qp > 0.0 }))
                         });
                         if let Some(key) = memo {
                             let m = memoize(ip, &key, op.rows, inner.width);

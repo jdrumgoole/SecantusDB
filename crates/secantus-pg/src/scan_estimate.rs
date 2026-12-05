@@ -2143,6 +2143,20 @@ impl PgHandler {
         moved: &[&secantus_pgplan::joins::JoinFilter],
         outer_rows: f64,
     ) -> Option<Option<secantus_pgplan::joincost::MemoKey>> {
+        self.memo_key_with(outer, inner, moved, outer_rows, &[])
+    }
+
+    /// [`Self::memo_key`] beside a join clause the scan takes as its index
+    /// qual (RP-1615): `seed` is its operand over `outer`, the Vars it
+    /// reads, the first of the cache key's expressions.
+    fn memo_key_with(
+        &self,
+        outer: &SideLeaf,
+        inner: &SideLeaf,
+        moved: &[&secantus_pgplan::joins::JoinFilter],
+        outer_rows: f64,
+        seed: &[String],
+    ) -> Option<Option<secantus_pgplan::joincost::MemoKey>> {
         if self.setting_is("enable_memoize", "off") || moved.is_empty() {
             return Some(None);
         }
@@ -2156,7 +2170,7 @@ impl PgHandler {
             .planner_index_relations()
             .iter()
             .any(|ix| ix.table.name == outer.table && ix.keys.contains(&0));
-        let mut vars: Vec<String> = Vec::new();
+        let mut vars: Vec<String> = seed.to_vec();
         for f in moved {
             let Some([l, r]) = &f.operands else {
                 return Some(None);
@@ -4111,6 +4125,43 @@ impl PgHandler {
                 .iter()
                 .filter(|f| f.aliases.contains(&b.alias))
                 .count(),
+            nullable_ops: filters
+                .iter()
+                .filter(|f| f.aliases.contains(&b.alias))
+                .map(|f| f.ops)
+                .sum(),
+            null_tests: null_filter.as_ref().map_or(0, Vec::len),
+            probe_memo: {
+                let leaf = |s: &SideScan<'_>| -> Option<SideLeaf> {
+                    Some(SideLeaf {
+                        table: s.leaf.table.clone(),
+                        keys: s
+                            .columns
+                            .iter()
+                            .map(|(k, c)| Some((k.clone(), stored(s.leaf, c)?, c.clone())))
+                            .collect::<Option<_>>()?,
+                        read: Vec::new(),
+                        quals: Vec::new(),
+                        index_sel: HashMap::new(),
+                    })
+                };
+                match (leaf(&left), leaf(&right)) {
+                    (Some(l), Some(r)) => {
+                        let reading = |alias: &str| -> Vec<&secantus_pgplan::joins::JoinFilter> {
+                            filters
+                                .iter()
+                                .copied()
+                                .filter(|f| f.aliases.iter().any(|x| x == alias))
+                                .collect()
+                        };
+                        [
+                            self.memo_key_with(&l, &r, &reading(&b.alias), 0.0, &[a.key.clone()]),
+                            self.memo_key_with(&r, &l, &reading(&a.alias), 0.0, &[b.key.clone()]),
+                        ]
+                    }
+                    _ => [None, None],
+                }
+            },
         };
         Some((a, b, more, filter, left_join, target_width, full_join))
     }
@@ -13821,7 +13872,7 @@ impl AnalysedSide {
         let mut paths = whole_paths(&self.hash, 0)?;
         let mut bitmap = vec![false; paths.len()];
         for (i, (other, _)) in others.iter().enumerate() {
-            let probed = probe_paths(&self.hash, &other.hash, 1 << i)?;
+            let probed = probe_paths(&self.hash, &other.hash, 1 << i, None)?;
             // The index scan, then the bitmap heap scan.
             bitmap.extend((0..probed.len()).map(|n| n == 1));
             paths.extend(probed);
@@ -15541,7 +15592,15 @@ fn hash_join_of_with(
     // The merges and nested loops over a unique key's index (RP-377).
     let other_paths = if unique_key && !left_fixed {
         Some(unique_key_other_paths(
-            &a, &b, &outer, &inner, rows, left_join, filter, ordered,
+            &a,
+            &b,
+            &outer,
+            &inner,
+            rows,
+            left_join,
+            filter,
+            ordered,
+            limit.is_some(),
         ))
     } else {
         None
@@ -15555,7 +15614,53 @@ fn hash_join_of_with(
     // paths presorted or parameterized by the other side, and a LEFT
     // join's redundant clause other loops, none weighed here: not priced.
     if let Some((count, offset)) = limit {
-        if left_fixed || indexed || other_paths.is_some() {
+        // Over a unique key's index (RP-1615): the merges and nested loops
+        // `unique_key_other_paths` kept, startup counting, beside the hash
+        // paths, and the cheapest under the Limit. Drawn where that is a
+        // hash path or the loop over the parameterized index scan.
+        if let Some(paths) = &other_paths {
+            let (.., kept) = paths.as_ref()?;
+            let mut choices: Vec<((f64, f64), Result<JoinPick, KeptPath>)> = Vec::new();
+            for &(p, c) in &all_paths {
+                if matches!(p, JoinPick::Hash { .. }) {
+                    choices.push((c, Ok(p)));
+                }
+            }
+            choices.extend(kept.iter().map(|&k| (k.0, Err(k))));
+            let costs: Vec<(f64, f64)> = choices.iter().map(|&(c, _)| c).collect();
+            let ((s, t), pick) = choices[joincost::limit_choice_of(&costs, rows, count, offset)?];
+            return match pick {
+                Ok(pick @ JoinPick::Hash { swap }) => {
+                    let (o, i, indexes) = if swap {
+                        (b.scan, a.scan, [b.index.clone(), a.index.clone()])
+                    } else {
+                        (a.scan, b.scan, [a.index.clone(), b.index.clone()])
+                    };
+                    Some((o, i, (s, t, rows, width), pick, indexes))
+                }
+                Err((_, Some((b_outer, index_only, param, _)), _)) if more.is_empty() => {
+                    let (first, second) = if b_outer { (&b, &a) } else { (&a, &b) };
+                    Some((
+                        first.scan,
+                        param,
+                        (s, t, rows, width),
+                        JoinPick::NestParam {
+                            b_outer,
+                            index_only,
+                        },
+                        [
+                            first.index.clone(),
+                            second.key_index_name.clone().map(ScanIndex::plain),
+                        ],
+                    ))
+                }
+                Err((_, _, Some((plan, b_outer)))) if !expr_key => {
+                    merge_pick(&a, &b, plan, b_outer, (s, t, rows, width))
+                }
+                _ => None,
+            };
+        }
+        if left_fixed || indexed {
             return None;
         }
         let b_outer = |p: &JoinPick| {
@@ -15644,19 +15749,20 @@ fn hash_join_of_with(
             })
         } else {
             match &other_paths {
-                Some(Some((_, _, _, keyed))) => Some(*keyed),
+                Some(Some((_, _, _, keyed, _))) => Some(*keyed),
                 _ => None,
             }
         };
     }
-    // A LEFT join whose preserved side is cut to a few rows probes the
-    // nullable side's index (RP-1317). `unique_key_other_paths` weighed
-    // the plain nested loops beside it, so where it wins there and beats
-    // the hash and merge paths beyond the fuzz factor it is the plan,
-    // however near the plain loop comes to those.
-    let left_param = left_join
-        && matches!(&other_paths, Some(Some((other, _, Some(_), _))) if other * 1.01 < t0);
-    if !left_fixed && !left_param && nest.total <= t0 * 1.01 {
+    // A join whose outer side is cut to a few rows probes the other side's
+    // index (RP-1317, a LEFT join's nullable side; RP-1615, an inner
+    // join's either). `unique_key_other_paths` weighed the plain nested
+    // loops beside it, so where it wins there and beats the hash and merge
+    // paths beyond the fuzz factor it is the plan, however near the plain
+    // loop comes to those.
+    let param_wins =
+        matches!(&other_paths, Some(Some((other, _, Some(_), _, _))) if other * 1.01 < t0);
+    if !left_fixed && !param_wins && nest.total <= t0 * 1.01 {
         // The nested loops are `match_unsorted_outer`'s, each direction's
         // (a LEFT join's one, RP-1613) added after its merge paths and
         // before its hash
@@ -15681,7 +15787,7 @@ fn hash_join_of_with(
             return None;
         }
         if let Some(paths) = other_paths {
-            let (other, merge, nest_param, _) = paths?;
+            let (other, merge, nest_param, _, _) = paths?;
             if merge.is_some() || nest_param.is_some() || other * 1.01 < nest.total {
                 return None;
             }
@@ -15699,11 +15805,11 @@ fn hash_join_of_with(
         ));
     }
     if let Some(paths) = other_paths {
-        let (other, merge, nest_param, _) = paths?;
+        let (other, merge, nest_param, _, _) = paths?;
         // The parameterized nested loop, cheaper beyond the fuzz factor and
         // with no join filter left to check on each pair, is the plan.
-        if let Some((b_outer, index_only, param, startup)) = nest_param
-            .filter(|_| other * 1.01 < t0 && more.is_empty() && filter.count == 0 && !expr_key)
+        if let Some((b_outer, index_only, param, startup)) =
+            nest_param.filter(|_| other * 1.01 < t0 && more.is_empty())
         {
             let (first, second) = if b_outer { (&b, &a) } else { (&a, &b) };
             return Some((
@@ -15730,32 +15836,13 @@ fn hash_join_of_with(
             // beyond the fuzz factor, is the plan (RP-401); anything closer,
             // or another method, is not priced.
             let (plan, b_outer) = merge.filter(|_| other * 1.01 < t0)?;
-            let index_of = |s: &HashSide, presorted: bool| -> Option<Option<ScanIndex>> {
-                if presorted {
-                    s.key_index_name.clone().map(|n| Some(ScanIndex::plain(n)))
-                } else {
-                    Some(s.index.clone())
-                }
-            };
-            let (first, second) = if b_outer { (&b, &a) } else { (&a, &b) };
-            let indexes = [
-                index_of(first, plan.presorted.0)?,
-                index_of(second, plan.presorted.1)?,
-            ];
-            return Some((
-                first.scan,
-                second.scan,
+            return merge_pick(
+                &a,
+                &b,
+                plan,
+                b_outer,
                 (plan.startup, plan.total, rows, width),
-                JoinPick::Merge {
-                    b_outer,
-                    plan,
-                    index_only: (
-                        plan.presorted.0 && first.key_only_read,
-                        plan.presorted.1 && second.key_only_read,
-                    ),
-                },
-                indexes,
-            ));
+            );
         }
     }
     let b_first = matches!(
@@ -16007,13 +16094,30 @@ fn merge_column(s: &HashSide) -> Option<secantus_pgplan::colstats::Column<'_>> {
 /// What [`unique_key_other_paths`] finds: the cheapest path's total, a
 /// merge over a presorted side where that is it, and a parameterized nested
 /// loop where that is it (`b_outer`, whether the inner reads index-only,
-/// the inner scan's estimate, the join's startup).
+/// the inner scan's estimate, the join's startup), the cheapest path in
+/// the clause's order, and every unparameterized path `add_path` kept
+/// (RP-1615: under a LIMIT the fractional choice weighs them all).
 type UniqueKeyPaths = (
     f64,
     Option<(secantus_pgplan::joincost::MergePlan, bool)>,
-    Option<(bool, bool, Estimate, f64)>,
+    Option<ParamLoop>,
     Option<(f64, f64)>,
+    Vec<KeptPath>,
 );
+
+/// One unparameterized path [`unique_key_other_paths`] kept: `(startup,
+/// total)`, and the parameterized loop or the presorted merge it is,
+/// where it is one.
+type KeptPath = (
+    (f64, f64),
+    Option<ParamLoop>,
+    Option<(secantus_pgplan::joincost::MergePlan, bool)>,
+);
+
+/// A nested loop over a parameterized index scan, as
+/// [`unique_key_other_paths`] finds it: `b_outer`, whether the inner reads
+/// index-only, the inner scan's estimate, the join's startup.
+type ParamLoop = (bool, bool, Estimate, f64);
 
 /// What [`nested_search`] finds: the pair's cheapest path alone
 /// (`(startup, total, rows)`), and the plan over it.
@@ -16137,9 +16241,9 @@ fn nested_search(
         } else {
             whole_paths(h, pair_class)?
         };
-        out.extend(probe_paths(h, other, bit)?);
+        out.extend(probe_paths(h, other, bit, None)?);
         if is_key {
-            out.extend(probe_paths(hk, hs, S)?);
+            out.extend(probe_paths(hk, hs, S, None)?);
         }
         Some(out)
     };
@@ -16252,7 +16356,7 @@ fn nested_search(
     };
     // Drawn over `s`'s sequential scan, the key table's index scan
     // under the Hash and the other table's sequential scan probing it.
-    let probe = probe_paths(hk, hs, S)?;
+    let probe = probe_paths(hk, hs, S, None)?;
     if !key_hashed
         || key_path != probe[0]
         || other_path != InPath::scan(h_other.scan.0, h_other.scan.1, h_other.scan.2, None)
@@ -16304,6 +16408,7 @@ fn probe_paths(
     s: &HashSide,
     other: &HashSide,
     other_bit: u32,
+    moved: Option<(f64, f64, Option<Option<secantus_pgplan::joincost::MemoKey>>)>,
 ) -> Option<Vec<secantus_pgplan::joincost::InPath>> {
     use secantus_pgplan::joincost::{InPath, MemoKey};
     if !s.key_indexed {
@@ -16318,14 +16423,36 @@ fn probe_paths(
     }
     // `get_parameterized_baserel_size`: the WHERE's selectivity and the
     // clause's (`var_eq_non_const`), at most the rows.
+    // A join filter reading the side moves into the probe too
+    // (`join_clause_is_movable_into`, RP-1615): its `Filter`, checked on
+    // every row the scan fetches (`cost_index`'s qpquals), its selectivity
+    // among the probe's rows' (`moved`: its operators, its selectivity).
+    let (moved_ops, moved_sel) = moved.map_or((0.0, 1.0), |(o, s, _)| (o, s));
     let ppi_rows =
-        costsize::clamp_row_est(k.rel.tuples * k.where_sel / k.ndistinct.max(1.0)).min(s.scan.2);
+        costsize::clamp_row_est(k.rel.tuples * k.where_sel / k.ndistinct.max(1.0) * moved_sel)
+            .min(s.scan.2);
+    let mut quals = k.quals.clone();
+    if moved_ops != 0.0 {
+        quals.push((k.index.field.clone(), costsize::Qual::Filter(moved_ops)));
+    }
     let memo_key = MemoKey::column(
         other.group_nd.0,
         other.group_nd.1,
         other.tuples,
         other.scan.2,
     );
+    // Beside moved filters the cache key holds their operands over the
+    // other side too (RP-1615): none where PostgreSQL makes no Memoize, or
+    // where that key is not known (no Memoize is then weighed, and
+    // `unique_key_other_paths` draws no loop over the probe).
+    let memo_key = match moved {
+        None => Some(memo_key),
+        Some((.., Some(Some(k)))) => Some(MemoKey {
+            rel_rows: other.scan.2,
+            ..k
+        }),
+        Some(_) => None,
+    };
     // `genericcostestimate`'s `qual_arg_cost`: the index qual's other
     // operand, an expression over the outer row, evaluated once a scan to
     // make its runtime key -- on the index's startup and total, and so on
@@ -16339,14 +16466,14 @@ fn probe_paths(
         req_outer: other_bit,
         rescan: (startup, total),
         indexed: true,
-        memo_key: Some(memo_key),
+        memo_key,
     };
     let loops = other.scan.2;
     Some(vec![
         param(costsize::param_index_scan(
             &k.rel,
             &k.index,
-            &k.quals,
+            &quals,
             k.ndistinct,
             arg_ops,
             loops,
@@ -16354,13 +16481,51 @@ fn probe_paths(
         param(costsize::param_bitmap_heap_scan(
             &k.rel,
             &k.index,
-            &k.quals,
+            &quals,
             k.ndistinct,
             arg_ops,
             loops,
             ppi_rows,
         )?),
     ])
+}
+
+/// A two-table join as the merge join `plan` over a side read presorted
+/// through its key's index (RP-401), the right table outer with
+/// `b_outer`, `join` its estimate.
+fn merge_pick(
+    a: &HashSide,
+    b: &HashSide,
+    plan: secantus_pgplan::joincost::MergePlan,
+    b_outer: bool,
+    join: Estimate,
+) -> Option<JoinEstimate> {
+    let index_of = |s: &HashSide, presorted: bool| -> Option<Option<ScanIndex>> {
+        if presorted {
+            s.key_index_name.clone().map(|n| Some(ScanIndex::plain(n)))
+        } else {
+            Some(s.index.clone())
+        }
+    };
+    let (first, second) = if b_outer { (b, a) } else { (a, b) };
+    let indexes = [
+        index_of(first, plan.presorted.0)?,
+        index_of(second, plan.presorted.1)?,
+    ];
+    Some((
+        first.scan,
+        second.scan,
+        join,
+        JoinPick::Merge {
+            b_outer,
+            plan,
+            index_only: (
+                plan.presorted.0 && first.key_only_read,
+                plan.presorted.1 && second.key_only_read,
+            ),
+        },
+        indexes,
+    ))
 }
 
 /// The cheapest total of the merge joins and nested loops PostgreSQL's
@@ -16384,18 +16549,44 @@ fn unique_key_other_paths(
     left_join: bool,
     filter: JoinFilterCost,
     ordered: bool,
+    limit: bool,
 ) -> Option<UniqueKeyPaths> {
     use secantus_pgplan::joincost::{base_pathlist, InPath, JoinMethod, JoinRel, RelPaths};
     // The join clause's own class (an edge's, `Search`'s numbering).
     const CLASS: usize = 2;
-    let paths = |s: &HashSide, other: &HashSide, other_bit: u32| {
+    // The join filters a probe of the other side takes into itself
+    // (`join_clause_is_movable_into`, RP-1615): each one reading the
+    // probed side -- an inner join's every one, a LEFT join's over its
+    // nullable side, which alone it probes. The rest, and a LEFT join's
+    // `IS NULL` tests, stay the loop's own quals. Where only some of a
+    // LEFT join's filters move, their own selectivity is not known, so
+    // neither are the probe's rows: its loop is not drawn.
+    let filters = filter.count - filter.null_tests;
+    let moves_all = filter.nullable_reads == filters;
+    let moved = (moves_all && filter.nullable_reads != 0)
+        .then_some((filter.nullable_ops, filter.selectivity));
+    // A Memoize over a probe beside them is keyed on their operands too;
+    // where that key is not known no loop over the probe is drawn.
+    let probe_rows_known = (moves_all || filter.nullable_reads == 0)
+        && (moved.is_none() || filter.probe_memo.iter().all(Option::is_some));
+    let paths = |s: &HashSide, other: &HashSide, other_bit: u32, memo| {
         let mut out = whole_paths(s, CLASS)?;
-        out.extend(probe_paths(s, other, other_bit)?);
+        out.extend(probe_paths(
+            s,
+            other,
+            other_bit,
+            moved.map(|(o, sel)| (o, sel, memo)),
+        )?);
         Some(out)
     };
-    let (pa, pb) = (paths(a, b, 2)?, paths(b, a, 1)?);
-    let (ka, ta, sa) = base_pathlist(&pa, false)?;
-    let (kb, tb, sb) = base_pathlist(&pb, false)?;
+    let (pa, pb) = (
+        paths(a, b, 2, filter.probe_memo[1])?,
+        paths(b, a, 1, filter.probe_memo[0])?,
+    );
+    // Under a LIMIT every relation weighs its paths' startup too
+    // (`consider_startup`, RP-1615).
+    let (ka, ta, sa) = base_pathlist(&pa, limit)?;
+    let (kb, tb, sb) = base_pathlist(&pb, limit)?;
     let pa: Vec<InPath> = ka.iter().map(|&i| pa[i]).collect();
     let pb: Vec<InPath> = kb.iter().map(|&i| pb[i]).collect();
     fn rel_paths<'p>(
@@ -16423,10 +16614,14 @@ fn unique_key_other_paths(
     }
     let ra = rel_paths(side_a, &pa, (ta, sa), a, 1);
     let rb = rel_paths(side_b, &pb, (tb, sb), b, 2);
-    let mut rel = JoinRel::without_hash(false);
+    let mut rel = JoinRel::without_hash(limit);
     // The join filter, evaluated on each pair a path's clause passes (a
     // nested loop's every pair), RP-381.
     rel.set_filter_cost(filter.ops * costsize::CPU_OPERATOR_COST);
+    rel.set_param_filter(
+        moved.map_or(0.0, |(ops, _)| ops * costsize::CPU_OPERATOR_COST),
+        filter.null_tests != 0 || filter.nullable_reads != filters,
+    );
     // `initial_cost_mergejoin`'s scan fractions (RP-401): a merge stops
     // reading an input past the other's largest key.
     if let (Some(ca), Some(cb)) = (merge_column(a), merge_column(b)) {
@@ -16453,7 +16648,7 @@ fn unique_key_other_paths(
         .reduce(|x, y| if y.total < x.total { y } else { x })?;
     // A merge with a side read presorted through its index: the plan
     // `explain::price_merge_join` draws.
-    let merge = match best.method {
+    let merge_of = |best: &secantus_pgplan::joincost::JoinChoice| match best.method {
         JoinMethod::MergeOuterA {
             a_by_index,
             b_by_index,
@@ -16466,43 +16661,47 @@ fn unique_key_other_paths(
             a_by_index,
             b_by_index,
         } if a_by_index || b_by_index => rel
-            .merge_plan(&best, &ra, &rb, left_join)
+            .merge_plan(best, &ra, &rb, left_join)
             .map(|p| (p, !matches!(best.method, JoinMethod::MergeOuterA { .. }))),
         _ => None,
     };
+    let merge = merge_of(&best);
     // A nested loop whose inner is the parameterized index scan, with no
     // Memoize over it: the plan `explain::price_param_nest_loop` draws,
     // index-only where the inner reads no column but its key
     // (`check_index_only`). A LEFT join's has the preserved side, `a`,
     // outer (RP-1317).
-    let nest_param = match best.method {
-        JoinMethod::Other | JoinMethod::NestOuterB if !best.memoized => {
-            let b_outer = matches!(best.method, JoinMethod::NestOuterB);
-            let (inner, paths, side) = if b_outer {
-                (a, &pa, best.a_path)
-            } else {
-                (b, &pb, best.b_path)
-            };
-            paths
-                .get(side)
-                .filter(|p| p.req_outer != 0 && p.indexed)
-                .filter(|_| {
-                    inner
-                        .key_index
-                        .as_ref()
-                        .is_some_and(|k| k.index.columns.len() == 1)
-                })
-                .map(|p| {
-                    (
-                        b_outer,
-                        inner.key_only_read,
-                        (p.startup, p.total, p.rows, inner.scan.3),
-                        best.startup,
-                    )
-                })
+    let param_loop = |p: &secantus_pgplan::joincost::JoinChoice| -> Option<ParamLoop> {
+        match p.method {
+            JoinMethod::Other | JoinMethod::NestOuterB if !p.memoized && probe_rows_known => {
+                let b_outer = matches!(p.method, JoinMethod::NestOuterB);
+                let (inner, paths, side) = if b_outer {
+                    (a, &pa, p.a_path)
+                } else {
+                    (b, &pb, p.b_path)
+                };
+                paths
+                    .get(side)
+                    .filter(|ip| ip.req_outer != 0 && ip.indexed)
+                    .filter(|_| {
+                        inner
+                            .key_index
+                            .as_ref()
+                            .is_some_and(|k| k.index.columns.len() == 1)
+                    })
+                    .map(|ip| {
+                        (
+                            b_outer,
+                            inner.key_only_read,
+                            (ip.startup, ip.total, ip.rows, inner.scan.3),
+                            p.startup,
+                        )
+                    })
+            }
+            _ => None,
         }
-        _ => None,
     };
+    let nest_param = param_loop(&best);
     // The cheapest path in the clause's order (RP-1119), `(startup,
     // total)`: a merge join, or a nested loop over an outer read through
     // its key's index. A merge right join's rows are in no order.
@@ -16510,7 +16709,13 @@ fn unique_key_other_paths(
         .cheapest_keyed_on(CLASS)
         .filter(|c| c.req_outer == 0)
         .map(|c| (c.startup, c.total));
-    Some((best.total, merge, nest_param, keyed))
+    let kept = rel
+        .pathlist()
+        .into_iter()
+        .filter(|p| p.req_outer == 0)
+        .map(|p| ((p.startup, p.total), param_loop(&p), merge_of(&p)))
+        .collect();
+    Some((best.total, merge, nest_param, keyed, kept))
 }
 
 /// A priced two-table join: the printed outer scan's, the inner scan's and
@@ -16541,6 +16746,20 @@ pub(crate) struct JoinFilterCost {
     /// of that side parameterized by the other (RP-1465). The rest read
     /// the left side alone and stay the join's.
     pub(crate) nullable_reads: usize,
+    /// Their operators' cost (`cost_qual_eval`), the share of `ops` a
+    /// probe of the right side takes into itself (RP-1615).
+    pub(crate) nullable_ops: f64,
+    /// How many of `count` are a LEFT join's `IS NULL` tests of its
+    /// nullable side, quals delayed to the join (RP-1130).
+    pub(crate) null_tests: usize,
+    /// The cache key of a Memoize over a scan of the right side probed by
+    /// the left (`[0]`) and of the left probed by the right (`[1]`), where
+    /// the filters reading the probed side move into it (RP-1615): the
+    /// join key's operand over the probing side and each moved filter's
+    /// (`paraminfo_get_equal_hashops`), as [`PgHandler::memo_key`] gives
+    /// it -- `Some(None)` where PostgreSQL makes no Memoize, `None` where
+    /// this cannot tell.
+    pub(crate) probe_memo: [Option<Option<secantus_pgplan::joincost::MemoKey>>; 2],
 }
 
 impl Default for JoinFilterCost {
@@ -16553,6 +16772,9 @@ impl Default for JoinFilterCost {
             anti_selectivity: Some(1.0),
             costly: Some(false),
             nullable_reads: 0,
+            nullable_ops: 0.0,
+            null_tests: 0,
+            probe_memo: [None, None],
         }
     }
 }
