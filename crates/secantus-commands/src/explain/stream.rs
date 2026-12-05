@@ -1722,6 +1722,13 @@ impl Stage {
                             t.docs += 1;
                         }
                         m.doc = Some(blob);
+                    } else if *counted && matches!(input.as_ref(), Stage::Or { .. }) {
+                        // A FETCH above an OR whose branches fetched their
+                        // documents examines each again: mongod 8.2.11
+                        // counts 400 for `{$or: [...], z: null}` whose
+                        // branches read 200 (RM-972).
+                        cx.docs += 1;
+                        t.docs += 1;
                     }
                     if let (Some(f), Some(blob)) = (filter.as_ref(), m.doc.as_ref()) {
                         if !cx.matches(blob, f)? {
