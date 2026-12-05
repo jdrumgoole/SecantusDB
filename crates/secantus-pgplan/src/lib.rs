@@ -4234,6 +4234,10 @@ pub struct ExplainOptions {
     /// (RP-847): its operators per row, and its selectivity given the
     /// series' row count.
     pub series_qual: Option<SeriesQual>,
+    /// A SELECT over one `CTE Scan`: its WHERE priced as `cost_ctescan`
+    /// prices the scan's quals, its outputs having no statistics
+    /// (RP-1735).
+    pub cte_scan_qual: Option<SeriesQual>,
     /// A SELECT over one other function in FROM: the `Function Scan on`
     /// node's name, with its alias when it differs (RP-475).
     pub function_scan: Option<String>,
@@ -4343,7 +4347,10 @@ impl FunctionScanWhere {
     }
 }
 
-/// A `generate_series` scan's WHERE as the planner prices it (RP-847).
+/// A scan's WHERE over a relation with no statistics, as the planner
+/// prices it: a `generate_series` scan's (RP-847), or a `CTE Scan`'s
+/// (RP-1735), whose outputs `examine_simple_variable` finds no statistics
+/// for.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SeriesQual {
     /// `cost_qual_eval`'s operators per row, each one `cpu_operator_cost`.
@@ -4356,9 +4363,10 @@ pub struct SeriesQual {
 enum SeriesCmp {
     /// `=` (`eqsel`), or `<>` (`neqsel`) when negated.
     Eq { negated: bool },
-    /// `<` `<=` (`below`) or `>` `>=` of the bare column against a
-    /// constant: a candidate for `addRangeClause`'s pairing.
-    ColumnIneq { below: bool },
+    /// `<` `<=` (`below`) or `>` `>=` of the bare column (the relation's
+    /// `column`th) against a constant: a candidate for `addRangeClause`'s
+    /// pairing.
+    ColumnIneq { below: bool, column: usize },
     /// Any other inequality: `DEFAULT_INEQ_SEL`.
     Ineq,
 }
@@ -4367,7 +4375,7 @@ impl SeriesQual {
     /// `clauselist_selectivity` over a relation with no statistics of
     /// `rows` tuples: `eqsel` is one over `get_variable_numdistinct`'s
     /// default (the tuples, up to `DEFAULT_NUM_DISTINCT`), an inequality
-    /// `DEFAULT_INEQ_SEL`, a `<` / `>` pair on the column
+    /// `DEFAULT_INEQ_SEL`, a `<` / `>` pair on one column
     /// `DEFAULT_RANGE_INEQ_SEL`, and an OR `s1 + s2 - s1 * s2`.
     pub fn selectivity(&self, rows: f64) -> f64 {
         const DEFAULT_INEQ_SEL: f64 = 0.3333333333333333;
@@ -4382,26 +4390,40 @@ impl SeriesQual {
             SeriesCmp::Eq { negated: true } => 1.0 - 1.0 / ndistinct,
             _ => DEFAULT_INEQ_SEL,
         };
-        let (mut s, mut lo, mut hi) = (1.0, false, false);
+        // Per column, whether a bound below and one above were paired.
+        let mut ranges: Vec<(usize, bool, bool)> = Vec::new();
+        let mut s = 1.0;
         for arms in &self.conjuncts {
-            match arms.as_slice() {
-                [SeriesCmp::ColumnIneq { below: true }] if !hi => hi = true,
-                [SeriesCmp::ColumnIneq { below: false }] if !lo => lo = true,
-                _ => {
-                    let mut or = 0.0;
-                    for a in arms {
-                        let x = one(a);
-                        or = or + x - or * x;
+            if let [SeriesCmp::ColumnIneq { below, column }] = arms.as_slice() {
+                let i = match ranges.iter().position(|(c, _, _)| c == column) {
+                    Some(i) => i,
+                    None => {
+                        ranges.push((*column, false, false));
+                        ranges.len() - 1
                     }
-                    s *= or;
+                };
+                let (_, lo, hi) = &mut ranges[i];
+                let slot = if *below { hi } else { lo };
+                if !*slot {
+                    *slot = true;
+                    continue;
                 }
             }
+            let mut or = 0.0;
+            for a in arms {
+                let x = one(a);
+                or = or + x - or * x;
+            }
+            s *= or;
         }
-        s * match (lo, hi) {
-            (true, true) => DEFAULT_RANGE_INEQ_SEL,
-            (true, false) | (false, true) => DEFAULT_INEQ_SEL,
-            _ => 1.0,
+        for (_, lo, hi) in ranges {
+            s *= match (lo, hi) {
+                (true, true) => DEFAULT_RANGE_INEQ_SEL,
+                (true, false) | (false, true) => DEFAULT_INEQ_SEL,
+                _ => 1.0,
+            };
         }
+        s
     }
 }
 
@@ -4409,12 +4431,29 @@ impl SeriesQual {
 /// `None` for a clause not modelled: a function call, a cast, a sublink,
 /// a comparison reading no column (a constant gate, not a Filter).
 fn series_qual(w: &pg_query::protobuf::Node, column: &str) -> Option<SeriesQual> {
-    fn operand(n: &pg_query::protobuf::Node, column: &str) -> Option<(u32, bool, bool)> {
-        // (operators, reads the column, is the bare column)
+    no_stats_qual(w, &[(column, "")])
+}
+
+/// [`series_qual`] over a relation of several `columns` (name, type), a
+/// `CTE Scan`'s (RP-1735). A float constant compared with an integer
+/// column is `None` too: the column is cast to `numeric`, an operator
+/// more, and no longer the bare column.
+fn no_stats_qual(w: &pg_query::protobuf::Node, columns: &[(&str, &str)]) -> Option<SeriesQual> {
+    // (operators, reads a column, the bare column's index, a float constant)
+    type Operand = (u32, bool, Option<usize>, bool);
+    fn operand(n: &pg_query::protobuf::Node, columns: &[(&str, &str)]) -> Option<Operand> {
         match n.node.as_ref()? {
-            N::AConst(_) => Some((0, false, false)),
+            N::AConst(c) => Some((
+                0,
+                false,
+                None,
+                matches!(c.val, Some(pg_query::protobuf::a_const::Val::Fval(_))),
+            )),
             N::ColumnRef(c) => match c.fields.last()?.node.as_ref()? {
-                N::String(s) if s.sval == column => Some((0, true, true)),
+                N::String(s) => {
+                    let i = columns.iter().position(|(n, _)| *n == s.sval)?;
+                    Some((0, true, Some(i), false))
+                }
                 _ => None,
             },
             N::AExpr(e) if e.kind == AExprKind::AexprOp as i32 => {
@@ -4425,21 +4464,25 @@ fn series_qual(w: &pg_query::protobuf::Node, column: &str) -> Option<SeriesQual>
                 if !["+", "-", "*", "/", "%"].contains(&op) {
                     return None;
                 }
-                let (mut ops, mut reads) = (0, false);
+                let (mut ops, mut reads, mut float) = (0, false, false);
                 for side in [e.lexpr.as_deref(), e.rexpr.as_deref()]
                     .into_iter()
                     .flatten()
                 {
-                    let (o, r, _) = operand(side, column)?;
+                    let (o, r, _, f) = operand(side, columns)?;
                     ops += o;
                     reads |= r;
+                    float |= f;
                 }
-                Some((if reads { ops + 1 } else { 0 }, reads, false))
+                if reads && float {
+                    return None;
+                }
+                Some((if reads { ops + 1 } else { 0 }, reads, None, float))
             }
             _ => None,
         }
     }
-    fn cmp(n: &pg_query::protobuf::Node, column: &str) -> Option<(u32, SeriesCmp)> {
+    fn cmp(n: &pg_query::protobuf::Node, columns: &[(&str, &str)]) -> Option<(u32, SeriesCmp)> {
         let N::AExpr(e) = n.node.as_ref()? else {
             return None;
         };
@@ -4450,14 +4493,14 @@ fn series_qual(w: &pg_query::protobuf::Node, column: &str) -> Option<SeriesQual>
             N::String(s) => s.sval.clone(),
             _ => return None,
         };
-        let l = operand(e.lexpr.as_deref()?, column)?;
-        let r = operand(e.rexpr.as_deref()?, column)?;
+        let l = operand(e.lexpr.as_deref()?, columns)?;
+        let r = operand(e.rexpr.as_deref()?, columns)?;
         if l.1 == r.1 {
             return None;
         }
         // The column's side first, the operator commuted to match.
-        let (bare, op) = if l.1 {
-            (l.2, op)
+        let ((_, _, bare, _), (_, _, _, float), op) = if l.1 {
+            (l, r, op)
         } else {
             let c = match op.as_str() {
                 "<" => ">",
@@ -4466,30 +4509,43 @@ fn series_qual(w: &pg_query::protobuf::Node, column: &str) -> Option<SeriesQual>
                 ">=" => "<=",
                 o => o,
             };
-            (r.2, c.to_string())
+            (r, l, c.to_string())
         };
-        let kind = match op.as_str() {
-            "=" => SeriesCmp::Eq { negated: false },
-            "<>" | "!=" => SeriesCmp::Eq { negated: true },
-            "<" | "<=" if bare => SeriesCmp::ColumnIneq { below: true },
-            ">" | ">=" if bare => SeriesCmp::ColumnIneq { below: false },
-            "<" | "<=" | ">" | ">=" => SeriesCmp::Ineq,
+        if float && bare.is_some_and(|i| matches!(columns[i].1, "int2" | "int4" | "int8")) {
+            return None;
+        }
+        let kind = match (op.as_str(), bare) {
+            ("=", _) => SeriesCmp::Eq { negated: false },
+            ("<>" | "!=", _) => SeriesCmp::Eq { negated: true },
+            ("<" | "<=", Some(column)) => SeriesCmp::ColumnIneq {
+                below: true,
+                column,
+            },
+            (">" | ">=", Some(column)) => SeriesCmp::ColumnIneq {
+                below: false,
+                column,
+            },
+            ("<" | "<=" | ">" | ">=", None) => SeriesCmp::Ineq,
             _ => return None,
         };
         Some((l.0 + r.0 + 1, kind))
     }
-    fn arms(n: &pg_query::protobuf::Node, column: &str, out: &mut Vec<SeriesCmp>) -> Option<u32> {
+    fn arms(
+        n: &pg_query::protobuf::Node,
+        columns: &[(&str, &str)],
+        out: &mut Vec<SeriesCmp>,
+    ) -> Option<u32> {
         if let Some(N::BoolExpr(b)) = n.node.as_ref() {
             if BoolExprType::try_from(b.boolop) == Ok(BoolExprType::OrExpr) {
                 let mut ops = 0;
                 for a in &b.args {
-                    ops += arms(a, column, out)?;
+                    ops += arms(a, columns, out)?;
                 }
                 return Some(ops);
             }
             return None;
         }
-        let (ops, c) = cmp(n, column)?;
+        let (ops, c) = cmp(n, columns)?;
         out.push(c);
         Some(ops)
     }
@@ -4509,7 +4565,7 @@ fn series_qual(w: &pg_query::protobuf::Node, column: &str) -> Option<SeriesQual>
     let (mut ops, mut conjuncts) = (0, Vec::new());
     for c in conj {
         let mut a = Vec::new();
-        ops += arms(c, column, &mut a)?;
+        ops += arms(c, columns, &mut a)?;
         conjuncts.push(a);
     }
     Some(SeriesQual { ops, conjuncts })
@@ -14109,6 +14165,7 @@ fn plan_explain_statement(
         sort_keys: None,
         series_scan: None,
         series_qual: None,
+        cte_scan_qual: None,
         function_scan: None,
         function_scan_call: None,
         function_scan_where: None,
@@ -14353,6 +14410,7 @@ fn plan_explain_statement(
         explain_scan_quals(&query, lookup).unwrap_or_default()
     });
     options.scan_alias = scan_alias(&query);
+    options.cte_scan_qual = explain_cte_scan_qual(&query, lookup);
     (options.series_scan, options.series_qual) = match &query {
         N::SelectStmt(s) => match explain_series_scan(s) {
             Some((scan, qual)) => (Some(scan), qual),
@@ -59188,6 +59246,26 @@ fn explain_scan_quals(
     ruleutils::explain_conjuncts(where_clause, &def)
 }
 
+/// The WHERE of a SELECT over one of its own CTEs that PostgreSQL does
+/// not inline, priced as the `CTE Scan`'s quals (RP-1735); `None` for any
+/// other statement, or a clause not modelled.
+fn explain_cte_scan_qual(
+    query: &N,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+) -> Option<SeriesQual> {
+    let (table, where_clause) = scan_where(query)?;
+    if !matches!(query, N::SelectStmt(_)) {
+        return None;
+    }
+    let def = scanned_cte_def(query, &table, lookup)?;
+    let columns: Vec<(&str, &str)> = def
+        .columns
+        .iter()
+        .map(|c| (c.name.as_str(), c.pg_type.as_str()))
+        .collect();
+    no_stats_qual(where_clause, &columns)
+}
+
 /// The output columns of `name`, when it is one of the SELECT's own CTEs
 /// that PostgreSQL does not inline: its `CTE Scan` filters by the WHERE
 /// over them (RP-1158). A CTE of the name hides a table of it.
@@ -59234,6 +59312,48 @@ fn scan_alias(query: &N) -> Option<String> {
         return None;
     };
     rv.alias.as_ref().map(|a| a.aliasname.clone())
+}
+
+#[cfg(test)]
+mod rp1735_cte_scan_qual {
+    use super::*;
+
+    fn qual(sql: &str) -> Option<SeriesQual> {
+        let tree = pg_query::parse(&format!("select * from c where {sql}")).unwrap();
+        let Some(N::SelectStmt(s)) = tree.protobuf.stmts[0]
+            .stmt
+            .as_ref()
+            .and_then(|n| n.node.clone())
+        else {
+            panic!("not a SELECT");
+        };
+        no_stats_qual(
+            s.where_clause.as_deref().unwrap(),
+            &[("a", "int4"), ("b", "text")],
+        )
+    }
+
+    /// PostgreSQL 15.20, a CTE of 1,000 rows: `a < 5 and b = 'x'` keeps 2
+    /// rows, `a > 1 and a < 5` (one column's range) 5, and `a <> 1` 995.
+    #[test]
+    fn each_column_is_estimated_with_no_statistics() {
+        let sel = |w: &str| qual(w).unwrap().selectivity(1000.0) * 1000.0;
+        assert!((sel("a < 5 and b = 'x'") - 1000.0 / 3.0 / 200.0).abs() < 1e-9);
+        assert!((sel("a > 1 and a < 5") - 5.0).abs() < 1e-9);
+        assert!((sel("x.a <> 1") - 995.0).abs() < 1e-9);
+        // A bound on each of two columns pairs with neither.
+        assert!((sel("a > 1 and b < 'x'") - 1000.0 / 9.0).abs() < 1e-9);
+        assert_eq!(qual("a < 5 and b = 'x'").unwrap().ops, 2);
+    }
+
+    /// An integer column compared with a float constant is cast to
+    /// `numeric`: not modelled. Another relation's column is not either.
+    #[test]
+    fn a_cast_column_or_an_unknown_one_is_not_modelled() {
+        assert_eq!(qual("a = 1.5"), None);
+        assert_eq!(qual("z = 1"), None);
+        assert!(qual("a = 1").is_some());
+    }
 }
 
 #[cfg(test)]

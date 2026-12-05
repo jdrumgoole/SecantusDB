@@ -8983,6 +8983,7 @@ mod heap_fetches_tests {
             sort_keys: None,
             series_scan: None,
             series_qual: None,
+            cte_scan_qual: None,
             function_scan: None,
             function_scan_call: None,
             function_scan_where: None,

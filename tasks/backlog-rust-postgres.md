@@ -3225,23 +3225,36 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join over a left join to a subquery of no rows]
       Backlog-ID: RP-2049
 
-- [ ] **A CTE Scan under a Filter, a Sort or an Aggregate is unpriced.**
-      `explain with c as materialized (select a from k) select * from c
-      where a = 1` (`k` 1,000 rows, analysed) prints zeros on the `CTE Scan
-      on c`; PostgreSQL (a private 15.20 cluster) prints `CTE Scan on c
-      (cost=15.00..37.50 rows=5 width=4)`: `cost_ctescan` with the qual's
-      cost a tuple, and its selectivity `DEFAULT_EQ_SEL`, a CTE's output
-      having no statistics. `select count(*) from c` prints zeros on the
-      `Aggregate` and its scan for PostgreSQL's `Aggregate
-      (cost=37.50..37.51 rows=1 width=8)` over `CTE Scan on c
-      (cost=0.00..20.00 rows=1000 width=0)`, and `select a from c order by
-      a` on its `Sort` (`cost=84.83..87.33 rows=1000 width=4`). RP-1330
-      priced the CTE's plan, a select that is the scan alone
-      (`price_cte_scan`) and a two-sided join over one
-      (`cte_join_estimate`); the nodes that price a table's scan under
-      them match a `Seq Scan` by name. Found while working RP-1330.
-      Verify: tests/backlog/test_rp_cte_scan.py::test_a_cte_scan_under_a_filter_or_an_aggregate_is_priced
-      Backlog-ID: RP-1735
+- [ ] **A Sort over a CTE Scan keys an output computed from a column
+      by the column.** `explain (costs off) with c as materialized
+      (select a, b from k) select a::text from c order by a` prints `Sort
+      Key: c.a`; PostgreSQL (15.20) prints `Sort Key: ((c.a)::text)`: the
+      ORDER BY names the output column `a`, the cast, so the Sort is by
+      that expression (the rows already come back in its text order, `1`,
+      `10`, `100`). A table's scan prints `((a)::text)` already. The
+      keys over a CTE Scan are qualified from the field the key reads
+      (RP-1331, `qualify_keys_by_scan`), not from the output it sorts; the
+      Sort and its scan are left unpriced (RP-1735 prices a Sort of plain
+      columns). Found while working RP-1735.
+      Verify: tests/backlog/test_rp_cte_scan.py::test_a_sort_over_a_cte_scan_keys_a_computed_output_by_its_expression
+      Backlog-ID: RP-2051
+
+- [ ] **An ORDER BY key a WHERE constant fixes still sorts a CTE Scan.**
+      `explain with c as materialized (select a, b from k) select a from
+      c where a = 1 order by a` prints a `Sort` over the `CTE Scan on c`;
+      PostgreSQL (15.20) prints the scan alone, `CTE Scan on c
+      (cost=15.00..37.50 rows=5 width=4)`: `a = 1` puts the constant in
+      the key's equivalence class, so its pathkey is redundant
+      (`pathkey_is_redundant`). With another key, `where b = 'x' order by
+      b, a` prints `Sort Key: c.b, c.a` for PostgreSQL's `Sort Key: c.a`,
+      and under a LIMIT the Limit is over a Sort PostgreSQL does not
+      draw. A table's scan drops such keys already (RP-1348, the
+      `order_keys_fixed` branch of the explain path, which also records
+      them for VERBOSE's Sort Key); the CTE Scan's Sort is drawn as
+      written, and priced over the keys as written (RP-1735). Found while
+      working RP-1735.
+      Verify: tests/backlog/test_rp_cte_scan.py::test_a_where_constant_fixing_a_cte_scans_order_by_key_drops_it
+      Backlog-ID: RP-2050
 
 - [ ] **A CTE that reads another CTE is unpriced, and a WITH inside a
       CTE is drawn beside it.** `explain with c as materialized (select a

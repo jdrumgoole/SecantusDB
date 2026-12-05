@@ -55537,17 +55537,17 @@ impl PgHandler {
                     tree = explain::PlanNode::over(name.clone(), tree);
                     tree.estimate = estimate;
                 }
-                // A CTE PostgreSQL does not inline is an InitPlan of the
-                // top node, ahead of the sublinks' (RP-1158).
-                if let Statement::Select(sel) = inner.as_ref() {
-                    self.price_cte_scan(sel, &mut tree);
-                }
+                // A CTE Scan's own estimate, and the Sort or Aggregate's
+                // over it, from its CTE's plan (RP-1330, RP-1735).
+                self.price_cte_scan(&inner, options.cte_scan_qual.as_ref(), &mut tree);
                 // `SS_charge_for_initplans`: the top node pays for each
                 // CTE's plan, in its startup cost too (RP-1330).
                 if let (Some(cost), Some(e)) = (explain::cte_plans_cost(), tree.estimate.as_mut()) {
                     e.0 += cost;
                     e.1 += cost;
                 }
+                // A CTE PostgreSQL does not inline is an InitPlan of the
+                // top node, ahead of the sublinks' (RP-1158).
                 let mut ctes = explain::take_cte_plans();
                 if !ctes.is_empty() {
                     // A CTE's range table entry, and its body's, make the

@@ -270,7 +270,7 @@ def test_a_join_over_a_cte_scan_is_priced(query: str, expected: list[str], rust_
     assert _plan(rust_pg, query) == expected
 
 
-@pytest.mark.backlog("RP-1735")
+@pytest.mark.backlog_fixed("RP-1735")
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
@@ -292,13 +292,192 @@ def test_a_join_over_a_cte_scan_is_priced(query: str, expected: list[str], rust_
                 "  ->  CTE Scan on c  (cost=0.00..20.00 rows=1000 width=0)",
             ],
         ),
+        (
+            "explain with c as materialized (select a from k) select a from c order by a",
+            [
+                "Sort  (cost=84.83..87.33 rows=1000 width=4)",
+                "  Sort Key: c.a",
+                "  CTE c",
+                "    ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=4)",
+                "  ->  CTE Scan on c  (cost=0.00..20.00 rows=1000 width=4)",
+            ],
+        ),
+        # Two conjuncts: an inequality's `DEFAULT_INEQ_SEL` and an
+        # equality's one over the default 200 distinct values.
+        (
+            "explain with c as materialized (select a, b from k) select * from c "
+            "where a < 5 and b = 'x'",
+            [
+                "CTE Scan on c  (cost=15.00..40.00 rows=2 width=36)",
+                "  Filter: ((a < 5) AND (b = 'x'::text))",
+                "  CTE c",
+                "    ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            ],
+        ),
+        # A range on one column: `DEFAULT_RANGE_INEQ_SEL`.
+        (
+            "explain with c as materialized (select a, b from k) select * from c "
+            "where a > 1 and a < 5",
+            [
+                "CTE Scan on c  (cost=15.00..40.00 rows=5 width=36)",
+                "  Filter: ((a > 1) AND (a < 5))",
+                "  CTE c",
+                "    ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            ],
+        ),
+        # A CTE of 19 rows has 19 distinct values a column.
+        (
+            "explain with c as materialized (select a, b from k where a < 20) select * from c "
+            "where a = 3",
+            [
+                "CTE Scan on c  (cost=8.61..9.04 rows=1 width=36)",
+                "  Filter: (a = 3)",
+                "  CTE c",
+                "    ->  Index Scan using k_pkey on k  (cost=0.28..8.61 rows=19 width=7)",
+                "          Index Cond: (a < 20)",
+            ],
+        ),
+        (
+            "explain with c as materialized (select a, b from k) select * from c x where x.a <> 1",
+            [
+                "CTE Scan on c x  (cost=15.00..37.50 rows=995 width=36)",
+                "  Filter: (a <> 1)",
+                "  CTE c",
+                "    ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            ],
+        ),
+        # A computed entry is evaluated once an output row (it printed
+        # 35.00 with no WHERE, the entry not charged).
+        (
+            "explain with c as materialized (select a, b from k) select a + 1 from c",
+            [
+                "CTE Scan on c  (cost=15.00..37.50 rows=1000 width=4)",
+                "  CTE c",
+                "    ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            ],
+        ),
+        (
+            "explain with c as materialized (select a, b from k) select lower(b) from c "
+            "where a = 1",
+            [
+                "CTE Scan on c  (cost=15.00..37.51 rows=5 width=32)",
+                "  Filter: (a = 1)",
+                "  CTE c",
+                "    ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            ],
+        ),
+        # The scan returns what the aggregates read, and filters first.
+        (
+            "explain with c as materialized (select a, b from k) select sum(a) from c",
+            [
+                "Aggregate  (cost=37.50..37.51 rows=1 width=8)",
+                "  CTE c",
+                "    ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+                "  ->  CTE Scan on c  (cost=0.00..20.00 rows=1000 width=4)",
+            ],
+        ),
+        (
+            "explain with c as materialized (select a, b from k) select count(*), max(b) from c",
+            [
+                "Aggregate  (cost=40.00..40.01 rows=1 width=40)",
+                "  CTE c",
+                "    ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+                "  ->  CTE Scan on c  (cost=0.00..20.00 rows=1000 width=32)",
+            ],
+        ),
+        (
+            "explain with c as materialized (select a, b from k) select count(*) from c "
+            "where a = 1",
+            [
+                "Aggregate  (cost=37.51..37.52 rows=1 width=8)",
+                "  CTE c",
+                "    ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+                "  ->  CTE Scan on c  (cost=0.00..22.50 rows=5 width=0)",
+                "        Filter: (a = 1)",
+            ],
+        ),
+        (
+            "explain with c as materialized (select a, b from k) select b from c order by b",
+            [
+                "Sort  (cost=84.83..87.33 rows=1000 width=32)",
+                "  Sort Key: c.b",
+                "  CTE c",
+                "    ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+                "  ->  CTE Scan on c  (cost=0.00..20.00 rows=1000 width=32)",
+            ],
+        ),
     ],
 )
 def test_a_cte_scan_under_a_filter_or_an_aggregate_is_priced(
     query: str, expected: list[str], rust_pg: Any
 ) -> None:
-    """The CTE Scan and the node over it print zeros (RP-1735)."""
+    """The CTE Scan and the node over it printed zeros (RP-1735): a Filter
+    is priced as `cost_ctescan` prices the quals, a CTE's outputs having
+    no statistics, and a Sort or a plain Aggregate over the scan from its
+    estimate."""
     assert _plan(rust_pg, query) == expected
+
+
+@pytest.mark.backlog("RP-2050")
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            "explain with c as materialized (select a, b from k) select a from c where a = 1 "
+            "order by a",
+            [
+                "CTE Scan on c  (cost=15.00..37.50 rows=5 width=4)",
+                "  Filter: (a = 1)",
+                "  CTE c",
+                "    ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            ],
+        ),
+        (
+            "explain with c as materialized (select a, b from k) select a, b from c "
+            "where b = 'x' order by b, a",
+            [
+                "Sort  (cost=37.56..37.57 rows=5 width=36)",
+                "  Sort Key: c.a",
+                "  CTE c",
+                "    ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+                "  ->  CTE Scan on c  (cost=0.00..22.50 rows=5 width=36)",
+                "        Filter: (b = 'x'::text)",
+            ],
+        ),
+        (
+            "explain with c as materialized (select a, b from k) select a from c where a = 1 "
+            "order by a limit 1",
+            [
+                "Limit  (cost=15.00..19.50 rows=1 width=4)",
+                "  CTE c",
+                "    ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+                "  ->  CTE Scan on c  (cost=0.00..22.50 rows=5 width=4)",
+                "        Filter: (a = 1)",
+            ],
+        ),
+    ],
+)
+def test_a_where_constant_fixing_a_cte_scans_order_by_key_drops_it(
+    query: str, expected: list[str], rust_pg: Any
+) -> None:
+    """The Sort is drawn by every key written (RP-2050)."""
+    assert _plan(rust_pg, query) == expected
+
+
+@pytest.mark.backlog("RP-2051")
+def test_a_sort_over_a_cte_scan_keys_a_computed_output_by_its_expression(rust_pg: Any) -> None:
+    """The Sort Key printed the column the cast reads, `c.a` (RP-2051)."""
+    query = (
+        "explain (costs off) with c as materialized (select a, b from k) "
+        "select a::text from c order by a"
+    )
+    assert _plan(rust_pg, query) == [
+        "Sort",
+        "  Sort Key: ((c.a)::text)",
+        "  CTE c",
+        "    ->  Seq Scan on k",
+        "  ->  CTE Scan on c",
+    ]
 
 
 @pytest.mark.backlog("RP-1736")
