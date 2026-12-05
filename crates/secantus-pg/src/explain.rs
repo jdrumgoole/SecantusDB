@@ -994,6 +994,12 @@ pub(crate) fn cte_scans(n: &PlanNode) -> Vec<(u64, String)> {
     out
 }
 
+/// Whether the CTE `id` is one the EXPLAIN running draws: its plan, priced
+/// or not, is the one [`cte_plan_estimate`] reads.
+pub(crate) fn cte_plan_drawn(id: u64) -> bool {
+    CTE_PLANS.with(|p| p.borrow().iter().any(|c| c.id == id))
+}
+
 /// The estimate of the plan of the CTE `id`, once priced.
 pub(crate) fn cte_plan_estimate(id: u64) -> Option<crate::scan_estimate::Estimate> {
     CTE_PLANS.with(|p| {
@@ -1079,16 +1085,15 @@ fn cte_scan(c: &secantus_pgplan::CteScan, alias: &str, scan: &ScanChooser<'_>) -
     n
 }
 
-/// The CTE InitPlans the trees drawn since the last call scan, in the order
-/// first drawn, which is the query's: PostgreSQL attaches them to the
-/// plan's top node ahead of its other InitPlans (`SS_process_ctes` runs
-/// before any sublink is planned).
+/// The CTE InitPlans the trees drawn since the last call scan, in the
+/// order of the query's WITH list, which their ids follow: PostgreSQL
+/// attaches them to the plan's top node ahead of its other InitPlans, in
+/// `cteList` order (`SS_process_ctes` runs before any sublink is planned),
+/// whichever side of a join reads its CTE first.
 pub(crate) fn take_cte_plans() -> Vec<PlanNode> {
-    CTE_PLANS
-        .with(|p| std::mem::take(&mut *p.borrow_mut()))
-        .into_iter()
-        .map(|c| c.plan)
-        .collect()
+    let mut plans = CTE_PLANS.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    plans.sort_by_key(|c| c.id);
+    plans.into_iter().map(|c| c.plan).collect()
 }
 
 /// A join's key names are `alias<US>column`; a plan names only the alias.

@@ -12911,6 +12911,7 @@ impl PgHandler {
                 // matched, as a RIGHT join does.
                 let order = if merged.is_empty() {
                     self.order_general_join_inputs(
+                        node,
                         *kind,
                         *on_other,
                         left,
@@ -13679,6 +13680,7 @@ impl PgHandler {
     #[allow(clippy::too_many_arguments)]
     fn order_general_join_inputs(
         &self,
+        node: &secantus_pgplan::joins::JoinNode,
         kind: secantus_pgplan::joins::JoinKind,
         on_other: bool,
         left: &secantus_pgplan::joins::JoinNode,
@@ -13705,16 +13707,18 @@ impl PgHandler {
             a_rows,
             b_rows,
             more,
-        }) = self.general_join_method(
-            kind,
-            on_other,
-            left,
-            right,
-            column_equi,
-            expr_keys,
-            ec,
-            limit,
-        ) {
+        }) = self.cte_general_join_method(node, limit).or_else(|| {
+            self.general_join_method(
+                kind,
+                on_other,
+                left,
+                right,
+                column_equi,
+                expr_keys,
+                ec,
+                limit,
+            )
+        }) {
             // A side's key type: its column's, or its expression's value's
             // (RP-1297).
             let key_type =
@@ -14147,6 +14151,10 @@ impl PgHandler {
         limit: Option<usize>,
     ) -> Option<(secantus_pgplan::joincost::JoinMethod, String, String, f64)> {
         use secantus_pgplan::joincost;
+        // A side a `CTE Scan` (RP-1738).
+        if let Some(picked) = self.cte_narrow_join_method(join, limit) {
+            return Some(picked);
+        }
         if join.left_sub.is_some() || join.right_sub.is_some() {
             return None;
         }
@@ -14553,9 +14561,12 @@ impl PgHandler {
                         b.clone()
                     }
                 })?;
-                self.lookup(&join.left.0)?
-                    .column(&col)
-                    .map(|c| c.pg_type.clone())
+                // A subquery side's column, a CTE Scan's (RP-1738).
+                let def = match &join.left_sub {
+                    Some(sub) => secantus_pgplan::sub_plan_def(sub, &|n| self.lookup(n)).ok()?,
+                    None => self.lookup(&join.left.0)?,
+                };
+                def.column(&col).map(|c| c.pg_type.clone())
             };
             if method == secantus_pgplan::joincost::JoinMethod::HashRightB
                 && key_type().is_some_and(|ty| {

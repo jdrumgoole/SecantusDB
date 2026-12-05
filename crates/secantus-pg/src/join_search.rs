@@ -48,6 +48,9 @@ thread_local! {
     /// The keys its WHERE fixes to a constant (`JoinRows::where_const_keys`).
     static WHERE_CONST_KEYS: std::cell::RefCell<Vec<String>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Every conjunct of its WHERE is evaluated at or below the join
+    /// (`JoinRows::where_modelled`).
+    static WHERE_MODELLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Those conjuncts as join filters (`JoinRows::where_filters`).
     static WHERE_FILTERS: std::cell::RefCell<Vec<secantus_pgplan::joins::JoinFilter>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -93,6 +96,28 @@ pub(crate) fn with_projection<T>(
 /// The keys the query reads above the join source being read, when known.
 pub(crate) fn needed_keys() -> Option<Vec<String>> {
     NEEDED.with(|n| n.borrow().clone())
+}
+
+/// What [`where_shape`] reads of a join source's WHERE.
+pub(crate) type WhereShape = (bool, usize, Vec<(String, String)>, bool);
+
+/// The join source's WHERE as [`PgHandler::cte_join_estimate`] reads it
+/// from its `JoinRows`: whether every conjunct is evaluated at or below
+/// the join (`where_modelled`), how many read more than one table
+/// (`where_filters`), those that equate two tables' columns
+/// (`where_equalities`), and whether one is an equality
+/// (`where_spans_equality`). `None` outside a join source.
+///
+/// [`PgHandler::cte_join_estimate`]: crate::PgHandler::cte_join_estimate
+pub(crate) fn where_shape() -> Option<WhereShape> {
+    NEEDED.with(|n| n.borrow().is_some()).then(|| {
+        (
+            WHERE_MODELLED.with(std::cell::Cell::get),
+            WHERE_FILTERS.with(|c| c.borrow().len()),
+            WHERE_EQUALITIES.with(|c| c.borrow().clone()),
+            WHERE_SPANS_EQUALITY.with(std::cell::Cell::get),
+        )
+    })
 }
 
 /// How many of the join source's WHERE conjuncts read more than one table.
@@ -197,6 +222,7 @@ pub(crate) fn with_join_where<T>(
     let outer_filters = WHERE_FILTERS.with(|c| c.replace(join.where_filters.clone()));
     let outer_equalities = WHERE_EQUALITIES.with(|c| c.replace(join.where_equalities.clone()));
     let outer_consts = WHERE_CONST_KEYS.with(|c| c.replace(join.where_const_keys.clone()));
+    let outer_modelled = WHERE_MODELLED.with(|c| c.replace(join.where_modelled));
     let outer_order = FROM_ORDER.with(|c| c.replace(from_order(join)));
     let outer_needed = NEEDED.with(|n| n.replace(Some(join.needed.clone())));
     let out = with_projection(join.project.clone(), f);
@@ -205,6 +231,7 @@ pub(crate) fn with_join_where<T>(
     WHERE_FILTERS.with(|c| *c.borrow_mut() = outer_filters);
     WHERE_EQUALITIES.with(|c| *c.borrow_mut() = outer_equalities);
     WHERE_CONST_KEYS.with(|c| *c.borrow_mut() = outer_consts);
+    WHERE_MODELLED.with(|c| c.set(outer_modelled));
     FROM_ORDER.with(|c| *c.borrow_mut() = outer_order);
     NEEDED.with(|n| *n.borrow_mut() = outer_needed);
     out
@@ -219,6 +246,7 @@ pub(crate) fn outside_join_where<T>(f: impl FnOnce() -> T) -> T {
     let filters = WHERE_FILTERS.with(std::cell::RefCell::take);
     let equalities = WHERE_EQUALITIES.with(std::cell::RefCell::take);
     let consts = WHERE_CONST_KEYS.with(std::cell::RefCell::take);
+    let modelled = WHERE_MODELLED.with(std::cell::Cell::take);
     let order = FROM_ORDER.with(std::cell::RefCell::take);
     let needed = NEEDED.with(std::cell::RefCell::take);
     let out = with_projection(None, f);
@@ -227,6 +255,7 @@ pub(crate) fn outside_join_where<T>(f: impl FnOnce() -> T) -> T {
     WHERE_FILTERS.with(|c| *c.borrow_mut() = filters);
     WHERE_EQUALITIES.with(|c| *c.borrow_mut() = equalities);
     WHERE_CONST_KEYS.with(|c| *c.borrow_mut() = consts);
+    WHERE_MODELLED.with(|c| c.set(modelled));
     FROM_ORDER.with(|c| *c.borrow_mut() = order);
     NEEDED.with(|n| *n.borrow_mut() = needed);
     out
