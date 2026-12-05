@@ -283,13 +283,14 @@ impl<P: Clone> NearSearch<P> {
                 // Each level's scan is worked until it finds an entry or
                 // ends, one near-stage work a scan work.
                 let docs = source.candidates()?;
-                let entries = sorted_entries(docs);
+                let entries = sorted_entries(docs, &self.measure.index.descending);
                 let sphere = self.measure.index.is_sphere();
                 let works = std::cell::Cell::new(0_i64);
                 let keys = std::cell::Cell::new(0_i64);
                 let any_entry = |geo: &FieldBounds| {
                     let bounds = self.bounds(geo, sphere);
-                    let mut scan = IndexScan::new(&entries, &bounds);
+                    let mut scan =
+                        IndexScan::new(&entries, &bounds, &self.measure.index.descending);
                     let found = loop {
                         match scan.work() {
                             Step::Advanced(_) => break true,
@@ -378,13 +379,13 @@ impl<P: Clone> NearSearch<P> {
             // Buffering: the ring's index scan, its fetch, and the queue,
             // one near-stage work a scan work.
             let docs = source.candidates()?;
-            let entries = sorted_entries(docs);
+            let entries = sorted_entries(docs, &self.measure.index.descending);
             // A `2dsphere` ring bounds the index's other fields; a `2d`
             // ring scans all of them and filters the keys.
             let sphere = self.measure.index.is_sphere();
             let bounds = self.bounds(&ring.geo, sphere);
             self.counts.multikey = is_multikey(docs);
-            let mut scan = IndexScan::new(&entries, &bounds);
+            let mut scan = IndexScan::new(&entries, &bounds, &self.measure.index.descending);
             if !sphere && self.measure.index.fields.len() > 1 {
                 let filter = self.bounds(&FieldBounds::Full, true);
                 scan = scan.with_filter(filter);
@@ -437,14 +438,17 @@ impl<P: Clone> NearSearch<P> {
 }
 
 /// Every index entry of `docs`, with the position of its document, in
-/// index order (key, then RecordId).
-fn sorted_entries<P>(docs: &[Candidate<P>]) -> Vec<(Key, usize)> {
+/// index order (key, each field in its key pattern's direction, then
+/// RecordId).
+fn sorted_entries<P>(docs: &[Candidate<P>], descending: &[bool]) -> Vec<(Key, usize)> {
     let mut out: Vec<(Key, usize)> = docs
         .iter()
         .enumerate()
         .flat_map(|(i, d)| d.keys.iter().map(move |k| (k.clone(), i)))
         .collect();
-    out.sort_by(|a, b| a.0.cmp(&b.0).then(docs[a.1].rid.cmp(&docs[b.1].rid)));
+    out.sort_by(|a, b| {
+        super::scan::cmp_keys(&a.0, &b.0, descending).then(docs[a.1].rid.cmp(&docs[b.1].rid))
+    });
     out
 }
 

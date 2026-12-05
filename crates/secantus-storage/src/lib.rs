@@ -3003,6 +3003,7 @@ fn parse_geo_2d(key_spec: &Document, opts: &Document) -> Option<Geo2d> {
                 params.max,
             )),
             fields: key_spec.keys().cloned().collect(),
+            descending: secantus_core::geoorder::descending_fields(key_spec),
             geo_at,
         },
     })
@@ -3071,6 +3072,7 @@ fn parse_geo_sphere(key_spec: &Document, opts: &Document) -> Option<GeoSphere> {
             name: String::new(),
             kind: secantus_core::geoorder::sphere_kind(opts),
             fields: key_spec.keys().cloned().collect(),
+            descending: secantus_core::geoorder::descending_fields(key_spec),
             geo_at,
         },
     })

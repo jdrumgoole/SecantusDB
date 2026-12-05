@@ -368,18 +368,62 @@ def test_a_sphere_nears_explain_applies_every_predicate_it_absorbs(
     assert answers[1] == answers[0]
 
 
-@pytest.mark.backlog("RM-1057")
+def _ring_scans(client: Any, index: list, pred: Any) -> list:
+    """Each ring's IXSCAN `(keysExamined, seeks)` for `{pts: {$near: ...},
+    t: pred}` over `index`."""
+    coll = client["gw1057"]["p"]
+    coll.drop()
+    coll.insert_many(_geo_wildcard_docs())
+    coll.create_index(index)
+    flt = {"pts": {"$near": {"$geometry": NEAR_PT}}, "t": pred}
+    near = _near_stage(_winning(coll, flt, "executionStats"))
+    return [
+        (r["inputStage"]["keysExamined"], r["inputStage"]["seeks"]) for r in near["inputStages"]
+    ]
+
+
+@pytest.mark.backlog_fixed("RM-1057")
 def test_a_sphere_near_after_an_equality_examines_mongods_keys(
     mongod: Any, rust_mongo: Any
 ) -> None:
     """mongod 8.2.11's rings for `{pts: {$near: ...}, t: 2}` over `{t: 1,
     pts: "2dsphere"}` examine 20, 23, 5, 2 and 0 keys; `secantusd-mdb`'s
-    21, 23, 5, 2 and 1."""
-    flt = {"pts": {"$near": {"$geometry": NEAR_PT}}, "t": 2}
-    answers = []
-    for client in (mongod, rust_mongo):
-        near = _near_stage(_winning(_load(client), flt, "executionStats"))
-        answers.append([r["inputStage"]["keysExamined"] for r in near["inputStages"]])
+    were 21, 23, 5, 2 and 1. A scan whose earlier fields were all at the
+    end of their last interval read one key past them, where mongod stops;
+    a ring of one interval read the key past its end, where mongod's
+    cursor has an end position; and the scan ignored a descending field's
+    direction (`{$gt: 1}` over `{t: -1, pts: "2dsphere"}`: one key fewer
+    a ring)."""
+    indexes = [
+        [("t", 1), ("pts", "2dsphere")],
+        [("t", -1), ("pts", "2dsphere")],
+        [("pts", "2dsphere"), ("t", 1)],
+        [("pts", "2dsphere"), ("t", -1)],
+        [("t", 1), ("pts", "2dsphere"), ("z", -1)],
+    ]
+    preds: list = [2, {"$gt": 1}, {"$gte": 1, "$lte": 2}, {"$in": [1, 3]}]
+    answers = [
+        [[_ring_scans(client, index, p) for p in preds] for index in indexes]
+        for client in (mongod, rust_mongo)
+    ]
+    assert answers[1] == answers[0]
+
+
+@pytest.mark.backlog("RM-1084")
+def test_a_sphere_near_with_low_values_of_the_other_field_has_mongods_rings(
+    mongod: Any, rust_mongo: Any
+) -> None:
+    """For `{pts: {$near: ...}, t: {$lte: 1}}` over `{t: 1, pts:
+    "2dsphere"}` mongod 8.2.11 searches six rings (keys examined 16, 52,
+    31, 7, 3, 3); `secantusd-mdb` five (46, 42, 10, 3, 3). The same for
+    `{$lt: 3}`, `{$in: [0, 2]}`, a descending `t`, and `t` after the geo
+    field."""
+    preds: list = [{"$lte": 1}, {"$lt": 3}, {"$in": [0, 2]}]
+    indexes = [[("t", 1), ("pts", "2dsphere")], [("pts", "2dsphere"), ("t", -1)]]
+    answers = [
+        [[_ring_scans(client, index, p) for p in preds] for index in indexes]
+        for client in (mongod, rust_mongo)
+    ]
     assert answers[1] == answers[0]
 
 

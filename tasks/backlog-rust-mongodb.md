@@ -3059,16 +3059,17 @@ produce the dump it exists for.
       the planner built.
       Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_sphere_nears_explain_applies_every_predicate_it_absorbs
       Backlog-ID: RM-1056
-- [ ] **A `2dsphere` `$near`'s rings examine a key or so more or fewer
-      than mongod's.** Found closing RM-857 (2026-12-01, mongod 8.2.11).
-      For `{pts: {$near: ...}, t: 2}` over `{t: 1, pts: "2dsphere"}` the
-      rings examine 20, 23, 5, 2, 0 keys on mongod and 21, 23, 5, 2, 1
-      here (the first ring also seeks 9 times there, 10 here). The last
-      ring has one interval; its seek finds no key to examine on mongod. A
-      descending `t` differs more (`{$gt: 1}`: 114 keys, 108 here): the
-      scan's keys ignore the field's direction (`geoorder/scan.rs`).
-      Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_sphere_near_after_an_equality_examines_mongods_keys
-      Backlog-ID: RM-1057
+- [ ] **A `2dsphere` `$near` with low values of the other field searches
+      one ring fewer than mongod.** Found closing RM-1057 (2026-12-05,
+      mongod 8.2.11). For `{pts: {$near: ...}, t: {$lte: 1}}` over `{t: 1,
+      pts: "2dsphere"}` mongod searches six rings (keys examined 16, 52,
+      31, 7, 3, 3) and `secantusd-mdb` five (46, 42, 10, 3, 3): its first
+      ring is wider. The same for `{$lt: 3}` and `{$in: [0, 2]}`, a
+      descending `t`, and `t` after the geo field; `t: 2`, `{$gt: 1}`,
+      `{$gte: 1, $lte: 2}` and `{$in: [1, 3]}` search mongod's rings. The
+      density estimator's scans (`near.rs`) are the first place to look.
+      Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_sphere_near_with_low_values_of_the_other_field_has_mongods_rings
+      Backlog-ID: RM-1084
 - [ ] **A near query on a bare GeoJSON point has no `queryShapeHash`.**
       Found closing RM-847 (2026-12-01, mongod 8.2.11). mongod's explain
       hashes `{p: {$near: {type: "Point", coordinates: [5, 5]}}}` (one hash
