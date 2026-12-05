@@ -1753,11 +1753,11 @@ pub fn expression_problem_in_filter(filter: &Document, bound: &[String]) -> Opti
     expression_problem_in_filter_with(filter, bound, &Vars::new())
 }
 
-/// [`expression_problem_in_filter`] with the values of the command's `let`,
-/// for the commands whose optimizer substitutes them -- `find` and
-/// `findAndModify`; `update` and `delete` do not (measured 8.2.11,
-/// 2026-10-24: `{$divide: [1, "$$z"]}` with `let: {z: 0}` is refused by the
-/// first two on an empty collection, and the last two answer `n: 0`).
+/// [`expression_problem_in_filter`] with the values of the command's `let`
+/// (and an update statement's `c`), which mongod's optimizer substitutes in
+/// `find`, `findAndModify`, `update` and `delete` alike: `{$divide: [1,
+/// "$$z"]}` with `let: {z: 0}` is refused before a document is read, over an
+/// empty or missing collection too (measured 8.2.11, 2026-12-05, RM-1055).
 pub fn expression_problem_in_filter_with(
     filter: &Document,
     bound: &[String],

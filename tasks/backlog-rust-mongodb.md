@@ -246,6 +246,19 @@ These are explicit non-goals. Don't add them without a reason.
 
 ## 5. Known bugs and edge cases to watch
 
+- [ ] **A collectionless `aggregate` with a correlated `$lookup` counted one
+      global IS too many once on Linux CI.**
+      `test_a_collectionless_aggregate_reads_under_no_lock[pipeline $lookup
+      correlated after its first stage]` (RM-357's regression test) failed
+      in the `mdb-binary (backlog)` job of a gate run of RM-1055 on
+      2026-12-05: ours wrote `Global: {r: 4}` where mongod (time-based
+      yields off) wrote 3. The change under test touched only update /
+      delete / explain filters; the case passed 3 of 3 on macOS and in the
+      immediate CI rerun. Our server's own yields, which load decides (as
+      mongod's did in RM-768), are the first suspect: find what took the
+      extra lock before changing the count. Found 2026-12-05 working RM-1055.
+      Verify: tests/backlog/test_rm_355_364.py::test_a_collectionless_aggregate_reads_under_no_lock
+      Backlog-ID: RM-1085
 
 
 - [ ] **OPEN — a `mongod_live` interrupt-check case fails when none of
@@ -2208,16 +2221,6 @@ What is left, all on the RUST MongoDB server:
       parsed, names the argument. Found 2026-12-01 working RM-911.
       Verify: tests/backlog/test_rm_found_2026_12_01_rm911.py::test_an_undefined_variable_in_a_pipeline_filter_is_refused
       Backlog-ID: RM-1054
-- [ ] **An `update` or `delete` does not fold its `let` into its filter.**
-      mongod 8.2.11 refuses `{$expr: {$divide: [1, "$$v"]}}` with `let: {v:
-      0}` as 2 `Failed to optimize expression :: caused by :: can't $divide
-      by zero`, over an empty collection and in an explain too. This server
-      answers `can't $divide by zero` when it meets a document, else `ok`.
-      A 2026-10-24 measurement (`expression_problem_in_filter_with`) has the
-      two answering `n: 0` on an empty collection: find what differed before
-      fixing it. Found 2026-12-01 working RM-911.
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm911.py::test_a_write_folds_its_let_into_its_filter
-      Backlog-ID: RM-1055
 - [ ] **An SBE plan's `InList` is always printed in the command's order.**
       mongod 8.2.11 sorts some lists in place while it canonicalises the
       filter, and `slotBasedPlan` shows it: `{$and: [{a: {$in: [2, 1]}},

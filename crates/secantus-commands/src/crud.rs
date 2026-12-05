@@ -1445,7 +1445,9 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 _ => Vec::new(),
             };
             if let Some(Bson::Document(q)) = spec.get("q") {
-                if let Some((code, msg)) = argtypes::expression_problem_in_filter(q, &bound) {
+                if let Some((code, msg)) =
+                    argtypes::expression_problem_in_filter_with(q, &bound, &let_vars)
+                {
                     write_errors.push(Bson::Document(doc! {
                         "index": index as i32,
                         "code": code,
@@ -2710,8 +2712,10 @@ pub(crate) fn update_in(
                 bound.extend(c.keys().cloned());
             }
             let found = match spec.get("q") {
-                Some(Bson::Document(q)) => argtypes::expression_problem_in_filter(q, &bound)
-                    .map(|(c, m)| (c, m, String::new())),
+                Some(Bson::Document(q)) => {
+                    { argtypes::expression_problem_in_filter_with(q, &bound, &stmt_vars) }
+                        .map(|(c, m)| (c, m, String::new()))
+                }
                 _ => None,
             }
             .or_else(|| {

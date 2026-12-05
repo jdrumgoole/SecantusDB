@@ -52,16 +52,22 @@ def test_an_undefined_variable_in_a_pipeline_filter_is_refused(
         assert _answer(rust_mongo, cmd) == _answer(mongod, cmd), cmd
 
 
-@pytest.mark.backlog("RM-1055")
+@pytest.mark.backlog_fixed("RM-1055")
 def test_a_write_folds_its_let_into_its_filter(rust_mongo: Any, mongod: Any) -> None:
-    """mongod 8.2.11: 2 `Failed to optimize expression :: caused by :: can't
-    $divide by zero`, with no document to read."""
+    """mongod 8.2.11 answered 2 `Failed to optimize expression :: caused by ::
+    can't $divide by zero` with no document to read, for the command's `let`
+    and an update statement's `c` alike, in an explain too; this server
+    answered `ok`."""
     q = {"$expr": {"$divide": [1, "$$v"]}}
     for cmd in (
         {"delete": "empty", "deletes": [{"q": q, "limit": 1}], "let": {"v": 0}},
+        {"delete": "missing", "deletes": [{"q": q, "limit": 0}], "let": {"v": 0}},
         {"update": "empty", "updates": [{"q": q, "u": {"$set": {"b": 1}}}], "let": {"v": 0}},
+        {"update": "empty", "updates": [{"q": q, "u": [{"$set": {"b": 1}}], "c": {"v": 0}}]},
     ):
         assert _answer(rust_mongo, cmd) == _answer(mongod, cmd), cmd
+        explain = {"explain": cmd}
+        assert _answer(rust_mongo, explain) == _answer(mongod, explain), explain
 
 
 @pytest.mark.backlog_fixed("RM-1036")
