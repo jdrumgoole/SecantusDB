@@ -29600,14 +29600,32 @@ def test_plan(name: str, rust_pg: Any) -> None:
     assert run(fresh_db(_dsn(rust_pg)), setup, query) == expected
 
 
-@pytest.mark.backlog("RP-1676")
-def test_hash_memory_of_a_join_sorted_on_its_hashed_side(rust_pg: Any) -> None:
+@pytest.mark.backlog_fixed("RP-1676")
+@pytest.mark.parametrize("key", ["k5.b", "k5.a", "k5.b desc"])
+def test_hash_memory_of_a_join_sorted_on_its_hashed_side(key: str, rust_pg: Any) -> None:
     """PostgreSQL 15.20 (a private cluster) prints 48kB for the Hash over
-    `k5`; this server prints 44kB (RP-1676). Only that line is compared: the
-    Sort's `Sort Method` is RP-1296's."""
+    `k5`; this server printed 44kB (RP-1676): the hashed tuple held the
+    join key alone, not the ORDER BY column, a resjunk entry of the join's
+    target list the Sort above keys on (`build_base_rel_tlists`). Only that
+    line is compared: the Sort's `Sort Method` is RP-1296's."""
     query = (
         "explain (analyze, costs off, timing off, summary off) "
-        "select e5.c from e5 join k5 on e5.c = k5.c order by k5.b"
+        f"select e5.c from e5 join k5 on e5.c = k5.c order by {key}"
+    )
+    plan = run(fresh_db(_dsn(rust_pg)), _CLASS_JOINS, query)
+    assert [line.strip() for line in plan if "Memory Usage" in line] == [
+        "Buckets: 1024  Batches: 1  Memory Usage: 48kB"
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-2040")
+def test_hash_memory_of_a_column_selected_twice(rust_pg: Any) -> None:
+    """A column the select list named twice was hashed twice, 51kB where
+    PostgreSQL 15.20 prints 48kB (RP-2040): the join's target list holds
+    each column once (`add_vars_to_targetlist`)."""
+    query = (
+        "explain (analyze, costs off, timing off, summary off) "
+        "select k5.b, k5.b, e5.c from e5 join k5 on e5.c = k5.c"
     )
     plan = run(fresh_db(_dsn(rust_pg)), _CLASS_JOINS, query)
     assert [line.strip() for line in plan if "Memory Usage" in line] == [

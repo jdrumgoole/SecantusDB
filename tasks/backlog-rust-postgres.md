@@ -3096,17 +3096,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class constant hash join under a small limit], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant nested loop under a small limit], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join merges through an index on its further key], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join hashes beside an index on its further key], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join whose equalities share a member], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join beside a third table]
       Backlog-ID: RP-1320
 
-- [ ] **EXPLAIN ANALYZE of a hash join sorted on a column of its hashed
-      side prints too little Hash memory.** `explain analyze select e5.c
-      from e5 join k5 on e5.c = k5.c order by k5.b` (`k5 (a int, b text, c
-      int)`, 1000 rows, `b` 'v0' to 'v9') prints the Hash over `k5` with
-      `Memory Usage: 44kB`; a private PostgreSQL 15.20 cluster prints
-      48kB. A likely cause, not checked, is the order of the hashed
-      tuple's columns: `(b, c)` is a byte longer than `(c, b)` (RP-1173).
-      Found while working RP-1320.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_hash_memory_of_a_join_sorted_on_its_hashed_side
-      Backlog-ID: RP-1676
-
 - [ ] **A join to a security barrier view is planned with its table in
       place only for some shapes.** Since RP-1326 `barrier_join_of`
       (`barrier_view.rs`) takes an inner, LEFT or RIGHT join of one table
