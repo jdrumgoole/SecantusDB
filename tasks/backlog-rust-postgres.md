@@ -3083,25 +3083,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a class constant hash join under a small limit], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant nested loop under a small limit], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join merges through an index on its further key], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join hashes beside an index on its further key], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join whose equalities share a member], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join beside a third table]
       Backlog-ID: RP-1320
 
-- [ ] **EXPLAIN ANALYZE of an aggregate over a hash join counts nothing
-      below the Aggregate.** `explain (analyze, costs off, timing off,
-      summary off) select count(*) from d1 join d2 on d1.b = d2.b` (1000
-      analysed rows each) prints the Aggregate's `(actual rows=1 loops=1)`
-      over a bare Hash Join, scans and Hash; a private PostgreSQL 15.20
-      cluster prints `(actual rows=1000 loops=1)` on each, and `Buckets:
-      1024  Batches: 1  Memory Usage: 44kB`. The join under a Sort is
-      counted: `analyze_join_children` runs for `Statement::Select` alone
-      and needs the join's row count, which an aggregate's result does not
-      give (`count_hash_join`'s `top`). A class-constant Nested Loop is
-      counted there (`count_class_loop`). Found while working RP-1320.
-      The anti join under an Aggregate is drawn since RP-1466, `Nested
-      Loop Anti Join` over `Index Only Scan using k_pkey` for `select
-      count(*) from e left join k on k.a = e.a where k.a is null and e.a <
-      5`, and is not counted either: 15.20 prints `(actual rows=1
-      loops=4)` and `Heap Fetches: 4` on the probe.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of an aggregate over a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[analyze of an anti join under an aggregate]
-      Backlog-ID: RP-1675
-
 - [ ] **EXPLAIN ANALYZE of a hash join sorted on a column of its hashed
       side prints too little Hash memory.** `explain analyze select e5.c
       from e5 join k5 on e5.c = k5.c order by k5.b` (`k5 (a int, b text, c
@@ -8102,8 +8083,9 @@ Measured on PostgreSQL 15.20 (port 5415), with the objects of
       e`; PostgreSQL also prints `Batches: 1  Memory Usage: 24kB` on the
       HashAggregate and `(actual rows=1000 loops=1)` on the scan. A
       GroupAggregate's Sort (`Sort Method`, actual rows) and a Sort above
-      the aggregate's children are bare the same way. The join case is
-      RP-1675.
+      the aggregate's children are bare the same way, and so is a grouped
+      aggregate over a join: only an ungrouped Aggregate over a two-table
+      join is counted (RP-1675, `analyze_aggregate_join`).
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a group by counts the rows below the aggregate]
       Backlog-ID: RP-1994
 
