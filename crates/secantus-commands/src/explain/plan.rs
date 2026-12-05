@@ -2034,7 +2034,10 @@ fn collapse_equivalent_scans(inputs: Vec<Node>) -> Vec<Node> {
         let merged = match (out.last().and_then(parts), parts(&node)) {
             (Some((last, kept)), Some((this, filter))) if same(last, this) => {
                 let filter = match (kept, filter) {
-                    (Some(a), Some(b)) => Some(super::parsed::parsed_query(
+                    // Optimised (an `$or` of equalities is an `$in`) but not
+                    // sorted: the branches' filters keep their order
+                    // (RM-1031, measured 8.2.11, 2026-12-05).
+                    (Some(a), Some(b)) => Some(super::parsed::parsed_match_stage(
                         &doc! { "$or": [a.clone(), b.clone()] },
                     )),
                     _ => None,

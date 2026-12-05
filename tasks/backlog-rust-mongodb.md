@@ -949,16 +949,6 @@ These are explicit non-goals. Don't add them without a reason.
       Measured 2026-11-30.
       Backlog-ID: RM-363
       Verify: tests/backlog/test_rm_355_364.py::test_a_time_series_group_read_another_way_counts_what_it_examined
-- [ ] **A rooted `$or` whose branches share a predicate and an index is an OR.**
-      For `{$or: [{a: 1, b: {$gt: 2}, $expr}, {b: 3, a: 1}]}` over `a_1`
-      alone, mongod 8.2.11 reads one scan of `a_1` under a FETCH that tests
-      the `$or` of what is left (still under a SUBPLAN); this server plans
-      an OR of two scans. Where the `$expr` fails on a document, they run it
-      on different ones: a `find` with a `batchSize` of 2 answers here and
-      fails there, and a delete of many deletes 400 where mongod deletes
-      none. Found 2026-12-01 (RM-937).
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm937.py::test_a_rooted_or_of_one_index_with_an_expr_is_one_scan
-      Backlog-ID: RM-1031
 - [ ] **A `distinct` does not try an `$or` beside an indexed predicate.** For
       `distinct("b", {$or: [{b: 3, a: 1}, {a: 2, b: 4}], $expr: {$gt: ["$b",
       0]}})` over `a_1` and `b_1`, mongod 8.2.11 reads the `$or`'s branches
