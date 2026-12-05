@@ -212,9 +212,9 @@ def test_each_pre_image_takes_its_locks(rust_mongo: Any, mongod_rs: Any) -> None
     assert collection(rust_mongo) == want
 
 
-@pytest.mark.backlog("RM-977")
+@pytest.mark.backlog_fixed("RM-977")
 def test_a_profiled_write_takes_no_global_is(rust_mongo: Any, mongod_rs: Any) -> None:
-    """mongod 8.2.11 counts no global `r` for a write; this server one."""
+    """mongod 8.2.11 counts no global `r` for a write; this server counted one."""
 
     def reads(client: Any) -> list:
         return [(write, locks["Global"].get("r")) for write, locks in _locks(client, False)]

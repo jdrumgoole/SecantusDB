@@ -3366,15 +3366,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       Verify: tests/backlog/test_rm_found_rm914.py::test_each_pre_image_takes_its_locks
       Backlog-ID: RM-976
 
-- [ ] **A profiled write counts a global `r` lock mongod does not take.**
-      The profile entry of a deleteMany, a delete of one or an updateMany
-      counts `Global: {r: 1}` beside its `w`; mongod 8.2.11's counts no
-      `r`. A findAndModify counts 2 against mongod's 1. Measured with
-      profiling level 2, pre-images on and off, mongod's time-based yields
-      on and off. Found working RM-914 (2026-12-01).
-      Verify: tests/backlog/test_rm_found_rm914.py::test_a_profiled_write_takes_no_global_is
-      Backlog-ID: RM-977
-
 ## Found working RM-732, hashed indexes (2026-11-23)
 
 Each was measured against mongod 8.2.11 beside a hashed-index probe
