@@ -3342,8 +3342,14 @@ pub(crate) fn count_scanned(
     else {
         return Ok(None);
     };
-    let Some(scan) = super::count_scan_of(&plan) else {
-        return Ok(None);
+    // One interval is a COUNT_SCAN; several points, the bare IXSCAN
+    // mongod names, read from the keys alike (RM-1019).
+    let (scan, named) = match super::count_scan_of(&plan) {
+        Some(scan) => (scan.clone(), scan),
+        None => match super::points_scan_of(&plan) {
+            Some(ix) => (Node::CountScan(ix.clone()), Node::IxScan(ix)),
+            None => return Ok(None),
+        },
     };
     let opts = super::stream::Options {
         collation: ask.collation,
@@ -3359,7 +3365,7 @@ pub(crate) fn count_scanned(
     // An empty BSON document: its length, 5, and its terminator.
     let empty = vec![5_u8, 0, 0, 0, 0];
     let mut summary = Vec::new();
-    super::summary::leaves_of(&scan, &mut summary);
+    super::summary::leaves_of(&named, &mut summary);
     Ok(Some((
         Counted {
             docs: vec![empty; all.docs.len()],

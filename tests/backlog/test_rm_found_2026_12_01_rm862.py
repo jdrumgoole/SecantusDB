@@ -120,8 +120,9 @@ def _profiled(client: Any) -> Any:
     return entry and (entry["keysExamined"], entry["docsExamined"], entry["planSummary"])
 
 
-@pytest.mark.backlog("RM-1019")
+@pytest.mark.backlog_fixed("RM-1019")
 def test_count_stage_over_several_points_reads_no_document(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 runs a `$count` over several points of an index from
-    its keys alone (`docsExamined: 0`); this server fetches each document."""
+    its keys alone (`docsExamined: 0`, 13 keys); this server fetched each
+    document and examined the key past the bounds."""
     assert _profiled(rust_mongo) == _profiled(mongod)

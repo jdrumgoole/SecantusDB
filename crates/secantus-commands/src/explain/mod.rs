@@ -3391,6 +3391,20 @@ pub(crate) fn count_scan_of(plan: &Node) -> Option<Node> {
     }
 }
 
+/// The bare `IXSCAN` of several points mongod 8.2.11 runs in place of
+/// `plan` for a group that reads no field ([`points_seek`]): it reads the
+/// keys alone, no document (RM-1019). `None`: another plan.
+pub(crate) fn points_scan_of(plan: &Node) -> Option<node::IxScan> {
+    points_seek(plan)?;
+    match plan {
+        Node::Fetch { input, .. } => match &**input {
+            Node::IxScan(ix) => Some(ix.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// The `COUNT_SCAN` mongod plans in place of `plan` for a group that reads
 /// no field (`QueryPlannerAnalysis::turnIxscanIntoCount`): a `FETCH` with
 /// no filter over an `IXSCAN` with none, of one interval. Built here for
