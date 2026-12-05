@@ -10643,6 +10643,7 @@ fn plan_alter_action(
                 }
             }
             // `DROP DEFAULT` is the same node with no expression.
+            let mut sql = None;
             let value = match cmd.def.as_ref() {
                 None => None,
                 Some(raw) => {
@@ -10655,10 +10656,13 @@ fn plan_alter_action(
                     default_expr::analyse_unpositioned(raw)?;
                     // `AddRelationNewConstraints` cooks it under a parse
                     // state with no query text: no position (RP-815).
-                    Some(
-                        cooked_default_value_or_expr(raw, &column.pg_type, params)
-                            .inspect_err(|_| set_error_unpositioned())?,
-                    )
+                    let cooked = cooked_default_value_or_expr(raw, &column.pg_type, params)
+                        .inspect_err(|_| set_error_unpositioned())?;
+                    sql = match &cooked {
+                        DefaultSpec::Value(v) => constant_default_sql(raw, &column.pg_type, v),
+                        DefaultSpec::Expr(_) => ruleutils_default(raw),
+                    };
+                    Some(cooked)
                 }
             };
             let (value, expr) = match value {
@@ -10666,7 +10670,6 @@ fn plan_alter_action(
                 Some(DefaultSpec::Value(v)) => (Some(v), None),
                 Some(DefaultSpec::Expr(e)) => (None, Some(e)),
             };
-            let sql = cmd.def.as_deref().and_then(ruleutils_default);
             Ok(AlterTableAction::SetDefault {
                 column: cmd.name.clone(),
                 value,
@@ -11452,8 +11455,8 @@ fn plan_added_column(
                 column.set_default_sql(None);
                 match default_value_or_expr(raw, &ty, params)? {
                     DefaultSpec::Value(v) => {
+                        column.set_default_sql(constant_default_sql(raw, &ty, &v));
                         column.default = Some(bpchar_default_as_written(&column, raw, v));
-                        column.set_default_sql(ruleutils_default(raw));
                     }
                     DefaultSpec::Expr(e) => column.set_default_expr(Some(e)),
                 }
@@ -11715,6 +11718,133 @@ fn ruleutils_default(node: &pg_query::protobuf::Node) -> Option<String> {
     render(node)
 }
 
+/// How ruleutils prints a column DEFAULT that cooks to a numeric constant
+/// (`cookDefault` leaves the `Const` and an implicit coercion it does not
+/// print): `get_const_expr` of the CONST's type, with typmod -1, over its
+/// output text. Such a type takes its quotes and label, `int4` and a
+/// float-looking `numeric` print bare unless signed (measured on
+/// PostgreSQL 15.20; RP-1599). The Const's type is the literal's own for
+/// a number (`make_const`: `int4`, an integer past it `int8`, past that or
+/// written with a point `numeric`), and `ty`, the type the default cooks
+/// to, for a string literal (`coerce_type` reads it by that type's input
+/// function); `value` is what it cooked to.
+///
+/// A literal cast to a number or boolean type with no modifier is the
+/// same Const when the cast folds -- a string read by the type's input
+/// function, a number already of that type -- and otherwise the explicit
+/// coercion `get_coercion_expr` prints, `(7)::bigint`. `None` for every
+/// other shape, which prints as before.
+fn const_default_sql(node: &pg_query::protobuf::Node, ty: &str, value: &Bson) -> Option<String> {
+    use pg_query::protobuf::a_const::Val;
+    let is_number = |v: &Bson| {
+        matches!(
+            v,
+            Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) | Bson::Decimal128(_)
+        ) || numeric::is_wide_numeric(v)
+    };
+    // A number literal's own Const: its type and output text.
+    let number_const = |val: &Val| -> Option<(String, String)> {
+        Some(match val {
+            Val::Ival(i) => ("int4".to_string(), i.ival.to_string()),
+            Val::Fval(f) => {
+                let digits = f.fval.strip_prefix('-').unwrap_or(&f.fval);
+                match f.fval.parse::<i64>() {
+                    Ok(n) if digits.bytes().all(|b| b.is_ascii_digit()) => {
+                        ("int8".to_string(), n.to_string())
+                    }
+                    _ => (
+                        "numeric".to_string(),
+                        numeric::canonical_numeric_text(&f.fval).ok()?,
+                    ),
+                }
+            }
+            _ => return None,
+        })
+    };
+    match node.node.as_ref()? {
+        N::AConst(c) => match c.val.as_ref()? {
+            v @ (Val::Ival(_) | Val::Fval(_)) => {
+                let (const_ty, text) = number_const(v)?;
+                Some(const_expr_text(&const_ty, &text))
+            }
+            // A string read as a number: only the numbers' rendering is
+            // this function's; any other type's output is quoted and
+            // labelled already by the catalog's fallback.
+            Val::Sval(_) if is_number(value) => {
+                Some(const_expr_text(ty, &typeout::output_text(value, ty)))
+            }
+            _ => None,
+        },
+        N::TypeCast(tc) => {
+            let tn = tc.type_name.as_ref()?;
+            if !tn.array_bounds.is_empty() || declared_typmod(tn) >= 0 {
+                return None;
+            }
+            let target = type_name_of(tn);
+            if !matches!(
+                target.as_str(),
+                "int2" | "int4" | "int8" | "float4" | "float8" | "numeric" | "oid" | "bool"
+            ) {
+                return None;
+            }
+            let arg = tc.arg.as_deref()?;
+            let N::AConst(c) = arg.node.as_ref()? else {
+                return None;
+            };
+            match c.val.as_ref()? {
+                Val::Sval(_) => {
+                    let DefaultSpec::Value(v) =
+                        cooked_default_value_or_expr(arg, &target, &[]).ok()?
+                    else {
+                        return None;
+                    };
+                    Some(const_expr_text(&target, &typeout::output_text(&v, &target)))
+                }
+                v @ (Val::Ival(_) | Val::Fval(_)) => {
+                    let (const_ty, text) = number_const(v)?;
+                    let inner = const_expr_text(&const_ty, &text);
+                    Some(if const_ty == target {
+                        inner
+                    } else {
+                        format!("({inner})::{}", scalar::format_type_text(&target, Some(-1)))
+                    })
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `get_const_expr` with `showtype` 0 over a Const of `const_ty` whose
+/// output is `text`: an `int4` bare unless signed, a `numeric` bare when it
+/// looks like a float and is unsigned, a boolean as its keyword, anything
+/// else quoted and labelled by its type with no modifier.
+fn const_expr_text(const_ty: &str, text: &str) -> String {
+    let label = scalar::format_type_text(const_ty, Some(-1));
+    match label.as_str() {
+        "integer" if !text.starts_with('-') => text.to_string(),
+        "numeric"
+            if text.starts_with(|ch: char| ch.is_ascii_digit())
+                && text.contains(['.', 'e', 'E']) =>
+        {
+            text.to_string()
+        }
+        "boolean" => match text {
+            "t" => "true".to_string(),
+            "f" => "false".to_string(),
+            _ => text.to_string(),
+        },
+        _ => format!("'{}'::{label}", text.replace('\'', "''")),
+    }
+}
+
+/// The ruleutils text of a constant DEFAULT that cooked to `value` of
+/// type `ty`, when it is not the value's own rendering.
+fn constant_default_sql(node: &pg_query::protobuf::Node, ty: &str, value: &Bson) -> Option<String> {
+    ruleutils_default(node).or_else(|| const_default_sql(node, ty, value))
+}
+
 pub enum DefaultSpec {
     Value(Bson),
     Expr(String),
@@ -11744,8 +11874,8 @@ fn tag_domain_column(
         let raw = domains::parse_default_sql(sql)?;
         match cooked_default_value_or_expr(&raw, underlying, &[])? {
             DefaultSpec::Value(v) => {
+                column.set_default_sql(constant_default_sql(&raw, underlying, &v));
                 column.default = Some(v);
-                column.set_default_sql(ruleutils_default(&raw));
             }
             DefaultSpec::Expr(e) => column.set_default_expr(Some(e)),
         }
@@ -15557,8 +15687,8 @@ fn plan_create(c: &pg_query::protobuf::CreateStmt, analyse_defaults: bool) -> Re
         column.extra.remove("default_from_domain");
         match cooked_default_value_or_expr(&raw, &underlying, &[])? {
             DefaultSpec::Value(v) => {
+                column.set_default_sql(constant_default_sql(&raw, &underlying, &v));
                 column.default = Some(bpchar_default_as_written(column, &raw, v));
-                column.set_default_sql(ruleutils_default(&raw));
             }
             DefaultSpec::Expr(e) => column.set_default_expr(Some(e)),
         }

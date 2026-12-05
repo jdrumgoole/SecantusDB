@@ -124,11 +124,16 @@ class _Server:
         if not match:
             # Before it is stopped, or where it was stuck is lost (RP-1136).
             where = stacks(self.proc)
+            # The reader is still blocked in `readline()` and takes a line
+            # written after the timeout itself, so what it got, and when,
+            # tells a start past 30 s from a line written in time and not
+            # read (RP-1334).
+            late = self._late_line(wait=5)
             self.__exit__()
             rest = ""
             with contextlib.suppress(Exception):
                 rest = self.proc.stdout.read() if self.proc.stdout else ""
-            raise RuntimeError(f"secantusd-pg did not start: {line!r}{rest!r}\n{where}")
+            raise RuntimeError(f"secantusd-pg did not start: {line!r}{rest!r}\n{late}\n{where}")
         self.port = int(match.group(1))
         drain(self.proc)
         return self
@@ -141,14 +146,27 @@ class _Server:
 
     def _readline(self, *, timeout: float) -> str:
         """The child's first stdout line, or "" if it dies or stalls."""
-        out: list[str] = []
-        reader = threading.Thread(
-            target=lambda: out.append(self.proc.stdout.readline() if self.proc.stdout else ""),
-            daemon=True,
-        )
-        reader.start()
-        reader.join(timeout)
-        return out[0] if out else ""
+        self._read: list[tuple[float, str]] = []
+        self._read_start = time.monotonic()
+
+        def read() -> None:
+            line = self.proc.stdout.readline() if self.proc.stdout else ""
+            self._read.append((time.monotonic() - self._read_start, line))
+
+        self._reader = threading.Thread(target=read, daemon=True)
+        self._reader.start()
+        self._reader.join(timeout)
+        return self._read[0][1] if self._read else ""
+
+    def _late_line(self, *, wait: float) -> str:
+        """What the reader `_readline` gave up on got, and how long after it
+        started, waiting up to `wait` seconds more for it."""
+        self._reader.join(wait)
+        if not self._read:
+            elapsed = time.monotonic() - self._read_start
+            return f"the reader still had no line {elapsed:.1f} s after launch"
+        at, line = self._read[0]
+        return f"the reader got {line!r} {at:.1f} s after launch"
 
     def __exit__(self, *exc: object) -> None:
         if self.proc is None:
@@ -5650,6 +5668,85 @@ def test_a_literal_defaults_cast_names_its_type_without_a_modifier(home: Path) -
             " where d.adrelid = 'fp_dm'::regclass order by d.adnum"
         )
         assert cur.fetchall() == want
+
+
+def test_a_numeric_literal_default_prints_as_its_constant(home: Path) -> None:
+    """ruleutils prints a constant DEFAULT by `get_const_expr` over the
+    CONST's type: the literal's own for a number (`int4`, `int8` past it,
+    `numeric` past that or with a point), the column's for a string read
+    by its input function. Only an unsigned `int4` and a float-looking
+    unsigned `numeric` print bare; any other number is quoted and labelled,
+    and a literal cast to another type prints its coercion (RP-1599).
+    Every value measured on PostgreSQL 15.20, through `ALTER ... SET
+    DEFAULT` as well as CREATE TABLE."""
+    want = [
+        ("a1", "bigint default 5000000000", "'5000000000'::bigint"),
+        ("a2", "bigint default 5", "5"),
+        ("a3", "int2 default '7'", "'7'::smallint"),
+        ("a4", "int2 default 7", "7"),
+        ("a5", "int default '7'", "7"),
+        ("a6", "int8 default '7'", "'7'::bigint"),
+        ("a7", "numeric default '7'", "'7'::numeric"),
+        ("a8", "numeric default '2.5'", "2.5"),
+        ("a9", "float8 default '2.5'", "'2.5'::double precision"),
+        ("a10", "float4 default 2.5", "2.5"),
+        ("a12", "numeric default 99999999999999999999", "'99999999999999999999'::numeric"),
+        ("a13", "bigint default -5000000000", "'-5000000000'::bigint"),
+        ("a14", "numeric(5,2) default '2.5'", "2.5"),
+        ("a15", "int2 default '-7'", "'-7'::smallint"),
+        ("a16", "numeric default '-2.5'", "'-2.5'::numeric"),
+        ("a17", "oid default '7'", "'7'::oid"),
+        ("a18", "int default '7'::int2", "'7'::smallint"),
+        ("a19", "int8 default '7'::int8", "'7'::bigint"),
+        ("a20", "text default 5000000000", "'5000000000'::bigint"),
+        ("a21", "numeric default 1e3", "'1000'::numeric"),
+        ("a23", "float8 default 'NaN'", "'NaN'::double precision"),
+        ("a26", "int8 default 7::int8", "(7)::bigint"),
+        ("a29", "numeric default 99999999999999999999.5", "99999999999999999999.5"),
+        ("a30", "int default '007'", "7"),
+        ("a32", "int4 default '-7'", "'-7'::integer"),
+    ]
+    with _Server(home) as server, server.connect() as conn:
+        cur = conn.cursor()
+        cur.execute("create table fp_nd (" + ", ".join(f"{c} {decl}" for c, decl, _ in want) + ")")
+        # The same defaults set on bare columns afterwards.
+        cur.execute(
+            "create table fp_na ("
+            + ", ".join(f"{c} {decl.split(' default ')[0]}" for c, decl, _ in want)
+            + ")"
+        )
+        for c, decl, _ in want:
+            cur.execute(f"alter table fp_na alter {c} set default {decl.split(' default ')[1]}")
+        for table in ("fp_nd", "fp_na"):
+            cur.execute(
+                "select a.attname, pg_get_expr(d.adbin, d.adrelid) from pg_attrdef d"
+                " join pg_attribute a on a.attrelid = d.adrelid and a.attnum = d.adnum"
+                f" where d.adrelid = '{table}'::regclass order by d.adnum"
+            )
+            assert cur.fetchall() == [(c, text) for c, _, text in want], table
+
+
+def test_a_rules_new_takes_each_left_out_columns_default(home: Path) -> None:
+    """A rule's NEW holds the DEFAULT of each column the INSERT leaves out,
+    of the column's type: an integer column's read as NULL (RP-2030).
+    Measured on a private PostgreSQL 15.20 cluster:
+    `7|5|7|bigint|smallint|2.5|1000`."""
+    with _Server(home) as server, server.connect() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            "create table fp_rt (id int, n int default 7, b bigint default 5,"
+            " s int2 default '7', f float8 default 2.5, x numeric default 1e3)"
+        )
+        cur.execute(
+            "create table fp_rl (n int, b bigint, s int2, bt text, st text, f float8, x numeric)"
+        )
+        cur.execute(
+            "create rule fp_rr as on insert to fp_rt do also insert into fp_rl values"
+            " (new.n, new.b, new.s, pg_typeof(new.b)::text, pg_typeof(new.s)::text, new.f, new.x)"
+        )
+        cur.execute("insert into fp_rt (id) values (1)")
+        cur.execute("select * from fp_rl")
+        assert cur.fetchall() == [(7, 5, 7, "bigint", "smallint", 2.5, Decimal("1000"))]
 
 
 def test_constant_where_on_a_from_less_select(home: Path) -> None:

@@ -143,18 +143,25 @@ fn default_sql(c: &secantus_pgcatalog::Column) -> String {
     if let Some(e) = c.default_expr() {
         return e.to_string();
     }
-    if let (Some(sql), Some(_)) = (c.default_sql(), c.default.as_ref()) {
-        return sql.to_string();
-    }
     let ty = crate::display_type(&c.pg_type);
+    // The catalog's text of a folded default leaves out the implicit
+    // coercion to the column's type (`5` for a bigint column's DEFAULT 5,
+    // `'5000000000'::bigint` for a text one's), which the stored default
+    // carries: NEW's column is of the column's type (RP-1599).
+    if let (Some(sql), Some(_)) = (c.default_sql(), c.default.as_ref()) {
+        return format!("({sql})::{ty}");
+    }
     match c.default.as_ref() {
         None | Some(bson::Bson::Null) => format!("NULL::{ty}"),
         Some(bson::Bson::String(s)) => format!("{}::{ty}", crate::scalar::quote_literal(s)),
         Some(bson::Bson::Boolean(b)) => format!("{b}::{ty}"),
-        Some(v) => match crate::numeric::numeric_text(v) {
-            Some(t) => format!("({t})::{ty}"),
-            None => format!("NULL::{ty}"),
-        },
+        // Any other value by the type's output function, read back by its
+        // input: an `int` default of 7 is `'7'::integer`, where it was a
+        // NULL (RP-2030).
+        Some(v) => format!(
+            "{}::{ty}",
+            crate::scalar::quote_literal(&crate::typeout::output_text(v, &c.pg_type))
+        ),
     }
 }
 
