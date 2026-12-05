@@ -541,6 +541,23 @@ pub(crate) fn plan_tree(stmt: &Statement, scan: &ScanChooser<'_>) -> PlanNode {
     }
 }
 
+/// Under VERBOSE, a FROM-less SELECT's `Result` prints its target list
+/// as its `Output`, ahead of its `One-Time Filter` (`show_plan_tlist`,
+/// RP-1744). Nothing where the target list was not deparsed.
+pub(crate) fn result_output(n: &mut PlanNode, stmt: &Statement) {
+    let Statement::SelectConstant(sc) = stmt else {
+        return;
+    };
+    let Some(output) = &sc.output else {
+        return;
+    };
+    if n.name != "Result" || !n.children.is_empty() || n.details.iter().any(|(k, _)| k == "Output")
+    {
+        return;
+    }
+    n.details.insert(0, ("Output".into(), output.join(", ")));
+}
+
 /// A ModifyTable over `child`: `<operation> on <table>`, naming its target
 /// relation as a scan does (`ExplainModifyTarget` is `ExplainTargetRel`),
 /// so the structured formats print its `Relation Name`, `Schema` and

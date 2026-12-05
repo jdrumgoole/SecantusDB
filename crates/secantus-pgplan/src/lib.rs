@@ -4039,6 +4039,11 @@ pub struct SelectConstant {
     /// `cost_qual_eval` of that filter when PostgreSQL keeps it unfolded
     /// (RP-342): `create_result_path` adds it to the startup and the total.
     pub one_time_cost: f64,
+    /// What `EXPLAIN VERBOSE` prints as the `Result`'s `Output` (RP-1744):
+    /// the target list deparsed, set only where an EXPLAIN plans the
+    /// statement, so running it pays nothing for it. `None` too for a
+    /// target the printer does not know.
+    pub output: Option<Vec<String>>,
     /// `FROM function(...)`: the function stands in for a table. It is
     /// evaluated once per statement (so `select 'ok' from pg_sleep(0.5)`
     /// still waits), a set-returning one yields one row per result, and
@@ -14615,6 +14620,7 @@ fn plan_explain_statement(
                 // and a CTE that is not inlined (RP-1331).
                 Some(N::RangeVar(_))
                     if !options.init_plans.is_empty()
+                        || ruleutils::select_list_init_plans()
                         || join_removal::joins_removed()
                         || cte_in_range_table(&query) =>
                 {
@@ -14637,8 +14643,20 @@ fn plan_explain_statement(
     options.verbose_scan = match &query {
         N::SelectStmt(s) if options.verbose => match s.from_clause.as_slice() {
             [item] => match item.node.as_ref() {
+                // An InitPlan's range table entry makes the range table
+                // longer than one, so the target list is prefixed too
+                // (`show_plan_tlist`'s `useprefix`, RP-1744).
+                // A qual's InitPlan prints as its parameter.
                 Some(N::RangeVar(rv)) => lookup(&rv.relname).and_then(|def| {
-                    ruleutils::explain_verbose_scan(s, &def, join_removal::joins_removed())
+                    ruleutils::with_init_plans(&init_sublinks, || {
+                        ruleutils::explain_verbose_scan(
+                            s,
+                            &def,
+                            join_removal::joins_removed()
+                                || !options.init_plans.is_empty()
+                                || ruleutils::select_list_init_plans(),
+                        )
+                    })
                 }),
                 _ => None,
             },
@@ -14652,6 +14670,7 @@ fn plan_explain_statement(
         N::SelectStmt(s)
             if options.verbose
                 && options.init_plans.is_empty()
+                && !ruleutils::select_list_init_plans()
                 && !join_removal::joins_removed() =>
         {
             match s.from_clause.as_slice() {
@@ -14791,12 +14810,26 @@ fn plan_explain_statement(
         })
     })?;
     let join_conds = barrier_view::in_from_order(&query, join_conds, &mut join_cond_splits);
+    // A FROM-less SELECT's target list, as VERBOSE prints its `Result`'s
+    // Output (RP-1744); an InitPlan's too, which is planned here on its own.
+    let result_tlist = match &query {
+        N::SelectStmt(s)
+            if s.from_clause.is_empty()
+                && s.op == pg_query::protobuf::SetOperation::SetopNone as i32 =>
+        {
+            Some(s.target_list.clone())
+        }
+        _ => None,
+    };
     // Without ANALYZE the statement is planned and not run.
-    let inner = if options.analyze {
+    let mut inner = if options.analyze {
         plan_node(query, lookup, params)?
     } else {
         planning_without_running(|| plan_node(query, lookup, params))?
     };
+    if let (Statement::SelectConstant(sc), Some(tlist)) = (&mut inner, &result_tlist) {
+        sc.output = result_output(tlist, sc);
+    }
     options.scan_quals = scan_quals;
     options.scan_or_arms = scan_or_arms;
     options.setop_quals = setop_quals;
@@ -14819,6 +14852,87 @@ fn plan_explain_statement(
         inner: Box::new(inner),
         options: Box::new(options),
     })
+}
+
+/// A FROM-less SELECT's target list as `EXPLAIN VERBOSE` prints its
+/// `Result`'s `Output` (RP-1744): deparsed, except that an operator over
+/// constants `eval_const_expressions` folds is the Const it folds to, as
+/// `get_const_expr` prints it (`select 1 + 1` is `Output: 2`), from the
+/// value the plan computed. `None` where a target is not one the printer
+/// knows.
+fn result_output(tlist: &[pg_query::protobuf::Node], sc: &SelectConstant) -> Option<Vec<String>> {
+    let printed = ruleutils::explain_result_tlist(tlist)?;
+    if printed.len() != sc.columns.len() {
+        return None;
+    }
+    tlist
+        .iter()
+        .zip(printed)
+        .zip(&sc.columns)
+        .map(|((t, text), (_, col, ty, _))| {
+            let Some(N::ResTarget(rt)) = t.node.as_ref() else {
+                return None;
+            };
+            let val = rt.val.as_deref()?;
+            // A literal, cast or not, prints as the parser made it.
+            let folded = (matches!(
+                val.node.as_ref(),
+                Some(N::AExpr(_) | N::BoolExpr(_) | N::NullTest(_))
+            ) && folds_to_constant(val))
+                || (ty == "text" && text_concat_of_literals(val));
+            Some(match (folded, col) {
+                (true, ConstCol::Value(Bson::Null)) => {
+                    format!("NULL::{}", scalar::format_type_text(ty, Some(-1)))
+                }
+                (true, ConstCol::Value(v)) => const_expr_text(ty, &typeout::output_text(v, ty)),
+                (true, _) => return None,
+                (false, _) => text,
+            })
+        })
+        .collect()
+}
+
+/// `||` of literals, each bare or cast to a built-in type whose output
+/// function is immutable: `textcat`, or `anytextcat` / `textanycat`,
+/// SQL functions inlined to `textcat` over that output, so the whole folds
+/// (`'a' || 1` is `'a1'::text`). A date's or a timestamp's output reads
+/// `DateStyle` and is stable: kept as written.
+fn text_concat_of_literals(n: &pg_query::protobuf::Node) -> bool {
+    let literal = |n: &pg_query::protobuf::Node| match n.node.as_ref() {
+        Some(N::AConst(_)) => true,
+        Some(N::TypeCast(tc)) => {
+            tc.type_name.as_ref().is_some_and(|t| {
+                t.array_bounds.is_empty()
+                    && t.typmods.is_empty()
+                    && matches!(
+                        type_name_of(t).as_str(),
+                        "text"
+                            | "varchar"
+                            | "int2"
+                            | "int4"
+                            | "int8"
+                            | "numeric"
+                            | "float4"
+                            | "float8"
+                            | "bool"
+                    )
+            }) && matches!(
+                tc.arg.as_deref().and_then(|a| a.node.as_ref()),
+                Some(N::AConst(_))
+            )
+        }
+        _ => text_concat_of_literals(n),
+    };
+    match n.node.as_ref() {
+        Some(N::AExpr(e)) => {
+            pg_query::protobuf::AExprKind::try_from(e.kind)
+                == Ok(pg_query::protobuf::AExprKind::AexprOp)
+                && operator_name(e).is_ok_and(|op| op == "||" && !user_ops::defines(op))
+                && e.lexpr.as_deref().is_some_and(literal)
+                && e.rexpr.as_deref().is_some_and(literal)
+        }
+        _ => false,
+    }
 }
 
 /// `CREATE [OR REPLACE] VIEW`. The body is kept as SQL text, which is what the
@@ -38244,6 +38358,7 @@ fn plan_select_constant(s: &pg_query::protobuf::SelectStmt, params: &[Bson]) -> 
         where_true,
         one_time_filter,
         one_time_cost,
+        output: None,
         source: None,
         untyped,
     }))
@@ -39172,6 +39287,7 @@ fn plan_function_source_select(
         where_true: rest.where_true,
         one_time_filter: None,
         one_time_cost: 0.0,
+        output: None,
         source: Some(Box::new(source_col)),
         untyped: Vec::new(),
     }))
