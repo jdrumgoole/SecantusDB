@@ -3142,7 +3142,10 @@ a regression test.
       of the output's width. `joined_sides_of` (`scan_estimate.rs`)
       prices a constant in the select list and leaves any other computed
       entry unpriced. RP-1703's expression over a joined security barrier
-      view waits on it. Found while working RP-1703.
+      view waits on it, as does the inner join an EXISTS over a unique
+      inner side is drawn as (RP-1746): `explain select a, a + 1 from e
+      where exists (select 1 from k where k.a = e.a)`. Found while
+      working RP-1703.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join with an expression output is priced]
       Backlog-ID: RP-2041
 
@@ -3455,16 +3458,6 @@ a regression test.
       Verify: tests/backlog/test_rp_target_initplans.py::test_an_order_by_a_scalar_subquery_is_an_initplan
       Backlog-ID: RP-2061
 
-- [ ] **EXPLAIN draws no semi join when the select list holds a
-      constant.** `explain (costs off) select a, 1 from e where exists
-      (select 1 from k where k.a = e.a)` prints `Seq Scan on e` with
-      `Filter: (...)`; PostgreSQL (a private 15.20 cluster) prints the
-      `Hash Join` on `(e.a = k.a)` it prints without the constant (RP-411
-      draws that one). The same with `a in (select a from k)`. Found while
-      working RP-1332.
-      Verify: tests/backlog/test_rp_target_initplans.py::test_a_semi_join_beside_a_constant_target
-      Backlog-ID: RP-1746
-
 - [ ] **EXPLAIN draws a Sort for an ORDER BY of a constant.** `explain
       (costs off) select a, 1 from e order by 2` prints `Sort` with `Sort
       Key: (1)` over the scan; PostgreSQL (a private 15.20 cluster) prints
@@ -3511,7 +3504,12 @@ a regression test.
       width=4)` and `Hash Join (cost=27.50..45.14 rows=1000 width=4)`. The
       same plans are priced without the constant, or (the join) with an
       uncast `1` or written `e join k on`. An InitPlan's output in that
-      place (RP-1332) is unpriced with them. Found while working RP-1332.
+      place (RP-1332) is unpriced with them, and so is the inner join an
+      IN over a unique inner side is drawn as (RP-1746): `explain select
+      a, (select 1) from e where a in (select a from k)`. Unpriced, that
+      join keeps its written order: with `'x'::text` in the select list
+      and `b = 'v1'` on `e`, it hashes `k` where PostgreSQL hashes the
+      filtered `e`. Found while working RP-1332.
       Verify: tests/backlog/test_rp_target_initplans.py::test_a_plan_with_a_constant_target_is_priced
       Backlog-ID: RP-1751
 

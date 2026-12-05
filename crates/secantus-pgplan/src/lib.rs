@@ -14281,6 +14281,32 @@ fn explain_analyzes(e: &pg_query::protobuf::ExplainStmt) -> bool {
     analyze
 }
 
+/// The select list's InitPlans `targets` on an EXPLAIN, and on each
+/// statement its execution may draw in its place: the inner join of a
+/// semi join (RP-1746), the plan without a removed join, the join to a
+/// `security_barrier` view. Each is the whole query, so the InitPlans hang
+/// on its top node as on the statement's. (A barrier view read alone is
+/// drawn under a Subquery Scan, the node they belong to, and keeps none.)
+fn with_target_init_plans(planned: &mut Statement, targets: &[initplan::TargetInitPlan]) {
+    let Statement::Explain { options, .. } = planned else {
+        return;
+    };
+    options.target_init_plans = targets.to_vec();
+    if let Some(joined) = options
+        .semi_join
+        .as_mut()
+        .and_then(|sj| sj.inner_join.as_mut())
+    {
+        with_target_init_plans(joined, targets);
+    }
+    for r in &mut options.join_removals {
+        with_target_init_plans(&mut r.removed, targets);
+    }
+    if let Some(b) = options.barrier_join.as_mut() {
+        with_target_init_plans(&mut b.joined, targets);
+    }
+}
+
 /// [`plan_explain`], its `char(n)` range bounds not yet in its options.
 fn plan_explain_statement(
     e: &pg_query::protobuf::ExplainStmt,
@@ -14310,9 +14336,7 @@ fn plan_explain_statement(
             let mut planned = ruleutils::with_param_offset(subplans, || {
                 plan_explain_statement(&alt, lookup, params)
             })?;
-            if let Statement::Explain { options, .. } = &mut planned {
-                options.target_init_plans = targets;
-            }
+            with_target_init_plans(&mut planned, &targets);
             return Ok(planned);
         }
     }

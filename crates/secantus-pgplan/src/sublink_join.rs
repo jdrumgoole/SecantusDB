@@ -633,11 +633,41 @@ fn string(s: &str) -> N {
     N::String(pg_query::protobuf::String { sval: s.into() })
 }
 
+/// A select-list expression of the outer relation `outer` with each of
+/// its column references qualified by it, so the inner relation the
+/// rewrite puts beside it in FROM captures none ([`joined`], RP-1746).
+/// `None` for a reference qualified by any other name, which the written
+/// statement cannot resolve and the joined one might, and for a sublink,
+/// whose own FROM the walk does not see.
+fn qualify_target(v: &mut pg_query::protobuf::Node, outer: &str) -> Option<()> {
+    if crate::filter_sublink::has_sublink(v) {
+        return None;
+    }
+    crate::walk_expr(v, &mut |x| {
+        let Some(N::ColumnRef(c)) = x.node.as_mut() else {
+            return Ok(());
+        };
+        let named = |n: &pg_query::protobuf::Node| matches!(n.node, Some(N::String(_)));
+        match c.fields.as_slice() {
+            [f] if named(f) => c.fields.insert(
+                0,
+                pg_query::protobuf::Node {
+                    node: Some(string(outer)),
+                },
+            ),
+            [rel, _] if matches!(rel.node.as_ref(), Some(N::String(r)) if r.sval == outer) => {}
+            _ => return Err(Error::Parse(String::new())),
+        }
+        Ok(())
+    })
+    .ok()
+}
+
 /// `query` with its WHERE sublink `sj` made the inner join
 /// `reduce_unique_semijoins` leaves of a semi join whose inner side is
 /// unique (RP-411): FROM both relations, the hash clause as its WHERE, and
-/// each select-list column read from the outer side. `None` when the select
-/// list has anything but `*` and the outer side's own columns.
+/// each select-list column and expression read from the outer side
+/// ([`qualify_target`]). `None` when the select list reads anything else.
 pub(crate) fn as_inner_join(query: &N, sj: &SemiJoin) -> Option<N> {
     // An expression is unique by no index on its column
     // (`innerrel_is_unique` matches an index's own columns).
@@ -664,10 +694,16 @@ fn joined(query: &N, sj: &SemiJoin) -> Option<N> {
         let Some(N::ResTarget(rt)) = t.node.as_mut() else {
             return None;
         };
-        let parts = rt.val.as_deref().and_then(|v| match v.node.as_ref() {
-            Some(N::ColumnRef(c)) => Some(c.fields.clone()),
-            _ => None,
-        })?;
+        let parts = match rt.val.as_deref()?.node.as_ref() {
+            Some(N::ColumnRef(c)) => c.fields.clone(),
+            // A computed target -- a constant, an expression over the
+            // outer relation's columns -- is evaluated over the join's
+            // rows as it was over the outer relation's (RP-1746).
+            _ => {
+                qualify_target(rt.val.as_deref_mut()?, outer)?;
+                continue;
+            }
+        };
         let qualified = match parts.as_slice() {
             [f] if matches!(f.node, Some(N::AStar(_))) => {
                 vec![string(outer), N::AStar(pg_query::protobuf::AStar {})]
