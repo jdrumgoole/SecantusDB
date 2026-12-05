@@ -3516,15 +3516,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       Verify: tests/backlog/test_rm_found_rm915.py::test_a_collated_descending_sort_reads_as_mongod
       Backlog-ID: RM-1039
 
-- [ ] **`explain` miscounts a collated comparison to a document holding a
-      string.** Under `{locale: "en", strength: 2}`, `{v: {$gte: {a:
-      "x"}}}` over `{a: "X"}`, `{a: "x"}` and `{b: 1}` returns 2
-      documents here and on mongod 8.2.11, but this server's
-      `executionStats.nReturned` is 1. Any collection, clustered or not;
-      `Env::evaluate` in `explain/exec.rs` is where explain matches.
-      Verify: tests/backlog/test_rm_found_rm915.py::test_explain_collates_a_string_inside_a_document
-      Backlog-ID: RM-1041
-
 - [ ] **A collated `find` sort with a limit leaves equal strings in another
       order than mongod.** Under `{locale: "en", strength: 2}`, `"B"`, `"a"`
       and `"b"` inserted in that order, matched by `$in: ["a", "b"]`, sorted

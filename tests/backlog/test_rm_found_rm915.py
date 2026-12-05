@@ -85,11 +85,14 @@ def test_a_natural_hint_on_a_bounded_scan_keeps_its_sort(
     assert read(rust_mongo) == expected
 
 
-@pytest.mark.backlog("RM-1041")
+@pytest.mark.backlog_fixed("RM-1041")
 @pytest.mark.parametrize("clustered", [True, False])
 def test_explain_collates_a_string_inside_a_document(
     rust_mongo: Any, mongod: Any, clustered: bool
 ) -> None:
+    """`explain` counted a collated compare to a document holding a string
+    by code point; mongod 8.2.11 collates it, as the read does."""
+
     def read(client: Any) -> tuple:
         db = _db(client)
         if not clustered:
