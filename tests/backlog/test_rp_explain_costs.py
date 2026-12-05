@@ -168,7 +168,7 @@ _EXPR_INDEXED = _ANALYSED + [
 ]
 
 # A table with a primary key and one with no index, never analysed
-# (RP-1553).
+# (RP-1553, fixed: an index path over such a table was never weighed).
 _NEVER_KEYED = [
     "create table u (a int primary key, b text)",
     "insert into u select g, 'v' from generate_series(1, 100) g",
@@ -28184,6 +28184,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1553",
         "RP-1571",
         "RP-1551",
         "RP-1570",

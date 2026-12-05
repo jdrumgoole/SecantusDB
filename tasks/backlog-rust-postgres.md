@@ -2699,21 +2699,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a boolean column equal to false prints as its not], tests/backlog/test_rp_explain_costs.py::test_plan[an is true over a boolean column is priced]
       Backlog-ID: RP-2017
 
-- [ ] **A never-analysed table's filtered scan is never an index path.**
-      With `u (a int primary key, b text)` of 100 rows never analysed,
-      `explain select b from u where a < 20` prints `Seq Scan on u
-      (cost=0.00..25.88 rows=423 width=32)`, a wrong plan and not an
-      unpriced one; a private PostgreSQL 15.20 cluster prints `Bitmap Heap
-      Scan on u (cost=7.43..22.72 rows=423 width=32)` over `Bitmap Index
-      Scan on u_pkey`. A join to it whose WHERE fixes the key (`select w.b,
-      u.b from w join u on w.a = u.a where w.a = 3`) is an unpriced Hash
-      Join, a Nested Loop over `Index Scan using u_pkey` there.
-      `user_paths` declines a table with no statistics unless it reads an
-      InitPlan, though it has PostgreSQL's defaults for that case. Found
-      while working RP-1301.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a range over a never analysed table is a bitmap scan], tests/backlog/test_rp_explain_costs.py::test_plan[a class constant join over never analysed tables]
-      Backlog-ID: RP-1553
-
 - [ ] **EXPLAIN ANALYZE of a class-constant join counts nothing over an
       index-only or bitmap scan of a heap with dead versions.** With `k`'s
       row 3 moved to another key and a new row 3 inserted, `explain
@@ -3386,6 +3371,18 @@ a regression test.
       read; recording what that thread got after the timeout would. The 9
       cases pass alone (64 s), and three starts on empty stores took
       4.6-4.9 s with and without RP-1534's change (load about 3).
+      Seen a twelfth time while working RP-1553 (2026-12-05, the M1,
+      `pg-suites` at `-n 4` beside the other lane, load average about 3):
+      TWO servers launched at 01:33:12 on two workers
+      (`test_bound_parameter_round_trips_in_both_formats[numeric--12345.6789-text]`
+      and `test_an_open_blocks_uncommitted_type_is_invisible_to_other_connections`),
+      2 failures beside 2,131 passes. Both samples, at 30 s, were still in
+      `bind_with` -> `ensure_oid_counter` -> `create_collection`, every
+      stack in the kernel inside `__wt_block_manager_create` / `__create_file`:
+      `pwrite` (55 of 291), `fcntl` `F_FULLFSYNC` (42), `ftruncate` (21),
+      `open` (14). So these two were not past the readiness line: the
+      start was still creating its first tables, slowed in file I/O. Both
+      pass alone. RP-1553's change is to planning only.
       Found while working RP-1158.
       Verify: none -- a start's duration under load; no gap test reproduces it on demand
       Backlog-ID: RP-1334
