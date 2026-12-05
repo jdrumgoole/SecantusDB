@@ -25,7 +25,11 @@ the run does. Never wait with an `until grep ... <log>` loop: once your
 teardown deletes the log, the loop runs to its timeout (RM-997,
 2026-12-03: a 50-minute loop on a deleted `.detached-runs` log held its
 lane 36 minutes after the report). Before the report, stop (`TaskStop`)
-every background task of yours still running.
+every background task of yours still running. **Schedule no wakeup
+(`ScheduleWakeup`)**: the background `detached_run.py wait` already
+brings you back when the gate ends, and a pending wakeup holds the session
+open until it fires (RM-972, 2026-12-05: a 20-minute fallback held its
+lane 13 minutes after the report).
 
 **Integration mode: `into <branch>` in the arguments** (`/fix-one postgres
 into pg-batch`; `scripts/fix_many.sh -i pg-batch` passes it). The fix lands
@@ -326,10 +330,15 @@ discount an error").
 git status --short          # read it: no build output, no .scratch/
 git add <paths> && git commit -m "<server>: <headline> (<ID>)"
 git fetch -q origin <branch> && git rebase origin/<branch>
+# the overlap test below goes HERE, before the push
 git push origin HEAD:<branch>   # fast-forward only, never --force
 ```
 
 - One commit per item, so a red batch run can be bisected to it.
+- **Never chain the rebase and the push in one command.** The overlap test
+  between them decides whether you may push at all; a re-gate after the
+  push lands an unchecked combination on `<branch>` first (RM-1038 and
+  RM-985 pushed, then re-gated, on 2026-12-05).
 - If the rebase moved anything (another lane landed first), rerun the gate
   (`--fast`) only when the rebase had a conflict or the commits it brought
   in touch a file yours touches:
