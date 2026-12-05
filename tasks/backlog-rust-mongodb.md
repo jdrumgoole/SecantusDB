@@ -2359,15 +2359,6 @@ What is left, all on the RUST MongoDB server:
       same. The counts match. Found 2026-12-01 working RM-862.
       Verify: tests/backlog/test_rm_found_2026_12_01_rm862.py::test_count_stage_over_other_indexes_runs_in_sbe
       Backlog-ID: RM-1018
-- [ ] **A `$count` over several points of an index reads its documents.**
-      mongod 8.2.11 runs `{$match: {b: {$in: [1, 2]}}}, {$count: "n"}`
-      over `b_-1` from the keys: the profiler's `docsExamined` is 0 and
-      `keysExamined` 13; this server fetches each document (13, and 14
-      keys). Its explain has been mongod's since RM-862;
-      `order::count_scanned` runs only a `COUNT_SCAN`, of one interval.
-      Found 2026-12-01 working RM-862.
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm862.py::test_count_stage_over_several_points_reads_no_document
-      Backlog-ID: RM-1019
 - [ ] **A fusion's window and group stages report no memory figures.**
       At `executionStats`, mongod 8.2.11 gives each `$_internalSetWindowFields`
       a `$rankFusion` runs (top level and in its input's `$unionWith`) its
