@@ -298,8 +298,12 @@ fn plan_info_with(
         .ok()
         .flatten();
     // A group that reads no field counts the keys of a plan of one index
-    // scan: mongod names the COUNT_SCAN it runs (RM-494).
-    if name == "aggregate" && super::shape_counts_keys(storage, db, &s, collation.as_ref(), &stages)
+    // scan: mongod names the COUNT_SCAN it runs (RM-494). Not over a
+    // time-series collection's buckets, whose measurements are unpacked to
+    // be counted (RM-496: `IXSCAN { meta.a: 1, control.max.t: -1, ... }`).
+    if name == "aggregate"
+        && buckets.is_none()
+        && super::shape_counts_keys(storage, db, &s, collation.as_ref(), &stages)
     {
         if let Some(scan) = super::count_scan_of(&node) {
             node = scan;

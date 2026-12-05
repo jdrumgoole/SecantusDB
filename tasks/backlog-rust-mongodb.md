@@ -2322,15 +2322,6 @@ What is left, all on the RUST MongoDB server:
       **Decided 2026-10-16 (Joe):** as RM-071, transcribe and execute.
       Verify: tests/backlog/test_rm_found_2026_11_29_rm831.py::test_count_on_a_view_over_range_intervals_runs_ixscan_generic
       Backlog-ID: RM-861
-- [ ] **A `$count` over a compound, multikey or dotted index is explained
-      in the classic shape.** mongod 8.2.11 explains a group that reads no
-      field over each as SBE: a `GROUP` over a `COUNT_SCAN` (one interval)
-      or a bare `IXSCAN` (several); this server prints the classic `FETCH`
-      over `IXSCAN`. `seekable` (`explain/mod.rs`) takes single-field,
-      undotted indexes that are not multikey. `count` on a view is the
-      same. The counts match. Found 2026-12-01 working RM-862.
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm862.py::test_count_stage_over_other_indexes_runs_in_sbe
-      Backlog-ID: RM-1018
 - [ ] **A fusion's window and group stages report no memory figures.**
       At `executionStats`, mongod 8.2.11 gives each `$_internalSetWindowFields`
       a `$rankFusion` runs (top level and in its input's `$unionWith`) its

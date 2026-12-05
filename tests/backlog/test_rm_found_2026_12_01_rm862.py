@@ -87,7 +87,7 @@ def test_count_stage_over_several_points_is_a_bare_ixscan(rust_mongo: Any, mongo
     assert _pipeline_plan(rust_mongo, *args) == _pipeline_plan(mongod, *args)
 
 
-@pytest.mark.backlog("RM-1018")
+@pytest.mark.backlog_fixed("RM-1018")
 @pytest.mark.parametrize(
     ("key", "query"),
     [
@@ -101,8 +101,9 @@ def test_count_stage_over_other_indexes_runs_in_sbe(
     rust_mongo: Any, mongod: Any, key: list, query: dict
 ) -> None:
     """mongod 8.2.11 explains a `$count` over a compound, multikey or dotted
-    index as an SBE `GROUP` over a `COUNT_SCAN`; this server prints the
-    classic `FETCH` over `IXSCAN`."""
+    index as an SBE `GROUP` over a `COUNT_SCAN`; this server printed the
+    classic `FETCH` over `IXSCAN`. Fixed 2026-12-05 (the slot program:
+    tests/mongod_live/test_sbe_count_key_scan_explain.py)."""
     args = (PLAIN, key, query)
     assert _pipeline_plan(rust_mongo, *args) == _pipeline_plan(mongod, *args)
 
