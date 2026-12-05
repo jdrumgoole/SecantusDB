@@ -3365,27 +3365,30 @@ a regression test.
       Verify: tests/backlog/test_rp_target_initplans.py::test_analyze_draws_a_quals_initplan
       Backlog-ID: RP-2059
 
-- [ ] **EXPLAIN draws no InitPlan for a scalar subquery that reads a
-      table, holds a subquery, or is in a write, a VALUES list or a UNION's
-      arm.** `explain (costs off) select (select max(a) from e)`, `select
-      (select (select 1))`, `select (select 1) union select 2`, `values
-      ((select 1))`, `insert into e select 1, (select 'x'::text)` and
-      `update e set b = (select 'x'::text)` each answer 0A000 `SubLink is
-      not supported yet`, as does `select (select 1 where false)` (a
-      subquery with a WHERE: PostgreSQL draws its `Result` with `One-Time
-      Filter: false` under the InitPlan), and `delete from e where a =
-      (select 1)` prints
-      `Filter: (a = ( SELECT 1))` with no InitPlan. PostgreSQL (a private
-      15.20 cluster) draws each subquery's own plan under `InitPlan n
-      (returns $m)`: an `Aggregate` over the scan; `InitPlan 2` over a
-      `Result` that holds `InitPlan 1`; the InitPlan on the UNION arm's
+- [ ] **EXPLAIN draws no InitPlan for a scalar subquery in a write, a
+      VALUES list or a UNION's arm.** `explain (costs off) select (select
+      1) union select 2`, `values ((select 1))`, `insert into e select 1,
+      (select 'x'::text)` and `update e set b = (select 'x'::text)` each
+      answer 0A000 `SubLink is not supported yet`, and `delete from e
+      where a = (select 1)` prints `Filter: (a = ( SELECT 1))` with no
+      InitPlan, unpriced. PostgreSQL (a private 15.20 cluster) draws each
+      subquery's plan under `InitPlan 1 (returns $0)`: on the UNION arm's
       `Result`, not the top node (only a UNION ALL's arms are the
-      statement's own, `flatten_simple_union_all`); on `Insert on e`,
-      `Update on e` and `Delete on e`. RP-1332 and RP-440 draw one only
-      for a FROM-less one-target SELECT in a SELECT's own target list or
-      WHERE (`initplan::sub`), whose plan is a `Result` priced by
-      `result_estimate`; any other needs its plan drawn and priced as a
-      statement's is. Found while working RP-1332.
+      statement's own, `flatten_simple_union_all`), its Sort Key `($0)`;
+      on `Insert on e`, `Update on e` and `Delete on e`. A select list's
+      InitPlan is drawn for any uncorrelated subquery (RP-1743 in part,
+      `initplan::lift_targets`, its plan drawn by running its own EXPLAIN
+      under `with_subplan_base`); these shapes need more. Each base shape
+      is wrong on its own: `values (1)` draws `Values Scan on "*VALUES*"`
+      where PostgreSQL draws a `Result`; `select 1 union select 2` an
+      unpriced `Append` with no `Unique` and `Sort` over it; `insert into
+      e select 1, 'x'::text` is unpriced (`modify_table_estimate` leaves
+      `INSERT ... SELECT`). A DELETE's or UPDATE's filter and SET are BSON
+      constants, so the parameter cannot stand in their plan as it does in
+      a select list: the WHERE needs `init_plans_of` (RP-440) over a
+      DELETE / UPDATE, and its scan priced as a comparison with an unknown
+      value (`a > (select 5)` keeps a third of the rows, not the rows above
+      5). Found while working RP-1332.
       Verify: tests/backlog/test_rp_target_initplans.py::test_an_initplan_of_another_shape_is_drawn
       Backlog-ID: RP-1743
 
@@ -3418,6 +3421,32 @@ a regression test.
       generate_series(1, 2)`. Found while working RP-1744.
       Verify: tests/backlog/test_rp_target_initplans.py::test_verbose_function_scan
       Backlog-ID: RP-2064
+
+- [ ] **EXPLAIN draws no SubPlan for a correlated scalar subquery in the
+      select list.** `explain (costs off) select (select max(a) from k
+      where k.a = e.a) from e` and `select a, (select b from k where k.a =
+      e.a) from e` print the bare `Seq Scan on e`, unpriced. PostgreSQL (a
+      private 15.20 cluster) draws `SubPlan 1` under the scan, the
+      subquery's own plan with the outer column in its `Index Cond: (a =
+      e.a)`; a `max()` is first an InitPlan of its own (`SubPlan 2` over a
+      `Result` holding `InitPlan 1 (returns $1)`, a `Limit` over the index,
+      `build_minmax_path`), and the scan's cost charges the SubPlan per
+      row (`cost=0.00..8320.00`). `initplan::lifted` leaves a subquery
+      that does not plan on its own, so the plan is drawn as the statement
+      without it. Found while working RP-1743.
+      Verify: tests/backlog/test_rp_target_initplans.py::test_a_correlated_select_list_subquery_is_a_subplan
+      Backlog-ID: RP-2060
+
+- [ ] **EXPLAIN of an ORDER BY a scalar subquery sorts by it.** `explain
+      (costs off) select a from e order by (select 1)` prints `Sort` with
+      `Sort Key: (( SELECT 1))` over the scan; PostgreSQL (a private 15.20
+      cluster) makes the subquery an InitPlan and sorts nothing: the key is
+      its output parameter, a pseudoconstant `make_pathkeys_for_sortclauses`
+      drops, so it prints `Seq Scan on e` over `InitPlan 1 (returns $0)`.
+      Only the select list's sublinks are lifted (`initplan::lift_targets`).
+      Found while working RP-1743.
+      Verify: tests/backlog/test_rp_target_initplans.py::test_an_order_by_a_scalar_subquery_is_an_initplan
+      Backlog-ID: RP-2061
 
 - [ ] **EXPLAIN draws a `Subquery Scan on __grp` over an aggregate with a
       constant in its select list.** `explain (costs off) select count(*),

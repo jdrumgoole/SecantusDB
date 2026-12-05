@@ -354,6 +354,42 @@ pub fn init_plan_param(n: &pg_query::protobuf::Node) -> Option<usize> {
     }
 }
 
+/// A select list's uncorrelated scalar subquery, an InitPlan of the
+/// statement's top node (RP-1332).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TargetInitPlan {
+    /// The subquery, planned as EXPLAIN plans it on its own.
+    pub plan: Statement,
+    /// Its planned EXPLAIN, when its plan is drawn and priced as a
+    /// statement's is (RP-1743): it reads a relation, or holds InitPlans
+    /// of its own. `None` for a FROM-less one-target SELECT, a `Result`.
+    pub explain: Option<Box<Statement>>,
+    /// The number of its first own InitPlan, zero-based: the subplans
+    /// numbered before it ([`crate::subplan_base`] while it is drawn).
+    pub base: usize,
+    /// How many InitPlans of its own its plan holds, numbered before it.
+    pub nested: usize,
+}
+
+impl TargetInitPlan {
+    /// Its own number, zero-based: its parameter is `$id`, and EXPLAIN
+    /// labels it `InitPlan id+1`.
+    pub fn id(&self) -> usize {
+        self.base + self.nested
+    }
+}
+
+/// How many subplan numbers `plans` take, each one's own InitPlans too.
+pub(crate) fn subplans(plans: &[TargetInitPlan]) -> usize {
+    plans.iter().map(|p| p.nested + 1).sum()
+}
+
+/// The subplans a planned EXPLAIN's InitPlans number: none of a CTE's or
+/// a SubPlan's, which its options do not record.
+fn own_subplans(options: &ExplainOptions) -> usize {
+    subplans(&options.target_init_plans) + options.init_plans.len()
+}
+
 /// The InitPlans `query`'s select list makes, in their order, with the
 /// sublinks they stood for (RP-1332): each uncorrelated scalar subquery in
 /// a target, bare or inside an expression (`SS_process_sublinks` over the
@@ -363,26 +399,100 @@ pub fn init_plan_param(n: &pg_query::protobuf::Node) -> Option<usize> {
 ///
 /// Each is replaced in `query` by a NULL of its type, marked as the Param
 /// the plan reads ([`init_plan_param`]): a value of that type and width
-/// that costs nothing to evaluate. Recognised: a FROM-less one-target
-/// SELECT, as for a qual. One that does not plan on its own (it reads the
-/// outer row) is left as written.
+/// that costs nothing to evaluate. One that does not plan on its own (it
+/// reads the outer row), or whose plan holds a subplan its options do not
+/// number (a CTE, a SubPlan), is left as written. Under ANALYZE
+/// (`analyze`) only a FROM-less one is lifted: the actual counts of a plan
+/// drawn as its own EXPLAIN draws it are not modelled.
 pub(crate) fn target_init_plans(
     query: &mut N,
     lookup: &dyn Fn(&str) -> Option<TableDef>,
     params: &[Bson],
-) -> Result<Vec<Statement>> {
+    analyze: bool,
+) -> Result<Vec<TargetInitPlan>> {
     let mut plans = Vec::new();
     if let N::SelectStmt(s) = query {
-        lift_targets(s, lookup, params, &mut plans)?;
+        lift_targets(s, lookup, params, analyze, &mut plans)?;
     }
     Ok(plans)
+}
+
+/// An uncorrelated-looking scalar subquery: an EXPR sublink over a SELECT.
+fn scalar_sub(n: &pg_query::protobuf::Node) -> Option<&SubLink> {
+    match n.node.as_ref() {
+        Some(N::SubLink(sl))
+            if SubLinkType::try_from(sl.sub_link_type) == Ok(SubLinkType::ExprSublink)
+                && matches!(
+                    sl.subselect.as_deref().and_then(|n| n.node.as_ref()),
+                    Some(N::SelectStmt(_))
+                ) =>
+        {
+            Some(sl.as_ref())
+        }
+        _ => None,
+    }
+}
+
+/// The InitPlan `sl` is, its subplans numbered from `base`: its plan and
+/// its output's type. `None` when it does not plan on its own, or holds a
+/// sublink or a CTE its InitPlans do not account for.
+fn lifted(
+    sl: &SubLink,
+    base: usize,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+    params: &[Bson],
+) -> Option<(TargetInitPlan, String)> {
+    let query = sl.subselect.as_deref()?.node.as_ref()?;
+    let mut sublinks = 0;
+    for (n, _, _, _) in query.nodes() {
+        match n {
+            pg_query::NodeRef::SubLink(_) => sublinks += 1,
+            pg_query::NodeRef::CommonTableExpr(_) | pg_query::NodeRef::WithClause(_) => {
+                return None
+            }
+            _ => {}
+        }
+    }
+    let e = ExplainStmt {
+        query: sl.subselect.clone(),
+        options: Vec::new(),
+    };
+    let planned = ruleutils::with_subplan_base(base, || plan_explain(&e, lookup, params)).ok()?;
+    let Statement::Explain { inner, options } = &planned else {
+        return None;
+    };
+    let nested = own_subplans(options);
+    // Each sublink of its own an InitPlan its options number: one it
+    // plans otherwise (a SubPlan, a join) is not numbered here.
+    if nested != sublinks {
+        return None;
+    }
+    let ty = match inner.as_ref() {
+        Statement::SelectConstant(sc) => match sc.columns.as_slice() {
+            [(_, _, ty, _)] => ty.clone(),
+            _ => return None,
+        },
+        other => match sub_plan_def(other, lookup).ok()?.columns.as_slice() {
+            [c] => c.pg_type.clone(),
+            _ => return None,
+        },
+    };
+    let constant = nested == 0 && matches!(inner.as_ref(), Statement::SelectConstant(_));
+    let plan = TargetInitPlan {
+        plan: (**inner).clone(),
+        explain: (!constant).then(|| Box::new(planned.clone())),
+        base,
+        nested,
+    };
+    Some((plan, ty))
 }
 
 fn lift_targets(
     s: &mut pg_query::protobuf::SelectStmt,
     lookup: &dyn Fn(&str) -> Option<TableDef>,
     params: &[Bson],
-    plans: &mut Vec<Statement>,
+    analyze: bool,
+    plans: &mut Vec<TargetInitPlan>,
 ) -> Result<()> {
     // A UNION ALL's arms are members of the statement's own append
     // relation (`flatten_simple_union_all`), their sublinks the
@@ -406,7 +516,7 @@ fn lift_targets(
         .into_iter()
         .flatten()
     {
-        lift_targets(arm, lookup, params, plans)?;
+        lift_targets(arm, lookup, params, analyze, plans)?;
     }
     for t in &mut s.target_list {
         let Some(N::ResTarget(rt)) = t.node.as_mut() else {
@@ -419,28 +529,17 @@ fn lift_targets(
         let written = rt.name.is_empty().then(|| expression_column_name(v));
         let before = plans.len();
         walk_expr(v, &mut |node| {
-            let Some(sl) = sub(node) else {
+            let Some(sl) = scalar_sub(node) else {
                 return Ok(());
             };
-            let e = ExplainStmt {
-                query: sl.subselect.clone(),
-                options: Vec::new(),
-            };
-            let Ok(Statement::Explain { inner, options }) = plan_explain(&e, lookup, params) else {
+            let base = ruleutils::subplan_base() + subplans(plans);
+            let Some((plan, ty)) = lifted(sl, base, lookup, params) else {
                 return Ok(());
             };
-            // One with InitPlans of its own is drawn with them under it,
-            // numbered first: not modelled.
-            if !options.target_init_plans.is_empty() || !options.init_plans.is_empty() {
+            if analyze && plan.explain.is_some() {
                 return Ok(());
             }
-            let Statement::SelectConstant(sc) = inner.as_ref() else {
-                return Ok(());
-            };
-            let [(_, _, ty, _)] = sc.columns.as_slice() else {
-                return Ok(());
-            };
-            let Ok(n) = i32::try_from(plans.len()) else {
+            let Ok(n) = i32::try_from(plan.id()) else {
                 return Ok(());
             };
             *node = pg_query::protobuf::Node {
@@ -452,11 +551,11 @@ fn lift_targets(
                             val: None,
                         })),
                     })),
-                    type_name: Some(type_name_node(ty)),
+                    type_name: Some(type_name_node(&ty)),
                     location: PARAM_LOCATION - n,
                 }))),
             };
-            plans.push(*inner);
+            plans.push(plan);
             Ok(())
         })?;
         if let (Some(name), true) = (written, plans.len() > before) {
@@ -523,12 +622,12 @@ mod tests {
 
     /// Each uncorrelated scalar subquery of the select list is an InitPlan
     /// in the list's order, replaced by its numbered parameter; one that
-    /// reads the outer row, one with an InitPlan of its own and one in a
-    /// UNION's arm are left as written (RP-1332).
+    /// reads the outer row and one in a UNION's arm are left as written
+    /// (RP-1332).
     #[test]
     fn select_list_sublinks_are_lifted_in_order() {
         let mut q = where_of("select a + (select 1), (select 'x'::text), (select a) from e");
-        let plans = target_init_plans(&mut q, &e, &[]).unwrap();
+        let plans = target_init_plans(&mut q, &e, &[], false).unwrap();
         assert_eq!(plans.len(), 2);
         let N::SelectStmt(s) = &q else { unreachable!() };
         let vals: Vec<&pg_query::protobuf::Node> = s
@@ -555,18 +654,48 @@ mod tests {
         };
         assert_eq!(init_plan_param(rt.val.as_deref().unwrap()), None);
 
-        for sql in [
-            "select (select (select 1))",
-            "select (select 1) union select 2",
-        ] {
+        let mut q = where_of("select (select 1) union select 2");
+        assert!(target_init_plans(&mut q, &e, &[], false)
+            .unwrap()
+            .is_empty());
+        let mut q = where_of("select (select 1) union all select (select 2)");
+        assert_eq!(target_init_plans(&mut q, &e, &[], false).unwrap().len(), 2);
+    }
+
+    /// A subquery that reads a table, or holds one of its own, is an
+    /// InitPlan too; its own are numbered first, and the ones after it
+    /// after them (RP-1743).
+    #[test]
+    fn a_subquery_with_initplans_of_its_own_is_numbered_after_them() {
+        let mut q = where_of("select (select (select 1)), (select max(a) from e), (select 2)");
+        let plans = target_init_plans(&mut q, &e, &[], false).unwrap();
+        let ids: Vec<(usize, usize, bool)> = plans
+            .iter()
+            .map(|p| (p.base, p.id(), p.explain.is_some()))
+            .collect();
+        assert_eq!(ids, [(0, 1, true), (2, 2, true), (3, 3, false)]);
+        assert_eq!(subplans(&plans), 4);
+        // The parameters each stands for.
+        let N::SelectStmt(s) = &q else { unreachable!() };
+        let params: Vec<Option<usize>> = s
+            .target_list
+            .iter()
+            .map(|t| match t.node.as_ref() {
+                Some(N::ResTarget(rt)) => init_plan_param(rt.val.as_deref().unwrap()),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(params, [Some(1), Some(2), Some(3)]);
+        // One reading the outer row, or more than one column, is left.
+        for sql in ["select (select a) from e", "select (select a, b from e)"] {
             let mut q = where_of(sql);
             assert!(
-                target_init_plans(&mut q, &e, &[]).unwrap().is_empty(),
+                target_init_plans(&mut q, &e, &[], false)
+                    .unwrap()
+                    .is_empty(),
                 "{sql}"
             );
         }
-        let mut q = where_of("select (select 1) union all select (select 2)");
-        assert_eq!(target_init_plans(&mut q, &e, &[]).unwrap().len(), 2);
     }
 
     /// A column PostgreSQL coerces to compare is no index key (RP-440).

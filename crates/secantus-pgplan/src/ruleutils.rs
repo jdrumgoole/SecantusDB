@@ -49,9 +49,14 @@ thread_local! {
     /// The InitPlans numbered ahead of [`INIT_PLANS`]: the select list's
     /// (RP-1332).
     static PARAM_OFFSET: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The subplans of the statement around the one being planned or
+    /// drawn that are numbered ahead of all of its own (RP-1743): a
+    /// subquery's own InitPlans are planned, and numbered, before it.
+    static SUBPLAN_BASE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Run `f` with the quals' InitPlans numbered after `n` others.
+/// Run `f` with the quals' InitPlans numbered after `n` others of the
+/// statement's own.
 pub(crate) fn with_param_offset<T>(n: usize, f: impl FnOnce() -> T) -> T {
     let saved = PARAM_OFFSET.with(|o| o.replace(n));
     let out = f();
@@ -65,6 +70,24 @@ pub(crate) fn with_param_offset<T>(n: usize, f: impl FnOnce() -> T) -> T {
 /// (`useprefix`, RP-1744).
 pub(crate) fn select_list_init_plans() -> bool {
     PARAM_OFFSET.with(std::cell::Cell::get) > 0
+}
+
+/// The number of the first subplan of the statement being planned or
+/// drawn, zero-based: the subplans a statement around it numbered first.
+pub fn subplan_base() -> usize {
+    SUBPLAN_BASE.with(std::cell::Cell::get)
+}
+
+/// Run `f`, planning or drawing a statement whose subplans are numbered
+/// from `base` (zero-based): an InitPlan's subquery, whose own InitPlans
+/// `SS_process_sublinks` makes while planning it (RP-1743).
+pub fn with_subplan_base<T>(base: usize, f: impl FnOnce() -> T) -> T {
+    let saved = SUBPLAN_BASE.with(|o| o.replace(base));
+    let offset = PARAM_OFFSET.with(|o| o.replace(0));
+    let out = f();
+    SUBPLAN_BASE.with(|o| o.set(saved));
+    PARAM_OFFSET.with(|o| o.set(offset));
+    out
 }
 
 /// Run `f` with `plans` printing as their InitPlans' parameters.
@@ -3624,7 +3647,8 @@ impl<'a> Printer<'a> {
             // output parameter (RP-440).
             SubLinkType::ExprSublink if INIT_PLANS.with(|i| i.borrow().contains(s)) => {
                 let n = INIT_PLANS.with(|i| i.borrow().iter().position(|x| x == s))?
-                    + PARAM_OFFSET.with(std::cell::Cell::get);
+                    + PARAM_OFFSET.with(std::cell::Cell::get)
+                    + subplan_base();
                 self.buf.push_str(&format!("${n}"));
             }
             SubLinkType::ExprSublink => {
