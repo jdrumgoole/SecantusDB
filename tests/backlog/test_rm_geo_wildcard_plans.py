@@ -409,15 +409,17 @@ def test_a_sphere_near_after_an_equality_examines_mongods_keys(
     assert answers[1] == answers[0]
 
 
-@pytest.mark.backlog("RM-1084")
+@pytest.mark.backlog_fixed("RM-1084")
 def test_a_sphere_near_with_low_values_of_the_other_field_has_mongods_rings(
     mongod: Any, rust_mongo: Any
 ) -> None:
     """For `{pts: {$near: ...}, t: {$lte: 1}}` over `{t: 1, pts:
     "2dsphere"}` mongod 8.2.11 searches six rings (keys examined 16, 52,
-    31, 7, 3, 3); `secantusd-mdb` five (46, 42, 10, 3, 3). The same for
+    31, 7, 3, 3); `secantusd-mdb` searched five (46, 42, 10, 3, 3), as for
     `{$lt: 3}`, `{$in: [0, 2]}`, a descending `t`, and `t` after the geo
-    field."""
+    field. Its density estimator scanned the centre's four neighbour cells
+    in their unsorted order, so a scan past one interval skipped the
+    entries of an earlier one and the estimate came out coarser."""
     preds: list = [{"$lte": 1}, {"$lt": 3}, {"$in": [0, 2]}]
     indexes = [[("t", 1), ("pts", "2dsphere")], [("pts", "2dsphere"), ("t", -1)]]
     answers = [
@@ -726,18 +728,39 @@ def test_geo_near_and_its_distances_are_planned_and_keyed_as_near(
     assert answers[1] == answers[0]
 
 
-@pytest.mark.backlog("RM-1035")
+@pytest.mark.backlog_fixed("RM-1035")
 def test_a_bare_geojson_near_has_mongods_query_shape_hash(mongod: Any, rust_mongo: Any) -> None:
     """mongod 8.2.11's explain gives a near query on a bare GeoJSON point a
-    `queryShapeHash`; `secantusd-mdb` gives none."""
+    `queryShapeHash`; `secantusd-mdb` gave none."""
 
     def shape(coll: Any, flt: dict) -> Any:
         return coll.database.command(
             {"explain": {"find": coll.name, "filter": flt}, "verbosity": "queryPlanner"}
         ).get("queryShapeHash")
 
-    conds = [{"$near": NEAR_PT}, {"$nearSphere": NEAR_PT, "$maxDistance": 5}]
-    answers = [_near_answers(c, "shape", "2dsphere", conds, shape) for c in (mongod, rust_mongo)]
+    reversed_pt = {"coordinates": [5, 5], "type": "Point"}
+    conds = [
+        {"$near": NEAR_PT},
+        {"$near": reversed_pt},
+        {"$nearSphere": NEAR_PT, "$maxDistance": 5},
+        {"$geoNear": NEAR_PT, "$maxDistance": 5},
+        {"$near": NEAR_PT, "$uniqueDocs": True},
+        {"$near": {"$geometry": {"coordinates": [5, 5]}}},
+        {"$near": {**NEAR_PT, "$minDistance": 1}},
+    ]
+    legacy = [
+        {"$near": [5, 5, 2]},
+        {"$near": [5, 5], "$uniqueDocs": True},
+        {"$near": {"x": 5, "y": 5, "d": 2}},
+        {"$geoNear": [5, 5]},
+    ]
+    answers = [
+        [
+            _near_answers(c, "shape", "2dsphere", conds, shape),
+            _near_answers(c, "shape_2d", "2d", legacy, shape),
+        ]
+        for c in (mongod, rust_mongo)
+    ]
     assert answers[1] == answers[0]
 
 

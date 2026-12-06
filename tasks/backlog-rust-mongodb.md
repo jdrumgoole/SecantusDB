@@ -433,17 +433,17 @@ These are explicit non-goals. Don't add them without a reason.
   Backlog-ID: RM-960
   Verify: none -- a latency of a few milliseconds, which a shared CI runner's scheduling noise exceeds; measured with a connect-then-hello loop against both servers
 
-- [ ] **An aggregate whose `$group` is answered by a DISTINCT_SCAN runs
-      no plan trial and caches no plan.** Over `a_1` and `a_1_b_1`,
-      `[{$sort: {a: 1}}, {$group: {_id: "$a", f: {$first: "$b"}}}]` makes
-      mongod 8.2.11 try the two DISTINCT_SCANs on each of the first two
-      runs (`metrics.query.multiPlanner`: one trial, 2 plans, 202 works,
-      both stopping at 101 groups) and run the cached plan on the third,
-      its entry active at 101 works. This server's `explain` names the same
-      winner and rejected plan, but the aggregate itself tries nothing and
-      `$planCacheStats` lists no entry. Found 2026-12-01 building RM-856.
-      Verify: tests/backlog/test_rm_found_2026_12_01_group_distinct_trial.py::test_a_group_answered_by_a_distinct_scan_tries_and_caches_its_plan
-      Backlog-ID: RM-989
+- [ ] **The plan cache entry of a `$group` answered by a DISTINCT_SCAN
+      has no `estimatedSizeBytes`.** Over
+      `a_1` and `a_1_b_1`, after two runs of `[{$sort: {a: 1}}, {$group:
+      {_id: "$a", f: {$first: "$b"}}}]`, mongod 8.2.11 (macOS arm64)
+      lists the entry with `estimatedSizeBytes: 2260`; ours has the same
+      key, plan, `createdFromQuery` and works, and no `estimatedSizeBytes`
+      (`order::estimated_size` builds no `PlanCacheIndexTree` for a
+      DISTINCT_SCAN). Found
+      2026-12-06 closing RM-989.
+      Verify: tests/backlog/test_rm_found_2026_12_01_group_distinct_trial.py::test_a_distinct_scan_groups_cache_entry_sizes_as_mongod
+      Backlog-ID: RM-1088
 
 ### 2026-09-01: two PLANNER differences, measured and dispositioned
 
@@ -931,17 +931,6 @@ These are explicit non-goals. Don't add them without a reason.
       Found 2026-12-01 working RM-912.
       Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_a_match_goes_ahead_of_a_sort_and_an_unwind_behind_any_stage
       Backlog-ID: RM-1073
-- [ ] **`explain` joins `$match`es side by side in two places mongod 8.2.11
-      does otherwise.** Behind an `$addFields`, `[{$match: a}, {$match: b},
-      {$redact: "$$KEEP"}, {$match: a}, {$match: b}]` lists one `$match` of
-      `$and: [a, b, a, a, b]` before the copy ahead of the `$redact` (as if
-      it copied the first `$match` behind the `$redact`, then the joined
-      one; not checked in its source). This server's `copy_matches_ahead_of_redacts` (`explain/hoist.rs`)
-      copies once, `[a, b, a]`. (A `$facet`'s own pipelines joining their
-      `$match`es was fixed with RM-1005.) Measured 2026-11-30 working
-      RM-360.
-      Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_matches_behind_a_redact_are_copied_as_mongod_copies_them
-      Backlog-ID: RM-933
 - [ ] **Operations this server runs another way than mongod's plan say
       less.** Since RM-023 a read or a write's read that a stream runs as
       mongod's plan counts its keys and documents examined, and since
@@ -975,18 +964,6 @@ These are explicit non-goals. Don't add them without a reason.
       under its executor's prefix (measured 2026-12-01, RM-937).
       Verify: tests/backlog/test_rm_found_2026_12_01_rm939.py::test_a_distinct_tries_an_or_beside_an_expr, tests/backlog/test_rm_found_2026_12_01_rm937.py::test_a_distinct_beside_a_contained_or_fails_in_its_trial
       Backlog-ID: RM-974
-- [ ] **An `$in` branch of a rooted `$or` is not exploded for the sort.**
-      mongod 8.2.11 explodes each branch's scan that needs it and merges
-      them all in one `SORT_MERGE`: `{$or: [{a: {$in: [1, 2]}}, {c: 1}]}`
-      sorted on `b` over `a_1_b_1` and `c_1_b_1`. This server plans an `OR`
-      under a blocking `SORT`: `plan::merge_branches` gives up on a branch
-      whose scan does not give the sort itself, and `plan::explode` is asked
-      of a single scan only. Open to measure when building it: the cap of
-      200 scans across branches, a branch's FETCH filter over each of its
-      scans, and the order the scans are merged in. Found 2026-12-01
-      (RM-913).
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm913.py::test_an_in_branch_of_an_or_is_exploded_for_the_sort
-      Backlog-ID: RM-1059
 - [ ] **A write's `Slow query` lines say how its plan was chosen in the
       wrong place.** mongod 8.2.11 puts `fromMultiPlanner` /
       `fromPlanCache` on the WRITE line of a contested update or delete and
@@ -3064,29 +3041,6 @@ produce the dump it exists for.
       the planner built.
       Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_sphere_nears_explain_applies_every_predicate_it_absorbs
       Backlog-ID: RM-1056
-- [ ] **A `2dsphere` `$near` with low values of the other field searches
-      one ring fewer than mongod.** Found closing RM-1057 (2026-12-05,
-      mongod 8.2.11). For `{pts: {$near: ...}, t: {$lte: 1}}` over `{t: 1,
-      pts: "2dsphere"}` mongod searches six rings (keys examined 16, 52,
-      31, 7, 3, 3) and `secantusd-mdb` five (46, 42, 10, 3, 3): its first
-      ring is wider. The same for `{$lt: 3}` and `{$in: [0, 2]}`, a
-      descending `t`, and `t` after the geo field; `t: 2`, `{$gt: 1}`,
-      `{$gte: 1, $lte: 2}` and `{$in: [1, 3]}` search mongod's rings. The
-      density estimator's scans (`near.rs`) are the first place to look.
-      Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_sphere_near_with_low_values_of_the_other_field_has_mongods_rings
-      Backlog-ID: RM-1084
-- [ ] **A near query on a bare GeoJSON point has no `queryShapeHash`.**
-      Found closing RM-847 (2026-12-01, mongod 8.2.11). mongod's explain
-      hashes `{p: {$near: {type: "Point", coordinates: [5, 5]}}}` (one hash
-      whichever of `type` and `coordinates` is first; `crs`, an extra
-      member and a missing `type` each change it); `secantusd-mdb` gives
-      none (`near` in `query_shape.rs`). Two shapes were tried and hash
-      wrongly: the `$geometry` representative with `type` first, and with
-      `coordinates` first. Every `$geoNear` operator, `$uniqueDocs`, a
-      legacy point's third number and a `$geometry` with no `type` have
-      none either.
-      Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_bare_geojson_near_has_mongods_query_shape_hash
-      Backlog-ID: RM-1035
 
 ## Found making mongod open our stores (storage-model phase 7, 2026-11-21)
 

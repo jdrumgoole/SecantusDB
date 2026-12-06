@@ -1598,7 +1598,7 @@ fn distinct_group(
         // Its candidates' filters were tried as they were planned.
         failure: Default::default(),
     };
-    let grouped = distinct_group_with(s, collation, &t.catalog, Some(&trial), |asked| {
+    let grouped = distinct_group_with(s, collation, &t.catalog, Some(&trial), None, |asked| {
         plan_for(asked, canonical, collation, t, ctx, false, false)
     })?;
     whole.check()?;
@@ -1616,6 +1616,16 @@ pub(crate) struct DistinctGroupRead {
     pub rest: Vec<Bson>,
     /// The query the scan reads.
     pub filter: Document,
+}
+
+/// mongod's plan cache as the read of a `$group` answered from a
+/// DISTINCT_SCAN consults and writes it (RM-989): keyed as `explain`
+/// reports it, the entry created from the query, the `$group`'s sort, the
+/// fields it reads and its key.
+struct GroupCache<'a> {
+    hook: &'a dyn plan::CacheHook,
+    lookup: plan::Lookup,
+    query: &'a Query<'a>,
 }
 
 /// [`DistinctGroupRead`] of `pipeline`, planned without its documents.
@@ -1641,9 +1651,42 @@ pub(crate) fn distinct_group_read(
     let catalog = catalog(storage, db, coll, None)?;
     let canonical = parsed::parsed_query(&s.filter);
     let implied = |partial: &Document| storage.query_implies_partial(&s.filter, partial);
-    let planned = distinct_group_with(&s, collation, &catalog, None, |asked| {
-        let Ok(hint) = resolve_hint(asked.hint.as_ref(), &catalog) else {
-            return Ok((Node::Eof(""), Vec::new()));
+    let planned = distinct_group_with(&s, collation, &catalog, None, None, |asked| {
+        hinted_distinct(asked, &canonical, collation, &catalog, &implied)
+    });
+    let Ok(Some((mut shape, mut plan, _))) = planned else {
+        return Ok(None);
+    };
+    // Sorted or filtered, the read tries the indexes that serve against
+    // each other as `explain` does, through mongod's plan cache (RM-989).
+    if let Some(group) = shape
+        .distinct_group
+        .clone()
+        .filter(|_| s.sort.is_some() || !s.filter.is_empty())
+    {
+        let key = cache_key_of(storage, db, &shape, &canonical, collation, &stages);
+        let active = match (&key, plan_cache::place_of(storage, db, coll)?) {
+            (Some(key), Some(place)) => plan_cache::get(&place, key)
+                .filter(|e| e.active)
+                .map(|e| (e.signature, e.works)),
+            _ => None,
+        };
+        let vars = secantus_core::vars::Vars::new();
+        let ask = order::Ask {
+            db,
+            coll,
+            filter: &s.filter,
+            sort: group.sort.as_ref(),
+            hint: None,
+            collation,
+            vars: &vars,
+            limit: 0,
+            asked: crate::near::Asked {
+                cached: true,
+                distinct: Some(&group.field),
+                projection: Some(&group.projection),
+                ..Default::default()
+            },
         };
         let q = Query {
             canonical: &canonical,
@@ -1651,7 +1694,7 @@ pub(crate) fn distinct_group_read(
             projection: None,
             skip: 0,
             limit: 0,
-            hint,
+            hint: plan::Hint::None,
             collation,
             min_max: false,
             clustered_ends: None,
@@ -1666,17 +1709,31 @@ pub(crate) fn distinct_group_read(
             oplog: plan::OplogRead::No,
             trial: None,
         };
-        let Kind::Distinct(key) = &asked.kind else {
-            return Ok((Node::Eof(""), Vec::new()));
-        };
-        Ok((
-            plan::distinct(&q, &catalog, key, !asked.filter.is_empty()),
-            Vec::new(),
-        ))
-    });
-    let Ok(Some((shape, plan, _))) = planned else {
-        return Ok(None);
-    };
+        let tried = order::with_group_cache(storage, &ask, &canonical, |hook, trial| {
+            let cache = key.map(|key| GroupCache {
+                hook,
+                lookup: plan::Lookup {
+                    key,
+                    active,
+                    branch: false,
+                    trusted: false,
+                },
+                query: &q,
+            });
+            distinct_group_with(
+                &s,
+                collation,
+                &catalog,
+                Some(trial),
+                cache.as_ref(),
+                |asked| hinted_distinct(asked, &canonical, collation, &catalog, &implied),
+            )
+        })?;
+        if let Some(Ok(Some((tried_shape, tried_plan, _)))) = tried {
+            shape = tried_shape;
+            plan = tried_plan;
+        }
+    }
     let Some(Ok(root)) = shape
         .rest
         .first()
@@ -1700,6 +1757,47 @@ pub(crate) fn distinct_group_read(
     }))
 }
 
+/// The DISTINCT_SCAN plan of `asked`, planned from the catalog alone.
+fn hinted_distinct(
+    asked: &Shape,
+    canonical: &Document,
+    collation: Option<&Collation>,
+    catalog: &[Arc<IndexInfo>],
+    implied: &dyn Fn(&Document) -> bool,
+) -> Result<(Node, Vec<plan::Ranked>), CommandError> {
+    let Ok(hint) = resolve_hint(asked.hint.as_ref(), catalog) else {
+        return Ok((Node::Eof(""), Vec::new()));
+    };
+    let q = Query {
+        canonical,
+        sort: None,
+        projection: None,
+        skip: 0,
+        limit: 0,
+        hint,
+        collation,
+        min_max: false,
+        clustered_ends: None,
+        return_key: false,
+        show_record_id: false,
+        batch_size: false,
+        keys_only: false,
+        no_fields: false,
+        wanted: None,
+        sbe: false,
+        implies: implied,
+        oplog: plan::OplogRead::No,
+        trial: None,
+    };
+    let Kind::Distinct(key) = &asked.kind else {
+        return Ok((Node::Eof(""), Vec::new()));
+    };
+    Ok((
+        plan::distinct(&q, catalog, key, !asked.filter.is_empty()),
+        Vec::new(),
+    ))
+}
+
 /// A `$group` mongod answers from a DISTINCT_SCAN (`$groupByDistinctScan`,
 /// measured 8.2.11, 2026-10-25): its `_id` one field path (or a document of
 /// one), its accumulators all `$first` or all `$last` of field paths, after
@@ -1718,6 +1816,7 @@ fn distinct_group_with(
     collation: Option<&Collation>,
     catalog: &[Arc<IndexInfo>],
     trial: Option<&plan::Trial>,
+    cache: Option<&GroupCache>,
     plan: impl Fn(&Shape) -> Result<(Node, Vec<plan::Ranked>), CommandError>,
 ) -> Result<Option<(Shape, Node, Vec<plan::Ranked>)>, CommandError> {
     let path = |v: &Bson| match v {
@@ -1944,7 +2043,41 @@ fn distinct_group_with(
                     .and_then(|name| catalog.iter().position(|ix| ix.name == name))
                     .unwrap_or(usize::MAX)
             });
-            if let Some(at) = plan::pick_for_group(plans.clone(), trial) {
+            let grouped_shape = || {
+                let mut shape = s.clone();
+                shape.sort = None;
+                shape.projection = None;
+                shape.rest[0] = doc! { "$groupByDistinctScan": { "newRoot": root.clone() } };
+                shape.distinct_group = Some(group_key.clone());
+                shape
+            };
+            // A read consults mongod's plan cache first: an active entry's
+            // plan that does no worse than ten times the works it was
+            // cached with runs in place of the trial (RM-989).
+            if let Some(c) = cache {
+                if let Some((sig, works)) = &c.lookup.active {
+                    if let Some(at) = plans.iter().position(|p| plan::signature(p) == *sig) {
+                        if plan::group_cached_fits(&plans[at], trial, *works) {
+                            trial.cached_ran.set(true);
+                            c.hook.chose(&c.lookup, sig.clone());
+                            return Ok(Some((grouped_shape(), plans[at].clone(), Vec::new())));
+                        }
+                        c.hook.deactivate(&c.lookup.key);
+                    }
+                }
+            }
+            if let Some((at, works)) = plan::pick_for_group(plans.clone(), trial) {
+                // The trial's winner is cached, whatever happens.
+                if let Some(c) = cache {
+                    let held = trial.ranked.borrow();
+                    let d = plan::Decision {
+                        ranked: held.iter().map(|r| (&r.plan, r.score, &r.stats)).collect(),
+                        works,
+                    };
+                    c.hook
+                        .store(&c.lookup, c.query, &d, plan::CacheMode::Always);
+                    c.hook.chose(&c.lookup, plan::signature(&plans[at]));
+                }
                 let mut ranked = std::mem::take(&mut *trial.ranked.borrow_mut());
                 // The winner is saved once as the trial ends, as the plans
                 // it beat are (measured 8.2.11: `saveState` 1 on each of its
@@ -1952,12 +2085,7 @@ fn distinct_group_with(
                 if let Some(winner) = ranked.first_mut() {
                     set_aside(&mut winner.stats);
                 }
-                let mut shape = s.clone();
-                shape.sort = None;
-                shape.projection = None;
-                shape.rest[0] = doc! { "$groupByDistinctScan": { "newRoot": root } };
-                shape.distinct_group = Some(group_key);
-                return Ok(Some((shape, plans[at].clone(), ranked)));
+                return Ok(Some((grouped_shape(), plans[at].clone(), ranked)));
             }
         }
     }

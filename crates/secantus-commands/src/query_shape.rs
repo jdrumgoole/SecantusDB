@@ -215,7 +215,53 @@ fn shape_doc(db: &str, coll: &str, name: &str, request: &Document) -> Option<Doc
 }
 
 fn bytes(d: &Document) -> Option<Vec<u8>> {
-    secantus_core::bsondoc::to_vec(d).ok()
+    let out = secantus_core::bsondoc::to_vec(d).ok()?;
+    if out.windows(REPEAT.len()).any(|w| w == REPEAT.as_bytes()) {
+        return encode_repeats(d);
+    }
+    Some(out)
+}
+
+/// The prefix of a key a shape writes more than once (see
+/// [`bare_geojson_near`]): a `Document` keeps one value per key, so each
+/// repeat carries this prefix, and [`bytes`] strips it as it encodes.
+const REPEAT: &str = "\u{1}repeat\u{1}";
+
+/// `d`'s BSON with every [`REPEAT`] prefix stripped from its keys.
+fn encode_repeats(d: &Document) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
+    let mut element = |k: &str, v: &Bson| -> Option<()> {
+        let k = k.trim_start_matches(REPEAT);
+        let (kind, inner) = match v {
+            Bson::Document(sub) => (3u8, encode_repeats(sub)?),
+            Bson::Array(items) => {
+                let sub: Document = items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| (i.to_string(), x.clone()))
+                    .collect();
+                (4u8, encode_repeats(&sub)?)
+            }
+            other => {
+                let one = secantus_core::bsondoc::to_vec(&doc! { k: other.clone() }).ok()?;
+                body.extend_from_slice(&one[4..one.len() - 1]);
+                return Some(());
+            }
+        };
+        body.push(kind);
+        body.extend_from_slice(k.as_bytes());
+        body.push(0);
+        body.extend_from_slice(&inner);
+        Some(())
+    };
+    for (k, v) in d {
+        element(k, v)?;
+    }
+    let len = i32::try_from(body.len() + 5).ok()?;
+    let mut out = len.to_le_bytes().to_vec();
+    out.extend_from_slice(&body);
+    out.push(0);
+    Some(out)
 }
 
 fn optional_doc(request: &Document, key: &str) -> Option<Option<Document>> {
@@ -857,37 +903,126 @@ fn geo_shape(op: &str, v: &Bson) -> Option<Document> {
     Some(doc! { shape.clone(): value })
 }
 
-/// `$near` / `$nearSphere` with its distances, in the order written: the
-/// point as a representative, each distance as 1.
+/// A near operator with its distances, in the order written
+/// (`geoNearExpressionCustomSerialization`): the operand as
+/// [`near_operand`] shapes it, anything else a literal.
 fn near(context: &Document) -> Option<Document> {
     let mut out = Document::new();
     for (k, v) in context {
         let v = match k.as_str() {
-            "$near" | "$nearSphere" => match v {
-                Bson::Document(d) if d.contains_key("$geometry") => {
-                    let mut inner = Document::new();
-                    for (ik, iv) in d {
-                        let iv = match ik.as_str() {
-                            "$geometry" => Bson::Document(geojson(iv.as_document()?)?),
-                            "$maxDistance" | "$minDistance" => {
-                                number(iv)?;
-                                lit(Bson::Int32(1))
-                            }
-                            _ => return None,
-                        };
-                        inner.insert(ik.clone(), iv);
-                    }
-                    Bson::Document(inner)
-                }
-                other => lit(legacy_point(other)?),
-            },
-            "$maxDistance" | "$minDistance" => {
-                number(v)?;
-                lit(Bson::Int32(1))
-            }
-            _ => return None,
+            "$near" | "$nearSphere" | "$geoNear" => near_operand(v)?,
+            _ => rep(v)?,
         };
         out.insert(k.clone(), v);
+    }
+    Some(out)
+}
+
+/// `appendGeoNearOperator`: a legacy point (an array, or a document whose
+/// first member is a number) as `[1, 1]`, whatever its third number.
+fn near_operand(v: &Bson) -> Option<Bson> {
+    match v {
+        Bson::Document(d) if !d.iter().next().is_some_and(|(_, x)| number(x).is_some()) => {
+            Some(Bson::Document(bare_geojson_near(d)?))
+        }
+        _ => {
+            let n = match v {
+                Bson::Array(a) => a.len(),
+                Bson::Document(d) => d.len(),
+                _ => return None,
+            };
+            if !(2..=3).contains(&n) {
+                return None;
+            }
+            legacy_point(&Bson::Array(match v {
+                Bson::Array(a) => a[..2].to_vec(),
+                Bson::Document(d) => d.values().take(2).cloned().collect(),
+                _ => return None,
+            }))?;
+            Some(lit(Bson::Array(vec![Bson::Int32(1), Bson::Int32(1)])))
+        }
+    }
+}
+
+/// `appendGeometryOperator` for a near operand's `$geometry`: an array as
+/// its two literals, a document whose first member is a number as its two
+/// members' literals, otherwise the GeoJSON object.
+fn near_geometry(v: &Bson) -> Option<Bson> {
+    match v {
+        Bson::Array(a) if a.len() == 2 => Some(Bson::Array(vec![rep(&a[0])?, rep(&a[1])?])),
+        Bson::Document(d) if d.iter().next().is_some_and(|(_, x)| number(x).is_some()) => {
+            if d.len() != 2 || d.values().any(|x| number(x).is_none()) {
+                return None;
+            }
+            let mut out = Document::new();
+            for (k, x) in d {
+                out.insert(k.clone(), rep(x)?);
+            }
+            Some(Bson::Document(out))
+        }
+        Bson::Document(d) => Some(Bson::Document(geojson_near_obj(d)?)),
+        _ => None,
+    }
+}
+
+/// A near operator's GeoJSON operand written without `$geometry`
+/// (`appendGeoNearOperator`): each `type`, `coordinates` or `crs` member
+/// appends the whole GeoJSON object again, so mongod 8.2.11's shape of
+/// `{type: "Point", coordinates: [5, 5]}` is `{type, coordinates, type,
+/// coordinates}`; any other member is a literal in its place.
+fn bare_geojson_near(d: &Document) -> Option<Document> {
+    let mut out = Document::new();
+    let mut repeats = 0;
+    for (k, v) in d {
+        match k.as_str() {
+            "type" | "coordinates" | "crs" => {
+                for (gk, gv) in geojson_near_obj(d)? {
+                    // The debug shape (a document) shows each key once.
+                    let key = if debug() {
+                        gk
+                    } else {
+                        format!("{}{gk}", REPEAT.repeat(repeats))
+                    };
+                    out.insert(key, gv);
+                }
+                repeats += 1;
+            }
+            "$geometry" => {
+                out.insert(k.clone(), near_geometry(v)?);
+            }
+            _ => {
+                out.insert(k.clone(), rep(v)?);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// `appendGeoJSONObj` for a near operand: `type` as written, the
+/// coordinates as the representative of the type (a point's when the type
+/// is unknown or missing), then `crs`.
+fn geojson_near_obj(d: &Document) -> Option<Document> {
+    let mut out = Document::new();
+    let kind = match d.get("type") {
+        Some(t) => {
+            out.insert("type", t.clone());
+            t.as_str()?
+        }
+        None => "Point",
+    };
+    if d.contains_key("coordinates") {
+        let coords = geojson_coordinates(kind).or_else(|| geojson_coordinates("Point"))?;
+        out.insert("coordinates", coords);
+    } else if let Some(g) = d.get("geometries") {
+        let all = g
+            .as_array()?
+            .iter()
+            .map(|x| Some(Bson::Document(geojson_near_obj(x.as_document()?)?)))
+            .collect::<Option<Vec<_>>>()?;
+        out.insert("geometries", all);
+    }
+    if let Some(crs) = d.get("crs") {
+        out.insert("crs", crs.clone());
     }
     Some(out)
 }
@@ -1009,12 +1144,14 @@ fn sub_field(path: &str, op: &str, v: &Bson, context: &Document) -> Option<Optio
             path: path.to_string(),
             rhs: doc! { op: geo_shape(op, v)? },
         },
-        "$near" | "$nearSphere" => Node::Leaf {
+        "$near" | "$nearSphere" | "$geoNear" => Node::Leaf {
             path: path.to_string(),
             rhs: near(context)?,
         },
-        "$maxDistance" | "$minDistance"
-            if context.contains_key("$near") || context.contains_key("$nearSphere") =>
+        "$maxDistance" | "$minDistance" | "$uniqueDocs"
+            if ["$near", "$nearSphere", "$geoNear"]
+                .iter()
+                .any(|k| context.contains_key(*k)) =>
         {
             return Some(None)
         }
@@ -3596,6 +3733,32 @@ mod tests {
 
     /// `{x: DBPointer("a.b", 000102...0b)}`: mongod 8.2.11's hash, the
     /// literal standing as `DBPointer("?.?", OID::max())`.
+    /// RM-1035: a bare GeoJSON near operand repeats its GeoJSON object once
+    /// per member (mongod 8.2.11, db `t`), and the debug shape shows it once.
+    #[test]
+    fn a_bare_geojson_near_hashes_as_mongods() {
+        let near = |op: &str, extra: Option<(&str, i32)>| {
+            let mut sub = doc! { op: { "type": "Point", "coordinates": [5, 5] } };
+            if let Some((k, v)) = extra {
+                sub.insert(k, v);
+            }
+            doc! { "find": "c", "filter": { "p": sub } }
+        };
+        assert_eq!(
+            hash("t", &near("$near", None)).as_deref(),
+            Some("70B3F670006D8EFB99C7679E1FEB1CA5A6C5DAABFB6873FA556ECA87992E4092")
+        );
+        assert_eq!(
+            hash("t", &near("$nearSphere", Some(("$maxDistance", 5)))).as_deref(),
+            Some("043A85AF8CD1AA404FFEE492E64D153FB93B4A4335286A2E2417A3F630A699D3")
+        );
+        let shown = debug_shape("t", &near("$near", None)).unwrap();
+        assert_eq!(
+            shown.get_document("filter").unwrap(),
+            &doc! { "p": { "$near": { "type": "Point", "coordinates": "?array<?number>" } } }
+        );
+    }
+
     #[test]
     fn a_dbpointer_literal_has_mongods_representative() {
         let mut element = vec![0x0c, b'x', 0];
