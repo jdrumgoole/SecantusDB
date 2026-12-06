@@ -1145,7 +1145,7 @@ mod tests {
         let ops = std::sync::Arc::new(crate::ops::OpRegistry::new());
         let command = doc! {"bulkWrite": 1, "ops": [], "nsInfo": []};
         let running = crate::ops::begin(&ops, &command, &ctx());
-        let row = |ops: &crate::ops::OpRegistry| ops.snapshot()[0].describe("h");
+        let row = |ops: &crate::ops::OpRegistry| ops.snapshot()[0].describe("h", None, None);
         let before = row(&ops);
         assert_eq!(before.get_str("op").unwrap(), "command");
         assert_eq!(before.get_str("ns").unwrap(), "admin.$cmd");

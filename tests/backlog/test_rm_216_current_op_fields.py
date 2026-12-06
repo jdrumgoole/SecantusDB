@@ -8,6 +8,10 @@ platform's): the row of a running `find` that carries a session has
 `originatingCommand`, and the row itself `lsid` and `planSummary`. This
 server (0.5.3-beta.199) lists none of them. Only the names are compared,
 never a value.
+
+Since 2026-12-06 both rows carry them. Still open: `$currentOp` lists no
+`idleSession` row (mongod 8.2.11 lists one for a session whose transaction
+is open but idle, unless `idleSessions: false`).
 """
 
 from __future__ import annotations
@@ -80,15 +84,38 @@ def _idle_row(client: Any) -> tuple[set, set]:
     return set(rows[0]), set(rows[0]["cursor"])
 
 
-@pytest.mark.backlog("RM-216")
+@pytest.mark.backlog_fixed("RM-216")
 def test_a_running_operations_row_has_mongods_fields(rust_mongo: Any, mongod: Any) -> None:
     assert _running_row(mongod) >= RUNNING
     assert _running_row(rust_mongo) >= RUNNING
 
 
-@pytest.mark.backlog("RM-216")
+@pytest.mark.backlog_fixed("RM-216")
 def test_an_idle_cursors_row_has_mongods_fields(rust_mongo: Any, mongod: Any) -> None:
     row, cursor = _idle_row(mongod)
     assert row >= IDLE_ROW and cursor >= IDLE_CURSOR, (row, cursor)
     row, cursor = _idle_row(rust_mongo)
     assert row >= IDLE_ROW and cursor >= IDLE_CURSOR, (row, cursor)
+
+
+def _idle_sessions(client: Any) -> list:
+    db = client["rm216s"]
+    db.drop_collection("c")
+    db.create_collection("c")
+    with client.start_session() as session:
+        session.start_transaction()
+        db.c.insert_one({"a": 1}, session=session)
+        try:
+            return list(
+                client.admin.aggregate([{"$currentOp": {}}, {"$match": {"type": "idleSession"}}])
+            )
+        finally:
+            session.abort_transaction()
+
+
+@pytest.mark.backlog("RM-216")
+def test_an_idle_transactions_session_is_listed(rust_mongo: Any, mongod_rs: Any) -> None:
+    """mongod 8.2.11 lists a session whose open transaction is idle as an
+    `idleSession` row (`idleSessions` defaults to true)."""
+    assert len(_idle_sessions(mongod_rs)) == 1
+    assert len(_idle_sessions(rust_mongo)) == 1

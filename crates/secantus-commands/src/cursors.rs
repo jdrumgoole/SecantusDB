@@ -219,6 +219,37 @@ struct Entry {
     /// Run when the cursor leaves the registry, however it leaves: its
     /// query's stats are recorded then (RM-215).
     on_close: Option<OnClose>,
+    /// What `$currentOp` lists of it (RM-216).
+    listing: CursorListing,
+}
+
+/// What an idle cursor's `$currentOp` row reports (RM-216): mongod's
+/// `ClientCursor` keeps the wall-clock times it was opened and last read,
+/// what it has returned, and the command that opened it, with its session.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CursorListing {
+    pub created: bson::DateTime,
+    pub last_access: bson::DateTime,
+    pub docs_returned: i64,
+    pub batches_returned: i64,
+    /// The command that opened the cursor, as it was sent.
+    pub origin: Option<Document>,
+    /// Its session, as a `currentOp` row has it.
+    pub lsid: Option<Document>,
+}
+
+impl CursorListing {
+    fn new() -> Self {
+        let now = bson::DateTime::now();
+        CursorListing {
+            created: now,
+            last_access: now,
+            docs_returned: 0,
+            batches_returned: 0,
+            origin: None,
+            lsid: None,
+        }
+    }
 }
 
 /// A closure run once, when the cursor holding it is closed -- exhausted,
@@ -442,6 +473,36 @@ impl CursorLoads {
     }
 }
 
+/// Count the batch `reply` returns of the cursor it names, for
+/// `$currentOp` (RM-216): mongod counts each batch of a cursor's, its first
+/// included, and lists the command that opened it.
+pub(crate) fn note_reply(request: &Document, reply: &Document, ctx: &crate::CommandContext) {
+    let Some(cursors) = &ctx.cursors else {
+        return;
+    };
+    let Ok(cursor) = reply.get_document("cursor") else {
+        return;
+    };
+    let Some(id) = cursor
+        .get("id")
+        .and_then(crate::util::as_i64)
+        .filter(|id| *id != 0)
+    else {
+        return;
+    };
+    let docs = match &ctx.pending_batch {
+        Some(pending) => pending.batch.len(),
+        None => cursor
+            .get_array("firstBatch")
+            .or_else(|_| cursor.get_array("nextBatch"))
+            .map_or(0, Vec::len),
+    };
+    let name = request.keys().next().map(String::as_str).unwrap_or("");
+    let opened =
+        (name != "getMore").then(|| (request.clone(), crate::ops::request_lsid(request, ctx)));
+    cursors.note_returned(id, docs as i64, opened);
+}
+
 /// The session a cursor was opened in, and the transaction number when it was
 /// opened by a statement of a transaction. mongod lets only that session, and
 /// only that transaction, read the cursor on.
@@ -563,6 +624,8 @@ pub struct CursorSnapshot {
     pub last_access: f64,
     pub tailable: bool,
     pub await_data: bool,
+    pub no_cursor_timeout: bool,
+    pub listing: CursorListing,
 }
 
 struct Inner {
@@ -670,6 +733,7 @@ impl CursorRegistry {
                 stream_busy: false,
                 counts: CursorCounts::default(),
                 on_close: None,
+                listing: CursorListing::new(),
             },
         );
         Ok(id)
@@ -722,6 +786,7 @@ impl CursorRegistry {
                 stream_busy: false,
                 counts: CursorCounts::default(),
                 on_close: None,
+                listing: CursorListing::new(),
             },
         );
         Ok(id)
@@ -831,6 +896,35 @@ impl CursorRegistry {
         inner.cursors.get(&cursor_id).map(|e| e.counts.clone())
     }
 
+    /// What `$currentOp` lists of cursor `cursor_id`.
+    pub fn listing(&self, cursor_id: i64) -> Option<CursorListing> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.cursors.get(&cursor_id).map(|e| e.listing.clone())
+    }
+
+    /// Cursor `cursor_id` returned a batch of `docs` documents, to the
+    /// command that opened it when `opened` names it and its session.
+    pub fn note_returned(
+        &self,
+        cursor_id: i64,
+        docs: i64,
+        opened: Option<(Document, Option<Document>)>,
+    ) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = inner.cursors.get_mut(&cursor_id) {
+            let listing = &mut e.listing;
+            listing.last_access = bson::DateTime::now();
+            listing.docs_returned += docs;
+            listing.batches_returned += 1;
+            if let Some((origin, lsid)) = opened {
+                if listing.origin.is_none() {
+                    listing.origin = Some(origin);
+                    listing.lsid = lsid;
+                }
+            }
+        }
+    }
+
     /// Change what cursor `cursor_id` keeps of its operations' counts.
     pub fn update_counts(&self, cursor_id: i64, f: impl FnOnce(&mut CursorCounts)) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -856,6 +950,8 @@ impl CursorRegistry {
         e.users = std::mem::take(&mut old.users);
         e.time_limited = old.time_limited;
         e.write_concern = old.write_concern;
+        // The client's cursor, opened by its command, reads on.
+        e.listing = old.listing.clone();
         // The client's cursor reads on: what closing it runs is not run yet.
         e.on_close = old.on_close.take().or(e.on_close.take());
         inner.cursors.insert(into, e);
@@ -1243,6 +1339,8 @@ impl CursorRegistry {
                 last_access: e.last_access,
                 tailable: e.tailable,
                 await_data: e.await_data,
+                no_cursor_timeout: e.no_cursor_timeout,
+                listing: e.listing.clone(),
             })
             .collect();
         out.sort_by_key(|s| s.cursor_id);
@@ -2070,6 +2168,21 @@ mod tests {
             t,
             Box::new(move || *t2.lock().unwrap_or_else(|e| e.into_inner())),
         )
+    }
+
+    /// A cursor's listing counts every batch it returns and keeps the
+    /// command that opened it, not a later one (RM-216).
+    #[test]
+    fn listing_counts_batches_and_keeps_the_opener() {
+        let reg = CursorRegistry::new();
+        let docs: Vec<Vec<u8>> = (0..5).map(|i| enc(&doc! {"_id": i})).collect();
+        let id = reg.register("t.c", docs).unwrap();
+        reg.note_returned(id, 2, Some((doc! {"find": "c"}, None)));
+        reg.note_returned(id, 3, Some((doc! {"find": "other"}, None)));
+        let listing = reg.listing(id).unwrap();
+        assert_eq!((listing.docs_returned, listing.batches_returned), (5, 2));
+        assert_eq!(listing.origin, Some(doc! {"find": "c"}));
+        assert!(listing.created <= listing.last_access);
     }
 
     #[test]

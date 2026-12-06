@@ -3421,8 +3421,12 @@ pub(crate) fn run_segmented(
                     spec.and_then(|spec| spec.get_bool(option).ok())
                         .unwrap_or(false)
                 };
-                crate::ops::current_op_rows(option("idleConnections"), option("idleCursors"))
-                    .unwrap_or_else(|| apply_source_stage(name, db, coll, cmd_doc, client_metadata))
+                crate::ops::current_op_rows(
+                    option("idleConnections"),
+                    option("idleCursors"),
+                    Some(storage),
+                )
+                .unwrap_or_else(|| apply_source_stage(name, db, coll, cmd_doc, client_metadata))
             } else if name == "$listSessions" {
                 recorded_sessions(storage, stage.as_document().and_then(|d| d.get(name)))?
             } else {

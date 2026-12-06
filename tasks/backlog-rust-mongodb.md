@@ -1285,22 +1285,22 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       joined object. Found 2026-11-26 working RM-683.
       Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_lookup_among_other_pushed_stages_is_explained_as_sbe
       Backlog-ID: RM-827
-- [ ] **The operation rows `currentOp` lists lack mongod's detail.** Since
+- [ ] **`$currentOp` lists no idle session, and ignores `allUsers`.** Since
       2026-10-20 a registry of running operations stands behind
-      `currentOp`, `$currentOp` (with `idleCursors`) and `killOp`, which
-      ends the operation it names with 11601 wherever it next checks: a
-      waiting getMore, or any scan's deadline poll. Open:
-      - a row has no `currentOpTime`, `lsid`, `planSummary`,
-        `queryFramework`, `numYields`, `locks` or `waitingForLock` (`queues`
-        and `currentQueue` since RM-355, 2026-11-12);
-        a getMore's `cursor` block has only its id; an idle cursor's has no
-        `createdDate`, `lastAccessDate`, `nDocsReturned`, `nBatchesReturned`
-        or `originatingCommand` (the cursor registry does not keep them; its
-        clock is monotonic);
-      - `$currentOp`'s `allUsers`, `idleConnections` and `idleSessions`
-        options are not applied.
+      `currentOp`, `$currentOp` (with `idleCursors`) and `killOp`, and since
+      2026-12-06 its rows carry mongod 8.2.11's `currentOpTime`, `lsid`,
+      `planSummary`, `queryFramework`, `numYields`, `locks`,
+      `waitingForLock` and `lockStats`, and an idle cursor's its dates,
+      counts and `originatingCommand`. Open:
+      - no `idleSession` row: mongod lists a session whose transaction is
+        open but idle (its `lsid`, `transaction`, `locks`) unless
+        `idleSessions: false`;
+      - `allUsers` is not applied (every user's operations are listed);
+      - a running getMore's `cursor` block has only its id and opid;
+      - `numInterruptChecks`, `queryShapeHash` and `delinquencyInfo` are
+        absent from a command's row.
       Backlog-ID: RM-216
-      Verify: tests/backlog/test_rm_216_current_op_fields.py::test_a_running_operations_row_has_mongods_fields, tests/backlog/test_rm_216_current_op_fields.py::test_an_idle_cursors_row_has_mongods_fields
+      Verify: tests/backlog/test_rm_216_current_op_fields.py::test_an_idle_transactions_session_is_listed
 - [ ] **A `dbCheck` run counts fewer interrupt checks than mongod; `applyOps` does not import a collection.**
       Since 2026-11-30 `dbCheck` parses its options, bounds its batches,
       queues its background runs, throttles its checks, reads an
