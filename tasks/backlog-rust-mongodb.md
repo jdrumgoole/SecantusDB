@@ -2097,15 +2097,28 @@ What is left, all on the RUST MongoDB server:
       x}` documents, `[{$sort: {x: 1}}, {$replaceRoot: {newRoot: {docs:
       "$$ROOT"}}}, {$setWindowFields: {sortBy: {order: 1}, ...}}]`: the
       window's `$sort` reports `totalDataSizeSortedBytesEstimate` 5472
-      (this server 3846: 641 a document against 912, the 271 of sort key
-      metadata seemingly counted twice by mongod), and the window
-      `maxTotalMemoryUsageBytes` 2152 (1158). Not `$$ROOT` alone: with
-      `newRoot: {docs: "$x"}` the window reports 1360 (1124) while its
-      `$sort` agrees (3096); a leading `$match` in place of the `$sort`
-      gives 5712 / 2232 (3846 / 1610). A plain `$sort` after the wrap
-      agrees since 2026-12-06 (2220, the built document now holding the
-      input's storage). Found 2026-11-29 working RM-830; it moves every
-      fusion's figures (RM-830).
+      (this server 3846), and the window `maxTotalMemoryUsageBytes` 2152
+      (1158). A plain `$sort` after the wrap agrees since 2026-12-06 (2220,
+      the built document now holding the input's storage). Found
+      2026-11-29 working RM-830; it moves every fusion's figures (RM-830).
+      Measured again 2026-12-06 (8.2.11 macOS, `.scratch` probe, RM-893
+      session): the gap is in the window's own `$sort` only. With no
+      `sortBy` (no `$sort`) the wrapped window agrees (546 for one
+      document), as does `newRoot: {docs: "$x"}` with a `$sort` (3096 /
+      1360, the earlier 1124 is gone). With the `$sort`, mongod counts a
+      constant extra per wrapped document: 311 bytes when the input comes
+      from a scan (no stage, a leading `$match` or `$addFields`: 952
+      against 641 for one document), 271 behind a leading `$sort` (912);
+      `{$project: {docs: "$$ROOT"}}` 345. It does not grow with the sort
+      key (a 101-character string key: still 311 / 271) nor with the
+      input document (a 100-byte string field: still 311), so it is not
+      the sort key metadata counted twice, as first guessed. The window's
+      figure carries the same extra per document it holds; behind a
+      leading `$sort` this server's window figure is also short on its own
+      (1158 for six documents against 1610 with no leading stage, where
+      mongod moves by 80). The mechanism is not yet found: read
+      `DocumentSourceSort` / `Document::memUsageForSorter` for what a
+      sub-document `Value` costs once the outer document gains metadata.
       Verify: tests/backlog/test_rm_found_2026_11_29_rm830.py::test_a_wrapped_root_is_sized_as_mongod_sizes_it
       Backlog-ID: RM-893
 
