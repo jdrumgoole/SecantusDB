@@ -341,13 +341,15 @@ def test_a_near_of_one_ring_lists_it_as_its_input_stage(mongod: Any, rust_mongo:
     assert answers[1] == answers[0]
 
 
-@pytest.mark.backlog("RM-1056")
+@pytest.mark.backlog_fixed("RM-1056")
 def test_a_sphere_nears_explain_applies_every_predicate_it_absorbs(
     mongod: Any, rust_mongo: Any
 ) -> None:
     """mongod 8.2.11's explain of a `$near` over `{t: 1, pts: "2dsphere"}`
     reports 30, 15, 30 and 0 documents for these predicates on `t`;
-    `secantusd-mdb` reports all 60 (a find returns the right ones)."""
+    `secantusd-mdb` reported all 60 (a find returned the right ones): its
+    search read its bounds from the query, declined these, and dropped the
+    predicates the plan had absorbed. It now scans the planner's bounds."""
     preds: list = [
         {"t": {"$ne": 1, "$gt": 0}},
         {"t": {"$eq": 2, "$gt": 1}},
@@ -791,3 +793,16 @@ NEAR_PT_POLY = {
 }
 
 assert pymongo  # the fixtures need it
+
+
+@pytest.mark.backlog("RM-1092")
+def test_a_sphere_nears_explain_filters_an_inexact_predicate(mongod: Any, rust_mongo: Any) -> None:
+    """mongod 8.2.11's explain of `{pts: {$near: ...}, t: {$mod: [2, 0]}}`
+    over `{t: 1, pts: "2dsphere"}` returns 30 documents; `secantusd-mdb`'s
+    scans every key of `t` unfiltered and returns 60."""
+    flt = {"pts": {"$near": {"$geometry": NEAR_PT}}, "t": {"$mod": [2, 0]}}
+    answers = [
+        _winning(_load(client), flt, "executionStats")["executionStats"]["nReturned"]
+        for client in (mongod, rust_mongo)
+    ]
+    assert answers[1] == answers[0]

@@ -2392,7 +2392,8 @@ fn geo_near_access(parts: &[Document], q: &Query, catalog: &[Arc<IndexInfo>]) ->
     let at = parts.iter().position(near_clause)?;
     let found = crate::near::find_near(&parts[at]).ok()??;
     let leaves = leaves_of(parts);
-    let mut candidates: Vec<(&Arc<IndexInfo>, bool, BTreeSet<usize>)> = catalog
+    #[allow(clippy::type_complexity)]
+    let mut candidates: Vec<(&Arc<IndexInfo>, bool, BTreeSet<usize>, Vec<Vec<Interval>>)> = catalog
         .iter()
         .filter(|ix| match &q.hint {
             Hint::Index(name) => &ix.name == name,
@@ -2413,10 +2414,14 @@ fn geo_near_access(parts: &[Document], q: &Query, catalog: &[Arc<IndexInfo>]) ->
             // can decide: the near stage reads them as its bounds.
             let collated = collation_differs(ix, q.collation);
             let mut absorbed: BTreeSet<usize> = BTreeSet::new();
+            let mut bounds: Vec<Vec<Interval>> = Vec::new();
             for (pos, (field, _)) in ix.fields().into_iter().enumerate() {
                 if pos == geo.geo_at {
+                    bounds.push(vec![Interval::all()]);
                     continue;
                 }
+                let multikey = !ix.multikey_paths[pos].is_empty();
+                let mut list: Option<Vec<Interval>> = None;
                 let ctx = Ctx {
                     multikey: !ix.multikey_paths[pos].is_empty(),
                     sparse: ix.sparse,
@@ -2430,7 +2435,17 @@ fn geo_near_access(parts: &[Document], q: &Query, catalog: &[Arc<IndexInfo>]) ->
                 };
                 let mut bounded = false;
                 for leaf in leaves.iter().filter(|l| l.path == field && !l.derived) {
-                    if let Some((_, tight)) = leaf_bounds(&leaf.pred, ctx) {
+                    // A multikey field takes the bounds of ONE predicate:
+                    // two may be met by different elements of an array, so
+                    // the rest stay on the FETCH.
+                    if multikey && list.is_some() {
+                        continue;
+                    }
+                    if let Some((part, tight)) = leaf_bounds(&leaf.pred, ctx) {
+                        list = Some(match list {
+                            Some(have) => intersect(&have, &part),
+                            None => part,
+                        });
                         // A negation does not bound a field ahead of the geo
                         // one: hinted, mongod scans the whole index
                         // (`near_refusal`; measured 8.2.11, RM-785).
@@ -2444,12 +2459,13 @@ fn geo_near_access(parts: &[Document], q: &Query, catalog: &[Arc<IndexInfo>]) ->
                 if !bounded && pos < geo.geo_at {
                     return None;
                 }
+                bounds.push(list.unwrap_or_else(|| vec![Interval::all()]));
             }
-            Some((ix, sphere, absorbed))
+            Some((ix, sphere, absorbed, bounds))
         })
         .collect();
-    candidates.sort_by_key(|(_, sphere, _)| *sphere);
-    let (index, sphere, absorbed) = candidates.into_iter().next()?;
+    candidates.sort_by_key(|(_, sphere, _, _)| *sphere);
+    let (index, sphere, absorbed, bounds) = candidates.into_iter().next()?;
     let rest: Vec<Document> = parts
         .iter()
         .enumerate()
@@ -2474,6 +2490,7 @@ fn geo_near_access(parts: &[Document], q: &Query, catalog: &[Arc<IndexInfo>]) ->
             sphere,
             clause: parts[at].clone(),
             scan_filter,
+            bounds,
         },
         indexed: fetch_filter.is_some(),
         fetch_filter,

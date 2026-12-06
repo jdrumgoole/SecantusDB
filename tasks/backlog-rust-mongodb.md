@@ -2839,23 +2839,15 @@ produce the dump it exists for.
 
 ## The storage model is not mongod's (tasks/mongod-storage-model-plan.md, 2026-11-19)
 
-- [ ] **`explain` of a `$near` absorbs predicates its search does not
-      apply.** Found closing RM-857 (2026-12-01, mongod 8.2.11; the rows a
-      find returns, and their order, are mongod's). `geo_near_access` in
-      `explain/plan.rs` absorbs a predicate `leaf_bounds` decides, but the
-      search's bounds come from `trailing_intervals` in `explain/geo.rs`,
-      which declines some of them (`$eq` beside `$gt`, `$ne`, `$not`, two
-      clauses of an `$and`, an equality to a document, a regex); the search
-      is then not replayed, its rings are not listed and the predicate is
-      dropped, so `nReturned` is every document (60 for 30). Also:
-      `{$mod: [2, 0]}` is bounded but not filtered, so reports 60 for 30; a
-      multikey `{$gte: 2, $lte: 2}` reports 60 for 45; an equality to an
-      array and `$type` list no rings; and an `$or` on `z` over `{t: 1,
-      pts: "2dsphere", z: -1}` bounds `z` to `["[2, 2]", "[1, 1]"]` on
-      mongod, `[MaxKey, MinKey]` here. The search should take the bounds
-      the planner built.
-      Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_sphere_nears_explain_applies_every_predicate_it_absorbs
-      Backlog-ID: RM-1056
+- [ ] **`explain` of a `$near` does not filter its rings by an inexact
+      predicate it absorbs.** Left from RM-1056 (2026-12-06, mongod
+      8.2.11): the search scans the bounds the planner built, but
+      `{t: {$mod: [2, 0]}}` over `{t: 1, pts: "2dsphere"}` is absorbed with
+      `Tight::IndexFilter` and its full bounds are scanned with no filter,
+      so `nReturned` is 60 where mongod's is 30 (a find returns 30). The
+      rings should apply the predicate to each key, as mongod's do.
+      Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_sphere_nears_explain_filters_an_inexact_predicate
+      Backlog-ID: RM-1092
 
 ## Found making mongod open our stores (storage-model phase 7, 2026-11-21)
 

@@ -350,6 +350,11 @@ pub(crate) enum Node {
         /// The predicates a `2d` ring's IXSCAN decides on its keys, as
         /// mongod lists them as the scan's `filter` (RM-780).
         scan_filter: Option<Document>,
+        /// Each index field's bounds, as the planner built them from the
+        /// predicates it absorbed (the geo field's entry is unused). The
+        /// search scans these, so it applies every predicate the plan
+        /// drops from its FETCH filter (RM-1056).
+        bounds: Vec<Vec<super::bounds::Interval>>,
     },
     Eof(&'static str),
     /// A point lookup through a unique index: `path == value`.
