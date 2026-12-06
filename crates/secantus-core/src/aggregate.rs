@@ -1165,6 +1165,19 @@ fn unwound_storage(
         .collect())
 }
 
+/// The flag a `$replaceRoot` carries when it stands for a `$group` mongod
+/// answers from a DISTINCT_SCAN (`$groupByDistinctScan`), which builds its
+/// documents as [`replaced_storage`] says.
+pub const GROUP_FROM_FIRST_DOCUMENT: &str = "_secantusGroupFromFirstDocument";
+
+fn from_first_document(name: &str, spec: &Bson) -> bool {
+    name == "$replaceRoot"
+        && spec
+            .as_document()
+            .and_then(|d| d.get_bool(GROUP_FROM_FIRST_DOCUMENT).ok())
+            == Some(true)
+}
+
 /// The storage of the document `$replaceRoot` / `$replaceWith` makes of
 /// `input` (RM-539): a field path's sub-document is its own storage, which
 /// the new root is (an element an `$unwind` took from an array an
@@ -1182,6 +1195,21 @@ fn replaced_storage(
         "$replaceRoot" => spec.as_document().and_then(|d| d.get("newRoot")),
         _ => Some(spec),
     };
+    // A `$group` mongod answers from a DISTINCT_SCAN makes each group from
+    // its first document (`GroupFromFirstDocumentTransformation`): room
+    // for every field reserved, then each set as its expression built it
+    // (measured 8.2.11: a `$sort` behind `{_id: "$_id"}` counts 213 bytes a
+    // group, behind `{_id: "$_id", k: {$first: "$k"}}` 245, RM-1002).
+    if let (Some(Bson::Document(exprs)), true) = (root, from_first_document(name, spec)) {
+        let mut st = docstore::Stored::reserved(out.len());
+        for (k, v) in out {
+            let held = exprs
+                .get(k)
+                .map_or_else(|| docstore::held(v), |e| docstore::produced_held(e, v));
+            st.add_field(k, held);
+        }
+        return st;
+    }
     let found = match root {
         Some(Bson::String(p)) if p == "$$ROOT" || p == "$$CURRENT" => return s,
         Some(Bson::String(p)) if p.starts_with('$') && !p.starts_with("$$") => {

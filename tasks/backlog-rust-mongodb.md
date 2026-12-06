@@ -3020,20 +3020,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       pg-batch.
       Verify: tests/backlog/test_rm_found_2026_11_29_orphaned_server.py::test_every_test_that_starts_a_rust_server_watches_its_owner
       Backlog-ID: RM-897
-- [ ] **A `$sort` behind a `$groupByDistinctScan` counts its groups too
-      small.** mongod 8.2.11 adds 245 bytes a group to
-      `metrics.query.sort.totalBytesSorted` for `[{$group: {_id: "$_id", k:
-      {$first: "$k"}}}, {$sort: {_id: 1}}]`, 213 without the `k`; this
-      server 133 and 126, the group's BSON and 96, as if it were a document
-      read from the collection. With a 40-byte string `s` as the one
-      `$first` it is 309 to 174, and with `k` and `s` 341 to 181. A `$limit`
-      makes no difference, but under a small budget the sort also spills
-      at other points. Only a `$group` mongod runs as a distinct scan does
-      it: one SBE runs agrees (`docstore::sbe_built`, RM-435). `mongod`'s
-      storage for these groups has to be modelled. Found 2026-12-01 fixing
-      RM-902.
-      Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_a_sort_of_distinct_scan_groups_counts_mongods_bytes
-      Backlog-ID: RM-1002
 - [ ] **A clustered read rechecks an `_id` comparison its bounds decided,
       where mongod does not.** mongod 8.2.11 drops the comparison from a
       `CLUSTERED_IXSCAN`'s filter, so NaN is ordered, not incomparable:

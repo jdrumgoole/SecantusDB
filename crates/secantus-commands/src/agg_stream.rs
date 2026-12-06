@@ -1329,7 +1329,12 @@ fn distinct_group(
         })
         .collect();
     let whole = !rest.iter().all(streams);
-    let mut stages = vec![Bson::Document(doc! { "$replaceRoot": { "newRoot": root } })];
+    let mut stages = vec![Bson::Document(doc! {
+        "$replaceRoot": {
+            "newRoot": root,
+            (secantus_core::aggregate::GROUP_FROM_FIRST_DOCUMENT): true,
+        }
+    })];
     stages.extend(rest);
     let mut cursor = AggStream::new(
         Feed::Plan(Box::new(source)),
