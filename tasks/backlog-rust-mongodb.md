@@ -2134,17 +2134,20 @@ What is left, all on the RUST MongoDB server:
       `$setMetadata`).
       Verify: tests/backlog/test_rm_found_2026_11_15_rm426.py::test_a_fusions_stages_report_their_memory_as_mongod_does
       Backlog-ID: RM-830
-- [ ] **A document `$replaceRoot` builds around `$$ROOT` is sized at about
-      half what mongod gives it.** mongod 8.2.11, six `{_id, x}`
-      documents: after `{$replaceRoot: {newRoot: {docs: "$$ROOT"}}}` a
-      `$sort` reports `totalDataSizeSortedBytesEstimate` 2220 (this server
-      864), and a `$_internalSetWindowFields` after a `$sort` and the wrap
-      `maxTotalMemoryUsageBytes` 2152 (1158; that `$sort` 5472 against
-      2490). Without the wrap the two agree (1136; 1566 after an
-      `$addFields`). Probably mongod counting the wrapped document's own
-      storage as well as the `$$ROOT` it holds; read the sizing from
-      `Document::getApproximateSize` before fixing it. It moves every
-      fusion's figures (RM-830). Found 2026-11-29 working RM-830.
+- [ ] **A window stage behind a `$replaceRoot` that builds its root sizes
+      that root short of what mongod gives it.** mongod 8.2.11, six `{_id,
+      x}` documents, `[{$sort: {x: 1}}, {$replaceRoot: {newRoot: {docs:
+      "$$ROOT"}}}, {$setWindowFields: {sortBy: {order: 1}, ...}}]`: the
+      window's `$sort` reports `totalDataSizeSortedBytesEstimate` 5472
+      (this server 3846: 641 a document against 912, the 271 of sort key
+      metadata seemingly counted twice by mongod), and the window
+      `maxTotalMemoryUsageBytes` 2152 (1158). Not `$$ROOT` alone: with
+      `newRoot: {docs: "$x"}` the window reports 1360 (1124) while its
+      `$sort` agrees (3096); a leading `$match` in place of the `$sort`
+      gives 5712 / 2232 (3846 / 1610). A plain `$sort` after the wrap
+      agrees since 2026-12-06 (2220, the built document now holding the
+      input's storage). Found 2026-11-29 working RM-830; it moves every
+      fusion's figures (RM-830).
       Verify: tests/backlog/test_rm_found_2026_11_29_rm830.py::test_a_wrapped_root_is_sized_as_mongod_sizes_it
       Backlog-ID: RM-893
 

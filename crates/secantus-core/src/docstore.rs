@@ -478,8 +478,11 @@ impl Stored {
 
     /// The storage of the document `expr`, an expression object, built as
     /// `v` (`ExpressionObject::evaluate`). `None` for any other expression.
-    pub fn produced_root(expr: &Bson, v: &Bson) -> Option<Stored> {
-        match produced(expr, v) {
+    /// `input`: the storage of the document it ran on, which a `$$ROOT` in
+    /// it shares.
+    pub fn produced_root(expr: &Bson, v: &Bson, input: Stored) -> Option<Stored> {
+        let input = Rc::new(RefCell::new(input));
+        match produced_over(expr, v, Some(&input)) {
             Held::Document(s) => Some(s.borrow().clone()),
             _ => None,
         }
@@ -539,19 +542,35 @@ pub fn produced_held(expr: &Bson, v: &Bson) -> usize {
 /// What `v`, the value `expr` evaluated to, holds, as [`produced_held`]
 /// counts it: with the storage of each document an expression object built.
 fn produced(expr: &Bson, v: &Bson) -> Held {
+    produced_over(expr, v, None)
+}
+
+/// [`produced`], with `root` the storage of the document the expression
+/// ran on: a `$$ROOT` / `$$CURRENT` in it is a `Value` that points at that
+/// storage, which the built document then holds (RM-893).
+fn produced_over(expr: &Bson, v: &Bson, root: Option<&Rc<RefCell<Stored>>>) -> Held {
     match (expr, v) {
+        (Bson::String(p), Bson::Document(_)) if p == "$$ROOT" || p == "$$CURRENT" => match root {
+            Some(r) => Held::Document(Rc::clone(r)),
+            None => Held::Bytes(held(v)),
+        },
         (Bson::Document(e), Bson::Document(d)) if is_object_expression(e) => {
             let mut s = Stored::built();
             for (k, sub) in e {
-                let h = d.get(k).map_or(Held::Bytes(0), |val| produced(sub, val));
+                let h = d
+                    .get(k)
+                    .map_or(Held::Bytes(0), |val| produced_over(sub, val, root));
                 s.modified = true;
                 s.append(k, h);
             }
             Held::Document(Rc::new(RefCell::new(s)))
         }
-        (Bson::Array(es), Bson::Array(vs)) if es.len() == vs.len() => {
-            Held::Array(es.iter().zip(vs).map(|(e, v)| produced(e, v)).collect())
-        }
+        (Bson::Array(es), Bson::Array(vs)) if es.len() == vs.len() => Held::Array(
+            es.iter()
+                .zip(vs)
+                .map(|(e, v)| produced_over(e, v, root))
+                .collect(),
+        ),
         _ => Held::Bytes(held(v)),
     }
 }

@@ -505,7 +505,20 @@ pub fn apply_pipeline(
                 && spec.as_document().is_some_and(|d| {
                     docstore::Inclusion::parse(d).is_some() || exclusion_paths(d).is_some()
                 }));
-        let changes = matches!(name.as_str(), "$unwind" | "$addFields" | "$set");
+        // A new root an expression object builds is a storage of its own,
+        // holding what it points at -- the input's own, for `$$ROOT`
+        // (RM-893).
+        let builds_root = match name.as_str() {
+            "$replaceRoot" => spec
+                .as_document()
+                .and_then(|d| d.get("newRoot"))
+                .is_some_and(|r| matches!(r, Bson::Document(e) if !e.keys().next().is_some_and(|k| k.starts_with('$')))),
+            "$replaceWith" => {
+                matches!(spec, Bson::Document(e) if !e.keys().next().is_some_and(|k| k.starts_with('$')))
+            }
+            _ => false,
+        };
+        let changes = builds_root || matches!(name.as_str(), "$unwind" | "$addFields" | "$set");
         if stores.is_none() && changes && counts_storage(&pipeline[i + 1..]) {
             stores = Some(read_stores(&docs));
         }
@@ -1175,7 +1188,7 @@ fn replaced_storage(
             s.root(input, &p[1..])
         }
         Some(expr @ Bson::Document(_)) => {
-            docstore::Stored::produced_root(expr, &Bson::Document(out.clone()))
+            docstore::Stored::produced_root(expr, &Bson::Document(out.clone()), s)
         }
         _ => None,
     };
@@ -3454,6 +3467,23 @@ mod tests {
         assert_eq!(sorted(bson::bson!([{"a": 1, "s": "x".repeat(40)}])), 309);
         let deep = bson::bson!([{"a": 2, "s": {"x": "y", "t": [1, {"q": 2}]}, "e": [], "n": null}]);
         assert_eq!(sorted(deep), 959);
+    }
+
+    #[test]
+    fn a_sort_counts_the_root_a_wrapping_document_holds() {
+        // `{$replaceRoot: {newRoot: {docs: "$$ROOT"}}}` builds a document
+        // whose one field points at the input's own storage, which it then
+        // holds (mongod 8.2.11: `totalDataSizeSortedBytesEstimate` 2220 for
+        // six `{_id, x}` documents sorted on `docs.x`, RM-893).
+        let docs: Vec<Document> = (1..=6).map(|n| doc! {"_id": n, "x": n}).collect();
+        let pipeline = vec![
+            Bson::Document(doc! {"$replaceRoot": {"newRoot": {"docs": "$$ROOT"}}}),
+            Bson::Document(doc! {"$sort": {"docs.x": 1}}),
+        ];
+        let sorted = memlimit::captured(|| run(docs, pipeline))
+            .1
+            .sort_total_data_size;
+        assert_eq!(sorted, 2220);
     }
 
     #[test]
