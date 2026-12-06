@@ -13175,7 +13175,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a left join on two hash clauses is priced": (
-        "RP-1633",
+        "RP-1633:fixed",
         _REPEATED,
         "explain select e.b, f.b from e left join f on e.a = f.a and e.b = f.b",
         [
@@ -13187,7 +13187,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a left join's on equality written twice is priced": (
-        "RP-1633",
+        "RP-1633:fixed",
         _REPEATED,
         "explain select e.b, f.b from e left join f on e.a = f.a and e.a = f.a",
         [
@@ -21285,7 +21285,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # of its preserved side's clause, or sorted over for its nullable
     # side's.
     "a left join on an expression pair and a column pair ordered by the column": (
-        "RP-1633",
+        "RP-1633:fixed",
         _ANALYSED,
         "explain select * from e left join e e2 on e.a + 1 = e2.a + 2 and e.b = e2.b order by e.b",
         [
@@ -30105,6 +30105,117 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        ->  Seq Scan on u1 x  (cost=0.00..22.00 rows=1200 width=40)",
         ],
     ),
+    "a left join on two equalities and a join filter is priced": (
+        "RP-1757",
+        [
+            "create table t5 (a int, b int, c text)",
+            "insert into t5 select g % 3, g % 7, 'z' || g from generate_series(1, 300) g",
+            "create table u1 (a int primary key, b int, c text)",
+            "insert into u1 select g, g % 5, 'u' || g from generate_series(1, 300) g",
+        ],
+        "explain select x.c, z.c from u1 x left join t5 z on z.b = x.a and z.a = x.b and z.c > x.c",
+        [
+            "Hash Right Join  (cost=40.00..68.30 rows=1200 width=64)",
+            "  Hash Cond: ((z.b = x.a) AND (z.a = x.b))",
+            "  Join Filter: (z.c > x.c)",
+            "  ->  Seq Scan on t5 z  (cost=0.00..22.00 rows=1200 width=40)",
+            "  ->  Hash  (cost=22.00..22.00 rows=1200 width=40)",
+            "        ->  Seq Scan on u1 x  (cost=0.00..22.00 rows=1200 width=40)",
+        ],
+    ),
+    "a sorted left join on two equalities is priced": (
+        "RP-1757",
+        [
+            "create table t5 (a int, b int, c text)",
+            "insert into t5 select g % 3, g % 7, 'z' || g from generate_series(1, 300) g",
+            "create table u1 (a int primary key, b int, c text)",
+            "insert into u1 select g, g % 5, 'u' || g from generate_series(1, 300) g",
+        ],
+        "explain select x.c, z.c from u1 x left join t5 z on z.b = x.a and z.a = x.b order by x.c",
+        [
+            "Sort  (cost=129.67..132.67 rows=1200 width=64)",
+            "  Sort Key: x.c",
+            "  ->  Hash Right Join  (cost=40.00..68.30 rows=1200 width=64)",
+            "        Hash Cond: ((z.b = x.a) AND (z.a = x.b))",
+            "        ->  Seq Scan on t5 z  (cost=0.00..22.00 rows=1200 width=40)",
+            "        ->  Hash  (cost=22.00..22.00 rows=1200 width=40)",
+            "              ->  Seq Scan on u1 x  (cost=0.00..22.00 rows=1200 width=40)",
+        ],
+    ),
+    "a left join on two equalities over analysed tables hashes its preserved side": (
+        "RP-1757",
+        [
+            "create table t5 (a int, b int, c text)",
+            "insert into t5 select g % 3, g % 7, 'z' || g from generate_series(1, 5000) g",
+            "create table u1 (a int, b int, c text)",
+            "insert into u1 select g, g % 5, 'u' || g from generate_series(1, 50) g",
+            "analyze t5",
+            "analyze u1",
+        ],
+        "explain select x.c, z.c from u1 x left join t5 z on z.b = x.a and z.a = x.b",
+        [
+            "Hash Right Join  (cost=2.25..127.75 rows=1000 width=8)",
+            "  Hash Cond: ((z.b = x.a) AND (z.a = x.b))",
+            "  ->  Seq Scan on t5 z  (cost=0.00..78.00 rows=5000 width=13)",
+            "  ->  Hash  (cost=1.50..1.50 rows=50 width=11)",
+            "        ->  Seq Scan on u1 x  (cost=0.00..1.50 rows=50 width=11)",
+        ],
+    ),
+    "a left join on two equalities over analysed tables hashes its nullable side": (
+        "RP-1757",
+        [
+            "create table t5 (a int, b int, c text)",
+            "insert into t5 select g % 3, g % 7, 'z' || g from generate_series(1, 5000) g",
+            "create table u1 (a int, b int, c text)",
+            "insert into u1 select g, g % 5, 'u' || g from generate_series(1, 50) g",
+            "analyze t5",
+            "analyze u1",
+        ],
+        "explain select x.c, z.c from t5 z left join u1 x on z.b = x.a and z.a = x.b",
+        [
+            "Hash Left Join  (cost=2.25..127.75 rows=5000 width=8)",
+            "  Hash Cond: ((z.b = x.a) AND (z.a = x.b))",
+            "  ->  Seq Scan on t5 z  (cost=0.00..78.00 rows=5000 width=13)",
+            "  ->  Hash  (cost=1.50..1.50 rows=50 width=11)",
+            "        ->  Seq Scan on u1 x  (cost=0.00..1.50 rows=50 width=11)",
+        ],
+    ),
+    "a left join on two equalities under a limit is priced": (
+        "RP-2099",
+        [
+            "create table t5 (a int, b int, c text)",
+            "insert into t5 select g % 3, g % 7, 'z' || g from generate_series(1, 300) g",
+            "create table u1 (a int primary key, b int, c text)",
+            "insert into u1 select g, g % 5, 'u' || g from generate_series(1, 300) g",
+        ],
+        "explain select x.c, z.c from u1 x left join t5 z on z.b = x.a and z.a = x.b limit 3",
+        [
+            "Limit  (cost=40.00..40.07 rows=3 width=64)",
+            "  ->  Hash Right Join  (cost=40.00..68.30 rows=1200 width=64)",
+            "        Hash Cond: ((z.b = x.a) AND (z.a = x.b))",
+            "        ->  Seq Scan on t5 z  (cost=0.00..22.00 rows=1200 width=40)",
+            "        ->  Hash  (cost=22.00..22.00 rows=1200 width=40)",
+            "              ->  Seq Scan on u1 x  (cost=0.00..22.00 rows=1200 width=40)",
+        ],
+    ),
+    "an inner join on two equalities under a limit is priced": (
+        "RP-2099",
+        [
+            "create table t5 (a int, b int, c text)",
+            "insert into t5 select g % 3, g % 7, 'z' || g from generate_series(1, 300) g",
+            "create table u1 (a int primary key, b int, c text)",
+            "insert into u1 select g, g % 5, 'u' || g from generate_series(1, 300) g",
+        ],
+        "explain select x.c, z.c from u1 x join t5 z on z.b = x.a and z.a = x.b limit 3",
+        [
+            "Limit  (cost=40.00..54.15 rows=3 width=64)",
+            "  ->  Hash Join  (cost=40.00..68.30 rows=6 width=64)",
+            "        Hash Cond: ((z.b = x.a) AND (z.a = x.b))",
+            "        ->  Seq Scan on t5 z  (cost=0.00..22.00 rows=1200 width=40)",
+            "        ->  Hash  (cost=22.00..22.00 rows=1200 width=40)",
+            "              ->  Seq Scan on u1 x  (cost=0.00..22.00 rows=1200 width=40)",
+        ],
+    ),
 }
 
 
@@ -30128,6 +30239,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1757",
         "RP-2043",
         "RP-1730",
         "RP-2047",

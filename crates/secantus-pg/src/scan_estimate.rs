@@ -15588,12 +15588,15 @@ fn hash_join_of_with(
     // nullable side scale its rows; an ON's own filter is not modelled.
     // A further clause is typed as the first is: `e.a::bigint = e2.a`
     // beside `e.b = e2.b` is `int84eq`, hashed as any clause of one
-    // family is (RP-1388).
+    // family is (RP-1388). A LEFT join on several clauses is priced as an
+    // inner one is (RP-1757): `calc_joinrel_size_estimate` multiplies the
+    // clauses' JOIN_LEFT selectivities, which are `eqjoinsel_inner`'s, and
+    // keeps at least the preserved side's rows.
     if (filter.ops != 0.0 && redundant)
         || !hash_key_types_match(&a, &b)
         || more.len() > MORE_HASH_CLAUSES
         || more.iter().any(|(x, y)| !hash_key_types_match(x, y))
-        || (!more.is_empty() && (left_join || redundant))
+        || (!more.is_empty() && redundant)
     {
         return None;
     }
