@@ -52,6 +52,8 @@ pub(crate) struct Layout {
     /// `MultikeyComponents`: one per key field of `multikeyPaths`.
     pub multikey_components: u64,
     pub index_scan_stats: u64,
+    /// `DistinctScanStats`.
+    pub distinct_scan_stats: u64,
     pub fetch_stats: u64,
     pub sort_stats: u64,
     pub limit_stats: u64,
@@ -81,6 +83,8 @@ pub(crate) const LIBCXX_ARM64: Layout = Layout {
     stage_stats: 160,
     multikey_components: 32,
     index_scan_stats: 320,
+    // measured 8.2.11 on macOS arm64, 2026-12-06
+    distinct_scan_stats: 288,
     fetch_stats: 24,
     sort_stats: 104,
     limit_stats: 16,
@@ -109,6 +113,9 @@ pub(crate) const LIBSTDCXX_X86_64: Layout = Layout {
     stage_stats: 160,
     multikey_components: 32,
     index_scan_stats: 336,
+    // arm64's 288 plus 8 for its one `std::string`, `indexName` (not yet
+    // measured on Linux; the RM-1088 gap test runs there in CI)
+    distinct_scan_stats: 296,
     fetch_stats: 24,
     sort_stats: 104,
     limit_stats: 16,
@@ -278,28 +285,10 @@ fn stage(l: &Layout, s: &Document) -> Option<u64> {
     size += grown(children.len()) * 8;
     size += objsize(s.get_document("filter").ok())?;
     let specific = match s.get_str("stage").ok()? {
-        "IXSCAN" => {
-            let paths = s.get_document("multiKeyPaths").ok();
-            let components: u64 = paths
-                .map(|p| {
-                    p.iter()
-                        .map(|(_, v)| match v {
-                            Bson::Array(a) => a.len() as u64,
-                            _ => 0,
-                        })
-                        .sum()
-                })
-                .unwrap_or(0);
-            paths.map_or(0, |p| p.len() as u64) * l.multikey_components
-                + components
-                + objsize(s.get_document("keyPattern").ok())?
-                + objsize(s.get_document("collation").ok())?
-                + objsize(s.get_document("indexBounds").ok())?
-                + (l.string_capacity)(s.get_str("indexName").ok()?.len())
-                // `indexType`: empty for a btree index.
-                + (l.string_capacity)(0)
-                + l.index_scan_stats
-        }
+        // `indexType`: empty for a btree index.
+        "IXSCAN" => scan_size(l, s)? + (l.string_capacity)(0) + l.index_scan_stats,
+        // `DistinctScanStats` keeps the same index fields, and no `indexType`.
+        "DISTINCT_SCAN" => scan_size(l, s)? + l.distinct_scan_stats,
         "FETCH" => l.fetch_stats,
         "SORT" => objsize(s.get_document("sortPattern").ok())? + l.sort_stats,
         "SORT_MERGE" => objsize(s.get_document("sortPattern").ok())? + l.merge_sort_stats,
@@ -314,6 +303,30 @@ fn stage(l: &Layout, s: &Document) -> Option<u64> {
         _ => return None,
     };
     Some(size + specific + l.stage_stats)
+}
+
+/// What an index scan's stats hold beyond their `sizeof`: `multiKeyPaths`
+/// by element, the key pattern, collation and bounds, and the index name.
+fn scan_size(l: &Layout, s: &Document) -> Option<u64> {
+    let paths = s.get_document("multiKeyPaths").ok();
+    let components: u64 = paths
+        .map(|p| {
+            p.iter()
+                .map(|(_, v)| match v {
+                    Bson::Array(a) => a.len() as u64,
+                    _ => 0,
+                })
+                .sum()
+        })
+        .unwrap_or(0);
+    Some(
+        paths.map_or(0, |p| p.len() as u64) * l.multikey_components
+            + components
+            + objsize(s.get_document("keyPattern").ok())?
+            + objsize(s.get_document("collation").ok())?
+            + objsize(s.get_document("indexBounds").ok())?
+            + (l.string_capacity)(s.get_str("indexName").ok()?.len()),
+    )
 }
 
 /// The entry's `estimatedSizeBytes`. `created_from` is its

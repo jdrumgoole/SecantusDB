@@ -2199,7 +2199,13 @@ fn facet_stage(
         // `$sort` in it after a `$group` sizes the group as SBE built it,
         // as it would with no `$facet` (measured 8.2.11, RM-1080).
         FACET_AHEAD.with(|a| a.borrow_mut().clone_from(&ahead));
+        let before = crate::memlimit::sorted_so_far();
         let result = apply_pipeline(input, sub_pipeline, vars, coll)?;
+        // mongod counts the last of two or more facets' sorts twice
+        // (measured 8.2.11, RM-1086).
+        if n > 1 && i + 1 == n {
+            crate::memlimit::count_sorted_since_again(before);
+        }
         for d in &result {
             crate::memlimit::facet_add(&mut used, d)?;
         }

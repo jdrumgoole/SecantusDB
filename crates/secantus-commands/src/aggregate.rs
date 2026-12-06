@@ -328,7 +328,15 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // them itself.
     let accesses = match ctx.storage() {
         Ok(storage) => crate::topstats::reads(|| {
-            crate::opdebug::read_namespaces(storage, &ctx.db_name, coll.as_deref(), &pipeline)
+            let mut namespaces =
+                crate::opdebug::read_namespaces(storage, &ctx.db_name, coll.as_deref(), &pipeline);
+            // A change stream's `aggregate` also reads the oplog, which
+            // mongod 8.2.11 counts once (its getMores do not), whatever the
+            // stream's scope (RM-1082).
+            if first_stage_has(&pipeline, "$changeStream") {
+                namespaces.push("local.oplog.rs".to_string());
+            }
+            namespaces
         }),
         Err(_) => crate::topstats::reads(Vec::new),
     };
@@ -4511,12 +4519,14 @@ fn apply_facet(
     let mut out = Document::new();
     // The size of the document being built (RM-211).
     let mut used = 0usize;
-    for (name, sub_pipeline) in facets {
+    let n = facets.len();
+    for (i, (name, sub_pipeline)) in facets.into_iter().enumerate() {
         if let Some(problem) = facet_pipeline_problem(sub_pipeline) {
             return Err(problem);
         }
         // Each sub-pipeline runs over its own copy of the input docs.
         let _ahead = secantus_core::aggregate::facet_ahead(&ahead);
+        let before = secantus_core::memlimit::sorted_so_far();
         let res = run_segmented(
             docs.clone(),
             sub_pipeline,
@@ -4528,6 +4538,11 @@ fn apply_facet(
             &Document::new(),
             None,
         )?;
+        // mongod counts the last of two or more facets' sorts twice
+        // (measured 8.2.11, RM-1086).
+        if n > 1 && i + 1 == n {
+            secantus_core::memlimit::count_sorted_since_again(before);
+        }
         for d in &res {
             secantus_core::memlimit::facet_add(&mut used, d).map_err(budget_error)?;
         }

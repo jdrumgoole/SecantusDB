@@ -132,11 +132,23 @@ pub enum ParamKind {
     /// stored with each range in mongod's canonical form, refused with the
     /// IDL parser's codes.
     CidrRangeList,
+    /// A string from a fixed list (`buildInfoAuthMode`). A number is
+    /// refused as an enumeration value it does not name, any other type as
+    /// unsupported (mongod 8.2.11, 2026-12-06).
+    Enum(&'static [&'static str]),
 }
+
+/// Whether `buildInfo` answers before a login (`--auth`): mongod's
+/// `buildInfoAuthMode`, `requiresAuth` by default.
+pub(crate) const BUILD_INFO_AUTH_MODE: &str = "buildInfoAuthMode";
+/// The values `buildInfoAuthMode` takes on mongod 8.2.11.
+const BUILD_INFO_AUTH_MODES: &[&str] = &["requiresAuth", "allowedPreAuth"];
 
 /// `(name, kind)` for every runtime-settable parameter.
 const SETTABLE: &[(&str, ParamKind)] = &[
     ("logLevel", ParamKind::LogLevel),
+    // Read by the `--auth` gate for every `buildInfo` before a login.
+    (BUILD_INFO_AUTH_MODE, ParamKind::Enum(BUILD_INFO_AUTH_MODES)),
     // mongod's FTDC sampling (`crate::ftdc`), read by the collector on
     // every wake: the switch, and the period of at least 100 ms.
     ("diagnosticDataCollectionEnabled", ParamKind::Bool),
@@ -890,6 +902,13 @@ pub fn parse_startup_parameter(
         }
         return Ok((name.to_string(), Bson::Int32(n)));
     }
+    if name == BUILD_INFO_AUTH_MODE {
+        let kind = kind_of(name).expect("in SETTABLE");
+        let v = Bson::String(value.to_string());
+        return coerce(kind, &v)
+            .map(|v| (name.to_string(), v))
+            .ok_or_else(|| bad(&refusal(kind, name, &v)));
+    }
     if let BATCH_TIME_MS | BATCH_DOCS | STAGED_DOC_BYTES = name {
         // A long within its runtime bounds (mongod 8.2.11, 2026-11-30).
         let n: i64 = startup_integer(value).map_err(bad)?;
@@ -999,6 +1018,10 @@ fn coerce(kind: ParamKind, value: &Bson) -> Option<Bson> {
         },
         ParamKind::UnitInterval => match double(value) {
             Some(d) if (0.0..=1.0).contains(&d) => Some(Bson::Double(d)),
+            _ => None,
+        },
+        ParamKind::Enum(values) => match value {
+            Bson::String(s) if values.contains(&s.as_str()) => Some(value.clone()),
             _ => None,
         },
         // Accepts every BSON type; only these four are falsey.
@@ -1124,6 +1147,26 @@ fn refusal(kind: ParamKind, name: &str, value: &Bson) -> String {
             ),
             None => format!("Failed validating {name}: Unable to coerce value to correct type"),
         };
+    }
+    if let ParamKind::Enum(_) = kind {
+        let shown = match value {
+            Bson::String(s) => s.clone(),
+            Bson::Int32(n) => n.to_string(),
+            Bson::Int64(n) => n.to_string(),
+            // C++'s `std::to_string`: six decimals.
+            Bson::Double(d) => format!("{d:.6}"),
+            other => {
+                return format!(
+                    "Unsupported type {} (value: '{name}: {}') for setParameter: {name}",
+                    secantus_core::query::bson_type_name(other),
+                    crate::explain::debug_string::value(other)
+                )
+            }
+        };
+        return format!(
+            "Invalid value for Server Parameter: '{name}' :: caused by :: Enumeration value \
+             '{shown}' for field '{name}' is not a valid value."
+        );
     }
     if kind == ParamKind::MemorySize {
         return format!("Failed validating {name}: Unable to coerce value to correct type");
@@ -1886,6 +1929,55 @@ mod tests {
         let mut params = crate::serverinfo::known_params(false);
         c.server_params.as_ref().unwrap().overlay(&mut params);
         assert!(params.get_bool("quiet").unwrap());
+    }
+
+    /// `buildInfoAuthMode` takes mongod 8.2.11's two values and refuses
+    /// the rest in its words, at runtime and at startup (2026-12-06, RM-965).
+    #[test]
+    fn build_info_auth_mode_takes_mongods_values() {
+        let mut c = ctx();
+        let set = |c: &mut CommandContext, v: Bson| {
+            set_parameter(&doc! {"setParameter": 1, "buildInfoAuthMode": v}, c)
+                .map(|r| r.get("was").cloned())
+                .map_err(|e| e.errmsg)
+        };
+        assert_eq!(
+            set(&mut c, Bson::String("allowedPreAuth".into())),
+            Ok(Some(Bson::String("requiresAuth".into())))
+        );
+        let enum_err = |shown: &str| {
+            Err(format!(
+                "Invalid value for Server Parameter: 'buildInfoAuthMode' :: caused by :: \
+                 Enumeration value '{shown}' for field 'buildInfoAuthMode' is not a valid value."
+            ))
+        };
+        assert_eq!(set(&mut c, Bson::String("bogus".into())), enum_err("bogus"));
+        assert_eq!(set(&mut c, Bson::Int32(5)), enum_err("5"));
+        assert_eq!(set(&mut c, Bson::Double(1.5)), enum_err("1.500000"));
+        assert_eq!(
+            set(&mut c, Bson::Boolean(true)),
+            Err(
+                "Unsupported type bool (value: 'buildInfoAuthMode: true') for setParameter: \
+                 buildInfoAuthMode"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            parse_startup_parameter("buildInfoAuthMode=bogus", false, &[]),
+            Err(
+                "Bad value for parameter \"buildInfoAuthMode\": Invalid value for Server \
+                 Parameter: 'buildInfoAuthMode' :: caused by :: Enumeration value 'bogus' for \
+                 field 'buildInfoAuthMode' is not a valid value."
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            parse_startup_parameter("buildInfoAuthMode=allowedPreAuth", false, &[]),
+            Ok((
+                "buildInfoAuthMode".to_string(),
+                Bson::String("allowedPreAuth".into())
+            ))
+        );
     }
 
     /// `--setParameter` refuses as mongod 8.2.11 refuses at startup

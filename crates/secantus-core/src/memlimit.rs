@@ -592,6 +592,26 @@ pub fn add_sort_counts(sort: &SpillReport, times: i64) {
     });
 }
 
+/// The keys and bytes this operation has sorted so far.
+pub fn sorted_so_far() -> (i64, i64) {
+    REPORT.with(|r| {
+        let r = r.borrow();
+        (r.keys_sorted, r.sort_total_data_size)
+    })
+}
+
+/// Count once more what has been sorted since `before` ([`sorted_so_far`]):
+/// mongod 8.2.11 counts the sorts of a `$facet`'s last facet twice when it
+/// has two or more facets -- keys and bytes, whichever facet name comes
+/// last as written (RM-1086).
+pub fn count_sorted_since_again(before: (i64, i64)) {
+    REPORT.with(|r| {
+        let mut r = r.borrow_mut();
+        r.keys_sorted += r.keys_sorted - before.0;
+        r.sort_total_data_size += r.sort_total_data_size - before.1;
+    });
+}
+
 /// What the operation has spilled so far.
 pub fn report() -> SpillReport {
     REPORT.with(|r| r.borrow().clone())

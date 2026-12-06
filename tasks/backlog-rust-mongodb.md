@@ -433,17 +433,6 @@ These are explicit non-goals. Don't add them without a reason.
   Backlog-ID: RM-960
   Verify: none -- a latency of a few milliseconds, which a shared CI runner's scheduling noise exceeds; measured with a connect-then-hello loop against both servers
 
-- [ ] **The plan cache entry of a `$group` answered by a DISTINCT_SCAN
-      has no `estimatedSizeBytes`.** Over
-      `a_1` and `a_1_b_1`, after two runs of `[{$sort: {a: 1}}, {$group:
-      {_id: "$a", f: {$first: "$b"}}}]`, mongod 8.2.11 (macOS arm64)
-      lists the entry with `estimatedSizeBytes: 2260`; ours has the same
-      key, plan, `createdFromQuery` and works, and no `estimatedSizeBytes`
-      (`order::estimated_size` builds no `PlanCacheIndexTree` for a
-      DISTINCT_SCAN). Found
-      2026-12-06 closing RM-989.
-      Verify: tests/backlog/test_rm_found_2026_12_01_group_distinct_trial.py::test_a_distinct_scan_groups_cache_entry_sizes_as_mongod
-      Backlog-ID: RM-1088
 
 ### 2026-09-01: two PLANNER differences, measured and dispositioned
 
@@ -1644,22 +1633,17 @@ Still different:
       not counted, so none of them is listed. Nor are `<db>.$cmd.aggregate`
       or a time-series collection's buckets, which mongod counts as they are
       created. It needs each of these accesses counted where mongod counts
-      it. (Left from RM-962.)
+      it. Measured on a fresh 8.2.11 single-node replica set (2026-12-06):
+      the oplog has 2 reads and 1 write at once and a read every second or
+      so after (`readLock` alone); `config.transactions` the same, and one
+      read (`queries`) more for each retryable write; `admin.system.keys`,
+      `local.system.replset`, `local.replset.election`, `config.settings`,
+      `config.image_collection`, `config.external_validation_keys` and five
+      more from startup. A change stream's read of the oplog is counted
+      since this item was trimmed (`tests/mongod_live/test_top_change_stream.py`).
+      (Left from RM-962.)
       Verify: tests/backlog/test_rm_040_split.py::test_top_lists_the_servers_own_reads
       Backlog-ID: RM-1082
-- [ ] **Under `--auth`, some commands need a login or not where mongod
-      differs.** Before any login, mongod 8.2.11 refuses `buildInfo` and
-      `whatsmyuri` (13, `Command buildInfo requires authentication`), and
-      this server answers them; mongod answers `listCommands`, and this
-      server refuses it. mongod's `buildInfo` follows its `buildInfoAuthMode`
-      parameter (`requiresAuth` by default), which this server does not have:
-      build that with it. mongod's `listCommands` gives `requiresAuth: false`
-      to `_isSelf`, `authenticate`, `connectionStatus`, `hello`, `isMaster`,
-      `listCommands`, `ping`, `saslContinue` and `saslStart` alone, so
-      measure `endSessions`, which this server also answers, too. (Found with
-      RM-925.)
-      Verify: tests/backlog/test_rm_040_split.py::test_commands_open_before_login
-      Backlog-ID: RM-965
 - **Scope decision — `hostInfo`'s `mountInfo` leaves out mongod's
   uninitialised entry** (Joe, 2026-11-30; was part of RM-926). When a
   `/proc/self/mountinfo` line does not match mongod's pattern (a private
@@ -3031,19 +3015,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
 
 ## Found while working the storage model (2026-11-19)
 
-- [ ] **RUST MongoDB server: `serverStatus` has no
-      `metrics.queryExecutor`.** mongod 8.2.11 counts the work every read
-      and write does there: `scanned` (index keys examined), `scannedObjects`
-      (documents examined), `collectionScans` `{nonTailable, total}`, and
-      `profiler.collectionScans` `{nonTailable, tailable, total}`. A `find`
-      of `{a: {$gt: 10}}` over 50 documents without an index moves it by 0
-      keys, 50 documents and one collection scan; a contested `find` with a
-      limit of 101 over `{a: {$gte: 0}, b: {$gte: 0}}` (indexes on `a` and
-      `b`) by 101 and 101, at 10,000 documents and at 100,000. This server's
-      `metrics` has no `queryExecutor` key. Found 2026-11-28.
-      Verify: tests/backlog/test_rm_found_2026_11_28_query_executor.py::test_a_find_moves_the_query_executor_counters_as_mongod
-      Backlog-ID: RM-846
-
 - [ ] **A single-document `update` or `delete` that matches nothing tests its
       filter a second time.** A filter that draws `$rand` answers differently
       each time it runs, so the share of statements that match counts the
@@ -3279,13 +3250,3 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       `$unwind`, not inferred from its neighbours.
       Verify: tests/backlog/test_rm_found_2026_12_02_rm903.py::test_a_limit_is_copied_ahead_of_an_unwind_behind_a_smaller_one
       Backlog-ID: RM-1079
-- [ ] **A `$facet` with two sorting facets counts one sort too few.**
-      mongod 8.2.11 counts 19,170 bytes in `totalBytesSorted` for
-      `{$facet: {f: [{$sort: {n: 1, _id: 1}}, {$limit: 30}], h: <the
-      same>}}` over 300 documents, three times one facet's 6,390, and 25,560
-      (four times) for three such facets; with a `$group` ahead, `f` then an
-      unlimited `g` counts `g`'s sort twice. This server counts each facet's
-      sort once (12,780 and 19,170). Which facet mongod counts twice, and
-      why, is unmeasured: probe a sort in only the second of two facets.
-      Verify: tests/backlog/test_rm_found_2026_12_02_rm903.py::test_a_facet_with_two_sorting_facets_counts_mongods_bytes
-      Backlog-ID: RM-1086

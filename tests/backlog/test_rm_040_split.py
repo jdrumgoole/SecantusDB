@@ -293,15 +293,16 @@ def test_top_lists_the_namespaces_it_has_counted(rust_mongo: Any, mongod: Any) -
 
 
 @pytest.mark.backlog("RM-1082")
-def test_top_lists_the_servers_own_reads(rust_mongo: Any, mongod: Any) -> None:
+def test_top_lists_the_servers_own_reads(rust_mongo: Any, mongod_rs: Any) -> None:
     """mongod 8.2.11's `top` lists the namespaces the server itself reads
     and writes, the oplog among them, with nothing asked of them by a
-    client."""
+    client. A replica-set member's: a standalone mongod has no oplog and
+    does not list one (the test compared against one until 2026-12-06)."""
 
     def run(client: Any) -> bool:
         return "local.oplog.rs" in client.admin.command("top")["totals"]
 
-    assert run(mongod) is True
+    assert run(mongod_rs) is True
     assert run(rust_mongo) is True
 
 
@@ -428,7 +429,7 @@ def test_connection_status_needs_no_login(tmp_path: Any) -> None:
     )
 
 
-@pytest.mark.backlog("RM-965")
+@pytest.mark.backlog_fixed("RM-965")
 def test_commands_open_before_login(tmp_path: Any) -> None:
     """mongod 8.2.11 (`--auth`, measured 2026-12-01), before any login:
     `buildInfo` (with `buildInfoAuthMode` at its default, `requiresAuth`)

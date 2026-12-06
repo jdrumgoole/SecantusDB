@@ -913,6 +913,12 @@ fn listed(test_commands: bool) -> Vec<(&'static str, bool, Bson)> {
         // Startup only, as on mongod 8.2.11.
         ("localLogicalSessionTimeoutMinutes", true, Bson::Int32(30)),
         ("logLevel", true, Bson::Int32(0)),
+        // Whether `buildInfo` answers before a login (`--auth`).
+        (
+            crate::params::BUILD_INFO_AUTH_MODE,
+            true,
+            Bson::String("requiresAuth".into()),
+        ),
         ("logicalSessionRefreshMillis", true, Bson::Int32(300_000)),
         // An index build's sorters' memory, in megabytes (RM-187): mongod
         // 8.2.11's default, a double.

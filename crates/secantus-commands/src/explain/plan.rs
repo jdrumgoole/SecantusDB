@@ -1157,6 +1157,15 @@ pub(crate) struct OrTags {
 }
 
 /// The access under what the rest of the query puts over it.
+/// The DISTINCT_SCAN a plan reads, under its projections and fetches.
+pub(crate) fn distinct_scan_of(node: &Node) -> Option<&Node> {
+    match node {
+        Node::Fetch { input, .. } | Node::Projection { input, .. } => distinct_scan_of(input),
+        Node::DistinctScan(..) => Some(node),
+        _ => None,
+    }
+}
+
 fn access_of_plan(node: &Node) -> Option<&Node> {
     match node {
         Node::Fetch { input, .. }

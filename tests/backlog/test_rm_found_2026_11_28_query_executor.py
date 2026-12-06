@@ -1,7 +1,7 @@
 """A gap found while making RM-610's regression test count rather than time
 (RM-728, 2026-11-28): mongod 8.2.11 counts the work each read does in
 `serverStatus().metrics.queryExecutor`, and this server keeps no such
-section.
+section (RM-846, since fixed).
 
 The reference is mongod, asked live (`mongod`, a standalone of its own); the
 Rust server is `secantusd-mdb` (`rust_mongo`). Each server's counters are
@@ -46,13 +46,13 @@ def _collscan_then_contested(client: Any) -> list:
     return out
 
 
-@pytest.mark.backlog("RM-846")
+@pytest.mark.backlog_fixed("RM-846")
 def test_a_find_moves_the_query_executor_counters_as_mongod(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 (measured 2026-11-28): a `find` with a limit of 50 of
     `{a: {$gt: 10}}` with no index moves `metrics.queryExecutor` by 0 keys
     (`scanned`), 61 documents (`scannedObjects`) and one collection scan; a
     contested `find` with a limit of 101 between indexes on `a` and `b` by
-    101 keys and 101 documents. This server's `metrics` has no
+    101 keys and 101 documents. This server's `metrics` had no
     `queryExecutor`."""
     theirs = _collscan_then_contested(mongod)
     assert theirs[1]["scanned"] == 101, theirs

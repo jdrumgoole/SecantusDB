@@ -5269,6 +5269,7 @@ pub fn server_status(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
         metrics.insert("operation", status.operation());
         metrics.insert("query", status.query());
     }
+    metrics.insert("queryExecutor", crate::query_executor::document());
     // The query stats store's size and counters (RM-532).
     if let Some(params) = ctx.server_params.as_ref() {
         metrics.insert("queryStats", params.query_stats().server_status());
