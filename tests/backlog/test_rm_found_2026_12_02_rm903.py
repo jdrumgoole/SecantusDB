@@ -104,13 +104,39 @@ def test_a_limit_is_copied_ahead_of_an_unwind_behind_a_smaller_one(
     )
 
 
-@pytest.mark.backlog("RM-1080")
+@pytest.mark.backlog_fixed("RM-1080")
 def test_a_facets_sort_after_a_group_counts_mongods_bytes(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 counts 20,650 bytes for the top 50 of 300 groups that a
     `$sort` inside a `$facet` after a `$group` keeps, as it does with no
-    `$facet`; this server 11,175 (2026-12-02). Over the collection, with no
-    `$group`, the two agree."""
+    `$facet`; this server counted 11,175 (2026-12-02), sizing each group as a
+    document read from the store, until a facet's sub-pipeline ran behind the
+    stages ahead of the `$facet` (RM-1080)."""
     pipeline = [*_FRONT, {"$facet": {"f": [_SORT, _limit(50)]}}]
+    ours, _ = _sorted_and_listed(rust_mongo, pipeline)
+    theirs, _ = _sorted_and_listed(mongod, pipeline)
+    assert ours == theirs
+
+
+@pytest.mark.backlog_fixed("RM-1080")
+def test_a_facets_sort_after_a_group_and_a_match_counts_mongods_bytes(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """A `$match` between the `$group` and the `$facet` hands the groups on as
+    the `$group` built them: mongod 8.2.11 counts what it does with no
+    `$facet` (2026-12-06)."""
+    pipeline = [*_FRONT, {"$match": {"n": {"$gte": 0}}}, {"$facet": {"f": [_SORT, _limit(50)]}}]
+    ours, _ = _sorted_and_listed(rust_mongo, pipeline)
+    theirs, _ = _sorted_and_listed(mongod, pipeline)
+    assert ours == theirs
+
+
+@pytest.mark.backlog("RM-1086")
+def test_a_facet_with_two_sorting_facets_counts_mongods_bytes(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11 counts three times one facet's bytes for a `$facet` of two
+    facets that each sort and keep 30 documents, and four times for three;
+    this server counts each facet's sort once (2026-12-06)."""
+    stages = [{"$sort": {"x": -1}}, _limit(30)]
+    pipeline = [{"$facet": {"f": stages, "h": stages}}]
     ours, _ = _sorted_and_listed(rust_mongo, pipeline)
     theirs, _ = _sorted_and_listed(mongod, pipeline)
     assert ours == theirs

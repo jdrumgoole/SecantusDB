@@ -3380,14 +3380,13 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       `$unwind`, not inferred from its neighbours.
       Verify: tests/backlog/test_rm_found_2026_12_02_rm903.py::test_a_limit_is_copied_ahead_of_an_unwind_behind_a_smaller_one
       Backlog-ID: RM-1079
-- [ ] **A `$sort` inside a `$facet` after a `$group` counts too few bytes.**
-      mongod 8.2.11 counts 20,650 bytes in `totalBytesSorted` for
-      `[$addFields, $group, {$facet: {f: [{$sort: {n: 1, _id: 1}}, {$limit:
-      50}]}}]` over 300 groups, as it does with no `$facet`; this server
-      11,175 (9 kept: 3,693 to 2,001). With no `$group` ahead, over the
-      collection's documents, the two agree, so the facet's sort sizes a
-      group as a document read from the store rather than as the `$group`'s
-      output (`sort_source`, `secantus-core/src/aggregate.rs`, and the
-      RM-435 sizing of a group SBE built).
-      Verify: tests/backlog/test_rm_found_2026_12_02_rm903.py::test_a_facets_sort_after_a_group_counts_mongods_bytes
-      Backlog-ID: RM-1080
+- [ ] **A `$facet` with two sorting facets counts one sort too few.**
+      mongod 8.2.11 counts 19,170 bytes in `totalBytesSorted` for
+      `{$facet: {f: [{$sort: {n: 1, _id: 1}}, {$limit: 30}], h: <the
+      same>}}` over 300 documents, three times one facet's 6,390, and 25,560
+      (four times) for three such facets; with a `$group` ahead, `f` then an
+      unlimited `g` counts `g`'s sort twice. This server counts each facet's
+      sort once (12,780 and 19,170). Which facet mongod counts twice, and
+      why, is unmeasured: probe a sort in only the second of two facets.
+      Verify: tests/backlog/test_rm_found_2026_12_02_rm903.py::test_a_facet_with_two_sorting_facets_counts_mongods_bytes
+      Backlog-ID: RM-1086
