@@ -2900,24 +2900,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       Verify: tests/backlog/test_rm_843_concurrent_write.py::test_an_update_does_not_wait_for_a_running_delete_many
       Backlog-ID: RM-843
 
-- [ ] **A change stream shows a time-series collection's buckets, and
-      describes its `create` by the wrong options.** With
-      `showExpandedEvents`, creating `ts`, inserting a measurement and
-      dropping it shows on mongod 8.2.11 one `create` of `ts` described by
-      its view document (`viewOn: "system.buckets.ts"`, the
-      `$_internalUnpackBucket` pipeline; `nsType: "timeseries"`) and one
-      `drop` of `ts`. This server, logging mongod's entries since RM-740,
-      shows the right `modify` and `drop` of `ts` from its `system.views`
-      writes, but also every event of `system.buckets.ts` (its `create`,
-      `createIndexes`, inserts, each `collMod` as a `modify`, its `drop`),
-      and tags the `create` of `ts` `nsType: "view"` (measured 2026-11-30).
-      Without `showExpandedEvents` mongod shows nothing for this DDL, and
-      this server a `drop` of `system.buckets.ts`.
-      The projector must hide the buckets' events and tag a view document
-      on `system.buckets.*` as `timeseries`.
-      Verify: tests/backlog/test_rm_740_timeseries_ddl_log.py::test_a_time_series_collections_ddl_shows_mongods_change_events
-      Backlog-ID: RM-891
-
 ## Found working RM-732, hashed indexes (2026-11-23)
 
 Each was measured against mongod 8.2.11 beside a hashed-index probe
@@ -3054,3 +3036,17 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       `$unwind`, not inferred from its neighbours.
       Verify: tests/backlog/test_rm_found_2026_12_02_rm903.py::test_a_limit_is_copied_ahead_of_an_unwind_behind_a_smaller_one
       Backlog-ID: RM-1079
+
+## Found gating RM-891 (2026-12-06)
+
+- [ ] **A kill-loop writer's connection is reset while the server is still
+      up.** `tests/test_rust_crash_kill_loop.py::test_mdb_kill_loop` failed
+      once on a Linux runner (Actions run 47713735329, `mdb-binary (live)`):
+      writer 3 got `AutoReconnect(... [Errno 104] Connection reset by peer)`
+      2.86 s BEFORE the kill, with the server not yet exited and no panic
+      in its tail. The writer's port (40769) was not the port the tail's
+      last restart listened on (36017), so it may be a connection kept
+      from an earlier cycle; not established. The rerun of the same commit
+      passed. mongod never resets a live client's socket.
+      Verify: none -- one failure on a Linux runner, not reproduced; `test_mdb_kill_loop` is where it shows
+      Backlog-ID: RM-1093

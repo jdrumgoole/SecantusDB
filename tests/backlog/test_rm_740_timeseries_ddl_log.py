@@ -187,7 +187,7 @@ def _events(client: Any, db_name: str) -> list[dict]:
     return events
 
 
-@pytest.mark.backlog("RM-891")
+@pytest.mark.backlog_fixed("RM-891")
 def test_a_time_series_collections_ddl_shows_mongods_change_events(
     rust_mongo: Any, mongod_rs: Any
 ) -> None:
@@ -195,7 +195,7 @@ def test_a_time_series_collections_ddl_shows_mongods_change_events(
     measurement and dropping it: on mongod 8.2.11 a `create` of `ts`
     described by its view document (`viewOn`, `pipeline`), `nsType:
     "timeseries"`, then a `drop` of `ts`; no event names the buckets. This
-    server shows the `create` with the `timeseries` options and an
+    server showed the `create` with the `timeseries` options and an
     `idIndex`, a `create`, a `createIndexes`, an insert and a `drop` of
     `system.buckets.ts`, and a `createIndexes` of `ts`."""
     got = {}
@@ -225,3 +225,34 @@ def test_a_time_series_collections_ddl_shows_mongods_change_events(
         {"operationType": "drop", "ns": ns},
     ], got["mongod"]
     assert got["rust"] == got["mongod"]
+
+
+@pytest.mark.backlog_fixed("RM-891")
+def test_a_time_series_collections_ddl_shows_no_plain_change_events(
+    rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """Without `showExpandedEvents`, creating a time-series collection,
+    inserting a measurement and dropping it shows no event on mongod
+    8.2.11 (the measurement is written to the buckets); this server showed
+    a `drop` of `system.buckets.ts`."""
+    got = {}
+    for server, client in (("rust", rust_mongo), ("mongod", mongod_rs)):
+        name = "rm891_plain"
+        client.drop_database(name)
+        db = client[name]
+        events = []
+        with db.watch(max_await_time_ms=200) as stream:
+            _create(db)
+            db.ts.insert_one({"t": datetime.datetime(2026, 1, 1), "m": 1})
+            db.ts.drop()
+            db.marker.insert_one({})
+            for _ in range(200):
+                e = stream.try_next()
+                if e is None:
+                    continue
+                if e["ns"].get("coll") == "marker":
+                    break
+                events.append((e["operationType"], e["ns"]))
+        got[server] = events
+    assert got["mongod"] == [], got
+    assert got["rust"] == got["mongod"], got
