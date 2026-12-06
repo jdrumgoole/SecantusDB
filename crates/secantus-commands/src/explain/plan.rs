@@ -1431,12 +1431,39 @@ fn sort_by_tags(clause: &mut Document) {
 /// order the scan meets them (a field read against its direction meets its
 /// points greatest first).
 fn explode(u: &IndexUse, sort: &Document, parts: &[Document]) -> Option<Node> {
-    let fields = u.index.fields();
-    let mut probe = u.bounds.clone();
+    let (combos, backward) = explode_bounds(&u.index, &u.bounds, sort, 200)?;
+    let inputs = combos
+        .into_iter()
+        .map(|bounds| {
+            Node::IxScan(IxScan {
+                bounds,
+                ..scan_of(u, parts, backward)
+            })
+        })
+        .collect();
+    Some(Node::SortMerge {
+        pattern: sort.clone(),
+        dedup: u.index.is_multikey(),
+        inputs,
+    })
+}
+
+/// `explodeForSort` over one scan's bounds: the bounds of each scan to
+/// merge, in the order the merge meets them, and the direction they are
+/// walked -- or `None` when the points do not lead to the sort, or would
+/// take more than `cap` scans.
+fn explode_bounds(
+    index: &IndexInfo,
+    bounds: &[Vec<Interval>],
+    sort: &Document,
+    cap: usize,
+) -> Option<(Vec<Vec<Vec<Interval>>>, bool)> {
+    let fields = index.fields();
+    let mut probe = bounds.to_vec();
     let mut exploded = Vec::new();
     let mut count = 1;
-    for pos in 0..u.bounds.len() {
-        let list = &u.bounds[pos];
+    for pos in 0..bounds.len() {
+        let list = &bounds[pos];
         // `explodeForSort`: only the leading fields whose bounds are points
         // explode; a range ends them (measured 8.2.11: `{b: {$in: [1, 2,
         // 3]}, a: {$gt: 10}}` sorted on `b` over `a_1_b_1` sorts the scan's
@@ -1447,18 +1474,18 @@ fn explode(u: &IndexUse, sort: &Document, parts: &[Document]) -> Option<Node> {
         if list.len() < 2 {
             continue;
         }
-        if count * list.len() > 200 {
+        if count * list.len() > cap {
             return None;
         }
         count *= list.len();
         probe[pos] = vec![list[0].clone()];
         exploded.push(pos);
-        let Some(backward) = serves_sort(&u.index, &probe, sort) else {
+        let Some(backward) = serves_sort(index, &probe, sort) else {
             continue;
         };
-        let mut combos: Vec<Vec<Vec<Interval>>> = vec![u.bounds.clone()];
+        let mut combos: Vec<Vec<Vec<Interval>>> = vec![bounds.to_vec()];
         for &at in &exploded {
-            let mut points = u.bounds[at].clone();
+            let mut points = bounds[at].clone();
             if (fields[at].1 < 0) != backward {
                 points.reverse();
             }
@@ -1473,20 +1500,7 @@ fn explode(u: &IndexUse, sort: &Document, parts: &[Document]) -> Option<Node> {
                 })
                 .collect();
         }
-        let inputs = combos
-            .into_iter()
-            .map(|bounds| {
-                Node::IxScan(IxScan {
-                    bounds,
-                    ..scan_of(u, parts, backward)
-                })
-            })
-            .collect();
-        return Some(Node::SortMerge {
-            pattern: sort.clone(),
-            dedup: u.index.is_multikey(),
-            inputs,
-        });
+        return Some((combos, backward));
     }
     None
 }
@@ -2063,6 +2077,8 @@ fn collapse_equivalent_scans(inputs: Vec<Node>) -> Vec<Node> {
 /// place of the `OR` and the blocking `SORT` above it.
 fn merge_branches(inputs: &[Node], sort: &Document, q: &Query) -> Option<Node> {
     let mut merged = Vec::with_capacity(inputs.len());
+    // `explodeForSort` caps the scans of every branch together.
+    let mut scans = 0;
     for input in inputs {
         let mut input = input.clone();
         let ix = match &mut input {
@@ -2076,8 +2092,37 @@ fn merge_branches(inputs: &[Node], sort: &Document, q: &Query) -> Option<Node> {
         if collation_differs(&ix.index, q.collation) {
             return None;
         }
-        ix.backward = serves_sort(&ix.index, &ix.bounds, sort)?;
-        merged.push(input);
+        if let Some(backward) = serves_sort(&ix.index, &ix.bounds, sort) {
+            ix.backward = backward;
+            scans += 1;
+            merged.push(input);
+            continue;
+        }
+        // A branch whose points lead to the sort is exploded in place: a
+        // scan per point (each under its own copy of the branch's FETCH),
+        // merged with the other branches' (RM-1059, measured 8.2.11).
+        let (combos, backward) =
+            explode_bounds(&ix.index, &ix.bounds, sort, 200usize.saturating_sub(scans))?;
+        scans += combos.len();
+        for bounds in combos {
+            let mut scan = input.clone();
+            let ix = match &mut scan {
+                Node::IxScan(ix) => ix,
+                Node::Fetch { input, .. } => match input.as_mut() {
+                    Node::IxScan(ix) => ix,
+                    _ => unreachable!("matched above"),
+                },
+                _ => unreachable!("matched above"),
+            };
+            ix.bounds = bounds;
+            ix.backward = backward;
+            merged.push(scan);
+        }
+    }
+    // Every branch's scans count, exploded or not (measured 8.2.11: 199
+    // points and an equality merge; 200 and an equality sort).
+    if scans > 200 {
+        return None;
     }
     Some(Node::SortMerge {
         pattern: sort.clone(),

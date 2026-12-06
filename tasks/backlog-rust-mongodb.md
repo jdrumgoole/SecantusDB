@@ -964,18 +964,6 @@ These are explicit non-goals. Don't add them without a reason.
       under its executor's prefix (measured 2026-12-01, RM-937).
       Verify: tests/backlog/test_rm_found_2026_12_01_rm939.py::test_a_distinct_tries_an_or_beside_an_expr, tests/backlog/test_rm_found_2026_12_01_rm937.py::test_a_distinct_beside_a_contained_or_fails_in_its_trial
       Backlog-ID: RM-974
-- [ ] **An `$in` branch of a rooted `$or` is not exploded for the sort.**
-      mongod 8.2.11 explodes each branch's scan that needs it and merges
-      them all in one `SORT_MERGE`: `{$or: [{a: {$in: [1, 2]}}, {c: 1}]}`
-      sorted on `b` over `a_1_b_1` and `c_1_b_1`. This server plans an `OR`
-      under a blocking `SORT`: `plan::merge_branches` gives up on a branch
-      whose scan does not give the sort itself, and `plan::explode` is asked
-      of a single scan only. Open to measure when building it: the cap of
-      200 scans across branches, a branch's FETCH filter over each of its
-      scans, and the order the scans are merged in. Found 2026-12-01
-      (RM-913).
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm913.py::test_an_in_branch_of_an_or_is_exploded_for_the_sort
-      Backlog-ID: RM-1059
 - [ ] **A write's `Slow query` lines say how its plan was chosen in the
       wrong place.** mongod 8.2.11 puts `fromMultiPlanner` /
       `fromPlanCache` on the WRITE line of a contested update or delete and
