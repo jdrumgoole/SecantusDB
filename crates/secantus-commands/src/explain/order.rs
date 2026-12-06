@@ -810,6 +810,39 @@ fn consult<'a>(
     Ok(Some(hook))
 }
 
+/// The plan cache and a trial over the collection for the read of an
+/// aggregate's `$group` mongod answers from a DISTINCT_SCAN (RM-989): the
+/// cache as `ask` writes it, its entry created from `ask`'s query, sort,
+/// projection and distinct key. `None`: a read that keeps no plan cache.
+pub(crate) fn with_group_cache<R>(
+    storage: &dyn Storage,
+    ask: &Ask,
+    canonical: &Document,
+    go: impl FnOnce(&dyn plan::CacheHook, &plan::Trial) -> R,
+) -> Result<Option<R>, StorageError> {
+    let Some(hook) = ReadCache::new(storage, ask, canonical.clone(), catalog_of(storage, ask)?)?
+    else {
+        return Ok(None);
+    };
+    let catalog = ask_catalog(storage, ask)?;
+    let whole = Lazy::new(storage, ask, None, &catalog, canonical);
+    let trial = plan::Trial {
+        total: None,
+        matched: None,
+        whole: &whole,
+        ranked: Default::default(),
+        cache: None,
+        cached_ran: Default::default(),
+        failure: Default::default(),
+    };
+    let out = go(&hook, &trial);
+    crate::opdebug::note_planned(crate::opdebug::Planned {
+        from_multi_planner: !trial.cached_ran.get(),
+        from_plan_cache: trial.cached_ran.get(),
+    });
+    Ok(Some(out))
+}
+
 /// A plan as the plan cache's debug information holds it: the plan's stage
 /// statistics, where a projection keeps no spec (mongod 8.2.11's
 /// `$planCacheStats` prints `transformBy: {}`).

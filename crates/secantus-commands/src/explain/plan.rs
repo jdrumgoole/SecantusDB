@@ -3185,8 +3185,26 @@ fn pick(plans: Vec<Node>, q: &Query, trial: &Trial) -> Option<(usize, super::tri
 /// Which of `plans`, the candidates mongod tries for a `$group` it answers
 /// from a DISTINCT_SCAN, its trial keeps, recorded on `trial` as [`pick`]
 /// records them. `None`: the collection is not to hand.
-pub(crate) fn pick_for_group(plans: Vec<Node>, trial: &Trial) -> Option<usize> {
-    tried_by(plans, 101, trial, true).map(|(at, _)| at)
+/// With the winner, the works the trial ran, which the plan cache keeps.
+pub(crate) fn pick_for_group(plans: Vec<Node>, trial: &Trial) -> Option<(usize, i64)> {
+    tried_by(plans, 101, trial, true).map(|(at, outcome)| (at, outcome.works))
+}
+
+/// Whether the plan cache's active `plan` for a `$group` answered from a
+/// DISTINCT_SCAN, cached at `works`, still does no worse than ten times
+/// them (`internalQueryCacheEvictionRatio`), run over `trial`'s documents
+/// as mongod's CACHED_PLAN stage runs it. Not to hand: it is taken.
+pub(crate) fn group_cached_fits(plan: &Node, trial: &Trial, works: i64) -> bool {
+    over_reach(trial.whole, &[plan], |docs| {
+        let _engine = secantus_core::sbe::enter(false);
+        let env = trial.failure.env(docs);
+        match super::trial::within(plan, &env, 101, works * 10) {
+            Some((fits, used)) => Some((Some(fits), used)),
+            None => Some((None, 0)),
+        }
+    })
+    .flatten()
+        != Some(false)
 }
 
 fn tried_by(
