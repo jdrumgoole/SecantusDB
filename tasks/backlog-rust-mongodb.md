@@ -3208,17 +3208,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       Verify: tests/backlog/test_rm_740_timeseries_ddl_log.py::test_a_time_series_collections_ddl_shows_mongods_change_events
       Backlog-ID: RM-891
 
-## Found working RM-740, time-series DDL (2026-11-29)
-
-- [ ] **A retryable deleteOne takes the replication state transition
-      lock once too often.** mongod 8.2.11's profile entry of a retryable
-      deleteOne counts the transition lock in IX 2 times, as often as the
-      global, database and collection locks (3 with a pre-image, as the
-      global lock). This server counts 3 (4 with a pre-image). Found
-      working RM-976 (2026-12-05).
-      Verify: tests/backlog/test_rm_found_rm914.py::test_a_retryable_delete_takes_the_transition_lock_per_round
-      Backlog-ID: RM-1083
-
 ## Found working RM-732, hashed indexes (2026-11-23)
 
 Each was measured against mongod 8.2.11 beside a hashed-index probe
