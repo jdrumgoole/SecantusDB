@@ -1243,19 +1243,18 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       have, mongod's `otherNss` order is its hash set's, and the rest is
       unmeasured: a probe must find a difference before a test can assert it
       Backlog-ID: RM-532
-- [ ] **A `$lookup` behind a string comparison, an index seek or a
-      projection under a collation is explained as a classic stage.**
-      Since RM-1062 (2026-12-06) a `$lookup` under the command's collation
-      is built in SBE behind a filter no collator changes, a `$skip` /
-      `$limit` and a sort on top-level fields (`collComparisonKey`).
-      mongod 8.2.11 builds it behind a filter comparing a string too, the
-      comparison taking the collator (`(move(l2.0) ==[s4] "X")`, the
-      collator's slot the first after the scan's); `lookup.rs`'s
-      `collation_blind` declines any string, regex, object or array operand.
-      An index seek, a `$project` in front and a dotted sort key (the
-      collator passed to `getNonLeafSortKey*` as well) are declined too,
-      and their text is unmeasured. Found 2026-12-06 working RM-1062.
-      Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_lookup_behind_a_string_filter_under_a_collation_is_explained_as_sbe
+- [ ] **A `$lookup` behind an index seek, a projection or a dotted sort
+      under a collation is explained as a classic stage.** Since RM-1062
+      and RM-1087 (2026-12-06) a `$lookup` under the command's collation is
+      built in SBE behind a filter (a string comparison taking the
+      collator, `==[s4]`), a `$skip` / `$limit` and a sort on top-level
+      fields. An index seek, a `$project` in front, a dotted sort key (the
+      collator passed to `getNonLeafSortKey*` as well) and a filter on a
+      regex, an object or an array other than an `$in` list are still
+      declined (`lookup.rs`'s `collation_blind`, `find.rs`'s `sorted`), and
+      mongod's text for them is unmeasured. Found 2026-12-06 working RM-1062.
+      Verify: none -- unmeasured: a probe must find mongod's plan text for
+      each shape before a test can assert it
       Backlog-ID: RM-1087
 - [ ] **A `$lookup` beside other pushed stages is explained as a classic
       stage.** mongod 8.2.11 runs a `$lookup` in SBE after a `$group`

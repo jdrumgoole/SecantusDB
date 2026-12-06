@@ -183,6 +183,15 @@ fn expr(e: &Expr, out: &mut Out) {
             expr(r, out);
             out.push(")");
         }
+        Expr::Collated(op, slot, l, r) => {
+            out.push("(");
+            expr(l, out);
+            out.space();
+            out.push(op_text(*op));
+            out.push(&format!("[s{slot}] "));
+            expr(r, out);
+            out.push(")");
+        }
         Expr::Not(e) => {
             out.push("!(");
             expr(e, out);

@@ -1043,12 +1043,48 @@ def _collated_string_filter(client: Any) -> dict:
     return {"string filter": _top(client, [front, _join()], _FOREIGN, options=en)}
 
 
-@pytest.mark.backlog("RM-1087")
+@pytest.mark.backlog_fixed("RM-1087")
 def test_a_lookup_behind_a_string_filter_under_a_collation_is_explained_as_sbe(
     rust_mongo: Any,
     mongod_rs: Any,  # noqa: F811
 ) -> None:
     """mongod 8.2.11 explains a `$lookup` under a collation behind a filter
     that compares a string as SBE, the comparison taking the collator; this
-    server explains it as a classic `$cursor` and `$lookup`."""
+    server explained it as a classic `$cursor` and `$lookup`."""
     assert _collated_string_filter(rust_mongo) == _collated_string_filter(mongod_rs)
+
+
+def _collated_string_texts(client: Any) -> dict:
+    en = {"collation": {"locale": "en", "strength": 2}}
+    fronts = {
+        "gt": [{"$match": {"a": {"$gt": "X"}}}],
+        "eq": [{"$match": {"a": "X"}}],
+        "number and string": [{"$match": {"a": {"$lt": "X"}, "c": 1}}],
+        "dotted": [{"$match": {"a.b": "X"}}],
+        "in": [{"$match": {"a": {"$in": ["X", "Y"]}}}],
+        "or": [{"$match": {"$or": [{"a": "X"}, {"c": 2}]}}],
+        "two strings": [{"$match": {"a": "X", "c": {"$gte": "q"}}}],
+        "ne": [{"$match": {"a": {"$ne": "X"}}}],
+        "then a limit": [{"$match": {"a": "X"}}, {"$limit": 2}],
+        "then a skip": [{"$match": {"a": "X"}}, {"$skip": 1}],
+        "then a sort": [{"$match": {"a": "X"}}, {"$sort": {"a": 1}}],
+        "then a sort and a limit": [
+            {"$match": {"a": "X"}},
+            {"$sort": {"c": -1}},
+            {"$limit": 2},
+        ],
+    }
+    return {name: _sbe_text(client, front + [_join()], en) for name, front in fronts.items()}
+
+
+@pytest.mark.backlog_fixed("RM-1087")
+def test_a_string_filter_under_a_collation_is_planned_under_the_lookup_as_mongod(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11's plan text for a `$lookup` under a collation behind a
+    filter comparing strings: each string comparison is `(v ==[sC] "X")`,
+    the collator's slot the next free one when the first is built (after an
+    earlier `$in`'s list), and the join and a sort reuse it; this server
+    built no such plan before RM-1087."""
+    assert _collated_string_texts(rust_mongo) == _collated_string_texts(mongod_rs)
