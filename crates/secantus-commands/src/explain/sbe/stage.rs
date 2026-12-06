@@ -206,6 +206,21 @@ pub(crate) enum Stage {
         /// each one's place in the key and its slot.
         columns: Vec<(usize, Slot)>,
     },
+    /// `GenericIndexScanStage` (`ixscan_generic`, RM-861): one scan over
+    /// index bounds that are not all points, checking each key against
+    /// them and seeking past each gap. `intervals` are the seek keys of
+    /// each, in the order the scan meets them; `bounds` as it prints them.
+    IxScanGeneric {
+        node: u32,
+        record_id: Slot,
+        bounds: String,
+        keys: IndexKeys,
+        intervals: Vec<(Vec<u8>, Vec<u8>)>,
+        index: String,
+        uuid: String,
+        fetch: Option<(Slot, Slot, Slot)>,
+        columns: Vec<(usize, Slot)>,
+    },
     /// `ScanStage` as a `seek` of the record whose id is in
     /// `seek_record_id`, checked against the index entry (snapshot, ident,
     /// key and key pattern slots), reading top-level `fields`: the inner
@@ -377,6 +392,8 @@ pub(crate) struct Counted {
     /// A `unique_roaring`'s `dupsTested` and `dupsDropped`.
     pub dups_tested: i64,
     pub dups_dropped: i64,
+    /// An `ixscan_generic`'s `keyCheckSkipped` (RM-861).
+    pub key_check_skipped: i64,
 }
 
 pub(super) type Row = HashMap<Slot, Value>;
@@ -447,6 +464,7 @@ impl Stage {
             | Stage::LimitSkip { node, .. }
             | Stage::Project { node, .. }
             | Stage::IxSeek { node, .. }
+            | Stage::IxScanGeneric { node, .. }
             | Stage::Sort { node, .. }
             | Stage::Coscan { node }
             | Stage::LimitLit { node, .. }
@@ -550,6 +568,13 @@ impl Stage {
                     },
                 )
             }
+            Stage::IxScanGeneric {
+                record_id,
+                keys,
+                intervals,
+                columns,
+                ..
+            } => generic_scan(*record_id, keys, intervals, columns, docs, demand),
             Stage::Filter {
                 predicate, input, ..
             } => {
@@ -887,6 +912,100 @@ fn unique(
     )
 }
 
+/// An `ixscan_generic` over `intervals` (RM-861), as
+/// `GenericIndexScanStage` reads with an `IndexBoundsChecker`: it seeks to
+/// the first interval, then reads key after key. A key inside the interval
+/// the previous key was in passes on a cheap check of that interval's end
+/// (`keyCheckSkipped`); any other is checked against the bounds whole: in a
+/// later interval it is returned, in a gap the scan seeks to the start of
+/// the next interval, past them all it ends. The index's own end is one
+/// read more (measured 8.2.11: `$ne` 14 keys, 2 seeks, 15 reads, 11
+/// skipped; `$nin` 9, 3, 10, 6).
+fn generic_scan(
+    record_id: Slot,
+    keys: &IndexKeys,
+    intervals: &[(Vec<u8>, Vec<u8>)],
+    columns: &[(usize, Slot)],
+    docs: &[Document],
+    demand: Option<usize>,
+) -> (Vec<Row>, Counted) {
+    let entries = keys.entries(docs);
+    let inside = |k: &[u8], at: usize| {
+        let (low, high) = &intervals[at];
+        keys.between(k, low, high)
+    };
+    let past_start = |k: &[u8], at: usize| {
+        let low = intervals[at].0.as_slice();
+        if keys.backward {
+            k < low
+        } else {
+            k > low
+        }
+    };
+    let mut rows = Vec::new();
+    let (mut examined, mut reads, mut seeks, mut skipped) = (0_i64, 0_i64, 1_i64, 0_i64);
+    let mut eof = true;
+    let mut at = 0;
+    // The first entry past the first interval's start.
+    let mut pos = entries.iter().position(|(k, _)| past_start(k, 0));
+    let mut checked = false;
+    'scan: loop {
+        if demand.is_some_and(|d| rows.len() >= d) {
+            eof = false;
+            break;
+        }
+        let Some(i) = pos.filter(|i| *i < entries.len()) else {
+            reads += 1;
+            break;
+        };
+        let (k, id) = &entries[i];
+        examined += 1;
+        reads += 1;
+        if checked && inside(k, at) {
+            skipped += 1;
+        } else {
+            loop {
+                if inside(k, at) {
+                    break;
+                }
+                if at + 1 < intervals.len() && past_start(k, at + 1) {
+                    at += 1;
+                    continue;
+                }
+                if at + 1 == intervals.len() {
+                    // Past every interval.
+                    break 'scan;
+                }
+                // In the gap before the next interval: seek to its start.
+                at += 1;
+                seeks += 1;
+                checked = false;
+                pos = entries.iter().position(|(k, _)| past_start(k, at));
+                continue 'scan;
+            }
+            checked = true;
+        }
+        let mut row = Row::new();
+        row.insert(record_id, Some(Bson::Int64(*id)));
+        keys.read(columns, *id, docs, &mut row);
+        rows.push(row);
+        pos = Some(i + 1);
+    }
+    let n = rows.len() as i64;
+    (
+        rows,
+        Counted {
+            returned: n,
+            reads,
+            keys: examined,
+            seeks,
+            key_check_skipped: skipped,
+            eof,
+            ..Counted::default()
+        },
+    )
+}
+
 /// The seeks of an index scan of several intervals of the collection
 /// (RM-831).
 #[derive(Debug, PartialEq)]
@@ -1155,6 +1274,7 @@ impl Stage {
         match self {
             Stage::Scan { .. } => "scan",
             Stage::IxSeek { .. } => "ixseek",
+            Stage::IxScanGeneric { .. } => "ixscan_generic",
             Stage::Filter { .. } => "filter",
             Stage::LimitSkip { skip: None, .. } => "limit",
             Stage::LimitSkip { .. } => "limitskip",
@@ -1193,6 +1313,7 @@ impl Stage {
         match self {
             Stage::Scan { .. }
             | Stage::IxSeek { .. }
+            | Stage::IxScanGeneric { .. }
             | Stage::Coscan { .. }
             | Stage::Branch { .. }
             | Stage::Union { .. }

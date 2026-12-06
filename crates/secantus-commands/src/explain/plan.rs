@@ -1068,10 +1068,19 @@ pub(crate) fn or_tags(q: &Query, winner: &Node) -> Option<OrTags> {
             .iter()
             .map(|p| p.keys().next().map(String::as_str).filter(|_| p.len() == 1))
             .collect::<Option<_>>()?;
+        // A path beneath an object-form `$elemMatch` counts too (RM-910).
+        let mut named = BTreeSet::new();
+        for p in &preds {
+            for (k, v) in p {
+                elem_match_paths(k, v, &mut named);
+            }
+        }
         let mut by: Vec<&IxScan> = scanned
             .iter()
             .copied()
-            .filter(|ix| paths.contains(&ix.index.fields()[0].0))
+            .filter(|ix| {
+                paths.contains(&ix.index.fields()[0].0) || named.contains(ix.index.fields()[0].0)
+            })
             .collect();
         // Indexes of several scans could have answered it: its own scan is
         // the one with its bounds, when each branch has a scan of its own
@@ -1095,7 +1104,15 @@ pub(crate) fn or_tags(q: &Query, winner: &Node) -> Option<OrTags> {
         if by.iter().any(|ix| ix.index.name != one.name) {
             return None;
         }
-        let tagged = use_index(one, &leaves_of(&preds), &preds, q).tagged;
+        let leaves = leaves_of(&preds);
+        let mut tagged = use_index(one, &leaves, &preds, q).tagged;
+        // An object-form `$elemMatch` is tagged when the index reads one of
+        // its paths, as at the root (RM-910).
+        for l in &leaves {
+            if l.derived && one.key.contains_key(&l.path) {
+                tagged.insert(l.clause);
+            }
+        }
         if tagged.is_empty() {
             return None;
         }
@@ -1767,6 +1784,29 @@ fn or_variants(
     out
 }
 
+/// A branch's field, and the paths an object-form `$elemMatch` on it
+/// names beneath it: mongod reads `{d: {$elemMatch: {e: {$lt: 3}}}}` from
+/// `d.e_1` (measured 8.2.11, 2026-11-30, RM-910).
+fn elem_match_paths(path: &str, value: &Bson, named: &mut BTreeSet<String>) {
+    named.insert(path.to_string());
+    let Some(Bson::Document(inner)) = value.as_document().and_then(|d| d.get("$elemMatch")) else {
+        return;
+    };
+    // The canonical form holds several inner clauses under an `$and`.
+    let mut docs = vec![inner];
+    while let Some(d) = docs.pop() {
+        for (k, v) in d {
+            if k == "$and" {
+                if let Bson::Array(all) = v {
+                    docs.extend(all.iter().filter_map(Bson::as_document));
+                }
+            } else if !k.starts_with('$') {
+                elem_match_paths(&format!("{path}.{k}"), v, named);
+            }
+        }
+    }
+}
+
 fn or_access_as(
     branches: &[Bson],
     outer: &[Document],
@@ -1799,10 +1839,18 @@ fn or_access_as(
         let doc = branch.as_document()?;
         let mut parts = clauses(doc);
         let own_parts = parts.len();
-        let named: BTreeSet<String> = parts
+        let top: BTreeSet<String> = parts
             .iter()
             .flat_map(|p| p.keys().filter(|k| !k.starts_with('$')).cloned())
             .collect();
+        let mut named: BTreeSet<String> = BTreeSet::new();
+        for p in &parts {
+            for (k, v) in p {
+                if !k.starts_with('$') {
+                    elem_match_paths(k, v, &mut named);
+                }
+            }
+        }
         // Only predicates are pushed down: another `$or` beside this one is
         // rechecked above it (measured 8.2.11, RM-894: `OR(a_1, b_1)` under
         // a FETCH, with `a_1_c_1` and `b_1_c_1` there to take its `c`).
@@ -1944,8 +1992,11 @@ fn or_access_as(
             .and_then(|ix| catalog.iter().position(|c| Arc::ptr_eq(c, ix)));
         match (access.scan, at) {
             (Node::IxScan(ix), Some(at))
+                // An `$elemMatch` read through a path beneath its field is
+                // a scan of its own, first among the `OR`'s inputs
+                // (measured 8.2.11, RM-910).
                 if own_parts == 1
-                    && named.contains(ix.index.fields()[0].0)
+                    && top.contains(ix.index.fields()[0].0)
                     && ix
                         .bounds
                         .iter()
@@ -3050,6 +3101,21 @@ fn or_plans(parts: &[Document], q: &Query, catalog: &[Arc<IndexInfo>]) -> Vec<Ac
             let mut rest = rest.clone();
             rest.retain(|_| kept.next().unwrap_or(true));
             sort_untagged(&mut rest);
+            // Branches sharing one scan whose bounds do not decide them are
+            // rechecked in a FETCH of their own, under the one of the other
+            // clauses (mongod 8.2.11: `FETCH(b, c) <- FETCH($or) <- IXSCAN
+            // a_1` for `{$or: [{a: null}, {a: {$gt: 95}}], c: {$lt: 5}, b:
+            // {$gt: 1}}`, RM-987).
+            let (scan, recheck) = match (scan, recheck) {
+                (scan @ Node::IxScan(_), Some(recheck)) if !rest.is_empty() => (
+                    Node::Fetch {
+                        filter: Some(recheck),
+                        input: Box::new(scan),
+                    },
+                    None,
+                ),
+                other => other,
+            };
             rest.extend(recheck);
             let sorted = matches!(scan, Node::SortMerge { .. });
             ors.push(Access {

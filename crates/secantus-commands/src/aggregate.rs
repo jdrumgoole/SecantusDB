@@ -379,7 +379,11 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // unknown operator names.
     // Every expression and projection is parsed as mongod parses it, before
     // any document is read; the checks after this one are narrower.
-    if let Err(e) = validate_parse(&pipeline) {
+    let let_names: Vec<String> = match doc.get("let") {
+        Some(Bson::Document(d)) => d.keys().cloned().collect(),
+        _ => Vec::new(),
+    };
+    if let Err(e) = validate_parse_in(&pipeline, Some(&let_names)) {
         return Ok(e.into_reply());
     }
     if let Err(e) = validate_stage_expr_args(&pipeline) {
@@ -2417,6 +2421,19 @@ pub(crate) fn validate_unknown_exprs(pipeline: &[Bson]) -> Result<(), CommandErr
 /// :: caused by :: ...`; `$replaceWith`, `$replaceRoot`, `$redact`,
 /// `$match`'s `$expr`, `$lookup`'s `let` and `$setWindowFields` do not.
 pub(crate) fn validate_parse(pipeline: &[Bson]) -> Result<(), CommandError> {
+    validate_parse_in(pipeline, None)
+}
+
+/// [`validate_parse`] with the variables in scope (the command's `let`, and a
+/// `$lookup`'s own inside its sub-pipeline): a filter's `$expr` that names
+/// one that is not is refused in its place, as mongod resolves a variable
+/// when it parses the expression -- ahead of a bad argument after it, and
+/// inside a `$unionWith` pipeline or a `$geoNear` query too (17276, 8.2.11,
+/// RM-1054). `None` leaves variables to the caller's own check.
+pub(crate) fn validate_parse_in(
+    pipeline: &[Bson],
+    bound: Option<&[String]>,
+) -> Result<(), CommandError> {
     use secantus_core::expr_parse::{self, ProjectionKind};
     for stage in pipeline {
         let Some(d) = stage.as_document().filter(|d| d.len() == 1) else {
@@ -2433,10 +2450,12 @@ pub(crate) fn validate_parse(pipeline: &[Bson]) -> Result<(), CommandError> {
             ("$replaceRoot", Bson::Document(s)) => {
                 (false, s.get("newRoot").map_or(Ok(()), expr_parse::operand))
             }
-            ("$match", Bson::Document(filter)) => (false, filter_parse(filter)),
-            ("$geoNear", Bson::Document(s)) => {
-                (false, s.get_document("query").map_or(Ok(()), filter_parse))
-            }
+            ("$match", Bson::Document(filter)) => (false, filter_parse(filter, bound)),
+            ("$geoNear", Bson::Document(s)) => (
+                false,
+                s.get_document("query")
+                    .map_or(Ok(()), |q| filter_parse(q, bound)),
+            ),
             ("$lookup", Bson::Document(s)) => {
                 if let Some(Bson::Document(vars)) = s.get("let") {
                     if let Err(f) = vars.values().try_for_each(expr_parse::operand) {
@@ -2444,20 +2463,28 @@ pub(crate) fn validate_parse(pipeline: &[Bson]) -> Result<(), CommandError> {
                     }
                 }
                 if let Some(Bson::Array(inner)) = s.get("pipeline") {
-                    validate_parse(inner)?;
+                    // `let` binds inside this stage's own sub-pipeline.
+                    let inner_bound = bound.map(|b| {
+                        let mut v = b.to_vec();
+                        if let Some(Bson::Document(vars)) = s.get("let") {
+                            v.extend(vars.keys().cloned());
+                        }
+                        v
+                    });
+                    validate_parse_in(inner, inner_bound.as_deref())?;
                 }
                 continue;
             }
             ("$unionWith", Bson::Document(s)) => {
                 if let Some(Bson::Array(inner)) = s.get("pipeline") {
-                    validate_parse(inner)?;
+                    validate_parse_in(inner, bound)?;
                 }
                 continue;
             }
             ("$facet", Bson::Document(s)) => {
                 for inner in s.values() {
                     if let Bson::Array(inner) = inner {
-                        validate_parse(inner)?;
+                        validate_parse_in(inner, bound)?;
                     }
                 }
                 continue;
@@ -2490,11 +2517,17 @@ pub(crate) fn validate_parse(pipeline: &[Bson]) -> Result<(), CommandError> {
 ///
 /// A near operator is refused before its operand is read: a `$match`
 /// cannot sort (5626500, 8.2.11, RM-1036).
-fn filter_parse(filter: &Document) -> Result<(), Fallback> {
+fn filter_parse(filter: &Document, bound: Option<&[String]>) -> Result<(), Fallback> {
     if let Some((code, message)) = crate::near::misplaced_near(filter) {
         return Err(Fallback::mongo(code, message));
     }
-    secantus_core::query::filter_parses(filter, &secantus_core::expr_parse::operand)
+    secantus_core::query::filter_parses(filter, &|v: &Bson| {
+        secantus_core::expr_parse::operand(v)?;
+        match bound.and_then(|b| argtypes::expression_problem(v, b)) {
+            Some((code, msg)) => Err(Fallback::mongo(code, msg)),
+            None => Ok(()),
+        }
+    })
 }
 
 /// Every `$expr` in a query filter, through `$and` / `$or` / `$nor`.

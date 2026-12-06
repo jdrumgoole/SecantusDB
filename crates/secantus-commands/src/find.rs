@@ -325,7 +325,8 @@ pub(crate) fn aggregation_refusal(doc: &Document) -> Option<CommandError> {
 /// refused before any document is read, even on an empty collection, and
 /// before a view or a time-series collection is resolved (RM-483).
 fn parse_problem(doc: &Document, ctx: &CommandContext) -> Result<Option<Document>, CommandError> {
-    let filter = doc_field(doc, "filter");
+    let whole = doc_field(doc, "filter");
+    let filter = parsed_filter(doc);
     // Each `$expr` is parsed as mongod parses it: a malformed expression is
     // refused before any document is read.
     if let Err(f) = crate::aggregate::filter_expr_parse(&filter) {
@@ -356,12 +357,13 @@ fn parse_problem(doc: &Document, ctx: &CommandContext) -> Result<Option<Document
     // what an aggregation does not take (measured 8.2.11, 2026-12-01).
     let coll = coll_arg(doc, "find")?;
     if let Some((code, errmsg)) =
-        crate::crud::parsed_text_problem(ctx.storage()?, &ctx.db_name, &coll, &filter)
+        crate::crud::parsed_text_problem(ctx.storage()?, &ctx.db_name, &coll, &whole)
     {
         return Ok(Some(
             CommandError::new(code, crate::util::error_code_name(code), errmsg).into_reply(),
         ));
     }
+    let filter = whole;
     // Before the projection is parsed, and whatever the collection is: a
     // view, one that is not capped, or none (measured 8.2.11, 2026-12-01).
     if bool_field(doc, "tailable", false) && matches!(crate::near::find_near(&filter), Ok(Some(_)))
@@ -603,7 +605,8 @@ pub(crate) fn parse(doc: &Document, db: &str) -> Result<(), CommandError> {
     }
     // A `$natural` sort is read as the command parses (`{$natural: 2}` is
     // refused before it runs); any other sort spec as it runs.
-    if let Some(Bson::Document(sort)) = doc.get("sort") {
+    // A `$text` is refused as the filter parses, ahead of it (RM-1016).
+    if let (Some(Bson::Document(sort)), false) = (doc.get("sort"), filter_holds_text(doc)) {
         argtypes::natural_sort(sort, doc.get("hint"))?;
     }
     // `min` / `max` are the Expected-field family, which REJECTS an explicit
@@ -680,6 +683,18 @@ pub(crate) fn require_same_bounds(doc: &Document) -> Result<(), CommandError> {
     }
 }
 
+/// Whether the find's filter holds a `$text`.
+fn filter_holds_text(doc: &Document) -> bool {
+    matches!(doc.get("filter"), Some(Bson::Document(f)) if crate::aggregate::filter_has_text(f))
+}
+
+/// The filter mongod's parser reads: up to its first `$text`, where it stops
+/// (RM-1016).
+fn parsed_filter(doc: &Document) -> Document {
+    let filter = doc_field(doc, "filter");
+    crate::crud::text_cut(&filter).map_or(filter, |(prefix, _)| prefix)
+}
+
 fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     parse(doc, &ctx.db_name)?;
     let coll = coll_arg(doc, "find")?;
@@ -689,10 +704,13 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // after the filter and the projection. A `$natural` hint is checked
     // before all three (2026-12-01).
     argtypes::require_natural_hint(argtypes::given_hint(doc))?;
-    let natural_hint = match doc.get("sort") {
-        Some(Bson::Document(sort)) => argtypes::natural_sort(sort, doc.get("hint"))?,
-        _ => None,
+    // With a `$text` it is read after the filter, which refuses it.
+    let text = filter_holds_text(doc);
+    let natural_sort = || match doc.get("sort") {
+        Some(Bson::Document(sort)) => argtypes::natural_sort(sort, doc.get("hint")),
+        _ => Ok(None),
     };
+    let mut natural_hint = if text { None } else { natural_sort()? };
     argtypes::require_let_names(doc)?;
     // An undefined `$$variable` is a PARSE error (17276), not the storage
     // layer's generic "unsupported construct" BadValue.
@@ -702,8 +720,13 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             _ => Vec::new(),
         };
         let vars = crate::util::command_let_vars(doc.get("let"), ctx);
-        if let Some(Bson::Document(f)) = doc.get("filter") {
-            if let Some((code, msg)) = argtypes::expression_problem_in_filter_with(f, &bound, &vars)
+        if doc
+            .get("filter")
+            .is_some_and(|f| matches!(f, Bson::Document(_)))
+        {
+            let f = parsed_filter(doc);
+            if let Some((code, msg)) =
+                argtypes::expression_problem_in_filter_with(&f, &bound, &vars)
             {
                 return Err(CommandError::new(
                     code,
@@ -720,6 +743,9 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // (measured 8.2.11, RM-483).
     if let Some(refused) = parse_problem(doc, ctx)? {
         return Ok(refused);
+    }
+    if text {
+        natural_hint = natural_sort()?;
     }
     if let (None, Some(Bson::Document(sort))) = (&natural_hint, doc.get("sort")) {
         argtypes::require_sort_spec(sort)?;

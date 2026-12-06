@@ -101,11 +101,11 @@ def test_an_or_wins_a_tie_with_one_index(rust_mongo: Any, mongod: Any, indexes: 
     assert _plans(rust_mongo, indexes, query) == (plans, ids)
 
 
-@pytest.mark.backlog("RM-987")
+@pytest.mark.backlog_fixed("RM-987")
 def test_a_shared_inexact_or_scan_has_a_fetch_of_its_own(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 rechecks an `$or` whose branches share one inexact scan
     in a FETCH of its own, under the FETCH of the other clauses; this server
-    has one FETCH."""
+    had one FETCH."""
     query = {"$or": [{"a": None}, {"a": {"$gt": 95}}], "c": {"$lt": 5}, "b": {"$gt": 1}}
     assert _plans(rust_mongo, "ac", query) == _plans(mongod, "ac", query)
 

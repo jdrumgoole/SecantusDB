@@ -50,6 +50,11 @@ PIPELINES = [
     [{"$match": {"d": {"$in": [-3, -30, -7]}}}, COUNT],
     # Explained twice: the first explain caches no plan (RM-863).
     [{"$match": {"b": {"$in": [0, "x", 2]}, "a": {"$gt": 30}}}, COUNT],
+    # Intervals that are not all points: an `ixscan_generic` over the
+    # bounds, seeking past each gap (RM-861).
+    [{"$match": {"b": {"$ne": 1}, "a": {"$lt": 15}}}, COUNT],
+    [{"$match": {"d": {"$nin": [-3, -4, -30]}, "x": {"$gt": 5}}}, COUNT],
+    [{"$match": {"a": {"$nin": [3, 5]}, "x": {"$gt": 5}}}, COUNT],
 ]
 
 
@@ -97,6 +102,11 @@ COUNTS = [
     {"count": "v", "query": {"b": {"$in": [5, 6]}}},
     {"count": "v", "query": {"d": {"$in": [-3, None]}}},
     {"count": "v", "query": {"d": {"$gte": None}}},
+    {"count": "v", "query": {"b": {"$ne": 1}}},
+    {"count": "v", "query": {"b": {"$ne": 7}}},
+    {"count": "v", "query": {"b": {"$nin": [1, 2]}}},
+    {"count": "v", "query": {"b": {"$nin": [0, 2]}}},
+    {"count": "v", "query": {"d": {"$nin": [0, -1, -39]}}},
     {"aggregate": "v", "pipeline": [{"$match": {"b": 0}}, COUNT], "cursor": {}},
 ]
 

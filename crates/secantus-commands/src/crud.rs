@@ -845,6 +845,93 @@ fn insert_raw_path(
     insert_reply(inserted, errors, pre_errors, &survivor_to_orig, ordered)
 }
 
+/// The filter as mongod's parser meets it up to its first `$text`, and that
+/// `$text`'s argument: the parser stops there, with the `$text`'s own fault
+/// or its 27, so a fault after it is never reached (RM-1016, measured
+/// 8.2.11). `$and` / `$or` / `$nor` keep the entries ahead of the one that
+/// holds it. `None` without a `$text`.
+pub(crate) fn text_cut(filter: &Document) -> Option<(Document, Bson)> {
+    let mut prefix = Document::new();
+    for (key, value) in filter {
+        match (key.as_str(), value) {
+            ("$text", arg) => return Some((prefix, arg.clone())),
+            ("$and" | "$or" | "$nor", Bson::Array(entries)) => {
+                for (i, entry) in entries.iter().enumerate() {
+                    let Bson::Document(d) = entry else { continue };
+                    if let Some((inner, arg)) = text_cut(d) {
+                        let mut kept: Vec<Bson> = entries[..i].to_vec();
+                        if !inner.is_empty() {
+                            kept.push(Bson::Document(inner));
+                        }
+                        if !kept.is_empty() {
+                            prefix.insert(key.clone(), Bson::Array(kept));
+                        }
+                        return Some((prefix, arg));
+                    }
+                }
+                prefix.insert(key.clone(), value.clone());
+            }
+            _ => {
+                prefix.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    None
+}
+
+/// mongod's parse of a `$text`'s argument, ahead of its search for a text
+/// index: `$search` first, then each option's type, then a field it does
+/// not know (`TextMatchExpressionBase` parsing; measured 8.2.11,
+/// 2026-12-06).
+pub(crate) fn text_arg_problem(arg: &Bson) -> Option<(i32, String)> {
+    let Bson::Document(arg) = arg else {
+        return Some((2, "$text expects an object".into()));
+    };
+    let wrong = |field: &str, expected: &str, v: &Bson| {
+        Some((
+            14,
+            format!(
+                "\"{field}\" had the wrong type. Expected {expected}, found {}",
+                secantus_core::query::bson_type_name(v)
+            ),
+        ))
+    };
+    match arg.get("$search") {
+        None => return Some((4, "Missing expected field \"$search\"".into())),
+        Some(Bson::String(_)) => {}
+        Some(v) => return wrong("$search", "string", v),
+    }
+    if let Some(v) = arg.get("$language") {
+        if !matches!(v, Bson::String(_)) {
+            return wrong("$language", "string", v);
+        }
+    }
+    for field in ["$caseSensitive", "$diacriticSensitive"] {
+        if let Some(v) = arg.get(field) {
+            if !matches!(v, Bson::Boolean(_)) {
+                return wrong(field, "bool", v);
+            }
+        }
+    }
+    let known = [
+        "$search",
+        "$language",
+        "$caseSensitive",
+        "$diacriticSensitive",
+    ];
+    arg.keys()
+        .any(|k| !known.contains(&k.as_str()))
+        .then(|| (2, "extra fields in $text".into()))
+}
+
+/// The fault mongod's parser meets first in a filter that holds a `$text`:
+/// one ahead of it, or the `$text`'s own argument's. `None` when neither,
+/// and when there is no `$text`.
+pub(crate) fn text_parse_problem(filter: &Document) -> Option<(i32, String)> {
+    let (prefix, arg) = text_cut(filter)?;
+    secantus_core::query::parse_refusal(&prefix).or_else(|| text_arg_problem(&arg))
+}
+
 /// [`text_query_problem`] for a `find` or a `distinct`, which mongod parses
 /// against the namespace it names, before it resolves a view or a
 /// time-series collection: neither is a collection there, so each is named
@@ -858,6 +945,9 @@ pub(crate) fn parsed_text_problem(
     let resolved = storage
         .get_collection_options(db, coll)
         .is_ok_and(|o| o.contains_key("viewOn") || o.contains_key("timeseries"));
+    if let Some(problem) = text_parse_problem(filter) {
+        return Some(problem);
+    }
     if resolved && crate::aggregate::filter_has_text(filter) {
         return Some((
             27,
@@ -869,21 +959,33 @@ pub(crate) fn parsed_text_problem(
 
 /// [`text_query_problem`] for a `count`: of a view or a time-series
 /// collection it is the aggregation's, and of a collection that does not
-/// exist it is none (the count is 0).
+/// exist it is none (the count is 0). A `$text` that parses is refused
+/// with 2 when the count has a `hint` (not an empty one) over one of those,
+/// but for the explain of a view or a time-series collection, which
+/// explains its aggregation (RM-1016, measured 8.2.11, 2026-12-06).
 pub(crate) fn count_text_problem(
     storage: &dyn crate::Storage,
     db: &str,
     coll: &str,
     filter: &Document,
+    hinted: bool,
+    explain: bool,
 ) -> Result<Option<(i32, String)>, CommandError> {
-    if storage
+    if let Some(problem) = text_parse_problem(filter) {
+        return Ok(Some(problem));
+    }
+    let resolved = storage
         .get_collection_options(db, coll)
-        .is_ok_and(|o| o.contains_key("viewOn") || o.contains_key("timeseries"))
-    {
+        .is_ok_and(|o| o.contains_key("viewOn") || o.contains_key("timeseries"));
+    let exists = storage.collection_exists(db, coll).unwrap_or(false);
+    if hinted && (!exists || (resolved && !explain)) && crate::aggregate::filter_has_text(filter) {
+        return Ok(Some((2, "text and hint not allowed in same query".into())));
+    }
+    if resolved {
         let pipeline = [Bson::Document(doc! { "$match": filter.clone() })];
         return crate::aggregate::text_match_problem(storage, db, coll, &pipeline);
     }
-    if !storage.collection_exists(db, coll).unwrap_or(false) {
+    if !exists {
         return Ok(None);
     }
     Ok(text_query_problem(storage, db, coll, filter))
@@ -899,6 +1001,9 @@ pub(crate) fn text_query_problem(
 ) -> Option<(i32, String)> {
     if !crate::aggregate::filter_has_text(filter) {
         return None;
+    }
+    if let Some(problem) = text_cut(filter).and_then(|(_, arg)| text_arg_problem(&arg)) {
+        return Some(problem);
     }
     // Only a write names a time-series collection here: mongod splits its
     // filter over the buckets, where `$text` is not allowed (measured
@@ -1851,7 +1956,10 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     if !exists {
         crate::explain::plans_nothing();
     }
-    if let Some((code, msg)) = count_text_problem(storage, &ctx.db_name, &coll, &filter)? {
+    let hinted = argtypes::given_hint(doc).is_some_and(|h| !matches!(h, Bson::Null));
+    if let Some((code, msg)) =
+        count_text_problem(storage, &ctx.db_name, &coll, &filter, hinted, false)?
+    {
         return Err(CommandError::new(
             code,
             crate::util::error_code_name(code),

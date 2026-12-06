@@ -1840,19 +1840,6 @@ Still different, all 77:
   two answers on the same data: in 32 runs it cached `c` over `(1, inf]`
   23 times and over `[-inf, 5)` (with `a_1`) 9 times. This server always
   gives the second. Repeat such a comparison before filing it.
-- [ ] **An object-form `$elemMatch` in an `$or` branch gets fewer plans than
-      mongod's.** For `{$or: [{d: {$elemMatch: {e: {$lt: 3}}}}, {b: 5}], z:
-      null}` over `a_1`, `b_1`, `d.e_1`, `a_1_d.e_1` and `b_1_d.e_1`, mongod
-      8.2.11 caches a plan that reads `d.e_1` (two candidates, 6769 bytes on
-      macOS arm64; 7415 with `{e: 1, f: null}`); this server caches none.
-      With `a: 3` in that branch mongod tries six plans and this server
-      four. Likely `or_access_as`'s `named`, which holds `d` and not `d.e`
-      (read, not tested). Once cached, the entry needs a size:
-      `plan::or_tags` finds a branch by its top-level paths, and gives none
-      when several predicates of one pushed clause are on the index. Found
-      2026-11-30 working RM-694.
-      Verify: tests/backlog/test_rm_found_2026_11_29_rm694.py::test_an_object_elem_match_or_branch_is_cached
-      Backlog-ID: RM-910
 - [ ] **A contained `$or`'s branch combinations are not tried in mongod's
       lockstep order.** mongod 8.2.11's
       `internalQueryEnumerationPreferLockstepOrEnumeration` is true
@@ -2086,18 +2073,6 @@ What is left, all on the RUST MongoDB server:
       stats all come from running the plan. Not a printed stand-in.
       Backlog-ID: RM-071
       Verify: tests/backlog/test_rm_057_084.py::test_explain_of_a_group_pushed_into_the_query
-- [ ] **An undefined variable in some pipeline filters is not refused
-      (17276).** mongod 8.2.11 gives `Use of undefined variable: NOPE` for
-      `{$expr: "$$NOPE"}` in a `$match` of a `$unionWith` pipeline (2
-      `query uses a construct the Rust server does not support` here; the
-      command's `let` is not in scope there) and in a `$geoNear`'s `query`
-      (accepted here, as is a constant `{$divide: [1, 0]}`, which mongod
-      refuses as it optimizes). In any `$match` it is also named ahead of a
-      bad argument after it (`{$or: [{$expr: "$$NOPE"}, {a: {$size: -1}}]}`),
-      where this server, which checks variables after the whole pipeline has
-      parsed, names the argument. Found 2026-12-01 working RM-911.
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm911.py::test_an_undefined_variable_in_a_pipeline_filter_is_refused
-      Backlog-ID: RM-1054
 - [ ] **An SBE plan's `InList` is always printed in the command's order.**
       mongod 8.2.11 sorts some lists in place while it canonicalises the
       filter, and `slotBasedPlan` shows it: `{$and: [{a: {$in: [2, 1]}},
@@ -2130,19 +2105,6 @@ What is left, all on the RUST MongoDB server:
       RM-071.
       Verify: tests/backlog/test_rm_found_2026_11_30_rm071_regex.py::test_a_regex_equals_only_one_with_its_options_as_written
       Backlog-ID: RM-929
-- [ ] **A `FETCH` over an index scan of intervals that are not all
-      points is not run in SBE under a group that reads no field.**
-      mongod 8.2.11 runs `count` on a view `{$match: {a: {$gt: 1}}}` with
-      `query: {b: {$ne: 1}}` (or `$nin`) over `b_-1` as an SBE plan whose
-      outer side is an `ixscan_generic IndexBounds("field #0['b']: [MaxKey,
-      1), (1, MinKey]")` (`totalKeysExamined` one more than the keys it
-      returns); this server keeps the classic cursor. Several POINT
-      intervals are built since 2026-11-29 (RM-831: an `unwind` of the
-      environment's array of seek keys into the `ixseek`). Found
-      2026-11-29 working RM-831.
-      **Decided 2026-10-16 (Joe):** as RM-071, transcribe and execute.
-      Verify: tests/backlog/test_rm_found_2026_11_29_rm831.py::test_count_on_a_view_over_range_intervals_runs_ixscan_generic
-      Backlog-ID: RM-861
 - [ ] **A fusion's window and group stages report no memory figures.**
       At `executionStats`, mongod 8.2.11 gives each `$_internalSetWindowFields`
       a `$rankFusion` runs (top level and in its input's `$unionWith`) its
@@ -2197,19 +2159,6 @@ differs on none (re-measured 2026-11-09 after RM-454; 1 earlier that day, 2 on 2
 mongod keeps the oplog of earlier runs and a stream started in the past
 would see them. What is left:
 
-- [ ] **A shared scan of an `$or` beside other clauses rechecks in one
-      FETCH, not two.** When branches share one scan whose bounds do not
-      decide them, mongod 8.2.11 rechecks the `$or` in a FETCH of its own
-      under the one of the other clauses: `{$or: [{a: null}, {a: {$gt:
-      95}}], c: {$lt: 5}, b: {$gt: 1}}` over `a_1` and `c_1` reads
-      `FETCH(b, c) <- FETCH($or) <- IXSCAN a_1` (entry 4565 bytes on macOS
-      arm64). This server has one FETCH of all three (4376). Nesting them
-      in `index_plans` / `access` needs the stream and the executors
-      checked over a FETCH of a FETCH, and `plan::or_tags` finds the `$or`
-      read among several by what the FETCHes recheck. Found 2026-12-01
-      (RM-851).
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm851.py::test_a_shared_inexact_or_scan_has_a_fetch_of_its_own
-      Backlog-ID: RM-987
 - [ ] **An `$or` with a compound branch beside a clause is enumerated as the
       product of its branches' indexes; mongod's list is shorter.** mongod
       8.2.11 lists eight plans for `{$or: [{a: 3, b: 1}, {b: 5}], c: {$lt:
@@ -3214,22 +3163,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       decision.
       Verify: tests/backlog/test_rm_found_rm915.py::test_a_collated_top_k_sort_leaves_ties_as_mongod
       Backlog-ID: RM-1042
-
-## Found working RM-951, `$text` refusals (2026-12-01)
-
-- [ ] **A `$text` is not parsed, and not refused in its place in the
-      filter.** mongod 8.2.11 refuses `{$text: {}}` with 4 "Missing expected
-      field "$search"" and `{$text: 1}` with 2 "$text expects an object",
-      where this server answers 27 (or counts 0). mongod answers 27 as it
-      meets the `$text`, so a fault after it in the filter (an unknown
-      operator, an undefined variable) is not reached; this server reports
-      the fault. Its 27 also comes before "index hint not allowed with
-      $natural sort order", which this server reports first, and a `count`
-      with a hint of a view, a time-series collection or none is mongod's 2
-      "text and hint not allowed in same query" (measured 2026-12-01). It
-      needs the filter parsed in order.
-      Verify: tests/backlog/test_rm_found_rm951.py::test_a_text_expression_is_parsed_in_its_place
-      Backlog-ID: RM-1016
 
 ## Found working RM-903, a `$limit` copied ahead of an `$unwind` (2026-12-02)
 

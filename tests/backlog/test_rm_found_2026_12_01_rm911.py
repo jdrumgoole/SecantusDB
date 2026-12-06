@@ -38,14 +38,25 @@ def test_a_near_in_a_sub_pipeline_is_refused(rust_mongo: Any, mongod: Any) -> No
         assert _answer(rust_mongo, cmd) == _answer(mongod, cmd), stage
 
 
-@pytest.mark.backlog("RM-1054")
+@pytest.mark.backlog_fixed("RM-1054")
 def test_an_undefined_variable_in_a_pipeline_filter_is_refused(
     rust_mongo: Any, mongod: Any
 ) -> None:
-    """mongod 8.2.11: 17276 `Use of undefined variable: NOPE`."""
+    """mongod 8.2.11 refused 17276 `Use of undefined variable: NOPE` in a
+    `$unionWith` pipeline's `$match`, in a `$geoNear` query, and ahead of a bad
+    argument after it; this server accepted the first two and named the
+    argument in the third."""
     bad = {"$expr": "$$NOPE"}
+    geo = {"near": [0, 0], "distanceField": "d", "key": "a", "query": bad}
     cmds = [
         _aggregate({"$unionWith": {"coll": "empty", "pipeline": [{"$match": bad}]}}),
+        _aggregate({"$geoNear": geo}),
+        {
+            **_aggregate(
+                {"$unionWith": {"coll": "empty", "pipeline": [{"$match": {"$expr": "$$v"}}]}}
+            ),
+            "let": {"v": True},
+        },
         _aggregate({"$match": {"$or": [bad, {"a": {"$size": -1}}]}}),
     ]
     for cmd in cmds:
