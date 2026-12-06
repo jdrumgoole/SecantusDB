@@ -4861,7 +4861,14 @@ fn explain_reply(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             }
             validate(crate::crud::count, &dry(&inner, "count"), ctx)?;
             let s = shape::count(&coll, &inner)?;
-            let refused = crate::crud::count_text_problem(ctx.storage()?, &db, &coll, &s.filter)?;
+            let refused = crate::crud::count_text_problem(
+                ctx.storage()?,
+                &db,
+                &coll,
+                &s.filter,
+                crate::argtypes::given_hint(&inner).is_some_and(|h| !matches!(h, Bson::Null)),
+                true,
+            )?;
             if let Some(refused) = refused {
                 if refused.0 == 27 {
                     natural()?;

@@ -3164,22 +3164,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       Verify: tests/backlog/test_rm_found_rm915.py::test_a_collated_top_k_sort_leaves_ties_as_mongod
       Backlog-ID: RM-1042
 
-## Found working RM-951, `$text` refusals (2026-12-01)
-
-- [ ] **A `$text` is not parsed, and not refused in its place in the
-      filter.** mongod 8.2.11 refuses `{$text: {}}` with 4 "Missing expected
-      field "$search"" and `{$text: 1}` with 2 "$text expects an object",
-      where this server answers 27 (or counts 0). mongod answers 27 as it
-      meets the `$text`, so a fault after it in the filter (an unknown
-      operator, an undefined variable) is not reached; this server reports
-      the fault. Its 27 also comes before "index hint not allowed with
-      $natural sort order", which this server reports first, and a `count`
-      with a hint of a view, a time-series collection or none is mongod's 2
-      "text and hint not allowed in same query" (measured 2026-12-01). It
-      needs the filter parsed in order.
-      Verify: tests/backlog/test_rm_found_rm951.py::test_a_text_expression_is_parsed_in_its_place
-      Backlog-ID: RM-1016
-
 ## Found working RM-903, a `$limit` copied ahead of an `$unwind` (2026-12-02)
 
 - [ ] **A `$limit` is not copied ahead of an `$unwind` that keeps every

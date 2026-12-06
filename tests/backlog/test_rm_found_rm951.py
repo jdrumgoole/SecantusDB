@@ -135,10 +135,11 @@ def test_a_find_is_parsed_in_mongods_order(rust_mongo: Any, mongod: Any, coll: s
     assert _answers(rust_mongo, commands) == want
 
 
-@pytest.mark.backlog("RM-1016")
+@pytest.mark.backlog_fixed("RM-1016")
 def test_a_text_expression_is_parsed_in_its_place(rust_mongo: Any, mongod: Any) -> None:
-    """mongod parses the `$text` itself (4, 2), refuses it (27) ahead of a
-    fault after it, and refuses a hinted `count` of a view (2)."""
+    """mongod parsed the `$text` itself (4, 2), refused it (27) ahead of a
+    fault after it, and refused a hinted `count` of a view (2); this server
+    answered 27 for each, or the fault after it."""
     commands: list[dict] = [
         {"find": "plain", "filter": {"$text": {}}},
         {"find": "plain", "filter": {"$text": 1}},
@@ -163,3 +164,33 @@ def test_explain_of_a_time_series_update_is_refused(rust_mongo: Any, mongod: Any
     want = _answers(mongod, commands, run=False)
     assert all(a[:2] == ("err", 72) for a in want), want
     assert _answers(rust_mongo, commands, run=False) == want
+
+
+@pytest.mark.backlog_fixed("RM-1016")
+def test_a_text_argument_is_parsed_as_mongods(rust_mongo: Any, mongod: Any) -> None:
+    """mongod checks `$search`, then each option's type, then a field it does
+    not know; a fault ahead of the `$text` comes first, in `$and` too. A
+    `count` with a hint is refused (2) of a view or no collection, not with
+    an empty hint, and not of a collection."""
+    filters: list[dict] = [
+        {"$text": {"$search": 1}},
+        {"$text": {"$search": None}},
+        {"$text": {"$search": "a", "zz": 1}},
+        {"$text": {"zz": 1, "$search": "a", "$language": 1}},
+        {"$text": {"$search": "a", "$diacriticSensitive": 1, "$caseSensitive": 1}},
+        {"$text": {"$search": "a", "$diacriticSensitive": "x"}},
+        {"$text": {"$language": 1}},
+        {"$text": None},
+        {"a": {"$foo": 1}, **_TEXT},
+        {"$and": [{"x": 1}, {"a": {"$foo": 1}}, _TEXT]},
+        {"$and": [{"x": 1}, _TEXT, {"a": {"$foo": 1}}]},
+    ]
+    commands: list[dict] = [{"find": "plain", "filter": f} for f in filters]
+    for coll in ("plain", "gone", "view"):
+        for hint in ("nope", {}, {"x": 1}):
+            commands.append({"count": coll, "query": _TEXT, "hint": hint})
+        commands.append({"count": coll, "query": {"$text": {}}, "hint": "nope"})
+    want = _answers(mongod, commands)
+    # A count of no collection with an empty hint counts 0.
+    assert ("ok", "ok") not in want[: len(filters)], want
+    assert _answers(rust_mongo, commands) == want
