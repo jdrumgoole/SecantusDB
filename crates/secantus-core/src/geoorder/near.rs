@@ -586,11 +586,15 @@ impl SphereSearch {
         let mut level = 23;
         let mut cut = false;
         let estimate = loop {
-            let ranges: Vec<(i64, i64)> = centre_id
+            // mongod's intervals are in key order: the scan reads them in
+            // order, so an unsorted list skips entries (RM-1084, as RM-780
+            // for `2d`).
+            let mut ranges: Vec<(i64, i64)> = centre_id
                 .vertex_neighbors(level)
                 .iter()
                 .map(|c| (c.range_min().key(), c.range_max().key()))
                 .collect();
+            ranges.sort_unstable();
             if any_entry(&FieldBounds::Cells(ranges)) {
                 break AVG_EDGE.value(level) * EARTH_RADIUS_METERS;
             }

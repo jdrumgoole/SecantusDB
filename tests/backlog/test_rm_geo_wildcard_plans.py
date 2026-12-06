@@ -409,15 +409,17 @@ def test_a_sphere_near_after_an_equality_examines_mongods_keys(
     assert answers[1] == answers[0]
 
 
-@pytest.mark.backlog("RM-1084")
+@pytest.mark.backlog_fixed("RM-1084")
 def test_a_sphere_near_with_low_values_of_the_other_field_has_mongods_rings(
     mongod: Any, rust_mongo: Any
 ) -> None:
     """For `{pts: {$near: ...}, t: {$lte: 1}}` over `{t: 1, pts:
     "2dsphere"}` mongod 8.2.11 searches six rings (keys examined 16, 52,
-    31, 7, 3, 3); `secantusd-mdb` five (46, 42, 10, 3, 3). The same for
+    31, 7, 3, 3); `secantusd-mdb` searched five (46, 42, 10, 3, 3), as for
     `{$lt: 3}`, `{$in: [0, 2]}`, a descending `t`, and `t` after the geo
-    field."""
+    field. Its density estimator scanned the centre's four neighbour cells
+    in their unsorted order, so a scan past one interval skipped the
+    entries of an earlier one and the estimate came out coarser."""
     preds: list = [{"$lte": 1}, {"$lt": 3}, {"$in": [0, 2]}]
     indexes = [[("t", 1), ("pts", "2dsphere")], [("pts", "2dsphere"), ("t", -1)]]
     answers = [
