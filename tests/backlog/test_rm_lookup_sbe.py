@@ -811,7 +811,7 @@ def test_a_skip_or_limit_after_a_lookup_moves_into_the_query(
     assert _paged(rust_mongo) == _paged(mongod_rs)
 
 
-def _sbe_text(client: Any, pipeline: list) -> Any:
+def _sbe_text(client: Any, pipeline: list, options: dict | None = None) -> Any:
     """The SBE plan's text of an `aggregate` over `c`, its collection UUIDs
     blanked; `None` when the reply is classic."""
     client.drop_database("rm683lk")
@@ -822,7 +822,7 @@ def _sbe_text(client: Any, pipeline: list) -> Any:
     def run() -> Any:
         reply = db.command(
             "explain",
-            {"aggregate": "c", "pipeline": pipeline, "cursor": {}},
+            {"aggregate": "c", "pipeline": pipeline, "cursor": {}, **(options or {})},
             verbosity="queryPlanner",
         )
         winning = reply.get("queryPlanner", {}).get("winningPlan", {})
@@ -1000,12 +1000,55 @@ def _collated_fronts(client: Any) -> dict:
     }
 
 
-@pytest.mark.backlog("RM-1062")
+@pytest.mark.backlog_fixed("RM-1062")
 def test_a_lookup_behind_a_query_under_a_collation_is_explained_as_sbe(
     rust_mongo: Any,
     mongod_rs: Any,  # noqa: F811
 ) -> None:
     """mongod 8.2.11 explains a `$lookup` under a collation as SBE with a
     `$match`, `$limit`, `$skip` or `$sort` in front of it too; this server
-    explains it as a classic `$cursor` and `$lookup`."""
+    explained it as a classic `$cursor` and `$lookup`."""
     assert _collated_fronts(rust_mongo) == _collated_fronts(mongod_rs)
+
+
+def _collated_front_texts(client: Any) -> dict:
+    en = {"collation": {"locale": "en", "strength": 2}}
+    fronts = {
+        "match": [{"$match": {"a": {"$gt": 1}}}],
+        "skip and limit": [{"$skip": 1}, {"$limit": 2}],
+        "sort": [{"$sort": {"a": -1}}],
+        "sort on two keys": [{"$sort": {"a": -1, "b": 1}}],
+        "sort, then a limit": [{"$sort": {"a": 1}}, {"$limit": 2}],
+        "sort, then a skip": [{"$sort": {"a": 1}}, {"$skip": 1}],
+        "match, then sort": [{"$match": {"a": {"$gt": 1}}}, {"$sort": {"a": 1}}],
+    }
+    return {name: _sbe_text(client, front + [_join()], en) for name, front in fronts.items()}
+
+
+@pytest.mark.backlog_fixed("RM-1062")
+def test_a_query_under_a_collation_is_planned_under_the_lookup_as_mongod(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11's plan text for a `$lookup` under a collation behind a
+    filter, paging or a sort: the collator's slot is the first after the
+    scan's, and a sort key is `collComparisonKey(getSortKey*(s, c), c)`;
+    this server built no such plan before RM-1062."""
+    assert _collated_front_texts(rust_mongo) == _collated_front_texts(mongod_rs)
+
+
+def _collated_string_filter(client: Any) -> dict:
+    en = {"collation": {"locale": "en", "strength": 2}}
+    front = {"$match": {"a": {"$gt": "X"}}}
+    return {"string filter": _top(client, [front, _join()], _FOREIGN, options=en)}
+
+
+@pytest.mark.backlog("RM-1087")
+def test_a_lookup_behind_a_string_filter_under_a_collation_is_explained_as_sbe(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11 explains a `$lookup` under a collation behind a filter
+    that compares a string as SBE, the comparison taking the collator; this
+    server explains it as a classic `$cursor` and `$lookup`."""
+    assert _collated_string_filter(rust_mongo) == _collated_string_filter(mongod_rs)

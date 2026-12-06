@@ -202,7 +202,7 @@ def test_each_pre_image_takes_its_locks(rust_mongo: Any, mongod_rs: Any) -> None
 
     def collection(client: Any) -> list:
         # The global `r` is RM-977's; a retryable delete's transition lock
-        # is RM-1083's.
+        # was RM-1083's.
         return [
             (write, locks["Collection"], locks["Database"], locks["Global"]["w"])
             for write, locks in _locks(client, True)
@@ -217,13 +217,14 @@ def test_each_pre_image_takes_its_locks(rust_mongo: Any, mongod_rs: Any) -> None
     assert collection(rust_mongo) == want
 
 
-@pytest.mark.backlog("RM-1083")
+@pytest.mark.backlog_fixed("RM-1083")
 def test_a_retryable_delete_takes_the_transition_lock_per_round(
     rust_mongo: Any, mongod_rs: Any
 ) -> None:
-    """mongod 8.2.11: a retryable deleteOne takes the replication state
-    transition lock in IX twice, as often as the global lock; this server
-    takes it three times."""
+    """mongod 8.2.11: a retryable deleteOne's profile entry counts the
+    replication state transition lock in IX twice, as often as the global
+    lock; this server counted three, its command's lock at the session's
+    checkout among them."""
 
     def transition(client: Any) -> list:
         return [
@@ -236,6 +237,42 @@ def test_a_retryable_delete_takes_the_transition_lock_per_round(
     want = transition(mongod_rs)
     assert want == [(False, "deleteOne", {"w": 2}, 2), (True, "deleteOne", {"w": 3}, 3)], want
     assert transition(rust_mongo) == want
+
+
+@pytest.mark.backlog_fixed("RM-1083")
+@pytest.mark.parametrize("retryable", [True, False])
+def test_each_statements_entry_counts_its_own_locks(
+    rust_mongo: Any, mongod_rs: Any, retryable: bool
+) -> None:
+    """mongod 8.2.11 profiles each statement of an update or delete with
+    the locks that statement took: a retryable one matching a document
+    counts the transition, global, database and collection IX twice (its
+    round and its session's row), one matching nothing once. This server
+    counted the command's running totals."""
+    import pymongo
+
+    def entries(client: Any) -> list:
+        plain = pymongo.MongoClient(*client.address, directConnection=True, retryWrites=False)
+        out = []
+        try:
+            for ops in (
+                [pymongo.UpdateOne({"_id": i}, {"$set": {"z": 1}}) for i in (1, 99, 2)],
+                [pymongo.DeleteOne({"_id": i}) for i in (1, 99, 2)],
+            ):
+                db = _fresh(client, "rm1083")
+                db.command("profile", 2)
+                (db if retryable else plain["rm1083"]).c.bulk_write(ops)
+                db.command("profile", 0)
+                for e in db["system.profile"].find({"ns": "rm1083.c"}, sort=[("$natural", 1)]):
+                    out.append((e["op"], {k: v["acquireCount"] for k, v in e["locks"].items()}))
+        finally:
+            plain.close()
+            client.drop_database("rm1083")
+        return out
+
+    want = entries(mongod_rs)
+    assert len(want) == 6, want
+    assert entries(rust_mongo) == want
 
 
 @pytest.mark.backlog_fixed("RM-977")

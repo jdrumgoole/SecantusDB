@@ -1666,6 +1666,43 @@ fn rows_since(base: &LockRows, keep: impl Fn(&str) -> bool) -> LockRows {
     })
 }
 
+/// The locks the operation on this thread has taken so far, as a base a
+/// statement's own locks are counted from ([`operation_locks_since`]).
+#[derive(Clone, Default)]
+pub struct OperationLockBase(LockRows);
+
+/// The operation's locks as they stand: where a statement starts.
+pub fn operation_lock_base() -> OperationLockBase {
+    OperationLockBase(OP_LOCKS.with(|l| l.borrow().clone()))
+}
+
+thread_local! {
+    /// The operation's locks before an `update` or `delete` took its first
+    /// statement's round ([`Guard::statement`]).
+    static FIRST_STATEMENT_BASE: std::cell::RefCell<Option<LockRows>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Where an `update` or `delete` command's first statement starts: before
+/// the round its lock guard took for it, or the locks as they stand.
+pub fn first_statement_lock_base() -> OperationLockBase {
+    FIRST_STATEMENT_BASE
+        .with(|b| b.borrow_mut().take())
+        .map_or_else(operation_lock_base, OperationLockBase)
+}
+
+/// What the operation took since `base`, rendered as `locks`: an update
+/// or delete statement's profile entry, which counts its own statement's
+/// locks and none of its command's before it (measured 8.2.11 2026-12-06,
+/// RM-1083: each statement of a retryable three-statement update counts
+/// `ReplicationStateTransition: {w: 2}` and the global, database and
+/// collection IX twice when it matched, once when it did not; the
+/// command's transition lock at its session's checkout, and the earlier
+/// statements' rounds and profile writes, in none of them).
+pub fn operation_locks_since(base: &OperationLockBase) -> bson::Document {
+    render_locks(rows_since(&base.0, |_| true))
+}
+
 /// A transaction command's profile entry's `locks`: what its transaction
 /// took since the command began, the transaction's own locks for its first
 /// (measured 8.2.11 2026-11-28, RM-357: a transaction's first `insert`
@@ -2206,6 +2243,11 @@ impl Guard {
             }
             lm.release(owner);
         }
+        // The first statement's profile entry counts its round: the
+        // statements count from before it (RM-1083).
+        FIRST_STATEMENT_BASE.with(|b| {
+            *b.borrow_mut() = per_statement.then(|| OP_LOCKS.with(|l| l.borrow().clone()))
+        });
         let owner = lm.statement_owner();
         match acquire_chain(lm, owner, &chain) {
             Ok(()) => {
@@ -2280,6 +2322,7 @@ impl LockManager {
 
 impl Drop for Guard {
     fn drop(&mut self) {
+        FIRST_STATEMENT_BASE.with(|b| b.borrow_mut().take());
         STATEMENT_OWNER.with(|o| o.set(self.previous_owner));
         RUNNING.with(|r| *r.borrow_mut() = self.previous_running.take());
         if let Some(previous) = self.previous_round.take() {

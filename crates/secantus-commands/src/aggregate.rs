@@ -3396,6 +3396,10 @@ pub(crate) fn run_segmented(
             }
             let spec = stage.as_document().and_then(|d| d.get(name)).cloned();
             let bypass = bool_field(cmd_doc, "bypassDocumentValidation", false);
+            // A `$facet`'s sub-pipelines run behind the stages ahead of it
+            // (RM-1080).
+            let _ahead =
+                (name == "$facet").then(|| secantus_core::aggregate::facet_ahead(&pipeline[..at]));
             docs = apply_storage_stage(
                 name,
                 spec.as_ref(),
@@ -4500,6 +4504,10 @@ fn apply_facet(
     // before it runs (`nested_stage_problem`); a pipeline that reaches here
     // another way is held to the same spec and the same stages.
     let facets = facet_pipelines(spec)?;
+    // The stages ahead of the `$facet`: a `$sort` in a facet after a
+    // `$group` sizes each group as SBE built it, as with no `$facet`
+    // (measured 8.2.11, RM-1080).
+    let ahead = secantus_core::aggregate::facet_ahead_stages();
     let mut out = Document::new();
     // The size of the document being built (RM-211).
     let mut used = 0usize;
@@ -4508,6 +4516,7 @@ fn apply_facet(
             return Err(problem);
         }
         // Each sub-pipeline runs over its own copy of the input docs.
+        let _ahead = secantus_core::aggregate::facet_ahead(&ahead);
         let res = run_segmented(
             docs.clone(),
             sub_pipeline,

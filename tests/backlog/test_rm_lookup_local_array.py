@@ -170,11 +170,12 @@ def _null_at_a_position(client: Any) -> dict:
     }
 
 
-@pytest.mark.backlog("RM-1049")
+@pytest.mark.backlog_fixed("RM-1049")
 def test_a_null_match_on_an_array_position(
     rust_mongo: Any,
     mongod_rs: Any,  # noqa: F811
 ) -> None:
-    """mongod 8.2.11 does not match null where the array has no such
-    position, or holds no document there for the rest of the path."""
+    """This server matched null where the array had no such
+    position, or held a scalar there for the rest of the path; mongod
+    8.2.11 does not."""
     assert _null_at_a_position(rust_mongo) == _null_at_a_position(mongod_rs)

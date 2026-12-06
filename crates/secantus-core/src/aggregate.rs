@@ -52,6 +52,9 @@ pub fn apply_pipeline(
     // a pipeline nested inside this one (a `$lookup`'s) starts afresh.
     let behind = BEHIND.with(std::cell::Cell::take);
     let _behind = BehindStages(behind);
+    // The stages ahead of the `$facet` this pipeline is a facet of, taken
+    // so a pipeline nested inside it starts afresh (RM-1080).
+    let ahead = FACET_AHEAD.with(|a| std::mem::take(&mut *a.borrow_mut()));
     // A leading `$sort` the caller's query layer runs (RM-315).
     let leading = LEADING_SORT.with(|l| l.take());
     // What the caller asked to be told its stages pass on (RM-360).
@@ -78,6 +81,19 @@ pub fn apply_pipeline(
     // changed it in a way a later sort or window counts (RM-408). `None`:
     // every document is as it was read.
     let mut stores: Option<Vec<docstore::Stored>> = None;
+    // A facet takes the documents the stages ahead of the `$facet` handed
+    // it, stored as they left them: a classic `$group`'s built field by field, which
+    // a sort in the facet counts as it would with no `$facet` (measured
+    // 8.2.11: 20,650 bytes for the top 50 of 300 groups either way,
+    // RM-1080).
+    // An SBE `$group`'s a sort right behind it sizes itself
+    // (`after_sbe_group`).
+    let sbe_group_ahead = matches!(facet_group(&ahead), Some((_, true)));
+    if counts_storage(pipeline) {
+        if let Some((spec, false)) = facet_group(&ahead) {
+            stores = Some(group::output_stores(spec, &docs));
+        }
+    }
     let read_stores = |docs: &[Document]| -> Vec<docstore::Stored> {
         docs.iter()
             .map(|d| {
@@ -346,7 +362,7 @@ pub fn apply_pipeline(
             // 245 bytes a group, its 16-byte key included, RM-435).
             let sizes = match sizes {
                 None if source == Some(crate::sorter::SortSource::Stored)
-                    && after_sbe_group(before) =>
+                    && (after_sbe_group(before) || (before.is_empty() && sbe_group_ahead)) =>
                 {
                     // A key that is a sub-document is the group's built one,
                     // not a document read from BSON as the sorter sizes it.
@@ -525,6 +541,9 @@ pub fn apply_pipeline(
             continue;
         }
         let _shape = InputShape::set(shape_behind(behind, input_shape_at(&pipeline[..i])));
+        // A `$facet`'s sub-pipelines run behind the stages ahead of it
+        // (RM-1080).
+        let _facet = (name == "$facet").then(|| FacetAhead::set(&pipeline[..i]));
         docs = if matches!(name.as_str(), "$match" | "$unwind" | "$redact")
             && (memlimit::tracks_reads(i) || keeper.wants(i))
         {
@@ -2153,6 +2172,7 @@ fn facet_stage(
         return Err(Fallback::Defer); // Python raises 40169 (must be a non-empty object)
     }
     let n = s.len();
+    let ahead = FACET_AHEAD.with(|a| a.borrow().clone());
     let mut out = Document::new();
     // The output document's size so far (RM-211).
     let mut used = 0usize;
@@ -2175,6 +2195,10 @@ fn facet_stage(
         } else {
             docs.clone()
         };
+        // Each facet runs behind the stages ahead of the `$facet`: a
+        // `$sort` in it after a `$group` sizes the group as SBE built it,
+        // as it would with no `$facet` (measured 8.2.11, RM-1080).
+        FACET_AHEAD.with(|a| a.borrow_mut().clone_from(&ahead));
         let result = apply_pipeline(input, sub_pipeline, vars, coll)?;
         for d in &result {
             crate::memlimit::facet_add(&mut used, d)?;
@@ -2440,6 +2464,53 @@ fn limit_behind(after: &[Bson]) -> Option<usize> {
         }
     }
     limit
+}
+
+thread_local! {
+    /// The stages ahead of the `$facet` whose sub-pipelines run next
+    /// (RM-1080).
+    static FACET_AHEAD: std::cell::RefCell<Vec<Bson>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Holds the stages ahead of a `$facet` while it runs, for a caller that
+/// runs the `$facet` itself (RM-1080).
+pub fn facet_ahead(stages: &[Bson]) -> impl Drop {
+    FacetAhead::set(stages)
+}
+
+/// The stages ahead of the `$facet` now running, for a caller that runs its
+/// sub-pipelines: set each one with [`facet_ahead`] (RM-1080).
+pub fn facet_ahead_stages() -> Vec<Bson> {
+    FACET_AHEAD.with(|a| a.borrow().clone())
+}
+
+/// Holds the stages ahead of a `$facet` while it runs.
+struct FacetAhead;
+
+impl FacetAhead {
+    fn set(ahead: &[Bson]) -> Self {
+        FACET_AHEAD.with(|a| *a.borrow_mut() = ahead.to_vec());
+        FacetAhead
+    }
+}
+
+impl Drop for FacetAhead {
+    fn drop(&mut self) {
+        FACET_AHEAD.with(|a| a.borrow_mut().clear());
+    }
+}
+
+/// The `$group` the stages ahead of a `$facet` end with, `$match`es after
+/// it aside (they hand its documents on as it stored them), and whether it
+/// ran in SBE (RM-1080).
+fn facet_group(ahead: &[Bson]) -> Option<(&Bson, bool)> {
+    let at = ahead
+        .iter()
+        .rposition(|st| !matches!(stage_name_of(st), "$match" | crate::sbe::ENGINE_STAGE))?;
+    let spec = ahead[at].as_document()?.get("$group")?;
+    // An SBE `$group` is followed by the marker closing its section.
+    let sbe = ahead.len() > at + 1 && after_sbe_group(&ahead[..at + 2]);
+    Some((spec, sbe))
 }
 
 /// Whether `before` ends with the SBE section [`crate::sbe::mark`] closes

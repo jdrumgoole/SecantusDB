@@ -1082,6 +1082,9 @@ struct Ran {
     /// statement took (RM-357), where its line prints the transaction's
     /// running totals above (RM-715).
     entry_locks: Option<Document>,
+    /// Outside a transaction, the statement's entry's `locks`: what it took
+    /// since it started (RM-1083). `None` where the entry prints `locks`.
+    own_locks: Option<Document>,
     /// The command's flow control tickets so far, as its locks.
     flow_control: i64,
     took_global: bool,
@@ -1229,7 +1232,11 @@ impl Statement {
         let locks = match &self.ran.entry_locks {
             Some(locks) => locks.clone(),
             None => {
-                let mut locks = self.ran.locks.clone();
+                let mut locks = self
+                    .ran
+                    .own_locks
+                    .clone()
+                    .unwrap_or_else(|| self.ran.locks.clone());
                 if self.ran.took_global {
                     bump_global_is(&mut locks);
                 }
@@ -1298,6 +1305,9 @@ pub(crate) struct Statements<'a> {
     /// The command's `comment`, which mongod shows last in each statement
     /// it logs and profiles (measured 8.2.11, RM-581).
     comment: Option<Bson>,
+    /// The operation's locks when the next statement starts: the command's
+    /// start, then the end of each statement's profile write (RM-1083).
+    lock_base: crate::lock_manager::OperationLockBase,
 }
 
 struct Open {
@@ -1316,6 +1326,9 @@ struct Open {
     counts: Option<crate::storage::OperationCounts>,
     /// The thread's CPU clock when the statement started.
     cpu: Option<i64>,
+    /// The operation's locks when the statement started, before its write
+    /// round: its profile entry counts what it took since (RM-1083).
+    locks: crate::lock_manager::OperationLockBase,
 }
 
 /// What the statement running on this thread's plan was and examined
@@ -1354,6 +1367,7 @@ impl<'a> Statements<'a> {
             read_concern: crate::opdebug::read_concern(request),
             comment: request.get("comment").cloned(),
             planning_mark: crate::explain::planning_spent(),
+            lock_base: crate::lock_manager::first_statement_lock_base(),
         }
     }
 
@@ -1389,6 +1403,7 @@ impl<'a> Statements<'a> {
                 planning: self.planning_mark,
                 counts,
                 cpu: crate::opdebug::thread_cpu_nanos(),
+                locks: self.lock_base.clone(),
             });
         }
     }
@@ -1410,6 +1425,7 @@ impl<'a> Statements<'a> {
                 planning: self.planning_mark,
                 counts,
                 cpu: crate::opdebug::thread_cpu_nanos(),
+                locks: self.lock_base.clone(),
             });
         }
     }
@@ -1439,6 +1455,7 @@ impl<'a> Statements<'a> {
         let entry_locks = crate::lock_manager::transaction_statement_locks();
         let in_txn = entry_locks.is_some();
         let locks = crate::lock_manager::operation_locks(false);
+        let own_locks = (!in_txn).then(|| crate::lock_manager::operation_locks_since(&open.locks));
         // The statement's query keys the plan cache as a `find` of it does.
         let hashes = self.storage.and_then(|s| {
             let mut query = doc! { "find": open.coll.clone(), "filter": open.command.get("q").cloned().unwrap_or(Bson::Document(Document::new())) };
@@ -1466,6 +1483,7 @@ impl<'a> Statements<'a> {
                 - then.map_or(0, |c| c.oplog_slot_micros),
             locks,
             entry_locks,
+            own_locks,
             flow_control: crate::lock_manager::flow_control_tickets(),
             took_global: crate::lock_manager::took_global() && !in_txn,
             read_concern: crate::slowop::replicated().then(|| self.read_concern.clone()),
@@ -1581,6 +1599,8 @@ impl<'a> Statements<'a> {
                 }
             });
         }
+        // The next statement counts from here, its profile write excluded.
+        self.lock_base = crate::lock_manager::operation_lock_base();
     }
 }
 
@@ -1686,6 +1706,7 @@ pub(crate) fn refused_statement(
         millis: worked.as_millis() as i64,
         ran: Ran {
             entry_locks: crate::lock_manager::transaction_statement_locks(),
+            own_locks: None,
             locks: crate::lock_manager::operation_locks(false),
             flow_control: crate::lock_manager::flow_control_tickets(),
             took_global: crate::lock_manager::took_global()

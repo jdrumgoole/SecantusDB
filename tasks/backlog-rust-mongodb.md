@@ -1314,17 +1314,20 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       have, mongod's `otherNss` order is its hash set's, and the rest is
       unmeasured: a probe must find a difference before a test can assert it
       Backlog-ID: RM-532
-- [ ] **A `$lookup` behind a query under a collation is explained as a
-      classic stage.** mongod 8.2.11 explains a `$lookup` under the
-      command's collation as SBE with a `$match`, `$limit`, `$skip` or
-      `$sort` in front of it too; this server's builder (`lookup.rs`'s
-      `build`) declines a filter, an index seek, paging, a sort or a
-      projection under a collation, whichever join follows, and explains a
-      classic `$cursor` and `$lookup`. Measured: the engine and strategy
-      (`HashJoin`) only. The text and slots of each front under the
-      collator are still to measure. Found 2026-12-01 working RM-859.
-      Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_lookup_behind_a_query_under_a_collation_is_explained_as_sbe
-      Backlog-ID: RM-1062
+- [ ] **A `$lookup` behind a string comparison, an index seek or a
+      projection under a collation is explained as a classic stage.**
+      Since RM-1062 (2026-12-06) a `$lookup` under the command's collation
+      is built in SBE behind a filter no collator changes, a `$skip` /
+      `$limit` and a sort on top-level fields (`collComparisonKey`).
+      mongod 8.2.11 builds it behind a filter comparing a string too, the
+      comparison taking the collator (`(move(l2.0) ==[s4] "X")`, the
+      collator's slot the first after the scan's); `lookup.rs`'s
+      `collation_blind` declines any string, regex, object or array operand.
+      An index seek, a `$project` in front and a dotted sort key (the
+      collator passed to `getNonLeafSortKey*` as well) are declined too,
+      and their text is unmeasured. Found 2026-12-06 working RM-1062.
+      Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_lookup_behind_a_string_filter_under_a_collation_is_explained_as_sbe
+      Backlog-ID: RM-1087
 - [ ] **A `$lookup` beside other pushed stages is explained as a classic
       stage.** mongod 8.2.11 runs a `$lookup` in SBE after a `$group`
       in front, and with an inclusion `$project`, `$group` or `$count`
@@ -1355,17 +1358,6 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       joined object. Found 2026-11-26 working RM-683.
       Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_lookup_among_other_pushed_stages_is_explained_as_sbe
       Backlog-ID: RM-827
-- [ ] **A null match on an array position matches an array without it.**
-      `find({"w.0": null})` returns `{w: []}` here and not on mongod 8.2.11,
-      nor does `{"w.0.y": null}` return `{w: []}`, `{w: [5]}`, `{w: [null]}`
-      or `{w: [1, 2]}`, or `{"w.y.0": null}` a `{w: {y: []}}`, there; `$eq`,
-      a `$in` with a null and (inverted) `$ne` likewise. So a `$lookup`
-      on such a `foreignField` joins them to a null too. A position that
-      is absent, or holds no document, gives `resolve_path` (`query.rs`)
-      a missing candidate, which null matches; its raw twin needs the same
-      rule. Found 2026-12-01 working RM-904.
-      Verify: tests/backlog/test_rm_lookup_local_array.py::test_a_null_match_on_an_array_position
-      Backlog-ID: RM-1049
 - [ ] **The operation rows `currentOp` lists lack mongod's detail.** Since
       2026-10-20 a registry of running operations stands behind
       `currentOp`, `$currentOp` (with `idleCursors`) and `killOp`, which
@@ -2325,7 +2317,20 @@ would see them. What is left:
       both branches but through the `b_1` / `b_1_c_1` pair, nor `a_1_c_1`
       with `b_1_c_1`); `or_variants` (RM-826) offers the full product up to
       ten, eleven plans. Which pairs the enumerator drops is not modelled.
-      Found 2026-11-28 (RM-826).
+      Found 2026-11-28 (RM-826). Measured again 2026-12-06 (8.2.11 macOS),
+      as (branch `{a: 3, b: 1}`, branch `{b: 5}`): with `b_1` for the
+      second branch, the first reads `a_1`, `a_1_c_1`, `b_1_c_1`,
+      `c_1_a_1` or `AND_SORTED(a_1, b_1)`; with `b_1_c_1`, only `a_1` or
+      `b_1`; then `FETCH(c_1_a_1)`. So no plan pushes `c` into both
+      branches here (yet `{$or: [{a: 3}, {b: 5}], c: {$lt: 3}}` does), and
+      `(b_1, b_1)` is missing. The model is `plan_enumerator.cpp`
+      (r8.2.1): `prepMemo` (OR children each an AND memo, outside preds
+      routed per branch), `enumerateOneIndex` + `enumerateAndIntersect`
+      (choice order over `unordered_map`s of index ids), `nextMemo`'s
+      `OrAssignment` odometer capped at `_orLimit` 10, with the `$or`'s
+      children in canonical order (the leaf `{b: 5}` before the AND, so it
+      changes fastest). Needs a port of that memo, not a patch to
+      `or_variants`; sizing: several days.
       Verify: tests/backlog/test_rm_found_2026_11_28_rm826.py::test_an_or_of_a_compound_branch_enumerates_mongods_combinations
       Backlog-ID: RM-852
 - [ ] **RUST MongoDB server: a change stream's `docsExamined` leaves out
@@ -3208,17 +3213,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       Verify: tests/backlog/test_rm_740_timeseries_ddl_log.py::test_a_time_series_collections_ddl_shows_mongods_change_events
       Backlog-ID: RM-891
 
-## Found working RM-740, time-series DDL (2026-11-29)
-
-- [ ] **A retryable deleteOne takes the replication state transition
-      lock once too often.** mongod 8.2.11's profile entry of a retryable
-      deleteOne counts the transition lock in IX 2 times, as often as the
-      global, database and collection locks (3 with a pre-image, as the
-      global lock). This server counts 3 (4 with a pre-image). Found
-      working RM-976 (2026-12-05).
-      Verify: tests/backlog/test_rm_found_rm914.py::test_a_retryable_delete_takes_the_transition_lock_per_round
-      Backlog-ID: RM-1083
-
 ## Found working RM-732, hashed indexes (2026-11-23)
 
 Each was measured against mongod 8.2.11 beside a hashed-index probe
@@ -3391,14 +3385,13 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       `$unwind`, not inferred from its neighbours.
       Verify: tests/backlog/test_rm_found_2026_12_02_rm903.py::test_a_limit_is_copied_ahead_of_an_unwind_behind_a_smaller_one
       Backlog-ID: RM-1079
-- [ ] **A `$sort` inside a `$facet` after a `$group` counts too few bytes.**
-      mongod 8.2.11 counts 20,650 bytes in `totalBytesSorted` for
-      `[$addFields, $group, {$facet: {f: [{$sort: {n: 1, _id: 1}}, {$limit:
-      50}]}}]` over 300 groups, as it does with no `$facet`; this server
-      11,175 (9 kept: 3,693 to 2,001). With no `$group` ahead, over the
-      collection's documents, the two agree, so the facet's sort sizes a
-      group as a document read from the store rather than as the `$group`'s
-      output (`sort_source`, `secantus-core/src/aggregate.rs`, and the
-      RM-435 sizing of a group SBE built).
-      Verify: tests/backlog/test_rm_found_2026_12_02_rm903.py::test_a_facets_sort_after_a_group_counts_mongods_bytes
-      Backlog-ID: RM-1080
+- [ ] **A `$facet` with two sorting facets counts one sort too few.**
+      mongod 8.2.11 counts 19,170 bytes in `totalBytesSorted` for
+      `{$facet: {f: [{$sort: {n: 1, _id: 1}}, {$limit: 30}], h: <the
+      same>}}` over 300 documents, three times one facet's 6,390, and 25,560
+      (four times) for three such facets; with a `$group` ahead, `f` then an
+      unlimited `g` counts `g`'s sort twice. This server counts each facet's
+      sort once (12,780 and 19,170). Which facet mongod counts twice, and
+      why, is unmeasured: probe a sort in only the second of two facets.
+      Verify: tests/backlog/test_rm_found_2026_12_02_rm903.py::test_a_facet_with_two_sorting_facets_counts_mongods_bytes
+      Backlog-ID: RM-1086
