@@ -1071,7 +1071,7 @@ def test_a_view_read_for_a_constant_is_pulled_up(
     assert _plan(rust_pg, query) == expected
 
 
-@pytest.mark.backlog("RP-1751")
+@pytest.mark.backlog_fixed("RP-1751")
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
@@ -1110,10 +1110,145 @@ def test_a_view_read_for_a_constant_is_pulled_up(
                 "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=4)",
             ],
         ),
+        # A literal's cast is folded to a constant (`eval_const_expressions`).
+        (
+            "explain select a, 1::int8 from e limit 3",
+            [
+                "Limit  (cost=0.00..0.04 rows=3 width=12)",
+                "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=12)",
+            ],
+        ),
+        # Every DISTINCT pathkey redundant: a Unique of no columns, one row.
+        (
+            "explain select distinct 1, 'x'::text from e",
+            [
+                "Unique  (cost=0.00..15.00 rows=1 width=36)",
+                "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=36)",
+            ],
+        ),
+        (
+            "explain select distinct 1 from e where a = 5",
+            [
+                "Unique  (cost=0.00..17.50 rows=1 width=4)",
+                "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=4)",
+                "        Filter: (a = 5)",
+            ],
+        ),
+        (
+            "explain select 1::int4, generate_series from generate_series(1, 3)",
+            ["Function Scan on generate_series  (cost=0.00..0.03 rows=3 width=8)"],
+        ),
+        # An InitPlan's output in the place of the constant.
+        (
+            "explain select a, (select 1) from e where a in (select a from k)",
+            [
+                "Hash Join  (cost=27.51..45.15 rows=1000 width=8)",
+                "  Hash Cond: (e.a = k.a)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+                "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=4)",
+                "  ->  Hash  (cost=15.00..15.00 rows=1000 width=4)",
+                "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=4)",
+            ],
+        ),
+        (
+            "explain select a, (select 1) from e limit 3",
+            [
+                "Limit  (cost=0.01..0.06 rows=3 width=8)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+                "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=8)",
+            ],
+        ),
+        (
+            "explain select distinct (select 1) from e",
+            [
+                "Unique  (cost=0.01..15.01 rows=1 width=4)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+                "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=4)",
+            ],
+        ),
+        (
+            "explain select (select 1) from generate_series(1, 3)",
+            [
+                "Function Scan on generate_series  (cost=0.01..0.04 rows=3 width=4)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            ],
+        ),
+        # Priced, the IN's join hashes the filtered side, as PostgreSQL does.
+        (
+            "explain select a, 'x'::text from e where b = 'v1' and a in (select a from k)",
+            [
+                "Hash Join  (cost=18.75..38.50 rows=100 width=36)",
+                "  Hash Cond: (k.a = e.a)",
+                "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=4)",
+                "  ->  Hash  (cost=17.50..17.50 rows=100 width=4)",
+                "        ->  Seq Scan on e  (cost=0.00..17.50 rows=100 width=4)",
+                "              Filter: (b = 'v1'::text)",
+            ],
+        ),
+        (
+            "explain select a, 1 from k where a < 10 limit 3",
+            [
+                "Limit  (cost=0.28..2.99 rows=3 width=8)",
+                "  ->  Index Only Scan using k_pkey on k  (cost=0.28..8.43 rows=9 width=8)",
+                "        Index Cond: (a < 10)",
+            ],
+        ),
     ],
 )
 def test_a_plan_with_a_constant_target_is_priced(
     query: str, expected: list[str], rust_pg: Any
 ) -> None:
-    """Each prints `cost=0.00..0.00 rows=0 width=0` on every node (RP-1751)."""
+    """Each printed `cost=0.00..0.00 rows=0 width=0` on every node
+    (RP-1751): the Limit, Unique, Function Scan and join pricers declined
+    any computed select-list entry, and a literal's cast was not folded."""
+    assert _plan(rust_pg, query) == expected
+
+
+@pytest.mark.backlog_fixed("RP-2097")
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            "explain select a, (select 1) + 1 from e limit 3",
+            [
+                "Limit  (cost=0.01..0.06 rows=3 width=8)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+                "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1000 width=8)",
+            ],
+        ),
+    ],
+)
+def test_an_operator_over_an_initplan_under_a_limit_is_priced(
+    query: str, expected: list[str], rust_pg: Any
+) -> None:
+    """It printed `cost=0.00..0.00 rows=0 width=0` on the Limit and its
+    scan (RP-2097): the operator over the InitPlan's output is evaluated
+    for every row the scan returns, one `cpu_operator_cost` each."""
+    assert _plan(rust_pg, query) == expected
+
+
+@pytest.mark.backlog("RP-2098")
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            "explain select distinct a, 1 from e",
+            [
+                "HashAggregate  (cost=20.00..30.00 rows=1000 width=8)",
+                "  Group Key: a, 1",
+                "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=8)",
+            ],
+        ),
+    ],
+)
+def test_a_distinct_of_a_column_and_a_constant_is_hashed(
+    query: str, expected: list[str], rust_pg: Any
+) -> None:
+    """It prints an unpriced `Unique` straight over the scan, a plan
+    PostgreSQL never makes (RP-2098)."""
     assert _plan(rust_pg, query) == expected

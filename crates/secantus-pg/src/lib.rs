@@ -52304,13 +52304,13 @@ impl PgHandler {
                                 && sel.join.is_none()
                                 && sel.windows.is_empty()
                                 && !sel.columns.is_empty()
-                                && sel.casts.iter().all(Option::is_none)
-                                && sel.columns.iter().all(|(_, f)| *f == series.column)
                             {
-                                tree.estimate = Some(scan_estimate::series_scan_estimate(
-                                    series,
-                                    sel.columns.len(),
-                                ));
+                                // Of its column, or constants (RP-1751).
+                                if let Some(estimate) =
+                                    scan_estimate::series_target_estimate(sel, series)
+                                {
+                                    tree.estimate = Some(estimate);
+                                }
                             }
                         }
                     }
@@ -54263,6 +54263,16 @@ impl PgHandler {
                 // The scan beneath may be an index scan the executor reads
                 // by; the path drawn is the one priced.
                 if tree.name == "Unique"
+                    && tree.children.len() == 1
+                    && tree.children[0].children.is_empty()
+                    && explain::is_relation_scan(&tree.children[0].name)
+                {
+                    if let Statement::Select(sel) = inner.as_ref() {
+                        self.price_constant_distinct(sel, &mut tree);
+                    }
+                }
+                if tree.name == "Unique"
+                    && tree.estimate.is_none()
                     && tree.children.len() == 1
                     && tree.children[0].children.is_empty()
                     && explain::is_relation_scan(&tree.children[0].name)

@@ -3424,10 +3424,8 @@ impl PgHandler {
         // unpriced.
         let mut target_width = 0;
         for c in sel.casts.iter().flatten() {
-            let secantus_pgplan::ColumnExpr::Const { result_type, .. } = c else {
-                return None;
-            };
-            target_width += type_width(result_type, -1);
+            // Or one `eval_const_expressions` folds to one (RP-1751).
+            target_width += const_entry_width(c)?;
         }
         // A LEFT join's WHERE is applied above it, where a conjunct on the
         // nullable side can reduce it to an inner join
@@ -7594,11 +7592,19 @@ impl PgHandler {
             || !sel.order.is_empty()
             || !matches!(sel.distinct, secantus_pgplan::Distinct::None)
             || sel.with_ties
-            || sel.casts.iter().any(Option::is_some)
         {
             return None;
         }
-        let fields: Vec<String> = sel.columns.iter().map(|(_, f)| f.clone()).collect();
+        // A computed entry that reads no column -- a constant, an
+        // InitPlan's output, an operator over them -- is computed per row
+        // the scan returns, at its type's width (RP-1751).
+        if sel.casts.iter().flatten().any(|c| {
+            !matches!(c, secantus_pgplan::ColumnExpr::Const { .. })
+                && !matches!(c, secantus_pgplan::ColumnExpr::Row { fields, .. } if fields.is_empty())
+        }) {
+            return None;
+        }
+        let (cost, consts, fields) = target_cost(sel)?;
         // `preprocess_limit`: a constant LIMIT of 0 or less is estimated
         // as one row.
         let count = sel.limit.map_or(0, |n| n.max(1));
@@ -7611,7 +7617,54 @@ impl PgHandler {
         };
         let (estimate, index, _) =
             self.upper_scan_beside(&sel.table, &sel.filter, exprs, &fields, &want)?;
+        let (startup, total, rows, width) = estimate;
+        let estimate = (startup, total + cost * rows, rows, width + consts);
         Some((estimate, index, limit_estimate(estimate, sel.offset, count)))
+    }
+
+    /// A SELECT DISTINCT of constants alone over one user table's scan
+    /// (RP-1751). Every DISTINCT pathkey is redundant
+    /// (`pathkey_is_redundant`: an equivalence class with a constant), so
+    /// `create_distinct_paths` puts a Unique of no columns over every
+    /// path, the cheapest kept, and `estimate_num_groups` of expressions
+    /// reading no column is one row. A Unique of no columns costs nothing
+    /// more than its input (`create_upper_unique_path`), so the
+    /// HashAggregate also offered never wins. Prices `tree` (a Unique over
+    /// the scan) and leaves it alone where the shape is any other.
+    pub(crate) fn price_constant_distinct(
+        &self,
+        sel: &secantus_pgplan::Select,
+        tree: &mut crate::explain::PlanNode,
+    ) {
+        if sel.columns.is_empty()
+            || sel.residual.is_some()
+            || sel.sub.is_some()
+            || sel.series.is_some()
+            || sel.join.is_some()
+            || !sel.windows.is_empty()
+            || sel.limit.is_some()
+            || sel.offset != 0
+            || !sel.order.is_empty()
+            || !matches!(sel.distinct, secantus_pgplan::Distinct::All)
+            || sel.with_ties
+        {
+            return;
+        }
+        let Some((width, fields)) = const_target(sel) else {
+            return;
+        };
+        if !fields.is_empty() {
+            return;
+        }
+        let Some((scan, index, _)) =
+            self.upper_scan(&sel.table, &sel.filter, &[], &PathWant::default())
+        else {
+            return;
+        };
+        let scan = (scan.0, scan.1, scan.2, scan.3 + width);
+        crate::explain::scan_path_node(&mut tree.children[0], index, &sel.table);
+        tree.children[0].estimate = Some(scan);
+        tree.estimate = Some(unique_estimate(scan, 0, 1.0));
     }
 
     /// One table's scan under a Sort, a Limit or an Aggregate (RP-382):
@@ -7677,6 +7730,7 @@ impl PgHandler {
             || sel.with_ties
             || sel.casts.iter().any(Option::is_some)
             || isel.limit.is_none()
+            || isel.casts.iter().any(Option::is_some)
         {
             return None;
         }
@@ -11544,6 +11598,26 @@ pub(crate) fn series_scan_estimate(series: &secantus_pgplan::Series, columns: us
     )
 }
 
+/// [`series_scan_estimate`] of a select list of the series' column and
+/// constants (RP-1751): a constant costs nothing per row
+/// (`cost_qual_eval` of a `Const`) and is its type's width
+/// (`set_pathtarget_cost_width`). `None` for any other entry.
+pub(crate) fn series_target_estimate(
+    sel: &secantus_pgplan::Select,
+    series: &secantus_pgplan::Series,
+) -> Option<Estimate> {
+    let (mut plain, mut consts) = (0, 0);
+    for (i, (_, field)) in sel.columns.iter().enumerate() {
+        match sel.casts.get(i).and_then(Option::as_ref) {
+            None if *field == series.column => plain += 1,
+            Some(e) => consts += const_entry_width(e)?,
+            None => return None,
+        }
+    }
+    let (startup, total, rows, width) = series_scan_estimate(series, plain);
+    Some((startup, total, rows, width + consts))
+}
+
 /// `cost_functionscan` of a `generate_series` scan with a Filter (RP-847):
 /// every row the series yields pays `cpu_tuple_cost` and the quals, and
 /// the estimate is the rows times their selectivity. The scan returns its
@@ -11819,10 +11893,10 @@ const UNIT_COST_OPERATORS: &[&str] = &[
 /// expression over one row (RP-333): each operator one `cpu_operator_cost`
 /// (its function's `procost`), a column, a constant or a parameter free. A
 /// subtree reading no column is folded to a constant by
-/// `eval_const_expressions` and costs nothing. `None` for any node not
-/// modelled here: a cast (a relabelling, a cast function or an I/O
-/// conversion, priced differently), a function call, an operator not
-/// known to cost one.
+/// `eval_const_expressions` and costs nothing, as does a literal's cast
+/// (RP-1751). `None` for any node not modelled here: any other cast (a
+/// relabelling, a cast function or an I/O conversion, priced
+/// differently), a function call, an operator not known to cost one.
 fn row_expr_ops(n: &pg_query::protobuf::Node, nparams: usize) -> Option<(u32, bool)> {
     expr_ops(n, nparams, false).map(|(o, r)| (o as u32, r))
 }
@@ -11849,6 +11923,19 @@ fn expr_ops(n: &pg_query::protobuf::Node, nparams: usize, calls: bool) -> Option
         // is evaluated for every row, as one over a column is (RP-1332).
         N::TypeCast(_) if secantus_pgplan::init_plan_param(n).is_some() => Some((0.0, true)),
         N::ParamRef(p) => Some((0.0, usize::try_from(p.number).ok()? > nparams)),
+        // A literal's cast is a constant: an unknown literal's is typed by
+        // the parser itself, and a built-in type's literal cast to another
+        // is folded by `eval_const_expressions` (`1::int4`, RP-1751). A
+        // cast of anything else may run a non-immutable function, which is
+        // not folded, and is not priced here.
+        N::TypeCast(tc)
+            if matches!(
+                tc.arg.as_deref().and_then(|a| a.node.as_ref()),
+                Some(N::AConst(_))
+            ) =>
+        {
+            Some((0.0, false))
+        }
         N::AExpr(e) if e.kind == pg_query::protobuf::AExprKind::AexprOp as i32 => {
             let op = match e.name.last()?.node.as_ref()? {
                 N::String(s) => s.sval.as_str(),
@@ -11970,6 +12057,48 @@ pub(crate) fn computed_reads(sel: &secantus_pgplan::Select) -> Vec<String> {
         }
     }
     out
+}
+
+/// A select list of plain columns and constants (RP-1751): the constants'
+/// width, each its type's (`set_pathtarget_cost_width`; a `Const` costs
+/// nothing per row), and the columns' stored fields. `None` for any
+/// other computed entry.
+pub(crate) fn const_target(sel: &secantus_pgplan::Select) -> Option<(i64, Vec<String>)> {
+    let (mut width, mut fields) = (0, Vec::new());
+    for (i, (_, field)) in sel.columns.iter().enumerate() {
+        match sel.casts.get(i).and_then(Option::as_ref) {
+            None => fields.push(field.clone()),
+            Some(e) => width += const_entry_width(e)?,
+        }
+    }
+    Some((width, fields))
+}
+
+/// The width of a select-list entry that reads nothing of the row and
+/// costs nothing per row (RP-1751): a literal, an expression of built-in
+/// type over constants alone (`1::int4`), which `eval_const_expressions`
+/// folds to one, or an InitPlan's output parameter, which is read per row
+/// for nothing (`cost_qual_eval` of a `Param`). Its type's width
+/// (`set_pathtarget_cost_width`). `None` for any other entry, an operator
+/// over an InitPlan's output among them.
+pub(crate) fn const_entry_width(e: &secantus_pgplan::ColumnExpr) -> Option<i64> {
+    match e {
+        secantus_pgplan::ColumnExpr::Const { result_type, .. } => Some(type_width(result_type, -1)),
+        secantus_pgplan::ColumnExpr::Row {
+            expr,
+            fields,
+            params,
+            result_type,
+            ..
+        } if fields.is_empty()
+            && secantus_pgplan::pgtypes::oid_of_name(result_type)
+                .is_some_and(|oid| oid < 10000) =>
+        {
+            let (ops, _) = expr_ops(expr, params.len(), true)?;
+            (ops == 0.0).then(|| type_width(result_type, -1))
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn target_cost(sel: &secantus_pgplan::Select) -> Option<(f64, i64, Vec<String>)> {
@@ -12222,8 +12351,15 @@ mod target_tests {
         );
         // Folded by `eval_const_expressions`: free.
         assert_eq!(row_expr_ops(&target("select $1 + 2"), 1), Some((0, false)));
-        // Not modelled: a cast, a function call.
+        // A literal's cast is a constant (RP-1751).
+        assert_eq!(row_expr_ops(&target("select 1::int4"), 1), Some((0, false)));
+        assert_eq!(
+            row_expr_ops(&target("select $2 + 1::int8"), 1),
+            Some((1, true))
+        );
+        // Not modelled: any other cast, a function call.
         assert_eq!(row_expr_ops(&target("select $2::text"), 1), None);
+        assert_eq!(row_expr_ops(&target("select ($1 + 1)::text"), 1), None);
         assert_eq!(row_expr_ops(&target("select abs($2)"), 1), None);
     }
 }
