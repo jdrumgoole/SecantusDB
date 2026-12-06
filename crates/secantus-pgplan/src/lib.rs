@@ -14492,7 +14492,12 @@ fn plan_explain_statement(
     }
     // A join alias's columns are its sides' own (RP-471).
     join_alias::flatten_join_aliases(&mut query, lookup)?;
-    // A simple FROM-subquery is merged into its parent (RP-422).
+    // A simple FROM-subquery is merged into its parent (RP-422), and so
+    // is a view read alone, the subquery the rewriter makes it (RP-1750).
+    // Under ANALYZE a view runs as written.
+    if !options.analyze {
+        subquery_pullup::pull_up_lone_view(&mut query, lookup)?;
+    }
     subquery_pullup::pull_up_simple_subquery(&mut query, lookup)?;
     // So is a view, a CTE or a subquery that is a JOIN's side, before any
     // join is planned or removed (RP-1157). Under ANALYZE the statement

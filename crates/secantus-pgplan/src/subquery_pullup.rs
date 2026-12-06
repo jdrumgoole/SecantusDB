@@ -7,8 +7,10 @@
 //! subquery with no column alias list, over a subquery that reads one
 //! plain table with at most a WHERE, and whose output is `*` or plain
 //! column references. Every parent reference must name one of the
-//! subquery's columns. Anything else (a star over a column list, a
-//! sublink, a set operation, an aggregate, a LIMIT) is left as written.
+//! subquery's columns; a parent `*` over a column list is that list
+//! (RP-1750). A view read alone is merged as the subquery its definition
+//! is (`pull_up_lone_view`, RP-1750). Anything else (a sublink, a set
+//! operation, an aggregate, a LIMIT) is left as written.
 
 use super::*;
 use pg_query::protobuf::{BoolExpr, BoolExprType, ColumnRef, Node, SelectStmt};
@@ -170,6 +172,48 @@ pub(crate) fn pull_up_simple_subquery(
         )
     );
     let mut copy = s.clone();
+    // `*` or `s.*` over a column list is that list, as parse analysis
+    // expands it (`ExpandColumnRefStar`): `select * from kv`, the view
+    // stored as `SELECT k.a, k.b FROM k`, reads `k.a, k.b` (RP-1750).
+    if !star_inner {
+        let star_of_s = |t: &Node| match t.node.as_ref() {
+            Some(N::ResTarget(rt)) => match rt.val.as_deref().and_then(|v| v.node.as_ref()) {
+                Some(N::ColumnRef(c)) => match c.fields.as_slice() {
+                    [f] => matches!(f.node.as_ref(), Some(N::AStar(_))),
+                    [q, f] => {
+                        matches!(f.node.as_ref(), Some(N::AStar(_)))
+                            && matches!(q.node.as_ref(), Some(N::String(q)) if q.sval == alias)
+                    }
+                    _ => false,
+                },
+                _ => false,
+            },
+            _ => false,
+        };
+        if copy.target_list.iter().any(star_of_s) {
+            let mut list = Vec::new();
+            for t in std::mem::take(&mut copy.target_list) {
+                if !star_of_s(&t) {
+                    list.push(t);
+                    continue;
+                }
+                list.extend(cols.iter().map(|(out, _)| Node {
+                    node: Some(N::ResTarget(Box::new(pg_query::protobuf::ResTarget {
+                        name: out.clone(),
+                        val: Some(Box::new(Node {
+                            node: Some(N::ColumnRef(ColumnRef {
+                                fields: vec![string_node(&alias), string_node(out)],
+                                location: -1,
+                            })),
+                        })),
+                        location: -1,
+                        ..Default::default()
+                    }))),
+                }));
+            }
+            copy.target_list = list;
+        }
+    }
     let mut ok = true;
     // A bare column reference in the output keeps its name.
     for t in &mut copy.target_list {
@@ -261,6 +305,98 @@ pub(crate) fn pull_up_simple_subquery(
     copy.from_clause = sub.from_clause.clone();
     *s = copy;
     Ok(())
+}
+
+/// `pull_up_subqueries` for a view an EXPLAINed SELECT reads alone
+/// (RP-1750, RP-2043): the rewriter makes the view the subquery its
+/// definition is, which `pull_up_simple_subquery` merges as it merges
+/// one written in the FROM -- so `select 1 from kv`, `kv` the view
+/// `select * from k`, plans as `select 1 from k`. A view over a view
+/// pulls up from the inside out. Left as written unless the whole chain
+/// pulls up, and for a `security_barrier` view (planned as its subquery,
+/// RP-1704), a column alias list, `ONLY`, a WITH that could shadow the
+/// view's name, and while row-level security is in force (the view's
+/// tables are read under its owner's policies, which the expansion
+/// applies).
+pub(crate) fn pull_up_lone_view(
+    query: &mut N,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+) -> Result<()> {
+    let N::SelectStmt(s) = query else {
+        return Ok(());
+    };
+    if crate::rls::active() {
+        return Ok(());
+    }
+    if let Some(pulled) = lone_view_pulled_up(s, lookup, 0)? {
+        **s = pulled;
+    }
+    Ok(())
+}
+
+/// `s` with the view it reads alone merged into it, or `None`.
+fn lone_view_pulled_up(
+    s: &SelectStmt,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+    depth: usize,
+) -> Result<Option<SelectStmt>> {
+    if depth > 16
+        || s.op != pg_query::protobuf::SetOperation::SetopNone as i32
+        || s.with_clause.is_some()
+    {
+        return Ok(None);
+    }
+    let [item] = s.from_clause.as_slice() else {
+        return Ok(None);
+    };
+    let Some(N::RangeVar(rv)) = item.node.as_ref() else {
+        return Ok(None);
+    };
+    if !rv.catalogname.is_empty()
+        || !(rv.schemaname.is_empty() || rv.schemaname == "public")
+        || !rv.inh
+        || rv.alias.as_ref().is_some_and(|a| !a.colnames.is_empty())
+        || crate::is_security_barrier_view(&rv.relname)
+    {
+        return Ok(None);
+    }
+    let Some(definition) = crate::view_definition(&rv.relname) else {
+        return Ok(None);
+    };
+    // A definition that does not parse is the view's planning's to raise.
+    let Ok(N::SelectStmt(body)) = parse_one(&definition) else {
+        return Ok(None);
+    };
+    let mut body = *body;
+    // The view it reads alone pulls up first, or it is no plain table.
+    if let Some(inner) = lone_view_pulled_up(&body, lookup, depth + 1)? {
+        body = inner;
+    }
+    let mut copy = s.clone();
+    copy.from_clause = vec![Node {
+        node: Some(N::RangeSubselect(Box::new(
+            pg_query::protobuf::RangeSubselect {
+                lateral: false,
+                subquery: Some(Box::new(Node {
+                    node: Some(N::SelectStmt(Box::new(body))),
+                })),
+                alias: Some(pg_query::protobuf::Alias {
+                    aliasname: join_removal::shown_name(rv),
+                    colnames: Vec::new(),
+                }),
+            },
+        ))),
+    }];
+    let mut q = N::SelectStmt(Box::new(copy));
+    pull_up_simple_subquery(&mut q, lookup)?;
+    let N::SelectStmt(copy) = q else {
+        return Ok(None);
+    };
+    let pulled = !matches!(
+        copy.from_clause.as_slice(),
+        [one] if matches!(one.node.as_ref(), Some(N::RangeSubselect(_)))
+    );
+    Ok(pulled.then_some(*copy))
 }
 
 /// The relation name a FROM-side placeholder carries while the pulled-up
@@ -1483,6 +1619,81 @@ pub(crate) fn pull_up_join_sides(query: &mut N, lookup: &dyn Fn(&str) -> Option<
     }
     if let Some(pulled) = filter_relations(pulled, &filtered) {
         **s = pulled;
+    }
+}
+
+#[cfg(test)]
+mod rp1750_lone_view_pullup {
+    use super::*;
+
+    /// `sql` with the view it reads alone and its FROM subquery pulled
+    /// up, as SQL; table `k (a int, b text)`.
+    fn pulled(sql: &str) -> String {
+        let lookup = |name: &str| -> Option<TableDef> {
+            (name == "k").then(|| {
+                TableDef::new(
+                    name,
+                    vec![
+                        secantus_pgcatalog::Column::new("a", "int4", false),
+                        secantus_pgcatalog::Column::new("b", "text", false),
+                    ],
+                )
+            })
+        };
+        let tree = pg_query::parse(sql).unwrap();
+        let mut q = tree.protobuf.stmts[0]
+            .stmt
+            .as_ref()
+            .unwrap()
+            .node
+            .clone()
+            .unwrap();
+        pull_up_lone_view(&mut q, &lookup).unwrap();
+        pull_up_simple_subquery(&mut q, &lookup).unwrap();
+        Node { node: Some(q) }.deparse().unwrap()
+    }
+
+    /// A view read alone is its table, from the inside out, and a star
+    /// over the column list a view is stored as is that list (RP-1750).
+    #[test]
+    fn a_view_read_alone_is_its_table() {
+        crate::set_views(vec![
+            ("kv".into(), "SELECT k.a, k.b FROM k".into()),
+            ("kv2".into(), "SELECT kv.a AS z FROM kv".into()),
+            ("ks".into(), "SELECT k.a, k.b FROM k".into()),
+            ("kl".into(), "SELECT k.a, k.b FROM k LIMIT 5".into()),
+        ]);
+        crate::set_security_barrier_views(vec!["ks".into()]);
+        let cases = [
+            ("select 1 from kv", "SELECT 1 FROM k"),
+            (
+                "select a from kv where a = 3",
+                "SELECT k.a AS a FROM k WHERE k.a = 3",
+            ),
+            ("select * from kv", "SELECT k.a AS a, k.b AS b FROM k"),
+            ("select * from kv k", "SELECT k.a AS a, k.b AS b FROM k"),
+            ("select z from kv2", "SELECT k.a AS z FROM k"),
+            (
+                "select s.* from (select a as x, b from k) s",
+                "SELECT k.a AS x, k.b AS b FROM k",
+            ),
+            // Left as written: a security barrier view, a column alias
+            // list, ONLY, a WITH, a view that does not pull up.
+            ("select a from ks", "SELECT a FROM ks"),
+            ("select x from kv as v(x, y)", "SELECT x FROM kv v(x, y)"),
+            ("select a from only kv", "SELECT a FROM ONLY kv"),
+            (
+                "with kv as (select 1 as a) select a from kv",
+                "WITH kv AS (SELECT 1 AS a) SELECT a FROM kv",
+            ),
+            ("select a from kl", "SELECT a FROM kl"),
+        ];
+        let got: Vec<_> = cases.iter().map(|(sql, _)| pulled(sql)).collect();
+        crate::set_views(Vec::new());
+        crate::set_security_barrier_views(Vec::new());
+        for ((sql, want), got) in cases.iter().zip(got) {
+            assert_eq!(got, *want, "{sql}");
+        }
     }
 }
 
