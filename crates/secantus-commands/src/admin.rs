@@ -23,8 +23,7 @@
 //! * `listIndexes` `NamespaceNotFound` on a missing collection (returns an empty
 //!   cursor instead).
 //! * `dropIndexes` by key-spec document (only by name / `"*"`).
-//! * `serverStatus` reports a minimal subset; `collStats` / `dbStats` use
-//!   `dataSize` for `storageSize` (no separate on-disk accounting).
+//! * `serverStatus` reports a minimal subset.
 //! * `writeConcern`, `_reject_oplog_rs_write`.
 
 use bson::{doc, Bson, Document};

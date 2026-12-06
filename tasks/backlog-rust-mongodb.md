@@ -1163,7 +1163,7 @@ against mongod 8.2.11 (standalone, or a one-member replica set where it
 needs sessions) with a `secantusd-mdb` built from tree `af2629ec`. The gap
 tests are in `tests/backlog/test_rm_found_2026_10_20b.py` and ask mongod
 live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
-`j: true` durability (RM-186), `storageSize` (RM-922).
+`j: true` durability (RM-186).
 
 - **Scope decision — a snapshot read at a past time needs a store whose
   data tables are not logged** (Joe, 2026-10-25). WiredTiger keeps no
@@ -1584,22 +1584,6 @@ Still different:
 - **Not a divergence a server could close — `dbHash` on `admin`.**
   `admin.system.keys` holds random signing keys, a digest no server could
   match (formerly part of RM-040).
-- [ ] **`storageSize` and the index sizes are not the tables' bytes on disk.**
-      `collStats`, `$collStats` and `dbStats` answer `dataSize` as
-      `storageSize`, an estimate of the entries as each index's size, and 0
-      free bytes. mongod reads each table's file size (and, for the free
-      sizes, the block manager's bytes available for reuse) from its
-      WiredTiger statistics. Measured on 2,000 documents after `fsync`: mongod
-      73728 and `_id_` 65536, here 488000 and 28000. Since storage-model phase
-      5 each collection and index has its own table, and
-      `Storage::table_statistics` reads its statistics (RM-040). With
-      `statistics=(none)` in the engine's configuration mongod's whole
-      `collStats` fails with 43 CursorNotFound as it reads the size (`unable
-      to open cursor at URI statistics:table:<ident> for statistic: 2018.
-      reason: Invalid argument`); here only the `wiredTiger` sections carry
-      the error. (Split from RM-040.)
-      Verify: tests/backlog/test_rm_040_split.py::test_sizes_are_the_tables_bytes_on_disk
-      Backlog-ID: RM-922
 - [ ] **`latencyStats` and `top` do not count a `$graphLookup`'s searches.**
       mongod counts an access of the stage's collection for each search it
       makes, which its cache of what earlier searches found decides (10 for
@@ -2262,8 +2246,7 @@ masks only the write-conflict cause. What is left:
 `tools/probes/time_series.py`, mongod 8.2.11: 191 scenarios on a fresh
 database each (what `create` accepts, inserts, reads, where measurements are
 placed, the restricted writes, indexes, `collMod`, rename and the rest). The
-Rust server differs on 1 (2026-11-11): `collStats`' sizes -- its storage size,
-as on every collection (RM-922), and its index sizes, 0 while the indexes are
+Rust server differs on 1 (2026-11-11): `collStats`' index sizes, 0 while the indexes are
 not built over the buckets (RM-457); a second, `listCollections` order, differs in the runs where
 mongod's own order comes out the other way.
 Since 2026-11-11 this server keeps a time-series collection as mongod does:

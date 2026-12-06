@@ -21,11 +21,12 @@ def _fresh(client: Any, name: str) -> Any:
     return client[name]
 
 
-@pytest.mark.backlog("RM-922")
+@pytest.mark.backlog_fixed("RM-922")
 def test_sizes_are_the_tables_bytes_on_disk(rust_mongo: Any, mongod: Any) -> None:
     """After a checkpoint mongod's `storageSize` and index sizes are whole
     4096-byte blocks of each table's file, the compressed records smaller
-    than `size`, and `dbStats` sums them."""
+    than `size`, and `dbStats` sums them. This server answered
+    `dataSize` and an estimate of the entries."""
 
     def run(client: Any) -> tuple:
         db = _fresh(client, "rm040sz")
