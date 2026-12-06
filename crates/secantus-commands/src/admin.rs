@@ -2279,25 +2279,43 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
         return Ok(e.into_reply());
     }
     let storage = ctx.storage()?;
-    if let Some(Bson::Array(specs)) = doc.get("indexes") {
-        if let Some(spec) = specs.iter().find_map(|s| match s {
-            Bson::Document(s) if s.contains_key("clustered") => Some(s),
-            _ => None,
-        }) {
-            let exists = storage
-                .collection_exists(&ctx.db_name, &coll)
-                .map_err(command_error)?;
-            let clustered = exists
-                && storage
-                    .get_collection_options(&ctx.db_name, &coll)
-                    .is_ok_and(|o| o.contains_key("clusteredIndex"));
-            return Ok(clustered_build_problem(spec, exists, clustered).into_reply());
-        }
-    }
-    let specs: Vec<Bson> = match doc.get("indexes") {
+    let mut specs: Vec<Bson> = match doc.get("indexes") {
         Some(Bson::Array(a)) => a.clone(),
         _ => Vec::new(),
     };
+    // A clustered spec matching a clustered collection's clustered index is
+    // an index that already exists (RM-858): mongod drops it from the
+    // request and builds the rest.
+    let mut clustered_existed = false;
+    if specs
+        .iter()
+        .any(|s| matches!(s, Bson::Document(s) if s.contains_key("clustered")))
+    {
+        let exists = storage
+            .collection_exists(&ctx.db_name, &coll)
+            .map_err(command_error)?;
+        let clustered_index = if exists {
+            storage
+                .get_collection_options(&ctx.db_name, &coll)
+                .ok()
+                .and_then(|o| o.get_document("clusteredIndex").ok().cloned())
+        } else {
+            None
+        };
+        let mut kept = Vec::with_capacity(specs.len());
+        for spec in specs {
+            match &spec {
+                Bson::Document(s) if s.contains_key("clustered") => {
+                    match clustered_spec_existing(s, exists, clustered_index.as_ref()) {
+                        Ok(()) => clustered_existed = true,
+                        Err(e) => return Ok(e.into_reply()),
+                    }
+                }
+                _ => kept.push(spec),
+            }
+        }
+        specs = kept;
+    }
 
     // `commitQuorum` (4.4+) accepts an integer, `"majority"`, or `"votingMembers"`;
     // any other string is an unknown write-concern mode (mongo-ruby-driver's
@@ -2341,7 +2359,7 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
         .collect();
     // Every spec is checked before anything is created: an invalid spec used
     // to leave the collection, and the specs before it, created.
-    if specs.is_empty() {
+    if specs.is_empty() && !clustered_existed {
         return Ok(
             CommandError::new(2, "BadValue", "Must specify at least one index to create")
                 .into_reply(),
@@ -2439,7 +2457,7 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
         }));
     }
     let mut any_created = false;
-    let mut any_existed = false;
+    let mut any_existed = clustered_existed;
     // The indexes this request has built so far: mongod builds a request's
     // indexes together, so one that fails leaves none of them.
     let mut built_here: Vec<Document> = Vec::new();
@@ -2860,7 +2878,7 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
     // mongod's reply, in its order: the two counts, whether the collection
     // was created (left out when nothing was built), the commit quorum a
     // replica-set member reports, and the no-op note.
-    let all_existed = !any_created && !specs.is_empty();
+    let all_existed = !any_created && (!specs.is_empty() || clustered_existed);
     // A collection created here already has its `_id` index when counted.
     let before = if created_coll && ts_fields.is_none() {
         before.max(1)
@@ -3883,7 +3901,7 @@ fn wt_strerror(code: i32) -> &'static str {
 /// index specification"), then `clustered` and `unique` in the order given
 /// must convert to bool (14), then a false `clustered` is 6492800 and a
 /// missing or false `unique` 67. A spec that passes is refused by the build
-/// ([`clustered_build_problem`]).
+/// ([`clustered_spec_existing`]).
 fn clustered_spec_problem(spec: &Document, text: &str) -> Option<CommandError> {
     let in_spec = |code: i32, name: &str, why: &str| {
         CommandError::new(
@@ -3929,44 +3947,83 @@ fn clustered_spec_problem(spec: &Document, text: &str) -> Option<CommandError> {
     None
 }
 
-/// A clustered spec that parsed, refused as mongod's build refuses it: on a
-/// collection that does not exist yet (6100900), or on one that is not
-/// clustered (6243700, quoting the spec with `v` filled in), which every
-/// collection is that was not created clustered. On a clustered collection
-/// mongod checks the spec against its clustered index (a no-op when it
-/// matches); that is not built yet and the spec is refused as before (RM-858).
-fn clustered_build_problem(spec: &Document, exists: bool, clustered: bool) -> CommandError {
-    if clustered {
-        let text = argtypes::render_stage_value(&Bson::Document(spec.clone()));
-        return CommandError::new(
-            197,
-            "InvalidIndexSpecificationOption",
-            format!(
-                "Error in specification {text} :: caused by :: The field 'clustered' is not \
-                 valid for an index specification. Specification: {text}"
-            ),
-        );
-    }
+/// A clustered spec that parsed, checked as mongod's build checks it
+/// (measured 8.2.11, 2026-12-06, RM-858): on a collection that does not
+/// exist yet it is 6100900. On a clustered collection a spec whose key is
+/// the clustered index's key is that index, already there (`Ok`), unless it
+/// names a different `v` (6100908); an `_id` key other than `{_id: 1}`, or the name `_id_` on another key, is 2.
+/// Any other spec, and any spec on a collection that is not clustered, is
+/// 6243700, quoting the spec with `v` filled in.
+fn clustered_spec_existing(
+    spec: &Document,
+    exists: bool,
+    clustered_index: Option<&Document>,
+) -> Result<(), CommandError> {
     if !exists {
-        return CommandError::new(
+        return Err(CommandError::new(
             6100900,
             "Location6100900",
             "Cannot implicitly create a new collection with createIndex 'clustered' option",
-        );
+        ));
+    }
+    if let Some(ci) = clustered_index {
+        let key = spec.get_document("key").ok();
+        if key.is_some() && key == ci.get_document("key").ok() {
+            let theirs = ci
+                .get("v")
+                .map_or(2, |v| crate::util::as_i64(v).unwrap_or(2));
+            if let Some(v) = spec.get("v") {
+                if crate::util::as_i64(v) != Some(theirs) {
+                    let text = argtypes::render_stage_value(&Bson::Document(spec.clone()));
+                    return Err(CommandError::new(
+                        6100908,
+                        "Location6100908",
+                        format!(
+                            "Error in specification {text} :: caused by :: Cannot create an \
+                             index with the same key pattern as the collection's \
+                             clusteredIndex but a different 'v' field"
+                        ),
+                    ));
+                }
+            }
+            return Ok(());
+        }
+        if let Some(k) = key.filter(|k| k.len() == 1 && k.contains_key("_id")) {
+            let shown = argtypes::render_stage_value(&Bson::Document(k.clone()));
+            return Err(CommandError::new(
+                2,
+                "BadValue",
+                format!("The field 'key' for an _id index must be {{_id: 1}}, but got {shown}"),
+            ));
+        }
+        if spec.get_str("name") == Ok("_id_") {
+            let shown = key.map_or_else(
+                || "{}".to_string(),
+                |k| argtypes::render_stage_value(&Bson::Document(k.clone())),
+            );
+            return Err(CommandError::new(
+                2,
+                "BadValue",
+                format!(
+                    "The index name '_id_' is reserved for the _id index, which must have key \
+                     pattern {{_id: 1}}, found key: {shown}"
+                ),
+            ));
+        }
     }
     let mut shown = spec.clone();
     if !shown.contains_key("v") {
         shown.insert("v", 2);
     }
     let text = argtypes::render_stage_value(&Bson::Document(shown));
-    CommandError::new(
+    Err(CommandError::new(
         6243700,
         "Location6243700",
         format!(
             "Error in specification {text} :: caused by :: Cannot create index with option \
              'clustered' that does not match an existing clustered index"
         ),
-    )
+    ))
 }
 
 /// The option fields mongod's index-spec parse reads, checked as it reads

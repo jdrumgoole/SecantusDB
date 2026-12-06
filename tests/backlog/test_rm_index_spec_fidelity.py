@@ -533,19 +533,26 @@ def test_a_clustered_option_on_an_index_spec_is_read_as_mongod_reads_it(
     assert on_existing(rust_mongo) == on_existing(mongod)
 
 
-@pytest.mark.backlog("RM-858")
+@pytest.mark.backlog_fixed("RM-858")
 def test_a_matching_clustered_spec_on_a_clustered_collection_is_a_no_op(
     rust_mongo: Any, mongod: Any
 ) -> None:
     """On a clustered collection mongod 8.2.11 (2026-11-29) answers a
     clustered spec matching its clustered index as a no-op ("all indexes
     already exist"), and one with a different `v` as 6100908. This server
-    refuses the spec as unknown (197) there."""
+    refused the spec as unknown (197) there."""
 
     def answers(client: Any) -> list:
         db = client["spec_found"]
         out = []
-        for extra in ({}, {"v": 1}):
+        for extra in (
+            {},
+            {"v": 1},
+            {"v": 2},
+            {"key": {"a": 1}},
+            {"key": {"_id": -1}},
+            {"key": {"a": 1}, "name": "_id_"},
+        ):
             db.drop_collection("t")
             db.create_collection("t", clusteredIndex={"key": {"_id": 1}, "unique": True})
             spec = {"key": {"_id": 1}, "name": "ix", "clustered": True, "unique": True, **extra}
@@ -562,3 +569,41 @@ def test_a_matching_clustered_spec_on_a_clustered_collection_is_a_no_op(
     theirs = answers(mongod)
     assert theirs[0][0] == "ok", theirs
     assert answers(rust_mongo) == theirs
+
+
+@pytest.mark.backlog_fixed("RM-858")
+def test_a_matching_clustered_spec_beside_another_builds_only_the_other(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """mongod 8.2.11 (2026-12-06) drops a clustered spec matching the
+    collection's clustered index from a request and builds the rest, noting
+    "index already exists"."""
+
+    def answers(client: Any) -> list:
+        db = client["spec_found_mixed"]
+        out = []
+        clustered = {"key": {"_id": 1}, "name": "ix", "clustered": True, "unique": True}
+        other = {"key": {"b": 1}, "name": "b_1"}
+        for specs in (
+            [clustered, other],
+            [other, clustered],
+            [clustered, {**clustered, "name": "iy"}],
+        ):
+            db.drop_collection("t")
+            db.create_collection("t", clusteredIndex={"key": {"_id": 1}, "unique": True})
+            reply = db.command("createIndexes", "t", indexes=specs)
+            out.append(
+                {
+                    k: reply.get(k)
+                    for k in (
+                        "numIndexesBefore",
+                        "numIndexesAfter",
+                        "note",
+                        "createdCollectionAutomatically",
+                    )
+                }
+            )
+            out.append(sorted(ix["name"] for ix in db["t"].list_indexes()))
+        return out
+
+    assert answers(rust_mongo) == answers(mongod)
