@@ -728,18 +728,39 @@ def test_geo_near_and_its_distances_are_planned_and_keyed_as_near(
     assert answers[1] == answers[0]
 
 
-@pytest.mark.backlog("RM-1035")
+@pytest.mark.backlog_fixed("RM-1035")
 def test_a_bare_geojson_near_has_mongods_query_shape_hash(mongod: Any, rust_mongo: Any) -> None:
     """mongod 8.2.11's explain gives a near query on a bare GeoJSON point a
-    `queryShapeHash`; `secantusd-mdb` gives none."""
+    `queryShapeHash`; `secantusd-mdb` gave none."""
 
     def shape(coll: Any, flt: dict) -> Any:
         return coll.database.command(
             {"explain": {"find": coll.name, "filter": flt}, "verbosity": "queryPlanner"}
         ).get("queryShapeHash")
 
-    conds = [{"$near": NEAR_PT}, {"$nearSphere": NEAR_PT, "$maxDistance": 5}]
-    answers = [_near_answers(c, "shape", "2dsphere", conds, shape) for c in (mongod, rust_mongo)]
+    reversed_pt = {"coordinates": [5, 5], "type": "Point"}
+    conds = [
+        {"$near": NEAR_PT},
+        {"$near": reversed_pt},
+        {"$nearSphere": NEAR_PT, "$maxDistance": 5},
+        {"$geoNear": NEAR_PT, "$maxDistance": 5},
+        {"$near": NEAR_PT, "$uniqueDocs": True},
+        {"$near": {"$geometry": {"coordinates": [5, 5]}}},
+        {"$near": {**NEAR_PT, "$minDistance": 1}},
+    ]
+    legacy = [
+        {"$near": [5, 5, 2]},
+        {"$near": [5, 5], "$uniqueDocs": True},
+        {"$near": {"x": 5, "y": 5, "d": 2}},
+        {"$geoNear": [5, 5]},
+    ]
+    answers = [
+        [
+            _near_answers(c, "shape", "2dsphere", conds, shape),
+            _near_answers(c, "shape_2d", "2d", legacy, shape),
+        ]
+        for c in (mongod, rust_mongo)
+    ]
     assert answers[1] == answers[0]
 
 

@@ -3053,18 +3053,6 @@ produce the dump it exists for.
       the planner built.
       Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_sphere_nears_explain_applies_every_predicate_it_absorbs
       Backlog-ID: RM-1056
-- [ ] **A near query on a bare GeoJSON point has no `queryShapeHash`.**
-      Found closing RM-847 (2026-12-01, mongod 8.2.11). mongod's explain
-      hashes `{p: {$near: {type: "Point", coordinates: [5, 5]}}}` (one hash
-      whichever of `type` and `coordinates` is first; `crs`, an extra
-      member and a missing `type` each change it); `secantusd-mdb` gives
-      none (`near` in `query_shape.rs`). Two shapes were tried and hash
-      wrongly: the `$geometry` representative with `type` first, and with
-      `coordinates` first. Every `$geoNear` operator, `$uniqueDocs`, a
-      legacy point's third number and a `$geometry` with no `type` have
-      none either.
-      Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_bare_geojson_near_has_mongods_query_shape_hash
-      Backlog-ID: RM-1035
 
 ## Found making mongod open our stores (storage-model phase 7, 2026-11-21)
 
