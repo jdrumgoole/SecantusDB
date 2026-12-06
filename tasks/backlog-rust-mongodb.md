@@ -2954,20 +2954,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
 
 ## Found while working the storage model (2026-11-19)
 
-- [ ] **A single-document `update` or `delete` that matches nothing tests its
-      filter a second time.** A filter that draws `$rand` answers differently
-      each time it runs, so the share of statements that match counts the
-      runs. Over 1,500 statements `{$and: [{k: i}, {$expr: {$lt: [{$rand: {}},
-      0.5]}}]}` (an unindexed `k`), mongod 8.2.11 matched 720 of `update`
-      and 715 of `delete` with `limit: 1`, half, as it tests each document
-      once; this server matched 1,133 and 1,125, three quarters: a statement
-      the first test turns away is tried again. `multi: true`, `limit: 0`
-      and `findAndModify` match half on both. A write that matches nothing
-      reads the collection twice. Found 2026-11-28 converting RM-391's test
-      to a count (RM-814).
-      Verify: tests/backlog/test_rm_found_2026_11_28_single_write_retest.py::test_a_single_update_or_delete_tests_a_miss_once
-      Backlog-ID: RM-855
-
 - [ ] **A write to a collection waits for a running write's whole statement.**
       mongod 8.2.11 lets a second writer update a document while a
       `deleteMany` is still testing it: a `deleteMany` of one slow document

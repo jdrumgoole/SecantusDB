@@ -3125,6 +3125,11 @@ pub(crate) struct Selection {
     /// time, as it takes its documents ([`pinned`]). Its counts and `run`
     /// are noted then.
     pub pending: Option<Box<PendingRead>>,
+    /// A write of one whose read ran to its end and matched nothing: the
+    /// write takes no document, as mongod tests each document's filter once
+    /// (RM-855). An upsert's read is not trusted this way: the store looks
+    /// again under its own lock, so it sees what was written since.
+    pub missed: bool,
 }
 
 /// A write of many's read, run as the write takes its documents (RM-323):
@@ -3200,6 +3205,7 @@ impl Pin {
     pub(crate) fn of(selection: Selection) -> Self {
         match selection.pending {
             Some(read) => Pin::Read(read),
+            None if selection.missed => Pin::Rows(Vec::new()),
             None if selection.rids.is_empty() => Pin::Store(selection.matched),
             None => Pin::Rows(selection.matched),
         }
@@ -3292,6 +3298,7 @@ pub(crate) fn write_selection(
                 tried: None,
             }),
             pending: None,
+            missed: false,
         }));
     }
     let opts = super::stream::Options {
@@ -3336,6 +3343,7 @@ pub(crate) fn write_selection(
                 buffer,
                 upsert,
             })),
+            missed: false,
         }));
     }
     // A write of one stops at the first match, and counts to there; past a
@@ -3354,6 +3362,7 @@ pub(crate) fn write_selection(
         run.tried = Some(stream.tried_run(read, at, handed));
     }
     let first = batch.docs.first().cloned();
+    let missed = !upsert && batch.rids.is_empty() && batch.exhausted;
     let mut rids = batch.rids.clone();
     // What the read matched, so that the write does not test it again: mongod
     // tests a write's filter once per document (RM-391).
@@ -3386,6 +3395,7 @@ pub(crate) fn write_selection(
         summary,
         run: counted,
         pending: None,
+        missed,
     }))
 }
 

@@ -1,6 +1,6 @@
 """A divergence found while converting RM-391's test to a count (RM-814,
 2026-11-28): a single-document `update` or `delete` that matches nothing
-tests its filter again.
+tested its filter again (fixed: a read that matched nothing now ends the write).
 
 A filter that draws `$rand` answers differently each time it runs, so the
 share of statements that match counts how often the filter ran. mongod
@@ -43,7 +43,7 @@ def _matched(client: Any) -> dict[str, int]:
     return out
 
 
-@pytest.mark.backlog("RM-855")
+@pytest.mark.backlog_fixed("RM-855")
 def test_a_single_update_or_delete_tests_a_miss_once(rust_mongo: Any, mongod_rs: Any) -> None:
     theirs = _matched(mongod_rs)
     assert all(_LOW <= v <= _HIGH for v in theirs.values()), theirs
