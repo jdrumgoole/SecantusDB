@@ -1856,18 +1856,6 @@ Still different, all 77:
   two answers on the same data: in 32 runs it cached `c` over `(1, inf]`
   23 times and over `[-inf, 5)` (with `a_1`) 9 times. This server always
   gives the second. Repeat such a comparison before filing it.
-- [ ] **A single-field sparse index's `$exists: true` is rechecked when the
-      index is multikey.** mongod 8.2.11 takes the bounds as exact: no FETCH
-      filter, and a
-      `COUNT_SCAN` for a count. Do not change the tightness alone: over a
-      sparse multikey `a.b_1` this server's scan examines 18 keys of 16
-      documents where mongod's examines 6 of 5, and only the recheck keeps
-      the count at 5. Those extra keys come first (whether they are stored
-      or only derived was not traced). `plan::use_index` and
-      `bounds::leaf_bounds` (`$exists`) decide it. Found 2026-12-01 working
-      RM-909.
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm909.py::test_exists_over_a_multikey_sparse_index_is_exact, tests/backlog/test_rm_found_2026_12_01_rm909.py::test_a_sparse_dotted_multikey_index_holds_mongods_keys
-      Backlog-ID: RM-993
 - [ ] **An object-form `$elemMatch` in an `$or` branch gets fewer plans than
       mongod's.** For `{$or: [{d: {$elemMatch: {e: {$lt: 3}}}}, {b: 5}], z:
       null}` over `a_1`, `b_1`, `d.e_1`, `a_1_d.e_1` and `b_1_d.e_1`, mongod
