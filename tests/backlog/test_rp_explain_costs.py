@@ -10332,8 +10332,8 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  ->  Seq Scan on e (never executed)",
         ],
     ),
-    # Measured likewise (RP-1778, open): a volatile Filter's count is the
-    # run's own.
+    # Measured likewise (RP-1778, fixed): a volatile Filter's count is the
+    # run's own, kept while the statement executes.
     "analyze of a volatile filtered seq scan under a limit": (
         "RP-1778",
         _ANALYSED,
@@ -10342,6 +10342,33 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         [
             "Limit (actual rows=4 loops=1)",
             "  ->  Seq Scan on e (actual rows=4 loops=1)",
+            "        Filter: (random() < '2'::double precision)",
+        ],
+    ),
+    # Measured likewise (RP-1778, fixed): the rows the document filter
+    # beside it removed count too.
+    "analyze of a volatile qual beside a column filter under a limit": (
+        "RP-1778",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) select * from e"
+        " where b = 'v3' and random() < 2 limit 4",
+        [
+            "Limit (actual rows=4 loops=1)",
+            "  ->  Seq Scan on e (actual rows=4 loops=1)",
+            "        Filter: ((b = 'v3'::text) AND (random() < '2'::double precision))",
+            "        Rows Removed by Filter: 29",
+        ],
+    ),
+    # Measured likewise (RP-1778, fixed): the scan returns the rows OFFSET
+    # skips as well.
+    "analyze of a volatile filtered seq scan under an offset and limit": (
+        "RP-1778",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) select * from e"
+        " where random() < 2 offset 2 limit 4",
+        [
+            "Limit (actual rows=4 loops=1)",
+            "  ->  Seq Scan on e (actual rows=6 loops=1)",
             "        Filter: (random() < '2'::double precision)",
         ],
     ),
@@ -30684,6 +30711,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1778",
         "RP-1777",
         "RP-1771",
         "RP-2106",

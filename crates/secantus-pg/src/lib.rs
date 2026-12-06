@@ -46257,13 +46257,35 @@ impl PgHandler {
         // with it every equal row behind it, so `SELECT DISTINCT -28 FROM t
         // WHERE <per-row test>` answered nothing (sqllogictest). Only TRUE keeps a row, so SQL's three-valued logic falls out:
         // a NULL result excludes the row exactly as PostgreSQL does.
+        // Under a LIMIT straight over the scan, `ExecLimit` pulls no row
+        // past OFFSET + LIMIT, so the qual is never evaluated for the rows
+        // behind them: a volatile call there is not made, and an error
+        // there is not raised (`where 10 / (5 - a) > 0 limit 2` returns two
+        // rows; RP-2112).
         if let Some(residual) = sel.residual.as_ref() {
+            let wanted = sel.limit.filter(|_| limit_stops_scan).map(|l| {
+                usize::try_from(sel.offset.max(0).saturating_add(l.max(0))).unwrap_or(usize::MAX)
+            });
             let mut kept = Vec::with_capacity(docs.len());
+            let mut evaluated = 0usize;
             for d in docs {
+                if wanted == Some(kept.len()) {
+                    break;
+                }
+                evaluated += 1;
                 let v = secantus_pgplan::apply_row_expr(residual, &d).map_err(|e| Self::err(&e))?;
                 if v == Bson::Boolean(true) {
                     kept.push(d);
                 }
+            }
+            if sel.join.is_none() && sel.sub.is_none() && sel.series.is_none() {
+                join_analyze::record_scan_run(join_analyze::ScanRun {
+                    table: sel.table.clone(),
+                    residual: residual.clone(),
+                    evaluated,
+                    kept: kept.len(),
+                    stopped: wanted == Some(kept.len()),
+                });
             }
             docs = kept;
         }
@@ -55484,6 +55506,8 @@ impl PgHandler {
                     .flatten();
                 // ANALYZE runs the statement, as PostgreSQL's does -- a write
                 // is written -- and reports the rows it produced.
+                // The per-row quals the run evaluated (RP-1778).
+                let mut scan_runs = Vec::new();
                 let actual = if options.analyze {
                     // The statement as written, where the plan drawn holds
                     // an InitPlan's parameter for its subquery (RP-1742).
@@ -55493,7 +55517,12 @@ impl PgHandler {
                             self.execute_statement(runs.clone(), 0)?;
                             0
                         }
-                        other => self.rows_with_schema(other)?.1.len(),
+                        other => {
+                            let (out, recorded) =
+                                join_analyze::recording_scan_runs(|| self.rows_with_schema(other));
+                            scan_runs = recorded;
+                            out?.1.len()
+                        }
                     })
                 } else {
                     None
@@ -55592,7 +55621,7 @@ impl PgHandler {
                         if sel.join.is_none() && joined_sort.is_none() {
                             self.analyze_plain_sort(&mut tree, sel, rows);
                             // A lone Seq Scan, or one under a Limit (RP-1304).
-                            self.analyze_plain_scan(&mut tree, sel, rows);
+                            self.analyze_plain_scan(&mut tree, sel, rows, &scan_runs);
                         }
                         // A Seq Scan under a select list's ProjectSet (RP-1777).
                         self.analyze_project_set(&mut tree, sel);
