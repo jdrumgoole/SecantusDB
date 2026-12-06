@@ -220,10 +220,10 @@ def test_a_write_of_one_reads_to_its_match_and_no_further(
     assert answers(rust_mongo) == want
 
 
-@pytest.mark.backlog("RM-974")
+@pytest.mark.backlog_fixed("RM-974")
 def test_a_distinct_beside_a_contained_or_fails_in_its_trial(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 has two plans for it and fails in their trial (measured
-    2026-12-01); this server has one, and fails as it runs."""
+    2026-12-01); this server had one, and failed as it ran."""
     answers = []
     for client in (mongod, rust_mongo):
         db = client[fresh("distinct_or")]

@@ -953,17 +953,6 @@ These are explicit non-goals. Don't add them without a reason.
       Measured 2026-11-30.
       Backlog-ID: RM-363
       Verify: tests/backlog/test_rm_355_364.py::test_a_time_series_group_read_another_way_counts_what_it_examined
-- [ ] **A `distinct` does not try an `$or` beside an indexed predicate.** For
-      `distinct("b", {$or: [{b: 3, a: 1}, {a: 2, b: 4}], $expr: {$gt: ["$b",
-      0]}})` over `a_1` and `b_1`, mongod 8.2.11 reads the `$or`'s branches
-      (200 keys); this server reads the `$expr`'s range of `b_1` (900).
-      `plan::distinct_plan` tries only single indexes (`candidate_uses`),
-      and `plan::candidates` offers nothing for a query with `wanted` set.
-      Found 2026-12-01 (RM-939).
-      So one whose `$expr` fails in mongod's trial fails here as it runs,
-      under its executor's prefix (measured 2026-12-01, RM-937).
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm939.py::test_a_distinct_tries_an_or_beside_an_expr, tests/backlog/test_rm_found_2026_12_01_rm937.py::test_a_distinct_beside_a_contained_or_fails_in_its_trial
-      Backlog-ID: RM-974
 - [ ] **WiredTiger 11's interruptible cache wait is not on the line.**
       mongod 8.2.11's WiredTiger splits a cache wait into the share spent
       in interruptible eviction (`timeWaitingMicros.cacheInterruptibleMicros`)
