@@ -421,10 +421,23 @@ pub(crate) fn plan_tree(stmt: &Statement, scan: &ScanChooser<'_>) -> PlanNode {
                 }
             }
             if !sel.order.is_empty() {
-                let mut sort = PlanNode::over("Sort", node);
                 let keys: Vec<String> = sel.order.iter().map(|k| order_key_text(sel, k)).collect();
-                sort.details.push(("Sort Key".into(), keys.join(", ")));
-                node = sort;
+                // A sort that reads no set-returning call's output runs
+                // below the ProjectSet, which keeps its order
+                // (`make_sort_input_target` postpones the calls, RP-1777).
+                let below = node.name == "ProjectSet"
+                    && node.children.len() == 1
+                    && !sel.order.iter().any(|k| reads_project_set(&k.field));
+                if below {
+                    let input = node.children.pop().expect("one child");
+                    let mut sort = PlanNode::over("Sort", input);
+                    sort.details.push(("Sort Key".into(), keys.join(", ")));
+                    node.children.push(sort);
+                } else {
+                    let mut sort = PlanNode::over("Sort", node);
+                    sort.details.push(("Sort Key".into(), keys.join(", ")));
+                    node = sort;
+                }
             }
             if !matches!(sel.distinct, secantus_pgplan::Distinct::None) {
                 node = PlanNode::over("Unique", node);
@@ -1321,6 +1334,26 @@ fn side_uniqueness(
     (false, Some((leaf.table.clone(), fixed)))
 }
 
+/// Whether a join's right side is the source a select list's
+/// set-returning calls were lifted into (`srf_tlist`), planned once per
+/// left row (`Lateral`) or, its calls constant, as its rows (`Leaf`).
+pub(crate) fn is_project_set_source(node: &JoinNode) -> bool {
+    let first = match node {
+        JoinNode::Leaf { columns, .. } => columns.first().map(|(k, _)| k.as_str()),
+        JoinNode::Lateral { columns, .. } => columns.first().map(|(k, _)| k.as_str()),
+        JoinNode::Join { .. } => None,
+    };
+    first
+        .and_then(|k| k.split(secantus_pgplan::joins::SEP).next())
+        .is_some_and(secantus_pgplan::is_project_set_alias)
+}
+
+/// Whether a joined-row key is a column of a [`is_project_set_source`].
+fn reads_project_set(key: &str) -> bool {
+    key.split_once(secantus_pgplan::joins::SEP)
+        .is_some_and(|(alias, _)| secantus_pgplan::is_project_set_alias(alias))
+}
+
 fn join_tree(node: &JoinNode, scan: &ScanChooser<'_>) -> PlanNode {
     match node {
         JoinNode::Lateral { .. } => PlanNode::new("Function Scan"),
@@ -1332,7 +1365,12 @@ fn join_tree(node: &JoinNode, scan: &ScanChooser<'_>) -> PlanNode {
         }
         JoinNode::Leaf { plan, def, columns } => {
             let mut n = plan_tree(plan, scan);
-            if n.name == "Result" && !def.name.is_empty() {
+            // The one row a FROM-less select's set-returning calls run over
+            // is the Result PostgreSQL plans for no FROM (RP-1777).
+            if n.name == "Result"
+                && !def.name.is_empty()
+                && def.name != secantus_pgplan::ONE_ROW_ALIAS
+            {
                 n.name = format!("Subquery Scan on {}", def.name);
             }
             // A scan of an aliased relation names the alias too.
@@ -1353,6 +1391,16 @@ fn join_tree(node: &JoinNode, scan: &ScanChooser<'_>) -> PlanNode {
             }
             n
         }
+        // A select list's set-returning calls, lifted into a LATERAL
+        // source (`srf_tlist`), run in a ProjectSet over the rows below
+        // (`make_project_set`, RP-1777): one per nesting level.
+        JoinNode::Join {
+            kind: JoinKind::Inner,
+            left,
+            right,
+            on: None,
+            ..
+        } if is_project_set_source(right) => PlanNode::over("ProjectSet", join_tree(left, scan)),
         JoinNode::Join {
             kind,
             left,
@@ -3805,6 +3853,47 @@ pub(crate) fn attach_series_scan(
             scan.details.push(("Filter".into(), f.clone()));
         }
     }
+}
+
+/// A FROM-less select of one set-returning call (RP-1777), planned as the
+/// series or the rows the call yields, drawn as PostgreSQL runs it: a
+/// ProjectSet over a one-row Result, under whatever Sort, Unique or Limit
+/// the select has. `estimate` is the pair's (`project_set_result_estimate`),
+/// when known. Returns whether it was drawn.
+pub(crate) fn draw_project_set_result(
+    root: &mut PlanNode,
+    estimate: Option<(
+        crate::scan_estimate::Estimate,
+        crate::scan_estimate::Estimate,
+    )>,
+) -> bool {
+    let mut at_root = true;
+    let mut n = root;
+    while matches!(n.name.as_str(), "Limit" | "Sort" | "Unique") && n.children.len() == 1 {
+        at_root = false;
+        n = &mut n.children[0];
+    }
+    if !n.children.is_empty()
+        || !(n.name == "Function Scan on generate_series"
+            || n.name == "Values Scan on \"*VALUES*\"")
+        || n.details.iter().any(|(k, _)| k != "Output")
+    {
+        return false;
+    }
+    let mut result = PlanNode::new("Result");
+    // The Result returns its one row once, all a ProjectSet at the top
+    // pulls (`ExecProjectSet` reads its input until it is done).
+    if at_root {
+        result.actual_rows = Some(1);
+    }
+    let mut set = PlanNode::over("ProjectSet", result);
+    set.actual_rows = n.actual_rows;
+    if let Some((r, p)) = estimate {
+        set.children[0].estimate = Some(r);
+        set.estimate = Some(p);
+    }
+    *n = set;
+    true
 }
 
 /// A FROM function answered at plan time is planned as its rows' VALUES
@@ -9583,6 +9672,7 @@ mod heap_fetches_tests {
             series_scan: None,
             series_qual: None,
             cte_scan_qual: None,
+            project_set_result: None,
             function_scan: None,
             function_scan_call: None,
             function_scan_where: None,

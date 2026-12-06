@@ -10337,7 +10337,8 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Filter: (random() < '2'::double precision)",
         ],
     ),
-    # Measured likewise (RP-1777, open): `make_project_set`.
+    # Measured likewise (RP-1777, fixed): `make_project_set` evaluates the
+    # select list's set-returning calls per input row.
     "a target-list set-returning call is a project set": (
         "RP-1777",
         _ANALYSED,
@@ -10346,6 +10347,195 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "ProjectSet",
             "  ->  Seq Scan on e",
             "        Filter: (a = 3)",
+        ],
+    ),
+    # Measured likewise (RP-1777, fixed): calls in lockstep are one
+    # ProjectSet; a call over a column too.
+    "set-returning calls in lockstep are one project set": (
+        "RP-1777",
+        _ANALYSED,
+        "explain (costs off) select a, generate_series(1,2), unnest(array[a, 1, 2]) from e",
+        [
+            "ProjectSet",
+            "  ->  Seq Scan on e",
+        ],
+    ),
+    # Measured likewise (RP-1777, fixed): a call in another's arguments is
+    # a level of its own (`split_pathtarget_at_srfs`).
+    "a nested set-returning call is a project set per level": (
+        "RP-1777",
+        _ANALYSED,
+        "explain (costs off) select generate_series(1, generate_series(1, 2)) from e where a = 3",
+        [
+            "ProjectSet",
+            "  ->  ProjectSet",
+            "        ->  Seq Scan on e",
+            "              Filter: (a = 3)",
+        ],
+    ),
+    # Measured likewise (RP-1777, fixed): an ORDER BY of no call's output
+    # sorts below the ProjectSet (`make_sort_input_target`), and a Limit
+    # sits above it.
+    "a sort on a column runs below the project set": (
+        "RP-1777",
+        _ANALYSED,
+        "explain (costs off) select a, generate_series(1, a) from e where a < 3"
+        " order by a desc limit 2",
+        [
+            "Limit",
+            "  ->  ProjectSet",
+            "        ->  Sort",
+            "              Sort Key: a DESC",
+            "              ->  Seq Scan on e",
+            "                    Filter: (a < 3)",
+        ],
+    ),
+    # Measured likewise (RP-1777, fixed): the ProjectSet sits above the
+    # aggregate.
+    "a set-returning call beside an aggregate is a project set over it": (
+        "RP-1777",
+        _ANALYSED,
+        "explain (costs off) select count(*), generate_series(1,3) from e",
+        [
+            "ProjectSet",
+            "  ->  Aggregate",
+            "        ->  Seq Scan on e",
+        ],
+    ),
+    # Measured likewise (RP-1777, fixed): with no FROM the calls run over a
+    # one-row Result, priced by `create_set_projection_path`.
+    "a from-less set-returning call is a project set over a result": (
+        "RP-1777",
+        [],
+        "explain select generate_series(1,3)",
+        [
+            "ProjectSet  (cost=0.00..0.03 rows=3 width=4)",
+            "  ->  Result  (cost=0.00..0.01 rows=1 width=0)",
+        ],
+    ),
+    "a from-less unnest is a project set over a result": (
+        "RP-1777",
+        [],
+        "explain select unnest('{a,b}'::text[])",
+        [
+            "ProjectSet  (cost=0.00..0.03 rows=2 width=32)",
+            "  ->  Result  (cost=0.00..0.01 rows=1 width=0)",
+        ],
+    ),
+    "analyze of a from-less set-returning call": (
+        "RP-1777",
+        [],
+        "explain (analyze, costs off, timing off, summary off) select generate_series(1::int8, 3)",
+        [
+            "ProjectSet (actual rows=3 loops=1)",
+            "  ->  Result (actual rows=1 loops=1)",
+        ],
+    ),
+    # Measured likewise (RP-1777, fixed): two levels with no FROM, planned
+    # by the general rewrite over its one-row source, which is the Result.
+    "a from-less set-returning call of two levels is over a result": (
+        "RP-1777",
+        [],
+        "explain (costs off) select generate_series(1, generate_series(1, 2))",
+        [
+            "ProjectSet",
+            "  ->  ProjectSet",
+            "        ->  Result",
+        ],
+    ),
+    # Measured likewise (RP-1777, fixed): the scan under the ProjectSet
+    # counts its rows and its Filter's removals.
+    "analyze of a project set over a filtered scan": (
+        "RP-1777",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) select a, generate_series(1, a)"
+        " from e where a + 1 < 5",
+        [
+            "ProjectSet (actual rows=6 loops=1)",
+            "  ->  Seq Scan on e (actual rows=3 loops=1)",
+            "        Filter: ((a + 1) < 5)",
+            "        Rows Removed by Filter: 997",
+        ],
+    ),
+    "analyze of a project set over a bare scan": (
+        "RP-1777",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) select a, unnest(array[1,2]) from e",
+        [
+            "ProjectSet (actual rows=2000 loops=1)",
+            "  ->  Seq Scan on e (actual rows=1000 loops=1)",
+        ],
+    ),
+    # Measured likewise (RP-2110, open): `create_set_projection_path` over
+    # the scan's own estimate.
+    "a project set over a scan is priced": (
+        "RP-2110",
+        _ANALYSED,
+        "explain select generate_series(1,2) from e where a = 3",
+        [
+            "ProjectSet  (cost=0.00..17.52 rows=2 width=4)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=0)",
+            "        Filter: (a = 3)",
+        ],
+    ),
+    "a limit over a from-less project set is priced": (
+        "RP-2110",
+        [],
+        "explain select generate_series(1,3) limit 2",
+        [
+            "Limit  (cost=0.00..0.02 rows=2 width=4)",
+            "  ->  ProjectSet  (cost=0.00..0.03 rows=3 width=4)",
+            "        ->  Result  (cost=0.00..0.01 rows=1 width=0)",
+        ],
+    ),
+    # Measured likewise (RP-2110, open): `ExecProjectSet` stops pulling once
+    # the Limit has its row.
+    "analyze of a project set under a limit": (
+        "RP-2110",
+        _ANALYSED,
+        "explain (analyze, costs off, timing off, summary off) select generate_series(1,2)"
+        " from e where a = 3 limit 1",
+        [
+            "Limit (actual rows=1 loops=1)",
+            "  ->  ProjectSet (actual rows=1 loops=1)",
+            "        ->  Seq Scan on e (actual rows=1 loops=1)",
+            "              Filter: (a = 3)",
+            "              Rows Removed by Filter: 2",
+        ],
+    ),
+    # Measured likewise (RP-2111, open): an expression over the call's
+    # output is a projection above the set-returning level.
+    "an expression of a set-returning call is a result over the project set": (
+        "RP-2111",
+        _ANALYSED,
+        "explain (costs off) select generate_series(1,2) + 1 from e where a = 3",
+        [
+            "Result",
+            "  ->  ProjectSet",
+            "        ->  Seq Scan on e",
+            "              Filter: (a = 3)",
+        ],
+    ),
+    "a sort on a set-returning call names the call": (
+        "RP-2111",
+        _ANALYSED,
+        "explain (costs off) select a, generate_series(1,2) g from e where a < 3 order by g",
+        [
+            "Sort",
+            "  Sort Key: (generate_series(1, 2))",
+            "  ->  ProjectSet",
+            "        ->  Seq Scan on e",
+            "              Filter: (a < 3)",
+        ],
+    ),
+    "a from-less set-returning call with a where gates the result": (
+        "RP-2111",
+        [],
+        "explain (costs off) select generate_series(1,3) where 1 = 2",
+        [
+            "ProjectSet",
+            "  ->  Result",
+            "        One-Time Filter: false",
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster and on 15.19 (found
@@ -30273,6 +30463,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1777",
         "RP-1757",
         "RP-2043",
         "RP-1730",

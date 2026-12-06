@@ -11598,6 +11598,24 @@ pub(crate) fn series_scan_estimate(series: &secantus_pgplan::Series, columns: us
     )
 }
 
+/// A FROM-less select's one set-returning call (RP-1777): the one-row
+/// Result's estimate and the ProjectSet's over it, as PostgreSQL 15's
+/// `create_set_projection_path` prices it. The Result is `cpu_tuple_cost`;
+/// the ProjectSet returns its input's rows times the call's (`rows`,
+/// `expression_returns_set_rows`), each input row paying `cpu_tuple_cost`
+/// and the call's `procost` (1 for `generate_series` and `unnest`) times
+/// `cpu_operator_cost`, and each row past the input's half a
+/// `cpu_tuple_cost`. Its constant arguments cost nothing.
+pub(crate) fn project_set_result_estimate(rows: f64, width: i64) -> (Estimate, Estimate) {
+    const CPU_OPERATOR_COST: f64 = 0.0025;
+    let input_rows = 1.0;
+    let result = (0.0, costsize::CPU_TUPLE_COST, input_rows, 0);
+    let total = result.1
+        + (costsize::CPU_TUPLE_COST + CPU_OPERATOR_COST) * input_rows
+        + (rows - input_rows) * costsize::CPU_TUPLE_COST / 2.0;
+    (result, (0.0, total, rows, width))
+}
+
 /// [`series_scan_estimate`] of a select list of the series' column and
 /// constants (RP-1751): a constant costs nothing per row
 /// (`cost_qual_eval` of a `Const`) and is its type's width
@@ -11677,6 +11695,28 @@ mod series_tests {
         assert_eq!(
             shown(series_scan_estimate(&series(1, 300, 1, true), 1)),
             ("0.00".into(), "3.00".into(), 300.0, 8)
+        );
+    }
+
+    #[test]
+    fn a_from_less_call_is_a_project_set_over_a_result() {
+        // A private PostgreSQL 15.20 cluster (RP-1777): `select
+        // generate_series(1::int8, 300)` is ProjectSet (0.00..1.52 rows=300
+        // width=8) over Result (0.00..0.01 rows=1 width=0), and
+        // `generate_series(5, 1)` ProjectSet (0.00..0.02 rows=1 width=4).
+        let at = |s: &secantus_pgplan::Series| {
+            let (_, _, rows, width) = series_scan_estimate(s, 1);
+            let (result, set) = super::project_set_result_estimate(rows, width);
+            (shown(result), shown(set))
+        };
+        let result = ("0.00".to_string(), "0.01".to_string(), 1.0, 0);
+        assert_eq!(
+            at(&series(1, 300, 1, true)),
+            (result.clone(), ("0.00".into(), "1.52".into(), 300.0, 8))
+        );
+        assert_eq!(
+            at(&series(5, 1, 1, false)),
+            (result, ("0.00".into(), "0.02".into(), 1.0, 4))
         );
     }
 }

@@ -3971,20 +3971,51 @@ a regression test.
       Backlog-ID: RP-1099
 
 
-- [ ] **EXPLAIN draws a target-list set-returning call as a Nested Loop
-      over a Function Scan, not a ProjectSet.** `explain (costs off) select
-      generate_series(1,2) from e where a = 3` prints `Nested Loop` over
-      the `Seq Scan on e` and a `Function Scan on generate_series`;
-      `select a, unnest(array[1,2]) from e` a Nested Loop over a `Subquery
-      Scan on __srf0` and a `Values Scan`; `select generate_series(1,2)`
-      a bare `Function Scan on generate_series`. PostgreSQL (a private
-      15.20 cluster) prints `ProjectSet` over the scan (over a `Result`
-      with no FROM): `make_project_set` evaluates the target list's
-      set-returning calls per input row, and under ANALYZE counts the
-      scan's own rows and `Rows Removed by Filter` beneath it. The rows
-      the statement returns already match. Found while working RP-1304.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a target-list set-returning call is a project set]
-      Backlog-ID: RP-1777
+- [ ] **EXPLAIN does not price a select list's ProjectSet over a FROM,
+      nor count every row below one.** Since RP-1777 a select list's
+      set-returning calls draw as PostgreSQL's ProjectSet, priced only
+      with no FROM (`create_set_projection_path` over the one-row Result).
+      `explain select generate_series(1,2) from e where a = 3` prints both
+      nodes `(cost=0.00..0.00 rows=0 width=0)`; a private PostgreSQL 15.20
+      cluster prints `ProjectSet  (cost=0.00..17.52 rows=2 width=4)` over
+      `Seq Scan on e  (cost=0.00..17.50 rows=1 width=0)` -- the scan's
+      own estimate, of no column the ProjectSet does not read, then each
+      input row's `cpu_tuple_cost` and call cost and half a
+      `cpu_tuple_cost` per row past the input's (the join pricing never
+      sees the lifted LATERAL source). A Limit or Sort over the FROM-less
+      ProjectSet is unpriced too: `select generate_series(1,3) limit 2` is
+      15.20's `Limit  (cost=0.00..0.02 rows=2 width=4)`. Under ANALYZE
+      the scan below one ProjectSet is counted with no Limit and a stable
+      Filter; under a Limit (`... where a = 3 limit 1` is 15.20's `Seq
+      Scan on e (actual rows=1 loops=1)`, `Rows Removed by Filter: 2`:
+      `ExecProjectSet` stops pulling once the Limit has its row), with a
+      volatile Filter (the run's own count, as RP-1778), and for a
+      ProjectSet between two (`generate_series(1, generate_series(1,
+      2))`, the inner `actual rows=2`) nothing is printed. Found while
+      working RP-1777.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a project set over a scan is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a limit over a from-less project set is priced], tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a project set under a limit]
+      Backlog-ID: RP-2110
+
+- [ ] **EXPLAIN of a select list's ProjectSet omits what PostgreSQL
+      prints around it.** `explain (costs off) select generate_series(1,2)
+      + 1 from e where a = 3` prints the ProjectSet alone; a private
+      PostgreSQL 15.20 cluster prints a `Result` over it, which computes
+      the expression over the call's output (`split_pathtarget_at_srfs`
+      leaves a projection above the set-returning level; the same for
+      `select generate_series(1,3)::text`, which prints the FROM-less
+      ProjectSet over `Result` unpriced). An ORDER BY of the call's
+      output (`select a, generate_series(1,2) g from e order by g`) prints
+      an empty `Sort Key:`, and `order by 2, a` drops the call's key;
+      15.20 prints `Sort Key: (generate_series(1, 2))`, the call's text.
+      A FROM-less call with a WHERE (`select generate_series(1,3) where 1
+      = 2`) still prints `Function Scan on generate_series`; 15.20 prints
+      the ProjectSet over a `Result` with `One-Time Filter: false`. VERBOSE
+      prints no `Output: a, generate_series(1, 2)` on the ProjectSet, and
+      `select distinct generate_series(1,2) from e` is a bare `Unique`,
+      where 15.20 prints `HashAggregate` with `Group Key: generate_series(1,
+      2)`. Found while working RP-1777.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an expression of a set-returning call is a result over the project set], tests/backlog/test_rp_explain_costs.py::test_plan[a sort on a set-returning call names the call], tests/backlog/test_rp_explain_costs.py::test_plan[a from-less set-returning call with a where gates the result]
+      Backlog-ID: RP-2111
 
 - [ ] **EXPLAIN ANALYZE of a Seq Scan under a Limit whose Filter calls a
       volatile function prints no counts.** `explain (analyze, costs off,

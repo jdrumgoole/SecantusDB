@@ -29,6 +29,23 @@ use pg_query::protobuf::{Node, SelectStmt};
 
 mod split;
 
+/// The alias of the LATERAL source one nesting level's calls are lifted
+/// into: `__srf0` for the innermost, `__srf1` above it.
+const ALIAS_PREFIX: &str = "__srf";
+
+/// The one-row source a FROM-less select's calls are joined to, which
+/// `EXPLAIN` draws as the Result PostgreSQL plans for no FROM.
+pub const ONE_ROW_ALIAS: &str = "__one";
+
+/// Whether a FROM alias is one this rewrite gave a level's calls, whose
+/// source `EXPLAIN` draws as the `ProjectSet` PostgreSQL runs them in
+/// (`make_project_set`, RP-1777) rather than as a join.
+pub fn is_project_set_alias(alias: &str) -> bool {
+    alias
+        .strip_prefix(ALIAS_PREFIX)
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// What one set-returning call yields per row.
 #[derive(Clone)]
 enum Kind {
@@ -141,6 +158,38 @@ fn srf_kind(n: &Node) -> Option<Kind> {
             rowtype: Some(u.return_type),
         },
         None => Kind::Scalar,
+    })
+}
+
+/// A FROM-less select of one bare set-returning call and no WHERE, which
+/// `plan_select_srf` / `plan_select_unnest` plan as the series or the rows
+/// the call yields, and which PostgreSQL runs in a ProjectSet over a
+/// one-row Result (RP-1777). A WHERE there is the Result's One-Time
+/// Filter, which is not drawn: `None`.
+pub(crate) fn project_set_result(s: &SelectStmt) -> Option<ProjectSetResult> {
+    if !s.from_clause.is_empty()
+        || !s.values_lists.is_empty()
+        || s.where_clause.is_some()
+        || s.op != pg_query::protobuf::SetOperation::SetopNone as i32
+    {
+        return None;
+    }
+    let [target] = s.target_list.as_slice() else {
+        return None;
+    };
+    let Some(N::ResTarget(rt)) = target.node.as_ref() else {
+        return None;
+    };
+    let call = rt.val.as_deref()?;
+    let Some(N::FuncCall(f)) = call.node.as_ref() else {
+        return None;
+    };
+    if !is_leaf(call) {
+        return None;
+    }
+    Some(ProjectSetResult {
+        function: func_name(f)?.to_ascii_lowercase(),
+        limited: s.limit_count.is_some() || s.limit_offset.is_some(),
     })
 }
 
@@ -299,7 +348,8 @@ pub(crate) fn rewrite(s: &SelectStmt) -> Result<Option<SelectStmt>> {
     }
     if out.from_clause.is_empty() {
         // One row for the calls to join to.
-        let N::SelectStmt(one) = parse_one("SELECT FROM (SELECT) __one")? else {
+        let N::SelectStmt(one) = parse_one(&format!("SELECT FROM (SELECT) {ONE_ROW_ALIAS}"))?
+        else {
             return Err(Error::Internal("set-returning rewrite".into()));
         };
         out.from_clause = one.from_clause;
@@ -324,7 +374,7 @@ pub(crate) fn rewrite(s: &SelectStmt) -> Result<Option<SelectStmt>> {
         if calls.is_empty() {
             break;
         }
-        let alias = format!("__srf{level}");
+        let alias = format!("{ALIAS_PREFIX}{level}");
         let name = |k: usize, field: Option<usize>| match field {
             Some(i) => format!("c{k}_{i}"),
             None => format!("c{k}"),
@@ -483,4 +533,20 @@ fn expand_record_stars(s: &mut SelectStmt) {
         }
     }
     s.target_list = targets;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_project_set_alias;
+
+    /// Only the aliases the rewrite gives its levels draw as a ProjectSet
+    /// (RP-1777); a user's own FROM function keeps its Function Scan.
+    #[test]
+    fn only_a_level_alias_is_a_project_set() {
+        assert!(is_project_set_alias("__srf0"));
+        assert!(is_project_set_alias("__srf12"));
+        assert!(!is_project_set_alias("__srf"));
+        assert!(!is_project_set_alias("__srfx"));
+        assert!(!is_project_set_alias("g"));
+    }
 }
