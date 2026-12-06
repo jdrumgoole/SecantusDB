@@ -997,20 +997,19 @@ These are explicit non-goals. Don't add them without a reason.
   Found with RM-302.
   Backlog-ID: RM-305
   Verify: tests/backlog/test_rm_001_028.py::test_a_restart_says_the_oplog_visibility_thread_starts
-- [ ] **A server bound to every address advertises 0.0.0.0.** With
-  `--bind_ip_all`, `--bind_ip '*'` or `--host 0.0.0.0`, `hello`'s `me`,
-  `hosts` and `primary` and the member in `local.system.replset` are
-  `0.0.0.0:<port>`, so a remote client that follows the set's member list
-  connects to itself. mongod 8.2.11 with `--replSet`, initiated without a
-  configuration, names the machine's host name (`Mac.lan:62487`). It names
-  `localhost` with no bind option and `127.0.0.1` with `--bind_ip
-  127.0.0.1`. The address comes from `bind`'s `listeners[0].local_addr()`:
-  `record_replset_config`, the connections' `server_address` and the
-  binary's `set_member_host` each use it. The fix changes what clients of
-  an existing wildcard-bound server (a container with a published port,
-  say) are told to connect to. Measured 2026-11-30, found with RM-305.
-  Backlog-ID: RM-940
-  Verify: tests/backlog/test_rm_001_028.py::test_a_wildcard_bind_advertises_the_host_name
+- [ ] **A server with no bind option advertises 127.0.0.1, not localhost.**
+  With no `--bind_ip`, `hello`'s `me`, `hosts` and `primary` and the member
+  in `local.system.replset` are `127.0.0.1:<port>`; mongod 8.2.11 with
+  `--replSet`, initiated without a configuration, names `localhost:<port>`
+  (measured 2026-11-30, with RM-940). Not a one-line change: every
+  replica-set client then follows `localhost`, which can resolve to `::1`
+  first while this server binds only 127.0.0.1, so the fix must check how
+  mongod (which also binds only 127.0.0.1 by default) is reached through
+  it. The address is `advertised_host` in `crates/secantus-server/src/lib.rs`,
+  which knows the default by `config` (the "no bind option" flag). Found
+  with RM-940.
+  Verify: tests/backlog/test_rm_001_028.py::test_a_default_bind_advertises_localhost
+  Backlog-ID: RM-1090
 ### 7.091 mongod's slot-based engine (SBE) -- 2026-10-23
 
 mongod 8.2 runs the front of a pipeline in its slot-based engine when it can
