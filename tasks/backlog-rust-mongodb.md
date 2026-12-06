@@ -2086,18 +2086,6 @@ What is left, all on the RUST MongoDB server:
       stats all come from running the plan. Not a printed stand-in.
       Backlog-ID: RM-071
       Verify: tests/backlog/test_rm_057_084.py::test_explain_of_a_group_pushed_into_the_query
-- [ ] **An undefined variable in some pipeline filters is not refused
-      (17276).** mongod 8.2.11 gives `Use of undefined variable: NOPE` for
-      `{$expr: "$$NOPE"}` in a `$match` of a `$unionWith` pipeline (2
-      `query uses a construct the Rust server does not support` here; the
-      command's `let` is not in scope there) and in a `$geoNear`'s `query`
-      (accepted here, as is a constant `{$divide: [1, 0]}`, which mongod
-      refuses as it optimizes). In any `$match` it is also named ahead of a
-      bad argument after it (`{$or: [{$expr: "$$NOPE"}, {a: {$size: -1}}]}`),
-      where this server, which checks variables after the whole pipeline has
-      parsed, names the argument. Found 2026-12-01 working RM-911.
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm911.py::test_an_undefined_variable_in_a_pipeline_filter_is_refused
-      Backlog-ID: RM-1054
 - [ ] **An SBE plan's `InList` is always printed in the command's order.**
       mongod 8.2.11 sorts some lists in place while it canonicalises the
       filter, and `slotBasedPlan` shows it: `{$and: [{a: {$in: [2, 1]}},
