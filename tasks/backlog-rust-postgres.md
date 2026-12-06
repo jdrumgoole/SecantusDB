@@ -3787,22 +3787,23 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an inner join on two equalities under a limit is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join on two equalities under a limit is priced]
       Backlog-ID: RP-2099
 
-- [ ] **A LIMIT over a FULL join of a table and a pair returns other
-      rows.** `select x.c, y.c, z.c from t4 y full join (u1 x join t5 z on
-      x.a = z.b) on y.b = x.b limit 7` (never analysed: `t4` and `t5` 60
-      rows, `u1` 100; `_setup(60, 60, 100)` of the gap test) is a Limit over
-      a Hash Full Join hashing `y` in PostgreSQL 15.20 (a private cluster),
-      its outer the pair as a Nested Loop of `z` and a Materialize of `x`
-      with `Join Filter: (x.a = z.b)`, cheapest to start: `('u1', 'x57',
-      'zw1')`, `('u1', 'x50', 'zw1')`, ... Here the pair is a Hash Join and
-      the rows differ: `('u1', 'x1', 'zw1')`, `('u6', 'x1', 'zwwwwww6')`,
-      ... for `y` written first, `('u1', 'x1', 'zw1')`, `('u1', 'x8',
-      'zw1')`, ... for the pair written first (PostgreSQL returns the same
-      seven for both). The LIMIT search (`join_order.rs`) does not weigh
-      the nested loop under a FULL join for its startup cost. Found while
-      working RP-1333.
-      Verify: tests/backlog/test_rp_chain_order_large.py::test_a_limit_over_a_full_join_to_a_pair_returns_postgres_rows
-      Backlog-ID: RP-1761
+- [ ] **EXPLAIN of a LIMIT over a FULL join of a table and a pair draws
+      the written plan, unpriced.** `explain select x.c, y.c, z.c from t4
+      y full join (u1 x join t5 z on x.a = z.b) on y.b = x.b limit 7`
+      (never analysed, `_setup(60, 60, 100)` of
+      `tests/backlog/test_rp_chain_order_large.py`) is 15.20's `Limit
+      (cost=37.00..58.28 rows=7 width=96)` over a Hash Full Join hashing
+      `y`, its outer the pair as a Nested Loop of `z` and a Materialize of
+      `x` (a private cluster). Since RP-1761 the rows are that plan's (the
+      LIMIT search, `join_order::plan_searched`, plans it), but EXPLAIN
+      draws the written plan, a Hash Full Join hashing the Hash Join of
+      `x` and `z`, at cost=0.00..0.00: the search's plan is drawn only for
+      two tables with an ORDER BY (`explain_ordered_limit`), and its
+      renderer declines a FULL join (RP-1099 (4)). A LIMIT with no ORDER
+      BY over an inner or LEFT chain of three tables is drawn the same
+      way. Found while working RP-1761.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a limit over a full join of a table and a pair]
+      Backlog-ID: RP-2100
 
 - [ ] **A FULL join of a table and a pair whose ON holds a filter returns
       its rows in another order.** `select x.c, y.c, z.c from t5 z full

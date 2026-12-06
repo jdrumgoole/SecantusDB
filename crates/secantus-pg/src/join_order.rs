@@ -2797,6 +2797,13 @@ impl PgHandler {
         let mut param_keys = Vec::new();
         let mut bitmaps = Vec::new();
         let mut parameterized = false;
+        // A scan parameterized by a table across a FULL join's sides: the
+        // side holding it would carry the parameterization into the FULL
+        // join, whose parameterized paths are not modelled. One whose
+        // outer table is on its own side is resolved below the FULL join
+        // (`join_is_legal` joins each side whole first), whose inputs are
+        // then unparameterized, as `add_full_paths_general` reads them.
+        let mut crosses_full = false;
         for (t, (table, filter)) in search.tables.iter().enumerate() {
             // Each outer table's clause with this one: this table's key and
             // the outer table's, which a scan parameterized by it binds.
@@ -2874,6 +2881,15 @@ impl PgHandler {
             let measured = search.measured.get(t).copied().unwrap_or(false);
             let list = self.limit_base_paths(table, filter, columns, &keys, order_col, measured)?;
             parameterized |= list.iter().any(|(p, ..)| p.req_outer != 0);
+            crosses_full |= list.iter().any(|(p, ..)| {
+                p.req_outer != 0
+                    && search.outer.iter().any(|&(lhs, rhs, full)| {
+                        let side = [lhs, rhs]
+                            .into_iter()
+                            .find(|s| u32::from(*s) & (1 << t) != 0);
+                        full && side.is_some_and(|s| p.req_outer & !u32::from(s) != 0)
+                    })
+            });
             let cands: Vec<InPath> = list.iter().map(|(p, ..)| *p).collect();
             let (kept, ct, cs) = secantus_pgplan::joincost::base_pathlist(&cands, true)?;
             param_keys.push(
@@ -2897,11 +2913,10 @@ impl PgHandler {
             ));
         }
         // With a scan parameterized by an outer row: a FULL join's
-        // parameterized join paths, a join filter or a second clause
-        // between two tables (a clause the scan's index would not enforce)
-        // are not modelled.
-        let full = search.edge_outer.contains(&Some(usize::MAX));
-        if parameterized && (full || !search.filters.is_empty() || multi) {
+        // parameterized join paths (`crosses_full`), a join filter or a
+        // second clause between two tables (a clause the scan's index
+        // would not enforce) are not modelled.
+        if crosses_full || (parameterized && (!search.filters.is_empty() || multi)) {
             return None;
         }
         Some((out, param_keys, bitmaps))
