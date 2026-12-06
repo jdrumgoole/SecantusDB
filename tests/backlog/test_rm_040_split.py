@@ -429,7 +429,7 @@ def test_connection_status_needs_no_login(tmp_path: Any) -> None:
     )
 
 
-@pytest.mark.backlog("RM-965")
+@pytest.mark.backlog_fixed("RM-965")
 def test_commands_open_before_login(tmp_path: Any) -> None:
     """mongod 8.2.11 (`--auth`, measured 2026-12-01), before any login:
     `buildInfo` (with `buildInfoAuthMode` at its default, `requiresAuth`)

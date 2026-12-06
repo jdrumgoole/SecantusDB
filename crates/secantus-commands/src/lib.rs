@@ -3224,7 +3224,14 @@ fn attach_cluster_time_gossip(req: &Document, reply: &mut Document, ctx: &Comman
 /// 13, where mongod 8.2.11 accepts it (measured 2026-09-30; a second
 /// `createUser`, once a user exists, is 13 there too).
 fn localhost_exception(name: &str, ctx: &CommandContext) -> bool {
-    if name != "createUser" || ctx.db_name != "admin" {
+    // mongod 8.2.11 skips its login check under the exception, so a
+    // command that needs a login but no privilege answers too (RM-965).
+    let open = (name == "createUser" && ctx.db_name == "admin")
+        || matches!(
+            name,
+            "buildInfo" | "buildinfo" | "whatsmyuri" | "endSessions"
+        );
+    if !open {
         return false;
     }
     let loopback = ctx
@@ -3268,7 +3275,10 @@ fn authorize(name: &str, doc: &Document, ctx: &CommandContext) -> Result<(), Com
         .unwrap_or(false);
 
     if !authenticated {
-        if is_pre_auth_command(name) || localhost_exception(name, ctx) {
+        if is_pre_auth_command(name)
+            || (matches!(name, "buildInfo" | "buildinfo") && build_info_pre_auth(ctx))
+            || localhost_exception(name, ctx)
+        {
             return Ok(());
         }
         return Err(CommandError::new(
@@ -3282,8 +3292,18 @@ fn authorize(name: &str, doc: &Document, ctx: &CommandContext) -> Result<(), Com
     authz::check(name, doc, &ctx.db_name, ctx, &az)
 }
 
-/// Commands a connection may invoke before authenticating (`--auth` on): the
-/// driver handshake, the SCRAM round-trip itself, and `connectionStatus`.
+/// Whether `buildInfoAuthMode` lets `buildInfo` answer before a login.
+fn build_info_pre_auth(ctx: &CommandContext) -> bool {
+    ctx.server_params
+        .as_ref()
+        .and_then(|p| p.get(params::BUILD_INFO_AUTH_MODE))
+        .is_some_and(|v| v.as_str() == Some("allowedPreAuth"))
+}
+
+/// Commands a connection may invoke before authenticating (`--auth` on):
+/// those mongod 8.2.11's `listCommands` reports `requiresAuth: false`
+/// (measured 2026-12-06). `buildInfo`, `whatsmyuri` and `endSessions` need
+/// a login there (`buildInfo` follows `buildInfoAuthMode`).
 fn is_pre_auth_command(name: &str) -> bool {
     matches!(
         name,
@@ -3291,14 +3311,12 @@ fn is_pre_auth_command(name: &str) -> bool {
             | "isMaster"
             | "ismaster"
             | "ping"
-            | "buildInfo"
-            | "buildinfo"
             | "saslStart"
             | "saslContinue"
             | "authenticate"
-            | "endSessions"
-            | "whatsmyuri"
             | "connectionStatus"
+            | "listCommands"
+            | "_isSelf"
     )
 }
 

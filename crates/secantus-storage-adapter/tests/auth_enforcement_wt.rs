@@ -1158,6 +1158,22 @@ fn open_and_closed_by_default() {
             "Command find requires authentication"
         );
         assert_eq!(run(c, DB, doc! {"noSuchCommand": 1}), Some(59));
+        // mongod 8.2.11 before a login (RM-965): `listCommands` answers;
+        // `buildInfo` (under `buildInfoAuthMode: requiresAuth`, the
+        // default), `whatsmyuri` and `endSessions` need one.
+        assert_eq!(run(c, "admin", doc! {"listCommands": 1}), None);
+        for command in [
+            doc! {"buildInfo": 1},
+            doc! {"whatsmyuri": 1},
+            doc! {"endSessions": []},
+        ] {
+            assert_eq!(run(c, "admin", command.clone()), Some(13), "{command}");
+        }
+        let params = Arc::new(secantus_commands::params::ServerParams::default());
+        params.set_startup("buildInfoAuthMode", Bson::String("allowedPreAuth".into()));
+        c.server_params = Some(params);
+        assert_eq!(run(c, "admin", doc! {"buildInfo": 1}), None);
+        assert_eq!(run(c, "admin", doc! {"whatsmyuri": 1}), Some(13));
     });
 }
 
