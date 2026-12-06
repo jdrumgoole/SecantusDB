@@ -1840,19 +1840,6 @@ Still different, all 77:
   two answers on the same data: in 32 runs it cached `c` over `(1, inf]`
   23 times and over `[-inf, 5)` (with `a_1`) 9 times. This server always
   gives the second. Repeat such a comparison before filing it.
-- [ ] **An object-form `$elemMatch` in an `$or` branch gets fewer plans than
-      mongod's.** For `{$or: [{d: {$elemMatch: {e: {$lt: 3}}}}, {b: 5}], z:
-      null}` over `a_1`, `b_1`, `d.e_1`, `a_1_d.e_1` and `b_1_d.e_1`, mongod
-      8.2.11 caches a plan that reads `d.e_1` (two candidates, 6769 bytes on
-      macOS arm64; 7415 with `{e: 1, f: null}`); this server caches none.
-      With `a: 3` in that branch mongod tries six plans and this server
-      four. Likely `or_access_as`'s `named`, which holds `d` and not `d.e`
-      (read, not tested). Once cached, the entry needs a size:
-      `plan::or_tags` finds a branch by its top-level paths, and gives none
-      when several predicates of one pushed clause are on the index. Found
-      2026-11-30 working RM-694.
-      Verify: tests/backlog/test_rm_found_2026_11_29_rm694.py::test_an_object_elem_match_or_branch_is_cached
-      Backlog-ID: RM-910
 - [ ] **A contained `$or`'s branch combinations are not tried in mongod's
       lockstep order.** mongod 8.2.11's
       `internalQueryEnumerationPreferLockstepOrEnumeration` is true

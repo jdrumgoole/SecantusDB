@@ -233,11 +233,43 @@ def test_a_type_in_a_branch_over_a_multikey_index_is_fetched(rust_mongo: Any, mo
     assert _shapes(rust_mongo, BRANCH_INDEXES, q, "a") == want
 
 
-@pytest.mark.backlog("RM-910")
+@pytest.mark.backlog_fixed("RM-910")
 def test_an_object_elem_match_or_branch_is_cached(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 reads an object `$elemMatch` branch from `d.e_1` and
-    caches the plan (two candidates); this server caches no entry."""
+    caches the plan (two candidates); this server cached no entry, tried
+    four plans where mongod tries six with `a: 3` in the branch, and gave
+    the entry no size."""
     q = {"$or": [{"d": {"$elemMatch": {"e": {"$lt": 3}}}}, {"b": 5}], "z": None}
     want = _shapes(mongod, ELEM_INDEXES, q)
     assert len(want) == 1
     assert _shapes(rust_mongo, ELEM_INDEXES, q) == want
+    for q in [
+        {"$or": [{"d": {"$elemMatch": {"e": {"$lt": 3}}}, "a": 3}, {"b": 5}], "z": None},
+        {"$or": [{"d": {"$elemMatch": {"e": {"$lt": 3}, "f": None}}}, {"b": 5}], "z": None},
+    ]:
+        want = _shapes(mongod, ELEM_INDEXES, q)
+        assert len(want) == 1
+        assert _shapes(rust_mongo, ELEM_INDEXES, q) == want
+
+    def plans(client: Any, q: dict) -> list:
+        return [len(e["creationExecStats"]) for e in _cached(client, ELEM_INDEXES, q)]
+
+    q = {"$or": [{"d": {"$elemMatch": {"e": {"$lt": 3}}}, "a": 3}, {"b": 5}], "z": None}
+    assert plans(rust_mongo, q) == plans(mongod, q) == [6]
+
+
+@pytest.mark.backlog_fixed("RM-910")
+def test_an_object_elem_match_or_branch_reports_its_size(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11's sizes on macOS arm64 (measured 2026-12-06): 6769,
+    15940 with `a: 3` in the branch, 7431 with a second inner clause. This
+    server left `estimatedSizeBytes` out."""
+    only_on("darwin", why="RM-341 sizes entries with macOS arm64's layout")
+    only_on("arm64", why="RM-341 sizes entries with macOS arm64's layout")
+    for q, size in [
+        ({"$or": [{"d": {"$elemMatch": {"e": {"$lt": 3}}}}, {"b": 5}], "z": None}, 6769),
+        ({"$or": [{"d": {"$elemMatch": {"e": {"$lt": 3}}}, "a": 3}, {"b": 5}], "z": None}, 15940),
+        ({"$or": [{"d": {"$elemMatch": {"e": {"$lt": 3}, "f": None}}}, {"b": 5}], "z": None}, 7431),
+    ]:
+        sizes = [e.get("estimatedSizeBytes") for e in _cached(mongod, ELEM_INDEXES, q)]
+        assert sizes == [size]
+        assert [e.get("estimatedSizeBytes") for e in _cached(rust_mongo, ELEM_INDEXES, q)] == sizes
