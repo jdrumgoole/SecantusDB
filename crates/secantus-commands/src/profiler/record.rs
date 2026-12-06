@@ -1361,6 +1361,8 @@ thread_local! {
 
 /// The running statement's plan and what it examined.
 pub(crate) fn note_statement_exec(exec: StatementExec) {
+    // `metrics.queryExecutor` counts each statement's (RM-846).
+    crate::query_executor::add_examined(exec.keys_examined, exec.docs_examined);
     STATEMENT_EXEC.with(|s| *s.borrow_mut() = Some(exec));
 }
 

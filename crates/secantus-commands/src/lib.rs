@@ -98,6 +98,7 @@ pub mod params;
 mod privileges;
 mod procstats;
 pub mod profiler;
+mod query_executor;
 pub mod query_settings;
 mod query_shape;
 pub mod query_stats;
@@ -1172,6 +1173,14 @@ fn dispatch_named(doc: &Document, ctx: &mut CommandContext) -> Document {
         }
         ctx.exec_stats = Some(examined);
     }
+    // What it examined, and the collection scans it ran (RM-846).
+    query_executor::record(
+        name,
+        doc,
+        ctx.exec_stats
+            .as_ref()
+            .map(|e| (e.keys_examined, e.docs_examined)),
+    );
     ctx.planned = opdebug::take_planned();
     ctx.pipeline_optimized = opdebug::take_pipeline_optimized();
     ctx.op_counts = ctx.storage.as_ref().and_then(|s| s.operation_counts());

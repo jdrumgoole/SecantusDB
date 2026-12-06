@@ -3015,19 +3015,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
 
 ## Found while working the storage model (2026-11-19)
 
-- [ ] **RUST MongoDB server: `serverStatus` has no
-      `metrics.queryExecutor`.** mongod 8.2.11 counts the work every read
-      and write does there: `scanned` (index keys examined), `scannedObjects`
-      (documents examined), `collectionScans` `{nonTailable, total}`, and
-      `profiler.collectionScans` `{nonTailable, tailable, total}`. A `find`
-      of `{a: {$gt: 10}}` over 50 documents without an index moves it by 0
-      keys, 50 documents and one collection scan; a contested `find` with a
-      limit of 101 over `{a: {$gte: 0}, b: {$gte: 0}}` (indexes on `a` and
-      `b`) by 101 and 101, at 10,000 documents and at 100,000. This server's
-      `metrics` has no `queryExecutor` key. Found 2026-11-28.
-      Verify: tests/backlog/test_rm_found_2026_11_28_query_executor.py::test_a_find_moves_the_query_executor_counters_as_mongod
-      Backlog-ID: RM-846
-
 - [ ] **A single-document `update` or `delete` that matches nothing tests its
       filter a second time.** A filter that draws `$rand` answers differently
       each time it runs, so the share of statements that match counts the

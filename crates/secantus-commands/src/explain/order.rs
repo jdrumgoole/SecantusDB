@@ -2202,6 +2202,8 @@ struct Ran {
     coll: String,
     filter: Document,
     indexes: Vec<String>,
+    /// Its collection scans (`metrics.queryExecutor`, RM-846).
+    scans: i64,
 }
 
 thread_local! {
@@ -2223,6 +2225,7 @@ fn note_ran(ask: &Ask, plan: &Node) {
         coll: ask.coll.to_string(),
         filter: ask.filter.clone(),
         indexes,
+        scans: collection_scans(plan),
     };
     RAN.with(|r| r.replace(Some(ran)));
 }
@@ -2269,6 +2272,7 @@ pub(crate) fn count_index_use(storage: &dyn Storage, ask: &Ask, uses: Uses) -> O
     if let Some(ran) = take_ran() {
         if ran.db == ask.db && ran.coll == ask.coll && ran.filter == *ask.filter {
             record_use(storage, ask, ran.indexes.clone());
+            crate::query_executor::note_collection_scans(ask.coll, ran.scans);
             return Some(ran.indexes);
         }
     }
@@ -2278,6 +2282,11 @@ pub(crate) fn count_index_use(storage: &dyn Storage, ask: &Ask, uses: Uses) -> O
         && ask.hint.is_none()
         && !matches!(uses, Uses::Distinct(_))
     {
+        // A count of everything reads the collection's count, not its
+        // documents (`RECORD_STORE_FAST_COUNT`).
+        if !matches!(uses, Uses::Count) {
+            crate::query_executor::note_collection_scans(ask.coll, 1);
+        }
         return None;
     }
     let Ok(catalog) = ask_catalog(storage, ask) else {
@@ -2347,7 +2356,31 @@ pub(crate) fn count_index_use(storage: &dyn Storage, ask: &Ask, uses: Uses) -> O
     let mut names = Vec::new();
     used_indexes(&node, &mut names);
     record_use(storage, ask, names);
+    crate::query_executor::note_collection_scans(ask.coll, collection_scans(&node));
     None
+}
+
+/// The collection scans a plan runs, as mongod's `PlanSummaryStats`
+/// counts its `COLLSCAN` stages.
+fn collection_scans(node: &Node) -> i64 {
+    match node {
+        Node::CollScan { .. } => 1,
+        Node::Fetch { input, .. }
+        | Node::Sort { input, .. }
+        | Node::Skip(_, input)
+        | Node::Limit(_, input)
+        | Node::Projection { input, .. }
+        | Node::ReturnKey(input)
+        | Node::SortKeyGenerator(input)
+        | Node::Subplan(input)
+        | Node::Count(input)
+        | Node::Update(input)
+        | Node::Delete { input, .. } => collection_scans(input),
+        Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
+            inputs.iter().map(collection_scans).sum()
+        }
+        _ => 0,
+    }
 }
 
 /// One use of each of `names`, however many of the plan's scans read it.
