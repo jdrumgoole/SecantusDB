@@ -429,6 +429,14 @@ _ANALYSED_TWO = _ANALYSED + [
     "analyze s2",
 ]
 
+# Those, with `e`'s `v1` and `v2` rows deleted after its ANALYZE: a
+# filter its statistics expect 200 rows of returns none (RP-1771).
+_ANALYSED_DELETED = [
+    _ANALYSED[0] + " with (autovacuum_enabled = off)",
+    *_ANALYSED[1:],
+    "delete from e where b in ('v1', 'v2')",
+]
+
 # Ten rows, a fifth of their keys NULL, and a thousand (RP-1299, RP-1483).
 _FEW_NULL_KEYS = [
     "create table e (a int, b text)",
@@ -16596,7 +16604,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # RP-1349): a Hash Join whose hashed side is empty. `ExecHashJoinImpl`
     # read the outer side's first row before building the hash (its
     # startup cost is below the Hash's total), then stopped on the empty
-    # table; this server counts no hash join with an empty side.
+    # table; this server counted no hash join with an empty side (fixed).
     "analyze of a join whose hashed side is empty reads one outer row": (
         "RP-1771",
         _ANALYSED,
@@ -16611,6 +16619,219 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        ->  Seq Scan on k (actual rows=0 loops=1)",
             "              Filter: (b = 'zz'::text)",
             "              Rows Removed by Filter: 1000",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1771): the outer
+    # side's first row, read before the empty hash stopped the join, came
+    # after four its Filter removed.
+    "analyze of an empty hash counts the outer rows filtered before its first": (
+        "RP-1771",
+        _ANALYSED,
+        "explain (analyze, timing off, summary off, costs off)"
+        " select e.b, k.b from e join k on e.a = k.a where e.b = 'v5' and k.b = 'zz'",
+        [
+            "Hash Join (actual rows=0 loops=1)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e (actual rows=1 loops=1)",
+            "        Filter: (b = 'v5'::text)",
+            "        Rows Removed by Filter: 4",
+            "  ->  Hash (actual rows=0 loops=1)",
+            "        Buckets: 1024  Batches: 1  Memory Usage: 8kB",
+            "        ->  Seq Scan on k (actual rows=0 loops=1)",
+            "              Filter: (b = 'zz'::text)",
+            "              Rows Removed by Filter: 1000",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1771): a LEFT join
+    # fills its outer side, so an empty hash does not stop it.
+    "analyze of a left join whose hashed side is empty reads every outer row": (
+        "RP-1771",
+        _ANALYSED,
+        "explain (analyze, timing off, summary off, costs off)"
+        " select e.b, k.b from e left join k on e.a = k.a and k.b = 'zz'",
+        [
+            "Hash Left Join (actual rows=1000 loops=1)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e (actual rows=1000 loops=1)",
+            "  ->  Hash (actual rows=0 loops=1)",
+            "        Buckets: 1024  Batches: 1  Memory Usage: 8kB",
+            "        ->  Seq Scan on k (actual rows=0 loops=1)",
+            "              Filter: (b = 'zz'::text)",
+            "              Rows Removed by Filter: 1000",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1771): nor an anti
+    # join, which fills its outer side too.
+    "analyze of an anti join whose hashed side is empty reads every outer row": (
+        "RP-1771",
+        _ANALYSED,
+        "explain (analyze, timing off, summary off, costs off)"
+        " select e.b from e left join k on e.a = k.a and k.b = 'zz' where k.a is null",
+        [
+            "Hash Anti Join (actual rows=1000 loops=1)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e (actual rows=1000 loops=1)",
+            "  ->  Hash (actual rows=0 loops=1)",
+            "        Buckets: 1024  Batches: 1  Memory Usage: 8kB",
+            "        ->  Seq Scan on k (actual rows=0 loops=1)",
+            "              Filter: (b = 'zz'::text)",
+            "              Rows Removed by Filter: 1000",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1771): an empty
+    # outer side, read before the hash was built, stopped the join: the Hash
+    # never executed.
+    "analyze of a hash join whose outer side is empty never builds the hash": (
+        "RP-1771",
+        _ANALYSED_DELETED,
+        "explain (analyze, timing off, summary off, costs off)"
+        " select e.b, k.b from e join k on e.a = k.a where e.b in ('v1', 'v2') and k.b = 'v3'",
+        [
+            "Hash Join (actual rows=0 loops=1)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e (actual rows=0 loops=1)",
+            "        Filter: (b = ANY ('{v1,v2}'::text[]))",
+            "        Rows Removed by Filter: 800",
+            "  ->  Hash (never executed)",
+            "        ->  Seq Scan on k (never executed)",
+            "              Filter: (b = 'v3'::text)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1771): a nested loop over an empty outer side never runs its inner
+    # scan; this server counted no loop over no rows (RP-2106).
+    "analyze of a nested loop over an empty outer side never runs its probe": (
+        "RP-2106",
+        _ANALYSED,
+        "explain (analyze, timing off, summary off, costs off)"
+        " select e.b, k.b from e join k on e.a = k.a where e.b = 'zz'",
+        [
+            "Nested Loop (actual rows=0 loops=1)",
+            "  ->  Seq Scan on e (actual rows=0 loops=1)",
+            "        Filter: (b = 'zz'::text)",
+            "        Rows Removed by Filter: 1000",
+            "  ->  Index Scan using k_pkey on k (never executed)",
+            "        Index Cond: (a = e.a)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-2106): so for a
+    # LEFT join's loop.
+    "analyze of a left join's nested loop over an empty outer side never runs its probe": (
+        "RP-2106",
+        _ANALYSED,
+        "explain (analyze, timing off, summary off, costs off)"
+        " select e.b, k.b from e left join k on e.a = k.a where e.b = 'zz'",
+        [
+            "Nested Loop Left Join (actual rows=0 loops=1)",
+            "  ->  Seq Scan on e (actual rows=0 loops=1)",
+            "        Filter: (b = 'zz'::text)",
+            "        Rows Removed by Filter: 1000",
+            "  ->  Index Scan using k_pkey on k (never executed)",
+            "        Index Cond: (a = e.a)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1771): a NOT EXISTS beside a WHERE, a bare Seq Scan with `Filter:
+    # (...)` here (RP-2107).
+    "analyze of a not exists beside a where draws an anti join": (
+        "RP-2107",
+        _ANALYSED,
+        "explain (analyze, timing off, summary off, costs off)"
+        " select e.b from e where e.b = 'zz' and not exists (select 1 from k where k.a = e.a)",
+        [
+            "Nested Loop Anti Join (actual rows=0 loops=1)",
+            "  ->  Seq Scan on e (actual rows=0 loops=1)",
+            "        Filter: (b = 'zz'::text)",
+            "        Rows Removed by Filter: 1000",
+            "  ->  Index Only Scan using k_pkey on k (never executed)",
+            "        Index Cond: (a = e.a)",
+            "        Heap Fetches: 0",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1771): two unequal constants in one class; a Hash Join here, though
+    # EXPLAIN without ANALYZE prints the Result.
+    "analyze of a class with two constants is a one-time false result": (
+        "RP-2108",
+        _ANALYSED,
+        "explain (analyze, timing off, summary off, costs off)"
+        " select e.b, k.b from e join k on e.b = k.b where e.b = 'v5' and k.b = 'zz'",
+        [
+            "Result (actual rows=0 loops=1)",
+            "  One-Time Filter: false",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-1771): counts only on the join's own line here (RP-2109).
+    "analyze of a hash right join with a where counts its scans": (
+        "RP-2109",
+        _ANALYSED,
+        "explain (analyze, timing off, summary off, costs off)"
+        " select e.b, k.b from e right join k on e.a = k.a where k.b = 'v1'",
+        [
+            "Hash Right Join (actual rows=100 loops=1)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e (actual rows=1000 loops=1)",
+            "  ->  Hash (actual rows=100 loops=1)",
+            "        Buckets: 1024  Batches: 1  Memory Usage: 12kB",
+            "        ->  Seq Scan on k (actual rows=100 loops=1)",
+            "              Filter: (b = 'v1'::text)",
+            "              Rows Removed by Filter: 900",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-2109).
+    "analyze of a hash left join with a where and an on constant counts its scans": (
+        "RP-2109",
+        _ANALYSED_DELETED,
+        "explain (analyze, timing off, summary off, costs off)"
+        " select e.b, k.b from e left join k on e.a = k.a and k.b = 'v3'"
+        " where e.b in ('v1', 'v2', 'v4')",
+        [
+            "Hash Left Join (actual rows=100 loops=1)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e (actual rows=100 loops=1)",
+            "        Filter: (b = ANY ('{v1,v2,v4}'::text[]))",
+            "        Rows Removed by Filter: 700",
+            "  ->  Hash (actual rows=100 loops=1)",
+            "        Buckets: 1024  Batches: 1  Memory Usage: 12kB",
+            "        ->  Seq Scan on k (actual rows=100 loops=1)",
+            "              Filter: (b = 'v3'::text)",
+            "              Rows Removed by Filter: 900",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-2109).
+    "analyze of a nested loop into a filtered index scan counts it": (
+        "RP-2109",
+        _ANALYSED,
+        "explain (analyze, timing off, summary off, costs off)"
+        " select e.b, k.b from e join k on e.a = k.a where e.a < 3 and k.b <> 'zz'",
+        [
+            "Nested Loop (actual rows=2 loops=1)",
+            "  ->  Seq Scan on e (actual rows=2 loops=1)",
+            "        Filter: (a < 3)",
+            "        Rows Removed by Filter: 998",
+            "  ->  Index Scan using k_pkey on k (actual rows=1 loops=2)",
+            "        Index Cond: (a = e.a)",
+            "        Filter: (b <> 'zz'::text)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-2109).
+    "analyze of a hash join over an expression filter counts its scans": (
+        "RP-2109",
+        _ANALYSED,
+        "explain (analyze, timing off, summary off, costs off)"
+        " select e.b, k.b from e join k on e.a = k.a where e.a + 0 > 500 and k.b = 'v1'",
+        [
+            "Hash Join (actual rows=50 loops=1)",
+            "  Hash Cond: (e.a = k.a)",
+            "  ->  Seq Scan on e (actual rows=500 loops=1)",
+            "        Filter: ((a + 0) > 500)",
+            "        Rows Removed by Filter: 500",
+            "  ->  Hash (actual rows=100 loops=1)",
+            "        Buckets: 1024  Batches: 1  Memory Usage: 12kB",
+            "        ->  Seq Scan on k (actual rows=100 loops=1)",
+            "              Filter: (b = 'v1'::text)",
+            "              Rows Removed by Filter: 900",
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
@@ -30464,6 +30685,8 @@ def _marked(name: str, item: str) -> Any:
         )
     fixed = item in (
         "RP-1777",
+        "RP-1771",
+        "RP-2106",
         "RP-1757",
         "RP-2043",
         "RP-1730",
@@ -30747,6 +30970,32 @@ def fresh_db(dsn: str) -> str:
 def test_plan(name: str, rust_pg: Any) -> None:
     _, setup, query, expected = SCENARIOS[name]
     assert run(fresh_db(_dsn(rust_pg)), setup, query) == expected
+
+
+@pytest.mark.backlog("RP-2107")
+def test_analyze_of_a_correlated_not_exists_hashes_its_subquery(rust_pg: Any) -> None:
+    """PostgreSQL 15.20 (a private cluster) runs a correlated NOT EXISTS
+    under ANALYZE as the Hash Anti Join EXPLAIN draws without it; this
+    server answers 0A000 `SubLink is not supported yet` (RP-2107)."""
+    query = (
+        "explain (analyze, timing off, summary off, costs off)"
+        " select e.b from e where not exists"
+        " (select 1 from k where k.a = e.a and k.b = 'zz')"
+    )
+    try:
+        plan = run(fresh_db(_dsn(rust_pg)), _ANALYSED, query)
+    except psycopg.Error as ex:
+        plan = [f"{ex.sqlstate}: {ex}"]
+    assert plan == [
+        "Hash Anti Join (actual rows=1000 loops=1)",
+        "  Hash Cond: (e.a = k.a)",
+        "  ->  Seq Scan on e (actual rows=1000 loops=1)",
+        "  ->  Hash (actual rows=0 loops=1)",
+        "        Buckets: 1024  Batches: 1  Memory Usage: 8kB",
+        "        ->  Seq Scan on k (actual rows=0 loops=1)",
+        "              Filter: (b = 'zz'::text)",
+        "              Rows Removed by Filter: 1000",
+    ]
 
 
 @pytest.mark.backlog_fixed("RP-1676")

@@ -3905,22 +3905,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an order by a join key keeps a dearer merge already in its order], tests/backlog/test_rp_explain_costs.py::test_plan[a descending order by a join key sorts beside a merge in its order]
       Backlog-ID: RP-1119
 
-- [ ] **EXPLAIN ANALYZE of a hash join whose hashed side is empty
-      counts nothing below the join.** `explain (analyze, timing off,
-      summary off, costs off) select e.b, k.b from e join k on e.a = k.a
-      where k.b = 'zz'` (`e`, `k` analysed, 1000 rows) prints bare scans
-      and a bare Hash; PostgreSQL 15.20 prints `Seq Scan on e (actual
-      rows=1 loops=1)`, the Hash's `(actual rows=0 loops=1)` with
-      `Buckets: 1024  Batches: 1  Memory Usage: 8kB`, and `k`'s `Rows
-      Removed by Filter: 1000`. `ExecHashJoinImpl` reads the outer side's
-      first row before building the hash when the outer's startup cost is
-      below the Hash's total (`HJ_FILL_OUTER` aside), then stops on an
-      empty table (`totalTuples == 0`); an empty outer side leaves the Hash
-      `(never executed)`. `count_hash` (join_analyze.rs) returns `None` for
-      either empty side. Found while working RP-1349.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a join whose hashed side is empty reads one outer row]
-      Backlog-ID: RP-1771
-
 - [ ] **An ORDER BY under a LIMIT over a two-table join with a WHERE
       on an analysed table, or an inequality ON, is an unpriced Sort over
       the join method it would use without the LIMIT.** `explain select
@@ -8612,3 +8596,62 @@ differs.
       SubLink. Found while working RP-1750.
       Verify: tests/backlog/test_rp_found_rp1750.py::test_a_subquery_under_a_where_sublink_is_pulled_up
       Backlog-ID: RP-2096
+
+## Found while working RP-1771 (2026-12-06)
+
+- [ ] **EXPLAIN ANALYZE of a correlated NOT EXISTS answers 0A000, or
+      draws no anti join beside a WHERE.** With `e`, `k` analysed (1000
+      rows, `k.a` the primary key), `explain (analyze, timing off, summary
+      off, costs off) select e.b from e where not exists (select 1 from k
+      where k.a = e.a and k.b = 'zz')` answers 0A000 `SubLink is not
+      supported yet`, though the same statement without ANALYZE draws
+      the `Hash Anti Join` PostgreSQL does; a private 15.20 cluster
+      prints it with its counts (`Seq Scan on e (actual rows=1000
+      loops=1)`, `Hash (actual rows=0 loops=1)`, `Memory Usage: 8kB`,
+      `k`'s `Rows Removed by Filter: 1000`). `... where e.b = 'zz' and
+      not exists (select 1 from k where k.a = e.a)` prints a bare `Seq
+      Scan on e` with `Filter: (...)`; 15.20 prints `Nested Loop Anti
+      Join (actual rows=0 loops=1)` over the filtered `Seq Scan on e`
+      and `Index Only Scan using k_pkey on k (never executed)` with
+      `Heap Fetches: 0`. Found while working RP-1771.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_analyze_of_a_correlated_not_exists_hashes_its_subquery, tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a not exists beside a where draws an anti join]
+      Backlog-ID: RP-2107
+
+- [ ] **EXPLAIN ANALYZE of a join whose class holds two unequal
+      constants runs a Hash Join, not EXPLAIN's one-time false Result.**
+      `explain (analyze, timing off, summary off, costs off) select e.b,
+      k.b from e join k on e.b = k.b where e.b = 'v5' and k.b = 'zz'`
+      (`e`, `k` analysed) prints a `Hash Join (actual rows=0 loops=1)`
+      of two filtered Seq Scans; the same statement without ANALYZE
+      prints PostgreSQL's `Result` with `One-Time Filter: false`, which a
+      private 15.20 cluster prints under ANALYZE too, `(actual rows=0
+      loops=1)`. Found while working RP-1771.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a class with two constants is a one-time false result]
+      Backlog-ID: RP-2108
+
+- [ ] **EXPLAIN ANALYZE prints no counts below a hash right join with a
+      WHERE, a hash left join with a WHERE and an ON constant, a nested
+      loop whose inner index scan has a Filter, or a scan whose Filter is
+      an expression.** With `e`, `k` analysed (1000 rows, `k.a` the
+      primary key), each of these prints actuals on the join's own line
+      only, where a private PostgreSQL 15.20 cluster counts every node:
+      `select e.b, k.b from e right join k on e.a = k.a where k.b = 'v1'`
+      (`Hash Right Join`, `Seq Scan on e (actual rows=1000 loops=1)`,
+      `Hash (actual rows=100 loops=1)`, 12kB, `Rows Removed by Filter:
+      900`); with `e`'s `v1` and `v2` rows deleted after its ANALYZE,
+      `select e.b, k.b from e left join k on e.a = k.a and k.b = 'v3'
+      where e.b in ('v1', 'v2', 'v4')` (`Hash Left Join`, `e`'s `Rows
+      Removed by Filter: 700`); `... from e join k on e.a = k.a
+      where e.a < 3 and k.b <> 'zz'` (`Index Scan using k_pkey on k
+      (actual rows=1 loops=2)` with its `Filter`); and `... where e.a + 0
+      > 500 and k.b = 'v1'` (`Filter: ((a + 0) > 500)`, `Rows Removed by
+      Filter: 500`). `count_hash_join` finds no rows for the scans
+      (`scan_rows`, `hash_join_reads`), and `analyze_param_nest_loop`
+      counts an inner scan whose Index Cond is its only qual. `... where
+      k.b = 'zz'` under the RIGHT join is 15.20's `Hash Right Join` with
+      `Seq Scan on e (never executed)` and the empty Hash's `Memory
+      Usage: 8kB` (a join filling its inner side builds the hash first,
+      then stops on the empty table), which `count_hash_join` models
+      since RP-1771 but cannot reach here. Found while working RP-1771.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a hash right join with a where counts its scans], tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a hash left join with a where and an on constant counts its scans], tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a nested loop into a filtered index scan counts it], tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a hash join over an expression filter counts its scans]
+      Backlog-ID: RP-2109
