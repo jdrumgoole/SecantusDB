@@ -3770,18 +3770,22 @@ a regression test.
       Verify: none -- a start's duration under load; no gap test reproduces it on demand
       Backlog-ID: RP-1334
 
-- [ ] **EXPLAIN of a LEFT join on two equalities over never analysed
-      tables is unpriced and drawn as written.** `explain select x.c, z.c
-      from u1 x left join t5 z on z.b = x.a and z.a = x.b` (300 rows each,
-      never analysed; setup in the gap test) is `Hash Right Join
-      (cost=40.00..68.30 rows=1200 width=64)` hashing `x` in PostgreSQL
-      15.20 (a private cluster); here `Hash Left Join  (cost=0.00..0.00
-      rows=0 width=0)` hashing `z`, every cost zero. The rows are joined by
-      the right plan (`general_join_method` picks the Hash Right Join, and
-      its rows match PostgreSQL's, RP-1335's regression tests): only what
-      EXPLAIN draws differs. Found while working RP-1335.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join on two equalities over never analysed tables is priced]
-      Backlog-ID: RP-1757
+- [ ] **EXPLAIN of a LIMIT over a join on two or more equalities is
+      unpriced.** `explain select x.c, z.c from u1 x join t5 z on z.b = x.a
+      and z.a = x.b limit 3` (300 rows each, never analysed; setup in the
+      gap test) is `Limit (cost=40.00..54.15 rows=3 width=64)` over the
+      `Hash Join (cost=40.00..68.30 rows=6 width=64)` hashing `x` in
+      PostgreSQL 15.20 (a private cluster); here every node is `cost=0.00..
+      0.00 rows=0 width=0` and the Hash Join hashes `z`, as written. The
+      LEFT join is the same (`Limit (cost=40.00..40.07 rows=3)` over the
+      Hash Right Join). The same joins with no LIMIT are priced (RP-374,
+      RP-1757), and a LIMIT over a join on ONE equality is (RP-1375): the
+      LIMIT path (`limited_join_estimate`, the `limit_free` arm of the
+      EXPLAIN in `lib.rs`) declines several clauses somewhere before or in
+      `hash_join_of_with`'s `limit_choice_of`, not yet traced. Found while
+      working RP-1757.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an inner join on two equalities under a limit is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join on two equalities under a limit is priced]
+      Backlog-ID: RP-2099
 
 - [ ] **A LIMIT over a FULL join of a table and a pair returns other
       rows.** `select x.c, y.c, z.c from t4 y full join (u1 x join t5 z on
@@ -7624,23 +7628,22 @@ gap tests' analysed `e` and `k` (1000 rows, `k.a` the primary key) and an
       NULL))`). Beside a join it leaves the plan unpriced.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a column equal to itself is not null]
       Backlog-ID: RP-1632
-- [ ] **A LEFT join on two hash clauses is unpriced.** `explain select e.b,
-      f.b from e left join f on e.a = f.a and e.b = f.b` prints every cost
-      zero; PostgreSQL 15.20 prints `Hash Left Join (cost=30.00..53.50
-      rows=1000 width=6)`. An equality its ON repeats is a second clause
-      too, as an outer join's ON makes no equivalence class (`e.a = f.a
-      and e.a = f.a` is `cost=30.00..52.51`, `Hash Cond: ((e.a = f.a) AND
-      (e.a = f.a))`). `hash_join_of_with` declines further clauses beside
-      `left_join`. The anti join of this shape is RP-1237. Its merge on
-      an expression pair and a column pair (`e left join e e2 on e.a + 1
-      = e2.a + 2 and e.b = e2.b`) is `Merge Left Join (cost=129.66..159.66
-      rows=1000 width=14)`, led by an ORDER BY of the preserved side's
-      clause (`order by e.b`: `Merge Cond: ((e.b = e2.b) AND (((e.a + 1))
-      = ((e2.a + 2))))`, no Sort over it, as RP-1367 draws an inner
-      join's) and sorted over for the nullable side's (`order by e2.b`,
-      `Sort (cost=209.49..211.99 rows=1000 width=14)`); here a Hash Left
-      Join with every cost zero.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join on two hash clauses is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's on equality written twice is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join on an expression pair and a column pair ordered by the column], tests/backlog/test_rp_explain_costs.py::test_plan[a left join on an expression pair and a column pair ordered by the inner column]
+- [ ] **A LEFT join on two or more clauses ordered by its nullable
+      side's join key is unpriced.** Since RP-1757 such a join is priced
+      alone and under an ORDER BY of a column no clause names; ordered by a
+      join key of the nullable side it is not. Its merge on an expression
+      pair and a column pair (`e left join e e2 on e.a + 1 = e2.a + 2 and
+      e.b = e2.b order by e2.b`) is, in PostgreSQL 15.20, `Sort
+      (cost=209.49..211.99 rows=1000 width=14)` over a `Merge Left Join
+      (cost=129.66..159.66 rows=1000 width=14)`; on two column pairs
+      (`on e.a = e2.a and e.b = e2.b order by e2.b`) `Sort
+      (cost=103.33..105.83 rows=1000 width=14)` over the `Hash Left Join
+      (cost=30.00..53.50 rows=1000 width=14)`. Here a Sort over a Hash
+      Left Join, every cost zero: `joined_sort_select` takes an ORDER BY
+      of a join key only for a join on ONE clause (`clauses.len() +
+      expr_keys.len() != 1` declines), where `key_order_of` weighs the
+      Sort against paths in the key's order.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join on an expression pair and a column pair ordered by the inner column]
       Backlog-ID: RP-1633
 - [ ] **An UPDATE's FROM join is joined before the target.** `explain
       (costs off) update e set b = 'x' from k join f on k.a = f.a where
