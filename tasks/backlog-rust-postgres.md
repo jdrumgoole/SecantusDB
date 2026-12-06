@@ -3497,14 +3497,22 @@ a regression test.
       Verify: tests/backlog/test_rp_target_initplans.py::test_for_update_is_a_lockrows
       Backlog-ID: RP-1748
 
-- [ ] **EXPLAIN does not number a UNION ALL arm's second scan of one
-      table.** `explain (costs off) select a, 1 from e union all select a,
-      2 from e` prints `Seq Scan on e` twice under the `Append`;
-      PostgreSQL (a private 15.20 cluster) prints `Seq Scan on e e_1` for
-      the second (`select_rtable_names_for_explain`, as RP-1737 for a
-      CTE's). Found while working RP-1332.
-      Verify: tests/backlog/test_rp_target_initplans.py::test_a_union_alls_second_scan_is_numbered
-      Backlog-ID: RP-1749
+- [ ] **EXPLAIN draws every set operation as a bare Append of its two
+      sides.** `plan_tree`'s `Statement::SetOp` arm reads neither the
+      kind, ALL, ORDER BY nor LIMIT. PostgreSQL (a private 15.20 cluster)
+      draws a UNION as a `HashAggregate` (`Group Key: e.a`) over the
+      Append; an INTERSECT or EXCEPT as `HashSetOp Intersect` / `Except`
+      over an Append of `Subquery Scan on "*SELECT* 1"` and `"*SELECT*
+      2"`; a LIMIT as a `Limit` and an ORDER BY as a `Sort` over the
+      Append; a UNION ALL of three arms as one Append of three
+      (`pull_up_simple_union_all` flattens it; here an Append in an
+      Append); a UNION ALL in a FROM subquery pulled up, its WHERE in each
+      arm's scan (here a `Subquery Scan on s`, the WHERE dropped); and,
+      under VERBOSE, each arm's scan as `Seq Scan on public.e` with its
+      `Output: e.a` (RP-2062 is the FROM-less arms'). Its scans are named
+      as PostgreSQL names them since RP-1749. Found while working RP-1749.
+      Verify: tests/backlog/test_rp_found_rp1749.py::test_a_set_operation_is_drawn_as_postgresql_draws_it
+      Backlog-ID: RP-2087
 
 - [ ] **EXPLAIN does not pull up a view read for a constant.** `explain
       (costs off) select 1 from kv` (`kv` is `select * from k`) prints
@@ -7478,12 +7486,6 @@ Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 over
       also choose a grouping's order, a bound is still read trimmed.)
       Verify: tests/backlog/test_rp_found_rp1313.py::test_two_bounds_alike_but_for_their_blanks
       Backlog-ID: RP-1589
-
-- [ ] **EXPLAIN of a UNION ALL names its second scan of a table as the first.** `select b from a union all select b from a` prints `Seq Scan on a`
-      twice; 15.20 prints the second `Seq Scan on a a_1`
-      (`select_rtable_names_for_explain`).
-      Verify: tests/backlog/test_rp_found_rp1313.py::test_a_second_scan_of_a_table_is_numbered
-      Backlog-ID: RP-1590
 
 - [ ] **EXPLAIN does not price BETWEEN SYMMETRIC or a range against ANY.** `b between symmetric 19 and 15` and `b >= any(array[1900])` print
       `(cost=0.00..0.00 rows=0 width=0)`; 15.20 says `(cost=0.00..51.00

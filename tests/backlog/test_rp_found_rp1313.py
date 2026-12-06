@@ -111,9 +111,10 @@ def test_two_bounds_alike_but_for_their_blanks(dsn: str) -> None:
     assert plan[0] == "Seq Scan on a  (cost=0.00..51.00 rows=676 width=4)"
 
 
-@pytest.mark.backlog("RP-1590")
+@pytest.mark.backlog_fixed("RP-1590")
 def test_a_second_scan_of_a_table_is_numbered(dsn: str) -> None:
-    """`select_rtable_names_for_explain` makes each scan's name unique."""
+    """`select_rtable_names_for_explain` makes each scan's name unique; the
+    second was named as the first (RP-1590, with RP-1749)."""
     plan = _explain(dsn, {"a": _CHAR}, "select b from {a} union all select b from {a}")
     assert [line.split("  (cost")[0] for line in plan[1:]] == [
         "  ->  Seq Scan on a",
