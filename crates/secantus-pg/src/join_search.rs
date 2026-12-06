@@ -419,7 +419,15 @@ fn three_tables(node: &JoinNode) -> Option<Three<'_>> {
     }
     let w = [&x, &y].iter().position(|a| **a == alias_of(wk))?;
     let w_alias = [&x, &y][w];
-    if a1.iter().any(|a| *a != x && *a != y) || a2.iter().any(|a| a != w_alias && *a != z) {
+    // A FULL join atop the pair, or a RIGHT one (`z LEFT JOIN (x JOIN
+    // y)`, `right_chain`), joins it whole (a FULL join's minimum sides are
+    // its syntactic ones, a LEFT join's nullable side the inner joins
+    // below it, `make_outerjoininfo`), so its ON may read either of the
+    // pair's tables (RP-1762); any other top join's reads only its
+    // clause's two.
+    let whole = matches!(k2, JoinKind::Full | JoinKind::Right);
+    let top_reads = |a: &String| a == w_alias || *a == z || (whole && (*a == x || *a == y));
+    if a1.iter().any(|a| *a != x && *a != y) || !a2.iter().all(top_reads) {
         return None;
     }
     let edge = |u, u_key: &String, v, v_key: &String, on, reversed: &[bool]| Edge {
@@ -936,9 +944,12 @@ impl PgHandler {
         let three = three_tables(node)?;
         let ([k1, k2], [other1, other2]) = (three.kinds, three.on_other);
         let edges = &three.edges;
-        // A FULL join with a join filter is a hash full join only, which
-        // the search does not weigh alone.
-        if (k1 == JoinKind::Full && other1) || (k2 == JoinKind::Full && other2) {
+        // A FULL join with a join filter is a hash full join only
+        // (`select_mergejoin_clauses`: a merge full join cannot apply it),
+        // which the search weighs at the top (RP-1762). Below it the
+        // pair's rows would take the filter's selectivity, which is not
+        // estimated here.
+        if k1 == JoinKind::Full && other1 {
             return None;
         }
         let modelled = |k: JoinKind| matches!(k, JoinKind::Inner | JoinKind::Left | JoinKind::Full);
@@ -1513,7 +1524,10 @@ impl PgHandler {
             // (`truncate_useless_pathkeys`), so a merge join's path there
             // competes with the rest on cost alone.
             if c.full {
-                top.add_full_paths(i, &a, &b, true);
+                // Its join filter's cost is the same on either side's hash
+                // join (`approx_tuple_count` of the hash clause alone), so
+                // it decides nothing here.
+                top.add_full_paths(i, &a, &b, !other2);
             } else {
                 let base = paths_of(&probes_of(
                     c.base,
