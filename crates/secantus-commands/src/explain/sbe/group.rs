@@ -254,6 +254,10 @@ pub(crate) struct Seek {
     /// Every interval's low and high seek keys, in the index's order:
     /// `low` / `high` alone, or several points (RM-831, RM-862).
     pub intervals: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The bounds of an index scan that is not a seek of each interval
+    /// (RM-861): `[MaxKey, 1), (1, MinKey]` of `$ne`, an `ixscan_generic`
+    /// over them, as `IndexBounds::toString` prints them.
+    pub generic: Option<String>,
 }
 
 impl Front {
@@ -443,7 +447,7 @@ pub(super) type IntervalSlots = (Slot, Slot, Slot, Slot, Slot);
 /// a time, the `ixseek` taking each one's ends from slots. The array and
 /// the unwind's slots come first; one interval takes none.
 pub(super) fn interval_slots(seek: &Seek, slots: &mut Slots) -> Option<IntervalSlots> {
-    (seek.intervals.len() > 1).then(|| {
+    (seek.intervals.len() > 1 && seek.generic.is_none()).then(|| {
         let (array, out, index) = (slots.next(), slots.next(), slots.next());
         let (low, high) = (slots.next(), slots.next());
         (array, out, index, low, high)
@@ -464,6 +468,19 @@ pub(super) fn index_seeks(
     columns: Vec<(usize, Slot)>,
     env: &mut Vec<(Slot, String)>,
 ) -> Stage {
+    if let Some(bounds) = &seek.generic {
+        return Stage::IxScanGeneric {
+            node: 1,
+            record_id,
+            bounds: bounds.clone(),
+            keys: seek.keys.clone(),
+            intervals: seek.intervals.clone(),
+            index: seek.index.clone(),
+            uuid: uuid.to_string(),
+            fetch,
+            columns,
+        };
+    }
     match several {
         None => Stage::IxSeek {
             node: 1,

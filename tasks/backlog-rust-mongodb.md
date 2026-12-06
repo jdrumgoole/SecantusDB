@@ -2130,19 +2130,6 @@ What is left, all on the RUST MongoDB server:
       RM-071.
       Verify: tests/backlog/test_rm_found_2026_11_30_rm071_regex.py::test_a_regex_equals_only_one_with_its_options_as_written
       Backlog-ID: RM-929
-- [ ] **A `FETCH` over an index scan of intervals that are not all
-      points is not run in SBE under a group that reads no field.**
-      mongod 8.2.11 runs `count` on a view `{$match: {a: {$gt: 1}}}` with
-      `query: {b: {$ne: 1}}` (or `$nin`) over `b_-1` as an SBE plan whose
-      outer side is an `ixscan_generic IndexBounds("field #0['b']: [MaxKey,
-      1), (1, MinKey]")` (`totalKeysExamined` one more than the keys it
-      returns); this server keeps the classic cursor. Several POINT
-      intervals are built since 2026-11-29 (RM-831: an `unwind` of the
-      environment's array of seek keys into the `ixseek`). Found
-      2026-11-29 working RM-831.
-      **Decided 2026-10-16 (Joe):** as RM-071, transcribe and execute.
-      Verify: tests/backlog/test_rm_found_2026_11_29_rm831.py::test_count_on_a_view_over_range_intervals_runs_ixscan_generic
-      Backlog-ID: RM-861
 - [ ] **A fusion's window and group stages report no memory figures.**
       At `executionStats`, mongod 8.2.11 gives each `$_internalSetWindowFields`
       a `$rankFusion` runs (top level and in its input's `$unionWith`) its

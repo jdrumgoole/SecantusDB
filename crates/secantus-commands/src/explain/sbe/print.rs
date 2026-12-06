@@ -421,6 +421,25 @@ fn stage(st: &Stage, level: usize, lines: &mut Vec<String>) {
                 !keys.backward,
             ),
         ),
+        Stage::IxScanGeneric {
+            node,
+            record_id,
+            bounds,
+            index,
+            uuid,
+            fetch,
+            columns,
+            keys,
+            ..
+        } => push(
+            lines,
+            level,
+            format!(
+                "[{node}] ixscan_generic IndexBounds(\"{bounds}\") {} @\"{uuid}\" @\"{index}\" {} ",
+                entry_slots(*record_id, *fetch, columns),
+                !keys.backward,
+            ),
+        ),
         Stage::IxSeekBounds {
             node,
             low,
@@ -803,6 +822,13 @@ fn tally(stage: &Stage, counted: &Counted, t: &mut Tally) {
             t.index_seeks += counted.seeks;
             t.indexes.push(index.clone());
         }
+        // Its seeks past the gaps are not counted as index seeks (measured
+        // 8.2.11: `indexSeeks: 1` over `seeks: 2`, RM-861).
+        Stage::IxScanGeneric { index, .. } => {
+            t.keys += counted.keys;
+            t.index_seeks += counted.opens.unwrap_or(1);
+            t.indexes.push(index.clone());
+        }
         _ => {}
     }
     for (input, below) in stage.inputs().into_iter().zip(counted.children()) {
@@ -889,6 +915,25 @@ pub(super) fn specific_stats(st: &Stage, counted: &Counted, out: &mut Document) 
             entry_stats(index, *record_id, *fetch, columns, counted, out);
             out.insert("seekKeyLow", format!("{} ", key_string(low)));
             out.insert("seekKeyHigh", format!("{} ", key_string(high)));
+        }
+        Stage::IxScanGeneric {
+            record_id,
+            index,
+            fetch,
+            columns,
+            ..
+        } => {
+            entry_stats(index, *record_id, *fetch, columns, counted, out);
+            // After `numReads` (measured 8.2.11).
+            let mut ordered = Document::new();
+            for (k, v) in std::mem::take(out) {
+                let after_reads = k == "numReads";
+                ordered.insert(k, v);
+                if after_reads {
+                    ordered.insert("keyCheckSkipped", super::number(counted.key_check_skipped));
+                }
+            }
+            *out = ordered;
         }
         Stage::IxSeekBounds {
             low,

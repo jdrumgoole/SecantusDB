@@ -3704,7 +3704,78 @@ fn fetch_seek(plan: &Node) -> Option<sbe::Seek> {
     }
     let mut described = Node::IxScan(ix.clone()).to_doc(None);
     described.remove("stage");
-    index_seek(ix, described, Some(filter.clone()), true)
+    index_seek(ix, described.clone(), Some(filter.clone()), true)
+        .or_else(|| generic_seek(ix, described, filter.clone()))
+}
+
+/// The `ixscan_generic` mongod 8.2.11 builds under that `FETCH` when the
+/// intervals are not all points (RM-861: `{b: {$ne: 1}}`, `$nin`): one
+/// scan over the `IndexBounds`, which seeks past each gap between them.
+/// Built for the one-field forward indexes [`fetch_seek`] serves.
+fn generic_seek(
+    ix: &node::IxScan,
+    described: Document,
+    fetch_filter: Document,
+) -> Option<sbe::Seek> {
+    let [(field, dir)] = ix.index.fields()[..] else {
+        return None;
+    };
+    let [list] = &ix.bounds[..] else {
+        return None;
+    };
+    if list.len() < 2 {
+        return None;
+    }
+    let descending = dir < 0;
+    let seek_key = |value: &Bson, before: bool| -> Option<Vec<u8>> {
+        let mut key = crate::key_string::encode_key(&[(value, descending)], None).ok()?;
+        key.pop();
+        key.push(if before { 1 } else { 254 });
+        Some(key)
+    };
+    // The bounds are ascending: a descending index reads them last first,
+    // each from its high end.
+    let ordered: Vec<&bounds::Interval> = if descending {
+        list.iter().rev().collect()
+    } else {
+        list.iter().collect()
+    };
+    let mut intervals = Vec::with_capacity(list.len());
+    for one in ordered {
+        let (lo, lo_incl, hi, hi_incl) = if descending {
+            (&one.hi, one.hi_incl, &one.lo, one.lo_incl)
+        } else {
+            (&one.lo, one.lo_incl, &one.hi, one.hi_incl)
+        };
+        intervals.push((seek_key(lo, lo_incl)?, seek_key(hi, !hi_incl)?));
+    }
+    // `IndexBounds::toString`: each field's intervals as the plan's
+    // `indexBounds` lists them.
+    let shown = described
+        .get_document("indexBounds")
+        .ok()?
+        .get_array(field)
+        .ok()?;
+    let shown: Vec<&str> = shown.iter().filter_map(Bson::as_str).collect();
+    let generic = format!("field #0['{field}']: {}", shown.join(", "));
+    let (low, high) = intervals[0].clone();
+    Some(sbe::Seek {
+        low,
+        high,
+        keys: sbe::IndexKeys {
+            fields: vec![(field.to_string(), descending)],
+            backward: false,
+            multikey: false,
+        },
+        index: ix.index.name.clone(),
+        key_pattern: format!("{{\"{field}\" : {dir}}}"),
+        described,
+        fetch_filter: Some(fetch_filter),
+        fetched: true,
+        skip_under: None,
+        intervals,
+        generic: Some(generic),
+    })
 }
 
 /// The `FETCH` over an `IXSCAN` mongod 8.2.11 builds for a `find` under
@@ -3788,7 +3859,8 @@ fn index_seek(
     // points, then at most one range, then fields with no bounds
     // (`{$in: [1, 2]}`, and `{a: 1, b: {$gt: 1}}`); any others (`$ne`,
     // `$nin`, a range on two fields) make mongod 8.2.11 build an
-    // `ixscan_generic` over them, not built here (RM-831).
+    // `ixscan_generic` over them, built by `generic_seek` under a
+    // group's `FETCH` (RM-861) and not elsewhere.
     let points = ix
         .bounds
         .iter()
@@ -3899,6 +3971,7 @@ fn index_seek(
         fetched,
         skip_under: None,
         intervals,
+        generic: None,
     })
 }
 

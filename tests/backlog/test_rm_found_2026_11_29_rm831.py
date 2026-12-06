@@ -10,14 +10,14 @@ import pytest
 from tests.backlog.test_rm_057_084 import _view_count_over_an_index
 
 
-@pytest.mark.backlog("RM-861")
+@pytest.mark.backlog_fixed("RM-861")
 def test_count_on_a_view_over_range_intervals_runs_ixscan_generic(
     rust_mongo: Any, mongod: Any
 ) -> None:
     """mongod 8.2.11 runs a `FETCH` over an `IXSCAN` whose intervals are
     not all points (`[MaxKey, 1), (1, MinKey]` over `b_-1`) in SBE, as an
-    `ixscan_generic` over the `IndexBounds`; this server keeps the classic
-    cursor."""
+    `ixscan_generic` over the `IndexBounds`; this server kept the classic
+    cursor. Fixed 2026-12-06 (tests/mongod_live/test_sbe_fetch_explain.py)."""
     for query in ({"b": {"$ne": 1}}, {"b": {"$nin": [1, 2]}}):
         assert _view_count_over_an_index(rust_mongo, query) == _view_count_over_an_index(
             mongod, query

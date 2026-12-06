@@ -1363,6 +1363,7 @@ mod tests {
             fetch_filter: None,
             fetched: false,
             skip_under: None,
+            generic: None,
             intervals: vec![(low, high)],
         });
         let spec = doc! { "_id": 0, "y": 1, "x": 1 };
