@@ -2314,7 +2314,20 @@ would see them. What is left:
       both branches but through the `b_1` / `b_1_c_1` pair, nor `a_1_c_1`
       with `b_1_c_1`); `or_variants` (RM-826) offers the full product up to
       ten, eleven plans. Which pairs the enumerator drops is not modelled.
-      Found 2026-11-28 (RM-826).
+      Found 2026-11-28 (RM-826). Measured again 2026-12-06 (8.2.11 macOS),
+      as (branch `{a: 3, b: 1}`, branch `{b: 5}`): with `b_1` for the
+      second branch, the first reads `a_1`, `a_1_c_1`, `b_1_c_1`,
+      `c_1_a_1` or `AND_SORTED(a_1, b_1)`; with `b_1_c_1`, only `a_1` or
+      `b_1`; then `FETCH(c_1_a_1)`. So no plan pushes `c` into both
+      branches here (yet `{$or: [{a: 3}, {b: 5}], c: {$lt: 3}}` does), and
+      `(b_1, b_1)` is missing. The model is `plan_enumerator.cpp`
+      (r8.2.1): `prepMemo` (OR children each an AND memo, outside preds
+      routed per branch), `enumerateOneIndex` + `enumerateAndIntersect`
+      (choice order over `unordered_map`s of index ids), `nextMemo`'s
+      `OrAssignment` odometer capped at `_orLimit` 10, with the `$or`'s
+      children in canonical order (the leaf `{b: 5}` before the AND, so it
+      changes fastest). Needs a port of that memo, not a patch to
+      `or_variants`; sizing: several days.
       Verify: tests/backlog/test_rm_found_2026_11_28_rm826.py::test_an_or_of_a_compound_branch_enumerates_mongods_combinations
       Backlog-ID: RM-852
 - [ ] **RUST MongoDB server: a change stream's `docsExamined` leaves out
