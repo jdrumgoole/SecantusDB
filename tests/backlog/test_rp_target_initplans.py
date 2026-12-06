@@ -1028,17 +1028,46 @@ def test_a_union_alls_second_scan_is_numbered(
     assert _plan(rust_pg, query) == expected
 
 
-@pytest.mark.backlog("RP-1750")
+@pytest.mark.backlog_fixed("RP-1750")
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
         ("explain (costs off) select 1 from kv", ["Seq Scan on k"]),
+        (
+            "explain select 1 from kv",
+            ["Seq Scan on k  (cost=0.00..15.00 rows=1000 width=4)"],
+        ),
+        (
+            "explain select * from kv",
+            ["Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)"],
+        ),
+        (
+            "explain select * from kv k",
+            ["Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)"],
+        ),
+        (
+            "explain select 1 from kv where a = 3",
+            [
+                "Index Only Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=4)",
+                "  Index Cond: (a = 3)",
+            ],
+        ),
+        # A star over a column list, which is what a view is stored as
+        # (`SELECT k.a, k.b FROM k`), pulls up too.
+        (
+            "explain select * from (select a, b from k) s",
+            ["Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)"],
+        ),
+        (
+            "explain select s.* from (select a as x, b from k) s",
+            ["Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)"],
+        ),
     ],
 )
 def test_a_view_read_for_a_constant_is_pulled_up(
     query: str, expected: list[str], rust_pg: Any
 ) -> None:
-    """It prints `Subquery Scan on kv` over the scan (RP-1750)."""
+    """It printed `Subquery Scan on kv` over the scan (RP-1750)."""
     assert _plan(rust_pg, query) == expected
 
 

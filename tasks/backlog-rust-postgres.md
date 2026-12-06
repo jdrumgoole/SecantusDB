@@ -3166,20 +3166,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a qual not pushed into a security barrier view is its subquery scan's filter], tests/backlog/test_rp_explain_costs.py::test_plan[a security barrier view's column read twice]
       Backlog-ID: RP-2042
 
-- [ ] **A view read alone is an unpriced Subquery Scan in EXPLAIN.**
-      `explain select a from kv` (`kv` the view `select * from k`) prints
-      `Subquery Scan on kv` over `Seq Scan on k`, all zeros, and `kv2`
-      (`select a as z from kv`) a Subquery Scan over another; a private
-      PostgreSQL 15.20 cluster pulls the view up (`pull_up_subqueries`)
-      and prints `Seq Scan on k  (cost=0.00..15.00 rows=1000 width=4)`
-      for each. The same view joined to a table is pulled up
-      (`pull_up_join_sides`, RP-1157), and so is the FROM subquery the
-      view is (`select a from (select * from k) kv`): only the view read
-      alone reaches planning before it is expanded. Found while working
-      RP-1704.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a view read alone is its table], tests/backlog/test_rp_explain_costs.py::test_plan[a view over a view read alone is its table]
-      Backlog-ID: RP-2043
-
 - [ ] **EXPLAIN prints a parallel plan only for a two-table inner join.**
       An inner join of two tables on one equality of their columns weighs
       its partial paths as PostgreSQL does (RP-1706's first part, 2026-12-05):
@@ -3582,15 +3568,6 @@ a regression test.
       as PostgreSQL names them since RP-1749. Found while working RP-1749.
       Verify: tests/backlog/test_rp_found_rp1749.py::test_a_set_operation_is_drawn_as_postgresql_draws_it
       Backlog-ID: RP-2087
-
-- [ ] **EXPLAIN does not pull up a view read for a constant.** `explain
-      (costs off) select 1 from kv` (`kv` is `select * from k`) prints
-      `Subquery Scan on kv` over `Seq Scan on k`; PostgreSQL (a private
-      15.20 cluster) prints `Seq Scan on k`, the view pulled up as it is
-      when a column is read (which this server does not do either,
-      RP-2043). Found while working RP-1332.
-      Verify: tests/backlog/test_rp_target_initplans.py::test_a_view_read_for_a_constant_is_pulled_up
-      Backlog-ID: RP-1750
 
 - [ ] **Four plans with a constant in the select list are unpriced.**
       `explain select a, 1 from e limit 3`, `select distinct 1 from e`,
@@ -8514,3 +8491,42 @@ plan differs.
       `consider_groupingsets_paths`). Found while working RP-1745.
       Verify: tests/backlog/test_rp_found_rp1745.py::test_a_rollup_is_a_mixed_aggregate
       Backlog-ID: RP-2069
+
+## Found while working RP-1750 (2026-12-06)
+
+Measured on a private PostgreSQL 15.20 cluster (`initdb --no-locale -E
+UTF8`), with the objects of `tests/backlog/test_rp_explain_costs.py`'s
+`_REMOVABLE`. The rows of every statement here already match; only the plan
+differs.
+
+- [ ] **A pulled-up subquery or view leaves its keys and outputs
+      unqualified.** `explain select a from kv order by b` (`kv` the view
+      `select * from k`) prints `Sort Key: b`, and `explain verbose select
+      a from kv` prints `Output: a`; PostgreSQL prints `Sort Key: k.b` and
+      `Output: k.a`: `pull_up_subqueries` leaves the subquery's entry in
+      the range table, so it holds more than one and `show_sort_group_keys`
+      and `show_plan_tlist` prefix (`useprefix`). The same for a FROM
+      subquery (`select a from (select * from k) s order by b`, RP-422's
+      pull-up), a GROUP BY's `Group Key`, a DISTINCT's, and a VERBOSE
+      aggregate's `Output`. The `joins_removed` mode that prefixes for a
+      removed join (RP-1060) and a pulled-up constant subquery (RP-1107)
+      is the mechanism, but `explain_verbose_agg` has no prefixed form and
+      the server qualifies only an `Aggregate`'s group keys under it, so
+      planning a pull-up under it drops a VERBOSE aggregate's `Output`
+      lines and leaves a DISTINCT's key bare. Found while working RP-1750.
+      Verify: tests/backlog/test_rp_found_rp1750.py::test_a_pulled_up_subquerys_keys_are_qualified
+      Backlog-ID: RP-2095
+
+- [ ] **A subquery or view under a WHERE sublink is not pulled up.**
+      `explain select a from kv where a in (select a from k)` prints
+      `Subquery Scan on kv (cost=0.00..0.00 rows=0 width=0)` over a zero
+      `Seq Scan on k`; PostgreSQL pulls the view up and the sublink into a
+      semi join it reduces to `Hash Join (cost=27.50..45.14 rows=1000
+      width=4)` on `(k.a = k_1.a)`. The same for a FROM subquery (`select
+      a from (select * from k) s where a in (select a from k)`) and a
+      scalar subquery (`where a = (select 3)`, PostgreSQL's `Index Only
+      Scan using k_pkey` with `Index Cond: (a = $0)` and its InitPlan):
+      `pull_up_simple_subquery` refuses any parent reference inside a
+      SubLink. Found while working RP-1750.
+      Verify: tests/backlog/test_rp_found_rp1750.py::test_a_subquery_under_a_where_sublink_is_pulled_up
+      Backlog-ID: RP-2096
