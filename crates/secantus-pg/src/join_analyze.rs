@@ -12,6 +12,44 @@
 use super::*;
 use crate::explain::{HashInfo, PlanNode};
 
+/// What one table's scan did with its per-row qual while EXPLAIN ANALYZE
+/// ran the statement (RP-1778): the rows the qual was evaluated for, those
+/// it kept, and whether a Limit stopped the scan once it had them. The
+/// run's own count (`InstrCountFiltered1`), so a volatile qual is counted
+/// as it answered, not as it would answer again.
+#[derive(Debug, Clone)]
+pub(crate) struct ScanRun {
+    pub(crate) table: String,
+    pub(crate) residual: secantus_pgplan::ColumnExpr,
+    pub(crate) evaluated: usize,
+    pub(crate) kept: usize,
+    pub(crate) stopped: bool,
+}
+
+thread_local! {
+    /// `Some` while EXPLAIN ANALYZE runs its statement: each per-row qual
+    /// a table scan evaluated, in the order the scans finished.
+    static SCAN_RUNS: std::cell::RefCell<Option<Vec<ScanRun>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Note a scan's run, when EXPLAIN ANALYZE is counting.
+pub(crate) fn record_scan_run(run: ScanRun) {
+    SCAN_RUNS.with(|r| {
+        if let Some(runs) = r.borrow_mut().as_mut() {
+            runs.push(run);
+        }
+    });
+}
+
+/// Run `f` with scan runs recorded; the runs it made.
+pub(crate) fn recording_scan_runs<T>(f: impl FnOnce() -> T) -> (T, Vec<ScanRun>) {
+    let outer = SCAN_RUNS.with(|r| r.borrow_mut().replace(Vec::new()));
+    let out = f();
+    let runs = SCAN_RUNS.with(|r| std::mem::replace(&mut *r.borrow_mut(), outer));
+    (out, runs.unwrap_or_default())
+}
+
 /// `HJTUPLE_OVERHEAD`: `MAXALIGN(sizeof(HashJoinTupleData))`.
 const HJTUPLE_OVERHEAD: usize = 16;
 /// `MAXALIGN(SizeofMinimalTupleHeader)`.
@@ -937,6 +975,7 @@ impl PgHandler {
         tree: &mut PlanNode,
         sel: &secantus_pgplan::Select,
         actual: usize,
+        runs: &[ScanRun],
     ) {
         let only_output = |n: &PlanNode| n.details.iter().all(|(k, _)| k == "Output");
         let under_limit = tree.name == "Limit";
@@ -1000,37 +1039,53 @@ impl PgHandler {
             Some(l) => offset.saturating_add(l),
             None => usize::MAX,
         };
-        // An expression filter is evaluated again here, so one whose value
-        // could differ from the run's (a volatile call, a correlated
-        // subquery) is left uncounted.
-        if sel.residual.as_ref().is_some_and(|r| {
-            secantus_pgplan::correlated::is_volatile(r)
-                || secantus_pgplan::correlated::has_correlated(r)
-        }) {
-            return;
-        }
+        // A per-row qual is counted as the run evaluated it, so a volatile
+        // call (or a correlated subquery) is counted as it answered: the
+        // scan read each row up to the last one the qual saw, or to the end
+        // when the Limit did not stop it. The document filter beside it is
+        // deterministic, and is matched again to place that row.
+        let run = match &sel.residual {
+            None => None,
+            Some(r) => {
+                let mut mine = runs.iter().filter(|x| x.table == table && x.residual == *r);
+                match (mine.next(), mine.next()) {
+                    (Some(x), None) => Some(x),
+                    _ => return,
+                }
+            }
+        };
         let empty = secantus_core::vars::Vars::new();
         let in_sets = secantus_core::query::InSets::prepare(&sel.filter);
         let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
         let (mut read, mut kept) = (0usize, 0usize);
-        for d in &docs {
-            if kept == want {
-                break;
+        if let Some(run) = run {
+            let mut seen = 0usize;
+            for d in &docs {
+                if run.stopped && seen == run.evaluated {
+                    break;
+                }
+                read += 1;
+                match secantus_core::query::matches(d, &sel.filter, &empty, None) {
+                    Ok(true) => seen += 1,
+                    Ok(false) => {}
+                    Err(_) => return,
+                }
             }
-            read += 1;
-            match secantus_core::query::matches(d, &sel.filter, &empty, None) {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(_) => return,
+            if seen != run.evaluated {
+                return;
             }
-            match sel
-                .residual
-                .as_ref()
-                .map(|r| secantus_pgplan::apply_row_expr(r, d))
-            {
-                None | Some(Ok(Bson::Boolean(true))) => kept += 1,
-                Some(Ok(_)) => {}
-                Some(Err(_)) => return,
+            kept = run.kept;
+        } else {
+            for d in &docs {
+                if kept == want {
+                    break;
+                }
+                read += 1;
+                match secantus_core::query::matches(d, &sel.filter, &empty, None) {
+                    Ok(true) => kept += 1,
+                    Ok(false) => {}
+                    Err(_) => return,
+                }
             }
         }
         // The rows the Limit returned must be the ones this counted.

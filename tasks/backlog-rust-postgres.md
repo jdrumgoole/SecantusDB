@@ -4001,21 +4001,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an expression of a set-returning call is a result over the project set], tests/backlog/test_rp_explain_costs.py::test_plan[a sort on a set-returning call names the call], tests/backlog/test_rp_explain_costs.py::test_plan[a from-less set-returning call with a where gates the result]
       Backlog-ID: RP-2111
 
-- [ ] **EXPLAIN ANALYZE of a Seq Scan under a Limit whose Filter calls a
-      volatile function prints no counts.** `explain (analyze, costs off,
-      timing off, summary off) select * from e where random() < 2 limit 4`
-      prints the bare `Seq Scan on e`; PostgreSQL (a private 15.20
-      cluster) prints `(actual rows=4 loops=1)`, and a `Rows Removed by
-      Filter` when the run's filter rejected any row. Since RP-1304 a Seq
-      Scan under a Limit is counted by evaluating its Filter again in scan
-      order, which a volatile call (or a correlated subquery) would answer
-      differently from the run; the faithful count is the run's own
-      (`InstrCountFiltered1`), kept while the statement executes. With no
-      Limit the count is exact for any Filter (every live row is read).
-      Found while working RP-1304.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a volatile filtered seq scan under a limit]
-      Backlog-ID: RP-1778
-
 - [ ] **EXPLAIN ANALYZE prints no counts below most other joins.** Since
       RP-386 a join's children print their actual rows and loops, a
       parameterized inner index-only scan its `Heap Fetches`, a Hash its
@@ -8655,3 +8640,23 @@ differs.
       since RP-1771 but cannot reach here. Found while working RP-1771.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a hash right join with a where counts its scans], tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a hash left join with a where and an on constant counts its scans], tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a nested loop into a filtered index scan counts it], tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a hash join over an expression filter counts its scans]
       Backlog-ID: RP-2109
+
+
+## Found while working RP-1778 (2026-12-06)
+
+- [ ] **A Seq Scan whose Filter calls a volatile function is unpriced,
+      and its Filter prints the volatile qual last.** `explain select *
+      from e where random() < 2` (`e` analysed, 1,000 rows) prints `Seq
+      Scan on e  (cost=0.00..0.00 rows=0 width=0)`; a private PostgreSQL
+      15.20 cluster prints `(cost=0.00..20.00 rows=333 width=7)`: the
+      call's comparison is `DEFAULT_INEQ_SEL` (`scalarineqsel` over no
+      Var), its cost the call's and the operator's `procost`. Beside an
+      equality (`where a % 3 = 0 and random() < 2`) 15.20 prints
+      `((random() < '2'::double precision) AND ((a % 3) = 0))`: the
+      equality joins an EquivalenceClass with its constant and is
+      regenerated after the other quals (`generate_base_implied_equalities`),
+      the order this server already prints beside a stable call (`abs(a) <
+      2`), but a volatile qual is written after the document filter.
+      Found while working RP-1778.
+      Verify: tests/backlog/test_rp_found_rp1778.py::test_a_volatile_filter_is_priced
+      Backlog-ID: RP-2113
