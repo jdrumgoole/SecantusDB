@@ -3805,21 +3805,72 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a limit over a full join of a table and a pair]
       Backlog-ID: RP-2100
 
-- [ ] **A FULL join of a table and a pair whose ON holds a filter returns
-      its rows in another order.** `select x.c, y.c, z.c from t5 z full
-      join (u1 x join t4 y on x.b = y.b) on z.b = x.a and z.a > 0` (never
-      analysed, `_setup(60, 60, 100)`) is a Hash Full Join hashing the Merge
-      Join of `x` and `y` (`Join Filter: (z.a > 0)`) in PostgreSQL 15.20 (a
-      private cluster); here the pair is a Hash Join hashing `y`, so the
-      Hash Full Join's table holds the pair's rows in another order: the
-      same 1,154 rows, `('u1', 'x1', 'zw1')`, `('u1', 'x57', 'zw1')`, ...
-      against `('u1', 'x36', 'zw1')`, `('u1', 'x29', 'zw1')`, ... The
-      three-table search declines a FULL join with a join filter
-      (`three_table_plan`: a Hash Full Join only, not weighed alone), and
-      the general search's pair is not PostgreSQL's. Found while working
-      RP-1333.
-      Verify: tests/backlog/test_rp_chain_order_large.py::test_a_full_join_to_a_pair_with_an_on_filter_returns_rows_in_postgres_order
-      Backlog-ID: RP-1762
+- [ ] **A FULL join of a table and a pair whose ON holds a filter comes
+      out in another order when its hash table splits into batches.**
+      `select x.c, y.c, z.c from t5 z full join (u1 x join t4 y on x.b =
+      y.b) on z.b = x.a and z.a > 0` over `_setup(3000, 300, 1000)` (never
+      analysed) is the Hash Full Join hashing the Merge Join of `x` and `y`
+      that the smaller tables plan, its table split into batches in
+      PostgreSQL 15.20 (a private cluster): 500,114 rows, `('u1', 'x2136',
+      'zw1')` first, batch 0's unmatched pair rows from row 24,482. The
+      three-table search plans it so since RP-1762, but `three_table_plan`'s
+      `target_list` keeps no tuple layout where an ON holds a join filter,
+      so the table never splits. The filter's columns join the hashed
+      side's target list where a join above needs them, each table's in
+      the order `distribute_qual_to_rels` adds them (the ONs' conjuncts as
+      written, bottom-up), which the ON's `ColumnExpr::Row` fields do not
+      keep. Found while working RP-1762.
+      Verify: tests/backlog/test_rp_chain_order_large.py::test_a_batched_full_join_to_a_pair_with_an_on_filter_returns_rows_in_postgres_order
+      Backlog-ID: RP-2101
+
+- [ ] **A FULL join with a filter in its ON, under an inner join that
+      reduces it to a LEFT one, returns its rows in another order.**
+      `select x.c, y.c, z.c from (u1 x full join t4 y on x.b = y.b and y.a
+      > 2) join t5 z on z.b = x.a` (never analysed, `_setup(60, 60, 100)`):
+      the inner join, strict on `x`, makes the FULL join a LEFT one
+      preserving `x` (`reduce_outer_joins`), whose filter on its nullable
+      side goes down to `y`'s scan (`Seq Scan on t4 y`, rows=400), and
+      PostgreSQL 15.20 (a private cluster) plans a Hash Left Join of the
+      Hash Join of `z` and `x` over a Hash of `y`: 390 rows, `('u1', 'x57',
+      'zw1')` first. `three_table_plan` declines a lower FULL join with a
+      join filter (the pair's rows would take its selectivity, not
+      estimated there) and does not reduce it; the general search returns
+      `('u5', 'x42', 'zwwwwwww47')` first. Found while working RP-1762.
+      Verify: tests/backlog/test_rp_chain_order_large.py::test_a_full_pair_with_an_on_filter_under_an_inner_join_returns_rows_in_postgres_order
+      Backlog-ID: RP-2102
+
+- [ ] **An inner join, or a LEFT join preserving a pair, whose ON reads all
+      three tables returns its rows in another order.** Never analysed,
+      `_setup(60, 60, 100)`, in PostgreSQL 15.20 (a private cluster):
+      `select x.c, y.c, z.c from (u1 x join t4 y on x.b = y.b) left join
+      t5 z on z.b = x.a and z.a < y.a` is a Hash Left Join of the pair's
+      Merge Join over a Hash of `z` (1,186 rows), and the same with an
+      inner join is a Merge Join of the Hash Join of `z` and `x` with `y`,
+      `Join Filter: (z.a < y.a)` at the top (354 rows). `three_tables`
+      takes a top ON that reads only its clause's two tables, except over
+      a FULL or RIGHT join, which joins the pair whole (RP-1762); here the
+      LEFT join's minimum left side is the pair (the ON reads `x` and
+      `y`), and the inner join's filter is evaluable only at the top of
+      any order, which the search does not place. Found while working
+      RP-1762.
+      Verify: tests/backlog/test_rp_chain_order_large.py::test_a_join_whose_on_reads_three_tables_returns_rows_in_postgres_order
+      Backlog-ID: RP-2103
+
+- [ ] **A LIMIT over a FULL join of a table and a pair with a filter in
+      its ON returns other rows.** `select x.c, y.c, z.c from t5 z full
+      join (u1 x join t4 y on x.b = y.b) on z.b = x.a and z.a > 0 limit 5`
+      (never analysed, `_setup(60, 60, 100)`) is a Limit over a Hash Full
+      Join hashing `z`, `Join Filter: (z.a > 0)`, its outer the pair as a
+      Nested Loop of `x` and a Materialize of `y`, in PostgreSQL 15.20 (a
+      private cluster): `('u1', 'x1', 'zwwwwwwwwww50')`, `('u1', 'x1',
+      'zwww43')`, ... Here `('u1', 'x36', 'zw1')` comes first: the LIMIT
+      search (`join_order.rs`, beside RP-1761's) declines a FULL join with
+      a join filter, and `three_table_join` declines a LIMIT. The filter
+      leaves the FULL join hash full joins only (`select_mergejoin_clauses`),
+      as `three_table_plan` weighs it since RP-1762. Found while working
+      RP-1762.
+      Verify: tests/backlog/test_rp_chain_order_large.py::test_a_limit_over_a_full_join_to_a_pair_with_an_on_filter_returns_postgres_rows
+      Backlog-ID: RP-2105
 
 - [ ] **A join ordered by its key is unpriced where a path already in the
       key's order is the plan without being the join's cheapest, and in a

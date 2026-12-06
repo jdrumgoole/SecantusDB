@@ -372,13 +372,15 @@ def test_a_limit_over_a_full_join_to_a_pair_returns_postgres_rows(rust_pg: Any, 
     ]
 
 
-@pytest.mark.backlog("RP-1762")
+@pytest.mark.backlog_fixed("RP-1762")
 def test_a_full_join_to_a_pair_with_an_on_filter_returns_rows_in_postgres_order(
     rust_pg: Any,
 ) -> None:
     """PostgreSQL 15.20 (a private cluster, 2026-12-02) hashes the Merge
     Join of `x` and `y` under the Hash Full Join, `Join Filter: (z.a >
-    0)`, and returns its 1,154 rows in this order."""
+    0)`, and returns its 1,154 rows in this order. This server did too
+    once the three-table search weighed a FULL join with a join filter,
+    as hash full joins only (2026-12-06)."""
     rows = _rows(
         rust_pg,
         _setup(60, 60, 100),
@@ -393,3 +395,175 @@ def test_a_full_join_to_a_pair_with_an_on_filter_returns_rows_in_postgres_order(
         ("u1", "x43", "zw1"),
     ]
     assert _digest(rows) == "b2aebfdcbaa383a8595b5da377a158a2b13f06563e7acc30cc654ae789b0fac5"
+
+
+@pytest.mark.backlog_fixed("RP-1762")
+@pytest.mark.parametrize(
+    ("query", "count", "digest"),
+    [
+        # Written with the pair first.
+        (
+            "select x.c, y.c, z.c from (u1 x join t4 y on x.b = y.b) full join t5 z"
+            " on z.b = x.a and z.a > 0",
+            1154,
+            "b2aebfdcbaa383a8595b5da377a158a2b13f06563e7acc30cc654ae789b0fac5",
+        ),
+        # The filter on the pair's side of the clause.
+        (
+            "select x.c, y.c, z.c from t5 z full join (u1 x join t4 y on x.b = y.b)"
+            " on z.b = x.a and x.b > 1",
+            1129,
+            "ca3a3b8ef272915882cec670f8beca3b8e3faa11af967b39103322d1add72173",
+        ),
+        # The filter reading the pair's other table: the FULL join joins
+        # the pair whole.
+        (
+            "select x.c, y.c, z.c from t5 z full join (u1 x join t4 y on x.b = y.b)"
+            " on z.b = x.a and z.a < y.a",
+            1200,
+            "9d7d2ba04c5e90061673f318a2e60e51207aac6ab8ac5afb86ee83cab633e77e",
+        ),
+        # The clause on the pair's other table, the filter on text.
+        (
+            "select x.c, y.c, z.c from t5 z full join (u1 x join t4 y on x.b = y.b)"
+            " on z.a = y.b and z.c <> 'zw1'",
+            9627,
+            "70db5dae1db78608958542e71e929cfe4bd160f5d234a9e927696d9e725a079e",
+        ),
+        # Every column.
+        (
+            "select * from t5 z full join (u1 x join t4 y on x.b = y.b) on z.b = x.a and z.a > 0",
+            1154,
+            "96d55beac78371962f07b230c09ce2d0acc920226e7bc871ce74ffe634bc6000",
+        ),
+        # The other pair, a Merge Join of `x` and `z`.
+        (
+            "select x.c, y.c, z.c from t4 y full join (u1 x join t5 z on x.a = z.b)"
+            " on y.b = x.b and y.a > 3",
+            404,
+            "5232cfe608fa1e54102efa6e43934ac88c0a5ab86fc15c7bf9e26ca498199e2c",
+        ),
+        # A LEFT join to the pair (a RIGHT join atop it, `right_chain`),
+        # its ON reading the pair's other table: a Hash Left Join hashing
+        # the Merge Join of `x` and `y`.
+        (
+            "select x.c, y.c, z.c from t5 z left join (u1 x join t4 y on x.b = y.b)"
+            " on z.b = x.a and z.a < y.a",
+            368,
+            "a5b6b5aa7d0f9c31cf97bec44e4c70f92557d3138aed5833af83c90cbeabb195",
+        ),
+    ],
+)
+def test_a_join_to_a_pair_with_an_on_filter_returns_rows_in_postgres_order(
+    rust_pg: Any, query: str, count: int, digest: str
+) -> None:
+    """A FULL join, or a LEFT one, of a table and a pair with a join filter
+    in its ON returns PostgreSQL 15.20's order (a private cluster,
+    2026-12-06): each a hash join over the pair as the three-table search
+    plans it. Each came out in another order before."""
+    rows = _rows(rust_pg, _setup(60, 60, 100), query)
+    assert len(rows) == count
+    assert _digest(rows) == digest
+
+
+@pytest.mark.backlog("RP-2101")
+def test_a_batched_full_join_to_a_pair_with_an_on_filter_returns_rows_in_postgres_order(
+    rust_pg: Any,
+) -> None:
+    """Over the first shape's larger tables PostgreSQL 15.20 (a private
+    cluster, 2026-12-06) hashes the Merge Join of `x` and `y` under the
+    Hash Full Join, `Join Filter: (z.a > 0)`, its table split into
+    batches, and returns its 500,114 rows in this order: batch 0's
+    unmatched pair rows after its probes."""
+    rows = _rows(
+        rust_pg,
+        _setup(3000, 300, 1000),
+        "select x.c, y.c, z.c from t5 z full join (u1 x join t4 y on x.b = y.b)"
+        " on z.b = x.a and z.a > 0",
+    )
+    assert len(rows) == 500114
+    assert rows[:4] == [
+        ("u1", "x2136", "zw1"),
+        ("u1", "x862", "zw1"),
+        ("u1", "x2143", "zw1"),
+        ("u1", "x2878", "zw1"),
+    ]
+    unmatched = [i for i, r in enumerate(rows) if r[2] is None]
+    assert len(unmatched) == 426227
+    assert unmatched[0] == 24482
+    assert _digest(rows) == "7dbbe916a70ea81a48885b78304d92d0fc928f868d6687439d68664ec28836ce"
+
+
+@pytest.mark.backlog("RP-2102")
+def test_a_full_pair_with_an_on_filter_under_an_inner_join_returns_rows_in_postgres_order(
+    rust_pg: Any,
+) -> None:
+    """The inner join above, strict on `x`, reduces the FULL join to a
+    LEFT one (`reduce_outer_joins`), whose filter on its nullable side
+    goes to `y`'s scan: PostgreSQL 15.20 (a private cluster, 2026-12-06)
+    plans a Hash Left Join of the Hash Join of `z` and `x` over a Hash of
+    `y` (`Seq Scan on t4 y`, rows=400) and returns its 390 rows in this
+    order."""
+    rows = _rows(
+        rust_pg,
+        _setup(60, 60, 100),
+        "select x.c, y.c, z.c from (u1 x full join t4 y on x.b = y.b and y.a > 2)"
+        " join t5 z on z.b = x.a",
+    )
+    assert len(rows) == 390
+    assert _digest(rows) == "702c63a8c3995ee7fff6564a115ccd564b4a408f707df051506279f3ffe58778"
+
+
+@pytest.mark.backlog("RP-2103")
+@pytest.mark.parametrize(
+    ("query", "count", "digest"),
+    [
+        # A Hash Left Join of the pair's Merge Join over a Hash of `z`.
+        (
+            "select x.c, y.c, z.c from (u1 x join t4 y on x.b = y.b) left join t5 z"
+            " on z.b = x.a and z.a < y.a",
+            1186,
+            "af3dc38e4834d31630f698b4d6199f5cba8324c01a530b9c2a57805c70ef56c3",
+        ),
+        # A Merge Join of the Hash Join of `z` and `x` with `y`, `Join
+        # Filter: (z.a < y.a)` at the top.
+        (
+            "select x.c, y.c, z.c from (u1 x join t4 y on x.b = y.b) join t5 z"
+            " on z.b = x.a and z.a < y.a",
+            354,
+            "9b00a144213afa0acff1018c1f829d867bd2f502278586b0dbc3e5136ba0b880",
+        ),
+    ],
+)
+def test_a_join_whose_on_reads_three_tables_returns_rows_in_postgres_order(
+    rust_pg: Any, query: str, count: int, digest: str
+) -> None:
+    """An inner join, or a LEFT join preserving the pair, whose ON reads
+    all three tables: PostgreSQL 15.20 (a private cluster, 2026-12-06)
+    returns its rows in this order."""
+    rows = _rows(rust_pg, _setup(60, 60, 100), query)
+    assert len(rows) == count
+    assert _digest(rows) == digest
+
+
+@pytest.mark.backlog("RP-2105")
+def test_a_limit_over_a_full_join_to_a_pair_with_an_on_filter_returns_postgres_rows(
+    rust_pg: Any,
+) -> None:
+    """PostgreSQL 15.20 (a private cluster, 2026-12-06) plans a Limit over
+    a Hash Full Join hashing `z`, `Join Filter: (z.a > 0)`, its outer the
+    pair as a Nested Loop of `x` and a Materialize of `y`, and returns
+    these five rows."""
+    rows = _rows(
+        rust_pg,
+        _setup(60, 60, 100),
+        "select x.c, y.c, z.c from t5 z full join (u1 x join t4 y on x.b = y.b)"
+        " on z.b = x.a and z.a > 0 limit 5",
+    )
+    assert rows == [
+        ("u1", "x1", "zwwwwwwwwww50"),
+        ("u1", "x1", "zwww43"),
+        ("u1", "x1", "zwwwwwwwwwwwwwwwwwwwwwwwwwwwww29"),
+        ("u1", "x1", "zwwwwwwwwwwwwwwwwwwwwww22"),
+        ("u1", "x1", "zwwwwwwww8"),
+    ]
