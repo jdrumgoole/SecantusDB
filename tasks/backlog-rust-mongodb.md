@@ -907,19 +907,6 @@ These are explicit non-goals. Don't add them without a reason.
       e01df2d2 (2026-11-08), each command checked against a probe of its own.
       Backlog-ID: RM-360
       Verify: tests/backlog/test_rm_355_364.py::test_every_line_counts_its_interrupt_checks
-- [ ] **A `$match` behind a `$sort` stays there when a stage the optimizer
-      does not take leads.** mongod 8.2.11 moves it ahead of a `$sort`, an
-      `$unwind` or a `$project` it does not depend on wherever they stand:
-      `[{$sample}, {$unwind: "$a"}, {$sort: {n: 1}}, {$match: {x: {$gt:
-      1}}}]` lists `$sample`, `$match`, `$sort`, `$unwind`, and so behind a
-      `$facet`, `$bucketAuto`, `$densify`, `$setWindowFields` or
-      `$redact` and `$limit`; a `$unionWith` takes a copy into each side.
-      This server's `hoist` (`explain/hoist.rs`) stops at the first stage
-      `leading` does not take, so the `$match` filters last: the same
-      documents, after more work. `sorts_move_ahead` has no such stop.
-      Found 2026-12-01 working RM-912.
-      Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_a_match_goes_ahead_of_a_sort_and_an_unwind_behind_any_stage
-      Backlog-ID: RM-1073
 - [ ] **Operations this server runs another way than mongod's plan say
       less.** Since RM-023 a read or a write's read that a stream runs as
       mongod's plan counts its keys and documents examined, and since
@@ -1820,19 +1807,6 @@ Still different, all 77:
       itself.
       Backlog-ID: RM-056
       Verify: none -- performance budget (timings against an earlier build)
-- [ ] **A clause pushed into an `$or`'s branches with inexact bounds is
-      rechecked above the `OR`.** mongod 8.2.11 rechecks it in a FETCH in
-      each branch, with none above: `{$or: [{a: 3}, {b: 5}], c:
-      {$elemMatch: {$lt: 3}}}` over `a_1`, `b_1`, `a_1_c_1` and `b_1_c_1`.
-      The same for `$ne`, `$not` and a one-clause `$nor` when the pushed
-      field is multikey (`$not` on `d.e` too). With `c: {$exists: true}`
-      the winners agree but mongod's entry is 645 bytes larger. With a
-      `$nor` of two clauses mongod has FETCHes both in the branches and
-      above. (Which of its two clauses bounds the scans varies from run to
-      run on mongod; the size and the stages do not.) `plan::or_access_as` (`rechecked`) always lifts the clause.
-      Found 2026-11-30 working RM-694.
-      Verify: tests/backlog/test_rm_found_2026_11_29_rm694.py::test_a_pushed_inexact_clause_is_rechecked_in_its_branch
-      Backlog-ID: RM-907
 - **Not a divergence: which half of a range pushed into an `$or`'s
   branches bounds a multikey field** (was RM-908, withdrawn 2026-11-30).
   With arrays in `c`, for `{$or: [{a: 3}, {b: 5}], c: {$gt: 1, $lt: 5}}`
@@ -2134,17 +2108,20 @@ What is left, all on the RUST MongoDB server:
       `$setMetadata`).
       Verify: tests/backlog/test_rm_found_2026_11_15_rm426.py::test_a_fusions_stages_report_their_memory_as_mongod_does
       Backlog-ID: RM-830
-- [ ] **A document `$replaceRoot` builds around `$$ROOT` is sized at about
-      half what mongod gives it.** mongod 8.2.11, six `{_id, x}`
-      documents: after `{$replaceRoot: {newRoot: {docs: "$$ROOT"}}}` a
-      `$sort` reports `totalDataSizeSortedBytesEstimate` 2220 (this server
-      864), and a `$_internalSetWindowFields` after a `$sort` and the wrap
-      `maxTotalMemoryUsageBytes` 2152 (1158; that `$sort` 5472 against
-      2490). Without the wrap the two agree (1136; 1566 after an
-      `$addFields`). Probably mongod counting the wrapped document's own
-      storage as well as the `$$ROOT` it holds; read the sizing from
-      `Document::getApproximateSize` before fixing it. It moves every
-      fusion's figures (RM-830). Found 2026-11-29 working RM-830.
+- [ ] **A window stage behind a `$replaceRoot` that builds its root sizes
+      that root short of what mongod gives it.** mongod 8.2.11, six `{_id,
+      x}` documents, `[{$sort: {x: 1}}, {$replaceRoot: {newRoot: {docs:
+      "$$ROOT"}}}, {$setWindowFields: {sortBy: {order: 1}, ...}}]`: the
+      window's `$sort` reports `totalDataSizeSortedBytesEstimate` 5472
+      (this server 3846: 641 a document against 912, the 271 of sort key
+      metadata seemingly counted twice by mongod), and the window
+      `maxTotalMemoryUsageBytes` 2152 (1158). Not `$$ROOT` alone: with
+      `newRoot: {docs: "$x"}` the window reports 1360 (1124) while its
+      `$sort` agrees (3096); a leading `$match` in place of the `$sort`
+      gives 5712 / 2232 (3846 / 1610). A plain `$sort` after the wrap
+      agrees since 2026-12-06 (2220, the built document now holding the
+      input's storage). Found 2026-11-29 working RM-830; it moves every
+      fusion's figures (RM-830).
       Verify: tests/backlog/test_rm_found_2026_11_29_rm830.py::test_a_wrapped_root_is_sized_as_mongod_sizes_it
       Backlog-ID: RM-893
 
@@ -2964,20 +2941,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
 
 ## Found while working the storage model (2026-11-19)
 
-- [ ] **A single-document `update` or `delete` that matches nothing tests its
-      filter a second time.** A filter that draws `$rand` answers differently
-      each time it runs, so the share of statements that match counts the
-      runs. Over 1,500 statements `{$and: [{k: i}, {$expr: {$lt: [{$rand: {}},
-      0.5]}}]}` (an unindexed `k`), mongod 8.2.11 matched 720 of `update`
-      and 715 of `delete` with `limit: 1`, half, as it tests each document
-      once; this server matched 1,133 and 1,125, three quarters: a statement
-      the first test turns away is tried again. `multi: true`, `limit: 0`
-      and `findAndModify` match half on both. A write that matches nothing
-      reads the collection twice. Found 2026-11-28 converting RM-391's test
-      to a count (RM-814).
-      Verify: tests/backlog/test_rm_found_2026_11_28_single_write_retest.py::test_a_single_update_or_delete_tests_a_miss_once
-      Backlog-ID: RM-855
-
 - [ ] **A write to a collection waits for a running write's whole statement.**
       mongod 8.2.11 lets a second writer update a document while a
       `deleteMany` is still testing it: a `deleteMany` of one slow document
@@ -2994,20 +2957,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       RM-501 compares `serverStatus.batchedDeletes` instead, for want of it.
       Verify: tests/backlog/test_rm_843_concurrent_write.py::test_an_update_does_not_wait_for_a_running_delete_many
       Backlog-ID: RM-843
-
-- [ ] **A partial index of a time-series collection is accepted whatever its
-      filter, where mongod refuses one it cannot translate to the buckets
-      (2026-11-28).** mongod 8.2.11 refuses `partialFilterExpression` of
-      `$type` (by name or number), `$exists: false`, `$ne`, `$regex` and
-      `$eq: null` on a time-series collection with code 5916301 ("Error
-      translating non-metadata time-series predicate to operate on buckets:
-      can't handle this predicate: { v: { $type: [ "number" ] } }", the
-      `$eq: null` one "can't handle comparison to null"); `$in` and `$or` of
-      comparisons are accepted. This server accepts `$type` and `$eq: null`
-      and answers code 67 to `$exists: false`, `$ne` and `$regex`. Found
-      probing RM-701.
-      Verify: tests/backlog/test_rm_701_time_series_remainder.py::test_a_time_series_partial_index_must_translate_to_the_buckets
-      Backlog-ID: RM-854
 
 - [ ] **A change stream shows a time-series collection's buckets, and
       describes its `create` by the wrong options.** With

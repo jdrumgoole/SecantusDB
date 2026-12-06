@@ -1807,6 +1807,21 @@ fn elem_match_paths(path: &str, value: &Bson, named: &mut BTreeSet<String>) {
     }
 }
 
+/// The fields a clause names, beneath its logical operators.
+fn clause_fields(clause: &Document) -> Vec<String> {
+    let mut out = Vec::new();
+    for (k, v) in clause {
+        if !k.starts_with('$') {
+            out.push(k.clone());
+        } else if let Bson::Array(all) = v {
+            for c in all.iter().filter_map(Bson::as_document) {
+                out.extend(clause_fields(c));
+            }
+        }
+    }
+    out
+}
+
 fn or_access_as(
     branches: &[Bson],
     outer: &[Document],
@@ -1956,7 +1971,8 @@ fn or_access_as(
             })?,
         };
         // An outer clause this branch's bounds leave to a filter is
-        // rechecked above the `OR`.
+        // rechecked, in the branch or above the `OR`.
+        let mut pushed_inexact = false;
         if !outer.is_empty() {
             let mut left: Vec<Document> = access.fetch_filter.iter().flat_map(clauses).collect();
             if let Node::IxScan(ix) = &access.scan {
@@ -1976,15 +1992,37 @@ fn or_access_as(
                     c
                 })
                 .collect();
-            let is_outer = |c: &Document| outer.contains(c) || sorted.contains(c);
+            // A clause the branch's index bounds, inexactly, is rechecked
+            // in a FETCH in that branch (mongod pushes it into the branch
+            // with its tag); any other is rechecked above the `OR`
+            // (measured 8.2.11, 2026-12-06, RM-907: `{$or: [{a: 3}, {b:
+            // 5}], c: {$elemMatch: {$lt: 3}}}` over `a_1_c_1` and
+            // `b_1_c_1` is `OR <- FETCH <- IXSCAN`, nothing above).
+            let indexed: BTreeSet<&str> = match &access.scan {
+                Node::IxScan(ix) => ix.index.fields().iter().map(|(f, _)| *f).collect(),
+                _ => BTreeSet::new(),
+            };
+            let mut kept = Vec::new();
             for (k, clause) in outer.iter().enumerate() {
-                if left.contains(clause) || left.contains(&sorted[k]) {
+                let fields = clause_fields(clause);
+                let tagged =
+                    !fields.is_empty() && fields.iter().all(|f| indexed.contains(f.as_str()));
+                if tagged && !clause.contains_key("$or") {
+                    kept.push(clause.clone());
+                    kept.push(sorted[k].clone());
+                } else if left.contains(clause) || left.contains(&sorted[k]) {
                     rechecked[k] = true;
                 }
             }
+            let is_outer =
+                |c: &Document| (outer.contains(c) || sorted.contains(c)) && !kept.contains(c);
             access.fetch_filter = access
                 .fetch_filter
                 .and_then(|f| assemble(clauses(&f).into_iter().filter(|c| !is_outer(c)).collect()));
+            pushed_inexact = access
+                .fetch_filter
+                .as_ref()
+                .is_some_and(|f| clauses(f).iter().any(|c| kept.contains(c)));
         }
         let at = access
             .index
@@ -1996,6 +2034,7 @@ fn or_access_as(
                 // a scan of its own, first among the `OR`'s inputs
                 // (measured 8.2.11, RM-910).
                 if own_parts == 1
+                    && !pushed_inexact
                     && top.contains(ix.index.fields()[0].0)
                     && ix
                         .bounds

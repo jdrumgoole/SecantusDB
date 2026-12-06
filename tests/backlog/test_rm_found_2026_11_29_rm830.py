@@ -9,8 +9,9 @@ import pytest
 
 WRAP = {"$replaceRoot": {"newRoot": {"docs": "$$ROOT"}}}
 
+# A `$sort` straight after the wrap counts it as mongod does since RM-893's
+# first part (`aggregate::tests::a_sort_counts_the_root_a_wrapping_document_holds`).
 PIPELINES = {
-    "sort": [WRAP, {"$sort": {"docs.x": 1}}],
     "window": [
         {"$sort": {"x": 1}},
         WRAP,
@@ -44,11 +45,8 @@ def _figures(client: Any) -> dict:
 
 @pytest.mark.backlog("RM-893")
 def test_a_wrapped_root_is_sized_as_mongod_sizes_it(rust_mongo: Any, mongod: Any) -> None:
-    """mongod 8.2.11 sizes a document `{docs: "$$ROOT"}` made at about
-    twice what this server does: a `$sort` after it reports
-    `totalDataSizeSortedBytesEstimate` 2220 (this server 864), and a
-    `$_internalSetWindowFields` after a `$sort` and the wrap
-    `maxTotalMemoryUsageBytes` 2152 (this server 1158; the `$sort` 5472
-    against 2490). Without the wrap the two agree (1136, and 1566 after an
-    `$addFields`)."""
+    """mongod 8.2.11: a `$_internalSetWindowFields` after a `$sort` and the
+    wrap reports `maxTotalMemoryUsageBytes` 2152 (this server 1158), and its
+    own `$sort` `totalDataSizeSortedBytesEstimate` 5472 (3846). Without the
+    wrap the two agree (1136)."""
     assert _figures(rust_mongo) == _figures(mongod)

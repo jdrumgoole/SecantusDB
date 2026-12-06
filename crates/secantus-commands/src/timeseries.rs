@@ -483,6 +483,111 @@ pub(crate) fn index_problem(spec: &Document, fields: &Fields) -> Option<CommandE
     None
 }
 
+/// A partial filter mongod cannot translate to the buckets (RM-854): a
+/// predicate on a measurement or the time field that bounds no bucket --
+/// `$type`, `$exists: false`, `$ne`, `$regex`, `$not`, `$nin`, an equality
+/// with null -- is refused with code 5916301, quoting the predicate as
+/// mongod serializes its parsed form (`$ne` as `$not: {$eq}`, `$exists:
+/// false` as `$not: {$exists: true}`, a `$type` as an array). Measured on
+/// mongod 8.2.11, 2026-11-28; mongod translates the spec to the buckets
+/// first, so this comes before every other check of the spec (code 67).
+pub(crate) fn untranslatable_partial(filter: &Document, fields: &Fields) -> Option<CommandError> {
+    let refuse = |what: &str, path: &str, op: &str, value: Bson| {
+        let shown = secantus_core::query::bson_value_repr(&Bson::Document(pred(path, op, value)));
+        Some(CommandError::new(
+            5916301,
+            "Location5916301",
+            format!(
+                "Error translating non-metadata time-series predicate to operate on buckets: \
+                 {what}: {shown}"
+            ),
+        ))
+    };
+    const PRED: &str = "can't handle this predicate";
+    for (key, value) in filter {
+        if key == "$and" || key == "$or" {
+            for item in value.as_array().into_iter().flatten() {
+                if let Some(e) = item
+                    .as_document()
+                    .and_then(|d| untranslatable_partial(d, fields))
+                {
+                    return Some(e);
+                }
+            }
+            continue;
+        }
+        if key.starts_with('$')
+            || fields
+                .meta
+                .as_deref()
+                .is_some_and(|meta| in_meta(key, meta))
+        {
+            continue;
+        }
+        let ops = match value {
+            Bson::Document(d) if d.keys().next().is_some_and(|k| k.starts_with('$')) => d,
+            Bson::Null => return refuse("can't handle comparison to null", key, "$eq", Bson::Null),
+            Bson::RegularExpression(re) => return refuse(PRED, key, "$regex", regex_shown(re)),
+            _ => continue,
+        };
+        for (op, arg) in ops {
+            match op.as_str() {
+                "$eq" | "$gt" | "$gte" | "$lt" | "$lte" if matches!(arg, Bson::Null) => {
+                    return refuse("can't handle comparison to null", key, op, Bson::Null);
+                }
+                "$type" => {
+                    let list = match arg {
+                        Bson::Array(_) => arg.clone(),
+                        other => Bson::Array(vec![other.clone()]),
+                    };
+                    return refuse(PRED, key, "$type", list);
+                }
+                "$exists" if !crate::util::truthy(arg) => {
+                    return refuse(PRED, key, "$not", Bson::Document(doc! {"$exists": true}));
+                }
+                "$ne" => {
+                    return refuse(PRED, key, "$not", Bson::Document(pred_value("$eq", arg)));
+                }
+                "$regex" => {
+                    let pattern = match arg {
+                        Bson::RegularExpression(re) => re.pattern.clone(),
+                        Bson::String(s) => s.clone(),
+                        _ => continue,
+                    };
+                    let options = ops.get_str("$options").unwrap_or_default();
+                    let mut shown = doc! {"$regex": pattern};
+                    if !options.is_empty() {
+                        shown.insert("$options", options);
+                    }
+                    let mut out = Document::new();
+                    out.insert(key.clone(), shown);
+                    let text = secantus_core::query::bson_value_repr(&Bson::Document(out));
+                    return Some(CommandError::new(
+                        5916301,
+                        "Location5916301",
+                        format!(
+                            "Error translating non-metadata time-series predicate to operate \
+                             on buckets: {PRED}: {text}"
+                        ),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn pred_value(op: &str, value: &Bson) -> Document {
+    let mut d = Document::new();
+    d.insert(op, value.clone());
+    d
+}
+
+fn regex_shown(re: &bson::Regex) -> Bson {
+    Bson::String(re.pattern.clone())
+}
+
 /// Apply `collMod`'s `timeseries` document to a stored definition.
 pub(crate) fn modified(current: &Document, change: &Document) -> Result<Document, CommandError> {
     let (gran, span, rounding) = parsed_change(change)?;
@@ -1275,6 +1380,33 @@ mod tests {
         .unwrap()
         .contains("non-time fields"));
         assert_eq!(fields.default_index().unwrap().0, "m_1_t_1");
+    }
+
+    /// mongod 8.2.11's answers to partial filters it cannot put on the
+    /// buckets (RM-854); a meta field's and a comparison's translate.
+    #[test]
+    fn untranslatable_partial_filters() {
+        let fields = Fields {
+            time: "t".into(),
+            meta: Some("m".into()),
+        };
+        let msg = |f: Document| untranslatable_partial(&f, &fields).map(|e| e.errmsg);
+        let pre = "Error translating non-metadata time-series predicate to operate on buckets: ";
+        assert_eq!(
+            msg(doc! {"v": {"$ne": 3}}).unwrap(),
+            format!("{pre}can't handle this predicate: {{ v: {{ $not: {{ $eq: 3 }} }} }}")
+        );
+        assert_eq!(
+            msg(doc! {"v": {"$type": "number"}}).unwrap(),
+            format!("{pre}can't handle this predicate: {{ v: {{ $type: [ \"number\" ] }} }}")
+        );
+        assert_eq!(
+            msg(doc! {"v": null}).unwrap(),
+            format!("{pre}can't handle comparison to null: {{ v: {{ $eq: null }} }}")
+        );
+        assert_eq!(msg(doc! {"v": {"$gt": 1}}), None);
+        assert_eq!(msg(doc! {"v": {"$exists": true}}), None);
+        assert_eq!(msg(doc! {"m": {"$type": "string"}}), None);
     }
 
     /// What mongod 8.2.11 printed over the buckets (2026-10-20).
