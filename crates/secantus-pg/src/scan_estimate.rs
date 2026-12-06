@@ -530,6 +530,14 @@ fn output_width(
 pub(crate) type PlacedClause = (usize, usize, usize);
 
 impl PgHandler {
+    /// Whether a scan may be index-only (`check_index_only`): not with
+    /// `enable_indexonlyscan` off, nor while a statement that locks its
+    /// rows is priced, whose relations each read their `ctid`
+    /// ([`explain_locked_rows`], RP-1748).
+    pub(crate) fn index_only_scans(&self) -> bool {
+        !EXPLAIN_LOCKED_ROWS.with(|c| c.get()) && !self.setting_is("enable_indexonlyscan", "off")
+    }
+
     /// The children's and the node's estimates of a `UNION ALL` of two
     /// plain selects, each one user table's sequential scan of stored
     /// columns of the same types (RP-324), or `None` where it is not
@@ -2341,8 +2349,8 @@ impl PgHandler {
             // index-only (`check_index_only`), its heap fetches cut by the
             // visibility map's all-visible fraction (`cost_index`); with
             // `enable_indexonlyscan` off it is a plain index scan.
-            let index_only = !self.setting_is("enable_indexonlyscan", "off")
-                && leaf.read.iter().all(|f| ki.index.columns.contains(f));
+            let index_only =
+                self.index_only_scans() && leaf.read.iter().all(|f| ki.index.columns.contains(f));
             if index_only {
                 ki.index.visible = ki.allvisfrac;
             }
@@ -2762,7 +2770,7 @@ impl PgHandler {
     /// visibility map's all-visible fraction (`cost_index`); with
     /// `enable_indexonlyscan` off it is a plain index scan (RP-978).
     fn mark_key_only(&self, h: &mut HashSide, key_only: bool) {
-        h.key_only_read = key_only && !self.setting_is("enable_indexonlyscan", "off");
+        h.key_only_read = key_only && self.index_only_scans();
         if h.key_only_read {
             if let Some(k) = h.key_index.as_mut() {
                 k.index.visible = k.allvisfrac;
@@ -6876,8 +6884,7 @@ impl PgHandler {
         let held: Vec<String> = ix.keys.iter().filter_map(column).collect();
         let mut quals = Vec::new();
         crate::filter_fields(filter, &mut quals)?;
-        let only = !self.setting_is("enable_indexonlyscan", "off")
-            && read.iter().chain(&quals).all(|f| held.contains(f));
+        let only = self.index_only_scans() && read.iter().chain(&quals).all(|f| held.contains(f));
         Some((ix.name.clone(), only))
     }
 
@@ -8258,7 +8265,7 @@ impl PgHandler {
                             .filter(|f| named.contains(f))
                             .map(|f| (f.clone(), index_sel(f).unwrap_or(1.0)))
                             .collect();
-                        let only = !self.setting_is("enable_indexonlyscan", "off")
+                        let only = self.index_only_scans()
                             && read.iter().all(|f| ordered.columns.contains(f));
                         if only {
                             ordered.visible = pt.allvisfrac;
@@ -8331,8 +8338,7 @@ impl PgHandler {
             // skipping the heap pages the visibility map marks.
             // `check_index_only`, which `enable_indexonlyscan = off` stops:
             // the path is then a plain index scan.
-            let only = !self.setting_is("enable_indexonlyscan", "off")
-                && read.iter().all(|f| ix.columns.contains(f));
+            let only = self.index_only_scans() && read.iter().all(|f| ix.columns.contains(f));
             if only {
                 ix.visible = pt.allvisfrac;
             }
@@ -8396,7 +8402,7 @@ impl PgHandler {
                 .filter(|f| named.contains(f) && !p.fields.contains(f))
                 .map(|f| (f.clone(), index_sel(f).unwrap_or(1.0)))
                 .collect();
-            let only = !self.setting_is("enable_indexonlyscan", "off")
+            let only = self.index_only_scans()
                 && fields
                     .iter()
                     .chain(reads)
@@ -10230,7 +10236,7 @@ impl PgHandler {
                 .iter()
                 .any(|(f, q)| f == lead && matches!(q, costsize::Qual::Range(_)));
             // `check_index_only`, which `enable_indexonlyscan = off` skips.
-            let covering = !self.setting_is("enable_indexonlyscan", "off")
+            let covering = self.index_only_scans()
                 && fields
                     .iter()
                     .chain(named.iter())
@@ -12376,6 +12382,34 @@ thread_local! {
 thread_local! {
     static BARRIER_VERBOSE_UNMODELLED: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// The EXPLAIN being estimated locks its rows (`FOR UPDATE` / `FOR
+    /// SHARE`, RP-1748): see [`explain_locked_rows`].
+    static EXPLAIN_LOCKED_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Holds [`explain_locked_rows`] until it is dropped.
+pub(crate) struct LockedRowsGuard(bool);
+
+impl Drop for LockedRowsGuard {
+    fn drop(&mut self) {
+        EXPLAIN_LOCKED_ROWS.with(|c| c.set(self.0));
+    }
+}
+
+/// Price the scans of a statement that locks its rows until the guard is
+/// dropped. `preprocess_rowmarks` gives every base relation of the query
+/// level a row mark (`FOR UPDATE`'s own, a `ROW_MARK_REFERENCE` for the
+/// rest), and `preprocess_targetlist` adds each mark's `ctid` junk column
+/// to the target list: a system column no index holds, so
+/// `check_index_only` refuses every index-only path and the scan is a
+/// plain index scan, priced as one. Set after the CTEs' plans and the
+/// select list's InitPlans are priced, which are query levels of their
+/// own with no marks.
+pub(crate) fn explain_locked_rows(locked: bool) -> LockedRowsGuard {
+    LockedRowsGuard(EXPLAIN_LOCKED_ROWS.with(|c| c.replace(locked)))
 }
 
 /// Holds an EXPLAIN's `security_barrier` side until it is dropped.

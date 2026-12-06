@@ -887,15 +887,116 @@ def test_rows_ordered_beside_a_constant_key(
     assert _rows(rust_pg, query) == expected
 
 
-@pytest.mark.backlog("RP-1748")
+@pytest.mark.backlog("RP-2094")
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            "explain (costs off) select a from e where a = (select 1) order by a limit 2",
+            [
+                "Limit",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result",
+                "  ->  Seq Scan on e",
+                "        Filter: (a = $0)",
+            ],
+        ),
+    ],
+)
+def test_an_order_by_a_column_equated_with_an_initplan_sorts_nothing(
+    query: str, expected: list[str], rust_pg: Any
+) -> None:
+    """It prints a `Sort` by `e.a` under the Limit (RP-2094)."""
+    assert _plan(rust_pg, query) == expected
+
+
+@pytest.mark.backlog_fixed("RP-1748")
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
         ("explain (costs off) select a from e for update", ["LockRows", "  ->  Seq Scan on e"]),
+        # Below the Limit, over the Sort, the Limit priced over it.
+        (
+            "explain select a from e order by a limit 5 for update",
+            [
+                "Limit  (cost=31.61..31.67 rows=5 width=10)",
+                "  ->  LockRows  (cost=31.61..44.11 rows=1000 width=10)",
+                "        ->  Sort  (cost=31.61..34.11 rows=1000 width=10)",
+                "              Sort Key: a",
+                "              ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=10)",
+            ],
+        ),
+        (
+            "explain select a from e offset 10 for update",
+            [
+                "Limit  (cost=0.25..25.00 rows=990 width=10)",
+                "  ->  LockRows  (cost=0.00..25.00 rows=1000 width=10)",
+                "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=10)",
+            ],
+        ),
+        # The `ctid` no index holds: an index scan, never index-only.
+        (
+            "explain select a from k where a = 3 for update",
+            [
+                "LockRows  (cost=0.28..8.30 rows=1 width=10)",
+                "  ->  Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=10)",
+                "        Index Cond: (a = 3)",
+            ],
+        ),
+        # Every relation's `ctid`, the one not locked too.
+        (
+            "explain select e.a from e join k on e.a = k.a for update of e",
+            [
+                "LockRows  (cost=27.50..55.14 rows=1000 width=16)",
+                "  ->  Hash Join  (cost=27.50..45.14 rows=1000 width=16)",
+                "        Hash Cond: (e.a = k.a)",
+                "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=10)",
+                "        ->  Hash  (cost=15.00..15.00 rows=1000 width=10)",
+                "              ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=10)",
+            ],
+        ),
+        # The InitPlan is the top node's, charged to it alone.
+        (
+            "explain select (select 1), a from e for update",
+            [
+                "LockRows  (cost=0.01..25.01 rows=1000 width=14)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+                "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=14)",
+            ],
+        ),
+        (
+            "explain (costs off) select a from e where a = (select 1) for update",
+            [
+                "LockRows",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result",
+                "  ->  Seq Scan on e",
+                "        Filter: (a = $0)",
+            ],
+        ),
+        (
+            "explain (verbose) select a, b from e order by a limit 3 for update",
+            [
+                "Limit  (cost=27.92..27.96 rows=3 width=13)",
+                "  Output: a, b, ctid",
+                "  ->  LockRows  (cost=27.92..40.42 rows=1000 width=13)",
+                "        Output: a, b, ctid",
+                "        ->  Sort  (cost=27.92..30.42 rows=1000 width=13)",
+                "              Output: a, b, ctid",
+                "              Sort Key: e.a",
+                "              ->  Seq Scan on public.e  (cost=0.00..15.00 rows=1000 width=13)",
+                "                    Output: a, b, ctid",
+            ],
+        ),
+        # No relation, no row mark: no LockRows.
+        ("explain select 1 for update", ["Result  (cost=0.00..0.01 rows=1 width=4)"]),
     ],
 )
 def test_for_update_is_a_lockrows(query: str, expected: list[str], rust_pg: Any) -> None:
-    """It prints `Seq Scan on e` alone (RP-1748)."""
+    """Each printed its plan with no LockRows, its widths without the
+    `ctid` each relation's row mark reads, and `k`'s scan index-only
+    (RP-1748)."""
     assert _plan(rust_pg, query) == expected
 
 
