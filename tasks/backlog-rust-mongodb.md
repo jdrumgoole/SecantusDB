@@ -964,19 +964,6 @@ These are explicit non-goals. Don't add them without a reason.
       under its executor's prefix (measured 2026-12-01, RM-937).
       Verify: tests/backlog/test_rm_found_2026_12_01_rm939.py::test_a_distinct_tries_an_or_beside_an_expr, tests/backlog/test_rm_found_2026_12_01_rm937.py::test_a_distinct_beside_a_contained_or_fails_in_its_trial
       Backlog-ID: RM-974
-- [ ] **A write's `Slow query` lines say how its plan was chosen in the
-      wrong place.** mongod 8.2.11 puts `fromMultiPlanner` /
-      `fromPlanCache` on the WRITE line of a contested update or delete and
-      not on its COMMAND line, and gives neither for a rooted `$or`, whose
-      branches are planned one by one. This server puts them on the COMMAND
-      line, and says `fromMultiPlanner` for an `$or` too (a
-      `findAndModify`'s included, on its one line):
-      `order::tried_by_cache` notes it on the command
-      (`opdebug::note_planned`) whatever the plan. Reproduce: `update_one({a: 1, b: {$gt: 2}})`
-      over single-field indexes on `a` and `b`, every operation logged.
-      Measured 2026-11-30.
-      Backlog-ID: RM-901
-      Verify: tests/backlog/test_rm_355_364.py::test_a_write_line_says_how_its_plan_was_chosen
 - [ ] **WiredTiger 11's interruptible cache wait is not on the line.**
       mongod 8.2.11's WiredTiger splits a cache wait into the share spent
       in interruptible eviction (`timeWaitingMicros.cacheInterruptibleMicros`)

@@ -1097,6 +1097,10 @@ struct Ran {
     remote: Option<String>,
     /// Its plan's stages, as they ran (`execStats`, RM-359).
     exec_stats: Option<Document>,
+    /// How its read chose its plan: mongod prints `fromMultiPlanner` /
+    /// `fromPlanCache` on a write's statement line, not its command's
+    /// (measured 8.2.11, RM-901).
+    planned: Option<crate::opdebug::Planned>,
 }
 
 enum StatementOutcome {
@@ -1144,6 +1148,15 @@ impl Statement {
                     "code": error.get_i32("code").unwrap_or(0),
                 };
                 crate::slowop::failure(&reply, &mut attr);
+            }
+        }
+        // mongod prints each flag only when it is true.
+        if let Some(planned) = self.ran.planned {
+            if planned.from_multi_planner {
+                attr.insert("fromMultiPlanner", true);
+            }
+            if planned.from_plan_cache {
+                attr.insert("fromPlanCache", true);
             }
         }
         attr.insert("numYields", secantus_core::deadline::yields());
@@ -1503,6 +1516,7 @@ impl<'a> Statements<'a> {
                 .and_then(|e| e.run.as_ref())
                 .zip(outcome.wrote())
                 .and_then(|(run, wrote)| run.exec_stats(&wrote)),
+            planned: None,
         }
     }
 
@@ -1512,6 +1526,9 @@ impl<'a> Statements<'a> {
         if let Some(storage) = self.storage {
             crate::session::keep_statement_row(storage);
         }
+        // How the statement's read chose its plan is the statement's, never
+        // its command's or the next statement's (RM-901).
+        let planned = crate::opdebug::take_planned();
         let Some(open) = self.open.take() else {
             // What a statement that never opened noted is not the next's.
             STATEMENT_EXEC.with(|s| *s.borrow_mut() = None);
@@ -1548,6 +1565,7 @@ impl<'a> Statements<'a> {
             return;
         }
         let mut ran = self.ran(&open, &outcome);
+        ran.planned = planned;
         // A write statement's entry counts the global IS of its `Slow
         // query` line only when the line is written (measured 8.2.11,
         // RM-977).
