@@ -1401,11 +1401,6 @@ impl PgHandler {
             self.scan_rows(sel, &tree.children[0], &outer_table, &outer_alias)?;
         let (inner_docs, inner_read) =
             self.scan_rows(sel, &hash.children[0], &inner_table, &inner_alias)?;
-        // An empty side stops the join before the other is read
-        // (`ExecHashJoinImpl`'s empty-outer and empty-hash shortcuts).
-        if outer_docs.is_empty() || inner_docs.is_empty() {
-            return None;
-        }
         let def = self.defined_table(&inner_table)?;
         // A RIGHT join keeps the inner side's NULL keys in the table
         // (`keepNulls`); the others do not hash them. A FULL join fills
@@ -1435,6 +1430,78 @@ impl PgHandler {
                 None => continue,
             }
             lens.push(heap::minimal_tuple_len(&def, d, &read)?);
+        }
+        let multiplier = self
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get("hash_mem_multiplier")
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .unwrap_or(2.0);
+        let work_mem = self.kb_setting("work_mem", 4096) * 1024;
+        let space_allowed = (work_mem as f64 * multiplier).min(usize::MAX as f64 / 2.0) as usize;
+        // `ExecHashJoinImpl`'s HJ_BUILD_HASHTABLE (RP-1771). A join that
+        // fills its inner side (RIGHT, FULL) builds the hash first; any
+        // other reads the outer side's first row before building it when
+        // the join fills its outer side (LEFT, anti) or the outer plan's
+        // startup cost is below the Hash's total, and stops on no row --
+        // the Hash never executed. An empty hash table (`totalTuples`,
+        // the rows with a hashable key) then stops a join that does not
+        // fill its outer side: the outer side read its one row, or none.
+        let fill_inner = right;
+        let fill_outer = left || anti;
+        // The plans' costs matter only where a side is empty: a join of
+        // an unpriced side with rows on both is counted as before.
+        let pre_read = if outer_docs.is_empty() || lens.is_empty() {
+            !fill_inner && (fill_outer || tree.children[0].estimate?.0 < hash.estimate?.1)
+        } else {
+            false
+        };
+        let outer_empty = pre_read && outer_docs.is_empty();
+        let hash_empty = !outer_empty && lens.is_empty() && !fill_outer;
+        if outer_empty || hash_empty {
+            // A lower join's rows feed the join above, which this does
+            // not stop early with it.
+            let actual = top?;
+            if actual != 0 {
+                return None;
+            }
+            let (n_outer, outer_read, outer_run) = if outer_empty {
+                (0, outer_read, true)
+            } else if pre_read {
+                // The scan returned its first row: the rows its Filter
+                // removed before it, in heap order.
+                let first = outer_docs.first()?;
+                let all = self.table_docs(&outer_table).ok()?;
+                let skipped = all.iter().position(|d| d == first)?;
+                (1, skipped + 1, true)
+            } else {
+                (0, 0, false)
+            };
+            let info = if hash_empty {
+                let nbuckets = initial_buckets(plan_rows, plan_width, space_allowed)?;
+                Some(build_hash(&[], nbuckets, space_allowed)?)
+            } else {
+                None
+            };
+            return Some(HashCounts {
+                n_outer,
+                outer_read,
+                n_inner: if hash_empty { inner_docs.len() } else { 0 },
+                inner_read: if hash_empty { inner_read } else { 0 },
+                hashed: 0,
+                info,
+                outer_run,
+                joined: 0,
+                rows: Vec::new(),
+                rels: vec![(outer_table, outer_alias), (inner_table, inner_alias)],
+                outer_join: None,
+            });
+        }
+        // A lower join whose side is empty is not counted (the join above
+        // reads none of its rows).
+        if top.is_none() && (outer_docs.is_empty() || inner_docs.is_empty()) {
+            return None;
         }
         // The rows the join returns from these sides, which must be the
         // rows it did return: otherwise a scan read fewer rows than its
@@ -1484,15 +1551,6 @@ impl PgHandler {
         if top.is_some_and(|actual| joined != actual) {
             return None;
         }
-        let multiplier = self
-            .settings
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get("hash_mem_multiplier")
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .unwrap_or(2.0);
-        let work_mem = self.kb_setting("work_mem", 4096) * 1024;
-        let space_allowed = (work_mem as f64 * multiplier).min(usize::MAX as f64 / 2.0) as usize;
         let nbuckets = initial_buckets(plan_rows, plan_width, space_allowed)?;
         let info = build_hash(&lens, nbuckets, space_allowed)?;
         Some(HashCounts {
@@ -1501,7 +1559,8 @@ impl PgHandler {
             n_inner: inner_docs.len(),
             inner_read,
             hashed: lens.len(),
-            info,
+            info: Some(info),
+            outer_run: true,
             joined,
             rows,
             rels: vec![(outer_table, outer_alias), (inner_table, inner_alias)],
@@ -1618,7 +1677,8 @@ impl PgHandler {
             n_inner: inner_docs.len(),
             inner_read,
             hashed: lens.len(),
-            info,
+            info: Some(info),
+            outer_run: true,
             joined,
             rows: Vec::new(),
             rels,
@@ -1856,9 +1916,8 @@ impl PgHandler {
         let Ok(inner_docs) = self.table_docs(&inner_table) else {
             return;
         };
-        if outer_docs.is_empty() {
-            return;
-        }
+        // An empty outer side runs the inner scan no times: it prints
+        // `(never executed)` (RP-2106).
         // Each inner row's key and whether its heap page is all-visible.
         let mut keyed: Vec<(f64, i64)> = Vec::new();
         let mut keyed_docs: Vec<&Document> = Vec::new();
@@ -2027,7 +2086,9 @@ impl PgHandler {
         inner.actual_rows = Some(per_loop(total, loops));
         inner.actual_loops = Some(loops);
         let inner = if memoized {
-            if let Some(m) = inner.memo.as_mut() {
+            // A Memoize never run prints no cache line
+            // (`show_memoize_info`'s `cache_misses > 0`).
+            if let Some(m) = inner.memo.as_mut().filter(|_| loops > 0) {
                 m.stats = Some(crate::explain::MemoStats {
                     hits: loops - misses,
                     misses,
@@ -3436,7 +3497,12 @@ struct HashCounts {
     inner_read: usize,
     /// The tuples the Hash node put in its table.
     hashed: usize,
-    info: HashInfo,
+    /// Its table's buckets and memory; `None` where the Hash never
+    /// executed (an empty outer side stopped the join first, RP-1771).
+    info: Option<HashInfo>,
+    /// Whether the outer side ran: not where an empty hash table stopped
+    /// the join before it was read (RP-1771).
+    outer_run: bool,
     /// The rows the join returned.
     joined: usize,
     /// Those rows, each relation's fields under its prefix (a lower
@@ -3459,12 +3525,22 @@ fn apply_hash_counts(tree: &mut PlanNode, counts: &HashCounts) {
         _ => outer.removed_by_filter = removed(counts.outer_read, counts.n_outer, outer),
     }
     outer.actual_rows = Some(counts.n_outer);
+    if !counts.outer_run {
+        outer.actual_loops = Some(0);
+    }
     let hash = &mut tree.children[1];
     hash.actual_rows = Some(counts.hashed);
-    hash.hash_info = Some(counts.info);
+    hash.hash_info = counts.info;
+    let hash_run = counts.info.is_some();
+    if !hash_run {
+        hash.actual_loops = Some(0);
+    }
     let scan = &mut hash.children[0];
     scan.removed_by_filter = removed(counts.inner_read, counts.n_inner, scan);
     scan.actual_rows = Some(counts.n_inner);
+    if !hash_run {
+        scan.actual_loops = Some(0);
+    }
 }
 
 /// What running a plain nested loop counted at each of its nodes.
