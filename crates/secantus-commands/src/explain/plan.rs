@@ -3050,6 +3050,21 @@ fn or_plans(parts: &[Document], q: &Query, catalog: &[Arc<IndexInfo>]) -> Vec<Ac
             let mut rest = rest.clone();
             rest.retain(|_| kept.next().unwrap_or(true));
             sort_untagged(&mut rest);
+            // Branches sharing one scan whose bounds do not decide them are
+            // rechecked in a FETCH of their own, under the one of the other
+            // clauses (mongod 8.2.11: `FETCH(b, c) <- FETCH($or) <- IXSCAN
+            // a_1` for `{$or: [{a: null}, {a: {$gt: 95}}], c: {$lt: 5}, b:
+            // {$gt: 1}}`, RM-987).
+            let (scan, recheck) = match (scan, recheck) {
+                (scan @ Node::IxScan(_), Some(recheck)) if !rest.is_empty() => (
+                    Node::Fetch {
+                        filter: Some(recheck),
+                        input: Box::new(scan),
+                    },
+                    None,
+                ),
+                other => other,
+            };
             rest.extend(recheck);
             let sorted = matches!(scan, Node::SortMerge { .. });
             ors.push(Access {

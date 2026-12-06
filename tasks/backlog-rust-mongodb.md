@@ -2197,19 +2197,6 @@ differs on none (re-measured 2026-11-09 after RM-454; 1 earlier that day, 2 on 2
 mongod keeps the oplog of earlier runs and a stream started in the past
 would see them. What is left:
 
-- [ ] **A shared scan of an `$or` beside other clauses rechecks in one
-      FETCH, not two.** When branches share one scan whose bounds do not
-      decide them, mongod 8.2.11 rechecks the `$or` in a FETCH of its own
-      under the one of the other clauses: `{$or: [{a: null}, {a: {$gt:
-      95}}], c: {$lt: 5}, b: {$gt: 1}}` over `a_1` and `c_1` reads
-      `FETCH(b, c) <- FETCH($or) <- IXSCAN a_1` (entry 4565 bytes on macOS
-      arm64). This server has one FETCH of all three (4376). Nesting them
-      in `index_plans` / `access` needs the stream and the executors
-      checked over a FETCH of a FETCH, and `plan::or_tags` finds the `$or`
-      read among several by what the FETCHes recheck. Found 2026-12-01
-      (RM-851).
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm851.py::test_a_shared_inexact_or_scan_has_a_fetch_of_its_own
-      Backlog-ID: RM-987
 - [ ] **An `$or` with a compound branch beside a clause is enumerated as the
       product of its branches' indexes; mongod's list is shorter.** mongod
       8.2.11 lists eight plans for `{$or: [{a: 3, b: 1}, {b: 5}], c: {$lt:
