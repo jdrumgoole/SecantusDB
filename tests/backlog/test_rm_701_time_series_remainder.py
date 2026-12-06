@@ -112,7 +112,7 @@ def test_a_time_series_expr_that_is_no_single_comparison_buffers_as_mongod(
 # buckets: mongod 8.2.11 refuses a filter it cannot, code 5916301 (a
 # `$exists: false` is its `$not: {$exists: true}`, a `$ne` its `$not: {$eq}`),
 # and an `$eq: null` with "can't handle comparison to null". This server
-# accepts every one.
+# accepted every one, or refused it with code 67, until RM-854.
 
 UNTRANSLATABLE = [
     {"v": {"$type": "number"}},
@@ -131,7 +131,7 @@ def _create_partial(client: Any, partial: dict) -> tuple:
     return mongo_answer(lambda: db[name].create_index("v", partialFilterExpression=partial))[:3]
 
 
-@pytest.mark.backlog("RM-854")
+@pytest.mark.backlog_fixed("RM-854")
 @pytest.mark.parametrize("partial", UNTRANSLATABLE, ids=str)
 def test_a_time_series_partial_index_must_translate_to_the_buckets(
     rust_mongo: Any, mongod: Any, partial: dict

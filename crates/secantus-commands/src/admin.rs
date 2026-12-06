@@ -2347,8 +2347,22 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
                 .into_reply(),
         );
     }
+    // mongod translates a time-series collection's index spec to its
+    // buckets before it validates it, so a partial filter that bounds no
+    // bucket is refused first (RM-854).
+    let ts_partial_fields = storage
+        .get_collection_options(&ctx.db_name, &coll)
+        .ok()
+        .and_then(|o| crate::timeseries::Fields::of(&o));
     for spec in &specs {
         if let Bson::Document(s) = spec {
+            if let Some(problem) = ts_partial_fields.as_ref().and_then(|f| {
+                s.get_document("partialFilterExpression")
+                    .ok()
+                    .and_then(|filter| crate::timeseries::untranslatable_partial(filter, f))
+            }) {
+                return Ok(problem.into_reply());
+            }
             if let Some(problem) = index_spec_problem(s) {
                 return Ok(problem.into_reply());
             }

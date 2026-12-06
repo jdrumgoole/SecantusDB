@@ -2985,20 +2985,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       Verify: tests/backlog/test_rm_843_concurrent_write.py::test_an_update_does_not_wait_for_a_running_delete_many
       Backlog-ID: RM-843
 
-- [ ] **A partial index of a time-series collection is accepted whatever its
-      filter, where mongod refuses one it cannot translate to the buckets
-      (2026-11-28).** mongod 8.2.11 refuses `partialFilterExpression` of
-      `$type` (by name or number), `$exists: false`, `$ne`, `$regex` and
-      `$eq: null` on a time-series collection with code 5916301 ("Error
-      translating non-metadata time-series predicate to operate on buckets:
-      can't handle this predicate: { v: { $type: [ "number" ] } }", the
-      `$eq: null` one "can't handle comparison to null"); `$in` and `$or` of
-      comparisons are accepted. This server accepts `$type` and `$eq: null`
-      and answers code 67 to `$exists: false`, `$ne` and `$regex`. Found
-      probing RM-701.
-      Verify: tests/backlog/test_rm_701_time_series_remainder.py::test_a_time_series_partial_index_must_translate_to_the_buckets
-      Backlog-ID: RM-854
-
 - [ ] **A change stream shows a time-series collection's buckets, and
       describes its `create` by the wrong options.** With
       `showExpandedEvents`, creating `ts`, inserting a measurement and
