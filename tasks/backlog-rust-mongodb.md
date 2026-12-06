@@ -433,17 +433,6 @@ These are explicit non-goals. Don't add them without a reason.
   Backlog-ID: RM-960
   Verify: none -- a latency of a few milliseconds, which a shared CI runner's scheduling noise exceeds; measured with a connect-then-hello loop against both servers
 
-- [ ] **The plan cache entry of a `$group` answered by a DISTINCT_SCAN
-      has no `estimatedSizeBytes`.** Over
-      `a_1` and `a_1_b_1`, after two runs of `[{$sort: {a: 1}}, {$group:
-      {_id: "$a", f: {$first: "$b"}}}]`, mongod 8.2.11 (macOS arm64)
-      lists the entry with `estimatedSizeBytes: 2260`; ours has the same
-      key, plan, `createdFromQuery` and works, and no `estimatedSizeBytes`
-      (`order::estimated_size` builds no `PlanCacheIndexTree` for a
-      DISTINCT_SCAN). Found
-      2026-12-06 closing RM-989.
-      Verify: tests/backlog/test_rm_found_2026_12_01_group_distinct_trial.py::test_a_distinct_scan_groups_cache_entry_sizes_as_mongod
-      Backlog-ID: RM-1088
 
 ### 2026-09-01: two PLANNER differences, measured and dispositioned
 

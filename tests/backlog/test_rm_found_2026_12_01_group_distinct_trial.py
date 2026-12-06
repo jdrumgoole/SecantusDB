@@ -62,12 +62,12 @@ def test_a_group_answered_by_a_distinct_scan_tries_and_caches_its_plan(
     assert _runs(rust_mongo) == theirs
 
 
-@pytest.mark.backlog("RM-1088")
+@pytest.mark.backlog_fixed("RM-1088")
 def test_a_distinct_scan_groups_cache_entry_sizes_as_mongod(
     rust_mongo: Any, mongod_rs: Any
 ) -> None:
     """mongod 8.2.11 (2026-12-06, macOS arm64) lists the entry with an
-    `estimatedSizeBytes`; this server's has none."""
+    `estimatedSizeBytes` (2260); this server's had none until RM-1088."""
     fields = ("planCacheKey", "estimatedSizeBytes")
     theirs = _runs(mongod_rs, fields)[1]
     assert theirs and theirs[0][1] is not None, theirs

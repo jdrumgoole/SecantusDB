@@ -1093,6 +1093,20 @@ fn estimated_size(
             number: catalog.iter().position(|c| c.name == index.name)?,
         })
     };
+    // A DISTINCT_SCAN over the whole index (no query): mongod caches a
+    // `WholeIXSoln`, its tree one node naming the index (measured 8.2.11 on
+    // macOS arm64: renaming the winner's index moves the entry by two name
+    // copies, the loser's by one).
+    if q.canonical.is_empty() {
+        if let Some(Node::DistinctScan(ix, ..)) = plan::distinct_scan_of(winner) {
+            let tree = super::entry_size::TreeNode {
+                entry: Some(copy(&ix.index)?),
+                ..Default::default()
+            };
+            let size = super::entry_size::estimate(&layout, created_from, creation, &tree)?;
+            return i64::try_from(size).ok();
+        }
+    }
     let clauses = plan::clauses(q.canonical);
     let mut tags = vec![ClauseTag::None; clauses.len()];
     if let Some((index, tagged)) = plan::index_tags(q, winner) {
