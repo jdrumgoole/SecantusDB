@@ -342,7 +342,7 @@ def test_a_full_join_to_a_pair_returns_rows_in_postgres_order(
     assert _digest(rows) == digest
 
 
-@pytest.mark.backlog("RP-1761")
+@pytest.mark.backlog_fixed("RP-1761")
 @pytest.mark.parametrize(
     "query",
     [
@@ -356,7 +356,10 @@ def test_a_limit_over_a_full_join_to_a_pair_returns_postgres_rows(rust_pg: Any, 
     """PostgreSQL 15.20 (a private cluster, 2026-12-02) plans either form
     as a Limit over a Hash Full Join hashing `y`, its outer the pair as a
     Nested Loop of `z` and a Materialize of `x`, and returns these seven
-    rows for both."""
+    rows for both. This server ran the Hash Join of the pair instead
+    (RP-1761): the LIMIT search declined any FULL join beside a
+    parameterized scan, here `u1_pkey` probed by `z`, though that scan's
+    parameterization is resolved inside the pair, below the FULL join."""
     rows = _rows(rust_pg, _setup(60, 60, 100), query)
     assert rows == [
         ("u1", "x57", "zw1"),

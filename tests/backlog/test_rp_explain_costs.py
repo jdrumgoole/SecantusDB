@@ -42,6 +42,20 @@ _ANALYSED = [
     "analyze k",
 ]
 
+# Three tables never analysed, `t4` and `t5` 60 rows, `u1` 100 with a
+# primary key (`_setup(60, 60, 100)` of `test_rp_chain_order_large.py`;
+# RP-2100).
+_FULL_PAIR = [
+    "create table t4 (a int, b int, c text)",
+    "insert into t4 select case when g % 9 = 0 then null else g % 500 end, g % 7,"
+    " 'x' || g from generate_series(1, 60) g",
+    "create table t5 (a int, b int, c text)",
+    "insert into t5 select case when g % 9 = 0 then null else g % 3 end, g % 7,"
+    " 'z' || repeat('w', g % 40) || g from generate_series(1, 60) g",
+    "create table u1 (a int primary key, b int, c text)",
+    "insert into u1 select g, g % 5, 'u' || g from generate_series(1, 100) g",
+]
+
 # Those, and a table whose key is of a domain over `int` (RP-1920).
 _DOMAIN_ANALYSED = _ANALYSED + [
     "create domain dint as int",
@@ -23461,6 +23475,26 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
             "        ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
             "              ->  Seq Scan on e e2  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    # A private PostgreSQL 15.20 cluster (found while working RP-1761):
+    # the plan the LIMIT search runs since RP-1761, drawn.
+    "a limit over a full join of a table and a pair": (
+        "RP-2100",
+        _FULL_PAIR,
+        "explain select x.c, y.c, z.c from t4 y full join (u1 x join t5 z on x.a = z.b)"
+        " on y.b = x.b limit 7",
+        [
+            "Limit  (cost=37.00..58.28 rows=7 width=96)",
+            "  ->  Hash Full Join  (cost=37.00..21921.03 rows=7200 width=96)",
+            "        Hash Cond: (x.b = y.b)",
+            "        ->  Nested Loop  (cost=0.00..21629.03 rows=1200 width=68)",
+            "              Join Filter: (x.a = z.b)",
+            "              ->  Seq Scan on t5 z  (cost=0.00..22.00 rows=1200 width=36)",
+            "              ->  Materialize  (cost=0.00..28.00 rows=1200 width=40)",
+            "                    ->  Seq Scan on u1 x  (cost=0.00..22.00 rows=1200 width=40)",
+            "        ->  Hash  (cost=22.00..22.00 rows=1200 width=36)",
+            "              ->  Seq Scan on t4 y  (cost=0.00..22.00 rows=1200 width=36)",
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
