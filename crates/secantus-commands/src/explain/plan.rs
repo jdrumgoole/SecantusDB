@@ -3001,39 +3001,7 @@ fn index_plans(
     // `AND`'s subnodes first), so they win a tie (measured 8.2.11: `{$or:
     // [{a: {$gte: 0}}, {b: {$gte: 0}}], c: {$gte: 0}}` where every document
     // matches reads `a_1` and `b_1`, not `c_1`).
-    let mut ors = Vec::new();
-    if parts.len() > 1 {
-        for (at, part) in parts.iter().enumerate() {
-            let Ok(branches) = part.get_array("$or") else {
-                continue;
-            };
-            let rest: Vec<Document> = parts
-                .iter()
-                .enumerate()
-                .filter(|(j, _)| *j != at)
-                .map(|(_, c)| c.clone())
-                .collect();
-            for (scan, recheck, kept) in or_variants(branches, &rest, q, catalog, None) {
-                let mut kept = kept.into_iter();
-                let mut rest = rest.clone();
-                rest.retain(|_| kept.next().unwrap_or(true));
-                sort_untagged(&mut rest);
-                rest.extend(recheck);
-                let sorted = matches!(scan, Node::SortMerge { .. });
-                ors.push((
-                    Access {
-                        scan,
-                        fetch_filter: assemble(rest),
-                        indexed: true,
-                        index: None,
-                        sorted,
-                        subplan: false,
-                    },
-                    None,
-                ));
-            }
-        }
-    }
+    let ors = or_plans(parts, q, catalog).into_iter().map(|a| (a, None));
     out.splice(0..0, ors);
     if sort_of(q).is_some() && !out.iter().any(|(a, _)| a.sorted) {
         out.extend(
@@ -3048,6 +3016,44 @@ fn index_plans(
         secantus_core::deadline::unmatched();
     }
     out
+}
+
+/// The plans that read an `$or` beside other clauses branch by branch, one
+/// per combination of its branches' indexes ([`or_variants`]), the other
+/// clauses rechecked above the `OR`; each `$or` of several in turn.
+fn or_plans(parts: &[Document], q: &Query, catalog: &[Arc<IndexInfo>]) -> Vec<Access> {
+    let mut ors = Vec::new();
+    if parts.len() < 2 {
+        return ors;
+    }
+    for (at, part) in parts.iter().enumerate() {
+        let Ok(branches) = part.get_array("$or") else {
+            continue;
+        };
+        let rest: Vec<Document> = parts
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != at)
+            .map(|(_, c)| c.clone())
+            .collect();
+        for (scan, recheck, kept) in or_variants(branches, &rest, q, catalog, None) {
+            let mut kept = kept.into_iter();
+            let mut rest = rest.clone();
+            rest.retain(|_| kept.next().unwrap_or(true));
+            sort_untagged(&mut rest);
+            rest.extend(recheck);
+            let sorted = matches!(scan, Node::SortMerge { .. });
+            ors.push(Access {
+                scan,
+                fetch_filter: assemble(rest),
+                indexed: true,
+                index: None,
+                sorted,
+                subplan: false,
+            });
+        }
+    }
+    ors
 }
 
 /// Whether every plan mongod tries for the query reads through one index
@@ -3620,10 +3626,28 @@ fn distinct_plan(q: &Query, catalog: &[Arc<IndexInfo>], key: &str, asked: bool) 
             .filter(|_| !parts.iter().any(|p| p.contains_key("$or")))
             .and_then(|c| clustered_scan(&parts, &bare, c, None))
             .filter(bounded);
-        if uses.len() + usize::from(scan.is_some()) > 1 {
-            let mut plans: Vec<Node> = uses
+        // An `$or` beside the other clauses is read branch by branch too,
+        // and tried first, as a `find` tries it (measured 8.2.11,
+        // 2026-12-01, RM-974: `{$or: [{b: 3, a: 1}, {a: 2, b: 4}], $expr:
+        // {$gt: ["$b", 0]}}` over `a_1` and `b_1` reads the branches).
+        // Its branches are planned as a `find`'s: the key asked for offers
+        // no plan of its own there.
+        let ors = or_plans(
+            &parts,
+            &Query {
+                wanted: None,
+                ..bare.clone()
+            },
+            catalog,
+        );
+        if ors.len() + uses.len() + usize::from(scan.is_some()) > 1 {
+            let mut plans: Vec<Node> = ors
                 .into_iter()
-                .map(|u| distinct_of(access_of(u, &parts, &bare)))
+                .map(|a| wrap(a, &bare))
+                .chain(
+                    uses.into_iter()
+                        .map(|u| distinct_of(access_of(u, &parts, &bare))),
+                )
                 .chain(scan.map(|s| wrap(s, &bare)))
                 .collect();
             if let Some((at, _)) = pick(plans.clone(), &bare, trial) {

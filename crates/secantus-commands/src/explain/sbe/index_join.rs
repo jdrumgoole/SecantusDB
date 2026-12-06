@@ -743,6 +743,7 @@ fn eval(e: &Expr, row: &Row) -> Value {
     let mut env = Env {
         slots: &slots,
         locals: Vec::new(),
+        failed: None,
     };
     e.eval(&mut env)
 }

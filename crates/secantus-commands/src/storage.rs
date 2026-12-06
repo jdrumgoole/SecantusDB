@@ -476,6 +476,10 @@ pub enum ObservedOp<'a> {
 /// What [`Storage::set_op_observer`] reports to.
 pub type OpObserverFn = Box<dyn Fn(ObservedOp<'_>) + Send + Sync>;
 
+/// What [`Storage::set_op_check`] checks each document put with, before its
+/// statement commits: `Err((code, errmsg))` refuses the write.
+pub type OpCheckFn = Box<dyn Fn(&[u8]) -> Result<(), (i32, String)> + Send + Sync>;
+
 /// The storage operations the command handlers depend on. Bytes at the seam:
 /// documents go in/out as `bson::encode` bytes, as they come off the WT cursor.
 pub trait Storage: Send + Sync {
@@ -1460,6 +1464,14 @@ pub trait Storage: Send + Sync {
     /// collection's lock, so it must not read or write the store. `false`
     /// when nothing will be reported. Default: a backend that has none.
     fn set_op_observer(&self, _db: &str, _coll: &str, _report: OpObserverFn) -> bool {
+        false
+    }
+
+    /// Check each document a statement puts in the observed collection with
+    /// `check` before the statement commits (mongod's op observer refuses an
+    /// invalid `config.clusterParameters` write). `false` when nothing will
+    /// be checked. Default: a backend that has no observer.
+    fn set_op_check(&self, _check: OpCheckFn) -> bool {
         false
     }
 

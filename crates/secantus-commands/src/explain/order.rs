@@ -3039,8 +3039,10 @@ fn tried_by_cache(
     });
     trial.failure.check()?;
     note_ran(&ask, &plan);
-    // The write ran the plan cache's active plan, or a trial's winner.
-    if hook.is_some() {
+    // The write ran the plan cache's active plan, or a trial's winner; a
+    // rooted `$or`'s branches are planned one by one, and mongod says
+    // neither (measured 8.2.11, RM-901).
+    if hook.is_some() && !subplanned(write_read(&plan)) {
         let from_plan_cache = trial.cached_ran.get();
         crate::opdebug::note_planned(crate::opdebug::Planned {
             from_multi_planner: !from_plan_cache,

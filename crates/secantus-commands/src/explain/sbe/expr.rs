@@ -214,6 +214,9 @@ impl Expr {
 pub(crate) struct Env<'a> {
     pub slots: &'a dyn Fn(Slot) -> Value,
     pub locals: Vec<(u32, Value)>,
+    /// The first `fail(code, message)` the expression reached, which a
+    /// `project` reports as its run's error (RM-898).
+    pub failed: Option<(i32, String)>,
 }
 
 impl Env<'_> {
@@ -713,7 +716,17 @@ impl Expr {
             // (a `find` on parallel arrays fails with code 2 on both
             // servers); an `executionStats` explain of it answers on
             // mongod 8.2.11 too (measured 2026-11-28), so it is Nothing.
-            "fail" => None,
+            // A `project` reads what it raised (RM-898).
+            "fail" => {
+                if env.failed.is_none() {
+                    let code = args.first().and_then(|a| a.eval(env));
+                    let text = args.get(1).and_then(|a| a.eval(env));
+                    if let (Some(Bson::Int32(code)), Some(Bson::String(text))) = (code, text) {
+                        env.failed = Some((code, text));
+                    }
+                }
+                None
+            }
             "isNumber" => args[0].eval(env).map(|v| Bson::Boolean(is_number(&v))),
             "isDate" => args[0]
                 .eval(env)

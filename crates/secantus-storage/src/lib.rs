@@ -26,7 +26,7 @@
 //! * a global lock serialises DDL; reads and writes take per-collection
 //!   locks.
 
-pub use op_observer::{ObservedOp, OpObserverFn};
+pub use op_observer::{ObservedOp, OpCheckFn, OpObserverFn};
 use secantus_core::vars::Vars;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -4975,15 +4975,20 @@ fn doc_makes_multikey(doc: &Document, key_spec: &Document) -> bool {
 /// How many keys mongod holds for `doc` in an index on `key_spec`: for each
 /// field, one per distinct value (an array's elements, or one for an empty
 /// array or a missing field, and a null for an element on the way that does
-/// not reach the leaf), and their product across the fields. An index holds
+/// not reach the leaf) (none on a sparse index), and their product across the fields. An index holds
 /// no whole-array entry: that is not one of mongod's keys.
-fn reference_key_count(doc: &Document, key_spec: &Document, coll: Option<&Collation>) -> i64 {
+fn reference_key_count(
+    doc: &Document,
+    key_spec: &Document,
+    sparse: bool,
+    coll: Option<&Collation>,
+) -> i64 {
     key_spec
         .keys()
         .map(|field| {
             let mut seen: HashSet<Vec<u8>> = HashSet::new();
             let mut unencodable = 0i64;
-            for v in secantus_core::index_keys::field_keys(doc, field, false).mongod {
+            for v in secantus_core::index_keys::field_keys(doc, field, sparse).mongod {
                 match enc_dir_c(&v, 1, coll) {
                     Ok(key) => {
                         seen.insert(key);
@@ -9824,6 +9829,10 @@ impl Storage {
         session.begin_transaction(begin)?;
         match f() {
             Ok(v) => {
+                if let Err(e) = self.check_observed() {
+                    let _ = session.rollback_transaction(None);
+                    return Err(e);
+                }
                 // Committed without a timestamp: a statement that logged no
                 // entry, outside an operation that did (RM-746).
                 let mut untimestamped = self.timestamped;
@@ -21423,7 +21432,12 @@ impl Storage {
                     0
                 } else {
                     with_bindata_order(desc.key_order, || {
-                        reference_key_count(&doc, &desc.key_spec, desc.collation.as_ref())
+                        reference_key_count(
+                            &doc,
+                            &desc.key_spec,
+                            desc.sparse,
+                            desc.collation.as_ref(),
+                        )
                     })
                 };
                 *keys.entry(desc.name.clone()).or_default() += held;

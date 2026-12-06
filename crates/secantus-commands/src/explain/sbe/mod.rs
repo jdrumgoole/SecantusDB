@@ -229,6 +229,7 @@ impl Plan {
             .collation
             .as_ref()
             .map(|c| secantus_core::collation::activate(Some(c)));
+        let mut failure = None;
         let (stages, produced, examined, keys) = if self.eof {
             // Under a `$cursor`, saved and restored around its one batch.
             let (saved, restored) = match pull {
@@ -263,7 +264,21 @@ impl Plan {
             };
             (stages, 0, 0, 0)
         } else {
-            let (rows, counted) = self.root.run(docs, None);
+            let (rows, mut counted) = self.root.run(docs, None);
+            failure = failed_in(&counted).cloned();
+            if failure.is_some() {
+                // The run stopped at the row a projection failed on: no
+                // stage was closed (RM-898).
+                fn unclosed(c: &mut Counted) {
+                    c.closes = Some(0);
+                    c.inner_closes = 0;
+                    if let Some(i) = c.input.as_deref_mut() {
+                        unclosed(i);
+                    }
+                    c.kids.iter_mut().for_each(unclosed);
+                }
+                unclosed(&mut counted);
+            }
             let n = rows.len() as i64;
             let (produced, saves, eof) = match pull {
                 Pull::Whole | Pull::Find => (n, None, true),
@@ -287,7 +302,7 @@ impl Plan {
                 }
                 found
             };
-            let counted = if !grouped && produced < n {
+            let counted = if failure.is_none() && !grouped && produced < n {
                 self.root.run(docs, Some(produced as usize)).1
             } else {
                 counted
@@ -313,19 +328,28 @@ impl Plan {
             let stages = stats_doc(&self.root, &counted, pulled, saves);
             (stages, produced, examined, keys)
         };
-        let mut out = doc! {
-            "executionSuccess": true,
-            "nReturned": number(produced),
-            "executionTimeMillis": 0_i32,
-            "totalKeysExamined": number(keys),
-            "totalDocsExamined": number(examined),
-            "executionStages": stages,
-        };
+        let mut out = doc! { "executionSuccess": failure.is_none() };
+        if let Some((code, message)) = &failure {
+            out.insert("errorMessage", message.as_str());
+            out.insert("errorCode", *code);
+        }
+        out.insert("nReturned", number(produced));
+        out.insert("executionTimeMillis", 0_i32);
+        out.insert("totalKeysExamined", number(keys));
+        out.insert("totalDocsExamined", number(examined));
+        out.insert("executionStages", stages);
         if all_plans {
             out.insert("allPlansExecution", Bson::Array(vec![]));
         }
         (out, produced)
     }
+}
+
+/// The error a stage's run stopped with, from the stage or one under it.
+fn failed_in(c: &Counted) -> Option<&(i32, String)> {
+    c.failed
+        .as_ref()
+        .or_else(|| c.children().into_iter().find_map(failed_in))
 }
 
 /// How far the plan's top was pulled.

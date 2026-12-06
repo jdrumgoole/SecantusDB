@@ -467,12 +467,20 @@ impl Node {
                 out.insert("needYield", num(w.need_yield));
                 out.insert("saveState", num(w.saved));
                 out.insert("restoreState", num(w.restored));
+                // A stage whose run failed on a document says so before
+                // its `isEOF` (RM-898).
+                if let Some(failed) = stats.and_then(|s| s.extra.get("failed")) {
+                    out.insert("failed", failed.clone());
+                }
                 out.insert("isEOF", i32::from(w.eof));
             }
         };
         let extra = |out: &mut Document| {
             if let Some(s) = stats {
                 for (k, v) in &s.extra {
+                    if k == "failed" && work.is_some() {
+                        continue;
+                    }
                     out.insert(k.clone(), v.clone());
                 }
             }

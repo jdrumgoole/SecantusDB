@@ -371,6 +371,9 @@ pub(crate) struct Counted {
     /// A `branch`'s side that is open now, which stays open while it is
     /// re-opened on the same side.
     pub side: Option<usize>,
+    /// The error a `project` raised on a row, `(code, message)`: the run
+    /// stopped there, as mongod's does (RM-898).
+    pub failed: Option<(i32, String)>,
     /// A `unique_roaring`'s `dupsTested` and `dupsDropped`.
     pub dups_tested: i64,
     pub dups_dropped: i64,
@@ -405,11 +408,24 @@ impl Ord for Key {
     }
 }
 
+/// [`eval`], with the error a `fail` in it raised.
+fn eval_failing(e: &Expr, row: &Row) -> Result<Value, (i32, String)> {
+    let slots = |s: Slot| row.get(&s).cloned().flatten();
+    let mut env = Env {
+        slots: &slots,
+        locals: Vec::new(),
+        failed: None,
+    };
+    let v = e.eval(&mut env);
+    env.failed.map_or(Ok(v), Err)
+}
+
 fn eval(e: &Expr, row: &Row) -> Value {
     let slots = |s: Slot| row.get(&s).cloned().flatten();
     let mut env = Env {
         slots: &slots,
         locals: Vec::new(),
+        failed: None,
     };
     e.eval(&mut env)
 }
@@ -604,11 +620,35 @@ impl Stage {
             }
             Stage::Project { binds, input, .. } => {
                 let (mut rows, below) = input.run(docs, demand);
-                for row in &mut rows {
+                let mut failed = None;
+                'rows: for (at, row) in rows.iter_mut().enumerate() {
                     for (slot, e) in binds {
-                        let v = eval(e, row);
-                        row.insert(*slot, v);
+                        match eval_failing(e, row) {
+                            Ok(v) => {
+                                row.insert(*slot, v);
+                            }
+                            Err(error) => {
+                                failed = Some((at, error));
+                                break 'rows;
+                            }
+                        }
                     }
+                }
+                // A row the projection failed on ends the run: what is under
+                // it read as far as that row, and the error goes up.
+                if let Some((at, error)) = failed {
+                    let below = input.run(docs, Some(at + 1)).1;
+                    rows.truncate(at);
+                    return (
+                        rows,
+                        Counted {
+                            returned: at as i64,
+                            eof: false,
+                            input: Some(Box::new(below)),
+                            failed: Some(error),
+                            ..Counted::default()
+                        },
+                    );
                 }
                 let n = rows.len() as i64;
                 (

@@ -284,13 +284,27 @@ pub(crate) fn entries(index: &IndexInfo, backward: bool, env: &Env) -> Vec<Entry
             out.extend(keys.into_iter().map(|k| (k, row)));
             continue;
         }
-        let per_field: Vec<Vec<Bson>> = fields
-            .iter()
-            .map(|(field, _)| values_at(doc, field).0)
-            .collect();
-        if index.sparse && per_field.iter().all(Vec::is_empty) {
-            continue;
-        }
+        // A sparse index keys a document that holds any of its fields, and
+        // keys no null for an array element without the path (`[6, 2]` or
+        // `{}` under `a.b`), as the stored index does
+        // (`index_keys::field_keys`; mongod 8.2.11, RM-993).
+        let per_field: Vec<Vec<Bson>> = if index.sparse {
+            if fields
+                .iter()
+                .all(|(field, _)| secantus_core::get_path_values(doc, field).0.is_empty())
+            {
+                continue;
+            }
+            fields
+                .iter()
+                .map(|(field, _)| secantus_core::index_keys::field_keys(doc, field, true).mongod)
+                .collect()
+        } else {
+            fields
+                .iter()
+                .map(|(field, _)| values_at(doc, field).0)
+                .collect()
+        };
         // A hashed field's key is the hash of its value.
         let per_field: Vec<Vec<Bson>> = per_field
             .into_iter()

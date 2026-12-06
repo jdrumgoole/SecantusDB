@@ -22,6 +22,7 @@ fn eval(e: &Expr, row: &Row, env: &Row) -> Value {
     let mut scope = Env {
         slots: &slots,
         locals: Vec::new(),
+        failed: None,
     };
     e.eval(&mut scope)
 }

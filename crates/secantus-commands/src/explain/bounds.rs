@@ -678,7 +678,7 @@ pub(crate) fn leaf_bounds(pred: &Document, ctx: Ctx) -> Option<(Vec<Interval>, T
             Some((complement(&list), tight))
         }
         "$exists" => {
-            let tight = if ctx.sparse && !ctx.multikey {
+            let tight = if ctx.sparse {
                 Tight::Exact
             } else {
                 Tight::FetchFilter
