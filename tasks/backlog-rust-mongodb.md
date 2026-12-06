@@ -1390,18 +1390,6 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
   1.05. Not covered: a PGO build, a dedicated Linux server, mongod's own
   tcmalloc version and settings, and tcmalloc's background memory release,
   so its higher memory after the work (2.8 times) says nothing.
-- [ ] **An invalid document can be written to `config.clusterParameters`
-      directly.** mongod 8.2.11's op observer checks it before the write
-      commits and refuses the write: an update with a field of the wrong
-      type (14), out of its bounds (2) or unknown (40415), each "Failed
-      parsing ClusterServerParameter '<name>' :: caused by :: ..." under
-      "Plan executor error during update"; an insert naming no parameter,
-      or with an `_id` that is no string (96). This server keeps it and
-      reads its fields leniently. The commit half of the observer is there
-      (`secantus-storage/src/op_observer.rs`); this is its half before the
-      commit. Found 2026-12-01 working RM-418.
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm418.py::test_a_direct_write_of_an_invalid_parameter_is_refused
-      Backlog-ID: RM-1077
 - [ ] **A malformed `querySettings` document is ignored where mongod
       aborts.** A direct write that leaves the `querySettings` document of
       `config.clusterParameters` unparsable (`settingsArray` missing or no

@@ -26,7 +26,7 @@
 //! * a global lock serialises DDL; reads and writes take per-collection
 //!   locks.
 
-pub use op_observer::{ObservedOp, OpObserverFn};
+pub use op_observer::{ObservedOp, OpCheckFn, OpObserverFn};
 use secantus_core::vars::Vars;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -9824,6 +9824,10 @@ impl Storage {
         session.begin_transaction(begin)?;
         match f() {
             Ok(v) => {
+                if let Err(e) = self.check_observed() {
+                    let _ = session.rollback_transaction(None);
+                    return Err(e);
+                }
                 // Committed without a timestamp: a statement that logged no
                 // entry, outside an operation that did (RM-746).
                 let mut untimestamped = self.timestamped;
