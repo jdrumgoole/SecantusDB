@@ -42,6 +42,20 @@ _ANALYSED = [
     "analyze k",
 ]
 
+# Two analysed tables with repeated and NULL join keys and NULL text
+# (RP-390): `n` 300 rows on 40 keys, `m` 120 on 25.
+_FILTERED_HASH = [
+    "create table n (a int, b text, c int)",
+    "insert into n select case when g % 7 = 0 then null else g % 40 end,"
+    " case when g % 5 = 0 then null else 'w' || (g % 13) end, g"
+    " from generate_series(1, 300) g",
+    "create table m (a int, b text, c int)",
+    "insert into m select case when g % 11 = 0 then null else g % 25 end,"
+    " 'w' || (g % 9), g from generate_series(1, 120) g",
+    "analyze n",
+    "analyze m",
+]
+
 # Three tables never analysed, `t4` and `t5` 60 rows, `u1` 100 with a
 # primary key (`_setup(60, 60, 100)` of `test_rp_chain_order_large.py`;
 # RP-2100).
@@ -23936,9 +23950,10 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
-    # RP-1240).
+    # RP-1240). Its children were unannotated: a Hash Join with a Join
+    # Filter was not counted.
     "analyze of a hash join beside an on inequality counts the rows it removes": (
-        "RP-390",
+        "RP-390:fixed",
         _ANALYSED,
         "explain (analyze, costs off, timing off, summary off)"
         " select e.b from e join k on e.a = k.a - 1 and k.b > e.b",
@@ -23951,6 +23966,122 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  ->  Hash (actual rows=1000 loops=1)",
             "        Buckets: 1024  Batches: 1  Memory Usage: 48kB",
             "        ->  Seq Scan on e (actual rows=1000 loops=1)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster: the Join Filter runs
+    # on each pair the hash clause matches, over repeated and NULL keys.
+    # An anti join leaves an outer row at the first pair it keeps, its
+    # bucket scanned newest first (`ExecHashTableInsert` pushes each tuple
+    # onto the bucket's head); a RIGHT or FULL join's hashed row counts as
+    # matched only where the filter held.
+    "analyze of a hash anti join beside an on inequality": (
+        "RP-390:fixed",
+        _FILTERED_HASH,
+        "explain (analyze, costs off, timing off, summary off)"
+        " select * from n left join m on n.a = m.a and n.c > m.c where m.a is null",
+        [
+            "Hash Anti Join (actual rows=153 loops=1)",
+            "  Hash Cond: (n.a = m.a)",
+            "  Join Filter: (n.c > m.c)",
+            "  Rows Removed by Join Filter: 165",
+            "  ->  Seq Scan on n (actual rows=300 loops=1)",
+            "  ->  Hash (actual rows=110 loops=1)",
+            "        Buckets: 1024  Batches: 1  Memory Usage: 13kB",
+            "        ->  Seq Scan on m (actual rows=120 loops=1)",
+        ],
+    ),
+    "analyze of a hash anti join hashing the larger side beside an on inequality": (
+        "RP-390:fixed",
+        _FILTERED_HASH,
+        "explain (analyze, costs off, timing off, summary off)"
+        " select * from m left join n on n.a = m.a and n.c < m.c where n.a is null",
+        [
+            "Hash Anti Join (actual rows=36 loops=1)",
+            "  Hash Cond: (m.a = n.a)",
+            "  Join Filter: (n.c < m.c)",
+            "  Rows Removed by Join Filter: 596",
+            "  ->  Seq Scan on m (actual rows=120 loops=1)",
+            "  ->  Hash (actual rows=258 loops=1)",
+            "        Buckets: 1024  Batches: 1  Memory Usage: 19kB",
+            "        ->  Seq Scan on n (actual rows=300 loops=1)",
+        ],
+    ),
+    "analyze of a hash left join beside an on not-equal": (
+        "RP-390:fixed",
+        _FILTERED_HASH,
+        "explain (analyze, costs off, timing off, summary off)"
+        " select * from n left join m on n.a = m.a and n.b <> m.b",
+        [
+            "Hash Left Join (actual rows=708 loops=1)",
+            "  Hash Cond: (n.a = m.a)",
+            "  Join Filter: (n.b <> m.b)",
+            "  Rows Removed by Join Filter: 200",
+            "  ->  Seq Scan on n (actual rows=300 loops=1)",
+            "  ->  Hash (actual rows=110 loops=1)",
+            "        Buckets: 1024  Batches: 1  Memory Usage: 13kB",
+            "        ->  Seq Scan on m (actual rows=120 loops=1)",
+        ],
+    ),
+    "analyze of a hash right join beside an on inequality": (
+        "RP-390:fixed",
+        _FILTERED_HASH,
+        "explain (analyze, costs off, timing off, summary off)"
+        " select * from n right join m on n.a = m.a and n.c > m.c",
+        [
+            "Hash Right Join (actual rows=587 loops=1)",
+            "  Hash Cond: (n.a = m.a)",
+            "  Join Filter: (n.c > m.c)",
+            "  Rows Removed by Join Filter: 165",
+            "  ->  Seq Scan on n (actual rows=300 loops=1)",
+            "  ->  Hash (actual rows=120 loops=1)",
+            "        Buckets: 1024  Batches: 1  Memory Usage: 14kB",
+            "        ->  Seq Scan on m (actual rows=120 loops=1)",
+        ],
+    ),
+    "analyze of a hash full join beside an on inequality": (
+        "RP-390:fixed",
+        _FILTERED_HASH,
+        "explain (analyze, costs off, timing off, summary off)"
+        " select * from n full join m on n.a = m.a and n.c > m.c",
+        [
+            "Hash Full Join (actual rows=740 loops=1)",
+            "  Hash Cond: (n.a = m.a)",
+            "  Join Filter: (n.c > m.c)",
+            "  Rows Removed by Join Filter: 165",
+            "  ->  Seq Scan on n (actual rows=300 loops=1)",
+            "  ->  Hash (actual rows=120 loops=1)",
+            "        Buckets: 1024  Batches: 1  Memory Usage: 14kB",
+            "        ->  Seq Scan on m (actual rows=120 loops=1)",
+        ],
+    ),
+    # ------------- RP-2114 an ON's OR with an equality arm over both tables
+    # Measured on a private PostgreSQL 15.20 cluster (found while working
+    # RP-390): a Hash Join with the OR its Join Filter. Here every cost is
+    # zero, and over an expression key the plan is a Nested Loop.
+    "an or with an equality arm over a hash join is priced": (
+        "RP-2114",
+        _ANALYSED,
+        "explain select e.b from e join k on e.a = k.a and (k.b > e.b or k.b = e.b)",
+        [
+            "Hash Join  (cost=27.50..45.12 rows=400 width=3)",
+            "  Hash Cond: (e.a = k.a)",
+            "  Join Filter: ((k.b > e.b) OR (k.b = e.b))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "an or with an equality arm beside an expression key is a hash join": (
+        "RP-2114",
+        _ANALYSED,
+        "explain select e.b from e join k on e.a = k.a - 1 and (k.b > e.b or k.b = e.b)",
+        [
+            "Hash Join  (cost=27.50..62.50 rows=400 width=3)",
+            "  Hash Cond: ((k.a - 1) = e.a)",
+            "  Join Filter: ((k.b > e.b) OR (k.b = e.b))",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
         ],
     ),
     # ------------- RP-1133 an anti join against a primary key
