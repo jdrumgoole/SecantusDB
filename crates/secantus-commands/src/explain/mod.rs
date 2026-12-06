@@ -2511,19 +2511,27 @@ fn execution_stats(
     verbosity: Verbosity,
     tried: &[(Node, f64, Stats)],
     cache: Option<&CacheView>,
+    failure: Option<&(i32, String)>,
 ) -> Document {
     let cached = |n: &Node| cache.is_some_and(|c| c.cached(n));
     let (keys, docs) = stats.totals();
     let mut stages = doc! { "isCached": cached(plan) };
     stages.extend(plan.to_doc(Some(stats)));
-    let mut out = doc! {
-        "executionSuccess": true,
-        "nReturned": num(stats.n_returned),
-        "executionTimeMillis": 0_i32,
-        "totalKeysExamined": num(keys),
-        "totalDocsExamined": num(docs),
-        "executionStages": stages,
-    };
+    let mut out = doc! { "executionSuccess": failure.is_none() };
+    // mongod 8.2.11 reports a run that failed with its error, and says so
+    // again after its totals (RM-898).
+    if let Some((code, message)) = failure {
+        out.insert("errorMessage", message.as_str());
+        out.insert("errorCode", *code);
+    }
+    out.insert("nReturned", num(stats.n_returned));
+    out.insert("executionTimeMillis", 0_i32);
+    out.insert("totalKeysExamined", num(keys));
+    out.insert("totalDocsExamined", num(docs));
+    if failure.is_some() {
+        out.insert("failed", true);
+    }
+    out.insert("executionStages", stages);
     if verbosity == Verbosity::AllPlans {
         let entries = all_plans_entries(tried, stats, &cached);
         out.insert("allPlansExecution", entries);
@@ -3390,6 +3398,14 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             .first()
             .and_then(|r| r.stats.work)
             .map_or(0, |w| w.works);
+        // A computed projection that fails on a document stops the run
+        // there, and the explain reports the error (RM-898).
+        let failing = (s.rest.is_empty() && !union::nested())
+            .then(|| trial::failed_through(&plan, &env, tried_works))
+            .flatten();
+        if let Some((run, error)) = failing {
+            return (run, Some(error));
+        }
         let mut run = exec::run(&plan, &env, tried_works);
         // The winner's stages are the ones the trial worked: what they
         // counted then stands where the run read less (a delete of one
@@ -3403,13 +3419,23 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
         if s.tailable {
             never_at_end(&plan, &mut run);
         }
-        run
+        (run, None)
     });
-    let stats = stats.or(ran);
+    let (stats, failure) = match stats {
+        Some((run, failure)) => (Some(run), failure),
+        None => (ran, None),
+    };
     let mut planner = planner;
-    let executed = stats
-        .as_ref()
-        .map(|st| execution_stats(&plan, st, verbosity, &tried, cache.as_ref()));
+    let executed = stats.as_ref().map(|st| {
+        execution_stats(
+            &plan,
+            st,
+            verbosity,
+            &tried,
+            cache.as_ref(),
+            failure.as_ref(),
+        )
+    });
     if let Some(e) = &executed {
         near_stages_into_plan(&mut planner, e);
     }

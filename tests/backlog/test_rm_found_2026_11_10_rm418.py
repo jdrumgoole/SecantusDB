@@ -332,7 +332,7 @@ def _failed_run(client: Any, settings: dict | None) -> tuple:
     )
 
 
-@pytest.mark.backlog("RM-898")
+@pytest.mark.backlog_fixed("RM-898")
 @pytest.mark.parametrize("settings", [None, {"queryFramework": "sbe"}], ids=["classic", "sbe"])
 def test_explain_reports_a_projection_that_fails(
     rust_mongo: Any,
@@ -341,8 +341,68 @@ def test_explain_reports_a_projection_that_fails(
 ) -> None:
     """mongod 8.2.11 explains a run whose projection fails as
     `executionSuccess: false` with its error, stopped at the document that
-    failed, in both engines."""
+    failed, in both engines; this server answered `executionSuccess: true`
+    and ran the plan over every document."""
     assert _failed_run(rust_mongo, settings) == _failed_run(mongod_rs_no_yield, settings)
+
+
+def _untimed(d: Any) -> Any:
+    if isinstance(d, dict):
+        return {
+            k: _untimed(v)
+            for k, v in d.items()
+            if k not in ("executionTimeMillis", "executionTimeMillisEstimate")
+        }
+    if isinstance(d, list):
+        return [_untimed(v) for v in d]
+    return d
+
+
+def _failed_stats(client: Any, cmd: dict, settings: dict | None) -> dict:
+    client.drop_database(DB)
+    db = client[DB]
+    db.b.insert_many(
+        [{"_id": 1, "x": 1}, {"_id": 2, "x": "s"}, {"_id": 3, "x": 3}, {"_id": 4, "x": 4}]
+    )
+    _clear(client)
+    if settings is not None:
+        client.admin.command({"setQuerySettings": dict(cmd, **{"$db": DB}), "settings": settings})
+    try:
+        return _untimed(db.command("explain", cmd, verbosity="executionStats")["executionStats"])
+    finally:
+        _clear(client)
+
+
+_ADD_X = {"z": {"$add": ["$x", 1]}}
+FAILING_FINDS = [
+    {"find": "b", "filter": {}, "projection": _ADD_X},
+    {"find": "b", "filter": {"_id": {"$gte": 1}}, "projection": _ADD_X},
+    {"find": "b", "filter": {}, "projection": _ADD_X, "limit": 3},
+    {"find": "b", "filter": {}, "projection": _ADD_X, "skip": 1},
+    {"find": "b", "filter": {}, "projection": _ADD_X, "sort": {"_id": -1}},
+    {"find": "b", "filter": {}, "projection": _ADD_X, "limit": 1},
+]
+
+
+@pytest.mark.backlog_fixed("RM-898")
+@pytest.mark.parametrize("settings", [None, {"queryFramework": "sbe"}], ids=["classic", "sbe"])
+@pytest.mark.parametrize(
+    "cmd", FAILING_FINDS, ids=lambda c: str({k: v for k, v in c.items() if k != "find"})
+)
+def test_explain_of_a_failing_projection_is_mongods(
+    rust_mongo: Any,
+    mongod_rs_no_yield: Any,
+    settings: dict | None,
+    cmd: dict,
+) -> None:
+    """The whole `executionStats` of a run whose projection fails on its
+    second document (or not at all, under a limit of one) is mongod
+    8.2.11's: the counts up to that document, `failed: true` on the stage
+    that failed and each over it (classic), `closes: 0` on every stage and
+    an `nlj`'s inner side (SBE)."""
+    assert _failed_stats(rust_mongo, cmd, settings) == _failed_stats(
+        mongod_rs_no_yield, cmd, settings
+    )
 
 
 SORTED_FINDS = [

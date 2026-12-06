@@ -1427,18 +1427,6 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       RM-418.
       Verify: none -- a decision for Joe, and mongod's answer is its own crash
       Backlog-ID: RM-1078
-- [ ] **An `executionStats` explain of a `find` whose projection fails
-      reports success.** mongod 8.2.11 answers `executionSuccess: false`
-      with the error (`errorCode`, `errorMessage`), and the stages' counts
-      up to the document that failed (classic's also say `failed: true`,
-      SBE's have `closes: 0`, `isEOF: 0`); this server answers
-      `executionSuccess: true` and runs the plan over every document, in
-      both the classic and the SBE shape. To reproduce: `{z: {$add: ["$x",
-      1]}}` over `x` of 1, "s", 3 (code 14 classic, 7157723 SBE, each
-      `nReturned: 1`, `totalDocsExamined: 2`); the `find` itself fails
-      alike on both servers. Found 2026-11-29 working RM-543.
-      Verify: tests/backlog/test_rm_found_2026_11_10_rm418.py::test_explain_reports_a_projection_that_fails
-      Backlog-ID: RM-898
 - [ ] **A `find` under `queryFramework: "sbe"` that projects some computed
       fields, or sorts or filters what an index covers, is explained in
       the classic shape.** mongod 8.2.11 runs it in SBE and explains it so;
