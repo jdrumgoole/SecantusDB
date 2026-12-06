@@ -212,15 +212,37 @@ def _shapes(client: Any, indexes: list, q: dict, arrays: str = "") -> list:
     return [_shape(e["cachedPlan"]) for e in _cached(client, indexes, q, arrays)]
 
 
-@pytest.mark.backlog("RM-907")
+@pytest.mark.backlog_fixed("RM-907")
 def test_a_pushed_inexact_clause_is_rechecked_in_its_branch(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 rechecks an `$elemMatch` pushed into both branches in a
-    FETCH inside each (`OR <- FETCH <- IXSCAN`); this server rechecks it in
+    FETCH inside each (`OR <- FETCH <- IXSCAN`); this server rechecked it in
     one FETCH above the `OR`."""
     q = {"$or": [{"a": 3}, {"b": 5}], "c": {"$elemMatch": {"$lt": 3}}}
     want = _shapes(mongod, PUSHED_INDEXES, q)
     assert [s[0] for s in want] == ["OR"]
     assert _shapes(rust_mongo, PUSHED_INDEXES, q) == want
+
+
+@pytest.mark.backlog_fixed("RM-907")
+@pytest.mark.parametrize(
+    "c", [{"$ne": 2}, {"$not": {"$lt": 2}}, {"$exists": True}], ids=["ne", "not", "exists"]
+)
+def test_other_pushed_inexact_clauses_match_mongod(rust_mongo: Any, mongod: Any, c: dict) -> None:
+    """`$ne`, `$not` and `$exists` pushed into an `$or`'s branches, with and
+    without arrays in `c`: this server rechecked each above the `OR`."""
+    q = {"$or": [{"a": 3}, {"b": 5}], "c": c}
+    for arrays in ["", "c"]:
+        assert _shapes(rust_mongo, PUSHED_INDEXES, q, arrays) == _shapes(
+            mongod, PUSHED_INDEXES, q, arrays
+        )
+
+
+@pytest.mark.backlog_fixed("RM-907")
+def test_a_pushed_one_clause_nor_matches_mongod(rust_mongo: Any, mongod: Any) -> None:
+    """A one-clause `$nor` over a multikey `c`: this server rechecked it above
+    the `OR`."""
+    q = {"$or": [{"a": 3}, {"b": 5}], "$nor": [{"c": 2}]}
+    assert _shapes(rust_mongo, PUSHED_INDEXES, q, "c") == _shapes(mongod, PUSHED_INDEXES, q, "c")
 
 
 @pytest.mark.backlog_fixed("RM-909")

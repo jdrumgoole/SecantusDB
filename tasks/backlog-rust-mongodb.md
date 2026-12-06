@@ -1807,19 +1807,6 @@ Still different, all 77:
       itself.
       Backlog-ID: RM-056
       Verify: none -- performance budget (timings against an earlier build)
-- [ ] **A clause pushed into an `$or`'s branches with inexact bounds is
-      rechecked above the `OR`.** mongod 8.2.11 rechecks it in a FETCH in
-      each branch, with none above: `{$or: [{a: 3}, {b: 5}], c:
-      {$elemMatch: {$lt: 3}}}` over `a_1`, `b_1`, `a_1_c_1` and `b_1_c_1`.
-      The same for `$ne`, `$not` and a one-clause `$nor` when the pushed
-      field is multikey (`$not` on `d.e` too). With `c: {$exists: true}`
-      the winners agree but mongod's entry is 645 bytes larger. With a
-      `$nor` of two clauses mongod has FETCHes both in the branches and
-      above. (Which of its two clauses bounds the scans varies from run to
-      run on mongod; the size and the stages do not.) `plan::or_access_as` (`rechecked`) always lifts the clause.
-      Found 2026-11-30 working RM-694.
-      Verify: tests/backlog/test_rm_found_2026_11_29_rm694.py::test_a_pushed_inexact_clause_is_rechecked_in_its_branch
-      Backlog-ID: RM-907
 - **Not a divergence: which half of a range pushed into an `$or`'s
   branches bounds a multikey field** (was RM-908, withdrawn 2026-11-30).
   With arrays in `c`, for `{$or: [{a: 3}, {b: 5}], c: {$gt: 1, $lt: 5}}`
