@@ -1619,16 +1619,18 @@ fn hoist(pipeline: &[Bson]) -> Vec<Bson> {
     };
     'again: loop {
         for at in 1..out.len() {
-            if !out[..at].iter().all(leading) {
-                break;
-            }
+            // A `$match` moves ahead of what it can pass wherever that
+            // stands, behind any stage (measured 8.2.11, RM-1073:
+            // `[$sample, $unwind, $sort, $match]` lists `$sample`, `$match`,
+            // `$sort`, `$unwind`); a `$skip` only within the leading run.
+            let led = out[..at].iter().all(leading);
             // A `$sort` right behind an `$unwind` once a `$match` between
             // them has moved ([`sorts_move_ahead`]).
             if sort_passes_unwind(&out, at) {
                 out.swap(at - 1, at);
                 continue 'again;
             }
-            if is_skip(&out[at]) && transforms_one_by_one(&out[at - 1]) {
+            if led && is_skip(&out[at]) && transforms_one_by_one(&out[at - 1]) {
                 out.swap(at - 1, at);
                 continue 'again;
             }
@@ -1961,6 +1963,24 @@ mod tests {
                 assert_eq!(hoist_matches(&stages(kept.clone())), stages(kept));
             }
         }
+    }
+
+    #[test]
+    fn a_match_moves_ahead_of_a_sort_and_an_unwind_behind_any_stage() {
+        // Measured 8.2.11 (RM-1073).
+        let unwind = doc! { "$unwind": "$a" };
+        let sort = doc! { "$sort": { "n": 1 } };
+        let m = doc! { "$match": { "x": { "$gt": 1 } } };
+        let ahead = doc! { "$sample": { "size": 50 } };
+        assert_eq!(
+            hoist_matches(&stages(vec![
+                ahead.clone(),
+                unwind.clone(),
+                sort.clone(),
+                m.clone()
+            ])),
+            stages(vec![ahead, m, sort, unwind])
+        );
     }
 
     #[test]

@@ -907,19 +907,6 @@ These are explicit non-goals. Don't add them without a reason.
       e01df2d2 (2026-11-08), each command checked against a probe of its own.
       Backlog-ID: RM-360
       Verify: tests/backlog/test_rm_355_364.py::test_every_line_counts_its_interrupt_checks
-- [ ] **A `$match` behind a `$sort` stays there when a stage the optimizer
-      does not take leads.** mongod 8.2.11 moves it ahead of a `$sort`, an
-      `$unwind` or a `$project` it does not depend on wherever they stand:
-      `[{$sample}, {$unwind: "$a"}, {$sort: {n: 1}}, {$match: {x: {$gt:
-      1}}}]` lists `$sample`, `$match`, `$sort`, `$unwind`, and so behind a
-      `$facet`, `$bucketAuto`, `$densify`, `$setWindowFields` or
-      `$redact` and `$limit`; a `$unionWith` takes a copy into each side.
-      This server's `hoist` (`explain/hoist.rs`) stops at the first stage
-      `leading` does not take, so the `$match` filters last: the same
-      documents, after more work. `sorts_move_ahead` has no such stop.
-      Found 2026-12-01 working RM-912.
-      Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_a_match_goes_ahead_of_a_sort_and_an_unwind_behind_any_stage
-      Backlog-ID: RM-1073
 - [ ] **Operations this server runs another way than mongod's plan say
       less.** Since RM-023 a read or a write's read that a stream runs as
       mongod's plan counts its keys and documents examined, and since

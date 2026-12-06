@@ -212,12 +212,12 @@ def test_a_sort_goes_ahead_of_an_unwind_wherever_mongod_moves_it(
     assert _names_and_answer(rust_mongo, pipeline) == _names_and_answer(mongod, pipeline)
 
 
-@pytest.mark.backlog("RM-1073")
+@pytest.mark.backlog_fixed("RM-1073")
 def test_a_match_goes_ahead_of_a_sort_and_an_unwind_behind_any_stage(
     rust_mongo: Any, mongod: Any
 ) -> None:
     """mongod 8.2.11 lists `$sample`, `$match`, `$sort`, `$unwind`; this
-    server leaves the `$match` last (2026-12-01)."""
+    server left the `$match` last (2026-12-01)."""
     pipeline = [{"$sample": {"size": 50}}, _UNWIND, _BY_N, {"$match": {"x": {"$gt": 1}}}]
     ours, _ = _names_and_answer(rust_mongo, pipeline)
     theirs, _ = _names_and_answer(mongod, pipeline)
