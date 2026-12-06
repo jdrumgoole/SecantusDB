@@ -1587,6 +1587,10 @@ impl CmdStorage for StorageAdapter {
         )
     }
 
+    fn set_op_check(&self, check: secantus_commands::storage::OpCheckFn) -> bool {
+        self.inner.set_op_check(check)
+    }
+
     fn set_oplog_min_retention_seconds(&self, secs: i64) -> Result<(), StorageError> {
         self.inner.set_oplog_min_retention_seconds(secs);
         Ok(())

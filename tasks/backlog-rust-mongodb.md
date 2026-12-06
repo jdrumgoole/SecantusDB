@@ -953,30 +953,6 @@ These are explicit non-goals. Don't add them without a reason.
       Measured 2026-11-30.
       Backlog-ID: RM-363
       Verify: tests/backlog/test_rm_355_364.py::test_a_time_series_group_read_another_way_counts_what_it_examined
-- [ ] **A `distinct` does not try an `$or` beside an indexed predicate.** For
-      `distinct("b", {$or: [{b: 3, a: 1}, {a: 2, b: 4}], $expr: {$gt: ["$b",
-      0]}})` over `a_1` and `b_1`, mongod 8.2.11 reads the `$or`'s branches
-      (200 keys); this server reads the `$expr`'s range of `b_1` (900).
-      `plan::distinct_plan` tries only single indexes (`candidate_uses`),
-      and `plan::candidates` offers nothing for a query with `wanted` set.
-      Found 2026-12-01 (RM-939).
-      So one whose `$expr` fails in mongod's trial fails here as it runs,
-      under its executor's prefix (measured 2026-12-01, RM-937).
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm939.py::test_a_distinct_tries_an_or_beside_an_expr, tests/backlog/test_rm_found_2026_12_01_rm937.py::test_a_distinct_beside_a_contained_or_fails_in_its_trial
-      Backlog-ID: RM-974
-- [ ] **A write's `Slow query` lines say how its plan was chosen in the
-      wrong place.** mongod 8.2.11 puts `fromMultiPlanner` /
-      `fromPlanCache` on the WRITE line of a contested update or delete and
-      not on its COMMAND line, and gives neither for a rooted `$or`, whose
-      branches are planned one by one. This server puts them on the COMMAND
-      line, and says `fromMultiPlanner` for an `$or` too (a
-      `findAndModify`'s included, on its one line):
-      `order::tried_by_cache` notes it on the command
-      (`opdebug::note_planned`) whatever the plan. Reproduce: `update_one({a: 1, b: {$gt: 2}})`
-      over single-field indexes on `a` and `b`, every operation logged.
-      Measured 2026-11-30.
-      Backlog-ID: RM-901
-      Verify: tests/backlog/test_rm_355_364.py::test_a_write_line_says_how_its_plan_was_chosen
 - [ ] **WiredTiger 11's interruptible cache wait is not on the line.**
       mongod 8.2.11's WiredTiger splits a cache wait into the share spent
       in interruptible eviction (`timeWaitingMicros.cacheInterruptibleMicros`)
@@ -1414,18 +1390,6 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
   1.05. Not covered: a PGO build, a dedicated Linux server, mongod's own
   tcmalloc version and settings, and tcmalloc's background memory release,
   so its higher memory after the work (2.8 times) says nothing.
-- [ ] **An invalid document can be written to `config.clusterParameters`
-      directly.** mongod 8.2.11's op observer checks it before the write
-      commits and refuses the write: an update with a field of the wrong
-      type (14), out of its bounds (2) or unknown (40415), each "Failed
-      parsing ClusterServerParameter '<name>' :: caused by :: ..." under
-      "Plan executor error during update"; an insert naming no parameter,
-      or with an `_id` that is no string (96). This server keeps it and
-      reads its fields leniently. The commit half of the observer is there
-      (`secantus-storage/src/op_observer.rs`); this is its half before the
-      commit. Found 2026-12-01 working RM-418.
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm418.py::test_a_direct_write_of_an_invalid_parameter_is_refused
-      Backlog-ID: RM-1077
 - [ ] **A malformed `querySettings` document is ignored where mongod
       aborts.** A direct write that leaves the `querySettings` document of
       `config.clusterParameters` unparsable (`settingsArray` missing or no
@@ -1440,18 +1404,6 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       RM-418.
       Verify: none -- a decision for Joe, and mongod's answer is its own crash
       Backlog-ID: RM-1078
-- [ ] **An `executionStats` explain of a `find` whose projection fails
-      reports success.** mongod 8.2.11 answers `executionSuccess: false`
-      with the error (`errorCode`, `errorMessage`), and the stages' counts
-      up to the document that failed (classic's also say `failed: true`,
-      SBE's have `closes: 0`, `isEOF: 0`); this server answers
-      `executionSuccess: true` and runs the plan over every document, in
-      both the classic and the SBE shape. To reproduce: `{z: {$add: ["$x",
-      1]}}` over `x` of 1, "s", 3 (code 14 classic, 7157723 SBE, each
-      `nReturned: 1`, `totalDocsExamined: 2`); the `find` itself fails
-      alike on both servers. Found 2026-11-29 working RM-543.
-      Verify: tests/backlog/test_rm_found_2026_11_10_rm418.py::test_explain_reports_a_projection_that_fails
-      Backlog-ID: RM-898
 - [ ] **A `find` under `queryFramework: "sbe"` that projects some computed
       fields, or sorts or filters what an index covers, is explained in
       the classic shape.** mongod 8.2.11 runs it in SBE and explains it so;
@@ -1904,18 +1856,6 @@ Still different, all 77:
   two answers on the same data: in 32 runs it cached `c` over `(1, inf]`
   23 times and over `[-inf, 5)` (with `a_1`) 9 times. This server always
   gives the second. Repeat such a comparison before filing it.
-- [ ] **A single-field sparse index's `$exists: true` is rechecked when the
-      index is multikey.** mongod 8.2.11 takes the bounds as exact: no FETCH
-      filter, and a
-      `COUNT_SCAN` for a count. Do not change the tightness alone: over a
-      sparse multikey `a.b_1` this server's scan examines 18 keys of 16
-      documents where mongod's examines 6 of 5, and only the recheck keeps
-      the count at 5. Those extra keys come first (whether they are stored
-      or only derived was not traced). `plan::use_index` and
-      `bounds::leaf_bounds` (`$exists`) decide it. Found 2026-12-01 working
-      RM-909.
-      Verify: tests/backlog/test_rm_found_2026_12_01_rm909.py::test_exists_over_a_multikey_sparse_index_is_exact, tests/backlog/test_rm_found_2026_12_01_rm909.py::test_a_sparse_dotted_multikey_index_holds_mongods_keys
-      Backlog-ID: RM-993
 - [ ] **An object-form `$elemMatch` in an `$or` branch gets fewer plans than
       mongod's.** For `{$or: [{d: {$elemMatch: {e: {$lt: 3}}}}, {b: 5}], z:
       null}` over `a_1`, `b_1`, `d.e_1`, `a_1_d.e_1` and `b_1_d.e_1`, mongod

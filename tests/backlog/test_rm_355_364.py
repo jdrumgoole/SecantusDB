@@ -3105,12 +3105,12 @@ def test_a_sort_merge_of_an_or_tests_for_duplicates(rust_mongo: Any, mongod_rs: 
     assert answers["rust"] == answers["mongod"]
 
 
-@pytest.mark.backlog("RM-901")
+@pytest.mark.backlog_fixed("RM-901")
 def test_a_write_line_says_how_its_plan_was_chosen(rust_mongo: Any, mongod_rs: Any) -> None:
     """mongod 8.2.11 puts `fromMultiPlanner` on a contested update's WRITE
     line, not its COMMAND line, and on neither when the plan is a rooted
-    `$or`'s (measured 2026-11-30). This server puts it on the COMMAND line
-    for both."""
+    `$or`'s (measured 2026-11-30). This server put it on the COMMAND line
+    for both until RM-901 was fixed."""
     answers = {}
     for name in ("range", "or"):
         got = _both(

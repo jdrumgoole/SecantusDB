@@ -142,10 +142,10 @@ def test_a_count_scan_is_one_run_of_keys(rust_mongo: Any, mongod: Any, a: int, b
         assert _count(rust_mongo, q) == _count(mongod, q), q
 
 
-@pytest.mark.backlog("RM-993")
+@pytest.mark.backlog_fixed("RM-993")
 def test_exists_over_a_multikey_sparse_index_is_exact(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 counts `$exists: true` with a `COUNT_SCAN` of a sparse
-    multikey `a_1`, and finds it with no filter; this server rechecks it."""
+    multikey `a_1`, and finds it with no filter; this server rechecked it."""
     for client in (rust_mongo, mongod):
         _fill(client, ARRAYS, [("a", 1)], sparse=True)
     q = {"a": {"$exists": True}}
@@ -156,14 +156,29 @@ def test_exists_over_a_multikey_sparse_index_is_exact(rust_mongo: Any, mongod: A
     )
 
 
-@pytest.mark.backlog("RM-993")
+@pytest.mark.backlog_fixed("RM-993")
 def test_a_sparse_dotted_multikey_index_holds_mongods_keys(rust_mongo: Any, mongod: Any) -> None:
-    """A scan of a sparse multikey `a.b_1` for `$exists: true` examines more
-    keys and documents here than on mongod 8.2.11."""
+    """A scan of a sparse multikey `a.b_1` for `$exists: true` examined more
+    keys and documents here than on mongod 8.2.11: the explain executor's
+    model of the index keyed a null for `[6, 2]` and `{}` under `a.b`."""
     for client in (rust_mongo, mongod):
         _fill(client, DOTTED, [("a.b", 1)], sparse=True)
-    command = {"find": "c", "filter": {"a.b": {"$exists": True}}}
-    assert _explain(rust_mongo, command)[1:] == _explain(mongod, command)[1:]
+    for q in ({"a.b": {"$exists": True}}, {"a.b": None}):
+        command = {"find": "c", "filter": q}
+        assert _explain(rust_mongo, command) == _explain(mongod, command), q
+        assert _count(rust_mongo, q) == _count(mongod, q), q
+
+
+@pytest.mark.backlog_fixed("RM-1089")
+def test_validate_counts_a_sparse_indexs_keys(rust_mongo: Any, mongod: Any) -> None:
+    """`validate` on mongod 8.2.11 counts 4 keys in a sparse `a.b_1` over
+    these documents; this server counted a null for `[{b: 1}, {}]`'s `{}`,
+    which a sparse index does not hold. Fixed 2026-12-06."""
+    found = []
+    for client in (rust_mongo, mongod):
+        _fill(client, DOTTED, [("a.b", 1)], sparse=True)
+        found.append(client.rm909.command("validate", "c")["keysPerIndex"])
+    assert found[0] == found[1]
 
 
 @pytest.mark.backlog_fixed("RM-994")

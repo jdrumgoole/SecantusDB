@@ -60,6 +60,12 @@ struct Stage<'a> {
     /// A scan of a clustered collection between two `_id`s: the rows it
     /// reads and how many of them are within its range.
     clustered: Option<(Vec<usize>, usize)>,
+    /// A projection that computes its fields on each document it returns,
+    /// as an explain's run does, which a trial need not (RM-898).
+    evaluates: bool,
+    /// The error a computed projection raised on a document, `(code,
+    /// message)`: the run stops there, as mongod's executor does.
+    error: Option<(i32, String)>,
 }
 
 impl<'a> Stage<'a> {
@@ -134,7 +140,22 @@ impl<'a> Stage<'a> {
                 } => Some(super::exec::clustered_reads(range, *backward, env)),
                 _ => None,
             },
+            evaluates: false,
+            error: None,
         })
+    }
+
+    /// Every computed projection in the tree evaluates its documents.
+    fn evaluate_projections(&mut self) {
+        self.evaluates = true;
+        self.inputs.iter_mut().for_each(Stage::evaluate_projections);
+    }
+
+    /// The error a projection in the tree failed with.
+    fn failure(&self) -> Option<&(i32, String)> {
+        self.error
+            .as_ref()
+            .or_else(|| self.inputs.iter().find_map(Stage::failure))
     }
 
     /// Below a SORT of index keys: each scan keeps the key it found each
@@ -177,7 +198,10 @@ impl<'a> Stage<'a> {
         match out {
             Work::Advanced(_) => self.returned += 1,
             Work::Eof => self.ended = true,
-            Work::NeedTime => self.need_time += 1,
+            // A projection that failed, and each stage over it, answers no
+            // NEED_TIME: its error ends the run.
+            Work::NeedTime if !self.evaluates || self.failure().is_none() => self.need_time += 1,
+            Work::NeedTime => {}
         }
         out
     }
@@ -288,6 +312,30 @@ impl<'a> Stage<'a> {
                 }
                 other => other,
             },
+            Node::Projection { name, spec, .. }
+                if self.evaluates && *name == "PROJECTION_DEFAULT" && env.known.is_none() =>
+            {
+                match self.inputs[0].work(env) {
+                    Work::Advanced(row) => {
+                        let none = secantus_core::vars::Vars::new();
+                        let vars = env.vars.unwrap_or(&none);
+                        let projected = secantus_core::projection::apply_projection_with(
+                            &env.docs[row],
+                            spec,
+                            env.query,
+                            vars,
+                        );
+                        match projected.as_ref().map_err(|e| e.as_mongo()) {
+                            Err(Some((code, msg))) => {
+                                self.error = Some((code, msg.to_string()));
+                                Work::NeedTime
+                            }
+                            _ => Work::Advanced(row),
+                        }
+                    }
+                    other => other,
+                }
+            }
             Node::Projection { .. }
             | Node::ReturnKey(_)
             | Node::SortKeyGenerator(_)
@@ -499,6 +547,10 @@ impl<'a> Stage<'a> {
             extra.insert("totalDataSizeSorted", 0_i32);
         }
         fixed_extra(self.node, &mut extra);
+        // mongod marks the stage that failed and every stage over it.
+        if self.failure().is_some() {
+            extra.insert("failed", true);
+        }
         let keys = self.keys();
         let docs = super::exec::fetched(self.node, self.returned, &mut extra).unwrap_or(self.docs);
         let (seeks, dups_tested, dups_dropped) =
@@ -931,6 +983,22 @@ pub(crate) fn worked_through(plan: &Node, env: &Env, tried: i64) -> Option<Stats
     let mut stage = Stage::new(plan, env, &mut cache)?;
     while !matches!(stage.work(env), Work::Eof) || stage.works <= tried {}
     Some(stage.stats())
+}
+
+/// [`worked_through`] with each computed projection evaluated on the
+/// documents it returns: where one fails on a document, the stages' counts
+/// up to that document and the error, `(code, message)`, as mongod's
+/// executor stops there (RM-898). `None`: nothing failed, or a plan the
+/// trial does not step.
+pub(crate) fn failed_through(plan: &Node, env: &Env, tried: i64) -> Option<(Stats, (i32, String))> {
+    let mut cache = Entries::new();
+    let mut stage = Stage::new(plan, env, &mut cache)?;
+    stage.evaluate_projections();
+    while stage.failure().is_none()
+        && (!matches!(stage.work(env), Work::Eof) || stage.works <= tried)
+    {}
+    let failure = stage.failure()?.clone();
+    Some((stage.stats(), failure))
 }
 
 /// [`worked_through`], stopped once the plan has returned `need`

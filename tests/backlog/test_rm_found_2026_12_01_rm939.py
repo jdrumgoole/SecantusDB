@@ -125,10 +125,10 @@ def test_a_contained_or_branch_an_expr_empties_names_one_scan(rust_mongo: Any, m
     assert rust[0] == real[0]
 
 
-@pytest.mark.backlog("RM-974")
+@pytest.mark.backlog_fixed("RM-974")
 def test_a_distinct_tries_an_or_beside_an_expr(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 reads the `$or`'s branches (200 keys, measured
-    2026-12-01); this server reads the `$expr`'s range of `b` (900)."""
+    2026-12-01); this server read the `$expr`'s range of `b` (900)."""
     query = {"$or": CONTAINED, "$expr": {"$gt": ["$b", 0]}}
     rust, real = (
         planned(c, lambda db: sorted(db.g.distinct("b", query)), ["command"])

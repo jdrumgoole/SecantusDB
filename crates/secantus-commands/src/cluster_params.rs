@@ -556,6 +556,9 @@ impl ClusterParameters {
             PARAMS_COLL,
             Box::new(move |op| observer.observe(op)),
         );
+        if observed {
+            storage.set_op_check(Box::new(check_stored));
+        }
         Ok(observed.then_some(params))
     }
 
@@ -610,6 +613,36 @@ impl ClusterParameters {
             }
         }
     }
+}
+
+/// mongod's op observer on a document written to `config.clusterParameters`
+/// directly, before the write commits (measured on mongod 8.2.11,
+/// 2026-12-01): an `_id` that is no string, or names no parameter, is 96, and
+/// the value is parsed as `setClusterParameter` parses it. A malformed
+/// `querySettings` document is not refused here (RM-1078).
+fn check_stored(raw: &[u8]) -> Result<(), (i32, String)> {
+    let Ok(row) = crate::bsondoc::from_bytes(raw) else {
+        return Ok(());
+    };
+    let name = match row.get("_id") {
+        Some(Bson::String(name)) => name.as_str(),
+        _ => return Err((96, "Validate with invalid parameter name".into())),
+    };
+    if name == QUERY_SETTINGS {
+        return Ok(());
+    }
+    let Some(param) = PARAMS.iter().find(|p| p.name == name) else {
+        return Err((96, "Validate on unknown cluster parameter".into()));
+    };
+    let mut value = row.clone();
+    value.remove("_id");
+    value.remove("clusterParameterTime");
+    if param.name == CHANGE_STREAM_OPTIONS {
+        check_change_stream_options(&value)
+    } else {
+        check_value(param, &value)
+    }
+    .map_err(|e| (e.code, e.errmsg))
 }
 
 /// Whether a stored document sets its parameter: it has a time, and one that
