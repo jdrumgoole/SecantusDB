@@ -1322,23 +1322,7 @@ fn overridden(after: &[Bson]) -> bool {
 /// `$match`, into the query; [`list_matches_ahead_of_redacts`] puts the
 /// one mongod lists there.
 fn copy_matches_ahead_of_redacts(stages: &mut Vec<Bson>) {
-    let mut at = 0;
-    while at + 1 < stages.len() {
-        let redact = redact_uncopied(stages, at);
-        let safe = if redact {
-            as_match(&stages[at + 1])
-                .filter(|_| !is_pushed(&stages[at + 1]))
-                .map(redact_safe_portion)
-                .filter(|safe| !safe.is_empty())
-        } else {
-            None
-        };
-        if let Some(safe) = safe {
-            stages.insert(at, Bson::Document(doc! { "$match": safe }));
-            at += 1;
-        }
-        at += 1;
-    }
+    copies_ahead_of_redacts(stages, "$match", true);
 }
 
 /// A [`REDACT_MATCH`] of the safe part of each `$match` behind a `$redact`,
@@ -1348,21 +1332,66 @@ fn copy_matches_ahead_of_redacts(stages: &mut Vec<Bson>) {
 /// `[{$addFields: {q: 1}}, {$redact: "$$KEEP"}, {$match: {z: 0}}]` reads
 /// `{z: {$eq: 0}}` and lists `$addFields`, `$match`, `$redact`, `$match`).
 fn list_matches_ahead_of_redacts(stages: &mut Vec<Bson>) {
+    copies_ahead_of_redacts(stages, REDACT_MATCH, false);
+}
+
+/// One pass of mongod's optimizer over each `$redact`: it copies the safe
+/// part of the `$match` behind it ahead of it, steps on to that `$match`,
+/// which takes in the `$match` after it and steps back to the `$redact`,
+/// which copies the joined one again -- so a `$redact` with k `$match`es
+/// behind it gets k copies, of each run of them from the first (measured
+/// 8.2.11, RM-933: `[{$addFields}, {$redact}, {$match: a}, {$match: b}]`
+/// lists `{$and: [a, a, b]}`, the first pass's copy `a` joined with the
+/// second pass's `a`, then the second pass's `{$and: [a, b]}`). Copies of
+/// nothing are not made. `unpushed` stops the run at a pushed `$match`.
+fn copies_ahead_of_redacts(stages: &mut Vec<Bson>, key: &str, unpushed: bool) {
     let mut at = 0;
     while at + 1 < stages.len() {
-        let redact = redact_uncopied(stages, at);
-        let safe = if redact {
-            as_match(&stages[at + 1])
-                .map(redact_safe_portion)
-                .filter(|safe| !safe.is_empty())
-        } else {
-            None
-        };
-        if let Some(safe) = safe {
-            stages.insert(at, Bson::Document(doc! { REDACT_MATCH: safe }));
-            at += 1;
+        let mut copies = Vec::new();
+        let mut run = 0;
+        if redact_uncopied(stages, at) {
+            let mut parts: Vec<Document> = Vec::new();
+            for stage in &stages[at + 1..] {
+                let Some(m) = as_match(stage).filter(|_| !(unpushed && is_pushed(stage))) else {
+                    break;
+                };
+                if !m.is_empty() {
+                    parts.push(m.clone());
+                }
+                let joined = match parts.len() {
+                    0 => {
+                        run += 1;
+                        continue;
+                    }
+                    1 => parts[0].clone(),
+                    _ => {
+                        doc! { "$and": parts.iter().cloned().map(Bson::Document).collect::<Vec<_>>() }
+                    }
+                };
+                let safe = redact_safe_portion(&joined);
+                if !safe.is_empty() {
+                    copies.push(Bson::Document(doc! { key: safe }));
+                }
+                run += 1;
+            }
+            // The first pass joins the run behind the `$redact` as it
+            // copies it; a copy it puts ahead of a later `$redact` is not
+            // taken in until the next pass, so that pass sees it apart.
+            if unpushed && run > 1 {
+                let joined = match parts.len() {
+                    0 => Document::new(),
+                    1 => parts[0].clone(),
+                    _ => doc! { "$and": parts.into_iter().map(Bson::Document).collect::<Vec<_>>() },
+                };
+                stages.splice(
+                    at + 1..at + 1 + run,
+                    [Bson::Document(doc! { "$match": joined })],
+                );
+            }
         }
-        at += 1;
+        let n = copies.len();
+        stages.splice(at..at, copies);
+        at += n + 1;
     }
 }
 
@@ -1483,12 +1512,23 @@ fn join_matches(stages: &mut Vec<Bson>) {
             } else {
                 "$match"
             };
-            let mut parts: Vec<Document> = matches
+            // mongod's joined `$and` takes in an `$and` it joins (measured
+            // 8.2.11, RM-933: `$and: [a, a, b]`, not `[a, {$and: [a, b]}]`).
+            let mut parts: Vec<Document> = Vec::new();
+            for m in matches
                 .iter()
                 .filter_map(as_match)
                 .filter(|m| !m.is_empty())
-                .cloned()
-                .collect();
+            {
+                match m.get_array("$and") {
+                    Ok(items)
+                        if m.len() == 1 && items.iter().all(|i| i.as_document().is_some()) =>
+                    {
+                        parts.extend(items.iter().filter_map(|i| i.as_document().cloned()))
+                    }
+                    _ => parts.push(m.clone()),
+                }
+            }
             let joined = match parts.len() {
                 0 => Document::new(),
                 1 => parts.remove(0),
@@ -1684,8 +1724,9 @@ fn hoist(pipeline: &[Bson]) -> Vec<Bson> {
         break;
     }
     sorts_move_ahead(&mut out);
-    join_matches(&mut out);
+    // Listed as the second pass copies, ahead of the `$match`es it joins.
     list_matches_ahead_of_redacts(&mut out);
+    join_matches(&mut out);
     limits_pass_unwinds(&mut out);
     sorts_take_limits(&mut out);
     // A `$limit` between exclusions the query takes moves into it, and they

@@ -931,17 +931,6 @@ These are explicit non-goals. Don't add them without a reason.
       Found 2026-12-01 working RM-912.
       Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_a_match_goes_ahead_of_a_sort_and_an_unwind_behind_any_stage
       Backlog-ID: RM-1073
-- [ ] **`explain` joins `$match`es side by side in two places mongod 8.2.11
-      does otherwise.** Behind an `$addFields`, `[{$match: a}, {$match: b},
-      {$redact: "$$KEEP"}, {$match: a}, {$match: b}]` lists one `$match` of
-      `$and: [a, b, a, a, b]` before the copy ahead of the `$redact` (as if
-      it copied the first `$match` behind the `$redact`, then the joined
-      one; not checked in its source). This server's `copy_matches_ahead_of_redacts` (`explain/hoist.rs`)
-      copies once, `[a, b, a]`. (A `$facet`'s own pipelines joining their
-      `$match`es was fixed with RM-1005.) Measured 2026-11-30 working
-      RM-360.
-      Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_matches_behind_a_redact_are_copied_as_mongod_copies_them
-      Backlog-ID: RM-933
 - [ ] **Operations this server runs another way than mongod's plan say
       less.** Since RM-023 a read or a write's read that a stream runs as
       mongod's plan counts its keys and documents examined, and since

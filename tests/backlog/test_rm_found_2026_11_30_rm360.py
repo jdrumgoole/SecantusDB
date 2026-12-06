@@ -270,13 +270,37 @@ def test_matches_side_by_side_are_one(rust_mongo: Any, mongod: Any) -> None:
         assert _listed(rust_mongo, pipeline) == theirs, pipeline
 
 
-@pytest.mark.backlog("RM-933")
+@pytest.mark.backlog_fixed("RM-933")
 def test_matches_behind_a_redact_are_copied_as_mongod_copies_them(
     rust_mongo: Any, mongod: Any
 ) -> None:
     """mongod 8.2.11 lists `$and: [a, b, a, a, b]` behind the `$addFields`;
-    this server `[a, b, a]` (2026-11-30)."""
+    this server listed `[a, b, a]` (2026-11-30), until RM-933 copied each
+    run of the `$match`es behind a `$redact` as mongod's passes do."""
     pipeline = [_ADD, _OVER, _UNDER, {"$redact": "$$KEEP"}, _OVER, _UNDER]
+    assert _listed(rust_mongo, pipeline) == _listed(mongod, pipeline)
+
+
+_REDACT = {"$redact": "$$KEEP"}
+
+
+@pytest.mark.backlog_fixed("RM-933")
+@pytest.mark.parametrize(
+    "pipeline",
+    [
+        [_ADD, _REDACT, _OVER],
+        [_ADD, _OVER, _REDACT, _OVER],
+        [_ADD, _REDACT, _OVER, _UNDER],
+        [_REDACT, _OVER],
+        [_OVER, _REDACT, _UNDER],
+        [_ADD, _REDACT, _OVER, _REDACT, _UNDER],
+        [_ADD, _OVER, _REDACT, _REDACT, _UNDER],
+    ],
+    ids=["ARa", "AaRa", "ARab", "Ra", "aRb", "ARaRb", "AaRRb"],
+)
+def test_redact_copies_in_each_shape(rust_mongo: Any, mongod: Any, pipeline: list) -> None:
+    """The shapes probed on mongod 8.2.11 fixing RM-933: a `$redact` with k
+    `$match`es behind it gets k copies a pass, and a joined `$and` is flat."""
     assert _listed(rust_mongo, pipeline) == _listed(mongod, pipeline)
 
 
