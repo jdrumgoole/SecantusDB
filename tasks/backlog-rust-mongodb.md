@@ -3263,13 +3263,3 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       `$unwind`, not inferred from its neighbours.
       Verify: tests/backlog/test_rm_found_2026_12_02_rm903.py::test_a_limit_is_copied_ahead_of_an_unwind_behind_a_smaller_one
       Backlog-ID: RM-1079
-- [ ] **A `$facet` with two sorting facets counts one sort too few.**
-      mongod 8.2.11 counts 19,170 bytes in `totalBytesSorted` for
-      `{$facet: {f: [{$sort: {n: 1, _id: 1}}, {$limit: 30}], h: <the
-      same>}}` over 300 documents, three times one facet's 6,390, and 25,560
-      (four times) for three such facets; with a `$group` ahead, `f` then an
-      unlimited `g` counts `g`'s sort twice. This server counts each facet's
-      sort once (12,780 and 19,170). Which facet mongod counts twice, and
-      why, is unmeasured: probe a sort in only the second of two facets.
-      Verify: tests/backlog/test_rm_found_2026_12_02_rm903.py::test_a_facet_with_two_sorting_facets_counts_mongods_bytes
-      Backlog-ID: RM-1086

@@ -130,13 +130,31 @@ def test_a_facets_sort_after_a_group_and_a_match_counts_mongods_bytes(
     assert ours == theirs
 
 
-@pytest.mark.backlog("RM-1086")
-def test_a_facet_with_two_sorting_facets_counts_mongods_bytes(rust_mongo: Any, mongod: Any) -> None:
-    """mongod 8.2.11 counts three times one facet's bytes for a `$facet` of two
-    facets that each sort and keep 30 documents, and four times for three;
-    this server counts each facet's sort once (2026-12-06)."""
-    stages = [{"$sort": {"x": -1}}, _limit(30)]
-    pipeline = [{"$facet": {"f": stages, "h": stages}}]
+_TOP = [{"$sort": {"x": -1}}, _limit(30)]
+_NONE = [{"$match": {}}]
+
+
+@pytest.mark.backlog_fixed("RM-1086")
+@pytest.mark.parametrize(
+    "facets",
+    [
+        {"f": _TOP, "h": _TOP},
+        {"f": _TOP, "h": _TOP, "g": _TOP},
+        {"f": _NONE, "h": _TOP},
+        {"f": _TOP, "h": _NONE},
+        {"z": _NONE, "b": _TOP},
+        {"f": _TOP},
+        {"f": _NONE, "h": [{"$sort": {"x": -1}}]},
+    ],
+    ids=["two", "three", "last-only", "first-only", "last-as-written", "one", "unlimited"],
+)
+def test_a_facet_with_two_sorting_facets_counts_mongods_bytes(
+    rust_mongo: Any, mongod: Any, facets: dict
+) -> None:
+    """mongod 8.2.11 counts the sorts of a `$facet`'s last facet, as written,
+    twice when it has two or more facets; this server counted each once
+    (2026-12-06)."""
+    pipeline = [{"$facet": facets}]
     ours, _ = _sorted_and_listed(rust_mongo, pipeline)
     theirs, _ = _sorted_and_listed(mongod, pipeline)
     assert ours == theirs
