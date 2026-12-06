@@ -214,7 +214,7 @@ fn resolve_path_raw_strict(
     while let Some(part) = parts.next() {
         let last = parts.peek().is_none();
         let mut nxt: Vec<(Option<RawBsonRef>, bool)> = Vec::new();
-        for (cur, _) in current.iter().copied() {
+        for (cur, expandable) in current.iter().copied() {
             match cur {
                 Some(RawBsonRef::Document(d)) => {
                     nxt.push((d.get(part).map_err(|_| Fallback::Defer)?, true))
@@ -234,8 +234,11 @@ fn resolve_path_raw_strict(
                     if numeric {
                         let idx: usize = part.parse().map_err(|_| Fallback::Defer)?;
                         // The INDEX reading, marked so the matcher does not
-                        // expand it again.
-                        nxt.push((arr.get(idx).map_err(|_| Fallback::Defer)?, false));
+                        // expand it again; an absent position is no
+                        // candidate (RM-1049, see `resolve_path`).
+                        if let Some(at) = arr.get(idx).map_err(|_| Fallback::Defer)? {
+                            nxt.push((Some(at), false));
+                        }
                     }
                     for elem in arr {
                         if let RawBsonRef::Document(ed) = elem.map_err(|_| Fallback::Defer)? {
@@ -243,6 +246,8 @@ fn resolve_path_raw_strict(
                         }
                     }
                 }
+                // A scalar reached by position has nothing further (RM-1049).
+                _ if !expandable => {}
                 _ => nxt.push((None, true)),
             }
         }
@@ -703,8 +708,12 @@ pub(crate) fn resolve_path<'a>(doc: &'a Document, path: &str) -> Vec<Cand<'a>> {
                     if numeric {
                         // The INDEX reading. An array reached this way is not
                         // expanded again by the matcher.
-                        let at = part.parse::<usize>().ok().and_then(|i| arr.get(i));
-                        nxt.push(Cand::positional(at));
+                        // A position the array does not have is no
+                        // candidate at all, not a missing one: mongod 8.2.11
+                        // does not match `{"w.0": null}` to `{w: []}` (RM-1049).
+                        if let Some(at) = part.parse::<usize>().ok().and_then(|i| arr.get(i)) {
+                            nxt.push(Cand::positional(Some(at)));
+                        }
                     }
                     // ... and the FIELD-of-that-name reading, which mongod tries
                     // alongside the index: `{"v.0": 9}` matches
@@ -715,6 +724,11 @@ pub(crate) fn resolve_path<'a>(doc: &'a Document, path: &str) -> Vec<Cand<'a>> {
                         }
                     }
                 }
+                // A scalar reached BY POSITION (null included) has nothing
+                // further: `{"w.0.y": null}` matches neither `{w: [5]}` nor
+                // `{w: [null]}` on mongod 8.2.11, while a scalar reached by
+                // field name still reads as missing (RM-1049).
+                _ if !cur.expandable => {}
                 _ => nxt.push(Cand::plain(None)),
             }
         }
@@ -3381,6 +3395,19 @@ mod tests {
         assert!(m(doc! {}, doc! {"a": Bson::Null}));
         assert!(m(doc! {"a": Bson::Null}, doc! {"a": {"$exists": true}}));
         assert!(m(doc! {}, doc! {"a": {"$exists": false}}));
+    }
+
+    #[test]
+    fn null_does_not_match_an_absent_array_position() {
+        // mongod 8.2.11 (RM-1049): an absent position, or a scalar reached by
+        // position, is no candidate; a scalar reached by field name is missing.
+        assert!(!m(doc! {"w": []}, doc! {"w.0": Bson::Null}));
+        assert!(!m(doc! {"w": [5]}, doc! {"w.0.y": Bson::Null}));
+        assert!(!m(doc! {"w": [Bson::Null]}, doc! {"w.0.y": Bson::Null}));
+        assert!(!m(doc! {"w": {"y": []}}, doc! {"w.y.0": Bson::Null}));
+        assert!(m(doc! {"w": [{}]}, doc! {"w.0.y": Bson::Null}));
+        assert!(m(doc! {"w": 5}, doc! {"w.0.y": Bson::Null}));
+        assert!(m(doc! {"w": []}, doc! {"w.0": {"$ne": Bson::Null}}));
     }
 
     #[test]

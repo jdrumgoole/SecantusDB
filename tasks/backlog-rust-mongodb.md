@@ -1355,17 +1355,6 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       joined object. Found 2026-11-26 working RM-683.
       Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_lookup_among_other_pushed_stages_is_explained_as_sbe
       Backlog-ID: RM-827
-- [ ] **A null match on an array position matches an array without it.**
-      `find({"w.0": null})` returns `{w: []}` here and not on mongod 8.2.11,
-      nor does `{"w.0.y": null}` return `{w: []}`, `{w: [5]}`, `{w: [null]}`
-      or `{w: [1, 2]}`, or `{"w.y.0": null}` a `{w: {y: []}}`, there; `$eq`,
-      a `$in` with a null and (inverted) `$ne` likewise. So a `$lookup`
-      on such a `foreignField` joins them to a null too. A position that
-      is absent, or holds no document, gives `resolve_path` (`query.rs`)
-      a missing candidate, which null matches; its raw twin needs the same
-      rule. Found 2026-12-01 working RM-904.
-      Verify: tests/backlog/test_rm_lookup_local_array.py::test_a_null_match_on_an_array_position
-      Backlog-ID: RM-1049
 - [ ] **The operation rows `currentOp` lists lack mongod's detail.** Since
       2026-10-20 a registry of running operations stands behind
       `currentOp`, `$currentOp` (with `idleCursors`) and `killOp`, which
