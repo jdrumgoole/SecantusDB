@@ -328,7 +328,15 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // them itself.
     let accesses = match ctx.storage() {
         Ok(storage) => crate::topstats::reads(|| {
-            crate::opdebug::read_namespaces(storage, &ctx.db_name, coll.as_deref(), &pipeline)
+            let mut namespaces =
+                crate::opdebug::read_namespaces(storage, &ctx.db_name, coll.as_deref(), &pipeline);
+            // A change stream's `aggregate` also reads the oplog, which
+            // mongod 8.2.11 counts once (its getMores do not), whatever the
+            // stream's scope (RM-1082).
+            if first_stage_has(&pipeline, "$changeStream") {
+                namespaces.push("local.oplog.rs".to_string());
+            }
+            namespaces
         }),
         Err(_) => crate::topstats::reads(Vec::new),
     };

@@ -1644,7 +1644,15 @@ Still different:
       not counted, so none of them is listed. Nor are `<db>.$cmd.aggregate`
       or a time-series collection's buckets, which mongod counts as they are
       created. It needs each of these accesses counted where mongod counts
-      it. (Left from RM-962.)
+      it. Measured on a fresh 8.2.11 single-node replica set (2026-12-06):
+      the oplog has 2 reads and 1 write at once and a read every second or
+      so after (`readLock` alone); `config.transactions` the same, and one
+      read (`queries`) more for each retryable write; `admin.system.keys`,
+      `local.system.replset`, `local.replset.election`, `config.settings`,
+      `config.image_collection`, `config.external_validation_keys` and five
+      more from startup. A change stream's read of the oplog is counted
+      since this item was trimmed (`tests/mongod_live/test_top_change_stream.py`).
+      (Left from RM-962.)
       Verify: tests/backlog/test_rm_040_split.py::test_top_lists_the_servers_own_reads
       Backlog-ID: RM-1082
 - [ ] **Under `--auth`, some commands need a login or not where mongod
