@@ -282,6 +282,9 @@ pub(super) struct Scanned {
     /// skip's and the limit's amounts, as the environment prints them.
     pub env: Vec<(Slot, String)>,
     pub query_plan: Document,
+    /// The slot of the collator a string comparison in the filter took
+    /// (RM-1087).
+    pub collator: Option<Slot>,
 }
 
 /// The collection scan of the collection whose UUID is `uuid`, reading
@@ -334,6 +337,7 @@ pub(super) fn scan(
             fields: vec![],
             env,
             query_plan,
+            collator: None,
         });
     }
     let front_nodes = front.nodes();
@@ -373,12 +377,14 @@ pub(super) fn scan(
         env.push((lo, super::print::record_id(&r.min)?));
         env.push((hi, super::print::record_id(&r.max)?));
     }
+    let mut collator = None;
     if let Some(f) = &front.filter {
         let predicate = if bounded.is_some() {
             f.program_from_record(record, &mut || slots.next())?
         } else {
             f.program(Some(record), &field_slot, &mut || slots.next())?
         };
+        collator = predicate.collator();
         for (slot, values) in predicate.in_lists() {
             env.push((slot, super::print::in_list(&values)?));
         }
@@ -435,6 +441,7 @@ pub(super) fn scan(
         fields: scan_fields,
         env,
         query_plan,
+        collator,
     })
 }
 
@@ -721,6 +728,7 @@ fn fetch_scan(
         fields: scan_fields,
         env,
         query_plan,
+        collator: None,
     })
 }
 
@@ -832,6 +840,7 @@ pub(super) fn build(group: &Document, uuid: &str, last: bool, front: &Front) -> 
         fields: scan_fields,
         env,
         query_plan,
+        ..
     } = if projected && front.limit > 0 {
         projected_scan(front, uuid, fields, &mut slots)?
     } else {

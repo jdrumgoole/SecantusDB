@@ -79,15 +79,16 @@ def test_a_top_k_sort_counts_the_documents_it_keeps(
     assert counted(rust_mongo) == counted(mongod)
 
 
-@pytest.mark.backlog("RM-1002")
+@pytest.mark.backlog_fixed("RM-1002")
 def test_a_sort_of_distinct_scan_groups_counts_mongods_bytes(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 counts 245 bytes for each `{_id, k}` group a
-    `$groupByDistinctScan` hands a `$sort`, 213 for `{_id}` alone; this
-    server 133 and 126 (2026-12-01)."""
+    `$groupByDistinctScan` hands a `$sort`, 213 for `{_id}` alone, 309 with
+    a 40-byte string `s` and 341 with `k` and `s`: room for every field is
+    reserved. This server counted 245 for `{_id}` too (2026-12-06)."""
 
     def counted(client: Any) -> list[int]:
         db = client[fresh("distinctsort")]
-        db.c.insert_many([{"_id": n, "k": n} for n in range(50)])
+        db.c.insert_many([{"_id": n, "k": n, "s": "x" * 40} for n in range(50)])
 
         def total() -> int:
             return int(
@@ -95,7 +96,9 @@ def test_a_sort_of_distinct_scan_groups_counts_mongods_bytes(rust_mongo: Any, mo
             )
 
         out = []
-        for fields in ({}, {"k": {"$first": "$k"}}):
+        k = {"k": {"$first": "$k"}}
+        s = {"s": {"$first": "$s"}}
+        for fields in ({}, k, s, {**k, **s}):
             before = total()
             list(db.c.aggregate([{"$group": {"_id": "$_id", **fields}}, {"$sort": {"_id": 1}}]))
             out.append(total() - before)

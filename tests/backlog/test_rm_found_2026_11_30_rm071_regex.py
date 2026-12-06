@@ -24,10 +24,10 @@ def _matched(client: Any) -> dict[str, tuple]:
     return out
 
 
-@pytest.mark.backlog("RM-929")
+@pytest.mark.backlog_fixed("RM-929")
 def test_a_regex_equals_only_one_with_its_options_as_written(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 compares a regex's options as text: `mi` and `iim` are
-    not a stored `im`."""
+    not a stored `im`. This server sorted and deduplicated them first."""
     assert _matched(rust_mongo) == _matched(mongod)
 
 

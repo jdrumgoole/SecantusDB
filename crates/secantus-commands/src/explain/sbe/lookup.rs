@@ -212,15 +212,22 @@ pub(super) fn limit_one(node: u32) -> Stage {
 }
 
 /// The frames a local field of `n` components takes.
-/// Whether the query `parsed` compares nothing a collation changes: no
-/// string, symbol, regex, object or array operand at any depth, so its
-/// filter is printed as it is without one (RM-1062).
+/// Whether the query `parsed` compares nothing a collation changes but
+/// strings: no symbol, regex, object or array operand at any depth, so its
+/// filter is printed as without one, its string comparisons taking the
+/// collator (RM-1062, RM-1087).
 fn collation_blind(parsed: &Document) -> bool {
     fn value(v: &Bson) -> bool {
         match v {
+            // An `$in` of strings and numbers: its `InList` prints as
+            // without a collation (measured 8.2.11, RM-1087).
+            Bson::Document(d) if d.len() == 1 && d.contains_key("$in") => {
+                matches!(d.get("$in"), Some(Bson::Array(a)) if a.iter().all(|e| {
+                    matches!(e, Bson::String(_) | Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_))
+                }))
+            }
             Bson::Document(d) => d.keys().all(|k| k.starts_with('$')) && collation_blind(d),
-            Bson::String(_)
-            | Bson::Symbol(_)
+            Bson::Symbol(_)
             | Bson::RegularExpression(_)
             | Bson::JavaScriptCode(_)
             | Bson::JavaScriptCodeWithScope(_)
@@ -266,10 +273,10 @@ pub(super) fn build(
     if joins.is_empty() || front.seek.as_ref().is_some_and(|s| !s.fetched) {
         return None;
     }
-    // Under a collation a query is built with a filter no collator
-    // changes, paging and a sort (measured 8.2.11, RM-1062); an index
-    // seek, a projection and a filter that compares strings (`==[s4]`)
-    // are not built.
+    // Under a collation a query is built with a filter, paging and a sort
+    // (measured 8.2.11, RM-1062), a string comparison taking the collator
+    // (`==[s4]`, RM-1087); an index seek, a projection and a filter on a
+    // regex, an object or an array are not built.
     if collation.is_some()
         && (front.seek.is_some()
             || (front.filter.is_some() && !collation_blind(&front.parsed))
@@ -277,6 +284,21 @@ pub(super) fn build(
     {
         return None;
     }
+    let collated;
+    let front = match (&front.filter, collation) {
+        (Some(f), Some(_)) => {
+            collated = Front {
+                range: front.range.clone(),
+                parsed: front.parsed.clone(),
+                filter: Some(f.under_collation()),
+                skip: front.skip,
+                limit: front.limit,
+                seek: front.seek.clone(),
+            };
+            &collated
+        }
+        _ => front,
+    };
     let mut slots = Slots(0);
     // A sort in the query is `buildSort`'s, as a `find` sorts, under the
     // first join (measured 8.2.11, RM-827).

@@ -285,7 +285,7 @@ fn run(cli: CliArgs) -> Result<(), Failure> {
         })?;
 
     // Where this member is, for an index build's `commitReadyMembers`.
-    storage.set_member_host(&running.address().to_string());
+    storage.set_member_host(&running.member_host());
 
     // Background maintenance threads observe this flag and exit promptly (they
     // sleep in small increments) once shutdown is signalled.

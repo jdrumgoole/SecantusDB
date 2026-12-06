@@ -997,20 +997,19 @@ These are explicit non-goals. Don't add them without a reason.
   Found with RM-302.
   Backlog-ID: RM-305
   Verify: tests/backlog/test_rm_001_028.py::test_a_restart_says_the_oplog_visibility_thread_starts
-- [ ] **A server bound to every address advertises 0.0.0.0.** With
-  `--bind_ip_all`, `--bind_ip '*'` or `--host 0.0.0.0`, `hello`'s `me`,
-  `hosts` and `primary` and the member in `local.system.replset` are
-  `0.0.0.0:<port>`, so a remote client that follows the set's member list
-  connects to itself. mongod 8.2.11 with `--replSet`, initiated without a
-  configuration, names the machine's host name (`Mac.lan:62487`). It names
-  `localhost` with no bind option and `127.0.0.1` with `--bind_ip
-  127.0.0.1`. The address comes from `bind`'s `listeners[0].local_addr()`:
-  `record_replset_config`, the connections' `server_address` and the
-  binary's `set_member_host` each use it. The fix changes what clients of
-  an existing wildcard-bound server (a container with a published port,
-  say) are told to connect to. Measured 2026-11-30, found with RM-305.
-  Backlog-ID: RM-940
-  Verify: tests/backlog/test_rm_001_028.py::test_a_wildcard_bind_advertises_the_host_name
+- [ ] **A server with no bind option advertises 127.0.0.1, not localhost.**
+  With no `--bind_ip`, `hello`'s `me`, `hosts` and `primary` and the member
+  in `local.system.replset` are `127.0.0.1:<port>`; mongod 8.2.11 with
+  `--replSet`, initiated without a configuration, names `localhost:<port>`
+  (measured 2026-11-30, with RM-940). Not a one-line change: every
+  replica-set client then follows `localhost`, which can resolve to `::1`
+  first while this server binds only 127.0.0.1, so the fix must check how
+  mongod (which also binds only 127.0.0.1 by default) is reached through
+  it. The address is `advertised_host` in `crates/secantus-server/src/lib.rs`,
+  which knows the default by `config` (the "no bind option" flag). Found
+  with RM-940.
+  Verify: tests/backlog/test_rm_001_028.py::test_a_default_bind_advertises_localhost
+  Backlog-ID: RM-1090
 ### 7.091 mongod's slot-based engine (SBE) -- 2026-10-23
 
 mongod 8.2 runs the front of a pipeline in its slot-based engine when it can
@@ -1243,19 +1242,18 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       have, mongod's `otherNss` order is its hash set's, and the rest is
       unmeasured: a probe must find a difference before a test can assert it
       Backlog-ID: RM-532
-- [ ] **A `$lookup` behind a string comparison, an index seek or a
-      projection under a collation is explained as a classic stage.**
-      Since RM-1062 (2026-12-06) a `$lookup` under the command's collation
-      is built in SBE behind a filter no collator changes, a `$skip` /
-      `$limit` and a sort on top-level fields (`collComparisonKey`).
-      mongod 8.2.11 builds it behind a filter comparing a string too, the
-      comparison taking the collator (`(move(l2.0) ==[s4] "X")`, the
-      collator's slot the first after the scan's); `lookup.rs`'s
-      `collation_blind` declines any string, regex, object or array operand.
-      An index seek, a `$project` in front and a dotted sort key (the
-      collator passed to `getNonLeafSortKey*` as well) are declined too,
-      and their text is unmeasured. Found 2026-12-06 working RM-1062.
-      Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_lookup_behind_a_string_filter_under_a_collation_is_explained_as_sbe
+- [ ] **A `$lookup` behind an index seek, a projection or a dotted sort
+      under a collation is explained as a classic stage.** Since RM-1062
+      and RM-1087 (2026-12-06) a `$lookup` under the command's collation is
+      built in SBE behind a filter (a string comparison taking the
+      collator, `==[s4]`), a `$skip` / `$limit` and a sort on top-level
+      fields. An index seek, a `$project` in front, a dotted sort key (the
+      collator passed to `getNonLeafSortKey*` as well) and a filter on a
+      regex, an object or an array other than an `$in` list are still
+      declined (`lookup.rs`'s `collation_blind`, `find.rs`'s `sorted`), and
+      mongod's text for them is unmeasured. Found 2026-12-06 working RM-1062.
+      Verify: none -- unmeasured: a probe must find mongod's plan text for
+      each shape before a test can assert it
       Backlog-ID: RM-1087
 - [ ] **A `$lookup` beside other pushed stages is explained as a classic
       stage.** mongod 8.2.11 runs a `$lookup` in SBE after a `$group`
@@ -2065,20 +2063,6 @@ What is left, all on the RUST MongoDB server:
       fixing it. Found 2026-11-30 working RM-071.
       Verify: tests/backlog/test_rm_found_2026_11_30_rm071.py::test_an_in_list_is_printed_in_the_order_canonicalising_left_it
       Backlog-ID: RM-900
-- [ ] **Two regexes with the same options in another order compare equal.**
-      mongod 8.2.11 compares a regex's options as the text they are:
-      `{s: {$regex: "ab", $options: "mi"}}` (or `"iim"`) does not match a
-      stored `/ab/im`, nor `"ii"` a stored `/ab/i`, in a `find`, a `count`
-      or an aggregate. This server sorts and dedups them first and returns
-      the document (`regexutil::regex_eq`, the matcher's and `$addToSet`'s
-      equality, and `regex_sort_key`, the BSON order's; `sortkey.rs` writes
-      the normalised options into index keys, so read what an index needs
-      before changing it). The 2026-09-01 probe that set this sent its
-      regexes through pymongo, whose `Regex` always sends its options
-      sorted, so it never compared two orders. Found 2026-11-30 working
-      RM-071.
-      Verify: tests/backlog/test_rm_found_2026_11_30_rm071_regex.py::test_a_regex_equals_only_one_with_its_options_as_written
-      Backlog-ID: RM-929
 - [ ] **A fusion's window and group stages report no memory figures.**
       At `executionStats`, mongod 8.2.11 gives each `$_internalSetWindowFields`
       a `$rankFusion` runs (top level and in its input's `$unionWith`) its
@@ -2900,21 +2884,6 @@ wrote and stopped (the forward direction of RM-723).
 
 ## Found working RM-734 (index spec fidelity, 2026-11-24)
 
-- [ ] **A clustered index spec on a clustered collection is refused as
-      unknown.** Found closing RM-795 (2026-11-29, mongod 8.2.11). On a
-      collection created with `clusteredIndex: {key: {_id: 1}, unique:
-      true}`, mongod answers `createIndexes` with `{key: {_id: 1}, name:
-      <any>, clustered: true, unique: true}` as a no-op (`numIndexesBefore:
-      0, numIndexesAfter: 0, note: "all indexes already exist"`), with `v: 1`
-      as 6100908 ("Cannot create an index with the same key pattern as the
-      collection's clusteredIndex but a different 'v' field"), and with
-      `key: {a: 1}, name: "_id_"` as 2 (the reserved name). `secantusd-mdb`
-      answers 197 ("not valid for an index specification") on a clustered
-      collection; elsewhere it reads the spec as mongod does. The branch is
-      `clustered_build_problem` in `crates/secantus-commands/src/admin.rs`.
-      Verify: tests/backlog/test_rm_index_spec_fidelity.py::test_a_matching_clustered_spec_on_a_clustered_collection_is_a_no_op
-      Backlog-ID: RM-858
-
 - [ ] **Decision needed: a collection's `configString` cannot set
       `value_format`.** The rest of the string is applied as mongod 8.2.11
       applies it (RM-802's first slice, 2026-11-29): the defaults, the
@@ -3034,20 +3003,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       pg-batch.
       Verify: tests/backlog/test_rm_found_2026_11_29_orphaned_server.py::test_every_test_that_starts_a_rust_server_watches_its_owner
       Backlog-ID: RM-897
-- [ ] **A `$sort` behind a `$groupByDistinctScan` counts its groups too
-      small.** mongod 8.2.11 adds 245 bytes a group to
-      `metrics.query.sort.totalBytesSorted` for `[{$group: {_id: "$_id", k:
-      {$first: "$k"}}}, {$sort: {_id: 1}}]`, 213 without the `k`; this
-      server 133 and 126, the group's BSON and 96, as if it were a document
-      read from the collection. With a 40-byte string `s` as the one
-      `$first` it is 309 to 174, and with `k` and `s` 341 to 181. A `$limit`
-      makes no difference, but under a small budget the sort also spills
-      at other points. Only a `$group` mongod runs as a distinct scan does
-      it: one SBE runs agrees (`docstore::sbe_built`, RM-435). `mongod`'s
-      storage for these groups has to be modelled. Found 2026-12-01 fixing
-      RM-902.
-      Verify: tests/backlog/test_rm_found_2026_11_30_rm360.py::test_a_sort_of_distinct_scan_groups_counts_mongods_bytes
-      Backlog-ID: RM-1002
 - [ ] **A clustered read rechecks an `_id` comparison its bounds decided,
       where mongod does not.** mongod 8.2.11 drops the comparison from a
       `CLUSTERED_IXSCAN`'s filter, so NaN is ordered, not incomparable:

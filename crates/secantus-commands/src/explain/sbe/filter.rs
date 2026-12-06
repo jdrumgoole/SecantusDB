@@ -170,6 +170,10 @@ pub(crate) struct Filter {
     /// as its own right-nested `&&`s / `||`s in parentheses (measured
     /// 8.2.11, 2026-11-29; the lambdas are numbered over the whole tree).
     shape: Vec<Shape>,
+    /// Whether a string comparison takes the query's collator (a `$lookup`
+    /// under one, RM-1087): `(v ==[sN] "X")`, the collator's slot the next
+    /// free one when the first such comparison is built (measured 8.2.11).
+    collated: bool,
 }
 
 /// One child of an `$and` / `$or` in the filter's tree.
@@ -468,7 +472,16 @@ impl Filter {
             leaves,
             logic,
             shape,
+            collated: false,
         })
+    }
+
+    /// The filter with its string comparisons under the query's collator.
+    pub fn under_collation(&self) -> Filter {
+        Filter {
+            collated: true,
+            ..self.clone()
+        }
     }
 
     /// The top-level fields the filter reads, sorted.
@@ -514,6 +527,7 @@ impl Filter {
     ) -> Option<Expr> {
         let mut frame = self.lambdas();
         let mut built = Vec::new();
+        let mut collator: Option<Slot> = None;
         for l in &self.leaves {
             let top = if from_record {
                 Expr::func(
@@ -605,11 +619,19 @@ impl Filter {
                 }
                 Test::Compare(op, value) => {
                     let (op, value) = (*op, value.clone());
+                    let coll = match value {
+                        Bson::String(_) if self.collated => {
+                            Some(*collator.get_or_insert_with(&mut *slots))
+                        }
+                        _ => None,
+                    };
                     Box::new(move |v| {
-                        Expr::fill_empty(
-                            Expr::bin(op, v, Expr::Const(Some(value.clone()))),
-                            Expr::Const(Some(Bson::Boolean(false))),
-                        )
+                        let r = Expr::Const(Some(value.clone()));
+                        let cmp = match coll {
+                            Some(c) => Expr::Collated(op, c, Box::new(v), Box::new(r)),
+                            None => Expr::bin(op, v, r),
+                        };
+                        Expr::fill_empty(cmp, Expr::Const(Some(Bson::Boolean(false))))
                     })
                 }
             };

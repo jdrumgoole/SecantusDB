@@ -621,6 +621,7 @@ pub(super) fn unsorted(
             record,
             env,
             query_plan,
+            collator,
             ..
         } = scan(front, uuid, Default::default(), slots)?;
         return Some(Under {
@@ -634,7 +635,7 @@ pub(super) fn unsorted(
             },
             node: front.nodes(),
             frames: filter_frames,
-            collator: None,
+            collator,
         });
     };
     let p = projection(spec);
@@ -670,6 +671,7 @@ pub(super) fn unsorted(
         fields,
         mut env,
         query_plan,
+        collator,
     } = scan(&under, uuid, read, slots)?;
     let node = under.nodes() + 1;
     let (mut root, result, mut query_plan) = match &c {
@@ -711,7 +713,7 @@ pub(super) fn unsorted(
         },
         node: node + u32::from(front.limit > 0),
         frames: filter_frames + adds,
-        collator: None,
+        collator,
     })
 }
 
@@ -907,10 +909,12 @@ pub(super) fn sorted(
         fields,
         mut env,
         query_plan,
+        collator: filter_collator,
     } = scan(&under, uuid, read, slots)?;
     // Under a collation the collator's slot is the first after the scan's
     // (measured 8.2.11, RM-1062: `[s3 = a, s4 = b]`, then `s5`).
-    let collator = collated.then(|| slots.next());
+    // A string comparison in the filter took it already (RM-1087).
+    let collator = collated.then(|| filter_collator.unwrap_or_else(|| slots.next()));
     let mut sources = Vec::new();
     for (field, _) in keys {
         sources.push(fields.iter().find(|(n, _)| n == path_root(field))?.1);
@@ -1257,6 +1261,7 @@ pub(super) fn build_added(uuid: &str, front: &Front, adds: &[Document]) -> Optio
         fields: scan_fields,
         env,
         mut query_plan,
+        ..
     } = scan(front, uuid, fields, &mut slots)?;
     let mut node = front.nodes();
     let mut values = Vec::new();

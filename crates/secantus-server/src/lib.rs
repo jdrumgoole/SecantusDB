@@ -218,6 +218,9 @@ struct Shared {
     /// The query settings, as last read or written.
     cluster_params: Option<Arc<secantus_commands::cluster_params::ClusterParameters>>,
     address: SocketAddr,
+    /// The host this member names itself by in `hello` and the set's
+    /// configuration (see `advertised_host`).
+    advertised_host: String,
     /// The Unix socket's file while the server listens on it; `stop`
     /// removes it.
     socket_file: Mutex<Option<SocketFile>>,
@@ -322,6 +325,16 @@ impl RunningServer {
     /// The bound local address (use `port=0` to get an OS-assigned port).
     pub fn address(&self) -> SocketAddr {
         self.shared.address
+    }
+
+    /// `host:port` as this member names itself: the machine's host name
+    /// when it is bound to every address (RM-940).
+    pub fn member_host(&self) -> String {
+        format!(
+            "{}:{}",
+            self.shared.advertised_host,
+            self.shared.address.port()
+        )
     }
 
     /// The `mongodb://` URI a driver can connect with.
@@ -431,6 +444,7 @@ pub fn bind(
     }
     let (tcp_listeners, skipped) = bind_listeners(addr)?;
     let address = tcp_listeners[0].local_addr()?;
+    let advertised_host = advertised_host(&address);
     // Every address listened on, as mongod lists them: the Unix socket
     // first. It is bound after TCP (see `bind_unix`).
     let mut listening: Vec<String> = Vec::new();
@@ -537,7 +551,7 @@ pub fn bind(
         secantus_commands::serverinfo::record_replset_config(
             storage.as_ref(),
             set_name,
-            &address.ip().to_string(),
+            &advertised_host,
             address.port(),
         )
         .map_err(|e| io::Error::other(format!("recording the replica-set configuration: {e:?}")))?;
@@ -740,6 +754,7 @@ pub fn bind(
         ftdc: Arc::new(secantus_commands::ftdc::Ftdc::new()),
         cluster_params,
         address,
+        advertised_host,
         socket_file: Mutex::new(socket_file),
         next_conn_id: AtomicI64::new(1),
         next_reply_id: AtomicI64::new(1),
@@ -820,6 +835,19 @@ fn ftdc_loop(shared: Arc<Shared>) {
     }
     // mongod writes the chunk in progress to `diagnostic.data` as it stops.
     shared.ftdc.close();
+}
+
+/// The host a member bound at `address` names itself by. Bound to every
+/// address (`--bind_ip_all`, `0.0.0.0`, `::`), mongod 8.2.11 initiated
+/// without a configuration names the machine's host name, never the
+/// wildcard, which a remote client following the member list would take
+/// for itself (measured 2026-11-30, RM-940).
+fn advertised_host(address: &SocketAddr) -> String {
+    if address.ip().is_unspecified() {
+        secantus_commands::dbhash::host_name()
+    } else {
+        address.ip().to_string()
+    }
 }
 
 /// Bind every address of `addr`, `host[,host...]:port`, as mongod binds
@@ -1760,7 +1788,7 @@ fn make_context(
             current: shared.conns.lock().map(|c| c.len() as i64).unwrap_or(0),
             total_created: shared.next_conn_id.load(Ordering::SeqCst) - 1,
         });
-    ctx.server_address = Some((shared.address.ip().to_string(), shared.address.port()));
+    ctx.server_address = Some((shared.advertised_host.clone(), shared.address.port()));
     ctx.replica_set_name = shared.config.replica_set_name.clone();
     ctx.require_auth = shared.config.require_auth;
     ctx.peer_cert_dn = peer_cert_dn.clone();

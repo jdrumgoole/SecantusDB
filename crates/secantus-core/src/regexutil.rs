@@ -530,39 +530,26 @@ fn pcre_rewrite(pat: &str, multiline: bool, boundary: Boundary) -> Rewritten {
     }
 }
 
-/// mongod's regex-to-regex equality: exact pattern, and options compared as a
-/// SET.
+/// mongod's regex-to-regex equality: exact pattern, and the options compared
+/// as the TEXT they are.
 ///
-/// Probed against 8.2.11 (2026-09-01): `/ab/im` equals `/ab/mi`, and `/ab/i`
-/// does NOT equal `/ab/mi` -- so the option string is order-insensitive but not
-/// subset-tolerant. This is the comparison behind a bare regex matching a
-/// stored regex (`find({v: /ab/i})` over `{v: /ab/i}`), behind `$eq` with a
-/// regex operand -- which is equality ONLY on mongod, never a pattern match --
-/// and behind `$addToSet` membership.
+/// Probed against 8.2.11 (2026-11-30, RM-929): a query regex with options
+/// `mi` or `iim` does not match a stored `/ab/im`, nor `ii` a stored `/ab/i`.
+/// (An earlier probe sent its regexes through pymongo, whose `Regex` always
+/// sends its options sorted, so it never compared two orders.) This is the
+/// comparison behind a bare regex matching a stored regex, behind `$eq` with a
+/// regex operand -- equality ONLY on mongod, never a pattern match -- and
+/// behind `$addToSet` membership.
 pub(crate) fn regex_eq(a: &bson::Regex, b: &bson::Regex) -> bool {
-    if a.pattern != b.pattern {
-        return false;
-    }
-    let mut ao: Vec<char> = a.options.chars().collect();
-    let mut bo: Vec<char> = b.options.chars().collect();
-    ao.sort_unstable();
-    ao.dedup();
-    bo.sort_unstable();
-    bo.dedup();
-    ao == bo
+    a.pattern == b.pattern && a.options == b.options
 }
 
-/// The `(pattern, normalised options)` pair mongod ORDERS regexes by.
-///
-/// Probed 8.2.11 (2026-09-01): a mixed corpus sorts
-/// `// < /A/ < /a/ < /a/i < /a/im < /a/m < /ab/ < /b/` -- pattern first, then
-/// the option string. mongod stores options alphabetically sorted, so sorting
-/// here is what makes an unsorted input compare the same as the stored form.
-pub(crate) fn regex_sort_key(r: &bson::Regex) -> (&str, String) {
-    let mut o: Vec<char> = r.options.chars().collect();
-    o.sort_unstable();
-    o.dedup();
-    (r.pattern.as_str(), o.into_iter().collect())
+/// The `(pattern, options)` pair mongod ORDERS regexes by: pattern first,
+/// then the option string as written, as BSON's own comparison does
+/// (`// < /A/ < /a/ < /a/i < /a/im < /a/m < /ab/ < /b/`, 8.2.11). Kept in
+/// step with `regex_eq`, so that equal regexes and equal keys agree.
+pub(crate) fn regex_sort_key(r: &bson::Regex) -> (&str, &str) {
+    (r.pattern.as_str(), r.options.as_str())
 }
 
 #[cfg(test)]
@@ -682,8 +669,10 @@ mod regex_eq_tests {
     }
 
     #[test]
-    fn options_compare_as_a_set() {
-        assert!(regex_eq(&r("ab", "im"), &r("ab", "mi")));
+    fn options_compare_as_text() {
+        assert!(!regex_eq(&r("ab", "im"), &r("ab", "mi")));
+        assert!(!regex_eq(&r("ab", "i"), &r("ab", "ii")));
+        assert!(regex_eq(&r("ab", "im"), &r("ab", "im")));
         assert!(regex_eq(&r("ab", ""), &r("ab", "")));
         assert!(!regex_eq(&r("ab", "i"), &r("ab", "mi")));
         assert!(!regex_eq(&r("ab", "i"), &r("ab", "")));
@@ -697,7 +686,7 @@ mod regex_eq_tests {
             r("A", ""),
             r("a", ""),
             r("a", "i"),
-            r("a", "mi"),
+            r("a", "im"),
             r("a", "m"),
         ];
         let mut keys: Vec<_> = corpus.iter().map(regex_sort_key).collect();

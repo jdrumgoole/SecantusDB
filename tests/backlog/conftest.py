@@ -227,11 +227,12 @@ def rust_mongo(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Any]:
 
 
 @contextlib.contextmanager
-def rust_mongo_server(store: Any, *extra_args: str) -> Iterator[Any]:
+def rust_mongo_server(store: Any, *extra_args: str, direct: bool = False) -> Iterator[Any]:
     """A `secantusd-mdb` on `store`, as `rust_mongo` starts one, for a test
     that needs a server no other test shares; `extra_args` follow the
     defaults on its command line (`--standalone`, for a comparison with a
-    standalone mongod)."""
+    standalone mongod). `direct` connects without following the set's
+    member list, for a test of what that list names."""
     assert RS_BINARY.exists(), f"{RS_BINARY} is not built (./inv rust-binary-build)"
     proc = subprocess.Popen(
         [
@@ -271,7 +272,10 @@ def rust_mongo_server(store: Any, *extra_args: str) -> Iterator[Any]:
         assert m, f"secantusd-mdb did not start: {''.join(said)!r}"
         drain_output(proc)
         client = pymongo.MongoClient(
-            host=m.group(1), port=int(m.group(2)), serverSelectionTimeoutMS=10_000
+            host=m.group(1),
+            port=int(m.group(2)),
+            serverSelectionTimeoutMS=10_000,
+            directConnection=direct,
         )
         yield client
         client.close()

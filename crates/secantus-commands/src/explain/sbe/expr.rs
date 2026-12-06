@@ -82,6 +82,9 @@ pub(crate) enum Expr {
     Func(&'static str, Vec<Expr>),
     /// `EPrimBinary`.
     Bin(BinOp, Box<Expr>, Box<Expr>),
+    /// `EPrimBinary` comparing under the collator in a slot: `(l ==[sN]
+    /// r)` (RM-1087).
+    Collated(BinOp, Slot, Box<Expr>, Box<Expr>),
     /// `EPrimUnary` logical not: `!(e)`.
     Not(Box<Expr>),
     /// `EIf`.
@@ -144,7 +147,7 @@ impl Expr {
         match self {
             Expr::InList(s, values) => out.push((*s, values.clone())),
             Expr::Func(_, args) => args.iter().for_each(|a| a.collect_lists(out)),
-            Expr::Bin(_, l, r) => {
+            Expr::Bin(_, l, r) | Expr::Collated(_, _, l, r) => {
                 l.collect_lists(out);
                 r.collect_lists(out);
             }
@@ -170,6 +173,26 @@ impl Expr {
             | Expr::ObjSpec { .. }
             | Expr::SetSpec(_)
             | Expr::AddSpec { .. } => {}
+        }
+    }
+
+    /// The collator's slot a collated comparison in the expression reads.
+    pub fn collator(&self) -> Option<Slot> {
+        match self {
+            Expr::Collated(_, s, ..) => Some(*s),
+            Expr::Func(_, args) => args.iter().find_map(Expr::collator),
+            Expr::Bin(_, l, r) => l.collator().or_else(|| r.collator()),
+            Expr::If(c, t, e) => c
+                .collator()
+                .or_else(|| t.collator())
+                .or_else(|| e.collator()),
+            Expr::Let { bind, body, .. } => bind.collator().or_else(|| body.collator()),
+            Expr::Not(e)
+            | Expr::TypeMatch(e, _)
+            | Expr::ConvertInt32(e)
+            | Expr::ConvertInt64(e) => e.collator(),
+            Expr::Lambda { body, .. } => body.collator(),
+            _ => None,
         }
     }
 
@@ -574,6 +597,8 @@ impl Expr {
             Expr::Pcre(_) => None,
             // Read only by the `makeBsonObj` it is the spec of.
             Expr::ObjSpec { .. } | Expr::SetSpec(_) | Expr::AddSpec { .. } => None,
+            // Not run here: the collator is not modelled.
+            Expr::Collated(..) => None,
             Expr::Func(name, args) => self.call(name, args, env),
         }
     }
