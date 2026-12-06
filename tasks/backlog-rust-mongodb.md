@@ -2065,20 +2065,6 @@ What is left, all on the RUST MongoDB server:
       fixing it. Found 2026-11-30 working RM-071.
       Verify: tests/backlog/test_rm_found_2026_11_30_rm071.py::test_an_in_list_is_printed_in_the_order_canonicalising_left_it
       Backlog-ID: RM-900
-- [ ] **Two regexes with the same options in another order compare equal.**
-      mongod 8.2.11 compares a regex's options as the text they are:
-      `{s: {$regex: "ab", $options: "mi"}}` (or `"iim"`) does not match a
-      stored `/ab/im`, nor `"ii"` a stored `/ab/i`, in a `find`, a `count`
-      or an aggregate. This server sorts and dedups them first and returns
-      the document (`regexutil::regex_eq`, the matcher's and `$addToSet`'s
-      equality, and `regex_sort_key`, the BSON order's; `sortkey.rs` writes
-      the normalised options into index keys, so read what an index needs
-      before changing it). The 2026-09-01 probe that set this sent its
-      regexes through pymongo, whose `Regex` always sends its options
-      sorted, so it never compared two orders. Found 2026-11-30 working
-      RM-071.
-      Verify: tests/backlog/test_rm_found_2026_11_30_rm071_regex.py::test_a_regex_equals_only_one_with_its_options_as_written
-      Backlog-ID: RM-929
 - [ ] **A fusion's window and group stages report no memory figures.**
       At `executionStats`, mongod 8.2.11 gives each `$_internalSetWindowFields`
       a `$rankFusion` runs (top level and in its input's `$unionWith`) its
