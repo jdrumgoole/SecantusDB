@@ -4027,9 +4027,11 @@ a regression test.
       other than one of two Sorts over Seq Scans on one key (counted since
       2026-11-28, RP-1033: an inner side an Index Scan reads, a join
       filter, several keys), a hash table past `hash_mem` (several
-      batches), a Hash Join with a join filter (inner, LEFT or FULL, on a
-      column or an expression key: no counts below it and no `Rows
-      Removed by Join Filter`, found while working RP-1240), and a join
+      batches), a Hash Join with a join filter below another join or over
+      the pair a LEFT join null-extends (one at the top of two scans is
+      counted since 2026-12-06, the filter run on each pair the hash
+      clauses match, a single-match join's bucket newest first; one whose
+      join is unpriced, RP-2114, has no reads to count with), and a join
       with an inner-unique inner side. A chain whose
       lower join is a Hash Join (`z join kz on z.a = kz.a join z z2 on
       z2.a < kz.a`) is counted since 2026-11-15, but is not priced: the
@@ -4062,7 +4064,7 @@ a regression test.
       inner through `cost_material` and count the Materialize under
       ANALYZE (`join_analyze.rs`, as a two-table loop's is).
       Backlog-ID: RP-390
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a nested loop over a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[nested loop over a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a hash join beside an on inequality counts the rows it removes]
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a nested loop over a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[nested loop over a hash join]
 - [ ] **A join nested in an outer join is priced only in its simplest
       shapes.** Since 2026-11-26 `t LEFT JOIN (x JOIN y ON ..) ON ..`, with
       no WHERE and an ON that is one column equality between `t` and a
@@ -8660,3 +8662,23 @@ differs.
       Found while working RP-1778.
       Verify: tests/backlog/test_rp_found_rp1778.py::test_a_volatile_filter_is_priced
       Backlog-ID: RP-2113
+
+## Found while working RP-390 (2026-12-06)
+
+- [ ] **An ON's OR with an equality arm over both tables is unpriced,
+      and beside an expression key it is no hash join.** With `e`, `k`
+      analysed (1000 rows, `k.a` the primary key), a private PostgreSQL
+      15.20 cluster prints `select e.b from e join k on e.a = k.a and
+      (k.b > e.b or k.b = e.b)` as `Hash Join (cost=27.50..45.12 rows=400
+      width=3)` with that OR its Join Filter; here every node is
+      `cost=0.00..0.00`, and EXPLAIN ANALYZE counts none below the join
+      (`count_hash_join` takes its keys and the hashed side's reads from
+      the pricing path, `hash_join_reads`). On `e.a = k.a - 1` 15.20 is
+      `Hash Join (cost=27.50..62.50 rows=400 width=3)` on `((k.a - 1) =
+      e.a)`; this server draws a Nested Loop whose Join Filter holds the
+      equality too, `((e.a = (k.a - 1)) AND ((k.b > e.b) OR (k.b =
+      e.b)))`. An OR arm joining the two tables is priced only as an
+      inequality or a `<>` (`OrArm::Join`, RP-1374); an equality arm is
+      `eqjoinsel`, which `clause_selectivity` runs on it inside the OR.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an or with an equality arm over a hash join is priced], tests/backlog/test_rp_explain_costs.py::test_plan[an or with an equality arm beside an expression key is a hash join]
+      Backlog-ID: RP-2114

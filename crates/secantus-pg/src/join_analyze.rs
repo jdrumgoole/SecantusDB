@@ -1407,7 +1407,18 @@ impl PgHandler {
         top: Option<usize>,
         above: &[&str],
     ) -> Option<HashCounts> {
-        if tree.children.len() != 2 || tree.details.len() != 1 || tree.details[0].0 != "Hash Cond" {
+        // An ON's conjuncts beside its hash clauses are the join's
+        // `joinqual`, run on each pair the hash clauses match (RP-390):
+        // counted at the top join, whose rows are the statement's.
+        let join_filter = match tree.details.as_slice() {
+            [(cond, _)] if cond == "Hash Cond" => None,
+            [(cond, _), (label, f)] if cond == "Hash Cond" && label == "Join Filter" => {
+                top?;
+                Some(f.as_str())
+            }
+            _ => return None,
+        };
+        if tree.children.len() != 2 {
             return None;
         }
         let hash = &tree.children[1];
@@ -1419,6 +1430,9 @@ impl PgHandler {
         // null-extends (RP-978): the pair counted over its own statement,
         // its rows probing by the column of it the LEFT join's clause reads.
         if filtered_seq_scan(&tree.children[0]).is_none() {
+            if join_filter.is_some() {
+                return None;
+            }
             return self.count_hash_over_pair(tree, sel, top?, (&inner_table, &inner_alias));
         }
         let (outer_table, outer_alias) = filtered_seq_scan(&tree.children[0])?;
@@ -1551,6 +1565,7 @@ impl PgHandler {
                 rows: Vec::new(),
                 rels: vec![(outer_table, outer_alias), (inner_table, inner_alias)],
                 outer_join: None,
+                filter_removed: join_filter.map(|_| 0),
             });
         }
         // A lower join whose side is empty is not counted (the join above
@@ -1561,18 +1576,81 @@ impl PgHandler {
         // The rows the join returns from these sides, which must be the
         // rows it did return: otherwise a scan read fewer rows than its
         // table holds, and these counts are not the plan's.
-        let inner_rows = if top.is_none() {
+        let inner_rows = if top.is_none() || join_filter.is_some() {
             prefixed(&inner_docs, &inner_alias)
         } else {
             Vec::new()
         };
+        // The join filter over the two relations' prefixed rows.
+        let qual = match join_filter {
+            Some(f) => {
+                let defs = [
+                    self.defined_table(&outer_table)?,
+                    self.defined_table(&inner_table)?,
+                ];
+                let prefixes = [rel_prefix(&outer_alias), rel_prefix(&inner_alias)];
+                let relations: Vec<(&str, &str, &TableDef)> = vec![
+                    (outer_alias.as_str(), prefixes[0].as_str(), &defs[0]),
+                    (inner_alias.as_str(), prefixes[1].as_str(), &defs[1]),
+                ];
+                Some(secantus_pgplan::plan_relations_expression(f, &relations).ok()?)
+            }
+            None => None,
+        };
+        // An anti join leaves an outer row at its first pair the filter
+        // keeps, and so does an inner-unique one (`single_match`): which
+        // pairs it then evaluates follows the bucket's chain order.
+        let single_match = anti || tree.inner_unique;
         let mut rows = Vec::new();
         let mut joined = 0usize;
-        let mut matched: std::collections::HashSet<Key> = std::collections::HashSet::new();
+        let mut filter_removed = 0usize;
+        // The hashed rows a pair kept, for a join that fills its inner
+        // side (`HeapTupleHeaderSetMatch` runs only where the filter holds).
+        let mut matched: std::collections::HashSet<usize> = std::collections::HashSet::new();
         for d in &outer_docs {
             let k = hash_key_of(d, &outer_key)?;
-            let hits = k.as_ref().and_then(|k| buckets.get(k));
-            let c = hits.map_or(0, Vec::len);
+            let hits: &[usize] = k
+                .as_ref()
+                .and_then(|k| buckets.get(k))
+                .map_or(&[], Vec::as_slice);
+            let o = if top.is_none() || qual.is_some() {
+                Some(prefixed(std::slice::from_ref(d), &outer_alias).pop()?)
+            } else {
+                None
+            };
+            // `ExecHashJoinImpl`'s HJ_SCAN_BUCKET: each pair the hash
+            // clauses match is run through the `joinqual`; one it rejects
+            // is `Rows Removed by Join Filter`.
+            let kept: Vec<usize> = match (&qual, &o) {
+                (Some(q), Some(o)) => {
+                    let mut kept = Vec::with_capacity(hits.len());
+                    // `ExecHashTableInsert` pushes each tuple onto its
+                    // bucket's head, so a bucket is scanned newest first:
+                    // a single-match join stops at the first pair kept in
+                    // that order.
+                    let order: Box<dyn Iterator<Item = &usize>> = if single_match {
+                        Box::new(hits.iter().rev())
+                    } else {
+                        Box::new(hits.iter())
+                    };
+                    for &i in order {
+                        let mut pair = o.clone();
+                        pair.extend(inner_rows[i].clone());
+                        match secantus_pgplan::apply_row_expr(q, &pair).ok()? {
+                            Bson::Boolean(true) => {
+                                kept.push(i);
+                                if single_match {
+                                    break;
+                                }
+                            }
+                            _ => filter_removed += 1,
+                        }
+                    }
+                    kept
+                }
+                _ => hits.to_vec(),
+            };
+            let c = kept.len();
             joined += if anti {
                 usize::from(c == 0)
             } else if left {
@@ -1581,8 +1659,8 @@ impl PgHandler {
                 c
             };
             if top.is_none() {
-                let o = prefixed(std::slice::from_ref(d), &outer_alias).pop()?;
-                for &i in hits.into_iter().flatten() {
+                let o = o?;
+                for &i in &kept {
                     let mut pair = o.clone();
                     pair.extend(inner_rows[i].clone());
                     rows.push(pair);
@@ -1591,17 +1669,17 @@ impl PgHandler {
                     rows.push(o);
                 }
             }
-            if c > 0 {
-                matched.extend(k);
+            if right {
+                matched.extend(kept);
             }
         }
         if right {
             joined += inner_nulls
                 + buckets
-                    .iter()
-                    .filter(|(k, _)| !matched.contains(*k))
-                    .map(|(_, v)| v.len())
-                    .sum::<usize>();
+                    .values()
+                    .flatten()
+                    .filter(|i| !matched.contains(*i))
+                    .count();
         }
         if top.is_some_and(|actual| joined != actual) {
             return None;
@@ -1620,6 +1698,7 @@ impl PgHandler {
             rows,
             rels: vec![(outer_table, outer_alias), (inner_table, inner_alias)],
             outer_join: None,
+            filter_removed: join_filter.map(|_| filter_removed),
         })
     }
 
@@ -1738,6 +1817,7 @@ impl PgHandler {
             rows: Vec::new(),
             rels,
             outer_join: Some(pair),
+            filter_removed: None,
         })
     }
 
@@ -3567,12 +3647,15 @@ struct HashCounts {
     rels: Vec<(String, String)>,
     /// The outer side's counts where it is a join (RP-978), not a scan.
     outer_join: Option<OuterCounts>,
+    /// The pairs its Join Filter rejected, where it has one (RP-390).
+    filter_removed: Option<usize>,
 }
 
 /// Print `counts` onto the Hash Join they were counted over.
 fn apply_hash_counts(tree: &mut PlanNode, counts: &HashCounts) {
     let removed =
         |read: usize, kept: usize, n: &PlanNode| (!n.details.is_empty()).then(|| read - kept);
+    tree.join_filter_removed = counts.filter_removed;
     let outer = &mut tree.children[0];
     match &counts.outer_join {
         Some(OuterCounts::Join(j)) => apply_nest_counts(outer, j),
