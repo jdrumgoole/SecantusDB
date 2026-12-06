@@ -517,11 +517,13 @@ impl Node {
                 counted(&mut out);
                 out.insert("direction", if *backward { "backward" } else { "forward" });
                 if let Some(r) = range {
-                    // An end `min` / `max` left open is not printed.
-                    if r.min != Bson::MinKey {
+                    // An end `min` / `max` left open is not printed. A
+                    // range that is MinKey (MaxKey) at both ends was given
+                    // that value, and prints it (RM-949).
+                    if r.min != Bson::MinKey || r.max == Bson::MinKey {
                         out.insert("minRecord", r.keyed.key(&r.min));
                     }
-                    if r.max != Bson::MaxKey {
+                    if r.max != Bson::MaxKey || r.min == Bson::MaxKey {
                         out.insert("maxRecord", r.keyed.key(&r.max));
                     }
                 }

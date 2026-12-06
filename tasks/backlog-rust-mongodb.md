@@ -3022,22 +3022,16 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       Found fixing RM-822.
       Verify: tests/backlog/test_rm_clustered_explain.py::test_a_read_returns_what_its_id_bounds_decide
       Backlog-ID: RM-948
-- [ ] **A comparison of a clustered `_id` to MinKey or MaxKey is bounded by
-      the whole table, where mongod bounds it by that one value.** mongod
-      8.2.11 explains `$gt` / `$gte` / `$lt` / `$lte` of MinKey as
-      `minRecord` and `maxRecord` both MinKey (both MaxKey for MaxKey), so
-      over the `_id`s 1..5 `{_id: {$gt: MinKey}}` returns nothing; this
-      server returns all five. `RidRange` uses MinKey / MaxKey for an open
-      end and does not print it, so a given one is not printed either
-      (`$expr` comparisons and `$eq` included); an open end needs a
-      representation of its own. Beside it, mongod prints the bracket's
-      double for an `$eq` of Decimal128 NaN (`minRecord`) under a
-      collation. Found fixing RM-822. A clustered `_id` compared to code
-      with scope waits on it too: mongod bounds it from `Code("", {})` to
-      MaxKey, and `rid_bracket` has no bracket for it (RM-1038 closed the
-      binary, timestamp and code ones).
-      Verify: tests/backlog/test_rm_clustered_explain.py::test_an_id_against_min_key_or_max_key_is_bounded_by_it
-      Backlog-ID: RM-949
+
+- [ ] **Two clustered `_id` bounds left over from RM-949.** mongod
+      8.2.11 prints the bracket's double for an `$eq` of Decimal128 NaN
+      (`minRecord`) under a collation, and bounds a clustered `_id`
+      compared to code with scope from `Code("", {})` to MaxKey;
+      `rid_bracket` has no bracket for code with scope. Found fixing
+      RM-822; split from RM-949 when its MinKey / MaxKey bounds were fixed.
+      Verify: none -- no gap test was written for either yet; the next
+      session writes one against mongod 8.2.11 first.
+      Backlog-ID: RM-1091
 
 ## Found working RM-915, collated clustered scans (2026-12-01)
 

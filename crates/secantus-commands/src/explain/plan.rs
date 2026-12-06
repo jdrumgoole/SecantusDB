@@ -4070,8 +4070,19 @@ fn rid_clause(clause: &Document, collated: bool) -> Option<RidClause> {
                 // type bracket, and kept when that leaves nothing (`$gt:
                 // Infinity`), which an index's intervals drop. NaN is a
                 // number like any other here (RM-822, RM-853).
-                if across_types || matches!(v, Bson::MinKey | Bson::MaxKey) {
+                if across_types {
                     own
+                } else if matches!(v, Bson::MinKey | Bson::MaxKey) {
+                    // mongod 8.2.11 bounds a comparison to MinKey or MaxKey
+                    // by that one value at both ends, and does not recheck
+                    // it: `{_id: {$gt: MinKey}}` reads nothing (RM-949).
+                    RidRange {
+                        keyed: Default::default(),
+                        min: v.clone(),
+                        min_incl: incl,
+                        max: v.clone(),
+                        max_incl: incl,
+                    }
                 } else {
                     // Where they meet, mongod prints the bracket's end.
                     tighten(rid_bracket(v)?, own)
