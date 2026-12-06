@@ -77,6 +77,7 @@ mod record_fields;
 mod returning_star;
 pub mod schemas;
 mod srf_tlist;
+pub use srf_tlist::{is_project_set_alias, ONE_ROW_ALIAS};
 pub mod subscriptions;
 pub mod systypes;
 pub mod tid;
@@ -4225,6 +4226,18 @@ pub struct TriggerDef {
     pub transition_old: Option<String>,
 }
 
+/// A FROM-less SELECT of one set-returning call, as `EXPLAIN` draws it:
+/// PostgreSQL's ProjectSet over a one-row Result (RP-1777).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectSetResult {
+    /// The call's function name, lower case: its `pg_proc` row decides the
+    /// ProjectSet's row estimate.
+    pub function: String,
+    /// Whether a LIMIT or OFFSET cut the rows planning materialised, which
+    /// then no longer count the call's.
+    pub limited: bool,
+}
+
 /// `EXPLAIN`'s options, as PostgreSQL defaults them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExplainOptions {
@@ -4368,6 +4381,10 @@ pub struct ExplainOptions {
     /// prices the scan's quals, its outputs having no statistics
     /// (RP-1735).
     pub cte_scan_qual: Option<SeriesQual>,
+    /// A FROM-less SELECT of one set-returning call (`select
+    /// generate_series(1, 3)`), which runs in a ProjectSet over a one-row
+    /// Result (RP-1777).
+    pub project_set_result: Option<ProjectSetResult>,
     /// A SELECT over one other function in FROM: the `Function Scan on`
     /// node's name, with its alias when it differs (RP-475).
     pub function_scan: Option<String>,
@@ -14379,6 +14396,7 @@ fn plan_explain_statement(
         series_scan: None,
         series_qual: None,
         cte_scan_qual: None,
+        project_set_result: None,
         function_scan: None,
         function_scan_call: None,
         function_scan_where: None,
@@ -14636,6 +14654,10 @@ fn plan_explain_statement(
             None => (None, None),
         },
         _ => (None, None),
+    };
+    options.project_set_result = match &query {
+        N::SelectStmt(s) => srf_tlist::project_set_result(s),
+        _ => None,
     };
     (
         options.function_scan,

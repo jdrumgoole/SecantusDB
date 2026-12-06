@@ -52329,6 +52329,44 @@ impl PgHandler {
                         }
                     }
                 }
+                // A FROM-less select of one set-returning call is a
+                // ProjectSet over a Result (RP-1777).
+                if let Some(ps) = &options.project_set_result {
+                    let shape = match inner.as_ref() {
+                        // The integer series' rows are its support
+                        // function's estimate; a per-row cast is a Result
+                        // above, which is not drawn.
+                        Statement::Select(sel)
+                            if sel.casts.iter().all(Option::is_none)
+                                && sel.filter.is_empty()
+                                && sel.residual.is_none() =>
+                        {
+                            sel.series.as_ref().map(|series| {
+                                let (_, _, rows, width) =
+                                    scan_estimate::series_scan_estimate(series, 1);
+                                (ps.function == "generate_series").then_some((rows, width))
+                            })
+                        }
+                        // `unnest` of a constant array estimates its
+                        // elements (`array_unnest_support`), at least one.
+                        Statement::ValuesConstant(vc) if vc.typmods.is_none() => Some(
+                            match (ps.function.as_str(), ps.limited, vc.types.as_slice()) {
+                                ("unnest", false, [ty]) => Some((
+                                    (vc.rows.len() as f64).max(1.0),
+                                    scan_estimate::type_width(ty, -1),
+                                )),
+                                _ => None,
+                            },
+                        ),
+                        _ => None,
+                    };
+                    if let Some(priced) = shape {
+                        let estimate = priced.map(|(rows, width)| {
+                            scan_estimate::project_set_result_estimate(rows, width)
+                        });
+                        explain::draw_project_set_result(&mut tree, estimate);
+                    }
+                }
                 // An INSERT, UPDATE or DELETE is a ModifyTable over a
                 // Result or the relation's sequential scan (RP-331).
                 if tree.children.len() == 1
@@ -55556,6 +55594,8 @@ impl PgHandler {
                             // A lone Seq Scan, or one under a Limit (RP-1304).
                             self.analyze_plain_scan(&mut tree, sel, rows);
                         }
+                        // A Seq Scan under a select list's ProjectSet (RP-1777).
+                        self.analyze_project_set(&mut tree, sel);
                         let unsorted = self.joined_redundant_order_select(sel).or(merged);
                         self.analyze_join_children(
                             &mut tree,

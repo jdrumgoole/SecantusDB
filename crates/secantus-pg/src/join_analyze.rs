@@ -791,6 +791,140 @@ impl PgHandler {
         scan.actual_rows = Some(c.kept);
     }
 
+    /// A select list's set-returning calls in a ProjectSet over one
+    /// table's Seq Scan, at the top of the plan (RP-1777): the scan's rows
+    /// and those its Filter removed (`InstrCountFiltered1`). With no Limit
+    /// above, `ExecProjectSet` pulls every row the scan returns, and the
+    /// scan reads every live row of its table. The Filter is the WHERE,
+    /// which reads the scan's columns alone (a set-returning call is
+    /// refused there), evaluated again over each row under its joined-row
+    /// keys; so one whose value could differ from the run's (a volatile
+    /// call, a correlated subquery) is left uncounted, as is every other
+    /// shape -- a ProjectSet between, whose rows are the calls' (one per
+    /// nesting level), is left as drawn.
+    pub(crate) fn analyze_project_set(&self, tree: &mut PlanNode, sel: &secantus_pgplan::Select) {
+        if tree.name != "ProjectSet"
+            || tree.children.len() != 1
+            || sel.limit.is_some()
+            || sel.offset > 0
+            || !sel.order.is_empty()
+            || !matches!(sel.distinct, secantus_pgplan::Distinct::None)
+        {
+            return;
+        }
+        let Some(sub) = &sel.sub else {
+            return;
+        };
+        let secantus_pgplan::Statement::JoinRows(j) = sub.plan.as_ref() else {
+            return;
+        };
+        let secantus_pgplan::joins::JoinNode::Join {
+            left,
+            right,
+            on: None,
+            ..
+        } = &j.tree
+        else {
+            return;
+        };
+        let secantus_pgplan::joins::JoinNode::Leaf { plan, columns, .. } = left.as_ref() else {
+            return;
+        };
+        if !crate::explain::is_project_set_source(right) {
+            return;
+        }
+        let secantus_pgplan::Statement::Select(leaf) = plan.as_ref() else {
+            return;
+        };
+        let scan = &mut tree.children[0];
+        let filtered = scan.details.iter().any(|(k, _)| k == "Filter");
+        let unfiltered = leaf.filter.is_empty()
+            && leaf.residual.is_none()
+            && sel.filter.is_empty()
+            && sel.residual.is_none();
+        if !scan.name.starts_with("Seq Scan on ")
+            || scan
+                .details
+                .iter()
+                .any(|(k, _)| k != "Filter" && k != "Output")
+            || filtered == unfiltered
+        {
+            return;
+        }
+        let Some((table, _)) = leaf_relation(scan) else {
+            return;
+        };
+        let changeable = |r: &Option<secantus_pgplan::ColumnExpr>| {
+            r.as_ref().is_some_and(|r| {
+                secantus_pgplan::correlated::is_volatile(r)
+                    || secantus_pgplan::correlated::has_correlated(r)
+            })
+        };
+        if table != leaf.table
+            || leaf.join.is_some()
+            || leaf.sub.is_some()
+            || leaf.series.is_some()
+            || leaf.limit.is_some()
+            || leaf.offset > 0
+            || changeable(&leaf.residual)
+            || changeable(&sel.residual)
+            || self.defined_table(&table).is_none()
+        {
+            return;
+        }
+        // Each joined-row key's stored field: the leaf's output column's.
+        let mut keyed_fields = Vec::with_capacity(columns.len());
+        for (key, out) in columns {
+            let Some((_, field)) = leaf.columns.iter().find(|(o, _)| o == out) else {
+                return;
+            };
+            keyed_fields.push((key.clone(), field.clone()));
+        }
+        let Ok(docs) = self.table_docs(&table) else {
+            return;
+        };
+        let empty = secantus_core::vars::Vars::new();
+        let keeps = |d: &Document,
+                     filter: &Document,
+                     residual: &Option<secantus_pgplan::ColumnExpr>|
+         -> Option<bool> {
+            let in_sets = secantus_core::query::InSets::prepare(filter);
+            let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
+            if !secantus_core::query::matches(d, filter, &empty, None).ok()? {
+                return Some(false);
+            }
+            match residual
+                .as_ref()
+                .map(|r| secantus_pgplan::apply_row_expr(r, d))
+            {
+                None | Some(Ok(Bson::Boolean(true))) => Some(true),
+                Some(Ok(_)) => Some(false),
+                Some(Err(_)) => None,
+            }
+        };
+        let mut kept = 0usize;
+        for d in &docs {
+            match keeps(d, &leaf.filter, &leaf.residual) {
+                Some(true) => {}
+                Some(false) => continue,
+                None => return,
+            }
+            let mut joined = Document::new();
+            for (key, field) in &keyed_fields {
+                joined.insert(key.clone(), d.get(field).cloned().unwrap_or(Bson::Null));
+            }
+            match keeps(&joined, &sel.filter, &sel.residual) {
+                Some(true) => kept += 1,
+                Some(false) => {}
+                None => return,
+            }
+        }
+        scan.actual_rows = Some(kept);
+        if filtered {
+            scan.removed_by_filter = docs.len().checked_sub(kept);
+        }
+    }
+
     /// A Seq Scan with no node above it but a Limit (RP-1304, RP-1776):
     /// its rows, and those its Filter removed (`InstrCountFiltered1`).
     /// With no Limit, `SeqNext` read every live row of its table and the
