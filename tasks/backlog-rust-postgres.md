@@ -3569,25 +3569,21 @@ a regression test.
       Verify: tests/backlog/test_rp_found_rp1749.py::test_a_set_operation_is_drawn_as_postgresql_draws_it
       Backlog-ID: RP-2087
 
-- [ ] **Four plans with a constant in the select list are unpriced.**
-      `explain select a, 1 from e limit 3`, `select distinct 1 from e`,
-      `select 1 from generate_series(1, 3)` and `select 1::int4 from e, k
-      where e.a = k.a` print `cost=0.00..0.00 rows=0 width=0` on every
-      node. PostgreSQL (a private 15.20 cluster) prints `Limit
-      (cost=0.00..0.04 rows=3 width=8)`, `Unique (cost=0.00..15.00 rows=1
-      width=4)`, `Function Scan on generate_series (cost=0.00..0.03 rows=3
-      width=4)` and `Hash Join (cost=27.50..45.14 rows=1000 width=4)`. The
-      same plans are priced without the constant, or (the join) with an
-      uncast `1` or written `e join k on`. An InitPlan's output in that
-      place (RP-1332) is unpriced with them, and so is the inner join an
-      IN over a unique inner side is drawn as (RP-1746): `explain select
-      a, (select 1) from e where a in (select a from k)`. Unpriced, that
-      join keeps its written order: with `'x'::text` in the select list
-      and `b = 'v1'` on `e`, it hashes `k` where PostgreSQL hashes the
-      filtered `e`. So is `select a, 1 as x from e order by x limit 2`,
-      whose Sort RP-1747 dropped. Found while working RP-1332.
-      Verify: tests/backlog/test_rp_target_initplans.py::test_a_plan_with_a_constant_target_is_priced
-      Backlog-ID: RP-1751
+- [ ] **A DISTINCT of a column and a constant is drawn as an unpriced Unique.**
+      `explain select distinct a, 1 from e` prints `Unique` straight over
+      `Seq Scan on e`, every node `cost=0.00..0.00 rows=0 width=0`: a plan
+      PostgreSQL never makes. PostgreSQL (a private 15.20 cluster) prints
+      `HashAggregate (cost=20.00..30.00 rows=1000 width=8)`, `Group Key: a,
+      1`, over `Seq Scan on e (cost=0.00..15.00 rows=1000 width=8)`: the
+      constant's pathkey is redundant (`pathkey_is_redundant`), so a Unique
+      would sort by `a` alone, but the HashAggregate groups by every
+      DISTINCT expression (`numGroupCols`, the constant among them) and
+      draws the constant in its Group Key. The pricer for a DISTINCT over
+      one table's scan (RP-1542) declines any computed select-list entry;
+      one of constants alone is priced (RP-1751). Found while working
+      RP-1751.
+      Verify: tests/backlog/test_rp_target_initplans.py::test_a_distinct_of_a_column_and_a_constant_is_hashed
+      Backlog-ID: RP-2098
 
 - [ ] **A graceful stop after many CREATE / DROP DATABASE cycles takes
       seconds, and under load past the harness's 30 s.** In a 3-worker run
