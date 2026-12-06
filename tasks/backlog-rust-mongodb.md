@@ -1646,21 +1646,6 @@ Still different:
       RM-927, 2026-12-01.)
       Verify: tests/backlog/test_rm_040_split.py::test_a_contested_distinct_is_cached
       Backlog-ID: RM-967
-- [ ] **A write's `operationTime` can be later than the write, so a change
-      stream started there misses it.** `attach_cluster_time_gossip` answers
-      the server's clock (`peek_cluster_time`), which any other client's or
-      background write moves on between the commit and the reply. With four
-      clients writing, 291 to 295 of 300 inserts were told a time that was
-      not their entry's, and 0 on mongod 8.2.11, whose reply has the
-      client's own last op (`attach_write_op_time`'s `opTime` takes the
-      same value). It needs each client's last op kept as mongod keeps it,
-      through retries and transactions; `pin_operation_time` covers only the
-      command's own later writes. It also fails
-      `tests/mongod_live/test_change_streams.py::test_start_at_operation_time_matches_mongod`
-      now and then, when a background write lands in between (CI run
-      46579348152, found with RM-927, 2026-12-01).
-      Verify: tests/backlog/test_rm_040_split.py::test_a_writes_operation_time_is_its_own
-      Backlog-ID: RM-969
 
 ### 7.081 Geo queries -- 2026-10-13
 

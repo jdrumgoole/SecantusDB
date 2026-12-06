@@ -640,10 +640,12 @@ def test_a_contested_distinct_is_cached(rust_mongo: Any, mongod: Any) -> None:
     assert run(rust_mongo) == want
 
 
-@pytest.mark.backlog("RM-969")
+@pytest.mark.backlog_fixed("RM-969")
 def test_a_writes_operation_time_is_its_own(rust_mongo: Any, mongod_rs: Any) -> None:
     """A write's `operationTime` is its own oplog entry's time while other
-    clients write (mongod 8.2.11): a change stream started there sees it."""
+    clients write (mongod 8.2.11): a change stream started there sees it.
+    This server answered its clock, which other clients' writes had moved
+    on."""
 
     def run(client: Any) -> int:
         db = _fresh(client, "rmoptime")

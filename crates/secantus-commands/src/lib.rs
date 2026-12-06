@@ -1058,6 +1058,23 @@ fn dispatch_named(doc: &Document, ctx: &mut CommandContext) -> Document {
         logged
     };
     lastop::end(ctx);
+    // A command that moved its connection's last op answers that op's time
+    // as its `operationTime` (mongod's `computeOperationTime`), not the
+    // clock, which other clients' writes move on before the reply (RM-969).
+    // An oplog position is its entry's timestamp.
+    if ctx.replica_set_name.is_some()
+        && ctx.last_op_seq != last_op_before
+        && !reply.contains_key("operationTime")
+    {
+        let seq = ctx.last_op_seq as u64;
+        reply.insert(
+            "operationTime",
+            bson::Timestamp {
+                time: (seq >> 32) as u32,
+                increment: seq as u32,
+            },
+        );
+    }
     let wait_shape = lastop::wait_shape(client_wc, default_wc.as_ref());
     if counted_write && wait_shape == lastop::WaitShape::Unmatched {
         secantus_core::deadline::unmatched();
