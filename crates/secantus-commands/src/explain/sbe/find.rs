@@ -602,6 +602,9 @@ pub(super) struct Under {
     /// computes, a path sort key's, and two for the `let` of a sort's skip
     /// and limit (measured 8.2.11, 2026-11-30).
     pub frames: u32,
+    /// The query's collator's slot, when the sort under the query took it
+    /// for its keys (`collComparisonKey`).
+    pub collator: Option<Slot>,
 }
 
 /// [`build`], its slots taken from `slots`.
@@ -631,6 +634,7 @@ pub(super) fn unsorted(
             },
             node: front.nodes(),
             frames: filter_frames,
+            collator: None,
         });
     };
     let p = projection(spec);
@@ -707,6 +711,7 @@ pub(super) fn unsorted(
         },
         node: node + u32::from(front.limit > 0),
         frames: filter_frames + adds,
+        collator: None,
     })
 }
 
@@ -836,7 +841,7 @@ pub(super) fn build_sorted(
     keys: &[(String, bool)],
     spec: Option<&Document>,
 ) -> Option<Plan> {
-    sorted(uuid, front, keys, spec, &mut Slots(0)).map(|on| on.plan)
+    sorted(uuid, front, keys, spec, false, &mut Slots(0)).map(|on| on.plan)
 }
 
 /// [`build_sorted`], its slots taken from `slots`: what a `$lookup` over
@@ -846,6 +851,7 @@ pub(super) fn sorted(
     front: &Front,
     keys: &[(String, bool)],
     spec: Option<&Document>,
+    collated: bool,
     slots: &mut Slots,
 ) -> Option<Under> {
     let p = match spec.filter(|p| !p.is_empty()) {
@@ -861,6 +867,11 @@ pub(super) fn sorted(
         return None;
     }
     let paths = keys.iter().filter(|(f, _)| f.contains('.')).count() as u32;
+    // A path's key under a collation passes the collator to
+    // `getNonLeafSortKey*` too: not built (RM-1062).
+    if collated && paths > 0 {
+        return None;
+    }
     // A path's parallel-arrays check is measured only for two levels.
     if keys.len() > 1 && keys.iter().any(|(f, _)| f.split('.').count() > 2) {
         return None;
@@ -897,6 +908,9 @@ pub(super) fn sorted(
         mut env,
         query_plan,
     } = scan(&under, uuid, read, slots)?;
+    // Under a collation the collator's slot is the first after the scan's
+    // (measured 8.2.11, RM-1062: `[s3 = a, s4 = b]`, then `s5`).
+    let collator = collated.then(|| slots.next());
     let mut sources = Vec::new();
     for (field, _) in keys {
         sources.push(fields.iter().find(|(n, _)| n == path_root(field))?.1);
@@ -943,7 +957,16 @@ pub(super) fn sorted(
             "getSortKeyAsc"
         };
         let rest: Vec<&str> = field.split('.').skip(1).collect();
-        let value = if rest.is_empty() {
+        let value = if let Some(c) = collator {
+            // `collComparisonKey(getSortKeyDesc(s3, s4), s4)`.
+            Expr::func(
+                "collComparisonKey",
+                vec![
+                    Expr::func(get, vec![Expr::Slot(*source), Expr::Slot(c)]),
+                    Expr::Slot(c),
+                ],
+            )
+        } else if rest.is_empty() {
             Expr::func(get, vec![Expr::Slot(*source)])
         } else {
             path_key(
@@ -1100,6 +1123,7 @@ pub(super) fn sorted(
         },
         node: top,
         frames: let_frame - 2 + if paged { 2 } else { 0 },
+        collator,
     })
 }
 

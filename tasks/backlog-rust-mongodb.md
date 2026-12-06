@@ -1314,17 +1314,20 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       have, mongod's `otherNss` order is its hash set's, and the rest is
       unmeasured: a probe must find a difference before a test can assert it
       Backlog-ID: RM-532
-- [ ] **A `$lookup` behind a query under a collation is explained as a
-      classic stage.** mongod 8.2.11 explains a `$lookup` under the
-      command's collation as SBE with a `$match`, `$limit`, `$skip` or
-      `$sort` in front of it too; this server's builder (`lookup.rs`'s
-      `build`) declines a filter, an index seek, paging, a sort or a
-      projection under a collation, whichever join follows, and explains a
-      classic `$cursor` and `$lookup`. Measured: the engine and strategy
-      (`HashJoin`) only. The text and slots of each front under the
-      collator are still to measure. Found 2026-12-01 working RM-859.
-      Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_lookup_behind_a_query_under_a_collation_is_explained_as_sbe
-      Backlog-ID: RM-1062
+- [ ] **A `$lookup` behind a string comparison, an index seek or a
+      projection under a collation is explained as a classic stage.**
+      Since RM-1062 (2026-12-06) a `$lookup` under the command's collation
+      is built in SBE behind a filter no collator changes, a `$skip` /
+      `$limit` and a sort on top-level fields (`collComparisonKey`).
+      mongod 8.2.11 builds it behind a filter comparing a string too, the
+      comparison taking the collator (`(move(l2.0) ==[s4] "X")`, the
+      collator's slot the first after the scan's); `lookup.rs`'s
+      `collation_blind` declines any string, regex, object or array operand.
+      An index seek, a `$project` in front and a dotted sort key (the
+      collator passed to `getNonLeafSortKey*` as well) are declined too,
+      and their text is unmeasured. Found 2026-12-06 working RM-1062.
+      Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_lookup_behind_a_string_filter_under_a_collation_is_explained_as_sbe
+      Backlog-ID: RM-1087
 - [ ] **A `$lookup` beside other pushed stages is explained as a classic
       stage.** mongod 8.2.11 runs a `$lookup` in SBE after a `$group`
       in front, and with an inclusion `$project`, `$group` or `$count`

@@ -212,6 +212,30 @@ pub(super) fn limit_one(node: u32) -> Stage {
 }
 
 /// The frames a local field of `n` components takes.
+/// Whether the query `parsed` compares nothing a collation changes: no
+/// string, symbol, regex, object or array operand at any depth, so its
+/// filter is printed as it is without one (RM-1062).
+fn collation_blind(parsed: &Document) -> bool {
+    fn value(v: &Bson) -> bool {
+        match v {
+            Bson::Document(d) => d.keys().all(|k| k.starts_with('$')) && collation_blind(d),
+            Bson::String(_)
+            | Bson::Symbol(_)
+            | Bson::RegularExpression(_)
+            | Bson::JavaScriptCode(_)
+            | Bson::JavaScriptCodeWithScope(_)
+            | Bson::Array(_) => false,
+            _ => true,
+        }
+    }
+    parsed.iter().all(|(k, v)| match (k.as_str(), v) {
+        ("$and" | "$or" | "$nor", Bson::Array(a)) => a
+            .iter()
+            .all(|e| matches!(e, Bson::Document(d) if collation_blind(d))),
+        _ => value(v),
+    })
+}
+
 pub(super) fn frames_taken(n: usize) -> u32 {
     (5 * n as u32).saturating_sub(3).max(2)
 }
@@ -242,12 +266,13 @@ pub(super) fn build(
     if joins.is_empty() || front.seek.as_ref().is_some_and(|s| !s.fetched) {
         return None;
     }
+    // Under a collation a query is built with a filter no collator
+    // changes, paging and a sort (measured 8.2.11, RM-1062); an index
+    // seek, a projection and a filter that compares strings (`==[s4]`)
+    // are not built.
     if collation.is_some()
         && (front.seek.is_some()
-            || front.filter.is_some()
-            || front.skip != 0
-            || front.limit != 0
-            || sort.is_some()
+            || (front.filter.is_some() && !collation_blind(&front.parsed))
             || projection.is_some())
     {
         return None;
@@ -266,12 +291,22 @@ pub(super) fn build(
             },
         mut node,
         frames: mut frame_base,
+        collator: under_collator,
     } = match sort {
-        Some(keys) => super::find::sorted(uuid, front, keys, projection, &mut slots)?,
+        Some(keys) => super::find::sorted(
+            uuid,
+            front,
+            keys,
+            projection,
+            collation.is_some(),
+            &mut slots,
+        )?,
         None => super::find::unsorted(uuid, front, projection, &mut slots)?,
     };
+    // The collator's slot is the first after the query's scan and paging,
+    // or the one a sort took for its keys (measured 8.2.11, RM-1062).
     let collator = collation.map(|c| {
-        let slot = slots.next();
+        let slot = under_collator.unwrap_or_else(|| slots.next());
         env.push((slot, collator_text(c)));
         (slot, c)
     });
