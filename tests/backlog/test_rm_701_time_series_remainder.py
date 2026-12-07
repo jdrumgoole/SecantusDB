@@ -4,14 +4,16 @@ with the method of `test_rm_found_2026_11_09_rm348.py`: 4,000 measurements in
 measurement, count what the cursor still returns: what mongod's read had
 buffered. Each count below was the same in three runs on mongod.
 
-What still reads the collection whole on this server (0.5.3-beta.199):
+What read the collection whole on this server (0.5.3-beta.199), until
+RM-701 was closed (2026-12-07):
 
 * a string filter under a collation (mongod leaves 1,023 for `s >= "s500"`,
   255 for `s < "s100"` beside `{v: 1}`, 1,151 for a string beside a meta
   filter; this server 1,999, 399 and 2,879);
 * an `$expr` that is not one comparison with a constant, beside `{v: 1}`
-  (`$and` of two comparisons: 63; a computed operand: 62; this server 99
-  and 98).
+  (`$and` of two comparisons: 63; a computed operand: 62 or 63, which
+  varied between runs on 2026-12-07, so that case pins this server's 63
+  and mongod within its two; this server 99 and 98).
 
 A TTL index (with the partial filter on the meta field that mongod
 requires), a 2dsphere index, `$where` and `$text` read as mongod does here,
@@ -80,7 +82,7 @@ STRINGS = [
 ]
 
 
-@pytest.mark.backlog("RM-701")
+@pytest.mark.backlog_fixed("RM-701")
 @pytest.mark.parametrize("setup,match,want", [s[1:] for s in STRINGS], ids=[s[0] for s in STRINGS])
 def test_a_time_series_string_filter_under_a_collation_buffers_as_mongod(
     rust_mongo: Any, mongod: Any, setup: Any, match: dict, want: int
@@ -95,17 +97,20 @@ EXPRS = [
         {"$and": [{"$gte": ["$v", 0]}, {"$lt": ["$v", 100]}]},
         63,
     ),
-    ("computed operand", {"$lt": [{"$add": ["$v", 1]}, 100]}, 62),
+    ("computed operand", {"$lt": [{"$add": ["$v", 1]}, 100]}, (62, 63)),
 ]
 
 
-@pytest.mark.backlog("RM-701")
+@pytest.mark.backlog_fixed("RM-701")
 @pytest.mark.parametrize("expr,want", [e[1:] for e in EXPRS], ids=[e[0] for e in EXPRS])
 def test_a_time_series_expr_that_is_no_single_comparison_buffers_as_mongod(
-    rust_mongo: Any, mongod: Any, expr: dict, want: int
+    rust_mongo: Any, mongod: Any, expr: dict, want: Any
 ) -> None:
-    assert _after_delete(mongod, _index_v, _expr(expr)) == want
-    assert _after_delete(rust_mongo, _index_v, _expr(expr)) == want
+    # mongod's count of the computed operand is one of two between runs
+    # (62 or 63, 2026-12-07); a read in order with no bucket bound is 63.
+    choices = want if isinstance(want, tuple) else (want,)
+    assert _after_delete(mongod, _index_v, _expr(expr)) in choices
+    assert _after_delete(rust_mongo, _index_v, _expr(expr)) == choices[-1]
 
 
 # A partial index of a time-series collection must be translatable to the
