@@ -1,0 +1,225 @@
+# Plan: move to WiredTiger 12.0, as mongod 8.2 ships it (RM-611)
+
+**Status:** plan, sized from a probe on 2026-12-07. No code yet.
+
+## Why
+
+RM-611: a `$setWindowFields` spill past about 14 MB takes mongod 8.2's size on
+disk there and this server's here, because the two run different
+WiredTigers. mongod 8.2.11 vendors **WiredTiger 12.0.0** (tag
+`mongodb-8.2.11` of `wiredtiger/wiredtiger`). Here `vendor/wiredtiger` is
+**11.2.0** (tag `mongodb-7.0.34`; CLAUDE.md says 7.0.33, one patch behind
+the submodule). On a 28 MB spill both force-evict pages over
+`memory_page_max=10m`; 12.0 reconciles two of them to the file, and 11.2
+splits its six in memory.
+
+**Decided (Joe, 2026-12-07):** build the spill engine against WiredTiger
+12.0, as mongod 8.2 does. Don't leave the divergence, and don't imitate
+12.0's eviction on 11.2.
+
+## Recommendation: move the whole server, not just the spill engine
+
+The decision allowed either a second WiredTiger build for the spill engine
+or the move to 12.0. This plan recommends the move, for both Rust servers:
+
+- **mongod 8.2 runs 12.0 for its main engine too.** A spill-only 12.0 would
+  leave the main store on the engine mongod does not ship. Every other
+  WiredTiger-shaped answer (statistics, messages, eviction, compaction)
+  would stay 11.2's.
+- **A second build cannot sit in one binary as it stands.** Two static
+  WiredTigers export the same symbols: `wiredtiger_open`, every `__wt_*`.
+  Keeping both needs symbol renaming at the archive level. That means
+  `objcopy --redefine-syms` on Linux, `llvm-objcopy` on macOS (not in the
+  toolchain today) and something else again under MSVC, in every build that
+  links them. The alternative is `dlopen` with private symbols, which the
+  static release binaries do not do.
+- **12.0 already has what three more open items ask for:**
+  - RM-364, the cache wait split into interruptible and mandatory:
+    `WT_STAT_SESSION_CACHE_TIME_INTERRUPTIBLE` and `_MANDATORY` exist in
+    12.0's `wiredtiger.in`.
+  - RM-316 and RM-317, 11.3's compaction estimation and background
+    compaction.
+
+  Also, the `txn_updates` statistic we patch in is native in 12.0.
+
+The cost: both Rust servers link it through `secantus-storage`, so the
+PostgreSQL server moves too. Its commit throughput rests on the dsync
+group-commit patch (below), so its benchmarks are part of the gate.
+
+## What the probe measured (2026-12-07, this Mac)
+
+Probe: a worktree with `vendor/wiredtiger` replaced by `mongodb-8.2.11`. It
+applied only the patches that still apply, refreshed
+`crates/secantus-wiredtiger-sys/wiredtiger`, and ran the bundled build
+(`secantus-wiredtiger-sys`'s CMake path, `CARGO_BUILD_JOBS=3`).
+
+### Patches (`cmake/patch_wt_*.py`)
+
+| patch | kind | on 12.0 |
+| --- | --- | --- |
+| strict, python, helpers, musl, pyapi | build fixes | apply unchanged |
+| `txn_updates` (six files) | a statistic | **retire**: 12.0 has it natively, as key 4004 where the patch assigns 4008 |
+| `dsync_group` (`log.c`, `log_slot.c`) | behaviour: group commit under `method=dsync` | **anchors gone**: port needed |
+| `fsync_group` (`log.c`) | behaviour: one `fsync` credits every written commit | **anchors gone**: port needed |
+
+The log code was renamed more than rewritten. `log.c` and `log_slot.c` are
+2847 and 702 lines (2833 and 688 on 11.2). The internal functions the patches
+anchor on moved from `__wt_` to `__wti_`: `log_release`, `log_slot_init`,
+`log_force_write` and `log_slot_switch`. `log_sync_lock`, `log_sync_cond`,
+`write_lsn`, `sync_lsn` and `WT_LOG_DSYNC` are all still there. So the port
+is re-anchoring and re-reading the slot logic, then re-measuring the
+throughput each patch was justified by:
+- dsync: 30.9k to 37.3k commits/s at 8 clients, `secantusd-pg`, macOS;
+- fsync: commits per `fdatasync` against PostgreSQL's, Linux droplet.
+
+### Build
+
+- One build fix: 12.0's top-level `CMakeLists.txt` adds
+  `add_subdirectory(tools/checksum_bitflip)`. `scripts/wt_sys_refresh.py`
+  strips `tools/`, so the crate build needs that line in `TRIMMED_SUBDIRS`.
+  `_build_wiredtiger` and the wheel's CMake build use the whole source tree
+  and should not need it (to confirm).
+- WiredTiger 12.0 compiled with the crate's flags (`WT_STANDALONE_BUILD=OFF`,
+  builtin snappy/zstd/zlib/lz4).
+- The trimmed crate source is 13.3 MB on disk and 3.8 MB gzipped, under
+  crates.io's 10 MB limit.
+
+### API (`crates/secantus-wt`)
+
+- 12.0 drops six methods: `rename`, `get_rollback_reason`, `join`,
+  `upgrade`, `add_extractor` and `flush_tier`. Only `get_rollback_reason` is
+  called here (`Session::rollback_reason`).
+  - 12.0 replaces it with `get_last_error(session, &err, &sub_level_err,
+    &err_msg)`.
+  - `bindings.rs` regenerates cleanly (`./inv wt-bindings-refresh`): +1470,
+    -1093 lines.
+  - That was the only compile error.
+- **The rollback classification must change with it.**
+  `classify_rollback` reads the reason TEXT for "eviction" or "cache". 12.0's
+  messages are "Cache capacity has overflown" and "Transaction has the oldest
+  pinned transaction ID". The second matches neither word, so a
+  cache-pressure rollback would come out as a retryable `WriteConflict`
+  instead of `TransactionTooLargeForCache`. mongod classifies by the
+  sub-level code (`WT_OLDEST_FOR_EVICTION`, `WT_CACHE_OVERFLOW`); do the
+  same.
+
+### Tests on 12.0
+
+| crate | passed | failed | why |
+| --- | --- | --- | --- |
+| `secantus-wt` | 23 | 2 | `operation_stats`: `txn_updates` counts 5 and 3 where the patch's tests expect 2 and 1 (native counting differs from the patch) |
+| `secantus-storage` | 547 | 7 | six `spill::tests` and one `compact` test |
+
+- **The six spill tests:** `wiredtiger_open` refuses `verbose=[...evict:0...]`,
+  because 12.0 names the category `eviction`. The string is
+  `mongod_message_config()`, whose own comment already says 11.2's `evict`
+  differs from mongod's string. On 12.0 it becomes mongod 8.2.11's exact
+  string. The main engine uses the same string, so the server binary would
+  have failed the same way.
+- **The compact test:** `auto_compact_compacts_in_the_background_and_reports_itself`
+  compares the background-compact statistic names, and 12.0 has more of
+  them.
+- **`txn_updates`:** the arbiter is mongod 8.2.11's `txnNumUpdates`, which is
+  what 12.0 counts natively. The RM-364 regression tests in
+  `tests/backlog/test_rm_355_364.py` compare against mongod, so they settle
+  which count is right. Expect the patch's tests, not 12.0, to be wrong.
+
+### Not yet measured
+
+- The other four WiredTiger-linked crates:
+  - `secantus-storage-adapter`;
+  - `secantusdb` (`secantusd-mdb`);
+  - `secantus-pg`;
+  - `secantus-server-py`.
+- The wheel's CMake build with the SWIG Python bindings. The deprecated
+  `secantus` package still builds WiredTiger, and Rust tests import its
+  `Storage`.
+- Windows: the release cell and `psycopg-windows`.
+- Fidelity against mongod: the backlog verifier, `tests/mongod_live/`, and
+  the store hand-off tests both ways.
+- Throughput, for both servers.
+
+## Phases
+
+Each phase ends green before the next starts. Work in one worktree on one
+branch and land it as ONE PR, since the vendor bump and the patch ports
+cannot land apart (an unpatched 12.0 loses group commit). The PR says the
+PostgreSQL server links it.
+
+1. **Vendor.**
+   - Point `vendor/wiredtiger` at `mongodb-8.2.11`.
+   - Add the `tools/checksum_bitflip` trim to `wt_sys_refresh.py`.
+   - Drop the `txn_updates` patch from both patch lists
+     (`cmake/apply_wt_patches.cmake`, and `scripts/wt_sys_refresh.py`'s
+     `PATCHES`, which `rust_tasks.py` reads), and delete the script.
+   - Refresh the crate source and the bindings.
+   - *Half a day.*
+2. **Port the two group-commit patches.**
+   - Re-anchor to the `__wti_` names and re-read the slot and sync logic
+     against 12.0. Don't port blind: the patch docstrings state the
+     invariants.
+   - Run `tests/test_wt_dsync_group_patch.py` and
+     `tests/test_wt_fsync_group_patch.py`.
+   - Re-measure the dsync numbers on macOS (8 clients, `secantusd-pg`) and
+     the fsync ratio on the Linux droplet, with stock 12.0 as the baseline.
+   - If 12.0's stock code already groups commits, measure that and retire
+     the patch rather than port it.
+   - *One to two days; the riskiest phase.*
+3. **API and configuration.**
+   - `rollback_reason` becomes `get_last_error`, classified by
+     `sub_level_err` as mongod does.
+   - `mongod_message_config()` becomes mongod 8.2.11's exact string
+     (re-measure it from mongod's `Opening WiredTiger` line).
+   - Audit every `wiredtiger_open`, `create` and `alter` config both servers
+     build for keys 12.0 refuses. The probe hit one, in a string shared by
+     every open; the server binaries' strings were not exercised.
+   - *Half a day.*
+4. **Crate tests.**
+   - `cargo fmt` / `clippy -D warnings` / `test` in each of the six
+     WiredTiger-linked crates, each from its own directory.
+   - Fix the three expectations above against mongod, not against 12.0's
+     answer alone.
+   - *Half a day.*
+5. **Fidelity against mongod.**
+   - Build both server binaries and run `python tools/backlog.py verify`
+     (both files), `tests/mongod_live/`, and the store hand-off tests both
+     ways.
+   - The RM-611 gap test should go `FIXED?`: close it. Check RM-364, RM-316
+     and RM-317 for `FIXED?` too, and re-scope each to what 12.0 still
+     leaves.
+   - A newly failing regression test is a 12.0 behaviour change: diagnose
+     it, never deselect it.
+   - *One day.*
+6. **Throughput gate.**
+   - Run the MongoDB latency and concurrency benchmarks and the PostgreSQL
+     commit benchmarks, before and after, on this Mac and the Linux droplet.
+   - A regression blocks the PR until explained. Don't publish website
+     numbers from this branch; regenerate them at the next release, as
+     usual.
+   - *Half a day.*
+7. **Builds and CI.**
+   - The wheel's CMake build (SWIG), `wt-sys.yml`, `crates-package.yml`, the
+     release workflows' Windows cell, `psycopg-windows`, and the CI caches
+     keyed on the WiredTiger source.
+   - Update CLAUDE.md's vendored-version line and the `build-and-test`
+     skill.
+   - *Half a day plus CI time.*
+
+**Size: about five to seven session-days.** Phase 2 carries most of the
+uncertainty. The probe got a 12.0 build to compile and pass 570 of 579 crate
+tests in about an hour, so the vendoring itself is not the cost; the
+measurement is.
+
+## Store format
+
+12.0 writes the files mongod 8.2 writes. Store format 14 (mongod 8.2's
+layout) does not change, so no `secantus.format` bump. A store written by a
+12.0 build will not open in a pre-move build. There are no users to warn
+(2026-11-20), but say it in the changelog fragment.
+
+## Not in scope
+
+- Anything that only makes sense in a multi-node deployment.
+- New 12.0 features mongod 8.2 does not use.
+- The `disaggregated` / page-log methods 12.0 adds (`add_page_log`,
+  `get_page_log`).
