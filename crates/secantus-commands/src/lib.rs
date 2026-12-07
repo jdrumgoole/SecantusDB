@@ -1036,6 +1036,7 @@ fn dispatch_named(doc: &Document, ctx: &mut CommandContext) -> Document {
     lastop::begin(ctx, doc);
     let last_op_before = ctx.last_op_seq;
     let mut reply = dispatch_inner(doc, ctx, started);
+    cursors::note_reply(doc, &reply, ctx);
     // The connection's last op, and the reads of the system's a write that
     // logged nothing makes before its write concern waits (RM-360).
     // `createIndexes` moves it to the system's whatever it did, as mongod's

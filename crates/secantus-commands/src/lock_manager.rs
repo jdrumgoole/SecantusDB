@@ -341,7 +341,11 @@ impl LockManager {
         } else {
             false
         };
+        // The running operation's `currentOp` row reports this owner's
+        // locks, waited for or held (RM-216).
+        crate::ops::note_lock_owner(self, owner);
         let taken = self.acquire_lock(owner, resource, mode);
+        crate::ops::note_locks_taken();
         if taken.is_err() && ticketed {
             self.drop_ticket(owner);
         }

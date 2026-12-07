@@ -326,13 +326,24 @@ fn split_ns(ns: &str) -> (String, String) {
 fn scope_matches(ns: &str, scope: &Scope) -> bool {
     match scope {
         // A cluster stream leaves the internal databases out.
-        Scope::Cluster => !matches!(split_ns(ns).0.as_str(), "admin" | "local" | "config"),
-        Scope::Db(db) => &split_ns(ns).0 == db,
+        Scope::Cluster => {
+            !matches!(split_ns(ns).0.as_str(), "admin" | "local" | "config") && !is_buckets(ns)
+        }
+        Scope::Db(db) => &split_ns(ns).0 == db && !is_buckets(ns),
         Scope::Coll { db, coll } => {
             let (d, c) = split_ns(ns);
             &d == db && &c == coll
         }
     }
+}
+
+/// Whether `ns` is a time-series collection's buckets. mongod's change
+/// stream namespace regex leaves `system.` collections out, so a database or
+/// cluster stream shows none of the buckets' events: a time-series
+/// collection's DDL is seen only through its view (measured 8.2.11,
+/// 2026-11-30; RM-891).
+fn is_buckets(ns: &str) -> bool {
+    split_ns(ns).1.starts_with("system.buckets.")
 }
 
 fn ns_doc(ns: &str) -> Document {
@@ -821,7 +832,12 @@ fn project_view_write(
         event.insert("operationDescription", Bson::Document(op_desc));
     }
     if op_type == "create" {
-        event.insert("nsType", "view");
+        // A view over a buckets collection is a time-series collection, and
+        // its `create` says so (mongod 8.2.11; RM-891).
+        let timeseries = o
+            .get_str("viewOn")
+            .is_ok_and(|v| v.starts_with("system.buckets."));
+        event.insert("nsType", if timeseries { "timeseries" } else { "view" });
     }
     Ok((Some(event), false))
 }

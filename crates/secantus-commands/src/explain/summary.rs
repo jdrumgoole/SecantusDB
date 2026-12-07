@@ -173,6 +173,16 @@ pub(crate) fn plan_info_in(
     plan_info_with(storage, db, request, true)
 }
 
+/// [`plan_info_in`] without the cache key's hashes: what a `currentOp` row
+/// names of a running read's plan (RM-216).
+pub(crate) fn plan_info_unhashed(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    request: &Document,
+) -> PlanInfo {
+    plan_info_with(storage, db, request, false)
+}
+
 /// [`plan_info_in`], with the cache key's hashes when `hashes`.
 fn plan_info_with(
     storage: &dyn crate::storage::Storage,

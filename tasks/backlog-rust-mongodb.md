@@ -1285,22 +1285,22 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       joined object. Found 2026-11-26 working RM-683.
       Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_lookup_among_other_pushed_stages_is_explained_as_sbe
       Backlog-ID: RM-827
-- [ ] **The operation rows `currentOp` lists lack mongod's detail.** Since
+- [ ] **`$currentOp` lists no idle session, and ignores `allUsers`.** Since
       2026-10-20 a registry of running operations stands behind
-      `currentOp`, `$currentOp` (with `idleCursors`) and `killOp`, which
-      ends the operation it names with 11601 wherever it next checks: a
-      waiting getMore, or any scan's deadline poll. Open:
-      - a row has no `currentOpTime`, `lsid`, `planSummary`,
-        `queryFramework`, `numYields`, `locks` or `waitingForLock` (`queues`
-        and `currentQueue` since RM-355, 2026-11-12);
-        a getMore's `cursor` block has only its id; an idle cursor's has no
-        `createdDate`, `lastAccessDate`, `nDocsReturned`, `nBatchesReturned`
-        or `originatingCommand` (the cursor registry does not keep them; its
-        clock is monotonic);
-      - `$currentOp`'s `allUsers`, `idleConnections` and `idleSessions`
-        options are not applied.
+      `currentOp`, `$currentOp` (with `idleCursors`) and `killOp`, and since
+      2026-12-06 its rows carry mongod 8.2.11's `currentOpTime`, `lsid`,
+      `planSummary`, `queryFramework`, `numYields`, `locks`,
+      `waitingForLock` and `lockStats`, and an idle cursor's its dates,
+      counts and `originatingCommand`. Open:
+      - no `idleSession` row: mongod lists a session whose transaction is
+        open but idle (its `lsid`, `transaction`, `locks`) unless
+        `idleSessions: false`;
+      - `allUsers` is not applied (every user's operations are listed);
+      - a running getMore's `cursor` block has only its id and opid;
+      - `numInterruptChecks`, `queryShapeHash` and `delinquencyInfo` are
+        absent from a command's row.
       Backlog-ID: RM-216
-      Verify: tests/backlog/test_rm_216_current_op_fields.py::test_a_running_operations_row_has_mongods_fields, tests/backlog/test_rm_216_current_op_fields.py::test_an_idle_cursors_row_has_mongods_fields
+      Verify: tests/backlog/test_rm_216_current_op_fields.py::test_an_idle_transactions_session_is_listed
 - [ ] **A `dbCheck` run counts fewer interrupt checks than mongod; `applyOps` does not import a collection.**
       Since 2026-11-30 `dbCheck` parses its options, bounds its batches,
       queues its background runs, throttles its checks, reads an
@@ -2014,24 +2014,6 @@ What is left, all on the RUST MongoDB server:
       stats all come from running the plan. Not a printed stand-in.
       Backlog-ID: RM-071
       Verify: tests/backlog/test_rm_057_084.py::test_explain_of_a_group_pushed_into_the_query
-- [ ] **An SBE plan's `InList` is always printed in the command's order.**
-      mongod 8.2.11 sorts some lists in place while it canonicalises the
-      filter, and `slotBasedPlan` shows it: `{$and: [{a: {$in: [2, 1]}},
-      {a: {$in: [4, 3]}}]}` before a `$count` prints `InList(1 2)` and
-      `InList(3 4)`, and `{$or: [{a: {$in: [2, 1]}}, {a: {$gt: 9}}]}`
-      `InList(1 2)`; this server prints `2 1` and `4 3`. The program
-      tests the same values either way. "Two lists on one path" is not the
-      rule. Sorted too: an `$in` beside a `$nin` on the path, two lists
-      of one path in different branches of an `$or`, and with them a list on
-      another path (`{$or: [{b: $in, a: $in}, {b: $in, s: "1"}]}` sorts all
-      three). Not sorted: a lone `$in`, with a `$gt` or `$ne` beside it on
-      the path in an `$and`; a list on a path of its own beside
-      two sorted ones in an `$and`; and two lists of mixed types (`["b", 2,
-      null]`, `[4, "a", 3]`) on one path. Read what sorts `InListData`
-      (the match expression comparison and the `$or` rewrites) before
-      fixing it. Found 2026-11-30 working RM-071.
-      Verify: tests/backlog/test_rm_found_2026_11_30_rm071.py::test_an_in_list_is_printed_in_the_order_canonicalising_left_it
-      Backlog-ID: RM-900
 - [ ] **A fusion's window and group stages report no memory figures.**
       At `executionStats`, mongod 8.2.11 gives each `$_internalSetWindowFields`
       a `$rankFusion` runs (top level and in its input's `$unionWith`) its
@@ -2900,24 +2882,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       Verify: tests/backlog/test_rm_843_concurrent_write.py::test_an_update_does_not_wait_for_a_running_delete_many
       Backlog-ID: RM-843
 
-- [ ] **A change stream shows a time-series collection's buckets, and
-      describes its `create` by the wrong options.** With
-      `showExpandedEvents`, creating `ts`, inserting a measurement and
-      dropping it shows on mongod 8.2.11 one `create` of `ts` described by
-      its view document (`viewOn: "system.buckets.ts"`, the
-      `$_internalUnpackBucket` pipeline; `nsType: "timeseries"`) and one
-      `drop` of `ts`. This server, logging mongod's entries since RM-740,
-      shows the right `modify` and `drop` of `ts` from its `system.views`
-      writes, but also every event of `system.buckets.ts` (its `create`,
-      `createIndexes`, inserts, each `collMod` as a `modify`, its `drop`),
-      and tags the `create` of `ts` `nsType: "view"` (measured 2026-11-30).
-      Without `showExpandedEvents` mongod shows nothing for this DDL, and
-      this server a `drop` of `system.buckets.ts`.
-      The projector must hide the buckets' events and tag a view document
-      on `system.buckets.*` as `timeseries`.
-      Verify: tests/backlog/test_rm_740_timeseries_ddl_log.py::test_a_time_series_collections_ddl_shows_mongods_change_events
-      Backlog-ID: RM-891
-
 ## Found working RM-732, hashed indexes (2026-11-23)
 
 Each was measured against mongod 8.2.11 beside a hashed-index probe
@@ -3035,22 +2999,16 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       Verify: tests/backlog/test_rm_found_rm915.py::test_a_collated_top_k_sort_leaves_ties_as_mongod
       Backlog-ID: RM-1042
 
-## Found working RM-903, a `$limit` copied ahead of an `$unwind` (2026-12-02)
+## Found gating RM-891 (2026-12-06)
 
-- [ ] **A `$limit` is not copied ahead of an `$unwind` that keeps every
-      document when a smaller `$limit` already stands ahead of it.** mongod
-      8.2.11 lists `[$group, {$limit: 20}, $addFields, $unwind
-      (preserveNullAndEmptyArrays), {$limit: 50}]` as `[{$limit: 20},
-      $addFields, {$limit: 50}, $unwind, {$limit: 50}]`: each `$unwind`
-      remembers the smallest `$limit` it pushed, not what stands ahead of it
-      (`DocumentSourceUnwind::_smallestLimitPushedDown`). This server lists
-      no copy: `limits_pass_unwinds` (`explain/hoist.rs`) skips the copy when
-      a `$limit` no larger stands ahead over one-for-one stages, so that a
-      pipeline hoisted again, whose copy has moved into the query, does not
-      gain a second one (without it a collection's `[{$limit: 20},
-      $addFields, $unwind, {$limit: 50}]` hoisted for ever). The rows and
-      the bytes sorted agree; only the listing differs (a `$lookup` in place
-      of the `$addFields` too). Modelling it needs the copy recorded on the
-      `$unwind`, not inferred from its neighbours.
-      Verify: tests/backlog/test_rm_found_2026_12_02_rm903.py::test_a_limit_is_copied_ahead_of_an_unwind_behind_a_smaller_one
-      Backlog-ID: RM-1079
+- [ ] **A kill-loop writer's connection is reset while the server is still
+      up.** `tests/test_rust_crash_kill_loop.py::test_mdb_kill_loop` failed
+      once on a Linux runner (Actions run 47713735329, `mdb-binary (live)`):
+      writer 3 got `AutoReconnect(... [Errno 104] Connection reset by peer)`
+      2.86 s BEFORE the kill, with the server not yet exited and no panic
+      in its tail. The writer's port (40769) was not the port the tail's
+      last restart listened on (36017), so it may be a connection kept
+      from an earlier cycle; not established. The rerun of the same commit
+      passed. mongod never resets a live client's socket.
+      Verify: none -- one failure on a Linux runner, not reproduced; `test_mdb_kill_loop` is where it shows
+      Backlog-ID: RM-1093

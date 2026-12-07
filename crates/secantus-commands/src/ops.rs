@@ -56,7 +56,25 @@ pub struct RunningOp {
     /// The command's ingress and execution admissions, which its row
     /// reports as `queues` (RM-355).
     admission: Option<Admissions>,
+    /// The database the command runs on, which its plan is made in.
+    db: String,
+    /// The locks its statements take, which its row reports.
+    locker: Mutex<OpLocks>,
 }
+
+/// What a command's row reports of its locks: the lock manager its
+/// statements take them in, their latest owners there, and the locks and
+/// flow control tickets taken so far (mongod's `lockStats`).
+#[derive(Default)]
+struct OpLocks {
+    manager: Option<Arc<LockManager>>,
+    owners: Vec<Owner>,
+    taken: OperationLockStats,
+}
+
+/// The owners an operation's row keeps: a statement's owner holds its
+/// locks only while it runs, so only the latest few can hold any.
+const KEPT_OWNERS: usize = 4;
 
 /// An operation's admission contexts: ingress's, then execution's.
 type Admissions = (
@@ -291,8 +309,15 @@ impl RunningOp {
         self.listing_lock().cursor_id()
     }
 
-    /// The operation as `currentOp` lists it, in mongod's field order.
-    pub fn describe(&self, host: &str) -> Document {
+    /// The operation as `currentOp` lists it, in mongod 8.2.11's field
+    /// order. Its plan is made in `storage`, a `getMore`'s for the command
+    /// that opened its cursor in `cursors`.
+    pub fn describe(
+        &self,
+        host: &str,
+        storage: Option<&dyn crate::storage::Storage>,
+        cursors: Option<&crate::cursors::CursorRegistry>,
+    ) -> Document {
         if let (Some(check), Some(state)) = (&self.check, self.check_state()) {
             return self.describe_check(host, check, &state);
         }
@@ -347,27 +372,107 @@ impl RunningOp {
             out.insert("clientMetadata", meta.clone());
         }
         out.insert("active", true);
+        out.insert("currentOpTime", current_op_time());
+        out.insert("isFromUserConnection", true);
+        out.insert("threaded", true);
         out.insert("opid", Bson::Int64(self.opid));
+        if let Some(lsid) = self
+            .session
+            .as_ref()
+            .map(|(id, uid)| lsid_document(id, uid))
+        {
+            out.insert("lsid", lsid);
+        }
         out.insert("secs_running", Bson::Int64(elapsed.as_secs() as i64));
         out.insert("microsecs_running", Bson::Int64(elapsed.as_micros() as i64));
         out.insert("op", op);
         out.insert("ns", ns);
-        out.insert("command", command);
+        out.insert("redacted", false);
+        // A `getMore` runs its cursor's plan, made for the command that
+        // opened it.
+        let origin = cursor_id
+            .and_then(|id| cursors?.listing(id))
+            .and_then(|listing| listing.origin);
+        let planned = origin.as_ref().unwrap_or(&command);
+        let plan = match storage {
+            Some(storage) => {
+                crate::explain::summary::plan_info_unhashed(storage, &self.db, planned)
+            }
+            None => Default::default(),
+        };
+        out.insert("command", command.clone());
         if let Some(id) = cursor_id {
             out.insert(
                 "cursor",
                 doc! {"cursorId": Bson::Int64(id), "operationUsingCursorId": Bson::Int64(self.opid)},
             );
         }
+        if let Some(framework) = plan.framework {
+            out.insert("queryFramework", framework);
+        }
+        if let Some(summary) = plan.summary {
+            out.insert("planSummary", summary);
+        }
+        // It reads on one snapshot, letting go of nothing until it ends: it
+        // never yields.
+        out.insert("numYields", 0_i32);
         if let Some((ingress, execution)) = &self.admission {
             let (queues, current) = crate::admission::current_op_queues(ingress, execution);
             out.insert("queues", queues);
             out.insert("currentQueue", current);
         }
+        let (held, pending, taken) = self.locks_now();
+        out.insert("locks", held);
+        out.insert("waitingForLock", pending.is_some());
+        out.insert("lockStats", taken.locks(pending));
+        // A lone member never lags, so a ticket is never waited for.
+        out.insert("waitingForFlowControl", false);
+        let mut flow_control = Document::new();
+        if taken.flow_control() > 0 {
+            flow_control.insert("acquireCount", taken.flow_control());
+        }
+        out.insert("flowControlStats", flow_control);
         if self.killed() {
             out.insert("killPending", true);
         }
         out
+    }
+
+    fn op_locks(&self) -> MutexGuard<'_, OpLocks> {
+        self.locker.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The locks the operation's statements hold or wait for now, the one
+    /// waited for, and what it has taken so far.
+    fn locks_now(
+        &self,
+    ) -> (
+        Document,
+        Option<(&'static str, crate::lock_manager::Mode)>,
+        OperationLockStats,
+    ) {
+        let (manager, owners, taken) = {
+            let locks = self.op_locks();
+            (
+                locks.manager.clone(),
+                locks.owners.clone(),
+                locks.taken.clone(),
+            )
+        };
+        let mut held = Document::new();
+        let mut pending = None;
+        if let Some(manager) = manager {
+            // The latest owner first: it is the statement running now.
+            for owner in owners.iter().rev() {
+                let (locks, waiting) = manager.held_by(*owner);
+                if !locks.is_empty() || waiting.is_some() {
+                    held = locks;
+                    pending = waiting;
+                    break;
+                }
+            }
+        }
+        (held, pending, taken)
     }
 }
 
@@ -480,6 +585,8 @@ impl OpRegistry {
                 on_kill,
             }),
             check: None,
+            db: String::new(),
+            locker: Mutex::default(),
         });
         self.ops
             .lock()
@@ -526,6 +633,8 @@ impl OpRegistry {
                 execution: Arc::default(),
                 on_kill,
             }),
+            db: String::new(),
+            locker: Mutex::default(),
         });
         self.ops
             .lock()
@@ -673,6 +782,11 @@ pub fn begin(registry: &Arc<OpRegistry>, doc: &Document, ctx: &crate::CommandCon
             ctx.ingress_admission.clone(),
             ctx.execution_admission.clone(),
         )),
+        db: ctx.db_name.clone(),
+        locker: Mutex::new(OpLocks {
+            manager: ctx.locks.clone(),
+            ..OpLocks::default()
+        }),
     });
     let killed = running.killed.clone();
     registry
@@ -738,6 +852,59 @@ impl Drop for ListingGuard {
     }
 }
 
+/// A session's `lsid` as a `currentOp` row has it: its id and its owner's
+/// digest.
+pub(crate) fn lsid_document(id: &[u8], uid: &[u8]) -> Document {
+    doc! {
+        "id": bson::Binary { subtype: bson::spec::BinarySubtype::Uuid, bytes: id.to_vec() },
+        "uid": bson::Binary { subtype: bson::spec::BinarySubtype::Generic, bytes: uid.to_vec() },
+    }
+}
+
+/// The `lsid` of `request`, run on `ctx`'s connection, as a `currentOp` row
+/// has it.
+pub(crate) fn request_lsid(request: &Document, ctx: &crate::CommandContext) -> Option<Document> {
+    let lsid = request.get_document("lsid").ok()?;
+    let id = crate::session::session_id(lsid, "lsid").ok()?;
+    let uid = crate::session::user_digest(&crate::session::authenticated(ctx));
+    Some(lsid_document(&id, &uid))
+}
+
+/// A statement of the operation running on this thread asks `locks` for a
+/// lock as `owner`: its row reports what that owner holds.
+pub(crate) fn note_lock_owner(locks: &LockManager, owner: Owner) {
+    CURRENT.with(|c| {
+        let Ok(c) = c.try_borrow() else { return };
+        let Some(cur) = c.as_ref() else { return };
+        let mut kept = cur.op.op_locks();
+        if !kept
+            .manager
+            .as_ref()
+            .is_some_and(|m| std::ptr::eq(m.as_ref(), locks))
+        {
+            return;
+        }
+        if kept.owners.last() != Some(&owner) {
+            kept.owners.retain(|o| *o != owner);
+            if kept.owners.len() >= KEPT_OWNERS {
+                kept.owners.remove(0);
+            }
+            kept.owners.push(owner);
+        }
+    });
+}
+
+/// The operation running on this thread took a lock: its row's
+/// `lockStats` count it.
+pub(crate) fn note_locks_taken() {
+    CURRENT.with(|c| {
+        let Ok(c) = c.try_borrow() else { return };
+        if let Some(cur) = c.as_ref() {
+            cur.op.op_locks().taken = crate::lock_manager::operation_lock_stats();
+        }
+    });
+}
+
 /// Whether the operation running on this thread has been killed.
 pub fn current_killed() -> bool {
     CURRENT.with(|c| c.borrow().as_ref().is_some_and(|cur| cur.op.killed()))
@@ -747,7 +914,11 @@ pub fn current_killed() -> bool {
 /// inactive ones (`idleConnections`: running `dbCheck`s) and every idle
 /// cursor -- one no running `getMore` is reading. `None` when no
 /// registry is in place (an off-server context).
-pub fn current_op_rows(idle_connections: bool, idle_cursors: bool) -> Option<Vec<Document>> {
+pub fn current_op_rows(
+    idle_connections: bool,
+    idle_cursors: bool,
+    storage: Option<&dyn crate::storage::Storage>,
+) -> Option<Vec<Document>> {
     CURRENT.with(|c| {
         let c = c.borrow();
         let cur = c.as_ref()?;
@@ -755,7 +926,7 @@ pub fn current_op_rows(idle_connections: bool, idle_cursors: bool) -> Option<Vec
         let mut rows: Vec<Document> = ops
             .iter()
             .filter(|op| idle_connections || op.active())
-            .map(|op| op.describe(&cur.host))
+            .map(|op| op.describe(&cur.host, storage, cur.cursors.as_deref()))
             .collect();
         if idle_cursors {
             if let Some(cursors) = &cur.cursors {
@@ -763,21 +934,51 @@ pub fn current_op_rows(idle_connections: bool, idle_cursors: bool) -> Option<Vec
                     if ops.iter().any(|op| op.cursor_id() == Some(snap.cursor_id)) {
                         continue;
                     }
-                    // The registry's clock is monotonic, so there is no
-                    // date to give for the last access.
-                    rows.push(doc! {
-                        "type": "idleCursor",
-                        "host": cur.host.clone(),
-                        "ns": snap.namespace.clone(),
-                        "cursor": {
-                            "cursorId": Bson::Int64(snap.cursor_id),
-                            "tailable": snap.tailable,
-                            "awaitData": snap.await_data,
-                        },
-                    });
+                    rows.push(idle_cursor_row(&cur.host, &snap, storage));
                 }
             }
         }
         Some(rows)
     })
+}
+
+/// An idle cursor's `$currentOp` row, in mongod 8.2.11's field order: its
+/// session, the plan of the command that opened it, and what it has
+/// returned.
+fn idle_cursor_row(
+    host: &str,
+    snap: &crate::cursors::CursorSnapshot,
+    storage: Option<&dyn crate::storage::Storage>,
+) -> Document {
+    let listing = &snap.listing;
+    let mut out = doc! {
+        "type": "idleCursor",
+        "host": host,
+        "ns": snap.namespace.clone(),
+    };
+    if let Some(lsid) = &listing.lsid {
+        out.insert("lsid", lsid.clone());
+    }
+    let db = snap.namespace.split('.').next().unwrap_or("");
+    if let (Some(origin), Some(storage)) = (&listing.origin, storage) {
+        let plan = crate::explain::summary::plan_info_unhashed(storage, db, origin);
+        if let Some(summary) = plan.summary {
+            out.insert("planSummary", summary);
+        }
+    }
+    let mut cursor = doc! {
+        "cursorId": Bson::Int64(snap.cursor_id),
+        "createdDate": listing.created,
+        "lastAccessDate": listing.last_access,
+        "nDocsReturned": listing.docs_returned,
+        "nBatchesReturned": listing.batches_returned,
+        "noCursorTimeout": snap.no_cursor_timeout,
+        "tailable": snap.tailable,
+        "awaitData": snap.await_data,
+    };
+    if let Some(origin) = &listing.origin {
+        cursor.insert("originatingCommand", origin.clone());
+    }
+    out.insert("cursor", cursor);
+    out
 }

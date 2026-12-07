@@ -449,11 +449,18 @@ pub(crate) fn absorb(shape: &mut Shape, pipeline: &[Document]) {
     // stages left read (RM-308); `[$addFields, $limit, $match]` as
     // `[$limit, $match, $addFields]` (RM-371).
     let mut stages: Vec<Bson> = pipeline.iter().cloned().map(Bson::Document).collect();
+    // A pass that ends where the last one did has reached the fixed point:
+    // an `$unwind` copies the `$limit` behind it ahead again each pass, and
+    // the copy merges into a smaller `$limit` the query pulls, where mongod's
+    // `$unwind` remembers the limit it pushed and does not push it twice
+    // (`DocumentSourceUnwind::_smallestLimitPushedDown`, RM-1079).
+    let mut last: Option<Vec<Bson>> = None;
     loop {
         stages = super::hoist::hoist_matches(&stages);
-        if !pull_paging(&mut stages) {
+        if !pull_paging(&mut stages) || last.as_ref() == Some(&stages) {
             break;
         }
+        last = Some(stages.clone());
     }
     let hoisted: Vec<Document> = stages
         .into_iter()

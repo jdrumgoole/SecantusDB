@@ -5781,7 +5781,7 @@ pub fn current_op(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 .snapshot()
                 .iter()
                 .filter(|op| all || op.active())
-                .map(|op| op.describe(&host))
+                .map(|op| op.describe(&host, ctx.storage().ok(), ctx.cursors.as_deref()))
                 .collect()
         }
         None => {

@@ -89,7 +89,7 @@ def test_a_limit_is_copied_ahead_of_an_unwind_that_keeps_all(
     )
 
 
-@pytest.mark.backlog("RM-1079")
+@pytest.mark.backlog_fixed("RM-1079")
 def test_a_limit_is_copied_ahead_of_an_unwind_behind_a_smaller_one(
     rust_mongo: Any, mongod: Any
 ) -> None:
@@ -97,11 +97,25 @@ def test_a_limit_is_copied_ahead_of_an_unwind_behind_a_smaller_one(
     `[$group, {$limit: 20}, $addFields, $unwind, {$limit: 50}]` although
     the `$limit: 20` already lets fewer through: it lists `[{$limit: 20},
     $addFields, {$limit: 50}, $unwind, {$limit: 50}]` (2026-12-02). This
-    server lists no copy."""
+    server listed no copy until it matched only its own copy ahead."""
     tail = [_limit(20), {"$addFields": {"z": 1}}, _keeps("$a"), _limit(50)]
     assert _sorted_and_listed(rust_mongo, _FRONT + tail) == _sorted_and_listed(
         mongod, _FRONT + tail
     )
+
+
+@pytest.mark.backlog_fixed("RM-1079")
+@pytest.mark.parametrize("ahead", [[{"$addFields": {"z": 1}}], []], ids=["transform", "none"])
+def test_a_limit_the_query_takes_ahead_of_an_unwind_is_listed_as_mongod(
+    rust_mongo: Any, mongod: Any, ahead: list
+) -> None:
+    """Over a collection, mongod 8.2.11 lists `[{$limit: 20}, $addFields,
+    $unwind, {$limit: 50}]` as `[$cursor, $addFields, $unwind, {$limit:
+    50}]` (2026-12-07): the copy the `$unwind` pushed merges into the query's
+    `$limit: 20`, and the `$unwind` does not push it again. Copying it on
+    every pass hung this server's `explain` while it was being fixed (RM-1079)."""
+    pipeline = [_limit(20), *ahead, _keeps("$a"), _limit(50)]
+    assert _sorted_and_listed(rust_mongo, pipeline) == _sorted_and_listed(mongod, pipeline)
 
 
 @pytest.mark.backlog_fixed("RM-1080")
