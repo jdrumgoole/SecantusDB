@@ -958,6 +958,15 @@ struct Batch {
     reached_end: bool,
 }
 
+/// How a batch's logging went.
+enum Logging {
+    Logged,
+    /// Its write concern failed: the run ends, its failure recorded.
+    Failed,
+    /// The server is stopping or the run was killed.
+    Killed,
+}
+
 /// A batch's oplog entry, and what its health-log record adds.
 struct Logged<'a> {
     md5: &'a str,
@@ -1040,9 +1049,9 @@ impl Checker<'_> {
 
     /// Write a batch's oplog entry; every
     /// `dbCheckHealthLogEveryNBatches`th of a collection's is recorded in
-    /// the health log too. `false` when the server is stopping or the run
-    /// was killed.
-    fn log_batch(&self, number: i64, batch: Logged<'_>) -> Result<bool, CommandError> {
+    /// the health log too. [`Logging::Killed`] when the server is stopping
+    /// or the run was killed.
+    fn log_batch(&self, number: i64, batch: Logged<'_>) -> Result<Logging, CommandError> {
         let every = self
             .run
             .server
@@ -1076,13 +1085,28 @@ impl Checker<'_> {
             entry.insert("readTimestamp", batch.read_at);
         }
         let Some(ts) = self.run.write(self.runs, ns, entry)? else {
-            return Ok(false);
+            return Ok(Logging::Killed);
         };
         if !self.wait_for_write_concern()? {
-            return Ok(false);
+            return Ok(Logging::Killed);
+        }
+        // A write concern one node cannot satisfy fails mongod 8.2.11's
+        // wait, which ends the run with this record in place of the
+        // batch's (`w: 2`, measured 2026-12-07).
+        if let Some((_, name, msg)) =
+            crate::unsatisfied_write_concern(self.options.write_concern.get("w"))
+        {
+            self.abandon(
+                "error",
+                "collection",
+                "dbCheck failed waiting for writeConcern",
+                format!("{name}: {msg}"),
+                doc! {"lastKey": Document::new()},
+            )?;
+            return Ok(Logging::Failed);
         }
         if !record {
-            return Ok(true);
+            return Ok(Logging::Logged);
         }
         let mut data = Document::new();
         if self.options.params.is_some() {
@@ -1123,7 +1147,7 @@ impl Checker<'_> {
                 "data": data,
             },
         )?;
-        Ok(true)
+        Ok(Logging::Logged)
     }
 
     /// The interrupt checks of mongod 8.2.11's `waitForWriteConcern` for a
@@ -1283,8 +1307,10 @@ impl Checker<'_> {
                     keys: None,
                 },
             )?;
-            if !logged {
-                return Ok(false);
+            match logged {
+                Logging::Logged => {}
+                Logging::Failed => return Ok(true),
+                Logging::Killed => return Ok(false),
             }
             count += batch.count;
             bytes += batch.bytes;
@@ -1869,8 +1895,10 @@ impl Checker<'_> {
                     keys: Some((last, index.spec.clone(), hashed.same)),
                 },
             )?;
-            if !logged {
-                return Ok(false);
+            match logged {
+                Logging::Logged => {}
+                Logging::Failed => return Ok(true),
+                Logging::Killed => return Ok(false),
             }
             // These limits count what was looked up, not what was hashed.
             count += found.count;

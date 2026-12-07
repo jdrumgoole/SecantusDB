@@ -1291,7 +1291,7 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
         `snapshot` one's read timestamp is not kept, so it is absent.
       Backlog-ID: RM-216
       Verify: tests/backlog/test_rm_216_current_op_fields.py::test_a_running_commands_row_counts_its_interrupt_checks
-- [ ] **A `dbCheck` batch's write concern always succeeds; `applyOps` does not import a collection.**
+- [ ] **A queued `dbCheck` run counts no interrupt check; `applyOps` does not import a collection.**
       Since 2026-11-30 `dbCheck` parses its options, bounds its batches,
       queues its background runs, throttles its checks, reads an
       index's own keys for an `extraIndexKeysCheck` (and records the extra
@@ -1322,10 +1322,6 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       - a run that fails inside (a storage error, an `_id` this server
         cannot encode) is a health-log error record in this server's own
         words;
-      - a `batchWriteConcern` no single node can satisfy (`w: 2`) ends
-        mongod 8.2.11's run with a "dbCheck failed waiting for writeConcern"
-        record (UnsatisfiableWriteConcern); here the wait succeeds, and a
-        tag set or unknown mode is not looked at either;
       - a deliberate difference for Joe to confirm: runs with the same
         parameters take turns here. 8.2.11 starts them all at once and its
         queue can then stop until a restart (`sample` shows its
@@ -1336,7 +1332,7 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
         imports the WiredTiger files it names -- with an empty
         `catalogEntry` 8.2.11 exits, so its answer is unmeasured).
       Carried over from RM-416, 2026-11-14.
-      Verify: tests/backlog/test_rm_688_db_check.py::test_an_unsatisfiable_batch_write_concern_fails_the_batch
+      Verify: tests/backlog/test_rm_688_db_check.py::test_a_queued_db_check_counts_one_interrupt_check
       Backlog-ID: RM-688
 - **Scope decision — FTDC has no `tcmalloc` section, which Linux mongod's
   has** (Joe, 2026-12-01: keep mimalloc; this was RM-690). The section is

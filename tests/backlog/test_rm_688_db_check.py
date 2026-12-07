@@ -504,6 +504,28 @@ def test_kill_op_ends_a_queued_db_check(rust_mongo: Any) -> None:
     _seed(client)
 
 
+@pytest.mark.backlog("RM-688")
+def test_a_queued_db_check_counts_one_interrupt_check(rust_mongo: Any) -> None:
+    """mongod 8.2.11's row of a run queued behind another has
+    `numInterruptChecks: 1` (measured 2026-11-30, RM-688's prose); this
+    server's has 0. Not compared live: mongod's queue can stop until a
+    restart (see `test_kill_op_ends_a_queued_db_check`)."""
+    client = rust_mongo
+    _big(client)
+    client[DB].other.insert_one({"_id": 1})
+    everything = {"allUsers": True, "idleConnections": True}
+    client[DB].command({"dbCheck": "big"})
+    client[DB].command({"dbCheck": "other"})
+    _wait("not listed", lambda: len(_rows(client, **everything)) == 2)
+    _wait("not started", lambda: any(r["ns"] for r in _rows(client, **everything)))
+    (queued,) = [r for r in _rows(client, **everything) if not r["ns"]]
+    checks = queued.get("numInterruptChecks")
+    client[DB].big.drop()
+    _wait("still listed", lambda: not _rows(client, **everything))
+    _seed(client)
+    assert checks == 1
+
+
 def _extra_keys_row(client: Any) -> list:
     _seed(client)
     _set(client, maxDbCheckMBperSec=1)
@@ -1130,18 +1152,21 @@ def test_a_batch_write_concern_is_parsed_as_mongods(
     assert answers(rust_mongo) == answers(mongod_rs)
 
 
-@pytest.mark.backlog("RM-688")
+@pytest.mark.backlog_fixed("RM-688")
+@pytest.mark.parametrize("w", [2, "nosuch", {"dc": 1}], ids=["count", "mode", "tags"])
 def test_an_unsatisfiable_batch_write_concern_fails_the_batch(
+    w: Any,
     rust_mongo: Any,
     mongod_rs: Any,  # noqa: F811
 ) -> None:
-    """`w: 2` on one node: mongod 8.2.11 records "dbCheck failed waiting
-    for writeConcern" (UnsatisfiableWriteConcern) and stops the run
-    (2026-12-07); this server's wait succeeds."""
+    """A `w` one node cannot satisfy (`w: 2`, an unknown mode, a tag set):
+    mongod 8.2.11 records "dbCheck failed waiting for writeConcern" with
+    the wait's error and stops the run (2026-12-07); this server's wait
+    succeeded until then."""
 
     def health(client: Any) -> Any:
         _seed(client)
         _quiet(client)
-        return _run(client, {"dbCheck": "a", "batchWriteConcern": {"w": 2, "wtimeout": 300}})[1]
+        return _run(client, {"dbCheck": "a", "batchWriteConcern": {"w": w, "wtimeout": 300}})
 
     assert health(rust_mongo) == health(mongod_rs)

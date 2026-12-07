@@ -1309,6 +1309,43 @@ fn unacknowledged_write_reply(doc: &Document, reply: &mut Document) {
     reply.remove("retriedStmtIds");
 }
 
+/// What a one-node replica set's wait for write concern `w` fails with
+/// (code, name, message), as `attach_write_concern_error` measured it; `None`
+/// when one node satisfies it. `w` is as the error echoes it: a null `w`
+/// already the empty tag.
+pub(crate) fn unsatisfied_write_concern(
+    w: Option<&bson::Bson>,
+) -> Option<(i32, &'static str, String)> {
+    match w? {
+        n @ (bson::Bson::Int32(_)
+        | bson::Bson::Int64(_)
+        | bson::Bson::Double(_)
+        | bson::Bson::Decimal128(_))
+            if write_concern_w_number(n) > 1 =>
+        {
+            Some((
+                100,
+                "UnsatisfiableWriteConcern",
+                "Not enough data-bearing nodes".to_string(),
+            ))
+        }
+        bson::Bson::Null => unsatisfied_write_concern(Some(&bson::Bson::String(String::new()))),
+        bson::Bson::String(tag) if tag != "majority" => Some((
+            79,
+            "UnknownReplWriteConcern",
+            format!("No write concern mode named '{tag}' found in replica set configuration"),
+        )),
+        bson::Bson::Document(tags) => tags.keys().next().map(|key| {
+            (
+                4,
+                "NoSuchKey",
+                format!("No replica set tag key {key} in config"),
+            )
+        }),
+        _ => None,
+    }
+}
+
 /// Attach a `writeConcernError` when the command carried an integer `w > 1`.
 /// SecantusDB advertises as a single-node `secantus` replica set, so a write
 /// concern wider than one node can never be satisfied — mongod returns the write
@@ -1355,31 +1392,8 @@ fn attach_write_concern_error(wc: &Document, provenance: &str, reply: &mut Docum
         }
         other => other.cloned(),
     };
-    let (code, code_name, errmsg) = match &w {
-        Some(
-            n @ (bson::Bson::Int32(_)
-            | bson::Bson::Int64(_)
-            | bson::Bson::Double(_)
-            | bson::Bson::Decimal128(_)),
-        ) if write_concern_w_number(n) > 1 => (
-            100,
-            "UnsatisfiableWriteConcern",
-            "Not enough data-bearing nodes".to_string(),
-        ),
-        Some(bson::Bson::String(tag)) if tag != "majority" => (
-            79,
-            "UnknownReplWriteConcern",
-            format!("No write concern mode named '{tag}' found in replica set configuration"),
-        ),
-        Some(bson::Bson::Document(tags)) => match tags.keys().next() {
-            Some(key) => (
-                4,
-                "NoSuchKey",
-                format!("No replica set tag key {key} in config"),
-            ),
-            None => return,
-        },
-        _ => return,
+    let Some((code, code_name, errmsg)) = unsatisfied_write_concern(w.as_ref()) else {
+        return;
     };
     let mut echoed = Document::new();
     if let Some(w) = w {
