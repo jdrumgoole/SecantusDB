@@ -1248,9 +1248,8 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       Backlog-ID: RM-1087
 - [ ] **A `$lookup` beside other pushed stages is explained as a classic
       stage.** mongod 8.2.11 runs a `$lookup` in SBE after a `$group`
-      in front, and with an inclusion `$project`, `$group` or `$count`
-      after it (a `$project` after it puts a projection of the fields it
-      reads, plus the local field, under it; a `$sort` that reads the
+      in front, and with a `$group` or `$count`
+      after it (a `$sort` that reads the
       `as`, or stands behind an `$addFields`, stays classic behind a
       `$cursor` holding the `$lookup`'s SBE plan); this server explains
       each as a classic `$cursor` and `$lookup`. Built since 2026-11-30: a
@@ -1258,7 +1257,10 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       projections; not under a collation), an exclusion in front (taken
       into the query, and so in SBE, only when the stages after it read the
       whole document: `deps.rs`'s `takes_exclusion`; a stage it does not
-      model keeps the `$lookup` classic), a dotted `as`, and a query a plain index on top-level fields serves
+      model keeps the `$lookup` classic), a dotted `as`, a `$project` after it (since 2026-12-07: a projection of
+      the fields it reads, plus the local field, under the join, the
+      `$project` classic; behind a sort and a `$limit` in front it stays
+      classic here), and a query a plain index on top-level fields serves
       (single-field, compound or multikey, its sort too, forward or
       backward). Bounds past 1,000 point intervals, or with a range
       before another bounded field, are an `ixscan_generic` in mongod and

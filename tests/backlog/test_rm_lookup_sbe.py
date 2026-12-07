@@ -246,7 +246,6 @@ def test_a_lookup_on_a_large_foreign_collection_is_a_nested_loop_join(
 def _shapes(client: Any) -> dict:
     """The shapes still open; what is built is in the `backlog_fixed` tests."""
     pipelines = {
-        "project after": [_join(), {"$project": {"z": 1}}],
         "match after on another field": [_join(), {"$match": {"a": 1}}],
         "group after": [_join(), {"$group": {"_id": "$a"}}],
         "count after": [_join(), {"$count": "n"}],
@@ -261,10 +260,32 @@ def test_a_lookup_among_other_pushed_stages_is_explained_as_sbe(
     mongod_rs: Any,  # noqa: F811
 ) -> None:
     """mongod 8.2.11 runs a `$lookup` in SBE beside a `$group` before it, a
-    `$project`, `$group` or `$count` after it (a `$project` after it puts a
-    projection of the fields it reads under it);
-    this server explains each as a classic `$cursor` and `$lookup`."""
+    `$group` or `$count` after it; this server explains each as a classic
+    `$cursor` and `$lookup`."""
     assert _shapes(rust_mongo) == _shapes(mongod_rs)
+
+
+def _projected_after(client: Any) -> dict:
+    pipelines = {
+        "inclusion": [_join(), {"$project": {"z": 1}}],
+        "computed": [_join(), {"$project": {"q": {"$add": ["$a", 1]}}}],
+        "dotted": [_join(), {"$project": {"z": 1, "x.y": 1}}],
+        "no _id": [{"$match": {"a": {"$gt": 1}}}, _join(), {"$project": {"z": 1, "_id": 0}}],
+        "two joins": [_join(), _join(**{"as": "w"}), {"$project": {"z": 1}}],
+    }
+    return {name: _sbe_run(client, p) for name, p in pipelines.items()}
+
+
+@pytest.mark.backlog_fixed("RM-827")
+def test_a_lookup_before_a_project_is_explained_as_sbe(
+    rust_mongo: Any,
+    mongod_rs_no_yield: Any,
+) -> None:
+    """mongod 8.2.11 runs a `$lookup` followed by a `$project` in SBE over
+    a projection of the fields the `$project` reads and the local field,
+    the `$project` classic behind the `$cursor`; this server explained it
+    as a classic `$cursor` and `$lookup`."""
+    assert _projected_after(rust_mongo) == _projected_after(mongod_rs_no_yield)
 
 
 def _sbe_run(client: Any, pipeline: list, indexes: tuple = (), local: list | None = None) -> Any:

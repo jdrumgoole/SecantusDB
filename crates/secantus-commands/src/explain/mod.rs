@@ -3152,7 +3152,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 let projection = s
                     .projection
                     .as_ref()
-                    .filter(|p| s.projection_stage.is_some() && !p.is_empty())
+                    .filter(|p| !p.is_empty())
                     .map(dotted_projection)
                     .map(|mut p| {
                         // SBE names only the fields an exclusion drops.
@@ -4056,7 +4056,14 @@ fn sbe_front(
                 Some("$match") => st.get_document("$match").is_ok_and(&reads_joined),
                 _ => false,
             });
-    let lookups = if lookups.len() == pushed && whole {
+    // A `$project` after that keeps or computes fields: mongod puts a
+    // projection of the fields it reads, and the local field, under the
+    // join (`s.projection`, with no `$project` in front), and the `$project`
+    // stays classic behind the `$cursor` (measured 8.2.11, RM-827).
+    let read_fields = s.projection_stage.is_none()
+        && s.projection.as_ref().is_some_and(|p| !p.is_empty())
+        && matches!(after, [st] if st.contains_key("$project") && !shape::is_exclusion_stage(st));
+    let lookups = if lookups.len() == pushed && (whole || read_fields) {
         lookups
     } else {
         vec![]
