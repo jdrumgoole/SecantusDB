@@ -3145,3 +3145,17 @@ def test_a_write_line_says_how_its_plan_was_chosen(rust_mongo: Any, mongod_rs: A
     assert ("WRITE", True) in answers["range"]["mongod"]
     for name, a in answers.items():
         assert a["rust"] == a["mongod"], name
+
+
+@pytest.mark.backlog_fixed("RM-1085")
+def test_rust_mongo_does_not_yield_on_the_clock_beside_a_yield_free_mongod(
+    rust_mongo: Any, mongod_rs_no_yield: Any
+) -> None:
+    """RM-1085: a comparison with `mongod_rs_no_yield` runs this server
+    without time-based yields too (`rust_mongo_no_yield_beside_mongods`).
+    With mongod's 10 ms period left on here, a collectionless `$lookup`
+    aggregate on a loaded runner yielded once and counted a global IS more
+    than mongod (run 47556308827)."""
+    for client in (rust_mongo, mongod_rs_no_yield):
+        got = client.admin.command("getParameter", 1, internalQueryExecYieldPeriodMS=1)
+        assert got["internalQueryExecYieldPeriodMS"] == 86_400_000
