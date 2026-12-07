@@ -1569,14 +1569,6 @@ Still different:
 - **Not a divergence a server could close — `dbHash` on `admin`.**
   `admin.system.keys` holds random signing keys, a digest no server could
   match (formerly part of RM-040).
-- [ ] **`latencyStats` and `top` do not count a `$graphLookup`'s searches.**
-      mongod counts an access of the stage's collection for each search it
-      makes, which its cache of what earlier searches found decides (10 for
-      10 documents, 2026-12-01). Here the stage reads its collection once
-      and nothing is counted: it needs mongod's searches and cache.
-      (Found with RM-924.)
-      Verify: tests/backlog/test_rm_040_split.py::test_latency_stats_count_a_graph_lookups_searches
-      Backlog-ID: RM-961
 - [ ] **`top` does not list the namespaces the server reads itself.**
       mongod's `top` lists every namespace it has a record of, its own
       reads and writes included: on a fresh 8.2.11 replica set

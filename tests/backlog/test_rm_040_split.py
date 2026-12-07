@@ -248,10 +248,11 @@ def test_latency_stats_end_with_the_collection(rust_mongo: Any, mongod_rs: Any, 
     assert run(rust_mongo) == want
 
 
-@pytest.mark.backlog("RM-961")
+@pytest.mark.backlog_fixed("RM-961")
 def test_latency_stats_count_a_graph_lookups_searches(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 counts an access of a `$graphLookup`'s collection for
-    each search it makes."""
+    each search it makes. This server read the collection once and counted
+    nothing."""
 
     def run(client: Any) -> tuple:
         db = _fresh(client, "rm924graph")

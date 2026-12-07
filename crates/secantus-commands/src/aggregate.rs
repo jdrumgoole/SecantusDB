@@ -4525,9 +4525,22 @@ fn apply_graph_lookup(
     let foreign: Vec<Document> = collection_documents(storage, db, from, &Document::new(), None)?;
 
     let mut out = Vec::with_capacity(docs.len());
+    let mut searches = GraphSearches::default();
     for doc in docs {
         let seed = secantus_core::expressions::evaluate(&doc, start_with, vars)
             .map_err(|_| bad_value("$graphLookup startWith expression not supported"))?;
+        // mongod counts an access of `from` for each search it makes.
+        for _ in 0..searches.walk(
+            &foreign,
+            &seed,
+            connect_from,
+            connect_to,
+            max_depth,
+            restrict,
+            vars,
+        ) {
+            drop(crate::topstats::read(db, from));
+        }
         let walked = graph_walk(
             &foreign,
             &seed,
@@ -4759,6 +4772,104 @@ fn apply_union_with(
 
 /// BFS over `foreign` from `seed`, chasing `connect_from` → `connect_to`.
 /// Dedups by `_id` (a doc is collected at most once, at its shallowest depth).
+/// The searches mongod 8.2.11's `$graphLookup` makes of its `from`
+/// collection (`DocumentSourceGraphLookUp::performSearch`): a walk goes a
+/// depth at a time, and each depth queries, in one search, the values of its
+/// frontier that the stage's cache does not hold. The cache keeps, across
+/// input documents, each document a search found under its `connectToField`
+/// values; a value no document matched is not kept, so it is searched again.
+#[derive(Default)]
+struct GraphSearches {
+    cache: std::collections::HashMap<Vec<u8>, Vec<usize>>,
+}
+
+impl GraphSearches {
+    /// A value's cache key: numbers that compare equal share one.
+    fn key(value: &Bson) -> Vec<u8> {
+        let number = match value {
+            Bson::Int32(i) => Some(f64::from(*i)),
+            Bson::Int64(i) => Some(*i as f64),
+            Bson::Double(d) => Some(*d),
+            _ => None,
+        };
+        match number {
+            // `+ 0.0` folds -0 into 0.
+            Some(n) => graph_id_key(Some(&Bson::Double(n + 0.0))),
+            None => graph_id_key(Some(value)),
+        }
+    }
+
+    fn values(value: &Bson) -> Vec<Bson> {
+        match value {
+            Bson::Array(items) => items.clone(),
+            other => vec![other.clone()],
+        }
+    }
+
+    /// The searches one input document's walk from `seed` makes.
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        &mut self,
+        foreign: &[Document],
+        seed: &Bson,
+        connect_from: &str,
+        connect_to: &str,
+        max_depth: i64,
+        restrict: Option<&Document>,
+        vars: &Vars,
+    ) -> usize {
+        let mut searches = 0;
+        let mut visited: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+        let mut frontier = Self::values(seed);
+        let mut depth = 0;
+        while !frontier.is_empty() && depth <= max_depth {
+            let mut found: Vec<usize> = Vec::new();
+            let mut queried: Vec<Bson> = Vec::new();
+            let mut seen_keys = std::collections::HashSet::new();
+            for value in frontier.drain(..) {
+                let key = Self::key(&value);
+                if !seen_keys.insert(key.clone()) {
+                    continue;
+                }
+                match self.cache.get(&key) {
+                    Some(hits) => found.extend(hits),
+                    None => queried.push(value),
+                }
+            }
+            if !queried.is_empty() {
+                searches += 1;
+                for (i, fdoc) in foreign.iter().enumerate() {
+                    if let Some(r) = restrict {
+                        if !secantus_core::query::matches(fdoc, r, vars, None).unwrap_or(false) {
+                            continue;
+                        }
+                    }
+                    let target = secantus_core::get_path(fdoc, connect_to);
+                    if queried.iter().any(|v| graph_values_match(v, target)) {
+                        let keys = target.map(Self::values).unwrap_or_default();
+                        for k in keys {
+                            let slot = self.cache.entry(Self::key(&k)).or_default();
+                            if !slot.contains(&i) {
+                                slot.push(i);
+                            }
+                        }
+                        found.push(i);
+                    }
+                }
+            }
+            for i in found {
+                if visited.insert(graph_id_key(foreign[i].get("_id"))) {
+                    if let Some(next) = secantus_core::get_path(&foreign[i], connect_from) {
+                        frontier.extend(Self::values(next));
+                    }
+                }
+            }
+            depth += 1;
+        }
+        searches
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn graph_walk(
     foreign: &[Document],
