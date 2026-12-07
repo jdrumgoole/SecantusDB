@@ -19,6 +19,7 @@ from pymongo.errors import PyMongoError
 
 from tests.backlog.conftest import _RS_BANNER, RS_BINARY, drain_output
 from tests.backlog.test_rm_057_084 import mongod_rs  # noqa: F401 - fixture
+from tests.server_pipes import watch_server
 
 
 def _answer(fn: Any) -> tuple:
@@ -87,6 +88,7 @@ def test_rotate_certificates_reloads_the_files(tmp_path: Any) -> None:
         stderr=subprocess.STDOUT,
         text=True,
     )  # fmt: skip
+    watch_server(proc, str(tmp_path / "store"))
     try:
         assert proc.stdout is not None
         m = _RS_BANNER.search(proc.stdout.readline())

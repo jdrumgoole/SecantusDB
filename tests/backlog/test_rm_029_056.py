@@ -28,6 +28,7 @@ from tests.backlog.conftest import (
     drain_output,
     mongo_answer,
 )
+from tests.server_pipes import watch_server
 
 pymongo = pytest.importorskip("pymongo")
 
@@ -899,6 +900,7 @@ def _start_rust(store: pathlib.Path) -> tuple[subprocess.Popen, Any]:
         stderr=subprocess.STDOUT,
         text=True,
     )
+    watch_server(proc, str(store))
     assert proc.stdout is not None
     m = _RS_BANNER.search(proc.stdout.readline())
     assert m, "secantusd-mdb did not start"

@@ -20,6 +20,7 @@ import pymongo
 import pytest
 
 from tests.backlog.conftest import RS_BINARY, drain_output
+from tests.server_pipes import watch_server
 
 _BANNER = re.compile(r"secantusd-mdb listening on (\S+):(\d+)")
 
@@ -33,6 +34,7 @@ def _start(store: pathlib.Path, *flags: str) -> tuple[subprocess.Popen, int | No
         stderr=subprocess.STDOUT,
         text=True,
     )
+    watch_server(proc, str(store))
     assert proc.stdout is not None
     seen = []
     for _ in range(50):

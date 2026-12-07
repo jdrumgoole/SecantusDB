@@ -23,6 +23,7 @@ import pytest
 from bson import Binary, Int64
 
 from tests.backlog.conftest import _RS_BANNER, RS_BINARY, drain_output
+from tests.server_pipes import watch_server
 
 
 @contextlib.contextmanager
@@ -36,6 +37,7 @@ def _rust_on(store: str, *flags: str, crash: bool = False) -> Iterator[tuple[str
         stderr=subprocess.STDOUT,
         text=True,
     )
+    watch_server(proc, store)
     try:
         assert proc.stdout is not None
         line, m = "", None

@@ -111,9 +111,9 @@ _WATCHDOG = Path(__file__).with_name("_mongod_watchdog.py")
 _WATCHDOGS: list[subprocess.Popen[bytes]] = []
 
 
-def watch_server(proc: subprocess.Popen, home: os.PathLike[str] | str) -> None:
+def watch_server(proc: subprocess.Popen, home: os.PathLike[str] | str | None) -> None:
     """Stop `proc` if this process dies first, and remove `home` too when it
-    is under the temp directory (a store elsewhere is kept).
+    is under the temp directory (a store elsewhere, or `None`, is kept).
 
     Call it right after starting a server. A run that died without stopping
     its servers left them running, reparented to PID 1; the temp sweep then
@@ -124,8 +124,8 @@ def watch_server(proc: subprocess.Popen, home: os.PathLike[str] | str) -> None:
     if sys.platform == "win32":
         return
     temp = os.path.realpath(tempfile.gettempdir())
-    store = os.path.realpath(home)
-    keep = store == temp or os.path.commonpath([temp, store]) != temp
+    store = "" if home is None else os.path.realpath(home)
+    keep = home is None or store == temp or os.path.commonpath([temp, store]) != temp
     # A finished watchdog is reaped here, or a module of servers leaves one
     # zombie each.
     _WATCHDOGS[:] = [w for w in _WATCHDOGS if w.poll() is None]

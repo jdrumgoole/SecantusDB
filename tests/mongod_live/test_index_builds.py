@@ -33,6 +33,7 @@ from bson import Binary
 
 from tests.backlog.conftest import _RS_BANNER, RS_BINARY, drain_output
 from tests.mongod_live.conftest import same
+from tests.server_pipes import watch_server
 
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 #: Reply fields that are per-server by nature.
@@ -77,6 +78,7 @@ def _start_rust(store: str) -> tuple[subprocess.Popen, pymongo.MongoClient]:
         stderr=subprocess.STDOUT,
         text=True,
     )
+    watch_server(proc, os.path.join(store, "data"))
     assert proc.stdout is not None
     line, m = "", None
     for _ in range(50):

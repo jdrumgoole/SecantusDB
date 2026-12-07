@@ -26,6 +26,7 @@ import pytest
 from bson import SON
 
 from tests.backlog.conftest import RS_BINARY, drain_output, mongo_answer
+from tests.server_pipes import watch_server
 
 _RS_BANNER = re.compile(r"secantusd-mdb listening on (\S+):(\d+)")
 
@@ -71,6 +72,7 @@ def _start_rust(store: pathlib.Path, extra: list[str]) -> tuple[subprocess.Popen
         stderr=subprocess.STDOUT,
         text=True,
     )
+    watch_server(proc, str(store))
     assert proc.stdout is not None
     seen: list[str] = []
     m = None

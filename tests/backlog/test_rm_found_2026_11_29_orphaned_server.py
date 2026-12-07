@@ -80,11 +80,11 @@ _STARTS_THE_BINARY = ("RS_BINARY", "secantusd-mdb", "SECANTUSDB_BIN")
 _WATCHES = ("_start_watchdog", "watch_server(", "_mongod_watchdog")
 
 
-@pytest.mark.backlog("RM-897")
+@pytest.mark.backlog_fixed("RM-897")
 def test_every_test_that_starts_a_rust_server_watches_its_owner() -> None:
-    """`rust_mongo_server` starts the watchdog; the test files that run
-    `subprocess.Popen` on the binary themselves do not yet, so their server
-    still outlives a killed test process."""
+    """`rust_mongo_server` started the watchdog; the test files that ran
+    `subprocess.Popen` on the binary themselves did not, so their server
+    outlived a killed test process. Each now calls `watch_server` on it."""
     unwatched = sorted(
         str(path.relative_to(ROOT))
         for path in (ROOT / "tests").rglob("*.py")

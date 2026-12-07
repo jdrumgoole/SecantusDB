@@ -32,6 +32,7 @@ from tests.backlog.conftest import (
     rust_mongo_server,
 )
 from tests.mongod_reference import MONGOD, _LostPortRace, _wait_owned
+from tests.server_pipes import watch_server
 
 #: `storage.bson` in a mongod 8.2.11 store (phase 0b).
 MONGOD_STORAGE_BSON = {
@@ -102,6 +103,7 @@ def _mongod_on(
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        watch_server(proc, dbpath)
         try:
             owned = _wait_owned(proc, member_port, 60)
         except _LostPortRace:
@@ -839,6 +841,7 @@ def _write_until(
         text=True,
         env={**os.environ, **(env or {})},
     )
+    watch_server(proc, str(store))
     try:
         assert proc.stdout is not None
         m = None
@@ -931,6 +934,7 @@ def _open_and_kill(
         text=True,
         env={**os.environ, **(env or {})},
     )
+    watch_server(proc, str(store))
     try:
         assert proc.stdout is not None
         for _ in range(40):
@@ -1261,6 +1265,7 @@ def _killed_secantus_store(store: Path, setup: Any, *extra: str) -> int:
         stderr=subprocess.STDOUT,
         text=True,
     )
+    watch_server(proc, str(store))
     try:
         assert proc.stdout is not None
         m = None
@@ -1730,6 +1735,7 @@ def _mongod_standalone_on(
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        watch_server(proc, dbpath)
         try:
             owned = _wait_owned(proc, port, 60)
         except _LostPortRace:
@@ -1986,6 +1992,7 @@ def _secantus_open(store: Path) -> tuple[str, str]:
         stderr=subprocess.STDOUT,
         text=True,
     )
+    watch_server(proc, str(store))
     assert proc.stdout is not None
     lines = []
     try:

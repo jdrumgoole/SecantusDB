@@ -44,6 +44,8 @@ from typing import Any
 
 import pytest
 
+from tests.server_pipes import watch_server
+
 pymongo = None
 psycopg = None
 with contextlib.suppress(ImportError):
@@ -96,6 +98,7 @@ class _Server:
         self.proc = subprocess.Popen(
             argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env
         )
+        watch_server(self.proc, None)
         assert self.proc.stdout is not None
         self.tail: collections.deque[str] = collections.deque(maxlen=200)
         m = None

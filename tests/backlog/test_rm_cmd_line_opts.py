@@ -15,6 +15,7 @@ import pymongo
 import pytest
 
 from tests.backlog.conftest import _RS_BANNER, RS_BINARY, drain_output
+from tests.server_pipes import watch_server
 
 
 @pytest.mark.backlog_fixed("RM-425")
@@ -24,6 +25,7 @@ def test_get_cmd_line_opts_reports_the_command_line(tmp_path: pathlib.Path) -> N
     store = tmp_path / "store"
     argv = [str(RS_BINARY), "--port", "0", "--storage-path", str(store)]
     proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    watch_server(proc, store)
     try:
         assert proc.stdout is not None
         line, m = "", None

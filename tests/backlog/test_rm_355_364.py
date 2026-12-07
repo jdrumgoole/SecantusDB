@@ -20,6 +20,7 @@ import pytest
 from pymongo.write_concern import WriteConcern
 
 from tests.backlog.opdebug import fresh, logged, no_timed_batches, no_timed_yields, seed
+from tests.server_pipes import watch_server
 
 
 def _both(
@@ -193,6 +194,7 @@ def test_storage_says_what_the_engine_read(tmp_path: Any) -> None:
             stderr=subprocess.STDOUT,
             text=True,
         )
+        watch_server(proc, str(tmp_path))
         assert proc.stdout is not None
         line, m = "", None
         for _ in range(20):

@@ -20,6 +20,7 @@ from pymongo.errors import PyMongoError
 
 from tests.backlog.conftest import _RS_BANNER, RS_BINARY, drain_output
 from tests.backlog.test_rm_057_084 import auth_rust, mongod_rs  # noqa: F401 - fixture
+from tests.server_pipes import watch_server
 
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 SKIP = ("$clusterTime", "operationTime", "electionId", "opTime", "commitQuorum")
@@ -164,6 +165,7 @@ def _start(store: Any) -> tuple[subprocess.Popen, Any]:
         stderr=subprocess.STDOUT,
         text=True,
     )
+    watch_server(proc, str(store))
     assert proc.stdout is not None
     m = _RS_BANNER.search(proc.stdout.readline())
     assert m, "secantusd-mdb did not start"

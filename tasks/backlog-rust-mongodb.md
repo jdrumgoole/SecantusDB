@@ -2877,41 +2877,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
 
 ## Found reading this Mac's crash reports (2026-11-29)
 
-- [ ] **A test's `secantusd-mdb` outlives the test process that started it,
-      and panics when its store is removed.** This Mac holds 20
-      `secantusd-mdb` crash reports from 2026-11-24 to 2026-11-29
-      (`~/Library/Logs/DiagnosticReports/secantusd-mdb-*.ips`), all SIGABRT
-      through `secantus_wt::handle_error`: WiredTiger panics in
-      `__log_server` (6), `__wt_block_checkpoint_resolve` under
-      `__wt_meta_track_off` (7), `__wt_log_slot_switch` (2),
-      `__wt_block_read_off` (1) and `__wt_reconcile` under a checkpoint's
-      `__wt_sync_file` (1), and 3 Rust panics. In 14 of the 20 the
-      report's `parentProc` is `launchd` (pid 1): the server had been
-      reparented, and it died 20 s to 27 min after it started. The fixtures
-      that start one (`tests/backlog/conftest.py::rust_mongo_server`, and
-      the others like it) stop it only in a `finally`, which a SIGKILLed or
-      abandoned test process never runs, and they put its store under
-      pytest's base temp directory, which a later pytest run deletes. So
-      the orphan keeps serving a store that is then removed under it, and
-      WiredTiger panics on the missing files: RP-1344 reproduces the
-      `__log_server` shape by removing a live store's `journal/`, and has
-      the same panics from `secantusd-pg`. The fix is the harness's, as
-      RM-804's watchdog is for the reference mongods: mongod itself does
-      not exit when its parent dies either. No user data is at risk (these
-      are test stores), but each panic is a server killed mid-run, and the
-      orphans hold ports and stores until they die.
-      **In part since 2026-11-29:** `rust_mongo_server`, which `tests/backlog`
-      and `tests/mongod_live` take their servers from, starts the RM-804
-      watchdog (`test_a_killed_owner_takes_its_rust_server_with_it`). What
-      is left: the test files that run `subprocess.Popen` on the binary
-      themselves (the gap test lists them; the PG server's files and
-      `tests/server_pipes.py` watch theirs through `watch_server` since
-      RP-1344). The sweep that removes the store (`_sweep_stale_pytest_tmp`
-      reaping a dead run's tree under its orphaned server) is RP-1344's, on
-      pg-batch.
-      Verify: tests/backlog/test_rm_found_2026_11_29_orphaned_server.py::test_every_test_that_starts_a_rust_server_watches_its_owner
-      Backlog-ID: RM-897
-
 - [ ] **Two clustered `_id` bounds left over from RM-949.** mongod
       8.2.11 prints the bracket's double for an `$eq` of Decimal128 NaN
       (`minRecord`) under a collation, and bounds a clustered `_id`
