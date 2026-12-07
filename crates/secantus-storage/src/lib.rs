@@ -52,7 +52,7 @@ use secantus_core::{get_path, get_path_values};
 /// The engine error [`StorageError::Wt`] carries, nameable by the crates
 /// that see it (a [`ReadFault`] in a test builds one).
 pub use secantus_wt::WtError;
-use secantus_wt::{Connection, Cursor, Session};
+use secantus_wt::{Connection, Cursor, RollbackReason, Session};
 
 /// The literal BSON decoder, for the crates that depend on this one.
 pub use secantus_core::bsondoc;
@@ -3312,10 +3312,10 @@ const DEFAULT_CONFIG: &str = "create,session_max=1000,cache_size=4G,\
 /// recovery, checkpoint and compaction progress at verbosity 1 with each
 /// other category at 0 (`INFO`). Appended by the MongoDB server, whose log
 /// carries each message as mongod's does (`WiredTiger message`, 22430).
-/// The vendored WiredTiger 7.0 has no `live_restore` categories and names
-/// eviction `evict`; those differ from mongod's string.
+/// The vendored WiredTiger is mongod 8.2.11's 12.0, so the string is
+/// mongod's exactly (RM-611).
 pub fn mongod_message_config() -> &'static str {
-    "json_output=(error,message),verbose=[recovery_progress:1,checkpoint_progress:1,compact_progress:1,backup:0,checkpoint:0,compact:0,evict:0,fileops:0,history_store:0,recovery:0,rts:0,salvage:0,tiered:0,timestamp:0,transaction:0,verify:0,log:0]"
+    "json_output=(error,message),verbose=[recovery_progress:1,checkpoint_progress:1,compact_progress:1,live_restore_progress:1,backup:0,checkpoint:0,compact:0,eviction:0,fileops:0,history_store:0,live_restore:0,recovery:0,rts:0,salvage:0,tiered:0,timestamp:0,transaction:0,verify:0,log:0]"
 }
 
 pub fn wt_config(
@@ -3600,25 +3600,16 @@ impl std::fmt::Display for StorageError {
     }
 }
 impl std::error::Error for StorageError {}
-/// Whether a WiredTiger rollback reason names cache pressure rather than a
-/// concurrency race. WT phrases it as the oldest pinned transaction being
-/// rolled back for eviction, or plain cache overflow, depending on version —
-/// match on the distinguishing words rather than a whole sentence.
-fn rollback_reason_is_cache_pressure(reason: &str) -> bool {
-    let r = reason.to_ascii_lowercase();
-    r.contains("eviction") || r.contains("cache")
-}
-
 /// Turn a WiredTiger rollback reason into the error it deserves: cache
-/// pressure is `TransactionTooLargeForCache` (not retryable — a retry rebuilds
-/// the same unevictable pile), anything else is the retryable `WriteConflict`.
-/// An absent reason stays a `WriteConflict`, the safe default: it keeps the
+/// pressure (`WT_CACHE_OVERFLOW`, `WT_OLDEST_FOR_EVICTION`, as mongod 8.2's
+/// `rollbackReasonWasCachePressure` reads them) is
+/// `TransactionTooLargeForCache` (not retryable -- a retry rebuilds the same
+/// unevictable pile), anything else is the retryable `WriteConflict`. An
+/// absent reason stays a `WriteConflict`, the safe default: it keeps the
 /// retry behaviour every caller already has.
-fn classify_rollback(reason: Option<String>) -> StorageError {
+fn classify_rollback(reason: Option<RollbackReason>) -> StorageError {
     match reason {
-        Some(r) if rollback_reason_is_cache_pressure(&r) => {
-            StorageError::TransactionTooLargeForCache
-        }
+        Some(r) if r.is_cache_pressure() => StorageError::TransactionTooLargeForCache,
         _ => StorageError::WriteConflict,
     }
 }
@@ -3626,7 +3617,7 @@ fn classify_rollback(reason: Option<String>) -> StorageError {
 /// The active user transaction's rollback reason, if a statement of one is
 /// running on this thread. Read immediately after a failing call, which is the
 /// only point WiredTiger's buffer still holds this transaction's reason.
-fn active_txn_rollback_reason() -> Option<String> {
+fn active_txn_rollback_reason() -> Option<RollbackReason> {
     let p = ACTIVE_TXN_SESSION.with(|c| c.get());
     if p.is_null() {
         return None;
@@ -30391,39 +30382,44 @@ mod tests {
         Untimestamped(session)
     }
 
-    /// The rollback-reason classifier that decides whether a `WT_ROLLBACK` was
-    /// cache pressure (not retryable — `TransactionTooLargeForCache`) or a
-    /// concurrency race (retryable — `WriteConflict`). The strings are the ones
-    /// WiredTiger actually emits across the versions we link.
+    fn reason(sub_level: i32) -> Option<RollbackReason> {
+        Some(RollbackReason {
+            sub_level,
+            message: String::new(),
+        })
+    }
+
+    /// The rollback classifier decides whether a `WT_ROLLBACK` was cache
+    /// pressure (`TransactionTooLargeForCache`) or a concurrency race
+    /// (retryable `WriteConflict`) by WiredTiger 12's sub-level error, as
+    /// mongod 8.2 does -- never by the message, which 12.0 words as "Cache
+    /// capacity has overflown" and "Transaction has the oldest pinned
+    /// transaction ID" (the second names neither the cache nor eviction).
     #[test]
-    fn cache_pressure_rollback_reasons_are_recognised() {
-        for reason in [
-            "oldest pinned transaction ID rolled back for eviction",
-            "transaction rolled back because of cache overflow",
-            "Cache capacity has overflown",
+    fn cache_pressure_rollbacks_are_too_large_for_cache() {
+        for sub in [
+            secantus_wt::sub_level::WT_CACHE_OVERFLOW,
+            secantus_wt::sub_level::WT_OLDEST_FOR_EVICTION,
         ] {
             assert!(
-                rollback_reason_is_cache_pressure(reason),
-                "should read as cache pressure: {reason}"
+                matches!(
+                    classify_rollback(reason(sub)),
+                    StorageError::TransactionTooLargeForCache
+                ),
+                "{sub}"
             );
         }
     }
 
     #[test]
-    fn concurrency_rollback_reasons_stay_write_conflicts() {
-        // These must NOT be re-mapped: they are genuine races between
-        // operations, and the caller's retry is what resolves them. Calling one
-        // of these TransactionTooLargeForCache would turn a retryable conflict
-        // into a hard, non-retryable error.
-        for reason in [
-            "conflict between concurrent operations",
-            "conflict with a prepared update",
-            "transaction requires rollback: WT_ROLLBACK",
-            "",
-        ] {
+    fn concurrency_rollbacks_stay_write_conflicts() {
+        // Genuine races between operations: the caller's retry resolves them,
+        // so calling one TransactionTooLargeForCache would make a retryable
+        // conflict a hard error.
+        for why in [reason(secantus_wt::sub_level::WT_WRITE_CONFLICT), None] {
             assert!(
-                !rollback_reason_is_cache_pressure(reason),
-                "should stay a write conflict: {reason}"
+                matches!(classify_rollback(why.clone()), StorageError::WriteConflict),
+                "{why:?}"
             );
         }
     }

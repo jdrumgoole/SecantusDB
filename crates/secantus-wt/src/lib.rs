@@ -190,6 +190,12 @@ fn report(text: &str) {
 /// panic, so a healthy store has none.
 pub const PANIC_FILE: &str = "secantus-panic.log";
 
+/// WiredTiger 12's sub-level errors (`WT_SESSION::get_last_error`) that
+/// [`RollbackReason`] carries and its callers test for.
+pub mod sub_level {
+    pub use crate::sys::{WT_CACHE_OVERFLOW, WT_NONE, WT_OLDEST_FOR_EVICTION, WT_WRITE_CONFLICT};
+}
+
 /// The most recent WiredTiger errors a connection keeps for [`PANIC_FILE`].
 const ERRORS_HELD: usize = 32;
 
@@ -574,6 +580,23 @@ impl Drop for Connection {
 // Session
 // ---------------------------------------------------------------------------
 
+/// What `WT_SESSION::get_last_error` reported after a failing call: the
+/// sub-level error (`WT_WRITE_CONFLICT`, `WT_OLDEST_FOR_EVICTION`,
+/// `WT_CACHE_OVERFLOW`, ...) and WiredTiger's message for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RollbackReason {
+    pub sub_level: i32,
+    pub message: String,
+}
+
+impl RollbackReason {
+    /// mongod 8.2's `rollbackReasonWasCachePressure`: the transaction was
+    /// rolled back to relieve the cache, not because it lost a race.
+    pub fn is_cache_pressure(&self) -> bool {
+        self.sub_level == sys::WT_CACHE_OVERFLOW || self.sub_level == sys::WT_OLDEST_FOR_EVICTION
+    }
+}
+
 /// A WiredTiger session: the unit of table creation, cursors and transactions.
 /// Sessions are not `Sync` — keep one per thread.
 pub struct Session {
@@ -839,41 +862,35 @@ impl Session {
     }
 
     /// Why WiredTiger rolled this session's transaction back
-    /// (`WT_SESSION::get_rollback_reason`), or None when it has no reason to
-    /// report.
+    /// (`WT_SESSION::get_last_error`, WiredTiger 12), or None when it reports
+    /// no sub-level error (`WT_NONE`).
     ///
     /// A `WT_ROLLBACK` is not one condition: it is *either* a genuine
     /// write-write conflict with a concurrent operation *or* the engine
-    /// abandoning a transaction whose own dirty content it cannot evict. Only
-    /// the reason string separates them, and they deserve different errors —
-    /// the first is retryable, the second is not (retrying it just rebuilds the
-    /// same unevictable pile). This is the same call mongod uses to raise
-    /// `TransactionTooLargeForCache`.
+    /// abandoning a transaction whose own dirty content it cannot evict. The
+    /// sub-level error separates them, and they deserve different errors --
+    /// the first is retryable, the second may not be. mongod 8.2 reads the
+    /// same call (`wiredtiger_error_util.cpp`, `rollbackReasonWasCachePressure`).
     ///
     /// Valid only immediately after the failing call, before any further use of
-    /// the session: WiredTiger overwrites the buffer on the next operation.
-    pub fn rollback_reason(&self) -> Option<String> {
-        // RM-611 probe: WiredTiger 12 replaced get_rollback_reason with
-        // get_last_error (an error, a sub-level error and a message).
+    /// the session: WiredTiger resets it on the next API call.
+    pub fn rollback_reason(&self) -> Option<RollbackReason> {
         let f = unsafe { (*self.ptr).get_last_error }?;
         let mut err: c_int = 0;
-        let mut sub: c_int = 0;
+        let mut sub_level: c_int = sys::WT_NONE;
         let mut raw: *const c_char = ptr::null();
-        unsafe { f(self.ptr, &mut err, &mut sub, &mut raw) };
-        if sub == sys::WT_NONE as c_int {
+        unsafe { f(self.ptr, &mut err, &mut sub_level, &mut raw) };
+        if sub_level == sys::WT_NONE {
             return None;
         }
-        if raw.is_null() {
-            return None;
-        }
-        let text = unsafe { CStr::from_ptr(raw) }
-            .to_string_lossy()
-            .into_owned();
-        if text.is_empty() {
-            None
+        let message = if raw.is_null() {
+            String::new()
         } else {
-            Some(text)
-        }
+            unsafe { CStr::from_ptr(raw) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        Some(RollbackReason { sub_level, message })
     }
 
     fn txn(

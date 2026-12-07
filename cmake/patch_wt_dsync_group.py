@@ -52,32 +52,32 @@ PATCH_MARKER = "/* secantus-patch: dsync group commit */"
 # log_slot.c: a forced switch of one slot that does not wait for the slot lock.
 # --------------------------------------------------------------------------
 SLOT_ANCHOR = """/*
- * __wt_log_slot_init --
+ * __wti_log_slot_init --
 """
 SLOT_HELPER = f"""{PATCH_MARKER}
 /*
- * __wt_log_slot_group_close --
+ * __wti_log_slot_group_close --
  *     Forced switch of the given slot if it is still the active one, without waiting for the slot
  *     lock. Returns EBUSY if the lock is held or a thread is still copying into the slot.
  */
-extern int __wt_log_slot_group_close(WT_SESSION_IMPL *session, WT_LOGSLOT *slot);
+extern int __wti_log_slot_group_close(WT_SESSION_IMPL *session, WTI_LOGSLOT *slot);
 int
-__wt_log_slot_group_close(WT_SESSION_IMPL *session, WT_LOGSLOT *slot)
+__wti_log_slot_group_close(WT_SESSION_IMPL *session, WTI_LOGSLOT *slot)
 {{
     WT_DECL_RET;
-    WT_LOG *log;
-    WT_MYSLOT myslot;
+    WTI_LOG *log;
+    WTI_MYSLOT myslot;
 
-    log = S2C(session)->log;
+    log = S2C(session)->log_mgr.log;
     if (__wt_spin_trylock(session, &log->log_slot_lock) != 0)
         return (EBUSY);
     FLD_SET(session->lock_flags, WT_SESSION_LOCKED_SLOT);
     memset(&myslot, 0, sizeof(myslot));
     myslot.slot = slot;
-    /* As in __wt_log_slot_switch: a slot we closed must get its replacement. */
+    /* As in __wti_log_slot_switch: a slot we closed must get its replacement. */
     do {{
         ret = __log_slot_switch_internal(session, &myslot, true, NULL);
-    }} while (ret == 0 && F_ISSET(&myslot, WT_MYSLOT_CLOSE));
+    }} while (ret == 0 && F_ISSET(&myslot, WTI_MYSLOT_CLOSE));
     FLD_CLR(session->lock_flags, WT_SESSION_LOCKED_SLOT);
     __wt_spin_unlock(session, &log->log_slot_lock);
     if (ret != 0 && ret != EBUSY)
@@ -95,7 +95,7 @@ LOG_HELPER_ANCHOR = """/*
  * __log_write_internal --
 """
 LOG_HELPER = f"""{PATCH_MARKER}
-extern int __wt_log_slot_group_close(WT_SESSION_IMPL *session, WT_LOGSLOT *slot);
+extern int __wti_log_slot_group_close(WT_SESSION_IMPL *session, WTI_LOGSLOT *slot);
 /*
  * __log_dsync_group_commit --
  *     The caller's record is copied into its slot and released, and the slot was left open so
@@ -103,17 +103,17 @@ extern int __wt_log_slot_group_close(WT_SESSION_IMPL *session, WT_LOGSLOT *slot)
  *     record to be durable, closing (and so writing) the slot once every earlier slot is written.
  */
 static int
-__log_dsync_group_commit(WT_SESSION_IMPL *session, WT_LOGSLOT *slot, WT_LSN *lsn)
+__log_dsync_group_commit(WT_SESSION_IMPL *session, WTI_LOGSLOT *slot, WT_LSN *lsn)
 {{
     WT_CONNECTION_IMPL *conn;
     WT_DECL_RET;
-    WT_LOG *log;
+    WTI_LOG *log;
     uint32_t waits;
 
     conn = S2C(session);
-    log = conn->log;
+    log = conn->log_mgr.log;
     for (waits = 0;; ++waits) {{
-        if (slot->slot_error != 0)
+        if (__wt_atomic_loadi32(&slot->slot_error) != 0)
             return (0);
         /* Written, and the log file's directory entry is synced: durable. */
         if (__wt_log_cmp(&log->write_lsn, lsn) > 0 && log->sync_dir_lsn.l.file >= lsn->l.file)
@@ -121,7 +121,7 @@ __log_dsync_group_commit(WT_SESSION_IMPL *session, WT_LOGSLOT *slot, WT_LSN *lsn
         WT_RET(WT_SESSION_CHECK_PANIC(session));
         if (slot == log->active_slot &&
           __wt_log_cmp(&log->write_lsn, &slot->slot_release_lsn) == 0) {{
-            ret = __wt_log_slot_group_close(session, slot);
+            ret = __wti_log_slot_group_close(session, slot);
             if (ret == 0)
                 continue;
             WT_RET_BUSY_OK(ret);
@@ -130,11 +130,11 @@ __log_dsync_group_commit(WT_SESSION_IMPL *session, WT_LOGSLOT *slot, WT_LSN *lsn
             __wt_yield();
         else {{
             /* Unsynced earlier slots are advanced by the wrlsn thread, as in the stock wait. */
-            if (conn->log_wrlsn_cond != NULL)
-                __wt_cond_signal(session, conn->log_wrlsn_cond);
+            if (conn->log_mgr.wrlsn.cond != NULL)
+                __wt_cond_signal(session, conn->log_mgr.wrlsn.cond);
             /* Past the fast phase, close the slot the way a log flush does. */
             if (waits % 50 == 0 && slot == log->active_slot)
-                WT_RET(__wt_log_force_write(session, 1, NULL));
+                WT_RET(__wti_log_force_write(session, true, NULL));
             __wt_cond_wait(session, log->log_write_cond, 200, NULL);
         }}
     }}
@@ -161,7 +161,7 @@ LOG_FORCE = (
     LOG_FORCE_ANCHOR
     + f"""    {PATCH_MARKER}
     grouped = LF_ISSET(WT_LOG_DSYNC) && LF_ISSET(WT_LOG_FLUSH) && !LF_ISSET(WT_LOG_FSYNC) &&
-      !F_ISSET(&myslot, WT_MYSLOT_UNBUFFERED) && myslot.end_offset < WT_LOG_SLOT_BUF_MAX;
+      !F_ISSET(&myslot, WTI_MYSLOT_UNBUFFERED) && myslot.end_offset < WTI_LOG_SLOT_BUF_MAX;
     if (grouped)
         force = 0;
 """
@@ -173,21 +173,21 @@ LOG_WAIT_ANCHOR = """    if (LF_ISSET(WT_LOG_FLUSH)) {
 """
 LOG_WAIT = (
     f"""    {PATCH_MARKER}
-    if (grouped && !WT_LOG_SLOT_DONE(release_size))
+    if (grouped && !WTI_LOG_SLOT_DONE(release_size))
         WT_ERR(__log_dsync_group_commit(session, myslot.slot, &lsn));
 """
     + LOG_WAIT_ANCHOR
 )
 
 # 5. __wt_log_release: no lock for a directory sync that is already done.
-LOG_DIRSYNC_ANCHOR = """    while (F_ISSET_ATOMIC_16(slot, WT_SLOT_SYNC | WT_SLOT_SYNC_DIR)) {
+LOG_DIRSYNC_ANCHOR = """    while (F_ISSET_ATOMIC_16(slot, WTI_SLOT_SYNC | WTI_SLOT_SYNC_DIR)) {
 """
 LOG_DIRSYNC = (
     LOG_DIRSYNC_ANCHOR
     + f"""        {PATCH_MARKER}
-        if (!F_ISSET_ATOMIC_16(slot, WT_SLOT_SYNC) &&
+        if (!F_ISSET_ATOMIC_16(slot, WTI_SLOT_SYNC) &&
           log->sync_dir_lsn.l.file >= slot->slot_end_lsn.l.file) {{
-            F_CLR_ATOMIC_16(slot, WT_SLOT_SYNC_DIR);
+            F_CLR_ATOMIC_16(slot, WTI_SLOT_SYNC_DIR);
             break;
         }}
 """
