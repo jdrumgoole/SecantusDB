@@ -1234,11 +1234,19 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       Backlog-ID: RM-1087
 - [ ] **A `$lookup` beside other pushed stages is explained as a classic
       stage.** mongod 8.2.11 runs a `$lookup` in SBE after a `$group`
-      in front, and with a `$group` or `$count`
-      after it (a `$sort` that reads the
+      in front, and with a `$group` after it on its `as` field or on a
+      field besides the local one, a `$group` followed by a `$limit`, and
+      a `$count` behind a `$skip` (a `$sort` that reads the
       `as`, or stands behind an `$addFields`, stays classic behind a
       `$cursor` holding the `$lookup`'s SBE plan); this server explains
-      each as a classic `$cursor` and `$lookup`. Built since 2026-11-30: a
+      each as a classic `$cursor` and `$lookup`. Measured: a `$group` on the
+      `as` field numbers each slot one higher than the local-field case,
+      and one on another field `b` scans `b` into a slot under a
+      `makeBsonObj(MakeObjSpec([a, b], Closed, RetNothing, 0), s1)`.
+      Built since 2026-12-07: a `$group` on the local field (or a constant)
+      or a `$count` as the last stage pushed (`group.rs`'s `after`: a
+      `getField` of the joined object at the join's node, no sort, seek or
+      collation). Built since 2026-11-30: a
       `$project` in front that keeps or computes fields (`find.rs`'s
       projections; not under a collation), an exclusion in front (taken
       into the query, and so in SBE, only when the stages after it read the

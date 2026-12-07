@@ -122,6 +122,13 @@ pub(crate) fn lookup_plan(
     lookup::build(uuid, front, joins, last, collation, sort, projection)
 }
 
+/// `group` (a `$group` spec) over `plan`, the `$lookup`s it follows
+/// (RM-827), the first of which joins on `local`; `last`: nothing classic
+/// follows. `None` when it is outside what is built here.
+pub(crate) fn group_after(plan: Plan, group: &Document, local: &str, last: bool) -> Option<Plan> {
+    group::after(plan, group, local, last)
+}
+
 /// The plan mongod builds over a collection that does not exist.
 pub(crate) fn eof_plan() -> Plan {
     Plan {
