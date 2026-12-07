@@ -2078,6 +2078,9 @@ pub(crate) fn sorts_in_memory(storage: &dyn Storage, ask: &Ask) -> bool {
     // A time-series sort on the meta field sorts the buckets, as their plan
     // does (RM-363).
     if let Some((buckets, filter, sort)) = crate::ts_store::meta_sorted_buckets(storage, ask) {
+        if sort.is_empty() {
+            return true;
+        }
         let over = Ask {
             coll: &buckets,
             filter: &filter,

@@ -469,8 +469,9 @@ pub(crate) fn meta_sort(layout: &Layout, sort: &Document) -> Option<Document> {
 }
 
 /// The read of the buckets `ask` makes when it sorts on the meta field
-/// alone with a filter on that field alone ([`meta_sort`]): the buckets'
-/// namespace, the filter on them and their sort. mongod 8.2.11 plans that
+/// alone ([`meta_sort`]): the buckets' namespace, the filter on them and
+/// their sort, empty when the filter reaches the measurements and the sort
+/// stays above the unpacking. mongod 8.2.11 plans that
 /// read over the buckets, through their default index when one gives the
 /// order (RM-363). `None` for any other read, a hinted one among them.
 pub(crate) fn meta_sorted_buckets(
@@ -482,12 +483,18 @@ pub(crate) fn meta_sorted_buckets(
     }
     let layout = layout_of(storage, ask.db, ask.coll)?;
     let on_buckets = meta_sort(&layout, ask.sort?)?;
-    if !crate::agg_stream::matches_meta_only(
+    // A filter on measurements keeps the sort above the unpacking: mongod
+    // scans the buckets in their natural order and sorts the measurements
+    // (measured 2026-12-07: a COLLSCAN of 300 buckets and a SORT). An empty
+    // sort here says so.
+    let on_buckets = if crate::agg_stream::matches_meta_only(
         &Bson::Document(doc! { "$match": ask.filter.clone() }),
         layout.meta.as_deref(),
     ) {
-        return None;
-    }
+        on_buckets
+    } else {
+        Document::new()
+    };
     let filter = crate::timeseries::bucket_filter(
         ask.filter,
         &layout.time,
@@ -512,7 +519,7 @@ pub(crate) fn meta_sort_counted(
     let over = crate::explain::order::Ask {
         coll: &buckets,
         filter: &filter,
-        sort: Some(&sort),
+        sort: (!sort.is_empty()).then_some(&sort),
         asked: Default::default(),
         ..*ask
     };

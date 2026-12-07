@@ -379,7 +379,43 @@ fn run_checked(
         Err(reply) => return reply,
     };
     registry.set_owner(lsid, user_digest(&authenticated(ctx)));
-    statement(name, handler, doc, ctx, env, &registry, &txn)
+    note_statement(doc, ctx, env, &txn);
+    let began = std::time::Instant::now();
+    let reply = statement(name, handler, doc, ctx, env, &registry, &txn);
+    let mut t = txn.lock().unwrap_or_else(|e| e.into_inner());
+    t.active_micros += began.elapsed().as_micros() as i64;
+    reply
+}
+
+/// Record on the transaction what its `idleSession` row lists of the
+/// statement about to run: the connection, and on its first statement the
+/// `readConcern` with mongod's `provenance` (RM-216).
+fn note_statement(
+    doc: &Document,
+    ctx: &CommandContext,
+    env: &Envelope,
+    txn: &Arc<Mutex<Transaction>>,
+) {
+    let (client, meta) = ctx
+        .conn_auth
+        .as_ref()
+        .map(|a| {
+            let g = a.lock().unwrap_or_else(|e| e.into_inner());
+            (g.peer_address.clone(), g.client_metadata.clone())
+        })
+        .unwrap_or_default();
+    let mut t = txn.lock().unwrap_or_else(|e| e.into_inner());
+    t.last_client = Some((ctx.connection_id, client, meta));
+    if env.start {
+        t.read_concern = match doc.get("readConcern") {
+            Some(Bson::Document(rc)) if rc.contains_key("level") => {
+                let mut rc = rc.clone();
+                rc.insert("provenance", "clientSupplied");
+                Some(rc)
+            }
+            _ => None,
+        };
+    }
 }
 
 fn not_a_retryable_write(name: &str) -> CommandError {

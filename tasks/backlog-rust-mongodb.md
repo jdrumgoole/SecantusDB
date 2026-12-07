@@ -899,10 +899,7 @@ These are explicit non-goals. Don't add them without a reason.
       - contested geo and hinted writes, still declined and not compared;
       - a time-series `$group` mongod reads another way
         (`agg_stream::group_beside` and `time_series_distinct` decline
-        them): after a `$match` on measurements and a `$sort` on the meta
-        field (a collection scan of 300 buckets and a sort; the meta sort
-        alone reads the default index and counts as mongod's since
-        2026-12-07), a `$sort` on the time field with a `$limit` after it
+        them): a `$sort` on the time field with a `$limit` after it
         (a bounded sort, 96 of 300 buckets), or a `$match` on measurements
         and a `$limit` (11 of 300 buckets whatever the limit, 1 to 20, and
         12 on some runs, so not where the limit fills; 16 under `{v: {$lt:
@@ -1267,27 +1264,25 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       joined object. Found 2026-11-26 working RM-683.
       Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_lookup_among_other_pushed_stages_is_explained_as_sbe
       Backlog-ID: RM-827
-- [ ] **`currentOp`'s `idleSession` row lacks its connection, and `allUsers` is ignored.** Since
+- [ ] **`currentOp` ignores `allUsers`, and a running command's row lacks some of mongod's fields.** Since
       2026-10-20 a registry of running operations stands behind
       `currentOp`, `$currentOp` (with `idleCursors`) and `killOp`, and since
       2026-12-06 its rows carry mongod 8.2.11's `currentOpTime`, `lsid`,
       `planSummary`, `queryFramework`, `numYields`, `locks`,
       `waitingForLock` and `lockStats`, and an idle cursor's its dates,
       counts and `originatingCommand`. Since 2026-12-07 a session idle in an
-      open transaction is an `idleSession` row (with or without `$all`;
-      none under `idleSessions: false`), with its `lsid`, `locks`,
-      `lockStats` and a `transaction` block. Open:
-      - the `idleSession` row has no `client`, `connectionId`, `appName` or
-        `clientMetadata` (the transaction registry does not keep the
-        connection that last used the session), and its `transaction` block
-        no `readTimestamp`, `timeActiveMicros`, `timeInactiveMicros` or
-        `parameters.readConcern` (none is kept);
+      open transaction is an `idleSession` row with all of mongod's fields
+      (its last connection, and a `transaction` block with its active and
+      inactive times and its `readConcern`). Open:
+      - `numInterruptChecks`, `queryShapeHash` and `delinquencyInfo` are
+        absent from a command's row;
       - `allUsers` is not applied (every user's operations are listed);
       - a running getMore's `cursor` block has only its id and opid;
-      - `numInterruptChecks`, `queryShapeHash` and `delinquencyInfo` are
-        absent from a command's row.
+      - an `idleSession` row's `readTimestamp` is listed only for a
+        transaction at `local` (mongod's Timestamp(0, 0)); a `majority` or
+        `snapshot` one's read timestamp is not kept, so it is absent.
       Backlog-ID: RM-216
-      Verify: tests/backlog/test_rm_216_current_op_fields.py::test_an_idle_sessions_row_has_mongods_fields
+      Verify: tests/backlog/test_rm_216_current_op_fields.py::test_a_running_commands_row_counts_its_interrupt_checks
 - [ ] **A `dbCheck` batch's write concern always succeeds; `applyOps` does not import a collection.**
       Since 2026-11-30 `dbCheck` parses its options, bounds its batches,
       queues its background runs, throttles its checks, reads an
@@ -1571,14 +1566,6 @@ Still different:
 - **Not a divergence a server could close — `dbHash` on `admin`.**
   `admin.system.keys` holds random signing keys, a digest no server could
   match (formerly part of RM-040).
-- [ ] **`latencyStats` and `top` do not count a `$graphLookup`'s searches.**
-      mongod counts an access of the stage's collection for each search it
-      makes, which its cache of what earlier searches found decides (10 for
-      10 documents, 2026-12-01). Here the stage reads its collection once
-      and nothing is counted: it needs mongod's searches and cache.
-      (Found with RM-924.)
-      Verify: tests/backlog/test_rm_040_split.py::test_latency_stats_count_a_graph_lookups_searches
-      Backlog-ID: RM-961
 - [ ] **`top` does not list the namespaces the server reads itself.**
       mongod's `top` lists every namespace it has a record of, its own
       reads and writes included: on a fresh 8.2.11 replica set
@@ -1613,14 +1600,6 @@ Still different:
   a `mountId` that differed on every start (721225776, -457801888,
   -1567626192). There is no value to match. Every other entry is mongod's
   (`tests/backlog/test_rm_926_host_info_linux.py::test_extra_is_mongods`).
-- [ ] **A contested `distinct` does not use the plan cache.** mongod 8.2.11
-      caches it with `createdFromQuery.distinct` and runs the active entry's
-      plan. Here `distinct_plan` ranks its candidates with `plan::pick`,
-      past the cache: it needs the lookup, the replanning and the store
-      `plan::tried` has, over plans that may be DISTINCT_SCANs. (Found with
-      RM-927, 2026-12-01.)
-      Verify: tests/backlog/test_rm_040_split.py::test_a_contested_distinct_is_cached
-      Backlog-ID: RM-967
 
 ### 7.081 Geo queries -- 2026-10-13
 
@@ -2012,6 +1991,11 @@ What is left, all on the RUST MongoDB server:
       its `$group` report nothing yet. The faithful rest: run the sort in
       the sorter with the score as metadata, and move `$scoreFusion` the
       same way, carrying its normalisation and `scoreDetails`.
+      **Work RM-893 first** (2026-12-07, a lane session): the sort's 8208
+      counts the same grouped `docs` documents whose sizing RM-893 leaves
+      short (the group's `docs` 1470 against 3096), so sending the sort
+      through the sorter now gives a wrong non-zero figure, and the verify
+      test still fails. Fix the wrapped-root sizing, then route the sort.
       Verify: tests/backlog/test_rm_found_2026_11_15_rm426.py::test_a_fusions_sort_reports_its_size_as_mongod_does
       Backlog-ID: RM-830
 - [ ] **A window stage behind a `$replaceRoot` that builds its root sizes

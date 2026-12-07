@@ -3303,46 +3303,11 @@ fn tried(
     // that does worse sends the entry inactive and the query to a trial
     // whose winner is cached whatever happens.
     let looked = trial.cache.and_then(|c| c.lookup(q).map(|l| (c, l)));
-    let mut mode = CacheMode::Always;
-    if let Some((cache, l)) = &looked {
-        if l.branch {
-            mode = CacheMode::Sometimes;
-        }
-        if let Some((sig, works)) = &l.active {
-            if let Some(at) = plans.iter().position(|p| signature(p) == *sig) {
-                let fits = l.branch
-                    || l.trusted
-                    || over_reach(trial.whole, &[&plans[at]], |docs| {
-                        let _engine = secantus_core::sbe::enter(q.sbe);
-                        let within = if q.sbe {
-                            super::trial::within_reads
-                        } else {
-                            super::trial::within
-                        };
-                        let env = trial.failure.env(docs);
-                        match within(&plans[at], &env, trial_need(q), works * 10) {
-                            Some((fits, used)) => Some((Some(fits), used)),
-                            None => Some((None, 0)),
-                        }
-                    })
-                    .flatten()
-                        != Some(false);
-                // It failed: the entry stays as it was.
-                if trial.failure.is_met() {
-                    trial.failure.cached.set(true);
-                    return None;
-                }
-                if fits {
-                    trial.ranked.borrow_mut().clear();
-                    trial.cached_ran.set(!l.branch && !l.trusted);
-                    cache.chose(l, sig.clone());
-                    return Some(found.swap_remove(at).0);
-                }
-                cache.deactivate(&l.key);
-                mode = CacheMode::Always;
-            }
-        }
-    }
+    let mode = match follow_active(&plans, q, trial, looked.as_ref()) {
+        Active::Ran(at) => return Some(found.swap_remove(at).0),
+        Active::Failed => return None,
+        Active::Try(mode) => mode,
+    };
     // Without the cache, a walk of the sort's index against the scan of the
     // predicate's is decided without reading the documents when it can be.
     let shortcut = |found: &mut Vec<(Access, Option<Preference>)>| {
@@ -3373,25 +3338,105 @@ fn tried(
         // The collection is not to hand to run the trial over.
         return shortcut(&mut found);
     };
-    if let Some((cache, l)) = &looked {
-        cache.chose(l, signature(&plans[at]));
-        let ranked = outcome
-            .order
-            .iter()
-            .map(|&i| (&plans[i], outcome.scores[i], &outcome.stats[i]))
-            .collect();
-        // SBE keeps what the winner read in the trial: its keys and
-        // documents (`worksType: "reads"`).
-        let works = if q.sbe {
-            let (keys, docs) = outcome.stats[at].totals();
-            keys + docs
-        } else {
-            outcome.works
-        };
-        let d = Decision { ranked, works };
-        cache.store(l, q, &d, mode);
-    }
+    store_winner(looked.as_ref(), &plans, at, &outcome, q, mode);
     Some(found.swap_remove(at).0)
+}
+
+/// What the plan cache's active entry did for a query about to be tried.
+enum Active {
+    /// The entry's plan, at this index of the candidates, runs.
+    Ran(usize),
+    /// Its run failed: planning ends, the entry as it was.
+    Failed,
+    /// No entry ran: the trial follows, its winner cached in this mode.
+    Try(CacheMode),
+}
+
+/// mongod looks the query up in its plan cache before any trial: an
+/// active entry's plan runs in place of the trial, as long as it does no
+/// worse than ten times the works it was cached with
+/// (`internalQueryCacheEvictionRatio`) -- in SBE, ten times the keys and
+/// documents it read; a branch of an `$or` takes it as it is. A plan that
+/// does worse sends the entry inactive and the query to a trial whose
+/// winner is cached whatever happens.
+fn follow_active(
+    plans: &[Node],
+    q: &Query,
+    trial: &Trial,
+    looked: Option<&(&dyn CacheHook, Lookup)>,
+) -> Active {
+    let mut mode = CacheMode::Always;
+    let Some((cache, l)) = looked else {
+        return Active::Try(mode);
+    };
+    if l.branch {
+        mode = CacheMode::Sometimes;
+    }
+    let Some((sig, works)) = &l.active else {
+        return Active::Try(mode);
+    };
+    let Some(at) = plans.iter().position(|p| signature(p) == *sig) else {
+        return Active::Try(mode);
+    };
+    let fits = l.branch
+        || l.trusted
+        || over_reach(trial.whole, &[&plans[at]], |docs| {
+            let _engine = secantus_core::sbe::enter(q.sbe);
+            let within = if q.sbe {
+                super::trial::within_reads
+            } else {
+                super::trial::within
+            };
+            let env = trial.failure.env(docs);
+            match within(&plans[at], &env, trial_need(q), works * 10) {
+                Some((fits, used)) => Some((Some(fits), used)),
+                None => Some((None, 0)),
+            }
+        })
+        .flatten()
+            != Some(false);
+    if trial.failure.is_met() {
+        trial.failure.cached.set(true);
+        return Active::Failed;
+    }
+    if fits {
+        trial.ranked.borrow_mut().clear();
+        trial.cached_ran.set(!l.branch && !l.trusted);
+        cache.chose(l, sig.clone());
+        return Active::Ran(at);
+    }
+    cache.deactivate(&l.key);
+    Active::Try(CacheMode::Always)
+}
+
+/// Caches the trial's winner, `plans[at]`, for the query looked up.
+fn store_winner(
+    looked: Option<&(&dyn CacheHook, Lookup)>,
+    plans: &[Node],
+    at: usize,
+    outcome: &super::trial::Outcome,
+    q: &Query,
+    mode: CacheMode,
+) {
+    let Some((cache, l)) = looked else {
+        return;
+    };
+    cache.chose(l, signature(&plans[at]));
+    let ranked = outcome
+        .order
+        .iter()
+        .map(|&i| (&plans[i], outcome.scores[i], &outcome.stats[i]))
+        .collect();
+    // SBE keeps what the winner read in the trial: its keys and
+    // documents (`worksType: "reads"`).
+    let works = if q.sbe {
+        let (keys, docs) = outcome.stats[at].totals();
+        keys + docs
+    } else {
+        outcome.works
+    };
+    let d = Decision { ranked, works };
+    cache.store(l, q, &d, mode);
 }
 
 /// The documents mongod's trial asks a plan for
@@ -3830,7 +3875,17 @@ fn distinct_plan(q: &Query, catalog: &[Arc<IndexInfo>], key: &str, asked: bool) 
                 )
                 .chain(scan.map(|s| wrap(s, &bare)))
                 .collect();
-            if let Some((at, _)) = pick(plans.clone(), &bare, trial) {
+            // A contested `distinct` goes through the plan cache as a
+            // `find` does, keyed and created with its key (measured 8.2.11,
+            // 2026-12-07, RM-967).
+            let looked = trial.cache.and_then(|c| c.lookup(&bare).map(|l| (c, l)));
+            let mode = match follow_active(&plans, &bare, trial, looked.as_ref()) {
+                Active::Ran(at) => return plans.swap_remove(at),
+                Active::Failed => return distinct_of(access(&bare, catalog, cluster)),
+                Active::Try(mode) => mode,
+            };
+            if let Some((at, outcome)) = pick(plans.clone(), &bare, trial) {
+                store_winner(looked.as_ref(), &plans, at, &outcome, &bare, mode);
                 return plans.swap_remove(at);
             }
         }

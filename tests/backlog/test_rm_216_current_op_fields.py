@@ -10,8 +10,10 @@ server (0.5.3-beta.199) lists none of them. Only the names are compared,
 never a value.
 
 Since 2026-12-06 both rows carry them, and since 2026-12-07 a session whose
-transaction is open but idle is listed as an `idleSession` row. Still open:
-that row lacks its connection's fields and part of its `transaction` block.
+transaction is open but idle is listed as an `idleSession` row. Since
+2026-12-07 too that row has its connection's fields and the whole of its
+`transaction` block. Still open: a running command's row lacks
+`numInterruptChecks` and `queryShapeHash`.
 """
 
 from __future__ import annotations
@@ -132,16 +134,26 @@ IDLE_SESSION_BUILT = {"type", "host", "desc", "lsid", "transaction", "waitingFor
 }
 
 
-@pytest.mark.backlog("RM-216")
+@pytest.mark.backlog_fixed("RM-216")
 def test_an_idle_sessions_row_has_mongods_fields(rust_mongo: Any, mongod_rs: Any) -> None:
     """mongod 8.2.11's `idleSession` row also names the session's last
     connection (`client`, `connectionId`, `appName`, `clientMetadata`), and its
     `transaction` block has `readTimestamp`, `timeActiveMicros`,
-    `timeInactiveMicros` and the `readConcern` of its `parameters`. Only the
-    names are compared."""
+    `timeInactiveMicros` and the `readConcern` of its `parameters`; this
+    server's row had none of them until 2026-12-07. Only the names are
+    compared."""
     (theirs,) = _idle_sessions(mongod_rs)
     (ours,) = _idle_sessions(rust_mongo)
     assert set(theirs) >= IDLE_SESSION_BUILT
     assert set(ours) == set(theirs), sorted(set(theirs) ^ set(ours))
     assert set(ours["transaction"]) == set(theirs["transaction"])
     assert set(ours["transaction"]["parameters"]) == set(theirs["transaction"]["parameters"])
+
+
+@pytest.mark.backlog("RM-216")
+def test_a_running_commands_row_counts_its_interrupt_checks(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11's row of a running `find` has `numInterruptChecks` and
+    `queryShapeHash`; this server's has neither. Only the names are compared."""
+    wanted = {"numInterruptChecks", "queryShapeHash"}
+    assert _running_row(mongod) >= wanted
+    assert _running_row(rust_mongo) >= wanted
