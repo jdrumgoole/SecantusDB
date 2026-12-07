@@ -22,7 +22,12 @@ use crate::lock_manager::{LockManager, OperationLockStats, Owner};
 /// The time as a row's `currentOpTime` has it, to the millisecond:
 /// `2026-11-30T22:10:39.499+00:00`.
 fn current_op_time() -> String {
-    let now = bson::DateTime::now().timestamp_millis();
+    op_time(bson::DateTime::now().timestamp_millis())
+}
+
+/// The time `now` (milliseconds since the epoch) as a `currentOp` row
+/// prints its dates: `2026-11-30T22:10:39.499+00:00`.
+pub(crate) fn op_time(now: i64) -> String {
     let whole = bson::DateTime::from_millis(now - now.rem_euclid(1000));
     let text = whole.try_to_rfc3339_string().unwrap_or_default();
     let seconds = text.trim_end_matches('Z');
@@ -686,6 +691,7 @@ struct Current {
     registry: Arc<OpRegistry>,
     op: Arc<RunningOp>,
     cursors: Option<Arc<crate::cursors::CursorRegistry>>,
+    transactions: Option<Arc<crate::transactions::TransactionRegistry>>,
     host: String,
 }
 
@@ -803,6 +809,7 @@ pub fn begin(registry: &Arc<OpRegistry>, doc: &Document, ctx: &crate::CommandCon
             registry: registry.clone(),
             op: running,
             cursors: ctx.cursors.clone(),
+            transactions: ctx.transactions.clone(),
             host,
         })
     });
@@ -911,12 +918,14 @@ pub fn current_killed() -> bool {
 }
 
 /// The rows `$currentOp` lists: every active operation and, asked for, the
-/// inactive ones (`idleConnections`: running `dbCheck`s) and every idle
-/// cursor -- one no running `getMore` is reading. `None` when no
+/// inactive ones (`idleConnections`: running `dbCheck`s), every idle
+/// cursor -- one no running `getMore` is reading -- and, unless
+/// `idleSessions: false`, every session idle in a transaction. `None` when no
 /// registry is in place (an off-server context).
 pub fn current_op_rows(
     idle_connections: bool,
     idle_cursors: bool,
+    idle_sessions: bool,
     storage: Option<&dyn crate::storage::Storage>,
 ) -> Option<Vec<Document>> {
     CURRENT.with(|c| {
@@ -936,6 +945,11 @@ pub fn current_op_rows(
                     }
                     rows.push(idle_cursor_row(&cur.host, &snap, storage));
                 }
+            }
+        }
+        if idle_sessions {
+            if let Some(transactions) = &cur.transactions {
+                rows.extend(transactions.idle_session_rows(&cur.host));
             }
         }
         Some(rows)

@@ -1013,6 +1013,69 @@ impl TransactionRegistry {
             .collect()
     }
 
+    /// The `idleSession` rows `currentOp` lists, in mongod 8.2.11's field
+    /// order: one per session whose transaction is open and running no
+    /// statement, with the locks it holds between statements (RM-216).
+    pub fn idle_session_rows(&self, host: &str) -> Vec<Document> {
+        type Open = (Vec<u8>, Option<Vec<u8>>, Arc<Mutex<Transaction>>);
+        let sessions: Vec<Open> = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sessions
+            .iter()
+            .filter_map(|(lsid, s)| match &s.kind {
+                Kind::Txn(c) => Some((lsid.clone(), s.owner.clone(), c.clone())),
+                Kind::Retryable(_) => None,
+            })
+            .collect();
+        let now = (self.clock)();
+        let wall = bson::DateTime::now().timestamp_millis();
+        let lifetime = self.lifetime_seconds();
+        let no_user = crate::session::user_digest(&[]);
+        let mut rows = Vec::new();
+        for (lsid, owner, txn) in sessions {
+            // A transaction running a statement holds its own lock: that
+            // statement's row is an `op`.
+            let Ok(t) = txn.try_lock() else { continue };
+            if t.state != TxnState::InProgress || t.handle.is_none() {
+                continue;
+            }
+            let started = wall - ((now - t.started_at) * 1000.0) as i64;
+            let open_micros = ((now - t.started_at) * 1e6).max(0.0) as i64;
+            let (locks, pending) = match (self.locks.get(), t.lock_owner) {
+                (Some(manager), Some(owner)) => manager.held_by(owner),
+                _ => (Document::new(), None),
+            };
+            let lock_stats = t
+                .lock_stats
+                .as_ref()
+                .map(|stats| stats.locks(None))
+                .unwrap_or_default();
+            rows.push(doc! {
+                "type": "idleSession",
+                "host": host,
+                "desc": "inactive transaction",
+                "lsid": crate::ops::lsid_document(&lsid, owner.as_deref().unwrap_or(&no_user)),
+                "transaction": {
+                    "parameters": {
+                        "txnNumber": t.txn_number,
+                        "txnRetryCounter": 0_i32,
+                        "autocommit": false,
+                    },
+                    "startWallClockTime": crate::ops::op_time(started),
+                    "timeOpenMicros": open_micros,
+                    "expiryTime": crate::ops::op_time(started + (lifetime * 1000.0) as i64),
+                },
+                "waitingForLock": pending.is_some(),
+                "active": false,
+                "locks": locks,
+                "lockStats": lock_stats,
+            });
+        }
+        rows
+    }
+
     /// Sessions holding transaction or retryable-write state: mongod's
     /// session catalog.
     pub fn session_count(&self) -> usize {

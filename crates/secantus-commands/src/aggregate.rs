@@ -3417,13 +3417,14 @@ pub(crate) fn run_segmented(
                 // The registry's operations, and its idle cursors when asked
                 // (RM-216); the synthetic row only off-server.
                 let spec = stage.as_document().and_then(|d| d.get_document(name).ok());
-                let option = |option: &str| {
+                let option = |option: &str, default: bool| {
                     spec.and_then(|spec| spec.get_bool(option).ok())
-                        .unwrap_or(false)
+                        .unwrap_or(default)
                 };
                 crate::ops::current_op_rows(
-                    option("idleConnections"),
-                    option("idleCursors"),
+                    option("idleConnections", false),
+                    option("idleCursors", false),
+                    option("idleSessions", true),
                     Some(storage),
                 )
                 .unwrap_or_else(|| apply_source_stage(name, db, coll, cmd_doc, client_metadata))
