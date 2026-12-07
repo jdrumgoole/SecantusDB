@@ -3187,11 +3187,26 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                         &uuid,
                         &on,
                         &joins,
-                        last,
+                        last && front.group.is_none(),
                         collation.as_ref(),
                         sort.as_deref(),
                         projection,
                     )
+                })
+                .and_then(|plan| match &front.group {
+                    // A seek under the join is not measured with a group.
+                    Some(_) if sought => None,
+                    // Only the local field is projected under the join.
+                    Some(g) => {
+                        let local = front.lookups[0].get_str("localField").ok()?;
+                        let only_local = s.projection.as_ref().is_some_and(|p| {
+                            p.keys().filter(|k| *k != "_id").eq(std::iter::once(local))
+                        });
+                        only_local
+                            .then(|| sbe::group_after(plan, g, local, last))
+                            .flatten()
+                    }
+                    None => Some(plan),
                 })
             } else {
                 None
@@ -3540,6 +3555,7 @@ pub(crate) fn shape_counts_keys(
     s.skip == 0
         && s.limit == 0
         && sbe_front(storage, db, s, collation, pipeline, true)
+            .filter(|f| f.lookups.is_empty())
             .and_then(|f| f.group)
             .is_some_and(|g| !g.values().any(reads))
 }
@@ -3816,8 +3832,10 @@ fn find_covered_seek(plan: &Node) -> Option<sbe::Seek> {
         Node::Limit(_, input) => input,
         plan => plan,
     };
+    // A projection that computes from the key alone is a
+    // `PROJECTION_DEFAULT` straight over the `IXSCAN` (RM-543).
     let Node::Projection {
-        name: "PROJECTION_COVERED",
+        name: "PROJECTION_COVERED" | "PROJECTION_DEFAULT",
         input,
         ..
     } = plan
@@ -4014,7 +4032,18 @@ fn sbe_front(
     if pushed == 0 {
         return None;
     }
-    let first = s.rest.first()?;
+    // A `$lookup` on join fields, or several in a row, over a plain query.
+    let lookups: Vec<Document> = s.rest[..pushed]
+        .iter()
+        .map_while(|st| st.get_document("$lookup").ok().cloned())
+        .collect();
+    // The `$group` pushed first, or behind the `$lookup`s as the last
+    // stage pushed (RM-827).
+    let first = match lookups.len() {
+        0 => s.rest.first()?,
+        n if n + 1 == pushed => &s.rest[n],
+        _ => &s.rest[0],
+    };
     // `$count: name` is `$group: {_id: null, name: {$sum: 1}}` and then
     // `$project: {name: true, _id: false}`, which stays classic.
     let (group, tail) = match (first.get_document("$group"), first.get_str("$count")) {
@@ -4025,11 +4054,6 @@ fn sbe_front(
         ),
         _ => (None, vec![]),
     };
-    // A `$lookup` on join fields, or several in a row, over a plain query.
-    let lookups: Vec<Document> = s.rest[..pushed]
-        .iter()
-        .map_while(|st| st.get_document("$lookup").ok().cloned())
-        .collect();
     // What follows must hand on whole documents: mongod puts a projection
     // of the fields a later stage reads under the pushed stages otherwise,
     // and moves a `$match` that does not read a joined array ahead of the
@@ -4063,11 +4087,23 @@ fn sbe_front(
     let read_fields = s.projection_stage.is_none()
         && s.projection.as_ref().is_some_and(|p| !p.is_empty())
         && matches!(after, [st] if st.contains_key("$project") && !shape::is_exclusion_stage(st));
-    let lookups = if lookups.len() == pushed && (whole || read_fields) {
+    // A `$group` or `$count` behind them, the last stage: mongod puts a
+    // projection of the fields it reads, and the local field, under the
+    // join and the group over the joined object (measured 8.2.11, RM-827).
+    let grouped = group.is_some()
+        && !lookups.is_empty()
+        && lookups.len() + 1 == pushed
+        && after.is_empty()
+        && s.projection_stage.is_none()
+        && s.sort.is_none()
+        && collation.is_none()
+        && s.projection.as_ref().is_some_and(|p| !p.is_empty());
+    let lookups = if (lookups.len() == pushed && (whole || read_fields)) || grouped {
         lookups
     } else {
         vec![]
     };
+    let group = group.filter(|_| lookups.is_empty() || grouped);
     // A `$lookup` is built under a collation (RM-839); a `$group` is not.
     // A `$lookup` sorts under it as a `find` does (RM-827).
     // It is built over a `$project` too (RM-827).

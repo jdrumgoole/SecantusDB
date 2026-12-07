@@ -67,7 +67,10 @@ def test_sbe_framework_pushes_an_aggregate_and_a_distinct(
 
 
 FINDS = [
-    ({"find": "a", "filter": {"x": 1}, "projection": {"_id": 0, "z": "$x"}}, True),
+    (
+        {"find": "a", "filter": {"x": {"$mod": [2, 1]}}, "projection": {"_id": 0, "x": 1}},
+        True,
+    ),
 ]
 
 
@@ -76,7 +79,7 @@ FINDS = [
     "cmd,index",
     FINDS,
     ids=[
-        "computed field of a key",
+        "filter over a covered IXSCAN",
     ],
 )
 def test_sbe_find_shapes_are_explained_as_sbe(
@@ -672,3 +675,32 @@ def test_find_explain_gives_optimization_time(
 ) -> None:
     """A `find` explain lacked mongod's `optimizationTimeMillis`."""
     assert _optimization_time(rust_mongo) == _optimization_time(mongod_rs_no_yield)
+
+
+COVERED_COMPUTED = [
+    {"find": "a", "filter": {"x": 1}, "projection": {"_id": 0, "z": "$x"}},
+    {"find": "a", "filter": {"x": 1}, "projection": {"_id": 0, "z": "$x", "x": 1}},
+    {"find": "a", "filter": {"x": 1}, "projection": {"_id": 0, "z": "$x", "w": "$x"}},
+    {
+        "find": "a",
+        "filter": {"x": {"$gt": 1}},
+        "projection": {"_id": 0, "z": "$x"},
+        "skip": 1,
+        "limit": 2,
+    },
+]
+
+
+@pytest.mark.backlog_fixed("RM-543")
+@pytest.mark.parametrize(
+    "cmd", COVERED_COMPUTED, ids=lambda c: str({k: v for k, v in c.items() if k != "find"})
+)
+def test_sbe_computed_projection_of_a_key_is_mongods(
+    rust_mongo: Any,
+    mongod_rs_no_yield: Any,
+    cmd: dict,
+) -> None:
+    """A projection computing fields from an index key, over an `IXSCAN`
+    with no fetch, was explained classic; it now prints and runs mongod's
+    `newBsonObj` of the key's slots."""
+    assert _built(rust_mongo, cmd, True) == _built(mongod_rs_no_yield, cmd, True)

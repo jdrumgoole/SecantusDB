@@ -247,11 +247,15 @@ def _shapes(client: Any) -> dict:
     """The shapes still open; what is built is in the `backlog_fixed` tests."""
     pipelines = {
         "match after on another field": [_join(), {"$match": {"a": 1}}],
-        "group after": [_join(), {"$group": {"_id": "$a"}}],
-        "count after": [_join(), {"$count": "n"}],
         "group before": [{"$group": {"_id": "$a"}}, _join(localField="_id")],
+        "group on the as field": [_join(), {"$group": {"_id": "$z"}}],
+        "group on another field": [_join(), {"$group": {"_id": "$b"}}],
+        "group on two fields": [_join(), {"$group": {"_id": "$a", "t": {"$max": "$b"}}}],
+        "group then limit": [_join(), {"$group": {"_id": "$a"}}, {"$limit": 1}],
+        "skip before a count": [{"$skip": 1}, _join(), {"$count": "n"}],
     }
-    return {name: _top(client, p, _FOREIGN) for name, p in pipelines.items()}
+    local = [{"_id": n, "a": n, "b": n} for n in range(1, 4)]
+    return {name: _top(client, p, _FOREIGN, local=local) for name, p in pipelines.items()}
 
 
 @pytest.mark.backlog("RM-827")
@@ -260,8 +264,9 @@ def test_a_lookup_among_other_pushed_stages_is_explained_as_sbe(
     mongod_rs: Any,  # noqa: F811
 ) -> None:
     """mongod 8.2.11 runs a `$lookup` in SBE beside a `$group` before it, a
-    `$group` or `$count` after it; this server explains each as a classic
-    `$cursor` and `$lookup`."""
+    `$group` after it on its `as` field or on a field besides the local one,
+    a `$group` with a `$limit` after it, and a `$count` behind a `$skip`;
+    this server explains each as a classic `$cursor` and `$lookup`."""
     assert _shapes(rust_mongo) == _shapes(mongod_rs)
 
 
@@ -286,6 +291,34 @@ def test_a_lookup_before_a_project_is_explained_as_sbe(
     the `$project` classic behind the `$cursor`; this server explained it
     as a classic `$cursor` and `$lookup`."""
     assert _projected_after(rust_mongo) == _projected_after(mongod_rs_no_yield)
+
+
+def _grouped_after(client: Any) -> dict:
+    pipelines = {
+        "group": [_join(), {"$group": {"_id": "$a"}}],
+        "count": [_join(), {"$count": "n"}],
+        "accumulators": [
+            _join(),
+            {"$group": {"_id": "$a", "t": {"$sum": "$a"}, "c": {"$count": {}}}},
+        ],
+        "constant key": [_join(), {"$group": {"_id": None, "t": {"$push": "$a"}}}],
+        "match in front": [{"$match": {"a": {"$gt": 1}}}, _join(), {"$group": {"_id": "$a"}}],
+        "two joins": [_join(), _join(**{"as": "w"}), {"$count": "n"}],
+    }
+    return {name: _sbe_run(client, p) for name, p in pipelines.items()}
+
+
+@pytest.mark.backlog_fixed("RM-827")
+def test_a_lookup_before_a_group_is_explained_as_sbe(
+    rust_mongo: Any,
+    mongod_rs_no_yield: Any,
+) -> None:
+    """mongod 8.2.11 runs a `$lookup` followed by a `$group` on the local
+    field, or a `$count`, in SBE: a projection of the local field under the
+    join, the group over the joined object (`$count`'s `$project` classic
+    behind the `$cursor`); this server explained it as a classic `$cursor`
+    and `$lookup`."""
+    assert _grouped_after(rust_mongo) == _grouped_after(mongod_rs_no_yield)
 
 
 def _sbe_run(client: Any, pipeline: list, indexes: tuple = (), local: list | None = None) -> Any:

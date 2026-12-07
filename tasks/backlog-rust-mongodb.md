@@ -744,9 +744,6 @@ These are explicit non-goals. Don't add them without a reason.
       entries count what the transaction took for each, and a collectionless
       `aggregate`'s entry is compared with mongod's. Still different,
       measured against a one-member replica set:
-      - an `insert` whose batch fails counts an interrupt check for each
-        lock on mongod; this server's line prints no `numInterruptChecks`
-        (RM-360);
       - a profiled `update` or `delete` statement's entry's locks are taken
         without interrupt checks here (the command's `numInterruptChecks`
         is mongod's without them);
@@ -832,8 +829,9 @@ These are explicit non-goals. Don't add them without a reason.
       `$unwind`, `$skip`, (since 2026-11-28) `$match` and `$redact`, and (since 2026-11-18, with a cursor stage over a
       plan with a limit filling one buffer to it) `$limit`, and the `getMore`s of its cursor,
       `listIndexes`, `listCollections`, `collStats`, `ping`, `buildInfo`,
-      and an `insert`, `update` or `delete` on a member of a replica set
-      prints mongod's count (189 shapes in
+      and an `insert` (since 2026-12-07 one whose batch fails and is
+      inserted again a document at a time too), `update` or `delete` on a
+      member of a replica set prints mongod's count (199 shapes in
       `tests/mongod_live/test_interrupt_checks.py`). Every other line
       prints none, where mongod prints one:
       - a read with more than one candidate plan, a plan from the plan
@@ -870,8 +868,6 @@ These are explicit non-goals. Don't add them without a reason.
         8.2.11 but where its locks do not (RM-357: a retryable one's image,
         19 to this server's 16; one that removes, 7 to 10), and an IDHACK
         upsert counts 10 to mongod's 9; it prints none until all do;
-      - an `insert` of several documents one of which fails (RM-357's
-        rounds: an unordered pair with a duplicate key first, 27 to 19);
       - a write whose write concern waits in a way not modelled: `fsync`,
         a numbered `w` above 1, a tag, `w: 0`, or `majority` with `j:
         false` (mongod 8.2.11 counts 13 for it, as for `majority`, and
@@ -1234,11 +1230,19 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       Backlog-ID: RM-1087
 - [ ] **A `$lookup` beside other pushed stages is explained as a classic
       stage.** mongod 8.2.11 runs a `$lookup` in SBE after a `$group`
-      in front, and with a `$group` or `$count`
-      after it (a `$sort` that reads the
+      in front, and with a `$group` after it on its `as` field or on a
+      field besides the local one, a `$group` followed by a `$limit`, and
+      a `$count` behind a `$skip` (a `$sort` that reads the
       `as`, or stands behind an `$addFields`, stays classic behind a
       `$cursor` holding the `$lookup`'s SBE plan); this server explains
-      each as a classic `$cursor` and `$lookup`. Built since 2026-11-30: a
+      each as a classic `$cursor` and `$lookup`. Measured: a `$group` on the
+      `as` field numbers each slot one higher than the local-field case,
+      and one on another field `b` scans `b` into a slot under a
+      `makeBsonObj(MakeObjSpec([a, b], Closed, RetNothing, 0), s1)`.
+      Built since 2026-12-07: a `$group` on the local field (or a constant)
+      or a `$count` as the last stage pushed (`group.rs`'s `after`: a
+      `getField` of the joined object at the join's node, no sort, seek or
+      collation). Built since 2026-11-30: a
       `$project` in front that keeps or computes fields (`find.rs`'s
       projections; not under a collation), an exclusion in front (taken
       into the query, and so in SBE, only when the stages after it read the
@@ -1283,7 +1287,7 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
         `snapshot` one's read timestamp is not kept, so it is absent.
       Backlog-ID: RM-216
       Verify: tests/backlog/test_rm_216_current_op_fields.py::test_a_running_commands_row_counts_its_interrupt_checks
-- [ ] **A `dbCheck` batch's write concern always succeeds; `applyOps` does not import a collection.**
+- [ ] **A queued `dbCheck` run counts no interrupt check; `applyOps` does not import a collection.**
       Since 2026-11-30 `dbCheck` parses its options, bounds its batches,
       queues its background runs, throttles its checks, reads an
       index's own keys for an `extraIndexKeysCheck` (and records the extra
@@ -1314,10 +1318,6 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       - a run that fails inside (a storage error, an `_id` this server
         cannot encode) is a health-log error record in this server's own
         words;
-      - a `batchWriteConcern` no single node can satisfy (`w: 2`) ends
-        mongod 8.2.11's run with a "dbCheck failed waiting for writeConcern"
-        record (UnsatisfiableWriteConcern); here the wait succeeds, and a
-        tag set or unknown mode is not looked at either;
       - a deliberate difference for Joe to confirm: runs with the same
         parameters take turns here. 8.2.11 starts them all at once and its
         queue can then stop until a restart (`sample` shows its
@@ -1328,7 +1328,7 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
         imports the WiredTiger files it names -- with an empty
         `catalogEntry` 8.2.11 exits, so its answer is unmeasured).
       Carried over from RM-416, 2026-11-14.
-      Verify: tests/backlog/test_rm_688_db_check.py::test_an_unsatisfiable_batch_write_concern_fails_the_batch
+      Verify: tests/backlog/test_rm_688_db_check.py::test_a_queued_db_check_counts_one_interrupt_check
       Backlog-ID: RM-688
 - **Scope decision — FTDC has no `tcmalloc` section, which Linux mongod's
   has** (Joe, 2026-12-01: keep mimalloc; this was RM-690). The section is
@@ -1387,13 +1387,13 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       2026-12-07 a `$multiply` too), since
       2026-11-30 beside fields and paths it keeps, and since 2026-11-30 a
       projection the index covers (`PROJECTION_COVERED` over the `IXSCAN`,
-      no `seek`), with a skip, a limit or a sort the index gives
+      no `seek`), with a skip, a limit or a sort the index gives, and
+      since 2026-12-07 one computing fields from key fields
+      (`PROJECTION_DEFAULT`, `newBsonObj` of the key's slots)
       (`explain/sbe/find.rs`). Also not
       built, measured 2026-11-30 on 8.2.11: a filter over a covered
       `IXSCAN` (`{x: {$mod: [2, 1]}}`: a `filter` over the `ixseek` on the
-      key field's slot, with no `traverseF`); a computed projection over
-      an `IXSCAN` (`{_id: 0, z: "$x"}`: `newBsonObj("z", s2)` of the key
-      field's slot, a `PROJECTION_DEFAULT`); a blocking sort over a
+      key field's slot, with no `traverseF`); a blocking sort over a
       covered projection (`SORT` over `PROJECTION_COVERED`, its keys
       `getSortKeyAsc` of the key fields' slots, carrying the object). Also
       not built: a sort of index keys below the fetch (a `SORT` of type
@@ -1934,9 +1934,12 @@ What is left, all on the RUST MongoDB server:
       `$exists` (`exists(s)` on one field, a `traverseF` of
       `exists(getField(...))` on a dotted path, since 2026-11-28), and a
       `$type`, a `$size`, a `$mod` and a `$regex` (and the `$not` of each, since 2026-11-30). Still the
-      classic `$cursor` / `stages` shape: any other filter (an `$elemMatch`,
-      measured 2026-11-30: `((isArray(s3) && traverseF(s3, lambda(l3.0) {
-      <tests of l3.0> }, false)) ?: false)`, the object form's lambda
+      classic `$cursor` / `stages` shape: any other filter (an `$elemMatch`
+      other than the value form over comparisons on one field, which is
+      built since 2026-12-07: on a dotted path, measured 2026-12-07,
+      `traverseF(s3, lambda(l4.0) { ... in ((isArray(l5.0) &&
+      traverseF(l5.0, lambda(l6.0) { ... }, false)) ?: false) ...`; the
+      value form over `$in` or `$eq: null`; the object form's lambda
       `(typeMatch(l4.0, 24) && <filter over getField(l4.0, "b")>)`, its
       lambdas numbered from one id more than a plain leaf's for the value
       form (`l3` for `$gt`) and from `l4` for one field (`l5` for two or
@@ -1973,7 +1976,7 @@ What is left, all on the RUST MongoDB server:
       slot programs, so `queryPlan`, `slotBasedPlan` and the SBE execution
       stats all come from running the plan. Not a printed stand-in.
       Backlog-ID: RM-071
-      Verify: tests/backlog/test_rm_057_084.py::test_explain_of_sort_by_count_bucket_and_elem_match_in_sbe
+      Verify: tests/backlog/test_rm_057_084.py::test_explain_of_sort_by_count_and_bucket_in_sbe
 - [ ] **A fusion's `$sort` reports no size, and its other memory figures
       fall short of mongod's.** At `executionStats`, mongod 8.2.11 gives the
       `$sort` a `$rankFusion` ends on `totalDataSizeSortedBytesEstimate`

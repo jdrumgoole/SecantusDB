@@ -69,11 +69,13 @@ remainder: plans with several candidates, the pipelines it does not model,
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Callable
 from typing import Any
 
 import pytest
 from pymongo import WriteConcern
+from pymongo.errors import BulkWriteError
 
 from tests.backlog.opdebug import fresh, logged, no_timed_yields, seed
 
@@ -1145,6 +1147,18 @@ def _w1(db: Any) -> Any:
     return db.c.with_options(write_concern=_W1)
 
 
+def _failing_batch(ids: list[int], ordered: bool) -> Callable[[Any], Any]:
+    """An insert of `ids` over `seed`'s twelve, some of them taken: mongod
+    inserts the batch again a document at a time after it fails, and checks
+    for interrupt at each of those rounds' locks (RM-360)."""
+
+    def op(db: Any) -> None:
+        with contextlib.suppress(BulkWriteError):
+            db.c.insert_many([{"_id": i} for i in ids], ordered=ordered)
+
+    return op
+
+
 #: Writes on a member of a replica set: the driver's own (retryable, the
 #: implicit `majority`), and the shapes each part of the count turns on.
 WRITES: dict[str, tuple[Callable[[Any], Any], Callable[[Any], Any], tuple[str, ...]]] = {
@@ -1152,6 +1166,56 @@ WRITES: dict[str, tuple[Callable[[Any], Any], Callable[[Any], Any], tuple[str, .
     "insert of several": (
         seed,
         lambda d: d.c.insert_many([{"_id": 100 + n} for n in range(5)]),
+        ("insert",),
+    ),
+    "ordered insert batch failing at [1, 100]": (
+        seed,
+        _failing_batch([1, 100], ordered=True),
+        ("insert",),
+    ),
+    "ordered insert batch failing at [100, 1]": (
+        seed,
+        _failing_batch([100, 1], ordered=True),
+        ("insert",),
+    ),
+    "ordered insert batch failing at [100, 1, 101]": (
+        seed,
+        _failing_batch([100, 1, 101], ordered=True),
+        ("insert",),
+    ),
+    "ordered insert batch failing at [100, 101, 1]": (
+        seed,
+        _failing_batch([100, 101, 1], ordered=True),
+        ("insert",),
+    ),
+    "ordered insert batch failing at [100, 1, 2, 101, 3]": (
+        seed,
+        _failing_batch([100, 1, 2, 101, 3], ordered=True),
+        ("insert",),
+    ),
+    "unordered insert batch failing at [1, 100]": (
+        seed,
+        _failing_batch([1, 100], ordered=False),
+        ("insert",),
+    ),
+    "unordered insert batch failing at [100, 1]": (
+        seed,
+        _failing_batch([100, 1], ordered=False),
+        ("insert",),
+    ),
+    "unordered insert batch failing at [100, 1, 101]": (
+        seed,
+        _failing_batch([100, 1, 101], ordered=False),
+        ("insert",),
+    ),
+    "unordered insert batch failing at [100, 101, 1]": (
+        seed,
+        _failing_batch([100, 101, 1], ordered=False),
+        ("insert",),
+    ),
+    "unordered insert batch failing at [100, 1, 2, 101, 3]": (
+        seed,
+        _failing_batch([100, 1, 2, 101, 3], ordered=False),
         ("insert",),
     ),
     "insert, w: 1": (seed, lambda d: _w1(d).insert_one({"_id": 100}), ("insert",)),
