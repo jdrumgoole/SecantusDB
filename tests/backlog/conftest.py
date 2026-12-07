@@ -326,6 +326,26 @@ def mongod_rs_no_yield() -> Iterator[Any]:
     yield from _replica_set("internalQueryExecYieldPeriodMS=86400000")
 
 
+@pytest.fixture(autouse=True)
+def rust_mongo_no_yield_beside_mongods(request: pytest.FixtureRequest) -> Iterator[None]:
+    """`rust_mongo` with time-based yields off too, in a test that compares
+    it with `mongod_rs_no_yield`. This server's plan executors keep mongod's
+    `internalQueryExecYieldPeriodMS` (10 ms) since RM-360, and a yield
+    re-takes the global IS: on a loaded runner a collectionless `$lookup`
+    aggregate ran past it and wrote `Global: {r: 4}, numYields: 1` against
+    mongod's yield-free 3 (RM-1085, run 47556308827; a period of 0
+    reproduces it every run). A comparison of what an operation takes is
+    made with neither server yielding on the clock."""
+    names = request.fixturenames
+    if "mongod_rs_no_yield" not in names or "rust_mongo" not in names:
+        yield
+        return
+    from tests.backlog.opdebug import no_timed_yields_on
+
+    with no_timed_yields_on(request.getfixturevalue("rust_mongo")):
+        yield
+
+
 @pytest.fixture
 def mongod_rs_failpoints() -> Iterator[Any]:
     """`mongod_rs` with test commands on, for `configureFailPoint`; not

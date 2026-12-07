@@ -29,6 +29,7 @@ from tests.backlog.conftest import (  # noqa: F401  (fixtures)
     mongod_rs,
     mongod_rs_no_yield,
     rust_mongo,
+    rust_mongo_no_yield_beside_mongods,
 )
 
 _CANONICAL = json_util.JSONOptions(json_mode=json_util.JSONMode.CANONICAL)

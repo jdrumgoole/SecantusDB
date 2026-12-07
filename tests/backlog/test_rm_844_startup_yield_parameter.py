@@ -38,16 +38,18 @@ def test_the_yield_period_is_a_startup_parameter(
 @pytest.mark.backlog_fixed("RM-844")
 def test_the_startup_yield_period_is_the_one_statements_yield_by(
     mongod_rs_no_yield: Any,
-    rust_mongo: Any,
     tmp_path: Any,
 ) -> None:
     """The period takes effect, not only reads back: a slow deleteMany
-    yields fewer times than under the default 10 ms, as often as mongod's."""
+    yields fewer times than under the default 10 ms, as often as mongod's.
+    The default-period server is one of its own: `rust_mongo` beside
+    `mongod_rs_no_yield` runs without timed yields (RM-1085)."""
     theirs = _delete_many_yields(mongod_rs_no_yield)
-    with rust_mongo_server(tmp_path, "--setParameter", f"{_PARAM}=86400000") as client:
+    with rust_mongo_server(tmp_path / "off", "--setParameter", f"{_PARAM}=86400000") as client:
         ours = _delete_many_yields(client)
     assert ours == theirs
-    assert _delete_many_yields(rust_mongo) > ours
+    with rust_mongo_server(tmp_path / "default") as client:
+        assert _delete_many_yields(client) > ours
 
 
 def _refusal(command: list[str]) -> str:

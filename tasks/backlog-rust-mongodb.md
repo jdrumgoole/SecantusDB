@@ -246,22 +246,6 @@ These are explicit non-goals. Don't add them without a reason.
 
 ## 5. Known bugs and edge cases to watch
 
-- [ ] **A collectionless `aggregate` with a correlated `$lookup` counted one
-      global IS too many once on Linux CI.**
-      `test_a_collectionless_aggregate_reads_under_no_lock[pipeline $lookup
-      correlated after its first stage]` (RM-357's regression test) failed
-      in the `mdb-binary (backlog)` job of a gate run of RM-1055 on
-      2026-12-05: ours wrote `Global: {r: 4}` where mongod (time-based
-      yields off) wrote 3. The change under test touched only update /
-      delete / explain filters; the case passed 3 of 3 on macOS and in the
-      immediate CI rerun. Our server's own yields, which load decides (as
-      mongod's did in RM-768), are the first suspect: find what took the
-      extra lock before changing the count. Found 2026-12-05 working RM-1055.
-      Verify: none -- an intermittent miss in RM-357's regression test
-      (tests/backlog/test_rm_355_364.py::test_a_collectionless_aggregate_reads_under_no_lock),
-      which passes when the extra lock is not taken; no deterministic gap test can show it
-      Backlog-ID: RM-1085
-
 
 - [ ] **OPEN — a `mongod_live` interrupt-check case fails when none of
       mongod's 30 runs gives our `$group` order.**
