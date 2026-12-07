@@ -9,9 +9,9 @@ platform's): the row of a running `find` that carries a session has
 server (0.5.3-beta.199) lists none of them. Only the names are compared,
 never a value.
 
-Since 2026-12-06 both rows carry them. Still open: `$currentOp` lists no
-`idleSession` row (mongod 8.2.11 lists one for a session whose transaction
-is open but idle, unless `idleSessions: false`).
+Since 2026-12-06 both rows carry them, and since 2026-12-07 a session whose
+transaction is open but idle is listed as an `idleSession` row. Still open:
+that row lacks its connection's fields and part of its `transaction` block.
 """
 
 from __future__ import annotations
@@ -98,7 +98,7 @@ def test_an_idle_cursors_row_has_mongods_fields(rust_mongo: Any, mongod: Any) ->
     assert row >= IDLE_ROW and cursor >= IDLE_CURSOR, (row, cursor)
 
 
-def _idle_sessions(client: Any) -> list:
+def _idle_sessions(client: Any, spec: dict | None = None) -> list:
     db = client["rm216s"]
     db.drop_collection("c")
     db.create_collection("c")
@@ -107,15 +107,41 @@ def _idle_sessions(client: Any) -> list:
         db.c.insert_one({"a": 1}, session=session)
         try:
             return list(
-                client.admin.aggregate([{"$currentOp": {}}, {"$match": {"type": "idleSession"}}])
+                client.admin.aggregate(
+                    [{"$currentOp": spec or {}}, {"$match": {"type": "idleSession"}}]
+                )
             )
         finally:
             session.abort_transaction()
 
 
-@pytest.mark.backlog("RM-216")
+@pytest.mark.backlog_fixed("RM-216")
 def test_an_idle_transactions_session_is_listed(rust_mongo: Any, mongod_rs: Any) -> None:
     """mongod 8.2.11 lists a session whose open transaction is idle as an
-    `idleSession` row (`idleSessions` defaults to true)."""
+    `idleSession` row (`idleSessions` defaults to true), and none with
+    `idleSessions: false`; this server listed none at all."""
     assert len(_idle_sessions(mongod_rs)) == 1
     assert len(_idle_sessions(rust_mongo)) == 1
+    assert _idle_sessions(mongod_rs, {"idleSessions": False}) == []
+    assert _idle_sessions(rust_mongo, {"idleSessions": False}) == []
+
+
+IDLE_SESSION_BUILT = {"type", "host", "desc", "lsid", "transaction", "waitingForLock", "active"} | {
+    "locks",
+    "lockStats",
+}
+
+
+@pytest.mark.backlog("RM-216")
+def test_an_idle_sessions_row_has_mongods_fields(rust_mongo: Any, mongod_rs: Any) -> None:
+    """mongod 8.2.11's `idleSession` row also names the session's last
+    connection (`client`, `connectionId`, `appName`, `clientMetadata`), and its
+    `transaction` block has `readTimestamp`, `timeActiveMicros`,
+    `timeInactiveMicros` and the `readConcern` of its `parameters`. Only the
+    names are compared."""
+    (theirs,) = _idle_sessions(mongod_rs)
+    (ours,) = _idle_sessions(rust_mongo)
+    assert set(theirs) >= IDLE_SESSION_BUILT
+    assert set(ours) == set(theirs), sorted(set(theirs) ^ set(ours))
+    assert set(ours["transaction"]) == set(theirs["transaction"])
+    assert set(ours["transaction"]["parameters"]) == set(theirs["transaction"]["parameters"])

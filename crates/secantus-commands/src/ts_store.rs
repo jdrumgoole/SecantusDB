@@ -468,6 +468,60 @@ pub(crate) fn meta_sort(layout: &Layout, sort: &Document) -> Option<Document> {
     Some(out)
 }
 
+/// The read of the buckets `ask` makes when it sorts on the meta field
+/// alone with a filter on that field alone ([`meta_sort`]): the buckets'
+/// namespace, the filter on them and their sort. mongod 8.2.11 plans that
+/// read over the buckets, through their default index when one gives the
+/// order (RM-363). `None` for any other read, a hinted one among them.
+pub(crate) fn meta_sorted_buckets(
+    storage: &dyn Storage,
+    ask: &crate::explain::order::Ask,
+) -> Option<(String, Document, Document)> {
+    if ask.hint.is_some() || ask.collation.is_some() {
+        return None;
+    }
+    let layout = layout_of(storage, ask.db, ask.coll)?;
+    let on_buckets = meta_sort(&layout, ask.sort?)?;
+    if !crate::agg_stream::matches_meta_only(
+        &Bson::Document(doc! { "$match": ask.filter.clone() }),
+        layout.meta.as_deref(),
+    ) {
+        return None;
+    }
+    let filter = crate::timeseries::bucket_filter(
+        ask.filter,
+        &layout.time,
+        layout.meta.as_deref(),
+        layout.span_ms / 1000,
+    );
+    Some((buckets_ns(ask.coll), filter, on_buckets))
+}
+
+/// What mongod 8.2.11's plan over the buckets examines for a read
+/// [`meta_sorted_buckets`] describes (measured 2026-12-07 over 300 buckets:
+/// 300 keys and 300 documents through the default index, 50 under `{m:
+/// {$lt: 50}}`, 5 under a `$limit: 5`), and whether it sorts in memory.
+/// `None`: no such read, or one the planner cannot run.
+pub(crate) fn meta_sort_counted(
+    storage: &dyn Storage,
+    ask: &crate::explain::order::Ask,
+) -> Result<Option<(i64, i64)>, crate::storage::StorageError> {
+    let Some((buckets, filter, sort)) = meta_sorted_buckets(storage, ask) else {
+        return Ok(None);
+    };
+    let over = crate::explain::order::Ask {
+        coll: &buckets,
+        filter: &filter,
+        sort: Some(&sort),
+        asked: Default::default(),
+        ..*ask
+    };
+    Ok(
+        crate::explain::order::find_counted(storage, &over, None, false)?
+            .map(|c| (c.keys_examined, c.docs_examined)),
+    )
+}
+
 /// The measurements `ask` reads, its buckets sorted by `on_buckets`
 /// ([`meta_sort`]) in the order mongod's sorter leaves ties, each bucket
 /// unpacked in its own order.
@@ -504,12 +558,21 @@ fn by_meta(
         budget: usize::MAX,
         added: None,
     };
-    let sorted = secantus_core::sorter::sort_documents(
-        kept,
-        &Bson::Document(on_buckets.clone()),
-        &sizing,
-        None,
-    )
+    let sort = || {
+        secantus_core::sorter::sort_documents(
+            kept,
+            &Bson::Document(on_buckets.clone()),
+            &sizing,
+            None,
+        )
+    };
+    // Where an index of the buckets gives the order, mongod's plan sorts
+    // nothing, and reports no sort (RM-363).
+    let sorted = if crate::explain::order::sorts_in_memory(storage, ask) {
+        sort()
+    } else {
+        secantus_core::memlimit::captured(sort).0
+    }
     .map_err(match_error)?;
     let mut out = Vec::new();
     for bucket in sorted {

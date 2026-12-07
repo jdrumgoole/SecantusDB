@@ -2259,9 +2259,10 @@ fn stage_of(
             filter,
             ..
         } => {
-            // Below an OR the branch's own filter is the scan's.
-            let filter = command.cloned().or_else(|| filter.clone());
-            let mut scan = CollScan::new(*backward, filter, false);
+            // The scan's own filter: mongod does not recheck an `_id`
+            // comparison its bounds decided, so NaN is ordered there and
+            // the string range takes its far end (RM-948).
+            let mut scan = CollScan::new(*backward, filter.clone(), false);
             scan.range = Some(range.clone());
             Some(Stage::Coll(scan))
         }

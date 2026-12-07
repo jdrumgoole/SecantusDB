@@ -444,7 +444,7 @@ pub fn bind(
     }
     let (tcp_listeners, skipped) = bind_listeners(addr)?;
     let address = tcp_listeners[0].local_addr()?;
-    let advertised_host = advertised_host(&address);
+    let advertised_host = advertised_host(&address, config.default_bind);
     // Every address listened on, as mongod lists them: the Unix socket
     // first. It is bound after TCP (see `bind_unix`).
     let mut listening: Vec<String> = Vec::new();
@@ -841,9 +841,14 @@ fn ftdc_loop(shared: Arc<Shared>) {
 /// address (`--bind_ip_all`, `0.0.0.0`, `::`), mongod 8.2.11 initiated
 /// without a configuration names the machine's host name, never the
 /// wildcard, which a remote client following the member list would take
-/// for itself (measured 2026-11-30, RM-940).
-fn advertised_host(address: &SocketAddr) -> String {
-    if address.ip().is_unspecified() {
+/// for itself (measured 2026-11-30, RM-940). With no bind option at all it
+/// names `localhost`, though bound only to 127.0.0.1; an explicit
+/// `--bind_ip 127.0.0.1` names the address (mongod 8.2.11, measured
+/// 2026-11-30 and 2026-12-07, RM-1090).
+fn advertised_host(address: &SocketAddr, default_bind: bool) -> String {
+    if default_bind {
+        "localhost".to_string()
+    } else if address.ip().is_unspecified() {
         secantus_commands::dbhash::host_name()
     } else {
         address.ip().to_string()
@@ -1789,6 +1794,7 @@ fn make_context(
             total_created: shared.next_conn_id.load(Ordering::SeqCst) - 1,
         });
     ctx.server_address = Some((shared.advertised_host.clone(), shared.address.port()));
+    ctx.listen_host = Some(shared.address.ip().to_string());
     ctx.replica_set_name = shared.config.replica_set_name.clone();
     ctx.require_auth = shared.config.require_auth;
     ctx.peer_cert_dn = peer_cert_dn.clone();

@@ -5777,12 +5777,18 @@ pub fn current_op(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 None => "secantus".to_string(),
             };
             let all = doc.get("$all").is_some_and(crate::util::truthy);
-            registry
+            let mut rows: Vec<Document> = registry
                 .snapshot()
                 .iter()
                 .filter(|op| all || op.active())
                 .map(|op| op.describe(&host, ctx.storage().ok(), ctx.cursors.as_deref()))
-                .collect()
+                .collect();
+            // mongod 8.2.11 lists a session whose transaction is idle with or
+            // without `$all`.
+            if let Some(transactions) = &ctx.transactions {
+                rows.extend(transactions.idle_session_rows(&host));
+            }
+            rows
         }
         None => {
             let mut op = doc! {

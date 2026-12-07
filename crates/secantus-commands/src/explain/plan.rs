@@ -2451,7 +2451,11 @@ fn geo_near_access(parts: &[Document], q: &Query, catalog: &[Arc<IndexInfo>]) ->
                         // (`near_refusal`; measured 8.2.11, RM-785).
                         let negated = leaf.pred.keys().next().is_some_and(|k| k == "$not");
                         bounded |= !(negated && pos < geo.geo_at);
-                        if tight != Tight::FetchFilter {
+                        // A `2d` ring's IXSCAN rechecks an inexact one on
+                        // its keys; a `2dsphere` search has no such filter,
+                        // so mongod leaves it to the FETCH above the stage
+                        // (measured 8.2.11, RM-1092).
+                        if tight == Tight::Exact || (tight == Tight::IndexFilter && !sphere) {
                             absorbed.insert(leaf.clause);
                         }
                     }
