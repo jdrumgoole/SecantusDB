@@ -19,6 +19,8 @@ splits its six in memory.
 
 ## Recommendation: move the whole server, not just the spill engine
 
+**Decided (Joe, 2026-12-07):** move both Rust servers to WiredTiger 12.0.
+
 The decision allowed either a second WiredTiger build for the spill engine
 or the move to 12.0. This plan recommends the move, for both Rust servers:
 
