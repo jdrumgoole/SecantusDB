@@ -98,6 +98,10 @@ impl DbCheckRuns {
         let _waiting = Waiting::new(op);
         let mut state = lock(&self.state);
         loop {
+            // mongod's `sleepFor` checks for an interrupt before it waits
+            // and each time it wakes, the last time included.
+            secantus_core::deadline::count_check();
+            op.check_counted();
             if state.stopping || op.killed() {
                 return false;
             }
@@ -395,6 +399,9 @@ fn parse(doc: &Document) -> Result<Options, CommandError> {
             "maxBatchTimeMillis" => o.batch_millis = between(10, 20_000)?,
             "batchWriteConcern" => {
                 let mut given = object()?;
+                // Refused as mongod's `WriteConcernOptions` refuses it; what
+                // was given is kept as given.
+                crate::rwconcern::parse_write_concern(&given)?;
                 let w = given.remove("w").unwrap_or(Bson::Int32(1));
                 let wtimeout = given.remove("wtimeout").unwrap_or(Bson::Int32(0));
                 o.write_concern = doc! {"w": w};
@@ -763,6 +770,9 @@ impl Run {
     }
 
     fn go(&self, runs: &DbCheckRuns) -> Result<(), CommandError> {
+        // mongod's run reads with no plan executor: it checks for an
+        // interrupt where it says so, never for the clock.
+        let _own = secantus_core::deadline::own_checks_only();
         let storage = self.storage.as_ref();
         match &self.work {
             Work::Collection(id, target, options) => {
@@ -1068,9 +1078,7 @@ impl Checker<'_> {
         let Some(ts) = self.run.write(self.runs, ns, entry)? else {
             return Ok(false);
         };
-        // The wait for a majority takes locks as a journal's does.
-        let majority = self.options.write_concern.get_str("w") == Ok("majority");
-        if majority && self.run.round(self.runs, true, Mode::Is)?.is_none() {
+        if !self.wait_for_write_concern()? {
             return Ok(false);
         }
         if !record {
@@ -1116,6 +1124,52 @@ impl Checker<'_> {
             },
         )?;
         Ok(true)
+    }
+
+    /// The interrupt checks of mongod 8.2.11's `waitForWriteConcern` for a
+    /// batch's oplog entry, which on one node is already durable and
+    /// majority-committed when it is waited for; `false` as [`Run::round`].
+    ///
+    /// Its sync mode is `j`'s, or `fsync`'s, or for a majority with `j`
+    /// unset the journal's (`writeConcernMajorityJournalDefault`). Under
+    /// `fsync` or the journal it first waits for no oplog holes: the
+    /// oplog's locks and two checks more. Then a journal wait with no other
+    /// node to wait for waits for the journal flusher's next flush (a
+    /// check before the wait and one on the wake), and one with other
+    /// nodes to wait for (a majority, or `w` above 1) only triggers the
+    /// flush and waits for replication instead: three checks. Each count
+    /// past the locks was measured (2026-12-07, against `{w: 1}`: `fsync`
+    /// 4 more, `j` 6, a majority 7, a majority under `j: false` 3).
+    fn wait_for_write_concern(&self) -> Result<bool, CommandError> {
+        let wc = &self.options.write_concern;
+        let others = match wc.get("w") {
+            Some(Bson::String(_)) => true,
+            Some(w) => crate::util::as_i64(w).is_some_and(|w| w > 1),
+            None => false,
+        };
+        let flag = |name: &str| wc.get(name).map(crate::util::truthy);
+        let (journal, fsync) = match (flag("j"), flag("fsync")) {
+            (_, Some(true)) => (false, true),
+            (Some(j), _) => (j, false),
+            (None, _) => (others, false),
+        };
+        let count = |n: usize| {
+            for _ in 0..n {
+                self.run.checked();
+            }
+        };
+        if journal || fsync {
+            if self.run.round(self.runs, true, Mode::Is)?.is_none() {
+                return Ok(false);
+            }
+            count(2);
+        }
+        if others {
+            count(3);
+        } else if journal {
+            count(2);
+        }
+        Ok(!self.run.interrupted(self.runs))
     }
 
     /// Check the collection's documents; `false` when the server is

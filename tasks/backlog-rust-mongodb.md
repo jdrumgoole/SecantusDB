@@ -1297,7 +1297,7 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
         absent from a command's row.
       Backlog-ID: RM-216
       Verify: tests/backlog/test_rm_216_current_op_fields.py::test_an_idle_sessions_row_has_mongods_fields
-- [ ] **A `dbCheck` run counts fewer interrupt checks than mongod; `applyOps` does not import a collection.**
+- [ ] **A `dbCheck` batch's write concern always succeeds; `applyOps` does not import a collection.**
       Since 2026-11-30 `dbCheck` parses its options, bounds its batches,
       queues its background runs, throttles its checks, reads an
       index's own keys for an `extraIndexKeysCheck` (and records the extra
@@ -1308,13 +1308,9 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       in an order that changes from run to run there.) Open:
       - a run's row has all of mongod's fields since 2026-11-30, and its
         locks, execution tickets and flow control tickets are its own and
-        mongod's batch by batch (RM-216 has the other operations' rows).
-        `numInterruptChecks` counts each lock granted and each document or
-        key read, which is fewer than mongod 8.2.11 makes: a batch of 53
-        documents that waits for a majority has 65 there (58 under `w: 1`)
-        and 59 here (57 expected under `w: 1`, from its two locks fewer),
-        and a queued run 1 there and 0 here. The points of the rest,
-        most of them in the wait for a majority, were not traced. mongod's
+        mongod's batch by batch (RM-216 has the other operations' rows),
+        and so since 2026-12-07 is a batch's `numInterruptChecks` under each
+        write concern. A queued run has 1 there and 0 here. mongod's
         row of a run just killed had `msg` and no `progress` (seen once);
         here it keeps both;
       - a record of an `extraIndexKeysCheck` abandoned in a batch has only
@@ -1332,7 +1328,10 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       - a run that fails inside (a storage error, an `_id` this server
         cannot encode) is a health-log error record in this server's own
         words;
-      - `batchWriteConcern` is only checked to be an object;
+      - a `batchWriteConcern` no single node can satisfy (`w: 2`) ends
+        mongod 8.2.11's run with a "dbCheck failed waiting for writeConcern"
+        record (UnsatisfiableWriteConcern); here the wait succeeds, and a
+        tag set or unknown mode is not looked at either;
       - a deliberate difference for Joe to confirm: runs with the same
         parameters take turns here. 8.2.11 starts them all at once and its
         queue can then stop until a restart (`sample` shows its
@@ -1343,7 +1342,7 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
         imports the WiredTiger files it names -- with an empty
         `catalogEntry` 8.2.11 exits, so its answer is unmeasured).
       Carried over from RM-416, 2026-11-14.
-      Verify: tests/backlog/test_rm_688_db_check.py::test_a_db_check_makes_mongods_interrupt_checks
+      Verify: tests/backlog/test_rm_688_db_check.py::test_an_unsatisfiable_batch_write_concern_fails_the_batch
       Backlog-ID: RM-688
 - **Scope decision — FTDC has no `tcmalloc` section, which Linux mongod's
   has** (Joe, 2026-12-01: keep mimalloc; this was RM-690). The section is
