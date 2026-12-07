@@ -296,6 +296,20 @@ pub fn durable_catalog_lines(collections: i64) -> Vec<crate::logbuf::LogEntry> {
     ]
 }
 
+/// `Oplog visibility thread is starting` (12035900), which mongod 8.2.11
+/// writes on `initandlisten` right after `Initializing all collections in
+/// durable catalog` when it restarts as a set's member (measured
+/// 2026-12-07); on a new set it comes later, on `ReplCoord-0`.
+pub fn oplog_visibility_thread_line(ctx: &str) -> crate::logbuf::LogEntry {
+    crate::logbuf::LogEntry::new(
+        "I",
+        "STORAGE",
+        12035900,
+        ctx,
+        "Oplog visibility thread is starting",
+    )
+}
+
 /// `Access control is not enabled for the database. ...` (22120), the
 /// startup warning mongod 8.2.11 writes on `initandlisten` between the
 /// durable catalog's lines and FCV's when authorization is off (measured

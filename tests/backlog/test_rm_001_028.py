@@ -1346,13 +1346,13 @@ def test_startup_says_what_it_listens_on(rust_mongo: Any) -> None:
     assert f"127.0.0.1:{port}" in addresses, addresses
 
 
-@pytest.mark.backlog("RM-305")
+@pytest.mark.backlog_fixed("RM-305")
 def test_a_restart_says_the_oplog_visibility_thread_starts(tmp_path: Any) -> None:
     """mongod 8.2.11, restarted as a set's member, writes `Oplog visibility
     thread is starting` (12035900, `I`, `STORAGE`, no attributes) on
     `initandlisten`, between `Initializing all collections in durable
     catalog` (9529903) and `Dropping spill idents` (10682200) (measured
-    2026-12-01, Ubuntu 24.04 x86_64). This server does not write it."""
+    2026-12-01, Ubuntu 24.04 x86_64). This server did not write it."""
     from tests.backlog.conftest import rust_mongo_server
 
     store = tmp_path / "store"

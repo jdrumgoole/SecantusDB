@@ -985,8 +985,8 @@ These are explicit non-goals. Don't add them without a reason.
   about fifty more there that this server does not: the spill engine's
   shutdown
   lines (10158003, 10158006, 10158007), and between 9529903 and 10682200
-  the oplog visibility thread's 12035900 (on a restart; on a new set it
-  comes on `ReplCoord-0`) and FTDC lines; nor the
+  the oplog visibility thread's 12035900 on a new set (it comes on
+  `ReplCoord-0`; a restart writes it, since 2026-12-07) and FTDC lines; nor the
   other lines mongod writes on `ReplCoord-0` as a new set is initiated
   (6015317, 21357, 21251 and on to its election) (measured 2026-10-24,
   2026-11-07, 2026-11-10, 2026-11-13, 2026-11-16 and 2026-11-30). Two limits on the
@@ -1000,7 +1000,7 @@ These are explicit non-goals. Don't add them without a reason.
   this server reports itself, does not write it (measured 2026-11-29).
   Found with RM-302.
   Backlog-ID: RM-305
-  Verify: tests/backlog/test_rm_001_028.py::test_a_restart_says_the_oplog_visibility_thread_starts
+  Verify: none -- the restart's 12035900 is pinned by tests/backlog/test_rm_001_028.py::test_a_restart_says_the_oplog_visibility_thread_starts (fixed); the rest are lines no gap test checks yet.
 ### 7.091 mongod's slot-based engine (SBE) -- 2026-10-23
 
 mongod 8.2 runs the front of a pipeline in its slot-based engine when it can

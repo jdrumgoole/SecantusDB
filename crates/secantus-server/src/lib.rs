@@ -660,6 +660,11 @@ pub fn bind(
     for entry in secantus_commands::diagnostics::durable_catalog_lines(catalog_entries) {
         logs.log(entry);
     }
+    // A set's member restarting starts its oplog visibility thread here; a
+    // new set starts it on `ReplCoord-0` as it is initiated.
+    if times.replica_set && !times.new_store {
+        logs.log(secantus_commands::diagnostics::oplog_visibility_thread_line("initandlisten"));
+    }
     if !config.require_auth {
         logs.log(secantus_commands::diagnostics::access_control_off_line());
     }
