@@ -1267,27 +1267,25 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       joined object. Found 2026-11-26 working RM-683.
       Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_lookup_among_other_pushed_stages_is_explained_as_sbe
       Backlog-ID: RM-827
-- [ ] **`currentOp`'s `idleSession` row lacks its connection, and `allUsers` is ignored.** Since
+- [ ] **`currentOp` ignores `allUsers`, and a running command's row lacks some of mongod's fields.** Since
       2026-10-20 a registry of running operations stands behind
       `currentOp`, `$currentOp` (with `idleCursors`) and `killOp`, and since
       2026-12-06 its rows carry mongod 8.2.11's `currentOpTime`, `lsid`,
       `planSummary`, `queryFramework`, `numYields`, `locks`,
       `waitingForLock` and `lockStats`, and an idle cursor's its dates,
       counts and `originatingCommand`. Since 2026-12-07 a session idle in an
-      open transaction is an `idleSession` row (with or without `$all`;
-      none under `idleSessions: false`), with its `lsid`, `locks`,
-      `lockStats` and a `transaction` block. Open:
-      - the `idleSession` row has no `client`, `connectionId`, `appName` or
-        `clientMetadata` (the transaction registry does not keep the
-        connection that last used the session), and its `transaction` block
-        no `readTimestamp`, `timeActiveMicros`, `timeInactiveMicros` or
-        `parameters.readConcern` (none is kept);
+      open transaction is an `idleSession` row with all of mongod's fields
+      (its last connection, and a `transaction` block with its active and
+      inactive times and its `readConcern`). Open:
+      - `numInterruptChecks`, `queryShapeHash` and `delinquencyInfo` are
+        absent from a command's row;
       - `allUsers` is not applied (every user's operations are listed);
       - a running getMore's `cursor` block has only its id and opid;
-      - `numInterruptChecks`, `queryShapeHash` and `delinquencyInfo` are
-        absent from a command's row.
+      - an `idleSession` row's `readTimestamp` is listed only for a
+        transaction at `local` (mongod's Timestamp(0, 0)); a `majority` or
+        `snapshot` one's read timestamp is not kept, so it is absent.
       Backlog-ID: RM-216
-      Verify: tests/backlog/test_rm_216_current_op_fields.py::test_an_idle_sessions_row_has_mongods_fields
+      Verify: tests/backlog/test_rm_216_current_op_fields.py::test_a_running_commands_row_counts_its_interrupt_checks
 - [ ] **A `dbCheck` batch's write concern always succeeds; `applyOps` does not import a collection.**
       Since 2026-11-30 `dbCheck` parses its options, bounds its batches,
       queues its background runs, throttles its checks, reads an

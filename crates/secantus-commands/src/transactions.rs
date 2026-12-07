@@ -85,6 +85,15 @@ pub struct Transaction {
     /// before its first takes any: each statement's line counts on from
     /// them, as mongod's stashed locker does (RM-715).
     pub lock_stats: Option<crate::lock_manager::OperationLockStats>,
+    /// The connection that ran its last statement, as `(connectionId,
+    /// client address, client metadata)`: its `idleSession` row names it
+    /// (mongod 8.2.11, RM-216).
+    pub last_client: Option<(i64, Option<String>, Option<Document>)>,
+    /// Microseconds its statements have run: `timeActiveMicros`.
+    pub active_micros: i64,
+    /// The `readConcern` its first statement carried, as mongod lists it
+    /// with its `provenance`.
+    pub read_concern: Option<Document>,
 }
 
 impl std::fmt::Debug for Transaction {
@@ -109,6 +118,9 @@ impl Transaction {
             created: HashMap::new(),
             lock_owner: None,
             lock_stats: None,
+            last_client: None,
+            active_micros: 0,
+            read_concern: None,
         }
     }
 }
@@ -1052,26 +1064,70 @@ impl TransactionRegistry {
                 .as_ref()
                 .map(|stats| stats.locks(None))
                 .unwrap_or_default();
-            rows.push(doc! {
+            let mut row = doc! {
                 "type": "idleSession",
                 "host": host,
                 "desc": "inactive transaction",
-                "lsid": crate::ops::lsid_document(&lsid, owner.as_deref().unwrap_or(&no_user)),
-                "transaction": {
-                    "parameters": {
-                        "txnNumber": t.txn_number,
-                        "txnRetryCounter": 0_i32,
-                        "autocommit": false,
-                    },
-                    "startWallClockTime": crate::ops::op_time(started),
-                    "timeOpenMicros": open_micros,
-                    "expiryTime": crate::ops::op_time(started + (lifetime * 1000.0) as i64),
+            };
+            if let Some((conn, client, meta)) = &t.last_client {
+                if let Some(client) = client {
+                    row.insert("client", client.clone());
+                }
+                row.insert("connectionId", Bson::Int64(*conn));
+                if let Some(meta) = meta {
+                    let app = meta
+                        .get_document("application")
+                        .ok()
+                        .and_then(|a| a.get_str("name").ok())
+                        .unwrap_or("");
+                    row.insert("appName", app.to_string());
+                    row.insert("clientMetadata", meta.clone());
+                }
+            }
+            row.insert(
+                "lsid",
+                crate::ops::lsid_document(&lsid, owner.as_deref().unwrap_or(&no_user)),
+            );
+            let read_concern = t
+                .read_concern
+                .clone()
+                .unwrap_or_else(|| doc! { "level": "local", "provenance": "implicitDefault" });
+            // A transaction reading at `local` reads no timestamp (mongod
+            // 8.2.11 lists Timestamp(0, 0)); a `majority` or `snapshot` one's
+            // read timestamp is not kept here (RM-216).
+            let local = read_concern.get_str("level") == Ok("local");
+            let active = t.active_micros.min(open_micros);
+            let mut transaction = doc! {
+                "parameters": {
+                    "txnNumber": t.txn_number,
+                    "txnRetryCounter": 0_i32,
+                    "autocommit": false,
+                    "readConcern": read_concern,
                 },
-                "waitingForLock": pending.is_some(),
-                "active": false,
-                "locks": locks,
-                "lockStats": lock_stats,
-            });
+            };
+            if local {
+                transaction.insert(
+                    "readTimestamp",
+                    bson::Timestamp {
+                        time: 0,
+                        increment: 0,
+                    },
+                );
+            }
+            transaction.insert("startWallClockTime", crate::ops::op_time(started));
+            transaction.insert("timeOpenMicros", open_micros);
+            transaction.insert("timeActiveMicros", active);
+            transaction.insert("timeInactiveMicros", open_micros - active);
+            transaction.insert(
+                "expiryTime",
+                crate::ops::op_time(started + (lifetime * 1000.0) as i64),
+            );
+            row.insert("transaction", transaction);
+            row.insert("waitingForLock", pending.is_some());
+            row.insert("active", false);
+            row.insert("locks", locks);
+            row.insert("lockStats", lock_stats);
+            rows.push(row);
         }
         rows
     }
