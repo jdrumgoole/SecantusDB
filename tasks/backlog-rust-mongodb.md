@@ -899,10 +899,7 @@ These are explicit non-goals. Don't add them without a reason.
       - contested geo and hinted writes, still declined and not compared;
       - a time-series `$group` mongod reads another way
         (`agg_stream::group_beside` and `time_series_distinct` decline
-        them): after a `$match` on measurements and a `$sort` on the meta
-        field (a collection scan of 300 buckets and a sort; the meta sort
-        alone reads the default index and counts as mongod's since
-        2026-12-07), a `$sort` on the time field with a `$limit` after it
+        them): a `$sort` on the time field with a `$limit` after it
         (a bounded sort, 96 of 300 buckets), or a `$match` on measurements
         and a `$limit` (11 of 300 buckets whatever the limit, 1 to 20, and
         12 on some runs, so not where the limit fills; 16 under `{v: {$lt:
