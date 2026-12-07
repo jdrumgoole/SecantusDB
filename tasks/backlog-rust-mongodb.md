@@ -1161,6 +1161,11 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       second WiredTiger build, or the move to 12.0, and every build that
       links it): write its plan under `tasks/` and size it before any code.
       Not a `fix-one` item: an unattended lane cannot vendor a WiredTiger.
+      **Plan:** `tasks/plan-wiredtiger-12.md` (sized from a probe on
+      2026-12-07: move both Rust servers to 12.0, about five to seven
+      session-days, the group-commit patch port the main risk).
+      **Decided (Joe, 2026-12-07):** move both Rust servers to 12.0, not a
+      second WiredTiger for the spill engine alone.
       Verify: tests/backlog/test_rm_found_2026_11_13_rm325.py::test_a_window_spill_the_engine_writes_out_is_mongods_size
       Backlog-ID: RM-611
 - [ ] **Decision needed: an upsert's field order alternates strictly on
