@@ -2927,27 +2927,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       pg-batch.
       Verify: tests/backlog/test_rm_found_2026_11_29_orphaned_server.py::test_every_test_that_starts_a_rust_server_watches_its_owner
       Backlog-ID: RM-897
-- [ ] **A clustered read rechecks an `_id` comparison its bounds decided,
-      where mongod does not.** mongod 8.2.11 drops the comparison from a
-      `CLUSTERED_IXSCAN`'s filter, so NaN is ordered, not incomparable:
-      `{_id: {$gt: NaN}}` returns every number above NaN, `{_id: {$gte:
-      NaN}}` those and NaN, and `{_id: {$lt: 3}}` a stored NaN too. This
-      server plans and explains the same scan (`nReturned` agrees), but the
-      read matches the command's whole filter (`stage_of` gives a ranged
-      `CollScan` the command's filter, `explain/stream.rs`; reads that do
-      not stream use the store's matcher) and leaves those rows out. The
-      answer depends on the plan that wins. `find` alone was probed;
-      measure `count`, `aggregate` and the writes before changing them, as
-      a write's match decides what it deletes. Measured 2026-12-01 over
-      string `_id`s with no collation: the string range ends at `{}`
-      included, so `{_id: {$gt: "a"}}` takes an `_id` of `{}` too, in
-      `count`, `distinct`, `aggregate`, `update` and `delete` alike (mongod
-      deletes that document, this server keeps it); under a collection
-      collation as well (`{locale: "en", strength: 2}`, RM-1037). `nReturned` differs
-      there as well, as this server's range leaves that end out.
-      Found fixing RM-822.
-      Verify: tests/backlog/test_rm_clustered_explain.py::test_a_read_returns_what_its_id_bounds_decide
-      Backlog-ID: RM-948
 
 - [ ] **Two clustered `_id` bounds left over from RM-949.** mongod
       8.2.11 prints the bracket's double for an `$eq` of Decimal128 NaN

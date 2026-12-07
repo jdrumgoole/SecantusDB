@@ -485,25 +485,34 @@ def test_an_expr_range_on_a_clustered_id_holds_across_types(
     assert repr(answers(rust_mongo)) == repr(expected)
 
 
-@pytest.mark.backlog("RM-948")
+@pytest.mark.backlog_fixed("RM-948")
 @pytest.mark.parametrize(
     "flt",
     [
         {"_id": {"$gt": float("nan")}},
         {"_id": {"$gte": float("nan")}},
         {"_id": {"$lt": 3}},
+        {"_id": {"$gt": "a"}},
     ],
 )
 def test_a_read_returns_what_its_id_bounds_decide(rust_mongo: Any, mongod: Any, flt: dict) -> None:
     """mongod 8.2.11 does not recheck a comparison the scan's bounds decide,
-    so it returns the numbers above NaN, and a NaN below 3."""
+    so it returns the numbers above NaN, a NaN below 3, and the `{}` that
+    ends the string range. This server rechecked it and left them out, in
+    `find`, `count`, `aggregate` and `delete` alike."""
 
-    def found(client: Any) -> str:
-        return repr([d["_id"] for d in _collection(client, _MIXED).c.find(flt)])
+    def answers(client: Any) -> str:
+        db = _collection(client, _MIXED)
+        found = [d["_id"] for d in db.c.find(flt)]
+        counted = db.c.count_documents(flt)
+        aggregated = [d["_id"] for d in db.c.aggregate([{"$match": flt}])]
+        deleted = db.c.delete_many(flt).deleted_count
+        left = [d["_id"] for d in db.c.find()]
+        return repr((found, counted, aggregated, deleted, left))
 
-    expected = found(mongod)
-    assert expected != "[]"
-    assert found(rust_mongo) == expected
+    expected = answers(mongod)
+    assert "[]" not in expected[:3]
+    assert answers(rust_mongo) == expected
 
 
 @pytest.mark.backlog_fixed("RM-949")
