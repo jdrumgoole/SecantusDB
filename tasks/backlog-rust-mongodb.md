@@ -1614,9 +1614,13 @@ Still different:
       `local.system.replset`, `local.replset.election`, `config.settings`,
       `config.image_collection`, `config.external_validation_keys` and five
       more from startup. A change stream's read of the oplog is counted
-      since this item was trimmed (`tests/mongod_live/test_top_change_stream.py`).
-      (Left from RM-962.)
-      Verify: tests/backlog/test_rm_040_split.py::test_top_lists_the_servers_own_reads
+      since this item was trimmed (`tests/mongod_live/test_top_change_stream.py`),
+      and so are the FTDC collector's reads of `local.oplog.rs`,
+      `config.transactions` and `config.image_collection` -- the "read every
+      second", two per sample (`tests/mongod_live/test_top_ftdc_reads.py`).
+      Left: the startup and replication reads and writes, the sessions
+      machinery's, `$cmd.aggregate` and the buckets. (Left from RM-962.)
+      Verify: tests/backlog/test_rm_040_split.py::test_top_lists_the_servers_startup_reads
       Backlog-ID: RM-1082
 - **Scope decision — `hostInfo`'s `mountInfo` leaves out mongod's
   uninitialised entry** (Joe, 2026-11-30; was part of RM-926). When a
