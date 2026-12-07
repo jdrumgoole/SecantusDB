@@ -2075,6 +2075,18 @@ fn untried_plan(storage: &dyn Storage, ask: &Ask) -> Option<Node> {
 /// than reading its sort from an index. With no index at all to plan over,
 /// it does.
 pub(crate) fn sorts_in_memory(storage: &dyn Storage, ask: &Ask) -> bool {
+    // A time-series sort on the meta field sorts the buckets, as their plan
+    // does (RM-363).
+    if let Some((buckets, filter, sort)) = crate::ts_store::meta_sorted_buckets(storage, ask) {
+        let over = Ask {
+            coll: &buckets,
+            filter: &filter,
+            sort: Some(&sort),
+            asked: Default::default(),
+            ..*ask
+        };
+        return untried_plan(storage, &over).is_none_or(|plan| has_sort(&plan));
+    }
     ask.sort.is_some_and(|s| !s.is_empty())
         && untried_plan(storage, ask).is_none_or(|plan| has_sort(&plan))
 }

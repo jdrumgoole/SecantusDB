@@ -1144,6 +1144,25 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         sort_input = counted.sort_input;
                         return Ok(counted.docs);
                     }
+                    // A time-series sort on the meta field reads the
+                    // buckets through their plan, which counts what it
+                    // examined (RM-363).
+                    if let Some((keys, docs)) = crate::ts_store::meta_sort_counted(
+                        storage,
+                        &crate::explain::order::Ask {
+                            db: &ctx.db_name,
+                            coll: c,
+                            filter: moved.unwrap_or(&filter),
+                            sort,
+                            hint,
+                            collation: collation.as_ref(),
+                            vars: &vars,
+                            limit,
+                            asked: Default::default(),
+                        },
+                    )? {
+                        crate::opdebug::note_examined(keys, docs, None);
+                    }
                     crate::explain::order::find(
                         storage,
                         &crate::explain::order::Ask {

@@ -3008,6 +3008,15 @@ _TOTAL = {"$group": {"_id": None, "s": {"$sum": "$v"}}}
         [{"$limit": 9}, {"$sort": {"t": 1}}, _TOTAL],
         [{"$sort": {"v": 1}}, {"$limit": 9}, _TOTAL],
         [{"$limit": 7}, {"$count": "n"}],
+        [{"$sort": {"m": 1}}, {"$group": {"_id": "$m", "s": {"$sum": "$v"}}}],
+        [{"$sort": {"m": -1}}, {"$group": {"_id": "$m", "s": {"$sum": "$v"}}}],
+        [
+            {"$match": {"m": {"$lt": 50}}},
+            {"$sort": {"m": 1}},
+            {"$group": {"_id": "$m", "s": {"$sum": "$v"}}},
+        ],
+        [{"$sort": {"m": 1}}, _TOTAL],
+        [{"$sort": {"m": 1}}, {"$limit": 5}, _TOTAL],
     ],
     ids=str,
 )
@@ -3016,7 +3025,11 @@ def test_a_time_series_group_reads_as_many_buckets_as_mongod(
 ) -> None:
     """mongod 8.2.11 over 300 buckets: a DISTINCT_SCAN fills buffers of 32,
     64 and 128 keys, and a `$limit` before the `$group` ends the read (100
-    buckets, 7, 32, 96; measured 2026-11-30). This server counted none."""
+    buckets, 7, 32, 96; measured 2026-11-30). After a `$sort` on the meta
+    field alone it reads the buckets through their default index, one key
+    and one bucket for each it reaches, and sorts nothing (300, 50 under
+    `{m: {$lt: 50}}`, 5 under a `$limit: 5`; measured 2026-12-07). This
+    server counted none."""
     _same_line_counts(rust_mongo, mongod_rs, lambda d: list(d.ts.aggregate(pipeline)), _many_series)
 
 
@@ -3024,7 +3037,11 @@ def test_a_time_series_group_reads_as_many_buckets_as_mongod(
 @pytest.mark.parametrize(
     "pipeline",
     [
-        [{"$sort": {"m": 1}}, {"$group": {"_id": "$m", "s": {"$sum": "$v"}}}],
+        [
+            {"$match": {"v": {"$gt": 5}}},
+            {"$sort": {"m": 1}},
+            {"$group": {"_id": "$m", "s": {"$sum": "$v"}}},
+        ],
         [{"$sort": {"t": 1}}, {"$limit": 9}, _TOTAL],
         [{"$match": {"v": {"$gte": 2}}}, {"$limit": 7}, _TOTAL],
         [{"$sort": {"m": 1}}, {"$group": {"_id": "$m"}}],
