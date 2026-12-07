@@ -38,6 +38,8 @@ import pytest
 pymongo = pytest.importorskip("pymongo")
 from pymongo.write_concern import WriteConcern  # noqa: E402
 
+from tests.server_pipes import watch_server  # noqa: E402
+
 _REPO = pathlib.Path(__file__).resolve().parent.parent
 _BANNER = re.compile(r"secantusd-mdb listening on (\S+):(\d+)")
 
@@ -72,6 +74,7 @@ class _Server:
             stderr=subprocess.STDOUT,
             text=True,
         )
+        watch_server(self.proc, store)
         assert self.proc.stdout is not None
         # A store that recovers says what it replayed before it listens.
         line, m = "", None

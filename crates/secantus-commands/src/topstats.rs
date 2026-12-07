@@ -505,6 +505,22 @@ impl TopStats {
         latency.buckets[bucket_of(micros)] += 1;
     }
 
+    /// One read the server makes for itself, which mongod 8.2.11 counts in
+    /// `top` under `readLock` (and `total`) alone and not in the
+    /// namespace's `latencyStats`: its FTDC collector's reads of the
+    /// collections it samples (RM-1082).
+    pub fn record_internal_read(&self, namespace: &str, micros: i64) {
+        let Ok(mut map) = self.inner.lock() else {
+            return;
+        };
+        let usage = map.entry(namespace.to_string()).or_default();
+        for key in ["total", "readLock"] {
+            let slot = usage.sections.entry(key).or_default();
+            slot.micros += micros.max(0);
+            slot.count += 1;
+        }
+    }
+
     /// Drop a namespace's counters. Probed on mongod 8.3.4: dropping a
     /// collection resets its `top` entry rather than accumulating across it.
     pub fn forget(&self, namespace: &str) {
@@ -701,6 +717,19 @@ mod tests {
         assert_eq!(ns["queries"].count, 1);
         assert_eq!(ns["update"].count, 1);
         assert!(!ns.contains_key("remove"));
+    }
+
+    #[test]
+    fn an_internal_read_counts_the_read_lock_alone() {
+        let t = TopStats::new();
+        t.record_internal_read("local.oplog.rs", 4);
+        t.record_internal_read("local.oplog.rs", 0);
+        let ns = t.snapshot_ns("local.oplog.rs").unwrap();
+        assert_eq!((ns["total"].count, ns["readLock"].count), (2, 2));
+        assert_eq!(ns["total"].micros, 4);
+        assert_eq!(ns.len(), 2);
+        let map = t.inner.lock().unwrap();
+        assert_eq!(map["local.oplog.rs"].latency[0].total.count, 0);
     }
 
     #[test]

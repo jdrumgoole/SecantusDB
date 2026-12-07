@@ -18,6 +18,7 @@ import pytest
 from pymongo.write_concern import WriteConcern
 
 from tests.backlog.conftest import _RS_BANNER, RS_BINARY, drain_output
+from tests.server_pipes import watch_server
 
 
 @contextlib.contextmanager
@@ -30,6 +31,7 @@ def rust_server(store: Any, *extra: str, socket_timeout_ms: int | None = None) -
         stderr=subprocess.STDOUT,
         text=True,
     )
+    watch_server(proc, str(store))
     try:
         assert proc.stdout is not None
         # A store that recovers says what it replayed before it listens.

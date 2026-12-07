@@ -24,6 +24,7 @@ from bson import Binary, Int64, Timestamp
 from pymongo.errors import OperationFailure
 
 from tests.backlog.conftest import _RS_BANNER, RS_BINARY, drain_output, mongo_answer
+from tests.server_pipes import watch_server
 
 # ------------------------------------------------------------- fixtures --
 
@@ -69,6 +70,7 @@ def fresh_rust(tmp_path: Any) -> Iterator[Any]:
         stderr=subprocess.STDOUT,
         text=True,
     )
+    watch_server(proc, str(tmp_path / "store"))
     try:
         assert proc.stdout is not None
         m = _RS_BANNER.search(proc.stdout.readline())
@@ -872,6 +874,7 @@ def auth_rust(tmp_path: Any) -> Iterator[tuple]:
         stderr=subprocess.STDOUT,
         text=True,
     )
+    watch_server(proc, str(tmp_path / "auth"))
     try:
         assert proc.stdout is not None
         m = _RS_BANNER.search(proc.stdout.readline())

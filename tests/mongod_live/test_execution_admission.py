@@ -30,6 +30,7 @@ import pytest
 from bson import Int64
 
 from tests.backlog.conftest import _RS_BANNER, RS_BINARY, drain_output
+from tests.server_pipes import watch_server
 
 from .conftest import same
 
@@ -248,6 +249,7 @@ def _rust_server(*args: str) -> Iterator[pymongo.MongoClient]:
         stderr=subprocess.STDOUT,
         text=True,
     )
+    watch_server(proc, store)
     try:
         assert proc.stdout is not None
         line, m = "", None

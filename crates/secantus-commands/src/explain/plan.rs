@@ -1751,9 +1751,8 @@ fn or_variants(
     {
         return Vec::new();
     }
-    let mut at = vec![0usize; counts.len()];
     let mut out = Vec::new();
-    loop {
+    for at in or_lockstep_order(&counts) {
         if let Some(found) = or_access_as(
             branches,
             outer,
@@ -1767,21 +1766,67 @@ fn or_variants(
         if out.len() >= MAX_OR_SOLUTIONS {
             break;
         }
-        // The odometer: the first branch changes fastest.
-        let mut i = 0;
-        loop {
-            if i == at.len() {
-                return out;
-            }
-            at[i] += 1;
-            if at[i] < counts[i] {
-                break;
-            }
-            at[i] = 0;
-            i += 1;
-        }
     }
     out
+}
+
+/// The order mongod 8.2 tries a contained `$or`'s branch combinations in
+/// (`internalQueryEnumerationPreferLockstepOrEnumeration` is true):
+/// every branch advances together until one runs out; that step wraps,
+/// each position modulo its count, and starts an odometer, the first
+/// branch fastest, which skips the combinations already tried and ends
+/// back where it started. Measured on 8.2.11 (2026-12-01, RM-851/RM-899):
+/// 2x3 gives 00, 11, 02, 12, 10, 01.
+fn or_lockstep_order(counts: &[usize]) -> Vec<Vec<usize>> {
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    // A branch with no choice to make still has its one way to be read.
+    let counts: Vec<usize> = counts.iter().map(|&c| c.max(1)).collect();
+    if counts.is_empty() {
+        return vec![Vec::new()];
+    }
+    let min = *counts.iter().min().unwrap_or(&1);
+    for k in 0..min {
+        out.push(vec![k; counts.len()]);
+    }
+    let start: Vec<usize> = counts.iter().map(|&c| min % c).collect();
+    let mut at = start.clone();
+    loop {
+        if !out.contains(&at) {
+            out.push(at.clone());
+        }
+        let mut i = 0;
+        while i < at.len() {
+            at[i] = (at[i] + 1) % counts[i];
+            if at[i] != 0 {
+                break;
+            }
+            i += 1;
+        }
+        if at == start {
+            return out;
+        }
+    }
+}
+
+#[cfg(test)]
+mod or_lockstep_tests {
+    use super::or_lockstep_order;
+
+    #[test]
+    fn two_by_three_matches_mongod() {
+        let got: Vec<String> = or_lockstep_order(&[2, 3])
+            .iter()
+            .map(|v| v.iter().map(|d| d.to_string()).collect())
+            .collect();
+        assert_eq!(got, ["00", "11", "02", "12", "10", "01"]);
+    }
+
+    #[test]
+    fn every_combination_once() {
+        let all = or_lockstep_order(&[2, 2, 3]);
+        assert_eq!(all.len(), 12);
+        assert_eq!(&all[..2], &[vec![0, 0, 0], vec![1, 1, 1]]);
+    }
 }
 
 /// A branch's field, and the paths an object-form `$elemMatch` on it

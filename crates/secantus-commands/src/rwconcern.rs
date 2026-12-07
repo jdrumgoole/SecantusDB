@@ -314,6 +314,21 @@ fn parse_write(wc: &Document) -> Result<Option<WriteConcern>, CommandError> {
     if wc.is_empty() {
         return Ok(None);
     }
+    let parsed = parse_write_options(wc)?;
+    if !parsed.stored.contains_key("w") {
+        return Err(bad_value("Default write concern must have 'w' field."));
+    }
+    Ok(Some(parsed))
+}
+
+/// The fields of a write concern as `WriteConcernOptions::parse` reads
+/// them, `w` left out when it is not given: a `dbCheck` run's
+/// `batchWriteConcern` is parsed with these rules too (RM-688).
+pub(crate) fn parse_write_concern(wc: &Document) -> Result<Document, CommandError> {
+    parse_write_options(wc).map(|parsed| parsed.stored)
+}
+
+fn parse_write_options(wc: &Document) -> Result<WriteConcern, CommandError> {
     let mut w: Option<Bson> = None;
     let mut j: Option<bool> = None;
     let mut fsync = false;
@@ -416,10 +431,10 @@ fn parse_write(wc: &Document) -> Result<Option<WriteConcern>, CommandError> {
             "fsync and j options cannot be used together",
         ));
     }
-    let Some(w) = w else {
-        return Err(bad_value("Default write concern must have 'w' field."));
-    };
-    let mut stored = doc! {"w": w};
+    let mut stored = Document::new();
+    if let Some(w) = w {
+        stored.insert("w", w);
+    }
     if let Some(j) = j {
         stored.insert("j", j);
     }
@@ -427,12 +442,12 @@ fn parse_write(wc: &Document) -> Result<Option<WriteConcern>, CommandError> {
     if fsync {
         stored.insert("fsync", true);
     }
-    Ok(Some(WriteConcern {
+    Ok(WriteConcern {
         stored,
         w_zero,
         unknown_mode,
         provenance,
-    }))
+    })
 }
 
 /// What a write concern may not be as a default.

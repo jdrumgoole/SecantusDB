@@ -81,6 +81,9 @@ thread_local! {
     static CHECKS: Cell<i64> = const { Cell::new(0) };
     /// When the running operation last yielded, or began (see [`check`]).
     static YIELD_MARK: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// Whether the running operation reads with no plan executor, so that
+    /// no clock makes it check or yield (see [`own_checks_only`]).
+    static OWN_CHECKS_ONLY: Cell<bool> = const { Cell::new(false) };
     /// The running operation's yields (see [`check`]).
     static YIELDS: Cell<i64> = const { Cell::new(0) };
     /// What a yield does besides its check, while a statement may yield
@@ -264,6 +267,24 @@ pub fn yield_with(relock: Relock) -> YieldGuard {
 /// locks, mongod's `INTERRUPT_ONLY`.
 pub fn no_yields() -> YieldGuard {
     YieldGuard(YIELD_HOOK.with(|h| h.borrow_mut().take()))
+}
+
+/// No clock-driven check or yield on this thread until the guard drops:
+/// an operation that reads with no plan executor and so no yield policy,
+/// as mongod's `dbCheck` hasher does through its throttle cursors. It
+/// checks for an interrupt only where it says so (RM-688).
+pub fn own_checks_only() -> OwnChecksGuard {
+    OwnChecksGuard(OWN_CHECKS_ONLY.with(|o| o.replace(true)))
+}
+
+/// Restores clock-driven checks when dropped (see [`own_checks_only`]).
+#[must_use = "clock-driven checks come back when this guard drops"]
+pub struct OwnChecksGuard(bool);
+
+impl Drop for OwnChecksGuard {
+    fn drop(&mut self) {
+        OWN_CHECKS_ONLY.with(|o| o.set(self.0));
+    }
 }
 
 /// Whether one of this command's polls has failed -- a kill or a spent
@@ -479,7 +500,7 @@ pub fn check() -> Result<(), MaxTimeMsExpired> {
 /// statement locks: [`no_yields`]).
 pub fn yield_point() -> Result<bool, MaxTimeMsExpired> {
     let period = yield_period_ms();
-    if period < 0 {
+    if period < 0 || OWN_CHECKS_ONLY.with(Cell::get) {
         return Ok(false);
     }
     let now = Instant::now();
@@ -647,6 +668,22 @@ mod tests {
         YIELD_MARK.with(|m| m.set(Some(Instant::now() - period - Duration::from_millis(2))));
         assert_eq!(yield_point(), Ok(false));
         assert_eq!(yields(), 1);
+    }
+
+    /// A reader with no plan executor (a `dbCheck` run) neither checks nor
+    /// yields for the clock, however long it waited (RM-688).
+    #[test]
+    fn own_checks_only_stops_the_clock() {
+        begin_operation();
+        let period = Duration::from_millis(yield_period_ms() as u64);
+        let _y = yield_with(std::rc::Rc::new(check_for_interrupt));
+        {
+            let _own = own_checks_only();
+            YIELD_MARK.with(|m| m.set(Some(Instant::now() - period - Duration::from_millis(2))));
+            assert_eq!(yield_point(), Ok(false));
+            assert_eq!((yields(), interrupt_checks()), (0, 0));
+        }
+        assert_eq!(yield_point(), Ok(true), "the clock is back after the guard");
     }
 
     /// A nested command must not be able to widen the budget it runs under,

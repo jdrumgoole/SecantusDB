@@ -24,6 +24,8 @@ import time
 
 import pytest
 
+from tests.server_pipes import watch_server
+
 pymongo = pytest.importorskip("pymongo")
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -166,6 +168,7 @@ def _start(args: list[str], **kwargs: object) -> subprocess.Popen[str]:
         text=True,
         **kwargs,  # type: ignore[call-overload]
     )
+    watch_server(proc, None)
     _STDERR[proc.pid] = _Drain(proc.stderr)
     return proc
 

@@ -34,6 +34,8 @@ pymongo = pytest.importorskip("pymongo")
 from bson import Binary, Int64, Timestamp, json_util  # noqa: E402
 from bson.objectid import ObjectId  # noqa: E402
 
+from tests.server_pipes import watch_server  # noqa: E402
+
 _REPO = pathlib.Path(__file__).resolve().parent.parent
 _FIXTURE = _REPO / "tests" / "fixtures" / "storage_model" / "mongod-8.2.11-oplog.json"
 _BANNER = re.compile(r"secantusd-mdb listening on (\S+):(\d+)")
@@ -127,6 +129,7 @@ class _Server:
             text=True,
             env=env,
         )
+        watch_server(self.proc, store)
         assert self.proc.stdout is not None
         line, m = "", None
         for _ in range(50):

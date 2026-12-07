@@ -32,6 +32,7 @@ from pymongo.errors import PyMongoError
 
 from tests.backlog.conftest import _RS_BANNER, RS_BINARY, drain_output, rust_mongo_server
 from tests.backlog.test_rm_057_084 import mongod_rs  # noqa: F401 - fixture
+from tests.server_pipes import watch_server
 
 _RAW = CodecOptions(document_class=RawBSONDocument)
 _FREED = ("bytesFreed", "estimatedBytesFreed")
@@ -364,6 +365,7 @@ def _start(store: str) -> tuple[subprocess.Popen, pymongo.MongoClient]:
         stderr=subprocess.STDOUT,
         text=True,
     )
+    watch_server(proc, store)
     assert proc.stdout is not None
     line, m = "", None
     for _ in range(20):

@@ -29,7 +29,7 @@ except ImportError:  # pragma: no cover - Windows
 
 import pytest
 
-from tests.server_pipes import drain
+from tests.server_pipes import drain, watch_server
 
 # These tests are disk-I/O bound end-to-end (real durable WiredTiger in the
 # binary, snapshot + restore): ~8s solo, but the documented contention factor
@@ -154,6 +154,7 @@ def _rust_server(data: pathlib.Path, *extra: str) -> Iterator[pymongo.MongoClien
         stderr=subprocess.PIPE,
         text=True,
     )
+    watch_server(proc, str(data))
     try:
         line = _read_banner_line(proc)
         drain(proc)
@@ -315,6 +316,7 @@ def test_rust_binary_v2_archive_base_snapshot_and_restore(tmp_path: pathlib.Path
         stderr=subprocess.PIPE,
         text=True,
     )
+    watch_server(proc, str(tmp_path / "data"))
     try:
         assert proc.stdout is not None
         line = _read_banner_line(proc)

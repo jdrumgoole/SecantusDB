@@ -231,6 +231,9 @@ fn ranks(docs: &[Document], by: Option<&Bson>) -> R<Vec<i64>> {
 /// pipeline's documents.
 pub fn fuse_prep_stage(docs: Vec<Document>, spec: &Bson) -> R<Vec<Document>> {
     let spec = spec.as_document().ok_or(Fallback::Defer)?;
+    if spec.get_str("kind") == Ok("rank") {
+        return rank_prep(docs, spec);
+    }
     let pipe = spec.get_i32("pipe").map_err(|_| Fallback::Defer)?;
     let normalization = spec.get_str("normalization").ok();
     let ranked = ranks(&docs, spec.get("by"))?;
@@ -258,11 +261,141 @@ pub fn fuse_prep_stage(docs: Vec<Document>, spec: &Bson) -> R<Vec<Document>> {
         .collect())
 }
 
+/// The end of one `$rankFusion` input pipeline, as mongod 8.2.11 desugars
+/// it (RM-830): `{$replaceRoot: {newRoot: {docs: "$$ROOT"}}}`, then an
+/// `$_internalSetWindowFields` whose `$rank` over the input's sort is
+/// `<name>_rank`, then `<name>_score` (`1 / (rank + 60)` weighted) and,
+/// with `scoreDetails`, `<name>_scoreDetails`. The window runs in the
+/// window engine, which records its memory as mongod's does.
+fn rank_prep(docs: Vec<Document>, spec: &Document) -> R<Vec<Document>> {
+    let name = str_field(spec, "name")?;
+    let weight = f64_field(spec, "weight")?;
+    let details = spec.get_bool("details").unwrap_or(false);
+    let rank = format!("{name}_rank");
+    // The sort key the input's `$sort` attached to each document, as its
+    // `outputSortKeyMetadata` does: one value for a one-field sort, an
+    // array for more. The window's `$rank` reads it, not its `sortBy`
+    // (RM-410). With no `$sort`, the position stands as the key.
+    let fields = match spec.get("by") {
+        Some(by) => Some(crate::aggregate::sort_fields(by)?),
+        None => None,
+    };
+    let mut wrapped = Vec::with_capacity(docs.len());
+    for (at, mut d) in docs.into_iter().enumerate() {
+        d.remove(SCORE_DETAILS);
+        d.remove(SCORE);
+        let key = match &fields {
+            Some(fields) => {
+                let mut values = crate::aggregate::sort_key_values(&d, fields)?;
+                if values.len() == 1 {
+                    values.remove(0)
+                } else {
+                    Bson::Array(values)
+                }
+            }
+            None => Bson::Int64(at as i64),
+        };
+        wrapped.push(doc! { "docs": d, crate::windowfields::SORT_KEY_FIELD: key });
+    }
+    let window = Bson::Document(doc! {
+        "sortBy": { "order": 1 },
+        "output": { rank.clone(): { "$rank": {} } },
+    });
+    let mut ranked = Vec::with_capacity(wrapped.len());
+    crate::windowfields::internal_set_window_fields_each(
+        &window,
+        wrapped,
+        &Vars::new(),
+        None,
+        None,
+        None,
+        &mut |mut d| {
+            d.remove(crate::windowfields::SORT_KEY_FIELD);
+            ranked.push(d);
+            Ok(())
+        },
+    )?;
+    for d in &mut ranked {
+        let r = d.get(&rank).and_then(as_score).ok_or(Fallback::Defer)?;
+        d.insert(format!("{name}_score"), (1.0 / (r + 60.0)) * weight);
+        if details {
+            d.insert(format!("{name}_scoreDetails"), doc! { "details": [] });
+        }
+    }
+    Ok(ranked)
+}
+
+/// `$rankFusion`'s end, as mongod 8.2.11 desugars it (RM-830): the `$group`
+/// by `docs._id` of `$first` of the document and `$max` of each input's
+/// score (and rank, with `scoreDetails`), run in the group engine, which
+/// records its memory as mongod's does; then the scores summed, and the
+/// details built from the ranks.
+fn rank_fuse(
+    docs: Vec<Document>,
+    names: &[String],
+    weights: &[f64],
+    details: bool,
+) -> R<Vec<Document>> {
+    let best = |field: String| doc! { "$max": { "$ifNull": [format!("${field}"), 0] } };
+    let mut group = doc! { "_id": "$docs._id", "docs": { "$first": "$docs" } };
+    for n in names {
+        group.insert(format!("{n}_score"), best(format!("{n}_score")));
+        if details {
+            group.insert(format!("{n}_rank"), best(format!("{n}_rank")));
+        }
+    }
+    let grouped = crate::group::group_stage(&Bson::Document(group), &docs, &Vars::new())?;
+    let mut out: Vec<(f64, Document)> = Vec::with_capacity(grouped.len());
+    for g in grouped {
+        let mut doc = g.get_document("docs").map_err(|_| Fallback::Defer)?.clone();
+        let mut score = 0.0;
+        let mut parts = Vec::new();
+        for (i, n) in names.iter().enumerate() {
+            score += g
+                .get(format!("{n}_score"))
+                .and_then(as_score)
+                .unwrap_or(0.0);
+            let rank = g.get(format!("{n}_rank")).and_then(as_score).unwrap_or(0.0) as i64;
+            parts.push(Bson::Document(if rank > 0 {
+                doc! {
+                    "inputPipelineName": n,
+                    "rank": rank,
+                    "weight": weights[i],
+                    "details": [],
+                }
+            } else {
+                doc! { "inputPipelineName": n, "rank": "NA" }
+            }));
+        }
+        doc.insert(SCORE, score);
+        if details {
+            doc.insert(
+                SCORE_DETAILS,
+                doc! { "value": score, "description": RANK_DESCRIPTION, "details": parts },
+            );
+        }
+        out.push((score, doc));
+    }
+    Ok(sorted_by_score(out))
+}
+
+/// Score descending, then `_id` ascending.
+fn sorted_by_score(mut out: Vec<(f64, Document)>) -> Vec<Document> {
+    out.sort_by(|(a, da), (b, db)| {
+        b.partial_cmp(a).unwrap_or(Ordering::Equal).then_with(|| {
+            crate::order::cmp(
+                da.get("_id").unwrap_or(&Bson::Null),
+                db.get("_id").unwrap_or(&Bson::Null),
+            )
+        })
+    });
+    out.into_iter().map(|(_, d)| d).collect()
+}
+
 /// What one document has from one input pipeline: its best rank, or its
 /// best score.
 #[derive(Clone)]
 struct Seen {
-    rank: i64,
     raw: f64,
     value: f64,
     sub: Option<Bson>,
@@ -300,6 +433,9 @@ pub fn fuse_stage(docs: Vec<Document>, spec: &Bson, vars: &Vars) -> R<Vec<Docume
         return Err(Fallback::Defer);
     }
     let details = spec.get_bool("details").unwrap_or(false);
+    if rank_fusion {
+        return rank_fuse(docs, &names, &weights, details);
+    }
     let expression = spec.get("expression");
 
     // One entry per `_id`, in the order each first arrived.
@@ -318,7 +454,6 @@ pub fn fuse_stage(docs: Vec<Document>, spec: &Bson, vars: &Vars) -> R<Vec<Docume
             order.len() - 1
         });
         let seen = Seen {
-            rank: w.get_i64("rank").unwrap_or(0),
             raw: w.get_f64("raw").unwrap_or(0.0),
             value: w.get_f64("value").unwrap_or(0.0),
             sub: w.get("sub").cloned(),
@@ -326,7 +461,6 @@ pub fn fuse_stage(docs: Vec<Document>, spec: &Bson, vars: &Vars) -> R<Vec<Docume
         let entry = &mut order[slot].1[pipe];
         let better = match entry {
             None => true,
-            Some(old) if rank_fusion => seen.rank < old.rank,
             Some(old) => seen.value > old.value,
         };
         if better {
@@ -336,33 +470,7 @@ pub fn fuse_stage(docs: Vec<Document>, spec: &Bson, vars: &Vars) -> R<Vec<Docume
 
     let mut out: Vec<(f64, Document)> = Vec::with_capacity(order.len());
     for (mut doc, seen) in order {
-        let (score, detail) = if rank_fusion {
-            let mut score = 0.0;
-            let mut parts = Vec::new();
-            for (i, s) in seen.iter().enumerate() {
-                match s {
-                    Some(s) => {
-                        score += (1.0 / (s.rank as f64 + 60.0)) * weights[i];
-                        parts.push(Bson::Document(doc! {
-                            "inputPipelineName": &names[i],
-                            "rank": s.rank,
-                            "weight": weights[i],
-                            "details": [],
-                        }));
-                    }
-                    None => parts.push(Bson::Document(doc! {
-                        "inputPipelineName": &names[i],
-                        "rank": "NA",
-                    })),
-                }
-            }
-            let detail = doc! {
-                "value": score,
-                "description": RANK_DESCRIPTION,
-                "details": parts,
-            };
-            (score, detail)
-        } else {
+        let (score, detail) = {
             let values: Vec<f64> = seen
                 .iter()
                 .enumerate()
@@ -428,16 +536,7 @@ pub fn fuse_stage(docs: Vec<Document>, spec: &Bson, vars: &Vars) -> R<Vec<Docume
         }
         out.push((score, doc));
     }
-    // Score descending, then `_id` ascending.
-    out.sort_by(|(a, da), (b, db)| {
-        b.partial_cmp(a).unwrap_or(Ordering::Equal).then_with(|| {
-            crate::order::cmp(
-                da.get("_id").unwrap_or(&Bson::Null),
-                db.get("_id").unwrap_or(&Bson::Null),
-            )
-        })
-    });
-    Ok(out.into_iter().map(|(_, d)| d).collect())
+    Ok(sorted_by_score(out))
 }
 
 #[cfg(test)]

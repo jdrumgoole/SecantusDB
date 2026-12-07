@@ -1059,19 +1059,31 @@ def test_commands_that_write_nothing_answer_under_fsync_lock(
     assert answers(rust_mongo) == theirs
 
 
-@pytest.mark.backlog("RM-688")
+@pytest.mark.backlog_fixed("RM-688")
+@pytest.mark.parametrize(
+    "concern",
+    [None, {"w": 1}, {"w": 1, "j": True}, {"w": 1, "fsync": True}, {"w": "majority", "j": False}],
+    ids=["default", "w1", "journal", "fsync", "majority-no-journal"],
+)
 def test_a_db_check_makes_mongods_interrupt_checks(
     rust_mongo: Any,
     mongod_rs: Any,  # noqa: F811
+    concern: Any,
 ) -> None:
-    """The checks a run makes from one batch's throttle wait to the next's:
-    65 on mongod 8.2.11 (2026-11-30), for 53 documents and a wait for a
-    majority."""
+    """The checks a run makes from one batch's throttle wait to the next's
+    were mongod 8.2.11's (2026-12-07), for 53 documents: 65 under the
+    default write concern (a majority), 58 under `w: 1`, 64 under `j`, 62
+    under `fsync` and 61 under a majority with `j: false`. The run's sleep
+    counted none, its read yielded for the clock, and every write concern
+    waited as a majority's did."""
 
     def checks(client: Any) -> int:
         _big(client)
         _quiet(client)
-        client[DB].command({"dbCheck": "big"})
+        cmd: dict = {"dbCheck": "big"}
+        if concern is not None:
+            cmd["batchWriteConcern"] = concern
+        client[DB].command(cmd)
         everything = {"allUsers": True, "idleConnections": True}
         at: dict = {}
 
@@ -1090,3 +1102,46 @@ def test_a_db_check_makes_mongods_interrupt_checks(
         return at[third] - at[second]
 
     assert checks(rust_mongo) == checks(mongod_rs)
+
+
+@pytest.mark.backlog_fixed("RM-688")
+def test_a_batch_write_concern_is_parsed_as_mongods(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """A `batchWriteConcern` was refused as mongod 8.2.11's
+    `WriteConcernOptions` refuses it (2026-12-07); this server took any
+    object."""
+    concerns = [
+        {"w": "bogus"},
+        {"w": -1},
+        {"j": "x"},
+        {"wtimeout": "x"},
+        {"zz": 1},
+        {"w": 1, "j": True, "fsync": True},
+        {"w": 0},
+    ]
+
+    def answers(client: Any) -> list:
+        _seed(client)
+        _quiet(client)
+        return [_error(client, DB, {"dbCheck": "a", "batchWriteConcern": wc}) for wc in concerns]
+
+    assert answers(rust_mongo) == answers(mongod_rs)
+
+
+@pytest.mark.backlog("RM-688")
+def test_an_unsatisfiable_batch_write_concern_fails_the_batch(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """`w: 2` on one node: mongod 8.2.11 records "dbCheck failed waiting
+    for writeConcern" (UnsatisfiableWriteConcern) and stops the run
+    (2026-12-07); this server's wait succeeds."""
+
+    def health(client: Any) -> Any:
+        _seed(client)
+        _quiet(client)
+        return _run(client, {"dbCheck": "a", "batchWriteConcern": {"w": 2, "wtimeout": 300}})[1]
+
+    assert health(rust_mongo) == health(mongod_rs)

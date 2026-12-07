@@ -36,6 +36,7 @@ from bson import Binary, Int64, Timestamp, json_util
 
 from tests.backlog.conftest import _RS_BANNER, RS_BINARY, drain_output
 from tests.mongod_live.conftest import same
+from tests.server_pipes import watch_server
 
 _PARAMETERS = (
     "TransactionRecordMinimumLifetimeMinutes=0",
@@ -54,6 +55,7 @@ def _rust(parameters: tuple[str, ...], extra: tuple[str, ...] = ()) -> Iterator[
     for p in parameters:
         args += ["--setParameter", p]
     proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    watch_server(proc, store)
     try:
         assert proc.stdout is not None
         line, m = "", None

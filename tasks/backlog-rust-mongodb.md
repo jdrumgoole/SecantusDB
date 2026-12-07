@@ -1302,7 +1302,7 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
         absent from a command's row.
       Backlog-ID: RM-216
       Verify: tests/backlog/test_rm_216_current_op_fields.py::test_an_idle_sessions_row_has_mongods_fields
-- [ ] **A `dbCheck` run counts fewer interrupt checks than mongod; `applyOps` does not import a collection.**
+- [ ] **A `dbCheck` batch's write concern always succeeds; `applyOps` does not import a collection.**
       Since 2026-11-30 `dbCheck` parses its options, bounds its batches,
       queues its background runs, throttles its checks, reads an
       index's own keys for an `extraIndexKeysCheck` (and records the extra
@@ -1313,13 +1313,9 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       in an order that changes from run to run there.) Open:
       - a run's row has all of mongod's fields since 2026-11-30, and its
         locks, execution tickets and flow control tickets are its own and
-        mongod's batch by batch (RM-216 has the other operations' rows).
-        `numInterruptChecks` counts each lock granted and each document or
-        key read, which is fewer than mongod 8.2.11 makes: a batch of 53
-        documents that waits for a majority has 65 there (58 under `w: 1`)
-        and 59 here (57 expected under `w: 1`, from its two locks fewer),
-        and a queued run 1 there and 0 here. The points of the rest,
-        most of them in the wait for a majority, were not traced. mongod's
+        mongod's batch by batch (RM-216 has the other operations' rows),
+        and so since 2026-12-07 is a batch's `numInterruptChecks` under each
+        write concern. A queued run has 1 there and 0 here. mongod's
         row of a run just killed had `msg` and no `progress` (seen once);
         here it keeps both;
       - a record of an `extraIndexKeysCheck` abandoned in a batch has only
@@ -1337,7 +1333,10 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       - a run that fails inside (a storage error, an `_id` this server
         cannot encode) is a health-log error record in this server's own
         words;
-      - `batchWriteConcern` is only checked to be an object;
+      - a `batchWriteConcern` no single node can satisfy (`w: 2`) ends
+        mongod 8.2.11's run with a "dbCheck failed waiting for writeConcern"
+        record (UnsatisfiableWriteConcern); here the wait succeeds, and a
+        tag set or unknown mode is not looked at either;
       - a deliberate difference for Joe to confirm: runs with the same
         parameters take turns here. 8.2.11 starts them all at once and its
         queue can then stop until a restart (`sample` shows its
@@ -1348,7 +1347,7 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
         imports the WiredTiger files it names -- with an empty
         `catalogEntry` 8.2.11 exits, so its answer is unmeasured).
       Carried over from RM-416, 2026-11-14.
-      Verify: tests/backlog/test_rm_688_db_check.py::test_a_db_check_makes_mongods_interrupt_checks
+      Verify: tests/backlog/test_rm_688_db_check.py::test_an_unsatisfiable_batch_write_concern_fails_the_batch
       Backlog-ID: RM-688
 - **Scope decision — FTDC has no `tcmalloc` section, which Linux mongod's
   has** (Joe, 2026-12-01: keep mimalloc; this was RM-690). The section is
@@ -1610,9 +1609,13 @@ Still different:
       `local.system.replset`, `local.replset.election`, `config.settings`,
       `config.image_collection`, `config.external_validation_keys` and five
       more from startup. A change stream's read of the oplog is counted
-      since this item was trimmed (`tests/mongod_live/test_top_change_stream.py`).
-      (Left from RM-962.)
-      Verify: tests/backlog/test_rm_040_split.py::test_top_lists_the_servers_own_reads
+      since this item was trimmed (`tests/mongod_live/test_top_change_stream.py`),
+      and so are the FTDC collector's reads of `local.oplog.rs`,
+      `config.transactions` and `config.image_collection` -- the "read every
+      second", two per sample (`tests/mongod_live/test_top_ftdc_reads.py`).
+      Left: the startup and replication reads and writes, the sessions
+      machinery's, `$cmd.aggregate` and the buckets. (Left from RM-962.)
+      Verify: tests/backlog/test_rm_040_split.py::test_top_lists_the_servers_startup_reads
       Backlog-ID: RM-1082
 - **Scope decision — `hostInfo`'s `mountInfo` leaves out mongod's
   uninitialised entry** (Joe, 2026-11-30; was part of RM-926). When a
@@ -1782,34 +1785,24 @@ Still different, all 77:
   two answers on the same data: in 32 runs it cached `c` over `(1, inf]`
   23 times and over `[-inf, 5)` (with `a_1`) 9 times. This server always
   gives the second. Repeat such a comparison before filing it.
-- [ ] **A contained `$or`'s branch combinations are not tried in mongod's
-      lockstep order.** mongod 8.2.11's
-      `internalQueryEnumerationPreferLockstepOrEnumeration` is true
-      (`getParameter`): it advances every branch together before the other
-      combinations, up to ten. `plan::or_variants` advances the first branch
-      fastest, so for `{$or: [{a: 0, b: 2}, {c: 2, d: 2}, {b: 2, t: 1}], e:
-      null}` over five single-field indexes the ten plans differ: mongod
-      tries the one of three `AND_SORTED`s, this server never does, and the
-      winners differ. Measured 2026-12-01 (RM-851) over 2x2, 3x2, 2x3, 4x2,
-      2x4, 2x2x2 and 2x3x1 candidates a branch: every branch advances
-      together until a branch runs out; that step wraps (each position
-      modulo its count) and starts an odometer, the first branch fastest,
-      which skips the combinations of equal positions and ends back where
-      it started (2x3: 00, 11, 02, 12, 10, 01). The cap can leave out the best plan of single scans,
-      which is how an `AND_SORTED` branch can win in mongod. mongod also puts
-      an `AND_SORTED` branch elsewhere among the `OR`'s inputs, and gave
-      `OR(b_1, c_1)` where this server has `OR(b_1, b_1, c_1)`. Once such a
-      plan can win, its entry needs a size: `or_tags` takes only a branch
-      read by one index scan (mongod, with intersections forced: 9862 for
+- [ ] **An `AND_SORTED` `$or` branch is placed and sized unlike mongod's.**
+      The lockstep order of branch combinations was fixed on 2026-12-07
+      (`plan::or_lockstep_order`). What remains, from the 2026-11-29
+      measurements: mongod puts an `AND_SORTED` branch elsewhere among the
+      `OR`'s inputs, and gave `OR(b_1, c_1)` where this server has
+      `OR(b_1, b_1, c_1)` (the query was not recorded). Once such a plan
+      can win, its entry needs a size: `or_tags` takes only a branch read
+      by one index scan (mongod, with intersections forced: 9862 for
       `{$or: [{a: 3, b: 5}, {c: 5}], d: null}` over `a_1`, `b_1` and `c_1`,
-      macOS arm64). `{$or: [{a: 3, b: 5}, {b: 2, c: 1}], e: null}` over
-      `a_1`, `b_1`, `c_1`, `a_1_b_1` and `b_1_c_1` also tries ten plans on
-      both servers and picks another winner, likely by this order. mongod
-      caches an `AND_SORTED` at the root only under
+      macOS arm64). mongod caches an `AND_SORTED` at the root only under
       `internalQueryForceIntersectionPlans` (5174 for `{a: 3, b: 5}`), a
       parameter this server does not have: in 60 random collections none
-      won at the root. Found 2026-11-29 working RM-694.
-      Verify: tests/backlog/test_rm_found_2026_11_29_rm694.py::test_or_branch_combinations_are_tried_in_lockstep
+      won at the root, and with the lockstep order `{$or: [{a: 3, b: 5},
+      {b: 2, c: 1}], e: null}` picks mongod's winner and size (24947).
+      Verify: none -- every remaining case needs
+      `internalQueryForceIntersectionPlans` to make an `AND_SORTED` win,
+      and the `OR(b_1, b_1, c_1)` query was not recorded; a session that
+      finds one naturally winning writes its gap test.
       Backlog-ID: RM-899
 
 ### 7.079 `$out` and `$merge` -- 2026-10-13
@@ -2015,34 +2008,24 @@ What is left, all on the RUST MongoDB server:
       stats all come from running the plan. Not a printed stand-in.
       Backlog-ID: RM-071
       Verify: tests/backlog/test_rm_057_084.py::test_explain_of_a_group_pushed_into_the_query
-- [ ] **A fusion's window and group stages report no memory figures.**
-      At `executionStats`, mongod 8.2.11 gives each `$_internalSetWindowFields`
-      a `$rankFusion` runs (top level and in its input's `$unionWith`) its
-      `maxFunctionMemoryUsageBytes` per rank field (`a_rank: 344`) and
-      `maxTotalMemoryUsageBytes`, the top-level `$group` its
-      `maxAccumulatorMemoryUsageBytes` (`docs`, `a_score`, `b_score`) and
-      `totalOutputDataSizeBytes`, and the `$sort` its
-      `totalDataSizeSortedBytesEstimate`; this server reports them empty or
-      zero. The counts match since 2026-11-29. Found 2026-11-26 working
-      RM-696. Cause (measured 2026-11-29): the fusion does not run the
-      stages it lists. `hybrid::prepare` desugars it into
-      `$_secantusFusePrep` (per input) and `$_secantusFuse`
-      (`secantus-core/src/hybrid.rs`), which rank, group and sort in code
-      of their own and never call `memlimit::record_window` /
-      `record_group` / `record_sort`, so `count_fusion_stages`
-      (`explain/union.rs`) and the top-level listing get an empty
-      `SpillReport`. The faithful fix is to execute mongod's desugaring,
-      the stages the explain lists (`$replaceRoot {docs: "$$ROOT"}`,
-      `$_internalSetWindowFields` `$rank`, `$addFields`, the `$group` of
-      `$first` / `$max`, `$setMetadata`, the `$sort` on score and `_id`),
-      so the window, group and sort engines record themselves; the move
-      has to carry `$scoreFusion`'s normalisation and `scoreDetails`.
-      Those stages run as a plain pipeline on this server already give
-      mongod's keys (`a_rank: 344`; the group's `a_score` / `b_score`
-      720), but not its byte totals until RM-893 is fixed; the top-level
-      `$sort` also counts the score metadata (mongod 8208, 5046 without
-      `$setMetadata`).
-      Verify: tests/backlog/test_rm_found_2026_11_15_rm426.py::test_a_fusions_stages_report_their_memory_as_mongod_does
+- [ ] **A fusion's `$sort` reports no size, and its other memory figures
+      fall short of mongod's.** At `executionStats`, mongod 8.2.11 gives the
+      `$sort` a `$rankFusion` ends on `totalDataSizeSortedBytesEstimate`
+      8208 for six documents (5046 without `$setMetadata`: it counts the
+      score metadata); this server reports 0, as `$_secantusFuse` sorts in
+      code of its own (`secantus-core/src/hybrid.rs`, `sorted_by_score`)
+      and never calls `memlimit::record_sort`. Since 2026-12-07 the rank
+      fusion's window and group run in the window and group engines, as
+      mongod's desugaring lists them, so their keys match and `a_rank` is
+      mongod's 344; their byte totals do not until RM-893 is fixed (window
+      `maxTotalMemoryUsageBytes` 1158 against 2152, the group's `docs`
+      1470 against 3096 and `totalOutputDataSizeBytes` 2556 against 4182).
+      `$scoreFusion` still ranks and groups in code of its own
+      (`fuse_prep_stage` / `fuse_stage`): its `minMaxScaler` window and
+      its `$group` report nothing yet. The faithful rest: run the sort in
+      the sorter with the score as metadata, and move `$scoreFusion` the
+      same way, carrying its normalisation and `scoreDetails`.
+      Verify: tests/backlog/test_rm_found_2026_11_15_rm426.py::test_a_fusions_sort_reports_its_size_as_mongod_does
       Backlog-ID: RM-830
 - [ ] **A window stage behind a `$replaceRoot` that builds its root sizes
       that root short of what mongod gives it.** mongod 8.2.11, six `{_id,
@@ -2897,41 +2880,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
 
 
 ## Found reading this Mac's crash reports (2026-11-29)
-
-- [ ] **A test's `secantusd-mdb` outlives the test process that started it,
-      and panics when its store is removed.** This Mac holds 20
-      `secantusd-mdb` crash reports from 2026-11-24 to 2026-11-29
-      (`~/Library/Logs/DiagnosticReports/secantusd-mdb-*.ips`), all SIGABRT
-      through `secantus_wt::handle_error`: WiredTiger panics in
-      `__log_server` (6), `__wt_block_checkpoint_resolve` under
-      `__wt_meta_track_off` (7), `__wt_log_slot_switch` (2),
-      `__wt_block_read_off` (1) and `__wt_reconcile` under a checkpoint's
-      `__wt_sync_file` (1), and 3 Rust panics. In 14 of the 20 the
-      report's `parentProc` is `launchd` (pid 1): the server had been
-      reparented, and it died 20 s to 27 min after it started. The fixtures
-      that start one (`tests/backlog/conftest.py::rust_mongo_server`, and
-      the others like it) stop it only in a `finally`, which a SIGKILLed or
-      abandoned test process never runs, and they put its store under
-      pytest's base temp directory, which a later pytest run deletes. So
-      the orphan keeps serving a store that is then removed under it, and
-      WiredTiger panics on the missing files: RP-1344 reproduces the
-      `__log_server` shape by removing a live store's `journal/`, and has
-      the same panics from `secantusd-pg`. The fix is the harness's, as
-      RM-804's watchdog is for the reference mongods: mongod itself does
-      not exit when its parent dies either. No user data is at risk (these
-      are test stores), but each panic is a server killed mid-run, and the
-      orphans hold ports and stores until they die.
-      **In part since 2026-11-29:** `rust_mongo_server`, which `tests/backlog`
-      and `tests/mongod_live` take their servers from, starts the RM-804
-      watchdog (`test_a_killed_owner_takes_its_rust_server_with_it`). What
-      is left: the test files that run `subprocess.Popen` on the binary
-      themselves (the gap test lists them; the PG server's files and
-      `tests/server_pipes.py` watch theirs through `watch_server` since
-      RP-1344). The sweep that removes the store (`_sweep_stale_pytest_tmp`
-      reaping a dead run's tree under its orphaned server) is RP-1344's, on
-      pg-batch.
-      Verify: tests/backlog/test_rm_found_2026_11_29_orphaned_server.py::test_every_test_that_starts_a_rust_server_watches_its_owner
-      Backlog-ID: RM-897
 
 - [ ] **Two clustered `_id` bounds left over from RM-949.** mongod
       8.2.11 prints the bracket's double for an `$eq` of Decimal128 NaN

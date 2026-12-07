@@ -25,6 +25,7 @@ import pytest
 
 from tests.backlog.conftest import RS_BINARY, mongo_answer, rust_mongo_server
 from tests.mongod_reference import MONGOD, _LostPortRace, _wait_owned
+from tests.server_pipes import watch_server
 
 
 def _specs(client: Any, db: str, coll: str) -> dict[str, list[tuple[str, Any]]]:
@@ -209,6 +210,7 @@ def _standalone_mongod(dbpath: Path) -> Iterator[Any]:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        watch_server(proc, dbpath)
         try:
             # Not "something answers the ping": another worker's mongod can
             # take the port `_free_port()` handed out while ours is still
