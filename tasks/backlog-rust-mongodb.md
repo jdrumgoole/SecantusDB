@@ -1399,7 +1399,8 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       level, `getNonLeafSortKeyAsc` over an array; a path of three levels
       or more only as the one key), and since 2026-11-29 an unsorted
       projection that computes fields, each a top-level
-      field, a constant or an `$add` of fields and numbers, since
+      field, a constant or an `$add` of fields and numbers (since
+      2026-12-07 a `$multiply` too), since
       2026-11-30 beside fields and paths it keeps, and since 2026-11-30 a
       projection the index covers (`PROJECTION_COVERED` over the `IXSCAN`,
       no `seek`), with a skip, a limit or a sort the index gives

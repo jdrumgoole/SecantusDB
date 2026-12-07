@@ -277,6 +277,8 @@ enum Computed {
     Arg(Arg),
     /// `$add` of top-level fields and numbers, at least one a field.
     Add(Vec<Arg>),
+    /// `$multiply` of top-level fields and numbers, at least one a field.
+    Mul(Vec<Arg>),
 }
 
 /// A projection that computes fields, and may keep others.
@@ -366,14 +368,20 @@ fn computed(spec: &Document) -> Option<ComputedProjection> {
 
 /// A computed field's value and its text in `transformBy`.
 fn computed_value(v: &Bson) -> Option<(Computed, Bson)> {
-    let add = match v {
-        Bson::Document(d) if d.len() == 1 => d.get("$add"),
+    let op = match v {
+        Bson::Document(d) if d.len() == 1 => {
+            let (k, items) = d.iter().next()?;
+            match k.as_str() {
+                "$add" | "$multiply" => Some((k.as_str(), items)),
+                _ => None,
+            }
+        }
         // A bare null is not an expression here.
         Bson::Document(_) | Bson::String(_) => None,
         _ => return None,
     };
-    match add {
-        Some(Bson::Array(items)) => {
+    match op {
+        Some((op, Bson::Array(items))) => {
             let args: Vec<Arg> = items.iter().map(arg_of).collect::<Option<_>>()?;
             let number = |c: &Bson| match c {
                 Bson::Int32(_) | Bson::Int64(_) => true,
@@ -389,7 +397,11 @@ fn computed_value(v: &Bson) -> Option<(Computed, Bson)> {
                 return None;
             }
             let text: Vec<Bson> = args.iter().map(described).collect::<Option<_>>()?;
-            Some((Computed::Add(args), Bson::Document(doc! { "$add": text })))
+            let value = match op {
+                "$add" => Computed::Add(args),
+                _ => Computed::Mul(args),
+            };
+            Some((value, Bson::Document(doc! { op: text })))
         }
         Some(_) => None,
         None => {
@@ -403,12 +415,17 @@ fn computed_value(v: &Bson) -> Option<(Computed, Bson)> {
 /// `exprs` joined by `||` as mongod's balanced tree: the first half, then
 /// the rest (three: `a || (b || c)`).
 fn balanced_or(exprs: &[Expr]) -> Option<Expr> {
+    balanced(exprs, BinOp::LogicOr)
+}
+
+/// `exprs` joined by `op` as mongod's balanced tree.
+fn balanced(exprs: &[Expr], op: BinOp) -> Option<Expr> {
     match exprs {
         [] => None,
         [one] => Some(one.clone()),
         _ => {
             let (l, r) = exprs.split_at(exprs.len() / 2);
-            Some(Expr::bin(BinOp::LogicOr, balanced_or(l)?, balanced_or(r)?))
+            Some(Expr::bin(op, balanced(l, op)?, balanced(r, op)?))
         }
     }
 }
@@ -470,6 +487,52 @@ fn add_program(args: &[Arg], slot: &dyn Fn(&str) -> Option<Slot>) -> Option<Expr
     ))
 }
 
+/// `$multiply`'s program: null when a field is null or missing, else the
+/// product, once every field is a number (measured 8.2.11, 2026-12-07:
+/// the checks are balanced trees, the product folds left in argument
+/// order, constants in place).
+fn mul_program(args: &[Arg], slot: &dyn Fn(&str) -> Option<Slot>) -> Option<Expr> {
+    let mut nullish = Vec::new();
+    let mut numbers = Vec::new();
+    let mut values = Vec::new();
+    for arg in args {
+        match arg {
+            Arg::Field(f) => {
+                let x = Expr::Slot(slot(f)?);
+                nullish.push(Expr::fill_empty(
+                    Expr::TypeMatch(Box::new(x.clone()), NULLISH_MASK),
+                    Expr::Const(Some(Bson::Boolean(true))),
+                ));
+                numbers.push(Expr::func("isNumber", vec![x.clone()]));
+                values.push(x);
+            }
+            Arg::Const(c) => values.push(Expr::Const(Some(c.clone()))),
+            _ => return None,
+        }
+    }
+    let and = balanced(&numbers, BinOp::LogicAnd)?;
+    let product = values
+        .into_iter()
+        .reduce(|l, r| Expr::bin(BinOp::Mul, l, r))?;
+    Some(Expr::if_(
+        balanced_or(&nullish)?,
+        Expr::null(),
+        Expr::if_(
+            and,
+            product,
+            Expr::func(
+                "fail",
+                vec![
+                    Expr::Const(Some(Bson::Int32(7157721))),
+                    Expr::Const(Some(Bson::String(
+                        "only numbers are allowed in an $multiply expression".into(),
+                    ))),
+                ],
+            ),
+        ),
+    ))
+}
+
 impl ComputedProjection {
     /// The one field kept, if only one is: the scan reads it. With more,
     /// `makeBsonObj` takes them from the record.
@@ -486,7 +549,7 @@ impl ComputedProjection {
         for (_, value) in &self.fields {
             let args = match value {
                 Computed::Arg(a) => std::slice::from_ref(a),
-                Computed::Add(args) => args.as_slice(),
+                Computed::Add(args) | Computed::Mul(args) => args.as_slice(),
             };
             out.extend(args.iter().filter_map(|a| match a {
                 Arg::Field(f) => Some(f.clone()),
@@ -530,6 +593,7 @@ impl ComputedProjection {
                 Computed::Arg(Arg::Const(c)) => Expr::Const(Some(c.clone())),
                 Computed::Arg(_) => return None,
                 Computed::Add(args) => add_program(args, &slot)?,
+                Computed::Mul(args) => mul_program(args, &slot)?,
             };
             let s = slots.next();
             binds.push((s, value));
@@ -682,7 +746,7 @@ pub(super) fn unsorted(
         let adds = c
             .fields
             .iter()
-            .filter(|(_, v)| matches!(v, Computed::Add(_)));
+            .filter(|(_, v)| matches!(v, Computed::Add(_) | Computed::Mul(_)));
         adds.count() as u32
     });
     if front.limit > 0 {
@@ -1412,6 +1476,17 @@ mod tests {
              ((typeMatch(s5, 1088) ?: true) || (typeMatch(s3, 1088) ?: true))) \n"
         ));
         assert!(stages.contains("else ((s4 + s5) + s3) \n"));
+        // `$multiply`, measured on mongod 8.2.11 2026-12-07.
+        let (_, stages) = projected(
+            &f,
+            Some(doc! { "_id": 0, "z": { "$multiply": ["$x", "$y", "$w", "$v"] } }),
+        );
+        assert!(stages
+            .contains("if ((isNumber(s5) && isNumber(s6)) && (isNumber(s4) && isNumber(s3))) \n"));
+        assert!(stages.contains("then (((s5 * s6) * s4) * s3) \n"));
+        assert!(stages.contains(
+            "else fail(7157721, \"only numbers are allowed in an $multiply expression\")"
+        ));
         // Shapes mongod prints in ways not built here.
         for p in [
             doc! { "y": 1, "z": { "$add": [1, 2] } },
@@ -1420,7 +1495,6 @@ mod tests {
             doc! { "d": "$x", "d.e": 1 },
             doc! { "z": { "$add": ["$x", null] } },
             doc! { "z": { "$add": ["$x", { "$add": ["$y", 1] }] } },
-            doc! { "z": { "$multiply": ["$x", 2] } },
             doc! { "z": "$x.y" },
         ] {
             assert!(build("u", &f, Some(&p)).is_none(), "{p}");

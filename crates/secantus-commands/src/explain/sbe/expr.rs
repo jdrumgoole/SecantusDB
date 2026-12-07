@@ -32,6 +32,8 @@ pub(crate) enum BinOp {
     Cmp3w,
     /// `+`.
     Add,
+    /// `*`.
+    Mul,
 }
 
 /// A compiled regex constant and what it prints.
@@ -310,9 +312,14 @@ pub(crate) fn add(a: &Bson, b: &Bson) -> Value {
 /// `$add` of two values as the expression engine adds them: a decimal, or
 /// a date and a number.
 fn core_add(a: &Bson, b: &Bson) -> Value {
+    core_binary("$add", a, b)
+}
+
+/// `op` of two values, as the expression engine computes it.
+fn core_binary(op: &str, a: &Bson, b: &Bson) -> Value {
     secantus_core::expressions::evaluate(
         &Document::new(),
-        &Bson::Document(bson::doc! { "$add": [
+        &Bson::Document(bson::doc! { op: [
             { "$literal": a.clone() }, { "$literal": b.clone() }
         ] }),
         &secantus_core::vars::Vars::new(),
@@ -556,6 +563,7 @@ impl Expr {
                                 (Bson::DateTime(_), _) | (_, Bson::DateTime(_)) => core_add(&x, &y),
                                 _ => add(&x, &y),
                             },
+                            BinOp::Mul => core_binary("$multiply", &x, &y),
                             BinOp::Div => {
                                 let (p, q) = (as_f64(&x)?, as_f64(&y)?);
                                 (q != 0.0).then(|| Bson::Double(p / q))
