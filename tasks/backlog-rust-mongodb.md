@@ -1781,34 +1781,24 @@ Still different, all 77:
   two answers on the same data: in 32 runs it cached `c` over `(1, inf]`
   23 times and over `[-inf, 5)` (with `a_1`) 9 times. This server always
   gives the second. Repeat such a comparison before filing it.
-- [ ] **A contained `$or`'s branch combinations are not tried in mongod's
-      lockstep order.** mongod 8.2.11's
-      `internalQueryEnumerationPreferLockstepOrEnumeration` is true
-      (`getParameter`): it advances every branch together before the other
-      combinations, up to ten. `plan::or_variants` advances the first branch
-      fastest, so for `{$or: [{a: 0, b: 2}, {c: 2, d: 2}, {b: 2, t: 1}], e:
-      null}` over five single-field indexes the ten plans differ: mongod
-      tries the one of three `AND_SORTED`s, this server never does, and the
-      winners differ. Measured 2026-12-01 (RM-851) over 2x2, 3x2, 2x3, 4x2,
-      2x4, 2x2x2 and 2x3x1 candidates a branch: every branch advances
-      together until a branch runs out; that step wraps (each position
-      modulo its count) and starts an odometer, the first branch fastest,
-      which skips the combinations of equal positions and ends back where
-      it started (2x3: 00, 11, 02, 12, 10, 01). The cap can leave out the best plan of single scans,
-      which is how an `AND_SORTED` branch can win in mongod. mongod also puts
-      an `AND_SORTED` branch elsewhere among the `OR`'s inputs, and gave
-      `OR(b_1, c_1)` where this server has `OR(b_1, b_1, c_1)`. Once such a
-      plan can win, its entry needs a size: `or_tags` takes only a branch
-      read by one index scan (mongod, with intersections forced: 9862 for
+- [ ] **An `AND_SORTED` `$or` branch is placed and sized unlike mongod's.**
+      The lockstep order of branch combinations was fixed on 2026-12-07
+      (`plan::or_lockstep_order`). What remains, from the 2026-11-29
+      measurements: mongod puts an `AND_SORTED` branch elsewhere among the
+      `OR`'s inputs, and gave `OR(b_1, c_1)` where this server has
+      `OR(b_1, b_1, c_1)` (the query was not recorded). Once such a plan
+      can win, its entry needs a size: `or_tags` takes only a branch read
+      by one index scan (mongod, with intersections forced: 9862 for
       `{$or: [{a: 3, b: 5}, {c: 5}], d: null}` over `a_1`, `b_1` and `c_1`,
-      macOS arm64). `{$or: [{a: 3, b: 5}, {b: 2, c: 1}], e: null}` over
-      `a_1`, `b_1`, `c_1`, `a_1_b_1` and `b_1_c_1` also tries ten plans on
-      both servers and picks another winner, likely by this order. mongod
-      caches an `AND_SORTED` at the root only under
+      macOS arm64). mongod caches an `AND_SORTED` at the root only under
       `internalQueryForceIntersectionPlans` (5174 for `{a: 3, b: 5}`), a
       parameter this server does not have: in 60 random collections none
-      won at the root. Found 2026-11-29 working RM-694.
-      Verify: tests/backlog/test_rm_found_2026_11_29_rm694.py::test_or_branch_combinations_are_tried_in_lockstep
+      won at the root, and with the lockstep order `{$or: [{a: 3, b: 5},
+      {b: 2, c: 1}], e: null}` picks mongod's winner and size (24947).
+      Verify: none -- every remaining case needs
+      `internalQueryForceIntersectionPlans` to make an `AND_SORTED` win,
+      and the `OR(b_1, b_1, c_1)` query was not recorded; a session that
+      finds one naturally winning writes its gap test.
       Backlog-ID: RM-899
 
 ### 7.079 `$out` and `$merge` -- 2026-10-13

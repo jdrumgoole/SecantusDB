@@ -70,13 +70,13 @@ def test_two_ors_entry_reports_mongods_size(rust_mongo: Any, mongod: Any) -> Non
     assert sizes(rust_mongo) == sizes(mongod)
 
 
-@pytest.mark.backlog("RM-899")
+@pytest.mark.backlog_fixed("RM-899")
 def test_or_branch_combinations_are_tried_in_lockstep(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 (`internalQueryEnumerationPreferLockstepOrEnumeration`
     is true) advances every branch of a contained `$or` together before it
     tries the other combinations, so three branches of two predicates each
     try the plan of three AND_SORTEDs within its cap of ten; this server
-    advances the first branch fastest and never reaches it."""
+    advanced the first branch fastest and never reached it."""
     q = {"$or": [{"a": 0, "b": 2}, {"c": 2, "d": 2}, {"b": 2, "t": 1}], "e": None}
 
     def intersections(stage: dict) -> int:
