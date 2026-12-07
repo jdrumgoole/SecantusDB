@@ -275,7 +275,11 @@ SCENARIOS: dict[str, tuple[str, bool, list[str]]] = {
                 ("temp_buffers", "800"),
                 ("temp_buffers", "100kB"),
                 ("statement_timeout", "1.5s"),
-                ("statement_timeout", "1500us"),
+                # Rounding microseconds to a millisecond setting's 2ms, on
+                # lock_timeout: a 2ms statement_timeout here timed out the
+                # SHOW or RESET after it on a loaded CI runner (57014), as
+                # it would on PostgreSQL. No statement here waits on a lock.
+                ("lock_timeout", "1500us"),
                 ("statement_timeout", "86400000"),
                 ("statement_timeout", "-1"),
                 ("statement_timeout", "1S"),
