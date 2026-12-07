@@ -191,11 +191,54 @@ def _fusion_memory(reply: dict) -> list:
     return out
 
 
-@pytest.mark.backlog("RM-830")
+@pytest.mark.backlog_fixed("RM-830")
 def test_a_fusions_stages_report_their_memory_as_mongod_does(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 gives a `$rankFusion`'s `$_internalSetWindowFields`
     its `maxFunctionMemoryUsageBytes` (`a_rank`, `b_rank`) and its `$group`
     its `maxAccumulatorMemoryUsageBytes` (`docs`, `a_score`, `b_score`);
-    this server reports them empty or not at all."""
+    this server reported them empty until RM-830 ran them in the window
+    and group engines."""
     want = _fusion_memory(_fusion_explain(mongod, RANK_FUSION, "executionStats"))
     assert _fusion_memory(_fusion_explain(rust_mongo, RANK_FUSION, "executionStats")) == want
+
+
+def _rank_function_memory(reply: dict) -> list:
+    out = []
+
+    def walk(stages: list) -> None:
+        for stage in stages:
+            name = next(iter(stage))
+            if name == "$unionWith":
+                walk(stage[name]["pipeline"][1:])
+            elif name == "$_internalSetWindowFields":
+                out.append(stage.get("maxFunctionMemoryUsageBytes"))
+
+    walk(reply["stages"])
+    return out
+
+
+@pytest.mark.backlog_fixed("RM-830")
+def test_a_fusions_rank_function_memory_is_mongods(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11's `$rank` in a `$rankFusion` holds the input's sort key
+    (`a_rank: 344` for an int); this server reported nothing until RM-830."""
+    want = _rank_function_memory(_fusion_explain(mongod, RANK_FUSION, "executionStats"))
+    got = _rank_function_memory(_fusion_explain(rust_mongo, RANK_FUSION, "executionStats"))
+    assert want and got == want
+
+
+def _fusion_sort_size(reply: dict) -> list:
+    return [
+        s.get("totalDataSizeSortedBytesEstimate")
+        for s in reply["stages"]
+        if next(iter(s)) == "$sort"
+    ]
+
+
+@pytest.mark.backlog("RM-830")
+def test_a_fusions_sort_reports_its_size_as_mongod_does(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11's `$sort` at the end of a `$rankFusion` reports
+    `totalDataSizeSortedBytesEstimate` 8208 for six documents (the score
+    metadata counted); this server reports 0, its fusion sorts in code of
+    its own."""
+    want = _fusion_sort_size(_fusion_explain(mongod, RANK_FUSION, "executionStats"))
+    assert _fusion_sort_size(_fusion_explain(rust_mongo, RANK_FUSION, "executionStats")) == want

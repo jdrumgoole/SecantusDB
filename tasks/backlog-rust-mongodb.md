@@ -2010,34 +2010,24 @@ What is left, all on the RUST MongoDB server:
       stats all come from running the plan. Not a printed stand-in.
       Backlog-ID: RM-071
       Verify: tests/backlog/test_rm_057_084.py::test_explain_of_a_group_pushed_into_the_query
-- [ ] **A fusion's window and group stages report no memory figures.**
-      At `executionStats`, mongod 8.2.11 gives each `$_internalSetWindowFields`
-      a `$rankFusion` runs (top level and in its input's `$unionWith`) its
-      `maxFunctionMemoryUsageBytes` per rank field (`a_rank: 344`) and
-      `maxTotalMemoryUsageBytes`, the top-level `$group` its
-      `maxAccumulatorMemoryUsageBytes` (`docs`, `a_score`, `b_score`) and
-      `totalOutputDataSizeBytes`, and the `$sort` its
-      `totalDataSizeSortedBytesEstimate`; this server reports them empty or
-      zero. The counts match since 2026-11-29. Found 2026-11-26 working
-      RM-696. Cause (measured 2026-11-29): the fusion does not run the
-      stages it lists. `hybrid::prepare` desugars it into
-      `$_secantusFusePrep` (per input) and `$_secantusFuse`
-      (`secantus-core/src/hybrid.rs`), which rank, group and sort in code
-      of their own and never call `memlimit::record_window` /
-      `record_group` / `record_sort`, so `count_fusion_stages`
-      (`explain/union.rs`) and the top-level listing get an empty
-      `SpillReport`. The faithful fix is to execute mongod's desugaring,
-      the stages the explain lists (`$replaceRoot {docs: "$$ROOT"}`,
-      `$_internalSetWindowFields` `$rank`, `$addFields`, the `$group` of
-      `$first` / `$max`, `$setMetadata`, the `$sort` on score and `_id`),
-      so the window, group and sort engines record themselves; the move
-      has to carry `$scoreFusion`'s normalisation and `scoreDetails`.
-      Those stages run as a plain pipeline on this server already give
-      mongod's keys (`a_rank: 344`; the group's `a_score` / `b_score`
-      720), but not its byte totals until RM-893 is fixed; the top-level
-      `$sort` also counts the score metadata (mongod 8208, 5046 without
-      `$setMetadata`).
-      Verify: tests/backlog/test_rm_found_2026_11_15_rm426.py::test_a_fusions_stages_report_their_memory_as_mongod_does
+- [ ] **A fusion's `$sort` reports no size, and its other memory figures
+      fall short of mongod's.** At `executionStats`, mongod 8.2.11 gives the
+      `$sort` a `$rankFusion` ends on `totalDataSizeSortedBytesEstimate`
+      8208 for six documents (5046 without `$setMetadata`: it counts the
+      score metadata); this server reports 0, as `$_secantusFuse` sorts in
+      code of its own (`secantus-core/src/hybrid.rs`, `sorted_by_score`)
+      and never calls `memlimit::record_sort`. Since 2026-12-07 the rank
+      fusion's window and group run in the window and group engines, as
+      mongod's desugaring lists them, so their keys match and `a_rank` is
+      mongod's 344; their byte totals do not until RM-893 is fixed (window
+      `maxTotalMemoryUsageBytes` 1158 against 2152, the group's `docs`
+      1470 against 3096 and `totalOutputDataSizeBytes` 2556 against 4182).
+      `$scoreFusion` still ranks and groups in code of its own
+      (`fuse_prep_stage` / `fuse_stage`): its `minMaxScaler` window and
+      its `$group` report nothing yet. The faithful rest: run the sort in
+      the sorter with the score as metadata, and move `$scoreFusion` the
+      same way, carrying its normalisation and `scoreDetails`.
+      Verify: tests/backlog/test_rm_found_2026_11_15_rm426.py::test_a_fusions_sort_reports_its_size_as_mongod_does
       Backlog-ID: RM-830
 - [ ] **A window stage behind a `$replaceRoot` that builds its root sizes
       that root short of what mongod gives it.** mongod 8.2.11, six `{_id,
