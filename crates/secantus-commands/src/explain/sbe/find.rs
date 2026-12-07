@@ -788,27 +788,71 @@ pub(super) fn unsorted(
 /// whatever the projection's. The skip is planned over the index scan,
 /// its constant's slot after the fields', and the limit over the
 /// projection, its slot the last (measured 8.2.11, 2026-11-30).
+///
+/// A projection that computes fields, each a key field (`{_id: 0, z:
+/// "$x"}`), is a `PROJECTION_DEFAULT` over the `IXSCAN`: `newBsonObj` of
+/// the fields kept, in the key's order, then the computed ones in the
+/// projection's, each the slot of the key field it names (measured
+/// 8.2.11, 2026-12-07).
 pub(super) fn build_covered(uuid: &str, front: &Front, spec: &Document) -> Option<Plan> {
     let seek = front.seek.as_ref()?;
-    let p = projection(spec)?;
-    if seek.fetched || seek.keys.multikey || !p.inclusion || p.nested() {
+    if seek.fetched || seek.keys.multikey {
         return None;
     }
+    // The projection: what it keeps (by name) and computes (name, field).
+    let (kept, made, transform_by, plain) = match projection(spec) {
+        Some(p) => {
+            if !p.inclusion || p.nested() {
+                return None;
+            }
+            let names: Vec<String> = p.fields.iter().map(|f| f.name.clone()).collect();
+            (names, Vec::new(), p.transform_by, Some(p.fields))
+        }
+        None => {
+            let c = computed(spec)?;
+            let mut made = Vec::new();
+            for (name, value) in &c.fields {
+                match value {
+                    Computed::Arg(Arg::Field(f)) => made.push((name.clone(), f.clone())),
+                    _ => return None,
+                }
+            }
+            if c.kept.iter().any(|f| f.sub.is_some()) {
+                return None;
+            }
+            let kept: Vec<String> = c.kept.iter().map(|f| f.name.clone()).collect();
+            (kept, made, c.transform_by, None)
+        }
+    };
     let mut slots = Slots(0);
     let several = interval_slots(seek, &mut slots);
     let record_id = slots.next();
     let mut fields = Vec::new();
     let mut columns = Vec::new();
+    let mut by_key: Vec<(&str, Slot)> = Vec::new();
     for (at, (name, _)) in seek.keys.fields.iter().enumerate() {
-        if let Some(f) = p.fields.iter().find(|f| f.name == *name) {
-            fields.push(f.clone());
-            columns.push((at, slots.next()));
+        let is_kept = kept.iter().any(|k| k == name);
+        if is_kept || made.iter().any(|(_, f)| f == name) {
+            let s = slots.next();
+            columns.push((at, s));
+            by_key.push((name.as_str(), s));
+            if is_kept {
+                fields.push(SpecField {
+                    name: name.clone(),
+                    sub: None,
+                });
+            }
         }
     }
-    if fields.len() != p.fields.len() {
+    if fields.len() != kept.len() {
         return None;
     }
-    let values: Vec<Slot> = columns.iter().map(|(_, slot)| *slot).collect();
+    let slot_of = |f: &str| by_key.iter().find(|(n, _)| *n == f).map(|(_, s)| *s);
+    let mut made_slots = Vec::new();
+    for (name, f) in &made {
+        made_slots.push((name.clone(), slot_of(f)?));
+    }
+    let values: Vec<Slot> = fields.iter().filter_map(|f| slot_of(&f.name)).collect();
     let mut env = Vec::new();
     let mut root = index_seeks(seek, uuid, several, record_id, None, columns, &mut env);
     let mut query_plan = doc! { "stage": "IXSCAN", "planNodeId": 1 };
@@ -833,21 +877,34 @@ pub(super) fn build_covered(uuid: &str, front: &Front, spec: &Document) -> Optio
     }
     node += 1;
     let result = slots.next();
-    let spec = Expr::AddSpec {
-        added: fields.iter().map(|f| f.name.clone()).collect(),
-        fields,
+    let (object, stage) = if plain.is_some() {
+        let spec = Expr::AddSpec {
+            added: fields.iter().map(|f| f.name.clone()).collect(),
+            fields,
+        };
+        let mut args = vec![spec, Expr::Const(Some(Bson::Null))];
+        args.extend(values.into_iter().map(Expr::Slot));
+        (Expr::func("makeBsonObj", args), "PROJECTION_COVERED")
+    } else {
+        let named = fields
+            .iter()
+            .map(|f| f.name.clone())
+            .zip(values)
+            .chain(made_slots);
+        let args = named
+            .flat_map(|(name, s)| [Expr::Const(Some(Bson::String(name))), Expr::Slot(s)])
+            .collect();
+        (Expr::func("newBsonObj", args), "PROJECTION_DEFAULT")
     };
-    let mut args = vec![spec, Expr::Const(Some(Bson::Null))];
-    args.extend(values.into_iter().map(Expr::Slot));
     root = Stage::Project {
         node,
-        binds: vec![(result, Expr::func("makeBsonObj", args))],
+        binds: vec![(result, object)],
         input: Box::new(root),
     };
     query_plan = doc! {
-        "stage": "PROJECTION_COVERED",
+        "stage": stage,
         "planNodeId": node as i32,
-        "transformBy": p.transform_by,
+        "transformBy": transform_by,
         "inputStage": query_plan,
     };
     if front.limit > 0 {
@@ -1452,6 +1509,19 @@ mod tests {
         );
         // A field the key lacks is not covered.
         assert!(build_covered("u", &f, &doc! { "x": 1 }).is_none());
+        // A computed projection of key fields, measured 2026-12-07: the
+        // kept fields first, in the key's order.
+        let spec = doc! { "_id": 0, "z": "$y", "x": 1 };
+        let plan = build_covered("u", &f, &spec).expect("built");
+        let plan = plan.winning_plan(false);
+        let sbp = plan.get_document("slotBasedPlan").unwrap();
+        assert!(sbp
+            .get_str("stages")
+            .unwrap()
+            .contains("[3] project [s5 = newBsonObj(\"x\", s2, \"z\", s3)] \n"));
+        // One that keeps `_id`, or computes from a field the key lacks, is not.
+        assert!(build_covered("u", &f, &doc! { "z": "$x" }).is_none());
+        assert!(build_covered("u", &f, &doc! { "_id": 0, "z": "$w" }).is_none());
     }
 
     /// Computed projections, measured on mongod 8.2.11 2026-11-29.

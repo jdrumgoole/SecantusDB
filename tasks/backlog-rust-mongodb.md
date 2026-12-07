@@ -1391,13 +1391,13 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       2026-12-07 a `$multiply` too), since
       2026-11-30 beside fields and paths it keeps, and since 2026-11-30 a
       projection the index covers (`PROJECTION_COVERED` over the `IXSCAN`,
-      no `seek`), with a skip, a limit or a sort the index gives
+      no `seek`), with a skip, a limit or a sort the index gives, and
+      since 2026-12-07 one computing fields from key fields
+      (`PROJECTION_DEFAULT`, `newBsonObj` of the key's slots)
       (`explain/sbe/find.rs`). Also not
       built, measured 2026-11-30 on 8.2.11: a filter over a covered
       `IXSCAN` (`{x: {$mod: [2, 1]}}`: a `filter` over the `ixseek` on the
-      key field's slot, with no `traverseF`); a computed projection over
-      an `IXSCAN` (`{_id: 0, z: "$x"}`: `newBsonObj("z", s2)` of the key
-      field's slot, a `PROJECTION_DEFAULT`); a blocking sort over a
+      key field's slot, with no `traverseF`); a blocking sort over a
       covered projection (`SORT` over `PROJECTION_COVERED`, its keys
       `getSortKeyAsc` of the key fields' slots, carrying the object). Also
       not built: a sort of index keys below the fetch (a `SORT` of type

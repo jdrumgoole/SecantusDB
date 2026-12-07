@@ -3832,8 +3832,10 @@ fn find_covered_seek(plan: &Node) -> Option<sbe::Seek> {
         Node::Limit(_, input) => input,
         plan => plan,
     };
+    // A projection that computes from the key alone is a
+    // `PROJECTION_DEFAULT` straight over the `IXSCAN` (RM-543).
     let Node::Projection {
-        name: "PROJECTION_COVERED",
+        name: "PROJECTION_COVERED" | "PROJECTION_DEFAULT",
         input,
         ..
     } = plan
