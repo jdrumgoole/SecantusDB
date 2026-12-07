@@ -2014,24 +2014,6 @@ What is left, all on the RUST MongoDB server:
       stats all come from running the plan. Not a printed stand-in.
       Backlog-ID: RM-071
       Verify: tests/backlog/test_rm_057_084.py::test_explain_of_a_group_pushed_into_the_query
-- [ ] **An SBE plan's `InList` is always printed in the command's order.**
-      mongod 8.2.11 sorts some lists in place while it canonicalises the
-      filter, and `slotBasedPlan` shows it: `{$and: [{a: {$in: [2, 1]}},
-      {a: {$in: [4, 3]}}]}` before a `$count` prints `InList(1 2)` and
-      `InList(3 4)`, and `{$or: [{a: {$in: [2, 1]}}, {a: {$gt: 9}}]}`
-      `InList(1 2)`; this server prints `2 1` and `4 3`. The program
-      tests the same values either way. "Two lists on one path" is not the
-      rule. Sorted too: an `$in` beside a `$nin` on the path, two lists
-      of one path in different branches of an `$or`, and with them a list on
-      another path (`{$or: [{b: $in, a: $in}, {b: $in, s: "1"}]}` sorts all
-      three). Not sorted: a lone `$in`, with a `$gt` or `$ne` beside it on
-      the path in an `$and`; a list on a path of its own beside
-      two sorted ones in an `$and`; and two lists of mixed types (`["b", 2,
-      null]`, `[4, "a", 3]`) on one path. Read what sorts `InListData`
-      (the match expression comparison and the `$or` rewrites) before
-      fixing it. Found 2026-11-30 working RM-071.
-      Verify: tests/backlog/test_rm_found_2026_11_30_rm071.py::test_an_in_list_is_printed_in_the_order_canonicalising_left_it
-      Backlog-ID: RM-900
 - [ ] **A fusion's window and group stages report no memory figures.**
       At `executionStats`, mongod 8.2.11 gives each `$_internalSetWindowFields`
       a `$rankFusion` runs (top level and in its input's `$unionWith`) its

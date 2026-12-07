@@ -206,19 +206,81 @@ fn group(clause: &Document) -> Option<(Logic, &Vec<Bson>)> {
 }
 
 /// The children of `clauses` as shapes, pushing their leaves onto `leaves`
-/// in the order the program prints them.
-fn shapes(clauses: &[Bson], raw: Option<&Document>, leaves: &mut Vec<Leaf>) -> Option<Vec<Shape>> {
+/// in the order the program prints them, and onto `lists` each leaf's
+/// `parsedQuery` `$in` list (sorted) and whether an `$or` is above it.
+fn shapes(
+    clauses: &[Bson],
+    raw: Option<&Document>,
+    under_or: bool,
+    leaves: &mut Vec<Leaf>,
+    lists: &mut Vec<(bool, Option<Vec<Bson>>)>,
+) -> Option<Vec<Shape>> {
     clauses
         .iter()
         .map(|c| {
             let c = c.as_document()?;
             if let Some((logic, inner)) = group(c) {
-                return Some(Shape::Group(logic, shapes(inner, raw, leaves)?));
+                let or = under_or || logic == Logic::Or;
+                return Some(Shape::Group(logic, shapes(inner, raw, or, leaves, lists)?));
             }
             leaves.push(leaf(c, raw)?);
+            lists.push((under_or, parsed_in(c)));
             Some(Shape::Leaf)
         })
         .collect()
+}
+
+/// The sorted `$in` list of the `parsedQuery` clause `clause` (under a
+/// `$not` too); `None` for any other clause.
+fn parsed_in(clause: &Document) -> Option<Vec<Bson>> {
+    let (_, cond) = clause.iter().next().filter(|_| clause.len() == 1)?;
+    let mut cond = cond.as_document()?;
+    if let Some(Bson::Document(inner)) = cond.get("$not").filter(|_| cond.len() == 1) {
+        cond = inner;
+    }
+    match cond.get("$in").filter(|_| cond.len() == 1) {
+        Some(Bson::Array(values)) => Some(values.clone()),
+        _ => None,
+    }
+}
+
+/// The `$in` lists mongod 8.2 has sorted in place by the time it builds
+/// the plan, printed sorted (RM-900): `InListData` prints its sorted
+/// elements once something has asked for them. The boolean simplifier
+/// compares each predicate with the ones before it by `equivalent()`,
+/// which sorts two `$in`s on one path whose BSON type masks match (a
+/// `$nin`'s `$in` included); and a list beneath an `$or` prints sorted
+/// whatever its types (measured 8.2.11, 2026-12-07).
+fn sort_lists(leaves: &mut [Leaf], lists: &[(bool, Option<Vec<Bson>>)]) {
+    let mask = |values: &[Bson]| {
+        let mut types: Vec<u8> = values.iter().map(|v| v.element_type() as u8).collect();
+        types.sort_unstable();
+        types.dedup();
+        types
+    };
+    let keys: Vec<Option<(Vec<String>, Vec<u8>)>> = leaves
+        .iter()
+        .zip(lists)
+        .map(|(l, (_, sorted))| match (&l.test, sorted) {
+            (Test::In(values), Some(_)) => Some((l.path.clone(), mask(values))),
+            _ => None,
+        })
+        .collect();
+    for (i, l) in leaves.iter_mut().enumerate() {
+        let (under_or, Some(sorted)) = &lists[i] else {
+            continue;
+        };
+        let Some(key) = &keys[i] else {
+            continue;
+        };
+        let paired = keys
+            .iter()
+            .enumerate()
+            .any(|(j, k)| j != i && k.as_ref() == Some(key));
+        if *under_or || paired {
+            l.test = Test::In(sorted.clone());
+        }
+    }
 }
 
 /// `parts` joined right-nested: `(a op (b op c))`, negated for a `$nor`.
@@ -461,13 +523,19 @@ impl Filter {
     fn parse_with(parsed: &Document, raw: Option<&Document>) -> Option<Filter> {
         let top = group(parsed);
         let mut leaves = Vec::new();
+        let mut lists = Vec::new();
         let (logic, shape) = match top {
-            Some((logic, clauses)) => (logic, shapes(clauses, raw, &mut leaves)?),
+            Some((logic, clauses)) => (
+                logic,
+                shapes(clauses, raw, logic == Logic::Or, &mut leaves, &mut lists)?,
+            ),
             None => {
                 leaves.push(leaf(parsed, raw)?);
+                lists.push((false, None));
                 (Logic::And, vec![Shape::Leaf])
             }
         };
+        sort_lists(&mut leaves, &lists);
         Some(Filter {
             leaves,
             logic,
