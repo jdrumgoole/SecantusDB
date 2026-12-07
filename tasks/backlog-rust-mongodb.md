@@ -2004,6 +2004,11 @@ What is left, all on the RUST MongoDB server:
       its `$group` report nothing yet. The faithful rest: run the sort in
       the sorter with the score as metadata, and move `$scoreFusion` the
       same way, carrying its normalisation and `scoreDetails`.
+      **Work RM-893 first** (2026-12-07, a lane session): the sort's 8208
+      counts the same grouped `docs` documents whose sizing RM-893 leaves
+      short (the group's `docs` 1470 against 3096), so sending the sort
+      through the sorter now gives a wrong non-zero figure, and the verify
+      test still fails. Fix the wrapped-root sizing, then route the sort.
       Verify: tests/backlog/test_rm_found_2026_11_15_rm426.py::test_a_fusions_sort_reports_its_size_as_mongod_does
       Backlog-ID: RM-830
 - [ ] **A window stage behind a `$replaceRoot` that builds its root sizes
