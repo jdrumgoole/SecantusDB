@@ -21,11 +21,12 @@ def _fresh(client: Any, name: str) -> Any:
     return client[name]
 
 
-@pytest.mark.backlog("RM-922")
+@pytest.mark.backlog_fixed("RM-922")
 def test_sizes_are_the_tables_bytes_on_disk(rust_mongo: Any, mongod: Any) -> None:
     """After a checkpoint mongod's `storageSize` and index sizes are whole
     4096-byte blocks of each table's file, the compressed records smaller
-    than `size`, and `dbStats` sums them."""
+    than `size`, and `dbStats` sums them. This server answered
+    `dataSize` and an estimate of the entries."""
 
     def run(client: Any) -> tuple:
         db = _fresh(client, "rm040sz")
@@ -640,10 +641,12 @@ def test_a_contested_distinct_is_cached(rust_mongo: Any, mongod: Any) -> None:
     assert run(rust_mongo) == want
 
 
-@pytest.mark.backlog("RM-969")
+@pytest.mark.backlog_fixed("RM-969")
 def test_a_writes_operation_time_is_its_own(rust_mongo: Any, mongod_rs: Any) -> None:
     """A write's `operationTime` is its own oplog entry's time while other
-    clients write (mongod 8.2.11): a change stream started there sees it."""
+    clients write (mongod 8.2.11): a change stream started there sees it.
+    This server answered its clock, which other clients' writes had moved
+    on."""
 
     def run(client: Any) -> int:
         db = _fresh(client, "rmoptime")

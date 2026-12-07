@@ -60,6 +60,51 @@ struct Totals {
     data_size: i64,
     indexes: i64,
     index_size: i64,
+    /// The tables' bytes on disk, and their bytes free for reuse (RM-922).
+    storage_size: i64,
+    free_size: i64,
+    index_disk_size: i64,
+    index_free_size: i64,
+}
+
+/// A table's file size and the bytes of it free for reuse, from its
+/// WiredTiger statistics, as mongod reads `storageSize`,
+/// `freeStorageSize` and each index's size (RM-922). `None` when the
+/// backend keeps no such table or cannot give its statistics.
+pub(crate) fn table_file(storage: &dyn crate::Storage, uri: &str) -> Option<(i64, i64)> {
+    let stats = storage.table_statistics(uri)?.ok()?;
+    let find = |d: &str| stats.iter().find(|(k, _)| k == d).map(|(_, v)| *v);
+    Some((
+        find("block-manager: file size in bytes")?,
+        find("block-manager: file bytes available for reuse").unwrap_or(0),
+    ))
+}
+
+/// A collection's table on disk: `(size, free)`, or `fallback` and 0.
+fn collection_file(
+    storage: &dyn crate::Storage,
+    db: &str,
+    coll: &str,
+    fallback: i64,
+) -> (i64, i64) {
+    storage
+        .collection_ident(db, coll)
+        .and_then(|uri| table_file(storage, &uri))
+        .unwrap_or((fallback, 0))
+}
+
+/// An index's table on disk: `(size, free)`, or `fallback` and 0.
+fn index_file(
+    storage: &dyn crate::Storage,
+    db: &str,
+    coll: &str,
+    name: &str,
+    fallback: i64,
+) -> (i64, i64) {
+    storage
+        .index_ident(db, coll, name)
+        .and_then(|uri| table_file(storage, &uri))
+        .unwrap_or((fallback, 0))
 }
 
 fn totals(ctx: &CommandContext, db: &str) -> Result<Totals, CommandError> {
@@ -71,6 +116,10 @@ fn totals(ctx: &CommandContext, db: &str) -> Result<Totals, CommandError> {
         data_size: 0,
         indexes: 0,
         index_size: 0,
+        storage_size: 0,
+        free_size: 0,
+        index_disk_size: 0,
+        index_free_size: 0,
     };
     for c in storage.list_collections(db).map_err(command_error)? {
         // A time-series collection is a view over its buckets, as on mongod;
@@ -87,6 +136,9 @@ fn totals(ctx: &CommandContext, db: &str) -> Result<Totals, CommandError> {
             let kept = storage.collection_sizes(db, &c).map_err(command_error)?;
             t.objects += kept.records;
             t.data_size += kept.data_size;
+            let (disk, free) = collection_file(storage, db, &c, kept.data_size);
+            t.storage_size += disk;
+            t.free_size += free;
             t.indexes += storage.list_indexes(db, &base).map_or(0, |l| {
                 l.iter()
                     .filter(|ix| ix.get_str("name") != Ok("_id_"))
@@ -96,11 +148,13 @@ fn totals(ctx: &CommandContext, db: &str) -> Result<Totals, CommandError> {
                 .collection_sizes(db, &base)
                 .map_err(command_error)?
                 .index_sizes;
-            t.index_size += sizes
+            let ts_index: i64 = sizes
                 .iter()
                 .filter(|(name, _)| name.as_str() != "_id_")
                 .filter_map(|(_, v)| as_i64(v))
-                .sum::<i64>();
+                .sum();
+            t.index_size += ts_index;
+            t.index_disk_size += ts_index;
             continue;
         }
         t.collections += 1;
@@ -114,6 +168,14 @@ fn totals(ctx: &CommandContext, db: &str) -> Result<Totals, CommandError> {
             l.len() + crate::admin::building_indexes(storage, db, &c).len()
         }) as i64;
         t.index_size += sizes.values().filter_map(as_i64).sum::<i64>();
+        let (disk, free) = collection_file(storage, db, &c, kept.data_size);
+        t.storage_size += disk;
+        t.free_size += free;
+        for (name, v) in &sizes {
+            let (disk, free) = index_file(storage, db, &c, name, as_i64(v).unwrap_or(0));
+            t.index_disk_size += disk;
+            t.index_free_size += free;
+        }
     }
     // The views are documents in `system.views`, a collection with an `_id` index.
     // Their bytes are the definitions' (measured 8.2.11, 2026-10-15: a view
@@ -196,19 +258,22 @@ pub fn db_stats(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         "objects": Bson::Int64(t.objects),
         "avgObjSize": if t.objects > 0 { t.data_size as f64 / t.objects as f64 } else { 0.0 },
         "dataSize": scaled(t.data_size),
-        "storageSize": scaled(t.data_size),
+        "storageSize": scaled(t.storage_size),
     };
     if free {
-        out.insert("freeStorageSize", 0.0);
+        out.insert("freeStorageSize", scaled(t.free_size));
     }
     out.insert("indexes", Bson::Int64(t.indexes));
-    out.insert("indexSize", scaled(t.index_size));
+    out.insert("indexSize", scaled(t.index_disk_size));
     if free {
-        out.insert("indexFreeStorageSize", 0.0);
+        out.insert("indexFreeStorageSize", scaled(t.index_free_size));
     }
-    out.insert("totalSize", scaled(t.data_size + t.index_size));
+    out.insert("totalSize", scaled(t.storage_size + t.index_disk_size));
     if free {
-        out.insert("totalFreeStorageSize", 0.0);
+        out.insert(
+            "totalFreeStorageSize",
+            scaled(t.free_size + t.index_free_size),
+        );
     }
     out.insert("scaleFactor", Bson::Int64(scale));
     // The filesystem holding the store, scaled like the rest. mongod reports
@@ -314,7 +379,12 @@ pub(crate) fn storage_stats(
         .chain(building.iter().map(|ix| (ix, true)))
     {
         if let Ok(name) = index.get_str("name") {
-            let size = measured.get(name).and_then(as_i64).unwrap_or(0);
+            let mut size = measured.get(name).and_then(as_i64).unwrap_or(0);
+            // The index table's bytes on disk (RM-922); a time-series
+            // collection's indexes are not yet built over its buckets (RM-457).
+            if !time_series {
+                size = index_file(storage, db, coll, name, size).0;
+            }
             sizes.insert(name, Bson::Int64(size));
             if is_building {
                 builds.push(Bson::String(name.to_string()));
@@ -346,7 +416,8 @@ pub(crate) fn storage_stats(
         }
     }
     out.insert("numOrphanDocs", 0_i32);
-    out.insert("storageSize", int(size / scale));
+    let (disk, free) = collection_file(storage, db, stored, size);
+    out.insert("storageSize", int(disk / scale));
     if !exists {
         out.insert("totalSize", 0_i32);
         out.insert("nindexes", 0_i32);
@@ -355,7 +426,7 @@ pub(crate) fn storage_stats(
         out.insert("scaleFactor", int(scale));
         return Ok(out);
     }
-    out.insert("freeStorageSize", 0_i32);
+    out.insert("freeStorageSize", int(free / scale));
     let capped = storage
         .collection_is_capped(db, coll)
         .map_err(command_error)?;
@@ -399,7 +470,7 @@ pub(crate) fn storage_stats(
     out.insert("indexBuilds", Bson::Array(builds));
     out.insert("totalIndexSize", int(index_total / scale));
     out.insert("indexSizes", scaled);
-    out.insert("totalSize", int((size + index_total) / scale));
+    out.insert("totalSize", int((disk + index_total) / scale));
     out.insert("scaleFactor", int(scale));
     Ok(out)
 }
@@ -793,7 +864,7 @@ pub fn list_databases(doc: &Document, ctx: &mut CommandContext) -> HandlerResult
             let t = totals(ctx, &name)?;
             doc! {
                 "name": name,
-                "sizeOnDisk": Bson::Int64(t.data_size + t.index_size),
+                "sizeOnDisk": Bson::Int64(t.storage_size + t.index_disk_size),
                 // A database is empty when it holds no collection, not no bytes.
                 "empty": t.collections == 0,
             }

@@ -506,13 +506,13 @@ def test_a_read_returns_what_its_id_bounds_decide(rust_mongo: Any, mongod: Any, 
     assert found(rust_mongo) == expected
 
 
-@pytest.mark.backlog("RM-949")
+@pytest.mark.backlog_fixed("RM-949")
 @pytest.mark.parametrize("value", [MinKey(), MaxKey()])
 @pytest.mark.parametrize("op", ["$gt", "$gte", "$lt", "$lte"])
 def test_an_id_against_min_key_or_max_key_is_bounded_by_it(
     rust_mongo: Any, mongod: Any, op: str, value: Any
 ) -> None:
-    """mongod 8.2.11: both ends are the operand."""
+    """mongod 8.2.11: both ends were the operand."""
     expected = _stage(mongod, {"_id": {op: value}})
     assert expected["minRecord"] == expected["maxRecord"] == value, expected
     assert _stage(rust_mongo, {"_id": {op: value}}) == expected

@@ -1163,7 +1163,7 @@ against mongod 8.2.11 (standalone, or a one-member replica set where it
 needs sessions) with a `secantusd-mdb` built from tree `af2629ec`. The gap
 tests are in `tests/backlog/test_rm_found_2026_10_20b.py` and ask mongod
 live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
-`j: true` durability (RM-186), `storageSize` (RM-922).
+`j: true` durability (RM-186).
 
 - **Scope decision — a snapshot read at a past time needs a store whose
   data tables are not logged** (Joe, 2026-10-25). WiredTiger keeps no
@@ -1584,22 +1584,6 @@ Still different:
 - **Not a divergence a server could close — `dbHash` on `admin`.**
   `admin.system.keys` holds random signing keys, a digest no server could
   match (formerly part of RM-040).
-- [ ] **`storageSize` and the index sizes are not the tables' bytes on disk.**
-      `collStats`, `$collStats` and `dbStats` answer `dataSize` as
-      `storageSize`, an estimate of the entries as each index's size, and 0
-      free bytes. mongod reads each table's file size (and, for the free
-      sizes, the block manager's bytes available for reuse) from its
-      WiredTiger statistics. Measured on 2,000 documents after `fsync`: mongod
-      73728 and `_id_` 65536, here 488000 and 28000. Since storage-model phase
-      5 each collection and index has its own table, and
-      `Storage::table_statistics` reads its statistics (RM-040). With
-      `statistics=(none)` in the engine's configuration mongod's whole
-      `collStats` fails with 43 CursorNotFound as it reads the size (`unable
-      to open cursor at URI statistics:table:<ident> for statistic: 2018.
-      reason: Invalid argument`); here only the `wiredTiger` sections carry
-      the error. (Split from RM-040.)
-      Verify: tests/backlog/test_rm_040_split.py::test_sizes_are_the_tables_bytes_on_disk
-      Backlog-ID: RM-922
 - [ ] **`latencyStats` and `top` do not count a `$graphLookup`'s searches.**
       mongod counts an access of the stage's collection for each search it
       makes, which its cache of what earlier searches found decides (10 for
@@ -1646,21 +1630,6 @@ Still different:
       RM-927, 2026-12-01.)
       Verify: tests/backlog/test_rm_040_split.py::test_a_contested_distinct_is_cached
       Backlog-ID: RM-967
-- [ ] **A write's `operationTime` can be later than the write, so a change
-      stream started there misses it.** `attach_cluster_time_gossip` answers
-      the server's clock (`peek_cluster_time`), which any other client's or
-      background write moves on between the commit and the reply. With four
-      clients writing, 291 to 295 of 300 inserts were told a time that was
-      not their entry's, and 0 on mongod 8.2.11, whose reply has the
-      client's own last op (`attach_write_op_time`'s `opTime` takes the
-      same value). It needs each client's last op kept as mongod keeps it,
-      through retries and transactions; `pin_operation_time` covers only the
-      command's own later writes. It also fails
-      `tests/mongod_live/test_change_streams.py::test_start_at_operation_time_matches_mongod`
-      now and then, when a background write lands in between (CI run
-      46579348152, found with RM-927, 2026-12-01).
-      Verify: tests/backlog/test_rm_040_split.py::test_a_writes_operation_time_is_its_own
-      Backlog-ID: RM-969
 
 ### 7.081 Geo queries -- 2026-10-13
 
@@ -2097,15 +2066,28 @@ What is left, all on the RUST MongoDB server:
       x}` documents, `[{$sort: {x: 1}}, {$replaceRoot: {newRoot: {docs:
       "$$ROOT"}}}, {$setWindowFields: {sortBy: {order: 1}, ...}}]`: the
       window's `$sort` reports `totalDataSizeSortedBytesEstimate` 5472
-      (this server 3846: 641 a document against 912, the 271 of sort key
-      metadata seemingly counted twice by mongod), and the window
-      `maxTotalMemoryUsageBytes` 2152 (1158). Not `$$ROOT` alone: with
-      `newRoot: {docs: "$x"}` the window reports 1360 (1124) while its
-      `$sort` agrees (3096); a leading `$match` in place of the `$sort`
-      gives 5712 / 2232 (3846 / 1610). A plain `$sort` after the wrap
-      agrees since 2026-12-06 (2220, the built document now holding the
-      input's storage). Found 2026-11-29 working RM-830; it moves every
-      fusion's figures (RM-830).
+      (this server 3846), and the window `maxTotalMemoryUsageBytes` 2152
+      (1158). A plain `$sort` after the wrap agrees since 2026-12-06 (2220,
+      the built document now holding the input's storage). Found
+      2026-11-29 working RM-830; it moves every fusion's figures (RM-830).
+      Measured again 2026-12-06 (8.2.11 macOS, `.scratch` probe, RM-893
+      session): the gap is in the window's own `$sort` only. With no
+      `sortBy` (no `$sort`) the wrapped window agrees (546 for one
+      document), as does `newRoot: {docs: "$x"}` with a `$sort` (3096 /
+      1360, the earlier 1124 is gone). With the `$sort`, mongod counts a
+      constant extra per wrapped document: 311 bytes when the input comes
+      from a scan (no stage, a leading `$match` or `$addFields`: 952
+      against 641 for one document), 271 behind a leading `$sort` (912);
+      `{$project: {docs: "$$ROOT"}}` 345. It does not grow with the sort
+      key (a 101-character string key: still 311 / 271) nor with the
+      input document (a 100-byte string field: still 311), so it is not
+      the sort key metadata counted twice, as first guessed. The window's
+      figure carries the same extra per document it holds; behind a
+      leading `$sort` this server's window figure is also short on its own
+      (1158 for six documents against 1610 with no leading stage, where
+      mongod moves by 80). The mechanism is not yet found: read
+      `DocumentSourceSort` / `Document::memUsageForSorter` for what a
+      sub-document `Value` costs once the outer document gains metadata.
       Verify: tests/backlog/test_rm_found_2026_11_29_rm830.py::test_a_wrapped_root_is_sized_as_mongod_sizes_it
       Backlog-ID: RM-893
 
@@ -2264,8 +2246,7 @@ masks only the write-conflict cause. What is left:
 `tools/probes/time_series.py`, mongod 8.2.11: 191 scenarios on a fresh
 database each (what `create` accepts, inserts, reads, where measurements are
 placed, the restricted writes, indexes, `collMod`, rename and the rest). The
-Rust server differs on 1 (2026-11-11): `collStats`' sizes -- its storage size,
-as on every collection (RM-922), and its index sizes, 0 while the indexes are
+Rust server differs on 1 (2026-11-11): `collStats`' index sizes, 0 while the indexes are
 not built over the buckets (RM-457); a second, `listCollections` order, differs in the runs where
 mongod's own order comes out the other way.
 Since 2026-11-11 this server keeps a time-series collection as mongod does:
@@ -2858,23 +2839,15 @@ produce the dump it exists for.
 
 ## The storage model is not mongod's (tasks/mongod-storage-model-plan.md, 2026-11-19)
 
-- [ ] **`explain` of a `$near` absorbs predicates its search does not
-      apply.** Found closing RM-857 (2026-12-01, mongod 8.2.11; the rows a
-      find returns, and their order, are mongod's). `geo_near_access` in
-      `explain/plan.rs` absorbs a predicate `leaf_bounds` decides, but the
-      search's bounds come from `trailing_intervals` in `explain/geo.rs`,
-      which declines some of them (`$eq` beside `$gt`, `$ne`, `$not`, two
-      clauses of an `$and`, an equality to a document, a regex); the search
-      is then not replayed, its rings are not listed and the predicate is
-      dropped, so `nReturned` is every document (60 for 30). Also:
-      `{$mod: [2, 0]}` is bounded but not filtered, so reports 60 for 30; a
-      multikey `{$gte: 2, $lte: 2}` reports 60 for 45; an equality to an
-      array and `$type` list no rings; and an `$or` on `z` over `{t: 1,
-      pts: "2dsphere", z: -1}` bounds `z` to `["[2, 2]", "[1, 1]"]` on
-      mongod, `[MaxKey, MinKey]` here. The search should take the bounds
-      the planner built.
-      Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_sphere_nears_explain_applies_every_predicate_it_absorbs
-      Backlog-ID: RM-1056
+- [ ] **`explain` of a `$near` does not filter its rings by an inexact
+      predicate it absorbs.** Left from RM-1056 (2026-12-06, mongod
+      8.2.11): the search scans the bounds the planner built, but
+      `{t: {$mod: [2, 0]}}` over `{t: 1, pts: "2dsphere"}` is absorbed with
+      `Tight::IndexFilter` and its full bounds are scanned with no filter,
+      so `nReturned` is 60 where mongod's is 30 (a find returns 30). The
+      rings should apply the predicate to each key, as mongod's do.
+      Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_sphere_nears_explain_filters_an_inexact_predicate
+      Backlog-ID: RM-1092
 
 ## Found making mongod open our stores (storage-model phase 7, 2026-11-21)
 
@@ -3024,22 +2997,16 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       Found fixing RM-822.
       Verify: tests/backlog/test_rm_clustered_explain.py::test_a_read_returns_what_its_id_bounds_decide
       Backlog-ID: RM-948
-- [ ] **A comparison of a clustered `_id` to MinKey or MaxKey is bounded by
-      the whole table, where mongod bounds it by that one value.** mongod
-      8.2.11 explains `$gt` / `$gte` / `$lt` / `$lte` of MinKey as
-      `minRecord` and `maxRecord` both MinKey (both MaxKey for MaxKey), so
-      over the `_id`s 1..5 `{_id: {$gt: MinKey}}` returns nothing; this
-      server returns all five. `RidRange` uses MinKey / MaxKey for an open
-      end and does not print it, so a given one is not printed either
-      (`$expr` comparisons and `$eq` included); an open end needs a
-      representation of its own. Beside it, mongod prints the bracket's
-      double for an `$eq` of Decimal128 NaN (`minRecord`) under a
-      collation. Found fixing RM-822. A clustered `_id` compared to code
-      with scope waits on it too: mongod bounds it from `Code("", {})` to
-      MaxKey, and `rid_bracket` has no bracket for it (RM-1038 closed the
-      binary, timestamp and code ones).
-      Verify: tests/backlog/test_rm_clustered_explain.py::test_an_id_against_min_key_or_max_key_is_bounded_by_it
-      Backlog-ID: RM-949
+
+- [ ] **Two clustered `_id` bounds left over from RM-949.** mongod
+      8.2.11 prints the bracket's double for an `$eq` of Decimal128 NaN
+      (`minRecord`) under a collation, and bounds a clustered `_id`
+      compared to code with scope from `Code("", {})` to MaxKey;
+      `rid_bracket` has no bracket for code with scope. Found fixing
+      RM-822; split from RM-949 when its MinKey / MaxKey bounds were fixed.
+      Verify: none -- no gap test was written for either yet; the next
+      session writes one against mongod 8.2.11 first.
+      Backlog-ID: RM-1091
 
 ## Found working RM-915, collated clustered scans (2026-12-01)
 

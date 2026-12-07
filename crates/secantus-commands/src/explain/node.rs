@@ -350,6 +350,11 @@ pub(crate) enum Node {
         /// The predicates a `2d` ring's IXSCAN decides on its keys, as
         /// mongod lists them as the scan's `filter` (RM-780).
         scan_filter: Option<Document>,
+        /// Each index field's bounds, as the planner built them from the
+        /// predicates it absorbed (the geo field's entry is unused). The
+        /// search scans these, so it applies every predicate the plan
+        /// drops from its FETCH filter (RM-1056).
+        bounds: Vec<Vec<super::bounds::Interval>>,
     },
     Eof(&'static str),
     /// A point lookup through a unique index: `path == value`.
@@ -517,11 +522,13 @@ impl Node {
                 counted(&mut out);
                 out.insert("direction", if *backward { "backward" } else { "forward" });
                 if let Some(r) = range {
-                    // An end `min` / `max` left open is not printed.
-                    if r.min != Bson::MinKey {
+                    // An end `min` / `max` left open is not printed. A
+                    // range that is MinKey (MaxKey) at both ends was given
+                    // that value, and prints it (RM-949).
+                    if r.min != Bson::MinKey || r.max == Bson::MinKey {
                         out.insert("minRecord", r.keyed.key(&r.min));
                     }
-                    if r.max != Bson::MaxKey {
+                    if r.max != Bson::MaxKey || r.min == Bson::MaxKey {
                         out.insert("maxRecord", r.keyed.key(&r.max));
                     }
                 }

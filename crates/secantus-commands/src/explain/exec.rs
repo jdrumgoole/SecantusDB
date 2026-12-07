@@ -993,7 +993,15 @@ impl Source<()> for Docs {
 
 /// The ring search mongod's GEO_NEAR stage runs for `clause` over `index`,
 /// or `None` when the search is not one this replays.
-fn near_search(index: &IndexInfo, clause: &Document, env: &Env) -> Option<Near> {
+/// `planned`: the bounds the planner built for the index's fields, which a
+/// `2dsphere` search scans (RM-1056); without them they are read from the
+/// query.
+fn near_search(
+    index: &IndexInfo,
+    clause: &Document,
+    planned: Option<&[Vec<Interval>]>,
+    env: &Env,
+) -> Option<Near> {
     let geo = index.geo.as_ref()?;
     let found = crate::near::find_near(clause).ok()??;
     // Multikey as the documents make it (the catalog's record is not here).
@@ -1006,7 +1014,19 @@ fn near_search(index: &IndexInfo, clause: &Document, env: &Env) -> Option<Near> 
         .iter()
         .map(|p| !p.is_empty())
         .collect();
-    let others = trailing_intervals(geo, env.query.unwrap_or(clause), &multikey)?;
+    let others = match planned {
+        Some(planned) if planned.len() == geo.fields.len() => planned
+            .iter()
+            .enumerate()
+            .map(|(at, list)| match list.as_slice() {
+                _ if at == geo.geo_at => Trailing::Full,
+                [one] if one.is_all() => Trailing::Full,
+                [one] if one.is_point() => Trailing::Point(one.lo.clone()),
+                _ => Trailing::Ranges(list.clone()),
+            })
+            .collect(),
+        _ => trailing_intervals(geo, env.query.unwrap_or(clause), &multikey)?,
+    };
     let base = trailing_keys(&others)?;
     let measure = secantus_core::geoorder::near::Measure::new(geo, &found.near)?;
     let docs = env
@@ -1049,7 +1069,13 @@ impl<'a> Run<'a> {
             }
         }
         let near = match node {
-            Node::GeoNear { index, clause, .. } => near_search(index, clause, env).map(Box::new),
+            Node::GeoNear {
+                index,
+                clause,
+                sphere,
+                bounds,
+                ..
+            } => near_search(index, clause, sphere.then_some(bounds.as_slice()), env).map(Box::new),
             _ => None,
         };
         let clustered = match node {
