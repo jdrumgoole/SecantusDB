@@ -141,6 +141,42 @@ throughput each patch was justified by:
   the store hand-off tests both ways.
 - Throughput, for both servers.
 
+## Progress (branch `rm-611-wiredtiger-12`)
+
+- **2026-12-07:**
+  - Phase 1 is done:
+    - `vendor/wiredtiger` is at `mongodb-8.2.11`;
+    - the `txn_updates` patch is retired;
+    - `tools/checksum_bitflip` is trimmed;
+    - the bindings are regenerated.
+  - Phase 2's two patches are ported and apply. Their throughput is not
+    measured yet.
+  - Phase 3's rollback classification and message string are done; the
+    config audit is not.
+  - Crate tests: `secantus-wt` 23 of 25, `secantus-storage` 553 of 554.
+- **Found since the plan, and in scope:**
+  - **`txn_updates` and `txn_bytes_dirty` are `no_clear` in 12.0**
+    (`dist/stat_data.py`): a statistics reset leaves them. That is the
+    probe's 5 against 2. The per-statement share (RM-385) must be taken as
+    mongod 8.2 takes it, against the RM-364 and RM-385 regression tests on
+    live mongod. Re-check `txnBytesDirty` the same way; it is `no_clear`
+    too.
+  - **12.0 has 11.3's compaction natively:** `compact`'s `background`,
+    `dryrun` and `free_space_target`. `auto_compact.rs` (570 lines) and
+    `compact.rs`'s `free_space_target` and `dryRun` model those on 11.2, and
+    on 12.0 the background-compact statistics come out twice. The stand-ins
+    go, and mongod's `compact` and `autoCompact` run 12.0's own (RM-316,
+    RM-317, and the dry-run item). Add about a day to phase 5.
+  - **mongod's `TransactionTooLargeForCache` also needs the threshold
+    check:** `cacheIsInsufficientForTransaction`, the session's
+    `txn_bytes_dirty` over the connection's `cache_bytes_dirty_leaf` against
+    `transactionTooLargeForCacheThreshold` (0.75). Without it, mongod reports
+    a `WriteConflict` (or `TemporarilyUnavailable` when enabled). Here a
+    cache-pressure rollback is always `TransactionTooLargeForCache`. File
+    it and fix it with the classification.
+  - **mongod 8.2.11 opens with `prefetch=(available=true,default=false)`**,
+    a 12.0 key. Include it in the phase 3 audit.
+
 ## Phases
 
 Each phase ends green before the next starts. Work in one worktree on one
