@@ -1938,9 +1938,12 @@ What is left, all on the RUST MongoDB server:
       `$exists` (`exists(s)` on one field, a `traverseF` of
       `exists(getField(...))` on a dotted path, since 2026-11-28), and a
       `$type`, a `$size`, a `$mod` and a `$regex` (and the `$not` of each, since 2026-11-30). Still the
-      classic `$cursor` / `stages` shape: any other filter (an `$elemMatch`,
-      measured 2026-11-30: `((isArray(s3) && traverseF(s3, lambda(l3.0) {
-      <tests of l3.0> }, false)) ?: false)`, the object form's lambda
+      classic `$cursor` / `stages` shape: any other filter (an `$elemMatch`
+      other than the value form over comparisons on one field, which is
+      built since 2026-12-07: on a dotted path, measured 2026-12-07,
+      `traverseF(s3, lambda(l4.0) { ... in ((isArray(l5.0) &&
+      traverseF(l5.0, lambda(l6.0) { ... }, false)) ?: false) ...`; the
+      value form over `$in` or `$eq: null`; the object form's lambda
       `(typeMatch(l4.0, 24) && <filter over getField(l4.0, "b")>)`, its
       lambdas numbered from one id more than a plain leaf's for the value
       form (`l3` for `$gt`) and from `l4` for one field (`l5` for two or
@@ -1977,7 +1980,7 @@ What is left, all on the RUST MongoDB server:
       slot programs, so `queryPlan`, `slotBasedPlan` and the SBE execution
       stats all come from running the plan. Not a printed stand-in.
       Backlog-ID: RM-071
-      Verify: tests/backlog/test_rm_057_084.py::test_explain_of_sort_by_count_bucket_and_elem_match_in_sbe
+      Verify: tests/backlog/test_rm_057_084.py::test_explain_of_sort_by_count_and_bucket_in_sbe
 - [ ] **A fusion's `$sort` reports no size, and its other memory figures
       fall short of mongod's.** At `executionStats`, mongod 8.2.11 gives the
       `$sort` a `$rankFusion` ends on `totalDataSizeSortedBytesEstimate`

@@ -67,6 +67,11 @@ enum Test {
     /// `$regex`, with its options as the query gave them:
     /// `(((v == /p/o) ?: false) || (regexMatch(PcreRegex(/p/f), v) ?: false))`.
     Regex(bson::Regex, PcreRegex),
+    /// The value form of `$elemMatch` over comparisons, on one field, in
+    /// the `parsedQuery`'s order: `((isArray(s) && traverseF(s, lambda(l)
+    /// { <tests of l joined by &&> }, false)) ?: false)` (measured 8.2.11,
+    /// 2026-12-07; the local is moved only when read once).
+    ElemMatch(Vec<(BinOp, Bson)>),
 }
 
 /// `getBSONTypeMask(Array)`.
@@ -81,7 +86,12 @@ impl Test {
         match self {
             Test::Exists | Test::Size(_) => true,
             Test::Type(mask) => mask & ARRAY_MASK != 0,
-            Test::Compare(..) | Test::In(_) | Test::Null | Test::Mod(..) | Test::Regex(..) => false,
+            Test::Compare(..)
+            | Test::In(_)
+            | Test::Null
+            | Test::Mod(..)
+            | Test::Regex(..)
+            | Test::ElemMatch(_) => false,
         }
     }
 }
@@ -134,6 +144,10 @@ impl Leaf {
         let n = self.path.len() as u32;
         if self.dotted_null() {
             2 * n - 1
+        } else if matches!(self.test, Test::ElemMatch(_)) {
+            // Measured 2026-12-07: `{r: {$elemMatch: {$gt: 3}}}` alone
+            // numbers its lambda `l3`, one more than a plain leaf's `l2`.
+            n + 1
         } else {
             n
         }
@@ -392,7 +406,10 @@ fn leaf(clause: &Document, raw: Option<&Document>) -> Option<Leaf> {
         let (n, v) = inner.iter().next().filter(|_| inner.len() == 1)?;
         // and the `$not: {$in}` a `$nin` of two or more values becomes.
         if op_of(n).is_none()
-            && !matches!(n.as_str(), "$exists" | "$in" | "$type" | "$size" | "$mod")
+            && !matches!(
+                n.as_str(),
+                "$exists" | "$in" | "$type" | "$size" | "$mod" | "$elemMatch"
+            )
         {
             return None;
         }
@@ -411,6 +428,29 @@ fn leaf(clause: &Document, raw: Option<&Document>) -> Option<Leaf> {
         return Some(Leaf {
             path: parts,
             test: Test::Type(type_list_mask(value.as_array()?)?),
+            negated,
+        });
+    }
+    if name == "$elemMatch" {
+        // The value form over comparisons, on one field only: the object
+        // form and a dotted path build other shapes (measured 2026-11-30).
+        let Bson::Document(tests) = value else {
+            return None;
+        };
+        if parts.len() != 1 || tests.is_empty() {
+            return None;
+        }
+        let tests = tests
+            .iter()
+            .map(|(op, c)| {
+                op_of(op)
+                    .filter(|_| comparable(c))
+                    .map(|op| (op, c.clone()))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        return Some(Leaf {
+            path: parts,
+            test: Test::ElemMatch(tests),
             negated,
         });
     }
@@ -640,6 +680,41 @@ impl Filter {
                 built.push(if l.negated { Expr::Not(Box::new(e)) } else { e });
                 continue;
             }
+            if let Test::ElemMatch(tests) = &l.test {
+                frame += 1;
+                let mine = frame;
+                let once = tests.len() == 1;
+                let parts = tests
+                    .iter()
+                    .map(|(op, c)| {
+                        Expr::fill_empty(
+                            Expr::bin(*op, Expr::local(mine, once), Expr::Const(Some(c.clone()))),
+                            Expr::Const(Some(Bson::Boolean(false))),
+                        )
+                    })
+                    .collect();
+                let body = joined(parts, Logic::And)?;
+                let e = Expr::fill_empty(
+                    Expr::bin(
+                        BinOp::LogicAnd,
+                        Expr::func("isArray", vec![top.clone()]),
+                        Expr::func(
+                            "traverseF",
+                            vec![
+                                top,
+                                Expr::Lambda {
+                                    frame: mine,
+                                    body: Box::new(body),
+                                },
+                                Expr::Const(Some(Bson::Boolean(false))),
+                            ],
+                        ),
+                    ),
+                    Expr::Const(Some(Bson::Boolean(false))),
+                );
+                built.push(if l.negated { Expr::Not(Box::new(e)) } else { e });
+                continue;
+            }
             if l.dotted_null() {
                 let leaf_test: Box<dyn Fn(Expr) -> Expr> = match &l.test {
                     Test::In(values) => {
@@ -682,8 +757,8 @@ impl Filter {
                     let (written, compiled) = (written.clone(), compiled.clone());
                     Box::new(move |v| regex_match(v, &written, &compiled))
                 }
-                Test::Exists | Test::Size(_) => {
-                    unreachable!("a leaf read whole is built above")
+                Test::Exists | Test::Size(_) | Test::ElemMatch(_) => {
+                    unreachable!("built above")
                 }
                 Test::Compare(op, value) => {
                     let (op, value) = (*op, value.clone());
@@ -992,6 +1067,43 @@ mod tests {
             "traverseF(s3, lambda(l2.0) { ((\n    if (typeMatch(l2.0, 1024) ?: true) \n    \
              then null \n    else move(l2.0) \n== null) ?: false) }, false)"
         );
+    }
+
+    /// The value form of `$elemMatch`, measured against mongod 8.2.11 on
+    /// 2026-12-07 (RM-071).
+    #[test]
+    fn elem_match_value_form_is_built() {
+        assert_eq!(
+            text(doc! { "r": { "$elemMatch": { "$gt": 3 } } }, &[("r", 3)]),
+            "((isArray(s3) && traverseF(s3, lambda(l3.0) { ((move(l3.0) > 3) ?: false) }, \
+             false)) ?: false)"
+        );
+        assert_eq!(
+            text(
+                doc! { "r": { "$elemMatch": { "$lt": 6, "$gt": 3 } } },
+                &[("r", 3)]
+            ),
+            "((isArray(s3) && traverseF(s3, lambda(l3.0) { (((l3.0 < 6) ?: false) && \
+             ((l3.0 > 3) ?: false)) }, false)) ?: false)"
+        );
+        assert_eq!(
+            text(
+                doc! { "$and": [{ "r": { "$elemMatch": { "$gt": 3 } } }, { "a": { "$eq": 1 } }] },
+                &[("a", 3), ("r", 4)]
+            ),
+            "(((isArray(s4) && traverseF(s4, lambda(l4.0) { ((move(l4.0) > 3) ?: false) }, \
+             false)) ?: false) && traverseF(s3, lambda(l5.0) { ((move(l5.0) == 1) ?: false) }, \
+             false))"
+        );
+        assert_eq!(
+            text(
+                doc! { "r": { "$not": { "$elemMatch": { "$gt": 3 } } } },
+                &[("r", 3)]
+            ),
+            "!(((isArray(s3) && traverseF(s3, lambda(l3.0) { ((move(l3.0) > 3) ?: false) }, \
+             false)) ?: false))"
+        );
+        assert!(Filter::parse(&doc! { "r.q": { "$elemMatch": { "$gt": 3 } } }).is_none());
     }
 
     /// An `$in` holding null folds the value as `$eq: null` does; measured

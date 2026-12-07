@@ -429,7 +429,6 @@ def _sbe_stage_versions(client: Any) -> Any:
     for pipeline in [
         [{"$sortByCount": "$a"}],
         [{"$bucket": {"groupBy": "$b", "boundaries": [0, 5, 10]}}],
-        [{"$match": {"r": {"$elemMatch": {"$gt": 3}}}}, {"$count": "n"}],
     ]:
         ex = db.command("aggregate", name, pipeline=pipeline, explain=True)
         out.append(ex.get("explainVersion"))
@@ -437,13 +436,47 @@ def _sbe_stage_versions(client: Any) -> Any:
 
 
 @pytest.mark.backlog("RM-071")
-def test_explain_of_sort_by_count_bucket_and_elem_match_in_sbe(
-    rust_mongo: Any, mongod: Any
-) -> None:
-    """mongod 8.2.11 runs a `$sortByCount`, a `$bucket`, and a `$count`
-    behind an `$elemMatch` in SBE (`explainVersion` "2", measured
-    2026-12-07); this server explains all three as classic ("1")."""
+def test_explain_of_sort_by_count_and_bucket_in_sbe(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11 runs a `$sortByCount` and a `$bucket` in SBE
+    (`explainVersion` "2", measured 2026-12-07); this server explains both
+    as classic ("1")."""
     assert _sbe_stage_versions(rust_mongo) == _sbe_stage_versions(mongod)
+
+
+def _sbe_elem_match(client: Any) -> Any:
+    db = client["rm071e"]
+    name = _name()
+    db[name].insert_many(
+        [{"a": i % 3, "r": [i, i + 1]} for i in range(10)] + [{"r": 5}, {"r": [[4]]}, {"r": []}]
+    )
+    uuid_ = _uuid_text(db, name)
+    out = []
+    for match in [
+        {"r": {"$elemMatch": {"$gt": 3}}},
+        {"r": {"$elemMatch": {"$gt": 3, "$lt": 6}}},
+        {"r": {"$elemMatch": {"$gt": 3}}, "a": 1},
+        {"r": {"$not": {"$elemMatch": {"$gt": 3}}}},
+    ]:
+        pipeline = [{"$match": match}, {"$count": "n"}]
+        ex = db.command("aggregate", name, pipeline=pipeline, explain=True)
+        planner = ex.get("queryPlanner") or ex["stages"][0]["$cursor"]["queryPlanner"]
+        plan = planner["winningPlan"].get("slotBasedPlan", {}).get("stages", "")
+        out.append(
+            (
+                ex.get("explainVersion"),
+                plan.replace(uuid_, "<uuid>"),
+                list(db[name].aggregate(pipeline)),
+            )
+        )
+    return out
+
+
+@pytest.mark.backlog_fixed("RM-071")
+def test_explain_of_a_count_behind_an_elem_match_in_sbe(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11 runs a `$count` behind the value form of an
+    `$elemMatch` over comparisons on one field in SBE: `((isArray(s) &&
+    traverseF(s, lambda(l) { ... }, false)) ?: false)`. Fixed 2026-12-07."""
+    assert _sbe_elem_match(rust_mongo) == _sbe_elem_match(mongod)
 
 
 def _sbe_filters(client: Any) -> Any:
