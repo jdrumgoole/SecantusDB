@@ -636,10 +636,11 @@ def test_index_stats_count_a_sub_pipelines_reads(rust_mongo: Any, mongod: Any) -
     assert run(rust_mongo) == want
 
 
-@pytest.mark.backlog("RM-967")
+@pytest.mark.backlog_fixed("RM-967")
 def test_a_contested_distinct_is_cached(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 keeps a contested `distinct`'s plan in its plan cache,
-    active from the second run."""
+    active from the second run. This server ranked the candidates past the
+    cache and left no entry."""
 
     def run(client: Any) -> list:
         c = _fresh(client, "rm967").c

@@ -1613,14 +1613,6 @@ Still different:
   a `mountId` that differed on every start (721225776, -457801888,
   -1567626192). There is no value to match. Every other entry is mongod's
   (`tests/backlog/test_rm_926_host_info_linux.py::test_extra_is_mongods`).
-- [ ] **A contested `distinct` does not use the plan cache.** mongod 8.2.11
-      caches it with `createdFromQuery.distinct` and runs the active entry's
-      plan. Here `distinct_plan` ranks its candidates with `plan::pick`,
-      past the cache: it needs the lookup, the replanning and the store
-      `plan::tried` has, over plans that may be DISTINCT_SCANs. (Found with
-      RM-927, 2026-12-01.)
-      Verify: tests/backlog/test_rm_040_split.py::test_a_contested_distinct_is_cached
-      Backlog-ID: RM-967
 
 ### 7.081 Geo queries -- 2026-10-13
 
