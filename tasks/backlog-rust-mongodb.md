@@ -1985,7 +1985,7 @@ What is left, all on the RUST MongoDB server:
       index under a group that reads no field is built since 2026-11-14,
       RM-072), a skip or limit with a group that reads a dotted path (its
       projection is a `PROJECTION_DEFAULT`, a `makeBsonObj` stage) or
-      `_id`, `$lookup`,
+      `_id`,
       `$sortByCount` / `$bucket` (not desugared before
       `secantus_core::sbe::pushdown`, which the executor shares), any other
       accumulator or expression (the expression compiler of
@@ -2005,7 +2005,7 @@ What is left, all on the RUST MongoDB server:
       slot programs, so `queryPlan`, `slotBasedPlan` and the SBE execution
       stats all come from running the plan. Not a printed stand-in.
       Backlog-ID: RM-071
-      Verify: tests/backlog/test_rm_057_084.py::test_explain_of_a_group_pushed_into_the_query
+      Verify: tests/backlog/test_rm_057_084.py::test_explain_of_sort_by_count_bucket_and_elem_match_in_sbe
 - [ ] **A fusion's `$sort` reports no size, and its other memory figures
       fall short of mongod's.** At `executionStats`, mongod 8.2.11 gives the
       `$sort` a `$rankFusion` ends on `totalDataSizeSortedBytesEstimate`
