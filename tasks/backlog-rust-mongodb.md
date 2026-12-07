@@ -1186,8 +1186,13 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       12.0 reconciles 2 of them to the file (`bytes written from cache`
       1885779, `maximum page size seen at eviction` 10493783), while the
       vendored 7.0.33 splits its 6 in memory (12180 bytes written, max page
-      size 0). Closing it means 12.0's eviction for the spill engine, a
-      vendoring decision for Joe. Found 2026-11-13 working RM-325.
+      size 0). Found 2026-11-13 working RM-325.
+      **Decided (Joe, 2026-12-07):** build the spill engine against
+      WiredTiger 12.0, as mongod 8.2 does, rather than leave the divergence
+      or imitate 12.0's eviction on 7.0.33. It is a vendoring change (a
+      second WiredTiger build, or the move to 12.0, and every build that
+      links it): write its plan under `tasks/` and size it before any code.
+      Not a `fix-one` item: an unattended lane cannot vendor a WiredTiger.
       Verify: tests/backlog/test_rm_found_2026_11_13_rm325.py::test_a_window_spill_the_engine_writes_out_is_mongods_size
       Backlog-ID: RM-611
 - [ ] **Decision needed: an upsert's field order alternates strictly on
