@@ -14,8 +14,9 @@ Only the patches a Python-free static build needs are applied:
 - ``patch_wt_fsync_group.py`` -- under ``method=fsync`` one sync is credited
   with every commit already written. These two change behaviour rather than
   the build.
-- ``patch_wt_txn_updates.py`` -- WiredTiger 11's session statistic
-  ``txn_updates`` (a transaction's update count, mongod's ``txnNumUpdates``).
+
+WiredTiger 12.0 (mongod 8.2's) keeps the session statistic ``txn_updates``
+itself, so the patch that added it to 11.2 is gone (RM-611).
 
 The three Python-binding patches have nothing to act on: ``lang/`` is not
 copied. On top of those, the top-level ``CMakeLists.txt`` stops adding the
@@ -62,6 +63,7 @@ TRIMMED_SUBDIRS = (
     "add_subdirectory(bench/wt2853_perf)",
     "add_subdirectory(examples)",
     "add_subdirectory(test)",
+    "add_subdirectory(tools/checksum_bitflip)",
 )
 
 # base.cmake probes for Python 3 DEVELOPMENT headers unconditionally, even with
@@ -73,15 +75,6 @@ PYTHON_PROBE = "source_python3_package(python_libs python_version python_executa
 PATCHES = (
     ("patch_wt_strict.py", "cmake/strict/strict_flags_helpers.cmake"),
     ("patch_wt_musl.py", "src/os_posix/os_fs.c"),
-    ("patch_wt_dsync_group.py", "src/log/log.c"),
-    ("patch_wt_dsync_group.py", "src/log/log_slot.c"),
-    ("patch_wt_fsync_group.py", "src/log/log.c"),
-    ("patch_wt_txn_updates.py", "src/include/stat.h"),
-    ("patch_wt_txn_updates.py", "src/support/stat.c"),
-    ("patch_wt_txn_updates.py", "src/include/wiredtiger.in"),
-    ("patch_wt_txn_updates.py", "src/include/btree_inline.h"),
-    ("patch_wt_txn_updates.py", "src/include/serial_inline.h"),
-    ("patch_wt_txn_updates.py", "src/session/session_api.c"),
 )
 
 

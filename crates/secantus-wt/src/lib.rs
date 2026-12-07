@@ -853,8 +853,16 @@ impl Session {
     /// Valid only immediately after the failing call, before any further use of
     /// the session: WiredTiger overwrites the buffer on the next operation.
     pub fn rollback_reason(&self) -> Option<String> {
-        let f = unsafe { (*self.ptr).get_rollback_reason }?;
-        let raw = unsafe { f(self.ptr) };
+        // RM-611 probe: WiredTiger 12 replaced get_rollback_reason with
+        // get_last_error (an error, a sub-level error and a message).
+        let f = unsafe { (*self.ptr).get_last_error }?;
+        let mut err: c_int = 0;
+        let mut sub: c_int = 0;
+        let mut raw: *const c_char = ptr::null();
+        unsafe { f(self.ptr, &mut err, &mut sub, &mut raw) };
+        if sub == sys::WT_NONE as c_int {
+            return None;
+        }
         if raw.is_null() {
             return None;
         }
