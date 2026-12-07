@@ -1456,11 +1456,6 @@ def _two_indexes(db: Any) -> None:
 
 _UNCOUNTED = {
     "find": ("find", _two_indexes, lambda d: list(d.c.find({"x": {"$gt": 1}, "y": 1}))),
-    "insert": (
-        "insert",
-        seed,
-        lambda d: d.c.insert_many([{"_id": 1}, {"_id": 100}], ordered=False),
-    ),
     "findAndModify": (
         "findAndModify",
         seed,
@@ -1480,14 +1475,13 @@ _UNCOUNTED = {
 def test_every_line_counts_its_interrupt_checks(rust_mongo: Any, mongod_rs: Any) -> None:
     """mongod 8.2.11's line for every command carries `numInterruptChecks`
     (measured 2026-11-09 and 2026-11-12, time-based yields off: a `find`
-    with two candidate plans 8, an
-    unordered `insert` of two documents, one a duplicate key, 27, a
+    with two candidate plans 8, a
     retryable `findAndModify` 26, a `createIndexes` of twelve documents
     73). This server counts its reads with one candidate plan, its
-    `insert`, `update` and `delete`, and the aggregates it models, and
-    prints none here: mongod's planner checks once per index scan of every
-    plan it enumerates, a failed batch of inserts is inserted again a document at a time under
-    locks of its own, a `findAndModify` takes rounds this server does not
+    `insert`s (a failed batch's one-at-a-time rounds included, since
+    RM-357's rounds), `update` and `delete`, and the aggregates it models,
+    and prints none here: mongod's planner checks once per index scan of
+    every plan it enumerates, a `findAndModify` takes rounds this server does not
     (RM-357), and DDL checks at points this server does not check yet."""
     for label, (name, setup, op) in _UNCOUNTED.items():
         answers = {}

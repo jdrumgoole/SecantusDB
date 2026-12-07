@@ -744,9 +744,6 @@ These are explicit non-goals. Don't add them without a reason.
       entries count what the transaction took for each, and a collectionless
       `aggregate`'s entry is compared with mongod's. Still different,
       measured against a one-member replica set:
-      - an `insert` whose batch fails counts an interrupt check for each
-        lock on mongod; this server's line prints no `numInterruptChecks`
-        (RM-360);
       - a profiled `update` or `delete` statement's entry's locks are taken
         without interrupt checks here (the command's `numInterruptChecks`
         is mongod's without them);
@@ -832,8 +829,9 @@ These are explicit non-goals. Don't add them without a reason.
       `$unwind`, `$skip`, (since 2026-11-28) `$match` and `$redact`, and (since 2026-11-18, with a cursor stage over a
       plan with a limit filling one buffer to it) `$limit`, and the `getMore`s of its cursor,
       `listIndexes`, `listCollections`, `collStats`, `ping`, `buildInfo`,
-      and an `insert`, `update` or `delete` on a member of a replica set
-      prints mongod's count (189 shapes in
+      and an `insert` (since 2026-12-07 one whose batch fails and is
+      inserted again a document at a time too), `update` or `delete` on a
+      member of a replica set prints mongod's count (199 shapes in
       `tests/mongod_live/test_interrupt_checks.py`). Every other line
       prints none, where mongod prints one:
       - a read with more than one candidate plan, a plan from the plan
@@ -870,8 +868,6 @@ These are explicit non-goals. Don't add them without a reason.
         8.2.11 but where its locks do not (RM-357: a retryable one's image,
         19 to this server's 16; one that removes, 7 to 10), and an IDHACK
         upsert counts 10 to mongod's 9; it prints none until all do;
-      - an `insert` of several documents one of which fails (RM-357's
-        rounds: an unordered pair with a duplicate key first, 27 to 19);
       - a write whose write concern waits in a way not modelled: `fsync`,
         a numbered `w` above 1, a tag, `w: 0`, or `majority` with `j:
         false` (mongod 8.2.11 counts 13 for it, as for `majority`, and

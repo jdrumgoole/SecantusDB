@@ -1038,7 +1038,7 @@ fn dispatch_named(doc: &Document, ctx: &mut CommandContext) -> Document {
     ctx.write_concern_wait = None;
     ctx.cpu_nanos = None;
     ctx.profiling = profiler::begin(name, doc, ctx);
-    lastop::begin(ctx, doc);
+    lastop::begin(ctx);
     let last_op_before = ctx.last_op_seq;
     let mut reply = dispatch_inner(doc, ctx, started);
     cursors::note_reply(doc, &reply, ctx);

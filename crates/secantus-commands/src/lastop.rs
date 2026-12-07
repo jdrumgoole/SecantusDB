@@ -32,24 +32,17 @@ thread_local! {
     /// The latest seq the running command's writes logged, not yet taken
     /// into its connection's last op.
     static PENDING: Cell<Option<i64>> = const { Cell::new(None) };
-    /// How many documents the running command inserts, when an `insert`.
-    static DOCUMENTS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// A command begins: nothing logged, no statement started, and the
 /// connection's last op as its last command left it.
-pub(crate) fn begin(ctx: &mut CommandContext, doc: &Document) {
+pub(crate) fn begin(ctx: &mut CommandContext) {
     if let Some(auth) = &ctx.conn_auth {
         ctx.last_op_seq = auth.lock().unwrap_or_else(|e| e.into_inner()).last_op_seq;
     }
     STATEMENT.with(|s| s.set(None));
     LOGGED.with(|l| l.set(false));
     PENDING.with(|p| p.set(None));
-    let documents = match &ctx.raw_insert_documents {
-        Some(raw) => raw.len(),
-        None => doc.get_array("documents").map_or(0, Vec::len),
-    };
-    DOCUMENTS.with(|d| d.set(documents));
     // What an earlier command logged was taken when it ended; nothing
     // logged on this thread since belongs to this one.
     if let Some(storage) = &ctx.storage {
@@ -174,16 +167,6 @@ pub(crate) fn finish_write(
     // `local` is not replicated: no last op to fix, no write concern.
     if ctx.db_name == "local" {
         return logged;
-    }
-    // mongod inserts a batch of documents in one unit of work, and when it
-    // fails inserts them again one at a time, each under locks of its own
-    // (`insertBatchAndHandleErrors`); this server takes no such rounds
-    // (RM-357), so neither their locks nor their checks are mongod's.
-    if name == "insert"
-        && DOCUMENTS.with(Cell::get) > 1
-        && failed_statements(reply).next().is_some()
-    {
-        secantus_core::deadline::unmatched();
     }
     let ran = reply.get("ok").and_then(crate::util::as_i64) == Some(1);
     // Whether the last statement finished and moved the last op
