@@ -193,7 +193,17 @@ fn coll_stats(ctx: &mut CommandContext, host: &Bson, db: &str, coll: &str) -> Ha
             ),
         ));
     }
+    let started = std::time::Instant::now();
     let stats = crate::stats_admin::storage_stats(storage, db, coll, 1)?;
+    // mongod 8.2.11's collector takes the collection twice for each sample,
+    // and `top` counts both under `readLock` alone (measured 2026-12-07: 20
+    // in 10 s at the default 1 s period, 10 at 2 s, none with collection
+    // off; its `latencyStats` does not move). RM-1082.
+    if let Some(top) = &ctx.top_stats {
+        let micros = started.elapsed().as_micros() as i64;
+        top.record_internal_read(&ns, micros);
+        top.record_internal_read(&ns, 0);
+    }
     Ok(doc! {
         "ns": ns,
         "host": host.clone(),

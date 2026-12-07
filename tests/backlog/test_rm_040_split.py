@@ -293,18 +293,35 @@ def test_top_lists_the_namespaces_it_has_counted(rust_mongo: Any, mongod: Any) -
     assert run(rust_mongo) == want
 
 
-@pytest.mark.backlog("RM-1082")
+@pytest.mark.backlog_fixed("RM-1082")
 def test_top_lists_the_servers_own_reads(rust_mongo: Any, mongod_rs: Any) -> None:
     """mongod 8.2.11's `top` lists the namespaces the server itself reads
     and writes, the oplog among them, with nothing asked of them by a
-    client. A replica-set member's: a standalone mongod has no oplog and
-    does not list one (the test compared against one until 2026-12-06)."""
+    client: its FTDC collector reads it every second. This server listed
+    the oplog only after a change stream read it. A replica-set member's:
+    a standalone mongod has no oplog and does not list one (the test
+    compared against one until 2026-12-06)."""
 
     def run(client: Any) -> bool:
         return "local.oplog.rs" in client.admin.command("top")["totals"]
 
     assert run(mongod_rs) is True
     assert run(rust_mongo) is True
+
+
+@pytest.mark.backlog("RM-1082")
+def test_top_lists_the_servers_startup_reads(rust_mongo: Any, mongod_rs: Any) -> None:
+    """mongod 8.2.11's `top` lists the collections its replication and
+    sessions machinery reads from startup, with nothing asked of them by a
+    client: `admin.system.keys` and `local.system.replset` among them
+    (measured 2026-12-06). This server counts none of those reads."""
+
+    def run(client: Any) -> set[str]:
+        totals = client.admin.command("top")["totals"]
+        return {"admin.system.keys", "local.system.replset"} & set(totals)
+
+    assert run(mongod_rs) == {"admin.system.keys", "local.system.replset"}
+    assert run(rust_mongo) == {"admin.system.keys", "local.system.replset"}
 
 
 @pytest.mark.backlog_fixed("RM-925")
