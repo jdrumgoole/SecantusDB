@@ -200,6 +200,10 @@ pub struct CommandContext {
     pub db_name: String,
     /// The server's bound `(host, port)`, for the replica-set `hello` fields.
     pub server_address: Option<(String, u16)>,
+    /// The address the TCP listener is bound to, when it is not the host
+    /// `server_address` advertises: with no bind option mongod names its
+    /// member `localhost` but lists its listener as `127.0.0.1` (RM-1090).
+    pub listen_host: Option<String>,
     /// The advertised replica-set name (`None` ⇒ a plain standalone `hello`).
     pub replica_set_name: Option<String>,
     /// Whether `--auth` is on (drives `accessControlEnabled` in `hello`).
@@ -427,6 +431,7 @@ impl CommandContext {
             connection_id,
             db_name: "admin".to_string(),
             server_address: None,
+            listen_host: None,
             replica_set_name: None,
             require_auth: false,
             server_params: None,

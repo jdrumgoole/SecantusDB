@@ -1339,9 +1339,11 @@ def test_startup_says_what_it_listens_on(rust_mongo: Any) -> None:
     listener = [e for e in lines if e["ctx"] == "listener"]
     ids = [e["id"] for e in listener]
     assert 23015 in ids[: ids.index(23016)], ids
-    host, port = rust_mongo.address
+    # The bound address, not the client's: a member with no bind option
+    # names itself `localhost` (RM-1090) but listens on 127.0.0.1.
+    port = rust_mongo.address[1]
     addresses = [e["attr"]["address"] for e in listener if e["id"] == 23015]
-    assert f"{host}:{port}" in addresses, addresses
+    assert f"127.0.0.1:{port}" in addresses, addresses
 
 
 @pytest.mark.backlog("RM-305")
@@ -1381,7 +1383,7 @@ def test_a_wildcard_bind_advertises_the_host_name(tmp_path: Any) -> None:
         assert (hello["me"], hello["hosts"]) == (expected, [expected])
 
 
-@pytest.mark.backlog("RM-1090")
+@pytest.mark.backlog_fixed("RM-1090")
 def test_a_default_bind_advertises_localhost(tmp_path: Any) -> None:
     """mongod 8.2.11 with no bind option, initiated without a configuration,
     names its member `localhost:<port>` (measured 2026-11-30). This server

@@ -215,7 +215,8 @@ fn transport_layer_stats(ctx: &CommandContext) -> Document {
         .as_ref()
         .and_then(|p| p.unix_socket())
         .map(|path| Bson::Document(doc! {path: 0_i32}));
-    let tcp = ctx.server_address.iter().map(|(host, port)| {
+    let tcp = ctx.server_address.iter().map(|(advertised, port)| {
+        let host = ctx.listen_host.as_ref().unwrap_or(advertised);
         let address = match host.contains(':') {
             true => format!("[{host}]:{port}"),
             false => format!("{host}:{port}"),

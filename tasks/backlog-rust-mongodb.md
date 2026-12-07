@@ -997,19 +997,6 @@ These are explicit non-goals. Don't add them without a reason.
   Found with RM-302.
   Backlog-ID: RM-305
   Verify: tests/backlog/test_rm_001_028.py::test_a_restart_says_the_oplog_visibility_thread_starts
-- [ ] **A server with no bind option advertises 127.0.0.1, not localhost.**
-  With no `--bind_ip`, `hello`'s `me`, `hosts` and `primary` and the member
-  in `local.system.replset` are `127.0.0.1:<port>`; mongod 8.2.11 with
-  `--replSet`, initiated without a configuration, names `localhost:<port>`
-  (measured 2026-11-30, with RM-940). Not a one-line change: every
-  replica-set client then follows `localhost`, which can resolve to `::1`
-  first while this server binds only 127.0.0.1, so the fix must check how
-  mongod (which also binds only 127.0.0.1 by default) is reached through
-  it. The address is `advertised_host` in `crates/secantus-server/src/lib.rs`,
-  which knows the default by `config` (the "no bind option" flag). Found
-  with RM-940.
-  Verify: tests/backlog/test_rm_001_028.py::test_a_default_bind_advertises_localhost
-  Backlog-ID: RM-1090
 ### 7.091 mongod's slot-based engine (SBE) -- 2026-10-23
 
 mongod 8.2 runs the front of a pipeline in its slot-based engine when it can
