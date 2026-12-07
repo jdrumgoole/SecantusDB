@@ -2999,26 +2999,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       Verify: tests/backlog/test_rm_found_rm915.py::test_a_collated_top_k_sort_leaves_ties_as_mongod
       Backlog-ID: RM-1042
 
-## Found working RM-903, a `$limit` copied ahead of an `$unwind` (2026-12-02)
-
-- [ ] **A `$limit` is not copied ahead of an `$unwind` that keeps every
-      document when a smaller `$limit` already stands ahead of it.** mongod
-      8.2.11 lists `[$group, {$limit: 20}, $addFields, $unwind
-      (preserveNullAndEmptyArrays), {$limit: 50}]` as `[{$limit: 20},
-      $addFields, {$limit: 50}, $unwind, {$limit: 50}]`: each `$unwind`
-      remembers the smallest `$limit` it pushed, not what stands ahead of it
-      (`DocumentSourceUnwind::_smallestLimitPushedDown`). This server lists
-      no copy: `limits_pass_unwinds` (`explain/hoist.rs`) skips the copy when
-      a `$limit` no larger stands ahead over one-for-one stages, so that a
-      pipeline hoisted again, whose copy has moved into the query, does not
-      gain a second one (without it a collection's `[{$limit: 20},
-      $addFields, $unwind, {$limit: 50}]` hoisted for ever). The rows and
-      the bytes sorted agree; only the listing differs (a `$lookup` in place
-      of the `$addFields` too). Modelling it needs the copy recorded on the
-      `$unwind`, not inferred from its neighbours.
-      Verify: tests/backlog/test_rm_found_2026_12_02_rm903.py::test_a_limit_is_copied_ahead_of_an_unwind_behind_a_smaller_one
-      Backlog-ID: RM-1079
-
 ## Found gating RM-891 (2026-12-06)
 
 - [ ] **A kill-loop writer's connection is reset while the server is still

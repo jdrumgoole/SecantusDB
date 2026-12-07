@@ -870,7 +870,7 @@ fn paging_amount(stage: &Bson, name: &str) -> Option<i64> {
 /// ahead of it, and `$limit`s side by side made the smaller one, as mongod's
 /// optimizer leaves them (measured 8.2.11 2026-12-01 by explain, RM-903:
 /// `[$unwind a, $unwind b, {$limit: 50}]` runs a `$limit: 50` ahead of each
-/// and behind the last). Not where one no larger is there already, nor where
+/// and behind the last). Not where its copy is there already, nor where
 /// a join absorbed the `$unwind`. A pipeline hoisted before comes out as it
 /// went in: a copy the query took through a `$lookup` is not made again.
 fn limits_pass_unwinds(stages: &mut Vec<Bson>) {
@@ -890,25 +890,44 @@ fn limits_pass_unwinds(stages: &mut Vec<Bson>) {
             && !unwind_absorbed(stages, at - 1)
             && !limited_ahead(&stages[..at - 1], n)
         {
-            let copy = stages[at].clone();
-            stages.insert(at - 1, copy);
-            at = (at - 1).max(1);
+            let unwind = at - 1;
+            match unwind.checked_sub(1).and_then(|i| limit(&stages[i])) {
+                // The copy meets a `$limit` right ahead and the two merge
+                // into the smaller; the `$unwind` remembers it pushed `n`
+                // and does not push it again (RM-1079).
+                Some(m) => {
+                    if m > n {
+                        stages[unwind - 1] = stages[at].clone();
+                        at = (unwind - 1).max(1);
+                    } else {
+                        at += 1;
+                    }
+                }
+                None => {
+                    let copy = stages[at].clone();
+                    stages.insert(unwind, copy);
+                    at = unwind.max(1);
+                }
+            }
         } else {
             at += 1;
         }
     }
 }
 
-/// Whether a `$limit` no larger than `n` stands ahead of the one-for-one
-/// stages that end `ahead`: where a copy made before has moved to (into
-/// the query, through a `$lookup` or a transform), or one that already
-/// lets fewer through.
+/// Whether the copy of a `$limit: n` an `$unwind` pushed before stands
+/// ahead of the one-for-one stages that end `ahead` (a pipeline hoisted
+/// again). mongod's `$unwind` remembers the smallest limit it pushed
+/// (`DocumentSourceUnwind::_smallestLimitPushedDown`); side-by-side limits
+/// merge into the smaller, so that copy equals the `$limit` behind it. A
+/// smaller `$limit` the user wrote there does not stop the copy (measured
+/// 8.2.11, RM-1079).
 fn limited_ahead(ahead: &[Bson], n: i64) -> bool {
     let passed = ahead.iter().rev().take_while(|s| limit_passes(s)).count();
     ahead[..ahead.len() - passed]
         .last()
         .and_then(|s| paging_amount(s, "$limit"))
-        .is_some_and(|m| m <= n)
+        .is_some_and(|m| m == n)
 }
 
 /// `stages` with each `$limit` a `$sort` takes moved to stand right behind
@@ -2477,7 +2496,7 @@ mod tests {
             ),
             (
                 vec![limit(20), set.clone(), a.clone(), limit(50)],
-                vec![limit(20), set.clone(), a.clone(), limit(50)],
+                vec![limit(20), set.clone(), limit(50), a.clone(), limit(50)],
             ),
             (
                 vec![join.clone(), keeps("$z"), limit(50)],
