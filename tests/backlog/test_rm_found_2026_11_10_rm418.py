@@ -68,7 +68,6 @@ def test_sbe_framework_pushes_an_aggregate_and_a_distinct(
 
 FINDS = [
     ({"find": "a", "filter": {"x": 1}, "projection": {"_id": 0, "z": "$x"}}, True),
-    ({"find": "a", "filter": {}, "projection": {"z": {"$multiply": ["$x", 2]}}}, False),
 ]
 
 
@@ -78,7 +77,6 @@ FINDS = [
     FINDS,
     ids=[
         "computed field of a key",
-        "$multiply projection",
     ],
 )
 def test_sbe_find_shapes_are_explained_as_sbe(
@@ -128,6 +126,9 @@ BUILT_FINDS = [
     _find(filter={}, projection={"_id": 0, "d.e": 0}),
     _find(filter={}, projection={"d.e": 1}, skip=1, limit=2),
     _find(filter={}, projection={"_id.a": 1}),
+    _find(filter={}, projection={"z": {"$multiply": ["$x", 2]}}),
+    _find(filter={}, projection={"_id": 0, "z": {"$multiply": ["$x", "$y", 3]}}),
+    _find(filter={}, projection={"z": {"$multiply": [2, "$x", 1.5]}, "y": 1}),
 ]
 
 
@@ -159,7 +160,8 @@ def test_sbe_find_in_and_projection_are_mongods(
 ) -> None:
     """An `$in` and a simple projection under `queryFramework: "sbe"` were
     explained in the classic shape; they now print and run as mongod's
-    slot programs (`isMember` over an `InList`, `makeBsonObj`, `newBsonObj`)."""
+    slot programs (`isMember` over an `InList`, `makeBsonObj`, `newBsonObj`),
+    a `$multiply` projection included."""
     assert _built(rust_mongo, cmd) == _built(mongod_rs_no_yield, cmd)
 
 

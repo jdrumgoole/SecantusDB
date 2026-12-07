@@ -365,6 +365,7 @@ fn op_text(op: BinOp) -> &'static str {
         BinOp::LogicAnd => "&&",
         BinOp::Cmp3w => "<=>",
         BinOp::Add => "+",
+        BinOp::Mul => "*",
     }
 }
 

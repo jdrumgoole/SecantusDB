@@ -462,6 +462,10 @@ pub fn bind(
     #[cfg(not(unix))]
     let socket_file: Option<SocketFile> = None;
     for listener in tcp_listeners {
+        // Only now, with the Unix socket in place and its mode set, does a
+        // TCP client get through, as mongod binds every socket before it
+        // listens on any (RM-1094).
+        start_listening(&listener)?;
         listening.push(listener.local_addr()?.to_string());
         listeners.push(Listener::Tcp(listener));
     }
@@ -655,6 +659,11 @@ pub fn bind(
     }
     for entry in secantus_commands::diagnostics::durable_catalog_lines(catalog_entries) {
         logs.log(entry);
+    }
+    // A set's member restarting starts its oplog visibility thread here; a
+    // new set starts it on `ReplCoord-0` as it is initiated.
+    if times.replica_set && !times.new_store {
+        logs.log(secantus_commands::diagnostics::oplog_visibility_thread_line("initandlisten"));
     }
     if !config.require_auth {
         logs.log(secantus_commands::diagnostics::access_control_off_line());
@@ -865,11 +874,117 @@ fn advertised_host(address: &SocketAddr, default_bind: bool) -> String {
 /// A lone address is bound whatever its family, as before. `*` alone
 /// (`--bind_ip_all`) is every IPv4 address; in a list mongod looks it up as
 /// a name, finds none and passes it over (measured 8.2.11, 2026-11-30).
+/// A TCP socket bound to `addr` (the first address it resolves to that
+/// binds), not yet listening: a client is refused until
+/// [`start_listening`], so nothing reaches the server before every socket
+/// it serves is set up (RM-1094). `SO_REUSEADDR` as std sets it.
+#[cfg(unix)]
+fn bind_tcp(addr: &str) -> io::Result<TcpListener> {
+    use std::net::{SocketAddr, ToSocketAddrs};
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let mut last = io::Error::new(io::ErrorKind::InvalidInput, "no address to bind");
+    for sa in addr.to_socket_addrs()? {
+        let family = if sa.is_ipv4() {
+            libc::AF_INET
+        } else {
+            libc::AF_INET6
+        };
+        // SAFETY: plain socket calls on a descriptor owned from here on.
+        let fd = unsafe { libc::socket(family, libc::SOCK_STREAM, 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        let one: libc::c_int = 1;
+        let set = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEADDR,
+                (&one as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if set != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let len = match sa {
+            SocketAddr::V4(v4) => {
+                let sin = (&mut storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr_in>();
+                unsafe {
+                    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+                    {
+                        (*sin).sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+                    }
+                    (*sin).sin_family = libc::AF_INET as libc::sa_family_t;
+                    (*sin).sin_port = v4.port().to_be();
+                    (*sin).sin_addr = libc::in_addr {
+                        s_addr: u32::from_ne_bytes(v4.ip().octets()),
+                    };
+                }
+                std::mem::size_of::<libc::sockaddr_in>()
+            }
+            SocketAddr::V6(v6) => {
+                let sin6 =
+                    (&mut storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr_in6>();
+                unsafe {
+                    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+                    {
+                        (*sin6).sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
+                    }
+                    (*sin6).sin6_family = libc::AF_INET6 as libc::sa_family_t;
+                    (*sin6).sin6_port = v6.port().to_be();
+                    (*sin6).sin6_flowinfo = v6.flowinfo();
+                    (*sin6).sin6_addr = libc::in6_addr {
+                        s6_addr: v6.ip().octets(),
+                    };
+                    (*sin6).sin6_scope_id = v6.scope_id();
+                }
+                std::mem::size_of::<libc::sockaddr_in6>()
+            }
+        };
+        let bound = unsafe {
+            libc::bind(
+                fd,
+                (&storage as *const libc::sockaddr_storage).cast(),
+                len as libc::socklen_t,
+            )
+        };
+        if bound == 0 {
+            return Ok(TcpListener::from(owned));
+        }
+        last = io::Error::last_os_error();
+    }
+    Err(last)
+}
+
+#[cfg(not(unix))]
+fn bind_tcp(addr: &str) -> io::Result<TcpListener> {
+    TcpListener::bind(addr)
+}
+
+/// Let clients through to a socket [`bind_tcp`] bound, with std's backlog.
+#[cfg(unix)]
+fn start_listening(listener: &TcpListener) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `listen` on a descriptor the listener owns.
+    if unsafe { libc::listen(listener.as_raw_fd(), 128) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn start_listening(_: &TcpListener) -> io::Result<()> {
+    Ok(())
+}
+
 fn bind_listeners(addr: &str) -> io::Result<(Vec<TcpListener>, Vec<String>)> {
     let Some((hosts, port)) = addr.rsplit_once(':').filter(|(h, _)| h.contains(',')) else {
         let listener = match addr.strip_prefix("*:") {
-            Some(port) => TcpListener::bind(format!("0.0.0.0:{port}"))?,
-            None => TcpListener::bind(addr)?,
+            Some(port) => bind_tcp(&format!("0.0.0.0:{port}"))?,
+            None => bind_tcp(addr)?,
         };
         listener.set_nonblocking(true)?;
         return Ok((vec![listener], Vec::new()));
@@ -890,7 +1005,7 @@ fn bind_listeners(addr: &str) -> io::Result<(Vec<TcpListener>, Vec<String>)> {
             Some(l) => l.local_addr()?.port().to_string(),
             None => port.to_string(),
         };
-        let listener = TcpListener::bind(format!("{host}:{port}"))?;
+        let listener = bind_tcp(&format!("{host}:{port}"))?;
         listener.set_nonblocking(true)?;
         listeners.push(listener);
     }

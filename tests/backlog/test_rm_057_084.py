@@ -398,6 +398,7 @@ def _group_explain(client: Any) -> Any:
     db[name].insert_many([{"a": i % 3, "b": i} for i in range(10)])
     db.m.insert_one({"a": 1})
     uuid_ = _uuid_text(db, name)
+    m_uuid = _uuid_text(db, "m")
     out = []
     for pipeline in [
         [{"$match": {"b": {"$gt": 3}}}, {"$group": {"_id": "$a"}}],
@@ -405,20 +406,44 @@ def _group_explain(client: Any) -> Any:
     ]:
         ex = db.command("aggregate", name, pipeline=pipeline, explain=True)
         planner = ex.get("queryPlanner") or ex["stages"][0]["$cursor"]["queryPlanner"]
-        plan = str(planner["winningPlan"]).replace(uuid_, "<uuid>")
+        plan = str(planner["winningPlan"]).replace(uuid_, "<uuid>").replace(m_uuid, "<m-uuid>")
         out.append((ex.get("explainVersion"), plan))
     return out
 
 
-@pytest.mark.backlog("RM-071")
+@pytest.mark.backlog_fixed("RM-071")
 def test_explain_of_a_group_pushed_into_the_query(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 explains a pushed-down `$group` behind a filter, and a
     pushed-down `$lookup`, as the slot-based plan it runs (`explainVersion`
-    "2", `queryPlan` and `slotBasedPlan`). A `$group` over a plain or
-    filtered collection scan already does (tests/mongod_live/
-    test_sbe_group_explain.py, test_sbe_filtered_front_explain.py); the
-    `$lookup` is what is left of this test."""
+    "2", `queryPlan` and `slotBasedPlan`). Both did by 2026-12-07; the test
+    then still failed only on the foreign collection's random UUID in the
+    `$lookup`'s slot-based plan, which it now normalises."""
     assert _group_explain(rust_mongo) == _group_explain(mongod)
+
+
+def _sbe_stage_versions(client: Any) -> Any:
+    db = client["rm071s"]
+    name = _name()
+    db[name].insert_many([{"a": i % 3, "b": i, "r": [i, i + 1]} for i in range(10)])
+    out = []
+    for pipeline in [
+        [{"$sortByCount": "$a"}],
+        [{"$bucket": {"groupBy": "$b", "boundaries": [0, 5, 10]}}],
+        [{"$match": {"r": {"$elemMatch": {"$gt": 3}}}}, {"$count": "n"}],
+    ]:
+        ex = db.command("aggregate", name, pipeline=pipeline, explain=True)
+        out.append(ex.get("explainVersion"))
+    return out
+
+
+@pytest.mark.backlog("RM-071")
+def test_explain_of_sort_by_count_bucket_and_elem_match_in_sbe(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """mongod 8.2.11 runs a `$sortByCount`, a `$bucket`, and a `$count`
+    behind an `$elemMatch` in SBE (`explainVersion` "2", measured
+    2026-12-07); this server explains all three as classic ("1")."""
+    assert _sbe_stage_versions(rust_mongo) == _sbe_stage_versions(mongod)
 
 
 def _sbe_filters(client: Any) -> Any:

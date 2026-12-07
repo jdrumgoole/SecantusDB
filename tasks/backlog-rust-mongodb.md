@@ -985,8 +985,8 @@ These are explicit non-goals. Don't add them without a reason.
   about fifty more there that this server does not: the spill engine's
   shutdown
   lines (10158003, 10158006, 10158007), and between 9529903 and 10682200
-  the oplog visibility thread's 12035900 (on a restart; on a new set it
-  comes on `ReplCoord-0`) and FTDC lines; nor the
+  the oplog visibility thread's 12035900 on a new set (it comes on
+  `ReplCoord-0`; a restart writes it, since 2026-12-07) and FTDC lines; nor the
   other lines mongod writes on `ReplCoord-0` as a new set is initiated
   (6015317, 21357, 21251 and on to its election) (measured 2026-10-24,
   2026-11-07, 2026-11-10, 2026-11-13, 2026-11-16 and 2026-11-30). Two limits on the
@@ -1000,7 +1000,7 @@ These are explicit non-goals. Don't add them without a reason.
   this server reports itself, does not write it (measured 2026-11-29).
   Found with RM-302.
   Backlog-ID: RM-305
-  Verify: tests/backlog/test_rm_001_028.py::test_a_restart_says_the_oplog_visibility_thread_starts
+  Verify: none -- the restart's 12035900 is pinned by tests/backlog/test_rm_001_028.py::test_a_restart_says_the_oplog_visibility_thread_starts (fixed); the rest are lines no gap test checks yet.
 ### 7.091 mongod's slot-based engine (SBE) -- 2026-10-23
 
 mongod 8.2 runs the front of a pipeline in its slot-based engine when it can
@@ -1253,9 +1253,8 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       Backlog-ID: RM-1087
 - [ ] **A `$lookup` beside other pushed stages is explained as a classic
       stage.** mongod 8.2.11 runs a `$lookup` in SBE after a `$group`
-      in front, and with an inclusion `$project`, `$group` or `$count`
-      after it (a `$project` after it puts a projection of the fields it
-      reads, plus the local field, under it; a `$sort` that reads the
+      in front, and with a `$group` or `$count`
+      after it (a `$sort` that reads the
       `as`, or stands behind an `$addFields`, stays classic behind a
       `$cursor` holding the `$lookup`'s SBE plan); this server explains
       each as a classic `$cursor` and `$lookup`. Built since 2026-11-30: a
@@ -1263,7 +1262,10 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       projections; not under a collation), an exclusion in front (taken
       into the query, and so in SBE, only when the stages after it read the
       whole document: `deps.rs`'s `takes_exclusion`; a stage it does not
-      model keeps the `$lookup` classic), a dotted `as`, and a query a plain index on top-level fields serves
+      model keeps the `$lookup` classic), a dotted `as`, a `$project` after it (since 2026-12-07: a projection of
+      the fields it reads, plus the local field, under the join, the
+      `$project` classic; behind a sort and a `$limit` in front it stays
+      classic here), and a query a plain index on top-level fields serves
       (single-field, compound or multikey, its sort too, forward or
       backward). Bounds past 1,000 point intervals, or with a range
       before another bounded field, are an `ixscan_generic` in mongod and
@@ -1402,7 +1404,8 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       level, `getNonLeafSortKeyAsc` over an array; a path of three levels
       or more only as the one key), and since 2026-11-29 an unsorted
       projection that computes fields, each a top-level
-      field, a constant or an `$add` of fields and numbers, since
+      field, a constant or an `$add` of fields and numbers (since
+      2026-12-07 a `$multiply` too), since
       2026-11-30 beside fields and paths it keeps, and since 2026-11-30 a
       projection the index covers (`PROJECTION_COVERED` over the `IXSCAN`,
       no `seek`), with a skip, a limit or a sort the index gives
@@ -1987,7 +1990,7 @@ What is left, all on the RUST MongoDB server:
       index under a group that reads no field is built since 2026-11-14,
       RM-072), a skip or limit with a group that reads a dotted path (its
       projection is a `PROJECTION_DEFAULT`, a `makeBsonObj` stage) or
-      `_id`, `$lookup`,
+      `_id`,
       `$sortByCount` / `$bucket` (not desugared before
       `secantus_core::sbe::pushdown`, which the executor shares), any other
       accumulator or expression (the expression compiler of
@@ -2007,7 +2010,7 @@ What is left, all on the RUST MongoDB server:
       slot programs, so `queryPlan`, `slotBasedPlan` and the SBE execution
       stats all come from running the plan. Not a printed stand-in.
       Backlog-ID: RM-071
-      Verify: tests/backlog/test_rm_057_084.py::test_explain_of_a_group_pushed_into_the_query
+      Verify: tests/backlog/test_rm_057_084.py::test_explain_of_sort_by_count_bucket_and_elem_match_in_sbe
 - [ ] **A fusion's `$sort` reports no size, and its other memory figures
       fall short of mongod's.** At `executionStats`, mongod 8.2.11 gives the
       `$sort` a `$rankFusion` ends on `totalDataSizeSortedBytesEstimate`
