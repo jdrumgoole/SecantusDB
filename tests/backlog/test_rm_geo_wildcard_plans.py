@@ -795,11 +795,12 @@ NEAR_PT_POLY = {
 assert pymongo  # the fixtures need it
 
 
-@pytest.mark.backlog("RM-1092")
+@pytest.mark.backlog_fixed("RM-1092")
 def test_a_sphere_nears_explain_filters_an_inexact_predicate(mongod: Any, rust_mongo: Any) -> None:
     """mongod 8.2.11's explain of `{pts: {$near: ...}, t: {$mod: [2, 0]}}`
-    over `{t: 1, pts: "2dsphere"}` returns 30 documents; `secantusd-mdb`'s
-    scans every key of `t` unfiltered and returns 60."""
+    over `{t: 1, pts: "2dsphere"}` returns 30 documents, the `$mod` left on
+    the FETCH above GEO_NEAR_2DSPHERE; `secantusd-mdb` absorbed it into the
+    near stage with no filter and returned 60."""
     flt = {"pts": {"$near": {"$geometry": NEAR_PT}}, "t": {"$mod": [2, 0]}}
     answers = [
         _winning(_load(client), flt, "executionStats")["executionStats"]["nReturned"]

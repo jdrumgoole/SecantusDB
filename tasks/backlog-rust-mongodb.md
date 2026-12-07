@@ -2821,15 +2821,6 @@ produce the dump it exists for.
 
 ## The storage model is not mongod's (tasks/mongod-storage-model-plan.md, 2026-11-19)
 
-- [ ] **`explain` of a `$near` does not filter its rings by an inexact
-      predicate it absorbs.** Left from RM-1056 (2026-12-06, mongod
-      8.2.11): the search scans the bounds the planner built, but
-      `{t: {$mod: [2, 0]}}` over `{t: 1, pts: "2dsphere"}` is absorbed with
-      `Tight::IndexFilter` and its full bounds are scanned with no filter,
-      so `nReturned` is 60 where mongod's is 30 (a find returns 30). The
-      rings should apply the predicate to each key, as mongod's do.
-      Verify: tests/backlog/test_rm_geo_wildcard_plans.py::test_a_sphere_nears_explain_filters_an_inexact_predicate
-      Backlog-ID: RM-1092
 
 ## Found making mongod open our stores (storage-model phase 7, 2026-11-21)
 
