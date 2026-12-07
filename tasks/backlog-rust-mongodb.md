@@ -2106,72 +2106,6 @@ cursor options, `getMore`, `killCursors`, the cursors of `aggregate` and the
 listing commands, tailable cursors, `count`, `distinct`). The Rust server
 differs on 5 scenarios. What is left:
 
-- [ ] **RUST MongoDB server: a time-series read beside a TTL or 2dsphere
-      index, a partial index of `$type` / `$in`, a `$where` / `$text`
-      filter, or an `$expr` it cannot push down, still reads the collection
-      at the command.** Since 2026-11-26
-      an index of its own (an ascending / descending key, with or without a
-      collation, and with or without a partial filter of comparisons or
-      `$exists: true`) is kept over the buckets as mongod keeps it
-      (`{control.min.v: 1, control.max.v: 1}`, the partial filter as
-      `index_bucket_filter` writes it, `ts_store::sync_bucket_indexes` after
-      `createIndexes` / `dropIndexes` / `collMod`) and a read plans over it
-      with this server's planner (`explain::bucket_access`, the bucket
-      filter's `$_internalExpr*` comparisons read as the plain ones when it
-      tests a partial filter; an `$or` is planned under a SUBPLAN: one scan
-      of the buckets when a branch has no bounds, the index when every
-      branch has): measured 8.2.11, `v < 100` and `v = 5` are an IXSCAN
-      (`control.min.v` leads), `v >= n` / `v > n` alone a COLLSCAN of the
-      buckets in order (only the second key field is bounded), `v < 3000, v
-      > 5` beside `partialFilterExpression: {v: {$gt: 5}}` an IXSCAN of the
-      partial index, `v < 100` beside `{v: {$exists: true}}` a COLLSCAN (a
-      `$_internalExprLt` does not prove `$exists`), a collated index
-      served only to a read under the same collation, a hint to any index
-      over the buckets its scan (collated or not, under a collation or not,
-      with a meta filter or not), and an `$or` of branches an index each
-      answers (one index per branch, a bounded scan of each) is the `OR` of
-      their scans, read one after the other and each bucket once, under a
-      SUBPLAN (`BucketAccess::Union`, each scan's bounds tested on the
-      entry's key; measured 8.2.11, 2026-11-28: `v < 100 or w < 100` beside
-      `{v: 1}` and `{w: 1}`, `rejectedPlans: []`, 112 after the delete, 3 of
-      3 runs). An `$expr` comparison of a field with a
-      constant derives the bucket predicates mongod derives (`$eq`; `$gt` /
-      `$gte` with the field first, `$lt` / `$lte` with it second; `$lt` of
-      the field none), and one that derives none reads the buckets in
-      order. What is left: a string filter under a collation (the bucket
-      bounds and the index over the buckets compare without the collation:
-      this server reads whole, 99 where mongod leaves 53); a TTL or
-      2dsphere index
-      (`{data.loc: "2dsphere_bucket"}`); a partial index whose filter is
-      `$type`, `$in`, ...; `$where` and `$text` filters with an index of its
-      own, and an `$expr` that is not a single comparison (`$and`, `$or`,
-      computed operands: mongod derived only the first clause of one `$and`
-      measured, `$gte` of `v` alone); a read two indexes could answer is mongod's trial between the
-      plans, which `explain::bucket_access` runs over the buckets as a
-      read of the collection does (the candidates' scans, the clustered
-      scan of the bucket `_id`s among them, raced and ranked by
-      `explain::trial`, the plan cache consulted and written; RM-810 and
-      the `$or` trials, 2026-11-28: with the meta filter beside the `$or`
-      of two indexes the default index's scan wins the trial, 144 after the
-      delete, and a branch two indexes answer is a trial of its own,
-      112). The winner's trial results (up to 101 buckets) are the cursor
-      stage's whole first buffer, then it reaches 224 buckets in all, as
-      the buffers of 32, 64 and 128 do with no trial. Where
-      mongod filters the buckets it buffers (a collection scan under a
-      measurement-level filter) its count after the delete varies between
-      runs (2,294 to 2,298 for `v > 10`, 1,915 to 1,917 for `v < 3000, v >
-      3` beside the partial index, 1,021 to 1,028 for `$expr: {$gte: ["$v",
-      "$w"]}`, 62 to 63 for `v > 3900` under a collation) and this server's
-      is one number (2,292, 1,915, 1,017), so no test pins those. Found
-      while working RM-457, 2026-11-15.
-      Measured 2026-11-28 (mongod 8.2.11, the count after a delete): a TTL
-      index (mongod needs its partial filter on the meta field), a
-      2dsphere index and a `$text` / `$where` filter read as mongod does
-      (`$where` and `$text` are refused alike), so they are not left; the
-      string filters under a collation and the `$expr` that is no single
-      comparison are the tests of `test_rm_701_time_series_remainder.py`.
-      Verify: tests/backlog/test_rm_701_time_series_remainder.py::test_a_time_series_string_filter_under_a_collation_buffers_as_mongod, tests/backlog/test_rm_701_time_series_remainder.py::test_a_time_series_expr_that_is_no_single_comparison_buffers_as_mongod
-      Backlog-ID: RM-701
 - **Not probed (RM-083's remainder, 2026-10-17)** -- `oplogReplay`,
   `$meta: "textScore"` sorts, an `explain: true` aggregate. Every
   `{$meta}` shape measured on 8.2.11 matches since 2026-10-17, except a
@@ -2778,6 +2712,19 @@ touched:
   and `lsof -nP -iTCP` as soon as it rises.
   Verify: none -- seen once under load; reproduce by running the gate's storage-engine step beside another gate while sampling `netstat -m`
   Backlog-ID: RM-815
+
+- [ ] **RM-711's regression test failed once on Linux CI (2026-12-07).**
+  `tests/backlog/test_rm_bucket_catalog.py::test_idle_buckets_expire_past_the_memory_threshold`
+  answered `expired: False` and `fewer_buckets_than_opened: False` where
+  mongod expires idle buckets past the memory threshold, in the
+  `mdb-binary (backlog)` job of gate run 47758767208 (RM-701's gate, a
+  change to the time-series aggregate read path only; the test does no
+  reads). The rerun of the next commit passed, and it passed 3 of 3 on
+  macOS. Find what makes the expiry depend on timing or the platform (the
+  memory accounting the threshold is checked against, or when the check
+  runs) before calling it environmental.
+  Verify: none -- one failure on a Linux runner, not reproduced; rerun the test in a loop on Linux
+  Backlog-ID: RM-1095
 
 ## The macOS `test` lane wedges for its whole 30-minute cap, rarely (2026-09-18)
 

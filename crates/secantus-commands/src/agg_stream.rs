@@ -1031,14 +1031,17 @@ fn time_series(
     let filter = crate::explain::pipeline_canonical(ask.coll, ask.pipeline).filter;
     // Under a collation the buckets are read in order through the cursor
     // stage, as with none (measured 8.2.11: 2,303 after the delete, RM-701),
-    // each batch matched under it. A string bound would prune buckets on
-    // `control.min` / `control.max`, which compare without the collation,
-    // and an index over the buckets carries the simple one: read whole.
-    if ask.collation.is_some() && has_string(&Bson::Document(filter.clone())) {
-        return Ok(None);
-    }
+    // each batch matched under it. `control.min` / `control.max` compare
+    // without the collation, so mongod derives no bucket predicate from a
+    // string comparison then: it bounds nothing (measured 8.2.11,
+    // 2026-11-28: 1,023 after the delete for `s >= "s500"`, 255 beside
+    // `{v: 1}`, 1,151 beside a meta filter).
+    let bounding = match ask.collation {
+        Some(_) => without_strings(&filter, meta.as_deref()),
+        None => filter.clone(),
+    };
     let Some(mut scan) =
-        crate::ts_buckets::BucketScan::of(storage, ask.db, ask.coll, ask.ns, &filter)?
+        crate::ts_buckets::BucketScan::of(storage, ask.db, ask.coll, ask.ns, &bounding)?
     else {
         return Ok(None);
     };
@@ -1048,7 +1051,14 @@ fn time_series(
     // A filter on the meta field is mongod's scan of the default index
     // over the buckets (RM-457).
     // (a hint, a `$natural` one among them, settles the access: RM-363)
-    if ask.collation.is_some() && ask.hint.is_none() && scan.filters_meta() {
+    // Under a collation only a meta filter that compares with no string
+    // keeps its bounds (measured 8.2.11, 2026-11-28: `m < 40` beside a
+    // string filter, 1,151 after the delete, RM-701).
+    if ask.collation.is_some()
+        && ask.hint.is_none()
+        && scan.filters_meta()
+        && has_string(&Bson::Document(scan.bucket_filter().clone()))
+    {
         return Ok(None);
     }
     let through = |name: &str,
@@ -1186,19 +1196,73 @@ pub(crate) fn filter_paths(filter: &Document, out: &mut Vec<String>) -> bool {
             // An `$expr` that compares a field with a constant names that
             // path, and derives bucket predicates as a plain filter on it
             // does; one that derives none names no path (RM-701).
-            "$expr" => match v.as_document() {
-                Some(e) if crate::timeseries::expr_derives_nothing(e) => {}
-                Some(e) => match crate::timeseries::expr_comparison(e) {
-                    Some((path, _, _)) => out.push(path.to_string()),
-                    None => return false,
-                },
-                None => return false,
-            },
+            // Any other expression names the fields its operands read
+            // (an `$and` of comparisons, a computed operand); one that reads
+            // a variable such as `$$ROOT` names no sure list.
+            "$expr" => {
+                if !expr_paths(v, out) {
+                    return false;
+                }
+            }
             k if k.starts_with('$') => return false,
             k => out.push(k.to_string()),
         }
     }
     true
+}
+
+/// Push the field paths expression `e` reads onto `out`. False when it
+/// reads a variable (`$$ROOT`, `$$CURRENT`, a `$let`'s), or a field some
+/// other way, so no path list is sure.
+fn expr_paths(e: &Bson, out: &mut Vec<String>) -> bool {
+    match e {
+        Bson::String(s) if s.starts_with("$$") => false,
+        Bson::String(s) => {
+            if let Some(p) = s.strip_prefix('$') {
+                out.push(p.to_string());
+            }
+            true
+        }
+        Bson::Array(a) => a.iter().all(|x| expr_paths(x, out)),
+        Bson::Document(d) => d.iter().all(|(k, v)| match k.as_str() {
+            "$literal" => true,
+            "$let" | "$map" | "$filter" | "$reduce" | "$function" | "$accumulator" => false,
+            "$getField" | "$setField" | "$unsetField" => false,
+            _ => expr_paths(v, out),
+        }),
+        _ => true,
+    }
+}
+
+/// `filter` less the measurement predicates that compare with a string,
+/// which derive no bucket predicate under a collation (an `$or` with one
+/// in a branch bounds nothing, so it goes whole). The meta field's stay.
+fn without_strings(filter: &Document, meta: Option<&str>) -> Document {
+    let mut out = Document::new();
+    for (k, v) in filter {
+        match (k.as_str(), v) {
+            ("$and", Bson::Array(items)) => {
+                let kept: Vec<Bson> = items
+                    .iter()
+                    .filter_map(Bson::as_document)
+                    .map(|d| without_strings(d, meta))
+                    .filter(|d| !d.is_empty())
+                    .map(Bson::Document)
+                    .collect();
+                if !kept.is_empty() {
+                    out.insert(k, kept);
+                }
+            }
+            (k, v) if meta.is_some_and(|m| root(k) == m) => {
+                out.insert(k, v.clone());
+            }
+            (_, v) if has_string(v) => {}
+            (k, v) => {
+                out.insert(k, v.clone());
+            }
+        }
+    }
+    out
 }
 
 /// `v` is, or holds, a string (a symbol or a regex among them).

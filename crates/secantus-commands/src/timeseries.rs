@@ -781,27 +781,6 @@ fn scalar_constant(v: &Bson) -> bool {
     )
 }
 
-/// An `$expr` that is one comparison of two field paths, or of a path with
-/// a literal, and yet derives no bucket predicate (`expr_comparison` says
-/// not): a `$lt` of the field, a `$ne`, two paths. mongod reads the buckets
-/// in order for it (measured 8.2.11, 2026-11-26).
-pub(crate) fn expr_derives_nothing(expr: &Document) -> bool {
-    if expr.len() != 1 || expr_comparison(expr).is_some() {
-        return false;
-    }
-    let Some((op, Bson::Array(args))) = expr.iter().next() else {
-        return false;
-    };
-    let operand = |v: &Bson| match v {
-        Bson::String(s) => !s.starts_with("$$"),
-        Bson::Document(_) | Bson::Array(_) | Bson::Undefined => false,
-        _ => true,
-    };
-    matches!(op.as_str(), "$eq" | "$gt" | "$gte" | "$lt" | "$lte" | "$ne")
-        && args.len() == 2
-        && args.iter().all(operand)
-}
-
 struct BucketFields<'a> {
     time: &'a str,
     meta: Option<&'a str>,
@@ -893,6 +872,16 @@ impl BucketFields<'_> {
     /// kept beside them. A `$lt` of the field and any other expression
     /// derive nothing. The meta field's is `$_internalExpr*` on `meta`.
     fn expr_clauses(&self, expr: &Document) -> Vec<Document> {
+        // An `$and` is its clauses, each derived as an `$expr` of its own
+        // (mongod splits it into a match `$and` of `$expr`s; measured
+        // 8.2.11, 2026-11-28: `$gte` and `$lt` of `v` derive the `$gte`).
+        if let Some(Bson::Array(items)) = expr.get("$and").filter(|_| expr.len() == 1) {
+            return items
+                .iter()
+                .filter_map(Bson::as_document)
+                .flat_map(|e| self.expr_clauses(e))
+                .collect();
+        }
         let Some((path, op, constant)) = expr_comparison(expr) else {
             return Vec::new();
         };
@@ -1158,10 +1147,12 @@ mod tests {
             doc! {"$gte": ["$v", "$w"]},
         ] {
             assert!(f(e.clone()).is_empty(), "{e}");
-            assert!(expr_derives_nothing(&e), "{e}");
         }
-        assert!(!expr_derives_nothing(&doc! {"$gte": ["$v", 5]}));
-        assert!(!expr_derives_nothing(&doc! {"$and": [{"$gte": ["$v", 5]}]}));
+        // An `$and` derives what its clauses do (RM-701).
+        assert_eq!(
+            f(doc! {"$and": [{"$gte": ["$v", 0]}, {"$lt": ["$v", 100]}]}),
+            f(doc! {"$gte": ["$v", 0]}),
+        );
     }
 
     /// A partial index's filter on the buckets, as mongod 8.2.11 lists it
