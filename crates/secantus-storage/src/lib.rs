@@ -7895,29 +7895,45 @@ fn advance_timestamps(
             return Ok(0);
         };
         let floor = ((now_secs() - SNAPSHOT_HISTORY_SECONDS).max(0) as u64) << 32;
-        let oldest = floor.min(position);
-        if oldest > 0 {
-            conn.set_timestamp(&format!("oldest_timestamp={oldest:x}"))?;
-        }
+        set_timestamp_forward(conn, "oldest", floor.min(position))?;
         return Ok(position as i64);
     }
     if let Some(stable) = newest {
-        conn.set_timestamp(&format!("stable_timestamp={stable:x}"))?;
+        set_timestamp_forward(conn, "stable", stable)?;
         let floor = ((now_secs() - SNAPSHOT_HISTORY_SECONDS).max(0) as u64) << 32;
-        let oldest = floor.min(stable);
-        if oldest > 0 {
-            conn.set_timestamp(&format!("oldest_timestamp={oldest:x}"))?;
-        }
+        set_timestamp_forward(conn, "oldest", floor.min(stable))?;
     }
-    // WiredTiger keeps the larger of the stable timestamp it held and the
-    // one given: a store opened from a checkpoint holds its recovery
-    // timestamp until an entry passes it.
+    // The stable timestamp is the larger of the one it held and the one
+    // given: a store opened from a checkpoint holds its recovery timestamp
+    // until an entry passes it.
     let held = conn
         .query_timestamp("get=stable_timestamp")
         .ok()
         .and_then(|hex| u64::from_str_radix(&hex, 16).ok())
         .unwrap_or(0);
     Ok(held as i64)
+}
+
+/// Set the connection's `which` timestamp (`oldest` or `stable`) to `ts`
+/// when that moves it forward, and leave it where it is otherwise.
+/// WiredTiger 12 refuses either one set behind its current value (EINVAL,
+/// "must not be older than current"), where 11.2 ignored such a call; mongod
+/// never asks it to go back unforced. A store opened from another server's
+/// checkpoint can hold an oldest timestamp ahead of the one this store would
+/// compute (RM-611: a killed mongod's store, RM-723).
+fn set_timestamp_forward(conn: &Connection, which: &str, ts: u64) -> Result<()> {
+    if ts == 0 {
+        return Ok(());
+    }
+    let held = u64::from_str_radix(
+        &conn.query_timestamp(&format!("get={which}_timestamp"))?,
+        16,
+    )
+    .unwrap_or(0);
+    if ts > held {
+        conn.set_timestamp(&format!("{which}_timestamp={ts:x}"))?;
+    }
+    Ok(())
 }
 
 /// Read whether the store holds a replica-set configuration into `member`.
