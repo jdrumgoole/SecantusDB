@@ -252,12 +252,54 @@ rm -rf /root/repo && mkdir -p /root/repo && tar xzf /root/harness.tgz -C /root/r
 """
 
 
-def _install_server(version: str) -> str:
-    """PostgreSQL 16 and the release binary on the server droplet, both set to
-    answer the cluster's other droplets on `WIRE_PORT`, neither left running."""
+def _fetch_release(version: str) -> str:
+    """Download the release binary, check it, and link it at /root/secantusd-pg."""
     name = f"secantusd-pg-{version}-x86_64-unknown-linux-gnu"
     url = f"https://github.com/jdrumgoole/SecantusDB/releases/download/secantusd-pg-v{version}"
+    return f"""cd /root
+curl -fsSL -o pg.tgz {url}/{name}.tar.gz
+want=$(curl -fsSL {url}/{name}.tar.gz.sha256 | cut -d' ' -f1)
+got=$(sha256sum pg.tgz | cut -d' ' -f1)
+[ "$want" = "$got" ] || {{ echo "checksum: release says $want, download is $got" >&2; exit 1; }}
+tar xzf pg.tgz
+ln -sf /root/{name}/secantusd-pg /root/secantusd-pg
+"""
+
+
+def _build_from_ref(sha: str) -> str:
+    """Build `secantusd-pg` on the droplet from a PUSHED commit and link it at
+    /root/secantusd-pg: a release build with the crate's bundled WiredTiger,
+    made from `vendor/wiredtiger` by `scripts/wt_sys_refresh.py` with the same
+    patches every build applies. Measures a branch before it is released
+    (a WiredTiger upgrade's before and after, RM-611). Not PGO-built, as the
+    release binaries are, so compare two refs with each other and never with
+    a released row."""
+    return f"""apt-get install -y -qq build-essential cmake git python3 pkg-config clang \\
+    zlib1g-dev liblz4-dev >/dev/null
+if ! command -v cargo >/dev/null 2>&1; then
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \\
+      | sh -s -- -y --profile minimal >/dev/null
+fi
+. "$HOME/.cargo/env"
+rm -rf /root/src
+git clone --quiet https://github.com/jdrumgoole/SecantusDB.git /root/src
+cd /root/src
+git checkout --quiet {sha}
+git submodule update --init --depth 1 vendor/wiredtiger >/dev/null 2>&1
+python3 scripts/wt_sys_refresh.py >/root/build.log 2>&1
+(cd crates/secantus-pg && cargo build --release --locked >>/root/build.log 2>&1) \
+    || {{ tail -40 /root/build.log >&2; exit 1; }}
+ln -sf /root/src/crates/secantus-pg/target/release/secantusd-pg /root/secantusd-pg
+cd /root
+"""
+
+
+def _install_server(version: str, sha: str | None = None) -> str:
+    """PostgreSQL 16 and the server binary on the server droplet -- the release
+    named by `version`, or a build of the commit `sha` -- both set to answer
+    the cluster's other droplets on `WIRE_PORT`, neither left running."""
     conf = "/etc/postgresql/16/main"
+    binary = _build_from_ref(sha) if sha else _fetch_release(version)
     return f"""set -e
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq >/dev/null
@@ -268,14 +310,7 @@ sed -i -e "s|^#*listen_addresses.*|listen_addresses = '*'|" \\
 sed -i "s|^host *all *all *127.0.0.1/32.*|host all all 127.0.0.1/32 trust|" {conf}/pg_hba.conf
 grep -q "10.0.0.0/8" {conf}/pg_hba.conf \\
     || echo "host all all 10.0.0.0/8 trust" >> {conf}/pg_hba.conf
-cd /root
-curl -fsSL -o pg.tgz {url}/{name}.tar.gz
-want=$(curl -fsSL {url}/{name}.tar.gz.sha256 | cut -d' ' -f1)
-got=$(sha256sum pg.tgz | cut -d' ' -f1)
-[ "$want" = "$got" ] || {{ echo "checksum: release says $want, download is $got" >&2; exit 1; }}
-tar xzf pg.tgz
-ln -sf /root/{name}/secantusd-pg /root/secantusd-pg
-mkdir -p /root/out
+{binary}mkdir -p /root/out
 systemctl start postgresql
 sleep 2
 DSN="host=127.0.0.1 port={WIRE_PORT} dbname=postgres user=postgres sslmode=disable"
@@ -403,16 +438,23 @@ def _remote_trial(
 
 
 def _measure_remote(
-    server: str, clients: tuple[str, str], key: Path, version: str, seconds: float, repeat: int
+    server: str,
+    clients: tuple[str, str],
+    key: Path,
+    version: str,
+    seconds: float,
+    repeat: int,
+    sha: str | None = None,
 ) -> Path:
     """The four sweeps with the clients on the two client droplets."""
     for host in clients:
         _ssh(host, key, _INSTALL_CLIENT)
-    sys.stdout.write(_ssh(server, key, _install_server(version)))
+    sys.stdout.write(_ssh(server, key, _install_server(version, sha)))
     sys.stdout.flush()
     # A directory of its own: the same release measured with the clients
     # beside the server is a different measurement, and is kept beside it.
-    into = RESULTS / f"{datetime.date.today().isoformat()}-{version}-remote-clients"
+    label = f"ref-{sha[:12]}" if sha else version
+    into = RESULTS / f"{datetime.date.today().isoformat()}-{label}-remote-clients"
     into.mkdir(parents=True, exist_ok=True)
     subprocess.run(
         ["scp", "-q", *_ssh_options(key), f"root@{server}:/root/out/facts.txt", str(into)],
@@ -603,6 +645,25 @@ def _tag_tree(version: str) -> str | None:
     return done.stdout.strip() if done.returncode == 0 else None
 
 
+def _resolve_ref(ref: str) -> tuple[str, str]:
+    """(commit, its `crates` tree) for a ref that origin already has."""
+
+    def git(*argv: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["git", *argv], cwd=REPO, capture_output=True, text=True)
+
+    done = git("rev-parse", "--verify", f"{ref}^{{commit}}")
+    if done.returncode != 0:
+        raise SystemExit(f"--server-ref {ref}: not a commit here")
+    sha = done.stdout.strip()
+    on_origin = git("branch", "-r", "--contains", sha)
+    if not on_origin.stdout.strip():
+        raise SystemExit(
+            f"--server-ref {ref} ({sha[:12]}) is on no branch of origin; the droplet "
+            "clones from GitHub, so push it first"
+        )
+    return sha, git("rev-parse", f"{sha}:crates").stdout.strip()
+
+
 def _main_remote(args: argparse.Namespace, version: str) -> int:
     found = _addresses()
     missing = [r for r in ("server", "client-1", "client-2") if r not in found]
@@ -611,9 +672,11 @@ def _main_remote(args: argparse.Namespace, version: str) -> int:
             f"not up: {', '.join(missing)} (`do-cluster status`). Create them with "
             "`invoke do-pg-up`."
         )
+    sha, ref_tree = _resolve_ref(args.server_ref) if args.server_ref else (None, None)
     require_fast_disk(found["server"], args.ssh_key, args.min_fdatasync)
+    what = f"a build of {sha[:12]}" if sha else version
     print(
-        f"measuring secantusd-pg {version} against PostgreSQL 16 on {found['server']}, "
+        f"measuring secantusd-pg {what} against PostgreSQL 16 on {found['server']}, "
         f"clients on {found['client-1']} and {found['client-2']}",
         flush=True,
     )
@@ -635,6 +698,7 @@ def _main_remote(args: argparse.Namespace, version: str) -> int:
         version,
         args.seconds,
         args.repeat,
+        sha,
     )
     if _facts(into).get("tls") != "f":
         raise SystemExit(
@@ -642,11 +706,16 @@ def _main_remote(args: argparse.Namespace, version: str) -> int:
             f"(pg_stat_ssl.ssl = {_facts(into).get('tls')!r}); the two servers must be "
             "measured alike"
         )
-    built_from, tagged = _facts(into).get("binary_tree"), _tag_tree(version)
-    if tagged and built_from != tagged:
-        raise SystemExit(
-            f"the binary reports tree {built_from}; the tag secantusd-pg-v{version} is {tagged}"
-        )
+    built_from = _facts(into).get("binary_tree")
+    if sha:
+        if built_from != ref_tree:
+            raise SystemExit(f"the binary reports tree {built_from}; {sha[:12]} is {ref_tree}")
+    else:
+        tagged = _tag_tree(version)
+        if tagged and built_from != tagged:
+            raise SystemExit(
+                f"the binary reports tree {built_from}; the tag secantusd-pg-v{version} is {tagged}"
+            )
     print(f"\nraw trials: {os.path.relpath(into, REPO)}\n")
     print(render(into))
     print("\nThe droplets are still running. `invoke do-destroy` ends them.")
@@ -656,6 +725,12 @@ def _main_remote(args: argparse.Namespace, version: str) -> int:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--version", default=None, help="secantusd-pg release (default: newest tag)")
+    ap.add_argument(
+        "--server-ref",
+        default=None,
+        help="build secantusd-pg on the server droplet from this pushed commit instead of "
+        "downloading a release (clients on the droplets only)",
+    )
     ap.add_argument("--host", default=None, help="the server droplet's public address")
     ap.add_argument("--ssh-key", type=Path, default=Path.home() / ".ssh" / "secantus-bench")
     ap.add_argument("--seconds", type=float, default=10.0)
@@ -689,7 +764,9 @@ def main(argv: list[str] | None = None) -> int:
         require_fast_disk(args.host or _server_address(), args.ssh_key, args.min_fdatasync)
         return 0
 
-    version = args.version or _latest_version()
+    if args.server_ref and args.clients_on != "droplets":
+        raise SystemExit("--server-ref needs --clients-on droplets")
+    version = args.version or ("" if args.server_ref else _latest_version())
     if args.clients_on == "droplets":
         return _main_remote(args, version)
     host = args.host or _server_address()

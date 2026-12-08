@@ -73,6 +73,56 @@ def test_the_droplet_runs_the_named_release_and_checks_its_checksum() -> None:
     assert "do-cluster" not in script and "doctl" not in script
 
 
+def test_the_droplet_installs_the_named_release_by_default() -> None:
+    script = _module()._install_server("0.1.0-beta.13")
+    assert "secantusd-pg-v0.1.0-beta.13" in script and 'want" = "$got" ] ||' in script
+    assert "git clone" not in script and "cargo build" not in script
+    assert "ln -sf /root/secantusd-pg-0.1.0-beta.13-x86_64-unknown-linux-gnu/secantusd-pg" in script
+
+
+def test_a_server_ref_is_built_on_the_droplet_with_the_patched_bundled_wiredtiger() -> None:
+    sha = "0123456789abcdef0123456789abcdef01234567"
+    script = _module()._install_server("", sha)
+    # Built from exactly that commit, never a release download.
+    assert f"git checkout --quiet {sha}" in script
+    assert "releases/download" not in script
+    # The crate's bundled source is made from the submodule with the patch list,
+    # and a failed build stops the run with its log rather than measuring nothing.
+    assert "git submodule update --init --depth 1 vendor/wiredtiger" in script
+    assert "python3 scripts/wt_sys_refresh.py" in script
+    assert "cargo build --release --locked" in script and "tail -40 /root/build.log" in script
+    assert "ln -sf /root/src/crates/secantus-pg/target/release/secantusd-pg" in script
+    # PostgreSQL is installed and configured the same either way.
+    assert "postgresql-16" in script and "facts.txt" in script
+
+
+def test_a_server_ref_must_be_a_pushed_commit(monkeypatch) -> None:
+    import subprocess
+
+    bench = _module()
+
+    def fake_run(argv, **_):
+        out = {"rev-parse": "abc123\n", "branch": ""}[argv[1]]
+        return subprocess.CompletedProcess(argv, 0, out, "")
+
+    monkeypatch.setattr(bench.subprocess, "run", fake_run)
+    try:
+        bench._resolve_ref("local-only")
+    except SystemExit as exc:
+        assert "push it first" in str(exc)
+    else:
+        raise AssertionError("an unpushed ref was accepted")
+
+
+def test_a_server_ref_needs_the_client_droplets() -> None:
+    try:
+        _module().main(["--server-ref", "HEAD", "--clients-on", "server"])
+    except SystemExit as exc:
+        assert "--clients-on droplets" in str(exc)
+    else:
+        raise AssertionError("--server-ref ran with the clients beside the server")
+
+
 def test_the_harness_bundle_names_files_that_exist() -> None:
     bench = _module()
     for name in bench.HARNESS:
