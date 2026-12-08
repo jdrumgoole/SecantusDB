@@ -235,9 +235,52 @@ throughput each patch was justified by:
       - the x86 CRC32 sources and their selection are unchanged.
     - 12.0 dropped Linux's `WT_BUFFER_ALIGNMENT_DEFAULT` 4096 (O_DIRECT
       only); not expected to matter.
-    - Next: a loopback A/B on one c-16 droplet. Alternate base and branch
-      several times on update (1/4/8 clients) and single-client insert,
-      and take WT statistics per run (log syncs, bytes written, eviction).
+    - **The follow-up A/B (2026-12-08) doesn't reproduce it.** Setup:
+      - one c-16 droplet, clients on loopback;
+      - three arms, six rounds, each arm in each position twice:
+        - A: base;
+        - A0: base with `SECANTUS_WT_CONFIG_EXTRA=buffer_alignment=0`;
+        - B: branch;
+      - per cell, the server's own CPU and the disk's writes, bytes,
+        flushes and flush time.
+
+      Results, median of six rounds against A:
+
+      | cell | A ops/s | A0 | B |
+      | --- | --- | --- | --- |
+      | insert, 1 client | 3,081 | +1.9% | +1.8% |
+      | update, 1 client | 1,540 | −2.5% | −3.7% |
+      | update, 4 clients | 5,358 | −1.2% | +0.6% |
+      | update, 8 clients | 8,482 | +0.3% | −0.6% |
+
+      - CPU per statement, flushes per statement, flush time and KB
+        written are the same in all three arms. The one exception is
+        update at 1 client: flush time is 0.062 ms on A against 0.069 on
+        both A0 and B, and CPU is +2.6% on B.
+      - A `perf` profile of update at 8 clients is the same on A and B
+        (same functions, same order, each within about 0.2 points).
+    - **Explained:**
+      - What's left is update at 1 client, −3.7%.
+      - The 128-byte log alignment arm (A0) shows −2.5% of it.
+      - WiredTiger 11.2 on Linux sets the log's allocation size to
+        `max(buffer_alignment, 128)`, and `buffer_alignment` defaults to
+        4096 there (`cmake/configs/x86/linux/config.cmake`).
+      - 12.0 dropped O_DIRECT, and its log always uses `WTI_LOG_ALIGN`
+        (128), so back-to-back commits rewrite the same 4 KB page.
+      - macOS never had the 4096 default, which is why the Mac shows
+        nothing.
+      - mongod 8.2 on Linux runs 12.0 the same way. Restoring 4 KB
+        padding would take a WiredTiger patch that departs from mongod's
+        engine. Not proposed for a 2.5% single-client cost.
+    - **Why the droplet rounds saw −4% to −9%:**
+      - Each arm there was one 30-minute sweep, so a slow stretch moves
+        every update row of a sweep together.
+      - The alternated design, the stronger one, doesn't reproduce it.
+      - The A/B used loopback clients, not the client droplets. A
+        network-only effect would need a third run to rule out, and
+        nothing in the profile or disk counters points to one.
+    - **Phase 6 is passed on Linux for `secantusd-pg`.** Still open:
+      phase 2's stock-12.0 measurement without our patches.
   - **Linux `secantusd-mdb`** (`invoke do-perf`'s `perf`; one s-8vcpu-16gb
     droplet; base then branch; mongod 8.0.38 the control):
     - The droplet is noisy (shared vCPU). mongod's own latency moved −6%
