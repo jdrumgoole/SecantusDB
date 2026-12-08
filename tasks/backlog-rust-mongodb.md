@@ -1166,6 +1166,23 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       session-days, the group-commit patch port the main risk).
       **Decided (Joe, 2026-12-07):** move both Rust servers to 12.0, not a
       second WiredTiger for the spill engine alone.
+      **Re-scoped after the move (2026-12-08):** 12.0 alone does not close
+      it. Both spill engines are now mongod 8.2.11's WiredTiger, with
+      mongod's open and table configuration, and this server still leaves
+      the 28 MB spill at 4096 bytes against mongod's 73728. So the remaining
+      difference is in how the spill is written, not the engine.
+      - mongod batches spill writes (`SpillTableBatchWriter`: 1000 records or
+        16 MB) and commits them in transactions of up to
+        `spillTableInsertBatchSizeBytes` (16 MB, `SpillTable::insertRecords`).
+      - This server's window stage writes each spill in one transaction
+        (`secantus-storage/src/spill.rs`, `SpillTable::insert`).
+      - A page holding uncommitted updates cannot be reconciled to the file,
+        only split in memory, so the number and size of the spill writes
+        decide what reaches disk.
+      Next: count mongod's spill writes for this shape (its
+      `$_internalSetWindowFields` spill statistics: `spills`,
+      `spilledRecords`) against ours, and write as mongod's `SpillableCache`
+      does.
       Verify: tests/backlog/test_rm_found_2026_11_13_rm325.py::test_a_window_spill_the_engine_writes_out_is_mongods_size
       Backlog-ID: RM-611
 - [ ] **Decision needed: an upsert's field order alternates strictly on
