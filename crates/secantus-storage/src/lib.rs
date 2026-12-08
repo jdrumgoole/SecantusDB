@@ -107,6 +107,10 @@ use std::cell::Cell;
 use std::ptr::NonNull;
 
 thread_local! {
+    /// The document of an insert batch this thread last began to write (its
+    /// index in the batch): where a write that failed mid-statement, as
+    /// WiredTiger rolling a transaction back under cache pressure does, was.
+    static INSERT_REACHED: Cell<usize> = const { Cell::new(0) };
     /// The active multi-document-transaction session for the current thread, or
     /// null when not inside an in-transaction statement. Installed by
     /// [`Storage::with_user_transaction`] for the duration of a statement so
@@ -3608,6 +3612,13 @@ impl std::fmt::Display for StorageError {
     }
 }
 impl std::error::Error for StorageError {}
+/// The index in its batch of the document this thread's last insert began
+/// to write: where a batch that failed mid-statement stopped. mongod reports
+/// a transaction too large for the cache as that document's write error.
+pub fn insert_reached() -> usize {
+    INSERT_REACHED.with(|r| r.get())
+}
+
 /// mongod 8.2's `transactionTooLargeForCacheThreshold`: the share of the
 /// cache's dirty leaf bytes a transaction rolled back under cache pressure
 /// must exceed to be `TransactionTooLargeForCache` rather than a retryable
@@ -15878,6 +15889,7 @@ impl Storage {
                 let id_ix = self.id_index(&session, db, coll, Some("overwrite=false"))?;
                 for (offset, doc_bytes) in docs.iter().enumerate() {
                     let index = base_index + offset;
+                    INSERT_REACHED.with(|r| r.set(index));
                     outcomes.push((doc_bytes.len(), None));
                     let (doc, assigned_id, id, base_key, o2) = &prepared[offset];
                     let (doc, assigned_id) = (doc, *assigned_id);

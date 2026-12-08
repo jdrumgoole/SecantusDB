@@ -1646,6 +1646,10 @@ impl CmdStorage for StorageAdapter {
         secantus_storage::set_transaction_too_large_for_cache_threshold(threshold);
     }
 
+    fn insert_reached(&self) -> Option<usize> {
+        Some(secantus_storage::insert_reached())
+    }
+
     fn spill_engine_status(
         &self,
     ) -> Option<Result<(i64, String, Vec<(String, i64)>), StorageError>> {
