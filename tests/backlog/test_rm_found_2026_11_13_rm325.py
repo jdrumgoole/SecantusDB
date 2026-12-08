@@ -50,12 +50,15 @@ def _window_storage(client: Any) -> int:
     return stage["spilledDataStorageSize"]
 
 
-@pytest.mark.backlog("RM-611")
+@pytest.mark.backlog_fixed("RM-611")
 def test_a_window_spill_the_engine_writes_out_is_mongods_size(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11's spill engine writes part of a 28 MB window spill to its
     file, 73728 bytes every run (zstd-compressed pages; 4096 at 14 MB, 204800
-    at 60 MB). This server's uncompressed table leaves the file at 4096 or
-    writes megabytes, as its eviction threads happen to run."""
+    at 60 MB). This server matches it on mongod's WiredTiger 12.0, truncating
+    its spill table at each partition (`SpillableDeque::clear`) and measuring
+    it again as the stage ends (`finalize`), 2026-12-08. Before, its table
+    held every partition and was measured at the last spill only: 4096, then
+    135168 to 311296 once measured at the end."""
     assert _window_storage(rust_mongo) == _window_storage(mongod)
 
 

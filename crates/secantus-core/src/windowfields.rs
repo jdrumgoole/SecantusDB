@@ -728,6 +728,10 @@ fn window_fields_each(
         }
         base += n;
     }
+    // mongod measures the spill table once more as the stage ends
+    // (`SpillableDeque::finalize`), by when the engine may have written out
+    // pages it held at the last spill, and reports the larger size (RM-611).
+    spill.measure_final()?;
     let wide = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
     crate::memlimit::record_window(|| crate::memlimit::WindowStats {
         max_function_memory: compiled
@@ -1215,6 +1219,10 @@ impl FunctionMemory {
 #[derive(Default)]
 struct CacheSpill {
     to: Option<SpillTo>,
+    /// The record ids the current partition's spills have used: they start
+    /// over at each partition, whose start truncates the table, as mongod's
+    /// `SpillableDeque::clear` does.
+    next_id: i64,
     /// The spill table's size so far.
     stored: i64,
     /// How many times the cache spilled, and what it wrote.
@@ -1268,7 +1276,7 @@ impl CacheSpill {
             let mut buf = Vec::new();
             crate::bsondoc::write(d, &mut buf).map_err(|e| io("encode a document for", &e))?;
             bytes += buf.len() as i64 + 32;
-            records.push((self.records + i as i64 + 1, buf));
+            records.push((self.next_id + i as i64 + 1, buf));
         }
         let stored = match self.to.as_mut().expect("opened above") {
             SpillTo::Table(table) => {
@@ -1289,8 +1297,44 @@ impl CacheSpill {
         crate::memlimit::record_window_spill(docs.len() as i64, bytes, stored - self.stored);
         self.stored = stored;
         self.spills += 1;
+        self.next_id += docs.len() as i64;
         self.records += docs.len() as i64;
         self.bytes += bytes;
+        Ok(())
+    }
+
+    /// A new partition begins: mongod's `PartitionIterator::resetCache`
+    /// clears its `SpillableDeque`, which truncates the spill table it has
+    /// (`truncateSpillTable`, in its own transaction) and numbers the next
+    /// partition's records from 1 again. A file spill only renumbers.
+    fn new_partition(&mut self) -> R<()> {
+        if let Some(SpillTo::Table(table)) = self.to.as_mut() {
+            table.truncate().map_err(|e| {
+                Fallback::mongo(
+                    1,
+                    format!("$setWindowFields could not truncate its spill table: {e}"),
+                )
+            })?;
+        }
+        self.next_id = 0;
+        Ok(())
+    }
+
+    /// Measure the spill table as mongod's `SpillableDeque::finalize` does
+    /// when the stage ends (`updateStorageSizeStat`), keeping the larger of
+    /// that and what the spills measured (`SpillingStats::
+    /// updateSpilledDataStorageSize` keeps the maximum). A file spill has
+    /// nothing more to say.
+    fn measure_final(&mut self) -> R<()> {
+        if let Some(SpillTo::Table(table)) = self.to.as_ref() {
+            let now = table.storage_size().map_err(|e| {
+                Fallback::mongo(
+                    1,
+                    format!("$setWindowFields could not measure its spill table: {e}"),
+                )
+            })?;
+            self.stored = self.stored.max(now);
+        }
         Ok(())
     }
 
@@ -1539,6 +1583,7 @@ fn run_cache(
     if n == 0 {
         return Ok(());
     }
+    spill.new_partition()?;
     let last = n as i64 - 1;
     let budget = crate::memlimit::budgets().window_fields;
     let size = |i: usize| sizer.of(docs, slots[i]);
@@ -3366,6 +3411,7 @@ mod budget_tests {
         struct Seen {
             ids: Vec<i64>,
             tables: usize,
+            truncated: usize,
             dropped: usize,
         }
         struct Engine(Arc<Mutex<Seen>>);
@@ -3387,6 +3433,10 @@ mod budget_tests {
             }
             fn storage_size(&self) -> Result<i64, String> {
                 Ok(4096)
+            }
+            fn truncate(&mut self) -> Result<(), String> {
+                self.0.lock().unwrap().truncated += 1;
+                Ok(())
             }
             fn drop_table(self: Box<Self>) -> Result<(), String> {
                 self.0.lock().unwrap().dropped += 1;

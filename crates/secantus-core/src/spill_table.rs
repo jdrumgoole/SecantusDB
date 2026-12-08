@@ -38,6 +38,11 @@ pub trait SpillTable {
     /// manager counts it.
     fn storage_size(&self) -> Result<i64, String>;
 
+    /// Remove every record and keep the table: mongod's
+    /// `SpillTable::truncate`, which a window stage's cache
+    /// (`SpillableDeque::clear`) runs at each new partition.
+    fn truncate(&mut self) -> Result<(), String>;
+
     /// Drop the table, answering the error a drop on `Drop` could only
     /// print.
     fn drop_table(self: Box<Self>) -> Result<(), String>;
