@@ -176,6 +176,78 @@ throughput each patch was justified by:
     it and fix it with the classification.
   - **mongod 8.2.11 opens with `prefetch=(available=true,default=false)`**,
     a 12.0 key. Include it in the phase 3 audit.
+- **2026-12-08, phase 6 (throughput), first pass.** Base is `main` at
+  `f71236d99` (WT 11.2, crates tree `51d0686`). The branch is `aa2b6fb6a`
+  (WT 12.0, tree `0f73e16`). Every binary's `--version` tree was checked.
+  Both arms are patched (dsync on macOS, fsync on Linux). Stock 12.0
+  without the patches was not measured, so phase 2's "does 12.0 group
+  commits itself" question is still open. Raw results are in the probe
+  worktree's `.scratch/bench-mac/` and `.scratch/bench-linux/`.
+  - **macOS** (12-core arm64, release builds without PGO, mongod 8.2.11;
+    rounds alternate base and branch):
+    - **`secantusd-pg` durable:**
+      - Insert at 1, 4 and 8 clients: +1.6%, +3.1%, +0.8%.
+      - Update at 1, 4, 8 and 16 clients: −0.5%, 0.0%, +0.5%, +0.3%.
+      - Insert at 16 clients first read −7.6%. Rerun as five
+        alternations: means 39,325 against 38,573, medians 42,273 against
+        40,727, both arms noisy (base min 28,044). That is 16 clients
+        plus the server on 12 cores. At 8 clients every round agreed
+        within 1.6%.
+    - **`secantusd-mdb` writer scaling** at 1, 2, 4 and 8 writers: +1.0%,
+      −0.7%, +0.7%, −2.3%. The 8-writer branch runs spread from 25.5k to
+      31.6k.
+    - **Latency:** all nine workloads within ±1.7%.
+    - **Clean.** The wheel's CMake build also builds 12.0 with the full
+      patch list on macOS (a phase-7 item).
+  - **Linux `secantusd-pg`** (`bench/do_pg_bench.py --server-ref`, new on
+    this branch):
+    - c-16 server, two c-8 client droplets, lon1, ext4 at about 17k
+      fdatasync/s, PostgreSQL 16.16 the control.
+    - Two rounds in opposite orders, because round 1 (base first) saw the
+      control drift down.
+    - Change in our ops/s, branch against base, round 1 / round 2, then
+      relative to the control:
+
+      | workload | clients | ours | against PG 16 |
+      | --- | --- | --- | --- |
+      | insert, one table each | 1 | −4.6% / −7.4% | −7.3% / −9.3% |
+      | insert, one table each | 4 | −0.8% / +3.7% | +0.4% / +10.0% |
+      | insert, one table each | 8 | −3.2% / +0.4% | −2.0% / +4.1% |
+      | insert, shared table | 8 | −3.9% / +0.4% | −1.0% / +2.8% |
+      | update by primary key | 1 | −4.2% / −4.0% | +6.5% / −5.5% |
+      | update by primary key | 4 | −6.1% / −4.3% | −2.6% / −2.0% |
+      | update by primary key | 8 | −9.1% / −7.7% | −0.4% / −3.3% |
+      | select by primary key | 1 | −1.2% / −1.2% | +14.4% / −1.1% |
+      | select by primary key | 4 | −3.0% / +1.0% | +5.7% / +3.7% |
+      | select by primary key | 8 | −5.9% / +1.5% | −2.2% / +3.4% |
+
+    - Group commit holds: insert at 8 clients is flat. The patch's own
+      win was +10–18%.
+    - **Not yet explained, so it blocks the PR:**
+      - Update falls 4–9% in both orders.
+      - Single-client insert falls 5–7%, and 7–9% against the control, in
+        both orders.
+    - The control's update rows also fell in both orders. `do_pg_bench`
+      runs all PostgreSQL trials of a workload and then all of ours, so
+      the control doesn't cancel what happens during our trials.
+    - Ruled out by reading the source:
+      - the sys crate's `build.rs` is unchanged;
+      - the x86 CRC32 sources and their selection are unchanged.
+    - 12.0 dropped Linux's `WT_BUFFER_ALIGNMENT_DEFAULT` 4096 (O_DIRECT
+      only); not expected to matter.
+    - Next: a loopback A/B on one c-16 droplet. Alternate base and branch
+      several times on update (1/4/8 clients) and single-client insert,
+      and take WT statistics per run (log syncs, bytes written, eviction).
+  - **Linux `secantusd-mdb`** (`invoke do-perf`'s `perf`; one s-8vcpu-16gb
+    droplet; base then branch; mongod 8.0.38 the control):
+    - The droplet is noisy (shared vCPU). mongod's own latency moved −6%
+      to −19% between the runs, and single scaling runs spread 20–30%.
+    - Against mongod, seven of nine latency workloads are within ±5%.
+      Insert (+10%) and aggregate_multistage (+14%) moved because mongod
+      sped up more than ours did; our raw times fell 8% and 7%.
+    - Our writer medians rose at every count: +6%, +10%, +17%, +1%.
+    - No regression this droplet can see, but it can't resolve one below
+      about 10%.
 
 ## Phases
 
