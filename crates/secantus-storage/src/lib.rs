@@ -3307,6 +3307,14 @@ const DEFAULT_CONFIG: &str = "create,session_max=1000,cache_size=4G,\
 /// `--sync-on-commit`). Mirrors `storage.py`'s config assembly and matches
 /// [`DEFAULT_CONFIG`] byte-for-byte for the engine defaults (`"4G"`, `1000`,
 /// `false`) — see the `wt_config_matches_default` test.
+/// The engine options mongod 8.2.11 opens WiredTiger 12 with beyond its
+/// cache, log and messages (measured 2026-12-08 from its `Opening
+/// WiredTiger` line, RM-611): pre-fetch's thread pool started, and pre-fetch
+/// on for no session unless it asks. Appended by the MongoDB server.
+pub fn mongod_engine_config() -> &'static str {
+    "prefetch=(available=true,default=false)"
+}
+
 /// The message configuration mongod 8.2.11 opens WiredTiger with (measured
 /// 2026-11-16 from its `Opening WiredTiger` line): JSON messages, and the
 /// recovery, checkpoint and compaction progress at verbosity 1 with each
@@ -3572,7 +3580,7 @@ impl std::fmt::Display for StorageError {
             StorageError::QueryError { errmsg, .. } => write!(f, "{errmsg}"),
             StorageError::TransactionTooLargeForCache => write!(
                 f,
-                "Transaction is too large and will not fit in the storage engine cache"
+                "transaction is too large and will not fit in the storage engine cache"
             ),
             StorageError::ImmutableField => write!(
                 f,
@@ -3600,33 +3608,110 @@ impl std::fmt::Display for StorageError {
     }
 }
 impl std::error::Error for StorageError {}
-/// Turn a WiredTiger rollback reason into the error it deserves: cache
-/// pressure (`WT_CACHE_OVERFLOW`, `WT_OLDEST_FOR_EVICTION`, as mongod 8.2's
-/// `rollbackReasonWasCachePressure` reads them) is
+/// mongod 8.2's `transactionTooLargeForCacheThreshold`: the share of the
+/// cache's dirty leaf bytes a transaction rolled back under cache pressure
+/// must exceed to be `TransactionTooLargeForCache` rather than a retryable
+/// conflict. From 0 to 1, default 0.75; 1 turns the error off. A process
+/// global, as mongod's is; the server sets it from the parameter.
+static TXN_TOO_LARGE_FOR_CACHE_THRESHOLD: AtomicU64 = AtomicU64::new(0x3FE8_0000_0000_0000);
+
+/// Set mongod's `transactionTooLargeForCacheThreshold` (see
+/// [`transaction_too_large_for_cache_threshold`]).
+pub fn set_transaction_too_large_for_cache_threshold(threshold: f64) {
+    TXN_TOO_LARGE_FOR_CACHE_THRESHOLD.store(threshold.to_bits(), Ordering::Relaxed);
+}
+
+/// mongod's `transactionTooLargeForCacheThreshold` as last set (0.75 until
+/// then).
+pub fn transaction_too_large_for_cache_threshold() -> f64 {
+    f64::from_bits(TXN_TOO_LARGE_FOR_CACHE_THRESHOLD.load(Ordering::Relaxed))
+}
+
+/// mongod's `txnExceededCacheThreshold`: the transaction's dirty bytes over
+/// the cache's dirty leaf bytes, as a double, above the threshold. Divided
+/// as mongod divides, so an empty cache reads as infinite and 0/0 as NaN,
+/// which is never above.
+fn txn_exceeded_cache_threshold(txn_dirty: i64, cache_dirty: i64, threshold: f64) -> bool {
+    (txn_dirty as f64 / cache_dirty as f64) > threshold
+}
+
+/// mongod's `cacheIsInsufficientForTransaction`: `session`'s
+/// `txn_bytes_dirty` against the connection's `cache_bytes_dirty_leaf`.
+fn cache_is_insufficient_for_transaction(
+    session: &Session,
+    threshold: f64,
+) -> secantus_wt::Result<bool> {
+    let txn = session.statistic(
+        "statistics:session",
+        secantus_wt::stat::WT_STAT_SESSION_TXN_BYTES_DIRTY,
+    )?;
+    let cache = session.statistic(
+        "statistics:",
+        secantus_wt::stat::WT_STAT_CONN_CACHE_BYTES_DIRTY_LEAF,
+    )?;
+    Ok(txn_exceeded_cache_threshold(txn, cache, threshold))
+}
+
+/// What a multi-document transaction rolled back under cache pressure
+/// answers, as mongod 8.2's `throwAppropriateException` decides it:
 /// `TransactionTooLargeForCache` (not retryable -- a retry rebuilds the same
-/// unevictable pile), anything else is the retryable `WriteConflict`. An
-/// absent reason stays a `WriteConflict`, the safe default: it keeps the
-/// retry behaviour every caller already has.
-fn classify_rollback(reason: Option<RollbackReason>) -> StorageError {
+/// unevictable pile) when the threshold is below 1 and the transaction holds
+/// more than that share of the cache's dirty bytes; otherwise a retryable
+/// `WriteConflict`. (Outside a transaction mongod would raise
+/// `TemporarilyUnavailable` there; inside one it turns that into the same
+/// `WriteConflict`, and only a transaction's rollbacks reach this.)
+fn cache_pressure_error(insufficient: bool, threshold: f64) -> StorageError {
+    if threshold < 1.0 && insufficient {
+        StorageError::TransactionTooLargeForCache
+    } else {
+        StorageError::WriteConflict
+    }
+}
+
+/// [`cache_pressure_error`] for `session`'s transaction, from its statistics.
+/// A statistic that cannot be read is that error, not a guess (mongod
+/// asserts there).
+fn cache_pressure_error_for(session: &Session) -> StorageError {
+    let threshold = transaction_too_large_for_cache_threshold();
+    match cache_is_insufficient_for_transaction(session, threshold) {
+        Ok(insufficient) => cache_pressure_error(insufficient, threshold),
+        Err(e) => StorageError::Wt(e),
+    }
+}
+
+/// Turn a WiredTiger rollback into the error it deserves: a rollback under
+/// cache pressure (`WT_CACHE_OVERFLOW`, `WT_OLDEST_FOR_EVICTION`, as mongod
+/// 8.2's `rollbackReasonWasCachePressure` reads them) is decided by
+/// [`cache_pressure_error`]; anything else is the retryable `WriteConflict`.
+/// An absent reason stays a `WriteConflict`, the safe default: it keeps the
+/// retry behaviour every caller already has. `pressure` is asked only for a
+/// cache-pressure rollback.
+fn classify_rollback(
+    reason: Option<RollbackReason>,
+    pressure: impl FnOnce() -> StorageError,
+) -> StorageError {
     match reason {
-        Some(r) if r.is_cache_pressure() => StorageError::TransactionTooLargeForCache,
+        Some(r) if r.is_cache_pressure() => pressure(),
         _ => StorageError::WriteConflict,
     }
+}
+
+/// The active user transaction's session, if a statement of one is running on
+/// this thread.
+fn active_txn_session<'a>() -> Option<&'a Session> {
+    let p = ACTIVE_TXN_SESSION.with(|c| c.get());
+    // SAFETY: as `active_txn_rollback_reason` below: the pointer names a
+    // `Session` the running statement's `with_user_transaction` owns for the
+    // statement's whole duration on this thread, and the caller uses it only
+    // within the error conversion that statement is in.
+    (!p.is_null()).then(|| unsafe { &*p })
 }
 
 /// The active user transaction's rollback reason, if a statement of one is
 /// running on this thread. Read immediately after a failing call, which is the
 /// only point WiredTiger's buffer still holds this transaction's reason.
 fn active_txn_rollback_reason() -> Option<RollbackReason> {
-    let p = ACTIVE_TXN_SESSION.with(|c| c.get());
-    if p.is_null() {
-        return None;
-    }
-    // SAFETY: identical to `op_session` — `with_user_transaction` installs this
-    // pointer to a `Session` it owns for the strict duration of the statement
-    // running on THIS thread, and we are inside that statement (the error being
-    // converted came out of it).
-    unsafe { &*p }.rollback_reason()
+    active_txn_session()?.rollback_reason()
 }
 
 impl From<WtError> for StorageError {
@@ -3647,7 +3732,13 @@ impl From<WtError> for StorageError {
         // it rolled back settles it either way, and reports the same
         // `TransactionTooLargeForCache` mongod does.
         if e.is_rollback() {
-            classify_rollback(active_txn_rollback_reason())
+            // The reason first: WiredTiger resets it at the session's next call,
+            // which reading the statistics is.
+            let reason = active_txn_rollback_reason();
+            classify_rollback(reason, || match active_txn_session() {
+                Some(session) => cache_pressure_error_for(session),
+                None => StorageError::TransactionTooLargeForCache,
+            })
         } else {
             StorageError::Wt(e)
         }
@@ -9854,6 +9945,10 @@ impl Storage {
                     // to the failing transaction and does not survive the next
                     // call on this session.
                     let why = session.rollback_reason();
+                    // Classified before the rollback, while the transaction's
+                    // statistics are still its own (mongod reads them there).
+                    let rolled_back =
+                        classify_rollback(why.clone(), || cache_pressure_error_for(&session));
                     let _ = session.rollback_transaction(None);
                     const EINVAL: i32 = 22;
                     if untimestamped && begin.is_none() && e.code == EINVAL && why.is_none() {
@@ -9867,7 +9962,7 @@ impl Storage {
                         )));
                     }
                     if e.is_rollback() || e.code == EINVAL {
-                        return Err(classify_rollback(why));
+                        return Err(rolled_back);
                     }
                     return Err(e.into());
                 }
@@ -14094,8 +14189,19 @@ impl Storage {
         // is ~2x the emitted-entry bytes (doc rows + oplog rows). Checked
         // after the statement; its writes roll back with the transaction when
         // the command layer aborts it (any failed in-txn statement does).
+        //
+        // The check stands in for WiredTiger rolling the transaction back
+        // under cache pressure, which mongod's engine does long before this
+        // and ours does not reach (on 2026-12-08 a 256M-cache store with the
+        // check off sat at 13% dirty for minutes, every insert slower than
+        // the last): so it answers as mongod answers that rollback, by the
+        // transaction's share of the cache's dirty bytes against
+        // `transactionTooLargeForCacheThreshold`.
         if 2 * handle.dirty_bytes > self.txn_dirty_limit {
-            return Err(StorageError::TransactionTooLargeForCache);
+            return Err(match handle.session.as_ref() {
+                Some(session) => cache_pressure_error_for(session),
+                None => StorageError::TransactionTooLargeForCache,
+            });
         }
         Ok(out)
     }
@@ -14240,7 +14346,9 @@ impl Storage {
                     // isn't a conflict is a durability signal.
                     const EINVAL: i32 = 22;
                     if e.is_rollback() || e.code == EINVAL {
-                        return Err(classify_rollback(why));
+                        return Err(classify_rollback(why, || {
+                            cache_pressure_error_for(&session)
+                        }));
                     }
                     return Err(e.into());
                 }
@@ -30403,7 +30511,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    classify_rollback(reason(sub)),
+                    classify_rollback(reason(sub), || StorageError::TransactionTooLargeForCache),
                     StorageError::TransactionTooLargeForCache
                 ),
                 "{sub}"
@@ -30418,10 +30526,40 @@ mod tests {
         // conflict a hard error.
         for why in [reason(secantus_wt::sub_level::WT_WRITE_CONFLICT), None] {
             assert!(
-                matches!(classify_rollback(why.clone()), StorageError::WriteConflict),
+                matches!(
+                    classify_rollback(why.clone(), || panic!("not cache pressure")),
+                    StorageError::WriteConflict
+                ),
                 "{why:?}"
             );
         }
+    }
+
+    /// mongod 8.2's `throwAppropriateException` for a cache-pressure
+    /// rollback: too large for the cache only while the threshold is below 1
+    /// and the transaction holds more than that share of the dirty bytes.
+    #[test]
+    fn cache_pressure_answers_by_the_threshold() {
+        assert!(matches!(
+            cache_pressure_error(true, 0.75),
+            StorageError::TransactionTooLargeForCache
+        ));
+        assert!(matches!(
+            cache_pressure_error(false, 0.75),
+            StorageError::WriteConflict
+        ));
+        // 1 turns the error off, however large the transaction.
+        assert!(matches!(
+            cache_pressure_error(true, 1.0),
+            StorageError::WriteConflict
+        ));
+        // `txnExceededCacheThreshold`'s division, as mongod's.
+        assert!(txn_exceeded_cache_threshold(80, 100, 0.75));
+        assert!(!txn_exceeded_cache_threshold(75, 100, 0.75));
+        assert!(!txn_exceeded_cache_threshold(70, 100, 0.75));
+        assert!(txn_exceeded_cache_threshold(1, 0, 0.75));
+        assert!(!txn_exceeded_cache_threshold(0, 0, 0.75));
+        assert_eq!(transaction_too_large_for_cache_threshold(), 0.75);
     }
 
     /// `wt_config` with the engine defaults must produce the exact

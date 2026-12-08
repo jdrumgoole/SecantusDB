@@ -1642,6 +1642,10 @@ impl CmdStorage for StorageAdapter {
             });
     }
 
+    fn set_transaction_too_large_for_cache_threshold(&self, threshold: f64) {
+        secantus_storage::set_transaction_too_large_for_cache_threshold(threshold);
+    }
+
     fn spill_engine_status(
         &self,
     ) -> Option<Result<(i64, String, Vec<(String, i64)>), StorageError>> {
@@ -2227,7 +2231,7 @@ fn map_err(e: WtError) -> StorageError {
         // transaction hits the same wall (mongod labels 388 with nothing).
         WtError::TransactionTooLargeForCache => StorageError::WriteError {
             code: 388,
-            errmsg: "Transaction is too large and will not fit in the storage engine cache"
+            errmsg: "transaction is too large and will not fit in the storage engine cache"
                 .to_string(),
             exec: false,
         },

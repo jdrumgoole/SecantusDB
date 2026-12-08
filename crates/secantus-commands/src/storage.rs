@@ -1555,6 +1555,12 @@ pub trait Storage: Send + Sync {
     /// Default: nothing to set, a backend with no batched delete.
     fn set_batched_delete_targets(&self, _targets: BatchedDeleteTargets) {}
 
+    /// Change mongod's `transactionTooLargeForCacheThreshold`: the share of
+    /// the cache's dirty bytes a transaction rolled back under cache
+    /// pressure must hold to be `TransactionTooLargeForCache`. Default:
+    /// nothing to set, a backend with no such rollback.
+    fn set_transaction_too_large_for_cache_threshold(&self, _threshold: f64) {}
+
     /// The spill engine's `serverStatus.spillWiredTiger` numbers: the bytes
     /// its tables hold on disk, its version and its statistics,
     /// `(description, value)` in its order. Default: `None`, a backend with

@@ -706,7 +706,7 @@ fn empty_ts_flag_problem(doc: &Document) -> Option<CommandError> {
 }
 
 /// The documents or statements of a write, without the nulls mongod drops.
-fn write_statements<'a>(doc: &'a Document, field: &str) -> Vec<&'a Bson> {
+pub(crate) fn write_statements<'a>(doc: &'a Document, field: &str) -> Vec<&'a Bson> {
     match doc.get(field) {
         Some(Bson::Array(items)) => items.iter().filter(|v| !matches!(v, Bson::Null)).collect(),
         _ => Vec::new(),

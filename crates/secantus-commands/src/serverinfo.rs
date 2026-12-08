@@ -908,6 +908,12 @@ fn listed(test_commands: bool) -> Vec<(&'static str, bool, Bson)> {
             Bson::String(crate::query_stats::DEFAULT_CACHE_SIZE.into()),
         ),
         ("internalQueryStatsSampleRate", true, Bson::Double(0.0)),
+        // The TransactionTooLargeForCache threshold (`crate::params`).
+        (
+            crate::params::TXN_TOO_LARGE_THRESHOLD,
+            true,
+            Bson::Double(0.75),
+        ),
         // The logical session cache (`crate::logical_sessions`): how long a
         // session record lives, and how often the cache refreshes and reaps.
         // Startup only, as on mongod 8.2.11.

@@ -353,8 +353,9 @@ def mongod_rs_failpoints() -> Iterator[Any]:
     yield from _replica_set("enableTestCommands=1")
 
 
-def _replica_set(*parameters: str) -> Iterator[Any]:
-    """A throwaway single-node replica set, with `parameters` set."""
+def _replica_set(*parameters: str, extra_args: tuple[str, ...] = ()) -> Iterator[Any]:
+    """A throwaway single-node replica set, with `parameters` set and
+    `extra_args` on its command line (`--wiredTigerCacheSizeGB`)."""
     from tests.mongod_reference import MONGOD, _host_port, _start_mongod, _stop_mongod
 
     assert MONGOD, "no mongod on PATH: the reference server is required"
@@ -365,6 +366,7 @@ def _replica_set(*parameters: str) -> Iterator[Any]:
             "--setParameter",
             f"delinquentAcquisitionIntervalMillis={NO_DELINQUENCY_MILLIS}",
             *(arg for p in parameters for arg in ("--setParameter", p)),
+            *extra_args,
         )
     )
     try:

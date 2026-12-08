@@ -196,6 +196,14 @@ pub mod sub_level {
     pub use crate::sys::{WT_CACHE_OVERFLOW, WT_NONE, WT_OLDEST_FOR_EVICTION, WT_WRITE_CONFLICT};
 }
 
+/// The statistics mongod 8.2 reads to decide whether a transaction rolled
+/// back under cache pressure was too large for the cache
+/// (`wiredtiger_error_util.cpp`, `cacheIsInsufficientForTransaction`): the
+/// session's dirty bytes and the connection's dirty leaf bytes.
+pub mod stat {
+    pub use crate::sys::{WT_STAT_CONN_CACHE_BYTES_DIRTY_LEAF, WT_STAT_SESSION_TXN_BYTES_DIRTY};
+}
+
 /// The most recent WiredTiger errors a connection keeps for [`PANIC_FILE`].
 const ERRORS_HELD: usize = 32;
 
@@ -528,6 +536,7 @@ impl Connection {
             txn_end: RefCell::new(Vec::new()),
             stats: self.stats,
             stats_cursor: RefCell::new(None),
+            txn_taken: Cell::new((0, 0)),
         })
     }
 }
@@ -620,6 +629,12 @@ pub struct Session {
     /// a reset clears the session's statistics and makes the next step copy
     /// them afresh, so each later read costs no cursor open (RM-365).
     stats_cursor: RefCell<Option<Cursor>>,
+    /// The running transaction's `txn_bytes_dirty` and `txn_updates` as last
+    /// taken. WiredTiger 12 keeps the two for the whole transaction (they are
+    /// `no_clear`: a statistics reset leaves them) and zeroes them when it
+    /// ends, so a statement's share is the difference from this, as mongod
+    /// 8.2 takes it (RM-364, RM-385). Zero when a transaction begins or ends.
+    txn_taken: Cell<(i64, i64)>,
 }
 
 /// A callback run once when a transaction ends: `true` for a commit.
@@ -729,6 +744,7 @@ impl Session {
     pub fn begin_transaction(&self, config: Option<&str>) -> Result<()> {
         self.txn(unsafe { (*self.ptr).begin_transaction }, config)?;
         self.in_txn.set(true);
+        self.txn_taken.set((0, 0));
         Ok(())
     }
     /// Commit the running transaction. WiredTiger rolls a transaction back
@@ -771,6 +787,7 @@ impl Session {
     /// they were registered.
     fn end_transaction(&self, committed: bool) {
         self.in_txn.set(false);
+        self.txn_taken.set((0, 0));
         let hooks = std::mem::take(&mut *self.txn_end.borrow_mut());
         for hook in hooks {
             hook(committed);
@@ -893,6 +910,17 @@ impl Session {
         Some(RollbackReason { sub_level, message })
     }
 
+    /// One statistic, by its key, from a `statistics:` cursor over `uri`:
+    /// `statistics:session` for this session's own, `statistics:` for the
+    /// connection's. mongod's `WiredTigerUtil::getStatisticsValue`. A fresh
+    /// cursor each call, so nothing is answered from an earlier copy.
+    pub fn statistic(&self, uri: &str, key: u32) -> Result<i64> {
+        let cursor = self.open_cursor(uri, None)?;
+        cursor.set_key_i(key as i32);
+        cursor.search()?;
+        cursor.get_stat_value()
+    }
+
     fn txn(
         &self,
         f: Option<unsafe extern "C" fn(*mut sys::WT_SESSION, *const c_char) -> c_int>,
@@ -933,13 +961,13 @@ pub struct OperationStats {
     /// `dhandle lock wait time (usecs)`.
     pub handle_lock_wait_micros: i64,
     /// `dirty bytes in this txn`: what a transaction still running has
-    /// added to the cache. A transaction that has ended has none: this
-    /// engine keeps the count until the next one begins, so a session read
-    /// after its transaction ended gives none.
+    /// added to the cache since this session's statistics were last taken
+    /// (WiredTiger 12 counts it for the whole transaction, no reset clears
+    /// it, and it is zeroed when the transaction ends; see `txn_taken`). A
+    /// session read outside a transaction gives none.
     pub txn_bytes_dirty: i64,
-    /// `number of updates in this txn` (`cmake/patch_wt_txn_updates.py`,
-    /// WiredTiger 11's): the new updates a transaction still running has
-    /// linked into pages, kept and cleared as `txn_bytes_dirty` is.
+    /// `number of updates in this txn`: the new updates a transaction still
+    /// running has linked into pages, taken as `txn_bytes_dirty` is.
     pub txn_updates: i64,
 }
 
@@ -1039,7 +1067,9 @@ fn note_operation_stats(stats: &OperationStats) {
 
 impl Session {
     /// This session's statistics (`statistics:session`), cleared afterwards
-    /// when `clear`. A session starts at zero when it opens.
+    /// when `clear`. A session starts at zero when it opens. The running
+    /// transaction's dirty bytes and updates, which no reset clears, are what
+    /// it added since they were last cleared this way (`txn_taken`).
     pub fn statistics(&self, clear: bool) -> Result<OperationStats> {
         if !self.stats {
             return Ok(OperationStats::default());
@@ -1085,7 +1115,14 @@ impl Session {
                 _ => {}
             }
         }
+        let held_now = (out.txn_bytes_dirty, out.txn_updates);
+        let (dirty, updates) = self.txn_taken.get();
+        // Below what was taken, the transaction it was taken from is over.
+        let since = |now: i64, taken: i64| if now >= taken { now - taken } else { now };
+        out.txn_bytes_dirty = since(held_now.0, dirty);
+        out.txn_updates = since(held_now.1, updates);
         if clear {
+            self.txn_taken.set(held_now);
             // Zeroes the session's statistics and re-reads them at the next
             // step (`__curstat_reset`).
             cursor.reset()?;
@@ -1334,6 +1371,10 @@ impl Cursor {
         let mut v: c_int = 0;
         check(unsafe { cur_fn!(self, get_key)(self.ptr, &mut v as *mut c_int) })?;
         Ok(v)
+    }
+    /// `key_format=i` -- position a `statistics:` cursor on one statistic.
+    pub fn set_key_i(&self, key: i32) {
+        unsafe { cur_fn!(self, set_key)(self.ptr, key as c_int) };
     }
     /// `key_format=III` -- a `log:` cursor's key: the record's log file
     /// number, its offset in the file, and its counter within the record.
