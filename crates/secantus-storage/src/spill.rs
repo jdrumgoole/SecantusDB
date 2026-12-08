@@ -425,6 +425,29 @@ impl SpillTable {
         }
     }
 
+    /// Remove every record and keep the table, in one transaction: mongod's
+    /// `WiredTigerRecordStore::wtTruncate`, a truncate from the least record
+    /// id to the greatest.
+    pub fn truncate(&mut self) -> Result<()> {
+        let session = self.session();
+        session.begin_transaction(None)?;
+        let done = (|| -> Result<()> {
+            let start = session.open_cursor(&self.uri, None)?;
+            start.set_key_q(i64::MIN);
+            let stop = session.open_cursor(&self.uri, None)?;
+            stop.set_key_q(i64::MAX);
+            session.truncate_range(&start, &stop)?;
+            Ok(())
+        })();
+        match done {
+            Ok(()) => session.commit_transaction(None).map_err(Into::into),
+            Err(e) => {
+                session.rollback_transaction(None)?;
+                Err(e)
+            }
+        }
+    }
+
     /// The table's file size, as WiredTiger's block manager counts it.
     pub fn storage_size(&self) -> Result<i64> {
         table_size(self.session(), &self.uri)
@@ -478,6 +501,10 @@ impl secantus_core::spill_table::SpillTable for SpillTable {
 
     fn storage_size(&self) -> std::result::Result<i64, String> {
         SpillTable::storage_size(self).map_err(|e| e.to_string())
+    }
+
+    fn truncate(&mut self) -> std::result::Result<(), String> {
+        SpillTable::truncate(self).map_err(|e| e.to_string())
     }
 
     fn drop_table(self: Box<Self>) -> std::result::Result<(), String> {

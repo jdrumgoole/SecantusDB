@@ -455,3 +455,18 @@ layout) does not change, so no `secantus.format` bump. A store written by a
 - New 12.0 features mongod 8.2 does not use.
 - The `disaggregated` / page-log methods 12.0 adds (`add_page_log`,
   `get_page_log`).
+
+## RM-611 closed (2026-12-08)
+
+The engine move left the 28 MB window spill at 4096 bytes against mongod's
+73728, with both servers on the same WiredTiger 12.0 spill engine. The rest
+was how the stage used its table:
+
+- mongod truncates the table at each new partition
+  (`PartitionIterator::resetCache` → `SpillableDeque::clear` →
+  `truncateSpillTable`) and restarts its record ids.
+- mongod measures the table once more when the stage ends
+  (`SpillableDeque::finalize`), keeping the larger size.
+
+This server now does both, and the gap test passes (73728 on three runs out
+of three). It is now a `backlog_fixed` regression test.

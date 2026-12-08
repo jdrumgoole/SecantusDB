@@ -1650,6 +1650,10 @@ mod tests {
             fn storage_size(&self) -> Result<i64, String> {
                 Ok(4096)
             }
+            fn truncate(&mut self) -> Result<(), String> {
+                self.0.lock().unwrap().rows.clear();
+                Ok(())
+            }
             fn drop_table(self: Box<Self>) -> Result<(), String> {
                 self.0.lock().unwrap().dropped += 1;
                 Ok(())
