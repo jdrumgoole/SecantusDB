@@ -314,6 +314,52 @@ throughput each patch was justified by:
     dirty where mongod's WiredTiger rolls the transaction back (its
     cache-stuck test never fires for us). It now answers as mongod
     answers that rollback. Why it never fires is not yet diagnosed.
+- **2026-12-08, phase 4 (crate tests), green:**
+  - `fmt` and `clippy -D warnings`: all seven WT-linked crates, plus the
+    workspace's commands and server crates.
+  - Tests:
+    - `secantus-wt` 25/25 (23 before);
+    - `secantus-storage` 556/556;
+    - `secantus-storage-adapter` 471/471;
+    - `secantusdb` 31/31;
+    - `secantus-pg` 519/519;
+    - `secantus-commands` 778/778.
+- **2026-12-08, phase 5 (fidelity).** Debug builds of both servers at one
+  crates tree, mongod 8.2.11, PostgreSQL 15.20 on 5415.
+  - `tests/mongod_live`: 3,577/3,577.
+  - **MongoDB verifier:** 18 open, the rest passing, except the items
+    below.
+    - **WiredTiger 12 regressions found and fixed:**
+      - **RM-723 ×2, RM-756:** 12.0 refuses an unforced oldest or stable
+        timestamp behind the current one, which 11.2 ignored, so the
+        server would not open a killed mongod's store. Timestamps now only
+        move forward.
+      - **RM-1096 under load:** 12.0 itself rolled an oversized
+        transaction back mid-insert. That is now the reached document's
+        `writeError`, as on mongod.
+      - **RM-305:** the test pinned 11.2's four startup messages. On 12.0
+        the server writes mongod's fourteen exactly, and the test asserts
+        those.
+    - **Not RM-611:**
+      - RM-690: the reference mongod's own socket mode on macOS is
+        `0o5777`, so the test's literal is Linux's.
+      - RM-688: dbCheck throttle batches move under the verifier's
+        parallel load; 45/45 alone, twice.
+  - **PostgreSQL verifier:** 344 open. Nothing from RM-611:
+    - RP-1765: a latency ratio under load; passes alone.
+    - RP-1763: the shared reference cluster has `citext` and `pg_trgm`
+      installed.
+    - RP-1546 `FIXED?`: expected on the macOS reference, per its
+      docstring.
+- **2026-12-08, phase 7:**
+  - CLAUDE.md, the README, the build-and-test skill and the current-state
+    comments name 12.0.
+  - Cache keys include the WT gitlink, so they invalidate themselves.
+  - `wt-sys.yml` dispatched with Windows: Linux, macOS and Windows green.
+  - `psycopg-windows` dispatched: WiredTiger 12 built and linked
+    (226/226). The run then failed in `secantus-pgplan`, which has not
+    compiled on Windows since 2026-12-02. `main`'s weekly run fails the
+    same way. Filed as RP-2116.
   - **Linux `secantusd-mdb`** (`invoke do-perf`'s `perf`; one s-8vcpu-16gb
     droplet; base then branch; mongod 8.0.38 the control):
     - The droplet is noisy (shared vCPU). mongod's own latency moved −6%
