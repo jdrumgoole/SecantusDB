@@ -25,6 +25,13 @@ retryable write conflict.
 - `secantus-wt`: a transaction statement's `txnBytesDirty` and
   `txnNumUpdates` are what it added since the last statement. 12.0 no longer
   clears the two on a statistics reset (RM-364, RM-385).
+- `secantus-storage`: `compact` and `autoCompact` are WiredTiger 12's own,
+  asked with mongod 8.2's configuration strings. The models of WiredTiger
+  11.3's background compaction server, `free_space_target` check and dry
+  run, built because 11.2 had none, are gone. A dry run now answers
+  WiredTiger's estimate. Disabling `autoCompact` interrupts the file in hand.
+  The moving average is of bytes rewritten. The `background-compact`
+  statistics are WiredTiger's (RM-316, RM-317 retired).
 - `secantusd-mdb` opens WiredTiger with mongod 8.2.11's
   `prefetch=(available=true,default=false)` and message configuration.
 - `bench/do_pg_bench.py --server-ref`: builds `secantusd-pg` on the droplet

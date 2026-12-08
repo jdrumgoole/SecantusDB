@@ -193,15 +193,22 @@ pub const PANIC_FILE: &str = "secantus-panic.log";
 /// WiredTiger 12's sub-level errors (`WT_SESSION::get_last_error`) that
 /// [`RollbackReason`] carries and its callers test for.
 pub mod sub_level {
-    pub use crate::sys::{WT_CACHE_OVERFLOW, WT_NONE, WT_OLDEST_FOR_EVICTION, WT_WRITE_CONFLICT};
+    pub use crate::sys::{
+        WT_BACKGROUND_COMPACT_ALREADY_RUNNING, WT_CACHE_OVERFLOW, WT_NONE, WT_OLDEST_FOR_EVICTION,
+        WT_WRITE_CONFLICT,
+    };
 }
 
-/// The statistics mongod 8.2 reads to decide whether a transaction rolled
+/// The statistics mongod 8.2 reads by key: whether a transaction rolled
 /// back under cache pressure was too large for the cache
-/// (`wiredtiger_error_util.cpp`, `cacheIsInsufficientForTransaction`): the
-/// session's dirty bytes and the connection's dirty leaf bytes.
+/// (`wiredtiger_error_util.cpp`, `cacheIsInsufficientForTransaction`: the
+/// session's dirty bytes and the connection's dirty leaf bytes), and what a
+/// dry-run compaction would rewrite (`getIdentCompactRewrittenExpectedSize`).
 pub mod stat {
-    pub use crate::sys::{WT_STAT_CONN_CACHE_BYTES_DIRTY_LEAF, WT_STAT_SESSION_TXN_BYTES_DIRTY};
+    pub use crate::sys::{
+        WT_STAT_CONN_CACHE_BYTES_DIRTY_LEAF, WT_STAT_DSRC_BTREE_COMPACT_BYTES_REWRITTEN_EXPECTED,
+        WT_STAT_SESSION_TXN_BYTES_DIRTY,
+    };
 }
 
 /// The most recent WiredTiger errors a connection keeps for [`PANIC_FILE`].
@@ -822,6 +829,18 @@ impl Session {
     /// (0: none; the default is 1200).
     pub fn compact(&self, uri: &str, config: Option<&str>) -> Result<()> {
         self.on_object(unsafe { (*self.ptr).compact }, uri, config)
+    }
+
+    /// `WT_SESSION::compact` with no object: WiredTiger's background
+    /// compaction server, turned on (`background=true` and its options) or
+    /// off (`background=false`), as mongod's `autoCompact` drives it.
+    pub fn compact_background(&self, config: &str) -> Result<()> {
+        let cfg = CString::new(config).map_err(nul_err)?;
+        let f = unsafe { (*self.ptr).compact }.ok_or_else(|| WtError {
+            code: -1,
+            message: "this WiredTiger session method is not available".into(),
+        })?;
+        check(unsafe { f(self.ptr, ptr::null(), cfg.as_ptr()) })
     }
 
     /// `WT_SESSION::drop`: remove a table and (by default) its file. Needs

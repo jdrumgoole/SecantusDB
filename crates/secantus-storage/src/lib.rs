@@ -8883,11 +8883,6 @@ impl Storage {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        // Background compaction opens WT sessions and checkpoints: it stops
-        // before anything else is torn down (a file in hand finishes).
-        if let Err(e) = self.stop_auto_compact() {
-            fail("stopping background compaction", e);
-        }
         // Stop the background oplog pruner first: it opens WT sessions, so it
         // must be gone before the connection closes below. A parked pruner
         // wakes on the notify; a mid-sweep one finishes its bounded sweep.
@@ -9948,7 +9943,7 @@ impl Storage {
                     // Classified before the rollback, while the transaction's
                     // statistics are still its own (mongod reads them there).
                     let rolled_back =
-                        classify_rollback(why.clone(), || cache_pressure_error_for(&session));
+                        classify_rollback(why.clone(), || cache_pressure_error_for(session));
                     let _ = session.rollback_transaction(None);
                     const EINVAL: i32 = 22;
                     if untimestamped && begin.is_none() && e.code == EINVAL && why.is_none() {
@@ -13806,16 +13801,6 @@ impl Storage {
         while cursor.next()? {
             stats.push(cursor.get_value_stat()?);
         }
-        // WiredTiger 11.3's background-compaction counters, which 11.2 does
-        // not have: kept by this store's own server (`autoCompact`), and
-        // placed where 11.3 lists them, its statistics being in description
-        // order.
-        let background = self.background_compact_statistics();
-        let at = stats
-            .iter()
-            .position(|(d, _)| d.as_str() > background[0].0.as_str())
-            .unwrap_or(stats.len());
-        stats.splice(at..at, background);
         Ok((secantus_wt::version_string(), stats))
     }
 

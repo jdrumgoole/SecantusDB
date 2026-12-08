@@ -154,11 +154,16 @@ fn compact_gives_a_collections_free_space_back() {
         Some(document(1230))
     );
 
-    // Nothing left to give back.
-    assert_eq!(
-        st.compact(target, false, None).unwrap(),
-        CompactOutcome::Freed(0)
-    );
+    // Next to nothing left to give back: WiredTiger 12's compaction
+    // checkpoints first, which can free the last few pages of a file it has
+    // just compacted (16 KB here, 2026-12-08). The model of 11.3 this
+    // replaced said 0; this is the engine's own answer, mongod's call.
+    let before_again = tables_size(&st, &home, target);
+    let CompactOutcome::Freed(again) = st.compact(target, false, None).unwrap() else {
+        panic!("compact did not run");
+    };
+    assert!(again < 1 << 20, "a second compact freed {again}");
+    assert_eq!(again as u64, before_again - tables_size(&st, &home, target));
     drop(st);
 
     // The compacted store reopens with everything in it.
@@ -331,6 +336,23 @@ fn a_second_compact_of_the_same_collection_is_refused_while_one_runs() {
 /// `autoCompact`, once the server has taken up the previous change: until
 /// it has, 11.3 refuses any other (`Busy`), and that refusal is a timing,
 /// not what these tests are about.
+/// WiredTiger 12's `background-compact` statistics, which mongod 8.2 reports
+/// in `serverStatus.wiredTiger`, in its order.
+const BACKGROUND_STATISTICS: [&str; 12] = [
+    "background-compact: background compact failed calls",
+    "background-compact: background compact failed calls due to cache pressure",
+    "background-compact: background compact interrupted",
+    "background-compact: background compact moving average of bytes rewritten",
+    "background-compact: background compact recovered bytes",
+    "background-compact: background compact running",
+    "background-compact: background compact skipped file as it is part of the exclude list",
+    "background-compact: background compact skipped file as not meeting requirements for compaction",
+    "background-compact: background compact sleeps due to cache pressure",
+    "background-compact: background compact successful calls",
+    "background-compact: background compact timeout",
+    "background-compact: number of files tracked by background compaction",
+];
+
 fn ask(st: &Storage, enable: bool, run_once: bool, target: Option<i64>) -> AutoCompactOutcome {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
@@ -368,10 +390,10 @@ fn stat(st: &Storage, name: &str) -> i64 {
 fn auto_compact_compacts_in_the_background_and_reports_itself() {
     let home = temp_home();
     let st = open(&home);
-    // The counters are there before it is ever enabled, all zero, in
-    // WiredTiger 11.3's order and its place among the statistics.
+    // The counters are WiredTiger's own, there before it is ever enabled,
+    // all zero, each once, in their place among the statistics.
     let names: Vec<String> = background(&st).into_iter().map(|(d, _)| d).collect();
-    assert_eq!(names, secantus_storage::compact::BACKGROUND_STATISTICS);
+    assert_eq!(names, BACKGROUND_STATISTICS);
     let all = st.wt_statistics().unwrap().1;
     let first = all
         .iter()
