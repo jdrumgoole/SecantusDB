@@ -279,8 +279,41 @@ throughput each patch was justified by:
       - The A/B used loopback clients, not the client droplets. A
         network-only effect would need a third run to rule out, and
         nothing in the profile or disk counters points to one.
-    - **Phase 6 is passed on Linux for `secantusd-pg`.** Still open:
-      phase 2's stock-12.0 measurement without our patches.
+    - **Phase 6 is passed on Linux for `secantusd-pg`.**
+- **2026-12-08, phase 2's open question: stock 12.0 doesn't group commits
+  enough, so the fsync patch stays.**
+  - Setup: one c-16 droplet; the branch built twice, as shipped (B) and
+    with the two group-commit patchers left out of the sys-crate refresh
+    (S, `log.c` checked unpatched); loopback clients; six alternated
+    rounds; insert at 1/4/8/16 clients, update at 8.
+
+    | cell | B ops/s | S | B flushes/op | S flushes/op |
+    | --- | --- | --- | --- | --- |
+    | insert, 1 client | 3,146 | −0.3% | 1.00 | 1.00 |
+    | insert, 4 clients | 9,814 | +0.4% | 0.79 | 0.98 |
+    | insert, 8 clients | 14,536 | −7.7% | 0.54 | 0.70 |
+    | insert, 16 clients | 17,848 | −11.5% | 0.30 | 0.39 |
+    | update, 8 clients | 8,190 | −1.3% | 0.77 | 0.91 |
+
+  - At 8 and 16 clients every stock round is below every patched round.
+  - 12.0 groups some commits by itself (flushes per commit below 1), but
+    the patch saves a further fifth to a quarter of the flushes. That's
+    the patch's original +10–18%, now +8% and +13%.
+- **2026-12-08, phases 3–5 (MongoDB side):**
+  - `transactionTooLargeForCacheThreshold` and mongod's threshold check:
+    RM-1097, fixed.
+  - An oversized transaction's `InternalError` debug dump: RM-1096, found
+    while working it and fixed.
+  - Per-statement `txn*` statistics on 12.0: the RM-364 and RM-385
+    regression tests pass.
+  - `compact` / `autoCompact` are 12.0's own: RM-316 and RM-317 retired,
+    44 comparisons with mongod pass.
+  - Config audit: no key 12.0 removed is used anywhere; `prefetch` added
+    to the MongoDB server's open string.
+  - The dirty-budget guard stays: with it off, our server stalled at 13%
+    dirty where mongod's WiredTiger rolls the transaction back (its
+    cache-stuck test never fires for us). It now answers as mongod
+    answers that rollback. Why it never fires is not yet diagnosed.
   - **Linux `secantusd-mdb`** (`invoke do-perf`'s `perf`; one s-8vcpu-16gb
     droplet; base then branch; mongod 8.0.38 the control):
     - The droplet is noisy (shared vCPU). mongod's own latency moved −6%
