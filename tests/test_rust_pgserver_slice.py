@@ -22016,13 +22016,20 @@ def test_a_wiredtiger_panic_names_its_cause(tmp_path: Path) -> None:
     names the failing file and errno, where someone can read them (RP-1344):
     in the home's `secantus-panic.log`, and in the harness's report of a
     server that died while in use. Removing a live store's `journal/` is a
-    panic on demand: WiredTiger's log server lists the directory and panics
-    on its ENOENT. Before, the handler wrote the panic with `eprintln!`,
+    panic on demand once the log must move to a new file: WiredTiger cannot
+    open it (ENOENT) and panics. The log file is held at WiredTiger's
+    smallest, 100 KB, so the inserts below roll it at once. (WiredTiger
+    11.2's log server listed the directory every pass and panicked on that;
+    12.0 does not, and with 128 MB files nothing touched the directory on
+    Linux, RM-611.) Before, the handler wrote the panic with `eprintln!`,
     which panics itself when stderr cannot be written, and the harness
     discarded the server's output."""
     home = tmp_path / "pgstore"
     home.mkdir()
-    server = _Server(home)
+    server = _Server(
+        home,
+        env={"SECANTUS_WT_CONFIG_EXTRA": "log=(enabled=true,file_max=100KB,prealloc=false)"},
+    )
     server.__enter__()
     try:
         with server.connect() as conn:
@@ -22044,10 +22051,16 @@ def test_a_wiredtiger_panic_names_its_cause(tmp_path: Path) -> None:
     report = str(crashed.value)
     assert "died of SIGABRT" in report, report
     assert "WiredTiger panic, aborting" in report, report
-    assert "journal: directory-list: opendir: No such file or directory" in report, report
+    # The errors before the panic name the log file it could not open
+    # (12.0 makes a new one as `WiredTigerTmplog.<n>`, then renames it), and
+    # why.
+    cause = re.compile(
+        r"journal/WiredTiger(?:Tmplog|Log)\.\d+.*No such file or directory", re.DOTALL
+    )
+    assert cause.search(report), report
     assert "event handler failed" not in report, report
     written = (home / "secantus-panic.log").read_text()
-    assert "journal: directory-list: opendir: No such file or directory" in written, written
+    assert cause.search(written), written
     assert (
         written.rstrip().splitlines()[-1].startswith("secantus-wt: WiredTiger panic, aborting:")
     ), written
