@@ -1,6 +1,7 @@
 """Idempotent patch for vendor/wiredtiger/lang/python/CMakeLists.txt.
 
-Two fixes the upstream WT release we vendor (mongodb-7.0.33) doesn't ship:
+Two fixes the upstream WT release we vendor (mongodb-8.2.11; mongodb-7.0.33 before
+RM-611) doesn't ship:
 
 1. **macOS**: WT links the SWIG `_wiredtiger` extension against
    `${python_libs}` (the absolute path to libpython inside the framework).

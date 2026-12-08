@@ -1,6 +1,6 @@
 """Idempotent patch for vendor/wiredtiger/lang/python/wiredtiger.i (Python 3 C API).
 
-WiredTiger 7.0's hand-written SWIG typemaps call three functions that were
+WiredTiger's hand-written SWIG typemaps (7.0's and 12.0's alike) call three functions that were
 REMOVED in Python 3: `PyInt_AsLong`, `PyInt_FromLong` and
 `PyString_InternFromString`. SWIG copies typemap bodies into the generated
 wrapper verbatim, so they land in `wiredtigerPYTHON_wrap.c` unchanged.

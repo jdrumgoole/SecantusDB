@@ -291,7 +291,7 @@ engines.
   profile is committed at `crates/pgo/_secantus_server.profdata.tar.gz` (do
   not delete it; refresh with `invoke rust-pgo-refresh`); the release binaries
   collect theirs at release time. Details: `build-and-test`.
-- WiredTiger is **vendored** at `vendor/wiredtiger` (mongodb-7.0.34). Fix
+- WiredTiger is **vendored** at `vendor/wiredtiger` (mongodb-8.2.11, WiredTiger 12.0, as mongod 8.2 ships it). Fix
   WiredTiger-side problems by extending a `cmake/patch_wt_*.py` patcher, never by
   editing the submodule; two patchers change behaviour (group commit under
   `dsync` / `fsync`), and three builds must apply the same list. Details, and

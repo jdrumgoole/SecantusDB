@@ -902,8 +902,8 @@ def test_startup_writes_wiredtigers_own_messages(rust_mongo: Any) -> None:
     `initandlisten`: fourteen on a new dbpath (measured 2026-11-13), from its
     `verbose=[recovery_progress:1,...]` and `json_output=(error,message)`
     configuration. This server wrote none until 2026-11-16; it opens its
-    WiredTiger 7.0 with mongod's message configuration and logs what that
-    engine writes (four `WT_VERB_RECOVERY_PROGRESS` lines on a new store)."""
+    WiredTiger with mongod's message configuration and logs what that engine
+    writes."""
     lines = [
         e
         for e in map(json.loads, rust_mongo.admin.command("getLog", "global")["log"])
