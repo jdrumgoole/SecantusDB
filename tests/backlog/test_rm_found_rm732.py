@@ -108,8 +108,8 @@ def _wiredtiger_text(answer: tuple) -> tuple:
     - the source function, its signature and its line: mongod's compiler
       decides whether it is `int __config_check_search(WT_SESSION_IMPL *,
       ...), 114` (clang, macOS) or `__config_check_search, 114` (gcc,
-      Linux), and this server's vendored WiredTiger (mongodb-7.0.33) names
-      it `config_check_search` at line 65;
+      Linux), and this server's build of it names it as its own compiler
+      does;
     - the colon after `configuration key`, which the two WiredTiger
       versions word differently."""
     if answer[0] != "err" or "wiredtiger_config_validate" not in answer[2]:

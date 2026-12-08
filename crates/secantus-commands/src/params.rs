@@ -33,6 +33,9 @@ use bson::{Bson, Document};
 
 use crate::{CommandContext, CommandError, HandlerResult};
 
+/// mongod's `transactionTooLargeForCacheThreshold` (see [`SETTABLE`]).
+pub const TXN_TOO_LARGE_THRESHOLD: &str = "transactionTooLargeForCacheThreshold";
+
 /// Trailing space included — mongod emits one, and a driver that compares the
 /// message verbatim sees it.
 const HELP_SUFFIX: &str = ", use help:true to see options ";
@@ -230,6 +233,11 @@ const SETTABLE: &[(&str, ParamKind)] = &[
     // limit while above 0 (RM-532).
     ("internalQueryStatsCacheSize", ParamKind::MemorySize),
     ("internalQueryStatsSampleRate", ParamKind::UnitInterval),
+    // The share of the cache's dirty bytes a transaction rolled back under
+    // cache pressure must hold to be TransactionTooLargeForCache rather than
+    // a WriteConflict (mongod 8.2.11: 0 to 1, default 0.75, 1 turns it off).
+    // Reaches the storage layer, which decides it.
+    (TXN_TOO_LARGE_THRESHOLD, ParamKind::UnitInterval),
     // The TTL monitor, which these reach in the storage layer as well as
     // being stored here: a test sets the sleep to 1 to see a document expire
     // without waiting a minute.
@@ -576,6 +584,17 @@ impl ServerParams {
             batch_docs: self.number(BATCH_DOCS, default.batch_docs),
             staged_doc_bytes: self.number(STAGED_DOC_BYTES, default.staged_doc_bytes),
             user_multi_deletes: self.flag(BATCH_USER_DELETES, default.user_multi_deletes),
+        }
+    }
+
+    /// `transactionTooLargeForCacheThreshold` as started or set, else
+    /// mongod's default, 0.75.
+    pub fn transaction_too_large_for_cache_threshold(&self) -> f64 {
+        match self.get(TXN_TOO_LARGE_THRESHOLD) {
+            Some(Bson::Double(d)) => d,
+            Some(Bson::Int32(n)) => f64::from(n),
+            Some(Bson::Int64(n)) => n as f64,
+            _ => 0.75,
         }
     }
 
@@ -1429,6 +1448,11 @@ pub fn set_parameter(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
                 ) = (name.as_str(), ctx.storage())
                 {
                     storage.set_batched_delete_targets(s.batched_delete_targets());
+                }
+                if let (TXN_TOO_LARGE_THRESHOLD, Ok(storage)) = (name.as_str(), ctx.storage()) {
+                    storage.set_transaction_too_large_for_cache_threshold(
+                        s.transaction_too_large_for_cache_threshold(),
+                    );
                 }
                 s.apply_execution(name, &coerced)?;
                 ftdc_sizes_agree(s, name)?;

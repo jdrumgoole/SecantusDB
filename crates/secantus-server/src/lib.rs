@@ -516,6 +516,9 @@ pub fn bind(
         server_params.set_startup(name, value.clone());
     }
     storage.set_batched_delete_targets(server_params.batched_delete_targets());
+    storage.set_transaction_too_large_for_cache_threshold(
+        server_params.transaction_too_large_for_cache_threshold(),
+    );
     // ... and a standalone sets up `config.system.sessions` as it starts, so
     // `config` is there too, with the session timeout it was started with. A
     // replica-set member leaves it to its logical session cache's first

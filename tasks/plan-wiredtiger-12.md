@@ -141,6 +141,236 @@ throughput each patch was justified by:
   the store hand-off tests both ways.
 - Throughput, for both servers.
 
+## Progress (branch `rm-611-wiredtiger-12`)
+
+- **2026-12-07:**
+  - Phase 1 is done:
+    - `vendor/wiredtiger` is at `mongodb-8.2.11`;
+    - the `txn_updates` patch is retired;
+    - `tools/checksum_bitflip` is trimmed;
+    - the bindings are regenerated.
+  - Phase 2's two patches are ported and apply. Their throughput is not
+    measured yet.
+  - Phase 3's rollback classification and message string are done; the
+    config audit is not.
+  - Crate tests: `secantus-wt` 23 of 25, `secantus-storage` 553 of 554.
+- **Found since the plan, and in scope:**
+  - **`txn_updates` and `txn_bytes_dirty` are `no_clear` in 12.0**
+    (`dist/stat_data.py`): a statistics reset leaves them. That is the
+    probe's 5 against 2. The per-statement share (RM-385) must be taken as
+    mongod 8.2 takes it, against the RM-364 and RM-385 regression tests on
+    live mongod. Re-check `txnBytesDirty` the same way; it is `no_clear`
+    too.
+  - **12.0 has 11.3's compaction natively:** `compact`'s `background`,
+    `dryrun` and `free_space_target`. `auto_compact.rs` (570 lines) and
+    `compact.rs`'s `free_space_target` and `dryRun` model those on 11.2, and
+    on 12.0 the background-compact statistics come out twice. The stand-ins
+    go, and mongod's `compact` and `autoCompact` run 12.0's own (RM-316,
+    RM-317, and the dry-run item). Add about a day to phase 5.
+  - **mongod's `TransactionTooLargeForCache` also needs the threshold
+    check:** `cacheIsInsufficientForTransaction`, the session's
+    `txn_bytes_dirty` over the connection's `cache_bytes_dirty_leaf` against
+    `transactionTooLargeForCacheThreshold` (0.75). Without it, mongod reports
+    a `WriteConflict` (or `TemporarilyUnavailable` when enabled). Here a
+    cache-pressure rollback is always `TransactionTooLargeForCache`. File
+    it and fix it with the classification.
+  - **mongod 8.2.11 opens with `prefetch=(available=true,default=false)`**,
+    a 12.0 key. Include it in the phase 3 audit.
+- **2026-12-08, phase 6 (throughput), first pass.** Base is `main` at
+  `f71236d99` (WT 11.2, crates tree `51d0686`). The branch is `aa2b6fb6a`
+  (WT 12.0, tree `0f73e16`). Every binary's `--version` tree was checked.
+  Both arms are patched (dsync on macOS, fsync on Linux). Stock 12.0
+  without the patches was not measured, so phase 2's "does 12.0 group
+  commits itself" question is still open. Raw results are in the probe
+  worktree's `.scratch/bench-mac/` and `.scratch/bench-linux/`.
+  - **macOS** (12-core arm64, release builds without PGO, mongod 8.2.11;
+    rounds alternate base and branch):
+    - **`secantusd-pg` durable:**
+      - Insert at 1, 4 and 8 clients: +1.6%, +3.1%, +0.8%.
+      - Update at 1, 4, 8 and 16 clients: −0.5%, 0.0%, +0.5%, +0.3%.
+      - Insert at 16 clients first read −7.6%. Rerun as five
+        alternations: means 39,325 against 38,573, medians 42,273 against
+        40,727, both arms noisy (base min 28,044). That is 16 clients
+        plus the server on 12 cores. At 8 clients every round agreed
+        within 1.6%.
+    - **`secantusd-mdb` writer scaling** at 1, 2, 4 and 8 writers: +1.0%,
+      −0.7%, +0.7%, −2.3%. The 8-writer branch runs spread from 25.5k to
+      31.6k.
+    - **Latency:** all nine workloads within ±1.7%.
+    - **Clean.** The wheel's CMake build also builds 12.0 with the full
+      patch list on macOS (a phase-7 item).
+  - **Linux `secantusd-pg`** (`bench/do_pg_bench.py --server-ref`, new on
+    this branch):
+    - c-16 server, two c-8 client droplets, lon1, ext4 at about 17k
+      fdatasync/s, PostgreSQL 16.16 the control.
+    - Two rounds in opposite orders, because round 1 (base first) saw the
+      control drift down.
+    - Change in our ops/s, branch against base, round 1 / round 2, then
+      relative to the control:
+
+      | workload | clients | ours | against PG 16 |
+      | --- | --- | --- | --- |
+      | insert, one table each | 1 | −4.6% / −7.4% | −7.3% / −9.3% |
+      | insert, one table each | 4 | −0.8% / +3.7% | +0.4% / +10.0% |
+      | insert, one table each | 8 | −3.2% / +0.4% | −2.0% / +4.1% |
+      | insert, shared table | 8 | −3.9% / +0.4% | −1.0% / +2.8% |
+      | update by primary key | 1 | −4.2% / −4.0% | +6.5% / −5.5% |
+      | update by primary key | 4 | −6.1% / −4.3% | −2.6% / −2.0% |
+      | update by primary key | 8 | −9.1% / −7.7% | −0.4% / −3.3% |
+      | select by primary key | 1 | −1.2% / −1.2% | +14.4% / −1.1% |
+      | select by primary key | 4 | −3.0% / +1.0% | +5.7% / +3.7% |
+      | select by primary key | 8 | −5.9% / +1.5% | −2.2% / +3.4% |
+
+    - Group commit holds: insert at 8 clients is flat. The patch's own
+      win was +10–18%.
+    - **Not yet explained, so it blocks the PR:**
+      - Update falls 4–9% in both orders.
+      - Single-client insert falls 5–7%, and 7–9% against the control, in
+        both orders.
+    - The control's update rows also fell in both orders. `do_pg_bench`
+      runs all PostgreSQL trials of a workload and then all of ours, so
+      the control doesn't cancel what happens during our trials.
+    - Ruled out by reading the source:
+      - the sys crate's `build.rs` is unchanged;
+      - the x86 CRC32 sources and their selection are unchanged.
+    - 12.0 dropped Linux's `WT_BUFFER_ALIGNMENT_DEFAULT` 4096 (O_DIRECT
+      only); not expected to matter.
+    - **The follow-up A/B (2026-12-08) doesn't reproduce it.** Setup:
+      - one c-16 droplet, clients on loopback;
+      - three arms, six rounds, each arm in each position twice:
+        - A: base;
+        - A0: base with `SECANTUS_WT_CONFIG_EXTRA=buffer_alignment=0`;
+        - B: branch;
+      - per cell, the server's own CPU and the disk's writes, bytes,
+        flushes and flush time.
+
+      Results, median of six rounds against A:
+
+      | cell | A ops/s | A0 | B |
+      | --- | --- | --- | --- |
+      | insert, 1 client | 3,081 | +1.9% | +1.8% |
+      | update, 1 client | 1,540 | −2.5% | −3.7% |
+      | update, 4 clients | 5,358 | −1.2% | +0.6% |
+      | update, 8 clients | 8,482 | +0.3% | −0.6% |
+
+      - CPU per statement, flushes per statement, flush time and KB
+        written are the same in all three arms. The one exception is
+        update at 1 client: flush time is 0.062 ms on A against 0.069 on
+        both A0 and B, and CPU is +2.6% on B.
+      - A `perf` profile of update at 8 clients is the same on A and B
+        (same functions, same order, each within about 0.2 points).
+    - **Explained:**
+      - What's left is update at 1 client, −3.7%.
+      - The 128-byte log alignment arm (A0) shows −2.5% of it.
+      - WiredTiger 11.2 on Linux sets the log's allocation size to
+        `max(buffer_alignment, 128)`, and `buffer_alignment` defaults to
+        4096 there (`cmake/configs/x86/linux/config.cmake`).
+      - 12.0 dropped O_DIRECT, and its log always uses `WTI_LOG_ALIGN`
+        (128), so back-to-back commits rewrite the same 4 KB page.
+      - macOS never had the 4096 default, which is why the Mac shows
+        nothing.
+      - mongod 8.2 on Linux runs 12.0 the same way. Restoring 4 KB
+        padding would take a WiredTiger patch that departs from mongod's
+        engine. Not proposed for a 2.5% single-client cost.
+    - **Why the droplet rounds saw −4% to −9%:**
+      - Each arm there was one 30-minute sweep, so a slow stretch moves
+        every update row of a sweep together.
+      - The alternated design, the stronger one, doesn't reproduce it.
+      - The A/B used loopback clients, not the client droplets. A
+        network-only effect would need a third run to rule out, and
+        nothing in the profile or disk counters points to one.
+    - **Phase 6 is passed on Linux for `secantusd-pg`.**
+- **2026-12-08, phase 2's open question: stock 12.0 doesn't group commits
+  enough, so the fsync patch stays.**
+  - Setup: one c-16 droplet; the branch built twice, as shipped (B) and
+    with the two group-commit patchers left out of the sys-crate refresh
+    (S, `log.c` checked unpatched); loopback clients; six alternated
+    rounds; insert at 1/4/8/16 clients, update at 8.
+
+    | cell | B ops/s | S | B flushes/op | S flushes/op |
+    | --- | --- | --- | --- | --- |
+    | insert, 1 client | 3,146 | −0.3% | 1.00 | 1.00 |
+    | insert, 4 clients | 9,814 | +0.4% | 0.79 | 0.98 |
+    | insert, 8 clients | 14,536 | −7.7% | 0.54 | 0.70 |
+    | insert, 16 clients | 17,848 | −11.5% | 0.30 | 0.39 |
+    | update, 8 clients | 8,190 | −1.3% | 0.77 | 0.91 |
+
+  - At 8 and 16 clients every stock round is below every patched round.
+  - 12.0 groups some commits by itself (flushes per commit below 1), but
+    the patch saves a further fifth to a quarter of the flushes. That's
+    the patch's original +10–18%, now +8% and +13%.
+- **2026-12-08, phases 3–5 (MongoDB side):**
+  - `transactionTooLargeForCacheThreshold` and mongod's threshold check:
+    RM-1097, fixed.
+  - An oversized transaction's `InternalError` debug dump: RM-1096, found
+    while working it and fixed.
+  - Per-statement `txn*` statistics on 12.0: the RM-364 and RM-385
+    regression tests pass.
+  - `compact` / `autoCompact` are 12.0's own: RM-316 and RM-317 retired,
+    44 comparisons with mongod pass.
+  - Config audit: no key 12.0 removed is used anywhere; `prefetch` added
+    to the MongoDB server's open string.
+  - The dirty-budget guard stays: with it off, our server stalled at 13%
+    dirty where mongod's WiredTiger rolls the transaction back (its
+    cache-stuck test never fires for us). It now answers as mongod
+    answers that rollback. Why it never fires is not yet diagnosed.
+- **2026-12-08, phase 4 (crate tests), green:**
+  - `fmt` and `clippy -D warnings`: all seven WT-linked crates, plus the
+    workspace's commands and server crates.
+  - Tests:
+    - `secantus-wt` 25/25 (23 before);
+    - `secantus-storage` 556/556;
+    - `secantus-storage-adapter` 471/471;
+    - `secantusdb` 31/31;
+    - `secantus-pg` 519/519;
+    - `secantus-commands` 778/778.
+- **2026-12-08, phase 5 (fidelity).** Debug builds of both servers at one
+  crates tree, mongod 8.2.11, PostgreSQL 15.20 on 5415.
+  - `tests/mongod_live`: 3,577/3,577.
+  - **MongoDB verifier:** 18 open, the rest passing, except the items
+    below.
+    - **WiredTiger 12 regressions found and fixed:**
+      - **RM-723 ×2, RM-756:** 12.0 refuses an unforced oldest or stable
+        timestamp behind the current one, which 11.2 ignored, so the
+        server would not open a killed mongod's store. Timestamps now only
+        move forward.
+      - **RM-1096 under load:** 12.0 itself rolled an oversized
+        transaction back mid-insert. That is now the reached document's
+        `writeError`, as on mongod.
+      - **RM-305:** the test pinned 11.2's four startup messages. On 12.0
+        the server writes mongod's fourteen exactly, and the test asserts
+        those.
+    - **Not RM-611:**
+      - RM-690: the reference mongod's own socket mode on macOS is
+        `0o5777`, so the test's literal is Linux's.
+      - RM-688: dbCheck throttle batches move under the verifier's
+        parallel load; 45/45 alone, twice.
+  - **PostgreSQL verifier:** 344 open. Nothing from RM-611:
+    - RP-1765: a latency ratio under load; passes alone.
+    - RP-1763: the shared reference cluster has `citext` and `pg_trgm`
+      installed.
+    - RP-1546 `FIXED?`: expected on the macOS reference, per its
+      docstring.
+- **2026-12-08, phase 7:**
+  - CLAUDE.md, the README, the build-and-test skill and the current-state
+    comments name 12.0.
+  - Cache keys include the WT gitlink, so they invalidate themselves.
+  - `wt-sys.yml` dispatched with Windows: Linux, macOS and Windows green.
+  - `psycopg-windows` dispatched: WiredTiger 12 built and linked
+    (226/226). The run then failed in `secantus-pgplan`, which has not
+    compiled on Windows since 2026-12-02. `main`'s weekly run fails the
+    same way. Filed as RP-2116.
+  - **Linux `secantusd-mdb`** (`invoke do-perf`'s `perf`; one s-8vcpu-16gb
+    droplet; base then branch; mongod 8.0.38 the control):
+    - The droplet is noisy (shared vCPU). mongod's own latency moved −6%
+      to −19% between the runs, and single scaling runs spread 20–30%.
+    - Against mongod, seven of nine latency workloads are within ±5%.
+      Insert (+10%) and aggregate_multistage (+14%) moved because mongod
+      sped up more than ours did; our raw times fell 8% and 7%.
+    - Our writer medians rose at every count: +6%, +10%, +17%, +1%.
+    - No regression this droplet can see, but it can't resolve one below
+      about 10%.
+
 ## Phases
 
 Each phase ends green before the next starts. Work in one worktree on one

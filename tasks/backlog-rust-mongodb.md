@@ -1166,6 +1166,23 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       session-days, the group-commit patch port the main risk).
       **Decided (Joe, 2026-12-07):** move both Rust servers to 12.0, not a
       second WiredTiger for the spill engine alone.
+      **Re-scoped after the move (2026-12-08):** 12.0 alone does not close
+      it. Both spill engines are now mongod 8.2.11's WiredTiger, with
+      mongod's open and table configuration, and this server still leaves
+      the 28 MB spill at 4096 bytes against mongod's 73728. So the remaining
+      difference is in how the spill is written, not the engine.
+      - mongod batches spill writes (`SpillTableBatchWriter`: 1000 records or
+        16 MB) and commits them in transactions of up to
+        `spillTableInsertBatchSizeBytes` (16 MB, `SpillTable::insertRecords`).
+      - This server's window stage writes each spill in one transaction
+        (`secantus-storage/src/spill.rs`, `SpillTable::insert`).
+      - A page holding uncommitted updates cannot be reconciled to the file,
+        only split in memory, so the number and size of the spill writes
+        decide what reaches disk.
+      Next: count mongod's spill writes for this shape (its
+      `$_internalSetWindowFields` spill statistics: `spills`,
+      `spilledRecords`) against ours, and write as mongod's `SpillableCache`
+      does.
       Verify: tests/backlog/test_rm_found_2026_11_13_rm325.py::test_a_window_spill_the_engine_writes_out_is_mongods_size
       Backlog-ID: RM-611
 - [ ] **Decision needed: an upsert's field order alternates strictly on
@@ -1432,30 +1449,8 @@ inject (a panic, a power loss, a failing checkpoint).
   compacts those files, gives back the free space in them whoever freed it
   (a dropped neighbour's pages included), and answers `bytesFreed` as how
   much they shrank -- mongod's measure, over the files this store keeps the
-  collection in. `freeSpaceTargetMB` is WiredTiger 11.3's check, made from
-  the block manager's free-bytes statistic before the vendored 11.2 is
-  asked (`crates/secantus-storage/src/compact.rs`).
-- [ ] **`compact`'s dry run does not estimate.** `{compact, dryRun: true}`
-      answers `estimatedBytesFreed: 0` and compacts nothing. mongod 8.2.11
-      runs WiredTiger 11.3's estimation phase and reports the statistic it
-      leaves; the vendored WiredTiger (11.2) has no estimation phase. mongod
-      answered 0 on every shape measured (2026-10-26: five collections of
-      6,000 to 200,000 documents, files of 13 to 155 MB with 12 to 103 MB
-      free, the default target and 1 MB), so no answer is known to differ.
-      Backlog-ID: RM-316
-      Verify: none -- no shape was found where mongod 8.2.11 estimates more than 0
-- [ ] **`autoCompact` cannot stop a file part-way, and judges files by the
-      bytes given back.** WiredTiger 11.3's background compaction server is
-      rebuilt over 11.2 (`crates/secantus-storage/src/auto_compact.rs`).
-      11.2 cannot interrupt a compaction, so disabling it lets the file in
-      hand finish (11.3 interrupts it and counts `background compact
-      interrupted`, never counted here), and closing the store waits for
-      that file. 11.2 does not count the bytes a compaction rewrote, so the
-      moving average that decides which files to skip for an hour -- and
-      `background compact moving average of bytes rewritten` -- is of the
-      bytes each pass gave back.
-      Backlog-ID: RM-317
-      Verify: none -- an interrupt is a timing inside WiredTiger, and the rewritten-bytes count is internal to it
+  collection in. `freeSpaceTargetMB` and `dryRun` are WiredTiger 12's own,
+  asked as mongod 8.2 asks them (`crates/secantus-storage/src/compact.rs`).
 - [ ] **`--repair` leaves a resurrected duplicate where mongod moves it
       aside.** When a salvage brings back a deleted document beside the
       document that replaced it (same `_id`, another RecordId), the repair

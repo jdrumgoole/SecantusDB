@@ -899,11 +899,12 @@ def test_startup_writes_wiredtigers_own_messages(rust_mongo: Any) -> None:
     """Between `Opening WiredTiger` (22315) and `WiredTiger opened`
     (4795906) mongod 8.2.11 writes WiredTiger's own messages, each a
     `WiredTiger message` (22430) under `WTRECOV` / `WTEVICT` on
-    `initandlisten`: fourteen on a new dbpath (measured 2026-11-13), from its
-    `verbose=[recovery_progress:1,...]` and `json_output=(error,message)`
-    configuration. This server wrote none until 2026-11-16; it opens its
-    WiredTiger 7.0 with mongod's message configuration and logs what that
-    engine writes (four `WT_VERB_RECOVERY_PROGRESS` lines on a new store)."""
+    `initandlisten`, from its `verbose=[recovery_progress:1,...]` and
+    `json_output=(error,message)` configuration: the fourteen below on a new
+    dbpath (measured 2026-12-08; the count was fourteen on 2026-11-13 too).
+    This server wrote none until 2026-11-16, and only WiredTiger 11.2's four
+    `WT_VERB_RECOVERY_PROGRESS` lines until it moved to mongod's WiredTiger
+    12.0 (RM-611). Durations and file ids are normalised."""
     lines = [
         e
         for e in map(json.loads, rust_mongo.admin.command("getLog", "global")["log"])
@@ -913,10 +914,43 @@ def test_startup_writes_wiredtigers_own_messages(rust_mongo: Any) -> None:
     between = lines[ids.index(22315) + 1 : ids.index(4795906)]
     assert between and all(e["id"] == 22430 for e in between), ids
     for e in between:
-        assert e["c"] == "WTRECOV" and e["msg"] == "WiredTiger message", e
-        message = e["attr"]["message"]
-        assert message["category"] == "WT_VERB_RECOVERY_PROGRESS", message
-        assert {"ts_sec", "ts_usec", "thread", "session_name", "msg"} <= message.keys()
+        assert e["msg"] == "WiredTiger message", e
+        assert {"ts_sec", "ts_usec", "thread", "session_name", "msg"} <= e["attr"]["message"].keys()
+    got = [
+        (e["c"], e["attr"]["message"]["category"], re.sub(r"\d+", "N", e["attr"]["message"]["msg"]))
+        for e in between
+    ]
+    recov, progress = "WT_VERB_RECOVERY", "WT_VERB_RECOVERY_PROGRESS"
+    assert got == [
+        ("WTRECOV", recov, "opening the WiredTiger library"),
+        ("WTRECOV", recov, "connection configuration string parsing completed"),
+        ("WTRECOV", recov, "starting WiredTiger utility threads"),
+        ("WTRECOV", recov, "starting WiredTiger recovery"),
+        ("WTRECOV", recov, "scanning metadata to find the largest file ID"),
+        ("WTRECOV", recov, "largest file ID found in the metadata N"),
+        (
+            "WTRECOV",
+            recov,
+            "recovery log replay has successfully finished and ran for N milliseconds",
+        ),
+        ("WTRECOV", progress, "Set global recovery timestamp: (N, N)"),
+        ("WTRECOV", progress, "Set global oldest timestamp: (N, N)"),
+        (
+            "WTRECOV",
+            recov,
+            "recovery was completed successfully and took Nms, including Nms for the log "
+            "replay, Nms for the rollback to stable, and Nms for the checkpoint.",
+        ),
+        (
+            "WTRECOV",
+            progress,
+            "recovery was completed successfully and took Nms, including Nms for the log "
+            "replay, Nms for the rollback to stable, and Nms for the checkpoint.",
+        ),
+        ("WTEVICT", "WT_VERB_EVICTION", "starting eviction threads"),
+        ("WTRECOV", recov, "WiredTiger utility threads started successfully"),
+        ("WTRECOV", recov, "the WiredTiger library has successfully opened"),
+    ], got
 
 
 @pytest.mark.backlog_fixed("RM-305")

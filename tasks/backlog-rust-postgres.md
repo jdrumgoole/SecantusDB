@@ -1497,6 +1497,22 @@ one beside it.
       Verify: none -- two failures on Linux runners, not reproduced; RP-287's and RP-1514's regression tests stay in CI
       Backlog-ID: RP-1652
 
+## Found by a CI run (2026-12-08)
+
+- [ ] **`secantus-pgplan` does not compile on Windows, so the PostgreSQL
+      server has no Windows build.** `collation.rs` opens each libc
+      collation with POSIX `newlocale` / `freelocale` and holds a
+      `libc::locale_t` (RP-1546, RP-1763, commit `e143f41cf`, 2026-12-02);
+      the `libc` crate has none of them on Windows (`error[E0425]` x6).
+      The weekly `psycopg-windows` run has failed on it since 2026-12-06
+      (run 47607951322), as did a dispatch on `rm-611-wiredtiger-12`
+      (48126221280), after the vendored WiredTiger had built. PostgreSQL on
+      Windows opens a libc collation with `_create_locale` and compares
+      with `_wcscoll_l` (`pg_locale.c`); the faithful fix does the same
+      under `cfg(windows)`.
+      Backlog-ID: RP-2116
+      Verify: none -- a build failure on Windows, seen only by the Windows CI runs
+
 ## Found by a CI run (2026-12-03)
 
 - [ ] **A REPEATABLE READ write that waited out a holder's rollback can

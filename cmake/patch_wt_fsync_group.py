@@ -50,12 +50,10 @@ PATCH_MARKER = "/* secantus-patch: fsync covers what is written */"
 # 1. Locals.
 DECL_ANCHOR = """    WT_LSN sync_lsn;
     int64_t release_buffered, release_bytes;
-    bool locked;
 """
 DECL = f"""    WT_LSN sync_lsn;
     WT_LSN written_lsn; {PATCH_MARKER}
     int64_t release_buffered, release_bytes;
-    bool locked;
     bool own_sync;
 """
 
@@ -67,9 +65,9 @@ WAIT_ANCHOR = """        if (log->sync_lsn.l.file < slot->slot_end_lsn.l.file ||
         }
 """
 WAIT = f"""        {PATCH_MARKER}
-        if (!F_ISSET_ATOMIC_16(slot, WT_SLOT_SYNC_DIR) &&
+        if (!F_ISSET_ATOMIC_16(slot, WTI_SLOT_SYNC_DIR) &&
           __wt_log_cmp(&log->sync_lsn, &slot->slot_end_lsn) >= 0) {{
-            F_CLR_ATOMIC_16(slot, WT_SLOT_SYNC);
+            F_CLR_ATOMIC_16(slot, WTI_SLOT_SYNC);
             break;
         }}
         if (log->sync_lsn.l.file < slot->slot_end_lsn.l.file ||
@@ -80,10 +78,10 @@ WAIT = f"""        {PATCH_MARKER}
 """
 
 # 3. Note what is written before the sync, and credit it afterwards.
-SYNC_ANCHOR = """        if (F_ISSET_ATOMIC_16(slot, WT_SLOT_SYNC))
+SYNC_ANCHOR = """        if (F_ISSET_ATOMIC_16(slot, WTI_SLOT_SYNC))
             WT_ERR(__log_fsync_file(session, &sync_lsn, "log_release", false));
 """
-SYNC = f"""        if (F_ISSET_ATOMIC_16(slot, WT_SLOT_SYNC)) {{
+SYNC = f"""        if (F_ISSET_ATOMIC_16(slot, WTI_SLOT_SYNC)) {{
             {PATCH_MARKER}
             own_sync = __wt_log_cmp(&log->sync_lsn, &sync_lsn) < 0;
             WT_ASSIGN_LSN(&written_lsn, &log->write_lsn);

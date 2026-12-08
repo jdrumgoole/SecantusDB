@@ -2121,9 +2121,9 @@ def test_a_transaction_statement_counts_its_updates(rust_mongo: Any, mongod_rs: 
     `storage.data`, the dirty bytes and the updates the statement added
     (`txnBytesDirty`, `txnNumUpdates`, measured 2026-10-27): 4 updates for
     a document over `_id` and one more index, 12 for three, each statement
-    its own. The WiredTiger this server vendors (mongodb-7.0.33) kept the
-    first and not the second, until `cmake/patch_wt_txn_updates.py` ported
-    WiredTiger 11's count. (Only the `txn` keys are compared: whether the
+    its own. WiredTiger 12.0 (RM-611) keeps both for the whole transaction,
+    uncleared by a statistics reset, so each statement's share is taken as
+    the difference from the last reading. (Only the `txn` keys are compared: whether the
     statement also read a page from disk is the cache's to say.)"""
 
     def op(db: Any) -> None:

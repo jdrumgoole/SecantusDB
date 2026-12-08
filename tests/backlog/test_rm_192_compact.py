@@ -342,7 +342,7 @@ def test_compact_gives_a_mostly_deleted_collections_space_back(
 
     The Rust side gets a server of its own. On the module's shared one, the
     large files this leaves made a later `autoCompact` pass run for 40 s or
-    more, and WiredTiger 11.2 cannot interrupt it (RM-317), so the
+    more, and WiredTiger 11.2 could not interrupt it (RM-317, gone with 12.0), so the
     `autoCompact` tests, which assume small files, failed whenever
     pytest-randomly ran this first: 2 of 2 in that order, on the build
     before phase 4b as well."""

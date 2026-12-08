@@ -128,7 +128,7 @@ but how they can share it depends on the pair:
 ## Storage engine
 
 SecantusDB uses **the same WiredTiger C library mongod ships** —
-vendored at `vendor/wiredtiger/` (mongodb-7.0.33) and built from source
+vendored at `vendor/wiredtiger/` (mongodb-8.2.11, WiredTiger 12.0) and built from source
 into the wheel. There is no re-implementation of the storage engine:
 B-trees, page eviction, write-ahead logging, durability, and on-disk
 format are all WiredTiger's.

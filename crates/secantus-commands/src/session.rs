@@ -859,9 +859,7 @@ fn statement(
         if t.handle.is_none() {
             match storage.begin_user_transaction() {
                 Ok(h) => t.handle = Some(h),
-                Err(e) => {
-                    return CommandError::new(1, "InternalError", format!("{e:?}")).into_reply()
-                }
+                Err(e) => return crate::util::command_error(e).into_reply(),
             }
         }
     }
@@ -1016,10 +1014,14 @@ fn statement(
         // A cause left by an earlier statement is not this one's.
         let _ = storage.take_write_conflict_cause();
         let _txn_statement = crate::lock_manager::txn_statement();
-        match storage.run_in_user_transaction(handle, &mut || crate::run_handler(handler, doc, ctx))
-        {
+        let mut ran: Option<Document> = None;
+        match storage.run_in_user_transaction(handle, &mut || {
+            let reply = crate::run_handler(handler, doc, ctx);
+            ran = Some(reply.clone());
+            reply
+        }) {
             Ok(r) => r,
-            Err(e) => CommandError::new(1, "InternalError", format!("{e:?}")).into_reply(),
+            Err(e) => refused_after_statement(name, doc, ran, e),
         }
     };
     if ctx.txn_locks {
@@ -2222,6 +2224,53 @@ pub(crate) fn listed_sessions(
         }
     }
     Ok(out)
+}
+
+/// A transaction statement that ran and was then refused by the storage
+/// layer's check after it: the transaction's dirty budget, which stands in for
+/// WiredTiger rolling the transaction back under cache pressure. mongod meets
+/// that rollback at the write that hit it, so an `insert` / `update` /
+/// `delete` that would have succeeded reports it as that write's
+/// `writeError` (`ok: 1`) -- its last write here, the check following the
+/// whole statement, with an insert's `n` short of it as mongod's is -- and
+/// any other command, or a conflict (112), as a command error. Measured
+/// against mongod 8.2.11, 2026-12-08 (RM-1096).
+fn refused_after_statement(
+    command: &str,
+    doc: &Document,
+    ran: Option<Document>,
+    err: crate::storage::StorageError,
+) -> Document {
+    // An insert's documents may come as a document sequence the handler
+    // took, so its count is what it wrote: every one, the check following it.
+    let ops = match (command, ran.as_ref()) {
+        ("insert", Some(reply)) => Some(crate::util::as_i64_field(reply, "n").max(0) as usize),
+        ("update", _) => Some(crate::crud::write_statements(doc, "updates").len()),
+        ("delete", _) => Some(crate::crud::write_statements(doc, "deletes").len()),
+        _ => None,
+    };
+    let per_write = matches!(err, crate::storage::StorageError::WriteError { .. });
+    match (ops, ran) {
+        (Some(ops), Some(mut reply))
+            if per_write
+                && ops > 0
+                && !matches!(reply.ok_number(), Ok(ok) if ok != 1.0)
+                && !reply.contains_key("writeErrors") =>
+        {
+            let index = ops - 1;
+            if command == "insert" {
+                reply.insert("n", index as i32);
+            }
+            reply.insert(
+                "writeErrors",
+                vec![Bson::Document(crate::util::write_error(
+                    index, err, command,
+                ))],
+            );
+            reply
+        }
+        _ => crate::util::command_error_during(err, command).into_reply(),
+    }
 }
 
 #[cfg(test)]

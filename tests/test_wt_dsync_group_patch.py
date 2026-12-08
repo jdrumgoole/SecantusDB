@@ -76,7 +76,7 @@ def test_the_patch_only_groups_dsync_commits(sources: dict[str, Path]) -> None:
         "grouped = LF_ISSET(WT_LOG_DSYNC) && LF_ISSET(WT_LOG_FLUSH) && !LF_ISSET(WT_LOG_FSYNC)"
         in text
     )
-    assert "if (!F_ISSET_ATOMIC_16(slot, WT_SLOT_SYNC) &&" in text
+    assert "if (!F_ISSET_ATOMIC_16(slot, WTI_SLOT_SYNC) &&" in text
 
 
 def test_a_missing_anchor_leaves_the_file_untouched(sources: dict[str, Path]) -> None:

@@ -20,29 +20,20 @@
 //! measure (file sizes before and after) over the files the collection is
 //! kept in.
 //!
-//! Two parts of mongod's command are WiredTiger 11.3 features the vendored
-//! WiredTiger (11.2, mongodb-7.0) does not have, and are modelled on the
-//! WiredTiger 11.3 source (`src/block/block_compact.c`):
-//!
-//! * `free_space_target`: 11.3 skips a file whose free bytes (the block
-//!   manager's available list, the statistic `block-manager: file bytes
-//!   available for reuse`) are below the target. That check is made here,
-//!   from the same statistic, before WiredTiger is asked; WiredTiger's own
-//!   1 MB / 10% / 20% rule, unchanged between the two versions, follows.
-//! * `dryRun`: 11.3 runs only its estimation phase and mongod reports the
-//!   statistic it leaves (`btree compact bytes rewritten expected`). 11.2 has
-//!   no estimation phase. mongod 8.2.11 answered `estimatedBytesFreed: 0` on
-//!   every shape measured (2026-10-26: five collections of 6,000 to 200,000
-//!   documents, files of 13 to 155 MB with 12 to 103 MB free, the default
-//!   target and 1 MB), and a dry run here compacts nothing and answers 0
-//!   (`tasks/backlog-rust-mongodb.md`, the dry-run item).
+//! The compaction is WiredTiger 12's, asked as mongod 8.2 asks it
+//! (`WiredTigerRecordStore::wtCompact`, `WiredTigerIndexUtil::compact`):
+//! `timeout=0`, `dryrun=true` for a dry run, and `free_space_target=<n>MB`
+//! when the command gave one. A dry run compacts nothing and answers what
+//! WiredTiger estimates it would rewrite, each table's `btree compact bytes
+//! rewritten expected`. (Until RM-611 the vendored WiredTiger was 11.2,
+//! which had neither, and this module modelled both; RM-316, the dry run's
+//! missing estimate, went with it.)
 
 use std::path::Path;
 use std::sync::MutexGuard;
 
 use super::*;
 pub use crate::auto_compact::AutoCompactOutcome;
-use crate::auto_compact::AutoCompactor;
 
 /// What a `compact` covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,24 +62,6 @@ pub enum CompactOutcome {
     Busy(String),
 }
 
-/// The `background-compact` statistics `serverStatus.wiredTiger` reports,
-/// in WiredTiger 11.3's order.
-pub const BACKGROUND_STATISTICS: [&str; 12] = crate::auto_compact::STATISTICS;
-
-/// mongod's default `freeSpaceTargetMB` (WiredTiger 11.3's
-/// `free_space_target=20MB`).
-pub const DEFAULT_FREE_SPACE_TARGET_MB: i64 = 20;
-
-/// The description of the block manager's free-bytes statistic, as a
-/// table's `statistics:` cursor names it.
-const AVAILABLE_FOR_REUSE: &str = "block-manager: file bytes available for reuse";
-
-/// `MB` megabytes in bytes, as WiredTiger reads `free_space_target=<n>MB`
-/// (saturating: a target past the largest file skips every file).
-pub(crate) fn megabytes(mb: i64) -> u64 {
-    (mb.max(0) as u64).saturating_mul(1 << 20)
-}
-
 /// The file WiredTiger keeps `table:<name>` in (one column group, the
 /// default): `<home>/<name>.wt`.
 pub(crate) fn table_file(home: &str, table: &str) -> std::path::PathBuf {
@@ -107,34 +80,31 @@ pub(crate) fn file_size(home: &str, table: &str) -> Result<u64> {
     }
 }
 
-/// The bytes free for reuse in `table`'s file, from its statistics.
-pub(crate) fn available_bytes(session: &Session, table: &str) -> Result<u64> {
-    let cursor = session.open_cursor(&format!("statistics:{table}"), None)?;
-    while cursor.next()? {
-        let (description, value) = cursor.get_value_stat()?;
-        if description == AVAILABLE_FOR_REUSE {
-            return Ok(value.max(0) as u64);
-        }
+/// Compact one table as mongod 8.2 does: `WT_SESSION::compact` with no time
+/// limit, `dryrun=true` for a dry run and `free_space_target=<n>MB` when
+/// given. A dry run answers WiredTiger's estimate of the bytes it would
+/// rewrite; a compaction answers 0 (the caller measures the files).
+pub(crate) fn compact_table(
+    session: &Session,
+    table: &str,
+    dry_run: bool,
+    free_space_target_mb: Option<i64>,
+) -> Result<i64> {
+    let mut config = "timeout=0".to_string();
+    if dry_run {
+        config.push_str(",dryrun=true");
     }
-    Err(StorageError::Internal(format!(
-        "{table}'s statistics have no \"{AVAILABLE_FOR_REUSE}\""
-    )))
-}
-
-/// Compact one table as WiredTiger 11.3 does with `free_space_target`: left
-/// alone when less than `target` bytes of it are free, otherwise
-/// `WT_SESSION::compact` with no time limit (mongod's `timeout=0`).
-///
-/// 11.3's foreground compaction checkpoints before it checks the target; a
-/// table skipped here is not checkpointed. Tried and measured 2026-10-26:
-/// with that checkpoint, a target above the free space freed 256 KB of a
-/// file's tail where mongod 8.2.11 frees 0 on the same shape.
-pub(crate) fn compact_table(session: &Session, table: &str, target: u64) -> Result<()> {
-    if available_bytes(session, table)? < target {
-        return Ok(());
+    if let Some(mb) = free_space_target_mb {
+        config.push_str(&format!(",free_space_target={mb}MB"));
     }
-    session.compact(table, Some("timeout=0"))?;
-    Ok(())
+    session.compact(table, Some(&config))?;
+    if !dry_run {
+        return Ok(0);
+    }
+    Ok(session.statistic(
+        &format!("statistics:{table}"),
+        secantus_wt::stat::WT_STAT_DSRC_BTREE_COMPACT_BYTES_REWRITTEN_EXPECTED,
+    )?)
 }
 
 /// Whether a WiredTiger error is `EBUSY`.
@@ -193,26 +163,26 @@ impl Storage {
             return Ok(CompactOutcome::AlreadyRunning);
         };
         let tables = self.compact_tables(target)?;
-        if dry_run {
-            return Ok(CompactOutcome::Freed(0));
-        }
-        let target_bytes = megabytes(free_space_target_mb.unwrap_or(DEFAULT_FREE_SPACE_TARGET_MB));
         let mut before = 0u64;
         for t in &tables {
             before += file_size(&self.home, t)?;
         }
         let session = self.conn.open_session()?;
+        let mut estimated = 0i64;
         {
             let _gate = self.compaction_gate();
             for t in &tables {
-                match compact_table(&session, t, target_bytes) {
-                    Ok(()) => {}
+                match compact_table(&session, t, dry_run, free_space_target_mb) {
+                    Ok(n) => estimated = estimated.saturating_add(n),
                     Err(StorageError::Wt(e)) if is_busy(&e) => {
                         return Ok(CompactOutcome::Busy(t.clone()));
                     }
                     Err(e) => return Err(e),
                 }
             }
+        }
+        if dry_run {
+            return Ok(CompactOutcome::Freed(estimated.max(0)));
         }
         let mut after = 0u64;
         for t in &tables {
@@ -232,17 +202,17 @@ impl Storage {
     }
 }
 
-/// The store's compaction state: the targets a `compact` is running on,
-/// and the `autoCompact` server, started the first time it is enabled.
+/// The store's compaction state: the targets a `compact` is running on.
 #[derive(Default)]
 pub(crate) struct Compaction {
     running: Mutex<std::collections::HashSet<String>>,
-    auto: std::sync::OnceLock<AutoCompactor>,
 }
 
 impl Storage {
-    /// `autoCompact`: turn background compaction on (with `runOnce` and
-    /// `freeSpaceTargetMB`) or off. See [`crate::auto_compact`].
+    /// `autoCompact`: turn WiredTiger's background compaction on (with
+    /// `runOnce` and `freeSpaceTargetMB`) or off. Enabled, it leaves the
+    /// oplog's table out, as mongod's command does. See
+    /// [`crate::auto_compact`].
     pub fn auto_compact(
         &self,
         enable: bool,
@@ -252,37 +222,14 @@ impl Storage {
         if self.in_memory {
             return Ok(AutoCompactOutcome::InMemory);
         }
-        self.compaction
-            .auto
-            .get_or_init(|| {
-                AutoCompactor::new(
-                    self.conn.clone(),
-                    self.home.clone(),
-                    self.checkpoint_gate.clone(),
-                )
-            })
-            .signal(enable, run_once, free_space_target_mb)
-    }
-
-    /// The `background-compact` statistics `serverStatus.wiredTiger`
-    /// reports: zeros until `autoCompact` has first been enabled.
-    pub(crate) fn background_compact_statistics(&self) -> Vec<(String, i64)> {
-        match self.compaction.auto.get() {
-            Some(a) => a.statistics(),
-            None => crate::auto_compact::STATISTICS
-                .iter()
-                .map(|d| (d.to_string(), 0))
-                .collect(),
-        }
-    }
-
-    /// Stop the `autoCompact` server, if it was ever started: before the
-    /// connection closes.
-    pub(crate) fn stop_auto_compact(&self) -> Result<()> {
-        match self.compaction.auto.get() {
-            Some(a) => a.shutdown(),
-            None => Ok(()),
-        }
+        let excluded: Vec<String> = if enable && table_file(&self.home, &self.oplog_uri).exists() {
+            vec![self.oplog_uri.clone()]
+        } else {
+            Vec::new()
+        };
+        let config = crate::auto_compact::config(enable, run_once, free_space_target_mb, &excluded);
+        let session = self.conn.open_session()?;
+        crate::auto_compact::signal(&session, &config)
     }
 }
 

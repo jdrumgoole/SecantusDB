@@ -76,7 +76,7 @@ foreach(_wt_patch_file IN LISTS _wt_patch_files)
 endforeach()
 string(SHA256 WT_PATCH_SHA "${_wt_patch_hashes}")
 
-# mongodb-7.0.33's CMake adds -Werror at the WT-target level (cmake/strict/
+# WiredTiger's CMake adds -Werror at the WT-target level (cmake/strict/
 # strict_flags_helpers.cmake). Modern Clang (>= 21) added several warnings
 # that flip those targets red — -Wreserved-identifier on WT's __wt_* typedef
 # names, -Wimplicit-void-ptr-cast on `(NULL)` returns, etc. Wrapper-level

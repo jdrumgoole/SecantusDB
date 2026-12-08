@@ -61,7 +61,7 @@ def test_patch_applies_to_the_vendored_source_and_is_idempotent(
     # 10 ms wait, and the unconditional sync it wraps in a block.
     rewritten = {
         "            __wt_cond_wait(session, log->log_sync_cond, 10 * WT_THOUSAND, NULL);",
-        "        if (F_ISSET_ATOMIC_16(slot, WT_SLOT_SYNC))",
+        "        if (F_ISSET_ATOMIC_16(slot, WTI_SLOT_SYNC))",
         '            WT_ERR(__log_fsync_file(session, &sync_lsn, "log_release", false));',
     }
     it = iter(patched.splitlines())

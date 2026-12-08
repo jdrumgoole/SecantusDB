@@ -190,6 +190,27 @@ fn report(text: &str) {
 /// panic, so a healthy store has none.
 pub const PANIC_FILE: &str = "secantus-panic.log";
 
+/// WiredTiger 12's sub-level errors (`WT_SESSION::get_last_error`) that
+/// [`RollbackReason`] carries and its callers test for.
+pub mod sub_level {
+    pub use crate::sys::{
+        WT_BACKGROUND_COMPACT_ALREADY_RUNNING, WT_CACHE_OVERFLOW, WT_NONE, WT_OLDEST_FOR_EVICTION,
+        WT_WRITE_CONFLICT,
+    };
+}
+
+/// The statistics mongod 8.2 reads by key: whether a transaction rolled
+/// back under cache pressure was too large for the cache
+/// (`wiredtiger_error_util.cpp`, `cacheIsInsufficientForTransaction`: the
+/// session's dirty bytes and the connection's dirty leaf bytes), and what a
+/// dry-run compaction would rewrite (`getIdentCompactRewrittenExpectedSize`).
+pub mod stat {
+    pub use crate::sys::{
+        WT_STAT_CONN_CACHE_BYTES_DIRTY_LEAF, WT_STAT_DSRC_BTREE_COMPACT_BYTES_REWRITTEN_EXPECTED,
+        WT_STAT_SESSION_TXN_BYTES_DIRTY,
+    };
+}
+
 /// The most recent WiredTiger errors a connection keeps for [`PANIC_FILE`].
 const ERRORS_HELD: usize = 32;
 
@@ -522,6 +543,7 @@ impl Connection {
             txn_end: RefCell::new(Vec::new()),
             stats: self.stats,
             stats_cursor: RefCell::new(None),
+            txn_taken: Cell::new((0, 0)),
         })
     }
 }
@@ -574,6 +596,23 @@ impl Drop for Connection {
 // Session
 // ---------------------------------------------------------------------------
 
+/// What `WT_SESSION::get_last_error` reported after a failing call: the
+/// sub-level error (`WT_WRITE_CONFLICT`, `WT_OLDEST_FOR_EVICTION`,
+/// `WT_CACHE_OVERFLOW`, ...) and WiredTiger's message for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RollbackReason {
+    pub sub_level: i32,
+    pub message: String,
+}
+
+impl RollbackReason {
+    /// mongod 8.2's `rollbackReasonWasCachePressure`: the transaction was
+    /// rolled back to relieve the cache, not because it lost a race.
+    pub fn is_cache_pressure(&self) -> bool {
+        self.sub_level == sys::WT_CACHE_OVERFLOW || self.sub_level == sys::WT_OLDEST_FOR_EVICTION
+    }
+}
+
 /// A WiredTiger session: the unit of table creation, cursors and transactions.
 /// Sessions are not `Sync` — keep one per thread.
 pub struct Session {
@@ -597,6 +636,12 @@ pub struct Session {
     /// a reset clears the session's statistics and makes the next step copy
     /// them afresh, so each later read costs no cursor open (RM-365).
     stats_cursor: RefCell<Option<Cursor>>,
+    /// The running transaction's `txn_bytes_dirty` and `txn_updates` as last
+    /// taken. WiredTiger 12 keeps the two for the whole transaction (they are
+    /// `no_clear`: a statistics reset leaves them) and zeroes them when it
+    /// ends, so a statement's share is the difference from this, as mongod
+    /// 8.2 takes it (RM-364, RM-385). Zero when a transaction begins or ends.
+    txn_taken: Cell<(i64, i64)>,
 }
 
 /// A callback run once when a transaction ends: `true` for a commit.
@@ -706,6 +751,7 @@ impl Session {
     pub fn begin_transaction(&self, config: Option<&str>) -> Result<()> {
         self.txn(unsafe { (*self.ptr).begin_transaction }, config)?;
         self.in_txn.set(true);
+        self.txn_taken.set((0, 0));
         Ok(())
     }
     /// Commit the running transaction. WiredTiger rolls a transaction back
@@ -748,6 +794,7 @@ impl Session {
     /// they were registered.
     fn end_transaction(&self, committed: bool) {
         self.in_txn.set(false);
+        self.txn_taken.set((0, 0));
         let hooks = std::mem::take(&mut *self.txn_end.borrow_mut());
         for hook in hooks {
             hook(committed);
@@ -782,6 +829,18 @@ impl Session {
     /// (0: none; the default is 1200).
     pub fn compact(&self, uri: &str, config: Option<&str>) -> Result<()> {
         self.on_object(unsafe { (*self.ptr).compact }, uri, config)
+    }
+
+    /// `WT_SESSION::compact` with no object: WiredTiger's background
+    /// compaction server, turned on (`background=true` and its options) or
+    /// off (`background=false`), as mongod's `autoCompact` drives it.
+    pub fn compact_background(&self, config: &str) -> Result<()> {
+        let cfg = CString::new(config).map_err(nul_err)?;
+        let f = unsafe { (*self.ptr).compact }.ok_or_else(|| WtError {
+            code: -1,
+            message: "this WiredTiger session method is not available".into(),
+        })?;
+        check(unsafe { f(self.ptr, ptr::null(), cfg.as_ptr()) })
     }
 
     /// `WT_SESSION::drop`: remove a table and (by default) its file. Needs
@@ -839,33 +898,46 @@ impl Session {
     }
 
     /// Why WiredTiger rolled this session's transaction back
-    /// (`WT_SESSION::get_rollback_reason`), or None when it has no reason to
-    /// report.
+    /// (`WT_SESSION::get_last_error`, WiredTiger 12), or None when it reports
+    /// no sub-level error (`WT_NONE`).
     ///
     /// A `WT_ROLLBACK` is not one condition: it is *either* a genuine
     /// write-write conflict with a concurrent operation *or* the engine
-    /// abandoning a transaction whose own dirty content it cannot evict. Only
-    /// the reason string separates them, and they deserve different errors —
-    /// the first is retryable, the second is not (retrying it just rebuilds the
-    /// same unevictable pile). This is the same call mongod uses to raise
-    /// `TransactionTooLargeForCache`.
+    /// abandoning a transaction whose own dirty content it cannot evict. The
+    /// sub-level error separates them, and they deserve different errors --
+    /// the first is retryable, the second may not be. mongod 8.2 reads the
+    /// same call (`wiredtiger_error_util.cpp`, `rollbackReasonWasCachePressure`).
     ///
     /// Valid only immediately after the failing call, before any further use of
-    /// the session: WiredTiger overwrites the buffer on the next operation.
-    pub fn rollback_reason(&self) -> Option<String> {
-        let f = unsafe { (*self.ptr).get_rollback_reason }?;
-        let raw = unsafe { f(self.ptr) };
-        if raw.is_null() {
+    /// the session: WiredTiger resets it on the next API call.
+    pub fn rollback_reason(&self) -> Option<RollbackReason> {
+        let f = unsafe { (*self.ptr).get_last_error }?;
+        let mut err: c_int = 0;
+        let mut sub_level: c_int = sys::WT_NONE;
+        let mut raw: *const c_char = ptr::null();
+        unsafe { f(self.ptr, &mut err, &mut sub_level, &mut raw) };
+        if sub_level == sys::WT_NONE {
             return None;
         }
-        let text = unsafe { CStr::from_ptr(raw) }
-            .to_string_lossy()
-            .into_owned();
-        if text.is_empty() {
-            None
+        let message = if raw.is_null() {
+            String::new()
         } else {
-            Some(text)
-        }
+            unsafe { CStr::from_ptr(raw) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        Some(RollbackReason { sub_level, message })
+    }
+
+    /// One statistic, by its key, from a `statistics:` cursor over `uri`:
+    /// `statistics:session` for this session's own, `statistics:` for the
+    /// connection's. mongod's `WiredTigerUtil::getStatisticsValue`. A fresh
+    /// cursor each call, so nothing is answered from an earlier copy.
+    pub fn statistic(&self, uri: &str, key: u32) -> Result<i64> {
+        let cursor = self.open_cursor(uri, None)?;
+        cursor.set_key_i(key as i32);
+        cursor.search()?;
+        cursor.get_stat_value()
     }
 
     fn txn(
@@ -908,13 +980,13 @@ pub struct OperationStats {
     /// `dhandle lock wait time (usecs)`.
     pub handle_lock_wait_micros: i64,
     /// `dirty bytes in this txn`: what a transaction still running has
-    /// added to the cache. A transaction that has ended has none: this
-    /// engine keeps the count until the next one begins, so a session read
-    /// after its transaction ended gives none.
+    /// added to the cache since this session's statistics were last taken
+    /// (WiredTiger 12 counts it for the whole transaction, no reset clears
+    /// it, and it is zeroed when the transaction ends; see `txn_taken`). A
+    /// session read outside a transaction gives none.
     pub txn_bytes_dirty: i64,
-    /// `number of updates in this txn` (`cmake/patch_wt_txn_updates.py`,
-    /// WiredTiger 11's): the new updates a transaction still running has
-    /// linked into pages, kept and cleared as `txn_bytes_dirty` is.
+    /// `number of updates in this txn`: the new updates a transaction still
+    /// running has linked into pages, taken as `txn_bytes_dirty` is.
     pub txn_updates: i64,
 }
 
@@ -1014,7 +1086,9 @@ fn note_operation_stats(stats: &OperationStats) {
 
 impl Session {
     /// This session's statistics (`statistics:session`), cleared afterwards
-    /// when `clear`. A session starts at zero when it opens.
+    /// when `clear`. A session starts at zero when it opens. The running
+    /// transaction's dirty bytes and updates, which no reset clears, are what
+    /// it added since they were last cleared this way (`txn_taken`).
     pub fn statistics(&self, clear: bool) -> Result<OperationStats> {
         if !self.stats {
             return Ok(OperationStats::default());
@@ -1060,7 +1134,14 @@ impl Session {
                 _ => {}
             }
         }
+        let held_now = (out.txn_bytes_dirty, out.txn_updates);
+        let (dirty, updates) = self.txn_taken.get();
+        // Below what was taken, the transaction it was taken from is over.
+        let since = |now: i64, taken: i64| if now >= taken { now - taken } else { now };
+        out.txn_bytes_dirty = since(held_now.0, dirty);
+        out.txn_updates = since(held_now.1, updates);
         if clear {
+            self.txn_taken.set(held_now);
             // Zeroes the session's statistics and re-reads them at the next
             // step (`__curstat_reset`).
             cursor.reset()?;
@@ -1309,6 +1390,10 @@ impl Cursor {
         let mut v: c_int = 0;
         check(unsafe { cur_fn!(self, get_key)(self.ptr, &mut v as *mut c_int) })?;
         Ok(v)
+    }
+    /// `key_format=i` -- position a `statistics:` cursor on one statistic.
+    pub fn set_key_i(&self, key: i32) {
+        unsafe { cur_fn!(self, set_key)(self.ptr, key as c_int) };
     }
     /// `key_format=III` -- a `log:` cursor's key: the record's log file
     /// number, its offset in the file, and its counter within the record.

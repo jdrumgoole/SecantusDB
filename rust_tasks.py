@@ -286,7 +286,7 @@ def _find_swig() -> str | None:
     in the project venv.
 
     Only the storage-engine wheel build needs it (WiredTiger's Python bindings go
-    through SWIG). WiredTiger 7.0's typemaps still reference the Python-2 C API
+    through SWIG). WiredTiger's typemaps (12.0's too) still reference the Python-2 C API
     (``PyInt_FromLong`` / ``PyString_InternFromString``), whose Py3 compatibility
     shims SWIG **removed in 4.3** — so a working build needs SWIG < 4.3, which the
     `rust` extra pins on Windows (``uv sync --extra rust``).
@@ -317,7 +317,7 @@ def _storage_engine_build_env() -> dict[str, str]:
             raise SystemExit(
                 "swig not found — the storage-engine build compiles WiredTiger's "
                 "Python bindings with it. Install SWIG < 4.3 (newer SWIG dropped "
-                "the Python-2 compatibility shims WiredTiger 7.0's typemaps rely "
+                "the Python-2 compatibility shims WiredTiger's typemaps rely "
                 "on):\n  uv sync --extra rust   (installs swig<4.3 + libclang)"
             )
         ninja = _find_ninja()
