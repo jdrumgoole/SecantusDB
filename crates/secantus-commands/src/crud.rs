@@ -1171,6 +1171,23 @@ pub(crate) fn write_parse(
 }
 
 pub fn insert(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
+    match insert_batch(doc, ctx) {
+        // A transaction the storage engine refused as too large for its cache
+        // before the batch wrote a document -- in a catalog read ahead of the
+        // writes -- is the first document's write error: mongod's
+        // `performInserts` catches whatever the batch throws and reports a
+        // non-transient error as the write error of the document it was on.
+        // (Its catalog reads are in memory; these meet WiredTiger.)
+        Err(e) if e.code == 388 => Ok(doc! {
+            "n": 0_i32,
+            "writeErrors": [{"index": 0_i32, "code": e.code, "errmsg": e.errmsg}],
+            "ok": 1.0,
+        }),
+        other => other,
+    }
+}
+
+fn insert_batch(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     write_parse("insert", doc, ctx.raw_insert_documents.as_deref())?;
     let coll = coll_arg(doc, "insert")?;
     if let Some(e) = crate::admin::invalid_write_namespace(&ctx.db_name, &coll) {

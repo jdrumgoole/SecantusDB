@@ -32,7 +32,10 @@ in for the rollback is gone from the MongoDB server's store.
 - `secantus-commands`: an insert sent as a document sequence reports a
   transaction too large for the cache as the failing document's
   `writeError` 388, as the other insert path and mongod do. It was a
-  command error.
+  command error. So does an insert whose catalog read ahead of the batch
+  (the collection's validator) meets the rollback, as the batch's first
+  document's error: mongod's `performInserts` catches whatever the batch
+  throws.
 - The RM-1096 and RM-1097 regression tests
   (`tests/backlog/test_rm_1096_1097.py`) now exercise WiredTiger's own
   rollback.
