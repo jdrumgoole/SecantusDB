@@ -2791,26 +2791,31 @@ Each was measured by running the same writes on mongod 8.2.11 and on
 
 ## Found while working the storage model (2026-11-19)
 
-- [ ] **A write to a collection waits for a running write's whole statement.**
-      mongod 8.2.11 lets a second writer update a document while a
-      `deleteMany` is still testing it: a `deleteMany` of one slow document
-      (about 2 s to test) with an `update` of that document sent 0.7 s in
-      returns the update at 0.71 s (`nModified` 1), tests the document again
-      after its yield, finds it changed and deletes nothing (`n` 0, on macOS
-      arm64 and on `mongo:8.2.11` Linux alike). This server answers the
-      update at 4.14 s, after the delete, with `nModified` 0, and the delete
-      deletes the document (`n` 1): each statement of a write holds the
-      collection's `coll_lock` throughout (`secantus-storage`'s
-      `delete_matching_single_txn` and the chunked paths). The update is a
-      different statement; only a writer to the same document should wait,
-      by write conflict. Found 2026-11-28 (RM-803); the regression test of
-      RM-501 compares `serverStatus.batchedDeletes` instead, for want of it.
-      **Decided (Joe, 2026-12-09): the faithful redesign.** Writes yield and
-      release their locks as mongod's do, and re-check the document after a
-      yield (`ensureStillMatches`), rather than a narrower per-document
-      wait. Plan and slices: `tasks/plan-rm843-write-yield.md`. The PG server
-      links `secantus-storage`; say so in each PR.
-      Verify: tests/backlog/test_rm_843_concurrent_write.py::test_an_update_does_not_wait_for_a_running_delete_many
+- [ ] **A write statement does not yield its locks or re-read its scan
+      after a yield, as mongod's does.** mongod 8.2.11 lets a second writer
+      update a document while a `deleteMany` is still testing it, and the
+      delete tests the document again after its yield, finds it changed
+      and deletes nothing. **Done (2026-12-09, the plan's slices 0-1 in
+      part):** a collection's lock has `IX` and `X` (`CollLock`); update,
+      delete, replace / delete by `_id` and inserts into an existing
+      non-capped, non-time-series collection hold `IX` together, so the
+      probe's `update` is admitted at once and WiredTiger's write conflict
+      (retried by `retry_write_conflicts`, which re-reads the document)
+      arbitrates two writers of one document. **Open:** (1) a statement
+      still holds its lock and its one snapshot for the whole scan, and
+      reads its candidates at that one snapshot: mongod's collection scan
+      yields, reads on at a NEW snapshot and reaches a document inserted
+      meanwhile (8.2.11, `updateMany` of one slow document with an insert
+      0.7 s in: `nModified` 2, both documents; this server 1), and a DDL
+      waiting for `X` waits out the whole statement (the plan's slices 2-3:
+      yield = release `IX`, take it again, re-fetch by RecordId
+      (`ensureStillMatches`)); (2) writes inside a transaction and
+      `findAndModify` / `bulkWrite` statements keep `X` (slice 4); (3) a
+      yield keeps its execution ticket (slice 5, RM-355). Found 2026-11-28
+      (RM-803). **Decided (Joe, 2026-12-09): the faithful redesign**; plan
+      and corrected mongod facts: `tasks/plan-rm843-write-yield.md`. The PG
+      server links `secantus-storage`; say so in each PR.
+      Verify: tests/backlog/test_rm_843_concurrent_write.py::test_an_update_many_reaches_a_document_inserted_during_its_yield
       Backlog-ID: RM-843
 
 ## Found reading this Mac's crash reports (2026-11-29)
