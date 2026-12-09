@@ -4092,7 +4092,16 @@ fn sbe_front(
             Some(doc! { "_id": Bson::Null, name: { "$sum": 1 } }),
             shape::listed_stage(first, db).into_iter().skip(1).collect(),
         ),
-        _ => (None, vec![]),
+        // `$sortByCount: e` is `$group: {_id: e, count: {$sum: 1}}` and
+        // then `$sort: {count: -1}`, which stays classic (measured 8.2.11,
+        // 2026-12-09).
+        _ => match first.get("$sortByCount") {
+            Some(e) => (
+                Some(doc! { "_id": e.clone(), "count": { "$sum": 1 } }),
+                shape::listed_stage(first, db).into_iter().skip(1).collect(),
+            ),
+            None => (None, vec![]),
+        },
     };
     // What follows must hand on whole documents: mongod puts a projection
     // of the fields a later stage reads under the pushed stages otherwise,

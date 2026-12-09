@@ -421,26 +421,38 @@ def test_explain_of_a_group_pushed_into_the_query(rust_mongo: Any, mongod: Any) 
     assert _group_explain(rust_mongo) == _group_explain(mongod)
 
 
-def _sbe_stage_versions(client: Any) -> Any:
+def _sbe_stage_versions(client: Any, pipeline: list[Any]) -> Any:
     db = client["rm071s"]
     name = _name()
     db[name].insert_many([{"a": i % 3, "b": i, "r": [i, i + 1]} for i in range(10)])
-    out = []
-    for pipeline in [
-        [{"$sortByCount": "$a"}],
-        [{"$bucket": {"groupBy": "$b", "boundaries": [0, 5, 10]}}],
-    ]:
-        ex = db.command("aggregate", name, pipeline=pipeline, explain=True)
-        out.append(ex.get("explainVersion"))
-    return out
+    ex = db.command("aggregate", name, pipeline=pipeline, explain=True)
+    stages = ex.get("stages") or [{}]
+    plan = stages[0].get("$cursor", {}).get("queryPlanner", {}).get("winningPlan", {})
+    sbe = plan.get("slotBasedPlan", {}).get("stages", "")
+    return (
+        ex.get("explainVersion"),
+        plan.get("queryPlan"),
+        sbe.replace(_uuid_text(db, name), "<uuid>"),
+        stages[1:],
+    )
+
+
+@pytest.mark.backlog_fixed("RM-071")
+def test_explain_of_sort_by_count_in_sbe(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11 runs the `$group` a `$sortByCount` expands into in SBE
+    (`explainVersion` "2", `count()` converted to int32) and keeps its
+    `$sort` classic behind the `$cursor`. Fixed 2026-12-09."""
+    pipeline = [{"$sortByCount": "$a"}]
+    assert _sbe_stage_versions(rust_mongo, pipeline) == _sbe_stage_versions(mongod, pipeline)
 
 
 @pytest.mark.backlog("RM-071")
-def test_explain_of_sort_by_count_and_bucket_in_sbe(rust_mongo: Any, mongod: Any) -> None:
-    """mongod 8.2.11 runs a `$sortByCount` and a `$bucket` in SBE
-    (`explainVersion` "2", measured 2026-12-07); this server explains both
-    as classic ("1")."""
-    assert _sbe_stage_versions(rust_mongo) == _sbe_stage_versions(mongod)
+def test_explain_of_bucket_in_sbe(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11 runs a `$bucket` in SBE (`explainVersion` "2", the
+    `$group` on a `$switch` of its boundaries, measured 2026-12-07); this
+    server explains it as classic ("1")."""
+    pipeline = [{"$bucket": {"groupBy": "$b", "boundaries": [0, 5, 10]}}]
+    assert _sbe_stage_versions(rust_mongo, pipeline) == _sbe_stage_versions(mongod, pipeline)
 
 
 def _sbe_elem_match(client: Any) -> Any:

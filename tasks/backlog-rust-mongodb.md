@@ -1880,7 +1880,8 @@ What is left, all on the RUST MongoDB server:
       `winningPlan` of `{queryPlan, slotBasedPlan}` and executionStats made
       of SBE stages. Since 2026-11-08 (`explain/sbe/`) this server builds,
       prints and RUNS that plan for a `$group`, or the `$group` a `$count`
-      is, over a forward collection scan with no sort, projection, hint or
+      is, or the `$group` a `$sortByCount` expands into (since
+      2026-12-09), over a forward collection scan with no sort, projection, hint or
       collation, whose filter is `$eq` / `$lt` / `$lte` / `$gt` / `$gte` of
       a number, string or boolean on a path of named fields, `$eq: null`
       (on a dotted path too, since 2026-11-28), an `$in` of such values (holding null too, on one
@@ -1923,8 +1924,9 @@ What is left, all on the RUST MongoDB server:
       RM-072), a skip or limit with a group that reads a dotted path (its
       projection is a `PROJECTION_DEFAULT`, a `makeBsonObj` stage) or
       `_id`,
-      `$sortByCount` / `$bucket` (not desugared before
-      `secantus_core::sbe::pushdown`, which the executor shares), any other
+      `$bucket` (its `$group` on a `$switch` of a branch per pair of
+      boundaries needs the expression compiler; a `$sortByCount` is built
+      since 2026-12-09), any other
       accumulator or expression (the expression compiler of
       `gen_expression.cpp`), a collation (its env slot), and two or more
       distinct dotted paths (mongod orders their slots by an
@@ -1942,7 +1944,7 @@ What is left, all on the RUST MongoDB server:
       slot programs, so `queryPlan`, `slotBasedPlan` and the SBE execution
       stats all come from running the plan. Not a printed stand-in.
       Backlog-ID: RM-071
-      Verify: tests/backlog/test_rm_057_084.py::test_explain_of_sort_by_count_and_bucket_in_sbe
+      Verify: tests/backlog/test_rm_057_084.py::test_explain_of_bucket_in_sbe
 - [ ] **A fusion's `$sort` reports no size, and its other memory figures
       fall short of mongod's.** At `executionStats`, mongod 8.2.11 gives the
       `$sort` a `$rankFusion` ends on `totalDataSizeSortedBytesEstimate`
