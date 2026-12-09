@@ -1471,29 +1471,48 @@ _UNCOUNTED = {
 }
 
 
-@pytest.mark.backlog("RM-360")
-def test_every_line_counts_its_interrupt_checks(rust_mongo: Any, mongod_rs: Any) -> None:
-    """mongod 8.2.11's line for every command carries `numInterruptChecks`
-    (measured 2026-11-09 and 2026-11-12, time-based yields off: a `find`
-    with two candidate plans 8, a
-    retryable `findAndModify` 26, a `createIndexes` of twelve documents
-    73). This server counts its reads with one candidate plan, its
-    `insert`s (a failed batch's one-at-a-time rounds included, since
-    RM-357's rounds), `update` and `delete`, and the aggregates it models,
-    and prints none here: mongod's planner checks once per index scan of
-    every plan it enumerates, a `findAndModify` takes rounds this server does not
-    (RM-357), and DDL checks at points this server does not check yet."""
-    for label, (name, setup, op) in _UNCOUNTED.items():
-        answers = {}
-        for server, client, is_mongod in (
-            ("rust", rust_mongo, False),
-            ("mongod", mongod_rs, True),
-        ):
-            with no_timed_yields(client):
-                lines, _ = logged(client, is_mongod, setup, op, keep=frozenset({name}))
-            answers[server] = _line(lines, name).get("numInterruptChecks")
-        assert answers["mongod"] is not None, label
-        assert answers["rust"] == answers["mongod"], label
+def _interrupt_checks_match(rust_mongo: Any, mongod_rs: Any, label: str) -> None:
+    name, setup, op = _UNCOUNTED[label]
+    answers = {}
+    for server, client, is_mongod in (
+        ("rust", rust_mongo, False),
+        ("mongod", mongod_rs, True),
+    ):
+        with no_timed_yields(client):
+            lines, _ = logged(client, is_mongod, setup, op, keep=frozenset({name}))
+        answers[server] = _line(lines, name).get("numInterruptChecks")
+    assert answers["mongod"] is not None, label
+    assert answers["rust"] == answers["mongod"], label
+
+
+@pytest.mark.backlog("RM-1102")
+def test_a_find_with_two_candidate_plans_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """mongod 8.2.11's line for a `find` with two candidate plans carries
+    `numInterruptChecks` 8 (measured 2026-11-09 and 2026-11-12, time-based
+    yields off): its planner checks once per index scan of every plan its
+    `PlanEnumerator` builds. This server's candidates are not that
+    enumeration, so it prints none."""
+    _interrupt_checks_match(rust_mongo, mongod_rs, "find")
+
+
+@pytest.mark.backlog("RM-1103")
+def test_a_find_and_modify_counts_its_interrupt_checks(rust_mongo: Any, mongod_rs: Any) -> None:
+    """mongod 8.2.11's line for a retryable `findAndModify` carries
+    `numInterruptChecks` 26 (measured 2026-11-09, time-based yields off).
+    It takes rounds this server does not (RM-357), so this server prints
+    none."""
+    _interrupt_checks_match(rust_mongo, mongod_rs, "findAndModify")
+
+
+@pytest.mark.backlog("RM-1104")
+def test_create_indexes_counts_its_interrupt_checks(rust_mongo: Any, mongod_rs: Any) -> None:
+    """mongod 8.2.11's line for a `createIndexes` of twelve documents carries
+    `numInterruptChecks` 73 (measured 2026-11-07 and 2026-11-12, time-based
+    yields off): its write units and index build phases check at points
+    this server does not check yet."""
+    _interrupt_checks_match(rust_mongo, mongod_rs, "createIndexes")
 
 
 # ------------------------------------------------------------- RM-361 --

@@ -596,7 +596,7 @@ These are explicit non-goals. Don't add them without a reason.
       (`tests/mongod_live/test_ingress_admission.py`). Open:
       - where this server's ticket points differ from mongod's: a yield here
         keeps its locks, so it keeps its ticket and takes no second
-        admission (mongod returns both and takes them again, RM-360).
+        admission (mongod returns both and takes them again, RM-1101).
         Since 2026-11-17 an `update` or `delete` statement takes its round
         as it runs and lets it go before its line reads its statistics, as
         mongod's does; a retryable one still holds every round to the end
@@ -616,7 +616,7 @@ These are explicit non-goals. Don't add them without a reason.
         needs that failpoint (or a build slow enough to observe) first.
       **Decided (Joe, 2026-11-08): build mongod's execution admission control in full, the faithful option: the ingress controller, then the read and write ticket pools with `throughputProbing` (replacing `admission.rs`'s opt-in write tickets), then the per-command admission counts, so the concurrency cap is on by default as on mongod. Several PRs, in that order.** The ingress controller landed 2026-11-08, the ticket pools 2026-11-09, and the per-command admission counts on the line 2026-11-09; what is left is above.
       Backlog-ID: RM-355
-      Verify: none -- the yield's second admission is RM-360's; the second exempt ingress admission and an index build's `queues` have no gap test yet
+      Verify: none -- the yield's second admission is RM-1101's; the second exempt ingress admission and an index build's `queues` have no gap test yet
 - [ ] **mongod's `validate` sometimes warns on `config.image_collection`'s
       `_id_` after this server served a mongod-written store.** In
       `test_secantus_serves_the_phase_0b_store_mongod_wrote` (RM-723's
@@ -754,7 +754,7 @@ These are explicit non-goals. Don't add them without a reason.
         a collection: its line's execution admissions are not compared yet
         (RM-355).
       Backlog-ID: RM-357
-      Verify: none -- the interrupt checks are RM-360's and the execution admissions RM-355's
+      Verify: none -- the interrupt checks are RM-1101's to RM-1104's and the execution admissions RM-355's
 - [ ] **Some queries have no `queryShapeHash`.** Since 2026-11-07 a
       `find`'s, `distinct`'s and `aggregate`'s line, profile entry and
       `explain` carry mongod's `queryShapeHash` (`secantus-commands`
@@ -789,7 +789,7 @@ These are explicit non-goals. Don't add them without a reason.
       falls within mongod's own run-to-run spread of its answer.
       Verify: none -- mongod's own answer varies between runs; no test can pin it
       Backlog-ID: RM-556
-- [ ] **Some lines have no `numInterruptChecks`.** Since 2026-11-08 this
+- [ ] **Some other lines have no `numInterruptChecks`.** Since 2026-11-08 this
       server checks for interrupt where mongod 8.2 does, and counts it
       (`secantus_core::deadline::check_for_interrupt`): at dispatch, at
       each lock it is granted (a re-take by its holder included, as
@@ -833,14 +833,13 @@ These are explicit non-goals. Don't add them without a reason.
       inserted again a document at a time too), `update` or `delete` on a
       member of a replica set prints mongod's count (199 shapes in
       `tests/mongod_live/test_interrupt_checks.py`). Every other line
-      prints none, where mongod prints one:
-      - a read with more than one candidate plan, a plan from the plan
-        cache, or a subplanned `$or`: mongod checks once per index scan of
-        every plan its `PlanEnumerator` builds (with indexes on `x` and
-        `y`, `{x: {$gt: 1}, y: 1}` checks 8 times on mongod: four leaves,
-        its index intersections' included; three indexes 13) and not at
-        all for a cached plan, and this planner's candidates are not its
-        enumeration;
+      prints none, where mongod prints one.
+      **Split 2026-12-09 (Joe)** from RM-360 into per-mechanism items
+      (RM-360's ID is retired; its regression test stays
+      `test_a_line_counts_its_interrupt_checks`): the lines still printing
+      none, each with its own gap test.
+      Remaining lines that print none, where mongod prints one (no gap test
+      yet: each is checked against a probe of its own when it is worked):
       - the other aggregates (since 2026-11-19 a `$sort` closing stages
         that pass one document on for each, `$addFields`, `$set`, `$unset`,
         `$project`, `$replaceRoot`, `$replaceWith`, over a classic read is
@@ -864,29 +863,50 @@ These are explicit non-goals. Don't add them without a reason.
         run classic over the cursor stage (a `$bucket` of 400 buckets: 16
         and a `getMore` of 4 on mongod), one over a
         view or a time-series collection;
-      - `findAndModify`: counted as the other writes are, it matches mongod
-        8.2.11 but where its locks do not (RM-357: a retryable one's image,
-        19 to this server's 16; one that removes, 7 to 10), and an IDHACK
-        upsert counts 10 to mongod's 9; it prints none until all do;
       - a write whose write concern waits in a way not modelled: `fsync`,
         a numbered `w` above 1, a tag, `w: 0`, or `majority` with `j:
         false` (mongod 8.2.11 counts 13 for it, as for `majority`, and
         takes the oplog's read locks, which its source's `NONE` sync mode
         does not explain);
-      - DDL (`create` 13, `drop` 17, `createIndexes` 73, measured
-        2026-11-07): their write units and index build phases check where
-        this server has not been made to; the coarse `deadline::check_now`
-        polls of the pipeline, the index build and `findAndModify` are this
-        server's own, uncounted; `bulkWrite`;
       - a statement inside a transaction, a lock granted after a wait
         (mongod checks at each wake), and the commands not probed.
       A yield here counts the re-take of the statement's locks without
       releasing them, so a request waiting on them is not let in by the
       yield as mongod's is. `includeQueryStatsMetrics` needs the count too
-      (RM-170). The remainder follows the decision recorded on this item in
-      e01df2d2 (2026-11-08), each command checked against a probe of its own.
-      Backlog-ID: RM-360
-      Verify: tests/backlog/test_rm_355_364.py::test_every_line_counts_its_interrupt_checks
+      (RM-170). The decision recorded on RM-360 in e01df2d2 (2026-11-08) still
+      governs: each command checked against a probe of its own.
+      Verify: none -- the remaining shapes have no gap test yet
+      Backlog-ID: RM-1101
+- [ ] **A `find` with more than one candidate plan prints no
+      `numInterruptChecks` (per-plan counting).** mongod 8.2.11 checks once
+      per index scan of every plan its `PlanEnumerator` builds (with indexes
+      on `x` and `y`, `{x: {$gt: 1}, y: 1}` checks 8 times, four leaves,
+      its index intersections' included; three indexes 13) and not at all
+      for a cached plan; this planner's candidates are not its enumeration,
+      so the line prints none. Also covers a plan from the plan cache and a
+      subplanned `$or`. Split from RM-360 (2026-12-09, Joe). Blocked on
+      RM-852: the count is a property of mongod's `PlanEnumerator`, which
+      the port in `tasks/plan-plan-enumerator-port.md` builds; counting
+      before it would be a stand-in.
+      Verify: tests/backlog/test_rm_355_364.py::test_a_find_with_two_candidate_plans_counts_its_interrupt_checks
+      Backlog-ID: RM-1102
+- [ ] **A `findAndModify` prints no `numInterruptChecks`.** mongod 8.2.11
+      counts 26 for a retryable `findAndModify` (measured 2026-11-09,
+      time-based yields off); its line takes rounds this server does not
+      (RM-357), so the checks are not counted yet and the line prints none
+      until all of its counts match. Split from
+      RM-360 (2026-12-09, Joe). Blocked on RM-357.
+      Verify: tests/backlog/test_rm_355_364.py::test_a_find_and_modify_counts_its_interrupt_checks
+      Backlog-ID: RM-1103
+- [ ] **`createIndexes` and the other DDL print no `numInterruptChecks`.**
+      mongod 8.2.11 counts `create` 13, `drop` 17 and `createIndexes` 73 (a
+      twelve-document collection; measured 2026-11-07, 2026-11-12): their
+      write units and index build phases check where this server has not
+      been made to. The coarse `deadline::check_now` polls of the index
+      build are this server's own, uncounted; `bulkWrite` too. Split from
+      RM-360 (2026-12-09, Joe).
+      Verify: tests/backlog/test_rm_355_364.py::test_create_indexes_counts_its_interrupt_checks
+      Backlog-ID: RM-1104
 - [ ] **Operations this server runs another way than mongod's plan say
       less.** Since RM-023 a read or a write's read that a stream runs as
       mongod's plan counts its keys and documents examined, and since
@@ -1817,16 +1837,19 @@ A `readConcern` with an `atClusterTime` older than the oldest timestamp is
       `fromPlanCache` and `fromMultiPlanner` too (`explain/order.rs`'s
       `consult` knows whether a read ran a cached plan or a trial), and
       since RM-023 (2026-10-27) `bytesRead` / `readingTimeMicros` from
-      WiredTiger's per-session statistics; not `numInterruptChecks` (RM-360)
+      WiredTiger's per-session statistics; not `numInterruptChecks` (RM-1101, RM-1102, RM-1103, RM-1104)
       or the three delinquency counters (mongod's execution admission
       control, RM-355), which since 2026-11-09 each operation's execution
       admission context counts (`AdmissionContext::delinquent_acquisitions`
       and the two delinquency totals).
       **Decided 2026-10-16 (Joe):** leave it open; no stand-in values. Build
       it when those mechanisms exist.
+      **Reaffirmed (Joe, 2026-12-09): keep that decision.** No `metrics`
+      document until RM-355 and the interrupt checks (RM-1101 to RM-1104,
+      RM-360 split) count faithfully.
       Blocked (checked 2026-11-14): waits on RM-355 (execution admission
-      control) and RM-360 (interrupt checks), per the decision above; both are
-      still open in part.
+      control) and the interrupt-check items RM-1101 to RM-1104 (RM-360 split,
+      2026-12-09), per the decision above; all are still open in part.
       Backlog-ID: RM-170
       Verify: tests/backlog/test_rm_found_2026_10_16.py::test_include_query_stats_metrics_adds_a_metrics_document
 
@@ -2056,6 +2079,10 @@ would see them. What is left:
       children in canonical order (the leaf `{b: 5}` before the AND, so it
       changes fastest). Needs a port of that memo, not a patch to
       `or_variants`; sizing: several days.
+      **Decided (Joe, 2026-12-09): port mongod's `PlanEnumerator`** (`$or`
+      enumeration and index intersection) as one planner project, not a
+      patch to `or_variants`. Plan: `tasks/plan-plan-enumerator-port.md`. It
+      also unblocks RM-1102 (per-plan interrupt-check counting).
       Verify: tests/backlog/test_rm_found_2026_11_28_rm826.py::test_an_or_of_a_compound_branch_enumerates_mongods_combinations
       Backlog-ID: RM-852
 - [ ] **RUST MongoDB server: a change stream's `docsExamined` leaves out
@@ -2768,6 +2795,11 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       different statement; only a writer to the same document should wait,
       by write conflict. Found 2026-11-28 (RM-803); the regression test of
       RM-501 compares `serverStatus.batchedDeletes` instead, for want of it.
+      **Decided (Joe, 2026-12-09): the faithful redesign.** Writes yield and
+      release their locks as mongod's do, and re-check the document after a
+      yield (`ensureStillMatches`), rather than a narrower per-document
+      wait. Plan and slices: `tasks/plan-rm843-write-yield.md`. The PG server
+      links `secantus-storage`; say so in each PR.
       Verify: tests/backlog/test_rm_843_concurrent_write.py::test_an_update_does_not_wait_for_a_running_delete_many
       Backlog-ID: RM-843
 
