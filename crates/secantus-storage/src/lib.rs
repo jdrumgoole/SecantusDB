@@ -6067,6 +6067,7 @@ impl CollLock {
         }
         st.waiting -= 1;
         st.exclusive = true;
+        deadline::storage_lock_taken();
         Ok(CollGuard {
             lock: self,
             exclusive: true,
@@ -6080,6 +6081,7 @@ impl CollLock {
             return Err(std::sync::TryLockError::WouldBlock);
         }
         st.exclusive = true;
+        deadline::storage_lock_taken();
         Ok(CollGuard {
             lock: self,
             exclusive: true,
@@ -6093,6 +6095,7 @@ impl CollLock {
             st = self.freed.wait(st).unwrap_or_else(|e| e.into_inner());
         }
         st.writers += 1;
+        deadline::storage_lock_taken();
         CollGuard {
             lock: self,
             exclusive: false,
@@ -6102,6 +6105,7 @@ impl CollLock {
 
 impl Drop for CollGuard<'_> {
     fn drop(&mut self) {
+        deadline::storage_lock_released();
         let mut st = self.lock.state();
         if self.exclusive {
             st.exclusive = false;
@@ -9911,6 +9915,46 @@ impl Storage {
             return Ok(false);
         };
         Ok(options.get_bool("capped").unwrap_or(false) || self.is_timeseries(session, db, coll)?)
+    }
+
+    /// The collection's UUID as `(db, coll)` is now, `None` when it does not
+    /// exist.
+    fn collection_uuid_now(&self, db: &str, coll: &str) -> Result<Option<Vec<u8>>> {
+        let session = self.op_session()?;
+        Ok(
+            coll_options(&session, db, coll)?.and_then(|o| match o.get("uuid") {
+                Some(Bson::Binary(b)) => Some(b.bytes.clone()),
+                _ => None,
+            }),
+        )
+    }
+
+    /// A write that gave up its locks at a yield finds the collection it
+    /// scans dropped, or dropped and made again, when it takes them back:
+    /// mongod kills its plan with `QueryPlanKilled` (175), "collection
+    /// dropped", naming the UUID it had (measured 8.2.11, 2026-12-09;
+    /// RM-843). `began` is the UUID the statement started with.
+    fn check_not_dropped(&self, db: &str, coll: &str, began: &Option<Vec<u8>>) -> Result<()> {
+        let Some(began) = began else {
+            return Ok(());
+        };
+        if self.collection_uuid_now(db, coll)?.as_ref() == Some(began) {
+            return Ok(());
+        }
+        let hex: String = began.iter().map(|b| format!("{b:02x}")).collect();
+        let uuid = format!(
+            "{}-{}-{}-{}-{}",
+            &hex[0..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..32]
+        );
+        Err(StorageError::QueryError {
+            code: 175,
+            errmsg: format!("collection dropped. UUID {uuid}"),
+            exec: true,
+        })
     }
 
     /// How many per-collection locks are kept (for tests).
@@ -24465,14 +24509,21 @@ impl Storage {
             // takes the SAME non-reentrant mutex — holding it across that
             // call self-deadlocks (found by the first test run).
             let lock = self.coll_lock(db, coll);
-            let _c = self.write_guard(&lock);
             let source = TakenSource::take();
             let mut matched = 0usize;
             let mut modified = 0usize;
             // Write `rids` in bounded chunks. The chunk committed what it did
             // before a failure (see `update_chunk_txn`); the failure is then
             // the statement's.
+            let began: RefCell<Option<Vec<u8>>> = RefCell::new(None);
             let mut write = |rids: &[(RecordId, Vec<u8>)]| -> Result<()> {
+                // The collection's `IX` is held while a pull's documents are
+                // written and let go while the next are read, where the scan
+                // tests documents and yields: as mongod's write stage gives
+                // up its locks at a yield and takes them again, reading on at
+                // a new snapshot (RM-843).
+                let _c = self.write_guard(&lock);
+                self.check_not_dropped(db, coll, &began.borrow())?;
                 let mut idx = 0usize;
                 while idx < rids.len() {
                     let (consumed, m, w, stopped) =
@@ -24515,9 +24566,12 @@ impl Storage {
             // updated 1,536 (RM-323).
             let mut scan_error = None;
             {
+                // An implicit create changes the catalog: `X`, briefly.
+                let _x = lock.lock().unwrap_or_else(|e| e.into_inner());
                 let session = self.op_session()?;
                 self.create_for_write(&session, db, coll)?;
             }
+            *began.borrow_mut() = self.collection_uuid_now(db, coll)?;
             match source {
                 // The plan's read, a pull at a time, each pull written before
                 // the next is read. A document the write moved ahead of an
@@ -24526,7 +24580,9 @@ impl Storage {
                 Some(mut source) => {
                     let mut written: HashSet<RecordId> = HashSet::new();
                     loop {
-                        let pulled = source.pull(WRITE_CHUNK_MAX_DOCS, usize::MAX, false);
+                        // An update's executor yields before each `work()` call
+                        // that reads on, as a delete's does.
+                        let pulled = source.pull(WRITE_CHUNK_MAX_DOCS, usize::MAX, true);
                         let ended = pulled.exhausted || pulled.rows.is_empty();
                         let rows: Vec<(RecordId, Vec<u8>)> = pulled
                             .rows
@@ -25358,7 +25414,8 @@ impl Storage {
         let in_sets = secantus_core::query::InSets::prepare(filter);
         let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
         let lock = self.coll_lock(db, coll);
-        let _c = self.write_guard(&lock);
+        // `IX` is taken for each batch's deletes and let go while the next
+        // is read (see `update_matching_chunked`).
         // mongod stages the documents it deletes and removes them a batch at
         // a time (`batchedDeletesTargetBatchDocs`, 10, or
         // `batchedDeletesTargetStagedDocBytes`, 2 MiB), so a scan that fails
@@ -25411,7 +25468,10 @@ impl Storage {
         // before a failure; the failure is then the statement's. Each row
         // carries the statement's yields when it was staged: one staged
         // before a later yield is tested again (RM-501).
+        let began = self.collection_uuid_now(db, coll)?;
         let mut delete_batch = |staged: Vec<(RecordId, Vec<u8>, i64)>| -> Result<()> {
+            let _c = self.write_guard(&lock);
+            self.check_not_dropped(db, coll, &began)?;
             let now = deadline::yields();
             if batched {
                 // Each staged document counts as the working set member
@@ -25581,6 +25641,9 @@ impl Storage {
         if let Some(e) = scan_error {
             return Err(e);
         }
+        // A scan that ended may have ended on a collection dropped while the
+        // statement had let its locks go.
+        self.check_not_dropped(db, coll, &began)?;
         Ok(deleted)
     }
 

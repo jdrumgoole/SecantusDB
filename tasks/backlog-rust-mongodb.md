@@ -2781,30 +2781,56 @@ Each was measured by running the same writes on mongod 8.2.11 and on
 
 ## Found while working the storage model (2026-11-19)
 
-- [ ] **A write statement does not yield its locks or re-read its scan
-      after a yield, as mongod's does.** mongod 8.2.11 lets a second writer
-      update a document while a `deleteMany` is still testing it, and the
-      delete tests the document again after its yield, finds it changed
-      and deletes nothing. **Done (2026-12-09, the plan's slices 0-1 in
-      part):** a collection's lock has `IX` and `X` (`CollLock`); update,
-      delete, replace / delete by `_id` and inserts into an existing
-      non-capped, non-time-series collection hold `IX` together, so the
-      probe's `update` is admitted at once and WiredTiger's write conflict
-      (retried by `retry_write_conflicts`, which re-reads the document)
-      arbitrates two writers of one document. **Open:** (1) a statement
-      still holds its lock and its one snapshot for the whole scan, and
-      reads its candidates at that one snapshot: mongod's collection scan
-      yields, reads on at a NEW snapshot and reaches a document inserted
-      meanwhile (8.2.11, `updateMany` of one slow document with an insert
-      0.7 s in: `nModified` 2, both documents; this server 1), and a DDL
-      waiting for `X` waits out the whole statement (the plan's slices 2-3:
-      yield = release `IX`, take it again, re-fetch by RecordId
-      (`ensureStillMatches`)); (2) writes inside a transaction and
-      `findAndModify` / `bulkWrite` statements keep `X` (slice 4); (3) a
-      yield keeps its execution ticket (slice 5, RM-355). Found 2026-11-28
-      (RM-803). **Decided (Joe, 2026-12-09): the faithful redesign**; plan
-      and corrected mongod facts: `tasks/plan-rm843-write-yield.md`. The PG
-      server links `secantus-storage`; say so in each PR.
+- [ ] **A write statement does not read on at a new snapshot after a
+      yield, and a single-document write holds its lock and snapshot
+      through its scan.** mongod 8.2.11 lets a second writer update a
+      document while a `deleteMany` is still testing it, admits a `drop`,
+      `collMod` or `dropIndexes` during a running `updateMany` /
+      `deleteMany` (a `drop` ends the write with 175 "collection dropped.
+      UUID ...", `n` 0), and its collection scan, after a yield, reads on
+      at a new snapshot and reaches a document inserted meanwhile
+      (`updateMany` of one slow document with an insert 0.7 s in:
+      `nModified` 2). **Decided (Joe, 2026-12-09): the faithful redesign
+      with per-document atomicity as mongod's**: a yield ends the
+      statement's WiredTiger transaction and releases its locks, the scan
+      resumes by RecordId at a fresh snapshot with `ensureStillMatches`
+      semantics (refetch and re-test only when the snapshot changed; skip on
+      false, except `findAndModify` / `updateOne` with a sort, which throw
+      WriteConflict and retry), a write conflict retried per document.
+      Plan and the r8.2.11 source facts: `tasks/plan-rm843-write-yield.md`.
+      **Done (2026-12-09, PRs of RM-843):** the collection lock has `IX`
+      (shared by writers) and `X`; update, delete, replace / delete by
+      `_id` and inserts into an existing non-capped, non-time-series
+      collection hold `IX`. The chunked multi-document writes (`updateMany`,
+      `deleteMany`, outside a transaction) were already per-chunk
+      transactions that re-fetch each row and re-test it when its bytes
+      changed; they now hold `IX` only while a pull's rows are written and
+      let it go while the next are read, an `update` yields where a
+      `delete` does (the executor's work boundaries), a yield of an
+      `update` or `delete` releases the statement's reported locks and its
+      execution ticket and takes them again (a request waiting on them is
+      let in), and a collection dropped meanwhile ends the write with 175.
+      The slice-4 audit: every other `coll_lock` site is DDL, an index
+      build, repair, a rename or a user-transaction path, which mongod
+      also holds exclusively or keeps to commit; none is converted.
+      **Open:** (1) the scan's end: `CollScan` in
+      `crates/secantus-commands/src/explain/stream.rs` decides it is at its
+      end from a short read (`self.end = rows.len() < self.chunk`), before
+      the statement's yield, so a document inserted during the yield is
+      never reached; it must read on once more after a yield (the
+      operation's yield count changed since the short read). Left to the
+      planner session, whose code it is (the gap test below); (2) a
+      single-document write (`multi: false`, `limit: 1`, in a transaction,
+      `findAndModify`) still tests its candidates inside ONE statement
+      transaction under `IX`, and is retried whole on a write conflict,
+      which gives mongod's answers but holds the lock and the snapshot
+      across the scan: it needs the paged scan and per-document
+      transaction the multi-document writes have, which changes what its
+      `docsExamined` / `explain` count and so belongs with (1); (3) a
+      write inside a transaction keeps `X` (mongod: `IX` held to commit,
+      no yield: confirmed `INTERRUPT_ONLY`).
+      Found 2026-11-28 (RM-803). The PG server links `secantus-storage`;
+      say so in each PR.
       Verify: tests/backlog/test_rm_843_concurrent_write.py::test_an_update_many_reaches_a_document_inserted_during_its_yield
       Backlog-ID: RM-843
 

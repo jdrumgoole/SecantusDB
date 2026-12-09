@@ -192,6 +192,29 @@ pub fn interrupt_check_counter() -> std::sync::Arc<std::sync::atomic::AtomicI64>
     CHECKS.with(std::sync::Arc::clone)
 }
 
+thread_local! {
+    /// Storage-level collection locks this thread holds now.
+    static STORAGE_LOCKS: Cell<u32> = const { Cell::new(0) };
+}
+
+/// A storage lock (a collection's `IX` or `X`) was taken on this thread. A
+/// yield that finds one held cannot release the statement's other locks:
+/// a request granted them would wait for the storage lock the yield still
+/// holds, while the yield waits for it (RM-843).
+pub fn storage_lock_taken() {
+    STORAGE_LOCKS.with(|n| n.set(n.get() + 1));
+}
+
+/// The storage lock [`storage_lock_taken`] noted was released.
+pub fn storage_lock_released() {
+    STORAGE_LOCKS.with(|n| n.set(n.get().saturating_sub(1)));
+}
+
+/// Whether this thread holds a storage lock.
+pub fn storage_lock_held() -> bool {
+    STORAGE_LOCKS.with(|n| n.get() > 0)
+}
+
 /// The running operation's yields so far (its line's `numYields`).
 pub fn yields() -> i64 {
     YIELDS.with(Cell::get)

@@ -2028,6 +2028,7 @@ pub fn write_rounds(db: &str, coll: &str, n: usize) -> Option<Guard> {
         previous_round: None,
         previous_running: RUNNING.with(|r| r.borrow().clone()),
         chain: round,
+        releases_at_yield: false,
     })
 }
 
@@ -2155,6 +2156,9 @@ pub struct Guard {
     /// The enclosing running statement, restored on drop.
     previous_running: Option<(std::sync::Arc<LockManager>, Owner)>,
     chain: Vec<(Resource, Mode)>,
+    /// A yield lets the statement's locks go and takes them again, as
+    /// mongod's plan executor does for a write (`update` and `delete`).
+    releases_at_yield: bool,
 }
 
 /// The round an `update` or `delete` statement holds while it runs, taken
@@ -2273,6 +2277,7 @@ impl Guard {
                     previous_round: Some(previous_round),
                     previous_running: RUNNING.with(|r| r.replace(Some((lm.clone(), owner)))),
                     chain,
+                    releases_at_yield: per_statement,
                 }))
             }
             Err(_) => Some(Err(refused())),
@@ -2292,8 +2297,15 @@ impl Guard {
         }
         let lm = self.lm.clone();
         let chain = self.chain.clone();
+        let (owner, release) = (self.owner, self.releases_at_yield);
         Some(secantus_core::deadline::yield_with(std::rc::Rc::new(
-            move || lm.count_retake(&chain),
+            move || {
+                if release && !secantus_core::deadline::storage_lock_held() {
+                    lm.yield_locks(owner, &chain)
+                } else {
+                    lm.count_retake(&chain)
+                }
+            },
         )))
     }
 }
@@ -2313,6 +2325,33 @@ pub fn read_yields(
 }
 
 impl LockManager {
+    /// A write's yield (`PlanYieldPolicy::performYield`): the statement lets
+    /// its locks go, and its execution ticket with the global lock, so a
+    /// request waiting on them is admitted, then takes them again, each
+    /// grant counted and checked for interrupt (RM-843, RM-360). The flow
+    /// control ticket is a write's, taken once: the re-take takes none.
+    fn yield_locks(
+        &self,
+        owner: Owner,
+        chain: &[(Resource, Mode)],
+    ) -> Result<(), MaxTimeMsExpired> {
+        let flow = flow_control_tickets();
+        self.release_holds(owner, chain);
+        let mut taken = Ok(());
+        for (resource, mode) in chain {
+            taken = self.acquire(owner, resource, *mode);
+            if taken.is_err() {
+                break;
+            }
+        }
+        FLOW_CONTROL.with(|n| n.set(flow));
+        if taken.is_err() {
+            // What the failed re-take got is let go with the statement.
+            self.release(owner);
+        }
+        taken
+    }
+
     /// Count a re-take of `chain` as a yield's (see [`Guard::yields`]).
     fn count_retake(&self, chain: &[(Resource, Mode)]) -> Result<(), MaxTimeMsExpired> {
         for (resource, mode) in chain {

@@ -184,3 +184,59 @@ def test_two_overlapping_delete_manys_delete_each_document_once(
     theirs = _two_delete_manys(mongod_rs)
     assert theirs == (4, (0, 0)), theirs
     assert _two_delete_manys(rust_mongo) == theirs
+
+
+def _ddl_during(client: Any, write: str, ddl: dict) -> dict:
+    """A slow multi-document `write` (three documents of 0.7 s each) and a DDL
+    command sent 0.5 s in; which answered first, and what the write answered."""
+    slow = Slow(client)
+    slow.seed(3, 0.7)
+    out: dict = {}
+    command = {
+        "update": {
+            "update": "c",
+            "updates": [{"q": {"$expr": SLOW_EXPR}, "u": {"$inc": {"n": 1}}, "multi": True}],
+        },
+        "delete": {"delete": "c", "deletes": [{"q": {"$expr": SLOW_EXPR}, "limit": 0}]},
+    }[write]
+
+    def run() -> None:
+        out["reply"] = slow.run(command)
+        out["at"] = time.monotonic()
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    time.sleep(0.5)
+    reply = slow.run(ddl)
+    ddl_at = time.monotonic()
+    thread.join()
+    errors = out["reply"].get("writeErrors") or []
+    return {
+        "ddl_ok": reply.get("ok"),
+        "ddl_first": ddl_at < out["at"],
+        "codes": [e["code"] for e in errors],
+        "n": out["reply"]["n"],
+        "what": [e["errmsg"].split(". UUID")[0] for e in errors],
+    }
+
+
+_DDL = {
+    "drop": {"drop": "c"},
+    "collMod": {"collMod": "c", "validator": {}},
+    "dropIndexes": {"dropIndexes": "c", "index": "*"},
+}
+
+
+@pytest.mark.backlog_fixed("RM-843")
+@pytest.mark.parametrize("write", ["update", "delete"])
+@pytest.mark.parametrize("ddl", sorted(_DDL))
+def test_a_ddl_command_does_not_wait_for_a_running_multi_write(
+    rust_mongo: Any, mongod_rs: Any, write: str, ddl: str
+) -> None:
+    """mongod 8.2.11 (2026-12-09): a multi-document write yields its locks, so
+    a DDL command is admitted during its scan (not
+    `createIndexes`, whose answer order depends on the build's timing); a `drop` ends the write with
+    175 `collection dropped`."""
+    theirs = _ddl_during(mongod_rs, write, _DDL[ddl])
+    assert theirs["ddl_first"] is True and theirs["ddl_ok"] == 1.0, theirs
+    assert _ddl_during(rust_mongo, write, _DDL[ddl]) == theirs
