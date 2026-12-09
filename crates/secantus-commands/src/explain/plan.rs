@@ -4469,6 +4469,20 @@ fn rid_clause(clause: &Document, collated: bool) -> Option<RidClause> {
                 }
                 rid_type(v)?
             }
+            // Under a collation of the query's own, mongod 8.2.11 prints
+            // the number bracket's start, the double NaN, as the `minRecord`
+            // of an `$eq` of Decimal128 NaN (RM-1091).
+            ("$eq", v @ Bson::Decimal128(_))
+                if collated && secantus_core::query::is_nan_bson(v) =>
+            {
+                RidRange {
+                    keyed: Default::default(),
+                    min: Bson::Double(f64::NAN),
+                    min_incl: true,
+                    max: v.clone(),
+                    max_incl: true,
+                }
+            }
             ("$eq", v) => RidRange {
                 keyed: Default::default(),
                 min: v.clone(),
@@ -4620,6 +4634,17 @@ fn rid_bracket(v: &Bson) -> Option<RidRange> {
                 code: String::new(),
                 scope: Document::new(),
             }),
+            false,
+        ),
+        // Code with scope is the last type before MaxKey (mongod 8.2.11,
+        // RM-1091).
+        Bson::JavaScriptCodeWithScope(_) => (
+            Bson::JavaScriptCodeWithScope(bson::JavaScriptCodeWithScope {
+                code: String::new(),
+                scope: Document::new(),
+            }),
+            true,
+            Bson::MaxKey,
             false,
         ),
         v => super::bounds::bracket(v)?,
