@@ -70,13 +70,13 @@ def _first_hello_ms(address: tuple[str, int], count: int = 30) -> float:
     return statistics.median(times)
 
 
-@pytest.mark.backlog("RM-960")
+@pytest.mark.backlog_fixed("RM-960")
 def test_a_new_connection_is_accepted_without_waiting_for_a_poll(
     rust_mongo: Any, mongod: Any
 ) -> None:
     """Connect then `hello`, median of 30: mongod 8.2.11 answers in about
-    0.3 ms; the accept loop sleeps 5 ms (6.7 ms on macOS) between polls, so
-    this server's median is the poll, 7.4 ms. The budget is the larger of
+    0.3 ms; the accept loop slept 5 ms (6.7 ms on macOS) between polls, so
+    this server's median was the poll, 7.4 ms. It now waits in `poll`. The budget is the larger of
     2.5 ms and ten times mongod's own median, well under the poll."""
     theirs = _first_hello_ms(mongod.address)
     ours = _first_hello_ms(rust_mongo.address)

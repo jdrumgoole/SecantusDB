@@ -293,3 +293,68 @@ mod tests {
         assert_eq!(server.peek(&mut one).unwrap(), 0);
     }
 }
+
+/// What wakes the accept loop from [`wait_for_connection`] before a
+/// connection or its deadline does: a socket pair, one end written by
+/// `stop`, the other waited on beside the listeners.
+pub(crate) struct Waker {
+    #[cfg(unix)]
+    pair: (UnixStream, UnixStream),
+}
+
+impl Waker {
+    pub(crate) fn new() -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            let (rx, tx) = UnixStream::pair()?;
+            rx.set_nonblocking(true)?;
+            tx.set_nonblocking(true)?;
+            Ok(Self { pair: (rx, tx) })
+        }
+        #[cfg(not(unix))]
+        Ok(Self {})
+    }
+
+    /// Wake the waiter. Its readable end stays readable, so every later wait
+    /// returns at once too: only `stop` wakes it, and nothing waits after.
+    pub(crate) fn wake(&self) {
+        #[cfg(unix)]
+        {
+            // A full buffer already wakes the waiter; nothing else can fail
+            // on a connected pair this process holds both ends of.
+            let _ = (&self.pair.1).write(&[1]);
+        }
+    }
+}
+
+/// Wait until a listener has a connection to accept, the waker is woken, or
+/// `timeout` passes, as mongod waits in its listener's accept rather than
+/// polling it (RM-960).
+#[cfg(unix)]
+pub(crate) fn wait_for_connection(listeners: &[Listener], waker: &Waker, timeout: Duration) {
+    use std::os::fd::AsRawFd;
+    let mut fds: Vec<libc::pollfd> = listeners
+        .iter()
+        .map(|l| match l {
+            Listener::Tcp(l) => l.as_raw_fd(),
+            Listener::Unix(l) => l.as_raw_fd(),
+        })
+        .chain(std::iter::once(waker.pair.0.as_raw_fd()))
+        .map(|fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    let ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
+    // SAFETY: `fds` is a live, correctly sized array of pollfd for the call.
+    // An error (EINTR) only ends this wait early; the loop accepts again.
+    unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
+}
+
+/// Where there is no `poll` over the listeners, a short sleep between
+/// accepts.
+#[cfg(not(unix))]
+pub(crate) fn wait_for_connection(_: &[Listener], _: &Waker, timeout: Duration) {
+    std::thread::sleep(timeout.min(Duration::from_millis(5)));
+}
