@@ -2041,6 +2041,19 @@ pub trait Storage: Send + Sync {
         Ok(f())
     }
 
+    /// Run `f`, the catalog checks of a transaction's statement, on the
+    /// transaction's own session once it has begun, so WiredTiger can roll
+    /// the transaction back there under a stuck cache; that rollback is the
+    /// `Err`. Default: just `f`.
+    fn check_in_user_transaction(
+        &self,
+        _handle: &mut (dyn std::any::Any + Send),
+        f: &mut dyn FnMut(),
+    ) -> Result<(), StorageError> {
+        f();
+        Ok(())
+    }
+
     /// What this thread's last write conflict conflicted in, as mongod names
     /// it in a 112's cause (`WiredTigerIdIndex::_insert: index: _id_; uri:
     /// table:<ident>`), taken so it is reported once. Default: unknown.

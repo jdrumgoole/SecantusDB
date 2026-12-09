@@ -3,12 +3,14 @@
 `transactionTooLargeForCacheThreshold`, which decides whether it is.
 
 Both servers run with a 256 MB cache, so a transaction of 1 MB documents
-reaches the limit in seconds. Where each refuses it differs and is not
-compared: mongod's WiredTiger rolls the transaction back after 20 to 180 MB
-(measured 8.2.11, 2026-12-08), while ours is refused by the storage layer's
-dirty budget after the statement that crosses it. What is compared is the
-answer: its kind, code, labels and wording, and what the transaction is
-afterwards.
+reaches the limit in seconds. On both, WiredTiger rolls back the oldest
+transaction once the cache is stuck. Where that happens differs and is not
+compared: after 20 to 180 MB on mongod 8.2.11 (measured 2026-12-08), and
+about 50 MB here (2026-12-09). What is compared is the answer: its kind,
+code, labels and wording, and what the transaction is afterwards. Until
+2026-12-09 ours was refused by the storage layer's dirty budget instead:
+WiredTiger never got to roll it back, because a statement's catalog checks
+waited in eviction on a session beside the transaction's.
 """
 
 from __future__ import annotations

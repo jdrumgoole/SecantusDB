@@ -840,7 +840,7 @@ fn insert_raw_path(
     let batch = surviving.len();
     let inserted = storage.insert(db, coll, surviving, ordered);
     storage.set_insert_positions(None);
-    let (inserted, errors) = inserted.map_err(command_error)?;
+    let (inserted, errors) = insert_outcome(storage, batch, inserted)?;
     retry_rounds(db, coll, batch, (inserted, &errors), ordered);
     insert_reply(inserted, errors, pre_errors, &survivor_to_orig, ordered)
 }
@@ -1475,23 +1475,33 @@ pub fn insert(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let batch = surviving.len();
     let inserted = storage.insert(&db, &coll, surviving, ordered);
     storage.set_insert_positions(None);
-    let (inserted, errors) = match inserted {
-        Ok(done) => done,
-        // A transaction the storage engine refused as too large for its cache
-        // (388) is, as on mongod, the write error of the document it reached:
-        // mongod's insert loop meets the rollback at that document. The
-        // documents before it were written, so many as its index.
+    let (inserted, errors) = insert_outcome(storage, batch, inserted)?;
+    retry_rounds(&db, &coll, batch, (inserted, &errors), ordered);
+    insert_reply(inserted, errors, pre_errors, &survivor_to_orig, ordered)
+}
+
+/// What a batch of `batch` documents' `storage.insert` came to: its count and
+/// write errors. A transaction the storage engine refused as too large for its
+/// cache (388) is, as on mongod, the write error of the document it reached:
+/// mongod's insert loop meets the rollback at that document. The documents
+/// before it were written, so many as its index. Any other failure is the
+/// command's.
+fn insert_outcome(
+    storage: &dyn crate::storage::Storage,
+    batch: usize,
+    inserted: Result<(usize, Vec<Document>), StorageError>,
+) -> Result<(usize, Vec<Document>), CommandError> {
+    match inserted {
+        Ok(done) => Ok(done),
         Err(e @ StorageError::WriteError { code: 388, .. }) => {
             let at = storage
                 .insert_reached()
                 .unwrap_or(0)
                 .min(batch.saturating_sub(1));
-            (at, vec![crate::util::write_error(at, e, "insert")])
+            Ok((at, vec![crate::util::write_error(at, e, "insert")]))
         }
-        Err(e) => return Err(command_error(e)),
-    };
-    retry_rounds(&db, &coll, batch, (inserted, &errors), ordered);
-    insert_reply(inserted, errors, pre_errors, &survivor_to_orig, ordered)
+        Err(e) => Err(command_error(e)),
+    }
 }
 
 /// `delete` — batch delete, one entry per `{q, limit}` spec.

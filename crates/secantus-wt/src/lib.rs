@@ -129,6 +129,30 @@ fn check(code: c_int) -> Result<()> {
     }
 }
 
+thread_local! {
+    /// The reason WiredTiger gave for this thread's last `WT_ROLLBACK`, read
+    /// from its session at the failing call, and that session's
+    /// [`Session::id`].
+    static LAST_ROLLBACK: RefCell<Option<(RollbackReason, usize)>> = const { RefCell::new(None) };
+}
+
+/// [`check`] for a call on `session`, keeping a rollback's reason. Read at
+/// once, as mongod's `wtRCToStatus` reads it: the session's next call --
+/// closing the cursor that failed, on the way out -- resets it.
+fn check_on(code: c_int, session: *mut sys::WT_SESSION) -> Result<()> {
+    if code == sys::WT_ROLLBACK && !session.is_null() {
+        let reason = last_error_reason(session).map(|r| (r, session as usize));
+        LAST_ROLLBACK.with(|l| *l.borrow_mut() = reason);
+    }
+    check(code)
+}
+
+/// The reason for this thread's last `WT_ROLLBACK` and the [`Session::id`] it
+/// came from, taken so it answers once.
+pub fn take_last_rollback() -> Option<(RollbackReason, usize)> {
+    LAST_ROLLBACK.with(|l| l.borrow_mut().take())
+}
+
 fn item(bytes: &[u8]) -> sys::WT_ITEM {
     let mut it: sys::WT_ITEM = unsafe { std::mem::zeroed() };
     it.data = bytes.as_ptr() as *const std::os::raw::c_void;
@@ -662,7 +686,7 @@ impl Session {
         let name_c = CString::new(name).map_err(nul_err)?;
         let cfg_c = CString::new(config).map_err(nul_err)?;
         let create = unsafe { (*self.ptr).create }.unwrap();
-        check(unsafe { create(self.ptr, name_c.as_ptr(), cfg_c.as_ptr()) })
+        self.check(unsafe { create(self.ptr, name_c.as_ptr(), cfg_c.as_ptr()) })
     }
 
     /// [`Session::create`], keeping the detail WiredTiger reports with a
@@ -710,7 +734,7 @@ impl Session {
             code: -1,
             message: "this WiredTiger session method is not available".into(),
         })?;
-        match check(unsafe { f(self.ptr, ptr::null(), start.ptr, stop.ptr, ptr::null()) }) {
+        match self.check(unsafe { f(self.ptr, ptr::null(), start.ptr, stop.ptr, ptr::null()) }) {
             Err(e) if e.is_not_found() => Ok(()),
             other => other,
         }
@@ -731,7 +755,7 @@ impl Session {
         let cfg_ptr = cfg_c.as_ref().map_or(ptr::null(), |c| c.as_ptr());
         let open = unsafe { (*self.ptr).open_cursor }.unwrap();
         let mut cptr: *mut sys::WT_CURSOR = ptr::null_mut();
-        check(unsafe {
+        self.check(unsafe {
             open(
                 self.ptr,
                 uri_c.as_ptr(),
@@ -812,7 +836,7 @@ impl Session {
             code: -1,
             message: "reset_snapshot is not available".into(),
         })?;
-        check(unsafe { f(self.ptr) })
+        self.check(unsafe { f(self.ptr) })
     }
     pub fn checkpoint(&self, config: Option<&str>) -> Result<()> {
         self.txn(unsafe { (*self.ptr).checkpoint }, config)
@@ -840,7 +864,7 @@ impl Session {
             code: -1,
             message: "this WiredTiger session method is not available".into(),
         })?;
-        check(unsafe { f(self.ptr, ptr::null(), cfg.as_ptr()) })
+        self.check(unsafe { f(self.ptr, ptr::null(), cfg.as_ptr()) })
     }
 
     /// `WT_SESSION::drop`: remove a table and (by default) its file. Needs
@@ -888,7 +912,7 @@ impl Session {
             code: -1,
             message: "this WiredTiger session method is not available".into(),
         })?;
-        check(unsafe { f(self.ptr, uri_c.as_ptr(), cfg_ptr) })
+        self.check(unsafe { f(self.ptr, uri_c.as_ptr(), cfg_ptr) })
     }
 
     /// `WT_SESSION::log_flush`: write the log, and with `sync=on` sync it,
@@ -911,24 +935,42 @@ impl Session {
     /// Valid only immediately after the failing call, before any further use of
     /// the session: WiredTiger resets it on the next API call.
     pub fn rollback_reason(&self) -> Option<RollbackReason> {
-        let f = unsafe { (*self.ptr).get_last_error }?;
-        let mut err: c_int = 0;
-        let mut sub_level: c_int = sys::WT_NONE;
-        let mut raw: *const c_char = ptr::null();
-        unsafe { f(self.ptr, &mut err, &mut sub_level, &mut raw) };
-        if sub_level == sys::WT_NONE {
-            return None;
-        }
-        let message = if raw.is_null() {
-            String::new()
-        } else {
-            unsafe { CStr::from_ptr(raw) }
-                .to_string_lossy()
-                .into_owned()
-        };
-        Some(RollbackReason { sub_level, message })
+        last_error_reason(self.ptr)
     }
 
+    /// This session's identity, as [`take_last_rollback`] names the session a
+    /// rollback came from.
+    pub fn id(&self) -> usize {
+        self.ptr as usize
+    }
+
+    /// [`check`] for a call on this session.
+    fn check(&self, code: c_int) -> Result<()> {
+        check_on(code, self.ptr)
+    }
+}
+
+/// What `session`'s `get_last_error` reports now; `None` without a sub-level.
+fn last_error_reason(session: *mut sys::WT_SESSION) -> Option<RollbackReason> {
+    let f = unsafe { (*session).get_last_error }?;
+    let mut err: c_int = 0;
+    let mut sub_level: c_int = sys::WT_NONE;
+    let mut raw: *const c_char = ptr::null();
+    unsafe { f(session, &mut err, &mut sub_level, &mut raw) };
+    if sub_level == sys::WT_NONE {
+        return None;
+    }
+    let message = if raw.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(raw) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    Some(RollbackReason { sub_level, message })
+}
+
+impl Session {
     /// One statistic, by its key, from a `statistics:` cursor over `uri`:
     /// `statistics:session` for this session's own, `statistics:` for the
     /// connection's. mongod's `WiredTigerUtil::getStatisticsValue`. A fresh
@@ -950,7 +992,7 @@ impl Session {
             None => None,
         };
         let cfg_ptr = cfg_c.as_ref().map_or(ptr::null(), |c| c.as_ptr());
-        check(unsafe { f.unwrap()(self.ptr, cfg_ptr) })
+        self.check(unsafe { f.unwrap()(self.ptr, cfg_ptr) })
     }
 }
 
@@ -1100,7 +1142,7 @@ impl Session {
             let uri = CString::new("statistics:session").map_err(nul_err)?;
             let open = unsafe { (*self.ptr).open_cursor }.unwrap();
             let mut cptr: *mut sys::WT_CURSOR = ptr::null_mut();
-            check(unsafe {
+            self.check(unsafe {
                 open(
                     self.ptr,
                     uri.as_ptr(),
@@ -1267,6 +1309,11 @@ macro_rules! cur_fn {
 }
 
 impl Cursor {
+    /// [`check`] for a call on this cursor, on its session.
+    fn check(&self, code: c_int) -> Result<()> {
+        check_on(code, unsafe { (*self.ptr).session })
+    }
+
     // --- key setters (one per table format SecantusDB uses) ---
 
     // Each setter calls WiredTiger's `set_key`/`set_value` with pointers into
@@ -1365,14 +1412,14 @@ impl Cursor {
 
     pub fn get_key_u(&self) -> Result<Vec<u8>> {
         let mut it: sys::WT_ITEM = unsafe { std::mem::zeroed() };
-        check(unsafe { cur_fn!(self, get_key)(self.ptr, &mut it as *mut sys::WT_ITEM) })?;
+        self.check(unsafe { cur_fn!(self, get_key)(self.ptr, &mut it as *mut sys::WT_ITEM) })?;
         Ok(unsafe { item_bytes(&it) })
     }
     /// [`Self::get_key_u`] without copying: `f` sees the key where it sits in
     /// the cursor's buffer, which holds it only until the cursor next moves.
     pub fn with_key_u<T>(&self, f: impl FnOnce(&[u8]) -> T) -> Result<T> {
         let mut it: sys::WT_ITEM = unsafe { std::mem::zeroed() };
-        check(unsafe { cur_fn!(self, get_key)(self.ptr, &mut it as *mut sys::WT_ITEM) })?;
+        self.check(unsafe { cur_fn!(self, get_key)(self.ptr, &mut it as *mut sys::WT_ITEM) })?;
         let key: &[u8] = if it.data.is_null() || it.size == 0 {
             &[]
         } else {
@@ -1382,13 +1429,13 @@ impl Cursor {
     }
     pub fn get_key_q(&self) -> Result<i64> {
         let mut v: i64 = 0;
-        check(unsafe { cur_fn!(self, get_key)(self.ptr, &mut v as *mut i64) })?;
+        self.check(unsafe { cur_fn!(self, get_key)(self.ptr, &mut v as *mut i64) })?;
         Ok(v)
     }
     /// `key_format=i` -- a `statistics:` cursor's key, the statistic's id.
     pub fn get_key_i(&self) -> Result<i32> {
         let mut v: c_int = 0;
-        check(unsafe { cur_fn!(self, get_key)(self.ptr, &mut v as *mut c_int) })?;
+        self.check(unsafe { cur_fn!(self, get_key)(self.ptr, &mut v as *mut c_int) })?;
         Ok(v)
     }
     /// `key_format=i` -- position a `statistics:` cursor on one statistic.
@@ -1402,7 +1449,7 @@ impl Cursor {
     }
     pub fn get_key_iii(&self) -> Result<(u32, u32, u32)> {
         let (mut a, mut b, mut c): (u32, u32, u32) = (0, 0, 0);
-        check(unsafe {
+        self.check(unsafe {
             cur_fn!(self, get_key)(
                 self.ptr,
                 &mut a as *mut u32,
@@ -1414,20 +1461,20 @@ impl Cursor {
     }
     pub fn get_key_ss(&self) -> Result<(String, String)> {
         let (mut a, mut b): (*const c_char, *const c_char) = (ptr::null(), ptr::null());
-        check(unsafe { cur_fn!(self, get_key)(self.ptr, &mut a, &mut b) })?;
+        self.check(unsafe { cur_fn!(self, get_key)(self.ptr, &mut a, &mut b) })?;
         Ok((owned(a), owned(b)))
     }
     /// `key_format=S` — a single NUL-terminated string. Used by the `backup:`
     /// cursor, whose key is each file in the consistent snapshot.
     pub fn get_key_s(&self) -> Result<String> {
         let mut a: *const c_char = ptr::null();
-        check(unsafe { cur_fn!(self, get_key)(self.ptr, &mut a) })?;
+        self.check(unsafe { cur_fn!(self, get_key)(self.ptr, &mut a) })?;
         Ok(owned(a))
     }
     pub fn get_key_ssu(&self) -> Result<(String, String, Vec<u8>)> {
         let (mut a, mut b): (*const c_char, *const c_char) = (ptr::null(), ptr::null());
         let mut it: sys::WT_ITEM = unsafe { std::mem::zeroed() };
-        check(unsafe {
+        self.check(unsafe {
             cur_fn!(self, get_key)(self.ptr, &mut a, &mut b, &mut it as *mut sys::WT_ITEM)
         })?;
         Ok((owned(a), owned(b), unsafe { item_bytes(&it) }))
@@ -1436,14 +1483,16 @@ impl Cursor {
     pub fn get_key_ssq(&self) -> Result<(String, String, i64)> {
         let (mut a, mut b): (*const c_char, *const c_char) = (ptr::null(), ptr::null());
         let mut c: i64 = 0;
-        check(unsafe { cur_fn!(self, get_key)(self.ptr, &mut a, &mut b, &mut c as *mut i64) })?;
+        self.check(unsafe {
+            cur_fn!(self, get_key)(self.ptr, &mut a, &mut b, &mut c as *mut i64)
+        })?;
         Ok((owned(a), owned(b), c))
     }
     /// `key_format=SSS` — `(db, coll, index_name)` (the indexes registry).
     pub fn get_key_sss(&self) -> Result<(String, String, String)> {
         let (mut a, mut b, mut c): (*const c_char, *const c_char, *const c_char) =
             (ptr::null(), ptr::null(), ptr::null());
-        check(unsafe { cur_fn!(self, get_key)(self.ptr, &mut a, &mut b, &mut c) })?;
+        self.check(unsafe { cur_fn!(self, get_key)(self.ptr, &mut a, &mut b, &mut c) })?;
         Ok((owned(a), owned(b), owned(c)))
     }
     /// `key_format=SSSu` — `(db, coll, index_name, packed_bytes)` (index entries).
@@ -1451,7 +1500,7 @@ impl Cursor {
         let (mut a, mut b, mut c): (*const c_char, *const c_char, *const c_char) =
             (ptr::null(), ptr::null(), ptr::null());
         let mut it: sys::WT_ITEM = unsafe { std::mem::zeroed() };
-        check(unsafe {
+        self.check(unsafe {
             cur_fn!(self, get_key)(
                 self.ptr,
                 &mut a,
@@ -1471,7 +1520,7 @@ impl Cursor {
         let (mut a, mut b, mut c): (*const c_char, *const c_char, *const c_char) =
             (ptr::null(), ptr::null(), ptr::null());
         let mut it: sys::WT_ITEM = unsafe { std::mem::zeroed() };
-        check(unsafe {
+        self.check(unsafe {
             cur_fn!(self, get_key)(
                 self.ptr,
                 &mut a,
@@ -1500,7 +1549,7 @@ impl Cursor {
     /// next moves.
     pub fn with_value_u<T>(&self, f: impl FnOnce(&[u8]) -> T) -> Result<T> {
         let mut it: sys::WT_ITEM = unsafe { std::mem::zeroed() };
-        check(unsafe { cur_fn!(self, get_value)(self.ptr, &mut it as *mut sys::WT_ITEM) })?;
+        self.check(unsafe { cur_fn!(self, get_value)(self.ptr, &mut it as *mut sys::WT_ITEM) })?;
         let value: &[u8] = if it.data.is_null() || it.size == 0 {
             &[]
         } else {
@@ -1511,14 +1560,14 @@ impl Cursor {
 
     pub fn get_value_u(&self) -> Result<Vec<u8>> {
         let mut it: sys::WT_ITEM = unsafe { std::mem::zeroed() };
-        check(unsafe { cur_fn!(self, get_value)(self.ptr, &mut it as *mut sys::WT_ITEM) })?;
+        self.check(unsafe { cur_fn!(self, get_value)(self.ptr, &mut it as *mut sys::WT_ITEM) })?;
         Ok(unsafe { item_bytes(&it) })
     }
 
     /// `value_format=q` — the natural-order reverse index's `seq`.
     pub fn get_value_q(&self) -> Result<i64> {
         let mut v: i64 = 0;
-        check(unsafe { cur_fn!(self, get_value)(self.ptr, &mut v as *mut i64) })?;
+        self.check(unsafe { cur_fn!(self, get_value)(self.ptr, &mut v as *mut i64) })?;
         Ok(v)
     }
 
@@ -1528,7 +1577,7 @@ impl Cursor {
         let mut desc: *const c_char = ptr::null();
         let mut printable: *const c_char = ptr::null();
         let mut value: i64 = 0;
-        check(unsafe {
+        self.check(unsafe {
             cur_fn!(self, get_value)(self.ptr, &mut desc, &mut printable, &mut value as *mut i64)
         })?;
         Ok((owned(desc), value))
@@ -1539,7 +1588,7 @@ impl Cursor {
         let mut desc: *const c_char = ptr::null();
         let mut printable: *const c_char = ptr::null();
         let mut value: i64 = 0;
-        check(unsafe {
+        self.check(unsafe {
             cur_fn!(self, get_value)(self.ptr, &mut desc, &mut printable, &mut value as *mut i64)
         })?;
         Ok(value)
@@ -1550,29 +1599,29 @@ impl Cursor {
     /// read an on-disk table's `key_format`).
     pub fn get_value_s(&self) -> Result<String> {
         let mut a: *const c_char = ptr::null();
-        check(unsafe { cur_fn!(self, get_value)(self.ptr, &mut a) })?;
+        self.check(unsafe { cur_fn!(self, get_value)(self.ptr, &mut a) })?;
         Ok(owned(a))
     }
 
     // --- operations ---
 
     pub fn insert(&self) -> Result<()> {
-        check(unsafe { cur_fn!(self, insert)(self.ptr) })
+        self.check(unsafe { cur_fn!(self, insert)(self.ptr) })
     }
     pub fn update(&self) -> Result<()> {
-        check(unsafe { cur_fn!(self, update)(self.ptr) })
+        self.check(unsafe { cur_fn!(self, update)(self.ptr) })
     }
     pub fn remove(&self) -> Result<()> {
-        check(unsafe { cur_fn!(self, remove)(self.ptr) })
+        self.check(unsafe { cur_fn!(self, remove)(self.ptr) })
     }
     pub fn search(&self) -> Result<()> {
-        check(unsafe { cur_fn!(self, search)(self.ptr) })
+        self.check(unsafe { cur_fn!(self, search)(self.ptr) })
     }
     /// Position at the smallest key >= the set key. Returns the comparison: <0 if
     /// the found key is less than the search key, 0 if exact, >0 if greater.
     pub fn search_near(&self) -> Result<i32> {
         let mut exact: c_int = 0;
-        check(unsafe { cur_fn!(self, search_near)(self.ptr, &mut exact) })?;
+        self.check(unsafe { cur_fn!(self, search_near)(self.ptr, &mut exact) })?;
         Ok(exact as i32)
     }
     /// Advance to the next row. Returns `false` at end-of-table (`WT_NOTFOUND`).
@@ -1584,7 +1633,7 @@ impl Cursor {
         step(unsafe { cur_fn!(self, prev)(self.ptr) })
     }
     pub fn reset(&self) -> Result<()> {
-        check(unsafe { cur_fn!(self, reset)(self.ptr) })
+        self.check(unsafe { cur_fn!(self, reset)(self.ptr) })
     }
 }
 

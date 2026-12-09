@@ -314,6 +314,23 @@ throughput each patch was justified by:
     dirty where mongod's WiredTiger rolls the transaction back (its
     cache-stuck test never fires for us). It now answers as mongod
     answers that rollback. Why it never fires is not yet diagnosed.
+- **2026-12-09, the stall diagnosed; the guard retired on the MongoDB
+  server (Joe):**
+  - The cache-stuck test did fire (aggressive score 100, our transaction
+    the only one pinned). But a statement's catalog checks ran ahead of
+    the transaction's scope, on a pooled session with no updates, which
+    WiredTiger never rolls back: the check waited in eviction until the
+    60 s lifetime reaper ended the transaction (then `InternalError:
+    transaction already closed`). The checks now read on the
+    transaction's session (`with_user_transaction_checks`), as mongod
+    reads everything on the transaction's recovery unit.
+  - A rollback's reason is kept at the failing call
+    (`secantus_wt::take_last_rollback`): a cursor closing on the way out
+    reset the session's own, and a cache-pressure rollback read as 112.
+  - 256 MB cache, 1 MB documents, guard off: rolled back at 50 MB in
+    1.2 s, answered 388 `writeError` (mongod 8.2.11: 90 MB, 1.1 s).
+  - The guard is `StorageOptions::txn_dirty_budget`, off for every
+    MongoDB-server store and kept for the PostgreSQL server's.
 - **2026-12-08, phase 4 (crate tests), green:**
   - `fmt` and `clippy -D warnings`: all seven WT-linked crates, plus the
     workspace's commands and server crates.
