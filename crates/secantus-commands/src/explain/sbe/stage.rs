@@ -595,7 +595,10 @@ impl Stage {
                 let exhausted = tested == below.returned;
                 let eof = exhausted && demand.is_none_or(|d| out.len() < d);
                 if eof {
-                    below.trim(tested, eof);
+                    // It read all there was under it: an index seek's read
+                    // past its last entry stands (measured 8.2.11, a
+                    // filter over a covered `ixseek`: 5 keys, 6 reads).
+                    below.eof = true;
                 } else {
                     // Stopped by its consumer, be it at the last row under
                     // it: what is under it counts only the rows it was
@@ -1255,16 +1258,6 @@ impl Counted {
         } else {
             self.kids.iter().collect()
         }
-    }
-
-    /// What a scan counted when its consumer read only its first `n` rows:
-    /// it produced those, and is at EOF only if it was asked past them.
-    fn trim(&mut self, n: i64, eof: bool) {
-        self.returned = n;
-        if self.reads > n {
-            self.reads = n;
-        }
-        self.eof = eof;
     }
 }
 

@@ -857,8 +857,23 @@ pub(super) fn build_covered(uuid: &str, front: &Front, spec: &Document) -> Optio
         made_slots.push((name.clone(), slot_of(f)?));
     }
     let values: Vec<Slot> = fields.iter().filter_map(|f| slot_of(&f.name)).collect();
+    // What the index left of the query is checked on the keys' slots, a
+    // `filter` of the `IXSCAN`'s own node; one on a field the projection
+    // does not read is unmeasured.
+    let predicate = match (&seek.fetch_filter, &front.filter) {
+        (None, _) => None,
+        (Some(_), Some(filter)) => Some(filter.key_program(&slot_of)?),
+        (Some(_), None) => return None,
+    };
     let mut env = Vec::new();
     let mut root = index_seeks(seek, uuid, several, record_id, None, columns, &mut env);
+    if let Some(predicate) = predicate {
+        root = Stage::Filter {
+            node: 1,
+            predicate,
+            input: Box::new(root),
+        };
+    }
     let mut query_plan = doc! { "stage": "IXSCAN", "planNodeId": 1 };
     query_plan.extend(seek.described.clone());
     let mut node = 1;

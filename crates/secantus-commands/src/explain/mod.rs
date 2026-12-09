@@ -3882,13 +3882,20 @@ fn find_covered_seek(plan: &Node) -> Option<sbe::Seek> {
     let Node::IxScan(ix) = &**input else {
         return None;
     };
-    if !fetchable(ix) || ix.index.is_multikey() {
+    // A filter the index scan checks against its keys is a `filter` over
+    // the `ixseek`, on the key fields' slots (measured 8.2.11, 2026-11-30).
+    let key_filter = ix.filter.clone();
+    let unfiltered = node::IxScan {
+        filter: None,
+        ..ix.clone()
+    };
+    if !fetchable(&unfiltered) || ix.index.is_multikey() {
         return None;
     }
     let mut described = Node::IxScan(ix.clone()).to_doc(None);
     described.remove("stage");
     // As under a fetch, the intervals may be several.
-    let mut seek = index_seek(ix, described, None, true)?;
+    let mut seek = index_seek(ix, described, key_filter, true)?;
     seek.fetched = false;
     Some(seek)
 }

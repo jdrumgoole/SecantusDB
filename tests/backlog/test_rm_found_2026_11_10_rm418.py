@@ -68,7 +68,7 @@ def test_sbe_framework_pushes_an_aggregate_and_a_distinct(
 
 FINDS = [
     (
-        {"find": "a", "filter": {"x": {"$mod": [2, 1]}}, "projection": {"_id": 0, "x": 1}},
+        {"find": "a", "filter": {"x": {"$ne": 3}}, "projection": {"_id": 0, "x": 1}},
         True,
     ),
 ]
@@ -79,7 +79,7 @@ FINDS = [
     "cmd,index",
     FINDS,
     ids=[
-        "filter over a covered IXSCAN",
+        "covered ixscan_generic",
     ],
 )
 def test_sbe_find_shapes_are_explained_as_sbe(
@@ -595,6 +595,18 @@ COVERED_FINDS = [
     ([("x", 1), ("_id", 1)], _find(filter={"x": {"$gte": 1}}, projection={"x": 1})),
     ([("x", 1), ("_id", 1)], _find(filter={"x": {"$gte": 1}}, projection={"_id": 1})),
     ([("x", 1), ("_id", 1)], _find(filter={"x": {"$gte": 1}}, projection={"_id": 1, "x": 1})),
+    # A filter the index scan checks on its keys (2026-12-09).
+    ([("x", 1)], _find(filter={"x": {"$mod": [2, 1]}}, projection={"_id": 0, "x": 1})),
+    (
+        [("x", 1)],
+        _find(
+            filter={"x": {"$gt": 1, "$mod": [2, 1]}},
+            projection={"_id": 0, "x": 1},
+            skip=1,
+            limit=1,
+        ),
+    ),
+    ([("x", 1)], _find(filter={"x": {"$mod": [2, 1]}}, projection={"_id": 0, "z": "$x"})),
 ]
 
 
