@@ -78,7 +78,10 @@ thread_local! {
     /// an interrupt some caller turned into a value is still its answer.
     static TRIPPED: Cell<bool> = const { Cell::new(false) };
     /// The running operation's interrupt checks (see [`check_for_interrupt`]).
-    static CHECKS: Cell<i64> = const { Cell::new(0) };
+    /// Shared so that `currentOp` can read a running operation's count
+    /// from another thread, as mongod's row lists it.
+    static CHECKS: std::sync::Arc<std::sync::atomic::AtomicI64> =
+        std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
     /// When the running operation last yielded, or began (see [`check`]).
     static YIELD_MARK: Cell<Option<Instant>> = const { Cell::new(None) };
     /// Whether the running operation reads with no plan executor, so that
@@ -125,7 +128,7 @@ pub fn set_yield_period_ms(ms: i64) -> i64 {
 /// An operation begins on this thread: no interrupt checks, no yields, and
 /// its yield clock starts now.
 pub fn begin_operation() {
-    CHECKS.with(|c| c.set(0));
+    CHECKS.with(|c| c.store(0, std::sync::atomic::Ordering::Relaxed));
     YIELDS.with(|c| c.set(0));
     YIELD_MARK.with(|m| m.set(Some(Instant::now())));
     INTERRUPT_TICKS.with(|t| t.set(0));
@@ -150,7 +153,7 @@ pub fn start_yield_clock() {
 /// fixed points -- dispatch, each lock it is granted, planning, a yield,
 /// a cursor's check-in -- and its count is theirs (RM-360).
 pub fn check_for_interrupt() -> Result<(), MaxTimeMsExpired> {
-    CHECKS.with(|c| c.set(c.get() + 1));
+    bump_checks();
     if interrupted() || expired() {
         return Err(trip());
     }
@@ -162,7 +165,7 @@ pub fn check_for_interrupt() -> Result<(), MaxTimeMsExpired> {
 /// failing the command ([`tripped`]) -- mongod's check of a cursor checked
 /// back in, which kills the cursor and still answers (RM-360).
 pub fn check_quietly() -> bool {
-    CHECKS.with(|c| c.set(c.get() + 1));
+    bump_checks();
     interrupted() || expired()
 }
 
@@ -170,12 +173,23 @@ pub fn check_quietly() -> bool {
 /// queue's waiter, which checks each time it wakes, as mongod's
 /// `TicketHolder` does (RM-360).
 pub fn count_check() {
-    CHECKS.with(|c| c.set(c.get() + 1));
+    bump_checks();
 }
 
 /// The running operation's interrupt checks so far.
 pub fn interrupt_checks() -> i64 {
-    CHECKS.with(Cell::get)
+    CHECKS.with(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn bump_checks() {
+    CHECKS.with(|c| c.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+}
+
+/// This thread's interrupt-check counter, which [`begin_operation`] resets
+/// and every check adds to: `currentOp` reads a running operation's
+/// `numInterruptChecks` through it (RM-216).
+pub fn interrupt_check_counter() -> std::sync::Arc<std::sync::atomic::AtomicI64> {
+    CHECKS.with(std::sync::Arc::clone)
 }
 
 /// The running operation's yields so far (its line's `numYields`).

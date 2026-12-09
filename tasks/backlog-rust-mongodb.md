@@ -1253,16 +1253,18 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       counts and `originatingCommand`. Since 2026-12-07 a session idle in an
       open transaction is an `idleSession` row with all of mongod's fields
       (its last connection, and a `transaction` block with its active and
-      inactive times and its `readConcern`). Open:
-      - `numInterruptChecks`, `queryShapeHash` and `delinquencyInfo` are
-        absent from a command's row;
+      inactive times and its `readConcern`). Since 2026-12-09 a command's
+      row has `numInterruptChecks` (live, the count its slow-query line
+      prints; mongod's own count of a slow `$expr` filter ran ~20x higher)
+      and `queryShapeHash`. Open:
+      - `delinquencyInfo` is absent from a command's row;
       - `allUsers` is not applied (every user's operations are listed);
       - a running getMore's `cursor` block has only its id and opid;
       - an `idleSession` row's `readTimestamp` is listed only for a
         transaction at `local` (mongod's Timestamp(0, 0)); a `majority` or
         `snapshot` one's read timestamp is not kept, so it is absent.
       Backlog-ID: RM-216
-      Verify: tests/backlog/test_rm_216_current_op_fields.py::test_a_running_commands_row_counts_its_interrupt_checks
+      Verify: tests/backlog/test_rm_216_current_op_fields.py::test_a_running_get_mores_cursor_block_has_mongods_fields
 - [ ] **A queued `dbCheck` run counts no interrupt check; `applyOps` does not import a collection.**
       Since 2026-11-30 `dbCheck` parses its options, bounds its batches,
       queues its background runs, throttles its checks, reads an

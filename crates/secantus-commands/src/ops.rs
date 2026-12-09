@@ -65,6 +65,9 @@ pub struct RunningOp {
     db: String,
     /// The locks its statements take, which its row reports.
     locker: Mutex<OpLocks>,
+    /// The interrupt checks of the thread running it, which its row
+    /// reports as `numInterruptChecks` (RM-216).
+    checks: Option<Arc<AtomicI64>>,
 }
 
 /// What a command's row reports of its locks: the lock manager its
@@ -421,10 +424,17 @@ impl RunningOp {
         // It reads on one snapshot, letting go of nothing until it ends: it
         // never yields.
         out.insert("numYields", 0_i32);
+        if let Some(checks) = &self.checks {
+            out.insert("numInterruptChecks", checks.load(Ordering::Relaxed));
+        }
         if let Some((ingress, execution)) = &self.admission {
             let (queues, current) = crate::admission::current_op_queues(ingress, execution);
             out.insert("queues", queues);
             out.insert("currentQueue", current);
+        }
+        // mongod 8.2.11 lists it after the queues (measured 2026-12-09).
+        if let Some(hash) = crate::query_shape::hash(&self.db, planned) {
+            out.insert("queryShapeHash", hash);
         }
         let (held, pending, taken) = self.locks_now();
         out.insert("locks", held);
@@ -592,6 +602,7 @@ impl OpRegistry {
             check: None,
             db: String::new(),
             locker: Mutex::default(),
+            checks: None,
         });
         self.ops
             .lock()
@@ -640,6 +651,7 @@ impl OpRegistry {
             }),
             db: String::new(),
             locker: Mutex::default(),
+            checks: None,
         });
         self.ops
             .lock()
@@ -793,6 +805,7 @@ pub fn begin(registry: &Arc<OpRegistry>, doc: &Document, ctx: &crate::CommandCon
             manager: ctx.locks.clone(),
             ..OpLocks::default()
         }),
+        checks: Some(secantus_core::deadline::interrupt_check_counter()),
     });
     let killed = running.killed.clone();
     registry
