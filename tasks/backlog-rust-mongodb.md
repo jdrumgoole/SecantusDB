@@ -415,7 +415,7 @@ These are explicit non-goals. Don't add them without a reason.
   blocking wait on the listeners (`poll` over their descriptors, waking for
   the housekeeping deadline and for `stop`), not a shorter sleep.
   Backlog-ID: RM-960
-  Verify: none -- a latency of a few milliseconds, which a shared CI runner's scheduling noise exceeds; measured with a connect-then-hello loop against both servers
+  Verify: tests/backlog/test_rm_1091_960.py::test_a_new_connection_is_accepted_without_waiting_for_a_poll
 
 
 ### 2026-09-01: two PLANNER differences, measured and dispositioned
@@ -875,7 +875,11 @@ These are explicit non-goals. Don't add them without a reason.
       yield as mongod's is. `includeQueryStatsMetrics` needs the count too
       (RM-170). The decision recorded on RM-360 in e01df2d2 (2026-11-08) still
       governs: each command checked against a probe of its own.
-      Verify: none -- the remaining shapes have no gap test yet
+      Gap tests for five of them, measured 2026-12-09 (mongod 8.2.11, a
+      one-member set, twelve documents): `$sample` 5, `$lookup` 4,
+      `$unionWith` 8, `$facet` 5 and an SBE `$group` then `$project` 5, each
+      printed with no count here.
+      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_an_aggregate_line_counts_its_interrupt_checks
       Backlog-ID: RM-1101
 - [ ] **A rooted `$or`, or a shape the enumerator port does not model,
       prints no `numInterruptChecks`.** mongod 8.2.11 checks once per index
@@ -1008,7 +1012,8 @@ These are explicit non-goals. Don't add them without a reason.
   this server reports itself, does not write it (measured 2026-11-29).
   Found with RM-302.
   Backlog-ID: RM-305
-  Verify: none -- the restart's 12035900 is pinned by tests/backlog/test_rm_001_028.py::test_a_restart_says_the_oplog_visibility_thread_starts (fixed); the rest are lines no gap test checks yet.
+  Verify: tests/backlog/test_rm_305_initiate_lines.py::test_initiating_a_set_writes_mongods_repl_coord_lines
+  (The restart's 12035900 is pinned by tests/backlog/test_rm_001_028.py::test_a_restart_says_the_oplog_visibility_thread_starts, fixed; the gap test above covers the lines of a new set's initiation, 6015317, 21357 and 21251; the shutdown lines have none yet.)
 ### 7.091 mongod's slot-based engine (SBE) -- 2026-10-23
 
 mongod 8.2 runs the front of a pipeline in its slot-based engine when it can
@@ -2272,12 +2277,10 @@ dropped, `hashed` was not built either (it is, since RM-732), and
   (2026-10-16). No order is mongod's, so the sorted one this server gives is
   as faithful as any. (This was RM-108, which said the order was stable per
   build; it is not.)
-- [ ] **`mongod` 8.2.11 itself crashes on `{collMod: <a view>, cappedSize:
-      100}`** (the connection closes and the server is gone). Not ours; the
-      Rust server answers 72 `Collection must be capped.` Do not put that
-      command in a probe that needs mongod to survive it.
-      Backlog-ID: RM-109
-      Verify: none -- mongod's own crash, not a Rust server gap
+- **Scope decision — `mongod` 8.2.11 itself crashes on `{collMod: <a view>,
+  cappedSize: 100}`** (the connection closes and the server is gone; this was
+  RM-109). Not a gap in this server, which answers 72 `Collection must be
+  capped.` Do not put that command in a probe that needs mongod to survive it.
 
 ### 7.065 Capped collections -- 2026-10-09
 
@@ -2816,8 +2819,12 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       compared to code with scope from `Code("", {})` to MaxKey;
       `rid_bracket` has no bracket for code with scope. Found fixing
       RM-822; split from RM-949 when its MinKey / MaxKey bounds were fixed.
-      Verify: none -- no gap test was written for either yet; the next
-      session writes one against mongod 8.2.11 first.
+      Reproduced 2026-12-09 (mongod 8.2.11, debug build): `{_id:
+      Decimal128('NaN')}` under `{locale: 'en'}` prints `minRecord` the
+      double `nan` there and the Decimal128 here; `$gt`, `$gte`, `$lt` and
+      `$lte` of `Code('', {})` are a CLUSTERED_IXSCAN there and a COLLSCAN
+      here.
+      Verify: tests/backlog/test_rm_1091_960.py::test_an_id_eq_decimal_nan_under_a_collation_prints_the_brackets_double, tests/backlog/test_rm_1091_960.py::test_an_id_against_code_with_scope_is_a_bounded_clustered_scan
       Backlog-ID: RM-1091
 
 ## Found working RM-915, collated clustered scans (2026-12-01)
