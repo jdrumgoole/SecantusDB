@@ -43,10 +43,11 @@ def _figures(client: Any) -> dict:
     return out
 
 
-@pytest.mark.backlog("RM-893")
+@pytest.mark.backlog_fixed("RM-893")
 def test_a_wrapped_root_is_sized_as_mongod_sizes_it(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11: a `$_internalSetWindowFields` after a `$sort` and the
-    wrap reports `maxTotalMemoryUsageBytes` 2152 (this server 1158), and its
-    own `$sort` `totalDataSizeSortedBytesEstimate` 5472 (3846). Without the
-    wrap the two agree (1136)."""
+    wrap reports `maxTotalMemoryUsageBytes` 2152, and its own `$sort`
+    `totalDataSizeSortedBytesEstimate` 5472; this server gave 1158 and 3846.
+    The wrapped root holds the sort key the query layer attached to each
+    document, because the `$rank` reads it."""
     assert _figures(rust_mongo) == _figures(mongod)

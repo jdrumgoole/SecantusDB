@@ -1962,42 +1962,39 @@ What is left, all on the RUST MongoDB server:
       its `$group` report nothing yet. The faithful rest: run the sort in
       the sorter with the score as metadata, and move `$scoreFusion` the
       same way, carrying its normalisation and `scoreDetails`.
-      **Work RM-893 first** (2026-12-07, a lane session): the sort's 8208
+      **RM-893 came first** (2026-12-07, a lane session; it closed
+      2026-12-09, so re-measure before routing the sort): the sort's 8208
       counts the same grouped `docs` documents whose sizing RM-893 leaves
       short (the group's `docs` 1470 against 3096), so sending the sort
       through the sorter now gives a wrong non-zero figure, and the verify
       test still fails. Fix the wrapped-root sizing, then route the sort.
       Verify: tests/backlog/test_rm_found_2026_11_15_rm426.py::test_a_fusions_sort_reports_its_size_as_mongod_does
       Backlog-ID: RM-830
-- [ ] **A window stage behind a `$replaceRoot` that builds its root sizes
-      that root short of what mongod gives it.** mongod 8.2.11, six `{_id,
-      x}` documents, `[{$sort: {x: 1}}, {$replaceRoot: {newRoot: {docs:
-      "$$ROOT"}}}, {$setWindowFields: {sortBy: {order: 1}, ...}}]`: the
-      window's `$sort` reports `totalDataSizeSortedBytesEstimate` 5472
-      (this server 3846), and the window `maxTotalMemoryUsageBytes` 2152
-      (1158). A plain `$sort` after the wrap agrees since 2026-12-06 (2220,
-      the built document now holding the input's storage). Found
-      2026-11-29 working RM-830; it moves every fusion's figures (RM-830).
-      Measured again 2026-12-06 (8.2.11 macOS, `.scratch` probe, RM-893
-      session): the gap is in the window's own `$sort` only. With no
-      `sortBy` (no `$sort`) the wrapped window agrees (546 for one
-      document), as does `newRoot: {docs: "$x"}` with a `$sort` (3096 /
-      1360, the earlier 1124 is gone). With the `$sort`, mongod counts a
-      constant extra per wrapped document: 311 bytes when the input comes
-      from a scan (no stage, a leading `$match` or `$addFields`: 952
-      against 641 for one document), 271 behind a leading `$sort` (912);
-      `{$project: {docs: "$$ROOT"}}` 345. It does not grow with the sort
-      key (a 101-character string key: still 311 / 271) nor with the
-      input document (a 100-byte string field: still 311), so it is not
-      the sort key metadata counted twice, as first guessed. The window's
-      figure carries the same extra per document it holds; behind a
-      leading `$sort` this server's window figure is also short on its own
-      (1158 for six documents against 1610 with no leading stage, where
-      mongod moves by 80). The mechanism is not yet found: read
-      `DocumentSourceSort` / `Document::memUsageForSorter` for what a
-      sub-document `Value` costs once the outer document gains metadata.
-      Verify: tests/backlog/test_rm_found_2026_11_29_rm830.py::test_a_wrapped_root_is_sized_as_mongod_sizes_it
-      Backlog-ID: RM-893
+- [ ] **A `$_internalSetWindowFields` behind `$_internalInhibitOptimization`
+      reports no memory.** mongod 8.2.11, one `{_id: 1, x: 1}`,
+      `[{$_internalInhibitOptimization: {}}, {$replaceRoot: {newRoot: {docs:
+      "$$ROOT"}}}, {$setWindowFields: {sortBy: {order: 1}, output: {r:
+      {$rank: {}}}}}]`: the window's `maxTotalMemoryUsageBytes` is 977, this
+      server's 0 (its `$sort`, 641, agrees). Found 2026-12-09 working RM-893.
+      Verify: tests/backlog/test_rm_found_2026_12_09_rm893.py::test_a_window_behind_an_inhibit_reports_its_memory
+      Backlog-ID: RM-1098
+- [ ] **A field `$addFields` sets to `$$ROOT` is sized short of the sort-key
+      metadata the query attaches when a later stage ranks.** mongod 8.2.11,
+      one `{_id: 1, x: 1}`, `[{$addFields: {docs: "$$ROOT"}},
+      {$setWindowFields: {sortBy: {order: 1}, output: {r: {$rank: {}}}}}]`:
+      the window's `$sort` reports 968, this server 657 -- the 311 bytes
+      (`sizeof(MetadataHolder)` with the empty pattern's key) that the
+      `SORT_KEY_GENERATOR` gives each scanned document, which the field's
+      `$$ROOT` holds. RM-893 models it for a `$replaceRoot` that builds its
+      root (`scanned_sort_keys`); the `$addFields` path does not reach it,
+      nor `{$project: {docs: "$$ROOT"}}` (mongod 769, this server 424), nor
+      a wrap a `$sort` and a `{$meta: "sortKey"}` read follow
+      (`[{$replaceRoot: {newRoot: {docs: "$$ROOT"}}}, {$sort: {"docs.x":
+      1}}, {$project: {k: {$meta: "sortKey"}}}]`, two documents: mongod's
+      `$sort` 1984, this server 1362, 311 a document). Found 2026-12-09
+      working RM-893.
+      Verify: tests/backlog/test_rm_found_2026_12_09_rm893.py::test_a_field_set_to_root_holds_the_scanned_sort_key
+      Backlog-ID: RM-1099
 
 ### 7.074 Change streams, command by command -- 2026-10-11
 
