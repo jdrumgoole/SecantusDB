@@ -409,6 +409,25 @@ fn pop_heap<T: Clone, F: Fn(&T, &T) -> bool>(v: &mut [T], len: usize, less: &F) 
     }
 }
 
+/// `std::make_heap`: `__sift_down` from the last parent up to the root.
+pub(crate) fn make_heap<T: Clone, F: Fn(&T, &T) -> bool>(v: &mut [T], less: &F) {
+    let n = v.len();
+    if n > 1 {
+        for start in (0..=(n - 2) / 2).rev() {
+            sift_down(v, n, start, less);
+        }
+    }
+}
+
+/// `std::sort_heap`: `__pop_heap` over each shorter heap in turn.
+pub(crate) fn sort_heap<T: Clone, F: Fn(&T, &T) -> bool>(v: &mut [T], less: &F) {
+    let mut len = v.len();
+    while len > 1 {
+        pop_heap(v, len, less);
+        len -= 1;
+    }
+}
+
 /// `std::__partial_sort(first, last, last)`: a heap sort, `__introsort`'s
 /// fallback when its depth runs out.
 pub(super) fn heap_sort<T: Clone, F: Fn(&T, &T) -> bool>(v: &mut [T], less: &F) {

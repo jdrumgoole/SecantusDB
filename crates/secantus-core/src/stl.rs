@@ -112,7 +112,8 @@ pub fn libcxx_pop_heap<T, F: Fn(&T, &T) -> bool>(v: &mut [T], less: &F) {
     }
 }
 
-fn make_heap<T, F: Fn(&T, &T) -> bool>(v: &mut [T], less: &F) {
+/// `std::make_heap(v.begin(), v.end(), less)`.
+pub fn make_heap<T, F: Fn(&T, &T) -> bool>(v: &mut [T], less: &F) {
     let len = v.len();
     if len < 2 {
         return;
@@ -124,6 +125,53 @@ fn make_heap<T, F: Fn(&T, &T) -> bool>(v: &mut [T], less: &F) {
             return;
         }
         parent -= 1;
+    }
+}
+
+/// `std::sort_heap(v.begin(), v.end(), less)`: each root in turn moves to
+/// the end of what is left of the heap.
+pub fn sort_heap<T, F: Fn(&T, &T) -> bool>(v: &mut [T], less: &F) {
+    let mut last = v.len();
+    while last > 1 {
+        last -= 1;
+        pop_into(v, last, last, less);
+    }
+}
+
+/// The build's own heap algorithms over positions: libc++'s on the macOS
+/// arm64 build, libstdc++'s elsewhere ([`LIBCXX`]). mongod's `TopKSorter`
+/// keeps its first `k` documents with them (RM-860).
+pub mod build_heap {
+    /// `std::make_heap`.
+    pub fn make<F: Fn(&usize, &usize) -> bool>(v: &mut [usize], less: &F) {
+        if super::LIBCXX {
+            super::libcxx::make_heap(v, less);
+        } else {
+            super::make_heap(v, less);
+        }
+    }
+
+    /// `std::push_heap`: the two libraries raise the last element alike.
+    pub fn push<F: Fn(&usize, &usize) -> bool>(v: &mut [usize], less: &F) {
+        super::push_heap(v, less);
+    }
+
+    /// `std::pop_heap`.
+    pub fn pop<F: Fn(&usize, &usize) -> bool>(v: &mut [usize], less: &F) {
+        if super::LIBCXX {
+            super::libcxx_pop_heap(v, less);
+        } else {
+            super::pop_heap(v, less);
+        }
+    }
+
+    /// `std::sort_heap`.
+    pub fn sort<F: Fn(&usize, &usize) -> bool>(v: &mut [usize], less: &F) {
+        if super::LIBCXX {
+            super::libcxx::sort_heap(v, less);
+        } else {
+            super::sort_heap(v, less);
+        }
     }
 }
 

@@ -1385,10 +1385,14 @@ fn sort_members(
         .map(|m| m.doc.as_deref().unwrap_or(&[]))
         .collect();
     let (mut order, tied) = cx.storage.sort_permutation(&blobs, pattern, collation)?;
-    if top.is_none() && tied.iter().any(|t| *t) {
-        // No limit: mongod's sorter's `std::sort` (RM-312).
+    if tied.iter().any(|t| *t) {
+        // No limit: mongod's sorter's `std::sort` (RM-312); a limit: its
+        // top-k heap (RM-860).
         let arrival: Vec<usize> = (0..all.len()).collect();
-        order = super::order::std_sorted(&arrival, &order, &tied);
+        order = match top {
+            None => super::order::std_sorted(&arrival, &order, &tied),
+            Some(k) => super::order::top_k_sorted(&arrival, &order, &tied, k),
+        };
     }
     let mut slots: Vec<Option<Member>> = all.into_iter().map(Some).collect();
     let mut out: VecDeque<Member> = order

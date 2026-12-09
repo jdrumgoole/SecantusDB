@@ -141,12 +141,14 @@ def test_explain_collates_a_string_inside_a_document(
     assert read(rust_mongo) == expected
 
 
-@pytest.mark.backlog("RM-1042")
+@pytest.mark.backlog_fixed("RM-1042")
 @pytest.mark.parametrize("clustered", [True, False])
 def test_a_collated_top_k_sort_leaves_ties_as_mongod(
     rust_mongo: Any, mongod: Any, clustered: bool
 ) -> None:
-    """mongod 8.2.11 answers ``["b", "B"]`` on macOS and Linux arm64 alike."""
+    """Fixed: mongod 8.2.11 answers ``["b", "B"]`` on macOS and Linux arm64
+    alike, its top-k heap reordering the equal strings; this server kept them
+    in arrival order until it ran the same heap (RM-860)."""
 
     def read(client: Any) -> list:
         db = _db(client)
