@@ -2771,28 +2771,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       Verify: tests/backlog/test_rm_843_concurrent_write.py::test_an_update_does_not_wait_for_a_running_delete_many
       Backlog-ID: RM-843
 
-## Found working RM-732, hashed indexes (2026-11-23)
-
-Each was measured against mongod 8.2.11 beside a hashed-index probe
-(`tests/backlog/test_rm_found_rm732.py`).
-
-- [ ] **A sort with a limit leaves documents that compare equal in
-      arrival order, where mongod's top-k sorter's heap reorders them.**
-      Over the hinted hashed-index sort of RM-770 with `limit(10)`, the
-      documents reach the SORT in the same order on both servers (the scan
-      matches), and mongod 8.2.11 answers the null (24) before the missing
-      field (1000) but the NaN Decimal128 (11) before the NaN double (6);
-      this server's `TopK` (`secantus-core/src/sorter.rs`) breaks ties by
-      arrival and answers 6, 11. The faithful fix models `TopKSorter`'s heap
-      (`make_heap` / `pop_heap` / `push_heap` and the final sort) as
-      libstdc++ runs them -- Linux mongod is the exemplar, and libc++'s heap
-      algorithms differ -- which moves every limited sort's tie order, so
-      it is measured across plain indexes and collection scans too.
-      Verify: tests/backlog/test_rm_found_rm732.py::test_a_limited_sort_leaves_ties_as_mongods_top_k_heap_does
-      Backlog-ID: RM-860
-
-
-
 ## Found reading this Mac's crash reports (2026-11-29)
 
 - [ ] **Two clustered `_id` bounds left over from RM-949.** mongod
@@ -2818,19 +2796,6 @@ Each was measured against mongod 8.2.11 beside a hashed-index probe
       `explain`), or record the sorted answer as a scope decision.
       Verify: tests/backlog/test_rm_found_rm915.py::test_a_collated_descending_sort_reads_as_mongod
       Backlog-ID: RM-1039
-
-- [ ] **A collated `find` sort with a limit leaves equal strings in another
-      order than mongod.** Under `{locale: "en", strength: 2}`, `"B"`, `"a"`
-      and `"b"` inserted in that order, matched by `$in: ["a", "b"]`, sorted
-      descending with `limit: 2` are `["b", "B"]` on mongod 8.2.11 (macOS
-      arm64 and the `mongo:8.2.11` Linux aarch64 image alike), and
-      `["B", "b"]` here, on a clustered collection's `_id` and an ordinary
-      field alike. x86_64 was not measured. The cause was not looked into;
-      `TopK` in `secantus-core`'s `sorter.rs` is the model of mongod's
-      sorter. Not the SBE accumulators' heap ties, which are a scope
-      decision.
-      Verify: tests/backlog/test_rm_found_rm915.py::test_a_collated_top_k_sort_leaves_ties_as_mongod
-      Backlog-ID: RM-1042
 
 ## Found gating RM-891 (2026-12-06)
 

@@ -83,16 +83,17 @@ def test_a_sort_by_a_hashed_field_leaves_ties_as_mongods_sorter_does(
     assert ours["no limit"] == theirs["no limit"]
 
 
-@pytest.mark.backlog("RM-860")
+@pytest.mark.backlog_fixed("RM-860")
 def test_a_limited_sort_leaves_ties_as_mongods_top_k_heap_does(
     rust_mongo: Any,  # noqa: F811
     mongod_rs: Any,  # noqa: F811
 ) -> None:
-    """The same hinted hashed sort with `limit(10)`: the documents reach the
-    sort in the same order on both servers, and mongod 8.2.11's top-k sorter
-    leaves the null (24) before the missing one (1000) but the NaN Decimal128
-    (11) before the NaN double (6), its heap reordering equal keys. This
-    server's `TopK` breaks ties by arrival (6, 11)."""
+    """Fixed: the same hinted hashed sort with `limit(10)`: the documents
+    reach the sort in the same order on both servers, and mongod 8.2.11's
+    top-k sorter left the null (24) before the missing one (1000) but the NaN
+    Decimal128 (11) before the NaN double (6), its heap reordering equal
+    keys. This server broke ties by arrival (6, 11); it now keeps the heap
+    with the build's `make_heap` / `pop_heap` / `push_heap` / `sort_heap`."""
     theirs = _hinted_sorts(mongod_rs)
     assert _hinted_sorts(rust_mongo)["limit"] == theirs["limit"]
 

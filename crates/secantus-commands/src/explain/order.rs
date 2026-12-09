@@ -133,6 +133,47 @@ pub(super) fn std_sorted(arrival: &[usize], order: &[usize], tied: &[bool]) -> V
     .collect()
 }
 
+/// `arrival` as mongod's sorter with a limit of `k` leaves its first `k`
+/// ([`secantus_core::sorter::top_k_order`]): a heap, so where equal
+/// documents end up depends on every document that came (RM-860). The rows
+/// it does not keep follow in `order`'s order, for the caller to cut.
+pub(super) fn top_k_sorted(
+    arrival: &[usize],
+    order: &[usize],
+    tied: &[bool],
+    k: usize,
+) -> Vec<usize> {
+    let mut run = vec![0usize; order.len()];
+    let mut at_run = 0;
+    for (at, &row) in order.iter().enumerate() {
+        if at > 0 && !tied[at] {
+            at_run += 1;
+        }
+        run[row] = at_run;
+    }
+    let mut out: Vec<usize> = secantus_core::sorter::top_k_order(arrival.len(), k, &|a, b| {
+        run[arrival[a]].cmp(&run[arrival[b]])
+    })
+    .into_iter()
+    .map(|at| arrival[at])
+    .collect();
+    let mut kept = vec![false; order.len()];
+    for &row in &out {
+        kept[row] = true;
+    }
+    out.extend(order.iter().copied().filter(|&row| !kept[row]));
+    out
+}
+
+/// The limit a plan's `SORT` keeps, when it has one.
+fn sort_limit(node: &Node) -> Option<usize> {
+    match access(node) {
+        Node::Sort { limit, .. } => limit.map(|l| l as usize),
+        Node::Fetch { input, .. } => sort_limit(input),
+        _ => None,
+    }
+}
+
 /// Whether the plan has an `$or` of scans. Its branches' filters say which
 /// scan returns a document, so they are run, over whole documents.
 fn has_or(node: &Node) -> bool {
@@ -1197,17 +1238,21 @@ fn placed(rows: Rows, order: Vec<usize>) -> Rows {
 
 /// `rows`, in the order they reach it, as a blocking sort leaves them:
 /// sorted by `ask.sort` when there is one. Documents that compare equal are
-/// where `std::sort` puts them when the sort has no limit, and in the order
-/// they came under a limit.
+/// where `std::sort` puts them when the sort has no limit, and where the
+/// top-k heap does under one (RM-860).
 fn sorted_over(storage: &dyn Storage, rows: Rows, ask: &Ask) -> Result<Rows, StorageError> {
     let Some(sort) = ask.sort else {
         return Ok(rows);
     };
     let blobs: Vec<&[u8]> = rows.iter().map(|(_, b)| b.as_slice()).collect();
     let (mut order, tied) = storage.sort_permutation(&blobs, sort, ask.collation)?;
-    if ask.limit == 0 && tied.iter().any(|t| *t) {
+    if tied.iter().any(|t| *t) {
         let arrival: Vec<usize> = (0..rows.len()).collect();
-        order = std_sorted(&arrival, &order, &tied);
+        order = if ask.limit == 0 {
+            std_sorted(&arrival, &order, &tied)
+        } else {
+            top_k_sorted(&arrival, &order, &tied, ask.limit as usize)
+        };
     }
     Ok(placed(rows, order))
 }
@@ -1821,7 +1866,10 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
     let merged = has_merge(&plan);
     // A sort with no limit is `std::sort`'s: where equal documents end up
     // depends on every document it holds, so all of them are placed.
-    let unstable = sorted.is_some() && sorts_without_limit(&plan);
+    // A sort with a limit keeps a heap, which moves equal documents by
+    // every document it is handed as well (RM-860).
+    let heap_k = sorted.as_ref().and(sort_limit(&plan));
+    let unstable = sorted.is_some() && (sorts_without_limit(&plan) || heap_k.is_some());
     let cut = if merged || unstable { rows.len() } else { cut };
     let placing: Vec<usize> = match &sorted {
         None => (0..rows.len()).collect(),
@@ -1921,7 +1969,10 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
             // sorted as its sorter sorts them.
             let mut arrival = placing;
             arrival.sort_unstable_by_key(|&row| rank[row]);
-            std_sorted(&arrival, &order, &tied)
+            match heap_k {
+                Some(k) => top_k_sorted(&arrival, &order, &tied, k),
+                None => std_sorted(&arrival, &order, &tied),
+            }
         }
         Some((mut order, tied)) => {
             // Each run of equal documents, in the order the plan left them.

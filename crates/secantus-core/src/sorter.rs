@@ -467,6 +467,48 @@ pub fn std_sort_order(n: usize, cmp: &dyn Fn(usize, usize) -> Ordering) -> Vec<u
     order
 }
 
+/// The first `k` of `n` items as mongod's in-memory sort with a limit
+/// leaves them, given as positions in the order they came: `cmp(a, b)`
+/// compares the items at positions `a` and `b` by their sort keys alone.
+/// A limit of one is `LimitOneSorter`'s, the first of the best; a larger
+/// one is `TopKSorter`'s heap ([`TopK`]), whose `std::make_heap`,
+/// `std::pop_heap`, `std::push_heap` and `std::sort_heap` leave equal keys
+/// where the build's C++ library puts them (RM-860).
+pub fn top_k_order(n: usize, k: usize, cmp: &dyn Fn(usize, usize) -> Ordering) -> Vec<usize> {
+    let less = |a: &usize, b: &usize| cmp(*a, *b) == Ordering::Less;
+    if k == 0 {
+        return Vec::new();
+    }
+    if k == 1 {
+        let mut best: Option<usize> = None;
+        for i in 0..n {
+            if best.is_none_or(|b| less(&i, &b)) {
+                best = Some(i);
+            }
+        }
+        return best.into_iter().collect();
+    }
+    let mut data: Vec<usize> = Vec::with_capacity(k.min(n));
+    for i in 0..n {
+        if data.len() < k {
+            data.push(i);
+            if data.len() == k {
+                heap::make(&mut data, &less);
+            }
+        } else if less(&i, &data[0]) {
+            heap::pop(&mut data, &less);
+            *data.last_mut().expect("a heap of k") = i;
+            heap::push(&mut data, &less);
+        }
+    }
+    if data.len() == k {
+        heap::sort(&mut data, &less);
+    } else {
+        data.sort_by(|a, b| cmp(*a, *b));
+    }
+    data
+}
+
 /// Write sorted `items` as a run, counted as one spill.
 fn write_run(items: impl Iterator<Item = Held>, sizing: &Sizing) -> R<Run> {
     let bucket_auto = sizing.source == SortSource::BucketAuto;
@@ -657,6 +699,8 @@ fn merge_spills(
     Ok(runs)
 }
 
+use crate::stl::build_heap as heap;
+
 /// mongod 8.2's `TopKSorter` (`sorter_template_defs.h`): a sort that keeps
 /// only its first `k`, held to its budget as [`blocking_sort`]'s is, spilling
 /// what it holds as a sorted run whenever it passes it (RM-399).
@@ -683,6 +727,8 @@ struct TopK<'a> {
     /// What it holds, with what each counts; a heap of the worst first once
     /// it holds `k`.
     data: Vec<(Held, usize)>,
+    /// Once it holds `k`, the heap of positions in `data`, worst first.
+    heap: Vec<usize>,
     used: usize,
     runs: Vec<Run>,
     cutoff: Option<Vec<Bson>>,
@@ -714,6 +760,7 @@ impl<'a> TopK<'a> {
             iterators,
             parallel,
             data: Vec::new(),
+            heap: Vec::new(),
             used: 0,
             runs: Vec::new(),
             cutoff: None,
@@ -731,32 +778,13 @@ impl<'a> TopK<'a> {
         (self.cmp)(a, b) == Ordering::Less
     }
 
-    /// The order the heap keeps: by key, then by arrival, so equal keys
-    /// answer in the order they came, as the whole sort's do.
-    fn later(&self, a: &Held, b: &Held) -> bool {
-        (self.cmp)(&a.0, &b.0).then(a.2.cmp(&b.2)) == Ordering::Greater
-    }
-
-    fn sift_down(&mut self, mut i: usize) {
-        let n = self.data.len();
-        loop {
-            let (l, r) = (2 * i + 1, 2 * i + 2);
-            let mut m = i;
-            if l < n && self.later(&self.data[l].0, &self.data[m].0) {
-                m = l;
-            }
-            if r < n && self.later(&self.data[r].0, &self.data[m].0) {
-                m = r;
-            }
-            if m == i {
-                return;
-            }
-            self.data.swap(i, m);
-            i = m;
-        }
-    }
-
+    /// `TopKSorter::add`: under `k`, each document joins what it holds
+    /// (`std::make_heap` once it holds `k`); after, a better one replaces
+    /// the worst by `std::pop_heap` and joins the heap by `std::push_heap`,
+    /// all comparing keys alone, so equal keys end where the build's heap
+    /// algorithms put them (RM-860).
     fn add(&mut self, item: Held, size: usize) -> R<()> {
+        let cmp = self.cmp;
         if self.data.len() < self.k {
             if self.cutoff.as_ref().is_some_and(|c| !self.less(&item.0, c)) {
                 return Ok(());
@@ -765,19 +793,31 @@ impl<'a> TopK<'a> {
             self.used += size;
             self.sorted += size;
             if self.data.len() == self.k {
-                for i in (0..self.k / 2).rev() {
-                    self.sift_down(i);
-                }
+                let data = &self.data;
+                self.heap = (0..self.k).collect();
+                heap::make(&mut self.heap, &|a: &usize, b: &usize| {
+                    cmp(&data[*a].0 .0, &data[*b].0 .0) == Ordering::Less
+                });
             }
         } else {
-            if !self.less(&item.0, &self.data[0].0 .0) {
+            if !self.less(&item.0, &self.data[self.heap[0]].0 .0) {
                 return Ok(());
             }
-            let worst = self.data[0].1;
+            {
+                let data = &self.data;
+                heap::pop(&mut self.heap, &|a: &usize, b: &usize| {
+                    cmp(&data[*a].0 .0, &data[*b].0 .0) == Ordering::Less
+                });
+            }
+            let slot = *self.heap.last().expect("a heap of k");
+            let worst = self.data[slot].1;
             self.used = self.used + size - worst;
             self.sorted = self.sorted + size - worst;
-            self.data[0] = (item, size);
-            self.sift_down(0);
+            self.data[slot] = (item, size);
+            let data = &self.data;
+            heap::push(&mut self.heap, &|a: &usize, b: &usize| {
+                cmp(&data[*a].0 .0, &data[*b].0 .0) == Ordering::Less
+            });
         }
         if self.used > self.effective {
             self.spilled += self.used;
@@ -786,10 +826,28 @@ impl<'a> TopK<'a> {
         Ok(())
     }
 
+    /// `TopKSorter::sort`: `std::sort_heap` over a heap of `k`, and
+    /// `std::stable_sort` over fewer, which still stand in arrival order.
     fn sort(&mut self) {
         let cmp = self.cmp;
-        self.data
-            .sort_by(|(a, _), (b, _)| cmp(&a.0, &b.0).then(a.2.cmp(&b.2)));
+        if self.data.len() == self.k && self.heap.len() == self.k {
+            let data = &self.data;
+            heap::sort(&mut self.heap, &|a: &usize, b: &usize| {
+                cmp(&data[*a].0 .0, &data[*b].0 .0) == Ordering::Less
+            });
+            let mut taken: Vec<Option<(Held, usize)>> = std::mem::take(&mut self.data)
+                .into_iter()
+                .map(Some)
+                .collect();
+            self.data = self
+                .heap
+                .iter()
+                .map(|&i| taken[i].take().expect("each slot once"))
+                .collect();
+        } else {
+            self.data.sort_by(|(a, _), (b, _)| cmp(&a.0, &b.0));
+        }
+        self.heap.clear();
     }
 
     /// `TopKSorter::updateCutoff`, over what it holds, sorted.
@@ -1887,9 +1945,22 @@ mod tests {
     }
 
     #[test]
+    fn top_k_order_keeps_equal_keys_as_mongods_heap_does() {
+        // mongod 8.2.11, `find({z: 0}).sort({y: 1}).limit(2)` over six
+        // documents keyed 0, 1, 2, 0, 1, 2: the ids 3, 0 (RM-860).
+        let keys = [0, 1, 2, 0, 1, 2];
+        let cmp = |a: usize, b: usize| keys[a].cmp(&keys[b]);
+        assert_eq!(top_k_order(6, 2, &cmp), vec![3, 0]);
+        assert_eq!(top_k_order(6, 1, &cmp), vec![0]);
+        assert_eq!(top_k_order(2, 5, &cmp), vec![0, 1]);
+    }
+
+    #[test]
     fn a_sort_of_one_counts_no_data_sorted() {
         // mongod 8.2.11, `find({z: 0}).sort({y: 1})` over six documents:
-        // `totalDataSizeSorted` 0 for a limit of 1, 134 for 2 (RM-374).
+        // `totalDataSizeSorted` 0 for a limit of 1, 134 for 2 (RM-374), and
+        // the ids [3, 0] for 2: the heap's `sort_heap` leaves the equal keys
+        // so, on libstdc++ and libc++ alike (RM-860).
         let sizing = Sizing {
             beside: None,
             sizes: None,
@@ -1911,7 +1982,7 @@ mod tests {
         let (one, bytes) = sorted(1);
         assert_eq!((one, bytes), (vec![0], 0));
         let (two, bytes) = sorted(2);
-        assert_eq!(two, vec![0, 3]);
+        assert_eq!(two, vec![3, 0]);
         assert!(bytes > 0);
     }
 
