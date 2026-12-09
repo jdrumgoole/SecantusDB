@@ -521,6 +521,21 @@ impl TopStats {
         }
     }
 
+    /// One write the server makes for itself, which mongod 8.2.11 counts in
+    /// `top` under `writeLock` (and `total`) alone: its replication
+    /// machinery's writes of `local.system.replset` as it starts (RM-1082).
+    pub fn record_internal_write(&self, namespace: &str, micros: i64) {
+        let Ok(mut map) = self.inner.lock() else {
+            return;
+        };
+        let usage = map.entry(namespace.to_string()).or_default();
+        for key in ["total", "writeLock"] {
+            let slot = usage.sections.entry(key).or_default();
+            slot.micros += micros.max(0);
+            slot.count += 1;
+        }
+    }
+
     /// Drop a namespace's counters. Probed on mongod 8.3.4: dropping a
     /// collection resets its `top` entry rather than accumulating across it.
     pub fn forget(&self, namespace: &str) {
@@ -730,6 +745,15 @@ mod tests {
         assert_eq!(ns.len(), 2);
         let map = t.inner.lock().unwrap();
         assert_eq!(map["local.oplog.rs"].latency[0].total.count, 0);
+    }
+
+    #[test]
+    fn an_internal_write_counts_the_write_lock_alone() {
+        let t = TopStats::new();
+        t.record_internal_write("local.system.replset", 0);
+        let ns = t.snapshot_ns("local.system.replset").unwrap();
+        assert_eq!((ns["total"].count, ns["writeLock"].count), (1, 1));
+        assert_eq!(ns.len(), 2);
     }
 
     #[test]

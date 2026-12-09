@@ -314,15 +314,34 @@ def test_top_lists_the_servers_own_reads(rust_mongo: Any, mongod_rs: Any) -> Non
 def test_top_lists_the_servers_startup_reads(rust_mongo: Any, mongod_rs: Any) -> None:
     """mongod 8.2.11's `top` lists the collections its replication and
     sessions machinery reads from startup, with nothing asked of them by a
-    client: `admin.system.keys` and `local.system.replset` among them
-    (measured 2026-12-06). This server counts none of those reads."""
+    client: `admin.system.keys` among them, which its key manager reads
+    (measured 2026-12-06). This server keeps no signing keys and lists none."""
 
-    def run(client: Any) -> set[str]:
-        totals = client.admin.command("top")["totals"]
-        return {"admin.system.keys", "local.system.replset"} & set(totals)
+    def run(client: Any) -> bool:
+        return "admin.system.keys" in client.admin.command("top")["totals"]
 
-    assert run(mongod_rs) == {"admin.system.keys", "local.system.replset"}
-    assert run(rust_mongo) == {"admin.system.keys", "local.system.replset"}
+    assert run(mongod_rs)
+    assert run(rust_mongo)
+
+
+@pytest.mark.backlog_fixed("RM-1082")
+def test_top_counts_the_replset_configs_startup_write(rust_mongo: Any, mongod_rs: Any) -> None:
+    """mongod 8.2.11's `top` counts its replication machinery's writes of
+    `local.system.replset` as it starts, under `writeLock` alone (measured
+    2026-12-09: two at the initiation, one at each later start). This
+    server listed nothing for it."""
+
+    def run(client: Any) -> tuple[int, int, int]:
+        r = client.admin.command("top")["totals"].get("local.system.replset", {})
+        return (
+            r.get("writeLock", {}).get("count", 0),
+            r.get("readLock", {}).get("count", 0),
+            r.get("queries", {}).get("count", 0),
+        )
+
+    for client in (mongod_rs, rust_mongo):
+        writes, reads, queries = run(client)
+        assert writes >= 1 and (reads, queries) == (0, 0)
 
 
 @pytest.mark.backlog_fixed("RM-925")

@@ -263,12 +263,17 @@ pub(crate) fn oplog_uuid(storage: &dyn crate::storage::Storage) -> Vec<u8> {
 /// restart. Called as the server binds: a store that has none gets one, and
 /// one whose member is at another address (a server bound to port 0 moves
 /// each run) has the address brought up to date, keeping its id.
+///
+/// Returns how many writes of the collection mongod 8.2.11's `top` counts
+/// for this start (measured 2026-12-09, `writeLock` alone): two when the
+/// set is initiated (the configuration, then the one its election wrote),
+/// one at each later start, whose election writes it again (RM-1082).
 pub fn record_replset_config(
     storage: &dyn crate::storage::Storage,
     set_name: &str,
     host: &str,
     port: u16,
-) -> Result<(), crate::storage::StorageError> {
+) -> Result<u32, crate::storage::StorageError> {
     let host_port = format!("{host}:{port}");
     match stored_replset_config(storage, set_name) {
         Some(stored) => {
@@ -319,9 +324,10 @@ pub fn record_replset_config(
             // dropped the tables of every collection made since as unknown
             // idents (measured, storage-model phase 7).
             storage.checkpoint_now()?;
+            return Ok(2);
         }
     }
-    Ok(())
+    Ok(1)
 }
 
 /// The size mongod gives the capped `local.startup_log` (10 MB).

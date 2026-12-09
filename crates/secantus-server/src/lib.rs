@@ -548,6 +548,7 @@ pub fn bind(
     times.standalone_cluster_params = step.elapsed();
     // A set member keeps its configuration in `local.system.replset`, as
     // mongod does, so its `replicaSetId` outlives the process.
+    let mut replset_writes = 0;
     if let Some(set_name) = &config.replica_set_name {
         let step = Instant::now();
         // Each start of a set member after its initiation is an election,
@@ -555,7 +556,7 @@ pub fn bind(
         storage
             .step_up()
             .map_err(|e| io::Error::other(format!("electing the member: {e:?}")))?;
-        secantus_commands::serverinfo::record_replset_config(
+        replset_writes = secantus_commands::serverinfo::record_replset_config(
             storage.as_ref(),
             set_name,
             &advertised_host,
@@ -779,6 +780,13 @@ pub fn bind(
         ops: Arc::new(secantus_commands::ops::OpRegistry::new()),
         logs,
     });
+    // mongod's `top` counts the writes of the set's configuration it made
+    // starting up (RM-1082).
+    for _ in 0..replset_writes {
+        shared
+            .top_stats
+            .record_internal_write("local.system.replset", 0);
+    }
 
     // Counted before it starts, so a `stop` straight after this cannot
     // miss it: the collector holds the storage until it exits.

@@ -1278,7 +1278,7 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
         locks, execution tickets and flow control tickets are its own and
         mongod's batch by batch (RM-216 has the other operations' rows),
         and so since 2026-12-07 is a batch's `numInterruptChecks` under each
-        write concern. A queued run has 1 there and 0 here. mongod's
+        write concern, and since 2026-12-09 a queued run's. mongod's
         row of a run just killed had `msg` and no `progress` (seen once);
         here it keeps both;
       - a record of an `extraIndexKeysCheck` abandoned in a batch has only
@@ -1306,7 +1306,7 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
         imports the WiredTiger files it names -- with an empty
         `catalogEntry` 8.2.11 exits, so its answer is unmeasured).
       Carried over from RM-416, 2026-11-14.
-      Verify: tests/backlog/test_rm_688_db_check.py::test_a_queued_db_check_counts_one_interrupt_check
+      Verify: none -- each part left was seen once, waits on a decision, or has no mongod answer to assert
       Backlog-ID: RM-688
 - **Scope decision — FTDC has no `tcmalloc` section, which Linux mongod's
   has** (Joe, 2026-12-01: keep mimalloc; this was RM-690). The section is
@@ -1546,8 +1546,15 @@ Still different:
       and so are the FTDC collector's reads of `local.oplog.rs`,
       `config.transactions` and `config.image_collection` -- the "read every
       second", two per sample (`tests/mongod_live/test_top_ftdc_reads.py`).
-      Left: the startup and replication reads and writes, the sessions
-      machinery's, `$cmd.aggregate` and the buckets. (Left from RM-962.)
+      So are the writes of `local.system.replset` as the server starts
+      (`writeLock` alone: two at the initiation, one at each later start;
+      `tests/backlog/test_rm_040_split.py::test_top_counts_the_replset_configs_startup_write`).
+      Left: the other startup and replication reads and writes --
+      `admin.system.keys` needs the key manager and its signing keys, which
+      this server does not keep (mongod reads it once at a restart and again
+      every few seconds; at an initiation it inserts two keys) -- the
+      sessions machinery's, `$cmd.aggregate` and the buckets. (Left from
+      RM-962.)
       Verify: tests/backlog/test_rm_040_split.py::test_top_lists_the_servers_startup_reads
       Backlog-ID: RM-1082
 - **Scope decision — `hostInfo`'s `mountInfo` leaves out mongod's
