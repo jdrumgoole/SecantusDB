@@ -243,16 +243,24 @@ fn without_the_budget_the_checks_meet_the_rollback() {
     let started = std::time::Instant::now();
     let checked = st.with_user_transaction_checks(&mut txn, || st.collection_exists("app", "c"));
     let took = started.elapsed();
-    assert!(
-        matches!(checked, Err(StorageError::TransactionTooLargeForCache)),
-        "{checked:?}"
-    );
+    // Which of mongod's two answers to a cache-pressure rollback this is
+    // turns on the transaction's share of the cache's dirty leaf bytes as
+    // eviction left them over the pause (mongod's
+    // `cacheIsInsufficientForTransaction`): 388 here, a WriteConflict on
+    // CI's Linux runner (2026-12-09). Either is the rollback met, not waited
+    // for; only cache-pressure rollbacks end the transaction this way.
+    let answer = match checked {
+        Err(e @ (StorageError::TransactionTooLargeForCache | StorageError::WriteConflict)) => e,
+        other => panic!("the checks did not meet the rollback: {other:?}"),
+    };
     assert!(took < std::time::Duration::from_secs(10), "{took:?}");
-    // The next statement does not run.
-    assert!(matches!(
-        st.with_user_transaction(&mut txn, || ()),
-        Err(StorageError::TransactionTooLargeForCache)
-    ));
+    // The next statement does not run, and answers the same.
+    let next = st.with_user_transaction(&mut txn, || ());
+    assert_eq!(
+        format!("{next:?}"),
+        format!("{:?}", Err::<(), _>(answer)),
+        "the next statement"
+    );
     let _ = done.send(());
     st.rollback_user_transaction(&mut txn).unwrap();
     drop(st);
