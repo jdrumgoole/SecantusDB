@@ -407,20 +407,23 @@ fn the_configuration_is_stored() {
     with_wt(|c| {
         as_set_member(c);
         let storage = c.storage.clone().unwrap();
-        secantus_commands::serverinfo::record_replset_config(
+        // mongod 8.2.11's `top` counts two writes at the initiation and one
+        // at a later start (RM-1082).
+        let first = secantus_commands::serverinfo::record_replset_config(
             storage.as_ref(),
             "rs0",
             "127.0.0.1",
             1,
         )
         .unwrap();
-        secantus_commands::serverinfo::record_replset_config(
+        let again = secantus_commands::serverinfo::record_replset_config(
             storage.as_ref(),
             "rs0",
             "127.0.0.1",
             27999,
         )
         .unwrap();
+        assert_eq!((first, again), (2, 1));
         let stored = batch(&on("local", &doc! {"find": "system.replset"}, c));
         assert_eq!(stored.len(), 1);
         let config = on("admin", &doc! {"replSetGetConfig": 1}, c);
