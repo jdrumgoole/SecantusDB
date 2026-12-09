@@ -1,6 +1,9 @@
 # Plan: port mongod's `PlanEnumerator` (RM-852)
 
-**Status:** plan, 2026-12-09. No code yet.
+**Status (2026-12-09, end of the first session):** slices 0, 2 and 6 (for a
+contained `$or`) are done; 1, 3, 4 and 5 are partly or not done, each below.
+The source was read at r8.2.11 and the plan corrected in "Corrections from
+the source". The code is `crates/secantus-commands/src/explain/enumerator.rs`.
 
 **Decided (Joe, 2026-12-09):** port mongod's `PlanEnumerator`
 (`$or` enumeration and index intersection) as one planner project, rather
@@ -13,6 +16,86 @@ Read the `rust-mongodb-explain` skill before any slice: the router, the
 planner, the plan cache and the document order are one machine, and the
 sweeps `tools/probes/explain_commands.py` and `tools/probes/find_order.py`
 are the regression net.
+
+## Corrections from the source (r8.2.11, read 2026-12-09)
+
+The files are `src/mongo/db/query/plan_enumerator/{plan_enumerator,
+enumerator_memo,memo_prune}.{h,cpp}`, `query_planner.cpp` (the `getNext`
+loop), `index_tag.cpp` (OR pushdown). Where the plan above was wrong:
+
+- **The oracle is mongod's own log.** `setParameter logComponentVerbosity
+  {query: {verbosity: 5}}` makes it log `Enumerator: memo just before
+  moving` (every node's choices and counters), `About to build solntree
+  from tagged tree` and `Planner: adding solution` for each state, and
+  `plan enumerator exceeded threshold for OR enumerations`. Every claim
+  below was checked against it; `tests::the_memo_mongod_logged_for_an_or_of_
+  two_branches` is that dump.
+- **Choice order is a `std::map` over `IndexID`** (the position in the
+  relevant-index list, catalog order), not an `unordered_map`. Only the
+  outside predicates (`unordered_map` keyed by `MatchExpression*`) have a
+  pointer-hash order, which no test can pin; the port takes tree order.
+- **`enumerateAndIntersect` takes pairs only**, and `_intersectLimit` (3) is
+  a cap on the choices that function adds (it stops once more than three are
+  there, so up to four), not a bound on triples. It has a slip: it reads
+  `firstIndex = (*_indices)[secondIt->first]`, so the two key patterns always
+  compare equal and `it1` is always `secondIt` (choice `[b_1, a_1]` for the
+  pair `(a_1, b_1)`). The port reproduces it.
+- **Intersection is on by default** (`internalQueryPlannerEnableIndexIntersection`
+  true), **hash intersection is off**: an `AND_SORTED` over scans whose keys
+  are not all points is not built (`buildIndexedDataAccess` returns null and
+  `QueryPlanner::plan` `continue`s). That is why `{$or: [{a: 3, b: 1}, {b:
+  5}], c: {$lt: 3}}` lists eight plans, not ten: the odometer visits ten
+  states, three are such intersections. The enumerator keeps their slots.
+- **The OR cap counts states**: `LockstepOrAssignment::totalEnumerated >= 10`,
+  one per `nextMemo` call, so ten states is the most an `$or` yields; the
+  old `or_lockstep_order` plus a cap of ten was the same walk, now one code
+  path (`enumerator::lockstep_order`).
+- **Index pruning exists** (`memo_prune.cpp`, `pruneMemoOfDupIndexes`) but
+  `internalQueryPlannerEnableIndexPruning` defaults to **false** in 8.2.11;
+  not ported, and `explain` prints `prunedSimilarIndexes: false`.
+- **Outside predicates join only an index the node already has a
+  predicate for** (`idxToFirst.find(index) != end || idxToNotFirst...`), and
+  a choice made only of outside predicates is not output. `getNext` also
+  hands the tree to `tagForSort`, `cacheDataFromTaggedTree` and
+  `resolveOrPushdowns` (a pushed predicate is trimmed from the top only when
+  every branch took it): the plan-cache slice reads those too.
+- The "children in canonical order, the leaf before the AND" remark has no
+  effect on the walk: branches advance in the order of the `$or`'s children;
+  the tag sort happens after, and only orders the `OR`'s inputs.
+
+## Done in the first session
+
+- Slice 0: `enumerator.rs`: `and_choices` (`enumerateOneIndex`,
+  `enumerateAndIntersect`, `compound`, the multikey assignment rules with and
+  without path-level information, `getPossibleFirstAssignments`,
+  `alreadyCompounded`) and `Memo` (`OrAssignment`, `LockstepOrAssignment`,
+  `ArrayAssignment`, `AndAssignment`; `nextMemo`, `tagMemo`). `$text` /
+  `$near` (mandatory predicates) are not ported. The multikey, `$elemMatch`
+  and `ArrayAssignment` code is ported and unit-reachable but not yet fed
+  from queries: `branch_choices` declines derived (`$elemMatch`) leaves.
+- Slice 2: `or_access_as` takes each branch's choice COUNT from the
+  enumerator (`branch_choices`) and maps a choice to the planner's own
+  access (`choice_access`); a choice whose intersection is not buildable
+  drops its plan. RM-852 closed (`tests/backlog/test_rm_found_2026_11_28_
+  rm826.py`, `tests/mongod_live/test_plan_enumerator.py`).
+- Slice 6, contained `$or`s and leaves: `plan::enumerated_scans` walks the
+  whole memo and counts one check per scan of every plan (the unbuildable
+  intersections included, an `OR` stopping at its first branch it cannot
+  build). mongod: total = scans + 4 for `find`; it matched six shapes.
+  RM-1102 stays open for the rest (rooted `$or`, sort, hint, ...).
+
+## What is left
+
+- Slice 1: the root `AND`'s candidate list (`index_plans`: singles, then
+  `AND_SORTED` pairs by the planner's own `in_order` / `decided` rules) is
+  still not the enumerator's `and_choices`; a randomised comparison
+  (`.scratch/fuzz.py`-style: random indexes and `$or` shapes, explain plan
+  multisets against mongod) is clean for pure ANDs but leaves two shapes
+  with an outside clause on a branch's field (RM-1105).
+- Slice 3: feed `$elemMatch` (derived) leaves and multikey `multikeyPaths`
+  through `branch_choices`; probe `ArrayAssignment`.
+- Slice 4: retire the ad-hoc `AND_SORTED` code in `index_plans` for the root.
+- Slice 5: plan cache keys and trial through the enumerator's list.
 
 ## The gap, from a probe
 

@@ -33,11 +33,18 @@ thread_local! {
     /// Whether the operation has made its planning's interrupt checks
     /// ([`planning_checks`]): it plans many times, mongod once.
     static CHECKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The planner met a query with more than one candidate plan, whose
+    /// planning checks are the enumerator's ([`enumerated_scans`], RM-1102).
+    static MULTI: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What [`enumerated_checks`] counted for it, when it could.
+    static ENUMERATED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// An operation begins on this thread: it has planned nothing.
 pub(crate) fn begin_operation() {
     CHECKED.with(|c| c.set(false));
+    MULTI.with(|m| m.set(false));
+    ENUMERATED.with(|e| e.set(None));
 }
 
 /// The interrupt checks mongod's planning makes, once per operation, from
@@ -53,6 +60,20 @@ pub(crate) fn begin_operation() {
 /// which this planner does not build, so its count is not mongod's.
 fn planning_checks(node: &Node, distinct_without_query: bool) {
     if DEPTH.with(std::cell::Cell::get) != 1 || CHECKED.with(|c| c.replace(true)) {
+        return;
+    }
+    // More than one candidate plan: mongod's checks are one per scan of
+    // every plan its enumerator builds, plus the planner's own (RM-1102).
+    if MULTI.with(|m| m.replace(false)) {
+        use secantus_core::deadline::{check_for_interrupt, unmatched};
+        match ENUMERATED.with(std::cell::Cell::take) {
+            Some(scans) => {
+                for _ in 0..=scans {
+                    let _ = check_for_interrupt();
+                }
+            }
+            None => unmatched(),
+        }
         return;
     }
     fn leaves(node: &Node) -> Option<usize> {
@@ -1752,7 +1773,7 @@ fn or_variants(
         return Vec::new();
     }
     let mut out = Vec::new();
-    for at in or_lockstep_order(&counts) {
+    for at in super::enumerator::lockstep_order(&counts) {
         if let Some(found) = or_access_as(
             branches,
             outer,
@@ -1770,63 +1791,150 @@ fn or_variants(
     out
 }
 
-/// The order mongod 8.2 tries a contained `$or`'s branch combinations in
-/// (`internalQueryEnumerationPreferLockstepOrEnumeration` is true):
-/// every branch advances together until one runs out; that step wraps,
-/// each position modulo its count, and starts an odometer, the first
-/// branch fastest, which skips the combinations already tried and ends
-/// back where it started. Measured on 8.2.11 (2026-12-01, RM-851/RM-899):
-/// 2x3 gives 00, 11, 02, 12, 10, 01.
-fn or_lockstep_order(counts: &[usize]) -> Vec<Vec<usize>> {
-    let mut out: Vec<Vec<usize>> = Vec::new();
-    // A branch with no choice to make still has its one way to be read.
-    let counts: Vec<usize> = counts.iter().map(|&c| c.max(1)).collect();
-    if counts.is_empty() {
-        return vec![Vec::new()];
+/// The choices mongod's `PlanEnumerator` lists for one branch of a contained
+/// `$or`: the branch's own predicates, with the clauses beside the `$or`
+/// as outside predicates that an index may take (`prepMemo`,
+/// `enumerateOneIndex`, `enumerateAndIntersect`). `None` for a branch the
+/// port does not model (geo, wildcard, hashed or collated indexes, an
+/// `$elemMatch`'s derived predicates), which keeps the planner's own list.
+fn branch_choices(
+    parts: &[Document],
+    own_parts: usize,
+    usable: &[Arc<IndexInfo>],
+    q: &Query,
+) -> Option<Vec<super::enumerator::Choice>> {
+    use super::enumerator::{and_choices, path_prefix, AndInput, EIndex, EPred};
+    if q.hint != Hint::None || q.min_max || q.wanted.is_some() {
+        return None;
     }
-    let min = *counts.iter().min().unwrap_or(&1);
-    for k in 0..min {
-        out.push(vec![k; counts.len()]);
+    let leaves = leaves_of(parts);
+    if leaves.iter().any(|l| l.derived || l.pred.len() != 1) {
+        return None;
     }
-    let start: Vec<usize> = counts.iter().map(|&c| min % c).collect();
-    let mut at = start.clone();
-    loop {
-        if !out.contains(&at) {
-            out.push(at.clone());
-        }
-        let mut i = 0;
-        while i < at.len() {
-            at[i] = (at[i] + 1) % counts[i];
-            if at[i] != 0 {
-                break;
+    let indexes: Vec<EIndex> = usable
+        .iter()
+        .map(|ix| {
+            let paths = ix
+                .multikey_paths
+                .iter()
+                .map(|p| p.iter().map(|s| s.matches('.').count()).collect())
+                .collect();
+            EIndex {
+                key: ix.fields().iter().map(|(f, _)| f.to_string()).collect(),
+                multikey: ix.is_multikey(),
+                multikey_paths: if ix.is_multikey() { paths } else { Vec::new() },
             }
-            i += 1;
-        }
-        if at == start {
-            return out;
-        }
+        })
+        .collect();
+    if usable.iter().any(|ix| {
+        !eligible(ix, q)
+            || !ix.plain
+            || ix.wildcard.is_some()
+            || ix.geo.is_some()
+            || collation_differs(ix, q.collation)
+    }) {
+        return None;
     }
+    let preds: Vec<EPred> = leaves
+        .iter()
+        .map(|l| {
+            let mut first = Vec::new();
+            let mut not_first = Vec::new();
+            for (id, ix) in usable.iter().enumerate() {
+                let ctx = Ctx {
+                    multikey: ix.is_multikey(),
+                    sparse: ix.sparse,
+                    collated: false,
+                    plain_strings: true,
+                    keys_only: false,
+                };
+                if leaf_bounds(&l.pred, ctx).is_none() {
+                    continue;
+                }
+                match ix.fields().iter().position(|(f, _)| *f == l.path) {
+                    Some(0) => first.push(id),
+                    Some(_) => not_first.push(id),
+                    None => {}
+                }
+            }
+            EPred {
+                path: l.path.clone(),
+                first,
+                not_first,
+                elem_match: None,
+                path_prefix: path_prefix(&l.path),
+                point: false,
+            }
+        })
+        .collect();
+    let own: Vec<usize> = (0..leaves.len())
+        .filter(|&i| leaves[i].clause < own_parts)
+        .collect();
+    let outside: Vec<usize> = (0..leaves.len())
+        .filter(|&i| leaves[i].clause >= own_parts)
+        .collect();
+    Some(and_choices(&AndInput {
+        preds: &preds,
+        indexes: &indexes,
+        indexed: &own,
+        outside: &outside,
+        subnodes: &[],
+        intersect: !q.sbe,
+    }))
 }
 
-#[cfg(test)]
-mod or_lockstep_tests {
-    use super::or_lockstep_order;
-
-    #[test]
-    fn two_by_three_matches_mongod() {
-        let got: Vec<String> = or_lockstep_order(&[2, 3])
+/// The access one enumerator choice stands for, from the planner's own
+/// candidates; `None` when mongod's access planner would fail to build it.
+fn choice_access(
+    choices: &[super::enumerator::Choice],
+    at: usize,
+    usable: &[Arc<IndexInfo>],
+    found: &[(Access, Option<Preference>)],
+) -> Option<Access> {
+    let choice = choices.get(at)?;
+    let names: Vec<&str> = choice
+        .assignments
+        .iter()
+        .map(|a| usable[a.index].name.as_str())
+        .collect();
+    let [one] = choice.assignments.as_slice() else {
+        // Intersections: an AND_SORTED over exactly these indexes.
+        let mut want: Vec<&str> = names;
+        want.sort_unstable();
+        return found
             .iter()
-            .map(|v| v.iter().map(|d| d.to_string()).collect())
-            .collect();
-        assert_eq!(got, ["00", "11", "02", "12", "10", "01"]);
-    }
-
-    #[test]
-    fn every_combination_once() {
-        let all = or_lockstep_order(&[2, 2, 3]);
-        assert_eq!(all.len(), 12);
-        assert_eq!(&all[..2], &[vec![0, 0, 0], vec![1, 1, 1]]);
-    }
+            .map(|(a, _)| a)
+            .find(|a| match &a.scan {
+                Node::AndSorted(scans) => {
+                    let mut have: Vec<&str> = scans
+                        .iter()
+                        .filter_map(|s| match s {
+                            Node::IxScan(ix) => Some(ix.index.name.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    have.sort_unstable();
+                    have == want
+                }
+                _ => false,
+            })
+            .cloned();
+    };
+    // The nth single-index choice of this index reads its nth candidate.
+    let nth = choices[..at]
+        .iter()
+        .filter(|c| matches!(c.assignments.as_slice(), [o] if o.index == one.index))
+        .count();
+    found
+        .iter()
+        .map(|(a, _)| a)
+        .filter(|a| {
+            a.index
+                .as_ref()
+                .is_some_and(|ix| ix.name == usable[one.index].name)
+        })
+        .nth(nth)
+        .cloned()
 }
 
 /// A branch's field, and the paths an object-form `$elemMatch` on it
@@ -1956,14 +2064,28 @@ fn or_access_as(
                 if found.is_empty() {
                     return None;
                 }
+                // mongod's enumerator lists the branch's choices, among
+                // them intersections its access planner then cannot build
+                // (they still take their turn in the odometer).
+                let modelled = branch_choices(&parts, own_parts, &usable, &alone);
                 if let OrChoice::Count(counts) = choice {
-                    counts.push(found.len());
+                    counts.push(modelled.as_ref().map_or(found.len(), Vec::len));
                 }
                 let at = match choice {
                     OrChoice::Variant(v) => v.get(branch_at).copied().unwrap_or(0),
                     _ => 0,
                 };
-                (at < found.len()).then(|| found.swap_remove(at).0)
+                match modelled {
+                    Some(choices) if choices.is_empty() => return None,
+                    Some(choices) => match choice {
+                        // Counting only: a choice that cannot be built
+                        // still counts, and the first plan stands in.
+                        OrChoice::Count(_) => choice_access(&choices, at, &usable, &found)
+                            .or_else(|| found.first().map(|f| f.0.clone())),
+                        _ => Some(choice_access(&choices, at, &usable, &found)?),
+                    },
+                    None => (at < found.len()).then(|| found.swap_remove(at).0),
+                }
             }
         };
         let tried_alone = plain
@@ -3175,10 +3297,11 @@ fn index_plans(
                 .map(|w| (w, None)),
         );
     }
-    // mongod's planning checks once per scan of every plan it enumerates,
-    // and its enumerator is not this one (RM-360).
+    // mongod's planning checks once per scan of every plan it enumerates:
+    // counted from the enumerator's own memo when the operation's plan is
+    // made ([`plan`], RM-1102).
     if out.len() > 1 {
-        secantus_core::deadline::unmatched();
+        MULTI.with(|m| m.set(true));
     }
     out
 }
@@ -4015,8 +4138,204 @@ fn sorts_for_write(read: Node) -> Node {
 pub(crate) fn plan(q: &Query, catalog: &[Arc<IndexInfo>]) -> Node {
     let _timing = timing();
     let node = find_plan(q, catalog);
+    if MULTI.with(std::cell::Cell::get) && DEPTH.with(std::cell::Cell::get) == 1 {
+        ENUMERATED.with(|e| e.set(enumerated_scans(q, catalog)));
+    }
     planning_checks(&node, false);
     node
+}
+
+/// The index scans mongod's access planner makes over every plan its
+/// enumerator offers for a `find`: one per assignment of each plan, an
+/// intersection it then fails to build included (measured 8.2.11,
+/// 2026-12-09: `{x: {$gt: 1}, y: 1}` over `x_1` and `y_1` makes four,
+/// three single-field indexes make nine, and the log line's count is these
+/// plus four). `None` for a shape the port does not model, whose line
+/// prints no count.
+fn enumerated_scans(q: &Query, catalog: &[Arc<IndexInfo>]) -> Option<usize> {
+    use super::enumerator::{and_choices, path_prefix, plans, AndInput, EIndex, EPred, Memo};
+    if q.hint != Hint::None
+        || q.min_max
+        || q.wanted.is_some()
+        || q.sbe
+        || sort_of(q).is_some()
+        || q.keys_only
+    {
+        return None;
+    }
+    let (cluster, indexes) = split_cluster(catalog);
+    if cluster.is_some() {
+        return None;
+    }
+    let parts = clauses(q.canonical);
+    // A rooted `$or` is the subplanner's: each branch is planned apart.
+    if parts.len() == 1 && parts[0].contains_key("$or") {
+        return None;
+    }
+    // Indexes the planner takes no part of the query for are out of mongod's
+    // relevant list; the ones it cannot model keep the line unprinted.
+    let usable: Vec<Arc<IndexInfo>> = indexes
+        .iter()
+        .filter(|ix| ix.partial.as_ref().is_none_or(|p| (q.implies)(p)))
+        .cloned()
+        .collect();
+    if usable.iter().any(|ix| {
+        !ix.plain || ix.wildcard.is_some() || ix.geo.is_some() || collation_differs(ix, q.collation)
+    }) {
+        return None;
+    }
+    let eindexes: Vec<EIndex> = usable
+        .iter()
+        .map(|ix| EIndex {
+            key: ix.fields().iter().map(|(f, _)| f.to_string()).collect(),
+            multikey: ix.is_multikey(),
+            multikey_paths: if ix.is_multikey() {
+                ix.multikey_paths
+                    .iter()
+                    .map(|p| p.iter().map(|s| s.matches('.').count()).collect())
+                    .collect()
+            } else {
+                Vec::new()
+            },
+        })
+        .collect();
+    let mut preds: Vec<EPred> = Vec::new();
+    let add_leaves = |parts: &[Document], preds: &mut Vec<EPred>| -> Option<Vec<usize>> {
+        let leaves = leaves_of(parts);
+        if leaves.iter().any(|l| l.derived || l.pred.len() != 1) {
+            return None;
+        }
+        let mut ids = Vec::new();
+        for l in &leaves {
+            let mut first = Vec::new();
+            let mut not_first = Vec::new();
+            for (id, ix) in usable.iter().enumerate() {
+                let ctx = Ctx {
+                    multikey: ix.is_multikey(),
+                    sparse: ix.sparse,
+                    collated: false,
+                    plain_strings: true,
+                    keys_only: false,
+                };
+                if leaf_bounds(&l.pred, ctx).is_none() {
+                    continue;
+                }
+                match ix.fields().iter().position(|(f, _)| *f == l.path) {
+                    Some(0) => first.push(id),
+                    Some(_) => not_first.push(id),
+                    None => {}
+                }
+            }
+            let point = leaf_bounds(
+                &l.pred,
+                Ctx {
+                    multikey: false,
+                    sparse: false,
+                    collated: false,
+                    plain_strings: true,
+                    keys_only: false,
+                },
+            )
+            .is_some_and(|(list, _)| matches!(list.as_slice(), [one] if one.is_point()));
+            ids.push(preds.len());
+            preds.push(EPred {
+                path: l.path.clone(),
+                first,
+                not_first,
+                elem_match: None,
+                path_prefix: path_prefix(&l.path),
+                point,
+            });
+        }
+        Some(ids)
+    };
+    // Every clause is a predicate or an `$or` of branches of predicates.
+    let mut own_parts = Vec::new();
+    let mut ors: Vec<&Vec<Bson>> = Vec::new();
+    for p in &parts {
+        match p.get_array("$or") {
+            Ok(branches) if p.len() == 1 => ors.push(branches),
+            _ if p.keys().any(|k| k.starts_with('$')) => return None,
+            _ => own_parts.push(p.clone()),
+        }
+    }
+    let top = add_leaves(&own_parts, &mut preds)?;
+    let mut memo = Memo::new();
+    let mut subnodes = Vec::new();
+    let mut or_branches: std::collections::HashMap<usize, Vec<usize>> = Default::default();
+    for branches in ors {
+        let mut ids = Vec::new();
+        let mut indexed = true;
+        for branch in branches {
+            let doc = branch.as_document()?;
+            let b_parts = clauses(doc);
+            if b_parts.iter().any(|c| c.contains_key("$or")) {
+                return None;
+            }
+            let mine = add_leaves(&b_parts, &mut preds)?;
+            let choices = and_choices(&AndInput {
+                preds: &preds,
+                indexes: &eindexes,
+                indexed: &mine,
+                outside: &top,
+                subnodes: &[],
+                intersect: true,
+            });
+            if choices.is_empty() {
+                indexed = false;
+                break;
+            }
+            ids.push(memo.add_and(choices));
+        }
+        if indexed {
+            let or = memo.add_lockstep_or(ids.clone());
+            or_branches.insert(or, ids);
+            subnodes.push(or);
+        }
+    }
+    let root_choices = and_choices(&AndInput {
+        preds: &preds,
+        indexes: &eindexes,
+        indexed: &top,
+        outside: &[],
+        subnodes: &subnodes,
+        intersect: true,
+    });
+    if root_choices.is_empty() {
+        return None;
+    }
+    let root = memo.add_and(root_choices);
+    let mut total = 0;
+    for tags in plans(&mut memo, root, 64) {
+        let at = |id: usize| tags.iter().find(|(i, _)| *i == id).map(|t| t.1);
+        let root_choice = memo.choice(root, at(root)?);
+        total += root_choice.assignments.len();
+        for sub in &root_choice.subnodes {
+            // The `OR` builds its branches in the order of the lowest index
+            // each reads and stops at the first it cannot build.
+            let mut order: Vec<(usize, usize)> = Vec::new();
+            for &b in &or_branches[sub] {
+                let c = memo.choice(b, at(b)?);
+                order.push((
+                    c.assignments
+                        .iter()
+                        .map(|a| a.index)
+                        .min()
+                        .unwrap_or(usize::MAX),
+                    b,
+                ));
+            }
+            order.sort_by_key(|(lowest, _)| *lowest);
+            for (_, b) in order {
+                let c = memo.choice(b, at(b)?);
+                total += c.assignments.len();
+                if !super::enumerator::buildable(c, &preds, &eindexes) {
+                    break;
+                }
+            }
+        }
+    }
+    Some(total)
 }
 
 fn find_plan(q: &Query, catalog: &[Arc<IndexInfo>]) -> Node {

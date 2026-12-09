@@ -36,15 +36,16 @@ def test_two_ors_in_one_and_are_each_planned(rust_mongo: Any, mongod: Any) -> No
     assert _rejected(rust_mongo, ix, q) == _rejected(mongod, ix, q)
 
 
-@pytest.mark.backlog("RM-852")
+@pytest.mark.backlog_fixed("RM-852")
 def test_an_or_of_a_compound_branch_enumerates_mongods_combinations(
     rust_mongo: Any, mongod: Any
 ) -> None:
     """mongod 8.2.11 lists seven rejected plans for `{$or: [{a: 3, b: 1},
     {b: 5}], c: {$lt: 3}}` over `a_1`, `b_1`, `a_1_c_1`, `b_1_c_1` and
     `c_1_a_1` (eight plans with the one winner, which reads `b_1` under a
-    FETCH and `b_1_c_1`); this server lists ten, the product of its
-    branches' indexes, and winners another."""
+    FETCH and `b_1_c_1`): the enumerator's memo gives the first branch eight
+    choices and the second two, the lockstep walk stops at ten states, and
+    three of those are intersections its access planner cannot build."""
     q = {"$or": [{"a": 3, "b": 1}, {"b": 5}], "c": {"$lt": 3}}
     ix = ["a", "b", [("a", 1), ("c", 1)], [("b", 1), ("c", 1)], [("c", 1), ("a", 1)]]
     assert _rejected(mongod, ix, q) == 7

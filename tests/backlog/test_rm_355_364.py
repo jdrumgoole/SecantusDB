@@ -1485,7 +1485,7 @@ def _interrupt_checks_match(rust_mongo: Any, mongod_rs: Any, label: str) -> None
     assert answers["rust"] == answers["mongod"], label
 
 
-@pytest.mark.backlog("RM-1102")
+@pytest.mark.backlog_fixed("RM-1102")
 def test_a_find_with_two_candidate_plans_counts_its_interrupt_checks(
     rust_mongo: Any, mongod_rs: Any
 ) -> None:
@@ -1495,6 +1495,89 @@ def test_a_find_with_two_candidate_plans_counts_its_interrupt_checks(
     `PlanEnumerator` builds. This server's candidates are not that
     enumeration, so it prints none."""
     _interrupt_checks_match(rust_mongo, mongod_rs, "find")
+
+
+def _enumerated_setup(indexes: list, docs: int = 12) -> Any:
+    def setup(d: Any) -> None:
+        d.c.insert_many(
+            [{"_id": n, "x": n, "y": n % 3, "z": n % 2, "w": n % 4} for n in range(docs)]
+        )
+        for keys in indexes:
+            d.c.create_index(keys)
+
+    return setup
+
+
+_ENUMERATED = {
+    "three indexes, three predicates": (
+        ["x", "y", "z"],
+        {"x": {"$gt": 1}, "y": 1, "z": 1},
+    ),
+    "a compound index beside a single": (
+        [[("x", 1), ("y", 1)], "y"],
+        {"x": 3, "y": 0},
+    ),
+    "an or beside an outside clause": (
+        ["x", "y", [("x", 1), ("w", 1)], [("y", 1), ("w", 1)]],
+        {"$or": [{"x": 3}, {"y": 1}], "w": {"$lt": 3}},
+    ),
+    "two ors in one and": (
+        ["x", "y", "z", "w"],
+        {"$and": [{"$or": [{"x": 1}, {"y": 2}]}, {"$or": [{"z": 0}, {"w": 1}]}]},
+    ),
+    "an or of three branches": (
+        ["x", "y", "w", [("x", 1), ("z", 1)]],
+        {"$or": [{"x": 1}, {"y": 2}, {"w": 3}], "z": 0},
+    ),
+    "an or of a compound branch": (
+        ["x", "y", [("x", 1), ("w", 1)], [("y", 1), ("w", 1)]],
+        {"$or": [{"x": 3, "y": 1}, {"y": 2}], "w": {"$lt": 3}},
+    ),
+}
+
+
+@pytest.mark.backlog_fixed("RM-1102")
+@pytest.mark.parametrize("name", list(_ENUMERATED))
+def test_the_checks_of_every_enumerated_plan_are_counted(
+    name: str, rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """mongod 8.2.11 makes one planning check per index scan of every plan
+    its `PlanEnumerator` offers, the intersections its access planner then
+    cannot build included (RM-1102): the memo port counts them the same."""
+    indexes, query = _ENUMERATED[name]
+    answers = {}
+    for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
+        with no_timed_yields(client):
+            lines, _ = logged(
+                client,
+                is_mongod,
+                _enumerated_setup(indexes),
+                lambda d: list(d.c.find(query)),
+                keep=frozenset({"find"}),
+            )
+        answers[server] = _line(lines, "find").get("numInterruptChecks")
+    assert answers["mongod"] is not None, name
+    assert answers["rust"] == answers["mongod"], name
+
+
+@pytest.mark.backlog("RM-1102")
+def test_a_rooted_or_counts_its_interrupt_checks(rust_mongo: Any, mongod_rs: Any) -> None:
+    """mongod 8.2.11 plans a rooted `$or` branch by branch (its subplanner)
+    and counts the checks of every branch's plans; this server's line
+    prints none for it yet."""
+    answers = {}
+    for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
+        with no_timed_yields(client):
+            lines, _ = logged(
+                client,
+                is_mongod,
+                _enumerated_setup(["x", "y", [("x", 1), ("w", 1)]]),
+                lambda d: list(d.c.find({"$or": [{"x": 3}, {"y": 1}]})),
+                keep=frozenset({"find"}),
+            )
+        answers[server] = _line(lines, "find").get("numInterruptChecks")
+    assert answers["mongod"] is not None
+    assert answers["rust"] == answers["mongod"]
 
 
 @pytest.mark.backlog("RM-1103")
