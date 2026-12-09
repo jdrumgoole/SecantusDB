@@ -904,7 +904,17 @@ These are explicit non-goals. Don't add them without a reason.
       write units and index build phases check where this server has not
       been made to. The coarse `deadline::check_now` polls of the index
       build are this server's own, uncounted; `bulkWrite` too. Split from
-      RM-360 (2026-12-09, Joe).
+      RM-360 (2026-12-09, Joe). Measured 2026-12-09 (mongod 8.2.11,
+      time-based yields off), `createIndexes` of one index over n
+      documents counts 24 when the collection is empty and 49 + 2n
+      otherwise (n = 1 to 900); two indexes 24, and 49 + 3n: one check per
+      document scanned, one per key each index's bulk load inserts, and a
+      fixed 49 whatever the number of indexes. From 1000 documents each
+      yield of the scan (every 1000 iterations) adds 4 (2053 at 1000, 4057
+      at 2000). The per-document part fits `scan_and_load`; the fixed 24
+      and 49 are spread over mongod's locks, build phases and oplog writes
+      (`IndexBuildsCoordinator`, `MultiIndexBlock`), which need mongod's
+      source to place, not a constant (declined 2026-12-09 for that reason).
       Verify: tests/backlog/test_rm_355_364.py::test_create_indexes_counts_its_interrupt_checks
       Backlog-ID: RM-1104
 - [ ] **Operations this server runs another way than mongod's plan say
