@@ -229,3 +229,21 @@ and `query/plan_yield_policy.cpp` at tag `r8.2.11`:
   document, here per statement or chunk): a decision to take with the
   design in front of Joe.
 - Slices 4-5, 6: not started.
+
+### Progress, second PR (2026-12-09, Joe: per-document atomicity, as mongod)
+
+- Slices 2-3 for the multi-document writes: they were already per-chunk
+  transactions re-fetching each row (`update_chunk_txn`, `delete_chunk_txn`:
+  the bytes compared where mongod compares the snapshot id). Now `IX` is held
+  only while a pull's rows are written, and a yield of an `update` / `delete`
+  releases the statement's reported locks and ticket
+  (`LockManager::yield_locks`) unless a storage lock is held (a deadlock the
+  other way round: `deadline::storage_lock_held`). An `update` now yields at
+  its executor's work boundaries, as a `delete` did. A collection dropped
+  during the scan ends the write with 175 (`check_not_dropped`).
+- Probed on 8.2.11: `drop`, `collMod`, `dropIndexes` are admitted during a
+  running multi write; `createIndexes` is too but its answer order is the
+  build's timing (flaky on mongod itself).
+- Slice 4: audited, nothing more to convert (see the backlog entry).
+- Still open: the scan's end after a yield (`explain/stream.rs`, the planner
+  session's) and the single-document write's paged scan.
