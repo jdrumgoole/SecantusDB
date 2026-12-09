@@ -238,6 +238,9 @@ impl RustServer {
                 // mongod's lock file: a clean shutdown empties it, and the next
                 // start reads an unclean one from it (RM-305).
                 lock_file: Some("mongod.lock".to_string()),
+                // mongod's own end to an oversized transaction: WiredTiger rolls
+                // it back under a stuck cache, with no budget ahead of it.
+                txn_dirty_budget: Some(false),
                 ..StorageOptions::default()
             },
         )

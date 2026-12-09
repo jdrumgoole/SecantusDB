@@ -715,9 +715,13 @@ fn running_refusal(
     let coll = doc.get_str(name).ok()?;
     let ns = format!("{}.{coll}", ctx.db_name);
     let storage = ctx.storage.as_ref()?;
-    let exists = storage
-        .collection_exists(&ctx.db_name, coll)
-        .unwrap_or(false);
+    // Whether it existed before this transaction: the checks read on the
+    // transaction's session, which sees what the transaction made itself, and
+    // that is `created`'s to say.
+    let exists = !created.contains_key(&ns)
+        && storage
+            .collection_exists(&ctx.db_name, coll)
+            .unwrap_or(false);
     let is_write = matches!(
         name,
         "insert" | "update" | "delete" | "findAndModify" | "findandmodify"
@@ -815,32 +819,85 @@ fn statement(
         .unwrap_or_else(|e| e.into_inner())
         .created
         .clone();
-    if let Some(e) = running_refusal(name, doc, ctx, env, &created) {
-        registry.abort_in_progress(txn);
-        return e.into_reply();
+    // What the catalog says before the statement runs: whether it may run
+    // in this transaction, and the namespace it may bring into being.
+    enum Before {
+        Abort(Document),
+        Finish(Document),
+        Run(Option<String>),
     }
-    if let Some(reply) = crate::capped_write_in_txn(name, doc, ctx) {
-        registry.abort_in_progress(txn);
-        return reply;
-    }
-    if let Some(mut reply) = crate::views::refusal(name, doc, ctx) {
-        crate::finish_txn_statement(registry, txn, &mut reply);
-        return reply;
-    }
+    let check = |ctx: &CommandContext| -> Before {
+        if let Some(e) = running_refusal(name, doc, ctx, env, &created) {
+            return Before::Abort(e.into_reply());
+        }
+        if let Some(reply) = crate::capped_write_in_txn(name, doc, ctx) {
+            return Before::Abort(reply);
+        }
+        if let Some(reply) = crate::views::refusal(name, doc, ctx) {
+            return Before::Finish(reply);
+        }
+        let target = ctx.storage.as_ref().and_then(|storage| {
+            let coll = doc.get_str(name).ok()?;
+            let makes = matches!(
+                name,
+                "insert"
+                    | "update"
+                    | "findAndModify"
+                    | "findandmodify"
+                    | "create"
+                    | "createIndexes"
+            );
+            let ns = format!("{}.{coll}", ctx.db_name);
+            // Made by this transaction counts as made by it, as before the
+            // checks read on its session.
+            let exists = !created.contains_key(&ns)
+                && storage
+                    .collection_exists(&ctx.db_name, coll)
+                    .unwrap_or(true);
+            (makes && !exists).then_some(ns)
+        });
+        Before::Run(target)
+    };
+    // Once the transaction has begun, the checks read on its session, as
+    // mongod reads everything a transaction's statement reads on the
+    // transaction's recovery unit: under a stuck cache WiredTiger rolls back
+    // only the oldest transaction's own session, and a check read beside it
+    // waited in eviction for the transaction's whole lifetime.
+    let before = {
+        let mut t = txn.lock().unwrap_or_else(|e| e.into_inner());
+        match (ctx.storage.clone(), t.handle.as_mut()) {
+            (Some(storage), Some(handle)) => {
+                let mut out = None;
+                let checked = storage
+                    .check_in_user_transaction(handle.as_mut(), &mut || out = Some(check(ctx)));
+                drop(t);
+                if let Err(e) = checked {
+                    let mut reply = refused_after_statement(name, doc, None, e);
+                    crate::finish_txn_statement(registry, txn, &mut reply);
+                    return reply;
+                }
+                out.expect("the checks ran")
+            }
+            _ => {
+                drop(t);
+                check(ctx)
+            }
+        }
+    };
+    let target = match before {
+        Before::Abort(reply) => {
+            registry.abort_in_progress(txn);
+            return reply;
+        }
+        Before::Finish(mut reply) => {
+            crate::finish_txn_statement(registry, txn, &mut reply);
+            return reply;
+        }
+        Before::Run(target) => target,
+    };
     let Some(storage) = ctx.storage.clone() else {
         return crate::run_handler(handler, doc, ctx);
     };
-    // The namespace this statement may bring into being.
-    let target = doc.get_str(name).ok().and_then(|coll| {
-        let makes = matches!(
-            name,
-            "insert" | "update" | "findAndModify" | "findandmodify" | "create" | "createIndexes"
-        );
-        let exists = storage
-            .collection_exists(&ctx.db_name, coll)
-            .unwrap_or(true);
-        (makes && !exists).then(|| format!("{}.{coll}", ctx.db_name))
-    });
     // The first error ends a transaction, so an unordered batch has nothing to
     // carry on to: mongod stops at the first failed statement either way.
     let ordered;
@@ -2226,15 +2283,17 @@ pub(crate) fn listed_sessions(
     Ok(out)
 }
 
-/// A transaction statement that ran and was then refused by the storage
-/// layer's check after it: the transaction's dirty budget, which stands in for
-/// WiredTiger rolling the transaction back under cache pressure. mongod meets
-/// that rollback at the write that hit it, so an `insert` / `update` /
-/// `delete` that would have succeeded reports it as that write's
-/// `writeError` (`ok: 1`) -- its last write here, the check following the
-/// whole statement, with an insert's `n` short of it as mongod's is -- and
-/// any other command, or a conflict (112), as a command error. Measured
-/// against mongod 8.2.11, 2026-12-08 (RM-1096).
+/// A transaction statement the storage layer refused around it: after it ran,
+/// by the transaction's dirty budget, which stands in for WiredTiger rolling
+/// the transaction back under cache pressure, or before (`ran` is `None`),
+/// because WiredTiger had rolled the transaction back in the catalog checks
+/// ahead of it. mongod meets that rollback at the write that hit it, so an
+/// `insert` / `update` / `delete` that would have succeeded reports it as
+/// that write's `writeError` (`ok: 1`) -- its last write here, the check
+/// following the whole statement, with an insert's `n` short of it as
+/// mongod's is; its first when nothing ran -- and any other command, or a
+/// conflict (112), as a command error. Measured against mongod 8.2.11,
+/// 2026-12-08 (RM-1096).
 fn refused_after_statement(
     command: &str,
     doc: &Document,
@@ -2250,6 +2309,23 @@ fn refused_after_statement(
         _ => None,
     };
     let per_write = matches!(err, crate::storage::StorageError::WriteError { .. });
+    // Refused before it wrote anything -- by a rollback its transaction met
+    // in the checks ahead of it, or before them -- a write answers it at its
+    // first statement, as mongod's does when the rollback meets its first
+    // write.
+    if ran.is_none() && per_write && matches!(command, "insert" | "update" | "delete") {
+        let mut reply = Document::new();
+        reply.insert("n", 0);
+        if command == "update" {
+            reply.insert("nModified", 0);
+        }
+        reply.insert(
+            "writeErrors",
+            vec![Bson::Document(crate::util::write_error(0, err, command))],
+        );
+        reply.insert("ok", 1.0);
+        return reply;
+    }
     match (ops, ran) {
         (Some(ops), Some(mut reply))
             if per_write

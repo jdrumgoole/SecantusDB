@@ -327,6 +327,19 @@ impl CmdStorage for StorageAdapter {
         self.inner.with_user_transaction(h, f).map_err(map_err)
     }
 
+    fn check_in_user_transaction(
+        &self,
+        handle: &mut (dyn std::any::Any + Send),
+        f: &mut dyn FnMut(),
+    ) -> Result<(), StorageError> {
+        let h = handle
+            .downcast_mut::<UserTransactionHandle>()
+            .ok_or_else(|| StorageError::Internal("bad transaction handle".into()))?;
+        self.inner
+            .with_user_transaction_checks(h, f)
+            .map_err(map_err)
+    }
+
     fn take_write_conflict_cause(&self) -> Option<String> {
         secantus_storage::take_write_conflict_cause()
     }

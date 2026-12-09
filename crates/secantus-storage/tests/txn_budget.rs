@@ -1,8 +1,10 @@
-//! The multi-document-transaction dirty budget (mongod's
+//! An oversized multi-document transaction (mongod's
 //! TransactionTooLargeForCache): a transaction's writes are unevictable
-//! until commit, so an unbounded one livelocks WiredTiger — the guard trips
-//! first, sized off the cache. Against real WiredTiger with a deliberately
-//! small cache.
+//! until commit. Where the store keeps the dirty budget (the PostgreSQL
+//! server's, and the default) the budget trips first, sized off the cache;
+//! without it (the MongoDB server's) WiredTiger rolls back the oldest
+//! transaction under a stuck cache, as mongod's does. Against real
+//! WiredTiger with a deliberately small cache.
 
 use bson::{doc, Bson, Document};
 use secantus_storage::{Storage, StorageError, StorageOptions};
@@ -121,6 +123,145 @@ fn async_transaction_dirty_budget_bounds_pending_async() {
         tripped,
         "an oversized async transaction must trip the dirty budget, not buffer unbounded"
     );
+    st.rollback_user_transaction(&mut txn).unwrap();
+    drop(st);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Without the budget (the MongoDB server's store, `txn_dirty_budget:
+/// Some(false)`), an oversized transaction ends as mongod's does: WiredTiger
+/// rolls back the oldest transaction under a stuck cache, wherever the
+/// transaction next calls into it -- a statement, or the catalog checks a
+/// statement makes first (`with_user_transaction_checks`). Those checks read
+/// on a pooled session until 2026-12-09, which WiredTiger never rolls back:
+/// the check waited in eviction for as long as the transaction lived.
+#[test]
+fn without_the_budget_wiredtiger_rolls_the_transaction_back() {
+    // A hang is the failure this guards against: fail it, rather than let the
+    // run stop part-way.
+    let (done, watch) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if watch
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .is_err_and(|e| e == std::sync::mpsc::RecvTimeoutError::Timeout)
+        {
+            eprintln!("an oversized transaction was still running after 120 s");
+            std::process::exit(1);
+        }
+    });
+    let home = temp_home();
+    let st = Storage::open_with_options(
+        home.to_str().unwrap(),
+        &StorageOptions {
+            wt_config: Some(secantus_storage::wt_config("128M", 1000, false, "10MB")),
+            txn_dirty_budget: Some(false),
+            ..StorageOptions::default()
+        },
+    )
+    .unwrap();
+    let filler = "x".repeat(1024 * 1024);
+    let mut txn = st.begin_user_transaction().unwrap();
+    let mut ended = None;
+    for i in 0..256i64 {
+        let checked =
+            st.with_user_transaction_checks(&mut txn, || st.collection_exists("app", "c"));
+        match checked {
+            Ok(_) => {}
+            Err(e) => {
+                ended = Some(("checks", i, e));
+                break;
+            }
+        }
+        let doc_bytes = enc(&doc! {"_id": i, "pad": filler.clone()});
+        match st.with_user_transaction(&mut txn, || st.insert("app", "c", vec![doc_bytes], true)) {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) | Err(e) => {
+                ended = Some(("insert", i, e));
+                break;
+            }
+        }
+    }
+    let (at, documents, err) = ended.expect("WiredTiger never ended a 256 MB transaction");
+    assert!(
+        matches!(err, StorageError::TransactionTooLargeForCache),
+        "ended in the {at} after {documents} MB with {err:?}"
+    );
+    // Rolled back by WiredTiger, the transaction runs nothing more.
+    assert!(matches!(
+        st.with_user_transaction(&mut txn, || ()),
+        Err(StorageError::TransactionTooLargeForCache)
+    ));
+    st.rollback_user_transaction(&mut txn).unwrap();
+    assert!(st
+        .find_by_id("app", "c", &Bson::Int64(0))
+        .unwrap()
+        .is_none());
+    let _ = done.send(());
+    drop(st);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The catalog checks of a statement meet the rollback themselves when the
+/// cache went stuck between statements: answered at once, as the statement
+/// would answer it, where the checks once waited the transaction's lifetime.
+/// 14 MB in a 128 MB cache is over WiredTiger's updates trigger and short of
+/// where a statement meets the rollback (18-19 MB, measured 2026-12-09); the
+/// pause lets eviction give up (its aggressive score reaches its maximum in
+/// about 2 s without progress). A pooled-session read at that point was still
+/// waiting 5 s later.
+#[test]
+fn without_the_budget_the_checks_meet_the_rollback() {
+    let (done, watch) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if watch
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .is_err_and(|e| e == std::sync::mpsc::RecvTimeoutError::Timeout)
+        {
+            eprintln!("the checks were still waiting after 120 s");
+            std::process::exit(1);
+        }
+    });
+    let home = temp_home();
+    let st = Storage::open_with_options(
+        home.to_str().unwrap(),
+        &StorageOptions {
+            wt_config: Some(secantus_storage::wt_config("128M", 1000, false, "10MB")),
+            txn_dirty_budget: Some(false),
+            ..StorageOptions::default()
+        },
+    )
+    .unwrap();
+    let filler = "x".repeat(1024 * 1024);
+    let mut txn = st.begin_user_transaction().unwrap();
+    for i in 0..14i64 {
+        let doc_bytes = enc(&doc! {"_id": i, "pad": filler.clone()});
+        st.with_user_transaction(&mut txn, || st.insert("app", "c", vec![doc_bytes], true))
+            .unwrap()
+            .unwrap();
+    }
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let started = std::time::Instant::now();
+    let checked = st.with_user_transaction_checks(&mut txn, || st.collection_exists("app", "c"));
+    let took = started.elapsed();
+    // Which of mongod's two answers to a cache-pressure rollback this is
+    // turns on the transaction's share of the cache's dirty leaf bytes as
+    // eviction left them over the pause (mongod's
+    // `cacheIsInsufficientForTransaction`): 388 here, a WriteConflict on
+    // CI's Linux runner (2026-12-09). Either is the rollback met, not waited
+    // for; only cache-pressure rollbacks end the transaction this way.
+    let answer = match checked {
+        Err(e @ (StorageError::TransactionTooLargeForCache | StorageError::WriteConflict)) => e,
+        other => panic!("the checks did not meet the rollback: {other:?}"),
+    };
+    assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+    // The next statement does not run, and answers the same.
+    let next = st.with_user_transaction(&mut txn, || ());
+    assert_eq!(
+        format!("{next:?}"),
+        format!("{:?}", Err::<(), _>(answer)),
+        "the next statement"
+    );
+    let _ = done.send(());
     st.rollback_user_transaction(&mut txn).unwrap();
     drop(st);
     let _ = std::fs::remove_dir_all(&home);

@@ -840,7 +840,7 @@ fn insert_raw_path(
     let batch = surviving.len();
     let inserted = storage.insert(db, coll, surviving, ordered);
     storage.set_insert_positions(None);
-    let (inserted, errors) = inserted.map_err(command_error)?;
+    let (inserted, errors) = insert_outcome(storage, batch, inserted)?;
     retry_rounds(db, coll, batch, (inserted, &errors), ordered);
     insert_reply(inserted, errors, pre_errors, &survivor_to_orig, ordered)
 }
@@ -1171,6 +1171,23 @@ pub(crate) fn write_parse(
 }
 
 pub fn insert(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
+    match insert_batch(doc, ctx) {
+        // A transaction the storage engine refused as too large for its cache
+        // before the batch wrote a document -- in a catalog read ahead of the
+        // writes -- is the first document's write error: mongod's
+        // `performInserts` catches whatever the batch throws and reports a
+        // non-transient error as the write error of the document it was on.
+        // (Its catalog reads are in memory; these meet WiredTiger.)
+        Err(e) if e.code == 388 => Ok(doc! {
+            "n": 0_i32,
+            "writeErrors": [{"index": 0_i32, "code": e.code, "errmsg": e.errmsg}],
+            "ok": 1.0,
+        }),
+        other => other,
+    }
+}
+
+fn insert_batch(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     write_parse("insert", doc, ctx.raw_insert_documents.as_deref())?;
     let coll = coll_arg(doc, "insert")?;
     if let Some(e) = crate::admin::invalid_write_namespace(&ctx.db_name, &coll) {
@@ -1475,23 +1492,33 @@ pub fn insert(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let batch = surviving.len();
     let inserted = storage.insert(&db, &coll, surviving, ordered);
     storage.set_insert_positions(None);
-    let (inserted, errors) = match inserted {
-        Ok(done) => done,
-        // A transaction the storage engine refused as too large for its cache
-        // (388) is, as on mongod, the write error of the document it reached:
-        // mongod's insert loop meets the rollback at that document. The
-        // documents before it were written, so many as its index.
+    let (inserted, errors) = insert_outcome(storage, batch, inserted)?;
+    retry_rounds(&db, &coll, batch, (inserted, &errors), ordered);
+    insert_reply(inserted, errors, pre_errors, &survivor_to_orig, ordered)
+}
+
+/// What a batch of `batch` documents' `storage.insert` came to: its count and
+/// write errors. A transaction the storage engine refused as too large for its
+/// cache (388) is, as on mongod, the write error of the document it reached:
+/// mongod's insert loop meets the rollback at that document. The documents
+/// before it were written, so many as its index. Any other failure is the
+/// command's.
+fn insert_outcome(
+    storage: &dyn crate::storage::Storage,
+    batch: usize,
+    inserted: Result<(usize, Vec<Document>), StorageError>,
+) -> Result<(usize, Vec<Document>), CommandError> {
+    match inserted {
+        Ok(done) => Ok(done),
         Err(e @ StorageError::WriteError { code: 388, .. }) => {
             let at = storage
                 .insert_reached()
                 .unwrap_or(0)
                 .min(batch.saturating_sub(1));
-            (at, vec![crate::util::write_error(at, e, "insert")])
+            Ok((at, vec![crate::util::write_error(at, e, "insert")]))
         }
-        Err(e) => return Err(command_error(e)),
-    };
-    retry_rounds(&db, &coll, batch, (inserted, &errors), ordered);
-    insert_reply(inserted, errors, pre_errors, &survivor_to_orig, ordered)
+        Err(e) => Err(command_error(e)),
+    }
 }
 
 /// `delete` — batch delete, one entry per `{q, limit}` spec.

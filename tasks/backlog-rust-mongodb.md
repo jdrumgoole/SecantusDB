@@ -2325,10 +2325,11 @@ error (#981), and the condition can surface at EITHER level (outer `Err` from
 the post-statement guard, or the INNER one from an engine-side rollback);
 `txn_budget.rs` accepts both.
 
-The branch is exercised, but not deterministically: it fires on a loaded CI
-runner and could not be reproduced on a fast machine. A `StorageOptions`
-override for the dirty budget would let a test force the engine to lose the
-race on demand, which is worth having if this area changes again.
+Since 2026-12-09 the MongoDB server's store has no dirty budget
+(`StorageOptions::txn_dirty_budget`, Joe): WiredTiger's own rollback of the
+oldest transaction under a stuck cache ends an oversized transaction, as on
+mongod, and `txn_budget.rs` exercises it on demand with the budget off. The
+PostgreSQL server's store keeps the budget.
 
 ### 7.1 Rust server performance and security review (2026-06-16)
 

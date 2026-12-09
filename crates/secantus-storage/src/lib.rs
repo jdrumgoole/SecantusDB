@@ -238,6 +238,14 @@ pub struct StorageOptions {
     /// read and written as fields of the row (RP-1074). Without it a record
     /// is read alone, and a write to it drops its header.
     pub sql_rows: bool,
+    /// Refuse a multi-document transaction's statement once the transaction
+    /// holds more dirty content than ~15% of the cache, ahead of WiredTiger
+    /// (`TransactionTooLargeForCache`; `Storage::txn_dirty_limit`). `None`
+    /// keeps it, as the PostgreSQL server's store does. The MongoDB server
+    /// turns it off (Joe, 2026-12-09): mongod has no such check, and a
+    /// transaction there ends when WiredTiger rolls back the oldest
+    /// transaction under a stuck cache, which it now does here too.
+    pub txn_dirty_budget: Option<bool>,
 }
 
 /// What opening the store did and how long it took, for the startup lines
@@ -409,6 +417,16 @@ pub struct UserTransactionHandle {
     /// gone, so the transaction can only fail. Its statement carries on
     /// against an empty stand-in transaction, and the commit is refused.
     doomed: bool,
+    /// WiredTiger rolled this transaction back on its own session to relieve
+    /// a stuck cache -- the rollback a read can meet -- during a statement
+    /// that read on regardless (a catalog lookup that takes an error as
+    /// "absent"). mongod's exception for that rollback ends the statement
+    /// there; here the next entry answers it instead
+    /// ([`Storage::with_user_transaction`]), so nothing runs on a session
+    /// WiredTiger has told to roll back. What it answers is what the
+    /// rollback was classified as: too large for the cache, or, under
+    /// `transactionTooLargeForCacheThreshold` 1, a write conflict.
+    rolled_back: Option<RolledBack>,
     /// The transaction has written the collection registry (created,
     /// dropped or renamed a collection, or changed its options): its commit
     /// or rollback changes what other sessions see there, so it moves
@@ -3690,6 +3708,47 @@ fn cache_pressure_error_for(session: &Session) -> StorageError {
     }
 }
 
+/// What a user transaction WiredTiger rolled back under cache pressure
+/// answers, kept on its handle (`UserTransactionHandle::rolled_back`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RolledBack {
+    TooLargeForCache,
+    Conflict,
+}
+
+impl RolledBack {
+    fn of(err: &StorageError) -> Option<Self> {
+        match err {
+            StorageError::TransactionTooLargeForCache => Some(Self::TooLargeForCache),
+            StorageError::WriteConflict => Some(Self::Conflict),
+            _ => None,
+        }
+    }
+
+    fn error(self) -> StorageError {
+        match self {
+            Self::TooLargeForCache => StorageError::TransactionTooLargeForCache,
+            Self::Conflict => StorageError::WriteConflict,
+        }
+    }
+}
+
+/// Keep `err`, a rollback of the active transaction's own session, on that
+/// transaction's handle; the first one is the answer.
+fn note_rolled_back(err: &StorageError) {
+    let hp = ACTIVE_HANDLE.with(|c| c.get());
+    if hp.is_null() {
+        return;
+    }
+    // SAFETY: `with_user_transaction` installs this pointer to the handle it
+    // borrows for the statement running on THIS thread, and clears it before
+    // returning; the error conversion calling this is inside that statement.
+    let handle = unsafe { &mut *hp };
+    if handle.rolled_back.is_none() {
+        handle.rolled_back = RolledBack::of(err);
+    }
+}
+
 /// Turn a WiredTiger rollback into the error it deserves: a rollback under
 /// cache pressure (`WT_CACHE_OVERFLOW`, `WT_OLDEST_FOR_EVICTION`, as mongod
 /// 8.2's `rollbackReasonWasCachePressure` reads them) is decided by
@@ -3741,15 +3800,37 @@ impl From<WtError> for StorageError {
         // the per-statement estimate undershoots (this is what made
         // `transaction_dirty_budget_guard` flaky in CI). Asking WiredTiger why
         // it rolled back settles it either way, and reports the same
-        // `TransactionTooLargeForCache` mongod does.
+        // `TransactionTooLargeForCache` mongod does. The reason is the one
+        // `secantus-wt` kept at the failing call: by the time the error is
+        // converted here a cursor has often closed on the way out, and that
+        // call reset the session's own.
         if e.is_rollback() {
-            // The reason first: WiredTiger resets it at the session's next call,
-            // which reading the statistics is.
-            let reason = active_txn_rollback_reason();
-            classify_rollback(reason, || match active_txn_session() {
+            // The reason WiredTiger gave at the failing call, and whether
+            // that call was on the transaction's own session; for an error
+            // made elsewhere, what that session holds now.
+            let active = active_txn_session();
+            let (reason, own) = match secantus_wt::take_last_rollback() {
+                Some((reason, from)) => {
+                    let own = active.is_some_and(|s| s.id() == from);
+                    (own.then_some(reason), own)
+                }
+                None => {
+                    let reason = active_txn_rollback_reason();
+                    let own = reason.is_some();
+                    (reason, own)
+                }
+            };
+            // A rollback to relieve the cache is the one a read can meet, and
+            // a read's caller may take its error as "absent" and go on.
+            let pressure = reason.as_ref().is_some_and(|r| r.is_cache_pressure());
+            let err = classify_rollback(reason, || match active {
                 Some(session) => cache_pressure_error_for(session),
                 None => StorageError::TransactionTooLargeForCache,
-            })
+            });
+            if own && pressure {
+                note_rolled_back(&err);
+            }
+            err
         } else {
             StorageError::Wt(e)
         }
@@ -6196,8 +6277,9 @@ pub struct Storage {
     /// `TransactionTooLargeForCache` threshold). A transaction's dirty
     /// content is unevictable, so letting one fill the dirty trigger
     /// livelocks the engine — the same stall class the chunked inserts
-    /// closed for plain batches, which chunking cannot close here.
-    txn_dirty_limit: u64,
+    /// closed for plain batches, which chunking cannot close here. `None`
+    /// when the store was opened without it (`StorageOptions::txn_dirty_budget`).
+    txn_dirty_limit: Option<u64>,
     /// The WiredTiger cache size the connection was opened with, in bytes.
     cache_bytes: u64,
     /// The WiredTiger URI of `local.oplog.rs`'s table (`table:collection-<UUID>`).
@@ -9422,7 +9504,10 @@ impl Storage {
             list_cache: std::sync::RwLock::new(HashMap::new()),
             drop_pending: Arc::new(DropPending::new(in_memory)),
             index_names: Mutex::new(None),
-            txn_dirty_limit: (parse_cache_bytes(config) as f64 * 0.20 * 0.75) as u64,
+            txn_dirty_limit: opts
+                .txn_dirty_budget
+                .unwrap_or(true)
+                .then(|| (parse_cache_bytes(config) as f64 * 0.20 * 0.75) as u64),
             cache_bytes: parse_cache_bytes(config),
             oplog_uri,
             member_host: Mutex::new("127.0.0.1:27017".to_string()),
@@ -13864,6 +13949,7 @@ impl Storage {
             lock_only: false,
             locked: Vec::new(),
             doomed: false,
+            rolled_back: None,
             wrote_registry: false,
             planner_pending: 0,
             planner_colls: BTreeSet::new(),
@@ -14004,6 +14090,33 @@ impl Storage {
         }
     }
 
+    /// Run `f`, the catalog checks a statement of `handle`'s transaction makes
+    /// before it runs, on the transaction's own session -- as mongod runs a
+    /// statement's every storage call on its transaction's recovery unit.
+    /// Read beside it, on a session with no updates, a check under a stuck
+    /// cache waited in eviction for WiredTiger to roll back the transaction
+    /// pinning it, which it only does on that transaction's own session, so
+    /// it waited until the transaction's lifetime ran out. A rollback the
+    /// checks meet is the answer, whatever they made of it.
+    ///
+    /// Before the transaction's first statement has begun it there is
+    /// nothing of it to roll back, and its snapshot is taken where the
+    /// statement first runs, as before: `f` runs as it is.
+    pub fn with_user_transaction_checks<T>(
+        &self,
+        handle: &mut UserTransactionHandle,
+        f: impl FnOnce() -> T,
+    ) -> Result<T> {
+        if !handle.began {
+            return Ok(f());
+        }
+        let out = self.with_user_transaction(handle, f)?;
+        match handle.rolled_back {
+            Some(rolled_back) => Err(rolled_back.error()),
+            None => Ok(out),
+        }
+    }
+
     /// Run `f` with `handle`'s session installed as this thread's transaction
     /// session (beginning the WT transaction lazily on first entry). Every
     /// storage call `f` makes routes through that session, so it executes inside
@@ -14018,6 +14131,9 @@ impl Storage {
             .session
             .as_ref()
             .ok_or_else(|| StorageError::Internal("transaction already closed".into()))?;
+        if let Some(rolled_back) = handle.rolled_back {
+            return Err(rolled_back.error());
+        }
         if !handle.began {
             handle.epoch = Some(COMMITS_DONE.load(Ordering::SeqCst));
             handle.registry_gen = COLL_TABLE_GEN.load(Ordering::SeqCst);
@@ -14203,13 +14319,21 @@ impl Storage {
         // the command layer aborts it (any failed in-txn statement does).
         //
         // The check stands in for WiredTiger rolling the transaction back
-        // under cache pressure, which mongod's engine does long before this
-        // and ours does not reach (on 2026-12-08 a 256M-cache store with the
-        // check off sat at 13% dirty for minutes, every insert slower than
-        // the last): so it answers as mongod answers that rollback, by the
-        // transaction's share of the cache's dirty bytes against
-        // `transactionTooLargeForCacheThreshold`.
-        if 2 * handle.dirty_bytes > self.txn_dirty_limit {
+        // under cache pressure, and comes first where it is kept (the
+        // PostgreSQL server's store; `StorageOptions::txn_dirty_budget`): so
+        // it answers as mongod answers that rollback, by the transaction's
+        // share of the cache's dirty bytes against
+        // `transactionTooLargeForCacheThreshold`. The MongoDB server leaves
+        // it to WiredTiger, as mongod does (2026-12-09, a 256M cache: rolled
+        // back at 50 MB in 1.2 s, where mongod 8.2.11 stopped at 90 MB in
+        // 1.1 s). Until then WiredTiger never got to: the statement's
+        // catalog checks read beside the transaction, on a session it never
+        // rolls back, and waited in eviction for the transaction's lifetime
+        // (`with_user_transaction_checks`).
+        if self
+            .txn_dirty_limit
+            .is_some_and(|limit| 2 * handle.dirty_bytes > limit)
+        {
             return Err(match handle.session.as_ref() {
                 Some(session) => cache_pressure_error_for(session),
                 None => StorageError::TransactionTooLargeForCache,
