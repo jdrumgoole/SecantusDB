@@ -69,6 +69,10 @@ pub(crate) struct EPred {
     /// The first component of the path inside the `$elemMatch`, or of the
     /// full path outside one.
     pub path_prefix: String,
+    /// The predicate bounds its field to one value (`$eq`): a scan whose
+    /// every field is so bounded returns its documents in `RecordId` order,
+    /// which `AND_SORTED` needs.
+    pub point: bool,
 }
 
 /// `getPathPrefix`: the path up to its first dot.
@@ -338,6 +342,35 @@ fn enumerate_and_intersect(
     }
 }
 
+/// Whether the access planner can build the intersection `choice` makes:
+/// `AND_SORTED` needs every scan's documents in `RecordId` order (hash
+/// intersection is off), so each key field of each scan must be bounded
+/// to a point; a subnode beside an index, or any other shape, has no
+/// sorted form.
+pub(crate) fn buildable(choice: &Choice, preds: &[EPred], indexes: &[EIndex]) -> bool {
+    match choice.assignments.as_slice() {
+        [] | [_] if choice.subnodes.is_empty() => true,
+        [_, _, ..] if choice.subnodes.is_empty() => choice.assignments.iter().all(|a| {
+            let key = &indexes[a.index].key;
+            (0..key.len()).all(|pos| {
+                a.preds
+                    .iter()
+                    .zip(&a.positions)
+                    .chain(a.or_pushdowns.iter().zip(std::iter::repeat(&0)))
+                    .any(|(&p, &at)| {
+                        preds[p].point
+                            && if a.or_pushdowns.contains(&p) {
+                                key[pos] == preds[p].path
+                            } else {
+                                at == pos
+                            }
+                    })
+            })
+        }),
+        _ => false,
+    }
+}
+
 /// `alreadyCompounded`: a single-index choice already holds every
 /// predicate of the intersection.
 fn already_compounded(assigned: &BTreeSet<PredId>, choices: &[Choice]) -> bool {
@@ -534,11 +567,18 @@ struct Lock {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // `Or` and `Array` are built by `add_or` / `add_array`
 enum Assign {
     /// An `AND` (or a leaf): the choices and the one it is on.
-    And { choices: Vec<Choice>, counter: usize },
+    And {
+        choices: Vec<Choice>,
+        counter: usize,
+    },
     /// An `$or` without the lockstep order: every child, odometer-style.
-    Or { subnodes: Vec<usize>, counter: usize },
+    Or {
+        subnodes: Vec<usize>,
+        counter: usize,
+    },
     /// An `$or` in lockstep order.
     Lockstep {
         subnodes: Vec<Lock>,
@@ -546,7 +586,10 @@ enum Assign {
         total: usize,
     },
     /// An `$elemMatch` object: one child at a time.
-    Array { subnodes: Vec<usize>, counter: usize },
+    Array {
+        subnodes: Vec<usize>,
+        counter: usize,
+    },
 }
 
 /// The memo of one query (`_memo`), numbered from 1 as mongod's is.
@@ -598,6 +641,7 @@ impl Memo {
     }
 
     /// An `$or` that is not enumerated in lockstep order.
+    #[allow(dead_code)] // `ENUMERATE_OR_CHILDREN_LOCKSTEP` is always on here
     pub(crate) fn add_or(&mut self, subnodes: Vec<usize>) -> usize {
         self.nodes.push(Assign::Or {
             subnodes,
@@ -607,12 +651,21 @@ impl Memo {
     }
 
     /// An `$elemMatch` object's `ArrayAssignment`.
+    #[allow(dead_code)] // for the `$elemMatch` slice
     pub(crate) fn add_array(&mut self, subnodes: Vec<usize>) -> usize {
         self.nodes.push(Assign::Array {
             subnodes,
             counter: 0,
         });
         self.nodes.len()
+    }
+
+    /// The choice `choice` of the `AND` `id`.
+    pub(crate) fn choice(&self, id: usize, choice: usize) -> &Choice {
+        match &self.nodes[id - 1] {
+            Assign::And { choices, .. } => &choices[choice],
+            _ => panic!("memo node {id} is not an AND"),
+        }
     }
 
     /// `tagMemo`: the `(memo id, choice)` of every `AND` the current state
@@ -765,7 +818,10 @@ impl Memo {
             }
         };
         advance_once(self, &mut subs);
-        if subs.iter().all(|s| s.iteration_count == subs[0].iteration_count) {
+        if subs
+            .iter()
+            .all(|s| s.iteration_count == subs[0].iteration_count)
+        {
             advance_once(self, &mut subs);
         }
         if !should_reset(&subs, exhausted, total, or_limit) {
@@ -798,7 +854,7 @@ fn should_reset(subs: &[Lock], exhausted: bool, total: usize, or_limit: usize) -
             return false;
         }
     }
-    total % possible == 0
+    total.is_multiple_of(possible)
 }
 
 /// The plans of a query whose root is `root`, as mongod's `getNext` loop
@@ -816,6 +872,30 @@ pub(crate) fn plans(memo: &mut Memo, root: usize, max: usize) -> Vec<Vec<(usize,
     }
 }
 
+/// The combinations of branch choices `nextMemo` visits for an `$or` whose
+/// branches have `counts` choices each, in lockstep order and capped as
+/// mongod caps it: one entry per plan, one choice index per branch.
+pub(crate) fn lockstep_order(counts: &[usize]) -> Vec<Vec<usize>> {
+    let mut memo = Memo::new();
+    let ids: Vec<usize> = counts
+        .iter()
+        .map(|&n| memo.add_and(vec![Choice::default(); n.max(1)]))
+        .collect();
+    let or = memo.add_lockstep_or(ids.clone());
+    let root = memo.add_and(vec![Choice {
+        assignments: Vec::new(),
+        subnodes: vec![or],
+    }]);
+    plans(&mut memo, root, usize::MAX)
+        .into_iter()
+        .map(|tags| {
+            ids.iter()
+                .map(|id| tags.iter().find(|(i, _)| i == id).map_or(0, |t| t.1))
+                .collect()
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -828,6 +908,7 @@ mod tests {
             not_first: not_first.to_vec(),
             elem_match: None,
             path_prefix: path_prefix(path),
+            point: false,
         }
     }
 
@@ -925,6 +1006,21 @@ mod tests {
             ]
         );
         assert!(memo.hit_or_limit);
+    }
+
+    #[test]
+    fn lockstep_order_is_what_measured_before_the_port() {
+        let got: Vec<String> = lockstep_order(&[2, 3])
+            .iter()
+            .map(|v| v.iter().map(|d| d.to_string()).collect())
+            .collect();
+        assert_eq!(got, ["00", "11", "02", "12", "10", "01"]);
+        // Twelve combinations, ten states: `internalQueryEnumerationMaxOrSolutions`.
+        assert_eq!(lockstep_order(&[2, 2, 3]).len(), 10);
+        assert_eq!(
+            &lockstep_order(&[2, 2, 3])[..2],
+            &[vec![0, 0, 0], vec![1, 1, 1]]
+        );
     }
 
     /// The odometer over plain branches, as measured on mongod 8.2.11 by
