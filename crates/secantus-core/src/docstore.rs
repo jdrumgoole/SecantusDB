@@ -493,6 +493,11 @@ impl Stored {
         self.modified
     }
 
+    /// The bytes of metadata the document carries.
+    pub fn metadata(&self) -> usize {
+        self.metadata
+    }
+
     /// The document carries `bytes` of metadata from now on.
     pub fn set_metadata(&mut self, bytes: usize) {
         self.metadata = bytes;

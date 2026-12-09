@@ -2965,6 +2965,9 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                         prefix.push(doc! { "$project": keep });
                     }
                 }
+                // A stage after it that reads the sort key has the query
+                // attach one to each document (RM-893).
+                let _keyed = secantus_core::aggregate::sort_key_read_after(&after);
                 let (n, report) = count_and_spills(ctx, &source, &prefix, &s.options);
                 stage_spills.push(report.less(&before));
                 before = report;

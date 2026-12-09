@@ -254,9 +254,18 @@ pub fn apply_pipeline(
             // its own (RM-328).
             // A document carrying the sort key a `$sort` handed on as a
             // field (RM-410) is sized by that key, as the stage counts it.
-            let keyed = docs
-                .iter()
-                .any(|d| d.contains_key(windowfields::SORT_KEY_FIELD));
+            // Behind a `$sort` of the pipeline's, which set each storage's
+            // key, the storages stand (RM-893: a leading `$sort`'s key
+            // carried through a wrap is replaced by the window's own).
+            let resorted = i > 0
+                && stage_name_of(&pipeline[i - 1]) == "$sort"
+                && stores
+                    .as_ref()
+                    .is_some_and(|st| st.iter().all(|s| s.metadata() != 0));
+            let keyed = !resorted
+                && docs
+                    .iter()
+                    .any(|d| d.contains_key(windowfields::SORT_KEY_FIELD));
             let cache: Option<Vec<usize>> = stores
                 .take()
                 .filter(|_| !keyed)
@@ -482,6 +491,42 @@ pub fn apply_pipeline(
             i += 1;
             continue;
         }
+        // A new root built around `$$ROOT` that the command layer wraps to
+        // carry the sort key past it is the same wrap: the key is metadata
+        // to mongod, no field of either document (RM-893).
+        if let Some((inner_name, inner_spec, fields)) = carried_root(name, spec) {
+            if counts_storage(&pipeline[i + 1..]) {
+                let strip = |d: &Document| {
+                    let mut d = d.clone();
+                    for f in &fields {
+                        d.remove(f);
+                    }
+                    d
+                };
+                let inputs: Vec<Document> = docs.iter().map(strip).collect();
+                let mut st = stores.take().unwrap_or_else(|| read_stores(&inputs));
+                scanned_sort_keys(&pipeline[..i], &pipeline[i + 1..], &inputs, &mut st)?;
+                let out = apply_stage(name, spec, docs, vars, coll)?;
+                if out.len() == inputs.len() {
+                    stores = Some(
+                        inputs
+                            .iter()
+                            .zip(st)
+                            .zip(&out)
+                            .map(|((d, s), o)| {
+                                replaced_storage(&inner_name, &inner_spec, d, s, &strip(o))
+                            })
+                            .collect(),
+                    );
+                }
+                if keeper.wants(i) {
+                    keeper.note(i, &vec![1; out.len()]);
+                }
+                docs = out;
+                i += 1;
+                continue;
+            }
+        }
         // The stages whose effect on a document's storage is modelled: a
         // storage is kept through them once one changes it and a sort or a
         // window lies ahead to count it.
@@ -538,6 +583,11 @@ pub fn apply_pipeline(
         }
         if !modelled {
             stores = None;
+        }
+        if builds_root {
+            if let Some(st) = stores.as_mut() {
+                scanned_sort_keys(&pipeline[..i], &pipeline[i + 1..], &docs, st)?;
+            }
         }
         if let Some(st) = stores.take() {
             let tracks = memlimit::tracks_reads(i) && matches!(name.as_str(), "$match" | "$unwind");
@@ -1414,6 +1464,45 @@ thread_local! {
     /// The stages a caller runs after the pipeline `apply_pipeline` is
     /// given (the command layer splits a pipeline at its storage stages).
     static DOWNSTREAM: std::cell::RefCell<Vec<Bson>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+thread_local! {
+    /// Whether a stage after the pipeline `apply_pipeline` runs reads the
+    /// sort key: an explain measuring a stage runs only the pipeline up to
+    /// it (RM-893).
+    static SORT_KEY_READ_AFTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Puts the previous [`SORT_KEY_READ_AFTER`] back when dropped.
+pub struct SortKeyReadAfter(bool);
+
+impl Drop for SortKeyReadAfter {
+    fn drop(&mut self) {
+        let previous = self.0;
+        SORT_KEY_READ_AFTER.with(|c| c.set(previous));
+    }
+}
+
+/// While the guard lives, the pipeline `apply_pipeline` runs is followed
+/// by stages that read the sort key when `stages` do.
+pub fn sort_key_read_after(stages: &[Bson]) -> SortKeyReadAfter {
+    let reads = stages_read_sort_key(stages);
+    SortKeyReadAfter(SORT_KEY_READ_AFTER.with(|c| c.replace(reads)))
+}
+
+/// Whether one of `stages` reads the sort key: `{$meta: "sortKey"}`, or a
+/// window function that ranks.
+fn stages_read_sort_key(stages: &[Bson]) -> bool {
+    stages.iter().any(|st| {
+        reads_sort_key(st)
+            || st
+                .as_document()
+                .and_then(|d| {
+                    d.get("$setWindowFields")
+                        .or_else(|| d.get("$_internalSetWindowFields"))
+                })
+                .is_some_and(windowfields::reads_sort_key)
+    })
 }
 
 /// Puts the previous downstream stages back when dropped.
@@ -3055,6 +3144,111 @@ impl Drop for WholeInput {
     }
 }
 
+/// The stage and carried fields of a `$_secantusCarry` around a
+/// `$replaceRoot` / `$replaceWith` that builds its root from an
+/// expression object.
+fn carried_root(name: &str, spec: &Bson) -> Option<(String, Bson, Vec<String>)> {
+    if name != "$_secantusCarry" {
+        return None;
+    }
+    let carry = spec.as_document()?;
+    let inner = carry.get_document("stage").ok()?;
+    let (inner_name, inner_spec) = inner.iter().next()?;
+    let root = match inner_name.as_str() {
+        "$replaceRoot" => inner_spec.as_document()?.get("newRoot")?,
+        "$replaceWith" => inner_spec,
+        _ => return None,
+    };
+    let built =
+        matches!(root, Bson::Document(e) if !e.keys().next().is_some_and(|k| k.starts_with('$')));
+    let mut fields: Vec<String> = match carry.get("fields") {
+        None => Vec::new(),
+        Some(Bson::Array(f)) => f
+            .iter()
+            .filter_map(|f| f.as_str().map(str::to_string))
+            .collect(),
+        Some(_) => return None,
+    };
+    // The metadata the command layer hands on as fields.
+    fields.extend(
+        [
+            windowfields::SORT_KEY_FIELD,
+            windowfields::NO_SORT_KEY_FIELD,
+        ]
+        .map(str::to_string),
+    );
+    built.then(|| (inner_name.clone(), inner_spec.clone(), fields))
+}
+
+/// The sort key mongod's query layer attaches to each document it hands
+/// the pipeline when a stage after a new root built around `$$ROOT` reads
+/// the sort key: that root holds the input's storage, metadata and all
+/// (RM-893). The dependency analysis cannot see past the new root, so the
+/// query computes the key: the pushed-down `$sort`'s, or the empty pattern's
+/// (`SORT_KEY_GENERATOR <- COLLSCAN`, an empty array) with no sort.
+/// Measured 8.2.11, `[{$replaceRoot: {newRoot: {docs: "$$ROOT"}}},
+/// {$setWindowFields: {sortBy: {order: 1}, output: {r: {$rank: {}}}}}]`:
+/// each wrapped document 311 bytes over its storage (255 + 56), and 255 +
+/// the key behind a leading `$sort`. A `$group` ahead builds documents with
+/// none.
+fn scanned_sort_keys(
+    before: &[Bson],
+    after: &[Bson],
+    docs: &[Document],
+    stores: &mut [docstore::Stored],
+) -> R<()> {
+    // The stages the caller runs after these (the command layer's split
+    // pipeline, or an explain's run of a prefix) count as well.
+    let mut after: Vec<Bson> = after.to_vec();
+    DOWNSTREAM.with(|d| after.extend(d.borrow().iter().cloned()));
+    let reads = stages_read_sort_key(&after) || SORT_KEY_READ_AFTER.with(std::cell::Cell::get);
+    let carried = before.iter().all(|st| {
+        matches!(
+            stage_name_of(st),
+            "$match"
+                | "$sort"
+                | "$_secantusSortKey"
+                | "$project"
+                | "$addFields"
+                | "$set"
+                | "$unset"
+                | "$unwind"
+                | "$limit"
+                | "$skip"
+        )
+    });
+    if !reads || !carried {
+        return Ok(());
+    }
+    // The query layer's sort: one ahead of every stage but `$match`es.
+    let sort = before
+        .iter()
+        .take_while(|st| matches!(stage_name_of(st), "$match" | "$sort"))
+        .filter_map(|st| st.as_document().and_then(|d| d.get("$sort")))
+        .last();
+    let fields = match sort {
+        Some(spec) => Some(sort_fields(spec)?),
+        None => None,
+    };
+    for (s, d) in stores.iter_mut().zip(docs) {
+        if s.metadata() != 0 {
+            continue;
+        }
+        let key = match &fields {
+            Some(f) => {
+                let mut key = sort_key_values(d, f)?;
+                match key.len() {
+                    1 => key.pop().expect("one part"),
+                    _ => Bson::Array(key),
+                }
+            }
+            None => Bson::Array(Vec::new()),
+        };
+        s.set_metadata(memlimit::SORT_KEY_METADATA + memlimit::classic_size(&key));
+    }
+    Ok(())
+}
+
 /// Whether a stage reads `{$meta: "sortKey"}` anywhere in its spec: as
 /// written, or as the command layer's rewrite to the hidden field.
 fn reads_sort_key(value: &Bson) -> bool {
@@ -3512,6 +3706,27 @@ mod tests {
             .1
             .sort_total_data_size;
         assert_eq!(sorted, 2220);
+    }
+
+    #[test]
+    fn a_wrapped_root_holds_the_sort_key_the_query_attached() {
+        // A `$rank` after the wrap reads the sort key, which mongod's query
+        // layer then attaches to every scanned document (an empty pattern's
+        // key with no sort ahead), and the wrapped root holds it (mongod
+        // 8.2.11: the window's `$sort` 5712 for six `{_id, x}` documents,
+        // RM-893; behind a leading `$sort`, which the command layer runs,
+        // `tests/backlog/test_rm_found_2026_11_29_rm830.py`).
+        let docs: Vec<Document> = (1..=6).map(|n| doc! {"_id": n, "x": n}).collect();
+        let wrap = doc! {"$replaceRoot": {"newRoot": {"docs": "$$ROOT"}}};
+        let rank =
+            doc! {"$setWindowFields": {"sortBy": {"order": 1}, "output": {"r": {"$rank": {}}}}};
+        let sorted = |pipeline: Vec<Document>| {
+            let pipeline = pipeline.into_iter().map(Bson::Document).collect();
+            memlimit::captured(|| run(docs.clone(), pipeline))
+                .1
+                .sort_total_data_size
+        };
+        assert_eq!(sorted(vec![wrap, rank]), 5712);
     }
 
     #[test]
