@@ -24,6 +24,8 @@ pub(crate) mod debug_string;
 mod deps;
 pub(crate) mod distinct;
 mod entry_size;
+#[allow(dead_code)]
+mod enumerator;
 mod exec;
 pub(crate) mod geo;
 pub(crate) mod hoist;
