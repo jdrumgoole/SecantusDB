@@ -1,13 +1,14 @@
 # Plan: writes yield and release their locks, as mongod's do (RM-843)
 
-**Status:** plan, 2026-12-09. No code yet.
+**Status:** 2026-12-09: slice 0 done (source re-read, probes, gap tests);
+slice 1 landed in part (`CollLock` with `IX` / `X`; see "Progress" at the end).
 
 **Decided (Joe, 2026-12-09):** the faithful redesign. A write statement
 yields and releases its locks as mongod's does, and re-checks each document
 after a yield. Not a narrower fix (a per-document lock for same-document
 writers only): the mechanism is mongod's own.
 
-## What mongod does (r8.2; to be re-read against the source before slice 1)
+## What mongod does (r8.2; re-read against the r8.2.11 source on 2026-12-09, corrections in "Corrections")
 
 The mongod source is not on this box. What follows is the model from r8.2.x
 (`src/mongo/db/exec/`, `query/plan_executor_impl.cpp`,
@@ -163,3 +164,68 @@ opened (the plan does not reserve any).
   diagnose, never to retry past.
 - Index builds, TTL deletes and `renameCollection` take the collection's
   `X`; each must still exclude writers (RM-084's cases).
+
+## Corrections from the r8.2.11 source (slice 0, 2026-12-09)
+
+Read from `src/mongo/db/exec/{write_stage_common,delete_stage,batched_delete_stage,update_stage}.cpp`
+and `query/plan_yield_policy.cpp` at tag `r8.2.11`:
+
+- `ensureStillMatches` (`write_stage_common.cpp`) refetches the document and
+  re-applies the query's `MatchExpression` **only when the member's
+  snapshot id differs from the recovery unit's current one** (that is, after
+  a yield or a write conflict retry abandoned the snapshot). It returns
+  false when the document is gone or no longer matches.
+- On false, `DeleteStage` / `UpdateStage` **skip the document** (return
+  `NEED_TIME`) -- except `shouldRestartDeleteIfNoLongerMatches` (a
+  `findAndModify` remove with a sort: `returnDeleted && !sort.isEmpty()`) and
+  `shouldRestartUpdateIfNoLongerMatches` (an update with a sort: `findAndModify`
+  or `updateOne`), which **throw a WriteConflict** so the command's own
+  `writeConflictRetry` runs the whole search again. The plan had only the
+  skip.
+- A write conflict inside `deleteDocument` / `updateDocument` is caught by
+  `handlePlanStageYield` (stage-level), which yields and **retries that one
+  document** (`_idRetrying`), not the statement. This server retries the
+  whole statement (`retry_write_conflicts`), which re-reads every document
+  and arrives at the same answer for the probes, but costs a rescan.
+- `PlanYieldPolicy::performYieldWithAcquisitions` (the path for writes, which
+  hold `CollectionAcquisition`s): remove the stale `CollectionPtr`s, **abandon
+  the snapshot**, `checkForInterrupt` (yield points ARE the interrupt
+  points, before locks are released), run `afterSnapshotAbandonFn`, yield the
+  transaction resources (locks and ticket), run `whileYieldingFn`, restore.
+  `getPolicyOverrideForOperation` makes a write inside a multi-document
+  transaction `INTERRUPT_ONLY`: no yield, locks kept to commit (slice 4's
+  "no change" is confirmed).
+- **Probed (macOS arm64 mongod 8.2.11): the scan of a yielded `updateMany`
+  reads at the new snapshot and reaches a document inserted meanwhile**
+  (`nModified` 2 over one slow document and an insert 0.7 s in). The plan's
+  slice 0 guessed the opposite for its "insert during updateMany" shape.
+  This is the part of the redesign still open: this server reads all
+  candidates at one snapshot.
+- Probed: two `update`s of one document (one a slow `updateMany`) both
+  modify, `$inc`s accumulate (11 = 1 + 10); two overlapping slow
+  `deleteMany`s delete each document once (the `n` sum to the count).
+
+## Progress
+
+- Slice 0: done. Gap tests in `tests/backlog/test_rm_843_concurrent_write.py`.
+- Slice 1 (locks): `Storage::coll_lock` now returns a `CollLock` with mongod's
+  `IX` (any number of holders) and `X` (excludes everything; a waiting `X`
+  holds back new `IX`). The invariants the mutex gave a statement that writes
+  documents were checked: sizes are a locked slot (`sizes.rs`), `_id` index
+  entries raise write conflicts for racing writers (`note_id_index_conflict`),
+  unique-index claims are `overwrite=false` index inserts, the oplog mints
+  under its own mutex and already runs across collections in parallel.
+  Converted to `IX`: `update_matching_core`, `update_matching_chunked`,
+  `delete_matching_single_txn`, `delete_matching_chunked`, `replace_by_id`,
+  `delete_by_id`, and `insert_chunk` for an existing collection that is not
+  capped or a time series (re-checked under the lock; an implicit create,
+  `system.profile` and every write inside a user transaction keep `X`).
+  Left on `X`: the other ~20 call sites (DDL, index builds, TTL, `collMod`,
+  `findAndModify`'s by-`_id` paths, `lock_matching`, moves, repair, check).
+- Slices 2-3 (yield releases `IX`, re-fetch by RecordId at a new snapshot):
+  not started. They need the scan restructured so the candidate read is
+  incremental and the statement can end its WiredTiger transaction at a
+  yield, which changes the statement's atomicity (mongod's is per
+  document, here per statement or chunk): a decision to take with the
+  design in front of Joe.
+- Slices 4-5, 6: not started.

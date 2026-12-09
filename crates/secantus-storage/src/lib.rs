@@ -6009,7 +6009,7 @@ type EntryOps = Vec<(String, EntryKey)>;
 struct CollLocks {
     /// By database, then collection: looked up by borrowed names, with no
     /// key built for a lock already there (every write asks, RP-014).
-    map: HashMap<String, HashMap<String, Arc<Mutex<()>>>>,
+    map: HashMap<String, HashMap<String, Arc<CollLock>>>,
     prune_at: usize,
 }
 
@@ -6017,6 +6017,99 @@ impl CollLocks {
     /// How many locks are kept.
     fn len(&self) -> usize {
         self.map.values().map(HashMap::len).sum()
+    }
+}
+
+/// A collection's lock, in mongod's two modes for a write: `IX` (intent
+/// exclusive: [`CollLock::lock_ix`]) and `X` ([`CollLock::lock`]). Any number
+/// of `IX` holders run together -- two statements writing one collection,
+/// as on mongod, where the storage engine's document-level concurrency
+/// (WiredTiger's snapshots and write conflicts, retried by
+/// `retry_write_conflicts`) arbitrates writers of one document (RM-843).
+/// `X` excludes `IX` and every other `X`: DDL, index builds, capped
+/// eviction and every path not yet audited for running beside another
+/// writer. A waiting `X` holds back new `IX` holders, so DDL is not starved
+/// by a stream of writers. Not reentrant, as the mutex it replaces was not.
+#[derive(Default)]
+struct CollLock {
+    state: Mutex<CollLockState>,
+    freed: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct CollLockState {
+    /// Statements holding `IX`.
+    writers: usize,
+    /// A statement holds `X`.
+    exclusive: bool,
+    /// Statements waiting for `X`.
+    waiting: usize,
+}
+
+/// A held [`CollLock`], released on drop.
+struct CollGuard<'a> {
+    lock: &'a CollLock,
+    exclusive: bool,
+}
+
+impl CollLock {
+    fn state(&self) -> std::sync::MutexGuard<'_, CollLockState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Take the lock in `X`. The `LockResult` shape keeps the call sites of
+    /// the mutex this replaced as they were; it is never poisoned.
+    fn lock(&self) -> std::sync::LockResult<CollGuard<'_>> {
+        let mut st = self.state();
+        st.waiting += 1;
+        while st.exclusive || st.writers > 0 {
+            st = self.freed.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.waiting -= 1;
+        st.exclusive = true;
+        Ok(CollGuard {
+            lock: self,
+            exclusive: true,
+        })
+    }
+
+    /// `X` if it is free now.
+    fn try_lock(&self) -> std::sync::TryLockResult<CollGuard<'_>> {
+        let mut st = self.state();
+        if st.exclusive || st.writers > 0 {
+            return Err(std::sync::TryLockError::WouldBlock);
+        }
+        st.exclusive = true;
+        Ok(CollGuard {
+            lock: self,
+            exclusive: true,
+        })
+    }
+
+    /// Take the lock in `IX`: beside other `IX` holders, never beside `X`.
+    fn lock_ix(&self) -> CollGuard<'_> {
+        let mut st = self.state();
+        while st.exclusive || st.waiting > 0 {
+            st = self.freed.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.writers += 1;
+        CollGuard {
+            lock: self,
+            exclusive: false,
+        }
+    }
+}
+
+impl Drop for CollGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.lock.state();
+        if self.exclusive {
+            st.exclusive = false;
+        } else {
+            st.writers -= 1;
+        }
+        drop(st);
+        self.lock.freed.notify_all();
     }
 }
 
@@ -9768,7 +9861,7 @@ impl Storage {
     /// collection serialises through this; CRUD on other collections runs in
     /// parallel. DDL takes the global `lock` first, then this. Mirrors
     /// `storage._coll_lock`.
-    fn coll_lock(&self, db: &str, coll: &str) -> Arc<Mutex<()>> {
+    fn coll_lock(&self, db: &str, coll: &str) -> Arc<CollLock> {
         let mut reg = self.coll_locks.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(lock) = reg.map.get(db).and_then(|c| c.get(coll)) {
             return lock.clone();
@@ -9788,8 +9881,36 @@ impl Storage {
             .entry(db.to_string())
             .or_default()
             .entry(coll.to_string())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .or_insert_with(|| Arc::new(CollLock::default()))
             .clone()
+    }
+
+    /// The collection lock a write that may run beside other writers takes:
+    /// `IX`, as mongod's writes do (RM-843). A write inside a user
+    /// transaction keeps `X` for now, as it always had: the statements of a
+    /// transaction are not yet audited for running beside another's.
+    fn write_guard<'a>(&self, lock: &'a CollLock) -> CollGuard<'a> {
+        if self.in_user_txn() {
+            lock.lock().unwrap_or_else(|e| e.into_inner())
+        } else {
+            lock.lock_ix()
+        }
+    }
+
+    /// Whether an insert into `(db, coll)` may hold the collection's lock in
+    /// `IX`: the collection exists, is not capped and is not a time series.
+    fn insert_may_share(&self, session: &Session, db: &str, coll: &str) -> Result<bool> {
+        match self.coll_options_cached(session, db, coll)? {
+            None => Ok(false),
+            Some(_) => Ok(!self.insert_needs_exclusive(session, db, coll)?),
+        }
+    }
+
+    fn insert_needs_exclusive(&self, session: &Session, db: &str, coll: &str) -> Result<bool> {
+        let Some(options) = self.coll_options_cached(session, db, coll)? else {
+            return Ok(false);
+        };
+        Ok(options.get_bool("capped").unwrap_or(false) || self.is_timeseries(session, db, coll)?)
     }
 
     /// How many per-collection locks are kept (for tests).
@@ -14783,7 +14904,7 @@ impl Storage {
         };
         lock_colls.sort_unstable();
         lock_colls.dedup();
-        let coll_locks: Vec<Arc<Mutex<()>>> = lock_colls
+        let coll_locks: Vec<Arc<CollLock>> = lock_colls
             .iter()
             .map(|(db, coll)| self.coll_lock(db, coll))
             .collect();
@@ -15975,13 +16096,31 @@ impl Storage {
             .collect::<Result<_>>()?;
         self.retry_write_conflicts("insert", || {
             let lock = self.coll_lock(db, coll);
-            let _c = lock.lock().unwrap_or_else(|e| e.into_inner());
             let session = self.op_session()?;
+            // `IX` for an insert into a collection that exists and keeps no
+            // bounds of its own to enforce (capped eviction, a time series'
+            // buckets) and needs no catalog write (an implicit create): the
+            // rest take `X`, as before. Read again under the lock below, so a
+            // collection dropped and made capped in between is retried as `X`.
+            let shared = !self.in_user_txn()
+                && coll != PROFILE_COLLECTION
+                && self.insert_may_share(&session, db, coll)?;
+            let _c = if shared {
+                lock.lock_ix()
+            } else {
+                lock.lock().unwrap_or_else(|e| e.into_inner())
+            };
             let (inserted, errors, stopped, tally) = self.with_statement_txn(&session, || {
                 // The collection's registry row and index descriptors, read
                 // once per catalog generation (`coll_options_cached`): every
                 // insert re-read them under this collection's lock.
                 let registered = self.coll_options_cached(&session, db, coll)?;
+                if shared
+                    && (registered.is_none() || self.insert_needs_exclusive(&session, db, coll)?)
+                {
+                    // Not what it was when the lock was chosen.
+                    return Err(StorageError::WriteConflict);
+                }
                 if registered.is_none() {
                     self.create_for_write(&session, db, coll)?;
                 }
@@ -16407,7 +16546,7 @@ impl Storage {
     ) -> Result<bool> {
         self.retry_write_conflicts("replace_by_id", || {
             let lock = self.coll_lock(db, coll);
-            let _c = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _c = self.write_guard(&lock);
             let key = id_key(id)?;
             let session = self.op_session()?;
             self.with_statement_txn(&session, || {
@@ -16518,7 +16657,7 @@ impl Storage {
     pub fn delete_by_id(&self, db: &str, coll: &str, id: &Bson) -> Result<bool> {
         self.retry_write_conflicts("delete_by_id", || {
             let lock = self.coll_lock(db, coll);
-            let _c = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _c = self.write_guard(&lock);
             let key = id_key(id)?;
             let session = self.op_session()?;
             self.with_statement_txn(&session, || {
@@ -24326,7 +24465,7 @@ impl Storage {
             // takes the SAME non-reentrant mutex — holding it across that
             // call self-deadlocks (found by the first test run).
             let lock = self.coll_lock(db, coll);
-            let _c = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _c = self.write_guard(&lock);
             let source = TakenSource::take();
             let mut matched = 0usize;
             let mut modified = 0usize;
@@ -24707,7 +24846,7 @@ impl Storage {
         let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
         self.retry_write_conflicts("update_matching_core", || {
             let lock = self.coll_lock(db, coll);
-            let _c = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _c = self.write_guard(&lock);
             let session = self.op_session()?;
             self.with_statement_txn(&session, || {
                 self.create_for_write(&session, db, coll)?;
@@ -25219,7 +25358,7 @@ impl Storage {
         let in_sets = secantus_core::query::InSets::prepare(filter);
         let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
         let lock = self.coll_lock(db, coll);
-        let _c = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _c = self.write_guard(&lock);
         // mongod stages the documents it deletes and removes them a batch at
         // a time (`batchedDeletesTargetBatchDocs`, 10, or
         // `batchedDeletesTargetStagedDocBytes`, 2 MiB), so a scan that fails
@@ -25623,7 +25762,7 @@ impl Storage {
         let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
         self.retry_write_conflicts("delete_matching", || {
             let lock = self.coll_lock(db, coll);
-            let _c = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _c = self.write_guard(&lock);
             let session = self.op_session()?;
             self.with_statement_txn(&session, || {
                 let descs = self.index_descs(&session, db, coll)?;
@@ -30503,6 +30642,45 @@ mod tests {
     //! `_index_key_variants`) so a future `SECANTUS_ENGINE=rust` run of
     //! `test_indexes.py` sees identical bytes. No WiredTiger needed.
     use super::*;
+
+    /// RM-843: `IX` holders share a collection, `X` excludes them and is
+    /// not starved by them.
+    #[test]
+    fn coll_lock_ix_shares_and_x_excludes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let lock = Arc::new(CollLock::default());
+        let a = lock.lock_ix();
+        let b = lock.lock_ix();
+        assert!(matches!(
+            lock.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+        let got_x = Arc::new(AtomicBool::new(false));
+        let waiter = {
+            let (lock, got_x) = (lock.clone(), got_x.clone());
+            std::thread::spawn(move || {
+                let _x = lock.lock().unwrap();
+                got_x.store(true, Ordering::SeqCst);
+            })
+        };
+        // The waiting `X` holds back a new `IX`.
+        while lock.state().waiting == 0 {
+            std::thread::yield_now();
+        }
+        let late = {
+            let (lock, got_x) = (lock.clone(), got_x.clone());
+            std::thread::spawn(move || {
+                let _ix = lock.lock_ix();
+                got_x.load(Ordering::SeqCst)
+            })
+        };
+        drop(a);
+        assert!(!got_x.load(Ordering::SeqCst), "X waits for the other IX");
+        drop(b);
+        waiter.join().unwrap();
+        assert!(late.join().unwrap(), "a late IX runs after the waiting X");
+        assert!(lock.try_lock().is_ok());
+    }
     use bson::doc;
 
     /// The raw fast path for batched inserts makes the bytes the builder does
