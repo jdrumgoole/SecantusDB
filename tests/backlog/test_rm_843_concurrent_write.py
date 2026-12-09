@@ -238,5 +238,14 @@ def test_a_ddl_command_does_not_wait_for_a_running_multi_write(
     `createIndexes`, whose answer order depends on the build's timing); a `drop` ends the write with
     175 `collection dropped`."""
     theirs = _ddl_during(mongod_rs, write, _DDL[ddl])
-    assert theirs["ddl_first"] is True and theirs["ddl_ok"] == 1.0, theirs
-    assert _ddl_during(rust_mongo, write, _DDL[ddl]) == theirs
+    ours = _ddl_during(rust_mongo, write, _DDL[ddl])
+    if ddl == "drop":
+        # The write ends the moment the drop is let in, so which reply a
+        # client reads first is a race: that the write was killed (175)
+        # proves the drop did not wait for it.
+        for outcome in (theirs, ours):
+            outcome.pop("ddl_first")
+        assert theirs["codes"] == [175] and theirs["ddl_ok"] == 1.0, theirs
+    else:
+        assert theirs["ddl_first"] is True and theirs["ddl_ok"] == 1.0, theirs
+    assert ours == theirs
