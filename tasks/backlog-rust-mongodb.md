@@ -1968,6 +1968,14 @@ What is left, all on the RUST MongoDB server:
       short (the group's `docs` 1470 against 3096), so sending the sort
       through the sorter now gives a wrong non-zero figure, and the verify
       test still fails. Fix the wrapped-root sizing, then route the sort.
+      **Re-measured 2026-12-09 after RM-893: unchanged** (window 1158,
+      group `docs` 1470, sort 0). RM-893 covers `$setWindowFields`; the
+      fusion's `$_internalSetWindowFields` straight behind the wrap is
+      RM-1100, which reproduces with no fusion at all -- fix it first. The
+      fusion's `rank_prep` also wraps in code of its own, outside
+      `apply_pipeline`'s storage model, so once RM-1100 is fixed the
+      faithful route is to run the desugared stages through
+      `apply_pipeline` itself.
       Verify: tests/backlog/test_rm_found_2026_11_15_rm426.py::test_a_fusions_sort_reports_its_size_as_mongod_does
       Backlog-ID: RM-830
 - [ ] **A `$_internalSetWindowFields` behind `$_internalInhibitOptimization`
@@ -1995,6 +2003,25 @@ What is left, all on the RUST MongoDB server:
       working RM-893.
       Verify: tests/backlog/test_rm_found_2026_12_09_rm893.py::test_a_field_set_to_root_holds_the_scanned_sort_key
       Backlog-ID: RM-1099
+- [ ] **An `$_internalSetWindowFields` straight behind a `$sort` and a
+      wrap of `$$ROOT` sizes the wrapped documents short, and so does
+      every stage after it.** mongod 8.2.11, six `{_id, x}`, `[{$sort: {x:
+      1}}, {$replaceRoot: {newRoot: {docs: "$$ROOT"}}},
+      {$_internalSetWindowFields: {sortBy: {order: 1}, output: {r: {$rank:
+      {}}}}}, {$group: {_id: "$docs._id", docs: {$first: "$docs"}, s:
+      {$max: "$r"}}}, {$sort: {s: -1, _id: 1}}]`: window
+      `maxTotalMemoryUsageBytes` 2152, group `docs` 3096, `$sort` 4470;
+      this server 1158, 1470 and 2844. The same pipeline with
+      `$setWindowFields` (which sorts first) is right since RM-893; this is
+      the shape a `$rankFusion` input runs, and blocks RM-830. Found
+      2026-12-09 working RM-830: in `apply_pipeline` the window branch
+      drops the storages because the documents carry the hidden sort-key
+      field and the stage before is the `$_secantusCarry`, not a `$sort`;
+      using the storages anyway moved the window to 1610 only, and the
+      wrapper's storages showed no metadata from `scanned_sort_keys`, so
+      the key the wrapped root holds is not yet modelled for this shape.
+      Verify: tests/backlog/test_rm_found_2026_12_09_rm830.py::test_an_internal_window_behind_a_sorted_wrap_sizes_it_as_mongod_does
+      Backlog-ID: RM-1100
 
 ### 7.074 Change streams, command by command -- 2026-10-11
 
