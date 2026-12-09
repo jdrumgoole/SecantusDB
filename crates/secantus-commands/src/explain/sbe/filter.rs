@@ -626,6 +626,24 @@ impl Filter {
         self.built(Some(root), &|_| None, slots, true)
     }
 
+    /// The program over a covered index scan, reading each field from
+    /// its key slot as it is, with no `traverseF` (an index key holds no
+    /// array): `((mod(convert ( trunc(s2), int64), 2ll) == 1ll) ?: false)`
+    /// for `{x: {$mod: [2, 1]}}` over `{x: 1}` (measured 8.2.11,
+    /// 2026-11-30). Built for one `$mod` on a top-level field, the one
+    /// key filter measured; `None` otherwise.
+    pub fn key_program(&self, slot_of: &dyn Fn(&str) -> Option<Slot>) -> Option<Expr> {
+        let [l] = &self.leaves[..] else {
+            return None;
+        };
+        match (&l.test, &l.path[..], l.negated) {
+            (Test::Mod(divisor, remainder), [field], false) => {
+                Some(mod_test(Expr::Slot(slot_of(field)?), *divisor, *remainder))
+            }
+            _ => None,
+        }
+    }
+
     fn built(
         &self,
         root: Option<Slot>,
@@ -1291,6 +1309,23 @@ mod tests {
              { ((mod(convert ( trunc(move(l4.0)), int64), 2ll) == 1ll) ?: false) }, false) }, \
              false))"
         );
+    }
+
+    /// Over a covered index scan a `$mod` reads the key's slot with no
+    /// traversal; measured against mongod 8.2.11 on 2026-11-30 (RM-543).
+    #[test]
+    fn a_key_mod_reads_the_slot() {
+        let f = Filter::parse(&doc! { "x": { "$mod": [2_i64, 1_i64] } }).unwrap();
+        let e = f.key_program(&|n| (n == "x").then_some(2)).unwrap();
+        assert_eq!(
+            expression(&e),
+            "((mod(convert ( trunc(s2), int64), 2ll) == 1ll) ?: false)"
+        );
+        // Any other key filter, or one on a field the key lacks, is not built.
+        let f = Filter::parse(&doc! { "x": { "$gt": 1 } }).unwrap();
+        assert!(f.key_program(&|_| Some(2)).is_none());
+        let f = Filter::parse(&doc! { "x": { "$mod": [2_i64, 1_i64] } }).unwrap();
+        assert!(f.key_program(&|_| None).is_none());
     }
 
     /// A `$regex` is an equality with the regex or a `regexMatch`; measured

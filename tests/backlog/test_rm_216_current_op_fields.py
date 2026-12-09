@@ -12,8 +12,9 @@ never a value.
 Since 2026-12-06 both rows carry them, and since 2026-12-07 a session whose
 transaction is open but idle is listed as an `idleSession` row. Since
 2026-12-07 too that row has its connection's fields and the whole of its
-`transaction` block. Still open: a running command's row lacks
-`numInterruptChecks` and `queryShapeHash`.
+`transaction` block, and since 2026-12-09 a running command's row has
+`numInterruptChecks` and `queryShapeHash`. Still open: a running getMore's
+`cursor` block lacks the cursor's own fields.
 """
 
 from __future__ import annotations
@@ -150,10 +151,49 @@ def test_an_idle_sessions_row_has_mongods_fields(rust_mongo: Any, mongod_rs: Any
     assert set(ours["transaction"]["parameters"]) == set(theirs["transaction"]["parameters"])
 
 
-@pytest.mark.backlog("RM-216")
+@pytest.mark.backlog_fixed("RM-216")
 def test_a_running_commands_row_counts_its_interrupt_checks(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11's row of a running `find` has `numInterruptChecks` and
-    `queryShapeHash`; this server's has neither. Only the names are compared."""
+    `queryShapeHash`; this server's had neither until 2026-12-09. Only the
+    names are compared."""
     wanted = {"numInterruptChecks", "queryShapeHash"}
     assert _running_row(mongod) >= wanted
     assert _running_row(rust_mongo) >= wanted
+
+
+def _get_more_cursor(client: Any) -> set:
+    slow = Slow(client)
+    slow.seed(2, per_doc=1.0)
+    first = slow.run({"find": "c", "filter": SLOW, "batchSize": 1})["cursor"]
+    rows: list = []
+
+    def watch() -> None:
+        time.sleep(0.4)
+        rows.extend(
+            slow.run(
+                {
+                    "aggregate": 1,
+                    "pipeline": [{"$currentOp": {}}, {"$match": {"op": "getmore"}}],
+                    "cursor": {},
+                },
+                db="admin",
+            )["cursor"]["firstBatch"]
+        )
+
+    thread = threading.Thread(target=watch)
+    thread.start()
+    try:
+        slow.run({"getMore": first["id"], "collection": "c"})
+    finally:
+        thread.join()
+    assert len(rows) == 1, rows
+    return set(rows[0]["cursor"])
+
+
+@pytest.mark.backlog("RM-216")
+def test_a_running_get_mores_cursor_block_has_mongods_fields(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11's row of a running `getMore` has a `cursor` block with
+    the cursor's dates, counts and `originatingCommand`; this server's has
+    only `cursorId` and `operationUsingCursorId`. Only the names are
+    compared."""
+    assert _get_more_cursor(rust_mongo) == _get_more_cursor(mongod)

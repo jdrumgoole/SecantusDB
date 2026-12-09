@@ -919,51 +919,63 @@ pub(super) fn build(group: &Document, uuid: &str, last: bool, front: &Front) -> 
     })
 }
 
-/// `group` over `plan`, the `$lookup`s it follows (RM-827): each field
-/// the group reads is a `getField` of the joined object at the last join's
-/// node, then the group at the next. Measured 8.2.11 for a group on the
-/// local field `local` and for `$count`; any other is `None` (one on the
-/// `as` field, or on a field the projection under the join also scans,
-/// numbers its slots otherwise).
-pub(super) fn after(plan: Plan, group: &Document, local: &str, last: bool) -> Option<Plan> {
+/// The top-level fields `group` reads, in the order mongod's scan and
+/// its `getField`s list them (sorted); `None` when an argument is not a
+/// field or a constant, or a field is a path.
+pub(super) fn reads(group: &Document) -> Option<BTreeSet<String>> {
     let (id, accs) = parse(group)?;
     let mut args: Vec<&Arg> = match &id {
         Id::One(a) => vec![a],
         Id::Object(children) => children.iter().map(|(_, a)| a).collect(),
     };
     args.extend(accs.iter().filter_map(|a| a.arg.as_ref()));
-    let mut fields: Vec<&String> = Vec::new();
-    for a in &args {
+    let mut fields = BTreeSet::new();
+    for a in args {
         match a {
-            Arg::Field(f) if !fields.contains(&f) => fields.push(f),
-            Arg::Field(_) | Arg::Const(_) => {}
+            Arg::Field(f) if !f.contains('.') => {
+                fields.insert(f.clone());
+            }
+            Arg::Const(_) => {}
             _ => return None,
         }
     }
-    if fields.iter().any(|f| f.as_str() != local) {
-        return None;
-    }
+    Some(fields)
+}
+
+/// `group` over `plan`, the `$lookup`s it follows (RM-827): the fields
+/// the group reads are `getField`s of the joined object, in one project
+/// at the last join's node and in sorted order, then the group at the
+/// next (measured 8.2.11 for a group on the local field, on other
+/// top-level fields and for `$count`; one on the `as` field numbers its
+/// slots otherwise and is declined by the caller).
+pub(super) fn after(plan: Plan, group: &Document, last: bool) -> Option<Plan> {
+    let (id, accs) = parse(group)?;
+    let fields = reads(group)?;
     let join = u32::try_from(plan.query_plan.get_i32("planNodeId").ok()?).ok()?;
     let mut slots = Slots(plan.result);
     let mut root = plan.root;
     let mut read: Vec<(String, Slot)> = Vec::new();
+    let mut binds = Vec::new();
     for f in fields {
         let s = slots.next();
+        binds.push((
+            s,
+            Expr::func(
+                "getField",
+                vec![
+                    Expr::Slot(plan.result),
+                    Expr::Const(Some(Bson::String(f.clone()))),
+                ],
+            ),
+        ));
+        read.push((f, s));
+    }
+    if !binds.is_empty() {
         root = Stage::Project {
             node: join,
-            binds: vec![(
-                s,
-                Expr::func(
-                    "getField",
-                    vec![
-                        Expr::Slot(plan.result),
-                        Expr::Const(Some(Bson::String(f.clone()))),
-                    ],
-                ),
-            )],
+            binds,
             input: Box::new(root),
         };
-        read.push((f.clone(), s));
     }
     let gen = |a: &Arg| -> Option<Expr> {
         match a {

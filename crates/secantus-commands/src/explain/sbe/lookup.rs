@@ -35,6 +35,7 @@ use super::stage::{Agg, AggFn, Stage};
 use super::Plan;
 use bson::{doc, Bson, Document};
 use secantus_core::collation::Collation;
+use std::collections::BTreeSet;
 
 /// One `$lookup` stage of the pushed pipeline.
 pub(crate) struct Join {
@@ -258,7 +259,10 @@ pub(super) fn frames_taken(n: usize) -> u32 {
 ///
 /// `projection`, a `$project` in front, is built as a `find`'s is, its
 /// paging and sort with it: the first join reads the projected object
-/// (measured 8.2.11, RM-827).
+/// (measured 8.2.11, RM-827). `reads`, the fields a `$group` after the
+/// joins reads, are what the scan reads under a projection of several
+/// fields; a sorted query is not measured with them.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build(
     uuid: &str,
     front: &Front,
@@ -267,7 +271,17 @@ pub(super) fn build(
     collation: Option<&Collation>,
     sort: Option<&[(String, bool)]>,
     projection: Option<&Document>,
+    reads: Option<&BTreeSet<String>>,
 ) -> Option<Plan> {
+    // A sorted query is measured with a group on the first join's local
+    // field only.
+    let only_local = reads.is_none_or(|r| {
+        r.iter()
+            .all(|f| joins.first().is_some_and(|j| *f == j.local_field))
+    });
+    if sort.is_some() && !(only_local && joins.len() == 1) && reads.is_some_and(|r| !r.is_empty()) {
+        return None;
+    }
     // A query an index serves is fetched under the first join as a `find`'s
     // is (measured 8.2.11, RM-827); a `COUNT_SCAN` has no record to join.
     if joins.is_empty() || front.seek.as_ref().is_some_and(|s| !s.fetched) {
@@ -323,7 +337,7 @@ pub(super) fn build(
             collation.is_some(),
             &mut slots,
         )?,
-        None => super::find::unsorted(uuid, front, projection, &mut slots)?,
+        None => super::find::unsorted(uuid, front, projection, reads, &mut slots)?,
     };
     // The collator's slot is the first after the query's scan and paging,
     // or the one a sort took for its keys (measured 8.2.11, RM-1062).
@@ -607,6 +621,32 @@ pub(super) fn build(
             }
         }
         current = result;
+        // A `$group` after the joins reads its fields from each join's
+        // object in turn, in one project at the join's node (measured
+        // 8.2.11, RM-827); the last join's are the group's own.
+        if i + 1 < joins.len() {
+            let binds: Vec<(Slot, Expr)> = reads
+                .into_iter()
+                .flatten()
+                .map(|f| {
+                    let get = Expr::func(
+                        "getField",
+                        vec![
+                            Expr::Slot(current),
+                            Expr::Const(Some(Bson::String(f.clone()))),
+                        ],
+                    );
+                    (slots.next(), get)
+                })
+                .collect();
+            if !binds.is_empty() {
+                root = Stage::Project {
+                    node,
+                    binds,
+                    input: Box::new(root),
+                };
+            }
+        }
         let mut eq = doc! {
             "stage": "EQ_LOOKUP",
             "planNodeId": node as i32,

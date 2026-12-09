@@ -108,8 +108,11 @@ pub(crate) fn added_plan(uuid: &str, front: &Front, adds: &[Document]) -> Option
 /// The plan for `joins` (`$lookup` stages on `localField` / `foreignField`,
 /// in order) over `front`, a collection scan of the collection whose UUID
 /// is `uuid` (RM-683), under the `$project` in front `projection`
-/// (RM-827); `last`: nothing classic follows. `None` when it is outside
-/// what is built here.
+/// (RM-827); `last`: nothing classic follows; `reads`: the fields a
+/// `$group` after the joins reads, which the scan reads under a projection
+/// of several fields (RM-827). `None` when it is outside what is built
+/// here.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn lookup_plan(
     uuid: &str,
     front: &Front,
@@ -118,15 +121,22 @@ pub(crate) fn lookup_plan(
     collation: Option<&secantus_core::collation::Collation>,
     sort: Option<&[(String, bool)]>,
     projection: Option<&Document>,
+    reads: Option<&std::collections::BTreeSet<String>>,
 ) -> Option<Plan> {
-    lookup::build(uuid, front, joins, last, collation, sort, projection)
+    lookup::build(uuid, front, joins, last, collation, sort, projection, reads)
 }
 
 /// `group` (a `$group` spec) over `plan`, the `$lookup`s it follows
-/// (RM-827), the first of which joins on `local`; `last`: nothing classic
-/// follows. `None` when it is outside what is built here.
-pub(crate) fn group_after(plan: Plan, group: &Document, local: &str, last: bool) -> Option<Plan> {
-    group::after(plan, group, local, last)
+/// (RM-827); `last`: nothing classic follows. `None` when it is outside
+/// what is built here.
+pub(crate) fn group_after(plan: Plan, group: &Document, last: bool) -> Option<Plan> {
+    group::after(plan, group, last)
+}
+
+/// The top-level fields a `$group` spec reads, sorted; `None` when it
+/// reads anything but fields and constants (RM-827).
+pub(crate) fn group_reads(group: &Document) -> Option<std::collections::BTreeSet<String>> {
+    group::reads(group)
 }
 
 /// The plan mongod builds over a collection that does not exist.

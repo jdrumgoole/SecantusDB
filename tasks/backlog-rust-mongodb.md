@@ -1206,16 +1206,16 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       Backlog-ID: RM-1087
 - [ ] **A `$lookup` beside other pushed stages is explained as a classic
       stage.** mongod 8.2.11 runs a `$lookup` in SBE after a `$group`
-      in front, and with a `$group` after it on its `as` field or on a
-      field besides the local one, a `$group` followed by a `$limit`, and
+      in front, and with a `$group` after it on its `as` field, a
+      `$group` followed by a `$limit`, and
       a `$count` behind a `$skip` (a `$sort` that reads the
       `as`, or stands behind an `$addFields`, stays classic behind a
       `$cursor` holding the `$lookup`'s SBE plan); this server explains
       each as a classic `$cursor` and `$lookup`. Measured: a `$group` on the
-      `as` field numbers each slot one higher than the local-field case,
-      and one on another field `b` scans `b` into a slot under a
-      `makeBsonObj(MakeObjSpec([a, b], Closed, RetNothing, 0), s1)`.
-      Built since 2026-12-07: a `$group` on the local field (or a constant)
+      `as` field numbers each slot one higher than the local-field case.
+      Built since 2026-12-09: a `$group` on any top-level fields (the scan
+      reads them, sorted; each join's object has them read by `getField`
+      in one project; not behind a sort). Built since 2026-12-07: a `$group` on the local field (or a constant)
       or a `$count` as the last stage pushed (`group.rs`'s `after`: a
       `getField` of the joined object at the join's node, no sort, seek or
       collation). Built since 2026-11-30: a
@@ -1253,16 +1253,18 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       counts and `originatingCommand`. Since 2026-12-07 a session idle in an
       open transaction is an `idleSession` row with all of mongod's fields
       (its last connection, and a `transaction` block with its active and
-      inactive times and its `readConcern`). Open:
-      - `numInterruptChecks`, `queryShapeHash` and `delinquencyInfo` are
-        absent from a command's row;
+      inactive times and its `readConcern`). Since 2026-12-09 a command's
+      row has `numInterruptChecks` (live, the count its slow-query line
+      prints; mongod's own count of a slow `$expr` filter ran ~20x higher)
+      and `queryShapeHash`. Open:
+      - `delinquencyInfo` is absent from a command's row;
       - `allUsers` is not applied (every user's operations are listed);
       - a running getMore's `cursor` block has only its id and opid;
       - an `idleSession` row's `readTimestamp` is listed only for a
         transaction at `local` (mongod's Timestamp(0, 0)); a `majority` or
         `snapshot` one's read timestamp is not kept, so it is absent.
       Backlog-ID: RM-216
-      Verify: tests/backlog/test_rm_216_current_op_fields.py::test_a_running_commands_row_counts_its_interrupt_checks
+      Verify: tests/backlog/test_rm_216_current_op_fields.py::test_a_running_get_mores_cursor_block_has_mongods_fields
 - [ ] **A queued `dbCheck` run counts no interrupt check; `applyOps` does not import a collection.**
       Since 2026-11-30 `dbCheck` parses its options, bounds its batches,
       queues its background runs, throttles its checks, reads an
@@ -1365,11 +1367,14 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       projection the index covers (`PROJECTION_COVERED` over the `IXSCAN`,
       no `seek`), with a skip, a limit or a sort the index gives, and
       since 2026-12-07 one computing fields from key fields
-      (`PROJECTION_DEFAULT`, `newBsonObj` of the key's slots)
+      (`PROJECTION_DEFAULT`, `newBsonObj` of the key's slots), and since
+      2026-12-09 one with a `$mod` the `IXSCAN` checks on its keys (a
+      `filter` over the `ixseek` on the key field's slot, no `traverseF`)
       (`explain/sbe/find.rs`). Also not
-      built, measured 2026-11-30 on 8.2.11: a filter over a covered
-      `IXSCAN` (`{x: {$mod: [2, 1]}}`: a `filter` over the `ixseek` on the
-      key field's slot, with no `traverseF`); a blocking sort over a
+      built: any other key filter over a covered `IXSCAN`, or one on a key
+      field the projection does not read (unmeasured); a covered
+      projection over an `ixscan_generic` (`{x: {$ne: 3}}`, measured
+      2026-12-09); and, measured 2026-11-30 on 8.2.11, a blocking sort over a
       covered projection (`SORT` over `PROJECTION_COVERED`, its keys
       `getSortKeyAsc` of the key fields' slots, carrying the object). Also
       not built: a sort of index keys below the fetch (a `SORT` of type

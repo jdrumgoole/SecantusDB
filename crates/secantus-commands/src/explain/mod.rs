@@ -3183,7 +3183,50 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                     })
                 }
                 .and_then(|joins| {
-                    sbe::lookup_plan(
+                    // A `$group` after the joins: the fields it reads, none
+                    // of them a join's `as`, and the projection under the
+                    // joins those and the local field (RM-827).
+                    let reads = match &front.group {
+                        // A seek under the join is not measured with a group.
+                        Some(_) if sought => return None,
+                        Some(g) => {
+                            let reads = sbe::group_reads(g)?;
+                            let locals: Vec<&str> = front
+                                .lookups
+                                .iter()
+                                .map(|l| {
+                                    l.get_str("localField")
+                                        .map(|f| f.split('.').next().unwrap_or(f))
+                                })
+                                .collect::<Result<_, _>>()
+                                .ok()?;
+                            let joined = front.lookups.iter().any(|l| {
+                                l.get_str("as").is_ok_and(|a| {
+                                    let root = a.split('.').next().unwrap_or(a);
+                                    reads.contains(root)
+                                })
+                            });
+                            let kept: std::collections::BTreeSet<&str> = locals
+                                .into_iter()
+                                .chain(reads.iter().map(String::as_str))
+                                .filter(|k| *k != "_id")
+                                .collect();
+                            let projected = s.projection.as_ref().is_some_and(|p| {
+                                p.iter().filter(|(k, _)| *k != "_id").all(|(k, v)| {
+                                    matches!(
+                                        v,
+                                        Bson::Boolean(true) | Bson::Int32(1) | Bson::Int64(1)
+                                    ) && kept.contains(k.as_str())
+                                }) && kept.iter().all(|k| p.contains_key(*k))
+                            });
+                            if joined || !projected {
+                                return None;
+                            }
+                            Some(reads)
+                        }
+                        None => None,
+                    };
+                    let plan = sbe::lookup_plan(
                         &uuid,
                         &on,
                         &joins,
@@ -3191,22 +3234,12 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                         collation.as_ref(),
                         sort.as_deref(),
                         projection,
-                    )
-                })
-                .and_then(|plan| match &front.group {
-                    // A seek under the join is not measured with a group.
-                    Some(_) if sought => None,
-                    // Only the local field is projected under the join.
-                    Some(g) => {
-                        let local = front.lookups[0].get_str("localField").ok()?;
-                        let only_local = s.projection.as_ref().is_some_and(|p| {
-                            p.keys().filter(|k| *k != "_id").eq(std::iter::once(local))
-                        });
-                        only_local
-                            .then(|| sbe::group_after(plan, g, local, last))
-                            .flatten()
+                        reads.as_ref(),
+                    )?;
+                    match &front.group {
+                        Some(g) => sbe::group_after(plan, g, last),
+                        None => Some(plan),
                     }
-                    None => Some(plan),
                 })
             } else {
                 None
@@ -3849,13 +3882,20 @@ fn find_covered_seek(plan: &Node) -> Option<sbe::Seek> {
     let Node::IxScan(ix) = &**input else {
         return None;
     };
-    if !fetchable(ix) || ix.index.is_multikey() {
+    // A filter the index scan checks against its keys is a `filter` over
+    // the `ixseek`, on the key fields' slots (measured 8.2.11, 2026-11-30).
+    let key_filter = ix.filter.clone();
+    let unfiltered = node::IxScan {
+        filter: None,
+        ..ix.clone()
+    };
+    if !fetchable(&unfiltered) || ix.index.is_multikey() {
         return None;
     }
     let mut described = Node::IxScan(ix.clone()).to_doc(None);
     described.remove("stage");
     // As under a fetch, the intervals may be several.
-    let mut seek = index_seek(ix, described, None, true)?;
+    let mut seek = index_seek(ix, described, key_filter, true)?;
     seek.fetched = false;
     Some(seek)
 }
