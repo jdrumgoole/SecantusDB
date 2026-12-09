@@ -3018,6 +3018,7 @@ _TOTAL = {"$group": {"_id": None, "s": {"$sum": "$v"}}}
             {"$sort": {"m": 1}},
             {"$group": {"_id": "$m", "s": {"$sum": "$v"}}},
         ],
+        [{"$group": {"_id": "$m.x"}}],
     ],
     ids=str,
 )
@@ -3031,7 +3032,9 @@ def test_a_time_series_group_reads_as_many_buckets_as_mongod(
     and one bucket for each it reaches, and sorts nothing (300, 50 under
     `{m: {$lt: 50}}`, 5 under a `$limit: 5`; measured 2026-12-07). After a
     `$match` on measurements the sort stays above the unpacking: a COLLSCAN
-    of the 300 buckets and a SORT. This server counted none."""
+    of the 300 buckets and a SORT. A `$group` with no accumulator on a path
+    in the meta field is no DISTINCT_SCAN: a COLLSCAN of the 300 buckets.
+    This server counted none."""
     _same_line_counts(rust_mongo, mongod_rs, lambda d: list(d.ts.aggregate(pipeline)), _many_series)
 
 
@@ -3044,7 +3047,6 @@ def test_a_time_series_group_reads_as_many_buckets_as_mongod(
         [{"$sort": {"m": 1}}, {"$group": {"_id": "$m"}}],
         [{"$project": {"m": 1}}, {"$group": {"_id": "$m"}}],
         [{"$set": {"w": "$m"}}, {"$match": {"w": {"$gte": 2}}}, _TOTAL],
-        [{"$group": {"_id": "$m.x"}}],
     ],
     ids=str,
 )

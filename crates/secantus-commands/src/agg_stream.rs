@@ -674,8 +674,20 @@ fn group_beside(
     {
         return None;
     }
+    // A `$group` with no accumulator on a path inside the meta field is no
+    // DISTINCT_SCAN: mongod 8.2.11 scans every bucket (measured 2026-11-30,
+    // 300 of 300 for `{_id: "$m.x"}`).
+    let in_meta = |g: &Document| {
+        meta.is_some_and(|m| {
+            g.get_str("_id").is_ok_and(|id| {
+                id.strip_prefix('$')
+                    .and_then(|p| p.strip_prefix(m))
+                    .is_some_and(|r| r.starts_with('.'))
+            })
+        })
+    };
     let bare = stage_name(&pipeline[at]) == "$group"
-        && matches!(spec(&pipeline[at]), Some(Bson::Document(g)) if g.len() == 1);
+        && matches!(spec(&pipeline[at]), Some(Bson::Document(g)) if g.len() == 1 && !in_meta(&g));
     if bare {
         return None;
     }
