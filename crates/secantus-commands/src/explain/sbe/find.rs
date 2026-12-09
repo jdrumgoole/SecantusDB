@@ -654,7 +654,7 @@ impl ComputedProjection {
 /// The plan for the `find` whose query is `front` and whose projection is
 /// `spec` (`None` or empty: none), over the collection whose UUID is `uuid`.
 pub(super) fn build(uuid: &str, front: &Front, spec: Option<&Document>) -> Option<Plan> {
-    unsorted(uuid, front, spec, &mut Slots(0)).map(|on| on.plan)
+    unsorted(uuid, front, spec, None, &mut Slots(0)).map(|on| on.plan)
 }
 
 /// A query's plan, as a `$lookup` builds on it (RM-827).
@@ -676,6 +676,7 @@ pub(super) fn unsorted(
     uuid: &str,
     front: &Front,
     spec: Option<&Document>,
+    reads: Option<&BTreeSet<String>>,
     slots: &mut Slots,
 ) -> Option<Under> {
     let filter_frames = front.filter.as_ref().map_or(0, |f| f.frames());
@@ -707,8 +708,11 @@ pub(super) fn unsorted(
         Some(_) => None,
         None => Some(computed(spec)?),
     };
-    // One field kept: `newBsonObj` of the field the scan reads.
+    // One field kept: `newBsonObj` of the field the scan reads. Under a
+    // join a `$group` reads several: the scan reads those (RM-827).
+    let several = p.as_ref().is_some_and(|p| p.single().is_none());
     let read: BTreeSet<String> = match &c {
+        None if several && reads.is_some() => reads?.clone(),
         Some(c) => c.reads(),
         None => p
             .as_ref()?

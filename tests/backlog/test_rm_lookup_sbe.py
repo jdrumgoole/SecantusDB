@@ -249,8 +249,6 @@ def _shapes(client: Any) -> dict:
         "match after on another field": [_join(), {"$match": {"a": 1}}],
         "group before": [{"$group": {"_id": "$a"}}, _join(localField="_id")],
         "group on the as field": [_join(), {"$group": {"_id": "$z"}}],
-        "group on another field": [_join(), {"$group": {"_id": "$b"}}],
-        "group on two fields": [_join(), {"$group": {"_id": "$a", "t": {"$max": "$b"}}}],
         "group then limit": [_join(), {"$group": {"_id": "$a"}}, {"$limit": 1}],
         "skip before a count": [{"$skip": 1}, _join(), {"$count": "n"}],
     }
@@ -264,8 +262,8 @@ def test_a_lookup_among_other_pushed_stages_is_explained_as_sbe(
     mongod_rs: Any,  # noqa: F811
 ) -> None:
     """mongod 8.2.11 runs a `$lookup` in SBE beside a `$group` before it, a
-    `$group` after it on its `as` field or on a field besides the local one,
-    a `$group` with a `$limit` after it, and a `$count` behind a `$skip`;
+    `$group` after it on its `as` field, a `$group` with a `$limit` after
+    it, and a `$count` behind a `$skip`;
     this server explains each as a classic `$cursor` and `$lookup`."""
     assert _shapes(rust_mongo) == _shapes(mongod_rs)
 
@@ -319,6 +317,44 @@ def test_a_lookup_before_a_group_is_explained_as_sbe(
     behind the `$cursor`); this server explained it as a classic `$cursor`
     and `$lookup`."""
     assert _grouped_after(rust_mongo) == _grouped_after(mongod_rs_no_yield)
+
+
+def _grouped_on_other_fields(client: Any) -> dict:
+    other = {"$group": {"_id": "$b"}}
+    pipelines = {
+        "another field": [_join(), other],
+        "two fields": [_join(), {"$group": {"_id": "$a", "t": {"$max": "$b"}}}],
+        "key after the accumulator's": [_join(), {"$group": {"_id": "$b", "t": {"$max": "$a"}}}],
+        "three fields with _id": [
+            _join(),
+            {"$group": {"_id": "$arr", "t": {"$max": "$b"}, "u": {"$sum": "$_id"}}},
+        ],
+        "object key": [_join(), {"$group": {"_id": {"x": "$b", "y": "$a"}}}],
+        "match in front": [{"$match": {"a": {"$gt": 1}}}, _join(), other],
+        "two joins": [_join(), _join(**{"as": "w"}), other],
+        "two joins on the local field": [_join(), _join(**{"as": "w"}), {"$group": {"_id": "$a"}}],
+        "two joins on other locals": [
+            _join(),
+            _join(localField="b", **{"as": "w"}),
+            {"$group": {"_id": "$arr", "t": {"$max": "$_id"}}},
+        ],
+    }
+    return {name: _sbe_run(client, p) for name, p in pipelines.items()}
+
+
+@pytest.mark.backlog_fixed("RM-827")
+def test_a_lookup_before_a_group_on_other_fields_is_explained_as_sbe(
+    rust_mongo: Any,
+    mongod_rs_no_yield: Any,
+) -> None:
+    """mongod 8.2.11 runs a `$lookup` followed by a `$group` on fields
+    besides the local one in SBE: the scan reads the group's fields, the
+    projection under the join keeps them and the local field, and each
+    join's object has them read by `getField`, in sorted order; this
+    server explained it as a classic `$cursor` and `$lookup`."""
+    theirs = _grouped_on_other_fields(mongod_rs_no_yield)
+    assert all(shape[1] is not None for shape in theirs.values())
+    assert _grouped_on_other_fields(rust_mongo) == theirs
 
 
 def _sbe_run(client: Any, pipeline: list, indexes: tuple = (), local: list | None = None) -> Any:
