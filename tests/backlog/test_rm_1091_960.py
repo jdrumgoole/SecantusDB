@@ -29,27 +29,27 @@ def _bounds(client: Any, flt: dict, collation: dict | None = None) -> dict:
     return {k: repr(plan.get(k)) for k in ("stage", "direction", "minRecord", "maxRecord")}
 
 
-@pytest.mark.backlog("RM-1091")
+@pytest.mark.backlog_fixed("RM-1091")
 def test_an_id_eq_decimal_nan_under_a_collation_prints_the_brackets_double(
     rust_mongo: Any, mongod: Any
 ) -> None:
     """mongod 8.2.11: `{_id: Decimal128('NaN')}` under a collation is a
     CLUSTERED_IXSCAN with `minRecord` the double `nan` and `maxRecord` the
-    Decimal128 NaN; this server prints the Decimal128 for both."""
+    Decimal128 NaN; this server printed the Decimal128 for both."""
     flt, coll = {"_id": Decimal128("NaN")}, {"locale": "en"}
     expected = _bounds(mongod, flt, coll)
     assert expected["minRecord"] == "nan", expected
     assert _bounds(rust_mongo, flt, coll) == expected
 
 
-@pytest.mark.backlog("RM-1091")
+@pytest.mark.backlog_fixed("RM-1091")
 @pytest.mark.parametrize("op", ["$gt", "$gte", "$lt", "$lte"])
 def test_an_id_against_code_with_scope_is_a_bounded_clustered_scan(
     rust_mongo: Any, mongod: Any, op: str
 ) -> None:
     """mongod 8.2.11 bounds `{_id: {op: Code('', {})}}` from `Code('', {})` to
-    MaxKey (`$gt`, `$gte`) or to itself (`$lt`, `$lte`); this server has no
-    bracket for code with scope and scans the collection."""
+    MaxKey (`$gt`, `$gte`) or to itself (`$lt`, `$lte`); this server had no
+    bracket for code with scope and scanned the collection."""
     flt = {"_id": {op: Code("", {})}}
     expected = _bounds(mongod, flt)
     assert expected["stage"] == "'CLUSTERED_IXSCAN'", expected

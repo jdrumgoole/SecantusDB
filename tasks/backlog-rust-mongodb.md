@@ -2811,22 +2811,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       Verify: tests/backlog/test_rm_843_concurrent_write.py::test_an_update_many_reaches_a_document_inserted_during_its_yield
       Backlog-ID: RM-843
 
-## Found reading this Mac's crash reports (2026-11-29)
-
-- [ ] **Two clustered `_id` bounds left over from RM-949.** mongod
-      8.2.11 prints the bracket's double for an `$eq` of Decimal128 NaN
-      (`minRecord`) under a collation, and bounds a clustered `_id`
-      compared to code with scope from `Code("", {})` to MaxKey;
-      `rid_bracket` has no bracket for code with scope. Found fixing
-      RM-822; split from RM-949 when its MinKey / MaxKey bounds were fixed.
-      Reproduced 2026-12-09 (mongod 8.2.11, debug build): `{_id:
-      Decimal128('NaN')}` under `{locale: 'en'}` prints `minRecord` the
-      double `nan` there and the Decimal128 here; `$gt`, `$gte`, `$lt` and
-      `$lte` of `Code('', {})` are a CLUSTERED_IXSCAN there and a COLLSCAN
-      here.
-      Verify: tests/backlog/test_rm_1091_960.py::test_an_id_eq_decimal_nan_under_a_collation_prints_the_brackets_double, tests/backlog/test_rm_1091_960.py::test_an_id_against_code_with_scope_is_a_bounded_clustered_scan
-      Backlog-ID: RM-1091
-
 ## Found working RM-915, collated clustered scans (2026-12-01)
 
 - [ ] **A descending sort on a clustered `_id` under another collation.**
