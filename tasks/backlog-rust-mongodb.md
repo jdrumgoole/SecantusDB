@@ -1278,7 +1278,7 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
         locks, execution tickets and flow control tickets are its own and
         mongod's batch by batch (RM-216 has the other operations' rows),
         and so since 2026-12-07 is a batch's `numInterruptChecks` under each
-        write concern. A queued run has 1 there and 0 here. mongod's
+        write concern, and since 2026-12-09 a queued run's. mongod's
         row of a run just killed had `msg` and no `progress` (seen once);
         here it keeps both;
       - a record of an `extraIndexKeysCheck` abandoned in a batch has only
@@ -1306,7 +1306,7 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
         imports the WiredTiger files it names -- with an empty
         `catalogEntry` 8.2.11 exits, so its answer is unmeasured).
       Carried over from RM-416, 2026-11-14.
-      Verify: tests/backlog/test_rm_688_db_check.py::test_a_queued_db_check_counts_one_interrupt_check
+      Verify: none -- each part left was seen once, waits on a decision, or has no mongod answer to assert
       Backlog-ID: RM-688
 - **Scope decision — FTDC has no `tcmalloc` section, which Linux mongod's
   has** (Joe, 2026-12-01: keep mimalloc; this was RM-690). The section is

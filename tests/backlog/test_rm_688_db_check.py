@@ -504,12 +504,12 @@ def test_kill_op_ends_a_queued_db_check(rust_mongo: Any) -> None:
     _seed(client)
 
 
-@pytest.mark.backlog("RM-688")
+@pytest.mark.backlog_fixed("RM-688")
 def test_a_queued_db_check_counts_one_interrupt_check(rust_mongo: Any) -> None:
     """mongod 8.2.11's row of a run queued behind another has
     `numInterruptChecks: 1` (measured 2026-11-30, RM-688's prose); this
-    server's has 0. Not compared live: mongod's queue can stop until a
-    restart (see `test_kill_op_ends_a_queued_db_check`)."""
+    server's had 0: its wait for a turn counted no check. Not compared
+    live: mongod's queue can stop until a restart (see `test_kill_op_ends_a_queued_db_check`)."""
     client = rust_mongo
     _big(client)
     client[DB].other.insert_one({"_id": 1})

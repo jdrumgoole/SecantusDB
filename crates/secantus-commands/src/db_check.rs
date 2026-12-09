@@ -183,6 +183,11 @@ impl DbCheckRuns {
         let _waiting = Waiting::new(op);
         let mut state = lock(&self.state);
         loop {
+            // mongod 8.2.11 waits for its turn on a condition that checks
+            // for an interrupt before it waits (`numInterruptChecks: 1` on
+            // a queued run) and each time it wakes.
+            secantus_core::deadline::count_check();
+            op.check_counted();
             if state.stopping || op.killed() {
                 return false;
             }
