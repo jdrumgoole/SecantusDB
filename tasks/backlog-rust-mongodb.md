@@ -902,8 +902,7 @@ These are explicit non-goals. Don't add them without a reason.
         600}}`, 32 under `{v: {$gte: 400}}`; not yet explained, measured
         2026-12-07); after a `$match` on a renamed meta field, or with a
         `$match` after the `$group`; one with no accumulator after a
-        `$sort` or `$project` of the meta field (a DISTINCT_SCAN), or on a
-        path in it; and one after a `$sort`, or a distinct one, beside
+        `$sort` or `$project` of the meta field (a DISTINCT_SCAN); and one after a `$sort`, or a distinct one, beside
         indexes of the collection's own. (The other shapes
         `test_a_time_series_group_*` compare count as mongod's do.)
       (A `$text` read is out of scope with text search, §4.)
