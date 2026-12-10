@@ -1730,21 +1730,30 @@ fn candidate_uses(
         .flat_map(|ix| uses_of(ix, leaves, parts, q))
         .filter(|u| u.leads)
         .collect();
-    // A unique index pinned to one key by its predicates is the plan, with
-    // nothing to try against it (measured 8.2.11: `{_id: 3, a: 3}` with
-    // `a_1` reports no rejected plans).
-    let unique_point = |u: &IndexUse| {
-        u.index.unique
-            && !u.index.is_multikey()
-            && u.bounds
-                .iter()
-                .all(|list| matches!(list.as_slice(), [one] if one.is_point()))
-    };
-    if uses.iter().any(unique_point) {
-        uses.into_iter().filter(unique_point).collect()
-    } else {
-        uses
+    // `QueryPlannerIXSelect::stripUnneededAssignments`: under an AND, the
+    // first equality an index that is unique on its one field serves is the
+    // plan, every other assignment cleared with nothing to try against it
+    // (mongod r8.2.11, `planner_ixselect.cpp`; measured: `{_id: 3, a: 3}`
+    // with `a_1` reports no rejected plans). A query that is one predicate
+    // is no AND, and keeps every index it could read.
+    if parts.len() >= 2 {
+        for leaf in leaves.iter().filter(|l| !l.derived) {
+            if leaf.pred.len() != 1 || !leaf.pred.contains_key("$eq") {
+                continue;
+            }
+            let unique_on = |u: &IndexUse| {
+                u.index.unique
+                    && u.index.key.len() == 1
+                    && u.index.position(&leaf.path) == Some(0)
+                    && u.index.clustered.is_none()
+            };
+            if let Some(at) = uses.iter().position(unique_on) {
+                let mut uses = uses;
+                return vec![uses.swap_remove(at)];
+            }
+        }
     }
+    uses
 }
 
 /// The index access for a conjunction, if any index is worth reading.
