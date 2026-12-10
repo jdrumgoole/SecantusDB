@@ -175,12 +175,14 @@ pub(crate) fn is_change_stream_refusal(name: &str, doc: &Document, reply: &Docum
 
 /// Whether `doc` is an `insert`, `update` or `delete` of a view.
 pub(crate) fn is_view_write(name: &str, doc: &Document, ctx: &CommandContext) -> bool {
-    matches!(name, "insert" | "update" | "delete")
-        && ctx.storage.as_ref().is_some_and(|storage| {
-            doc.get_str(name).is_ok_and(|coll| {
-                coll != "system.views" && is_view(storage.as_ref(), &ctx.db_name, coll)
-            })
+    matches!(
+        name,
+        "insert" | "update" | "delete" | "findAndModify" | "findandmodify"
+    ) && ctx.storage.as_ref().is_some_and(|storage| {
+        doc.get_str(name).is_ok_and(|coll| {
+            coll != "system.views" && is_view(storage.as_ref(), &ctx.db_name, coll)
         })
+    })
 }
 
 /// The reply to an `insert`, `update` or `delete` of a view, or `None` to
@@ -257,6 +259,16 @@ pub(crate) fn write_refusal(name: &str, doc: &Document, ctx: &CommandContext) ->
             reply.insert("ok", 1.0);
             Some(reply)
         }
+        "findAndModify" | "findandmodify" => {
+            let coll = doc.get_str(name).ok()?;
+            if !view(coll) || doc.get("autocommit") == Some(&Bson::Boolean(false)) {
+                return None;
+            }
+            let _slow = crate::slowop::enter(ctx);
+            let _current = crate::lock_manager::enter(ctx.locks.as_ref());
+            let _rounds = crate::lock_manager::view_find_and_modify_rounds(db, coll);
+            Some(unsupported(not_a_collection(&format!("{db}.{coll}"))))
+        }
         _ => None,
     }
 }
@@ -272,6 +284,14 @@ pub(crate) fn refusal(name: &str, doc: &Document, ctx: &CommandContext) -> Optio
         // A write is refused where mongod refuses it, holding its session
         // and its locks: `write_refusal`, from `run_handler` (RM-589).
         "insert" | "update" | "delete" => None,
+        // A `findAndModify` outside a transaction is refused in the run
+        // after its session is checked out, taking the rounds mongod takes
+        // before it finds the view (`write_refusal`).
+        "findAndModify" | "findandmodify"
+            if doc.get("autocommit") != Some(&Bson::Boolean(false)) =>
+        {
+            None
+        }
         "findAndModify" | "findandmodify" | "createIndexes" | "listIndexes" | "dropIndexes"
         | "deleteIndexes" | "collStats" | "collstats" => {
             let coll = doc.get_str(name).ok()?;

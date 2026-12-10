@@ -248,7 +248,7 @@ impl Column {
     /// Every index over such a column keys it trimmed (`bcTruelen`):
     /// `key_field` for a written-`bpchar` key
     /// (`is_written_bpchar_key`), an expression index for a UNIQUE or a
-    /// CREATE INDEX. A store this server can open (format 14) was written
+    /// CREATE INDEX. A store this server can open (format 15) was written
     /// after RP-693 step 2 made a UNIQUE that expression index; a plain
     /// CREATE INDEX made before this layout is a storage index over the
     /// value, which a filter on the column no longer reads.

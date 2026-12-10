@@ -1989,7 +1989,7 @@ _FIND_AND_MODIFY_UNCOUNTED = {
 }
 
 
-@pytest.mark.backlog("RM-1103")
+@pytest.mark.backlog_fixed("RM-1103")
 def test_the_remaining_find_and_modify_shapes_count_their_interrupt_checks(
     rust_mongo: Any, mongod_rs: Any
 ) -> None:
@@ -2016,6 +2016,95 @@ def test_the_remaining_find_and_modify_shapes_count_their_interrupt_checks(
         if counts["rust"] != counts["mongod"]:
             differ[name] = counts
     assert not differ, differ
+
+
+def _capped(d: Any) -> None:
+    d.command("create", "cap", capped=True, size=10000)
+    d.cap.insert_many([{"_id": 1}, {"_id": 2, "x": 1}])
+
+
+#: `findAndModify` shapes over a capped collection, a view and a collection
+#: that is not there: a write that inserts or removes a capped collection's
+#: record (an update that changes its size does both) takes its `Metadata`
+#: lock, a view's refusal takes a write round and the last-op waits, an upsert
+#: that creates its collection reads its `_id` by IDHACK (measured 8.2.11,
+#: 2026-12-10, RM-1103).
+_FIND_AND_MODIFY_CAPPED = {
+    "in place": lambda d: _w1(_plain(d)).database.cap.find_one_and_update(
+        {"_id": 2}, {"$set": {"x": 3}}
+    ),
+    "grows": lambda d: _w1(_plain(d)).database.cap.find_one_and_update(
+        {"_id": 1}, {"$set": {"a": 1}}
+    ),
+    "shrinks": lambda d: _w1(_plain(d)).database.cap.find_one_and_update(
+        {"_id": 2}, {"$unset": {"x": 1}}
+    ),
+    "grows by a field": lambda d: _w1(_plain(d)).database.cap.find_one_and_update(
+        {"x": 1}, {"$set": {"x": 3, "b": "abcdef"}}
+    ),
+    "grows, pipeline": lambda d: _w1(_plain(d)).database.cap.find_one_and_update(
+        {"_id": 1}, [{"$set": {"a": 1}}]
+    ),
+    "replaces": lambda d: _w1(_plain(d)).database.cap.find_one_and_replace({"_id": 1}, {"zz": 1}),
+    "grows, retryable": lambda d: _w1(d).database.cap.find_one_and_update(
+        {"_id": 1}, {"$set": {"a": 1}}
+    ),
+    "removes": lambda d: _w1(_plain(d)).database.cap.find_one_and_delete({"_id": 2}),
+    "removes nothing": lambda d: _w1(_plain(d)).database.cap.find_one_and_delete({"_id": 9}),
+    "finds nothing": lambda d: _w1(_plain(d)).database.cap.find_one_and_update(
+        {"_id": 9}, {"$set": {"x": 3}}
+    ),
+    "upserts": lambda d: _w1(_plain(d)).database.cap.find_one_and_update(
+        {"_id": 9}, {"$set": {"x": 3}}, upsert=True
+    ),
+    "a view of it": lambda d: (
+        d.command("create", "vw", viewOn="cap", pipeline=[]),
+        _expect_error(
+            lambda: _w1(_plain(d)).database.vw.find_one_and_update({"_id": 1}, {"$set": {"a": 1}})
+        ),
+    ),
+    "a view, remove": lambda d: (
+        d.command("create", "vw", viewOn="cap", pipeline=[]),
+        _expect_error(lambda: _w1(_plain(d)).database.vw.find_one_and_delete({"_id": 1})),
+    ),
+    "an upsert by x creating its collection": lambda d: _w1(
+        _plain(d)
+    ).database.nope.find_one_and_update({"x": 1}, {"$set": {"a": 1}}, upsert=True),
+    "an upsert by an _id in creating its collection": lambda d: _w1(
+        _plain(d)
+    ).database.nope.find_one_and_update({"_id": {"$in": [1]}}, {"$set": {"a": 1}}, upsert=True),
+    "an upsert with a projection creating its collection": lambda d: _w1(
+        _plain(d)
+    ).database.nope.find_one_and_update(
+        {"_id": 1}, {"$set": {"a": 1}}, upsert=True, projection={"a": 1}
+    ),
+}
+
+
+@pytest.mark.backlog_fixed("RM-1103")
+@pytest.mark.parametrize("name", list(_FIND_AND_MODIFY_CAPPED))
+def test_a_find_and_modify_of_a_capped_collection_a_view_or_a_missing_one_counts_its_checks(
+    rust_mongo: Any, mongod_rs: Any, name: str
+) -> None:
+    """Each count and lock of these lines is mongod 8.2.11's."""
+    answers = {}
+    for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
+        try:
+            with no_timed_yields(client):
+                lines, _ = logged(
+                    client,
+                    is_mongod,
+                    _capped,
+                    _FIND_AND_MODIFY_CAPPED[name],
+                    keep=frozenset({"findAndModify"}),
+                )
+        finally:
+            while _PLAIN:
+                _PLAIN.pop().close()
+        line = _line(lines, "findAndModify")
+        answers[server] = (line.get("numInterruptChecks"), line.get("locks"))
+    assert answers["mongod"][0] is not None, name
+    assert answers["rust"] == answers["mongod"]
 
 
 def _find_and_modify_plans(rust_mongo: Any, mongod_rs: Any, command: dict) -> dict:
@@ -4320,3 +4409,29 @@ def test_rust_mongo_does_not_yield_on_the_clock_beside_a_yield_free_mongod(
     for client in (rust_mongo, mongod_rs_no_yield):
         got = client.admin.command("getParameter", 1, internalQueryExecYieldPeriodMS=1)
         assert got["internalQueryExecYieldPeriodMS"] == 86_400_000
+
+
+@pytest.mark.backlog("RM-1122")
+def test_an_upsert_creating_its_collection_reports_idhack(rust_mongo: Any, mongod_rs: Any) -> None:
+    """mongod 8.2.11 reads the `_id` lookup of a `findAndModify` upsert that
+    creates its collection by IDHACK (`planSummary: "IDHACK"`, 9 checks); this
+    server's line names the express path (`EXPRESS_IXSCAN { _id: 1 }`) though it
+    counts IDHACK's checks (measured 2026-12-10)."""
+    summaries = {}
+    for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
+        try:
+            with no_timed_yields(client):
+                lines, _ = logged(
+                    client,
+                    is_mongod,
+                    seed,
+                    lambda d: _no_collection(d).find_one_and_update(
+                        {"_id": 1}, {"$set": {"q": 1}}, upsert=True
+                    ),
+                    keep=frozenset({"findAndModify"}),
+                )
+        finally:
+            while _PLAIN:
+                _PLAIN.pop().close()
+        summaries[server] = _line(lines, "findAndModify").get("planSummary")
+    assert summaries["rust"] == summaries["mongod"]

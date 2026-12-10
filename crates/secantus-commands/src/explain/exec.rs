@@ -288,7 +288,6 @@ pub(crate) fn entries(index: &IndexInfo, backward: bool, env: &Env) -> Vec<Entry
             // It keys none that holds none of the other fields either
             // (`{}`, `{v: 1}`; measured 8.2.11, 2026-12-10, RM-1115).
             if leaves.is_empty()
-                && wild.value_at.is_some()
                 && fields.iter().enumerate().any(|(at, (field, _))| {
                     at != at_path
                         && !(wild.path.is_some() && at == at_path + 1)
@@ -900,7 +899,22 @@ impl Scan {
             let Some((field, ahead)) = self.outside(&self.entries[self.pos].0) else {
                 self.keys += 1;
                 self.pos += 1;
-                return Step::Entry(self.entries[self.pos - 1].1);
+                let row = self.entries[self.pos - 1].1;
+                // A multikey metadata key the bounds take in is skipped
+                // with a seek (measured 8.2.11, 2026-12-10: a scan of every
+                // key of `{y: 1, $**: 1}` over a collection holding an
+                // array counts a second seek)...
+                if row == METADATA_ROW {
+                    // ... past every metadata key of the index: they differ
+                    // only in the path they name, and the seek lands beyond
+                    // them all (two paths: one key examined, not two).
+                    self.seeks += 1;
+                    while self.pos < self.entries.len() && self.entries[self.pos].1 == METADATA_ROW
+                    {
+                        self.pos += 1;
+                    }
+                }
+                return Step::Entry(row);
             };
             let key = self.entries[self.pos].0.clone();
             if self.contiguous {
