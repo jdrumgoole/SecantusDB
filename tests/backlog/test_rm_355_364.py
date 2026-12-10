@@ -2633,17 +2633,28 @@ _COMMAND_SHAPES = {
 
 
 @pytest.mark.backlog_fixed("RM-1104")
+@pytest.mark.parametrize("concern", ["w1", "majority"])
 @pytest.mark.parametrize("shape", list(_COMMAND_SHAPES))
 def test_create_indexes_counts_its_own_interrupt_checks(
-    rust_mongo_test_commands: Any, mongod_rs_test_commands: Any, shape: str
+    rust_mongo_test_commands: Any, mongod_rs_test_commands: Any, shape: str, concern: str
 ) -> None:
     """mongod 8.2.11's `createIndexes` command line (on the connection's
-    thread, not the index build thread's) carries `numInterruptChecks` 24 over
-    an empty collection, 18 over none and 13 for an index already there
-    (measured 2026-12-10), and its own `locks`, `flowControl` and execution
-    admissions: a build's locks are its thread's, not the connection's
-    (RM-1104)."""
+    thread, not the index build thread's) and its own `locks`, `flowControl`
+    and execution admissions: a build's locks are its thread's, not the
+    connection's (RM-1104). Under `w: 1` it makes 11 checks over no
+    collection, 17 over an empty one, 9 for an index already there and 19
+    beside a build, on every run (measured 2026-12-10, 20 runs each, under
+    load too). Under the default majority concern it then waits for its last
+    op to be majority committed, which adds 5 checks on most runs and 4 on
+    some (18 and 17 over no collection, 24 and 23 over an empty one, on one
+    run in 15 idle and more under load): the commit point and the journal
+    flusher's thread each wake the waiter, and when both have by the time it
+    runs, it checks once. That count is the scheduler's and no hold on the
+    flusher decides it, so the majority run compares everything but the
+    count, which `w: 1` compares exactly, and this server's wait
+    (`lastop.rs`) is the one mongod makes in most runs."""
     setup, op = _COMMAND_SHAPES[shape]
+    exact = concern == "w1"
     answers = {}
     for server, client, is_mongod in (
         ("rust", rust_mongo_test_commands, False),
@@ -2655,7 +2666,12 @@ def test_create_indexes_counts_its_own_interrupt_checks(
                 is_mongod,
                 setup,
                 lambda d, op=op, client=client: _held_flusher_op(
-                    client, op, d, expect_build=shape == "a build over documents"
+                    client,
+                    (lambda db: op(db.with_options(write_concern=WriteConcern(w=1))))
+                    if exact
+                    else op,
+                    d,
+                    expect_build=shape == "a build over documents",
                 ),
                 keep=frozenset({"createIndexes"}),
             )
@@ -2663,9 +2679,7 @@ def test_create_indexes_counts_its_own_interrupt_checks(
         answers[server] = [
             {
                 **_build_thread_line(a),
-                "numInterruptChecks": (
-                    None if shape == "a build over documents" else a.get("numInterruptChecks")
-                ),
+                "numInterruptChecks": a.get("numInterruptChecks") if exact else None,
             }
             for a in user
         ]

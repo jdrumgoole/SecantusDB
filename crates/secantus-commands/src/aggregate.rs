@@ -988,6 +988,16 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 // (RM-360), as a `find`'s.
                 if !crate::stats_admin::has_stats(storage, &ctx.db_name, c) {
                     crate::explain::plans_nothing();
+                    // A `$sample` of nothing has no cursor stage to take a
+                    // buffer or to tick (RM-1101).
+                    if c == asked
+                        && !crate::explain::order::is_uncounted()
+                        && !doc.contains_key("autocommit")
+                        && read_pipeline.len() == 1
+                        && stage_name(&read_pipeline[0]) == "$sample"
+                    {
+                        secantus_core::deadline::pipeline_counted();
+                    }
                 } else if let Some(e) = pushed_meta_sort_projection_problem(c, &read_pipeline) {
                     return Err(e);
                 } else if c == asked
@@ -9331,6 +9341,7 @@ fn sort_after_cursor_stage(
         if name(only) == "$sample"
             && query.skip == 0
             && query.limit == 0
+            && crate::stats_admin::has_stats(storage, db, coll)
             && !(query.filter.is_empty() && sample_random_cursor(storage, db, coll, only).is_some())
         {
             return Some(AfterCursorStage {
