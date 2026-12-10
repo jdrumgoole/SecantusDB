@@ -559,32 +559,27 @@ These are explicit non-goals. Don't add them without a reason.
         as it runs and lets it go before its line reads its statistics, as
         mongod's does; a retryable one still holds every round to the end
         (its session's row);
-      - a retryable write from a new client reads its session's history,
-        which mongod 8.2.11 counts in the write's line and this server
-        does not (measured 2026-12-10, one-member set, time-based yields
-        off). The write runs `TransactionParticipant::
-        refreshFromStorageIfNeeded`: two reads of `config.transactions`
-        through a `DBDirectClient` under the write's operation, one of them
-        a `find` by `parentLsid` (`sort: {"_id.txnNumber": -1}`, `hint:
-        {$hint: "parent_lsid"}`, `limit: 1`, `projection: {_id: 1}`) that
-        mongod logs as a line of its own (`locks` transition `w` 1, global
-        `r` 3; `queues` ingress 2, execution 3). The write's line then
-        carries one more transition `w`, four more global `r`, three more
-        execution admissions, one more (exempt) ingress admission and eight
-        more interrupt checks: 3 admissions and 19 checks for a later write,
-        6 and 27 for a new client's first, 8 and 35 for the server's first
-        (which also creates `config.transactions`, as this server does).
-        What triggers it is not yet known: the first retryable write of
-        each new `MongoClient` does it (five of five), also its second new
-        session on the same connection, but not a new session of an
-        existing client (a pooled or a fresh `start_session()`, each
-        measured), nor a write with no `txnNumber`. This server has the
-        read (`session::retryable_history`) and neither takes its locks and
-        tickets nor logs its `find`; the trigger and the two reads' own
-        grants and checks need mongod's session catalog and
-        `TransactionParticipant` source to model, not a count per shape,
-        and the `parent_lsid` index the `find` hints is not one this server
-        keeps. Since 2026-12-10 a collectionless `aggregate`'s `$lookup`
+      - a session's history read (`TransactionParticipant::
+        refreshFromStorageIfNeeded`, ported 2026-12-10 from mongod r8.2.11):
+        the first retryable write of a session the session catalog has not
+        seen, a new client's, reads `config.transactions` and logs the
+        `find` by `parentLsid`; this server takes that find's locks,
+        ticket and admissions and counts its interrupt checks (insert,
+        update, delete, `findAndModify`), keeps the `parent_lsid` index, and
+        over a store holding the session's row (a restart) makes the
+        second `find` of the children from the active transaction number on
+        (`_refreshActiveTransactionParticipantsFromStorageIfNeeded`). Still
+        open: a TRANSACTION's first statement. mongod 8.2.11 (measured
+        2026-12-10, a new client) logs the same `find` of
+        `config.transactions` before the statement's line, with locks this
+        server cannot yet explain from the source (`MultiDocumentTransactionsBarrier`
+        `w` 3, transition `w` 4, global `w` 3, database `w` 2, collection
+        `w` 2, no `r`: the same for a read-only transaction), and the
+        statement's line counts 2 ingress and 4 execution admissions (a
+        second statement: 1 and 1) and 27 interrupt checks, which this
+        server's statement lines do not count at all (1, 2 and none). The
+        nested lines' `planningTimeMicros` and storage micros are timing.
+        Since 2026-12-10 a collectionless `aggregate`'s `$lookup`
         and `$unionWith` take an execution ticket for each global IS they
         take (the command's own is let go), so the line's admissions match
         (`test_a_collectionless_aggregate_takes_an_execution_ticket_for_each_read`);
@@ -600,7 +595,7 @@ These are explicit non-goals. Don't add them without a reason.
         needs that failpoint (or a build slow enough to observe) first.
       **Decided (Joe, 2026-11-08): build mongod's execution admission control in full, the faithful option: the ingress controller, then the read and write ticket pools with `throughputProbing` (replacing `admission.rs`'s opt-in write tickets), then the per-command admission counts, so the concurrency cap is on by default as on mongod. Several PRs, in that order.** The ingress controller landed 2026-11-08, the ticket pools 2026-11-09, and the per-command admission counts on the line 2026-11-09; what is left is above.
       Backlog-ID: RM-355
-      Verify: tests/backlog/test_rm_355_364.py::test_the_first_retryable_write_of_a_session_reads_its_history
+      Verify: tests/backlog/test_rm_355_364.py::test_a_transactions_first_statement_reads_its_history
 - [ ] **mongod's `validate` sometimes warns on `config.image_collection`'s
       `_id_` after this server served a mongod-written store.** In
       `test_secantus_serves_the_phase_0b_store_mongod_wrote` (RM-723's
@@ -888,6 +883,16 @@ These are explicit non-goals. Don't add them without a reason.
       multikey metadata key), measured with `{$**: 1}` too.
       Verify: tests/backlog/test_rm_plan_enumerator_leftovers.py::test_a_range_over_a_compound_wildcard_index_seeks_and_examines_as_mongod_does
       Backlog-ID: RM-1115
+- [ ] **A unique index an equality pins hides the sort-free plan.** With
+      `{a: 1, b: 1}` and a unique `{a: 1}`, `find({a: 1}).sort({b: 1})
+      .limit(1)` is LIMIT / FETCH / IXSCAN `a_1_b_1` on mongod 8.2.11
+      (measured 2026-12-10); this server keeps the unique index alone as
+      the plan (`candidate_uses`' rule that `{_id: 3, a: 3}` reports no
+      rejected plans, measured without a sort) and adds a SORT. Find
+      where mongod stops pruning for a sort before changing the rule.
+      Found 2026-12-10 working RM-355.
+      Verify: tests/backlog/test_rm_express_user_index.py::test_a_unique_index_pinned_by_equality_does_not_hide_the_sort_free_plan
+      Backlog-ID: RM-1120
 - [ ] **Some `findAndModify`s print no `numInterruptChecks`.** Since
       2026-12-10 a `findAndModify` of an ordinary collection counts mongod
       8.2.11's checks (26 for a retryable one over twelve documents,

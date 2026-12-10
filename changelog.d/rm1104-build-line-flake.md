@@ -11,3 +11,8 @@ made two checks fewer on `mongod` (71 against 73) and failed the test in CI
 - The test holds the flusher until it is parked (`waitForFailPoint`) and
   releases it 0.3 s after the build's `startIndexBuild` oplog entry is
   written, not on a timer from the operation's start.
+- A `createIndexes` that failed under `w: 1` made 25 interrupt checks on its
+  command's line where `mongod` makes 20; the 5 more belong to the majority
+  write concern's wait, which `w: 1` does not make. The test of that count
+  now asks for `w: 1` (the majority wait's count is 24 to 27 as the journal
+  flusher's timing decides) and holds 120 of 120 runs on `mongod`.

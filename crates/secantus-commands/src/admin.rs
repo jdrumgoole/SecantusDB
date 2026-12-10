@@ -2849,11 +2849,18 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
             // (`create_indexes_cmd.cpp`).
             if build_line.is_some() && (scans || scans_buckets) {
                 log_build_line(ctx, storage, doc, &coll, &build_line, build_started);
-                secantus_core::deadline::count_checks(if ctx.replica_set_name.is_some() {
-                    9
-                } else {
-                    4
-                });
+                // A replica set's majority write concern (the default) waits
+                // for the failed command's last op once more, which makes 5
+                // more checks on mongod's usual run (24 to 27 in all
+                // with the grants of the journal wait, as the flusher's
+                // timing decides); `w: 1` waits for nothing: 20 on every
+                // run (measured 8.2.11, 2026-12-10).
+                let waits = ctx.replica_set_name.is_some()
+                    && doc.get_document("writeConcern").map_or(true, |wc| {
+                        wc.get_bool("j").unwrap_or(false)
+                            || wc.get("w").is_none_or(|w| w.as_str() == Some("majority"))
+                    });
+                secantus_core::deadline::count_checks(if waits { 9 } else { 4 });
             }
             return Ok(failed);
         }
