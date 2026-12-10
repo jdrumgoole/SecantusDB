@@ -205,19 +205,24 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
     let is_remove = truthy(doc.get("remove"));
     let update = doc.get("update");
     // An upsert into a collection that is not there creates it as it
-    // writes; mongod's checks for that create are not where this server's
-    // are (10 to its 9, RM-357), so its line prints none.
-    if upsert && !is_remove {
+    // writes, and plans its `_id` lookup against the collection it made:
+    // IDHACK, which mongod builds without its planner and a check of its own
+    // (9 checks, not the express path's 10; measured 8.2.11, 2026-12-10).
+    if upsert
+        && !is_remove
+        && doc.get("hint").is_none()
+        && doc.get("collation").is_none()
+        && crate::explain::is_id_point(&query)
+    {
         if let Ok(storage) = ctx.storage() {
             if !storage
                 .collection_exists(&ctx.db_name, &coll)
                 .unwrap_or(true)
             {
-                secantus_core::deadline::unmatched();
+                crate::explain::plans_nothing();
             }
         }
     }
-
     // Mutually-exclusive arg validation (FailedToParse, code 9). `remove` is
     // incompatible with all THREE of these; only the first was checked, so
     // `remove` alongside `new` or `upsert` was accepted and the delete ran --
@@ -638,6 +643,9 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
                     Err(e) => return Ok(storage_err_reply(e, validator.as_ref())),
                 };
                 let upserted_id = outcome.upserted_id.unwrap_or(Bson::Null);
+                if upserted_id != Bson::Null && is_capped(storage, &ctx.db_name, &coll) {
+                    crate::lock_manager::note_capped_record_lock()?;
+                }
                 crate::transactions::note_statement(0, crate::transactions::StmtRecord::Delete);
                 let value = if return_new && upserted_id != Bson::Null {
                     match outcome.post_image {
@@ -709,6 +717,9 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
                 repick_count += 1;
                 continue;
             }
+            if is_capped(storage, &ctx.db_name, &coll) {
+                crate::lock_manager::note_capped_record_lock()?;
+            }
             crate::transactions::note_statement(0, crate::transactions::StmtRecord::Delete);
             let value = project_value(matched_doc, fields, &query, &let_vars)?;
             // No `updatedExisting`: mongod reports it only for an UPDATE, and
@@ -754,6 +765,10 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
             }
         }
 
+        // A capped collection's update asks for the document it wrote, to see
+        // whether its size changed.
+        let capped = is_capped(storage, &ctx.db_name, &coll);
+        let want_post = return_new || capped;
         // update: apply it to the matched doc (pipeline-form or operator/replacement).
         let update_result = crate::explain::order::with_matched(storage, matched_row, || {
             if let Some(stages) = pipeline {
@@ -768,7 +783,7 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
                     collation.as_ref(),
                     validator.as_ref(),
                     validator_moderate,
-                    return_new,
+                    want_post,
                 )
             } else {
                 let upd = update
@@ -787,7 +802,7 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
                     collation.as_ref(),
                     validator.as_ref(),
                     validator_moderate,
-                    return_new,
+                    want_post,
                 )
             }
         });
@@ -801,6 +816,16 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
             continue;
         }
         crate::profiler::note_modified(outcome.modified);
+        // An update of a capped collection's document that changes its size
+        // removes the record and inserts another.
+        if outcome.modified > 0 && capped {
+            let resized = outcome.post_image.as_ref().is_some_and(|post| {
+                secantus_core::bsondoc::to_vec(post).is_ok_and(|b| b.len() != matched_bytes.len())
+            });
+            if resized {
+                crate::lock_manager::note_capped_record_lock()?;
+            }
+        }
         if outcome.modified > 0 {
             crate::transactions::note_statement(0, crate::transactions::StmtRecord::Delete);
         }
@@ -824,6 +849,11 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
 }
 
 // --- helpers -------------------------------------------------------------
+
+/// Whether `db.coll` is a capped collection.
+fn is_capped(storage: &dyn crate::storage::Storage, db: &str, coll: &str) -> bool {
+    storage.collection_is_capped(db, coll).unwrap_or(false)
+}
 
 /// What mongod refuses about a pipeline given as the `update`, as a command
 /// error: a stage that is not a document, has no single name, or is unknown,

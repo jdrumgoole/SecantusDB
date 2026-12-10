@@ -20041,16 +20041,7 @@ impl Storage {
             }
         }
         let order = order::bindata_order();
-        // A compound wildcard index is held back from reads: a store
-        // written before RM-1115 keyed no document that holds nothing under
-        // its wildcard field, and a read through its leading fields would
-        // leave such a document out.
-        descs.retain(|d| {
-            !d.hidden
-                && d.collation.is_none()
-                && d.key_order == order
-                && !(d.wildcard.is_some() && d.key_spec.len() > 1)
-        });
+        descs.retain(|d| !d.hidden && d.collation.is_none() && d.key_order == order);
         Ok(descs)
     }
 
@@ -21933,6 +21924,14 @@ impl Storage {
         let mut actual: HashMap<String, HashSet<Vec<u8>>> = HashMap::new();
         for (name, packed) in self.collect_entry_rows(session, db, coll)? {
             if ixkeys::entry_rid(&packed, false) == Some(RecordId::Long(wildcard::metadata_rid())) {
+                // A multikey metadata key is a key of the index no
+                // document owns, one for each array path however many
+                // documents hold it, and `validate` counts it among the
+                // index's keys (mongod 8.2.11: `{x: [1, 2]}` under `{$**:
+                // 1}` is four keys with `_id`'s `y`; RM-1115).
+                if descs.iter().any(|d| d.name == name) {
+                    *keys.entry(name).or_default() += 1;
+                }
                 continue;
             }
             actual.entry(name).or_default().insert(packed);

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import pymongo.errors
 import pytest
 
 
@@ -374,7 +375,7 @@ def test_a_descending_compound_wildcard_index_counts_the_keys_mongod_does(
     assert examined(rust_mongo) == examined(mongod)
 
 
-@pytest.mark.backlog("RM-1115")
+@pytest.mark.backlog_fixed("RM-1115")
 def test_a_range_over_a_compound_wildcard_index_seeks_and_examines_as_mongod_does(
     rust_mongo: Any, mongod: Any
 ) -> None:
@@ -406,3 +407,171 @@ def test_a_range_over_a_compound_wildcard_index_seeks_and_examines_as_mongod_doe
         return got["totalKeysExamined"], scan["seeks"]
 
     assert stats(rust_mongo) == stats(mongod)
+
+
+@pytest.mark.backlog_fixed("RM-1115")
+def test_a_scan_that_takes_in_a_leafless_key_or_a_metadata_key_seeks_as_mongod_does(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """A document with nothing under the wildcard field keeps a key that a
+    scan of the entry of one path meets before that path's keys, and a scan
+    whose bounds take in the multikey metadata key (`y` unbounded) seeks past
+    it once, however many paths hold arrays (measured on mongod 8.2.11,
+    2026-12-10)."""
+
+    def stats(client: Any) -> list:
+        out = []
+        for key, docs, query in [
+            (
+                [("y", -1), ("$**", -1), ("w", 1)],
+                [
+                    {"_id": 1, "y": 2, "x": 5, "w": 0},
+                    {"_id": 2, "y": 2, "x": 3, "w": 0},
+                    {"_id": 3, "y": 1, "x": 4, "w": 0},
+                    {"_id": 4, "y": 2, "v": 1, "w": 0},
+                    {"_id": 5, "y": 0, "v": 1, "w": 0},
+                ],
+                {"y": {"$gt": 0}, "x": {"$gt": 2}},
+            ),
+            (
+                [("y", 1), ("$**", 1)],
+                [
+                    {"_id": 1, "y": 2, "x": [5, 6], "v": [1, 2], "u": [1], "w": 0},
+                    {"_id": 2, "y": 2, "x": 3, "w": 0},
+                    {"_id": 3, "y": 1, "x": 4, "v": [1], "w": 0},
+                    {"_id": 4, "y": 0, "u": [3, 4], "w": 0},
+                ],
+                {"y": {"$exists": True}},
+            ),
+        ]:
+            client.drop_database("rm1115d")
+            col = client.rm1115d.c
+            col.insert_many(docs)
+            col.create_index(key, wildcardProjection={"x": 1, "v": 1, "u": 1})
+            got = client.rm1115d.command(
+                "explain", {"find": "c", "filter": query}, verbosity="executionStats"
+            )["executionStats"]
+            scan = got["executionStages"]["inputStage"]
+            out.append((got["totalKeysExamined"], scan["seeks"]))
+        return out
+
+    assert stats(rust_mongo) == stats(mongod)
+
+
+@pytest.mark.backlog_fixed("RM-1115")
+def test_validate_counts_a_wildcard_indexs_multikey_metadata_keys(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """`validate` counts the metadata key of each array path the index holds
+    (once however many documents hold it), among its keys: an empty array is
+    two keys, its own and the path's (measured on mongod 8.2.11,
+    2026-12-10)."""
+
+    def keys(client: Any) -> list:
+        out = []
+        for spec, kwargs in [
+            ([("$**", 1)], {}),
+            ([("x.$**", 1)], {}),
+            ([("y", 1), ("$**", 1)], {"wildcardProjection": {"x": 1}}),
+        ]:
+            for docs in (
+                [{"x": []}],
+                [{"x": [1, 2]}, {"x": [3]}],
+                [{"x": [{"a": []}]}, {"x": 1}],
+                [{"x": [None]}, {"x": [[1]]}, {"x": {"a": {}}}],
+            ):
+                client.drop_database("rm1115e")
+                col = client.rm1115e.c
+                col.insert_many([{**d, "y": 1} for d in docs])
+                col.create_index(spec, **kwargs)
+                got = client.rm1115e.command("validate", "c", full=True)["keysPerIndex"]
+                out.append({k: v for k, v in got.items() if k != "_id_"})
+        return out
+
+    assert keys(rust_mongo) == keys(mongod)
+
+
+_CW_DOCS = [
+    {"_id": 1, "y": 1, "x": 1, "w": 0},
+    {"_id": 2, "y": 1, "x": 5},
+    {"_id": 3, "y": 2},
+    {"_id": 5},
+    {"_id": 6, "v": 1},
+    {"_id": 7, "x": 3, "z": 1},
+]
+
+
+def _hint_outcome(client: Any, key: list, hint: dict, query: dict) -> Any:
+    client.drop_database("rm1116")
+    col = client.rm1116.c
+    col.insert_many(_CW_DOCS)
+    col.create_index(key, wildcardProjection={"x": 1, "v": 1})
+    try:
+        return sorted(
+            d["_id"]
+            for d in client.rm1116.command({"find": "c", "filter": query, "hint": hint})["cursor"][
+                "firstBatch"
+            ]
+        )
+    except pymongo.errors.OperationFailure as e:
+        return "whole-index" if "whole-index" in str(e) else str(e).split("::")[-1].strip()[:40]
+
+
+@pytest.mark.backlog("RM-1121")
+def test_a_hint_to_a_compound_wildcard_index_is_planned_as_mongod_plans_it(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """mongod 8.2.11 answers `{y: 1}` hinted to `{y: 1, $**: 1}` (the entry
+    that names no path, bounded on `y`), refuses `{x: 1}` with `$hint:
+    refusing to build whole-index solution` and `{y: 1, z: 1}` with the same,
+    and `{y: {$ne: 1}}`, `{y: null}`, `{y: {$exists: false}}` with it too (a
+    sparse key is no bound); this server's hint check reads only the wildcard
+    field's paths (measured 2026-12-10)."""
+    cases = [
+        ([("y", 1), ("$**", 1)], {"y": 1, "$**": 1}, q)
+        for q in [
+            {"y": 1},
+            {"x": 1},
+            {"y": 1, "z": 1},
+            {"y": {"$ne": 1}},
+            {"y": None},
+            {"y": {"$exists": False}},
+            {"v": 1},
+            {"$or": [{"y": 1}, {"x": 1}]},
+        ]
+    ]
+    got = [_hint_outcome(rust_mongo, *c) for c in cases]
+    want = [_hint_outcome(mongod, *c) for c in cases]
+    assert got == want
+
+
+@pytest.mark.backlog("RM-1121")
+def test_a_compound_wildcard_index_led_by_the_wildcard_field_plans_multikey_bounds_as_mongod_does(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """`{x: {$gte: 3, $lte: 5}}` over `{$**: 1, y: 1}` (`x` an array in some
+    documents) bounds `x` by `[3, inf]` and lists one rejected plan on mongod
+    8.2.11, and `{y: 1, x: {$elemMatch: {$gt: 2}}}` is an IXSCAN, not a
+    COLLSCAN; this server bounds `[-inf, 5]` with no rejected plan and scans
+    the collection (measured 2026-12-10)."""
+
+    def plans(client: Any) -> list:
+        client.drop_database("rm1116b")
+        col = client.rm1116b.c
+        col.insert_many(
+            [
+                {"_id": n, "y": n % 3, "x": [n % 7, (n + 3) % 7] if n % 2 else n % 7}
+                for n in range(60)
+            ]
+        )
+        col.create_index([("$**", 1), ("y", 1)], wildcardProjection={"x": 1})
+        out = []
+        for query in ({"x": {"$gte": 3, "$lte": 5}}, {"y": 1, "x": {"$elemMatch": {"$gt": 2}}}):
+            got = client.rm1116b.command("explain", {"find": "c", "filter": query})["queryPlanner"]
+            win = got["winningPlan"]
+            while "inputStage" in win:
+                win = win["inputStage"]
+            out.append((win["stage"], win.get("indexBounds"), len(got.get("rejectedPlans", []))))
+        return out
+
+    assert plans(rust_mongo) == plans(mongod)

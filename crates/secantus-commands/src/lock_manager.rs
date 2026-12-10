@@ -893,6 +893,10 @@ pub trait Facts {
     fn replica_set(&self) -> bool {
         false
     }
+    /// The collection is a view.
+    fn is_view(&self, _coll: &str) -> bool {
+        false
+    }
 }
 
 /// [`Facts`] off a server's storage; with none (unit tests), every
@@ -907,6 +911,10 @@ pub struct StorageFacts<'a> {
 impl Facts for StorageFacts<'_> {
     fn replica_set(&self) -> bool {
         self.replica_set
+    }
+    fn is_view(&self, coll: &str) -> bool {
+        self.storage
+            .is_some_and(|s| crate::views::is_view(s.as_ref(), self.db, coll))
     }
     fn exists(&self, coll: &str) -> bool {
         self.storage
@@ -1859,6 +1867,17 @@ pub fn note_statement_profile_write() {
     }
 }
 
+/// A write to a capped collection that inserts a record or removes one (an
+/// update that changes a document's size does both) takes the collection's
+/// `Metadata` lock exclusively (mongod 8.2.11, measured 2026-12-10: an
+/// insert, a remove, an upsert that inserts and an update that grows its
+/// document each count one `Metadata: {W: 1}` and one interrupt check more;
+/// an update in place and a write that finds nothing count none).
+pub fn note_capped_record_lock() -> Result<(), MaxTimeMsExpired> {
+    note_operation_lock("Metadata", Mode::X, false);
+    secantus_core::deadline::check_for_interrupt()
+}
+
 /// mongod's `ResourceType` order, which `serverStatus.locks` and an
 /// operation's `locks` keep.
 const KIND_ORDER: [&str; 8] = [
@@ -2099,6 +2118,17 @@ pub fn write_rounds(db: &str, coll: &str, n: usize) -> Option<Guard> {
         chain: round,
         releases_at_yield: false,
     })
+}
+
+/// The round mongod takes before it finds that the collection a
+/// `findAndModify` names is a view: a write round on the view's namespace,
+/// held until the returned guard drops, as an `update` of a view takes it.
+/// The line's other locks (transition `w` 3, global `r` 2) are the write's
+/// last-op waits (`lastop`); its 12 interrupt checks outside a retryable
+/// write, 14 in one, are the grants of these (measured 8.2.11, 2026-12-10,
+/// RM-1103). `None` when no statement is running.
+pub fn view_find_and_modify_rounds(db: &str, coll: &str) -> Option<Guard> {
+    write_rounds(db, coll, 1)
 }
 
 /// One read round on `db.coll` from the running statement's lock manager,
