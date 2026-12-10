@@ -517,7 +517,7 @@ def _hint_outcome(client: Any, key: list, hint: dict, query: dict) -> Any:
         return "whole-index" if "whole-index" in str(e) else str(e).split("::")[-1].strip()[:40]
 
 
-@pytest.mark.backlog("RM-1121")
+@pytest.mark.backlog_fixed("RM-1121")
 def test_a_hint_to_a_compound_wildcard_index_is_planned_as_mongod_plans_it(
     rust_mongo: Any, mongod: Any
 ) -> None:
@@ -545,7 +545,7 @@ def test_a_hint_to_a_compound_wildcard_index_is_planned_as_mongod_plans_it(
     assert got == want
 
 
-@pytest.mark.backlog("RM-1121")
+@pytest.mark.backlog_fixed("RM-1121")
 def test_a_compound_wildcard_index_led_by_the_wildcard_field_plans_multikey_bounds_as_mongod_does(
     rust_mongo: Any, mongod: Any
 ) -> None:

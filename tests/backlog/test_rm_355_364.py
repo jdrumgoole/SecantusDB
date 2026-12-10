@@ -4411,7 +4411,7 @@ def test_rust_mongo_does_not_yield_on_the_clock_beside_a_yield_free_mongod(
         assert got["internalQueryExecYieldPeriodMS"] == 86_400_000
 
 
-@pytest.mark.backlog("RM-1122")
+@pytest.mark.backlog_fixed("RM-1122")
 def test_an_upsert_creating_its_collection_reports_idhack(rust_mongo: Any, mongod_rs: Any) -> None:
     """mongod 8.2.11 reads the `_id` lookup of a `findAndModify` upsert that
     creates its collection by IDHACK (`planSummary: "IDHACK"`, 9 checks); this

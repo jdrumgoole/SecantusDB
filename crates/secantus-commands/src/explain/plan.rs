@@ -1379,6 +1379,18 @@ fn wildcard_fits(pred: &Document) -> bool {
     let Some((op, v)) = pred.iter().next().filter(|_| pred.len() == 1) else {
         return false;
     };
+    // A value `$elemMatch` is tagged when every child is compatible with
+    // the index, and each of them is held to `nodeIsSupportedByWildcardIndex`
+    // (`_compatible`, ELEM_MATCH_VALUE; RM-1121).
+    if op == "$elemMatch" {
+        return v.as_document().is_some_and(|inner| {
+            !inner.is_empty()
+                && inner.keys().all(|k| k.starts_with('$') && k != "$and")
+                && inner
+                    .iter()
+                    .all(|(k, val)| wildcard_fits(&doc! { k.clone(): val.clone() }))
+        });
+    }
     let one = |v: &Bson, op: &str| match v {
         Bson::Null => false,
         Bson::Document(d) => d.is_empty() && (op == "$eq" || op == "$lte"),
@@ -1501,23 +1513,6 @@ fn uses_of(
             paths.push(&leaf.path);
         }
     }
-    // An index led by a field of its own expands to a path only when the
-    // query names no more than one field beside its own, and a field the
-    // projection leaves out counts as another (measured 8.2.11,
-    // 2026-12-10: `{y: 1, x: 3, w: 2}` over `{y: 1, $**: 1}` with
-    // `wildcardProjection` `{x: 1}` reads `{y, $_path}` alone).
-    if by_prefix {
-        let mut others: Vec<&str> = Vec::new();
-        for leaf in leaves.iter().filter(|l| !l.derived) {
-            let own = index.key.keys().any(|f| *f == leaf.path);
-            if !own && !others.contains(&leaf.path.as_str()) {
-                others.push(&leaf.path);
-            }
-        }
-        if others.len() > 1 {
-            paths.clear();
-        }
-    }
     // The expansion is over the paths in `FieldRef` order, which is the
     // order its plans are tried in (measured 8.2.11: a tie goes to the
     // path that sorts first, not the first in the query).
@@ -1534,6 +1529,22 @@ fn uses_of(
         .iter()
         .map(|entry| use_index(entry, leaves, parts, q))
         .filter(|u| u.leads)
+        // `buildIndexedAnd` builds no plan of an entry of a path where the
+        // index has fields ahead of its wildcard field (`wildcardFieldPos`
+        // past 1) while the AND still has a child that its one scan did not
+        // take off it (`canOnlyAnswerWildcardPrefixQuery`): a predicate
+        // that is untagged, or whose bounds are not exact. The entry that
+        // names no path is built whatever is left (measured 8.2.11,
+        // 2026-12-10, RM-1121: `{y: 1, x: {$gte: 3, $lte: 5}}` over `{y: 1,
+        // $**: 1}` has the one plan).
+        .filter(|u| {
+            let leftover =
+                (0..parts.len()).any(|i| !u.covered.contains(&i) && !u.on_key.contains(&i));
+            !(by_prefix
+                && parts.len() > 1
+                && u.index.wildcard.as_ref().is_some_and(|w| w.path.is_some())
+                && leftover)
+        })
         .collect()
 }
 
@@ -3403,52 +3414,6 @@ fn query_paths(node: &Document, prefix: &str, out: &mut BTreeSet<String>) {
     }
 }
 
-/// Whether the wildcard index can serve one predicate of a path
-/// (`nodeIsSupportedByWildcardIndex`): the comparisons, `$in`, `$exists:
-/// true`, `$type`, `$regex`, `$mod`, `$all`, `$elemMatch` and what `$expr`
-/// derives, but not a negation, a null, a non-empty object or array, a geo
-/// predicate, `$size` or a bit test.
-fn wildcard_serves(pred: &Document) -> bool {
-    match pred.keys().next().map(String::as_str) {
-        Some("$regex" | "$mod" | "$all" | "$elemMatch") => true,
-        Some(op) if op.starts_with("$_internalExpr") => true,
-        _ => wildcard_fits(pred),
-    }
-}
-
-/// Whether some predicate of `node` can be planned through the wildcard
-/// index: any clause of a conjunction, every branch of a disjunction.
-fn wildcard_plans(node: &Document, wild: &super::node::Wildcard) -> bool {
-    node.iter().any(|(key, value)| match (key.as_str(), value) {
-        ("$and", Bson::Array(items)) => items
-            .iter()
-            .filter_map(Bson::as_document)
-            .any(|d| wildcard_plans(d, wild)),
-        ("$or", Bson::Array(items)) => {
-            !items.is_empty()
-                && items
-                    .iter()
-                    .filter_map(Bson::as_document)
-                    .all(|d| wildcard_plans(d, wild))
-        }
-        (k, _) if k.starts_with('$') => false,
-        (path, Bson::Document(pred)) => {
-            // An object-form `$elemMatch` bounds the paths under the array.
-            if let Ok(inner) = pred.get_document("$elemMatch") {
-                if inner.keys().all(|k| !k.starts_with('$')) {
-                    return inner.iter().any(|(sub, p)| {
-                        p.as_document().is_some_and(|p| {
-                            wild.projection.covers(&format!("{path}.{sub}")) && wildcard_serves(p)
-                        })
-                    });
-                }
-            }
-            wild.projection.covers(path) && wildcard_serves(pred)
-        }
-        _ => false,
-    })
-}
-
 /// mongod's refusal of a read hinted to the wildcard index `name` when no
 /// predicate of the query bounds a path it keys (the planner expands such
 /// an index into one entry per path the query names, and builds no
@@ -3473,17 +3438,90 @@ pub(crate) fn wildcard_hint_refusal(
         return None;
     }
     let unmet = index.partial.as_ref().is_some_and(|p| !implies(p));
-    if !unmet && wildcard_plans(canonical, wild) {
+    if !unmet && hinted_scan_exists(canonical, name, catalog, implies) {
         return None;
     }
+    // The entries the planner expands the index to (`expandWildcardIndexEntry`):
+    // one per path the query names that the projection keeps, and for an index
+    // with fields ahead of its wildcard field, the entry that names no path
+    // where the query names one of those fields.
     let mut paths = BTreeSet::new();
     query_paths(canonical, "", &mut paths);
-    let entries = paths.iter().filter(|p| wild.projection.covers(p)).count();
+    let mut entries = paths.iter().filter(|p| wild.projection.covers(p)).count();
+    let prefix_named = index
+        .key
+        .keys()
+        .take_while(|f| !is_wildcard_field(f))
+        .any(|f| paths.contains(f.as_str()));
+    entries += usize::from(prefix_named);
     Some(if entries == 1 {
         WildcardRefusal::WholeIndex
     } else {
         WildcardRefusal::NoSolutions
     })
+}
+
+/// Whether the planner builds a scan of the hinted wildcard index `name` for
+/// the query, as `QueryPlanner::plan` does before it falls back to (and, for
+/// a wildcard index, refuses) a whole-index scan: the plan this planner
+/// makes under the hint reads a bounded scan of one of its entries.
+fn hinted_scan_exists(
+    canonical: &Document,
+    name: &str,
+    catalog: &[Arc<IndexInfo>],
+    implies: &dyn Fn(&Document) -> bool,
+) -> bool {
+    fn bounded(node: &Node, name: &str) -> bool {
+        match node {
+            Node::IxScan(scan) => scan.index.name == name && !scan.whole,
+            Node::Fetch { input, .. }
+            | Node::Skip(_, input)
+            | Node::Limit(_, input)
+            | Node::Projection { input, .. }
+            | Node::Sort { input, .. }
+            | Node::SortKeyGenerator(input)
+            | Node::Subplan(input) => bounded(input, name),
+            Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
+                !inputs.is_empty() && inputs.iter().all(|n| bounded(n, name))
+            }
+            _ => false,
+        }
+    }
+    let q = Query {
+        canonical,
+        sort: None,
+        projection: None,
+        skip: 0,
+        limit: 0,
+        hint: Hint::Index(name.to_string()),
+        collation: None,
+        min_max: false,
+        clustered_ends: None,
+        return_key: false,
+        show_record_id: false,
+        batch_size: false,
+        keys_only: false,
+        no_fields: false,
+        wanted: None,
+        implies,
+        oplog: OplogRead::No,
+        sbe: false,
+        trial: None,
+    };
+    // A plan made to learn this is no part of the operation's planning: its
+    // interrupt checks are counted for the plan it runs.
+    let kept = (
+        CHECKED.with(std::cell::Cell::get),
+        MULTI.with(std::cell::Cell::get),
+        ENUMERATED.with(std::cell::Cell::get),
+        CACHE_SERVED.with(std::cell::Cell::get),
+    );
+    let node = find_plan(&q, catalog);
+    CHECKED.with(|c| c.set(kept.0));
+    MULTI.with(|c| c.set(kept.1));
+    ENUMERATED.with(|c| c.set(kept.2));
+    CACHE_SERVED.with(|c| c.set(kept.3));
+    bounded(&node, name)
 }
 
 /// The walks of whole indexes that return the documents in the sort order,
@@ -3613,8 +3651,14 @@ fn index_plans(
     };
     for u in found {
         let index = u.index.clone();
-        let lead = index.fields()[0].0.to_string();
-        let ctx_multikey = !index.multikey_paths[0].is_empty();
+        // The enumerator sees a wildcard entry without its `$_path` slot
+        // (`{x: 1, y: 1}`, not `{$_path: 1, x: 1, y: 1}`): its lead is the
+        // first field that is a field (RM-1121).
+        let lead_at = usize::from(
+            index.wildcard.is_some() && index.fields().first().is_some_and(|f| f.0 == "$_path"),
+        );
+        let lead = index.fields()[lead_at].0.to_string();
+        let ctx_multikey = !index.multikey_paths[lead_at].is_empty();
         let on_lead: Vec<usize> = leaves
             .iter()
             .enumerate()
