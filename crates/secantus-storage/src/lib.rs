@@ -20021,7 +20021,15 @@ impl Storage {
             }
         }
         let order = order::bindata_order();
-        descs.retain(|d| !d.hidden && d.collation.is_none() && d.key_order == order);
+        // A compound wildcard index keys no document that holds nothing
+        // under its wildcard field, where mongod does (RM-1114): a read
+        // through its leading fields would leave such a document out.
+        descs.retain(|d| {
+            !d.hidden
+                && d.collation.is_none()
+                && d.key_order == order
+                && !(d.wildcard.is_some() && d.key_spec.len() > 1)
+        });
         Ok(descs)
     }
 

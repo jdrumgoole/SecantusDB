@@ -186,6 +186,24 @@ fn has_or(node: &Node) -> bool {
     }
 }
 
+/// Whether the plan scans a compound wildcard index through its entry that
+/// names no path: its keys are the leaves of whole documents, whatever the
+/// fields its key pattern prints.
+fn reads_wildcard_leaves(node: &Node) -> bool {
+    match access(node) {
+        Node::IxScan(ix) => ix
+            .index
+            .wildcard
+            .as_ref()
+            .is_some_and(|w| w.value_at.is_some()),
+        Node::Fetch { input, .. } | Node::Sort { input, .. } => reads_wildcard_leaves(input),
+        Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
+            inputs.iter().any(reads_wildcard_leaves)
+        }
+        _ => false,
+    }
+}
+
 /// The top-level fields the plan's index scans read, into `out`.
 fn key_fields(node: &Node, out: &mut BTreeSet<String>) {
     match access(node) {
@@ -1903,7 +1921,7 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
     } else {
         // Whole documents when an `$or` runs its branches' filters; otherwise
         // the fields the scans are keyed on, and none at all without a scan.
-        let whole = has_or(&plan);
+        let whole = has_or(&plan) || reads_wildcard_leaves(&plan);
         let plan = if whole { plan } else { untested(&plan) };
         let mut fields = BTreeSet::new();
         key_fields(&plan, &mut fields);

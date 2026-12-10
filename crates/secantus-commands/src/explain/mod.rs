@@ -1014,6 +1014,8 @@ fn catalog(
                     projection,
                     arrays,
                     path: None,
+                    expanded: false,
+                    value_at: None,
                 })
             });
         let is_wildcard = wildcard.is_some();

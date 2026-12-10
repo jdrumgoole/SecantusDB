@@ -865,8 +865,14 @@ fn use_index(index: &Arc<IndexInfo>, leaves: &[Leaf], parts: &[Document], q: &Qu
     let mut bounded_fields = 0;
     let wildcard_path = index.wildcard.as_ref().and_then(|w| w.path.clone());
     for (pos, (field, _)) in index.fields().into_iter().enumerate() {
-        // A wildcard index's `$_path` is one string, the queried path.
-        if let (0, Some(path)) = (pos, &wildcard_path) {
+        // A wildcard index's `$_path` is one string, the queried path (or
+        // every path, for the entry of a compound index no path is named
+        // for).
+        if field == "$_path" && index.wildcard.is_some() {
+            let Some(path) = &wildcard_path else {
+                bounds.push(vec![Interval::all()]);
+                continue;
+            };
             let mut list = vec![Interval::point(Bson::String(path.clone()))];
             // Present anywhere: the path, and every path below it.
             if leaves
@@ -881,6 +887,17 @@ fn use_index(index: &Arc<IndexInfo>, leaves: &[Leaf], parts: &[Document], q: &Qu
                 ));
             }
             bounds.push(list);
+            continue;
+        }
+        // The keys of the entry that names no path hold the value under
+        // `$_path` before these fields, which no bound reaches past.
+        if index
+            .wildcard
+            .as_ref()
+            .and_then(|w| w.value_at)
+            .is_some_and(|(at, _)| pos >= at)
+        {
+            bounds.push(vec![Interval::all()]);
             continue;
         }
         // A geo field is bounded by the covering of a geo predicate alone.
@@ -908,10 +925,13 @@ fn use_index(index: &Arc<IndexInfo>, leaves: &[Leaf], parts: &[Document], q: &Qu
             continue;
         }
         let multikey = !index.multikey_paths[pos].is_empty();
+        // The field a wildcard entry keys by the queried path; the others
+        // of a compound index are plain.
+        let on_path = wildcard_path.as_deref() == Some(field);
         let ctx = Ctx {
             multikey,
-            // A wildcard index holds no key for a missing path.
-            sparse: index.sparse || wildcard_path.is_some(),
+            // A wildcard index is sparse, in every field of its entries.
+            sparse: index.sparse || index.wildcard.is_some(),
             collated,
             plain_strings: index.collation.is_none(),
             keys_only: (q.keys_only || q.no_fields)
@@ -919,7 +939,7 @@ fn use_index(index: &Arc<IndexInfo>, leaves: &[Leaf], parts: &[Document], q: &Qu
         };
         let mut list: Option<Vec<Interval>> = None;
         for leaf in leaves.iter().filter(|l| l.path == field) {
-            if wildcard_path.is_some() && !wildcard_fits(&leaf.pred) {
+            if on_path && !wildcard_fits(&leaf.pred) {
                 continue;
             }
             // A multikey field takes the bounds of ONE predicate: two
@@ -948,11 +968,10 @@ fn use_index(index: &Arc<IndexInfo>, leaves: &[Leaf], parts: &[Document], q: &Qu
                 // its fields, with null for the missing ones, so a key does
                 // not say this field exists (mongod 8.2.11 rechecks it;
                 // the count over `{a: 1, b: 1}` took in `{b: 1}`, RM-909).
-                // A wildcard entry is not compound: it keys a path only where
-                // the path exists.
+                // A wildcard entry of one field is not compound: it keys a
+                // path only where the path exists (`$_path` is no field).
                 Tight::Exact
-                    if index.key.len() > 1
-                        && wildcard_path.is_none()
+                    if index.key.len() > if wildcard_path.is_some() { 2 } else { 1 }
                         && leaf.pred.contains_key("$exists") => {}
                 Tight::Exact => {
                     covered.insert(leaf.clause);
@@ -970,7 +989,11 @@ fn use_index(index: &Arc<IndexInfo>, leaves: &[Leaf], parts: &[Document], q: &Qu
         if list.is_some() {
             bounded_fields += 1;
             // A wildcard entry is led by `$_path`: its path's field leads.
-            if pos == 0 || (pos == 1 && wildcard_path.is_some()) {
+            if pos == 0
+                || (pos == 1
+                    && wildcard_path.is_some()
+                    && index.key.keys().next().is_some_and(|f| f == "$_path"))
+            {
                 leads = true;
             }
         }
@@ -1305,7 +1328,7 @@ fn eligible(index: &IndexInfo, q: &Query) -> bool {
     (index.plain
         || index.has_hashed()
         || index.geo.is_some()
-        || index.wildcard.as_ref().is_some_and(|w| w.path.is_some()))
+        || index.wildcard.as_ref().is_some_and(|w| w.expanded))
         && index.partial.as_ref().is_none_or(|p| (q.implies)(p))
 }
 
@@ -1373,26 +1396,53 @@ fn wildcard_fits(pred: &Document) -> bool {
     }
 }
 
+/// Whether a key field is the wildcard field of an index (`$**`, or
+/// `<prefix>.$**`).
+fn is_wildcard_field(field: &str) -> bool {
+    field == "$**" || field.ends_with(".$**")
+}
+
 /// What mongod expands a wildcard index to for one queried path
 /// (`expandWildcardIndexEntry`): the entry `{$_path: 1, <path>: 1}`, multikey
-/// where the index holds a metadata key for the path or a prefix of it.
-fn wildcard_entry(index: &Arc<IndexInfo>, path: &str) -> Arc<IndexInfo> {
+/// where the index holds a metadata key for the path or a prefix of it. A
+/// compound index keeps its other fields where they were, and also expands
+/// to the entry that names no path (`path` is `None`): `{y: 1, $_path: 1}`.
+fn wildcard_entry(index: &Arc<IndexInfo>, path: Option<&str>) -> Arc<IndexInfo> {
     let base = index.wildcard.as_ref().expect("a wildcard index");
-    let mut prefix = String::new();
     let mut arrays = Vec::new();
-    for part in path.split('.') {
-        if !prefix.is_empty() {
-            prefix.push('.');
-        }
-        prefix.push_str(part);
-        if base.arrays.contains(&prefix) {
-            arrays.push(prefix.clone());
+    if let Some(path) = path {
+        let mut prefix = String::new();
+        for part in path.split('.') {
+            if !prefix.is_empty() {
+                prefix.push('.');
+            }
+            prefix.push_str(part);
+            if base.arrays.contains(&prefix) {
+                arrays.push(prefix.clone());
+            }
         }
     }
-    let dir = index.key.values().next().cloned().unwrap_or(Bson::Int32(1));
     let mut key = Document::new();
-    key.insert("$_path", 1);
-    key.insert(path, dir);
+    let mut multikey_paths = Vec::new();
+    let mut value_at = None;
+    for (at, (field, dir)) in index.key.iter().enumerate() {
+        if !is_wildcard_field(field) {
+            key.insert(field.clone(), dir.clone());
+            multikey_paths.push(index.multikey_paths.get(at).cloned().unwrap_or_default());
+            continue;
+        }
+        // `$_path` is ascending beside a path, and runs the way its
+        // wildcard field does where it names none (measured 8.2.11).
+        key.insert("$_path", if path.is_some() { Bson::Int32(1) } else { dir.clone() });
+        multikey_paths.push(vec![]);
+        match path {
+            Some(path) => {
+                key.insert(path, dir.clone());
+                multikey_paths.push(arrays.clone());
+            }
+            None => value_at = Some((key.len(), crate::util::as_i64(dir).unwrap_or(1))),
+        }
+    }
     Arc::new(IndexInfo {
         clustered: None,
         name: index.name.clone(),
@@ -1400,7 +1450,7 @@ fn wildcard_entry(index: &Arc<IndexInfo>, path: &str) -> Arc<IndexInfo> {
         unique: false,
         sparse: false,
         partial: index.partial.clone(),
-        multikey_paths: vec![vec![], arrays],
+        multikey_paths,
         version: index.version,
         collation: index.collation.clone(),
         plain: false,
@@ -1408,7 +1458,9 @@ fn wildcard_entry(index: &Arc<IndexInfo>, path: &str) -> Arc<IndexInfo> {
         wildcard: Some(Arc::new(super::node::Wildcard {
             projection: base.projection.clone(),
             arrays: base.arrays.clone(),
-            path: Some(path.to_string()),
+            path: path.map(str::to_string),
+            expanded: true,
+            value_at,
         })),
     })
 }
@@ -1424,22 +1476,52 @@ fn uses_of(
     let Some(wild) = index.wildcard.as_ref().filter(|_| index.is_wildcard_base()) else {
         return vec![use_index(index, leaves, parts, q)];
     };
+    let by_prefix =
+        index.key.len() > 1 && !index.key.keys().next().is_some_and(|f| is_wildcard_field(f));
     let mut paths: Vec<&str> = Vec::new();
     for leaf in leaves {
+        // `$_path` has two intervals for an `$exists`, which an index with
+        // fields ahead of it does not take (measured 8.2.11, 2026-12-10).
         if wild.projection.covers(&leaf.path)
             && wildcard_fits(&leaf.pred)
+            && !(by_prefix && leaf.pred.contains_key("$exists"))
             && !paths.contains(&leaf.path.as_str())
         {
             paths.push(&leaf.path);
+        }
+    }
+    // An index led by a field of its own expands to a path only when the
+    // query names no more than one field beside its own, and a field the
+    // projection leaves out counts as another (measured 8.2.11,
+    // 2026-12-10: `{y: 1, x: 3, w: 2}` over `{y: 1, $**: 1}` with
+    // `wildcardProjection` `{x: 1}` reads `{y, $_path}` alone).
+    if by_prefix {
+        let mut others: Vec<&str> = Vec::new();
+        for leaf in leaves.iter().filter(|l| !l.derived) {
+            let own = index.key.keys().any(|f| *f == leaf.path);
+            if !own && !others.contains(&leaf.path.as_str()) {
+                others.push(&leaf.path);
+            }
+        }
+        if others.len() > 1 {
+            paths.clear();
         }
     }
     // The expansion is over the paths in `FieldRef` order, which is the
     // order its plans are tried in (measured 8.2.11: a tie goes to the
     // path that sorts first, not the first in the query).
     paths.sort_by(|a, b| a.split('.').cmp(b.split('.')));
-    paths
-        .into_iter()
-        .map(|path| use_index(&wildcard_entry(index, path), leaves, parts, q))
+    // A compound index led by a field of its own is read through that field
+    // alone as well, with `$_path` unbounded (measured 8.2.11, 2026-12-10,
+    // RM-1111: `{y: 1}` over `{y: 1, $**: 1}`).
+    let mut entries: Vec<Arc<IndexInfo>> = Vec::new();
+    entries.extend(paths.iter().map(|path| wildcard_entry(index, Some(path))));
+    if by_prefix {
+        entries.push(wildcard_entry(index, None));
+    }
+    entries
+        .iter()
+        .map(|entry| use_index(entry, leaves, parts, q))
         .filter(|u| u.leads)
         .collect()
 }
@@ -4826,7 +4908,7 @@ fn expand_wildcards(usable: &[Arc<IndexInfo>], parts: &[Document]) -> Vec<Arc<In
         }
         paths.sort_by(|a, b| a.split('.').cmp(b.split('.')));
         for path in paths {
-            let entry = wildcard_entry(ix, path);
+            let entry = wildcard_entry(ix, Some(path));
             let mut key = Document::new();
             key.insert(path, entry.key.get(path).cloned().unwrap_or(Bson::Int32(1)));
             out.push(Arc::new(IndexInfo {
