@@ -757,10 +757,9 @@ fn is_number(value: &Bson) -> bool {
 /// cursor, `listIndexes`, `listCollections`, `collStats`, `ping`,
 /// `buildInfo`, and `insert`, `update` and `delete` on a member of a
 /// replica set, outside a transaction, and `findAndModify` of an ordinary
-/// collection (or one not there) that existed, retryable or not. Others
-/// print none until theirs are: a pipeline's stages, a `findAndModify`
-/// of a view, a capped or time-series collection, one whose upsert creates
-/// its collection, a contested or `$or` one, and DDL check where mongod's
+/// collection, a view's refusal or a collection not there, retryable or not.
+/// Others print none until theirs are: a pipeline's stages, a
+/// `findAndModify` of a time-series collection, and DDL check where mongod's
 /// do not yet.
 /// The operation's pipeline counted its checks as mongod's does.
 fn pipeline_counted() -> bool {
@@ -811,14 +810,15 @@ pub fn with_interrupt_checks(
             // A `findAndModify` of an ordinary collection or one not
             // there: a view's refusal, a capped collection's and a
             // time-series one's take rounds this server does not (RM-357).
+            // A time-series collection's refusal takes rounds this server
+            // does not (RM-357).
             "findAndModify" => {
                 ctx.replica_set_name.is_some()
                     && target_collection(name, request).is_some_and(|c| {
-                        crate::opdebug::collection_type(ctx, &ctx.db_name, c) == "normal"
-                            && !ctx.storage.as_ref().is_some_and(|s| {
-                                s.get_collection_options(&ctx.db_name, c)
-                                    .is_ok_and(|o| o.contains_key("capped"))
-                            })
+                        matches!(
+                            crate::opdebug::collection_type(ctx, &ctx.db_name, c),
+                            "normal" | "view"
+                        )
                     })
             }
             _ => false,

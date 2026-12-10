@@ -55,8 +55,8 @@ pub(crate) use node::Node;
 use node::{num, Stats};
 pub(crate) use parsed::parsed_query;
 pub(crate) use plan::{
-    begin_operation, near_refusal, planned_apart, planning_scope, planning_spent, plans_again,
-    plans_nothing, wildcard_hint_refusal,
+    begin_operation, is_id_point, near_refusal, planned_apart, planning_scope, planning_spent,
+    plans_again, plans_nothing, wildcard_hint_refusal,
 };
 use plan::{Hint, Query};
 use secantus_core::collation::Collation;

@@ -4457,6 +4457,13 @@ pub(super) fn point_lookup(canonical: &Document) -> Option<(&str, &Bson)> {
     scalar.then_some((path.as_str(), value))
 }
 
+/// Whether `filter` is an equality on `_id` alone: the lookup a write reads
+/// by IDHACK (see [`write`]).
+pub(crate) fn is_id_point(filter: &Document) -> bool {
+    let canonical = super::parsed::parsed_query(filter);
+    matches!(point_lookup(&canonical), Some(("_id", _)))
+}
+
 /// Whether the query matches nothing by its form, which mongod plans as
 /// EOF; but not over the oplog, which it scans all the same (measured
 /// 8.2.11, 2026-12-01).
@@ -4673,6 +4680,7 @@ pub(crate) fn write(
 ) -> Node {
     let _timing = timing();
     let node = write_plan(q, catalog, delete, batched, upsert, returns, id_in);
+    note_enumerated(q, catalog, &node);
     planning_checks(&node, false);
     node
 }
@@ -4816,10 +4824,12 @@ fn sorts_for_write(read: Node) -> Node {
     }
 }
 
-/// The plan for a `find`-shaped query over a collection that exists.
-pub(crate) fn plan(q: &Query, catalog: &[Arc<IndexInfo>]) -> Node {
-    let _timing = timing();
-    let node = find_plan(q, catalog);
+/// A query planned with more than one candidate, or rooted at an `$or`, or
+/// holding a mandatory predicate: its planning checks are the enumerator's
+/// (`enumerated_scans`), noted for [`planning_checks`] to make. A read and a
+/// write plan alike (`findAndModify` of `{x: 3, y: 0}` over `x_1` and `y_1`
+/// counts 14, as a `find` of it does, RM-1103).
+fn note_enumerated(q: &Query, catalog: &[Arc<IndexInfo>], node: &Node) {
     if DEPTH.with(std::cell::Cell::get) == 1 {
         let rooted = clauses(q.canonical)
             .iter()
@@ -4827,7 +4837,7 @@ pub(crate) fn plan(q: &Query, catalog: &[Arc<IndexInfo>]) -> Node {
         // A `$near` has one plan, whose scan the enumerator's list holds.
         let mandatory = all_mandatory(&clauses(q.canonical));
         if MULTI.with(std::cell::Cell::get) || rooted || mandatory {
-            let scans = enumerated_scans(q, catalog, Some(&node));
+            let scans = enumerated_scans(q, catalog, Some(node));
             ENUMERATED.with(|e| e.set(scans));
             // A rooted `$or` the port models counts as a plan with several
             // candidates: the subplanner's, not the planner's own.
@@ -4836,6 +4846,13 @@ pub(crate) fn plan(q: &Query, catalog: &[Arc<IndexInfo>]) -> Node {
             }
         }
     }
+}
+
+/// The plan for a `find`-shaped query over a collection that exists.
+pub(crate) fn plan(q: &Query, catalog: &[Arc<IndexInfo>]) -> Node {
+    let _timing = timing();
+    let node = find_plan(q, catalog);
+    note_enumerated(q, catalog, &node);
     // `min` / `max` bound the hinted index's scan directly, and the planner
     // counts no scan for it (mongod 8.2.11 counted 4 where a scan counts 5,
     // 2026-12-10).
