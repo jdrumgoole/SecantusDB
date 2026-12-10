@@ -76,10 +76,6 @@ def test_an_equality_find_is_planned_as_mongod_does_by_express(
             for keys, options in indexes:
                 d.c.create_index(keys, **options)
             for query_name, (filt, options) in _QUERIES.items():
-                # The one combination RM-1120 holds: out of this test's
-                # scope, named, not hidden.
-                if (index_name, query_name) == ("unique after compound", "sort"):
-                    continue
                 found = d.command(
                     {
                         "explain": {"find": "c", "filter": filt, **options},
@@ -130,29 +126,58 @@ def test_an_express_find_logs_mongods_line(rust_mongo: Any, mongod_rs: Any) -> N
     assert answers["mongod"][1][0]["planSummary"].startswith("EXPRESS_IXSCAN")
 
 
-@pytest.mark.backlog("RM-1120")
-def test_a_unique_index_pinned_by_equality_does_not_hide_the_sort_free_plan(
+_PRUNING_INDEXES = {
+    "unique a, compound": [([("a", 1), ("b", 1)], {}), ([("a", 1)], {"unique": True})],
+    "unique compound only": [([("a", 1), ("b", 1)], {"unique": True}), ([("b", 1)], {})],
+    "unique b, a": [([("a", 1)], {}), ([("b", 1)], {"unique": True})],
+}
+_PRUNING_QUERIES = {
+    "one equality, sort": ({"a": 1}, {"sort": {"b": 1}, "limit": 1}),
+    "one equality": ({"a": 1}, {}),
+    "two equalities": ({"a": 1, "b": 1}, {}),
+    "two equalities, sort": ({"a": 1, "b": 1}, {"sort": {"b": 1}}),
+    "equality and range": ({"a": 1, "b": {"$gt": 0}}, {}),
+    "range and equality": ({"a": {"$gt": 0}, "b": 1}, {}),
+}
+
+
+@pytest.mark.backlog_fixed("RM-1120")
+def test_a_unique_index_clears_the_other_plans_only_under_an_and(
     rust_mongo: Any, mongod_rs: Any
 ) -> None:
-    """With `{a: 1, b: 1}` and a unique `{a: 1}`, `find({a: 1}).sort({b: 1})
-    .limit(1)` is LIMIT / FETCH / IXSCAN a_1_b_1 on mongod 8.2.11 (measured
-    2026-12-10); this server keeps the unique index alone as the plan (the
-    rule that `{_id: 3, a: 3}` reports no rejected plans) and sorts."""
-    plans = {}
+    """`QueryPlannerIXSelect::stripUnneededAssignments` (mongod r8.2.11):
+    under an AND, the first equality a single-field unique index serves is
+    the whole plan; a query that is one predicate is no AND and keeps every
+    index it could read, so `find({a: 1}).sort({b: 1}).limit(1)` over
+    `{a: 1, b: 1}` and a unique `{a: 1}` is LIMIT / FETCH / IXSCAN a_1_b_1
+    (measured 2026-12-10). This server pruned for every pinned unique index,
+    one predicate and a compound unique index included."""
+    plans: dict[str, dict[str, Any]] = {"rust": {}, "mongod": {}}
     for server, client in (("rust", rust_mongo), ("mongod", mongod_rs)):
-        d = client[fresh("uniqsort")]
-        d.c.insert_many(_DOCS)
-        d.c.create_index([("a", 1), ("b", 1)])
-        d.c.create_index([("a", 1)], unique=True)
-        found = d.command(
-            {
-                "explain": {"find": "c", "filter": {"a": 1}, "sort": {"b": 1}, "limit": 1},
-                "verbosity": "queryPlanner",
-            }
-        )
-        plans[server] = _stage(found["queryPlanner"]["winningPlan"])
-        client.drop_database(d.name)
-    assert plans["rust"] == plans["mongod"], plans
+        for index_name, indexes in _PRUNING_INDEXES.items():
+            d = client[fresh("prune")]
+            d.c.insert_many([{"_id": i, "a": i, "b": 7 - i} for i in range(8)])
+            for keys, options in indexes:
+                d.c.create_index(keys, **options)
+            for query_name, (filt, options) in _PRUNING_QUERIES.items():
+                found = d.command(
+                    {
+                        "explain": {"find": "c", "filter": filt, **options},
+                        "verbosity": "queryPlanner",
+                    }
+                )["queryPlanner"]
+                plans[server][f"{index_name} / {query_name}"] = (
+                    _stage(found["winningPlan"]),
+                    len(found["rejectedPlans"]),
+                )
+            client.drop_database(d.name)
+    differ = {
+        k: (plans["mongod"][k], plans["rust"][k])
+        for k in plans["mongod"]
+        if plans["mongod"][k] != plans["rust"][k]
+    }
+    assert not differ, differ
+    assert plans["mongod"]["unique a, compound / one equality, sort"][0].endswith("a_1_b_1")
 
 
 _ = pymongo

@@ -579,6 +579,16 @@ These are explicit non-goals. Don't add them without a reason.
         second statement: 1 and 1) and 27 interrupt checks, which this
         server's statement lines do not count at all (1, 2 and none). The
         nested lines' `planningTimeMicros` and storage micros are timing.
+        Measured 2026-12-10 over insert, update, delete, find, aggregate,
+        findAndModify, count and distinct: the first statement's checks are
+        27 for an insert, 28 for update, delete, find, aggregate and
+        distinct, 32 for a findAndModify; a second statement's 4 for an
+        insert, 5 for update, delete, find and aggregate, 9 for a
+        findAndModify; `commitTransaction` prints 16 or 17 and takes
+        `MultiDocumentTransactionsBarrier` r2, which this server's commit
+        line does not (`Repw1 Glor1w1 Datw1`). A statement's lock grants
+        are counted by mongod and not here (the `holds_covering` re-use
+        path takes none).
         Since 2026-12-10 a collectionless `aggregate`'s `$lookup`
         and `$unionWith` take an execution ticket for each global IS they
         take (the command's own is let go), so the line's admissions match
@@ -883,16 +893,6 @@ These are explicit non-goals. Don't add them without a reason.
       multikey metadata key), measured with `{$**: 1}` too.
       Verify: tests/backlog/test_rm_plan_enumerator_leftovers.py::test_a_range_over_a_compound_wildcard_index_seeks_and_examines_as_mongod_does
       Backlog-ID: RM-1115
-- [ ] **A unique index an equality pins hides the sort-free plan.** With
-      `{a: 1, b: 1}` and a unique `{a: 1}`, `find({a: 1}).sort({b: 1})
-      .limit(1)` is LIMIT / FETCH / IXSCAN `a_1_b_1` on mongod 8.2.11
-      (measured 2026-12-10); this server keeps the unique index alone as
-      the plan (`candidate_uses`' rule that `{_id: 3, a: 3}` reports no
-      rejected plans, measured without a sort) and adds a SORT. Find
-      where mongod stops pruning for a sort before changing the rule.
-      Found 2026-12-10 working RM-355.
-      Verify: tests/backlog/test_rm_express_user_index.py::test_a_unique_index_pinned_by_equality_does_not_hide_the_sort_free_plan
-      Backlog-ID: RM-1120
 - [ ] **Some `findAndModify`s print no `numInterruptChecks`.** Since
       2026-12-10 a `findAndModify` of an ordinary collection counts mongod
       8.2.11's checks (26 for a retryable one over twelve documents,
