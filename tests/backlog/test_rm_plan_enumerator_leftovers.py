@@ -575,3 +575,29 @@ def test_a_compound_wildcard_index_led_by_the_wildcard_field_plans_multikey_boun
         return out
 
     assert plans(rust_mongo) == plans(mongod)
+
+
+@pytest.mark.backlog("RM-10000")
+def test_a_partial_filter_is_implied_by_an_in_and_an_all_of_values_it_takes(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """With `{y: 1, z: 1}` partial on `{y: {$gt: 0}}`, mongod 8.2.11 reads
+    `{y: {$in: [1, 2]}, z: 1}` and `{y: {$all: [1, 2]}}` through the index
+    (measured 2026-12-10); this server scans the collection."""
+
+    def stages(client: Any) -> list:
+        client.drop_database("rm10000")
+        col = client.rm10000.c
+        col.insert_many([{"_id": n, "y": n % 3, "z": n % 2} for n in range(20)])
+        col.create_index([("y", 1), ("z", 1)], partialFilterExpression={"y": {"$gt": 0}})
+        out = []
+        for query in ({"y": {"$in": [1, 2]}, "z": 1}, {"y": {"$all": [1, 2]}}):
+            win = client.rm10000.command("explain", {"find": "c", "filter": query})["queryPlanner"][
+                "winningPlan"
+            ]
+            while "inputStage" in win:
+                win = win["inputStage"]
+            out.append((win["stage"], win.get("indexBounds")))
+        return out
+
+    assert stages(rust_mongo) == stages(mongod)

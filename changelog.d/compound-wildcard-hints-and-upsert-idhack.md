@@ -25,3 +25,6 @@ index's plans as `mongod` 8.2.11 does and refuses what it refuses.
 - Fixes RM-1121 (`tests/backlog/test_rm_plan_enumerator_leftovers.py::test_a_hint_to_a_compound_wildcard_index_is_planned_as_mongod_plans_it`,
   `test_a_compound_wildcard_index_led_by_the_wildcard_field_plans_multikey_bounds_as_mongod_does`)
   and RM-1122 (`tests/backlog/test_rm_355_364.py::test_an_upsert_creating_its_collection_reports_idhack`).
+  Files RM-10000 (a partial index's filter is not implied by an `$in` or
+  `$all` of values it takes) and RM-10001 (an intermittent `the collection has
+  no table` from an upsert that creates its collection).
