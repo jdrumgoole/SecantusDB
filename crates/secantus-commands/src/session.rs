@@ -1417,10 +1417,15 @@ fn retryable_write(
     // The first time the session catalog checks the session out, its
     // participant reads the session's history (`refreshFromStorageIfNeeded`).
     let first = registry.first_checkout(lsid);
+    // The transaction number of the session's row, when it has one.
+    let mut row_txn: Option<i64> = None;
     if !registry.knows(lsid) {
         if let Some(s) = ctx.storage.as_ref() {
             match retryable_history(s.as_ref(), &session) {
-                Ok(Some((active, applied))) => registry.restore_retryable(lsid, active, applied),
+                Ok(Some((active, applied))) => {
+                    row_txn = Some(active);
+                    registry.restore_retryable(lsid, active, applied)
+                }
                 Ok(None) => {}
                 Err(e) => return e.into_reply(),
             }
@@ -1433,7 +1438,7 @@ fn retryable_write(
         return crate::CommandError::from(e).into_reply();
     }
     if first && ctx.replica_set_name.is_some() {
-        if let Err(e) = refresh_session_reads(ctx, &session) {
+        if let Err(e) = refresh_session_reads(ctx, &session, row_txn) {
             registry.refresh_failed(lsid);
             return e.into_reply();
         }
@@ -1553,7 +1558,11 @@ fn retryable_write(
 /// What the line then prints: one transition lock and four global IS more,
 /// three execution admissions and one exempt ingress admission more, and
 /// eight interrupt checks more than a later write of the session.
-fn refresh_session_reads(ctx: &mut CommandContext, session: &Document) -> Result<(), CommandError> {
+fn refresh_session_reads(
+    ctx: &mut CommandContext,
+    session: &Document,
+    row_txn: Option<i64>,
+) -> Result<(), CommandError> {
     use crate::lock_manager::{Mode, Resource};
     let Some(lm) = ctx.locks.clone() else {
         return Ok(());
@@ -1565,8 +1574,13 @@ fn refresh_session_reads(ctx: &mut CommandContext, session: &Document) -> Result
     };
     // The history's own read.
     let owner = lm.statement_owner();
-    let first = grant(owner, Resource::Global, Mode::Is)
+    let mut first = grant(owner, Resource::Global, Mode::Is)
         .and_then(|()| grant(owner, Resource::Global, Mode::Is));
+    // A row found is read through one more global IS (measured 8.2.11,
+    // 2026-12-10: the first nested line counts 4, not 3).
+    if row_txn.is_some() {
+        first = first.and_then(|()| grant(owner, Resource::Global, Mode::Is));
+    }
     lm.release(owner);
     first?;
     // The nested `find`.
@@ -1584,23 +1598,67 @@ fn refresh_session_reads(ctx: &mut CommandContext, session: &Document) -> Result
         .and_then(|()| grant(owner, Resource::Global, Mode::Is));
     lm.release(owner);
     taken?;
-    nested_session_find(ctx, session, started);
+    nested_session_find(ctx, session, None, started);
+    // A session holding a retryable write (its row has no state) refreshes
+    // the participants of the write's internal transactions too
+    // (`_refreshActiveTransactionParticipantsFromStorageIfNeeded`): a second
+    // `find`, of the children from the active transaction number on, which
+    // the transition lock of its operation is not taken for again and
+    // which counts its checks (measured 8.2.11, 2026-12-10: the write's
+    // line counts 3 global IS, 1 ingress and 2 execution admissions and 8
+    // interrupt checks more).
+    if let Some(active) = row_txn {
+        if let Some(params) = ctx.server_params.clone() {
+            let _ = params
+                .ingress_admission()
+                .admit(&ctx.ingress_admission, false, &mut || Ok(()));
+        }
+        let started = std::time::Instant::now();
+        // The command's start, and the checks of the transition lock the
+        // find takes (it counts no grant) and of its read of the history.
+        for _ in 0..3 {
+            secantus_core::deadline::check_for_interrupt().map_err(CommandError::from)?;
+        }
+        let owner = lm.statement_owner();
+        let taken = grant(owner, Resource::Global, Mode::Is);
+        lm.release(owner);
+        taken?;
+        nested_session_find(ctx, session, Some(active), started);
+    }
     Ok(())
 }
 
 /// The line of the `find` [`refresh_session_reads`] logs: a read of
 /// `config.transactions` of its own, by the `parentLsid` the session names,
 /// whose counts are the operation's so far.
-fn nested_session_find(ctx: &CommandContext, session: &Document, started: std::time::Instant) {
-    let request = doc! {
-        "find": "transactions",
-        "filter": {"parentLsid": session.clone()},
-        "projection": {"_id": 1},
-        "sort": {"_id.txnNumber": -1},
-        "hint": {"$hint": "parent_lsid"},
-        "limit": 1_i64,
-        "readConcern": {},
-        "$db": "config",
+fn nested_session_find(
+    ctx: &CommandContext,
+    session: &Document,
+    from_txn: Option<i64>,
+    started: std::time::Instant,
+) {
+    let request = match from_txn {
+        None => doc! {
+            "find": "transactions",
+            "filter": {"parentLsid": session.clone()},
+            "projection": {"_id": 1},
+            "sort": {"_id.txnNumber": -1},
+            "hint": {"$hint": "parent_lsid"},
+            "limit": 1_i64,
+            "readConcern": {},
+            "$db": "config",
+        },
+        Some(txn) => doc! {
+            "find": "transactions",
+            "filter": {
+                "parentLsid": session.clone(),
+                "_id.txnNumber": {"$gte": txn},
+            },
+            "projection": {"_id": 1},
+            "hint": {"$hint": "parent_lsid"},
+            "readConcern": {},
+            "$db": "config",
+        },
     };
     let _slow = crate::slowop::enter(ctx);
     let mut nested = ctx.clone();

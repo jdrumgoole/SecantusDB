@@ -562,17 +562,23 @@ These are explicit non-goals. Don't add them without a reason.
       - a session's history read (`TransactionParticipant::
         refreshFromStorageIfNeeded`, ported 2026-12-10 from mongod r8.2.11):
         the first retryable write of a session the session catalog has not
-        seen, a new client's, reads `config.transactions` twice and logs
-        the `find` by `parentLsid`; this server now takes that find's
-        locks, ticket and admissions and counts its interrupt checks
-        (insert, update, delete, `findAndModify`), and keeps the
-        `parent_lsid` index. Still open: the path where the row EXISTS (a
-        session the server restarted over, or one the catalog reaped):
-        mongod 8.2.11 runs a second nested `find` there (3 more global IS,
-        and 2 more execution admissions, measured by restarting a
-        one-member set), which this server does not; a transaction's first
-        statement, whose lines carry no interrupt checks here; and the
-        nested line's `planningTimeMicros` and storage micros (timing).
+        seen, a new client's, reads `config.transactions` and logs the
+        `find` by `parentLsid`; this server takes that find's locks,
+        ticket and admissions and counts its interrupt checks (insert,
+        update, delete, `findAndModify`), keeps the `parent_lsid` index, and
+        over a store holding the session's row (a restart) makes the
+        second `find` of the children from the active transaction number on
+        (`_refreshActiveTransactionParticipantsFromStorageIfNeeded`). Still
+        open: a TRANSACTION's first statement. mongod 8.2.11 (measured
+        2026-12-10, a new client) logs the same `find` of
+        `config.transactions` before the statement's line, with locks this
+        server cannot yet explain from the source (`MultiDocumentTransactionsBarrier`
+        `w` 3, transition `w` 4, global `w` 3, database `w` 2, collection
+        `w` 2, no `r`: the same for a read-only transaction), and the
+        statement's line counts 2 ingress and 4 execution admissions (a
+        second statement: 1 and 1) and 27 interrupt checks, which this
+        server's statement lines do not count at all (1, 2 and none). The
+        nested lines' `planningTimeMicros` and storage micros are timing.
         Since 2026-12-10 a collectionless `aggregate`'s `$lookup`
         and `$unionWith` take an execution ticket for each global IS they
         take (the command's own is let go), so the line's admissions match
@@ -589,7 +595,7 @@ These are explicit non-goals. Don't add them without a reason.
         needs that failpoint (or a build slow enough to observe) first.
       **Decided (Joe, 2026-11-08): build mongod's execution admission control in full, the faithful option: the ingress controller, then the read and write ticket pools with `throughputProbing` (replacing `admission.rs`'s opt-in write tickets), then the per-command admission counts, so the concurrency cap is on by default as on mongod. Several PRs, in that order.** The ingress controller landed 2026-11-08, the ticket pools 2026-11-09, and the per-command admission counts on the line 2026-11-09; what is left is above.
       Backlog-ID: RM-355
-      Verify: tests/backlog/test_rm_355_364.py::test_a_session_with_a_row_reads_its_history_twice
+      Verify: tests/backlog/test_rm_355_364.py::test_a_transactions_first_statement_reads_its_history
 - [ ] **mongod's `validate` sometimes warns on `config.image_collection`'s
       `_id_` after this server served a mongod-written store.** In
       `test_secantus_serves_the_phase_0b_store_mongod_wrote` (RM-723's
@@ -872,6 +878,16 @@ These are explicit non-goals. Don't add them without a reason.
       [0, 2]}}` examines one key fewer than mongod (101, not 102).
       Verify: tests/backlog/test_rm_plan_enumerator_leftovers.py::test_a_compound_wildcard_index_keys_a_document_with_no_wildcard_leaf, tests/backlog/test_rm_plan_enumerator_leftovers.py::test_a_descending_compound_wildcard_index_counts_the_keys_mongod_does
       Backlog-ID: RM-1115
+- [ ] **A unique index an equality pins hides the sort-free plan.** With
+      `{a: 1, b: 1}` and a unique `{a: 1}`, `find({a: 1}).sort({b: 1})
+      .limit(1)` is LIMIT / FETCH / IXSCAN `a_1_b_1` on mongod 8.2.11
+      (measured 2026-12-10); this server keeps the unique index alone as
+      the plan (`candidate_uses`' rule that `{_id: 3, a: 3}` reports no
+      rejected plans, measured without a sort) and adds a SORT. Find
+      where mongod stops pruning for a sort before changing the rule.
+      Found 2026-12-10 working RM-355.
+      Verify: tests/backlog/test_rm_express_user_index.py::test_a_unique_index_pinned_by_equality_does_not_hide_the_sort_free_plan
+      Backlog-ID: RM-1120
 - [ ] **Some `findAndModify`s print no `numInterruptChecks`.** Since
       2026-12-10 a `findAndModify` of an ordinary collection counts mongod
       8.2.11's checks (26 for a retryable one over twelve documents,

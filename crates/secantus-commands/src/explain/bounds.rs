@@ -178,6 +178,24 @@ fn complement(list: &[Interval]) -> Vec<Interval> {
     out
 }
 
+/// Whether an index of another collation cannot serve a comparison to `v`:
+/// `CollationIndexKey::isCollatableType`, a string, an object or an array
+/// whatever it holds (measured 8.2.11, 2026-12-10: `{a: {x: 1}}` over a
+/// collated index is a COLLSCAN).
+fn collatable(v: &Bson) -> bool {
+    matches!(v, Bson::Document(_) | Bson::Array(_)) || has_string(v)
+}
+
+/// Whether a leaf's predicate compares to a value an index of another
+/// collation cannot serve (`QueryPlannerIXSelect`'s relevance check).
+pub(super) fn pred_collatable(pred: &Document) -> bool {
+    pred.iter().any(|(op, v)| match (op.as_str(), v) {
+        ("$in" | "$nin" | "$all", Bson::Array(items)) => items.iter().any(collatable),
+        ("$eq" | "$gt" | "$gte" | "$lt" | "$lte" | "$ne", v) => collatable(v),
+        (_, v) => has_string(v),
+    })
+}
+
 pub(super) fn has_string(v: &Bson) -> bool {
     match v {
         Bson::String(_) | Bson::Symbol(_) => true,
@@ -207,7 +225,7 @@ fn null_tight(ctx: Ctx) -> Tight {
 }
 
 fn eq_bounds(v: &Bson, ctx: Ctx) -> Option<(Vec<Interval>, Tight)> {
-    if ctx.collated && has_string(v) {
+    if ctx.collated && collatable(v) {
         return None;
     }
     match v {
@@ -269,7 +287,7 @@ pub(super) fn bracket(v: &Bson) -> Option<(Bson, bool, Bson, bool)> {
 }
 
 fn range_bounds(op: &str, v: &Bson, ctx: Ctx) -> Option<(Vec<Interval>, Tight)> {
-    if ctx.collated && has_string(v) {
+    if ctx.collated && collatable(v) {
         return None;
     }
     let lower = op == "$gt" || op == "$gte";

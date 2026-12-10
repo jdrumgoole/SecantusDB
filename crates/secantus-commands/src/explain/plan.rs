@@ -1992,9 +1992,7 @@ fn model_preds(
                 // An index whose collation is not the query's serves no
                 // predicate on strings, and every other (measured 8.2.11,
                 // 2026-12-10, RM-1102: numbers over a collated index).
-                if collation_differs(ix, collation)
-                    && super::bounds::has_string(&Bson::Document(l.pred.clone()))
-                {
+                if collation_differs(ix, collation) && super::bounds::pred_collatable(&l.pred) {
                     continue;
                 }
                 match at {
@@ -5282,15 +5280,30 @@ fn find_plan(q: &Query, catalog: &[Arc<IndexInfo>]) -> Node {
                 value: value.clone(),
             };
         }
-        let index = catalog.iter().find(|ix| {
-            ix.unique
-                && ix.plain
-                && ix.partial.is_none()
-                && ix.key.len() == 1
+        // `getIndexForExpressEquality`: of the plain indexes keyed first by
+        // the field, whose collation serves the value and whose partial
+        // filter the query implies, those that are unique on that field
+        // alone, or all of them under `limit: 1`; the one with the fewest
+        // keys, the first of equals (mongod r8.2.11,
+        // `plan_executor_express.cpp`).
+        // An `_id` lookup is `IdPointQueryEligible` whatever its sort or
+        // simple projection; any other field's needs neither.
+        let bare = path == "_id"
+            || (q.projection.is_none_or(|p| p.is_empty()) && q.sort.is_none_or(|s| s.is_empty()));
+        let mut index: Option<&Arc<IndexInfo>> = None;
+        for ix in catalog.iter().filter(|ix| {
+            bare && ix.plain
+                && ix.clustered.is_none()
                 && ix.position(path) == Some(0)
+                && ix.partial.as_ref().is_none_or(|p| (q.implies)(p))
                 && !(collation_differs(ix, q.collation)
                     && matches!(value, Bson::String(_) | Bson::Document(_)))
-        });
+        }) {
+            let eligible = (ix.unique && ix.key.len() == 1) || q.limit == 1;
+            if eligible && index.is_none_or(|best| best.key.len() > ix.key.len()) {
+                index = Some(ix);
+            }
+        }
         if let Some(index) = index {
             if q.batch_size && path == "_id" {
                 return Node::IdHack(value.clone());
