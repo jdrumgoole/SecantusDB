@@ -81,8 +81,13 @@ These work end-to-end but cut corners.
   segment ended at and each truncation made while it was off; (b) segments
   overlap by one entry, which proves abutment from the entries alone but
   keeps the newest archived entry in the oplog; (c) restore refuses a base
-  older than the first segment unless the oplog reaches genesis. A decision
-  for Joe.
+  older than the first segment unless the oplog reaches genesis.
+  **Decided (Joe, 2026-12-09): follow mongod's own mechanism.** mongod's oplog
+  fetcher asks for the entries from the last one it holds and refuses a
+  batch whose first entry is not that one (`OplogStartMissing`): that is
+  option (b), segments overlapping by one entry, with (c)'s refusal of a
+  base older than the first segment as its consequence. A segment's first
+  entry must be the previous segment's last, and a gap is refused by name.
   Verify: none -- a design decision about the PITR archive's chain; no mongod behaviour to compare
   Backlog-ID: RM-737
 - [ ] **`--oplog-retention-seconds` (default 3600) truncates entries mongod
@@ -91,7 +96,10 @@ These work end-to-end but cut corners.
   retention window whatever the size, so an idle store loses its oplog's
   history in an hour. Removing the default (or the knob) is a decision for
   Joe: `docs/recovery.md` and the change-stream pages describe it as the
-  recovery window.
+  recovery window. **Decided (Joe, 2026-12-09): match mongod.** The oplog is
+  held to mongod's default size and to `--oplogMinRetentionHours` (default
+  0, off); `--oplog-retention-seconds` is retired, with no migration (no
+  users).
   Verify: none -- a design decision; the difference needs an hour of idle time to observe
   Backlog-ID: RM-738
 
@@ -1193,7 +1201,10 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       faithfully means drawing the seeds mongod's other per-operation absl
       tables draw on that thread (not modelled anywhere); the test should
       also stop asking for both orders from a sample mongod can fail. Both
-      are Joe's call. Found 2026-11-18 (RM-625).
+      are Joe's call. Found 2026-11-18 (RM-625). **Decided (Joe,
+      2026-12-09): model mongod's mechanism**, drawing the per-table seeds
+      of the other absl tables its upsert allocates on the connection
+      thread, so the order varies here for the reason it varies there.
       Verify: none -- statistical: compare run-length distributions of the two servers over hundreds of upserts (probe in this item's text)
       Backlog-ID: RM-721
 - **Scope decision — SBE's `$concatArrays` refusal names a count mongod
@@ -1371,7 +1382,9 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       needed (2026-12-01):** (a) abort as mongod does; (b) ignore the
       document (what is built; recommended, as the abort is a crash any
       writer of `config` can cause); (c) refuse the write. Found working
-      RM-418.
+      RM-418. **Decided (Joe, 2026-12-09): (a), abort exactly as mongod
+      8.2.11 does** (SIGABRT, two fatal lines of id 6384300, the write
+      rolled back).
       Verify: none -- a decision for Joe, and mongod's answer is its own crash
       Backlog-ID: RM-1078
 - [ ] **A `find` under `queryFramework: "sbe"` that projects some computed
