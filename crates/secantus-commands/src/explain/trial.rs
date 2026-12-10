@@ -99,7 +99,10 @@ impl<'a> Stage<'a> {
                     .entry((
                         ix.index.name.clone(),
                         ix.backward,
-                        ix.index.wildcard.as_ref().is_some_and(|w| w.value_at.is_some()),
+                        ix.index
+                            .wildcard
+                            .as_ref()
+                            .is_some_and(|w| w.value_at.is_some()),
                     ))
                     .or_insert_with(|| entries(&ix.index, ix.backward, env));
                 Some(Scan::over(ix, all))

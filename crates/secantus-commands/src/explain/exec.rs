@@ -239,7 +239,11 @@ fn with_value_slot(ix: &IxScan) -> Option<IxScan> {
             key.insert("$value", value_dir);
         }
         // `$_path` is stored ascending (and bounded in full).
-        let dir = if *field == "$_path" { Bson::Int32(1) } else { dir.clone() };
+        let dir = if *field == "$_path" {
+            Bson::Int32(1)
+        } else {
+            dir.clone()
+        };
         key.insert(field.clone(), dir);
     }
     if at == ix.index.key.len() {
@@ -272,11 +276,12 @@ pub(crate) fn entries(index: &IndexInfo, backward: bool, env: &Env) -> Vec<Entry
         if let Some(wild) = index.wildcard.as_ref().filter(|w| w.expanded) {
             let at_path = fields.iter().position(|(f, _)| *f == "$_path").unwrap_or(0);
             let mut keys: Vec<Vec<Vec<u8>>> = Vec::new();
-            let mut leaves: Vec<(Bson, Bson)> = secantus_core::wildcard::leaves(doc, &wild.projection)
-                .keys
-                .into_iter()
-                .map(|(p, v)| (Bson::String(p), v))
-                .collect();
+            let mut leaves: Vec<(Bson, Bson)> =
+                secantus_core::wildcard::leaves(doc, &wild.projection)
+                    .keys
+                    .into_iter()
+                    .map(|(p, v)| (Bson::String(p), v))
+                    .collect();
             // A compound index keys a document that holds nothing under its
             // wildcard field too, ahead of the rest (measured 8.2.11,
             // 2026-12-10: a scan of `{y: 1}` meets such a document first).

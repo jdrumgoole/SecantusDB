@@ -20022,7 +20022,7 @@ impl Storage {
         }
         let order = order::bindata_order();
         // A compound wildcard index keys no document that holds nothing
-        // under its wildcard field, where mongod does (RM-1114): a read
+        // under its wildcard field, where mongod does (RM-1115): a read
         // through its leading fields would leave such a document out.
         descs.retain(|d| {
             !d.hidden

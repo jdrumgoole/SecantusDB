@@ -887,41 +887,17 @@ These are explicit non-goals. Don't add them without a reason.
       from RM-360 (2026-12-09, Joe).
       Verify: tests/backlog/test_rm_1102_unmodelled_checks.py::test_a_contained_or_of_conjunctions_beside_an_indexed_clause_counts_its_checks
       Backlog-ID: RM-1102
-- [ ] **A compound wildcard index is not planned as mongod plans it.**
-      mongod 8.2.11 reads `{y: 1}` through the compound wildcard index
-      `{y: 1, $**: 1}` (`wildcardProjection` `{x: 1}`) as a `FETCH <-
-      IXSCAN` with `y` bounded and `$_path` unbounded, and `{y: 1, x: 3}`
-      as one scan of `{y, $_path, x}` with all three bounded; this server
-      reads the collection for the first and scans `{$_path, x}` with `y`
-      left to the `FETCH` for the second, so neither the plan nor its
-      `numInterruptChecks` match. Found 2026-12-10 while counting RM-1102's
-      shapes.
-      Verify: tests/backlog/test_rm_plan_enumerator_leftovers.py::test_a_compound_wildcard_index_serves_its_non_wildcard_prefix
-      Backlog-ID: RM-1111
-- [ ] **Leaves of one path beside a clause, under a sort, list a `SORT` of
-      their merged scan.** mongod 8.2.11 lists two plans for `{$or: [{c:
-      {$gt: 0}}, {c: {$gt: 4}}], d: 3}` sorted by `c` over `b_1`,
-      `d_1_t_1`, `c_1_a_1` and a multikey `t_1`: the walk of `c_1_a_1`
-      (the two leaves are one scan, which returns the sort) and the `SORT`
-      of `d_1_t_1`; this server lists a `SORT` of the merged scan too. 3 of
-      the 9 shapes `tools/probes/plan_list_fuzz.py --sort --shape beside
-      --shapes 600` (seed 1) still differs on (2026-12-10, shapes 159, 399
-      and 445).
-      Verify: tests/backlog/test_rm_plan_enumerator_leftovers.py::test_leaves_of_one_path_beside_a_clause_list_no_sort_of_their_merged_scan
-      Backlog-ID: RM-1112
-- [ ] **An outside range a multikey branch's scan decides gets a `FETCH` in
-      its branch.** mongod 8.2.11 lists the `OR` of `{$or: [{d: {$gte: 2,
-      $lt: 3}}, {a: {$in: [0, 4]}}, {b: {$lt: 3}}], t: {$gte: 0, $lt: 3}}`
-      sorted by `b` over `a_1`, `d_1` and a multikey `t_1_b_1` with the
-      `t_1_b_1` branch a bare `IXSCAN` (the range on `t` is rechecked in the
-      `FETCH` above the `OR`); this server wraps that branch in a `FETCH`.
-      The other 5 of the 9 shapes `tools/probes/plan_list_fuzz.py --sort
-      --shape beside --shapes 600` (seed 1) still differs on (shapes 70, 77,
-      401, 437, 578; shape 109 is one more, a `SORT` of the `OR` of two
-      scans of one index listed where mongod lists a `SORT_MERGE`; both
-      2026-12-10).
-      Verify: tests/backlog/test_rm_plan_enumerator_leftovers.py::test_an_outside_range_a_multikey_branch_scan_decides_is_rechecked_above_the_or
-      Backlog-ID: RM-1113
+- [ ] **A compound wildcard index keys no document that has nothing under
+      its wildcard field.** mongod 8.2.11 keeps one key for such a document
+      in `{y: 1, $**: 1}` (`wildcardProjection` `{x: 1}`; `validate` counts
+      4 keys for 4 documents, two of them leafless, in `keysPerIndex`);
+      `secantus-storage` keys none, so a store this server writes holds
+      fewer keys than `mongod` would have, and `explain` models the key
+      instead of reading it (RM-1111). Split from RM-1111 (2026-12-10). The
+      scans of `{y: -1, $**: -1, w: 1}` also still count one seek too many
+      for `{y: {$gt: 0}, v: 2}`.
+      Verify: tests/backlog/test_rm_plan_enumerator_leftovers.py::test_a_compound_wildcard_index_keys_a_document_with_no_wildcard_leaf
+      Backlog-ID: RM-1115
 - [ ] **A `findAndModify` prints no `numInterruptChecks`.** mongod 8.2.11
       counts 26 for a retryable `findAndModify` (measured 2026-11-09,
       time-based yields off); its line takes rounds this server does not

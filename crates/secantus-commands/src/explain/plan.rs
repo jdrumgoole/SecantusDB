@@ -1433,7 +1433,14 @@ fn wildcard_entry(index: &Arc<IndexInfo>, path: Option<&str>) -> Arc<IndexInfo> 
         }
         // `$_path` is ascending beside a path, and runs the way its
         // wildcard field does where it names none (measured 8.2.11).
-        key.insert("$_path", if path.is_some() { Bson::Int32(1) } else { dir.clone() });
+        key.insert(
+            "$_path",
+            if path.is_some() {
+                Bson::Int32(1)
+            } else {
+                dir.clone()
+            },
+        );
         multikey_paths.push(vec![]);
         match path {
             Some(path) => {
@@ -1476,8 +1483,12 @@ fn uses_of(
     let Some(wild) = index.wildcard.as_ref().filter(|_| index.is_wildcard_base()) else {
         return vec![use_index(index, leaves, parts, q)];
     };
-    let by_prefix =
-        index.key.len() > 1 && !index.key.keys().next().is_some_and(|f| is_wildcard_field(f));
+    let by_prefix = index.key.len() > 1
+        && !index
+            .key
+            .keys()
+            .next()
+            .is_some_and(|f| is_wildcard_field(f));
     let mut paths: Vec<&str> = Vec::new();
     for leaf in leaves {
         // `$_path` has two intervals for an `$exists`, which an index with
@@ -2459,11 +2470,27 @@ fn or_access_as(
                     .collect(),
                 _ => BTreeSet::new(),
             };
+            // A field the index holds arrays of takes one predicate's bounds:
+            // the others it leaves to a filter, which mongod rechecks above
+            // the `OR`, not in the branch (measured 8.2.11, 2026-12-10,
+            // RM-1113: `{$or: [..., {b: {$lt: 3}}], t: {$gte: 0, $lt: 3}}`
+            // over a multikey `t_1_b_1` reads a bare `IXSCAN`).
+            let multikey_field = |f: &str| match &access.scan {
+                Node::IxScan(ix) => ix.index.position(f).is_some_and(|at| {
+                    ix.index
+                        .multikey_paths
+                        .get(at)
+                        .is_some_and(|p| !p.is_empty())
+                }),
+                _ => false,
+            };
             let mut kept = Vec::new();
             for (k, clause) in outer.iter().enumerate() {
                 let fields = clause_fields(clause);
-                let tagged =
-                    !fields.is_empty() && fields.iter().all(|f| indexed.contains(f.as_str()));
+                let undecided = left.contains(clause) || left.contains(&sorted[k]);
+                let tagged = !fields.is_empty()
+                    && fields.iter().all(|f| indexed.contains(f.as_str()))
+                    && !(undecided && fields.iter().any(|f| multikey_field(f)));
                 if tagged && !clause.contains_key("$or") {
                     kept.push(clause.clone());
                     kept.push(sorted[k].clone());
@@ -3910,7 +3937,25 @@ fn or_plans(parts: &[Document], q: &Query, catalog: &[Arc<IndexInfo>]) -> Vec<Ac
                 other => other,
             };
             rest.extend(recheck);
-            let sorted = matches!(scan, Node::SortMerge { .. });
+            // Leaves of one path read as one scan (`{$or: [{c: {$gt: 0}},
+            // {c: {$gt: 4}}]}` over `c_1`) are an ordinary scan to the
+            // sort, which that scan may return (measured 8.2.11,
+            // 2026-12-10, RM-1112).
+            let scan = match (scan, sort_of(q)) {
+                (Node::IxScan(mut ix), Some(sort))
+                    if !collation_differs(&ix.index, q.collation) =>
+                {
+                    if let Some(backward) = serves_sort(&ix.index, &ix.bounds, sort) {
+                        ix.backward = backward;
+                    }
+                    Node::IxScan(ix)
+                }
+                (scan, _) => scan,
+            };
+            let sorted = matches!(scan, Node::SortMerge { .. })
+                || matches!((&scan, sort_of(q)), (Node::IxScan(ix), Some(sort))
+                    if !collation_differs(&ix.index, q.collation)
+                        && serves_sort(&ix.index, &ix.bounds, sort).is_some());
             ors.push(Access {
                 scan,
                 fetch_filter: assemble(rest),

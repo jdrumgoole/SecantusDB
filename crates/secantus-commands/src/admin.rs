@@ -4362,10 +4362,10 @@ fn index_spec_fields_problem(spec: &Document) -> Option<CommandError> {
                     });
                     if let Some(field) = regular {
                         // A path below the field excludes part of it only.
-                        let code = if projection
-                            .keys()
-                            .any(|p| p.strip_prefix(field.as_str()).is_some_and(|r| r.starts_with('.')))
-                        {
+                        let code = if projection.keys().any(|p| {
+                            p.strip_prefix(field.as_str())
+                                .is_some_and(|r| r.starts_with('.'))
+                        }) {
                             7_246_209
                         } else {
                             7_246_210
