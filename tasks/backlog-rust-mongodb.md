@@ -894,6 +894,18 @@ These are explicit non-goals. Don't add them without a reason.
       (2026-12-09, Joe).
       Verify: tests/backlog/test_rm_1102_unmodelled_checks.py::test_an_elem_match_through_a_path_index_counts_its_interrupt_checks
       Backlog-ID: RM-1102
+- [ ] **A rooted `$or` under a sort lists plans mongod does not.** mongod
+      8.2.11 lists two plans for `{$or: [{d: 6, b: 3}, {c: {$gte: 5}}]}`
+      sorted by `a` over `t_1`, `d_1_b_1`, `c_1` and `a_1_d_1`: the subplan
+      that reads `a_1_d_1` in the sort's order, and the `SORT` of the `OR`
+      of the branches' scans; this server lists the `SORT` plan only.
+      The randomised plan-list comparison with a sort (the `$or` shapes of
+      RM-852's fuzz, one key sorted) differs on 31 of 630 shapes, 38 of 630
+      before RM-1106's fixes (2026-12-10): `SUBPLAN` lists of `SORT_MERGE`
+      beside `SORT` plans, whole-index walks that serve the sort, and a
+      contained `$or`'s `SORT` plan listed where mongod lists none.
+      Verify: tests/backlog/test_rm_plan_enumerator_leftovers.py::test_a_rooted_or_under_a_sort_lists_mongods_plans
+      Backlog-ID: RM-1108
 - [ ] **A `findAndModify` prints no `numInterruptChecks`.** mongod 8.2.11
       counts 26 for a retryable `findAndModify` (measured 2026-11-09,
       time-based yields off); its line takes rounds this server does not

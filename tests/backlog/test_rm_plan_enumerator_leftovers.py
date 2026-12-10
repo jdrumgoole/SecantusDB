@@ -147,3 +147,29 @@ def test_an_or_of_equalities_on_a_field_is_an_in_to_the_enumerator(
     ix = ["a", "b"]
     assert len(_plans(mongod, ix, q)) == 3
     assert _plans(rust_mongo, ix, q) == _plans(mongod, ix, q)
+
+
+def _sorted_plans(client: Any, indexes: list, query: dict, sort: dict) -> list[str]:
+    client.drop_database("rm1105")
+    col = client.rm1105.c
+    col.insert_many(
+        [{"_id": i, "b": (i // 20) % 100, "c": i % 7, "t": [i % 5, i % 13]} for i in range(1500)]
+    )
+    for keys in indexes:
+        col.create_index(keys)
+    got = client.rm1105.command(
+        "explain", {"find": "c", "filter": query, "sort": sort}, verbosity="queryPlanner"
+    )["queryPlanner"]
+    return sorted(_shape(p) for p in [got["winningPlan"], *got.get("rejectedPlans", [])])
+
+
+@pytest.mark.backlog("RM-1108")
+def test_a_rooted_or_under_a_sort_lists_mongods_plans(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11 lists two plans for `{$or: [{d: 6, b: 3}, {c: {$gte:
+    5}}]}` sorted by `a` over `t_1`, `d_1_b_1`, `c_1` and `a_1_d_1`: the
+    subplan that reads `a_1_d_1` in the sort's order, and the `SORT` of the
+    `OR` of the branches' scans; this server lists the `SORT` plan only."""
+    q = {"$or": [{"d": 6, "b": 3}, {"c": {"$gte": 5}}]}
+    ix = ["t", [("d", 1), ("b", 1)], "c", [("a", 1), ("d", 1)]]
+    assert len(_sorted_plans(mongod, ix, q, {"a": 1})) == 2
+    assert _sorted_plans(rust_mongo, ix, q, {"a": 1}) == _sorted_plans(mongod, ix, q, {"a": 1})
