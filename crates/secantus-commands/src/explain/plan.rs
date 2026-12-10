@@ -2490,7 +2490,14 @@ fn or_access_as(
                 let undecided = left.contains(clause) || left.contains(&sorted[k]);
                 let tagged = !fields.is_empty()
                     && fields.iter().all(|f| indexed.contains(f.as_str()))
-                    && !(undecided && fields.iter().any(|f| multikey_field(f)));
+                    // Two comparisons of one array field (`t: {$gte: 0, $lt: 3}`)
+                    // are two clauses here, of which a scan's bounds take one.
+                    && !(undecided
+                        && fields.iter().any(|f| {
+                            multikey_field(f)
+                                && bounds_field(clause, f)
+                                && outer.iter().filter(|o| bounds_field(o, f)).count() > 1
+                        }));
                 if tagged && !clause.contains_key("$or") {
                     kept.push(clause.clone());
                     kept.push(sorted[k].clone());
@@ -2614,6 +2621,12 @@ fn or_access_as(
         return Some((merged, None, rechecked));
     }
     Some((Node::Or(inputs), None, rechecked))
+}
+
+/// Whether `clause` bounds `field` by a comparison (`{t: {$gte: 0}}`).
+fn bounds_field(clause: &Document, field: &str) -> bool {
+    matches!(clause.get(field), Some(Bson::Document(d))
+        if d.keys().any(|k| matches!(k.as_str(), "$gt" | "$gte" | "$lt" | "$lte")))
 }
 
 /// One node of an `OR`'s child as `sortUsingTags` compares it: the index
