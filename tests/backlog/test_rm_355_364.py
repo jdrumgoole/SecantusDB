@@ -1533,6 +1533,35 @@ _ENUMERATED = {
         ["x", "y", [("x", 1), ("w", 1)], [("y", 1), ("w", 1)]],
         {"$or": [{"x": 3, "y": 1}, {"y": 2}], "w": {"$lt": 3}},
     ),
+    # A rooted `$or` is the subplanner's: every branch's plans, then the
+    # composed plan's scans (RM-1102, measured 8.2.11, 2026-12-09).
+    "a rooted or of two single branches": (["x", "y"], {"$or": [{"x": 3}, {"y": 1}]}),
+    "a rooted or of three branches": (
+        ["x", "y", "w"],
+        {"$or": [{"x": 3}, {"y": 1}, {"w": 2}]},
+    ),
+    "a rooted or with a compound index on a branch": (
+        ["x", "y", [("x", 1), ("w", 1)]],
+        {"$or": [{"x": 3}, {"y": 1}]},
+    ),
+    "a rooted or of a branch with two indexed fields": (
+        ["x", "y"],
+        {"$or": [{"x": 3, "y": 1}, {"y": 2}]},
+    ),
+    "two indexes under a sort no index serves": (
+        ["x", "y"],
+        {"x": {"$gt": 3}, "y": 1},
+        {"sort": [("z", 1)]},
+    ),
+    "a rooted or with an unindexed branch": (["x"], {"$or": [{"x": 3}, {"y": 1}]}),
+    "a rooted or whose branches read one index": (
+        ["x"],
+        {"$or": [{"x": 3}, {"x": {"$gt": 7}}]},
+    ),
+    "a rooted or whose branches collapse to one scan": (
+        ["y"],
+        {"$or": [{"x": 3, "y": 2}, {"w": 1, "y": 2}]},
+    ),
 }
 
 
@@ -1544,7 +1573,8 @@ def test_the_checks_of_every_enumerated_plan_are_counted(
     """mongod 8.2.11 makes one planning check per index scan of every plan
     its `PlanEnumerator` offers, the intersections its access planner then
     cannot build included (RM-1102): the memo port counts them the same."""
-    indexes, query = _ENUMERATED[name]
+    indexes, query, *rest = _ENUMERATED[name]
+    kwargs = rest[0] if rest else {}
     answers = {}
     for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
         with no_timed_yields(client):
@@ -1552,7 +1582,7 @@ def test_the_checks_of_every_enumerated_plan_are_counted(
                 client,
                 is_mongod,
                 _enumerated_setup(indexes),
-                lambda d: list(d.c.find(query)),
+                lambda d: list(d.c.find(query, **kwargs)),
                 keep=frozenset({"find"}),
             )
         answers[server] = _line(lines, "find").get("numInterruptChecks")
@@ -1561,10 +1591,10 @@ def test_the_checks_of_every_enumerated_plan_are_counted(
 
 
 @pytest.mark.backlog("RM-1102")
-def test_a_rooted_or_counts_its_interrupt_checks(rust_mongo: Any, mongod_rs: Any) -> None:
-    """mongod 8.2.11 plans a rooted `$or` branch by branch (its subplanner)
-    and counts the checks of every branch's plans; this server's line
-    prints none for it yet."""
+def test_a_sorted_or_counts_its_interrupt_checks(rust_mongo: Any, mongod_rs: Any) -> None:
+    """mongod 8.2.11 counts the checks of a sorted `$or` as of an unsorted
+    one plus its sort's (the subplanner's branches, sorted); this server's
+    line prints none for it yet."""
     answers = {}
     for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
         with no_timed_yields(client):
@@ -1572,7 +1602,7 @@ def test_a_rooted_or_counts_its_interrupt_checks(rust_mongo: Any, mongod_rs: Any
                 client,
                 is_mongod,
                 _enumerated_setup(["x", "y", [("x", 1), ("w", 1)]]),
-                lambda d: list(d.c.find({"$or": [{"x": 3}, {"y": 1}]})),
+                lambda d: list(d.c.find({"$or": [{"x": 3}, {"y": 1}]}).sort("z", 1)),
                 keep=frozenset({"find"}),
             )
         answers[server] = _line(lines, "find").get("numInterruptChecks")

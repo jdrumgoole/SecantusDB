@@ -151,6 +151,11 @@ pub(crate) struct IxScan {
     /// read in, or a hinted index with no predicate on its leading field.
     /// Its planning makes no interrupt check for it (RM-360).
     pub whole: bool,
+    /// The scans mongod's access planner built to make this one: more than
+    /// one when `collapseEquivalentScans` joined branches that read the
+    /// same index between the same bounds (RM-1102's count of planning
+    /// checks).
+    pub built: usize,
 }
 
 impl IxScan {
@@ -163,6 +168,7 @@ impl IxScan {
             filter: None,
             no_bounds: false,
             whole: false,
+            built: 1,
         }
     }
 

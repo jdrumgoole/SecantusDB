@@ -84,6 +84,23 @@ loop), `index_tag.cpp` (OR pushdown). Where the plan above was wrong:
   build). mongod: total = scans + 4 for `find`; it matched six shapes.
   RM-1102 stays open for the rest (rooted `$or`, sort, hint, ...).
 
+## Second session (2026-12-09)
+
+Done: RM-1105 (both shapes: `choice_access` honours `buildable`, an outside
+clause on a multikey branch field is rechecked above the `OR`); the root
+`AND`'s pairs are filtered through the enumerator's buildable pairs
+(`retain_enumerated_intersections`, a step of slice 1/4: the planner still
+generates the candidates, the enumerator vetoes); RM-1102's rooted `$or`
+(`rooted_or_scans`: branch scans + composed scans, 450 random shapes match
+mongod) and a sorted `AND`. Randomised plan-list comparison
+(`.scratch/fuzz_plans.py`-style): 9 diffs per 120 shapes before, 0-2 after;
+left as RM-1106. Not done, with reasons: slice 3 (`$elemMatch` leaves and
+`ArrayAssignment` from queries) and slice 5 (plan cache and trial through the
+list) need the same sweep work again as slice 1 and no shape in the fuzz
+exercised them; replacing `index_plans`' generation by the enumerator's
+(slice 1/4 proper) is a rewrite of the root candidate builder for
+no remaining measured difference but RM-1106's.
+
 ## What is left
 
 - Slice 1: the root `AND`'s candidate list (`index_plans`: singles, then
