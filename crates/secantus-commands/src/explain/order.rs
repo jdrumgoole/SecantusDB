@@ -2915,11 +2915,33 @@ fn counted_tried(
     {
         return Ok(None);
     }
-    let catalog = ask_catalog(storage, ask)?;
+    let mut catalog = ask_catalog(storage, ask)?;
     // A collection that is not there is planned as an EOF, which mongod
-    // makes without its planner: no check of its own (RM-357).
-    if matches!(planned, Planned::Write { .. }) && !storage.collection_exists(ask.db, ask.coll)? {
+    // makes without its planner: no check of its own (RM-357). An upsert is
+    // not: it creates the collection first, and plans its write over the
+    // `_id` index the new collection has, so an `_id` lookup there is
+    // IDHACK (RM-1122; measured 8.2.11, 2026-12-10).
+    let missing =
+        matches!(planned, Planned::Write { .. }) && !storage.collection_exists(ask.db, ask.coll)?;
+    let creating = missing && matches!(planned, Planned::Write { upsert: true, .. });
+    if missing && !creating {
         return Ok(None);
+    }
+    if creating {
+        catalog = vec![Arc::new(super::IndexInfo {
+            name: "_id_".to_string(),
+            key: doc! { "_id": 1 },
+            unique: true,
+            sparse: false,
+            partial: None,
+            multikey_paths: vec![vec![]],
+            version: 2,
+            collation: None,
+            plain: true,
+            geo: None,
+            wildcard: None,
+            clustered: None,
+        })];
     }
     let canonical = parsed::parsed_query(ask.filter);
     let implied = |partial: &Document| storage.query_implies_partial(ask.filter, partial);
@@ -2968,6 +2990,10 @@ fn counted_tried(
         } => plan::id_point_write(&query, &catalog, upsert, returns),
         _ => false,
     };
+    // Only an `_id` point write is planned over a collection to be created.
+    if creating && !by_id {
+        return Ok(None);
+    }
     let contested = !by_id && plan::contested(&query, &catalog);
     if contested && !tries_write(ask, planned) {
         return Ok(None);
@@ -3393,7 +3419,11 @@ pub(crate) fn write_selection(
         },
     };
     if let Some(value) = point {
-        let found = storage.find(ask.db, ask.coll, &doc! { "_id": value }, None, None)?;
+        let found = if storage.collection_exists(ask.db, ask.coll)? {
+            storage.find(ask.db, ask.coll, &doc! { "_id": value }, None, None)?
+        } else {
+            Vec::new()
+        };
         let n = i64::from(!found.is_empty());
         let summary = match &plan {
             Node::ExpressWrite { .. } => format!(

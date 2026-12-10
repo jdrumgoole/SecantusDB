@@ -921,33 +921,6 @@ These are explicit non-goals. Don't add them without a reason.
       from RM-360 (2026-12-09, Joe).
       Verify: tests/backlog/test_rm_1102_unmodelled_checks.py::test_a_contained_or_of_conjunctions_beside_an_indexed_clause_counts_its_checks
       Backlog-ID: RM-1102
-- [ ] **A hint to a compound wildcard index is refused and answered differently
-      from `mongod`, and one led by `$**` plans a multikey range and an
-      `$elemMatch` differently.** With `{y: 1, $**: 1}` (`wildcardProjection`
-      `{x: 1, v: 1}`) hinted, mongod 8.2.11 answers `{y: 1}` (the entry that
-      names no path, bounded on `y`) and refuses `{x: 1}`, `{y: 1, z: 1}`,
-      `{y: {$ne: 1}}`, `{y: null}`, `{y: {$exists: false}}` and `{v: 1}` with
-      `$hint: refusing to build whole-index solution`, and `{$or: [{y: 1}, {x:
-      1}]}` with `No query solutions`; this server's refusal
-      (`wildcard_hint_refusal`) reads only the wildcard field's paths, so it
-      says "No query solutions" for `{y: 1}` and answers `{x: 1}` (39 of 76
-      hinted shapes differ across four index shapes, 2026-12-10). For `{$**:
-      1, y: 1}`, `{x: {$gte: 3, $lte: 5}}` over an `x` that is an array in
-      some documents bounds `x` by `[3, inf]` with one rejected plan on mongod
-      and by `[-inf, 5]` with none here, and `{y: 1, x: {$elemMatch: {$gt:
-      2}}}` is an IXSCAN on mongod and a COLLSCAN here. Found with RM-1115
-      (2026-12-10); the entry of one path and the entry that names none are
-      what `expand_wildcards` / `uses_of` model for the other shapes, which
-      match.
-      Verify: tests/backlog/test_rm_plan_enumerator_leftovers.py::test_a_hint_to_a_compound_wildcard_index_is_planned_as_mongod_plans_it, tests/backlog/test_rm_plan_enumerator_leftovers.py::test_a_compound_wildcard_index_led_by_the_wildcard_field_plans_multikey_bounds_as_mongod_does
-      Backlog-ID: RM-1121
-- [ ] **A `findAndModify` upsert that creates its collection names the express
-      path in its `planSummary`.** mongod 8.2.11 reads the `_id` lookup by IDHACK
-      there (`planSummary: "IDHACK"`, also for an `$in` of one value and under
-      a projection), and so does this server's count of its checks (9); its line
-      prints `EXPRESS_IXSCAN { _id: 1 }` (measured 2026-12-10, with RM-1103).
-      Verify: tests/backlog/test_rm_355_364.py::test_an_upsert_creating_its_collection_reports_idhack
-      Backlog-ID: RM-1122
 - [ ] **A `createIndexes` that fails, and the other DDL, print no
       `numInterruptChecks`.** mongod 8.2.11 counts `create` 13 and `drop` 17
       (measured 2026-11-07, 2026-11-12). Decided by Joe (2026-12-10): model
@@ -2913,3 +2886,34 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       passed. mongod never resets a live client's socket.
       Verify: none -- one failure on a Linux runner, not reproduced; `test_mdb_kill_loop` is where it shows
       Backlog-ID: RM-1093
+
+## Found with RM-1121 (2026-12-10)
+
+- [ ] **A partial index's filter is not implied by a query's `$in` or
+      `$all` of values the filter takes.** With `{y: 1, z: 1}` partial on
+      `{y: {$gt: 0}}`, mongod 8.2.11 reads `{y: {$in: [1, 2]}, z: 1}` and
+      `{y: {$all: [1, 2]}}` through the index (`IXSCAN`, bounds `[1, 1]`,
+      `[2, 2]`, and `z` unbounded for the `$all`); this server scans the
+      collection. The same holds for `{y: 1, $**: 1}` with a partial filter
+      (found by a randomised wildcard plan probe, 2026-12-10: 4 of 1,440
+      hinted and unhinted plans, all of them this).
+      Verify: tests/backlog/test_rm_plan_enumerator_leftovers.py::test_a_partial_filter_is_implied_by_an_in_and_an_all_of_values_it_takes
+      Backlog-ID: RM-10000
+
+- [ ] **An `update` with `upsert: true` that creates its collection fails
+      with `WiredTiger error: WtError { code: 2, message: "the collection has
+      no table" }` now and then.** `tests/backlog/test_rm_057_084.py::
+      test_upsert_field_order_from_several_equalities` (40 upserts, each into
+      a collection of its own, on a `secantusd-mdb` beside two other xdist
+      workers) failed with that `InternalError` on `update_one(..., upsert=
+      True)` in about one run in five on a debug build of `origin/main`
+      `0ff14b905` (macOS arm64, `-n 3`, 2026-12-10: 1 of 7, then at the 6th
+      of a second loop), and on a branch that changes only the planner. A
+      sequential loop of 450 such upserts, and four threads of 360 each, did
+      not reproduce it. `no_collection_table` is the error a cursor on a
+      collection with no table answers (`secantus-storage/src/lib.rs`), so a
+      caller that does not read it as empty is reading the collection while
+      the upsert is still creating it. A storage error on a write path is a
+      durability signal, not a flake.
+      Verify: none -- intermittent under a load of three parallel servers; not reproduced in a sequential or threaded loop
+      Backlog-ID: RM-10001
