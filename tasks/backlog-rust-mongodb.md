@@ -1180,43 +1180,30 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
   246 SnapshotUnavailable, by name, rather than answer as of now; without
   `atClusterTime` it reads the latest data, which is correct. `secantusd-mdb`
   creates its stores the other way, mongod's (RM-210).
-- [ ] **Decision needed: an upsert's field order alternates strictly on
-      this server, where mongod's repeats in runs.** RM-059's regression
-      test (`tests/backlog/test_rm_057_084.py::test_upsert_field_order_from_several_equalities`)
-      failed about 1 run in 30 at 12 samples (2026-11-18); it now samples 40
-      (fc107cda5) and passed 15 of 15 reruns on 2026-11-29. Measured
-      2026-11-29, 600 upserts of `{a: 1, b: 2, c: 3, d: 4}` on one
-      connection: mongod 8.2.11 (macOS arm64) gave both orders in 125 runs,
-      the longest 42, ten of them 12 or longer -- so mongod's own `NextSeed`
-      gives twelve-long (and forty-long) runs, and the test's
-      `len(seen) == 2` over 40 samples can fail against mongod itself. This
-      server gave 599 runs of 600, every one length 1 or 2 (twice): each
-      upsert draws exactly one per-table seed on its thread, so the seed's
-      low bit flips every time, while mongod's thread allocates a varying
-      number of other absl tables per operation between draws. Closing it
-      faithfully means drawing the seeds mongod's other per-operation absl
-      tables draw on that thread (not modelled anywhere); the test should
-      also stop asking for both orders from a sample mongod can fail. Both
-      are Joe's call. Found 2026-11-18 (RM-625). **Decided (Joe,
-      2026-12-09): model mongod's mechanism**, drawing the per-table seeds
-      of the other absl tables its upsert allocates on the connection
-      thread, so the order varies here for the reason it varies there.
-      **Not built yet (2026-12-10).** The per-op count of those draws has
-      to be measured, not guessed from reading mongod's source (the tables
-      are StringMap / StringSet instances spread over command dispatch, the
-      op context, the update driver and the catalog, some conditional). What
-      was tried: a copy of the macOS mongod 8.2.11 re-signed with
-      `get-task-allow` (`codesign -s - -f --entitlements`) attaches to
-      lldb, and `absl::...::NextSeed()::seed` is a thread-local with a
-      Mach-O TLV descriptor in `__thread_vars`; reading its value on a
-      connection thread between operations would give each operation's
-      draws as `(after - before) * inverse(0xad53) mod 65536`, but calling
-      `pthread_getspecific` / the descriptor's thunk from lldb on that
-      thread was interrupted (EXC_BAD_ACCESS) and the descriptor's key and
-      offset did not read as expected. Next: a breakpoint count on the
-      `InitializeSlots` instantiations on the connection thread, or the
-      thread's TSD array read from its pthread_t.
-      Verify: none -- statistical: compare run-length distributions of the two servers over hundreds of upserts (probe in this item's text)
+- [ ] **An upsert's field order: the extra seed draw mongod makes now and
+      then, and the commands whose draws are unmeasured.** Since 2026-12-10
+      (Joe's decision, 2026-12-09: model mongod's mechanism) the server
+      draws absl's per-table seeds as mongod's connection thread does
+      (`secantus_commands::seed_model`, `secantus_core::absl_hash`
+      `begin_command` / `end_command`). Measured on mongod 8.2.11 (macOS
+      arm64) with a dylib re-signed copy (`get-task-allow`) whose helper,
+      called from an lldb breakpoint on `recvmsg` / `sendmsg`, read the
+      `NextSeed` TLS counter on the connection thread: draws per command
+      are `update` that inserts 4 (equality table the 4th; replaying the
+      port over 383 upserts reproduces mongod's orders 383 of 383), `update`
+      without an insert 2, `delete` 2, `aggregate` 3, `findAndModify` 4,
+      `find` one per filter field plus 2 with a projection or 1 with a limit,
+      `ping` / `hello` / `count` / `distinct` 0. Left open: (1) mongod draws
+      one more during an `update` about 1 in 25 times on a warm connection,
+      far more in its first operations; not slow-op logging (it persists
+      with `slowms` 100000), cause unidentified; (2) the draws of every
+      command not listed (`insert`, `createIndexes`, `drop`, `create`,
+      `listCollections`, a `getMore` ...) are counted as none, and `insert`
+      and `create` measured 0-1 and 1-5 depending on state; (3) Linux mongod
+      is the exemplar build and was not measured: its draws and group width
+      (16, modelled) may differ, and a stripped Linux binary has no symbol to
+      read the counter from, so a CI-side probe needs a debug-symbol build.
+      Verify: none -- the extra draw is random on mongod, and the other counts are measurements to extend, not a failing assertion
       Backlog-ID: RM-721
 - **Scope decision — SBE's `$concatArrays` refusal names a count mongod
   never set.** Over its budget mongod 8.2.11 says "Concatentating array of
