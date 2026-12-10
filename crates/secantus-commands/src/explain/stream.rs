@@ -696,6 +696,12 @@ struct CollScan {
     filter: Option<Document>,
     buf: VecDeque<(RecordId, Vec<u8>)>,
     end: bool,
+    /// The statement's yields (`deadline::yields`) at the short read that set
+    /// `end`: a scan that yielded since reads on once more, as mongod's
+    /// resumes at a fresh snapshot, which holds what was inserted meanwhile
+    /// (RM-843: an `updateMany` reaches a document inserted during its
+    /// yield).
+    short_at: Option<i64>,
     /// A clustered collection's scan between two `_id`s (CLUSTERED_IXSCAN):
     /// it starts at the near end's RecordId and stops at the first document
     /// past the far one, which it examines (RM-819).
@@ -726,6 +732,7 @@ impl CollScan {
             filter,
             buf: VecDeque::new(),
             end,
+            short_at: None,
             range: None,
             far: None,
             oplog: None,
@@ -894,6 +901,14 @@ impl CollScan {
         self.start_oplog(cx)?;
         loop {
             if self.buf.is_empty() {
+                if self.end
+                    && self
+                        .short_at
+                        .is_some_and(|y| y != secantus_core::deadline::yields())
+                {
+                    self.end = false;
+                    self.short_at = None;
+                }
                 if self.end {
                     return Ok(None);
                 }
@@ -911,6 +926,7 @@ impl CollScan {
                     self.check_position(cx.storage, cx.db, cx.coll)?;
                 }
                 self.end = rows.len() < self.chunk;
+                self.short_at = self.end.then(secantus_core::deadline::yields);
                 self.chunk = (self.chunk * 2).min(CHUNK);
                 self.buf.extend(rows);
                 if self.buf.is_empty() {

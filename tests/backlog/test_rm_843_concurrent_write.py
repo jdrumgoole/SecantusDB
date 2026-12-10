@@ -101,7 +101,7 @@ def test_two_updates_of_one_document_both_apply_the_second_to_the_fresh_image(
     assert _two_updates(rust_mongo) == theirs
 
 
-def _insert_during(client: Any) -> dict:
+def _insert_during(client: Any, multi: bool = True) -> dict:
     slow = Slow(client)
     slow.seed(1)
     out: dict = {}
@@ -111,7 +111,7 @@ def _insert_during(client: Any) -> dict:
                 {
                     "update": "c",
                     "updates": [
-                        {"q": {"$expr": SLOW_EXPR}, "u": {"$inc": {"n": 1}}, "multi": True}
+                        {"q": {"$expr": SLOW_EXPR}, "u": {"$inc": {"n": 1}}, "multi": multi}
                     ],
                 }
             )
@@ -140,7 +140,21 @@ def test_an_insert_does_not_wait_for_a_running_update_many(rust_mongo: Any, mong
         assert outcome["inserted"] == 1 and outcome["insert_first"] is True, outcome
 
 
-@pytest.mark.backlog("RM-843")
+@pytest.mark.backlog_fixed("RM-843")
+def test_an_update_one_does_not_hold_the_collection_against_an_insert(
+    rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """mongod 8.2.11: a single-document `update` (`multi: false`) yields
+    as an `updateMany` does, so an insert lands while it still tests its
+    document; this server runs it whole in one statement transaction under
+    the collection's `IX` and holds the snapshot across the scan."""
+    theirs = _insert_during(mongod_rs, multi=False)
+    assert theirs["inserted"] == 1 and theirs["insert_first"] is True, theirs
+    ours = _insert_during(rust_mongo, multi=False)
+    assert ours == theirs, ours
+
+
+@pytest.mark.backlog_fixed("RM-843")
 def test_an_update_many_reaches_a_document_inserted_during_its_yield(
     rust_mongo: Any, mongod_rs: Any
 ) -> None:

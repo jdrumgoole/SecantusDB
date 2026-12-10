@@ -2815,25 +2815,25 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       The slice-4 audit: every other `coll_lock` site is DDL, an index
       build, repair, a rename or a user-transaction path, which mongod
       also holds exclusively or keeps to commit; none is converted.
-      **Open:** (1) the scan's end: `CollScan` in
-      `crates/secantus-commands/src/explain/stream.rs` decides it is at its
-      end from a short read (`self.end = rows.len() < self.chunk`), before
-      the statement's yield, so a document inserted during the yield is
-      never reached; it must read on once more after a yield (the
-      operation's yield count changed since the short read). Left to the
-      planner session, whose code it is (the gap test below); (2) a
-      single-document write (`multi: false`, `limit: 1`, in a transaction,
-      `findAndModify`) still tests its candidates inside ONE statement
-      transaction under `IX`, and is retried whole on a write conflict,
-      which gives mongod's answers but holds the lock and the snapshot
-      across the scan: it needs the paged scan and per-document
+      **Done (2026-12-10):** the scan's end: `CollScan` (`stream.rs`) records
+      the statement's yield count at a short read and reads on once more
+      when it changed, so a document inserted during a yield is reached
+      (`test_an_update_many_reaches_a_document_inserted_during_its_yield`).
+      **Open:** (1) a single-document write (`multi: false`, `limit: 1`, in a
+      transaction, `findAndModify`) still tests its candidates inside ONE
+      statement transaction under `IX`, and is retried whole on a write
+      conflict, which gives mongod's answers but holds the lock and the
+      snapshot across the scan: it needs the paged scan and per-document
       transaction the multi-document writes have, which changes what its
-      `docsExamined` / `explain` count and so belongs with (1); (3) a
-      write inside a transaction keeps `X` (mongod: `IX` held to commit,
-      no yield: confirmed `INTERRUPT_ONLY`).
+      `docsExamined` / `explain` count. Measured 2026-12-10: an insert
+      beside a slow `updateOne`, and an `$inc` of its document, answer as
+      mongod's (`test_an_update_one_does_not_hold_the_collection_against_an_insert`),
+      so no probe has found the held snapshot visible yet; (2) a write
+      inside a transaction keeps `X` (mongod: `IX` held to commit, no
+      yield: confirmed `INTERRUPT_ONLY`).
       Found 2026-11-28 (RM-803). The PG server links `secantus-storage`;
       say so in each PR.
-      Verify: tests/backlog/test_rm_843_concurrent_write.py::test_an_update_many_reaches_a_document_inserted_during_its_yield
+      Verify: none -- the open parts are structure (a lock and snapshot held across a single-document write's scan) no measured shape shows as different yet; a probe that does is its gap test
       Backlog-ID: RM-843
 
 ## Found working RM-915, collated clustered scans (2026-12-01)
