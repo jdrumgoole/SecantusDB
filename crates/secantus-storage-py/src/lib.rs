@@ -141,10 +141,6 @@ impl RustStorage {
         self.inner.set_enable_oplog(on);
     }
 
-    fn set_oplog_retention_seconds(&mut self, secs: i64) {
-        self.inner.set_oplog_retention_seconds(secs);
-    }
-
     fn set_oplog_max_bytes(&mut self, bytes: i64) -> PyResult<()> {
         self.inner.set_oplog_max_bytes(bytes).map_err(to_pyerr)
     }

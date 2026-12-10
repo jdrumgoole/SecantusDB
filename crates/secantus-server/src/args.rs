@@ -94,7 +94,10 @@ pub struct CliArgs {
     pub session_max: u32,
     pub sync_on_commit: bool,
     pub noop_heartbeat_seconds: f64,
-    pub oplog_retention_seconds: f64,
+    /// `--oplogMinRetentionHours`: no oplog entry younger than this many
+    /// hours is truncated, whatever the oplog's size (mongod's default is 0,
+    /// off).
+    pub oplog_min_retention_hours: f64,
     /// The oplog's size in megabytes (mongod's `--oplogSize`); `None` takes
     /// mongod's default for the platform.
     pub oplog_size_mb: Option<u64>,
@@ -198,7 +201,7 @@ impl CliArgs {
             session_max: cfg.session_max,
             sync_on_commit: cfg.sync_on_commit,
             noop_heartbeat_seconds: cfg.noop_heartbeat_seconds,
-            oplog_retention_seconds: cfg.oplog_retention_seconds,
+            oplog_min_retention_hours: cfg.oplog_min_retention_hours,
             oplog_size_mb: cfg.oplog_size_mb,
             ttl_sweep_seconds: cfg.ttl_sweep_seconds,
             oplog_nonlogged: cfg.oplog_nonlogged,
@@ -463,11 +466,24 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
                     format!("--noop-heartbeat-seconds expects a number, got {raw:?}")
                 })?);
             }
-            "--oplog-retention-seconds" => {
-                let raw = take_value("--oplog-retention-seconds")?;
-                o.oplog_retention_seconds = Some(raw.parse::<f64>().map_err(|_| {
-                    format!("--oplog-retention-seconds expects a number, got {raw:?}")
-                })?);
+            "--oplogMinRetentionHours" => {
+                let raw = take_value(flag)?;
+                let hours = raw
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|h| h.is_finite() && *h >= 0.0)
+                    .ok_or_else(|| {
+                        format!(
+                            "Error parsing option \"oplogMinRetentionHours\" as double: \
+                             {raw:?}"
+                        )
+                    })?;
+                o.oplog_min_retention_hours = Some(hours);
+                set_option(
+                    &mut cmd_line,
+                    &["storage", "oplogMinRetentionHours"],
+                    bson::Bson::Double(hours),
+                );
             }
             "--oplog-size-mb" => {
                 let raw = take_value("--oplog-size-mb")?;
@@ -671,8 +687,9 @@ OPTIONS:
                                  S seconds so quiet change-stream cursors keep
                                  their resume token inside the retention window.
                                  0 = disabled (default)
-    --oplog-retention-seconds S  Oplog wall-clock retention; entries older than
-                                 this are pruned opportunistically (default: 3600)
+    --oplogMinRetentionHours H   Hours of oplog to keep whatever its size
+                                 (mongod's flag; fractions allowed; default: 0,
+                                 off: the oplog is held to its size alone)
     --oplog-size-mb N            Oplog size in megabytes, a new store's only
                                  (mongod's --oplogSize; default: 192 on macOS,
                                  else 5% of the free disk, 990 to 51200)
@@ -855,7 +872,7 @@ mod tests {
         assert_eq!(a.session_max, 1000);
         assert!(!a.sync_on_commit);
         assert_eq!(a.noop_heartbeat_seconds, 0.0);
-        assert_eq!(a.oplog_retention_seconds, 3600.0);
+        assert_eq!(a.oplog_min_retention_hours, 0.0);
         assert_eq!(a.oplog_size_mb, None);
         assert_eq!(a.ttl_sweep_seconds, 60.0);
     }
@@ -956,8 +973,8 @@ mod tests {
             "--sync-on-commit",
             "--noop-heartbeat-seconds",
             "1.5",
-            "--oplog-retention-seconds",
-            "60",
+            "--oplogMinRetentionHours",
+            "1.5",
             "--oplog-size-mb",
             "500",
         ]);
@@ -966,7 +983,7 @@ mod tests {
         assert_eq!(a.session_max, 200);
         assert!(a.sync_on_commit);
         assert_eq!(a.noop_heartbeat_seconds, 1.5);
-        assert_eq!(a.oplog_retention_seconds, 60.0);
+        assert_eq!(a.oplog_min_retention_hours, 1.5);
         assert_eq!(a.oplog_size_mb, Some(500));
     }
 

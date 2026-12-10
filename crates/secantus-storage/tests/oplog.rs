@@ -349,24 +349,21 @@ fn with_db_mut(body: impl FnOnce(&mut Storage)) {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// mongod holds its oplog to its size and `minRetentionHours` and has no age
+/// limit (RM-738): a sweep far in the future drops nothing from an oplog
+/// that is under its size.
 #[test]
-fn prune_oplog_by_retention() {
+fn prune_oplog_has_no_age_limit() {
     with_db(|st| {
         for i in 1..=3 {
             st.insert_one("app", "c", &enc(&doc! {"_id": i})).unwrap();
         }
-        let tail = st.oplog_tail_seq();
-        // The initiating no-op begins every oplog.
-        assert!(st.oplog_reaches_genesis().unwrap());
         let held = st.read_oplog(1, 100).unwrap().len();
-        // `now` far in the future -> every entry is past the retention window.
-        assert_eq!(st.prune_oplog(Some(10_000_000_000)).unwrap(), held);
+        assert_eq!(st.prune_oplog(Some(10_000_000_000)).unwrap(), 0);
         st.flush_oplog();
-        assert!(st.read_oplog(1, 10).unwrap().is_empty());
-        assert_eq!(st.oplog_floor_seq().unwrap(), 0);
-        assert_eq!(st.oplog_tail_seq(), tail); // the tail is unaffected
-                                               // The oplog no longer begins at the initiating no-op.
-        assert!(!st.oplog_reaches_genesis().unwrap());
+        assert_eq!(st.read_oplog(1, 100).unwrap().len(), held);
+        // The initiating no-op still begins the oplog.
+        assert!(st.oplog_reaches_genesis().unwrap());
     });
 }
 
@@ -476,7 +473,13 @@ fn prune_removes_paired_pre_images() {
             .unwrap();
         let upd_seq = seq_of_op(st, "u");
         assert!(st.read_preimage(upd_seq).unwrap().is_some());
-        st.prune_oplog(Some(10_000_000_000)).unwrap();
+        // Hold the oplog to its newest entry, a later insert: the update's
+        // entry goes, and its pre-image with it.
+        st.insert_one("app", "c", &enc(&doc! {"_id": 2})).unwrap();
+        st.flush_oplog();
+        let newest = st.read_oplog(1, 1000).unwrap().pop().unwrap().1.len();
+        st.set_oplog_max_bytes(newest as i64).unwrap();
+        st.prune_oplog(None).unwrap();
         assert!(st.read_preimage(upd_seq).unwrap().is_none()); // pre-image gone too
     });
 }

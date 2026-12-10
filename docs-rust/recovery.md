@@ -20,7 +20,7 @@ admin.command("secantusAdmin.pruneTtl")
 
 Pair `--oplog-archive-dir` (or `[oplog] archive_dir` in `secantusd.toml`)
 with `archiveBaseSnapshot` to keep pruned oplog rows recoverable beyond the
-live retention window.
+live oplog.
 
 ## Point-in-time restore (CLI)
 

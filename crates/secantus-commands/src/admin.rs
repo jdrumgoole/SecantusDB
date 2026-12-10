@@ -2839,8 +2839,11 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
         any_created |= created;
         any_existed |= !created;
     }
+    let mut build_checks = None;
     if !planned.is_empty() {
-        if let Some(failed) = run_index_build(ctx, storage, doc, &coll, &planned)? {
+        if let Some(failed) =
+            run_index_build(ctx, storage, doc, &coll, &planned, &mut build_checks)?
+        {
             return Ok(failed);
         }
         any_created = true;
@@ -2865,6 +2868,12 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
         };
         if let Some(s) = build_storage {
             attr.insert("storage", s);
+        }
+        // The checks the build thread made, where this server built the
+        // indexes as mongod's thread does (RM-1104).
+        if let Some(n) = build_checks {
+            attr.insert("numInterruptChecks", n);
+            attr = crate::opdebug::reorder(attr, crate::opdebug::LINE_ORDER);
         }
         crate::slowop::statement("STORAGE", attr, build_started.elapsed());
     }
@@ -2976,9 +2985,16 @@ fn run_index_build(
     doc: &Document,
     coll: &str,
     planned: &[(String, Document, Document)],
+    checks: &mut Option<i64>,
 ) -> Result<Option<Document>, CommandError> {
     use crate::storage::IndexBuildAbort;
     let db = ctx.db_name.as_str();
+    secantus_core::deadline::begin_build_checks();
+    // mongod's build thread, before its scan: it starts, takes the locks
+    // its setup needs and sets the build up (13, measured at
+    // `hangBeforeBuildingIndex`, and 6 more by the scan's start,
+    // `hangAfterSettingUpIndexBuild`; r8.2.11, RM-1104).
+    secantus_core::deadline::count_build_checks(13 + 6);
     let uuid = bson::uuid::Uuid::new().bytes();
     let build_text = uuid_text(&uuid).unwrap_or_default();
     let exclusive = || -> Result<Option<crate::lock_manager::ExtraHold>, CommandError> {
@@ -3055,14 +3071,37 @@ fn run_index_build(
     pause("hangAfterStartingIndexBuild");
     let built = storage
         .run_index_build(&uuid, memory)
+        .map(|()| {
+            // The scan's end, which lets go of its locks (1), and the
+            // first drain of the writes made meanwhile under an intent
+            // lock (5): `hangAfterIndexBuildDumpsInsertsFromBulk` reads
+            // 20 + 2n and `hangAfterIndexBuildFirstDrain` 25 + 2n.
+            secantus_core::deadline::count_build_checks(1 + 5);
+        })
         .and_then(|()| storage.index_build_ready(&uuid, &member))
         .map_err(Failure::Storage)
         .and_then(|()| {
+            // Signalling readiness and waiting for the commit action: 8
+            // before `hangIndexBuildBeforeCommit` (8 or 9 past the first
+            // drain), then the commit, which takes the collection
+            // exclusively, drains again, writes `commitIndexBuild` and
+            // makes the index ready, 15 to the commit's end (48 + 2n at
+            // `hangBeforeUnregisteringAfterCommit`).
+            secantus_core::deadline::count_build_checks(8);
             pause("hangIndexBuildBeforeCommit");
             let _x = exclusive().map_err(Failure::Command)?;
-            storage.commit_index_build(&uuid).map_err(Failure::Storage)
+            storage
+                .commit_index_build(&uuid)
+                .map_err(Failure::Storage)?;
+            secantus_core::deadline::count_build_checks(15);
+            Ok(())
         });
     let Err(failure) = built else {
+        // The build thread's last check, as the build unregisters, and its
+        // line's count: 49 + (1 + keys per document) * documents, over
+        // every index of the request (RM-1104).
+        secantus_core::deadline::count_build_checks(1);
+        *checks = Some(secantus_core::deadline::build_checks());
         return Ok(None);
     };
     // Why it failed, and what the client and the oplog are told.

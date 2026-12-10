@@ -176,6 +176,30 @@ pub fn count_check() {
     bump_checks();
 }
 
+/// An index build begins on this thread: its own count of interrupt checks
+/// starts at nothing. mongod runs a build on a thread of its own
+/// (`IndexBuildsCoordinatorMongod-N`) whose line carries that thread's
+/// `numInterruptChecks`, not the command's; this server builds on the
+/// command's thread, so the build's checks are kept apart (RM-1104).
+pub fn begin_build_checks() {
+    BUILD_CHECKS.with(|c| c.set(0));
+}
+
+/// The index build on this thread made `n` interrupt checks.
+pub fn count_build_checks(n: i64) {
+    BUILD_CHECKS.with(|c| c.set(c.get() + n));
+}
+
+/// The index build's interrupt checks so far ([`begin_build_checks`]).
+pub fn build_checks() -> i64 {
+    BUILD_CHECKS.with(Cell::get)
+}
+
+thread_local! {
+    /// The index build's own interrupt checks (see [`begin_build_checks`]).
+    static BUILD_CHECKS: Cell<i64> = const { Cell::new(0) };
+}
+
 /// The running operation's interrupt checks so far.
 pub fn interrupt_checks() -> i64 {
     CHECKS.with(|c| c.load(std::sync::atomic::Ordering::Relaxed))

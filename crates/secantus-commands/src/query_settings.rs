@@ -55,20 +55,98 @@ fn repr(d: &Document) -> String {
 
 // ------------------------------------------------------------- storage --
 
-/// Whether `row` parses as the parameter's document (mongod's IDL: no other
-/// field, and each setting with its hash and settings).
+/// Whether `row` parses as the parameter's document.
 pub(crate) fn is_parameter(row: &Document) -> bool {
-    row.keys()
-        .all(|k| matches!(k.as_str(), "_id" | "clusterParameterTime" | "settingsArray"))
-        && row.get_array("settingsArray").is_ok_and(|settings| {
-            settings.iter().all(|e| {
-                e.as_document().is_some_and(|e| {
-                    e.get_str("queryShapeHash")
-                        .is_ok_and(|h| parse_hash(h).is_ok())
-                        && e.get_document("settings").is_ok()
-                })
-            })
-        })
+    parse_stored(row).is_ok()
+}
+
+/// A stored `querySettings` document, parsed as mongod's IDL parses it
+/// (`QuerySettingsClusterParameterValue`, measured on 8.2.11, 2026-12-09):
+/// the first fault, as `(code, message)`. Fields are taken in document order,
+/// a `null` is a missing field, a field of the document's own unknown to the
+/// IDL is refused (40415) while one of an entry's is ignored, and what is
+/// missing is reported after the last field is read. mongod does not return
+/// the fault: it aborts as the write commits (`cluster_params::abort`).
+pub(crate) fn parse_stored(row: &Document) -> Result<(), (i32, String)> {
+    const ROOT: &str = "querySettingsParameterValue";
+    let fault = |e: CommandError| (e.code, e.errmsg);
+    let wrong = |path: &str, v: &Bson, expected: &str| {
+        (
+            14,
+            format!(
+                "BSON field '{path}' is the wrong type '{}', expected type '{expected}'",
+                type_name(v)
+            ),
+        )
+    };
+    let missing = |path: &str| {
+        (
+            40414,
+            format!("BSON field '{path}' is missing but a required field"),
+        )
+    };
+    let mut array_seen = false;
+    for (key, value) in row {
+        match key.as_str() {
+            "_id" | "clusterParameterTime" => {}
+            "settingsArray" => match value {
+                Bson::Null => {}
+                Bson::Array(entries) => {
+                    array_seen = true;
+                    for (at, entry) in entries.iter().enumerate() {
+                        let path = format!("{ROOT}.settingsArray");
+                        let Bson::Document(entry) = entry else {
+                            return Err(wrong(&format!("{path}.{at}"), entry, "object"));
+                        };
+                        let (mut hash, mut settings) = (false, false);
+                        for (k, v) in entry {
+                            match (k.as_str(), v) {
+                                (_, Bson::Null) => {}
+                                ("queryShapeHash", Bson::String(text)) => {
+                                    parse_hash(text).map_err(fault)?;
+                                    hash = true;
+                                }
+                                ("queryShapeHash", other) => {
+                                    return Err(wrong(&format!("{path}.{k}"), other, "string"))
+                                }
+                                ("settings", Bson::Document(d)) => {
+                                    parse_settings_fields(d, &format!("{path}.settings"))
+                                        .map_err(fault)?;
+                                    settings = true;
+                                }
+                                ("settings", other) => {
+                                    return Err(wrong(&format!("{path}.{k}"), other, "object"))
+                                }
+                                ("representativeQuery", Bson::Document(_)) => {}
+                                ("representativeQuery", other) => {
+                                    return Err(wrong(&format!("{path}.{k}"), other, "object"))
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !hash {
+                            return Err(missing(&format!("{path}.queryShapeHash")));
+                        }
+                        if !settings {
+                            return Err(missing(&format!("{path}.settings")));
+                        }
+                    }
+                }
+                other => return Err(wrong(&format!("{ROOT}.settingsArray"), other, "array")),
+            },
+            other => {
+                return Err((
+                    40415,
+                    format!("BSON field '{ROOT}.{other}' is an unknown field."),
+                ))
+            }
+        }
+    }
+    if array_seen {
+        Ok(())
+    } else {
+        Err(missing(&format!("{ROOT}.settingsArray")))
+    }
 }
 
 fn entries_of(row: Option<&Document>) -> Vec<Document> {
@@ -159,6 +237,12 @@ fn parse_settings(v: Option<&Bson>) -> Result<Document, CommandError> {
             ))
         }
     };
+    parse_settings_fields(settings, "setQuerySettings.settings")
+}
+
+/// The fields of a `settings` document, whose own path in a type error's
+/// message is `path`.
+fn parse_settings_fields(settings: &Document, path: &str) -> Result<Document, CommandError> {
     let mut out = Document::new();
     if let Some(hints) = settings.get("indexHints") {
         let specs: Vec<&Bson> = match hints {
@@ -189,8 +273,8 @@ fn parse_settings(v: Option<&Bson>) -> Result<Document, CommandError> {
             return Err(error(
                 14,
                 format!(
-                    "BSON field 'setQuerySettings.settings.queryFramework' is the wrong type \
-                     '{}', expected type 'string'",
+                    "BSON field '{path}.queryFramework' is the wrong type '{}', expected type \
+                     'string'",
                     type_name(other)
                 ),
             ))

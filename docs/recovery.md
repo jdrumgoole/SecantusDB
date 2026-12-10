@@ -145,14 +145,17 @@ point never lands in the middle of one.
 
 The simplest restore replays onto an **empty** base, which is exact whenever the
 source oplog still reaches genesis — i.e. it still begins with the `initiating set` entry, so nothing was truncated from the front.
-The recovery window is then the **oplog retention window**. Tune it for the
-horizon you need:
+The recovery window is then what the **oplog** holds, which mongod bounds by
+its size and nothing else: there is no age limit. Size it for the horizon you
+need, and, as mongod does, ask for a floor of hours with
+`--oplogMinRetentionHours`, under which no entry is truncated whatever the
+size:
 
 ```bash
-secantusd-mdb --oplog-retention-seconds 604800 --oplog-size-mb 20480   # ~1 week, if 20 GB holds it
+secantusd-mdb --oplog-size-mb 20480 --oplogMinRetentionHours 168   # keep a week, however big the oplog gets
 ```
 
-(or the `[oplog]` section of `secantusd.toml`). The rule of thumb: *keep enough
+(or `[oplog] size_mb` and `min_retention_hours` in `secantusd.toml`). The rule of thumb: *keep enough
 oplog and you can rewind to any point in it.* If the oplog has been pruned past
 genesis and no archive is configured, this restore **fails loudly** rather than
 silently rebuilding a partial database.
@@ -189,6 +192,15 @@ and stitches the archived oplog forward onto it up to the target — so any mome
 in the archived history is reachable. If the base snapshots plus segments don't
 cover the requested time (a gap), it fails loudly rather than returning a
 truncated database.
+
+Segments chain as mongod's oplog fetcher chains its batches: each begins with
+the entry the one before it ended at (the server keeps the newest archived
+entry in its oplog for the purpose), so the entries alone prove that nothing
+lies between two segments. If the oplog was truncated while no archive was
+taking its entries (the server ran without `--oplog-archive-dir`), the next
+segment does not begin where the last ended, and a restore that needs entries
+past that point is refused, naming the position after which the archive has a
+gap. Take a base snapshot after the gap to restore from there.
 
 ## Change-stream resume continuity
 

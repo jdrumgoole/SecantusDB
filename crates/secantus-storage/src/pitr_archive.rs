@@ -15,10 +15,20 @@
 //! A restore to time `T` picks the newest base whose head is ≤ `T`, extracts it,
 //! and replays the oplog forward from the base's head — stitching the rows from
 //! the archived segments and the newest snapshot's still-live oplog (deduped by
-//! seq). Same on-disk layout as the Python server, so either reads the other's
-//! archive.
+//! seq).
+//!
+//! **Segments chain by overlapping by one entry** (RM-737), as mongod's oplog
+//! fetcher chains its batches: it asks its source for the entries from the last
+//! one it holds, and refuses a batch whose first entry is not that one
+//! (`OplogStartMissing`). Here each segment begins with the entry the last one
+//! ended at -- `prune_oplog` keeps the newest archived entry in the oplog for
+//! the purpose -- so abutment is proved by the entries alone, and a segment
+//! that does not begin at or before the position reached so far is a gap: the
+//! oplog was truncated while no archive was there to take the entries. The
+//! first segment must begin the oplog (the `initiating set` entry) to replay
+//! onto an empty store, or at or before the head of the base it follows. A
+//! restore across a gap is refused by name.
 
-use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -39,22 +49,18 @@ fn io_err(ctx: &str, e: impl std::fmt::Display) -> StorageError {
 }
 
 /// Filename for a segment covering `[start, end]` (positions are oplog
-/// timestamps; zero-padded so a lexical listing is also in order). `prev` is
-/// the position of the entry just before the segment's first -- 0 when the
-/// segment starts the oplog -- so segments chain by abutting: a segment
-/// follows another when its `prev` is the other's `end`.
-pub fn segment_name(start: i64, end: i64, prev: i64) -> String {
-    format!("{SEG_PREFIX}{start:020}-{end:020}-{prev:020}{SEG_SUFFIX}")
+/// timestamps; zero-padded so a lexical listing is also in order).
+pub fn segment_name(start: i64, end: i64) -> String {
+    format!("{SEG_PREFIX}{start:020}-{end:020}{SEG_SUFFIX}")
 }
 
-/// `(start, end, prev)` from a segment's file name.
-fn parse_segment_name(name: &str) -> Option<(i64, i64, i64)> {
+/// `(start, end)` from a segment's file name.
+fn parse_segment_name(name: &str) -> Option<(i64, i64)> {
     let inner = name.strip_prefix(SEG_PREFIX)?.strip_suffix(SEG_SUFFIX)?;
     let mut it = inner.split('-');
     let start = it.next()?.parse().ok()?;
     let end = it.next()?.parse().ok()?;
-    let prev = it.next()?.parse().ok()?;
-    it.next().is_none().then_some((start, end, prev))
+    it.next().is_none().then_some((start, end))
 }
 
 /// Filename for a base snapshot whose oplog head is `head`.
@@ -62,14 +68,13 @@ pub fn base_name(head: i64) -> String {
     format!("{BASE_PREFIX}{head:020}{BASE_SUFFIX}")
 }
 
-/// Append `rows` (`(position, entry, pre_image)` in order; `prev` as for
-/// [`segment_name`]) as one segment file in
+/// Append `rows` (`(position, entry, pre_image)` in order, the first being the
+/// entry the previous segment ended at) as one segment file in
 /// `archive_dir`. Returns the path, or `None` if no rows. Writes to a temp file
 /// then atomically renames so a crash never leaves a half-segment.
 pub fn write_segment(
     archive_dir: &str,
     rows: &[(i64, Document, Option<Document>)],
-    prev: i64,
 ) -> Result<Option<String>> {
     let (Some((first, _, _)), Some((last, _, _))) = (rows.first(), rows.last()) else {
         return Ok(None);
@@ -89,8 +94,8 @@ pub fn write_segment(
         framed.extend_from_slice(&blob);
     }
     std::fs::create_dir_all(archive_dir).map_err(|e| io_err("write_segment", e))?;
-    let path = Path::new(archive_dir).join(segment_name(*first, *last, prev));
-    let tmp = Path::new(archive_dir).join(format!(".{}.part", segment_name(*first, *last, prev)));
+    let path = Path::new(archive_dir).join(segment_name(*first, *last));
+    let tmp = Path::new(archive_dir).join(format!(".{}.part", segment_name(*first, *last)));
     // The rows this segment holds are deleted from WiredTiger once it is
     // written, and the next checkpoint makes that delete durable: the
     // segment must be on disk first, its name included, or a power loss
@@ -163,30 +168,33 @@ fn glob_suffixed(archive_dir: &str, prefix: &str, suffix: &str) -> Vec<String> {
     out
 }
 
-/// Yield `(seq, entry, pre_image)` from every segment in `archive_dir`, in seq
-/// order (segments are non-overlapping, named by their range).
-pub fn iter_archived_oplog(archive_dir: &str) -> Result<Vec<(i64, Document, Option<Document>)>> {
+/// The archive's segments, each as its first position, its last and its rows
+/// `(seq, entry, pre_image)`, in order of first position.
+pub fn read_segments(archive_dir: &str) -> Result<Vec<ArchivedSegment>> {
     let mut out = Vec::new();
     for path in glob_suffixed(archive_dir, SEG_PREFIX, SEG_SUFFIX) {
-        out.extend(read_segment_file(Path::new(&path))?);
+        let rows = read_segment_file(Path::new(&path))?;
+        let (Some(first), Some(last)) = (rows.first(), rows.last()) else {
+            continue;
+        };
+        out.push(ArchivedSegment {
+            first: first.0,
+            last: last.0,
+            begins_oplog: crate::oplog_entry_is_initiating_set(&first.1),
+            rows,
+        });
     }
+    out.sort_by_key(|seg| (seg.first, seg.last));
     Ok(out)
 }
 
-/// Each archived segment's first position and the position its first entry
-/// follows (`prev`), read from the file names: `first -> prev`.
-pub fn segment_claims(archive_dir: &str) -> BTreeMap<i64, i64> {
-    let mut out = BTreeMap::new();
-    for path in glob_suffixed(archive_dir, SEG_PREFIX, SEG_SUFFIX) {
-        let name = Path::new(&path)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if let Some((start, _end, prev)) = parse_segment_name(&name) {
-            out.insert(start, prev);
-        }
-    }
-    out
+/// One archived segment, read.
+pub struct ArchivedSegment {
+    pub first: i64,
+    pub last: i64,
+    /// Whether it begins with the `initiating set` entry: nothing precedes it.
+    pub begins_oplog: bool,
+    pub rows: Vec<(i64, Document, Option<Document>)>,
 }
 
 /// The last position the archive's segments reach, if it holds any.
@@ -195,7 +203,7 @@ pub fn newest_segment_end(archive_dir: &str) -> Option<i64> {
         .iter()
         .filter_map(|path| {
             let name = Path::new(path).file_name()?.to_string_lossy().into_owned();
-            parse_segment_name(&name).map(|(_, end, _)| end)
+            parse_segment_name(&name).map(|(_, end)| end)
         })
         .max()
 }
@@ -318,30 +326,37 @@ pub fn restore_from_archive_dir(
         extract_backup_archive(path, target_dir)?;
     }
 
-    // Gather post-base oplog rows (position > base_head): archived segments
-    // plus the newest snapshot's still-live oplog. Deduped by position (an
-    // entry's timestamp is immutable). `claims` says, for the first row of
-    // each segment and of the live oplog, which entry it directly follows.
-    let mut rows: BTreeMap<i64, Document> = BTreeMap::new();
+    // The sources of post-base oplog rows (position > base_head): each
+    // archived segment, and the newest snapshot's still-live oplog. A source
+    // is a run of consecutive entries from its `first`, so it continues what
+    // has been taken when it begins at or before the last position taken.
+    let mut sources: Vec<Source> = Vec::new();
     let mut pre_map: std::collections::HashMap<(i64, i64), Vec<u8>> =
         std::collections::HashMap::new();
-    let mut claims = segment_claims(archive_dir);
-    for (seq, entry, pre) in iter_archived_oplog(archive_dir)? {
-        if seq > base_head {
-            rows.entry(seq).or_insert(entry);
+    for seg in read_segments(archive_dir)? {
+        for (seq, _, pre) in &seg.rows {
             // `p`: each write's pre-image by its place in the entry.
-            if let Some(p) = pre {
-                for (index, v) in &p {
-                    let (Ok(index), Bson::Document(v)) = (index.parse::<i64>(), v) else {
-                        continue;
-                    };
-                    let mut buf = Vec::new();
-                    secantus_core::bsondoc::write(v, &mut buf)
-                        .map_err(|e| StorageError::Bson(e.to_string()))?;
-                    pre_map.entry((seq, index)).or_insert(buf);
-                }
+            let Some(p) = pre else { continue };
+            for (index, v) in p {
+                let (Ok(index), Bson::Document(v)) = (index.parse::<i64>(), v) else {
+                    continue;
+                };
+                let mut buf = Vec::new();
+                secantus_core::bsondoc::write(v, &mut buf)
+                    .map_err(|e| StorageError::Bson(e.to_string()))?;
+                pre_map.entry((*seq, index)).or_insert(buf);
             }
         }
+        sources.push(Source {
+            first: seg.first,
+            begins_oplog: seg.begins_oplog,
+            rows: seg
+                .rows
+                .into_iter()
+                .filter(|(seq, _, _)| *seq > base_head)
+                .map(|(seq, entry, _)| (seq, entry))
+                .collect(),
+        });
     }
 
     let bases = list_base_snapshots(archive_dir);
@@ -353,69 +368,61 @@ pub fn restore_from_archive_dir(
             let src = Storage::open(&tmp_path)?;
             let floor = src.oplog_floor_seq()?;
             if floor > 0 {
-                // What precedes the floor: nothing when the snapshot's oplog
-                // still begins at the initiating set; otherwise what was
-                // truncated is not known, claimed as just before the floor.
-                claims.insert(
-                    floor,
-                    if src.oplog_reaches_genesis()? {
-                        0
-                    } else {
-                        floor - 1
-                    },
-                );
-            }
-            let mut start = base_head + 1;
-            loop {
-                let batch = src.read_oplog(start, 2000)?;
-                if batch.is_empty() {
-                    break;
-                }
-                for (seq, blob) in &batch {
-                    if *seq > base_head {
+                let mut live = Source {
+                    first: floor,
+                    begins_oplog: src.oplog_reaches_genesis()?,
+                    rows: Vec::new(),
+                };
+                let mut start = floor.max(base_head + 1);
+                loop {
+                    let batch = src.read_oplog(start, 2000)?;
+                    if batch.is_empty() {
+                        break;
+                    }
+                    for (seq, blob) in &batch {
                         let entry = secantus_core::bsondoc::from_bytes(blob)
                             .map_err(|e| StorageError::Bson(e.to_string()))?;
-                        rows.entry(*seq).or_insert(entry);
+                        live.rows.push((*seq, entry));
                         if carry_oplog {
                             for (index, pre) in src.read_preimages_of(*seq)? {
                                 pre_map.entry((*seq, index)).or_insert(pre);
                             }
                         }
                     }
+                    start = batch[batch.len() - 1].0 + 1;
                 }
-                start = batch[batch.len() - 1].0 + 1;
+                sources.push(live);
             }
         }
     }
+    sources.sort_by_key(|s| s.first);
 
-    // The run of rows that chains from the base's head: a row follows the
-    // last one taken when it is the next of its segment (no claim of its own)
-    // or its segment's `prev` names the last one taken. The first row only
-    // needs its `prev` at or before the base head (nothing lies between).
-    // Replay can't skip a missing entry.
+    // The run of rows that chains from the base's head. Replay can't skip a
+    // missing entry, so a source that begins after the last position taken
+    // ends the run: what lies between was truncated, and nothing says what.
+    // From an empty store the first source must begin the oplog.
     let mut contiguous: Vec<(i64, Document)> = Vec::new();
-    let mut last_taken = base_head;
-    let mut gap_after = base_head;
-    for (seq, entry) in &rows {
-        if let Some(prev) = claims.get(seq) {
-            let chains = if contiguous.is_empty() {
-                *prev <= base_head
-            } else {
-                *prev == last_taken
-            };
-            if !chains {
-                break;
-            }
-        } else if contiguous.is_empty() && base_head == 0 {
-            // From genesis the first row must start the oplog: it has to
-            // carry a claim of `prev == 0`.
+    let mut reach = base_head;
+    let mut gap: Option<i64> = None;
+    for source in &sources {
+        let continues = if base_head == 0 && contiguous.is_empty() {
+            source.begins_oplog
+        } else {
+            source.first <= reach
+        };
+        if !continues {
+            gap = Some(source.first);
             break;
         }
-        contiguous.push((*seq, entry.clone()));
-        last_taken = *seq;
-        gap_after = *seq;
+        for (seq, entry) in &source.rows {
+            if *seq > reach {
+                contiguous.push((*seq, entry.clone()));
+                reach = *seq;
+            }
+        }
     }
-    let has_more_past_gap = rows.keys().last().map(|m| *m > gap_after).unwrap_or(false);
+    let past_the_gap = gap.is_some() && sources.iter().any(|s| s.rows.iter().any(|r| r.0 > reach));
+    let gap_after = reach;
 
     let mut target = Storage::open(target_dir)?;
     target.set_enable_oplog(false);
@@ -431,15 +438,29 @@ pub fn restore_from_archive_dir(
     }
     target.checkpoint()?;
 
-    // A bound set but never reached, with rows existing past a gap → the archive
-    // is incomplete: fail loudly rather than return a truncated database.
+    // Rows past a gap that the target needs: the archive is incomplete, so
+    // fail loudly rather than return a truncated database. A bound reached
+    // before the gap needs nothing past it.
     let bound_set = to_ts.is_some() || to_wall_ms.is_some();
     let reached = (stats.entries_seen as usize) < contiguous.len() || !bound_set;
-    if bound_set && !reached && has_more_past_gap {
+    if past_the_gap && (!bound_set || !reached) {
+        let next = gap.unwrap_or(0);
         return Err(StorageError::Internal(format!(
-            "archived oplog has a gap after position {gap_after}: cannot reach the requested recovery \
-             time — take more frequent base snapshots"
+            "the PITR archive has a gap after position {gap_after}: the next entries it holds \
+             begin at {next}, and nothing reaches back to {gap_after}, so the oplog was \
+             truncated between (while no archive was taking its entries); cannot reach the \
+             requested recovery time -- restore from a base snapshot taken at or after {next}"
         )));
     }
     Ok(stats)
+}
+
+/// A run of consecutive oplog entries a restore reads from, `first` being the
+/// first entry of the run whether or not it is wanted.
+struct Source {
+    first: i64,
+    /// Whether it begins the oplog (the `initiating set` entry).
+    begins_oplog: bool,
+    /// The entries past the base's head.
+    rows: Vec<(i64, Document)>,
 }
