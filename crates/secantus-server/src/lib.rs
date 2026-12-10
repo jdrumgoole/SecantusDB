@@ -55,8 +55,9 @@ const READ_POLL: Duration = Duration::from_millis(250);
 
 /// How often the FTDC collector wakes to look at its parameters.
 const FTDC_POLL: Duration = Duration::from_millis(20);
-/// Accept-loop poll interval (the listener is non-blocking) — same purpose.
-const ACCEPT_POLL: Duration = Duration::from_millis(5);
+/// The longest the accept loop waits in its listeners before it runs its
+/// housekeeping. A connection wakes it at once (RM-960), as does `stop`.
+const ACCEPT_WAIT: Duration = Duration::from_millis(250);
 /// Default for [`ServerConfig::message_read_timeout`]: an in-progress message
 /// must fully arrive within 10 minutes of its first byte. Generous enough that
 /// no legitimate message ever hits it (a real message's bytes are already
@@ -227,6 +228,9 @@ struct Shared {
     next_conn_id: AtomicI64,
     next_reply_id: AtomicI64,
     stop: AtomicBool,
+    /// Wakes the accept loop from its wait in the listeners when `stop` is
+    /// set: a byte written to one end makes the other readable.
+    accept_wake: transport::Waker,
     /// Live per-connection threads. `stop` waits for this to reach zero before
     /// returning, so every connection thread has released its `Arc<Storage>` and
     /// the WiredTiger connection can close cleanly (its final checkpoint must not
@@ -353,6 +357,7 @@ impl RunningServer {
     /// Python server's "drain active connections before storage.close()".
     pub fn stop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.accept_wake.wake();
         if let Some(handle) = self.accept.take() {
             let _ = handle.join();
         }
@@ -772,6 +777,7 @@ pub fn bind(
         next_conn_id: AtomicI64::new(1),
         next_reply_id: AtomicI64::new(1),
         stop: AtomicBool::new(false),
+        accept_wake: transport::Waker::new()?,
         active: Arc::new(AtomicUsize::new(0)),
         tls,
         alloc_budget: AllocBudget::new(MAX_INFLIGHT_BYTES),
@@ -1181,8 +1187,11 @@ fn accept_loop(listeners: Vec<Listener>, shared: Arc<Shared>) {
                 Err(_) => return,
             }
         }
+        // mongod waits in its listeners' accept and takes a connection the
+        // moment it arrives; this waits on their descriptors the same way,
+        // waking for the next housekeeping run and for `stop`.
         if idle {
-            thread::sleep(ACCEPT_POLL);
+            transport::wait_for_connection(&listeners, &shared.accept_wake, ACCEPT_WAIT);
         }
     }
 }
