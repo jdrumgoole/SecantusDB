@@ -336,3 +336,35 @@ def test_a_compound_wildcard_index_keys_a_document_with_no_wildcard_leaf(
         return client.rm1114.command("validate", "c", full=True)["keysPerIndex"]
 
     assert keys(rust_mongo) == keys(mongod)
+
+
+@pytest.mark.backlog("RM-1115")
+def test_a_descending_compound_wildcard_index_counts_the_keys_mongod_does(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """`{y: {$in: [0, 2]}}` over `{y: -1, $**: 1}` examines 102 keys on
+    mongod 8.2.11 and 101 on this server."""
+
+    def examined(client: Any) -> int:
+        client.drop_database("rm1115")
+        col = client.rm1115.c
+        docs = []
+        for n in range(120):
+            d: dict = {"_id": n, "y": n % 3, "w": n % 5}
+            if n % 4 == 0:
+                d["x"] = n % 7
+            elif n % 4 == 1:
+                d["x"] = [n % 7, (n + 3) % 7]
+            elif n % 4 == 2:
+                d["v"] = n % 5
+            docs.append(d)
+        col.insert_many(docs)
+        col.create_index([("y", -1), ("$**", 1)], wildcardProjection={"x": 1})
+        got = client.rm1115.command(
+            "explain",
+            {"find": "c", "filter": {"y": {"$in": [0, 2]}}},
+            verbosity="executionStats",
+        )
+        return got["executionStats"]["totalKeysExamined"]
+
+    assert examined(rust_mongo) == examined(mongod)

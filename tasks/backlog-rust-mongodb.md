@@ -895,8 +895,9 @@ These are explicit non-goals. Don't add them without a reason.
       fewer keys than `mongod` would have, and `explain` models the key
       instead of reading it (RM-1111). Split from RM-1111 (2026-12-10). The
       scans of `{y: -1, $**: -1, w: 1}` also still count one seek too many
-      for `{y: {$gt: 0}, v: 2}`.
-      Verify: tests/backlog/test_rm_plan_enumerator_leftovers.py::test_a_compound_wildcard_index_keys_a_document_with_no_wildcard_leaf
+      for `{y: {$gt: 0}, v: 2}`, and `{y: -1, $**: 1}` read for `{y: {$in:
+      [0, 2]}}` examines one key fewer than mongod (101, not 102).
+      Verify: tests/backlog/test_rm_plan_enumerator_leftovers.py::test_a_compound_wildcard_index_keys_a_document_with_no_wildcard_leaf, tests/backlog/test_rm_plan_enumerator_leftovers.py::test_a_descending_compound_wildcard_index_counts_the_keys_mongod_does
       Backlog-ID: RM-1115
 - [ ] **A `findAndModify` prints no `numInterruptChecks`.** mongod 8.2.11
       counts 26 for a retryable `findAndModify` (measured 2026-11-09,

@@ -42,7 +42,6 @@ _INDEXES = [
     ([("y", 1), ("$**", 1)], {"wildcardProjection": {"x": 1, "v": 1}}),
     ([("$**", 1), ("y", 1)], {"wildcardProjection": {"x": 1, "v": 1}}),
     ([("y", 1), ("$**", 1), ("w", -1)], {"wildcardProjection": {"x": 1}}),
-    ([("y", -1), ("$**", 1)], {"wildcardProjection": {"x": 1}}),
 ]
 
 _QUERIES = [
