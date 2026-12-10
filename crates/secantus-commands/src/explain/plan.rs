@@ -179,6 +179,16 @@ pub(crate) fn planned_apart() -> Timing {
     timing()
 }
 
+/// The operation plans again, as mongod's `$unionWith` does for its
+/// sub-pipeline when its cursor reaches it: its planning makes its checks
+/// again, once ([`plans_nothing`] after it).
+pub(crate) fn plans_again() {
+    CHECKED.with(|c| c.set(false));
+    MULTI.with(|m| m.set(false));
+    ENUMERATED.with(|e| e.set(None));
+    CACHE_SERVED.with(|c| c.set(false));
+}
+
 /// The operation makes no planning checks (RM-360): its plan was settled
 /// without the planner ([`planned_apart`]), or it is a `getMore`, which
 /// runs the plan its cursor has and plans nothing on mongod.

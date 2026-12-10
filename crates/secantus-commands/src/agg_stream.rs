@@ -80,6 +80,26 @@ fn metas_or_sort_keys(stages: &[Bson]) -> bool {
         .any(|s| mentions_meta(s) || crate::agg_meta::reads_sort_key(s))
 }
 
+/// The collection a `$unionWith` stage reads when it is read as mongod
+/// reads it through a cursor stage of its own and has nothing to run in its
+/// pipeline: a plain collection that exists, not a view, a collation or a
+/// time-series collection (RM-1101).
+fn plain_union<'a>(storage: &dyn Storage, db: &str, stage: &'a Bson) -> Option<&'a str> {
+    let from = match stage.as_document()?.get("$unionWith")? {
+        Bson::String(s) => s.as_str(),
+        Bson::Document(d) if d.get_array("pipeline").map_or(true, Vec::is_empty) => {
+            d.get_str("coll").ok()?
+        }
+        _ => return None,
+    };
+    let options = storage.get_collection_options(db, from).ok()?;
+    (storage.collection_exists(db, from).unwrap_or(false)
+        && !options.contains_key("viewOn")
+        && !options.contains_key("collation")
+        && !options.contains_key("timeseries"))
+    .then_some(from)
+}
+
 /// What an `aggregate` over a collection asks to read.
 pub(crate) struct Ask<'a> {
     pub db: &'a str,
@@ -310,10 +330,10 @@ fn build(
     // them, are the ones this cursor runs.
     let modelled = !buffered
         && !metas_or_sort_keys(&query.rest)
-        && query
-            .rest
-            .iter()
-            .all(|s| COUNTED_STAGES.contains(&stage_name(s)));
+        && query.rest.iter().all(|s| {
+            COUNTED_STAGES.contains(&stage_name(s))
+                || (stage_name(s) == "$unionWith" && plain_union(storage, ask.db, s).is_some())
+        });
     let mut stages: Vec<Bson> = query.projection_stage.into_iter().collect();
     stages.extend(query.rest);
     // `{$meta: "recordId"}` / `{$meta: "indexKey"}` where mongod answers
@@ -1681,8 +1701,28 @@ impl AggStream {
                 collation: self.collation.as_ref(),
                 direct: false,
             };
-            if let Some((mut inner, _)) = build(storage, &ask, true)? {
+            let counted =
+                self.counted && plain_union(storage, &self.db, &self.stages[at]).is_some();
+            if counted {
+                crate::explain::plans_again();
+            }
+            let built = build(storage, &ask, true);
+            if counted {
+                crate::explain::plans_nothing();
+            }
+            if let Some((mut inner, _)) = built? {
                 inner.summary = None;
+                // A counted pipeline prepares the sub-pipeline when the
+                // cursor reaches it: the collection is locked again, and the
+                // cursor stage it reads through counts its own buffers and
+                // ticks (RM-1101). The cursor stage's end was found by the
+                // call that reached it.
+                if counted {
+                    crate::lock_manager::let_statement_ticket_go();
+                    crate::lock_manager::global_read()?;
+                    inner.modelled = true;
+                    inner.counted = true;
+                }
                 return Ok(Feed::Union(Box::new(inner)));
             }
         }
@@ -1786,7 +1826,14 @@ impl AggStream {
                     docs_examined: read.examined,
                 })
             }
-            Feed::Union(inner) => inner.next_batch(storage, left, max_bytes),
+            Feed::Union(inner) => {
+                // The sub-pipeline has an expression context, and so an
+                // interrupt checker, of its own.
+                let outer = secantus_core::deadline::ticks_to_check();
+                let read = inner.next_batch(storage, left, max_bytes);
+                secantus_core::deadline::resume_ticks(outer);
+                read
+            }
             Feed::Read(docs) => Ok(StreamedBatch {
                 docs: std::mem::take(docs),
                 exhausted: true,
@@ -1890,6 +1937,12 @@ impl AggStream {
                             passed.push((d, std::mem::take(&mut owed)));
                         }
                     }
+                }
+                // A `$unionWith` passes on what it is given (the
+                // collection it reads is opened when the cursor reaches
+                // its end).
+                None if stage_name(&self.stages[i]) == "$unionWith" => {
+                    passed = items;
                 }
                 None => {
                     let ticks: Vec<u64> = items.iter().map(|(_, t)| *t).collect();
