@@ -946,7 +946,7 @@ These are explicit non-goals. Don't add them without a reason.
       own journal-flush grants. The coarse `deadline::check_now` polls of the
       index build are this server's own, uncounted; `bulkWrite` too.
       Split from RM-360 (2026-12-09, Joe).
-      Verify: tests/backlog/test_rm_355_364.py::test_a_failed_index_build_counts_its_interrupt_checks
+      Verify: tests/backlog/test_rm_355_364.py::test_a_build_that_meets_parallel_arrays_counts_its_interrupt_checks
       Backlog-ID: RM-1104
 - [ ] **Operations this server runs another way than mongod's plan say
       less.** Since RM-023 a read or a write's read that a stream runs as

@@ -1969,6 +1969,39 @@ def test_a_failed_index_build_counts_its_interrupt_checks(
     assert answers["rust"] == answers["mongod"]
 
 
+@pytest.mark.backlog("RM-1104")
+def test_a_build_that_meets_parallel_arrays_counts_its_interrupt_checks(
+    rust_mongo_test_commands: Any, mongod_rs_test_commands: Any
+) -> None:
+    """A build over documents whose two indexed fields are parallel arrays
+    fails at its first document: mongod 8.2.11 writes the build thread's line
+    for it, with locks of its own (the collection `W` once, 4 grants of the
+    replication state transition lock, 3 admissions) and 23 interrupt checks
+    whatever the number of documents (measured 2026-12-10, 1 and 12). This
+    server's build that fails in its scan writes no build line."""
+    answers = {}
+    for server, client, is_mongod in (
+        ("rust", rust_mongo_test_commands, False),
+        ("mongod", mongod_rs_test_commands, True),
+    ):
+        with no_timed_yields(client):
+            lines, _ = logged(
+                client,
+                is_mongod,
+                lambda d: d.c.insert_many(
+                    [{"_id": i, "a": [1, 2], "b": [3, 4]} for i in range(12)]
+                ),
+                lambda d, client=client: _held_flusher_op(
+                    client, lambda d: d.c.create_index([("a", 1), ("b", 1)]), d
+                ),
+                keep=frozenset({"createIndexes"}),
+            )
+        built = [a for _, a in lines if not a.get("isFromUserConnection")]
+        answers[server] = built[-1].get("numInterruptChecks") if built else None
+    assert answers["mongod"] == 23
+    assert answers["rust"] == answers["mongod"]
+
+
 # ------------------------------------------------------------- RM-361 --
 
 
