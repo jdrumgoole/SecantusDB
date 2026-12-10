@@ -1851,7 +1851,12 @@ fn model_indexes(usable: &[Arc<IndexInfo>]) -> Vec<super::enumerator::EIndex> {
 /// The leaves as the enumerator knows them (`RelevantTag`): the indexes
 /// that can bound each, first or not first, and whether it bounds its
 /// field to one value.
-fn model_preds(leaves: &[Leaf], usable: &[Arc<IndexInfo>]) -> Vec<super::enumerator::EPred> {
+fn model_preds(
+    leaves: &[Leaf],
+    own_parts: usize,
+    usable: &[Arc<IndexInfo>],
+    collation: Option<&Collation>,
+) -> Vec<super::enumerator::EPred> {
     leaves
         .iter()
         .map(|l| {
@@ -1865,26 +1870,76 @@ fn model_preds(leaves: &[Leaf], usable: &[Arc<IndexInfo>]) -> Vec<super::enumera
                     plain_strings: true,
                     keys_only: false,
                 };
-                if leaf_bounds(&l.pred, ctx).is_none() {
+                let at = ix.fields().iter().position(|(f, _)| *f == l.path);
+                // A hashed field bounds an equality (the hash of each value)
+                // and `$exists`, and no range.
+                let geo_field = at.is_some_and(|p| {
+                    ix.key
+                        .values()
+                        .nth(p)
+                        .is_some_and(|v| matches!(v.as_str(), Some("2dsphere" | "2d")))
+                });
+                let geo_pred = l
+                    .pred
+                    .keys()
+                    .any(|k| matches!(k.as_str(), "$geoWithin" | "$geoIntersects"));
+                let bounds = match at {
+                    Some(p) if ix.is_hashed(p) => {
+                        super::bounds::hashed_leaf_bounds(&l.pred, ctx, ix.collation.as_ref())
+                    }
+                    // A geo field takes the geo predicates, which bound it by
+                    // cells and are never points; no other predicate.
+                    Some(_) if geo_field => geo_pred.then(|| (vec![Interval::all()], Tight::Exact)),
+                    _ => leaf_bounds(&l.pred, ctx),
+                };
+                if bounds.is_none() {
                     continue;
                 }
-                match ix.fields().iter().position(|(f, _)| *f == l.path) {
+                // An index whose collation is not the query's serves no
+                // predicate on strings, and every other (measured 8.2.11,
+                // 2026-12-10, RM-1102: numbers over a collated index).
+                if collation_differs(ix, collation)
+                    && super::bounds::has_string(&Bson::Document(l.pred.clone()))
+                {
+                    continue;
+                }
+                match at {
                     Some(0) => first.push(id),
                     Some(_) => not_first.push(id),
                     None => {}
                 }
             }
-            let point = leaf_bounds(
-                &l.pred,
-                Ctx {
-                    multikey: false,
-                    sparse: false,
-                    collated: false,
-                    plain_strings: true,
-                    keys_only: false,
-                },
-            )
-            .is_some_and(|(list, _)| matches!(list.as_slice(), [one] if one.is_point()));
+            // The bounds of every predicate the node itself holds on the path,
+            // intersected: `{a: {$in: [2, 3]}}` beside `{a: {$lte: 2}}` bounds
+            // `a` to the point 2, and an index scan of it is in `RecordId`
+            // order (measured 8.2.11, 2026-12-10, RM-1106). A clause beside an
+            // `$or` is an outside predicate: it bounds no scan of a branch but
+            // its own tag's.
+            let plain = Ctx {
+                multikey: false,
+                sparse: false,
+                collated: false,
+                plain_strings: true,
+                keys_only: false,
+            };
+            let mut together: Option<Vec<Interval>> = None;
+            for other in leaves.iter().filter(|o| {
+                o.path == l.path
+                    && !o.derived
+                    && (o.clause < own_parts) == (l.clause < own_parts)
+                    && (l.clause < own_parts || std::ptr::eq(*o, l))
+            }) {
+                let Some((list, _)) = leaf_bounds(&other.pred, plain) else {
+                    continue;
+                };
+                together = Some(match together {
+                    Some(so_far) => intersect(&so_far, &list),
+                    None => list,
+                });
+            }
+            let point = together
+                .is_some_and(|list| matches!(list.as_slice(), [one] if one.is_point()))
+                && leaf_bounds(&l.pred, plain).is_some();
             super::enumerator::EPred {
                 path: l.path.clone(),
                 first,
@@ -1927,7 +1982,7 @@ fn branch_choices(
     }) {
         return None;
     }
-    let preds = model_preds(&leaves, usable);
+    let preds = model_preds(&leaves, own_parts, usable, q.collation);
     let own: Vec<usize> = (0..leaves.len())
         .filter(|&i| leaves[i].clause < own_parts)
         .collect();
@@ -2246,6 +2301,20 @@ fn or_access_as(
                     .filter(bounded)
             })?,
         };
+        // A branch whose winner is a walk of the sort's index that no
+        // predicate of the branch is tagged for has no index tags to build
+        // the `OR` from (`tagAccordingToCache` fails), and the subplanner
+        // plans the whole query instead (measured 8.2.11, 2026-12-10,
+        // RM-1108: `{$or: [{d: {$gt: 2}}, {t: 6}]}` sorted by `a` over `a_1`
+        // lists the walks of `a_1` and `a_1_b_1` and the `SORT` of the `OR`).
+        if q.sort.is_some() && outer.is_empty() {
+            if let Node::IxScan(ix) = &access.scan {
+                let lead = ix.index.fields()[0].0;
+                if !top.contains(lead) && ix.bounds.iter().all(|l| l.iter().all(Interval::is_all)) {
+                    return None;
+                }
+            }
+        }
         // An outer clause this branch's bounds leave to a filter is
         // rechecked, in the branch or above the `OR`.
         let mut pushed_inexact = false;
@@ -2414,12 +2483,17 @@ fn or_access_as(
     let mut inputs: Vec<Node> = scans.into_iter().map(fetched).collect();
     inputs.extend(own);
     inputs.extend(last);
-    if let Some(merged) = sort_of(q).and_then(|s| merge_branches(&inputs, s, q)) {
-        return Some((merged, None, rechecked));
-    }
+    // The access planner collapses equivalent scans as it builds the `OR`,
+    // before the sort is analysed: branches that read one scan are one scan
+    // that may then give the order (measured 8.2.11, 2026-12-10, RM-1108:
+    // `{$or: [{d: 0, a: 4}, {c: {$gte: 5}, d: 0}]}` sorted by `d` over `d_1`
+    // is one `FETCH <- IXSCAN`, not a `SORT_MERGE`).
     let mut inputs = collapse_equivalent_scans(inputs);
     if inputs.len() == 1 {
         return inputs.pop().map(|only| (only, None, rechecked));
+    }
+    if let Some(merged) = sort_of(q).and_then(|s| merge_branches(&inputs, s, q)) {
+        return Some((merged, None, rechecked));
     }
     Some((Node::Or(inputs), None, rechecked))
 }
@@ -2703,9 +2777,51 @@ fn access(q: &Query, catalog: &[Arc<IndexInfo>], cluster: Option<&Arc<IndexInfo>
     // A filter that is only an `$or` is planned branch by branch.
     if let [only] = parts.as_slice() {
         if let Ok(parsed) = only.get_array("$or") {
-            if q.hint == Hint::None {
-                if let Some((scan, fetch_filter, _)) = or_access(parsed, &[], q, catalog, cluster) {
-                    let sorted = matches!(scan, Node::SortMerge { .. });
+            // A hint is no subplanner's (`canUseSubplanning`), but the query
+            // planner still builds the `OR` of the branches' scans from the
+            // hinted index, the only one it is given (measured 8.2.11,
+            // 2026-12-10: `{$or: [{x: 3, y: 1}, {x: 5}]}` hinted to
+            // `x_1_y_1` is `FETCH <- OR <- 2 IXSCAN`).
+            let hinted: Option<Vec<Arc<IndexInfo>>> = match &q.hint {
+                Hint::Index(name) if !q.min_max => Some(
+                    catalog
+                        .iter()
+                        .filter(|ix| &ix.name == name)
+                        .cloned()
+                        .collect(),
+                ),
+                _ => None,
+            };
+            let unhinted = q.hint == Hint::None;
+            if unhinted || hinted.as_ref().is_some_and(|h| !h.is_empty()) {
+                if let Some((mut scan, fetch_filter, _)) = or_access(
+                    parsed,
+                    &[],
+                    q,
+                    hinted.as_deref().unwrap_or(catalog),
+                    cluster.filter(|_| unhinted),
+                ) {
+                    let mut sorted = matches!(scan, Node::SortMerge { .. });
+                    // Branches that merged into one scan of one index take the
+                    // sort from it when its bounds give the order (measured
+                    // 8.2.11, 2026-12-10, RM-1108: `{$or: [{a: 0}, {a: {$lt:
+                    // 6}}]}` sorted by `a` over `a_1` is one `IXSCAN`).
+                    if let Some(sort) = sort_of(q) {
+                        let one = match &mut scan {
+                            Node::IxScan(ix) => Some(ix),
+                            Node::Fetch { input, .. } => match input.as_mut() {
+                                Node::IxScan(ix) => Some(ix),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let Some(ix) = one {
+                            if let Some(backward) = serves_sort(&ix.index, &ix.bounds, sort) {
+                                ix.backward = backward;
+                                sorted = true;
+                            }
+                        }
+                    }
                     // An `OR` of clustered scans returns documents: no
                     // FETCH above it (mongod 8.2.11, RM-817).
                     let indexed = !matches!(&scan, Node::Or(inputs)
@@ -2716,11 +2832,11 @@ fn access(q: &Query, catalog: &[Arc<IndexInfo>], cluster: Option<&Arc<IndexInfo>
                         indexed,
                         index: None,
                         sorted,
-                        subplan: true,
+                        subplan: unhinted,
                     };
                 }
                 // A branch has no index: the whole `$or` is one filter.
-                only_or = true;
+                only_or = unhinted;
             }
         }
     }
@@ -3412,7 +3528,10 @@ fn index_plans(
         }
         // An `$or` beside other clauses is still read branch by branch,
         // below.
-        if parts.len() == 1 {
+        // With a sort, a rooted `$or` whose branch has no index tags to build
+        // the `OR` from is planned whole (RM-1108): its `OR` is one of the
+        // plans, beside the walks that return the sort.
+        if parts.len() == 1 && q.sort.is_none() {
             return out;
         }
     }
@@ -3471,6 +3590,11 @@ fn index_plans(
         ));
     }
     if hinted.is_some() {
+        // A hinted wildcard index is one plan per path it serves, which
+        // the enumerator offers (and counts) as several.
+        if out.len() > 1 {
+            MULTI.with(|m| m.set(true));
+        }
         return out;
     }
     for x in (0..singles).filter(|_| intersect) {
@@ -3579,6 +3703,12 @@ fn index_plans(
                 .map(|w| (w, None)),
         );
     }
+    // The subplanner's own whole-query plans are all listed under SUBPLAN.
+    if q.sort.is_some() && matches!(parts, [only] if only.contains_key("$or")) {
+        for (a, _) in &mut out {
+            a.subplan = true;
+        }
+    }
     // mongod's planning checks once per scan of every plan it enumerates:
     // counted from the enumerator's own memo when the operation's plan is
     // made ([`plan`], RM-1102).
@@ -3644,7 +3774,10 @@ fn retain_enumerated_intersections(
 /// clauses rechecked above the `OR`; each `$or` of several in turn.
 fn or_plans(parts: &[Document], q: &Query, catalog: &[Arc<IndexInfo>]) -> Vec<Access> {
     let mut ors = Vec::new();
-    if parts.len() < 2 {
+    // A lone `$or` the subplanner could not build from its branches' tags
+    // is planned whole, under a sort (RM-1108).
+    let whole_or = q.sort.is_some() && matches!(parts, [only] if only.contains_key("$or"));
+    if parts.len() < 2 && !whole_or {
         return ors;
     }
     for (at, part) in parts.iter().enumerate() {
@@ -4522,15 +4655,6 @@ fn enumerated_scans(q: &Query, catalog: &[Arc<IndexInfo>], node: Option<&Node>) 
         _ => indexes.into_owned(),
     };
     let parts = clauses(q.canonical);
-    // A hinted rooted `$or` is no subplanner's (mongod counted 4 where the
-    // subplanner's rule gives 5, 2026-12-10): not modelled.
-    if q.hint != Hint::None
-        && parts.len() == 1
-        && parts[0].len() == 1
-        && parts[0].contains_key("$or")
-    {
-        return None;
-    }
     // Indexes the planner takes no part of the query for are out of mongod's
     // relevant list; the ones it cannot model keep the line unprinted.
     let usable: Vec<Arc<IndexInfo>> = indexes
@@ -4538,21 +4662,120 @@ fn enumerated_scans(q: &Query, catalog: &[Arc<IndexInfo>], node: Option<&Node>) 
         .filter(|ix| ix.partial.as_ref().is_none_or(|p| (q.implies)(p)))
         .cloned()
         .collect();
+    // A wildcard index is one entry per queried path it serves, each as
+    // an index of that path alone (`expandWildcardIndexEntry`; measured
+    // 8.2.11, 2026-12-10, RM-1102: `{x: 3, y: 1}` over `$**` and `y_1`
+    // counts three singles and two pairs).
+    let partial_dropped = usable.len() != indexes.len();
+    // Wildcard entries under an `$or` count more scans than the port models
+    // when a path they serve is named twice, or has an index of its own too
+    // (measured 8.2.11, 2026-12-10: `{$or: [{x: 3}, {y: 1}]}` over `$**` and
+    // `y_1` counts 11 where the branches' plans make 9).
+    if usable.iter().any(|ix| ix.wildcard.is_some()) && parts.iter().any(|p| p.contains_key("$or"))
+    {
+        let mut leaves = Vec::new();
+        all_leaves(&parts, &mut leaves);
+        let shared = leaves.iter().any(|l| {
+            leaves.iter().filter(|o| o.path == l.path).count() > 1
+                || usable.iter().any(|ix| {
+                    ix.wildcard.is_none() && ix.fields().iter().any(|(f, _)| *f == l.path)
+                })
+        });
+        if shared {
+            return None;
+        }
+    }
+    let usable = expand_wildcards(&usable, &parts);
     if usable.iter().any(|ix| {
-        !ix.plain || ix.wildcard.is_some() || ix.geo.is_some() || collation_differs(ix, q.collation)
+        // A hashed field is the enumerator's like any other: an equality
+        // bounds it (measured 8.2.11, 2026-12-10, RM-1102).
+        !(ix.plain || ix.has_hashed() || ix.geo.is_some()) || ix.wildcard.is_some()
     }) {
+        return None;
+    }
+    // `$near` and `$text` are mandatory predicates, which the port does not
+    // model.
+    if all_mandatory(&parts) {
         return None;
     }
     // A rooted `$or` is the subplanner's: each branch is planned apart.
     if parts.len() == 1 && parts[0].len() == 1 {
         if let Ok(branches) = parts[0].get_array("$or") {
-            if usable.len() != indexes.len() {
+            if partial_dropped {
                 return None;
             }
-            return rooted_or_scans(branches, &usable, node);
+            return rooted_or_scans(branches, &usable, node, q.hint != Hint::None, q.collation);
         }
     }
-    and_scans(&parts, &usable)?
+    and_scans(&parts, &usable, q.collation)?
+}
+
+/// Whether a clause is a `$near` / `$nearSphere` / `$text`, at any depth.
+fn all_mandatory(parts: &[Document]) -> bool {
+    let mut leaves = Vec::new();
+    all_leaves(parts, &mut leaves);
+    parts.iter().any(|p| p.contains_key("$text"))
+        || leaves.iter().any(|l| {
+            l.pred
+                .keys()
+                .any(|k| matches!(k.as_str(), "$near" | "$nearSphere"))
+        })
+}
+
+/// The leaf predicates of a query's clauses, those of an `$or`'s branches
+/// included.
+fn all_leaves(parts: &[Document], out: &mut Vec<Leaf>) {
+    out.extend(leaves_of(parts));
+    for part in parts {
+        if let (1, Ok(branches)) = (part.len(), part.get_array("$or")) {
+            for branch in branches.iter().filter_map(Bson::as_document) {
+                all_leaves(&clauses(branch), out);
+            }
+        }
+    }
+}
+
+/// The indexes with each plain wildcard index (`{$**: 1}`) replaced by the
+/// entries mongod expands it to for the paths the query names that it
+/// serves, in `FieldRef` order, each keyed by its path alone.
+fn expand_wildcards(usable: &[Arc<IndexInfo>], parts: &[Document]) -> Vec<Arc<IndexInfo>> {
+    let mut leaves = Vec::new();
+    all_leaves(parts, &mut leaves);
+    let mut out = Vec::new();
+    for ix in usable {
+        let Some(wild) = ix.wildcard.as_ref().filter(|_| ix.is_wildcard_base()) else {
+            out.push(ix.clone());
+            continue;
+        };
+        if ix.key.len() != 1 {
+            // A compound wildcard index is not modelled: kept, and refused.
+            out.push(ix.clone());
+            continue;
+        }
+        let mut paths: Vec<&str> = Vec::new();
+        for leaf in &leaves {
+            if wild.projection.covers(&leaf.path)
+                && wildcard_fits(&leaf.pred)
+                && !paths.contains(&leaf.path.as_str())
+            {
+                paths.push(&leaf.path);
+            }
+        }
+        paths.sort_by(|a, b| a.split('.').cmp(b.split('.')));
+        for path in paths {
+            let entry = wildcard_entry(ix, path);
+            let mut key = Document::new();
+            key.insert(path, entry.key.get(path).cloned().unwrap_or(Bson::Int32(1)));
+            out.push(Arc::new(IndexInfo {
+                key,
+                multikey_paths: vec![entry.multikey_paths.get(1).cloned().unwrap_or_default()],
+                plain: true,
+                wildcard: None,
+                ..(*entry).clone()
+            }));
+        }
+    }
+    out
 }
 
 /// What mongod's subplanner counts for a rooted `$or` (measured 8.2.11,
@@ -4561,11 +4784,14 @@ fn enumerated_scans(q: &Query, catalog: &[Arc<IndexInfo>], node: Option<&Node>) 
 /// index the winners are composed into one plan, whose scans are counted
 /// again, and when one has none the composition fails and the whole
 /// query is a collection scan, which has none. `node` is the plan this
-/// planner chose, whose scans are the composed plan's.
+/// planner chose, whose scans are the composed plan's. A `hinted` query is
+/// planned whole: the composed plan's scans alone.
 fn rooted_or_scans(
     branches: &[Bson],
     usable: &[Arc<IndexInfo>],
     node: Option<&Node>,
+    hinted: bool,
+    collation: Option<&Collation>,
 ) -> Option<usize> {
     fn composed(node: &Node) -> Option<usize> {
         match node {
@@ -4589,8 +4815,13 @@ fn rooted_or_scans(
         if parts.iter().any(|c| c.contains_key("$or")) {
             return None;
         }
-        match and_scans(&parts, usable)? {
-            Some(n) => total += n,
+        match and_scans(&parts, usable, collation)? {
+            // A hint is no subplanner's (`canUseSubplanning`): the query is
+            // planned whole, and only the plan it builds counts scans
+            // (measured 8.2.11, 2026-12-10, RM-1102: `{$or: [{x: 3}, {x:
+            // {$gt: 8}}]}` hinted to `x_1` counts one, the two leaves being
+            // one scan).
+            Some(n) => total += if hinted { 0 } else { n },
             None => every_branch_indexed = false,
         }
     }
@@ -4603,17 +4834,25 @@ fn rooted_or_scans(
 /// The scans of every plan the enumerator offers for an `AND` of leaves and
 /// contained `$or`s: `None` for a shape the port does not model, `Some(None)`
 /// for one no index can serve.
-fn and_scans(parts: &[Document], usable: &[Arc<IndexInfo>]) -> Option<Option<usize>> {
+fn and_scans(
+    parts: &[Document],
+    usable: &[Arc<IndexInfo>],
+    collation: Option<&Collation>,
+) -> Option<Option<usize>> {
     use super::enumerator::{and_choices, plans, AndInput, EPred, Memo};
     let eindexes = model_indexes(usable);
     let mut preds: Vec<EPred> = Vec::new();
     let add_leaves = |parts: &[Document], preds: &mut Vec<EPred>| -> Option<Vec<usize>> {
         let leaves = leaves_of(parts);
-        if leaves.iter().any(|l| l.derived || l.pred.len() != 1) {
+        // The predicates of an object-form `$elemMatch` are enumerated as
+        // predicates on the paths below the array (measured 8.2.11,
+        // 2026-12-10, RM-1102: `x.e_1` and `x.f_1` over `{x: {$elemMatch:
+        // {e: {$gt: 1}, f: 1}}}` count as two predicates of an `AND`).
+        if leaves.iter().any(|l| l.pred.len() != 1) {
             return None;
         }
         let start = preds.len();
-        preds.extend(model_preds(&leaves, usable));
+        preds.extend(model_preds(&leaves, usize::MAX, usable, collation));
         let ids: Vec<usize> = (start..preds.len()).collect();
         Some(ids)
     };

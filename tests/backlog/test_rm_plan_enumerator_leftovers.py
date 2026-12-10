@@ -134,15 +134,16 @@ def test_a_collapsed_scan_keeps_the_fetch_of_the_scan_it_collapsed_into(
     assert _plans(rust_mongo, ix, q) == _plans(mongod, ix, q)
 
 
-@pytest.mark.backlog("RM-1106")
+@pytest.mark.backlog_fixed("RM-1106")
 def test_an_or_of_equalities_on_a_field_is_an_in_to_the_enumerator(
     rust_mongo: Any, mongod: Any
 ) -> None:
     """mongod 8.2.11 optimises `{$or: [{a: 2}, {a: 3}]}` to `{a: {$in: [2,
     3]}}` before it plans, so `{$or: [{a: 2}, {a: 3}], a: {$lte: 2}, b: 5}`
     over `a_1` and `b_1` lists an `AND_SORTED` of the two (the `$in` and the
-    `$lte` bound `a` to the point 2); this server plans the `$or` and lists
-    two plans."""
+    `$lte` bound `a` to the point 2); this server planned the `$or` and
+    listed two plans. The bounds of every predicate a node holds on one
+    path are intersected before they are read as a point."""
     q = {"$or": [{"a": 2}, {"a": 3}], "a": {"$lte": 2}, "b": 5}
     ix = ["a", "b"]
     assert len(_plans(mongod, ix, q)) == 3
@@ -163,7 +164,7 @@ def _sorted_plans(client: Any, indexes: list, query: dict, sort: dict) -> list[s
     return sorted(_shape(p) for p in [got["winningPlan"], *got.get("rejectedPlans", [])])
 
 
-@pytest.mark.backlog("RM-1108")
+@pytest.mark.backlog_fixed("RM-1108")
 def test_a_rooted_or_under_a_sort_lists_mongods_plans(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 lists two plans for `{$or: [{d: 6, b: 3}, {c: {$gte:
     5}}]}` sorted by `a` over `t_1`, `d_1_b_1`, `c_1` and `a_1_d_1`: the
@@ -173,3 +174,82 @@ def test_a_rooted_or_under_a_sort_lists_mongods_plans(rust_mongo: Any, mongod: A
     ix = ["t", [("d", 1), ("b", 1)], "c", [("a", 1), ("d", 1)]]
     assert len(_sorted_plans(mongod, ix, q, {"a": 1})) == 2
     assert _sorted_plans(rust_mongo, ix, q, {"a": 1}) == _sorted_plans(mongod, ix, q, {"a": 1})
+
+
+def _fuzz_plans(client: Any, indexes: list, query: dict, sort: dict | None) -> list[str]:
+    """`explain`'s plans of `query` over documents where every field takes
+    seven values, as the randomised plan-list comparison's collection does."""
+    client.drop_database("rm1108")
+    col = client.rm1108.c
+    col.insert_many(
+        [
+            {
+                "_id": i,
+                "a": i % 7,
+                "b": (i // 7) % 7,
+                "c": (i // 3) % 7,
+                "d": (i * 5) % 7,
+                "t": [i % 7, (i // 2) % 7],
+            }
+            for i in range(300)
+        ]
+    )
+    for keys in indexes:
+        col.create_index(keys)
+    cmd: dict = {"find": "c", "filter": query}
+    if sort:
+        cmd["sort"] = sort
+    got = client.rm1108.command("explain", cmd, verbosity="queryPlanner")["queryPlanner"]
+    return sorted(_shape(p) for p in [got["winningPlan"], *got.get("rejectedPlans", [])])
+
+
+@pytest.mark.backlog_fixed("RM-1108")
+def test_a_rooted_or_whose_branch_walks_the_sorts_index_is_planned_whole(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """A branch whose winner is a walk of the sort's index no predicate of
+    the branch is tagged for gives the subplanner no tags to build the `OR`
+    from, and it plans the whole query: mongod 8.2.11 lists the walks of
+    `a_1` and `a_1_b_1` and the `SORT` of the `OR` for `{$or: [{d: {$gt:
+    2}}, {t: 6}]}` sorted by `a`, all under `SUBPLAN`."""
+    q = {"$or": [{"d": {"$gt": 2}}, {"t": 6}]}
+    ix = ["b", "c", "a", "d", [("t", 1), ("b", 1)], [("a", 1), ("b", 1)]]
+    want = _fuzz_plans(mongod, ix, q, {"a": 1})
+    assert len(want) == 3
+    assert _fuzz_plans(rust_mongo, ix, q, {"a": 1}) == want
+
+
+@pytest.mark.backlog_fixed("RM-1108")
+def test_branches_that_collapse_into_one_scan_give_the_sort_before_it_is_merged(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """The access planner collapses equivalent scans before the sort is
+    analysed, so mongod 8.2.11 reads `{$or: [{d: 0, a: 4}, {c: {$gte: 5, $lt:
+    8}, d: 0}]}` sorted by `d` over `d_1` as one `FETCH <- IXSCAN`, not a
+    `SORT_MERGE`; and `{$or: [{a: 0}, {a: {$lt: 6}}]}` sorted by `a` is one
+    `IXSCAN`, not a `SORT` over it."""
+    cases = [
+        (
+            {"$or": [{"d": 0, "a": 4}, {"c": {"$gte": 5, "$lt": 8}, "d": 0}]},
+            {"d": 1},
+            ["t", "c", "d", "a", [("b", 1), ("d", 1)], [("a", 1), ("c", 1)]],
+        ),
+        ({"$or": [{"a": 0}, {"a": {"$lt": 6}}]}, {"a": 1}, ["a"]),
+    ]
+    for q, sort, ix in cases:
+        assert _fuzz_plans(rust_mongo, ix, q, sort) == _fuzz_plans(mongod, ix, q, sort)
+
+
+@pytest.mark.backlog("RM-1109")
+def test_an_exploded_or_beside_a_clause_lists_mongods_plans(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11 lists three plans for `{$or: [{a: 2}, {t: {$in: [5,
+    3]}}], b: 1}` sorted by `a` over `a_1`, `b_1`, `c_1_d_1` and a multikey
+    `t_1_a_1`: the `SORT` of `b_1`, the `SORT` of the `OR` of `a_1` and
+    `t_1_a_1`, and the walk of `a_1`. This server lists a `SORT_MERGE` of
+    `a_1` and two scans of `t_1_a_1` (the `$in` exploded) instead of the last
+    two."""
+    q = {"$or": [{"a": 2}, {"t": {"$in": [5, 3]}}], "b": 1}
+    ix = ["a", "b", [("c", 1), ("d", 1)], [("t", 1), ("a", 1)]]
+    want = _fuzz_plans(mongod, ix, q, {"a": 1})
+    assert len(want) == 3
+    assert _fuzz_plans(rust_mongo, ix, q, {"a": 1}) == want

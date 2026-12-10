@@ -860,26 +860,40 @@ These are explicit non-goals. Don't add them without a reason.
       `max` (no scan counted), and from the plan cache counts them the
       same (2026-12-09 and 2026-12-10, `tests/backlog/test_rm_355_364.py::
       test_the_checks_of_every_enumerated_plan_are_counted`, `..._a_plan_
-      the_cache_serves_...`). What is left prints none: a hint with a
-      rooted `$or` (mongod 4 where the subplanner's rule gives 5), an
-      object-form `$elemMatch` through a path index (`x.e_1`, mongod 6 to
-      8), a hashed index (mongod 6 for `{x: 3, y: 1}` over a hashed `x`
-      and `y_1`), and a geo, wildcard or collated index. Split from RM-360
-      (2026-12-09, Joe).
-      Verify: tests/backlog/test_rm_1102_unmodelled_checks.py::test_an_elem_match_through_a_path_index_counts_its_interrupt_checks
+      the_cache_serves_...`), and, since 2026-12-10, a hint beside a
+      rooted `$or` (planned whole, whose `OR` of the branches' scans is
+      built from the hinted index alone), an object-form `$elemMatch`
+      through a path index, a hashed field (an equality bounds it), a geo
+      index (`$geoWithin`, `$geoIntersects`), a wildcard index (one entry
+      per queried path it serves) and an index whose collation is not the
+      query's (it serves no predicate on a string and every other)
+      (`tests/backlog/test_rm_1102_unmodelled_checks.py::
+      test_the_modelled_shapes_count_mongods_interrupt_checks`). What is
+      left prints none: a wildcard index under an `$or` that names one
+      path twice, or a path another index has too (mongod 7 for `{$or:
+      [{x: 3}, {x: {$gt: 8}}]}` over `$**`, 11 for `{$or: [{x: 3}, {y:
+      1}]}` over `$**` and `y_1`, where this planner's own `OR` of the
+      first is two scans, not mongod's merged one), a compound wildcard
+      index, and `$near` / `$nearSphere` / `$text`, whose mandatory
+      predicate leaves the enumerator one index (mongod 5 for a `$near`
+      beside `y_1`). Split from RM-360 (2026-12-09, Joe).
+      Verify: tests/backlog/test_rm_1102_unmodelled_checks.py::test_a_wildcard_index_under_an_or_counts_its_interrupt_checks
       Backlog-ID: RM-1102
-- [ ] **A rooted `$or` under a sort lists plans mongod does not.** mongod
-      8.2.11 lists two plans for `{$or: [{d: 6, b: 3}, {c: {$gte: 5}}]}`
-      sorted by `a` over `t_1`, `d_1_b_1`, `c_1` and `a_1_d_1`: the subplan
-      that reads `a_1_d_1` in the sort's order, and the `SORT` of the `OR`
-      of the branches' scans; this server lists the `SORT` plan only.
-      The randomised plan-list comparison with a sort (the `$or` shapes of
-      RM-852's fuzz, one key sorted) differs on 31 of 630 shapes, 38 of 630
-      before RM-1106's fixes (2026-12-10): `SUBPLAN` lists of `SORT_MERGE`
-      beside `SORT` plans, whole-index walks that serve the sort, and a
-      contained `$or`'s `SORT` plan listed where mongod lists none.
-      Verify: tests/backlog/test_rm_plan_enumerator_leftovers.py::test_a_rooted_or_under_a_sort_lists_mongods_plans
-      Backlog-ID: RM-1108
+- [ ] **A contained `$or` beside a clause, under a sort, lists plans
+      mongod does not.** mongod 8.2.11 lists three plans for `{$or: [{a:
+      2}, {t: {$in: [5, 3]}}], b: 1}` sorted by `a` over `a_1`, `b_1`,
+      `c_1_d_1` and a multikey `t_1_a_1`: the `SORT` of `b_1`, the `SORT`
+      of the `OR` of `a_1` and `t_1_a_1`, and the walk of `a_1`; this
+      server lists a `SORT_MERGE` of `a_1` and two scans of `t_1_a_1` (the
+      `$in` exploded for the sort) in place of the last two. The
+      randomised plan-list comparison with a sort (the `$or` shapes of
+      RM-852's fuzz, one key sorted, 1,800 shapes, 2026-12-10) differs on
+      20 of them, all with a clause beside the `$or`: an `OR` listed twice
+      where mongod lists it once, a `SORT` plan of an index mongod lists
+      none for, and a walk of the sort's index left out. Split from RM-1108
+      (the rooted `$or`, fixed 2026-12-10).
+      Verify: tests/backlog/test_rm_plan_enumerator_leftovers.py::test_an_exploded_or_beside_a_clause_lists_mongods_plans
+      Backlog-ID: RM-1109
 - [ ] **A `findAndModify` prints no `numInterruptChecks`.** mongod 8.2.11
       counts 26 for a retryable `findAndModify` (measured 2026-11-09,
       time-based yields off); its line takes rounds this server does not
@@ -2069,23 +2083,6 @@ differs on none (re-measured 2026-11-09 after RM-454; 1 earlier that day, 2 on 2
 mongod keeps the oplog of earlier runs and a stream started in the past
 would see them. What is left:
 
-- [ ] **An `$or` of equalities on one field is not an `$in` to the
-      planner, so an `AND_SORTED` over it is missing.** mongod 8.2.11
-      optimises `{$or: [{a: 2}, {a: 3}]}` to `{a: {$in: [2, 3]}}` before it
-      plans: `{$or: [{a: 2}, {a: 3}], a: {$lte: 2}, b: 5}` over `a_1` and
-      `b_1` lists three plans, one an `AND_SORTED` of the two scans (`a`
-      bounded to the point 2); this server plans the `$or` and lists two.
-      Found 2026-12-09 by the randomised plan-list comparison of the
-      enumerator port (RM-852), which was clean on 1,680 shapes
-      (`$or`s of two or three branches of one or two clauses over one to
-      five indexes, 2026-12-10) but this one. The rest of RM-1106 is fixed:
-      branches that took a clause beside the `$or` are no longer merged
-      into one scan, the `OR`'s children are sorted as `sortUsingTags`
-      sorts them before `collapseEquivalentScans`, a collapsed scan keeps
-      its FETCH, and an `$or` that collapses to one point scan is the
-      subnode of an `AND_SORTED` beside an index scan.
-      Verify: tests/backlog/test_rm_plan_enumerator_leftovers.py::test_an_or_of_equalities_on_a_field_is_an_in_to_the_enumerator
-      Backlog-ID: RM-1106
 - [ ] **RUST MongoDB server: a change stream's `docsExamined` leaves out
       mongod's own oplog entries.** mongod 8.2.11's `executionStats` of a
       change stream counts every oplog entry its scan reads from the start
