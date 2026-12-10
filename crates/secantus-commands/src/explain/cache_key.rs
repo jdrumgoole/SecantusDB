@@ -686,6 +686,12 @@ pub(crate) fn required_fields(projection: Option<&Document>) -> Option<BTreeSet<
                 Bson::Boolean(false) => id = false,
                 Bson::Int32(0) | Bson::Int64(0) => id = false,
                 Bson::Double(d) if *d == 0.0 => id = false,
+                // `{_id: 1}` alone is an inclusion of the `_id` (measured
+                // 8.2.11, 2026-12-10: its shape hash is not the hash of the
+                // same query with no projection).
+                Bson::Boolean(true) | Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) => {
+                    inclusion = true;
+                }
                 _ => {}
             }
             continue;
@@ -1198,6 +1204,8 @@ mod tests {
         );
         assert_eq!(f(doc! {"a": 1, "_id": 0}), Some(vec!["a".to_string()]));
         assert_eq!(f(doc! {"a": 0}), None);
+        assert_eq!(f(doc! {"_id": 1}), Some(vec!["_id".to_string()]));
+        assert_eq!(f(doc! {"_id": 0}), None);
         assert_eq!(
             f(doc! {"x": "$a"}),
             Some(vec!["_id".to_string(), "a".to_string()])

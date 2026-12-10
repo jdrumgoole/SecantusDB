@@ -5296,7 +5296,7 @@ fn aggregate(
         return own_source_reply(&target, &pipeline, echo, verbosity, ctx);
     };
     let mut s = shape::find(&coll, &doc! { "find": coll.clone() })?;
-    s.hint = inner.get("hint").cloned();
+    s.hint = crate::argtypes::given_hint(inner).cloned();
     if let Some(c) = inner.get("collation") {
         s.options.insert("collation", c.clone());
     }

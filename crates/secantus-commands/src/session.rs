@@ -327,6 +327,11 @@ fn run_checked(
         if let Some(e) = ending_problem(name, doc, ctx, env) {
             return e.into_reply();
         }
+        if let (Some(lsid), Some(_), Some(registry)) =
+            (&env.lsid, env.txn_number, &ctx.transactions)
+        {
+            registry.first_checkout(lsid);
+        }
         return crate::run_handler(handler, doc, ctx);
     }
     let (Some(lsid), Some(txn_number)) = (&env.lsid, env.txn_number) else {
@@ -374,6 +379,9 @@ fn run_checked(
     let Some(registry) = ctx.transactions.clone() else {
         return crate::run_handler(handler, doc, ctx);
     };
+    // The session's participant reads its history at its first checkout,
+    // whatever command it is (a transaction's accounts for it later).
+    registry.first_checkout(lsid);
     let txn = match registry.for_statement(lsid, txn_number, env.start) {
         Ok(t) => t,
         Err(reply) => return reply,
@@ -1406,6 +1414,9 @@ fn retryable_write(
         }
     };
     let session = logical_session_id(lsid, &authenticated(ctx));
+    // The first time the session catalog checks the session out, its
+    // participant reads the session's history (`refreshFromStorageIfNeeded`).
+    let first = registry.first_checkout(lsid);
     if !registry.knows(lsid) {
         if let Some(s) = ctx.storage.as_ref() {
             match retryable_history(s.as_ref(), &session) {
@@ -1420,6 +1431,12 @@ fn retryable_write(
     // a check before it waits (RM-360).
     if let Err(e) = secantus_core::deadline::check_for_interrupt() {
         return crate::CommandError::from(e).into_reply();
+    }
+    if first && ctx.replica_set_name.is_some() {
+        if let Err(e) = refresh_session_reads(ctx, &session) {
+            registry.refresh_failed(lsid);
+            return e.into_reply();
+        }
     }
     let done = match registry.begin_retryable(lsid, txn_number) {
         Ok(done) => done,
@@ -1515,6 +1532,112 @@ fn retryable_write(
     drop(held);
     registry.record_statements(lsid, txn_number, records);
     reply
+}
+
+/// The reads mongod's `TransactionParticipant::refreshFromStorageIfNeeded`
+/// makes the first time a session is checked out, which the command that
+/// checked it out counts in its line (measured 8.2.11, 2026-12-10; r8.2.11
+/// `transaction_participant.cpp`):
+///
+/// - `fetchActiveTransactionHistory` takes the global lock in IS and finds
+///   the session's row of `config.transactions` by `_id` -- two global IS
+///   grants of its operation, the second the lock-free read's, under one
+///   execution ticket;
+/// - `fetchHighestTxnNumberWithInternalSessions` runs a `find` of the
+///   sessions' child sessions through a `DBDirectClient`, hinted at the
+///   `parent_lsid` index: admitted again at ingress, exempt, taking the
+///   transition lock in IX and the global lock in IS under a ticket of its
+///   own, and logged as a `Slow query` line of its own, which counts the
+///   storage statistics read of its own (a global IS, and a ticket).
+///
+/// What the line then prints: one transition lock and four global IS more,
+/// three execution admissions and one exempt ingress admission more, and
+/// eight interrupt checks more than a later write of the session.
+fn refresh_session_reads(ctx: &mut CommandContext, session: &Document) -> Result<(), CommandError> {
+    use crate::lock_manager::{Mode, Resource};
+    let Some(lm) = ctx.locks.clone() else {
+        return Ok(());
+    };
+    let grant = |owner, resource: Resource, mode| {
+        lm.acquire(owner, &resource, mode).map_err(|e| {
+            crate::lock_manager::take_ticket_error().unwrap_or_else(|| CommandError::from(e))
+        })
+    };
+    // The history's own read.
+    let owner = lm.statement_owner();
+    let first = grant(owner, Resource::Global, Mode::Is)
+        .and_then(|()| grant(owner, Resource::Global, Mode::Is));
+    lm.release(owner);
+    first?;
+    // The nested `find`.
+    if let Some(params) = ctx.server_params.clone() {
+        let _ = params
+            .ingress_admission()
+            .admit(&ctx.ingress_admission, false, &mut || Ok(()));
+    }
+    let started = std::time::Instant::now();
+    // The nested command is checked for interrupt before it runs, as every
+    // command is (`ExecCommandDatabase::_initiateCommand`).
+    secantus_core::deadline::check_for_interrupt().map_err(CommandError::from)?;
+    let owner = lm.statement_owner();
+    let taken = grant(owner, Resource::ReplicationStateTransition, Mode::Ix)
+        .and_then(|()| grant(owner, Resource::Global, Mode::Is));
+    lm.release(owner);
+    taken?;
+    nested_session_find(ctx, session, started);
+    Ok(())
+}
+
+/// The line of the `find` [`refresh_session_reads`] logs: a read of
+/// `config.transactions` of its own, by the `parentLsid` the session names,
+/// whose counts are the operation's so far.
+fn nested_session_find(ctx: &CommandContext, session: &Document, started: std::time::Instant) {
+    let request = doc! {
+        "find": "transactions",
+        "filter": {"parentLsid": session.clone()},
+        "projection": {"_id": 1},
+        "sort": {"_id.txnNumber": -1},
+        "hint": {"$hint": "parent_lsid"},
+        "limit": 1_i64,
+        "readConcern": {},
+        "$db": "config",
+    };
+    let _slow = crate::slowop::enter(ctx);
+    let mut nested = ctx.clone();
+    nested.db_name = "config".to_string();
+    nested.exec_stats = None;
+    nested.op_counts = None;
+    nested.pending_batch = None;
+    nested.op_locks = Some(crate::lock_manager::operation_locks(false));
+    // It counts as the read it is: `opcounters.query`, and `top`'s query and
+    // read lock of the collection.
+    if let Some(stats) = &ctx.top_stats {
+        stats.count_op(&request);
+    }
+    let running = crate::topstats::enter(ctx.top_stats.as_ref(), "find");
+    let access = crate::topstats::command("find", &request, "config", ctx.storage.as_deref());
+    let planning = crate::explain::planning_scope();
+    let mut reply = match crate::find::find(&request, &mut nested) {
+        Ok(reply) => reply,
+        Err(e) => e.into_reply(),
+    };
+    drop(access);
+    drop(running);
+    nested.planning_micros = planning.micros();
+    crate::attach_cluster_time_gossip(&request, &mut reply, &nested);
+    // Reading what the line says of the read plans it, which checks for
+    // interrupt, whether or not the line is written.
+    let mut read = crate::slowop::read_attributes(&request, &reply, &nested);
+    // The nested command is no client's: no query shape, no read concern.
+    for key in ["queryShapeHash", "readConcern", "queues"] {
+        read.remove(key);
+    }
+    let worked = started.elapsed();
+    let attr = crate::slowop::attributes(&request, &reply, read, "config", worked, worked);
+    crate::slowop::statement("COMMAND", attr, worked);
+    // The write's own planning is checked as its own: the nested read's was
+    // the read's.
+    crate::explain::begin_operation();
 }
 
 /// What a session's last retryable write did, read from what the server
