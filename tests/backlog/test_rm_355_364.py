@@ -1652,7 +1652,7 @@ _ENUMERATED = {
 }
 
 
-_CACHED = {
+_SERVED_CHECKS = {
     "two indexes beside two predicates": (
         ["x", "y"],
         {"x": {"$gt": 1}, "y": 1},
@@ -1666,7 +1666,7 @@ _CACHED = {
 
 
 @pytest.mark.backlog_fixed("RM-1102")
-@pytest.mark.parametrize("name", list(_CACHED))
+@pytest.mark.parametrize("name", list(_SERVED_CHECKS))
 def test_a_plan_the_cache_serves_counts_its_checks_as_mongods_does(
     name: str, rust_mongo: Any, mongod_rs: Any
 ) -> None:
@@ -1674,7 +1674,7 @@ def test_a_plan_the_cache_serves_counts_its_checks_as_mongods_does(
     shape twice (the first run puts an inactive entry in the plan cache, the
     second activates it); a third run finds the entry and plans no more. The
     line of each run counts what that run did."""
-    indexes, query = _CACHED[name]
+    indexes, query = _SERVED_CHECKS[name]
     answers = {}
     for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
         with no_timed_yields(client):
