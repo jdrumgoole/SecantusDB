@@ -871,17 +871,22 @@ These are explicit non-goals. Don't add them without a reason.
       from RM-360 (2026-12-09, Joe).
       Verify: tests/backlog/test_rm_1102_unmodelled_checks.py::test_a_contained_or_of_conjunctions_beside_an_indexed_clause_counts_its_checks
       Backlog-ID: RM-1102
-- [ ] **A compound wildcard index keys no document that has nothing under
-      its wildcard field.** mongod 8.2.11 keeps one key for such a document
-      in `{y: 1, $**: 1}` (`wildcardProjection` `{x: 1}`; `validate` counts
-      4 keys for 4 documents, two of them leafless, in `keysPerIndex`);
-      `secantus-storage` keys none, so a store this server writes holds
-      fewer keys than `mongod` would have, and `explain` models the key
-      instead of reading it (RM-1111). Split from RM-1111 (2026-12-10). The
-      scans of `{y: -1, $**: -1, w: 1}` also still count one seek too many
-      for `{y: {$gt: 0}, v: 2}`, and `{y: -1, $**: 1}` read for `{y: {$in:
-      [0, 2]}}` examines one key fewer than mongod (101, not 102).
-      Verify: tests/backlog/test_rm_plan_enumerator_leftovers.py::test_a_compound_wildcard_index_keys_a_document_with_no_wildcard_leaf, tests/backlog/test_rm_plan_enumerator_leftovers.py::test_a_descending_compound_wildcard_index_counts_the_keys_mongod_does
+- [ ] **A scan of a compound wildcard index counts fewer keys and seeks than
+      mongod.** `{y: {$gt: 0}, x: {$gt: 2}}` over `{y: -1, $**: -1, w: 1}`
+      (`wildcardProjection` `{x: 1}`, the 120 documents of the test) examines
+      39 keys in 5 seeks on mongod 8.2.11 and 37 in 3 here (measured
+      2026-12-10); the same query with a sort on `y` over `{y: 1, $**: 1, w:
+      -1}` and `{y: -1, $**: 1}` differs the same way. Done (2026-12-10): the
+      storage keys a document with nothing under the wildcard field when it
+      holds one of the other fields (none for `{}` or `{v: 1}`), and the
+      model of a scan reads the multikey metadata keys, which end a
+      descending `y` scan (`{y: {$in: [0, 2]}}` over `{y: -1, $**: 1}`: 102).
+      The planner still leaves a compound wildcard index out of the indexes
+      a read may use (`planner_descs`), as stores written before the keys
+      lack them. Apart: a wildcard index over a document whose `x` is an
+      empty array keys it once where mongod keys it twice (a key and the
+      multikey metadata key), measured with `{$**: 1}` too.
+      Verify: tests/backlog/test_rm_plan_enumerator_leftovers.py::test_a_range_over_a_compound_wildcard_index_seeks_and_examines_as_mongod_does
       Backlog-ID: RM-1115
 - [ ] **Some `findAndModify`s print no `numInterruptChecks`.** Since
       2026-12-10 a `findAndModify` of an ordinary collection counts mongod

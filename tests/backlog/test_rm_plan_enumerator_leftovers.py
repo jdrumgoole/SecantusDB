@@ -313,13 +313,15 @@ def test_a_compound_wildcard_index_serves_its_non_wildcard_prefix(
         assert plan(rust_mongo, query) == plan(mongod, query)
 
 
-@pytest.mark.backlog("RM-1115")
+@pytest.mark.backlog_fixed("RM-1115")
 def test_a_compound_wildcard_index_keys_a_document_with_no_wildcard_leaf(
     rust_mongo: Any, mongod: Any
 ) -> None:
     """mongod 8.2.11 keeps one key for a document with nothing under the
-    wildcard field of `{y: 1, $**: 1}` (`validate` counts 4 keys for 4
-    documents, two of them leafless); this server's storage keys none (2)."""
+    wildcard field of `{y: 1, $**: 1}` (`validate` counts 4 keys over the six
+    documents below, two of them leafless); this server's storage keyed none
+    (2). A document with none of the index's other fields either (`{}`,
+    `{v: 1}`) has none (measured 2026-12-10)."""
 
     def keys(client: Any) -> dict:
         client.drop_database("rm1114")
@@ -330,6 +332,8 @@ def test_a_compound_wildcard_index_keys_a_document_with_no_wildcard_leaf(
                 {"_id": 2, "y": 1, "x": 5},
                 {"_id": 3, "y": 2},
                 {"_id": 4, "y": 3, "v": 1},
+                {"_id": 5},
+                {"_id": 6, "v": 1},
             ]
         )
         col.create_index([("y", 1), ("$**", 1)], name="cw", wildcardProjection={"x": 1})
@@ -338,7 +342,7 @@ def test_a_compound_wildcard_index_keys_a_document_with_no_wildcard_leaf(
     assert keys(rust_mongo) == keys(mongod)
 
 
-@pytest.mark.backlog("RM-1115")
+@pytest.mark.backlog_fixed("RM-1115")
 def test_a_descending_compound_wildcard_index_counts_the_keys_mongod_does(
     rust_mongo: Any, mongod: Any
 ) -> None:
@@ -368,3 +372,37 @@ def test_a_descending_compound_wildcard_index_counts_the_keys_mongod_does(
         return got["executionStats"]["totalKeysExamined"]
 
     assert examined(rust_mongo) == examined(mongod)
+
+
+@pytest.mark.backlog("RM-1115")
+def test_a_range_over_a_compound_wildcard_index_seeks_and_examines_as_mongod_does(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """`{y: {$gt: 0}, x: {$gt: 2}}` over `{y: -1, $**: -1, w: 1}`
+    (`wildcardProjection` `{x: 1}`, 120 documents) examines 39 keys in 5 seeks
+    on mongod 8.2.11 (measured 2026-12-10); this server's examines 37 in 3."""
+
+    def stats(client: Any) -> tuple:
+        client.drop_database("rm1115c")
+        col = client.rm1115c.c
+        docs = []
+        for n in range(120):
+            d: dict = {"_id": n, "y": n % 3, "w": n % 5}
+            if n % 4 == 0:
+                d["x"] = n % 7
+            elif n % 4 == 1:
+                d["x"] = [n % 7, (n + 3) % 7]
+            elif n % 4 == 2:
+                d["v"] = n % 5
+            docs.append(d)
+        col.insert_many(docs)
+        col.create_index([("y", -1), ("$**", -1), ("w", 1)], wildcardProjection={"x": 1})
+        got = client.rm1115c.command(
+            "explain",
+            {"find": "c", "filter": {"y": {"$gt": 0}, "x": {"$gt": 2}}},
+            verbosity="executionStats",
+        )["executionStats"]
+        scan = got["executionStages"]["inputStage"]
+        return got["totalKeysExamined"], scan["seeks"]
+
+    assert stats(rust_mongo) == stats(mongod)
