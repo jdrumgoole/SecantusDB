@@ -3917,6 +3917,12 @@ fn command_holds_no_lock() -> bool {
 /// the command's: mongod acquires the collection, then its cursor stage
 /// loads a buffer, each taking the global IS (RM-357).
 fn unlocked_foreign_read() -> Result<(), CommandError> {
+    // mongod's command lets its lock go once its pipeline is built, so
+    // each read takes the global IS and an execution ticket of its own:
+    // the line's admissions are one more than its global grants, as for a
+    // `find` (measured 8.2.11, 2026-12-10: a `$lookup` of n documents,
+    // 1 + 2n grants and 2 + 2n admissions).
+    crate::lock_manager::let_statement_ticket_go();
     crate::lock_manager::global_read()?;
     crate::lock_manager::global_read()
 }

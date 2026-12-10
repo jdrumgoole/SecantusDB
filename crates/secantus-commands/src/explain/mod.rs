@@ -1292,14 +1292,30 @@ fn plan_for(
         Kind::Distinct(key) => plan::distinct(&q, &t.catalog, key, !s.filter.is_empty()),
         Kind::Update {
             upsert, returns, ..
-        } => plan::write(&q, &t.catalog, false, false, *upsert, *returns),
+        } => plan::write(
+            &q,
+            &t.catalog,
+            false,
+            false,
+            *upsert,
+            *returns,
+            plan::id_in(&s.filter, canonical),
+        ),
         Kind::Delete { multi, returns } => {
             let batched = *multi
                 && ctx
                     .storage()?
                     .batches_deletes(&ctx.db_name, &s.coll)
                     .map_err(crate::util::command_error)?;
-            plan::write(&q, &t.catalog, true, batched, false, *returns)
+            plan::write(
+                &q,
+                &t.catalog,
+                true,
+                batched,
+                false,
+                *returns,
+                plan::id_in(&s.filter, canonical),
+            )
         }
     };
     held.check()?;

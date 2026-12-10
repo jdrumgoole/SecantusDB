@@ -931,6 +931,62 @@ _COLLECTIONLESS = {
 }
 
 
+#: Collectionless aggregates that read a collection: a `$lookup` of n
+#: documents and a `$unionWith`.
+_COLLECTIONLESS_READS = {
+    "$lookup of no documents": [
+        {"$documents": []},
+        {"$lookup": {"from": "c", "localField": "a", "foreignField": "_id", "as": "j"}},
+    ],
+    "$lookup of one document": [
+        {"$documents": [{"a": 1}]},
+        {"$lookup": {"from": "c", "localField": "a", "foreignField": "_id", "as": "j"}},
+    ],
+    "$lookup of three documents": [
+        {"$documents": [{"a": 1}, {"a": 2}, {"a": 3}]},
+        {"$lookup": {"from": "c", "localField": "a", "foreignField": "_id", "as": "j"}},
+    ],
+    "$lookup with a pipeline": [
+        {"$documents": [{"a": 1}, {"a": 2}]},
+        {"$lookup": {"from": "c", "pipeline": [{"$match": {"x": 3}}], "as": "j"}},
+    ],
+    "$unionWith": [{"$documents": [{"a": 1}]}, {"$unionWith": "c"}],
+}
+
+
+@pytest.mark.backlog_fixed("RM-357")
+@pytest.mark.parametrize("name", list(_COLLECTIONLESS_READS))
+def test_a_collectionless_aggregate_takes_an_execution_ticket_for_each_read(
+    rust_mongo: Any, mongod_rs: Any, name: str
+) -> None:
+    """mongod 8.2.11's `aggregate: 1` holds no lock once its pipeline is
+    built, so the global IS it takes for the collection of a `$lookup` or
+    `$unionWith` (one to set it up, two for each read) each take an
+    execution ticket of their own: the line's admissions are one more than
+    its global grants (measured 2026-12-10: 2, 4, 8 for the `$lookup`s of
+    0, 1 and 3 documents). This server held the command's own ticket and
+    rode it, counting 2."""
+    got = {}
+    for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
+        with no_timed_yields(client):
+            got[server] = logged(
+                client,
+                is_mongod,
+                seed,
+                lambda d: list(d.aggregate(_COLLECTIONLESS_READS[name])),
+            )
+    out = {
+        server: [
+            (a.get("locks"), a.get("queues", {}).get("execution"))
+            for _, a in lines
+            if next(iter(a.get("command", {})), "") == "aggregate"
+        ]
+        for server, (lines, _) in got.items()
+    }
+    assert out["mongod"]
+    assert out["rust"] == out["mongod"]
+
+
 @pytest.mark.backlog_fixed("RM-357")
 @pytest.mark.parametrize("name", list(_COLLECTIONLESS))
 def test_a_collectionless_aggregate_takes_no_lock(
@@ -1731,13 +1787,233 @@ def test_a_sorted_or_counts_its_interrupt_checks(rust_mongo: Any, mongod_rs: Any
     assert answers["rust"] == answers["mongod"]
 
 
-@pytest.mark.backlog("RM-1103")
+@pytest.mark.backlog_fixed("RM-1103")
 def test_a_find_and_modify_counts_its_interrupt_checks(rust_mongo: Any, mongod_rs: Any) -> None:
     """mongod 8.2.11's line for a retryable `findAndModify` carries
     `numInterruptChecks` 26 (measured 2026-11-09, time-based yields off).
-    It takes rounds this server does not (RM-357), so this server prints
-    none."""
+    This server printed none until its rounds and plan were mongod's."""
     _interrupt_checks_match(rust_mongo, mongod_rs, "findAndModify")
+
+
+def _no_collection(d: Any) -> Any:
+    return _plain(d).get_collection("fresh").with_options(write_concern=WriteConcern(w=1))
+
+
+#: `findAndModify` shapes whose line counts what mongod's does (measured
+#: 8.2.11, 2026-12-10, time-based yields off). An `_id` lookup is read by the
+#: express path, by IDHACK under a projection or an `$in` of one value
+#: (which is no express query), and by no planner at all; a collection that
+#: is not there is an EOF plan with no check of its own.
+_FIND_AND_MODIFY_SHAPES = {
+    "update": lambda d: _w1(_plain(d)).find_one_and_update({"_id": 1}, {"$set": {"q": 1}}),
+    "update, nothing found": lambda d: _w1(_plain(d)).find_one_and_update(
+        {"_id": 999}, {"$set": {"q": 1}}
+    ),
+    "upsert": lambda d: _w1(_plain(d)).find_one_and_update(
+        {"_id": 999}, {"$set": {"q": 1}}, upsert=True
+    ),
+    "remove": lambda d: _w1(_plain(d)).find_one_and_delete({"_id": 1}),
+    "remove, nothing found": lambda d: _w1(_plain(d)).find_one_and_delete({"_id": 999}),
+    "retryable update": lambda d: _w1(d).find_one_and_update({"_id": 1}, {"$set": {"q": 1}}),
+    "retryable remove": lambda d: _w1(d).find_one_and_delete({"_id": 1}),
+    "retryable replace": lambda d: _w1(d).find_one_and_replace({"_id": 1}, {"q": 1}),
+    "majority update": lambda d: d.c.find_one_and_update({"_id": 1}, {"$set": {"q": 1}}),
+    "an update by a field": lambda d: _w1(_plain(d)).find_one_and_update(
+        {"x": 3}, {"$set": {"q": 1}}
+    ),
+    "a sorted update by _id": lambda d: _w1(_plain(d)).find_one_and_update(
+        {"_id": 1}, {"$set": {"q": 1}}, sort=[("x", 1)]
+    ),
+    "a projection beside _id": lambda d: _w1(_plain(d)).find_one_and_update(
+        {"_id": 1}, {"$set": {"q": 1}}, projection={"x": 1}
+    ),
+    "a projection on a remove": lambda d: _w1(_plain(d)).find_one_and_delete(
+        {"_id": 1}, projection={"x": 1}
+    ),
+    "a projection beside a field": lambda d: _w1(_plain(d)).find_one_and_update(
+        {"x": 3}, {"$set": {"q": 1}}, projection={"x": 1}
+    ),
+    "an _id $in of one value": lambda d: _w1(_plain(d)).find_one_and_update(
+        {"_id": {"$in": [1]}}, {"$set": {"q": 1}}
+    ),
+    "an _id $in of one value, removing": lambda d: _w1(_plain(d)).find_one_and_delete(
+        {"_id": {"$in": [1]}}
+    ),
+    "an _id $in of two values": lambda d: _w1(_plain(d)).find_one_and_update(
+        {"_id": {"$in": [1, 2]}}, {"$set": {"q": 1}}
+    ),
+    "a collection that is not there": lambda d: _no_collection(d).find_one_and_update(
+        {"_id": 1}, {"$set": {"q": 1}}
+    ),
+    "removing from a collection that is not there": lambda d: _no_collection(d).find_one_and_delete(
+        {"a": 1}
+    ),
+    "a duplicate key": lambda d: _expect_error(
+        lambda: _w1(_plain(d)).find_one_and_update({"_id": 1}, {"$set": {"_id": 2}})
+    ),
+}
+
+
+def _expect_error(op: Any) -> None:
+    with contextlib.suppress(pymongo.errors.PyMongoError):
+        op()
+
+
+@pytest.mark.backlog_fixed("RM-1103")
+@pytest.mark.parametrize("name", list(_FIND_AND_MODIFY_SHAPES))
+def test_each_find_and_modify_shape_counts_mongods_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, name: str
+) -> None:
+    """The line of a `findAndModify` counts the checks of its rounds, its
+    plan and its write concern's waits as mongod 8.2.11's does, for each
+    shape that took the express path, IDHACK, the planner or no plan."""
+    answers = {}
+    for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
+        try:
+            with no_timed_yields(client):
+                lines, _ = logged(
+                    client,
+                    is_mongod,
+                    seed,
+                    _FIND_AND_MODIFY_SHAPES[name],
+                    keep=frozenset({"findAndModify"}),
+                )
+        finally:
+            while _PLAIN:
+                _PLAIN.pop().close()
+        answers[server] = _line(lines, "findAndModify").get("numInterruptChecks")
+    assert answers["mongod"] is not None, name
+    assert answers["rust"] == answers["mongod"], name
+
+
+#: `findAndModify` shapes whose line still prints no count here (measured
+#: 8.2.11, 2026-12-10, time-based yields off): mongod's checks for these are
+#: not made where this server makes its own.
+_FIND_AND_MODIFY_UNCOUNTED = {
+    "an upsert that creates its collection": lambda d: _no_collection(d).find_one_and_update(
+        {"_id": 1}, {"$set": {"q": 1}}, upsert=True
+    ),
+    "a contested update": lambda d: (
+        d.c.create_index("y"),
+        _w1(_plain(d)).find_one_and_update({"x": 3, "y": 0}, {"$set": {"q": 1}}),
+    ),
+    "a rooted $or": lambda d: _w1(_plain(d)).find_one_and_update(
+        {"$or": [{"x": 3}, {"y": 1}]}, {"$set": {"q": 1}}
+    ),
+    "a view": lambda d: (
+        d.command("create", "vw", viewOn="c", pipeline=[]),
+        _expect_error(lambda: d.vw.find_one_and_update({"_id": 1}, {"$set": {"a": 1}})),
+    ),
+    "a capped collection": lambda d: (
+        d.command("create", "cap", capped=True, size=10000),
+        d.cap.insert_one({"_id": 1}),
+        _expect_error(
+            lambda: _w1(_plain(d)).database.cap.find_one_and_update({"_id": 1}, {"$set": {"a": 1}})
+        ),
+    ),
+}
+
+
+@pytest.mark.backlog("RM-1103")
+def test_the_remaining_find_and_modify_shapes_count_their_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """mongod 8.2.11 counts the checks of every `findAndModify`; this server
+    prints a count for the shapes above and none for these: an upsert that
+    creates its collection (10 to mongod's 9), one whose query has candidate
+    plans (the enumerator's checks, as for a `find`: 14 for `{x: 3, y: 0}`
+    over two indexes) or a rooted `$or` (11), a view's refusal (14) and a
+    capped collection's refusal (18)."""
+    differ = {}
+    for name, op in _FIND_AND_MODIFY_UNCOUNTED.items():
+        counts = {}
+        for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
+            try:
+                with no_timed_yields(client):
+                    lines, _ = logged(
+                        client, is_mongod, seed, op, keep=frozenset({"findAndModify"})
+                    )
+            finally:
+                while _PLAIN:
+                    _PLAIN.pop().close()
+            counts[server] = _line(lines, "findAndModify").get("numInterruptChecks")
+        assert counts["mongod"] is not None, name
+        if counts["rust"] != counts["mongod"]:
+            differ[name] = counts
+    assert not differ, differ
+
+
+def _find_and_modify_plans(rust_mongo: Any, mongod_rs: Any, command: dict) -> dict:
+    answers = {}
+    for server, client in (("rust", rust_mongo), ("mongod", mongod_rs)):
+        d = client["rm1103_plans"]
+        d.c.drop()
+        d.c.insert_many([{"_id": n, "x": n} for n in range(5)])
+        plan = d.command("explain", command, verbosity="queryPlanner")["queryPlanner"]
+        stages, node = [], plan["winningPlan"]
+        while node:
+            stages.append(node["stage"])
+            node = node.get("inputStage")
+        answers[server] = stages
+    return answers
+
+
+@pytest.mark.backlog_fixed("RM-1103")
+@pytest.mark.parametrize(
+    "command",
+    [
+        {"findAndModify": "c", "query": {"_id": {"$in": [1]}}, "update": {"$set": {"z": 1}}},
+        {"findAndModify": "c", "query": {"_id": {"$in": [1]}}, "remove": True},
+        {"update": "c", "updates": [{"q": {"_id": {"$in": [1]}}, "u": {"$set": {"z": 1}}}]},
+        {"delete": "c", "deletes": [{"q": {"_id": {"$in": [1]}}, "limit": 1}]},
+        {"findAndModify": "c", "query": {"_id": {"$in": [1, 1]}}, "update": {"$set": {"z": 1}}},
+        {"findAndModify": "c", "query": {"_id": 1}, "update": {"$set": {"z": 1}}},
+    ],
+)
+def test_a_write_by_an_id_in_of_one_value_is_read_by_idhack(
+    rust_mongo: Any, mongod_rs: Any, command: dict
+) -> None:
+    """mongod 8.2.11 reads `{_id: {$in: [v]}}` for an update, a delete and a
+    `findAndModify` by IDHACK (`UPDATE`, `IDHACK`), where an `_id` equality
+    takes the express path and a `find` of the `$in` does (measured
+    2026-12-10). This server planned the `$in` as an equality."""
+    answers = _find_and_modify_plans(rust_mongo, mongod_rs, command)
+    assert answers["rust"] == answers["mongod"]
+
+
+@pytest.mark.backlog("RM-355")
+def test_the_first_retryable_write_of_a_session_reads_its_history(
+    rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """mongod 8.2.11 reads a session's history the first time it holds a
+    retryable write for it (`TransactionParticipant::
+    refreshFromStorageIfNeeded`): two reads of `config.transactions` made
+    through a `DBDirectClient`, one of them its own `find` by `parentLsid`
+    (logged as a line of its own), under the write's operation. Its line
+    counts one more transition lock, four more global IS, three more
+    execution admissions, one more (exempt) ingress admission and eight more
+    interrupt checks than a later write of the session (measured
+    2026-12-10: 8 admissions and 35 checks for the first write ever, 6 and
+    27 for a new session's, 3 and 19 for a later one). This server reads the
+    history the same way (`retryable_history`) and counts none of it."""
+    answers = {}
+    for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
+
+        def op(d: Any) -> None:
+            # A client of its own: a new connection and a session no write
+            # has used.
+            with pymongo.MongoClient(*d.client.address, directConnection=True) as fresh:
+                fresh[d.name].c.insert_one({"_id": 500})
+
+        with no_timed_yields(client):
+            lines, _ = logged(client, is_mongod, seed, op, keep=frozenset({"insert"}))
+        line = _line(lines, "insert")
+        answers[server] = (
+            line.get("locks"),
+            line.get("queues"),
+            line.get("numInterruptChecks"),
+        )
+    assert answers["rust"] == answers["mongod"]
 
 
 def _index_build_setup(docs: list, indexes: tuple = ()) -> Any:
