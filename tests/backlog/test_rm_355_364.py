@@ -1461,13 +1461,6 @@ _UNCOUNTED = {
         seed,
         lambda d: d.c.find_one_and_update({"_id": 1}, {"$set": {"q": 1}}),
     ),
-    # Over a collection with no index of its own to build, so that the
-    # setup's build cannot log a `createIndexes` line of its own.
-    "createIndexes": (
-        "createIndexes",
-        lambda d: d.c.insert_many([{"_id": n, "x": n} for n in range(12)]),
-        lambda d: d.c.create_index("z"),
-    ),
 }
 
 
@@ -1619,13 +1612,143 @@ def test_a_find_and_modify_counts_its_interrupt_checks(rust_mongo: Any, mongod_r
     _interrupt_checks_match(rust_mongo, mongod_rs, "findAndModify")
 
 
+def _index_build_setup(docs: list, indexes: tuple = ()) -> Any:
+    def setup(d: Any) -> None:
+        d.c.insert_many(docs)
+        for keys in indexes:
+            d.c.create_index(keys)
+
+    return setup
+
+
+def _n_docs(n: int, **fields: Any) -> list:
+    return [{"_id": i, "z": i, **fields} for i in range(n)]
+
+
+# Measured 2026-12-10 (mongod 8.2.11, time-based yields off): the index build
+# thread's line counts 49 + one check per document the scan reads + one per
+# key each index's bulk load inserts, and four more for each thousand
+# documents read (the scan's yield).
+_BUILD_SHAPES = {
+    "twelve documents": (_n_docs(12), (), lambda d: d.c.create_index("z")),
+    "one document": (_n_docs(1), (), lambda d: d.c.create_index("z")),
+    "two indexes in one command": (
+        _n_docs(12, w=1),
+        (),
+        lambda d: d.c.create_indexes([pymongo.IndexModel("z"), pymongo.IndexModel("w")]),
+    ),
+    "three indexes in one command": (
+        _n_docs(12, w=1, v=1),
+        (),
+        lambda d: d.c.create_indexes(
+            [pymongo.IndexModel("z"), pymongo.IndexModel("w"), pymongo.IndexModel("v")]
+        ),
+    ),
+    "indexes already there": (
+        _n_docs(12, w=1, v=1),
+        ("w", "v"),
+        lambda d: d.c.create_index("z"),
+    ),
+    "an array of three": (
+        [{"_id": i, "z": [i, i + 1, i + 2]} for i in range(12)],
+        (),
+        lambda d: d.c.create_index("z"),
+    ),
+    "sparse over absent fields": (
+        [{"_id": i} for i in range(12)],
+        (),
+        lambda d: d.c.create_index("z", sparse=True),
+    ),
+    "a partial index": (
+        _n_docs(12),
+        (),
+        lambda d: d.c.create_index("z", partialFilterExpression={"z": {"$gt": 5}}),
+    ),
+    "a wildcard index": (
+        [{"_id": i, "z": {"a": i, "b": i}} for i in range(12)],
+        (),
+        lambda d: d.c.create_index([("z.$**", 1)]),
+    ),
+    "a compound index": (
+        _n_docs(12, w=1),
+        (),
+        lambda d: d.c.create_index([("z", 1), ("w", 1)]),
+    ),
+    "one thousand documents": (_n_docs(1000), (), lambda d: d.c.create_index("z")),
+    "two thousand and one documents": (_n_docs(2001), (), lambda d: d.c.create_index("z")),
+}
+
+
+@pytest.mark.backlog_fixed("RM-1104")
+@pytest.mark.parametrize("shape", list(_BUILD_SHAPES))
+def test_an_index_build_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, shape: str
+) -> None:
+    """mongod 8.2.11's index build thread writes its own `createIndexes`
+    line, whose `numInterruptChecks` is 49 + one for each document its scan
+    reads + one for each key its indexes' bulk loads insert (+ 4 for each
+    thousand documents read). RM-1104 placed the fixed 49 by phase
+    (`hangBeforeBuildingIndex` 13, `hangAfterSettingUpIndexBuild` 19,
+    `hangAfterIndexBuildDumpsInsertsFromBulk` 20 + 2n, ...)."""
+    docs, indexes, op = _BUILD_SHAPES[shape]
+    answers = {}
+    for server, client, is_mongod in (
+        ("rust", rust_mongo, False),
+        ("mongod", mongod_rs, True),
+    ):
+        with no_timed_yields(client):
+            lines, _ = logged(
+                client,
+                is_mongod,
+                _index_build_setup(docs, indexes),
+                op,
+                keep=frozenset({"createIndexes"}),
+            )
+        answers[server] = _line(lines, "createIndexes").get("numInterruptChecks")
+    assert answers["mongod"] is not None, shape
+    assert answers["rust"] == answers["mongod"], shape
+
+
+_COMMAND_SHAPES = {
+    "an empty collection": (
+        lambda d: d.create_collection("c"),
+        lambda d: d.c.create_index("z"),
+    ),
+    "no collection": (lambda d: None, lambda d: d.c.create_index("z")),
+    "an index already there": (
+        lambda d: (d.c.insert_many(_n_docs(12)), d.c.create_index("z")),
+        lambda d: d.c.create_index("z"),
+    ),
+}
+
+
 @pytest.mark.backlog("RM-1104")
-def test_create_indexes_counts_its_interrupt_checks(rust_mongo: Any, mongod_rs: Any) -> None:
-    """mongod 8.2.11's line for a `createIndexes` of twelve documents carries
-    `numInterruptChecks` 73 (measured 2026-11-07 and 2026-11-12, time-based
-    yields off): its write units and index build phases check at points
-    this server does not check yet."""
-    _interrupt_checks_match(rust_mongo, mongod_rs, "createIndexes")
+@pytest.mark.parametrize("shape", list(_COMMAND_SHAPES))
+def test_create_indexes_counts_its_own_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, shape: str
+) -> None:
+    """mongod 8.2.11's `createIndexes` command line (on the connection's
+    thread, not the index build thread's) carries `numInterruptChecks` 24 over
+    an empty collection, 18 over none and 13 for an index already there
+    (26 beside a build, give or take one a run; measured 2026-12-10). Its
+    locks are not this server's either (the connection's line lists the
+    build's), so the checks the lock grants make cannot match yet."""
+    setup, op = _COMMAND_SHAPES[shape]
+    answers = {}
+    for server, client, is_mongod in (
+        ("rust", rust_mongo, False),
+        ("mongod", mongod_rs, True),
+    ):
+        with no_timed_yields(client):
+            lines, _ = logged(client, is_mongod, setup, op, keep=frozenset({"createIndexes"}))
+        answers[server] = [
+            a.get("numInterruptChecks")
+            for _, a in lines
+            if next(iter(a.get("command", {})), "") == "createIndexes"
+            and a.get("isFromUserConnection")
+        ]
+    assert answers["mongod"] and answers["mongod"][0] is not None, shape
+    assert answers["rust"] == answers["mongod"], shape
 
 
 # ------------------------------------------------------------- RM-361 --

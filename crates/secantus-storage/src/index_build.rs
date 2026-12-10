@@ -49,6 +49,9 @@ const BUILDS_COLL: &str = "system.indexBuilds";
 
 /// Documents read per scan batch.
 const SCAN_BATCH: usize = 1000;
+/// Documents a build's scan reads between its yields (mongod's 1,000
+/// iterations).
+const SCAN_YIELD_EVERY: usize = 1000;
 /// Side writes applied per drain transaction.
 const DRAIN_BATCH: usize = 1000;
 
@@ -1235,11 +1238,24 @@ impl Storage {
                     if self.doc_in_partial(&d, &ix.desc)? {
                         ix.note_multikey(&d);
                     }
-                    for entry in self.packed_entry_keys(&d, &ix.desc, rid)? {
+                    let entries = self.packed_entry_keys(&d, &ix.desc, rid)?;
+                    // One interrupt check for each key an index's bulk
+                    // load inserts (mongod 8.2.11, RM-1104).
+                    deadline::count_build_checks(entries.len() as i64);
+                    for entry in entries {
                         sorters[i].push(encode_entry(&entry))?;
                     }
                 }
                 scanned += 1;
+                // One for each document the scan reads, and four for each
+                // thousand it has read: its yield checks for an interrupt
+                // and takes the global, database and collection intents
+                // again, each a counted grant (r8.2.11, measured with
+                // 1,000 to 2,000 documents).
+                deadline::count_build_checks(1);
+                if scanned.is_multiple_of(SCAN_YIELD_EVERY) {
+                    deadline::count_build_checks(4);
+                }
             }
         }
         b.phase.store(2, Ordering::Release);
