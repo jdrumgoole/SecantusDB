@@ -52,7 +52,7 @@ auth = false              # true requires SCRAM-SHA-256 on every non-handshake c
 standalone = false        # true drops the single-node replica-set advertisement
 
 [oplog]
-retention_seconds = 3600.0      # oldest entry kept; resume tokens older than this fail
+min_retention_hours = 0.0       # mongod's --oplogMinRetentionHours: no entry younger than this is truncated, whatever the size
 # size_mb = 192                 # a new store's oplog size in MB (mongod's --oplogSize); the oplog is held to it in bytes
 noop_heartbeat_seconds = 0.0    # 10.0 to advance cluster time during quiet stretches
 
@@ -201,7 +201,7 @@ cache_size = "4G"
 sync_on_commit = true     # j:true durability — the box has a real UPS
 
 [oplog]
-retention_seconds = 86400.0  # 24h, generous for resume tokens
+min_retention_hours = 24.0   # keep a day of oplog, generous for resume tokens
 noop_heartbeat_seconds = 10.0
 ```
 
@@ -221,7 +221,7 @@ overrides. The mapping:
 | `[server] log_level` | `--log-level` |
 | `[server] auth` | `--auth` |
 | `[server] standalone` | `--standalone` |
-| `[oplog] retention_seconds` | `--oplog-retention-seconds` |
+| `[oplog] min_retention_hours` | `--oplogMinRetentionHours` |
 | `[oplog] size_mb` | `--oplog-size-mb` |
 | `[oplog] noop_heartbeat_seconds` | `--noop-heartbeat-seconds` |
 | `[storage] cache_size` | `--cache-size` |

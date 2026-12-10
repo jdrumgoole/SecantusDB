@@ -2350,54 +2350,32 @@ fn read_oplog_table(
 }
 
 /// The doomed prefix of the oplog for a prune sweep: the oldest entries, as
-/// `(position, bytes)`, whole, oldest first. Enough of them to take `excess`
+/// `(position, bytes)`, whole, oldest first, enough of them to take `excess`
 /// bytes off the oplog (the entry that crosses it goes too, so the oplog is at
-/// or under its size afterwards), then, past those, every entry older than
-/// `cutoff` (the retention window; at most `retention_batch` of them, the rest
-/// drain on later sweeps). The prefix stops at `ceiling`: an entry at or above
-/// it is what a crash of a store whose data tables are not logged replays from
-/// the stable checkpoint, so it is never doomed.
+/// or under its size afterwards). mongod holds its oplog to its size alone
+/// (and `minRetentionHours`, applied by the caller): there is no age limit.
+/// The prefix stops at `ceiling`: an entry at or above it is what a crash of a
+/// store whose data tables are not logged replays from the stable checkpoint,
+/// so it is never doomed.
 fn scan_doomed_oplog(
     session: &Session,
     table: &str,
     excess: i64,
-    cutoff: i64,
-    retention_batch: usize,
     ceiling: i64,
 ) -> Result<Vec<(i64, i64)>> {
     let cur = session.open_cursor(table, None)?;
     let mut doomed: Vec<(i64, i64)> = Vec::new();
     let mut taken = 0i64;
-    let mut retention_rows = 0usize;
     let mut more = cur.next()?;
-    while more {
+    while more && taken < excess {
         let pos = cur.get_key_q()?;
         if pos >= ceiling {
             break;
         }
-        if taken < excess {
-            // Cap-doomed: its size is all that is read.
-            let len = cur.with_value_u(|v| v.len() as i64)?;
-            taken += len;
-            doomed.push((pos, len));
-        } else {
-            if retention_rows >= retention_batch {
-                break;
-            }
-            // Retention tail: the first in-window (or undatable) entry ends
-            // the doomed prefix -- keep what cannot be dated.
-            let (len, past) = cur.with_value_u(|v| {
-                (
-                    v.len() as i64,
-                    matches!(peek_entry_ts(v), Some(ts) if i64::from(ts.time) < cutoff),
-                )
-            })?;
-            if !past {
-                break;
-            }
-            retention_rows += 1;
-            doomed.push((pos, len));
-        }
+        // Its size is all that is read.
+        let len = cur.with_value_u(|v| v.len() as i64)?;
+        taken += len;
+        doomed.push((pos, len));
         more = cur.next()?;
     }
     Ok(doomed)
@@ -7911,8 +7889,6 @@ struct PruneCtx {
     /// Sweep exclusivity (NOT the storage global lock — see
     /// [`prune_oplog_sweep`]'s lock-order note).
     prune_lock: Mutex<()>,
-    /// Mirrors `storage.oplog_retention_seconds` / `oplog_archive_dir`.
-    retention_seconds: AtomicI64,
     /// The oplog's `size`: the bytes it is held to (its catalog entry's
     /// `options.size`, which `replSetResizeOplog` changes).
     max_bytes: AtomicI64,
@@ -7993,13 +7969,6 @@ fn spawn_oplog_pruner(ctx: Arc<PruneCtx>) -> JoinHandle<()> {
 /// bounded from writes alone, even when the noop-heartbeat sweeper is disabled
 /// (`noop_heartbeat_seconds == 0`, the default), which is the only other pruner.
 const OPLOG_PRUNE_INTERVAL: i64 = 1000;
-
-/// Upper bound on how many oldest oplog rows a single retention sweep inspects
-/// when the store is under its size (so an undatable/old prefix can't force a
-/// whole-oplog walk on the write path). Comfortably above OPLOG_PRUNE_INTERVAL so
-/// a steady-state sweep still reaches every row that aged out since the last one;
-/// any excess drains on the next sweep.
-const RETENTION_SCAN_BATCH: usize = 10_000;
 
 /// Resolve the close-time `durable` flag, mirroring Python
 /// `Storage.__init__`'s precedence exactly:
@@ -8806,7 +8775,7 @@ fn oplog_entry_is_genesis(entry: &Document) -> bool {
 /// `{op: "n", o: {msg: "initiating set"}}`. mongod writes it first, at
 /// `replSetInitiate`; an oplog whose oldest entry it is has lost nothing from
 /// the front.
-fn oplog_entry_is_initiating_set(entry: &Document) -> bool {
+pub(crate) fn oplog_entry_is_initiating_set(entry: &Document) -> bool {
     entry.get_str("op") == Ok("n")
         && entry
             .get_document("o")
@@ -9566,7 +9535,6 @@ impl Storage {
             sizes: sizes.clone(),
             oplog: oplog.clone(),
             prune_lock: Mutex::new(()),
-            retention_seconds: AtomicI64::new(3600),
             max_bytes: AtomicI64::new(oplog_table.max_bytes),
             min_retention_seconds: AtomicI64::new(0),
             pre_image_expire_after_seconds: AtomicI64::new(-1),
@@ -9748,14 +9716,6 @@ impl Storage {
             .unwrap_or_else(|e| e.into_inner()) = dir;
     }
 
-    /// Set the oplog retention window in seconds (default 3600). Mirrors
-    /// `oplog_retention_seconds`.
-    pub fn set_oplog_retention_seconds(&mut self, secs: i64) {
-        self.prune_ctx
-            .retention_seconds
-            .store(secs, Ordering::Relaxed);
-    }
-
     /// Expire `config.system.preimages` documents recorded more than `secs`
     /// ago, as well as with the oplog (`changeStreamOptions.preAndPostImages.
     /// expireAfterSeconds`; `None` is `"off"`). The next sweep applies it.
@@ -9765,8 +9725,8 @@ impl Storage {
             .store(secs.map_or(-1, |s| s.max(0)), Ordering::Relaxed);
     }
 
-    /// Keep every oplog entry younger than `secs`, whatever the size
-    /// and the retention window: `replSetResizeOplog`'s `minRetentionHours`
+    /// Keep every oplog entry younger than `secs`, whatever the size:
+    /// `replSetResizeOplog`'s `minRetentionHours`
     /// (0 removes the floor). The next sweep applies it.
     pub fn set_oplog_min_retention_seconds(&self, secs: i64) {
         self.prune_ctx
@@ -13051,24 +13011,10 @@ impl Storage {
             }
             rows.push((seq, entry, (!pre.is_empty()).then_some(pre)));
         }
-        let Some((first, first_entry, _)) = rows.first() else {
+        if rows.is_empty() {
             return Ok(());
-        };
-        // The position the segment follows. The oplog's oldest entry is the
-        // first doomed one: when it is the set's initiating no-op (mongod's
-        // own mark of where an oplog begins) nothing precedes it. Otherwise
-        // what precedes it was pruned, and the segment chains onto the one
-        // the archive already holds; with none there, the chain's start is
-        // unknown, which is claimed as just before the segment, so that no
-        // base older than it can pretend the two abut.
-        let prev = if oplog_entry_is_initiating_set(first_entry) {
-            0
-        } else {
-            pitr_archive::newest_segment_end(archive_dir)
-                .filter(|end| end < first)
-                .unwrap_or(first - 1)
-        };
-        pitr_archive::write_segment(archive_dir, &rows, prev)?;
+        }
+        pitr_archive::write_segment(archive_dir, &rows)?;
         Ok(())
     }
 
@@ -13617,10 +13563,11 @@ impl Storage {
         Ok(max_seq)
     }
 
-    /// Drop oplog rows older than the retention window (`ts.time < now -
-    /// retention`) and, if the oplog holds more bytes than its size, the
-    /// oldest whole entries that surplus covers; paired pre-images go too. `now` is injected seconds (defaults to
-    /// the wall clock). Returns the number of rows pruned. No background sweeper —
+    /// Hold the oplog to its size: if it holds more bytes than that, drop
+    /// the oldest whole entries the surplus covers, except those younger than
+    /// `minRetentionHours` (mongod has no age limit of its own); paired
+    /// pre-images go too. `now` is injected seconds (defaults to the wall
+    /// clock). Returns the number of rows pruned. No background sweeper —
     /// the caller drives it. Mirrors `storage.prune_oplog` / `_prune_oplog_locked`.
     pub fn prune_oplog(&self, now: Option<i64>) -> Result<usize> {
         self.prune_oplog_inner(now)
@@ -13720,7 +13667,6 @@ fn prune_pre_images(ctx: &PruneCtx, now: Option<i64>) -> Result<usize> {
 fn prune_oplog_rows(ctx: &PruneCtx, now: Option<i64>) -> Result<usize> {
     let session = ctx.conn.open_session()?;
     let when = now.unwrap_or_else(now_secs);
-    let cutoff = when - ctx.retention_seconds.load(Ordering::Relaxed);
 
     // Phase 1 (lock-free): identify the doomed entries WITHOUT counting the
     // table. `live_bytes` is kept as writes commit (as mongod's truncate
@@ -13736,20 +13682,9 @@ fn prune_oplog_rows(ctx: &PruneCtx, now: Option<i64>) -> Result<usize> {
         .live_bytes;
     let excess = (live_bytes - ctx.max_bytes.load(Ordering::Relaxed)).max(0);
 
-    // Cheap early-out: under the size, the only reason to prune is retention,
-    // which dooms a prefix -- so if the OLDEST entry is still in-window,
-    // nothing is doomed. One bounded read replaces the walk in the common
-    // steady state.
+    // Under the size there is nothing to prune: mongod has no age limit.
     if excess == 0 {
-        match read_oplog_table(&session, &ctx.oplog_uri, 0, 1)?.first() {
-            None => return Ok(0),
-            Some((_, blob)) => {
-                if matches!(peek_entry_ts(blob), Some(ts) if i64::from(ts.time) >= cutoff) {
-                    return Ok(0);
-                }
-                // oldest is out-of-window (or undatable) -- fall through to walk.
-            }
-        }
+        return Ok(0);
     }
 
     // For a store whose data tables are not logged, the entries from the
@@ -13763,15 +13698,8 @@ fn prune_oplog_rows(ctx: &PruneCtx, now: Option<i64>) -> Result<usize> {
     } else {
         i64::MAX
     };
-    let mut doomed = scan_doomed_oplog(
-        &session,
-        &ctx.oplog_uri,
-        excess,
-        cutoff,
-        RETENTION_SCAN_BATCH,
-        ceiling,
-    )?;
-    if ctx.data_nonlogged && excess > 0 && doomed.iter().map(|d| d.1).sum::<i64>() < excess {
+    let mut doomed = scan_doomed_oplog(&session, &ctx.oplog_uri, excess, ceiling)?;
+    if ctx.data_nonlogged && doomed.iter().map(|d| d.1).sum::<i64>() < excess {
         // The clamp blocked part of a genuine excess: demand a checkpoint so
         // the stable timestamp advances and the next sweep can trim. Without
         // this, a sustained writer outruns the periodic cadence and the oplog
@@ -13795,8 +13723,22 @@ fn prune_oplog_rows(ctx: &PruneCtx, now: Option<i64>) -> Result<usize> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    if let Some(archive_dir) = archive_dir {
-        Storage::archive_doomed_oplog(&session, &ctx.oplog_uri, &archive_dir, &positions)?;
+    if let Some(archive_dir) = &archive_dir {
+        // The segment follows the last as mongod's oplog fetcher follows
+        // the entry it last fetched: it begins at that entry, and an entry
+        // that is not it means the oplog was truncated between, which the
+        // restore names (`pitr_archive`). A segment that is only the entry
+        // the last one ended at has nothing new in it.
+        if doomed.len() == 1 && pitr_archive::newest_segment_end(archive_dir) == Some(doomed[0].0) {
+            return Ok(0);
+        }
+        Storage::archive_doomed_oplog(&session, &ctx.oplog_uri, archive_dir, &positions)?;
+        // The newest entry archived stays in the oplog, to be the first
+        // entry of the next segment.
+        doomed.pop();
+        if doomed.is_empty() {
+            return Ok(0);
+        }
     }
 
     // Phase 2: the deletes. Sweep exclusivity is already held
@@ -32591,17 +32533,18 @@ mod tests {
             // `config.system.indexBuilds`, the creation, the one `applyOps`
             // of the first batch, then three inserts.
             assert_eq!(all.len(), 7);
-            // Sized to hold the last two entries: the first five are archived.
+            // Sized to hold the last two entries: the first five are archived,
+            // and the newest of them stays, to begin the next segment.
             let two: usize = rows[rows.len() - 2..].iter().map(|(_, b)| b.len()).sum();
             s.set_oplog_max_bytes(two as i64).unwrap();
             // `set_oplog_max_bytes` wakes the background pruner, which runs
             // the same sweep (archive included) and may drop some or all of
-            // the five first: this call's count is an upper bound, and the
+            // the four first: this call's count is an upper bound, and the
             // state below is what the cap must leave.
             let pruned = s.prune_oplog(None).unwrap();
-            assert!(pruned <= 5, "pruned {pruned}");
+            assert!(pruned <= 4, "pruned {pruned}");
             // The live oplog no longer reaches the third entry.
-            assert_eq!(s.oplog_floor_seq().unwrap(), all[5]);
+            assert_eq!(s.oplog_floor_seq().unwrap(), all[4]);
             assert!(!s.oplog_reaches_genesis().unwrap());
         }
 
@@ -32624,6 +32567,132 @@ mod tests {
             .collect();
         ids.sort();
         assert_eq!(ids, vec![1, 2, 3]); // base (1,2) + the archived third insert
+    }
+
+    /// Wait for the oplog to hold no more than `cap` bytes beside the
+    /// newest archived entry, which a sweep keeps; the background pruner a
+    /// resize wakes may be the one to do it.
+    fn settle_oplog(s: &Storage, cap: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            s.prune_oplog(None).unwrap();
+            let rows = s.read_oplog(1, 1000).unwrap();
+            let bytes: usize = rows.iter().map(|(_, b)| b.len()).sum();
+            let newest = rows.last().map_or(0, |(_, b)| b.len());
+            let oldest = rows.first().map_or(0, |(_, b)| b.len());
+            if bytes <= cap + oldest.max(newest) || std::time::Instant::now() > deadline {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn archived_segments_chain_by_overlapping_one_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("archive");
+        let archive_s = archive.to_str().unwrap().to_string();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let enc = |id: i32| encode_doc(&doc! {"_id": id}).unwrap();
+        let mut s = Storage::open(src.to_str().unwrap()).unwrap();
+        s.set_oplog_archive_dir(Some(archive_s.clone()));
+        for id in 0..6 {
+            s.insert("app", "c", vec![enc(id)], true).unwrap();
+        }
+        s.set_oplog_max_bytes(1).unwrap();
+        settle_oplog(&s, 1);
+        for id in 6..12 {
+            s.insert("app", "c", vec![enc(id)], true).unwrap();
+        }
+        settle_oplog(&s, 1);
+        let segments = pitr_archive::read_segments(&archive_s).unwrap();
+        assert!(segments.len() >= 2, "{} segments", segments.len());
+        assert!(segments[0].begins_oplog);
+        for pair in segments.windows(2) {
+            // The next begins at the entry the last ended at.
+            assert!(pair[1].first <= pair[0].last, "a gap between segments");
+        }
+        // The newest archived entry is still in the oplog.
+        let newest = segments.last().unwrap().last;
+        assert_eq!(s.oplog_floor_seq().unwrap(), newest);
+        drop(s);
+        // From an empty store the chain begins at the oplog's own first entry
+        // and replays every entry the segments hold: all but the newest.
+        let out = dir.path().join("restored");
+        pitr_archive::restore_from_archive_dir(
+            &archive_s,
+            out.to_str().unwrap(),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let r = Storage::open(out.to_str().unwrap()).unwrap();
+        let mut ids: Vec<i32> = r
+            .find_matching("app", "c", &doc! {})
+            .unwrap()
+            .iter()
+            .map(|b| decode_doc(b).unwrap().get_i32("_id").unwrap())
+            .collect();
+        ids.sort();
+        assert!((0..11).all(|id| ids.contains(&id)), "{ids:?}");
+    }
+
+    #[test]
+    fn a_restore_across_a_truncation_made_while_the_archive_was_off_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("archive");
+        let archive_s = archive.to_str().unwrap().to_string();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let enc = |id: i32| encode_doc(&doc! {"_id": id}).unwrap();
+        let mut s = Storage::open(src.to_str().unwrap()).unwrap();
+        s.insert("app", "c", vec![enc(1)], true).unwrap();
+        s.archive_base_snapshot(&archive_s).unwrap();
+        // On: the entries up to the cap are archived.
+        s.set_oplog_archive_dir(Some(archive_s.clone()));
+        for id in 2..5 {
+            s.insert("app", "c", vec![enc(id)], true).unwrap();
+        }
+        s.set_oplog_max_bytes(1).unwrap();
+        settle_oplog(&s, 1);
+        // Off: entries go with nothing to take them, the one the archive
+        // ended at among them.
+        s.set_oplog_archive_dir(None);
+        for id in 5..9 {
+            s.insert("app", "c", vec![enc(id)], true).unwrap();
+        }
+        settle_oplog(&s, 1);
+        // On again: the next segment begins after where the last ended.
+        s.set_oplog_archive_dir(Some(archive_s.clone()));
+        for id in 9..12 {
+            s.insert("app", "c", vec![enc(id)], true).unwrap();
+        }
+        settle_oplog(&s, 1);
+        let segments = pitr_archive::read_segments(&archive_s).unwrap();
+        assert!(
+            segments.windows(2).any(|p| p[1].first > p[0].last),
+            "the segments chain: {:?}",
+            segments
+                .iter()
+                .map(|g| (g.first, g.last))
+                .collect::<Vec<_>>()
+        );
+        drop(s);
+        let out = dir.path().join("restored");
+        let err = pitr_archive::restore_from_archive_dir(
+            &archive_s,
+            out.to_str().unwrap(),
+            None,
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:?}").contains("PITR archive has a gap"),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -32684,8 +32753,10 @@ mod tests {
                 Some(doc! {"_id": 2i32, "old": true}),
             ),
         ];
-        pitr_archive::write_segment(archive, &rows, 0).unwrap();
-        let got = pitr_archive::iter_archived_oplog(archive).unwrap();
+        pitr_archive::write_segment(archive, &rows).unwrap();
+        let segments = pitr_archive::read_segments(archive).unwrap();
+        assert_eq!((segments[0].first, segments[0].last), (1, 2));
+        let got = &segments[0].rows;
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].0, 1);
         assert_eq!(got[1].2, Some(doc! {"_id": 2i32, "old": true}));

@@ -254,10 +254,11 @@ fn run(cli: CliArgs) -> Result<(), Failure> {
     // streams / PITR — the "drop the oplog for ~2× multi-writer throughput"
     // lever from docs/concurrency.md, previously embedded-only).
     storage.set_enable_oplog(std::env::var_os("SECANTUS_DISABLE_OPLOG").is_none());
-    // Oplog retention window (--oplog-retention-seconds), seconds; truncate
-    // the float. The oplog's size is `StorageOptions::oplog_size_bytes`,
-    // read from its catalog entry once the store exists.
-    storage.set_oplog_retention_seconds(cli.oplog_retention_seconds as i64);
+    // The oplog is held to its size (`StorageOptions::oplog_size_bytes`, read
+    // from its catalog entry once the store exists) and mongod's
+    // `--oplogMinRetentionHours` floor, as mongod holds its own: no age limit.
+    storage
+        .set_oplog_min_retention_seconds((cli.oplog_min_retention_hours * 3600.0).round() as i64);
     if let Some(dir) = &cli.oplog_archive_dir {
         storage.set_oplog_archive_dir(Some(dir.clone()));
     }

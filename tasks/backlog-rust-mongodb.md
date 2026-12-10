@@ -68,32 +68,6 @@ These work end-to-end but cut corners.
 
 ## 3. Deferred work (skipped from a slice, ready to come back)
 
-- [ ] **A PITR archive cannot prove that nothing was truncated between two
-  segments.** The oplog's own mark of where it begins is mongod's, the
-  `initiating set` entry (`oplog_reaches_genesis`); a segment's `prev` is 0
-  for an oldest entry that is it, else the end of the newest segment in the
-  archive, else `first - 1`. When the archive was off for a truncation (a
-  restart without `--oplog-archive-dir`) and on again, the chain claims an
-  abutment it cannot know, and a restore across the gap replays without the
-  truncated entries. The marker that said so (`secantus_oplog_meta`'s
-  `pruned` row) has no mongod equivalent and went with format 6. Options:
-  (a) the archive records, in its own directory, the position its last
-  segment ended at and each truncation made while it was off; (b) segments
-  overlap by one entry, which proves abutment from the entries alone but
-  keeps the newest archived entry in the oplog; (c) restore refuses a base
-  older than the first segment unless the oplog reaches genesis. A decision
-  for Joe.
-  Verify: none -- a design decision about the PITR archive's chain; no mongod behaviour to compare
-  Backlog-ID: RM-737
-- [ ] **`--oplog-retention-seconds` (default 3600) truncates entries mongod
-  would keep.** mongod holds its oplog to its size and a `minRetentionHours`
-  floor; it has no age limit. This server also deletes entries older than the
-  retention window whatever the size, so an idle store loses its oplog's
-  history in an hour. Removing the default (or the knob) is a decision for
-  Joe: `docs/recovery.md` and the change-stream pages describe it as the
-  recovery window.
-  Verify: none -- a design decision; the difference needs an hour of idle time to observe
-  Backlog-ID: RM-738
 
 - [ ] **OPEN — Rust MongoDB server on Linux under `--sync-on-commit`: not
       measured.** It runs the same patched WiredTiger as the Rust PostgreSQL
@@ -1209,7 +1183,25 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       faithfully means drawing the seeds mongod's other per-operation absl
       tables draw on that thread (not modelled anywhere); the test should
       also stop asking for both orders from a sample mongod can fail. Both
-      are Joe's call. Found 2026-11-18 (RM-625).
+      are Joe's call. Found 2026-11-18 (RM-625). **Decided (Joe,
+      2026-12-09): model mongod's mechanism**, drawing the per-table seeds
+      of the other absl tables its upsert allocates on the connection
+      thread, so the order varies here for the reason it varies there.
+      **Not built yet (2026-12-10).** The per-op count of those draws has
+      to be measured, not guessed from reading mongod's source (the tables
+      are StringMap / StringSet instances spread over command dispatch, the
+      op context, the update driver and the catalog, some conditional). What
+      was tried: a copy of the macOS mongod 8.2.11 re-signed with
+      `get-task-allow` (`codesign -s - -f --entitlements`) attaches to
+      lldb, and `absl::...::NextSeed()::seed` is a thread-local with a
+      Mach-O TLV descriptor in `__thread_vars`; reading its value on a
+      connection thread between operations would give each operation's
+      draws as `(after - before) * inverse(0xad53) mod 65536`, but calling
+      `pthread_getspecific` / the descriptor's thunk from lldb on that
+      thread was interrupted (EXC_BAD_ACCESS) and the descriptor's key and
+      offset did not read as expected. Next: a breakpoint count on the
+      `InitializeSlots` instantiations on the connection thread, or the
+      thread's TSD array read from its pthread_t.
       Verify: none -- statistical: compare run-length distributions of the two servers over hundreds of upserts (probe in this item's text)
       Backlog-ID: RM-721
 - **Scope decision — SBE's `$concatArrays` refusal names a count mongod
@@ -1376,20 +1368,6 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
   1.05. Not covered: a PGO build, a dedicated Linux server, mongod's own
   tcmalloc version and settings, and tcmalloc's background memory release,
   so its higher memory after the work (2.8 times) says nothing.
-- [ ] **A malformed `querySettings` document is ignored where mongod
-      aborts.** A direct write that leaves the `querySettings` document of
-      `config.clusterParameters` unparsable (`settingsArray` missing or no
-      array, an entry without its `queryShapeHash`, an unknown field)
-      passes mongod 8.2.11's checks and aborts the process (SIGABRT, an
-      uncaught exception in the commit handler). This server keeps the
-      write and the settings it had, as it does for a document without a
-      `clusterParameterTime`, and the next start reads none. **Decision
-      needed (2026-12-01):** (a) abort as mongod does; (b) ignore the
-      document (what is built; recommended, as the abort is a crash any
-      writer of `config` can cause); (c) refuse the write. Found working
-      RM-418.
-      Verify: none -- a decision for Joe, and mongod's answer is its own crash
-      Backlog-ID: RM-1078
 - [ ] **A `find` under `queryFramework: "sbe"` that projects some computed
       fields, or sorts or filters what an index covers, is explained in
       the classic shape.** mongod 8.2.11 runs it in SBE and explains it so;

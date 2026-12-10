@@ -107,15 +107,16 @@ The oplog is a real WiredTiger table. With a persistent store
 `MongoServer(storage_path=...)`), oplog rows survive process restart and
 resume tokens minted before a restart can be presented after.
 
-Retention defaults: **1 hour** by wall-clock, and the oplog's **size in
-bytes** as mongod holds it (`--oplog-size-mb`; 192 MB on macOS, else 5% of the
-free disk). Whichever kicks in first truncates the oldest whole entries plus
-their paired pre-images; `replSetResizeOplog` changes the size while the
-server runs. Tune with daemon flags (or the matching
+The oplog is held to its **size in bytes** as mongod holds it
+(`--oplog-size-mb`; 192 MB on macOS, else 5% of the free disk), and to nothing
+else: there is no age limit. Past the size, the oldest whole entries go, plus
+their paired pre-images, except those younger than `--oplogMinRetentionHours`
+(mongod's flag; default 0, off); `replSetResizeOplog` changes the size and
+that floor while the server runs. Tune with daemon flags (or the matching
 `[oplog]` keys in `secantusd.toml`):
 
 ```bash
-secantusd-mdb --oplog-retention-seconds 5 --oplog-size-mb 64
+secantusd-mdb --oplog-size-mb 64 --oplogMinRetentionHours 24
 ```
 
 The storage engine prunes as it writes, and the `secantusAdmin.pruneOplog`
