@@ -2417,7 +2417,15 @@ pub(crate) fn count_index_use(storage: &dyn Storage, ask: &Ask, uses: Uses) -> O
             multi,
             upsert,
             returns,
-        } => plan::write(&query, &catalog, delete, multi, upsert, returns),
+        } => plan::write(
+            &query,
+            &catalog,
+            delete,
+            multi,
+            upsert,
+            returns,
+            plan::id_in(ask.filter, &canonical),
+        ),
     };
     let mut names = Vec::new();
     used_indexes(&node, &mut names);
@@ -2890,6 +2898,11 @@ fn counted_tried(
         return Ok(None);
     }
     let catalog = ask_catalog(storage, ask)?;
+    // A collection that is not there is planned as an EOF, which mongod
+    // makes without its planner: no check of its own (RM-357).
+    if catalog.is_empty() {
+        return Ok(None);
+    }
     let canonical = parsed::parsed_query(ask.filter);
     let implied = |partial: &Document| storage.query_implies_partial(ask.filter, partial);
     let Ok(hint) = resolve_hint(ask.hint, &catalog) else {
@@ -2902,10 +2915,17 @@ fn counted_tried(
         Planned::Write { .. } => (0, i64::from(ask.sort.is_some_and(|s| !s.is_empty()))),
         _ => (0, ask.limit),
     };
+    // A `findAndModify`'s projection is part of its plan: with one, an
+    // `_id` lookup is read by IDHACK under it, not by the express path
+    // (RM-357).
+    let projection = match planned {
+        Planned::Write { returns: true, .. } => ask.asked.projection.filter(|p| !p.is_empty()),
+        _ => None,
+    };
     let query = Query {
         canonical: &canonical,
         sort: ask.sort,
-        projection: None,
+        projection,
         skip,
         limit,
         hint,
@@ -2923,7 +2943,14 @@ fn counted_tried(
         oplog: plan::OplogRead::of(ask.db, ask.coll, false),
         trial: None,
     };
-    let contested = plan::contested(&query, &catalog);
+    // An `_id` point write is made without the planner: no candidate.
+    let by_id = match planned {
+        Planned::Write {
+            upsert, returns, ..
+        } => plan::id_point_write(&query, &catalog, upsert, returns),
+        _ => false,
+    };
+    let contested = !by_id && plan::contested(&query, &catalog);
     if contested && !tries_write(ask, planned) {
         return Ok(None);
     }
@@ -2991,6 +3018,7 @@ fn counted_tried(
                 batches(storage, ask, delete, multi)?,
                 upsert,
                 returns,
+                plan::id_in(ask.filter, &canonical),
             ),
             None,
         ),
@@ -3083,7 +3111,15 @@ fn tried_write(
     (delete, batched, upsert, returns): (bool, bool, bool, bool),
 ) -> Result<Option<(Node, Option<TrialBuffer>)>, StorageError> {
     tried_by_cache(storage, ask, query, catalog, canonical, true, |q| {
-        plan::write(q, catalog, delete, batched, upsert, returns)
+        plan::write(
+            q,
+            catalog,
+            delete,
+            batched,
+            upsert,
+            returns,
+            plan::id_in(ask.filter, canonical),
+        )
     })
 }
 
@@ -3320,7 +3356,11 @@ pub(crate) fn write_selection(
     let mut leaves_of = Vec::new();
     super::summary::leaves_of(&plan, &mut leaves_of);
     // The read below the UPDATE or DELETE stage.
-    let read = match &plan {
+    let unprojected = match &plan {
+        Node::Projection { input, .. } => input.as_ref(),
+        other => other,
+    };
+    let read = match unprojected {
         Node::Update(input) | Node::Delete { input, .. } => input.as_ref(),
         other => other,
     };

@@ -4512,11 +4512,44 @@ pub(crate) fn write(
     batched: bool,
     upsert: bool,
     returns: bool,
+    id_in: bool,
 ) -> Node {
     let _timing = timing();
-    let node = write_plan(q, catalog, delete, batched, upsert, returns);
+    let node = write_plan(q, catalog, delete, batched, upsert, returns, id_in);
     planning_checks(&node, false);
     node
+}
+
+/// Whether a write reads its one document by its `_id` without the
+/// planner (the express path or IDHACK), so that no other index is a
+/// candidate whatever the sort or the indexes are (RM-357).
+pub(crate) fn id_point_write(
+    q: &Query,
+    catalog: &[Arc<IndexInfo>],
+    upsert: bool,
+    returns: bool,
+) -> bool {
+    let (Hint::None, Some(("_id", _))) = (&q.hint, point_lookup(q.canonical)) else {
+        return false;
+    };
+    let projects = returns && q.projection.is_some_and(|p| !p.is_empty());
+    catalog
+        .iter()
+        .find(|ix| ix.name == "_id_" && !collation_differs(ix, q.collation))
+        .is_some_and(|ix| ix.clustered.is_none() || !(upsert || projects))
+}
+
+/// Whether a write's filter is `{_id: {$in: [one value]}}`, however many
+/// values it lists once duplicates are gone: mongod reads it by IDHACK, not
+/// the express path, which only an equality on `_id` reaches (measured
+/// 8.2.11, 2026-12-10; a `find` of it is express all the same). A null, an
+/// array or a regex as the one value is a lookup of the planner's.
+pub(crate) fn id_in(filter: &Document, canonical: &Document) -> bool {
+    filter.len() == 1
+        && filter
+            .get_document("_id")
+            .is_ok_and(|p| p.len() == 1 && p.contains_key("$in"))
+        && matches!(point_lookup(canonical), Some(("_id", _)))
 }
 
 fn write_plan(
@@ -4526,6 +4559,7 @@ fn write_plan(
     batched: bool,
     upsert: bool,
     returns: bool,
+    id_in: bool,
 ) -> Node {
     // An `_id` point write skips the planner only under the `_id` index's
     // own collation: under another, a number's bounds still read the index
@@ -4543,6 +4577,11 @@ fn write_plan(
             Some(index) if index.clustered.is_some() && (upsert || projects) => {}
             Some(_) if upsert => {
                 return Node::Update(Box::new(Node::IdHack(value.clone())));
+            }
+            // An `$in` of one value is read by IDHACK under the write
+            // (and the projection).
+            Some(index) if id_in && index.clustered.is_none() => {
+                id_hack = Some(Node::IdHack(value.clone()))
             }
             // A findAndModify with a projection reads its `_id` by IDHACK
             // under the write and the projection, sorted or not (measured
