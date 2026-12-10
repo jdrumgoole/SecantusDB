@@ -986,8 +986,11 @@ These are explicit non-goals. Don't add them without a reason.
   lines (10158003, 10158006, 10158007), and between 9529903 and 10682200
   the oplog visibility thread's 12035900 on a new set (it comes on
   `ReplCoord-0`; a restart writes it, since 2026-12-07) and FTDC lines; nor the
-  other lines mongod writes on `ReplCoord-0` as a new set is initiated
-  (6015317, 21357, 21251 and on to its election) (measured 2026-10-24,
+  other lines mongod writes on `ReplCoord-0` as a new set is initiated: since
+  2026-12-09 it writes 6015317 (`ConfigInitiating` before the FCV lines,
+  `ConfigSteady` after), 21357 and 21251, but not the oplog markers' lines,
+  the stable checkpoint's, 21392, 21393, the 21358 state transitions and on
+  to its election (measured 2026-10-24,
   2026-11-07, 2026-11-10, 2026-11-13, 2026-11-16 and 2026-11-30). Two limits on the
   22430 lines: they are held by the connection and written together once
   the open returns, not as WiredTiger writes them, and a message written
@@ -999,8 +1002,8 @@ These are explicit non-goals. Don't add them without a reason.
   this server reports itself, does not write it (measured 2026-11-29).
   Found with RM-302.
   Backlog-ID: RM-305
-  Verify: tests/backlog/test_rm_305_initiate_lines.py::test_initiating_a_set_writes_mongods_repl_coord_lines
-  (The restart's 12035900 is pinned by tests/backlog/test_rm_001_028.py::test_a_restart_says_the_oplog_visibility_thread_starts, fixed; the gap test above covers the lines of a new set's initiation, 6015317, 21357 and 21251; the shutdown lines have none yet.)
+  Verify: tests/backlog/test_rm_305_initiate_lines.py::test_initiating_a_set_writes_mongods_state_transition_lines
+  (The restart's 12035900 is pinned by tests/backlog/test_rm_001_028.py::test_a_restart_says_the_oplog_visibility_thread_starts, and 6015317, 21357 and 21251 by test_initiating_a_set_writes_mongods_repl_coord_lines, both fixed; the gap test above covers 21392, 21393 and 21358; the shutdown lines have none yet.)
 ### 7.091 mongod's slot-based engine (SBE) -- 2026-10-23
 
 mongod 8.2 runs the front of a pipeline in its slot-based engine when it can

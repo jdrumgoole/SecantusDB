@@ -421,6 +421,49 @@ pub fn initial_fcv_lines(ctx: &str, version: &str) -> [crate::logbuf::LogEntry; 
     ]
 }
 
+/// `Setting new configuration state` (6015317), which mongod 8.2.11 writes
+/// on `ReplCoord-0` as `replSetInitiate` moves the set's configuration from
+/// `old` to `new`: `ConfigUninitialized` to `ConfigInitiating` before the
+/// first FCV lines, and `ConfigInitiating` to `ConfigSteady` once the
+/// initiation is done (measured 2026-12-09, RM-305).
+pub fn config_state_line(old: &str, new: &str) -> crate::logbuf::LogEntry {
+    crate::logbuf::LogEntry::new(
+        "I",
+        "REPL",
+        6015317,
+        "ReplCoord-0",
+        "Setting new configuration state",
+    )
+    .attr(doc! {"newState": new, "oldState": old})
+}
+
+/// The two lines mongod 8.2.11 writes on `ReplCoord-0` after a new set's
+/// first FCV lines as `replSetInitiate` creates the oplog (measured
+/// 2026-12-09, RM-305): `replSetInitiate config object parses ok` (21357)
+/// with the member count, and `Creating replication oplog` (21251) with the
+/// oplog's size in whole megabytes (192 on macOS by default).
+pub fn initiate_oplog_lines(members: i32, oplog_bytes: i64) -> [crate::logbuf::LogEntry; 2] {
+    use crate::logbuf::LogEntry;
+    [
+        LogEntry::new(
+            "I",
+            "REPL",
+            21357,
+            "ReplCoord-0",
+            "replSetInitiate config object parses ok",
+        )
+        .attr(doc! {"numMembers": members}),
+        LogEntry::new(
+            "I",
+            "REPL",
+            21251,
+            "ReplCoord-0",
+            "Creating replication oplog",
+        )
+        .attr(doc! {"oplogSizeMB": oplog_bytes / (1024 * 1024)}),
+    ]
+}
+
 /// `Clearing temp directory` (5071100), which mongod 8.2.11 writes on
 /// `initandlisten` just before `Dropping spill idents`, with no attributes,
 /// as it empties `<dbpath>/_tmp` (measured 2026-11-29, standalone and
