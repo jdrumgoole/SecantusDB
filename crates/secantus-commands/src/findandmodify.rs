@@ -204,6 +204,19 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
     // nonzero one as true.
     let is_remove = truthy(doc.get("remove"));
     let update = doc.get("update");
+    // An upsert into a collection that is not there creates it as it
+    // writes; mongod's checks for that create are not where this server's
+    // are (10 to its 9, RM-357), so its line prints none.
+    if upsert && !is_remove {
+        if let Ok(storage) = ctx.storage() {
+            if !storage
+                .collection_exists(&ctx.db_name, &coll)
+                .unwrap_or(true)
+            {
+                secantus_core::deadline::unmatched();
+            }
+        }
+    }
 
     // Mutually-exclusive arg validation (FailedToParse, code 9). `remove` is
     // incompatible with all THREE of these; only the first was checked, so
@@ -509,7 +522,10 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
                 collation: collation.as_ref(),
                 vars: &let_vars,
                 limit: 1,
-                asked: Default::default(),
+                asked: crate::near::Asked {
+                    projection: fields,
+                    ..Default::default()
+                },
             },
             crate::explain::order::Planned::Write {
                 delete: is_remove,

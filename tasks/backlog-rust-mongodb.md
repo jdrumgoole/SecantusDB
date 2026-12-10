@@ -558,10 +558,36 @@ These are explicit non-goals. Don't add them without a reason.
         Since 2026-11-17 an `update` or `delete` statement takes its round
         as it runs and lets it go before its line reads its statistics, as
         mongod's does; a retryable one still holds every round to the end
-        (RM-357's session row);
-      - mongod's first retryable write after startup takes a second,
-        exempt, ingress admission (not traced), measured 8.2.11
-        2026-11-08;
+        (its session's row);
+      - a retryable write from a new client reads its session's history,
+        which mongod 8.2.11 counts in the write's line and this server
+        does not (measured 2026-12-10, one-member set, time-based yields
+        off). The write runs `TransactionParticipant::
+        refreshFromStorageIfNeeded`: two reads of `config.transactions`
+        through a `DBDirectClient` under the write's operation, one of them
+        a `find` by `parentLsid` (`sort: {"_id.txnNumber": -1}`, `hint:
+        {$hint: "parent_lsid"}`, `limit: 1`, `projection: {_id: 1}`) that
+        mongod logs as a line of its own (`locks` transition `w` 1, global
+        `r` 3; `queues` ingress 2, execution 3). The write's line then
+        carries one more transition `w`, four more global `r`, three more
+        execution admissions, one more (exempt) ingress admission and eight
+        more interrupt checks: 3 admissions and 19 checks for a later write,
+        6 and 27 for a new client's first, 8 and 35 for the server's first
+        (which also creates `config.transactions`, as this server does).
+        What triggers it is not yet known: the first retryable write of
+        each new `MongoClient` does it (five of five), also its second new
+        session on the same connection, but not a new session of an
+        existing client (a pooled or a fresh `start_session()`, each
+        measured), nor a write with no `txnNumber`. This server has the
+        read (`session::retryable_history`) and neither takes its locks and
+        tickets nor logs its `find`; the trigger and the two reads' own
+        grants and checks need mongod's session catalog and
+        `TransactionParticipant` source to model, not a count per shape,
+        and the `parent_lsid` index the `find` hints is not one this server
+        keeps. Since 2026-12-10 a collectionless `aggregate`'s `$lookup`
+        and `$unionWith` take an execution ticket for each global IS they
+        take (the command's own is let go), so the line's admissions match
+        (`test_a_collectionless_aggregate_takes_an_execution_ticket_for_each_read`);
       - an index build: mongod 8.2.11 (one-member replica set, measured
         2026-11-18 under `hangAfterStartingIndexBuild`) shows TWO rows, the
         `IndexBuildsCoordinatorMongod-0` thread's (`queues.ingress`
@@ -574,7 +600,7 @@ These are explicit non-goals. Don't add them without a reason.
         needs that failpoint (or a build slow enough to observe) first.
       **Decided (Joe, 2026-11-08): build mongod's execution admission control in full, the faithful option: the ingress controller, then the read and write ticket pools with `throughputProbing` (replacing `admission.rs`'s opt-in write tickets), then the per-command admission counts, so the concurrency cap is on by default as on mongod. Several PRs, in that order.** The ingress controller landed 2026-11-08, the ticket pools 2026-11-09, and the per-command admission counts on the line 2026-11-09; what is left is above.
       Backlog-ID: RM-355
-      Verify: none -- the yield's second admission is RM-1101's; the second exempt ingress admission and an index build's `queues` have no gap test yet
+      Verify: tests/backlog/test_rm_355_364.py::test_the_first_retryable_write_of_a_session_reads_its_history
 - [ ] **mongod's `validate` sometimes warns on `config.image_collection`'s
       `_id_` after this server served a mongod-written store.** In
       `test_secantus_serves_the_phase_0b_store_mongod_wrote` (RM-723's
@@ -671,48 +697,6 @@ These are explicit non-goals. Don't add them without a reason.
       from the test, so no gap test fails reliably; RM-723's regression
       test, named above, reports it with its reason if it comes back
       Backlog-ID: RM-765
-- [ ] **Some writes' `locks` are not mongod's.** Since 2026-11-07 a write
-      counts mongod's flow control tickets (one per global IX taken apart)
-      and a retryable write's session checkout and session row, and a
-      journal wait (`j`, `w: "majority"`) its transition lock and global
-      IS, so an insert, `drop` or `create` reads as mongod 8.2.11's; since
-      2026-11-12 a command that took the global lock in IX and logged
-      nothing (`create` of a collection there, `drop` or `dropIndexes` of
-      one not there) reads the latest optime for its last op as mongod's
-      entry point does (`lastop::entry_point_fixes`); since 2026-11-16 a
-      `collMod` of a collection there takes mongod's global IS and its
-      collection X twice; since 2026-11-17 a `findAndModify` that removes
-      takes one round, and a retryable one writes its image under the
-      transition, global and image collection IX; since 2026-11-18 a
-      profiled update or delete statement's entry counts mongod's
-      `Metadata: {W: 1}` and global, database and collection IX in its
-      command's locks; since 2026-11-18 a retryable `update` or `delete`
-      statement takes its own round as it runs and keeps its session's row
-      under it; since 2026-11-18 an `$out` on a replica set's primary takes
-      its four global IS under the transition lock, and the transition lock
-      alone once for each X round after the first; since 2026-11-18 a
-      collectionless `aggregate`'s `$lookup` and `$unionWith` take the
-      global IS twice for each read of their collection, under no lock of
-      the command's; since 2026-11-27 a failed batch's one-at-a-time
-      rounds match, and since 2026-11-28 an `insert` of more than 50
-      documents takes mongod's read round for the index count that tunes
-      its batch size, and a `collMod` of a collection not there takes the
-      same rounds as one of a collection there; since 2026-11-28 a
-      transaction takes its reads' locks in IX and its statements' profile
-      entries count what the transaction took for each, and a collectionless
-      `aggregate`'s entry is compared with mongod's. Still different,
-      measured against a one-member replica set:
-      - a profiled `update` or `delete` statement's entry's locks are taken
-        without interrupt checks here (the command's `numInterruptChecks`
-        is mongod's without them);
-      - each global lock taken apart takes an execution ticket, so where
-        these locks differ the line's `queues.execution` admissions differ
-        too (RM-355);
-      - a collectionless `aggregate` whose `$lookup` or `$unionWith` reads
-        a collection: its line's execution admissions are not compared yet
-        (RM-355).
-      Backlog-ID: RM-357
-      Verify: none -- the interrupt checks are RM-1101's to RM-1104's and the execution admissions RM-355's
 - [ ] **Some queries have no `queryShapeHash`.** Since 2026-11-07 a
       `find`'s, `distinct`'s and `aggregate`'s line, profile entry and
       `explain` carry mongod's `queryShapeHash` (`secantus-commands`
@@ -922,13 +906,23 @@ These are explicit non-goals. Don't add them without a reason.
       2026-12-10).
       Verify: tests/backlog/test_rm_plan_enumerator_leftovers.py::test_an_outside_range_a_multikey_branch_scan_decides_is_rechecked_above_the_or
       Backlog-ID: RM-1113
-- [ ] **A `findAndModify` prints no `numInterruptChecks`.** mongod 8.2.11
-      counts 26 for a retryable `findAndModify` (measured 2026-11-09,
-      time-based yields off); its line takes rounds this server does not
-      (RM-357), so the checks are not counted yet and the line prints none
-      until all of its counts match. Split from
-      RM-360 (2026-12-09, Joe). Blocked on RM-357.
-      Verify: tests/backlog/test_rm_355_364.py::test_a_find_and_modify_counts_its_interrupt_checks
+- [ ] **Some `findAndModify`s print no `numInterruptChecks`.** Since
+      2026-12-10 a `findAndModify` of an ordinary collection counts mongod
+      8.2.11's checks (26 for a retryable one over twelve documents,
+      time-based yields off), retryable or not, upserting, removing,
+      sorted, with a projection, an `_id` `$in` of one value, a collection
+      that is not there, a duplicate key or a validator failing
+      (`test_each_find_and_modify_shape_counts_mongods_interrupt_checks`,
+      20 shapes), after the express path, IDHACK and the EOF plan were
+      made mongod's (an `_id` read under a projection or an `$in` of one
+      value is IDHACK, which checks once less than the express path; a
+      collection that is not there checks nowhere). These print none, where
+      mongod counts (measured 2026-12-10): an upsert that creates its
+      collection (this server 10, mongod 9), a query with candidate plans
+      (`{x: 3, y: 0}` over `x` and `y`: 14, the enumerator's checks of RM-1102
+      for a write) or a rooted `$or` (11), a view's refusal (14) and a
+      capped collection's (18). Split from RM-360 (2026-12-09, Joe).
+      Verify: tests/backlog/test_rm_355_364.py::test_the_remaining_find_and_modify_shapes_count_their_interrupt_checks
       Backlog-ID: RM-1103
 - [ ] **A `createIndexes` that fails, and the other DDL, print no
       `numInterruptChecks`.** mongod 8.2.11 counts `create` 13 and `drop` 17
@@ -1911,7 +1905,7 @@ A `readConcern` with an `atClusterTime` older than the oldest timestamp is
       **Reaffirmed (Joe, 2026-12-09): keep that decision.** No `metrics`
       document until RM-355 and the interrupt checks (RM-1101 to RM-1104,
       RM-360 split) count faithfully.
-      Blocked (checked 2026-11-14): waits on RM-355 (execution admission
+      Blocked (checked 2026-12-10): waits on RM-355 (execution admission
       control) and the interrupt-check items RM-1101 to RM-1104 (RM-360 split,
       2026-12-09), per the decision above; all are still open in part.
       Backlog-ID: RM-170
