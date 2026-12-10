@@ -2343,26 +2343,68 @@ _BUILD_SHAPES = {
 }
 
 
-@contextlib.contextmanager
-def _flusher_paused(client: Any, seconds: float = 0.6) -> Iterator[None]:
-    """The journal flusher paused for `seconds`: mongod's majority commit
-    point on one member is the flusher's, which moves every 100 ms, so an
-    index build that finds its last optime majority committed already makes
-    two checks fewer than one that waits (73 against 71 on a compound
-    index, CI run of 2026-12-10). With the flusher held both servers wait."""
-    client.admin.command("configureFailPoint", "pauseJournalFlusherBeforeFlush", mode="alwaysOn")
-    timer = threading.Timer(
-        seconds,
-        lambda: client.admin.command(
-            "configureFailPoint", "pauseJournalFlusherBeforeFlush", mode="off"
-        ),
-    )
-    timer.start()
+_FLUSHER = "pauseJournalFlusherBeforeFlush"
+
+
+def _held_flusher_op(
+    client: Any, op: Any, d: Any, expect_build: bool = True, settle: float = 1.0
+) -> Any:
+    """Run `op(d)` with the journal flusher held, so that an index build
+    finds its last optime not yet majority committed and waits for it, on
+    both servers: mongod's majority commit point on one member is the
+    flusher's, which moves every 100 ms, and a build that finds its last
+    optime committed already makes two checks fewer than one that waits (73
+    against 71 on a compound index, CI runs of 2026-12-10). No timer from the
+    operation's start decides it. The hold takes effect only once the flusher
+    is parked at the failpoint (`waitForFailPoint` on mongod, whose flusher
+    may be mid-cycle when the failpoint is set; this server's pause is
+    immediate), and ends `settle` seconds after the build's `startIndexBuild`
+    entry is in the oplog, long after its thread has reached its wait
+    (0.3 s was too short on the Linux runners: mongod made 71 checks, not
+    73, for two of the twelve shapes, CI run of 2026-12-10).
+    `expect_build` False, for an operation that starts no build, ends the
+    hold after 0.6 s as before."""
+    oplog = client.local["oplog.rs"]
+    is_build = {"ns": f"{d.name}.$cmd", "o.startIndexBuild": {"$exists": True}}
+    before = oplog.count_documents(is_build)
+    set_reply = client.admin.command("configureFailPoint", _FLUSHER, mode="alwaysOn")
+    failed: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            op(d)
+        except BaseException as e:  # re-raised on the caller's thread below
+            failed.append(e)
+
+    worker = threading.Thread(target=run, daemon=True)
     try:
-        yield
+        if "count" in set_reply:  # mongod reports how often it was entered
+            client.admin.command(
+                {
+                    "waitForFailPoint": _FLUSHER,
+                    "timesEntered": set_reply["count"] + 1,
+                    "maxTimeMS": 10_000,
+                }
+            )
+        worker.start()
+        began = time.monotonic()
+        seen_at = None
+        while worker.is_alive():
+            now = time.monotonic()
+            if seen_at is None and oplog.count_documents(is_build) > before:
+                seen_at = now
+            if seen_at is not None and now - seen_at >= settle:
+                break
+            if not expect_build and seen_at is None and now - began >= 0.6:
+                break
+            if now - began >= 30:
+                break
+            worker.join(0.02)
     finally:
-        timer.cancel()
-        client.admin.command("configureFailPoint", "pauseJournalFlusherBeforeFlush", mode="off")
+        client.admin.command("configureFailPoint", _FLUSHER, mode="off")
+    worker.join()
+    if failed:
+        raise failed[0]
 
 
 _BUILD_LINE_FIELDS = ("numInterruptChecks", "numYields", "locks", "flowControl")
@@ -2407,11 +2449,6 @@ def test_an_index_build_counts_its_interrupt_checks(
     assert answers["rust"] == answers["mongod"], shape
 
 
-def _held_flusher_op(client: Any, op: Any, d: Any) -> Any:
-    with _flusher_paused(client):
-        return op(d)
-
-
 _COMMAND_SHAPES = {
     "an empty collection": (
         lambda d: d.create_collection("c"),
@@ -2453,7 +2490,9 @@ def test_create_indexes_counts_its_own_interrupt_checks(
                 client,
                 is_mongod,
                 setup,
-                lambda d, op=op, client=client: _held_flusher_op(client, op, d),
+                lambda d, op=op, client=client: _held_flusher_op(
+                    client, op, d, expect_build=shape == "a build over documents"
+                ),
                 keep=frozenset({"createIndexes"}),
             )
         user = [a for _, a in lines if a.get("isFromUserConnection")]
@@ -2476,8 +2515,12 @@ def test_a_failed_index_build_counts_its_interrupt_checks(
 ) -> None:
     """A unique index over duplicate keys fails at its commit: mongod 8.2.11
     writes the build thread's line (73 checks over twelve documents, as for
-    a build that succeeds) and the command's (27, with `errName`
-    `DuplicateKey`), measured 2026-12-10. This server's build that failed
+    a build that succeeds) and the command's (20 under `w: 1`, with `errName`
+    `DuplicateKey`), measured 2026-12-10. Under the replica set's default
+    majority concern the command then waits for its last op to be majority
+    committed, which adds 4 to 7 checks as the flusher's timing decides
+    (24, 26 or 27, 27 on most runs), so the test asks for `w: 1`: the wait
+    is not made, and the count is the same on every run. This server's build that failed
     wrote no build line and its command line counted none; the build now
     takes the commit's grants and its last check before the duplicate is
     reported, and the command's wait that threw makes one check more."""
@@ -2492,7 +2535,11 @@ def test_a_failed_index_build_counts_its_interrupt_checks(
                 is_mongod,
                 lambda d: d.c.insert_many([{"_id": i, "z": i % 3} for i in range(12)]),
                 lambda d, client=client: _held_flusher_op(
-                    client, lambda d: d.c.create_index("z", unique=True), d
+                    client,
+                    lambda d: d.c.with_options(write_concern=WriteConcern(w=1)).create_index(
+                        "z", unique=True
+                    ),
+                    d,
                 ),
                 keep=frozenset({"createIndexes"}),
             )
@@ -2501,7 +2548,7 @@ def test_a_failed_index_build_counts_its_interrupt_checks(
             for _, a in lines
             if next(iter(a.get("command", {})), "") == "createIndexes"
         )
-    assert answers["mongod"] == [(False, 73), (True, 27)]
+    assert answers["mongod"] == [(False, 73), (True, 20)]
     assert answers["rust"] == answers["mongod"]
 
 
