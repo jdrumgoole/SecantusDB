@@ -285,7 +285,16 @@ pub(crate) fn entries(index: &IndexInfo, backward: bool, env: &Env) -> Vec<Entry
             // A compound index keys a document that holds nothing under its
             // wildcard field too, ahead of the rest (measured 8.2.11,
             // 2026-12-10: a scan of `{y: 1}` meets such a document first).
-            if leaves.is_empty() && wild.value_at.is_some() {
+            // It keys none that holds none of the other fields either
+            // (`{}`, `{v: 1}`; measured 8.2.11, 2026-12-10, RM-1115).
+            if leaves.is_empty()
+                && wild.value_at.is_some()
+                && fields.iter().enumerate().any(|(at, (field, _))| {
+                    at != at_path
+                        && !(wild.path.is_some() && at == at_path + 1)
+                        && !secantus_core::get_path_values(doc, field).0.is_empty()
+                })
+            {
                 leaves.push((Bson::MinKey, Bson::MinKey));
             }
             for (p, v) in leaves {
@@ -443,7 +452,61 @@ pub(crate) fn entries(index: &IndexInfo, backward: bool, env: &Env) -> Vec<Entry
         }
         out.extend(keys.into_iter().map(|k| (k, row)));
     }
+    out.extend(metadata_entries(index, backward));
     out
+}
+
+/// The row of an entry no document owns: a wildcard index's multikey
+/// metadata key, which a scan examines and never returns.
+pub(crate) const METADATA_ROW: usize = usize::MAX;
+
+/// A compound wildcard index's multikey metadata keys, one for each path
+/// some document holds an array at: `MinKey` in the fields beside `$**`,
+/// then `1` and the path, where the entry's `$_path` and value slots are.
+/// A scan reads them where its bounds take them, and one is the key past
+/// the last range of a descending index (`{y: -1, $**: 1}` over
+/// `{y: {$in: [0, 2]}}` examines 102 keys on mongod 8.2.11, RM-1115).
+fn metadata_entries(index: &IndexInfo, backward: bool) -> Vec<Entry> {
+    let Some(wild) = index.wildcard.as_ref().filter(|w| w.expanded) else {
+        return Vec::new();
+    };
+    let fields = index.fields();
+    let Some(at_path) = fields.iter().position(|(f, _)| *f == "$_path") else {
+        return Vec::new();
+    };
+    let slots = if wild.path.is_some() { 2 } else { 1 };
+    if wild.value_at.is_none() && fields.len() <= slots {
+        return Vec::new();
+    }
+    let collation = index.collation.as_ref();
+    let reversed = |dir: i64| (dir < 0) != backward;
+    wild.arrays
+        .iter()
+        .map(|path| {
+            let mut key: Vec<Vec<u8>> = Vec::new();
+            for (at, (_, dir)) in fields.iter().enumerate() {
+                if at == at_path {
+                    key.push(directed(&Bson::Int32(1), reversed(1), None));
+                    if let Some((_, value_dir)) = wild.value_at {
+                        key.push(directed(
+                            &Bson::String(path.clone()),
+                            reversed(value_dir),
+                            collation,
+                        ));
+                    }
+                } else if wild.path.is_some() && at == at_path + 1 {
+                    key.push(directed(
+                        &Bson::String(path.clone()),
+                        reversed(*dir),
+                        collation,
+                    ));
+                } else {
+                    key.push(directed(&Bson::MinKey, reversed(*dir), collation));
+                }
+            }
+            (key, METADATA_ROW)
+        })
+        .collect()
 }
 
 /// Entries in the order the scan meets them: by key, and entries with one
@@ -909,6 +972,7 @@ impl Scan {
         match self.work_entry() {
             Step::End => Work::Eof,
             Step::Seek => Work::NeedTime,
+            Step::Entry(METADATA_ROW) => Work::NeedTime,
             Step::Entry(row) => {
                 if self.multikey {
                     self.dups_tested += 1;
@@ -930,6 +994,9 @@ impl Scan {
     fn next(&mut self, env: &Env) -> Option<usize> {
         loop {
             let row = self.next_entry()?;
+            if row == METADATA_ROW {
+                continue;
+            }
             if self.multikey && !self.seen.insert(row) {
                 continue;
             }
@@ -963,6 +1030,7 @@ impl Scan {
         prefixes: &mut BTreeSet<Vec<Vec<u8>>>,
     ) -> Step {
         match self.work_entry() {
+            Step::Entry(METADATA_ROW) => Step::Seek,
             Step::Entry(row) => {
                 let key = &self.entries[self.pos - 1].0;
                 let prefix = key[..width.min(key.len())].to_vec();

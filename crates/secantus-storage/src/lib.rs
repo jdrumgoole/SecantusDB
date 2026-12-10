@@ -2599,7 +2599,21 @@ impl IndexDesc {
         let Some(w) = &self.wildcard else {
             return Vec::new();
         };
-        let found = wildcard::leaves(doc, &w.projection);
+        let mut found = wildcard::leaves(doc, &w.projection);
+        // A compound index keys a document that holds nothing under its
+        // wildcard field too, with `MinKey` for the path and the value, if
+        // it holds one of the other fields (mongod 8.2.11: `validate`
+        // counts a key for each such document in `keysPerIndex`, none for
+        // `{}` or `{v: 1}`, RM-1115); a plain `$**` index keys none.
+        if found.keys.is_empty()
+            && self
+                .key_spec
+                .keys()
+                .enumerate()
+                .any(|(at, field)| at != w.at && index_field_exists(doc, field))
+        {
+            found.keys.push((String::new(), Bson::MinKey));
+        }
         let mut out: Vec<Vec<Bson>> = Vec::new();
         for (path, value) in found.keys {
             let mut keys: Vec<Vec<Bson>> = vec![Vec::new()];
@@ -2614,7 +2628,13 @@ impl IndexDesc {
                     .flat_map(|k| match &values {
                         None => {
                             let mut k = k;
-                            k.push(Bson::String(path.clone()));
+                            // The empty path stands for a document with no
+                            // leaf: `MinKey` in the path slot.
+                            k.push(if path.is_empty() {
+                                Bson::MinKey
+                            } else {
+                                Bson::String(path.clone())
+                            });
                             k.push(value.clone());
                             vec![k]
                         }
@@ -20021,9 +20041,10 @@ impl Storage {
             }
         }
         let order = order::bindata_order();
-        // A compound wildcard index keys no document that holds nothing
-        // under its wildcard field, where mongod does (RM-1115): a read
-        // through its leading fields would leave such a document out.
+        // A compound wildcard index is held back from reads: a store
+        // written before RM-1115 keyed no document that holds nothing under
+        // its wildcard field, and a read through its leading fields would
+        // leave such a document out.
         descs.retain(|d| {
             !d.hidden
                 && d.collation.is_none()
