@@ -808,9 +808,9 @@ These are explicit non-goals. Don't add them without a reason.
         document for each -- its `getMore`s load further buffers, not
         modelled, and a `$group` on an indexed field still prints none --,
         a `$sort` with stages after it
-        but a `$limit`, a `$sample`
-        (4), a `$lookup`,
-        `$unionWith`, `$facet`, `$geoNear` or `$out` / `$merge`, a `$group`
+        but a `$limit`, a `$lookup` (open, below), a `$sample`,
+        `$unionWith` or `$facet` outside the shapes below, a `$geoNear` or
+        `$out` / `$merge`, a `$group`
         run classic over the cursor stage (a `$bucket` of 400 buckets: 16
         and a `getMore` of 4 on mongod), one over a
         view or a time-series collection;
@@ -826,32 +826,60 @@ These are explicit non-goals. Don't add them without a reason.
       yield as mongod's is. `includeQueryStatsMetrics` needs the count too
       (RM-170). The decision recorded on RM-360 in e01df2d2 (2026-11-08) still
       governs: each command checked against a probe of its own.
-      Gap tests for four of them, measured 2026-12-09 (mongod 8.2.11, a
-      one-member set, twelve documents): `$sample` 5, `$lookup` 4,
-      `$unionWith` 8 and `$facet` 5, each printed with no count here.
-      Measured 2026-12-10 for the next session: this server's count before
-      the stages tick is 4 for each of them, so `$lookup` of twelve matches
-      by accident only (150 documents: mongod 6 and a `getMore` of 8; with
-      a `pipeline` 8; with an `$unwind` after 31); `$sample` is 4 of 150
-      documents with `size: 3`, 9 with `size: 100`; `$unionWith` of 150 is 9
-      and a `getMore` of 11; `$facet` of 150 is 9.
-      Measured 2026-12-10 (mongod 8.2.11, time-based yields off, documents
-      of `{x, y, w}` over an index on `x`, the first batch's count, a
-      `getMore`'s after it) for 1, 5, 12, 31, 33, 64, 100, 101, 150 and 300
-      documents: `$sample` of 3 is 5, 5, 5, 5, 6, 6, 7, then 4 from 101 on
-      (a random cursor above 100 documents); `$sample` of 100 is 5, 5, 5, 5,
-      6, 7, 9, 9, 9, 11; `$lookup` is 4 to 33 documents, 5 at 64 and 100,
-      then 6 with a `getMore` of 4, 8, 13; `$unionWith` is 8, 8, 8, 8, 10,
-      then 12 with a `getMore` of 2 at 64 and 6 at 100, then 9 with 9, 11,
-      18; `$facet` of a `$match` is 5, 5, 5, 5, 6, 7, 8, 8, 9, 12; a
-      `$lookup` with a `pipeline` is 8, 8, 8, 10, 12, 21, 38, then 40 with 2,
-      53 with 23, 94 with 164. The four stages count by four different
-      mechanisms (the cursor stage's buffers and its locks, a sorter's
-      pulls for `$sample`, a sub-pipeline's own cursor stage for `$unionWith`
-      and the pipeline form of `$lookup`, a join SBE runs for the plain
-      form), none of which one constant per shape reproduces; the model
-      for each needs mongod's source for that stage, which this checkout
-      does not hold. The yield's second admission is not worked either.
+      **`$sample`, `$facet` and `$unionWith` are ported from mongod's source
+      (2026-12-10, r8.2.11; `test_a_sample_a_facet_and_a_union_count_their_
+      interrupt_checks`, 25 shapes at 12 to 700 documents, and sweeps of
+      about 100 more).** Every stage's `getNext` ticks its
+      `ExpressionContext`'s checker (a check every 128th); the cursor stage
+      takes the global lock for each buffer it loads (32 documents, then
+      twice as many). `$sample` (`DocumentSourceSample`) pulls the cursor
+      stage dry into a top-k sorter of its own and calls the sorter's
+      `getNext` from each of its own, so a stage after the cursor stage ticks
+      twice a document; when the collection holds more than 100 records and
+      the sample is at most `internalQueryCutoffForSampleFromRandomCursor`
+      (5%) of them (`PipelineD::createRandomCursorExecutor`) it is read
+      through the record store's random cursor instead, which no planner
+      builds a plan for (no planner check, one buffer of the cursor stage:
+      4 at any size). `$facet`'s pipelines share the command's checker, and
+      each begins with a consumer of a `TeeBuffer`, which calls its source
+      once for every document, once more at the end, once more when every
+      consumer has had them all, and, with two facets or more, once more for
+      each in the second round `DocumentSourceFacet::doGetNext` makes (a
+      consumer that has had them all while another has not is told to
+      pause). `$unionWith`'s sub-pipeline has a checker of its own, locks the
+      collection again when the cursor reaches it, plans, and reads through a
+      cursor stage of its own.
+      What is still unmodelled (prints none, as before): a `$unionWith` of
+      a collection that is not there (mongod 7 over twelve documents: two
+      checks for the sub-pipeline, whose source this does not explain), of
+      a view, with a `pipeline` of its own (8 over twelve documents with a
+      `$match`, 9 with an indexed one: its own plan's checks), or with a
+      stage after it that mongod copies into the sub-pipeline
+      (`duplicateAcrossUnion`); a `$facet` whose pipelines hold anything but
+      a `$match` or a stage that passes one document on for each, or that has
+      stages after it; a `$sample` read at random with a `$match` or `$sort`
+      after it, one that `$addFields` precedes (mongod moves it ahead and
+      reads it at random: 4), and a random cursor's duplicates, each a
+      pull more, which no count can know; and every `getMore` of a `$facet`
+      or `$sample`. **`$lookup` stays open, measured, because mongod
+      runs it in the slot-based engine**: its main read is not counted by
+      the cursor stage's buffers (`localField` / `foreignField` over twelve
+      documents counts 4, the same at 60), and the checks come from the
+      stages of the plan, each with a countdown of its own
+      (`CanInterrupt::checkForInterruptNoYield`, one check in 128 calls of
+      that stage; the yield policy checks by time only, `internalQuery
+      ExecYieldIterations` being -1): with a foreign index and `n` local
+      documents the first batch counts 4 up to 94, 5 from 95 to 100, 6 from
+      101, and a `getMore` 4 at 101, 8 at 128, 9 at 223 and 13 at 300;
+      with a foreign collection of three documents and no index (a hash
+      join) 4, then 5 from 101 and a `getMore` of 4 at every size; with no
+      index and as many foreign as local documents 4, 5 from 101, 7 from 128
+      and 9 at 300 and 11 at 400. The stages and their calls (the choice of
+      nested-loop, indexed nested-loop or hash join by
+      `EqLookupNode::lookupStrategy`, and each stage's calls per outer row)
+      are the slot-based engine's builder's
+      (`query/stage_builder/sbe/builder.cpp`), which this server does not
+      port.
       Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_an_aggregate_line_counts_its_interrupt_checks
       Backlog-ID: RM-1101
 - [ ] **A shape the enumerator port does not model prints no

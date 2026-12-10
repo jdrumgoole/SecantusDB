@@ -759,6 +759,15 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // The number of stages after a `$group` mongod's slot-based engine
     // runs, when each passes on one document for each (RM-1101).
     let mut projected_after_sbe: Option<usize> = None;
+    // A leading `$sample` mongod reads through the record store's random
+    // cursor: its size and the stages after it (RM-1101).
+    let mut sampled_at_random: Option<(usize, usize)> = None;
+    // A `$facet` closing stages that pass one document on for each, read
+    // through the cursor stage: its shape (RM-1101).
+    let mut faceted: Option<FacetShape> = None;
+    // A `$unionWith` of a collection that closes the pipeline: the
+    // collection it reads (RM-1101).
+    let mut unioned: Option<String> = None;
     drop(accesses);
     // Fetch the input documents + decide the remaining pipeline.
     let (ns, input, working_pipeline): (String, Vec<Document>, Vec<Bson>) = match &coll {
@@ -981,6 +990,27 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     crate::explain::plans_nothing();
                 } else if let Some(e) = pushed_meta_sort_projection_problem(c, &read_pipeline) {
                     return Err(e);
+                } else if c == asked
+                    && !crate::explain::order::is_uncounted()
+                    && !doc.contains_key("autocommit")
+                    && crate::ts_buckets::bucketed(storage, &ctx.db_name, c).is_none()
+                {
+                    // A `$sample` that leads the optimized pipeline, of at
+                    // most the cutoff's share of the records, is read
+                    // through the random cursor, which no planner builds a
+                    // plan for (`PipelineD::buildInnerQueryExecutorSample`):
+                    // it makes none of the planner's checks.
+                    sampled_at_random = random_cursor_sample(
+                        storage,
+                        &ctx.db_name,
+                        c,
+                        &read_pipeline,
+                        hint,
+                        collation.as_ref(),
+                    );
+                    if sampled_at_random.is_some() {
+                        crate::explain::plans_nothing();
+                    }
                 }
                 if geonear_candidate_none || leads_geo_near {
                     let ask = crate::agg_stream::Ask {
@@ -1247,6 +1277,30 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                             collation.as_ref(),
                         );
                     }
+                    if sorted_after_sbe.is_none()
+                        && projected_after_sbe.is_none()
+                        && !crate::explain::order::is_uncounted()
+                        && !doc.contains_key("autocommit")
+                    {
+                        faceted = facet_after_cursor_stage(
+                            storage,
+                            &ctx.db_name,
+                            c,
+                            &read_pipeline,
+                            hint,
+                            collation.as_ref(),
+                        );
+                        if faceted.is_none() {
+                            unioned = union_after_cursor_stage(
+                                storage,
+                                &ctx.db_name,
+                                c,
+                                &read_pipeline,
+                                hint,
+                                collation.as_ref(),
+                            );
+                        }
+                    }
                 }
                 // The plan the pipeline's first read runs uses its indexes
                 // once; a `$lookup`'s or `$unionWith`'s own reads count
@@ -1424,6 +1478,9 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // Whatever an earlier run on this thread left unread.
     secantus_core::memlimit::take_cursor_read();
     let input_len = input.len();
+    // What a `$facet` is fed, for the stages of its pipelines to be run
+    // one at a time (see [`FacetShape::ticks`]).
+    let facet_input = faceted.as_ref().map(|_| input.clone());
     // The stages after a closing `$group` tick by how many groups it
     // passes on, and a `$match`, `$redact` or `$unwind` among them by what
     // it passes on for each (RM-360): the run keeps both.
@@ -1666,6 +1723,113 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         }
         secantus_core::deadline::resume_ticks(secantus_core::deadline::FRESH_TICKS);
         secantus_core::deadline::tick_stages(((stages + 1) * (total + 1)) as u64)?;
+        secantus_core::deadline::pipeline_counted();
+    }
+    // A `$facet` pulls every document through its tee buffer, which loads
+    // them from the cursor stage (taking the global lock for each buffer of
+    // it) and asks again for more when its consumers have each had them
+    // all; its pipelines share the command's interrupt checker, so every
+    // `getNext` of every stage is a tick of the one (RM-1101, measured
+    // 8.2.11 2026-12-10).
+    if let (Some(shape), Some(fed), 0) = (faceted.as_ref(), facet_input, cursor_id) {
+        let wanted = if batch_size < 0 {
+            DEFAULT_BATCH_SIZE as usize
+        } else {
+            batch_size as usize
+        };
+        let found_end = first_batch.len() < wanted;
+        let (mut loaded, mut asked) = (0usize, CURSOR_STAGE_FIRST_BUFFER);
+        loop {
+            crate::lock_manager::let_statement_ticket_go();
+            crate::lock_manager::global_read()?;
+            loaded += asked;
+            if loaded > input_len {
+                break;
+            }
+            asked *= 2;
+        }
+        if let Some(ticks) = shape.ticks(
+            fed,
+            usize::from(found_end),
+            &ctx.db_name,
+            coll.as_deref(),
+            &vars,
+            storage,
+            collation.as_ref(),
+            doc,
+        )? {
+            secantus_core::deadline::resume_ticks(secantus_core::deadline::FRESH_TICKS);
+            secantus_core::deadline::tick_stages(ticks)?;
+            secantus_core::deadline::pipeline_counted();
+        }
+    }
+    // A `$unionWith` that returned every document in the first batch: the
+    // cursor stage loads the collection's buffers as the stage pulls it
+    // (taking the global lock for each); at its end the stage prepares the
+    // sub-pipeline, which locks the collection again, plans it and reads it
+    // through a cursor stage of its own. The sub-pipeline has an expression
+    // context of its own, so its `getNext`s are ticks of a checker of its
+    // own (RM-1101, measured 8.2.11 2026-12-10).
+    if let (Some(from), 0) = (unioned.as_deref(), cursor_id) {
+        let wanted = if batch_size < 0 {
+            DEFAULT_BATCH_SIZE as usize
+        } else {
+            batch_size as usize
+        };
+        let found_end = usize::from(first_batch.len() < wanted);
+        let sub = total.saturating_sub(input_len);
+        let loads = |docs: usize| -> Result<(), CommandError> {
+            let (mut loaded, mut asked) = (0usize, CURSOR_STAGE_FIRST_BUFFER);
+            loop {
+                crate::lock_manager::let_statement_ticket_go();
+                crate::lock_manager::global_read()?;
+                loaded += asked;
+                if loaded > docs {
+                    return Ok(());
+                }
+                asked *= 2;
+            }
+        };
+        loads(input_len)?;
+        // The sub-pipeline's own lock.
+        crate::lock_manager::let_statement_ticket_go();
+        crate::lock_manager::global_read()?;
+        let _ = from;
+        loads(sub)?;
+        secantus_core::deadline::resume_ticks(secantus_core::deadline::FRESH_TICKS);
+        secantus_core::deadline::tick_stages((input_len + 1 + total + found_end) as u64)?;
+        secantus_core::deadline::resume_ticks(secantus_core::deadline::FRESH_TICKS);
+        secantus_core::deadline::tick_stages((sub + 1) as u64)?;
+        secantus_core::deadline::pipeline_counted();
+    }
+    // A `$sample` read through the random cursor: the cursor stage loads a
+    // buffer (32 documents, then twice as many) from it each time the
+    // sample has used the last, taking the global lock; the sample pulls
+    // one document for each it returns, and once more finds its end when
+    // the batch is not filled, as does each stage after it -- each
+    // `getNext` a tick of the pipeline's interrupt checker (RM-1101,
+    // measured 8.2.11 2026-12-10). A duplicate the cursor draws is one pull
+    // more, which no count here can know.
+    if let Some((_, after)) = sampled_at_random.filter(|_| {
+        cursor_id == 0 && !crate::explain::order::is_uncounted() && !doc.contains_key("autocommit")
+    }) {
+        let wanted = if batch_size < 0 {
+            DEFAULT_BATCH_SIZE as usize
+        } else {
+            batch_size as usize
+        };
+        let found_end = first_batch.len() < wanted;
+        let (mut loaded, mut asked) = (0usize, CURSOR_STAGE_FIRST_BUFFER);
+        while loaded < total.max(1) {
+            crate::lock_manager::let_statement_ticket_go();
+            crate::lock_manager::global_read()?;
+            loaded += asked;
+            asked *= 2;
+        }
+        secantus_core::deadline::resume_ticks(secantus_core::deadline::FRESH_TICKS);
+        secantus_core::deadline::tick_stages(
+            (total + (after + 1) * (first_batch.len() + usize::from(found_end))) as u64,
+        )?;
         secantus_core::deadline::pipeline_counted();
     }
     // Every document was read for the first batch: the cursor's `getMore`s
@@ -8849,6 +9013,227 @@ fn projected_after_sbe_group(
     .then_some(after.len())
 }
 
+/// Whether mongod reads a `$sample` through the record store's random cursor
+/// (`PipelineD::createRandomCursorExecutor`): the collection holds more than
+/// 100 records and the sample is no more than the cluster parameter
+/// `internalQueryCutoffForSampleFromRandomCursor` (5%) of them. The records the size
+/// storer counts, as mongod's `numRecords()` does. Returns that count.
+fn sample_random_cursor(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    coll: &str,
+    stage: &Bson,
+) -> Option<i64> {
+    let size = stage
+        .as_document()?
+        .get_document("$sample")
+        .ok()?
+        .get("size")
+        .and_then(crate::util::as_i64)?;
+    let records = storage.collection_sizes(db, coll).ok()?.records;
+    (records > 100
+        && (size as f64) <= (records as f64) * crate::cluster_params::sample_cutoff(storage))
+    .then_some(records)
+}
+
+/// The collection a `$unionWith` reads when it closes `pipeline` over
+/// mongod's cursor stage with no stages before it and nothing to run in its
+/// own pipeline (RM-1101).
+fn union_after_cursor_stage(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    coll: &str,
+    pipeline: &[Bson],
+    hint: Option<&Bson>,
+    collation: Option<&secantus_core::collation::Collation>,
+) -> Option<String> {
+    let hoisted = crate::explain::hoist::hoist_runnable(pipeline);
+    if crate::explain::sbe_pushdown(storage, db, coll, &hoisted, hint, collation).is_some() {
+        return None;
+    }
+    let query = crate::explain::pipeline_canonical(coll, pipeline);
+    if query.skip != 0 || query.limit != 0 || query.rest.len() != 1 {
+        return None;
+    }
+    let spec = query.rest[0].as_document()?.get("$unionWith")?;
+    let from = match spec {
+        Bson::String(s) => s.as_str(),
+        Bson::Document(d) if d.get_array("pipeline").map_or(true, Vec::is_empty) => {
+            d.get_str("coll").ok()?
+        }
+        _ => return None,
+    };
+    let options = storage.get_collection_options(db, from).ok()?;
+    (storage.collection_exists(db, from).unwrap_or(false)
+        && !options.contains_key("viewOn")
+        && !options.contains_key("collation")
+        && !options.contains_key("timeseries"))
+    .then(|| from.to_string())
+}
+
+/// A `$facet` that closes stages passing one document on for each, as
+/// mongod's `$cursor` stage feeds it (RM-1101): the stages before it, and
+/// each of its pipelines.
+struct FacetShape {
+    before: Vec<Bson>,
+    facets: Vec<Vec<Bson>>,
+}
+
+impl FacetShape {
+    /// The `getNext` calls the pipeline makes, after the cursor stage's own
+    /// buffers: `DocumentSourceFacet::doGetNext` asks each facet's pipeline,
+    /// in turn, for every result it has, and asks again until all of them
+    /// have ended; each pipeline starts with a consumer of the tee buffer
+    /// (`TeeBuffer::getNext`), which loads the cursor stage's documents
+    /// through the stages before the facet once (every document, and one
+    /// more call that finds the end), tells a consumer that has had them all
+    /// to pause while another has not, and loads again when all have -- a
+    /// call that finds the end again. A pipeline that ended is asked again
+    /// by the second round, whose consumers find the buffer empty and load
+    /// once more. Every stage's `getNext` is one tick of the command's
+    /// interrupt checker, which all of them share.
+    ///
+    /// A stage is called once for each document it passes on and once for
+    /// each call that finds the end. `None`: a stage that is not run as it
+    /// was written (the counts are not known).
+    #[allow(clippy::too_many_arguments)]
+    fn ticks(
+        &self,
+        fed: Vec<Document>,
+        found_end: usize,
+        db: &str,
+        coll: Option<&str>,
+        vars: &Vars,
+        storage: &dyn crate::storage::Storage,
+        collation: Option<&Collation>,
+        cmd_doc: &Document,
+    ) -> Result<Option<u64>, CommandError> {
+        let run = |docs: Vec<Document>, stage: &Bson| {
+            run_segmented(
+                docs,
+                std::slice::from_ref(stage),
+                db,
+                coll,
+                vars,
+                storage,
+                collation,
+                cmd_doc,
+                None,
+            )
+        };
+        let mut docs = fed;
+        for stage in &self.before {
+            docs = run(docs, stage)?;
+        }
+        let n = docs.len() as u64;
+        let before = self.before.len() as u64;
+        let facets = self.facets.len() as u64;
+        // The source's calls: every document and the end, the end again
+        // when the buffer is loaded for the last time, and once more by
+        // each facet's second round. Each is a call down the stages before
+        // the facet, which pass on what they are given.
+        let source = n + 2 + if facets > 1 { facets } else { 0 };
+        let mut ticks = source * (before + 1);
+        for stages in &self.facets {
+            let mut cur = docs.clone();
+            // The consumer passes on every document.
+            ticks += n;
+            for stage in stages {
+                cur = run(cur, stage)?;
+                ticks += cur.len() as u64;
+            }
+            // The calls that end it: one, or two with a second round.
+            ticks += (stages.len() as u64 + 1) * if facets > 1 { 2 } else { 1 };
+        }
+        // The facet's own result and, when the batch is not full, its end.
+        Ok(Some(ticks + 1 + found_end as u64))
+    }
+}
+
+/// The `$facet` that closes `pipeline` over mongod's cursor stage, when the
+/// stages before it and in its pipelines are stages whose calls are
+/// counted (`$match` and the stages that pass one document on for each).
+fn facet_after_cursor_stage(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    coll: &str,
+    pipeline: &[Bson],
+    hint: Option<&Bson>,
+    collation: Option<&secantus_core::collation::Collation>,
+) -> Option<FacetShape> {
+    let hoisted = crate::explain::hoist::hoist_runnable(pipeline);
+    if crate::explain::sbe_pushdown(storage, db, coll, &hoisted, hint, collation).is_some() {
+        return None;
+    }
+    let query = crate::explain::pipeline_canonical(coll, pipeline);
+    if query.skip != 0 || query.limit != 0 {
+        return None;
+    }
+    let one_for_one = |s: &Bson| {
+        matches!(
+            stage_name(s),
+            "$project" | "$unset" | "$addFields" | "$set" | "$replaceRoot" | "$replaceWith"
+        ) && !crate::agg_stream::mentions_meta(s)
+    };
+    let (last, before) = query.rest.split_last()?;
+    let spec = last.as_document()?.get_document("$facet").ok()?;
+    if !before.iter().all(one_for_one) || spec.is_empty() {
+        return None;
+    }
+    let mut facets = Vec::new();
+    for (_, stages) in spec {
+        let stages = stages.as_array()?;
+        if stages.is_empty()
+            || !stages.iter().all(|s| {
+                (one_for_one(s) || stage_name(s) == "$match")
+                    && !crate::agg_stream::mentions_meta(s)
+            })
+        {
+            return None;
+        }
+        facets.push(stages.clone());
+    }
+    Some(FacetShape {
+        before: before.to_vec(),
+        facets,
+    })
+}
+
+/// A `$sample` that leads `pipeline` as mongod's optimizer orders it (a
+/// stage that does not depend on the order of the documents is moved after
+/// it) and that it reads through the record store's random cursor
+/// ([`sample_random_cursor`]): its size, and the stages after it, which must
+/// each pass on one document for each they take.
+fn random_cursor_sample(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    coll: &str,
+    pipeline: &[Bson],
+    hint: Option<&Bson>,
+    collation: Option<&secantus_core::collation::Collation>,
+) -> Option<(usize, usize)> {
+    let _ = (hint, collation);
+    let hoisted = crate::explain::hoist::hoist_runnable(pipeline);
+    let (first, after) = hoisted.split_first()?;
+    let size = first
+        .as_document()?
+        .get_document("$sample")
+        .ok()?
+        .get("size")
+        .and_then(crate::util::as_i64)?;
+    sample_random_cursor(storage, db, coll, first)?;
+    let one_for_one = |s: &Bson| {
+        matches!(
+            stage_name(s),
+            "$project" | "$unset" | "$addFields" | "$set" | "$replaceRoot" | "$replaceWith"
+        ) && !crate::agg_stream::mentions_meta(s)
+    };
+    after
+        .iter()
+        .all(one_for_one)
+        .then_some((usize::try_from(size).ok()?, after.len()))
+}
+
 /// The documents mongod's cursor stage loads into its first buffer.
 const CURSOR_STAGE_FIRST_BUFFER: usize = 32;
 
@@ -8937,6 +9322,23 @@ fn sort_after_cursor_stage(
             Vec::new()
         }
     };
+    // A `$sample` the random cursor does not take (see
+    // [`sample_random_cursor`]) is a blocking stage over the cursor stage:
+    // it pulls every document and loads them into a top-k sorter of its own
+    // (`DocumentSourceSample::doGetNext`), and each of its `getNext`s calls
+    // the sorter's (RM-1101, measured 8.2.11 2026-12-10).
+    if let [only] = rest {
+        if name(only) == "$sample"
+            && query.skip == 0
+            && query.limit == 0
+            && !(query.filter.is_empty() && sample_random_cursor(storage, db, coll, only).is_some())
+        {
+            return Some(AfterCursorStage {
+                passing: 1,
+                ..AfterCursorStage::sorted(0, true)
+            });
+        }
+    }
     let at = rest
         .iter()
         .position(|s| matches!(name(s).as_str(), "$group" | "$count"));

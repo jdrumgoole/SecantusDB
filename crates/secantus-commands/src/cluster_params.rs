@@ -746,6 +746,23 @@ fn stored(storage: &dyn Storage, name: &str) -> Result<Option<Arc<Document>>, Co
         .map(Arc::new))
 }
 
+/// The share of a collection's records a `$sample` may take for mongod to
+/// read it through the record store's random cursor
+/// (`internalQueryCutoffForSampleFromRandomCursor`, 0.05 unless set), read
+/// as the running `aggregate` sees the cluster parameters.
+pub(crate) fn sample_cutoff(storage: &dyn Storage) -> f64 {
+    const NAME: &str = "internalQueryCutoffForSampleFromRandomCursor";
+    let param = PARAMS
+        .iter()
+        .find(|p| p.name == NAME)
+        .expect("the sample cutoff is a cluster parameter");
+    let row = current_of_aggregate(storage, NAME).ok().flatten();
+    match parsed(param, row.as_deref()).get("sampleCutoff") {
+        Some(Bson::Double(d)) => *d,
+        _ => 0.05,
+    }
+}
+
 /// The query settings as last set, which `serverStatus` reports.
 pub(crate) fn last_query_settings(ctx: &CommandContext) -> Option<Arc<Document>> {
     match &ctx.cluster_params {
