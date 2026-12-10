@@ -966,11 +966,15 @@ def test_a_collectionless_aggregate_takes_an_execution_ticket_for_each_read(
     its global grants (measured 2026-12-10: 2, 4, 8 for the `$lookup`s of
     0, 1 and 3 documents). This server held the command's own ticket and
     rode it, counting 2."""
-    got = _both(
-        rust_mongo,
-        mongod_rs,
-        lambda d: list(d.aggregate(_COLLECTIONLESS_READS[name])),
-    )
+    got = {}
+    for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
+        with no_timed_yields(client):
+            got[server] = logged(
+                client,
+                is_mongod,
+                seed,
+                lambda d: list(d.aggregate(_COLLECTIONLESS_READS[name])),
+            )
     out = {
         server: [
             (a.get("locks"), a.get("queues", {}).get("execution"))

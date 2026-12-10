@@ -2900,7 +2900,7 @@ fn counted_tried(
     let catalog = ask_catalog(storage, ask)?;
     // A collection that is not there is planned as an EOF, which mongod
     // makes without its planner: no check of its own (RM-357).
-    if catalog.is_empty() {
+    if matches!(planned, Planned::Write { .. }) && !storage.collection_exists(ask.db, ask.coll)? {
         return Ok(None);
     }
     let canonical = parsed::parsed_query(ask.filter);
