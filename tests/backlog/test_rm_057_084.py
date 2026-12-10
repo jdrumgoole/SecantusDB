@@ -199,7 +199,8 @@ def test_upsert_field_order_from_several_equalities(rust_mongo: Any, mongod: Any
             seen = {tuple(_upsert_order(client, q)) for _ in range(40)}
             assert seen <= _ABSL_FOUR, (client, q, seen)
             assert any(seen <= pair for pair in _ABSL_PAIRS), (client, q, seen)
-            assert len(seen) == 2, (client, q, seen)
+            # Not `len(seen) == 2`: both servers keep one connection's seed
+            # parity for runs (RM-721), so a sample may show one order.
 
 
 @pytest.mark.backlog_fixed("RM-060")

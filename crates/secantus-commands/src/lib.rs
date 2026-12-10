@@ -67,6 +67,7 @@ mod index_builds;
 mod index_filters;
 mod key_string;
 pub mod names;
+pub mod seed_model;
 mod snapshot;
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

@@ -62,8 +62,64 @@ thread_local! {
     static NEXT_SEED: Cell<Option<u16>> = const { Cell::new(None) };
 }
 
+thread_local! {
+    /// How many seeds this thread has drawn, and the command in flight's
+    /// lead (see [`begin_command`]).
+    static DRAWN: Cell<u64> = const { Cell::new(0) };
+    static COMMAND: Cell<Option<Command>> = const { Cell::new(None) };
+}
+
+/// A command in flight on this connection thread: the draws that came
+/// before it, and the ones mongod makes ahead of its first absl table.
+#[derive(Clone, Copy)]
+struct Command {
+    drawn_at_start: u64,
+    lead: u32,
+}
+
+/// Starts a command on this thread. mongod's connection thread draws other
+/// per-table seeds around the one an upsert's equality table takes (command
+/// dispatch, the op context, the update driver: measured 2026-12-10 on
+/// 8.2.11, RM-721), and every draw steps the same thread-local counter. The
+/// first table this command allocates draws after `lead` such draws.
+pub fn begin_command(lead: u32) {
+    let drawn = DRAWN.with(Cell::get);
+    COMMAND.with(|c| {
+        c.set(Some(Command {
+            drawn_at_start: drawn,
+            lead,
+        }))
+    });
+}
+
+/// Ends the command: its draws make up `total` in all, so the counter steps
+/// on by those the command did not take itself.
+pub fn end_command(total: u32) {
+    let Some(command) = COMMAND.with(Cell::take) else {
+        return;
+    };
+    let taken = DRAWN.with(Cell::get) - command.drawn_at_start;
+    for _ in taken..u64::from(total) {
+        next_seed();
+    }
+}
+
+/// The seed a table takes on its first allocation: the command's lead draws
+/// first, if it has one still to make.
+fn table_seed() -> u16 {
+    if let Some(mut command) = COMMAND.with(Cell::get) {
+        for _ in 0..command.lead {
+            next_seed();
+        }
+        command.lead = 0;
+        COMMAND.with(|c| c.set(Some(command)));
+    }
+    next_seed()
+}
+
 /// `NextSeed()`: the next per-table seed on this thread.
 fn next_seed() -> u16 {
+    DRAWN.with(|d| d.set(d.get() + 1));
     NEXT_SEED.with(|cell| {
         let start = cell
             .get()
@@ -354,7 +410,7 @@ impl SwissTable {
         let h2 = Self::h2(hash);
         let offset = if old_capacity == 0 {
             // `InitializeSingleElementControlBytes`, then the table's seed.
-            self.seed = self.fixed_seed.unwrap_or_else(next_seed);
+            self.seed = self.fixed_seed.unwrap_or_else(table_seed);
             0
         } else if self.is_single_group(new_capacity) {
             // `GrowIntoSingleGroupShuffleControlBytes`: every old element
@@ -532,5 +588,22 @@ mod tests {
         let a = next_seed();
         let b = next_seed();
         assert_eq!(b, a.wrapping_add(0xad53));
+    }
+
+    #[test]
+    fn a_command_draws_its_lead_before_its_table_and_pads_to_its_total() {
+        // An upsert that inserts: four draws, its table the fourth.
+        let start = next_seed();
+        begin_command(3);
+        let mut table = SwissTable::new(EXEMPLAR_GROUP_WIDTH, None);
+        table.insert(0, 1, |_| false);
+        end_command(4);
+        assert_eq!(table.seed, start.wrapping_add(0xad53u16.wrapping_mul(4)));
+        let after = next_seed();
+        assert_eq!(after, start.wrapping_add(0xad53u16.wrapping_mul(5)));
+        // A command that makes no table steps on by its total.
+        begin_command(0);
+        end_command(2);
+        assert_eq!(next_seed(), after.wrapping_add(0xad53u16.wrapping_mul(3)));
     }
 }

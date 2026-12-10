@@ -1838,6 +1838,9 @@ fn run_dispatch(
     let started = std::time::Instant::now();
     secantus_commands::query_stats::before_operation(request, &ctx);
     secantus_commands::lock_manager::begin_operation();
+    // The absl seeds mongod's connection thread draws around this command
+    // (RM-721).
+    secantus_commands::seed_model::begin(request);
     let reply =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(request, &mut ctx)))
             .unwrap_or_else(|_| {
@@ -1848,6 +1851,7 @@ fn run_dispatch(
                 d.insert("codeName", "InternalError");
                 d
             });
+    secantus_commands::seed_model::end(request, &reply);
     // The slow-operation log: mongod writes one `Slow query` line for every
     // operation that ran for `slowms` or longer, at any profiling level. It is
     // the only record of WHERE a stall was -- a client sees one slow call and
