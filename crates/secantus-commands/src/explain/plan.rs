@@ -1835,6 +1835,7 @@ fn model_indexes(usable: &[Arc<IndexInfo>]) -> Vec<super::enumerator::EIndex> {
         .iter()
         .map(|ix| super::enumerator::EIndex {
             key: ix.fields().iter().map(|(f, _)| f.to_string()).collect(),
+            wildcard: ix.wildcard.is_some(),
             multikey: ix.is_multikey(),
             multikey_paths: if ix.is_multikey() {
                 ix.multikey_paths
@@ -2492,7 +2493,15 @@ fn or_access_as(
     if inputs.len() == 1 {
         return inputs.pop().map(|only| (only, None, rechecked));
     }
-    if let Some(merged) = sort_of(q).and_then(|s| merge_branches(&inputs, s, q)) {
+    // `explodeForSort` only looks at a root that is the `OR` itself (or a
+    // FETCH of one scan): a clause rechecked above the `OR` puts a FETCH
+    // over it, so a branch whose points lead to the sort is not exploded
+    // (the branches that give the sort as they are still merge, the access
+    // planner's own `MERGE_SORT`) and the plan keeps the `OR` under a
+    // `SORT` (measured 8.2.11, 2026-12-10, RM-1109: `{$or: [{a: 2}, {t:
+    // {$in: [5, 3]}}], b: 1}` sorted by `a`).
+    let fetched_above = rechecked.iter().any(|r| *r);
+    if let Some(merged) = sort_of(q).and_then(|s| merge_branches(&inputs, s, q, !fetched_above)) {
         return Some((merged, None, rechecked));
     }
     Some((Node::Or(inputs), None, rechecked))
@@ -2661,7 +2670,7 @@ fn collapse_equivalent_scans(inputs: Vec<Node>) -> Vec<Node> {
 /// scan gives it: mongod 8.2.11 plans `SORT_MERGE` over the branches (each
 /// walked the way that gives the sort, a FETCH above one that filters) in
 /// place of the `OR` and the blocking `SORT` above it.
-fn merge_branches(inputs: &[Node], sort: &Document, q: &Query) -> Option<Node> {
+fn merge_branches(inputs: &[Node], sort: &Document, q: &Query, may_explode: bool) -> Option<Node> {
     let mut merged = Vec::with_capacity(inputs.len());
     // `explodeForSort` caps the scans of every branch together.
     let mut scans = 0;
@@ -2687,6 +2696,9 @@ fn merge_branches(inputs: &[Node], sort: &Document, q: &Query) -> Option<Node> {
         // A branch whose points lead to the sort is exploded in place: a
         // scan per point (each under its own copy of the branch's FETCH),
         // merged with the other branches' (RM-1059, measured 8.2.11).
+        if !may_explode {
+            return None;
+        }
         let (combos, backward) =
             explode_bounds(&ix.index, &ix.bounds, sort, 200usize.saturating_sub(scans))?;
         scans += combos.len();
@@ -3545,7 +3557,11 @@ fn index_plans(
             // `IndexScanNode::sortedByDiskLoc`: one key, multikey or not
             // (measured 8.2.11: `{a: 4, t: 2}` over `a_1` and a multikey
             // `t_1` adds `AND_SORTED`).
+            // ($** indexes are prohibited from AND_SORTED and AND_HASH,
+            // `buildIndexedAnd`; measured 8.2.11, 2026-12-10: `{x: 3, y:
+            // 1}` over `$**` and `y_1` lists no AND_SORTED.)
             ix.filter.is_none()
+                && ix.index.wildcard.is_none()
                 && ix
                     .bounds
                     .iter()
@@ -3560,6 +3576,7 @@ fn index_plans(
     let points = |a: &Access| match &a.scan {
         Node::IxScan(ix) => {
             ix.filter.is_none()
+                && ix.index.wildcard.is_none()
                 && ix
                     .bounds
                     .iter()
@@ -4611,7 +4628,9 @@ pub(crate) fn plan(q: &Query, catalog: &[Arc<IndexInfo>]) -> Node {
         let rooted = clauses(q.canonical)
             .iter()
             .any(|c| c.len() == 1 && c.contains_key("$or"));
-        if MULTI.with(std::cell::Cell::get) || rooted {
+        // A `$near` has one plan, whose scan the enumerator's list holds.
+        let mandatory = all_mandatory(&clauses(q.canonical));
+        if MULTI.with(std::cell::Cell::get) || rooted || mandatory {
             let scans = enumerated_scans(q, catalog, Some(&node));
             ENUMERATED.with(|e| e.set(scans));
             // A rooted `$or` the port models counts as a plan with several
@@ -4667,21 +4686,37 @@ fn enumerated_scans(q: &Query, catalog: &[Arc<IndexInfo>], node: Option<&Node>) 
     // 8.2.11, 2026-12-10, RM-1102: `{x: 3, y: 1}` over `$**` and `y_1`
     // counts three singles and two pairs).
     let partial_dropped = usable.len() != indexes.len();
-    // Wildcard entries under an `$or` count more scans than the port models
-    // when a path they serve is named twice, or has an index of its own too
-    // (measured 8.2.11, 2026-12-10: `{$or: [{x: 3}, {y: 1}]}` over `$**` and
-    // `y_1` counts 11 where the branches' plans make 9).
-    if usable.iter().any(|ix| ix.wildcard.is_some()) && parts.iter().any(|p| p.contains_key("$or"))
+    // A clause beside a contained `$or` of conjunctions that a plain index
+    // serves too, with a wildcard index in the list, counts one scan fewer
+    // than the port does (measured 8.2.11, 2026-12-10: `{$or: [{x: 3, y: 1}, {z: 0}], w:
+    // 1}` over `$**` and `w_1` counts 29 where this makes 30): not modelled.
+    let rooted = parts.len() == 1 && parts[0].len() == 1 && parts[0].contains_key("$or");
+    if !rooted
+        && usable.iter().any(|ix| ix.wildcard.is_some())
+        && parts.iter().any(|p| p.contains_key("$or"))
     {
-        let mut leaves = Vec::new();
-        all_leaves(&parts, &mut leaves);
-        let shared = leaves.iter().any(|l| {
-            leaves.iter().filter(|o| o.path == l.path).count() > 1
-                || usable.iter().any(|ix| {
+        let mut beside = Vec::new();
+        let own: Vec<Document> = parts
+            .iter()
+            .filter(|p| !p.contains_key("$or"))
+            .cloned()
+            .collect();
+        all_leaves(&own, &mut beside);
+        let conjunction = parts.iter().any(|p| {
+            p.get_array("$or").is_ok_and(|bs| {
+                bs.iter().any(|b| {
+                    b.as_document()
+                        .is_none_or(|d| d.len() > 1 || d.contains_key("$and"))
+                })
+            })
+        });
+        if conjunction
+            && beside.iter().any(|l| {
+                usable.iter().any(|ix| {
                     ix.wildcard.is_none() && ix.fields().iter().any(|(f, _)| *f == l.path)
                 })
-        });
-        if shared {
+            })
+        {
             return None;
         }
     }
@@ -4689,13 +4724,41 @@ fn enumerated_scans(q: &Query, catalog: &[Arc<IndexInfo>], node: Option<&Node>) 
     if usable.iter().any(|ix| {
         // A hashed field is the enumerator's like any other: an equality
         // bounds it (measured 8.2.11, 2026-12-10, RM-1102).
-        !(ix.plain || ix.has_hashed() || ix.geo.is_some()) || ix.wildcard.is_some()
+        !(ix.plain || ix.has_hashed() || ix.geo.is_some()) || ix.is_wildcard_base()
     }) {
         return None;
     }
-    // `$near` and `$text` are mandatory predicates, which the port does not
-    // model.
+    // `$near` and `$nearSphere` are mandatory predicates: the enumerator is
+    // left the one index that serves it, whatever else the query names, so
+    // one scan is built (measured 8.2.11, 2026-12-10, RM-1102: 5 checks for
+    // a `$near` over `g_2dsphere` and `y_1`, beside `y: 1`, beside an `$or`
+    // or over a compound geo index). `$text` is not modelled, and neither
+    // is a `$near` under a sort or a hint.
     if all_mandatory(&parts) {
+        let mut beside = Vec::new();
+        let own: Vec<Document> = parts
+            .iter()
+            .filter(|p| !p.contains_key("$or"))
+            .cloned()
+            .collect();
+        all_leaves(&own, &mut beside);
+        let near = |l: &Leaf| {
+            l.pred
+                .keys()
+                .any(|k| matches!(k.as_str(), "$near" | "$nearSphere"))
+        };
+        let mut all = Vec::new();
+        all_leaves(&parts, &mut all);
+        let once = beside.iter().filter(|l| near(l)).count() == 1
+            && all.iter().filter(|l| near(l)).count() == 1;
+        if once
+            && !parts.iter().any(|p| p.contains_key("$text"))
+            && q.sort.is_none()
+            && q.hint == Hint::None
+            && usable.iter().any(|ix| ix.geo.is_some())
+        {
+            return Some(1);
+        }
         return None;
     }
     // A rooted `$or` is the subplanner's: each branch is planned apart.
@@ -4707,7 +4770,7 @@ fn enumerated_scans(q: &Query, catalog: &[Arc<IndexInfo>], node: Option<&Node>) 
             return rooted_or_scans(branches, &usable, node, q.hint != Hint::None, q.collation);
         }
     }
-    and_scans(&parts, &usable, q.collation)?
+    and_scans(&parts, &usable, q.collation, true)?
 }
 
 /// Whether a clause is a `$near` / `$nearSphere` / `$text`, at any depth.
@@ -4770,7 +4833,8 @@ fn expand_wildcards(usable: &[Arc<IndexInfo>], parts: &[Document]) -> Vec<Arc<In
                 key,
                 multikey_paths: vec![entry.multikey_paths.get(1).cloned().unwrap_or_default()],
                 plain: true,
-                wildcard: None,
+                // Kept, as a mark: `$**` entries are never intersected.
+                wildcard: entry.wildcard.clone(),
                 ..(*entry).clone()
             }));
         }
@@ -4786,6 +4850,23 @@ fn expand_wildcards(usable: &[Arc<IndexInfo>], parts: &[Document]) -> Vec<Arc<In
 /// query is a collection scan, which has none. `node` is the plan this
 /// planner chose, whose scans are the composed plan's. A `hinted` query is
 /// planned whole: the composed plan's scans alone.
+/// Whether a plan reads any of its scans through a wildcard index's entry.
+fn uses_wildcard(node: &Node) -> bool {
+    match node {
+        Node::IxScan(scan) => scan.index.wildcard.is_some(),
+        Node::Fetch { input, .. }
+        | Node::Skip(_, input)
+        | Node::Limit(_, input)
+        | Node::Projection { input, .. }
+        | Node::Sort { input, .. }
+        | Node::Subplan(input) => uses_wildcard(input),
+        Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
+            inputs.iter().any(uses_wildcard)
+        }
+        _ => false,
+    }
+}
+
 fn rooted_or_scans(
     branches: &[Bson],
     usable: &[Arc<IndexInfo>],
@@ -4815,7 +4896,7 @@ fn rooted_or_scans(
         if parts.iter().any(|c| c.contains_key("$or")) {
             return None;
         }
-        match and_scans(&parts, usable, collation)? {
+        match and_scans(&parts, usable, collation, false)? {
             // A hint is no subplanner's (`canUseSubplanning`): the query is
             // planned whole, and only the plan it builds counts scans
             // (measured 8.2.11, 2026-12-10, RM-1102: `{$or: [{x: 3}, {x:
@@ -4826,7 +4907,18 @@ fn rooted_or_scans(
         }
     }
     if every_branch_indexed {
-        total += composed(node?)?;
+        // A branch read through a wildcard index's entry has no index of the
+        // list the subplanner composes from, so the composition fails and
+        // the whole `$or` is planned like any other query: every plan the
+        // enumerator offers, its scans counted (measured 8.2.11, 2026-12-10,
+        // RM-1102: `{$or: [{x: 3}, {y: 1}]}` over `$**` and `y_1` counts the
+        // branches' 1 and 2, then two plans of two scans, 7 before the 4).
+        if !hinted && node.is_some_and(uses_wildcard) {
+            let whole = vec![doc! { "$or": branches.to_vec() }];
+            total += and_scans(&whole, usable, collation, true)?.unwrap_or(0);
+        } else {
+            total += composed(node?)?;
+        }
     }
     Some(total)
 }
@@ -4838,6 +4930,7 @@ fn and_scans(
     parts: &[Document],
     usable: &[Arc<IndexInfo>],
     collation: Option<&Collation>,
+    merge_or_leaves: bool,
 ) -> Option<Option<usize>> {
     use super::enumerator::{and_choices, plans, AndInput, EPred, Memo};
     let eindexes = model_indexes(usable);
@@ -4933,9 +5026,23 @@ fn and_scans(
                 ));
             }
             order.sort_by_key(|(lowest, _)| *lowest);
+            // Branches that are one predicate on an index's leading field
+            // share ONE scan of it (the access planner joins their bounds).
+            let mut shared: Vec<usize> = Vec::new();
             for (_, b) in order {
                 let c = memo.choice(b, at(b)?);
-                total += c.assignments.len();
+                let lone = match c.assignments.as_slice() {
+                    [one] if one.preds.len() == 1 && one.positions == [0] => Some(one.index),
+                    _ => None,
+                };
+                match lone {
+                    Some(index) if merge_or_leaves && shared.contains(&index) => {}
+                    Some(index) => {
+                        shared.push(index);
+                        total += 1;
+                    }
+                    None => total += c.assignments.len(),
+                }
                 if !super::enumerator::buildable(c, &preds, &eindexes) {
                     break;
                 }

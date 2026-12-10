@@ -868,32 +868,60 @@ These are explicit non-goals. Don't add them without a reason.
       per queried path it serves) and an index whose collation is not the
       query's (it serves no predicate on a string and every other)
       (`tests/backlog/test_rm_1102_unmodelled_checks.py::
-      test_the_modelled_shapes_count_mongods_interrupt_checks`). What is
-      left prints none: a wildcard index under an `$or` that names one
-      path twice, or a path another index has too (mongod 7 for `{$or:
-      [{x: 3}, {x: {$gt: 8}}]}` over `$**`, 11 for `{$or: [{x: 3}, {y:
-      1}]}` over `$**` and `y_1`, where this planner's own `OR` of the
-      first is two scans, not mongod's merged one), a compound wildcard
-      index, and `$near` / `$nearSphere` / `$text`, whose mandatory
-      predicate leaves the enumerator one index (mongod 5 for a `$near`
-      beside `y_1`). Split from RM-360 (2026-12-09, Joe).
-      Verify: tests/backlog/test_rm_1102_unmodelled_checks.py::test_a_wildcard_index_under_an_or_counts_its_interrupt_checks
+      test_the_modelled_shapes_count_mongods_interrupt_checks`), and, since
+      2026-12-10, a wildcard index under an `$or` (a branch read through a
+      wildcard entry makes the subplanner's composition fail, so the whole
+      `$or` is planned again and every plan of it counted, the leaves of
+      one path joined into one scan and a pair of `$**` entries counted
+      but never built, as `$**` indexes may not be intersected; a plain
+      index wins a tie with a wildcard entry) and a `$near` / `$nearSphere`
+      (one scan of the one index that serves it)
+      (`test_a_wildcard_index_under_an_or_counts_its_interrupt_checks`,
+      `test_a_near_counts_the_one_scan_of_its_geo_index`). What is left
+      prints none: a contained `$or` of conjunctions beside a clause a plain
+      index serves too, with a wildcard index in the list (mongod 29 for
+      `{$or: [{x: 3, y: 1}, {z: 0}], w: 1}` over `$**` and `w_1`; the port
+      makes 30), and a `$near` under a sort or a hint. `$text` has no count
+      to match: the Rust storage refuses a text index. A compound wildcard
+      index is planned wrongly before it is counted (the item below). Split
+      from RM-360 (2026-12-09, Joe).
+      Verify: tests/backlog/test_rm_1102_unmodelled_checks.py::test_a_contained_or_of_conjunctions_beside_an_indexed_clause_counts_its_checks
       Backlog-ID: RM-1102
-- [ ] **A contained `$or` beside a clause, under a sort, lists plans
-      mongod does not.** mongod 8.2.11 lists three plans for `{$or: [{a:
-      2}, {t: {$in: [5, 3]}}], b: 1}` sorted by `a` over `a_1`, `b_1`,
-      `c_1_d_1` and a multikey `t_1_a_1`: the `SORT` of `b_1`, the `SORT`
-      of the `OR` of `a_1` and `t_1_a_1`, and the walk of `a_1`; this
-      server lists a `SORT_MERGE` of `a_1` and two scans of `t_1_a_1` (the
-      `$in` exploded for the sort) in place of the last two. The
-      randomised plan-list comparison with a sort (the `$or` shapes of
-      RM-852's fuzz, one key sorted, 1,800 shapes, 2026-12-10) differs on
-      20 of them, all with a clause beside the `$or`: an `OR` listed twice
-      where mongod lists it once, a `SORT` plan of an index mongod lists
-      none for, and a walk of the sort's index left out. Split from RM-1108
-      (the rooted `$or`, fixed 2026-12-10).
-      Verify: tests/backlog/test_rm_plan_enumerator_leftovers.py::test_an_exploded_or_beside_a_clause_lists_mongods_plans
-      Backlog-ID: RM-1109
+- [ ] **A compound wildcard index is not planned as mongod plans it.**
+      mongod 8.2.11 reads `{y: 1}` through the compound wildcard index
+      `{y: 1, $**: 1}` (`wildcardProjection` `{x: 1}`) as a `FETCH <-
+      IXSCAN` with `y` bounded and `$_path` unbounded, and `{y: 1, x: 3}`
+      as one scan of `{y, $_path, x}` with all three bounded; this server
+      reads the collection for the first and scans `{$_path, x}` with `y`
+      left to the `FETCH` for the second, so neither the plan nor its
+      `numInterruptChecks` match. Found 2026-12-10 while counting RM-1102's
+      shapes.
+      Verify: tests/backlog/test_rm_plan_enumerator_leftovers.py::test_a_compound_wildcard_index_serves_its_non_wildcard_prefix
+      Backlog-ID: RM-1111
+- [ ] **Leaves of one path beside a clause, under a sort, list a `SORT` of
+      their merged scan.** mongod 8.2.11 lists two plans for `{$or: [{c:
+      {$gt: 0}}, {c: {$gt: 4}}], d: 3}` sorted by `c` over `b_1`,
+      `d_1_t_1`, `c_1_a_1` and a multikey `t_1`: the walk of `c_1_a_1`
+      (the two leaves are one scan, which returns the sort) and the `SORT`
+      of `d_1_t_1`; this server lists a `SORT` of the merged scan too. 3 of
+      the 9 shapes `tools/probes/plan_list_fuzz.py --sort --shape beside
+      --shapes 600` (seed 1) still differs on (2026-12-10, shapes 159, 399
+      and 445).
+      Verify: tests/backlog/test_rm_plan_enumerator_leftovers.py::test_leaves_of_one_path_beside_a_clause_list_no_sort_of_their_merged_scan
+      Backlog-ID: RM-1112
+- [ ] **An outside range a multikey branch's scan decides gets a `FETCH` in
+      its branch.** mongod 8.2.11 lists the `OR` of `{$or: [{d: {$gte: 2,
+      $lt: 3}}, {a: {$in: [0, 4]}}, {b: {$lt: 3}}], t: {$gte: 0, $lt: 3}}`
+      sorted by `b` over `a_1`, `d_1` and a multikey `t_1_b_1` with the
+      `t_1_b_1` branch a bare `IXSCAN` (the range on `t` is rechecked in the
+      `FETCH` above the `OR`); this server wraps that branch in a `FETCH`.
+      The other 5 of the 9 shapes `tools/probes/plan_list_fuzz.py --sort
+      --shape beside --shapes 600` (seed 1) still differs on (shapes 70, 77,
+      401, 437, 578; shape 109 is one more, a `SORT` of the `OR` of two
+      scans of one index listed where mongod lists a `SORT_MERGE`; both
+      2026-12-10).
+      Verify: tests/backlog/test_rm_plan_enumerator_leftovers.py::test_an_outside_range_a_multikey_branch_scan_decides_is_rechecked_above_the_or
+      Backlog-ID: RM-1113
 - [ ] **A `findAndModify` prints no `numInterruptChecks`.** mongod 8.2.11
       counts 26 for a retryable `findAndModify` (measured 2026-11-09,
       time-based yields off); its line takes rounds this server does not

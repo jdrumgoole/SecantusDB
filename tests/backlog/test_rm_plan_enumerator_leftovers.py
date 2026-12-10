@@ -240,7 +240,7 @@ def test_branches_that_collapse_into_one_scan_give_the_sort_before_it_is_merged(
         assert _fuzz_plans(rust_mongo, ix, q, sort) == _fuzz_plans(mongod, ix, q, sort)
 
 
-@pytest.mark.backlog("RM-1109")
+@pytest.mark.backlog_fixed("RM-1109")
 def test_an_exploded_or_beside_a_clause_lists_mongods_plans(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 lists three plans for `{$or: [{a: 2}, {t: {$in: [5,
     3]}}], b: 1}` sorted by `a` over `a_1`, `b_1`, `c_1_d_1` and a multikey
@@ -253,3 +253,61 @@ def test_an_exploded_or_beside_a_clause_lists_mongods_plans(rust_mongo: Any, mon
     want = _fuzz_plans(mongod, ix, q, {"a": 1})
     assert len(want) == 3
     assert _fuzz_plans(rust_mongo, ix, q, {"a": 1}) == want
+
+
+@pytest.mark.backlog("RM-1112")
+def test_leaves_of_one_path_beside_a_clause_list_no_sort_of_their_merged_scan(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """mongod 8.2.11 lists two plans for `{$or: [{c: {$gt: 0}}, {c: {$gt:
+    4}}], d: 3}` sorted by `c` over `b_1`, `d_1_t_1`, `c_1_a_1` and a
+    multikey `t_1`: the walk of `c_1_a_1` (the two leaves are one scan, which
+    returns the sort) and the `SORT` of `d_1_t_1`. This server lists a
+    `SORT` of the merged scan as well (the sort fuzz of
+    `tools/probes/plan_list_fuzz.py`, seed 1, shape 159)."""
+    q = {"$or": [{"c": {"$gt": 0}}, {"c": {"$gt": 4}}], "d": 3}
+    ix = ["b", [("d", 1), ("t", 1)], [("c", 1), ("a", 1)], "t"]
+    want = _fuzz_plans(mongod, ix, q, {"c": 1})
+    assert len(want) == 2
+    assert _fuzz_plans(rust_mongo, ix, q, {"c": 1}) == want
+
+
+@pytest.mark.backlog("RM-1113")
+def test_an_outside_range_a_multikey_branch_scan_decides_is_rechecked_above_the_or(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """mongod 8.2.11 lists the `OR` of `{$or: [{d: {$gte: 2, $lt: 3}}, {a:
+    {$in: [0, 4]}}, {b: {$lt: 3}}], t: {$gte: 0, $lt: 3}}` sorted by `b`
+    over `a_1`, `d_1` and a multikey `t_1_b_1` with the `t_1_b_1` branch a
+    bare `IXSCAN` (the range on `t` is rechecked in the `FETCH` above the
+    `OR`); this server puts a `FETCH` over that branch (the sort fuzz,
+    seed 1, shape 77)."""
+    q = {
+        "$or": [{"d": {"$gte": 2, "$lt": 3}}, {"a": {"$in": [0, 4]}}, {"b": {"$lt": 3}}],
+        "t": {"$gte": 0, "$lt": 3},
+    }
+    ix = ["a", "d", [("t", 1), ("b", 1)]]
+    assert _fuzz_plans(rust_mongo, ix, q, {"b": 1}) == _fuzz_plans(mongod, ix, q, {"b": 1})
+
+
+@pytest.mark.backlog("RM-1111")
+def test_a_compound_wildcard_index_serves_its_non_wildcard_prefix(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """mongod 8.2.11 reads `{y: 1}` through the compound wildcard index `{y:
+    1, $**: 1}` (`wildcardProjection` `{x: 1}`): `FETCH <- IXSCAN` with `y`
+    bounded and `$_path` unbounded; this server reads the collection, and
+    for `{y: 1, x: 3}` scans `{$_path, x}` with `y` left to the `FETCH`."""
+
+    def plan(client: Any, query: dict) -> str:
+        client.drop_database("rmfuzzc")
+        col = client.rmfuzzc.c
+        col.insert_many([{"_id": n, "x": n, "y": n % 3} for n in range(300)])
+        col.create_index([("y", 1), ("$**", 1)], wildcardProjection={"x": 1})
+        got = client.rmfuzzc.command(
+            "explain", {"find": "c", "filter": query}, verbosity="queryPlanner"
+        )["queryPlanner"]["winningPlan"]
+        return _shape(got) + str(got.get("inputStage", {}).get("keyPattern"))
+
+    for query in ({"y": 1}, {"y": 1, "x": 3}):
+        assert plan(rust_mongo, query) == plan(mongod, query)
