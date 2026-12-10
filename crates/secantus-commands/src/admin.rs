@@ -2843,6 +2843,18 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
     if !planned.is_empty() {
         if let Some(failed) = run_index_build(ctx, storage, doc, &coll, &planned, &mut build_line)?
         {
+            // A build that failed has its thread's line as well, where this
+            // server ran it as mongod's thread does, and its command's
+            // `checkForInterruptNoAssert` once the wait on the build threw
+            // (`create_indexes_cmd.cpp`).
+            if build_line.is_some() && (scans || scans_buckets) {
+                log_build_line(ctx, storage, doc, &coll, &build_line, build_started);
+                secantus_core::deadline::count_checks(if ctx.replica_set_name.is_some() {
+                    9
+                } else {
+                    4
+                });
+            }
             return Ok(failed);
         }
         any_created = true;
@@ -2851,38 +2863,10 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
     // once for a request's indexes, with the global IS it takes (measured
     // 8.2.11, 2026-10-24; RM-299). An empty collection builds in the
     // command, which logs alone.
-    let build_storage = crate::opdebug::storage_section(storage.operation_counts().as_ref(), None);
-    std::mem::drop(build_counts);
     if any_created && (scans || scans_buckets) {
-        // A time-series collection's index is built on its buckets (RM-484).
-        let built_on = crate::opdebug::buckets_of(ctx, "createIndexes", &ctx.db_name, &coll)
-            .unwrap_or_else(|| coll.clone());
-        let mut attr = doc! {
-            "type": "none",
-            "isFromUserConnection": false,
-            "ns": format!("{}.{built_on}", ctx.db_name),
-            "collectionType": crate::opdebug::line_collection_type(ctx, &ctx.db_name, &built_on, true),
-            "command": doc.clone(),
-            "numYields": 0_i64,
-        };
-        if let Some(s) = build_storage {
-            attr.insert("storage", s);
-        }
-        // The checks the build thread made, where this server built the
-        // indexes as mongod's thread does (RM-1104).
-        if let Some(b) = &build_line {
-            attr.insert("numYields", b.yields);
-            attr.insert("numInterruptChecks", b.checks);
-            attr.insert("locks", b.locks.clone());
-            attr.insert("flowControl", doc! {"acquireCount": b.flow_control});
-            attr.insert(
-                "queues",
-                doc! {"ingress": {}, "execution": {"admissions": b.admissions}},
-            );
-            attr = crate::opdebug::reorder(attr, crate::opdebug::LINE_ORDER);
-        }
-        crate::slowop::statement("STORAGE", attr, build_started.elapsed());
+        log_build_line(ctx, storage, doc, &coll, &build_line, build_started);
     }
+    std::mem::drop(build_counts);
 
     let after = storage
         .list_indexes(&ctx.db_name, &coll)
@@ -3010,6 +2994,48 @@ fn wait_for_builds_of(
     Ok(waited)
 }
 
+/// The build thread's `Slow query` line (type `none`, not from a user
+/// connection, once for a request's indexes, with the global `IS` it takes
+/// for its statistics; measured 8.2.11, 2026-10-24, RM-299), with the checks
+/// and locks the build thread made where this server built the indexes as
+/// mongod's thread does (RM-1104).
+fn log_build_line(
+    ctx: &CommandContext,
+    storage: &dyn crate::Storage,
+    doc: &Document,
+    coll: &str,
+    build_line: &Option<crate::index_build_locker::BuildLine>,
+    started: std::time::Instant,
+) {
+    let build_storage = crate::opdebug::storage_section(storage.operation_counts().as_ref(), None);
+    // A time-series collection's index is built on its buckets (RM-484).
+    let built_on = crate::opdebug::buckets_of(ctx, "createIndexes", &ctx.db_name, coll)
+        .unwrap_or_else(|| coll.to_string());
+    let mut attr = doc! {
+        "type": "none",
+        "isFromUserConnection": false,
+        "ns": format!("{}.{built_on}", ctx.db_name),
+        "collectionType": crate::opdebug::line_collection_type(ctx, &ctx.db_name, &built_on, true),
+        "command": doc.clone(),
+        "numYields": 0_i64,
+    };
+    if let Some(s) = build_storage {
+        attr.insert("storage", s);
+    }
+    if let Some(b) = build_line {
+        attr.insert("numYields", b.yields);
+        attr.insert("numInterruptChecks", b.checks);
+        attr.insert("locks", b.locks.clone());
+        attr.insert("flowControl", doc! {"acquireCount": b.flow_control});
+        attr.insert(
+            "queues",
+            doc! {"ingress": {}, "execution": {"admissions": b.admissions}},
+        );
+        attr = crate::opdebug::reorder(attr, crate::opdebug::LINE_ORDER);
+    }
+    crate::slowop::statement("STORAGE", attr, started.elapsed());
+}
+
 /// mongod's `writeConcernError` beside a build's interruption (8.2.11).
 fn build_write_concern_error(code: i32, code_name: &str, errmsg: &str) -> Document {
     doc! {
@@ -3122,6 +3148,9 @@ fn run_index_build(
     // point: a point it has not covered is waited for.
     let waited = !storage.oplog_majority_reached(interceptors_at);
     locker.scan_start(waited);
+    // Whether the build had reached its commit, where a unique index finds
+    // the keys two documents share.
+    let committing = std::cell::Cell::new(false);
     let built = storage
         .run_index_build(&uuid, memory)
         .map(|()| {
@@ -3147,6 +3176,7 @@ fn run_index_build(
             locker.second_drain();
             pause("hangIndexBuildBeforeCommit");
             let _x = exclusive().map_err(Failure::Command)?;
+            committing.set(true);
             storage
                 .commit_index_build(&uuid)
                 .map_err(Failure::Storage)?;
@@ -3221,6 +3251,16 @@ fn run_index_build(
     } else {
         match &failure {
             Failure::Storage(StorageError::DuplicateKey(info)) => {
+                if committing.get() {
+                    // A duplicate key is found at the commit, after every
+                    // stage before it, and the build thread's line counts
+                    // the commit's grants and its last check as for a build
+                    // that succeeds (73 over twelve documents on mongod
+                    // 8.2.11, 2026-12-10).
+                    locker.commit();
+                    locker.unregister();
+                    *line = Some(locker.line());
+                }
                 let mut cause = IndexBuildAbort::new(11000, "DuplicateKey", info.errmsg.clone());
                 let mut reply = doc! {
                     "ok": 0.0,

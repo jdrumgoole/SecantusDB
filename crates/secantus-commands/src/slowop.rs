@@ -790,12 +790,14 @@ pub fn with_interrupt_checks(
                 _ => false,
             },
             "listIndexes" | "listCollections" | "collStats" | "ping" | "buildInfo" => true,
-            // A `createIndexes` that succeeded, over an ordinary collection:
-            // the checks of one that failed (mongod's count then is its
-            // own: 27 for a duplicate key at the commit), of a time-series
-            // collection and of a transaction are not where mongod's are.
+            // A `createIndexes` that succeeded, or failed with a duplicate
+            // key at its build's commit (the command's own wait threw, one
+            // check more: 27 over twelve documents, RM-1104), over an
+            // ordinary collection: the checks of one that failed otherwise,
+            // of a time-series collection and of a transaction are not where
+            // mongod's are.
             "createIndexes" => {
-                attr.get("errName").is_none()
+                matches!(attr.get_str("errName"), Err(_) | Ok("DuplicateKey"))
                     && target_collection(name, request).is_some_and(|c| {
                         crate::opdebug::collection_type(ctx, &ctx.db_name, c) == "normal"
                     })

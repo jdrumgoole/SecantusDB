@@ -164,6 +164,37 @@ pub const PARALLEL_ARRAYS_MESSAGE: &str = "cannot sort with keys that are parall
 /// mongod refuses only for a SORT -- the same paths in a `find` filter, a
 /// `$group` `_id`, a projection or a `$sortArray` resolve happily.
 pub fn sort_key_refusal<'a>(doc: &'a Document, paths: &[&'a str]) -> Option<SortKeyRefusal<'a>> {
+    match key_walk_refusal(doc, paths)? {
+        KeyWalkRefusal::Parallel { .. } => Some(SortKeyRefusal::ParallelArrays),
+        KeyWalkRefusal::Ambiguous(part, items) => Some(SortKeyRefusal::Ambiguous(part, items)),
+    }
+}
+
+/// Why mongod's B-tree key generator refuses to build the keys of one
+/// document for an index (code 171 or 16746): the walk [`sort_key_refusal`]
+/// describes, which a sort and an index build share
+/// (`BtreeKeyGenerator::_getKeysWithArray`). A sort reports it as its own
+/// error; an index as `cannot index parallel arrays [<found>] [<first>]`
+/// (see [`parallel_arrays_message`]).
+#[derive(Debug, PartialEq)]
+pub enum KeyWalkRefusal<'a> {
+    /// Two paths meet two different arrays. `found` is the field name of the
+    /// array met second, `first` of the one met first (the names of the
+    /// BSON elements, as mongod's message prints them).
+    Parallel { found: &'a str, first: &'a str },
+    /// See [`SortKeyRefusal::Ambiguous`].
+    Ambiguous(&'a str, &'a Vec<Bson>),
+}
+
+/// mongod's message for [`KeyWalkRefusal::Parallel`] (code 171,
+/// `assertParallelArrays`).
+pub fn parallel_arrays_message(found: &str, first: &str) -> String {
+    format!("cannot index parallel arrays [{found}] [{first}]")
+}
+
+/// What mongod's key generator refuses to index `doc` under the key-pattern
+/// paths `paths`, or `None` (see [`sort_key_refusal`] for the walk).
+pub fn key_walk_refusal<'a>(doc: &'a Document, paths: &[&'a str]) -> Option<KeyWalkRefusal<'a>> {
     let fields: Vec<Option<KeyPath<'a>>> = paths
         .iter()
         .map(|p| {
@@ -204,6 +235,8 @@ struct KeyPath<'a> {
 struct Positional<'a> {
     array: &'a Vec<Bson>,
     dotted: Option<&'a Bson>,
+    /// The field name of `dotted`, as mongod prints it in a message.
+    dotted_name: &'a str,
     rest: &'a str,
 }
 
@@ -231,50 +264,55 @@ fn split_component(path: &str) -> (&str, &str) {
 }
 
 /// mongod's `extractElementAtPathOrArrayAlongPath`: follow `path` through
-/// documents, stopping at the first array; the value and what is left of the
-/// path.
-fn along_path<'a>(c: Container<'a>, path: &'a str) -> (Option<&'a Bson>, &'a str) {
+/// documents, stopping at the first array; the value, what is left of the
+/// path and the field name of the element found (its last component).
+fn along_path_named<'a>(c: Container<'a>, path: &'a str) -> (Option<&'a Bson>, &'a str, &'a str) {
     let (head, rest) = split_component(path);
     match c.get(head) {
-        None => (None, rest),
-        Some(v @ Bson::Array(_)) => (Some(v), rest),
-        Some(v) if rest.is_empty() => (Some(v), rest),
-        Some(Bson::Document(d)) => along_path(Container::Doc(d), rest),
-        Some(_) => (None, rest),
+        None => (None, rest, head),
+        Some(v @ Bson::Array(_)) => (Some(v), rest, head),
+        Some(v) if rest.is_empty() => (Some(v), rest, head),
+        Some(Bson::Document(d)) => along_path_named(Container::Doc(d), rest),
+        Some(_) => (None, rest, head),
     }
+}
+
+fn along_path<'a>(c: Container<'a>, path: &'a str) -> (Option<&'a Bson>, &'a str) {
+    let (v, rest, _) = along_path_named(c, path);
+    (v, rest)
 }
 
 fn refusal_walk<'a>(
     obj: Container<'a>,
     fields: &[Option<KeyPath<'a>>],
-) -> Option<SortKeyRefusal<'a>> {
-    let mut array: Option<&'a Vec<Bson>> = None;
+) -> Option<KeyWalkRefusal<'a>> {
+    let mut array: Option<(&'a Vec<Bson>, &'a str)> = None;
     let mut through: Vec<(usize, &'a str)> = Vec::new();
     for (i, field) in fields.iter().enumerate() {
         let Some(field) = field else { continue };
         let (head, _) = split_component(field.path);
-        let (found, rest) = if obj.get(head).is_some() {
+        let (found, rest, name) = if obj.get(head).is_some() {
             if let Some(p) = field.positional {
-                return Some(SortKeyRefusal::Ambiguous(head, p.array));
+                return Some(KeyWalkRefusal::Ambiguous(head, p.array));
             }
-            along_path(obj, field.path)
+            along_path_named(obj, field.path)
         } else if let Some(p) = field.positional {
-            (p.dotted, p.rest)
+            (p.dotted, p.rest, p.dotted_name)
         } else {
-            (None, "")
+            (None, "", "")
         };
         if let Some(Bson::Array(a)) = found {
             match array {
-                None => array = Some(a),
-                Some(seen) if !std::ptr::eq(seen, a) => {
-                    return Some(SortKeyRefusal::ParallelArrays);
+                None => array = Some((a, name)),
+                Some((seen, first)) if !std::ptr::eq(seen, a) => {
+                    return Some(KeyWalkRefusal::Parallel { found: name, first });
                 }
                 Some(_) => {}
             }
             through.push((i, rest));
         }
     }
-    let array = array?;
+    let (array, _) = array?;
     let mut next: Vec<Option<KeyPath<'a>>> = vec![None; fields.len()];
     let mut live = false;
     for (i, rest) in through {
@@ -283,18 +321,19 @@ fn refusal_walk<'a>(
         }
         let (part, tail) = split_component(rest);
         let positional = index_component(part).and_then(|n| array.get(n)).map(|elt| {
-            let (dotted, rest) = if tail.is_empty() {
-                (Some(elt), "")
+            let (dotted, rest, dotted_name) = if tail.is_empty() {
+                (Some(elt), "", part)
             } else {
                 match elt {
-                    Bson::Document(d) => along_path(Container::Doc(d), tail),
-                    Bson::Array(a) => along_path(Container::Arr(a), tail),
-                    _ => (None, ""),
+                    Bson::Document(d) => along_path_named(Container::Doc(d), tail),
+                    Bson::Array(a) => along_path_named(Container::Arr(a), tail),
+                    _ => (None, "", ""),
                 }
             };
             Positional {
                 array,
                 dotted,
+                dotted_name,
                 rest,
             }
         });
@@ -718,6 +757,60 @@ mod tests {
             };
             assert_eq!(got, want, "{doc} sorted by {paths:?}");
         }
+    }
+
+    /// The names an index's `cannot index parallel arrays [found] [first]`
+    /// prints, measured on mongod 8.2.11 (2026-12-10, RM-1110).
+    #[test]
+    fn parallel_arrays_message_names_the_fields_as_mongod_does() {
+        let cases: Vec<(bson::Document, Vec<&str>, &str)> = vec![
+            (
+                doc! {"a": [1, 2], "b": [3, 4]},
+                vec!["a", "b"],
+                "cannot index parallel arrays [b] [a]",
+            ),
+            (
+                doc! {"a": [1, 2], "b": [3, 4]},
+                vec!["b", "a"],
+                "cannot index parallel arrays [a] [b]",
+            ),
+            (
+                doc! {"x": {"y": [1]}, "z": [2]},
+                vec!["x.y", "z"],
+                "cannot index parallel arrays [z] [y]",
+            ),
+            (
+                doc! {"x": [{"y": 1}], "z": [{"w": 2}]},
+                vec!["x.y", "z.w"],
+                "cannot index parallel arrays [z] [x]",
+            ),
+            (
+                doc! {"a": [{"b": [1], "c": [2]}]},
+                vec!["a.b", "a.c"],
+                "cannot index parallel arrays [c] [b]",
+            ),
+        ];
+        for (doc, paths, want) in cases {
+            match super::key_walk_refusal(&doc, &paths) {
+                Some(super::KeyWalkRefusal::Parallel { found, first }) => {
+                    assert_eq!(
+                        super::parallel_arrays_message(found, first),
+                        want,
+                        "{doc} indexed by {paths:?}"
+                    )
+                }
+                other => panic!("{doc} indexed by {paths:?}: {other:?}"),
+            }
+        }
+        // Not parallel: one array met twice, a scalar beside an array.
+        assert_eq!(
+            super::key_walk_refusal(&doc! {"a": [{"x": 1, "y": 2}]}, &["a.x", "a.y"]),
+            None
+        );
+        assert_eq!(
+            super::key_walk_refusal(&doc! {"a": [1], "b": 2}, &["a", "b"]),
+            None
+        );
     }
 
     /// mongod refuses to create a field under a non-document (`PathNotViable`,
