@@ -900,24 +900,41 @@ These are explicit non-goals. Don't add them without a reason.
       RM-360 (2026-12-09, Joe). Blocked on RM-357.
       Verify: tests/backlog/test_rm_355_364.py::test_a_find_and_modify_counts_its_interrupt_checks
       Backlog-ID: RM-1103
-- [ ] **`createIndexes` and the other DDL print no `numInterruptChecks`.**
-      mongod 8.2.11 counts `create` 13, `drop` 17 and `createIndexes` 73 (a
-      twelve-document collection; measured 2026-11-07, 2026-11-12): their
-      write units and index build phases check where this server has not
-      been made to. The coarse `deadline::check_now` polls of the index
-      build are this server's own, uncounted; `bulkWrite` too. Split from
-      RM-360 (2026-12-09, Joe). Measured 2026-12-09 (mongod 8.2.11,
-      time-based yields off), `createIndexes` of one index over n
-      documents counts 24 when the collection is empty and 49 + 2n
-      otherwise (n = 1 to 900); two indexes 24, and 49 + 3n: one check per
-      document scanned, one per key each index's bulk load inserts, and a
-      fixed 49 whatever the number of indexes. From 1000 documents each
-      yield of the scan (every 1000 iterations) adds 4 (2053 at 1000, 4057
-      at 2000). The per-document part fits `scan_and_load`; the fixed 24
-      and 49 are spread over mongod's locks, build phases and oplog writes
-      (`IndexBuildsCoordinator`, `MultiIndexBlock`), which need mongod's
-      source to place, not a constant (declined 2026-12-09 for that reason).
-      Verify: tests/backlog/test_rm_355_364.py::test_create_indexes_counts_its_interrupt_checks
+- [ ] **`createIndexes`'s command line and the other DDL print no
+      `numInterruptChecks`.** mongod 8.2.11 counts `create` 13 and `drop` 17
+      (measured 2026-11-07, 2026-11-12), and a `createIndexes` writes TWO
+      lines: the index build thread's, whose count this server now prints
+      (RM-1104, 2026-12-10: `test_an_index_build_counts_its_interrupt_checks`)
+      and the connection's own, which it still does not. The connection's
+      line counts 24 over an empty collection, 18 over none (the
+      collection is created), 13 for an index already there and 26 beside
+      a build (25 on some runs), measured 2026-12-10 and stable across
+      runs; its checks are mostly lock grants (`Locker::_lockBegin`: the
+      line's `locks` total plus 4 to 10), so they cannot match until the
+      line's `locks` do: this server's connection line lists the BUILD's
+      locks too (`Collection W 3, w 5`, `Global r 4, w 8`, `RSTL w 11`
+      against mongod's `W 1, w 1`, `r 4, w 2`, `w 6`) and the build thread's
+      line lists none (mongod's: `Global r 2, w 7`, `Database r 2, w 7`,
+      `Collection r 1, w 5, W 2`, `RSTL w 10`, `Mutex r 1`, `oplog r 1`,
+      38 grants of the 49), with `flowControl 5` and 7 execution
+      admissions against this server's none. The build thread's fixed 49
+      was split by phase from `currentOp` at mongod's failpoints (13
+      before `_buildIndex`, 6 more to the scan's start, then 1 + 2n to the
+      end of the scan, 5 for the first drain, 8 to `hangIndexBuildBeforeCommit`,
+      15 to the commit's end and 1 as it unregisters; the 8 and 15 are
+      each good to one), and `run_index_build` charges those as measured
+      constants, not per lock: when the build thread's locks are modelled
+      (the work above) they replace the lock-grant part of the 13, 6, 1,
+      5, 8 and 15. Also open: a scan's yield (every 1,000 documents; 4
+      checks, counted) does not add to the build line's `numYields` or its
+      locks as mongod's does; a build this server runs outside
+      `run_index_build` (a collection created by the same command, a
+      transaction) and a build that fails (mongod's count then is 23 for a
+      parallel-arrays failure at the first document) print no count. The
+      coarse `deadline::check_now` polls of the index build are this
+      server's own, uncounted; `bulkWrite` too. Split from RM-360
+      (2026-12-09, Joe).
+      Verify: tests/backlog/test_rm_355_364.py::test_create_indexes_counts_its_own_interrupt_checks
       Backlog-ID: RM-1104
 - [ ] **Operations this server runs another way than mongod's plan say
       less.** Since RM-023 a read or a write's read that a stream runs as
