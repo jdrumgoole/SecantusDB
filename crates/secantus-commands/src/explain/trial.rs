@@ -28,7 +28,9 @@ use std::collections::HashMap;
 use std::collections::{BTreeSet, VecDeque};
 
 /// Each index's entries, by name and direction.
-type Entries = HashMap<(String, bool), Vec<Entry>>;
+/// By index name and direction, and whether its keys hold the slot of a
+/// compound wildcard entry that names no path.
+type Entries = HashMap<(String, bool, bool), Vec<Entry>>;
 
 /// A stage being stepped one work at a time.
 struct Stage<'a> {
@@ -94,7 +96,14 @@ impl<'a> Stage<'a> {
         let scan = match node {
             Node::IxScan(ix) | Node::CountScan(ix) | Node::DistinctScan(ix, _, _) => {
                 let all = cache
-                    .entry((ix.index.name.clone(), ix.backward))
+                    .entry((
+                        ix.index.name.clone(),
+                        ix.backward,
+                        ix.index
+                            .wildcard
+                            .as_ref()
+                            .is_some_and(|w| w.value_at.is_some()),
+                    ))
                     .or_insert_with(|| entries(&ix.index, ix.backward, env));
                 Some(Scan::over(ix, all))
             }

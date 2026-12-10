@@ -227,6 +227,38 @@ pub(crate) fn reversed_key(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The scan of a compound wildcard index's entry that names no path, with
+/// the slot its keys hold the value under `$_path` in: bounded in full, as
+/// mongod bounds it, and not printed.
+fn with_value_slot(ix: &IxScan) -> Option<IxScan> {
+    let (at, value_dir) = ix.index.wildcard.as_ref()?.value_at?;
+    let mut index = (*ix.index).clone();
+    let mut key = Document::new();
+    for (i, (field, dir)) in ix.index.key.iter().enumerate() {
+        if i == at {
+            key.insert("$value", value_dir);
+        }
+        // `$_path` is stored ascending (and bounded in full).
+        let dir = if *field == "$_path" {
+            Bson::Int32(1)
+        } else {
+            dir.clone()
+        };
+        key.insert(field.clone(), dir);
+    }
+    if at == ix.index.key.len() {
+        key.insert("$value", value_dir);
+    }
+    index.key = key;
+    index.multikey_paths.insert(at, Vec::new());
+    let mut scan = ix.clone();
+    if !scan.bounds.is_empty() {
+        scan.bounds.insert(at, vec![Interval::all()]);
+    }
+    scan.index = std::sync::Arc::new(index);
+    Some(scan)
+}
+
 /// The index's entries, unordered.
 pub(crate) fn entries(index: &IndexInfo, backward: bool, env: &Env) -> Vec<Entry> {
     let fields = index.fields();
@@ -239,19 +271,72 @@ pub(crate) fn entries(index: &IndexInfo, backward: bool, env: &Env) -> Vec<Entry
             continue;
         }
         // A wildcard index's entries (an entry of it for one path reads them all): `$_path`, then the value
-        // under it, one key for each leaf the document holds.
-        if let Some(wild) = index.wildcard.as_ref().filter(|w| w.path.is_some()) {
-            let mut keys: Vec<Vec<Vec<u8>>> =
+        // under it, one key for each leaf the document holds, crossed with
+        // the keys of the fields of a compound index beside it.
+        if let Some(wild) = index.wildcard.as_ref().filter(|w| w.expanded) {
+            let at_path = fields.iter().position(|(f, _)| *f == "$_path").unwrap_or(0);
+            let mut keys: Vec<Vec<Vec<u8>>> = Vec::new();
+            let mut leaves: Vec<(Bson, Bson)> =
                 secantus_core::wildcard::leaves(doc, &wild.projection)
                     .keys
                     .into_iter()
-                    .map(|(p, v)| {
-                        vec![
-                            directed(&Bson::String(p), false, None),
-                            directed(&v, reversed(fields[1].1), collation),
-                        ]
-                    })
+                    .map(|(p, v)| (Bson::String(p), v))
                     .collect();
+            // A compound index keys a document that holds nothing under its
+            // wildcard field too, ahead of the rest (measured 8.2.11,
+            // 2026-12-10: a scan of `{y: 1}` meets such a document first).
+            if leaves.is_empty() && wild.value_at.is_some() {
+                leaves.push((Bson::MinKey, Bson::MinKey));
+            }
+            for (p, v) in leaves {
+                let mut rows: Vec<Vec<Vec<u8>>> = vec![Vec::new()];
+                for (at, (field, dir)) in fields.iter().enumerate() {
+                    let values: Vec<Bson> = if at == at_path {
+                        vec![p.clone()]
+                    } else if wild.path.is_some() && at == at_path + 1 {
+                        vec![v.clone()]
+                    } else {
+                        let mut vs = values_at(doc, field).0;
+                        if vs.is_empty() {
+                            vs.push(Bson::Null);
+                        }
+                        vs
+                    };
+                    // `$_path` is a plain string, whatever the index's collation.
+                    let is_path = at == at_path;
+                    let mut encoded: Vec<Vec<u8>> = values
+                        .iter()
+                        // `$_path` is stored ascending, whatever an entry that
+                        // names no path prints for it.
+                        .map(|v| {
+                            let dir = if is_path { 1 } else { *dir };
+                            directed(v, reversed(dir), collation.filter(|_| !is_path))
+                        })
+                        .collect();
+                    encoded.sort();
+                    encoded.dedup();
+                    // The slot under `$_path` an entry that names no path
+                    // does not print.
+                    let hidden = wild.value_at.filter(|_| is_path);
+                    rows = rows
+                        .into_iter()
+                        .flat_map(|row| {
+                            encoded.iter().map(move |e| {
+                                let mut next = row.clone();
+                                next.push(e.clone());
+                                next
+                            })
+                        })
+                        .collect();
+                    if let Some((_, value_dir)) = hidden {
+                        let value = directed(&v, reversed(value_dir), collation);
+                        for row in &mut rows {
+                            row.push(value.clone());
+                        }
+                    }
+                }
+                keys.extend(rows);
+            }
             keys.sort();
             keys.dedup();
             out.extend(keys.into_iter().map(|k| (k, row)));
@@ -533,6 +618,8 @@ impl Scan {
     /// A scan of `ix` over the index's entries, `all` (unordered), which
     /// several scans of one index may share.
     pub(crate) fn over(ix: &IxScan, all: &[Entry]) -> Scan {
+        let slotted = with_value_slot(ix);
+        let ix = slotted.as_ref().unwrap_or(ix);
         let fields = ix.index.fields();
         let ranges: Vec<Ranges> = if ix.no_bounds {
             vec![]
@@ -545,7 +632,16 @@ impl Scan {
                 })
                 .collect()
         };
-        let contiguous = contiguous(&ix.bounds);
+        // The entry that names no path is checked against bounds one field
+        // shorter than the keys it scans, which mongod does not run as one
+        // range: the key past the bounds is examined (measured 8.2.11,
+        // 2026-12-10).
+        let contiguous = contiguous(&ix.bounds)
+            && !ix
+                .index
+                .wildcard
+                .as_ref()
+                .is_some_and(|w| w.value_at.is_some());
         // A single run of keys examines none outside it, so only the run's
         // entries are kept (and sorted); whether a key follows the run is
         // all that is asked of the rest.
@@ -579,7 +675,14 @@ impl Scan {
             ranges,
             contiguous,
             ended_beyond: false,
-            multikey: ix.index.is_multikey(),
+            // The entry that names no path scans an index that holds arrays
+            // under the wildcard field, though it prints no multikey path.
+            multikey: ix.index.is_multikey()
+                || ix
+                    .index
+                    .wildcard
+                    .as_ref()
+                    .is_some_and(|w| w.value_at.is_some() && !w.arrays.is_empty()),
             filter: ix.filter.clone(),
             pos: 0,
             started: false,

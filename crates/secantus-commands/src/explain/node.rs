@@ -50,12 +50,20 @@ pub(crate) struct Wildcard {
     pub arrays: std::collections::BTreeSet<String>,
     /// For the entry of one queried path: that path.
     pub path: Option<String>,
+    /// The entry mongod expands the index to for a query, for one path or
+    /// for none; not the index itself.
+    pub expanded: bool,
+    /// For the entry of a compound index that names no path (`{y: 1,
+    /// $_path: 1}`): where the keys it reads hold the value under
+    /// `$_path`, a slot the entry does not print and bounds in full, and its
+    /// direction.
+    pub value_at: Option<(usize, i64)>,
 }
 
 impl IndexInfo {
     /// A wildcard index itself, not yet expanded to a path.
     pub fn is_wildcard_base(&self) -> bool {
-        self.wildcard.as_ref().is_some_and(|w| w.path.is_none())
+        self.wildcard.as_ref().is_some_and(|w| !w.expanded)
     }
 
     /// A `2d` index: mongod tracks no multikey paths for it.

@@ -255,7 +255,7 @@ def test_an_exploded_or_beside_a_clause_lists_mongods_plans(rust_mongo: Any, mon
     assert _fuzz_plans(rust_mongo, ix, q, {"a": 1}) == want
 
 
-@pytest.mark.backlog("RM-1112")
+@pytest.mark.backlog_fixed("RM-1112")
 def test_leaves_of_one_path_beside_a_clause_list_no_sort_of_their_merged_scan(
     rust_mongo: Any, mongod: Any
 ) -> None:
@@ -272,7 +272,7 @@ def test_leaves_of_one_path_beside_a_clause_list_no_sort_of_their_merged_scan(
     assert _fuzz_plans(rust_mongo, ix, q, {"c": 1}) == want
 
 
-@pytest.mark.backlog("RM-1113")
+@pytest.mark.backlog_fixed("RM-1113")
 def test_an_outside_range_a_multikey_branch_scan_decides_is_rechecked_above_the_or(
     rust_mongo: Any, mongod: Any
 ) -> None:
@@ -290,7 +290,7 @@ def test_an_outside_range_a_multikey_branch_scan_decides_is_rechecked_above_the_
     assert _fuzz_plans(rust_mongo, ix, q, {"b": 1}) == _fuzz_plans(mongod, ix, q, {"b": 1})
 
 
-@pytest.mark.backlog("RM-1111")
+@pytest.mark.backlog_fixed("RM-1111")
 def test_a_compound_wildcard_index_serves_its_non_wildcard_prefix(
     rust_mongo: Any, mongod: Any
 ) -> None:
@@ -311,3 +311,60 @@ def test_a_compound_wildcard_index_serves_its_non_wildcard_prefix(
 
     for query in ({"y": 1}, {"y": 1, "x": 3}):
         assert plan(rust_mongo, query) == plan(mongod, query)
+
+
+@pytest.mark.backlog("RM-1115")
+def test_a_compound_wildcard_index_keys_a_document_with_no_wildcard_leaf(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """mongod 8.2.11 keeps one key for a document with nothing under the
+    wildcard field of `{y: 1, $**: 1}` (`validate` counts 4 keys for 4
+    documents, two of them leafless); this server's storage keys none (2)."""
+
+    def keys(client: Any) -> dict:
+        client.drop_database("rm1114")
+        col = client.rm1114.c
+        col.insert_many(
+            [
+                {"_id": 1, "y": 1, "x": 1},
+                {"_id": 2, "y": 1, "x": 5},
+                {"_id": 3, "y": 2},
+                {"_id": 4, "y": 3, "v": 1},
+            ]
+        )
+        col.create_index([("y", 1), ("$**", 1)], name="cw", wildcardProjection={"x": 1})
+        return client.rm1114.command("validate", "c", full=True)["keysPerIndex"]
+
+    assert keys(rust_mongo) == keys(mongod)
+
+
+@pytest.mark.backlog("RM-1115")
+def test_a_descending_compound_wildcard_index_counts_the_keys_mongod_does(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """`{y: {$in: [0, 2]}}` over `{y: -1, $**: 1}` examines 102 keys on
+    mongod 8.2.11 and 101 on this server."""
+
+    def examined(client: Any) -> int:
+        client.drop_database("rm1115")
+        col = client.rm1115.c
+        docs = []
+        for n in range(120):
+            d: dict = {"_id": n, "y": n % 3, "w": n % 5}
+            if n % 4 == 0:
+                d["x"] = n % 7
+            elif n % 4 == 1:
+                d["x"] = [n % 7, (n + 3) % 7]
+            elif n % 4 == 2:
+                d["v"] = n % 5
+            docs.append(d)
+        col.insert_many(docs)
+        col.create_index([("y", -1), ("$**", 1)], wildcardProjection={"x": 1})
+        got = client.rm1115.command(
+            "explain",
+            {"find": "c", "filter": {"y": {"$in": [0, 2]}}},
+            verbosity="executionStats",
+        )
+        return got["executionStats"]["totalKeysExamined"]
+
+    assert examined(rust_mongo) == examined(mongod)

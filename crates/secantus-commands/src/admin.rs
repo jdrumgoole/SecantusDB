@@ -4311,6 +4311,26 @@ fn index_spec_fields_problem(spec: &Document) -> Option<CommandError> {
                         "The 'wildcardProjection' field can't be an empty object",
                     ));
                 }
+                // A compound key's projection is an inclusion or an exclusion
+                // (`_id` apart), told before it is parsed (8.2.11, 2026-12-10).
+                if key.is_some_and(|k| k.len() > 1) {
+                    let falsy = |v: &Bson| crate::util::truthy_number_or_bool(v) == Some(false);
+                    let mut flags = projection
+                        .iter()
+                        .filter(|(path, _)| *path != "_id")
+                        .map(|(_, v)| falsy(v));
+                    if let Some(first) = flags.next() {
+                        if flags.any(|f| f != first) {
+                            return Some(in_spec(
+                                7_246_211,
+                                "Location7246211",
+                                "The wildcardProjection cannot combine inclusion and exclusion \
+                                 statements, with the exception that _id may be excluded for \
+                                 inclusion projections and included for exclusion projections",
+                            ));
+                        }
+                    }
+                }
                 // mongod parses it as an aggregation projection that bans
                 // computed fields (measured 8.2.11, 2026-11-29, RM-794).
                 if let Err(f) = secantus_core::expr_parse::wildcard_projection_spec(projection) {
@@ -4323,6 +4343,39 @@ fn index_spec_fields_problem(spec: &Document) -> Option<CommandError> {
                             format!(
                                 "Error in specification {text} :: caused by :: Failed to parse \
                                  projection: wildcardProjection :: caused by :: {why}"
+                            ),
+                        ));
+                    }
+                }
+                // An exclusion on a compound key names every one of the others.
+                let excluding = projection
+                    .values()
+                    .all(|v| crate::util::truthy_number_or_bool(v) == Some(false));
+                if excluding && key.is_some_and(|k| k.len() > 1) {
+                    let regular = key.iter().flat_map(|k| k.keys()).find(|f| {
+                        *f != "$**"
+                            && !projection.keys().any(|path| {
+                                *f == path
+                                    || f.strip_prefix(path.as_str())
+                                        .is_some_and(|r| r.starts_with('.'))
+                            })
+                    });
+                    if let Some(field) = regular {
+                        // A path below the field excludes part of it only.
+                        let code = if projection.keys().any(|p| {
+                            p.strip_prefix(field.as_str())
+                                .is_some_and(|r| r.starts_with('.'))
+                        }) {
+                            7_246_209
+                        } else {
+                            7_246_210
+                        };
+                        return Some(in_spec(
+                            code,
+                            &format!("Location{code}"),
+                            &format!(
+                                "wildcardProjection paths must exclude all regular index \
+                                 fields, however '{field}'is not excluded"
                             ),
                         ));
                     }
@@ -4451,6 +4504,13 @@ fn index_spec_problem(spec: &Document) -> Option<CommandError> {
                 ),
             ));
         }
+    }
+    // A compound index on every field (`$**`, not `a.$**`) says which in
+    // `wildcardProjection` (measured 8.2.11, 2026-12-10, RM-1111).
+    if key.len() > 1 && key.contains_key("$**") && !spec.contains_key("wildcardProjection") {
+        return Some(cannot(
+            "Compound wildcard indexes on all fields must also specify 'wildcardProjection' option",
+        ));
     }
     // A hashed index takes no uniqueness and one hashed field, measured
     // 8.2.11 (2026-11-23); the unique refusal comes first.
@@ -7085,6 +7145,17 @@ mod index_spec_fields_tests {
             Some(7_246_208)
         );
         assert_eq!(wp(doc! {"a": 1, "b.$**": 1}, doc! {"b": 1}.into()), Some(9));
+        // An exclusion names every regular field, and its path holds it whole.
+        assert_eq!(
+            wp(doc! {"y": 1, "$**": 1}, doc! {"x": 0}.into()),
+            Some(7_246_210)
+        );
+        assert_eq!(
+            wp(doc! {"a": 1, "$**": 1}, doc! {"a.b": 0}.into()),
+            Some(7_246_209)
+        );
+        assert_eq!(wp(doc! {"a.b": 1, "$**": 1}, doc! {"a": 0}.into()), None);
+        assert_eq!(wp(doc! {"$**": 1}, doc! {"x": 0}.into()), None);
     }
 }
 
