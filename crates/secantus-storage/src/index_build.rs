@@ -708,7 +708,9 @@ impl Storage {
                     let Some(d) = d else {
                         return Ok(Some(Vec::new()));
                     };
-                    if geo_key_problem(d, std::slice::from_ref(&ix.desc)).is_some() {
+                    if geo_key_problem(d, std::slice::from_ref(&ix.desc), self.mongod_keys())
+                        .is_some()
+                    {
                         return Ok(None);
                     }
                     match self.packed_entry_keys(d, &ix.desc, recordid) {
@@ -1236,7 +1238,11 @@ impl Storage {
                         return Err(scan_stopped(scanned, 16766, &why));
                     }
                     if self.doc_in_partial(&d, &ix.desc)? {
-                        if let Some((code, why)) = key_walk_problem(&d, &ix.key) {
+                        if let Some((code, why)) = self
+                            .mongod_keys()
+                            .then(|| key_walk_problem(&d, &ix.key))
+                            .flatten()
+                        {
                             return Err(scan_stopped(scanned, code, &why));
                         }
                         ix.note_multikey(&d);
@@ -1539,7 +1545,7 @@ impl Storage {
                         continue;
                     };
                     if let Some((code, errmsg)) =
-                        geo_key_problem(&d, std::slice::from_ref(&ix.desc))
+                        geo_key_problem(&d, std::slice::from_ref(&ix.desc), self.mongod_keys())
                     {
                         return Err(StorageError::QueryError {
                             code,

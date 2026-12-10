@@ -4477,7 +4477,7 @@ fn doc_in_partial_of(doc: &Document, desc: &IndexDesc) -> Result<bool> {
 
 /// Why a geo index of the collection cannot hold `doc`: mongod's code and
 /// message, or `None` when every one can.
-fn geo_key_problem(doc: &Document, descs: &[IndexDesc]) -> Option<(i32, String)> {
+fn geo_key_problem(doc: &Document, descs: &[IndexDesc], walk: bool) -> Option<(i32, String)> {
     for desc in descs {
         if desc.partial.is_some() && !matches!(doc_in_partial_of(doc, desc), Ok(true)) {
             // A document the partial filter leaves out makes no keys.
@@ -4486,7 +4486,10 @@ fn geo_key_problem(doc: &Document, descs: &[IndexDesc]) -> Option<(i32, String)>
         if let Some(why) = hashed_array_problem(doc, &desc.key_spec) {
             return Some((16766, why));
         }
-        if let Some(found) = key_walk_problem(doc, &desc.key_spec) {
+        if let Some(found) = walk
+            .then(|| key_walk_problem(doc, &desc.key_spec))
+            .flatten()
+        {
             return Some(found);
         }
         if let Some(gs) = &desc.geo_sphere {
@@ -6541,6 +6544,8 @@ pub struct Storage {
     /// What committed writes to one collection are reported to
     /// ([`Self::set_op_observer`]).
     op_observer: OnceLock<op_observer::OpObserver>,
+    /// This is the PostgreSQL server's store (`StorageOptions::sql_rows`).
+    sql_rows: bool,
     /// The counters of mongod's `serverStatus.batchedDeletes`, which the
     /// batched deleteMany keeps (`BatchedDeleteStage`).
     batched_deletes: BatchedDeletes,
@@ -9663,6 +9668,7 @@ impl Storage {
             user_write_block: std::sync::RwLock::new(None),
             insert_groups: AtomicI64::new(0),
             op_observer: OnceLock::new(),
+            sql_rows: opts.sql_rows,
             batched_deletes: BatchedDeletes::default(),
             batched_delete_targets: Mutex::new(BatchedDeleteTargets::default()),
             term: AtomicI64::new(1),
@@ -15929,7 +15935,7 @@ impl Storage {
                 let meta = coll_meta(&session, db, coll)?;
                 // Reject unique-index violations before writing anything.
                 let descs = self.index_descs(&session, db, coll)?;
-                if let Some((code, errmsg)) = geo_key_problem(&doc, &descs) {
+                if let Some((code, errmsg)) = geo_key_problem(&doc, &descs, self.mongod_keys()) {
                     return Err(StorageError::QueryError {
                         code,
                         errmsg,
@@ -16227,7 +16233,7 @@ impl Storage {
                     let key = base_key.clone();
                     // A value a geo index cannot hold is that document's
                     // write error, as a duplicate key is.
-                    if let Some((code, errmsg)) = geo_key_problem(doc, &descs) {
+                    if let Some((code, errmsg)) = geo_key_problem(doc, &descs, self.mongod_keys()) {
                         let mut e = Document::new();
                         e.insert("index", index as i32);
                         e.insert("code", code);
@@ -16637,7 +16643,7 @@ impl Storage {
                 // Reject unique-index violations before mutating anything (the doc's own
                 // existing entries are excluded by its id_key).
                 let descs = self.index_descs(&session, db, coll)?;
-                if let Some((code, errmsg)) = geo_key_problem(&doc, &descs) {
+                if let Some((code, errmsg)) = geo_key_problem(&doc, &descs, self.mongod_keys()) {
                     return Err(StorageError::QueryError {
                         code,
                         errmsg,
@@ -19067,7 +19073,11 @@ impl Storage {
                         continue;
                     }
                 }
-                if let Some((code, why)) = key_walk_problem(&d, key_spec) {
+                if let Some((code, why)) = self
+                    .mongod_keys()
+                    .then(|| key_walk_problem(&d, key_spec))
+                    .flatten()
+                {
                     return Err(scan_stopped(scanned, code, &why));
                 }
                 if doc_makes_multikey(&d, key_spec) {
@@ -21333,6 +21343,14 @@ impl Storage {
     /// Whether `doc` is covered by `desc`'s partial filter (always true for a
     /// non-partial index). A partial filter the Rust query engine can't evaluate
     /// surfaces as `QueryUnsupported`.
+    /// Whether the store's indexes are mongod's: the PostgreSQL server's
+    /// (`StorageOptions::sql_rows`) hold arrays as column values, which no
+    /// key generator refuses, so the B-tree key generator's refusals are
+    /// not made for them.
+    fn mongod_keys(&self) -> bool {
+        !self.sql_rows
+    }
+
     fn doc_in_partial(&self, doc: &Document, desc: &IndexDesc) -> Result<bool> {
         doc_in_partial_of(doc, desc)
     }
@@ -24800,7 +24818,7 @@ impl Storage {
                     break;
                 }
             }
-            if let Some((code, errmsg)) = geo_key_problem(&new, &descs) {
+            if let Some((code, errmsg)) = geo_key_problem(&new, &descs, self.mongod_keys()) {
                 return Err(StorageError::QueryError {
                     code,
                     errmsg,
@@ -24972,7 +24990,9 @@ impl Storage {
                                 return Err(StorageError::DocumentValidationFailure(Box::new(new)));
                             }
                         }
-                        if let Some((code, errmsg)) = geo_key_problem(&new, &descs) {
+                        if let Some((code, errmsg)) =
+                            geo_key_problem(&new, &descs, self.mongod_keys())
+                        {
                             return Err(StorageError::QueryError {
                                 code,
                                 errmsg,
@@ -25205,7 +25225,8 @@ impl Storage {
                         }
                     }
                     let id = new.get("_id").cloned().unwrap();
-                    if let Some((code, errmsg)) = geo_key_problem(&new, &descs) {
+                    if let Some((code, errmsg)) = geo_key_problem(&new, &descs, self.mongod_keys())
+                    {
                         return Err(StorageError::QueryError {
                             code,
                             errmsg,

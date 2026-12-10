@@ -19,4 +19,7 @@ and inside a transaction.
   partial filter leaves out stay allowed, as on `mongod` 8.2.11. A partial
   filter now also keeps a document it leaves out from the hashed and geo
   key checks of a write.
+- The PostgreSQL server's store keeps its arrays as column values and is not
+  refused (`StorageOptions::sql_rows`): a multi-column GIN index over array
+  columns is built as before.
 - Fixes RM-1110 (`tests/backlog/test_rm_parallel_arrays.py::test_a_build_over_parallel_arrays_fails_171`).
