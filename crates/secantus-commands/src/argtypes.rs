@@ -532,6 +532,12 @@ pub fn require_cursor_options(doc: &Document, path: &str) -> Result<(), CommandE
 pub fn given_hint(doc: &Document) -> Option<&Bson> {
     match doc.get("hint") {
         Some(Bson::Document(d)) if d.is_empty() => None,
+        // `{$hint: <name>}` is how mongod keeps an index named by its hint
+        // (`hintMatchesNameOrPattern`): the name hints as a string does.
+        Some(Bson::Document(d)) => match d.iter().next() {
+            Some((field, name @ Bson::String(_))) if field == "$hint" => Some(name),
+            _ => doc.get("hint"),
+        },
         other => other,
     }
 }

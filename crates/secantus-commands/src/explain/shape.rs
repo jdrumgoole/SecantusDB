@@ -93,7 +93,7 @@ impl Shape {
             projection: None,
             skip: 0,
             limit: 0,
-            hint: inner.get("hint").cloned(),
+            hint: crate::argtypes::given_hint(inner).cloned(),
             options,
             min_max: None,
             return_key: false,
