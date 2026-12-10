@@ -1264,7 +1264,19 @@ pub fn statement_rounds(
                 rounds.push(rstl());
             }
             rounds.push(x);
-            rounds.push(write_round(Some(c)));
+            if facts.is_empty(c) {
+                rounds.push(write_round(Some(c)));
+            } else {
+                // Over documents the command holds no collection lock
+                // while the build scans, so the collection takes writes
+                // (RM-187): the round held through the build is the
+                // hierarchy above the collection, its collection IX counted
+                // in a round of its own. (A held collection lock would
+                // block a second `createIndexes` on the collection, which
+                // takes it exclusively first.)
+                rounds.push(vec![(Resource::Collection(format!("{db}.{c}")), Ix)]);
+                rounds.push(write_round(None));
+            }
             Some(rounds)
         }
         // A round on each database it reads, and inside it one on each of
