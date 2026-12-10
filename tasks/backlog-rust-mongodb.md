@@ -942,11 +942,7 @@ These are explicit non-goals. Don't add them without a reason.
       command, a transaction, a time-series collection); the build line's
       own journal-flush grants. The coarse `deadline::check_now` polls of the
       index build are this server's own, uncounted; `bulkWrite` too.
-      Also found, not this item's: over documents with parallel arrays
-      (`{a: [1, 2], b: [3, 4]}`) a compound `createIndex([("a", 1), ("b", 1)])`
-      succeeds on this server and fails 171 `CannotIndexParallelArrays` on
-      mongod (measured 2026-12-10) -- file it as its own item. Split from
-      RM-360 (2026-12-09, Joe).
+      Split from RM-360 (2026-12-09, Joe).
       Verify: tests/backlog/test_rm_355_364.py::test_a_failed_index_build_counts_its_interrupt_checks
       Backlog-ID: RM-1104
 - [ ] **Operations this server runs another way than mongod's plan say

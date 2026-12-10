@@ -1236,6 +1236,9 @@ impl Storage {
                         return Err(scan_stopped(scanned, 16766, &why));
                     }
                     if self.doc_in_partial(&d, &ix.desc)? {
+                        if let Some((code, why)) = key_walk_problem(&d, &ix.key) {
+                            return Err(scan_stopped(scanned, code, &why));
+                        }
                         ix.note_multikey(&d);
                     }
                     let entries = self.packed_entry_keys(&d, &ix.desc, rid)?;
