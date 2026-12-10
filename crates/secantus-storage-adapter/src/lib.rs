@@ -2076,6 +2076,14 @@ impl CmdStorage for StorageAdapter {
         self.inner.syncs_every_commit()
     }
 
+    fn latest_oplog_point(&self) -> u64 {
+        self.inner.latest_oplog_point()
+    }
+
+    fn oplog_majority_reached(&self, point: u64) -> bool {
+        self.inner.oplog_majority_reached(point)
+    }
+
     fn pause_journal_flusher(&self, paused: bool) {
         self.inner.pause_journal_flusher(paused)
     }

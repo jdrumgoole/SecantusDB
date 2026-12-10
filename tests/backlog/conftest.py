@@ -226,6 +226,15 @@ def rust_mongo(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Any]:
         yield client
 
 
+@pytest.fixture(scope="module")
+def rust_mongo_test_commands(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Any]:
+    """`rust_mongo` with test commands on, as `mongod_rs_test_commands`."""
+    with rust_mongo_server(
+        tmp_path_factory.mktemp("rust-mongo-tc"), "--enable-test-commands"
+    ) as client:
+        yield client
+
+
 @contextlib.contextmanager
 def rust_mongo_server(store: Any, *extra_args: str, direct: bool = False) -> Iterator[Any]:
     """A `secantusd-mdb` on `store`, as `rust_mongo` starts one, for a test
@@ -344,6 +353,15 @@ def rust_mongo_no_yield_beside_mongods(request: pytest.FixtureRequest) -> Iterat
 
     with no_timed_yields_on(request.getfixturevalue("rust_mongo")):
         yield
+
+
+@pytest.fixture(scope="module")
+def mongod_rs_test_commands() -> Iterator[Any]:
+    """`mongod_rs` with test commands on, shared by the tests of one module
+    that pause a failpoint around each operation they run and turn it off
+    again before the next (`mongod_rs_failpoints` starts a mongod for each
+    test)."""
+    yield from _replica_set("enableTestCommands=1")
 
 
 @pytest.fixture

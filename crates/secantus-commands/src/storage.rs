@@ -1885,6 +1885,20 @@ pub trait Storage: Send + Sync {
         self.flush_journal()
     }
 
+    /// The newest oplog position minted: where an index build stands when
+    /// its interceptors are set (mongod's `getLatestOplogOpTime`; RM-1104).
+    fn latest_oplog_point(&self) -> u64 {
+        0
+    }
+
+    /// Whether the majority commit point has reached `point`
+    /// ([`Self::latest_oplog_point`]); a build whose point it has not
+    /// reached waits for it.
+    fn oplog_majority_reached(&self, point: u64) -> bool {
+        let _ = point;
+        true
+    }
+
     /// Whether every commit syncs the journal (`--sync-on-commit`), so that
     /// every acknowledged write must be journaled, its wait included.
     fn syncs_every_commit(&self) -> bool {

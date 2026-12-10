@@ -10290,6 +10290,26 @@ impl Storage {
         }
     }
 
+    /// The newest oplog timestamp minted so far: mongod's
+    /// `getLatestOplogOpTime`, which an index build records as the last
+    /// optime before its interceptors (RM-1104).
+    pub fn latest_oplog_point(&self) -> u64 {
+        let st = self.oplog.lock().unwrap_or_else(|e| e.into_inner());
+        ((st.last_ts_secs as u64) << 32) | st.last_ts_ord as u64
+    }
+
+    /// Whether the majority commit point has reached `point`. On a
+    /// one-member set mongod's majority point is its durable one, which the
+    /// journal flusher moves (`oplogTruncateAfterPoint`, RM-736): a point
+    /// the flusher has not yet covered is waited for. A standalone, or a
+    /// store held in memory, has nothing to wait for.
+    pub fn oplog_majority_reached(&self, point: u64) -> bool {
+        if self.in_memory || self.truncate_point.standalone.load(Ordering::Acquire) {
+            return true;
+        }
+        self.truncate_point.written.load(Ordering::Acquire) >= point
+    }
+
     /// See [`Self::all_committed_ts_locked`].
     pub fn all_committed_ts(&self) -> bson::Timestamp {
         let st = self.oplog.lock().unwrap_or_else(|e| e.into_inner());

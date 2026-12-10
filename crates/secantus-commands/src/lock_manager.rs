@@ -755,6 +755,11 @@ impl LockManager {
     }
 
     fn count(&self, resource: &Resource, mode: Mode, waited: Option<Duration>) {
+        // An index build's locks are counted by its own locker
+        // ([`note_server_grant`]).
+        if UNCOUNTED.with(std::cell::Cell::get) {
+            return;
+        }
         note_operation_lock(resource.kind(), mode, waited.is_some());
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let s = inner.stats.entry(resource.kind()).or_default();
@@ -1209,12 +1214,25 @@ pub fn statement_rounds(
             (Resource::Global, Ix),
             (Resource::Database(db.to_string()), X),
         ]]),
+        // The command's own locker, measured on mongod 8.2.11 (2026-12-10):
+        // a collection that is not there is created beneath one write round
+        // (transition w 3, global r 2 w 2, database w 2, collection w 2,
+        // one flow control ticket); an index already there takes a read and a
+        // write round (transition w 3, global r 3 w 1, flow control 1); and a
+        // build, of an empty collection or of one with documents, the same
+        // locks (transition w 6, global r 4 w 2, database w 2, collection w 1
+        // W 1, two tickets). A build's own locks are its thread's, which
+        // `index_build_locker` counts for its line (RM-1104).
         "createIndexes" => {
             let c = coll?;
             let global = || vec![(Resource::Global, Is)];
+            let rstl = || vec![(Resource::ReplicationStateTransition, Ix)];
             if !exists(c) {
-                // It creates the collection: two write rounds.
-                return Some(vec![global(), write_round(Some(c)), write_round(Some(c))]);
+                // It creates the collection, in one round that takes the
+                // write locks twice.
+                let mut both = write_round(Some(c));
+                both.extend(write_round(Some(c)));
+                return Some(vec![global(), both]);
             }
             let have = facts.index_keys(c);
             let asked: Vec<bson::Document> = match doc.get("indexes") {
@@ -1226,28 +1244,39 @@ pub fn statement_rounds(
             };
             if !asked.is_empty() && asked.iter().all(|k| have.contains(k)) {
                 // Every index is there already: nothing is built.
-                return Some(vec![global(), write_round(Some(c))]);
+                // (A standalone's: as before, its line's global read one
+                // more than mongod's.)
+                if !facts.replica_set() {
+                    return Some(vec![global(), write_round(Some(c))]);
+                }
+                return Some(vec![global(), global(), rstl(), write_round(Some(c))]);
             }
-            // A build: the collection in X while it is set up and committed,
-            // IX while it runs; an empty collection builds in one step.
+            // A build: the collection in X while it is set up, a write
+            // round, and what a build leaves of the command's own. A
+            // standalone's takes one global read and one transition round
+            // fewer (measured, transition w 4, global r 1 beside the log's).
             let mut x = write_round(None);
             x.push((Resource::Collection(format!("{db}.{c}")), X));
-            let mut rounds = vec![global(), global()];
-            rounds.extend((0..2).map(|_| vec![(Resource::ReplicationStateTransition, Ix)]));
-            if facts.is_empty(c) {
-                rounds.push(x);
-                rounds.push(write_round(Some(c)));
-                return Some(rounds);
+            let reps = if facts.replica_set() { 3 } else { 1 };
+            let mut rounds: Vec<Vec<(Resource, Mode)>> = (0..reps).map(|_| global()).collect();
+            rounds.extend((0..reps).map(|_| rstl()));
+            if !facts.replica_set() {
+                rounds.push(rstl());
             }
-            // Over documents the build takes its set-up and commit X rounds
-            // itself (`exclusive_round`), and holds no collection lock while
-            // it scans, so the collection takes writes (RM-187): the round
-            // held through the build is the hierarchy above the collection,
-            // its collection IX counted in a round of its own.
             rounds.push(x);
-            rounds.extend((0..4).map(|_| write_round(Some(c))));
-            rounds.push(vec![(Resource::Collection(format!("{db}.{c}")), Ix)]);
-            rounds.push(write_round(None));
+            if facts.is_empty(c) {
+                rounds.push(write_round(Some(c)));
+            } else {
+                // Over documents the command holds no collection lock
+                // while the build scans, so the collection takes writes
+                // (RM-187): the round held through the build is the
+                // hierarchy above the collection, its collection IX counted
+                // in a round of its own. (A held collection lock would
+                // block a second `createIndexes` on the collection, which
+                // takes it exclusively first.)
+                rounds.push(vec![(Resource::Collection(format!("{db}.{c}")), Ix)]);
+                rounds.push(write_round(None));
+            }
             Some(rounds)
         }
         // A round on each database it reads, and inside it one on each of
@@ -1543,7 +1572,44 @@ fn takes_flow_control_ticket(inner: &Inner, owner: Owner, resource: &Resource, m
 }
 
 fn note_flow_control_ticket() {
+    if UNCOUNTED.with(std::cell::Cell::get) {
+        return;
+    }
     FLOW_CONTROL.with(|n| n.set(n.get() + 1));
+}
+
+thread_local! {
+    /// Set while this thread takes locks that mongod takes on another
+    /// thread's locker: an index build's, whose own line counts them
+    /// ([`crate::index_build_locker`]), not the command's.
+    static UNCOUNTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// One grant of the index build thread's locker, counted in the server's
+/// statistics (`serverStatus.locks`), which count every thread's.
+pub(crate) fn note_server_grant(kind: &'static str, mode: Mode) {
+    let Some(lm) = CURRENT.with(|c| c.borrow().clone()) else {
+        return;
+    };
+    let mut inner = lm.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let s = inner.stats.entry(kind).or_default();
+    *s.acquire_count.entry(mode).or_default() += 1;
+}
+
+/// Keeps the locks taken while it lives out of the running operation's
+/// statistics, which are the operation's own.
+pub(crate) struct Uncounted(bool);
+
+impl Uncounted {
+    pub(crate) fn new() -> Self {
+        Uncounted(UNCOUNTED.with(|u| u.replace(true)))
+    }
+}
+
+impl Drop for Uncounted {
+    fn drop(&mut self) {
+        UNCOUNTED.with(|u| u.set(self.0));
+    }
 }
 
 /// The flow control tickets the operation running on this thread has taken
@@ -1565,6 +1631,9 @@ thread_local! {
 }
 
 fn note_operation_lock(kind: &'static str, mode: Mode, waited: bool) {
+    if UNCOUNTED.with(std::cell::Cell::get) {
+        return;
+    }
     OP_LOCKS.with(|l| {
         let mut l = l.borrow_mut();
         match l.iter_mut().find(|(k, m, _, _)| *k == kind && *m == mode) {
@@ -1632,7 +1701,7 @@ pub fn resume_transaction_lock_stats(stats: &OperationLockStats) {
     begin_txn_command();
 }
 
-type LockRows = Vec<(&'static str, Mode, u64, u64)>;
+pub(crate) type LockRows = Vec<(&'static str, Mode, u64, u64)>;
 
 thread_local! {
     /// A multi-document transaction's command on this thread: its
@@ -1823,7 +1892,7 @@ pub fn operation_locks(extra_global_is: bool) -> bson::Document {
     render_locks(rows)
 }
 
-fn render_locks(rows: LockRows) -> bson::Document {
+pub(crate) fn render_locks(rows: LockRows) -> bson::Document {
     let mut kinds: Vec<&'static str> = rows.iter().map(|r| r.0).collect();
     kinds.sort_by_key(|k| {
         KIND_ORDER
@@ -2106,13 +2175,18 @@ pub fn exclusive_round(
         (Resource::Database(db.to_string()), Mode::Ix),
         (Resource::Collection(format!("{db}.{coll}")), Mode::X),
     ];
-    for (i, (res, mode)) in chain.iter().enumerate() {
-        if lm.acquire(owner, res, *mode).is_err() {
-            lm.release_holds(owner, &chain[..i]);
-            return Some(Err(secantus_core::deadline::MaxTimeMsExpired));
+    // An index build's locks, which its own line counts.
+    let _uncounted = Uncounted::new();
+    let taken = secantus_core::deadline::without_counting(|| {
+        for (i, (res, mode)) in chain.iter().enumerate() {
+            if lm.acquire(owner, res, *mode).is_err() {
+                lm.release_holds(owner, &chain[..i]);
+                return Err(secantus_core::deadline::MaxTimeMsExpired);
+            }
         }
-    }
-    Some(Ok(ExtraHold { lm, owner, chain }))
+        Ok(())
+    });
+    Some(taken.map(|()| ExtraHold { lm, owner, chain }))
 }
 
 impl LockManager {

@@ -63,6 +63,7 @@ pub mod distinct;
 mod explain;
 mod generic;
 mod hybrid;
+mod index_build_locker;
 mod index_builds;
 mod index_filters;
 mod key_string;
