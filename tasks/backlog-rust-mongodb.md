@@ -934,10 +934,13 @@ These are explicit non-goals. Don't add them without a reason.
       8) and not made where mongod makes them; which grant of the second
       drain and of the commit makes no check (3 of 4, 7 of 8) is not told
       apart by the counts, and the vote's 7 checks are not its own
-      (`voteCommitIndexBuild` run in process); a build that fails (mongod's
-      build thread line counts 73 beside a duplicate key at the commit, 23
-      for a parallel-arrays failure at the first document, with locks of its
-      own, and the command's 27; this server prints neither); a build this
+      (`voteCommitIndexBuild` run in process); a build that fails at any
+      other point than a duplicate key at the commit (a parallel-arrays
+      failure at the first document counts 23 on mongod's build thread, with
+      locks of its own; a failure in the scan, the drains or an abort asked
+      for prints no build line here; a standalone's duplicate key at the
+      commit counts 18 on the command, 52 on the build thread, as its
+      successes do, 17 and 52, where this server's are 16 and 54); a build this
       server runs outside `run_index_build` (a collection created by the same
       command, a transaction, a time-series collection); the build line's
       own journal-flush grants. The coarse `deadline::check_now` polls of the
