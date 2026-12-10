@@ -756,6 +756,9 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // `$sort` or `$project` of a `$bucket`, `$sortByCount` or `$count`
     // (RM-360).
     let mut sorted_after_sbe: Option<AfterCursorStage> = None;
+    // The number of stages after a `$group` mongod's slot-based engine
+    // runs, when each passes on one document for each (RM-1101).
+    let mut projected_after_sbe: Option<usize> = None;
     drop(accesses);
     // Fetch the input documents + decide the remaining pipeline.
     let (ns, input, working_pipeline): (String, Vec<Document>, Vec<Bson>) = match &coll {
@@ -1234,6 +1237,16 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         hint,
                         collation.as_ref(),
                     );
+                    if sorted_after_sbe.is_none() {
+                        projected_after_sbe = projected_after_sbe_group(
+                            storage,
+                            &ctx.db_name,
+                            c,
+                            &read_pipeline,
+                            hint,
+                            collation.as_ref(),
+                        );
+                    }
                 }
                 // The plan the pipeline's first read runs uses its indexes
                 // once; a `$lookup`'s or `$unionWith`'s own reads count
@@ -1627,6 +1640,33 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         secantus_core::deadline::tick_stages((pulled + held_ticks + passed) as u64)?;
         secantus_core::deadline::pipeline_counted();
         ticks_left = Some(secantus_core::deadline::ticks_to_check());
+    }
+    // A `$group` mongod's slot-based engine runs, with stages after it
+    // that pass on one document for each (`$project`, `$addFields`, ...),
+    // reads its groups through the cursor stage, which takes the global
+    // lock for each buffer it loads (32 groups, then twice as many each
+    // time) as the stages after it pull; each of them and the cursor stage
+    // is a tick of the pipeline's interrupt checker for each group and once
+    // more for the end (RM-1101, measured 8.2.11 2026-12-10:
+    // `[{$group}, {$project}]` of 3 groups 5, of 31 groups 5, of 33 6;
+    // with an `$addFields` too, 3 groups 5). Counted when the first batch
+    // returns every group: a `getMore` loads on, which is not modelled.
+    if let Some(stages) = projected_after_sbe.filter(|_| {
+        cursor_id == 0 && !crate::explain::order::is_uncounted() && !doc.contains_key("autocommit")
+    }) {
+        let (mut loaded, mut asked) = (0usize, CURSOR_STAGE_FIRST_BUFFER);
+        loop {
+            crate::lock_manager::let_statement_ticket_go();
+            crate::lock_manager::global_read()?;
+            loaded += asked;
+            if loaded > total {
+                break;
+            }
+            asked *= 2;
+        }
+        secantus_core::deadline::resume_ticks(secantus_core::deadline::FRESH_TICKS);
+        secantus_core::deadline::tick_stages(((stages + 1) * (total + 1)) as u64)?;
+        secantus_core::deadline::pipeline_counted();
     }
     // Every document was read for the first batch: the cursor's `getMore`s
     // name the command that opened it and repeat its plan (RM-400).
@@ -8769,6 +8809,38 @@ impl AfterCursorStage {
             kept: None,
         }
     }
+}
+
+/// The stages after a `$group` that ends what mongod's slot-based engine
+/// runs, when there are some and each passes on one document for each it
+/// takes (RM-1101): their number.
+fn projected_after_sbe_group(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    coll: &str,
+    pipeline: &[Bson],
+    hint: Option<&Bson>,
+    collation: Option<&secantus_core::collation::Collation>,
+) -> Option<usize> {
+    let hoisted = crate::explain::hoist::hoist_runnable(pipeline);
+    let pushed = crate::explain::sbe_pushdown(storage, db, coll, &hoisted, hint, collation)?;
+    let name = |s: &Bson| {
+        s.as_document()
+            .and_then(|d| d.keys().next())
+            .map_or(String::new(), String::clone)
+    };
+    let after = hoisted.get(pushed..)?;
+    let one_for_one = |s: &Bson| {
+        matches!(
+            name(s).as_str(),
+            "$project" | "$unset" | "$addFields" | "$set" | "$replaceRoot" | "$replaceWith"
+        ) && !crate::agg_stream::mentions_meta(s)
+    };
+    (pushed > 0
+        && name(&hoisted[pushed - 1]) == "$group"
+        && !after.is_empty()
+        && after.iter().all(one_for_one))
+    .then_some(after.len())
 }
 
 /// The documents mongod's cursor stage loads into its first buffer.
