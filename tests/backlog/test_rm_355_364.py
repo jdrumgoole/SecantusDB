@@ -2041,7 +2041,8 @@ def _history_answers(rust_mongo: Any, mongod_rs: Any, command: str, op: Any) -> 
                     "reslen",
                 )
             },
-            "keys": [k for k in n if k not in ("command", "remote")],
+            # `cpuNanos` is Linux mongod's alone.
+            "keys": [k for k in n if k not in ("command", "remote", "cpuNanos")],
         }
         answers[server]["nested"]["command"] = n.get("command")
     return answers
