@@ -1081,6 +1081,32 @@ def test_commands_that_write_nothing_answer_under_fsync_lock(
     assert answers(rust_mongo) == theirs
 
 
+_FLUSHER = "pauseJournalFlusherBeforeFlush"
+
+
+def _hold_flusher(client: Any) -> None:
+    """Hold the journal flusher, as `mongod`'s `pauseJournalFlusherBeforeFlush`
+    does, once it is parked at the failpoint (`mongod`'s may be mid-cycle when
+    the failpoint is set; this server's pause is immediate)."""
+    reply = client.admin.command("configureFailPoint", _FLUSHER, mode="alwaysOn")
+    if "count" in reply:
+        client.admin.command(
+            {
+                "waitForFailPoint": _FLUSHER,
+                "timesEntered": reply["count"] + 1,
+                "maxTimeMS": 10_000,
+            }
+        )
+
+
+def _release_flusher(client: Any) -> None:
+    """Let the flusher go, and give it time to leave the failpoint: one set
+    again while it is still parked there is never entered anew, and
+    `_hold_flusher` would wait for that for ever."""
+    client.admin.command("configureFailPoint", _FLUSHER, mode="off")
+    time.sleep(0.25)
+
+
 @pytest.mark.backlog_fixed("RM-688")
 @pytest.mark.parametrize(
     "concern",
@@ -1088,8 +1114,8 @@ def test_commands_that_write_nothing_answer_under_fsync_lock(
     ids=["default", "w1", "journal", "fsync", "majority-no-journal"],
 )
 def test_a_db_check_makes_mongods_interrupt_checks(
-    rust_mongo: Any,
-    mongod_rs: Any,  # noqa: F811
+    rust_mongo_test_commands: Any,
+    mongod_rs_test_commands: Any,
     concern: Any,
 ) -> None:
     """The checks a run makes from one batch's throttle wait to the next's
@@ -1097,7 +1123,15 @@ def test_a_db_check_makes_mongods_interrupt_checks(
     default write concern (a majority), 58 under `w: 1`, 64 under `j`, 62
     under `fsync` and 61 under a majority with `j: false`. The run's sleep
     counted none, its read yielded for the clock, and every write concern
-    waited as a majority's did."""
+    waited as a majority's did.
+
+    A batch whose write concern waits for the journal waits for the flusher,
+    which moves every 100 ms: one that finds it moved already makes two
+    checks fewer (63 for the default, once in CI, 2026-12-10). So the flusher
+    is held from each throttle wait until the next batch is PARKED in its
+    wait (its `numInterruptChecks` has stood still for 0.4 s), then released:
+    on both servers the wait is made."""
+    waits = concern != {"w": 1}
 
     def checks(client: Any) -> int:
         _big(client)
@@ -1105,17 +1139,45 @@ def test_a_db_check_makes_mongods_interrupt_checks(
         cmd: dict = {"dbCheck": "big"}
         if concern is not None:
             cmd["batchWriteConcern"] = concern
-        client[DB].command(cmd)
         everything = {"allUsers": True, "idleConnections": True}
         at: dict = {}
+        if waits:
+            _hold_flusher(client)
+        try:
+            client[DB].command(cmd)
+            last = -1
+            while len(at) < 3:
+                if waits:
+                    # The batch has woken (its checks moved on from the
+                    # throttle wait's) and stood still in its wait.
+                    seen, since = None, time.monotonic()
+                    deadline = since + 30
+                    while True:
+                        rows = _rows(client, **everything)
+                        now = max((r.get("numInterruptChecks", -1) for r in rows), default=-1)
+                        if now != seen:
+                            seen, since = now, time.monotonic()
+                        elif seen > last and time.monotonic() - since >= 0.4:
+                            break
+                        assert time.monotonic() < deadline, f"never parked: {rows}"
+                        time.sleep(0.02)
+                    _release_flusher(client)
 
-        def three() -> bool:
-            for r in _rows(client, **everything):
-                if not r["active"] and r["locks"] == {"Global": "r"} and "progress" in r:
-                    at[r["progress"]["done"]] = r["numInterruptChecks"]
-            return len(at) >= 3
+                def sleeping() -> bool:
+                    for r in _rows(client, **everything):
+                        done = r.get("progress", {}).get("done")
+                        if not r["active"] and r["locks"] == {"Global": "r"} and done not in at:
+                            at[done] = r["numInterruptChecks"]
+                            return True
+                    return False
 
-        _wait("too few waits", three)
+                _wait("too few waits", sleeping)
+                last = max(at.values())
+                if waits and len(at) < 3:
+                    _hold_flusher(client)
+        finally:
+            if waits:
+                _release_flusher(client)
         for r in _rows(client, **everything):
             client.admin.command({"killOp": 1, "op": r["opid"]})
         _wait("still listed", lambda: not _rows(client, **everything))
@@ -1123,7 +1185,7 @@ def test_a_db_check_makes_mongods_interrupt_checks(
         _, second, third = sorted(at)[:3]
         return at[third] - at[second]
 
-    assert checks(rust_mongo) == checks(mongod_rs)
+    assert checks(rust_mongo_test_commands) == checks(mongod_rs_test_commands)
 
 
 @pytest.mark.backlog_fixed("RM-688")

@@ -835,6 +835,23 @@ These are explicit non-goals. Don't add them without a reason.
       a `pipeline` 8; with an `$unwind` after 31); `$sample` is 4 of 150
       documents with `size: 3`, 9 with `size: 100`; `$unionWith` of 150 is 9
       and a `getMore` of 11; `$facet` of 150 is 9.
+      Measured 2026-12-10 (mongod 8.2.11, time-based yields off, documents
+      of `{x, y, w}` over an index on `x`, the first batch's count, a
+      `getMore`'s after it) for 1, 5, 12, 31, 33, 64, 100, 101, 150 and 300
+      documents: `$sample` of 3 is 5, 5, 5, 5, 6, 6, 7, then 4 from 101 on
+      (a random cursor above 100 documents); `$sample` of 100 is 5, 5, 5, 5,
+      6, 7, 9, 9, 9, 11; `$lookup` is 4 to 33 documents, 5 at 64 and 100,
+      then 6 with a `getMore` of 4, 8, 13; `$unionWith` is 8, 8, 8, 8, 10,
+      then 12 with a `getMore` of 2 at 64 and 6 at 100, then 9 with 9, 11,
+      18; `$facet` of a `$match` is 5, 5, 5, 5, 6, 7, 8, 8, 9, 12; a
+      `$lookup` with a `pipeline` is 8, 8, 8, 10, 12, 21, 38, then 40 with 2,
+      53 with 23, 94 with 164. The four stages count by four different
+      mechanisms (the cursor stage's buffers and its locks, a sorter's
+      pulls for `$sample`, a sub-pipeline's own cursor stage for `$unionWith`
+      and the pipeline form of `$lookup`, a join SBE runs for the plain
+      form), none of which one constant per shape reproduces; the model
+      for each needs mongod's source for that stage, which this checkout
+      does not hold. The yield's second admission is not worked either.
       Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_an_aggregate_line_counts_its_interrupt_checks
       Backlog-ID: RM-1101
 - [ ] **A shape the enumerator port does not model prints no
