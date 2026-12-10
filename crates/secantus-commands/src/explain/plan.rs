@@ -1397,13 +1397,22 @@ fn wildcard_fits(pred: &Document) -> bool {
         Bson::Array(a) => a.is_empty() && op == "$eq",
         _ => true,
     };
-    match op.as_str() {
+    // What `$expr` derives are comparisons of the same kind.
+    let op = match op.as_str() {
+        "$_internalExprEq" => "$eq",
+        "$_internalExprGt" => "$gt",
+        "$_internalExprGte" => "$gte",
+        "$_internalExprLt" => "$lt",
+        "$_internalExprLte" => "$lte",
+        other => other,
+    };
+    match op {
         "$eq" | "$gt" | "$gte" | "$lt" | "$lte" => one(v, op),
         "$in" => v
             .as_array()
             .is_some_and(|items| items.iter().all(|x| one(x, "$eq"))),
         "$exists" => truthy(v),
-        "$type" | "$regex" => true,
+        "$type" | "$regex" | "$mod" => true,
         _ => false,
     }
 }
