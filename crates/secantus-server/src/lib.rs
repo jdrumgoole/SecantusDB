@@ -815,10 +815,26 @@ pub fn bind(
     // A new set's FCV lines come with its initiation, which mongod runs on
     // `ReplCoord-0` once it is up. The store was initiated as it opened, so
     // the lines are written here, where mongod's log has them.
+    // The initiation's own lines frame them (RM-305): the configuration
+    // state moving to `ConfigInitiating`, the FCV, the parsed config and the
+    // oplog's creation, then `ConfigSteady`.
     if new_set {
-        for line in secantus_commands::diagnostics::initial_fcv_lines("ReplCoord-0", &stored_fcv) {
+        use secantus_commands::diagnostics as d;
+        shared.logs.log(d::config_state_line(
+            "ConfigUninitialized",
+            "ConfigInitiating",
+        ));
+        for line in d::initial_fcv_lines("ReplCoord-0", &stored_fcv) {
             shared.logs.log(line);
         }
+        if let Some(bytes) = shared.storage.oplog_max_bytes() {
+            for line in d::initiate_oplog_lines(1, bytes) {
+                shared.logs.log(line);
+            }
+        }
+        shared
+            .logs
+            .log(d::config_state_line("ConfigInitiating", "ConfigSteady"));
     }
 
     Ok(RunningServer {

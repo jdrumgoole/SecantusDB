@@ -1575,6 +1575,10 @@ impl CmdStorage for StorageAdapter {
         self.inner.set_oplog_max_bytes(bytes).map_err(map_err)
     }
 
+    fn oplog_max_bytes(&self) -> Option<i64> {
+        Some(self.inner.oplog_max_bytes())
+    }
+
     fn set_pre_image_expire_after_seconds(&self, secs: Option<i64>) {
         self.inner.set_pre_image_expire_after_seconds(secs);
     }

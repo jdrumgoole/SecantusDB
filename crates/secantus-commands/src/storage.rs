@@ -1445,6 +1445,12 @@ pub trait Storage: Send + Sync {
         ))
     }
 
+    /// The oplog's configured size in bytes, `None` for a backend with no
+    /// oplog.
+    fn oplog_max_bytes(&self) -> Option<i64> {
+        None
+    }
+
     /// Hold the oplog to `bytes` (`replSetResizeOplog`). Default:
     /// unsupported, a backend with no oplog.
     fn set_oplog_max_bytes(&self, _bytes: i64) -> Result<(), StorageError> {
