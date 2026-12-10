@@ -38,6 +38,9 @@ thread_local! {
     static MULTI: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// What [`enumerated_checks`] counted for it, when it could.
     static ENUMERATED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// The plan cache's active entry served the query's plan: mongod builds
+    /// it from the entry (`planFromCache`), one check per scan.
+    static CACHE_SERVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// An operation begins on this thread: it has planned nothing.
@@ -45,6 +48,7 @@ pub(crate) fn begin_operation() {
     CHECKED.with(|c| c.set(false));
     MULTI.with(|m| m.set(false));
     ENUMERATED.with(|e| e.set(None));
+    CACHE_SERVED.with(|c| c.set(false));
 }
 
 /// The interrupt checks mongod's planning makes, once per operation, from
@@ -60,6 +64,39 @@ pub(crate) fn begin_operation() {
 /// which this planner does not build, so its count is not mongod's.
 fn planning_checks(node: &Node, distinct_without_query: bool) {
     if DEPTH.with(std::cell::Cell::get) != 1 || CHECKED.with(|c| c.replace(true)) {
+        return;
+    }
+    // A plan the cache served is built from its entry: one check per scan,
+    // none for the enumeration (measured 8.2.11, 2026-12-10: the third run
+    // of `{x: {$gt: 1}, y: 1}` over `x_1` and `y_1` counts 4, the first two
+    // 8).
+    if CACHE_SERVED.with(std::cell::Cell::take) {
+        fn scans(node: &Node) -> Option<usize> {
+            match node {
+                Node::CollScan { .. } => Some(0),
+                Node::IxScan(scan) => Some(usize::from(!scan.whole)),
+                Node::Fetch { input, .. }
+                | Node::Sort { input, .. }
+                | Node::Skip(_, input)
+                | Node::Limit(_, input)
+                | Node::Projection { input, .. }
+                | Node::SortKeyGenerator(input) => scans(input),
+                Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
+                    inputs.iter().map(scans).sum::<Option<usize>>()
+                }
+                _ => None,
+            }
+        }
+        MULTI.with(|m| m.set(false));
+        ENUMERATED.with(|e| e.set(None));
+        match scans(node) {
+            Some(n) => {
+                for _ in 0..n {
+                    let _ = secantus_core::deadline::check_for_interrupt();
+                }
+            }
+            None => secantus_core::deadline::unmatched(),
+        }
         return;
     }
     // More than one candidate plan: mongod's checks are one per scan of
@@ -2212,6 +2249,14 @@ fn or_access_as(
         // An outer clause this branch's bounds leave to a filter is
         // rechecked, in the branch or above the `OR`.
         let mut pushed_inexact = false;
+        // The clauses beside the `$or` this branch took into its own scan:
+        // the branch is then an `AND` of its clauses and theirs, not a leaf,
+        // and its scan merges with no other (`shouldMergeWithLeaf` joins
+        // leaves of an `OR` only; measured 8.2.11, 2026-12-10, RM-1106:
+        // `{$or: [{d: {$lt: 2}}, {d: {$gte: 6}}], d: {$gt: 1}}` over `d_1`
+        // is an `OR` of `(1, 2)` and `[6, inf]`, not one scan of both).
+        let mut took_outside = false;
+        let mut pushed: Vec<Document> = Vec::new();
         if !outer.is_empty() {
             let mut left: Vec<Document> = access.fetch_filter.iter().flat_map(clauses).collect();
             if let Node::IxScan(ix) = &access.scan {
@@ -2270,6 +2315,7 @@ fn or_access_as(
                 if tagged && !clause.contains_key("$or") {
                     kept.push(clause.clone());
                     kept.push(sorted[k].clone());
+                    pushed.push(clause.clone());
                 } else if left.contains(clause) || left.contains(&sorted[k]) {
                     rechecked[k] = true;
                 }
@@ -2283,6 +2329,7 @@ fn or_access_as(
                 .fetch_filter
                 .as_ref()
                 .is_some_and(|f| clauses(f).iter().any(|c| kept.contains(c)));
+            took_outside = !kept.is_empty();
         }
         let at = access
             .index
@@ -2295,6 +2342,7 @@ fn or_access_as(
                 // (measured 8.2.11, RM-910).
                 if own_parts == 1
                     && !pushed_inexact
+                    && !took_outside
                     && top.contains(ix.index.fields()[0].0)
                     && ix
                         .bounds
@@ -2309,7 +2357,7 @@ fn or_access_as(
                 }
             }
             (scan, at) => own.push((
-                at.unwrap_or(usize::MAX),
+                branch_tag(&parts[..own_parts], &pushed, access.index.as_deref(), at),
                 match access.fetch_filter {
                     Some(f) => Node::fetch(Some(f), scan),
                     None => scan,
@@ -2320,7 +2368,7 @@ fn or_access_as(
     shared.sort_by_key(|(at, _)| *at);
     // A branch with a scan of its own comes in the order of the index it
     // reads too (measured 8.2.11), not the order it was written in.
-    own.sort_by_key(|(at, _)| *at);
+    own.sort_by(|(a, _), (b, _)| tag_cmp(a, b));
     let own: Vec<Node> = own.into_iter().map(|(_, node)| node).collect();
     let mut scans: Vec<(Node, Option<Document>)> = shared
         .into_iter()
@@ -2376,6 +2424,103 @@ fn or_access_as(
     Some((Node::Or(inputs), None, rechecked))
 }
 
+/// One node of an `OR`'s child as `sortUsingTags` compares it: the index
+/// tag the enumerator left on it (index, position in the key), its path, its
+/// match type and its children.
+struct TagNode {
+    tag: Option<(usize, usize)>,
+    path: String,
+    kind: i32,
+    children: Vec<TagNode>,
+}
+
+/// mongod's `tagComparison` (`index_tag.cpp`): by index (an untagged node
+/// last), position in the index, path, match type, then the children one by
+/// one, and the node with fewer children first.
+fn tag_cmp(a: &TagNode, b: &TagNode) -> std::cmp::Ordering {
+    let key = |n: &TagNode| n.tag.unwrap_or((usize::MAX, usize::MAX));
+    key(a)
+        .0
+        .cmp(&key(b).0)
+        .then(key(a).1.cmp(&key(b).1))
+        .then_with(|| a.path.cmp(&b.path))
+        .then(a.kind.cmp(&b.kind))
+        .then_with(|| {
+            a.children
+                .iter()
+                .zip(&b.children)
+                .map(|(x, y)| tag_cmp(x, y))
+                .find(|o| o.is_ne())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .then(a.children.len().cmp(&b.children.len()))
+}
+
+/// The `OR` child a branch is when the access planner sorts its children:
+/// the leaf of a branch of one clause, else an `AND` of its clauses and the
+/// ones beside the `$or` pushed into it, its own tagged with the lowest
+/// index its clauses use (`tagForSort`), or, when the pushdown made the
+/// `AND` of a lone leaf, with that leaf's index at position 0
+/// (`attachNode`). A clause is tagged with the index its scan reads when
+/// the index holds its field (measured 8.2.11, 2026-12-10, RM-1106:
+/// `{$or: [{b: {$in: [0, 1]}}, {t: 6, b: {$in: [2, 3]}}, {b: {$gte: 1},
+/// c: {$lt: 0}}], b: 2}` over `b_1` reads the third branch first, the
+/// first second, and so collapses no two scans).
+fn branch_tag(
+    own: &[Document],
+    pushed: &[Document],
+    index: Option<&IndexInfo>,
+    at: Option<usize>,
+) -> TagNode {
+    let leaf = |c: &Document| {
+        let (kind, path, _) = secantus_core::clause_rank(c);
+        let tag = index.zip(at).and_then(|(ix, at)| {
+            ix.fields()
+                .iter()
+                .position(|(f, _)| *f == path)
+                .map(|pos| (at, pos))
+        });
+        TagNode {
+            tag,
+            path,
+            kind,
+            children: Vec::new(),
+        }
+    };
+    let mut leaves: Vec<TagNode> = own.iter().map(leaf).collect();
+    if let ([only], true) = (leaves.as_slice(), pushed.is_empty()) {
+        let _ = only;
+        return leaves.pop().expect("one leaf");
+    }
+    let lowest = |nodes: &[TagNode]| {
+        nodes
+            .iter()
+            .filter_map(|n| n.tag)
+            .fold(None::<(usize, usize)>, |best, t| match best {
+                Some(b) if b.0 <= t.0 => Some(b),
+                _ => Some(t),
+            })
+    };
+    let own_tag = lowest(&leaves);
+    let pushed_leaves: Vec<TagNode> = pushed.iter().map(leaf).collect();
+    let tag = if own.len() == 1 {
+        own_tag
+            .or_else(|| lowest(&pushed_leaves))
+            .map(|(i, _)| (i, 0))
+    } else {
+        own_tag
+    };
+    leaves.extend(pushed_leaves);
+    leaves.sort_by(tag_cmp);
+    let (kind, _, _) = secantus_core::clause_rank(&doc! { "$and": [] });
+    TagNode {
+        tag,
+        path: String::new(),
+        kind,
+        children: leaves,
+    }
+}
+
 /// mongod's `collapseEquivalentScans`: neighbouring branches that read the
 /// same index between the same bounds, the same way, are one scan, under
 /// a FETCH filtering the `$or` of their filters (none when one has none).
@@ -2417,8 +2562,14 @@ fn collapse_equivalent_scans(inputs: Vec<Node>) -> Vec<Node> {
                 };
                 let mut joined = last.clone();
                 joined.built += this.built;
+                // The scan kept stays under its FETCH, which loses its
+                // filter when the other had none (`collapseIntoFetch->
+                // filter.reset()`; measured 8.2.11, 2026-12-10, RM-1106),
+                // and a bare scan stays bare.
+                let fetched = matches!(out.last(), Some(Node::Fetch { .. }));
                 Some(match filter {
                     Some(f) => Node::fetch(Some(f), Node::IxScan(joined)),
+                    None if fetched => Node::fetch(None, Node::IxScan(joined)),
                     None => Node::IxScan(joined),
                 })
             }
@@ -3391,8 +3542,36 @@ fn index_plans(
     // `AND`'s subnodes first), so they win a tie (measured 8.2.11: `{$or:
     // [{a: {$gte: 0}}, {b: {$gte: 0}}], c: {$gte: 0}}` where every document
     // matches reads `a_1` and `b_1`, not `c_1`).
-    let ors = or_plans(parts, q, catalog).into_iter().map(|a| (a, None));
-    out.splice(0..0, ors);
+    let ors = or_plans(parts, q, catalog);
+    // An `$or` whose branches all read one point of one index is a single
+    // scan in `RecordId` order, which `AND_SORTED` takes beside a scan of
+    // the other clauses: the enumerator's (subnode, index) choice, built
+    // only when the `OR` collapses to one such scan (measured 8.2.11,
+    // 2026-12-10, RM-1106: `{$or: [{d: {$gt: 4}}, {d: {$gt: 1}, b: 3}],
+    // d: 6}` over `d_1` lists `AND_SORTED` of two `d_1` scans).
+    let mut sorted_ors = Vec::new();
+    if intersect && hinted.is_none() {
+        for or in &ors {
+            if !matches!(&or.scan, Node::IxScan(_)) || !points(or) {
+                continue;
+            }
+            for single in out[..singles].iter().filter(|(a, _)| in_order(a)) {
+                sorted_ors.push((
+                    Access {
+                        scan: Node::AndSorted(vec![or.scan.clone(), single.0.scan.clone()]),
+                        fetch_filter: assemble(parts.to_vec()),
+                        indexed: true,
+                        index: None,
+                        sorted: false,
+                        subplan: false,
+                    },
+                    None,
+                ));
+            }
+        }
+    }
+    out.extend(sorted_ors);
+    out.splice(0..0, ors.into_iter().map(|a| (a, None)));
     if sort_of(q).is_some() && !out.iter().any(|(a, _)| a.sorted) {
         out.extend(
             sort_walks(q, catalog, filter, false)
@@ -3679,6 +3858,9 @@ fn follow_active(
     if fits {
         trial.ranked.borrow_mut().clear();
         trial.cached_ran.set(!l.branch && !l.trusted);
+        if !l.branch && DEPTH.with(std::cell::Cell::get) == 1 {
+            CACHE_SERVED.with(|c| c.set(true));
+        }
         cache.chose(l, sig.clone());
         return Active::Ran(at);
     }
@@ -4306,6 +4488,13 @@ pub(crate) fn plan(q: &Query, catalog: &[Arc<IndexInfo>]) -> Node {
             }
         }
     }
+    // `min` / `max` bound the hinted index's scan directly, and the planner
+    // counts no scan for it (mongod 8.2.11 counted 4 where a scan counts 5,
+    // 2026-12-10).
+    if q.min_max && DEPTH.with(std::cell::Cell::get) == 1 {
+        ENUMERATED.with(|e| e.set(Some(0)));
+        MULTI.with(|m| m.set(true));
+    }
     planning_checks(&node, false);
     node
 }
@@ -4318,19 +4507,28 @@ pub(crate) fn plan(q: &Query, catalog: &[Arc<IndexInfo>]) -> Node {
 /// plus four). `None` for a shape the port does not model, whose line
 /// prints no count.
 fn enumerated_scans(q: &Query, catalog: &[Arc<IndexInfo>], node: Option<&Node>) -> Option<usize> {
-    if q.hint != Hint::None || q.min_max || q.wanted.is_some() || q.sbe || q.keys_only {
+    if matches!(q.hint, Hint::Natural(_)) || q.min_max || q.wanted.is_some() || q.sbe || q.keys_only
+    {
         return None;
     }
     let (cluster, indexes) = split_cluster(catalog);
     if cluster.is_some() {
         return None;
     }
+    // A hint leaves the planner the hinted index alone (`QueryPlanner::
+    // plan` filters its list to it before the enumerator sees it).
+    let indexes: Vec<Arc<IndexInfo>> = match &q.hint {
+        Hint::Index(name) => vec![indexes.iter().find(|ix| &ix.name == name)?.clone()],
+        _ => indexes.into_owned(),
+    };
     let parts = clauses(q.canonical);
-    // A sort changes which plans mongod keeps for an `$or`, which this has
-    // not been measured against (a contained `$or` under a sort counted 8
-    // where this counted 10, 2026-12-09): such a line prints no count. The
-    // scans of an `AND` of leaves are the same with a sort or without.
-    if sort_of(q).is_some() && parts.iter().any(|c| c.contains_key("$or")) {
+    // A hinted rooted `$or` is no subplanner's (mongod counted 4 where the
+    // subplanner's rule gives 5, 2026-12-10): not modelled.
+    if q.hint != Hint::None
+        && parts.len() == 1
+        && parts[0].len() == 1
+        && parts[0].contains_key("$or")
+    {
         return None;
     }
     // Indexes the planner takes no part of the query for are out of mongod's
@@ -4376,8 +4574,9 @@ fn rooted_or_scans(
             | Node::Skip(_, input)
             | Node::Limit(_, input)
             | Node::Projection { input, .. }
+            | Node::Sort { input, .. }
             | Node::Subplan(input) => composed(input),
-            Node::Or(inputs) | Node::AndSorted(inputs) => {
+            Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
                 inputs.iter().map(composed).sum::<Option<usize>>()
             }
             _ => None,
