@@ -413,6 +413,11 @@ struct Session {
 
 struct Inner {
     sessions: HashMap<Vec<u8>, Session>,
+    /// The sessions whose participant has read its history from storage
+    /// (mongod's `TransactionParticipant::isValid`), and when each last was
+    /// checked out: what mongod's session catalog keeps of a session it has
+    /// seen, apart from what the session did.
+    refreshed: HashMap<Vec<u8>, f64>,
     last_sweep: f64,
 }
 
@@ -497,6 +502,7 @@ impl TransactionRegistry {
         TransactionRegistry {
             inner: Mutex::new(Inner {
                 sessions: HashMap::new(),
+                refreshed: HashMap::new(),
                 last_sweep: 0.0,
             }),
             commit,
@@ -889,6 +895,30 @@ impl TransactionRegistry {
             .contains_key(lsid_bytes)
     }
 
+    /// A command with a `txnNumber` checks the session out: whether this is
+    /// the first time since the session catalog took it up, when mongod's
+    /// `TransactionParticipant::refreshFromStorageIfNeeded` reads the
+    /// session's history from storage (the participant is not yet valid), and
+    /// whether it has to. The session is valid from then on, until the
+    /// logical session reaper or the session timeout lets it go
+    /// ([`Self::forget_session`], the sweep). A pooled session of a driver
+    /// is one the catalog has seen; a new client's is not.
+    pub fn first_checkout(&self, lsid_bytes: &[u8]) -> bool {
+        let (mut inner, now) = self.locked();
+        inner.refreshed.insert(lsid_bytes.to_vec(), now).is_none()
+    }
+
+    /// The session's history could not be read (its command was
+    /// interrupted): the participant stays invalid, and the next command
+    /// reads it again.
+    pub fn refresh_failed(&self, lsid_bytes: &[u8]) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .refreshed
+            .remove(lsid_bytes);
+    }
+
     /// Take up a session the registry holds nothing for at the retryable
     /// write `txn_number`, whose statements in `applied` already ran: what
     /// the server kept of it before it restarted (or forgot an idle
@@ -938,6 +968,9 @@ impl TransactionRegistry {
     /// progress keeps its session.
     pub fn forget_session(&self, lsid_bytes: &[u8]) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // Its `config.transactions` row is gone: mongod invalidates the
+        // session's participant, which reads its history again.
+        inner.refreshed.remove(lsid_bytes);
         let in_progress = match inner.sessions.get(lsid_bytes) {
             Some(Session {
                 kind: Kind::Txn(c), ..
@@ -1191,6 +1224,12 @@ impl TransactionRegistry {
                     || matches!(&s.kind, Kind::Txn(c)
                         if c.try_lock().map_or(true, |t| t.state == TxnState::InProgress))
             });
+            let Inner {
+                sessions,
+                refreshed,
+                ..
+            } = inner;
+            refreshed.retain(|k, last| *last >= stale || sessions.contains_key(k));
         }
     }
 }

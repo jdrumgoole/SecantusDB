@@ -1981,37 +1981,297 @@ def test_a_write_by_an_id_in_of_one_value_is_read_by_idhack(
     assert answers["rust"] == answers["mongod"]
 
 
-@pytest.mark.backlog("RM-355")
+_TXNS = frozenset({"config.transactions"})
+
+
+def _fresh_client_write(command: str) -> Any:
+    """A write of `command` by a client of its own: a new connection and a
+    session no write has used."""
+
+    def op(d: Any) -> None:
+        with pymongo.MongoClient(*d.client.address, directConnection=True) as fresh_client:
+            c = fresh_client[d.name].c
+            if command == "insert":
+                c.insert_one({"_id": 500})
+            elif command == "update":
+                c.update_one({"_id": 1}, {"$set": {"z": 1}})
+            elif command == "delete":
+                c.delete_one({"_id": 1})
+            else:
+                c.find_one_and_update({"_id": 1}, {"$set": {"z": 1}})
+
+    return op
+
+
+def _history_answers(rust_mongo: Any, mongod_rs: Any, command: str, op: Any) -> dict:
+    answers = {}
+    for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
+        with no_timed_yields(client):
+            lines, _ = logged(
+                client, is_mongod, seed, op, keep=frozenset({command, "find"}), also_ns=_TXNS
+            )
+        line = _line(lines, command)
+        nested = [a for _, a in lines if a.get("ns") == "config.transactions"]
+        assert len(nested) == 1, nested
+        n = nested[0]
+        answers[server] = {
+            "write": (
+                line.get("locks"),
+                line.get("queues"),
+                line.get("numInterruptChecks"),
+            ),
+            "nested": {
+                k: n.get(k)
+                for k in (
+                    "type",
+                    "ns",
+                    "collectionType",
+                    "planSummary",
+                    "keysExamined",
+                    "docsExamined",
+                    "nreturned",
+                    "planCacheShapeHash",
+                    "queryHash",
+                    "planCacheKey",
+                    "queryFramework",
+                    "locks",
+                    "queues",
+                    "numInterruptChecks",
+                    "readConcern",
+                    "reslen",
+                )
+            },
+            # `cpuNanos` is Linux mongod's alone.
+            "keys": [k for k in n if k not in ("command", "remote", "cpuNanos")],
+        }
+        answers[server]["nested"]["command"] = n.get("command")
+    return answers
+
+
+@pytest.mark.backlog_fixed("RM-355")
+@pytest.mark.parametrize("command", ["insert", "update", "delete", "findAndModify"])
 def test_the_first_retryable_write_of_a_session_reads_its_history(
+    rust_mongo: Any, mongod_rs: Any, command: str
+) -> None:
+    """mongod 8.2.11 reads a session's history the first time its session
+    catalog holds a retryable write for the session
+    (`TransactionParticipant::refreshFromStorageIfNeeded`, while the
+    participant is invalid): two reads of `config.transactions` made through
+    a `DBDirectClient`, one of them its own `find` by `parentLsid`, with its
+    own `Slow query` line, locks, ticket and admissions, under the write's
+    operation. The write's line counts one more transition lock, four more
+    global IS, three more execution admissions, one more (exempt) ingress
+    admission and eight more interrupt checks than a later write of the
+    session (measured 2026-12-10). The trigger is a session the catalog has
+    not seen: a new client's. This server did the read and counted none of
+    it."""
+    answers = _history_answers(rust_mongo, mongod_rs, command, _fresh_client_write(command))
+    answers["rust"]["nested"].pop("command")
+    answers["mongod"]["nested"].pop("command")
+    assert answers["rust"] == answers["mongod"]
+
+
+@pytest.mark.backlog_fixed("RM-355")
+def test_a_session_the_catalog_has_seen_reads_no_history(rust_mongo: Any, mongod_rs: Any) -> None:
+    """A write of a session the catalog already holds takes none of it (the
+    third write of a session, measured 2026-12-10: 3 admissions, 19 checks)."""
+    answers = {}
+    for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
+
+        def setup(d: Any) -> Any:
+            seed(d)
+            d.c.insert_one({"_id": 600})  # the pooled session's first write
+
+        def op(d: Any) -> None:
+            d.c.insert_one({"_id": 601})
+
+        with no_timed_yields(client):
+            lines, _ = logged(
+                client, is_mongod, setup, op, keep=frozenset({"insert", "find"}), also_ns=_TXNS
+            )
+        line = _line(lines, "insert")
+        assert not [a for _, a in lines if a.get("ns") == "config.transactions"]
+        answers[server] = (line.get("locks"), line.get("queues"), line.get("numInterruptChecks"))
+    assert answers["rust"] == answers["mongod"]
+
+
+@pytest.mark.backlog_fixed("RM-355")
+def test_a_find_takes_the_hint_document_form_of_an_index_name(
     rust_mongo: Any, mongod_rs: Any
 ) -> None:
-    """mongod 8.2.11 reads a session's history the first time it holds a
-    retryable write for it (`TransactionParticipant::
-    refreshFromStorageIfNeeded`): two reads of `config.transactions` made
-    through a `DBDirectClient`, one of them its own `find` by `parentLsid`
-    (logged as a line of its own), under the write's operation. Its line
-    counts one more transition lock, four more global IS, three more
-    execution admissions, one more (exempt) ingress admission and eight more
-    interrupt checks than a later write of the session (measured
-    2026-12-10: 8 admissions and 35 checks for the first write ever, 6 and
-    27 for a new session's, 3 and 19 for a later one). This server reads the
-    history the same way (`retryable_history`) and counts none of it."""
+    """mongod 8.2.11 takes `{$hint: <index name>}` as a hint (the form its
+    own session read sends); this server refused it as no index."""
+    for client in (rust_mongo, mongod_rs):
+        d = client[fresh("hintdoc")]
+        d.c.insert_many([{"_id": i, "z": i} for i in range(3)])
+        d.c.create_index("z", name="z_1")
+        found = d.command(
+            {
+                "find": "c",
+                "filter": {"z": {"$gte": 1}},
+                "hint": {"$hint": "z_1"},
+                "projection": {"_id": 1},
+            }
+        )
+        assert [x["_id"] for x in found["cursor"]["firstBatch"]] == [1, 2]
+        client.drop_database(d.name)
+
+
+@pytest.mark.backlog_fixed("RM-355")
+def test_a_session_with_a_row_reads_its_history_twice(tmp_path: Any) -> None:
+    """Over a store holding the session's row (a restart; the catalog's
+    reaping does the same), mongod 8.2.11 makes a second nested read of
+    `config.transactions` in the history read, a `find` line of its own
+    (measured 2026-12-10, one-member set: two such lines, the second
+    with global IS 6 and 5 execution admissions, cumulative; the first
+    counts a third global IS for the row it found, and the write's line
+    three more global IS, one more ingress, two more execution admissions
+    and eight more interrupt checks). This server logged one."""
+    import os
+    import subprocess
+
+    from tests.backlog.conftest import NO_DELINQUENCY_MILLIS, rust_mongo_server
+    from tests.mongod_reference import MONGOD, _free_port, _wait_owned
+
+    def nested_lines(client: Any, is_mongod: bool, sid: Any, txn: int) -> list:
+        def op(d: Any) -> None:
+            s = client.start_session()
+            s._materialize(30)
+            s._server_session.session_id = sid
+            s._server_session._transaction_id = txn
+            client[d.name].c.insert_one({"_id": 2}, session=s)
+
+        with no_timed_yields(client):
+            lines, _ = logged(
+                client, is_mongod, seed, op, keep=frozenset({"insert", "find"}), also_ns=_TXNS
+            )
+        keep = (
+            "planSummary",
+            "keysExamined",
+            "docsExamined",
+            "nreturned",
+            "planCacheShapeHash",
+            "queryHash",
+            "planCacheKey",
+            "locks",
+            "queues",
+            "readConcern",
+            "reslen",
+        )
+        write = _line(lines, "insert")
+        return [
+            {k: a.get(k) for k in keep} for _, a in lines if a.get("ns") == "config.transactions"
+        ] + [
+            {
+                "locks": write.get("locks"),
+                "queues": write.get("queues"),
+                "numInterruptChecks": write.get("numInterruptChecks"),
+            }
+        ]
+
+    def first_write(client: Any) -> tuple[Any, int]:
+        s = client.start_session()
+        client[fresh("hist")].c.insert_one({"_id": 1}, session=s)
+        return dict(s.session_id), int(s._server_session.transaction_id) + 1
+
+    counts = {}
+    store = str(tmp_path / "mongod")
+    os.makedirs(store)
+    port = _free_port()
+
+    def start() -> tuple[Any, Any]:
+        proc = subprocess.Popen(
+            [
+                MONGOD,
+                "--port",
+                str(port),
+                "--dbpath",
+                store,
+                "--quiet",
+                "--replSet",
+                "backlog",
+                "--setParameter",
+                f"delinquentAcquisitionIntervalMillis={NO_DELINQUENCY_MILLIS}",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.STDOUT,
+        )
+        assert _wait_owned(proc, port, 30)
+        uri = f"mongodb://127.0.0.1:{port}/"
+        boot = pymongo.MongoClient(uri, directConnection=True, serverSelectionTimeoutMS=10_000)
+        with contextlib.suppress(pymongo.errors.OperationFailure):
+            boot.admin.command(
+                {
+                    "replSetInitiate": {
+                        "_id": "backlog",
+                        "members": [{"_id": 0, "host": f"127.0.0.1:{port}"}],
+                    }
+                }
+            )
+        deadline = time.monotonic() + 60
+        while not (
+            (h := boot.admin.command("hello")).get("isWritablePrimary")
+            and "logicalSessionTimeoutMinutes" in h
+        ):
+            assert time.monotonic() < deadline
+            time.sleep(0.2)
+        boot.close()
+        return proc, pymongo.MongoClient(
+            uri, directConnection=True, serverSelectionTimeoutMS=10_000
+        )
+
+    proc, client = start()
+    try:
+        sid, txn = first_write(client)
+        client.close()
+        proc.terminate()
+        proc.wait(30)
+        proc, client = start()
+        counts["mongod"] = nested_lines(client, True, sid, txn)
+    finally:
+        client.close()
+        proc.terminate()
+        proc.wait(30)
+
+    rust_store = tmp_path / "rust"
+    with rust_mongo_server(rust_store) as client:
+        sid, txn = first_write(client)
+    with rust_mongo_server(rust_store) as client:
+        counts["rust"] = nested_lines(client, False, sid, txn)
+    assert counts["rust"] == counts["mongod"]
+
+
+@pytest.mark.backlog("RM-355")
+def test_a_transactions_first_statement_reads_its_history(rust_mongo: Any, mongod_rs: Any) -> None:
+    """The session's history is read at its first checkout whatever the
+    command is, a transaction's first statement included (mongod 8.2.11,
+    measured 2026-12-10, a new client): a `find` of `config.transactions`
+    of its own, logged before the statement's line, and the statement's
+    line counting 2 ingress admissions, 4 execution admissions and 27
+    interrupt checks (a second statement of the transaction: 1, 1 and 4).
+    This server reads nothing and logs one line, with 1 ingress and 2
+    execution admissions and no interrupt checks."""
     answers = {}
     for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
 
         def op(d: Any) -> None:
-            # A client of its own: a new connection and a session no write
-            # has used.
-            with pymongo.MongoClient(*d.client.address, directConnection=True) as fresh:
-                fresh[d.name].c.insert_one({"_id": 500})
+            address = d.client.address
+            with (
+                pymongo.MongoClient(*address, directConnection=True) as fresh_client,
+                fresh_client.start_session() as session,
+            ):
+                session.start_transaction()
+                fresh_client[d.name].c.insert_one({"_id": 500}, session=session)
+                session.commit_transaction()
 
         with no_timed_yields(client):
-            lines, _ = logged(client, is_mongod, seed, op, keep=frozenset({"insert"}))
-        line = _line(lines, "insert")
+            lines, _ = logged(
+                client, is_mongod, seed, op, keep=frozenset({"insert", "find"}), also_ns=_TXNS
+            )
         answers[server] = (
-            line.get("locks"),
-            line.get("queues"),
-            line.get("numInterruptChecks"),
+            len([a for _, a in lines if a.get("ns") == "config.transactions"]),
+            _line(lines, "insert").get("queues"),
+            _line(lines, "insert").get("numInterruptChecks"),
         )
     assert answers["rust"] == answers["mongod"]
 
