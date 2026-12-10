@@ -2839,10 +2839,9 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
         any_created |= created;
         any_existed |= !created;
     }
-    let mut build_checks = None;
+    let mut build_line = None;
     if !planned.is_empty() {
-        if let Some(failed) =
-            run_index_build(ctx, storage, doc, &coll, &planned, &mut build_checks)?
+        if let Some(failed) = run_index_build(ctx, storage, doc, &coll, &planned, &mut build_line)?
         {
             return Ok(failed);
         }
@@ -2871,8 +2870,15 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
         }
         // The checks the build thread made, where this server built the
         // indexes as mongod's thread does (RM-1104).
-        if let Some(n) = build_checks {
-            attr.insert("numInterruptChecks", n);
+        if let Some(b) = &build_line {
+            attr.insert("numYields", b.yields);
+            attr.insert("numInterruptChecks", b.checks);
+            attr.insert("locks", b.locks.clone());
+            attr.insert("flowControl", doc! {"acquireCount": b.flow_control});
+            attr.insert(
+                "queues",
+                doc! {"ingress": {}, "execution": {"admissions": b.admissions}},
+            );
             attr = crate::opdebug::reorder(attr, crate::opdebug::LINE_ORDER);
         }
         crate::slowop::statement("STORAGE", attr, build_started.elapsed());
@@ -2887,6 +2893,46 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
     // was created (left out when nothing was built), the commit quorum a
     // replica-set member reports, and the no-op note.
     let all_existed = !any_created && (!specs.is_empty() || clustered_existed);
+    // The command's own interrupt checks beyond its lock grants, which this
+    // server counts as it takes them: what mongod's command thread makes
+    // besides (its dispatch, the collection's creation, the build's
+    // registration and the wait for the build to end), measured per shape on
+    // 8.2.11 (2026-12-10) and not yet made where mongod makes them: a
+    // request whose indexes were all there, 2; a collection created by the
+    // command, 5; an empty collection built in the command, 6; a build on
+    // the build thread, 8 (a standalone's: 0, 0, 1 and 3; RM-1104).
+    let member = ctx.replica_set_name.is_some();
+    // `serverStatus.locks` counts one global `IS` more than the lines list
+    // beside a standalone's build, whether on its thread or in the command
+    // (the command's wait on it): 2 with nothing logged and 4 with both
+    // lines logged, where the lines list the command's round and the log's
+    // (measured 8.2.11, 2026-12-10); not attributed to a locker.
+    if !member && any_created && !created_coll {
+        crate::lock_manager::note_server_grant("Global", crate::lock_manager::Mode::Is);
+    }
+    secantus_core::deadline::count_checks(if created_coll {
+        if member {
+            5
+        } else {
+            0
+        }
+    } else if build_line.is_some() {
+        if member {
+            8
+        } else {
+            3
+        }
+    } else if any_created {
+        if member {
+            6
+        } else {
+            1
+        }
+    } else if all_existed && member {
+        2
+    } else {
+        0
+    });
     // A collection created here already has its `_id` index when counted.
     let before = if created_coll && ts_fields.is_none() {
         before.max(1)
@@ -2985,16 +3031,16 @@ fn run_index_build(
     doc: &Document,
     coll: &str,
     planned: &[(String, Document, Document)],
-    checks: &mut Option<i64>,
+    line: &mut Option<crate::index_build_locker::BuildLine>,
 ) -> Result<Option<Document>, CommandError> {
     use crate::storage::IndexBuildAbort;
     let db = ctx.db_name.as_str();
     secantus_core::deadline::begin_build_checks();
-    // mongod's build thread, before its scan: it starts, takes the locks
-    // its setup needs and sets the build up (13, measured at
-    // `hangBeforeBuildingIndex`, and 6 more by the scan's start,
-    // `hangAfterSettingUpIndexBuild`; r8.2.11, RM-1104).
-    secantus_core::deadline::count_build_checks(13 + 6);
+    // mongod's build thread has a locker of its own: the locks it takes,
+    // and the checks, tickets and yields that follow from them, are its
+    // line's, not the command's (r8.2.11, RM-1104).
+    let mut locker = crate::index_build_locker::BuildLocker::new(ctx.replica_set_name.is_none());
+    locker.set_up();
     let uuid = bson::uuid::Uuid::new().bytes();
     let build_text = uuid_text(&uuid).unwrap_or_default();
     let exclusive = || -> Result<Option<crate::lock_manager::ExtraHold>, CommandError> {
@@ -3018,6 +3064,8 @@ fn run_index_build(
             .begin_index_build(db, coll, uuid, planned, &member)
             .map_err(command_error)?;
     }
+    // Where the oplog stands as the build's interceptors are set.
+    let interceptors_at = storage.latest_oplog_point();
     // The build's own operation, as mongod lists its build thread.
     let mut build_command = doc! {"createIndexes": coll};
     let specs: Vec<Bson> = storage
@@ -3069,39 +3117,49 @@ fn run_index_build(
         }
     };
     pause("hangAfterStartingIndexBuild");
+    // The scan waits for the last optime before its interceptors to be
+    // majority committed, which on one member is the journal flusher's
+    // point: a point it has not covered is waited for.
+    let waited = !storage.oplog_majority_reached(interceptors_at);
+    locker.scan_start(waited);
     let built = storage
         .run_index_build(&uuid, memory)
         .map(|()| {
-            // The scan's end, which lets go of its locks (1), and the
-            // first drain of the writes made meanwhile under an intent
-            // lock (5): `hangAfterIndexBuildDumpsInsertsFromBulk` reads
-            // 20 + 2n and `hangAfterIndexBuildFirstDrain` 25 + 2n.
-            secantus_core::deadline::count_build_checks(1 + 5);
+            // The scan's end (`hangAfterIndexBuildDumpsInsertsFromBulk`
+            // reads 20 + 2n: its own check and one for each document and
+            // key), the yields it made on the way, and the first drain of
+            // the writes made meanwhile under an intent lock.
+            secantus_core::deadline::count_build_checks(1);
+            for _ in 0..secantus_core::deadline::build_yields() {
+                locker.scan_yield();
+            }
+            locker.first_drain();
         })
         .and_then(|()| storage.index_build_ready(&uuid, &member))
         .map_err(Failure::Storage)
         .and_then(|()| {
-            // Signalling readiness and waiting for the commit action: 8
-            // before `hangIndexBuildBeforeCommit` (8 or 9 past the first
-            // drain), then the commit, which takes the collection
-            // exclusively, drains again, writes `commitIndexBuild` and
-            // makes the index ready, 15 to the commit's end (48 + 2n at
-            // `hangBeforeUnregisteringAfterCommit`).
-            secantus_core::deadline::count_build_checks(8);
+            // Voting for commit readiness and draining until the commit
+            // action arrives (`hangIndexBuildBeforeCommit`), then the
+            // commit, which takes the collection exclusively, drains
+            // again, writes `commitIndexBuild` and makes the index ready
+            // (48 + 2n at `hangBeforeUnregisteringAfterCommit`).
+            locker.vote();
+            locker.second_drain();
             pause("hangIndexBuildBeforeCommit");
             let _x = exclusive().map_err(Failure::Command)?;
             storage
                 .commit_index_build(&uuid)
                 .map_err(Failure::Storage)?;
-            secantus_core::deadline::count_build_checks(15);
+            locker.commit();
             Ok(())
         });
     let Err(failure) = built else {
         // The build thread's last check, as the build unregisters, and its
-        // line's count: 49 + (1 + keys per document) * documents, over
-        // every index of the request (RM-1104).
-        secantus_core::deadline::count_build_checks(1);
-        *checks = Some(secantus_core::deadline::build_checks());
+        // line: 49 + (1 + keys per document) * documents checks, over
+        // every index of the request, from the grants and the checks
+        // between them (RM-1104).
+        locker.unregister();
+        *line = Some(locker.line());
         return Ok(None);
     };
     // Why it failed, and what the client and the oplog are told.

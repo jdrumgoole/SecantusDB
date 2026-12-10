@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import datetime
 import json
+import threading
 import time
 from collections.abc import Iterator
 from typing import Any
@@ -1806,34 +1807,73 @@ _BUILD_SHAPES = {
 }
 
 
+@contextlib.contextmanager
+def _flusher_paused(client: Any, seconds: float = 0.6) -> Iterator[None]:
+    """The journal flusher paused for `seconds`: mongod's majority commit
+    point on one member is the flusher's, which moves every 100 ms, so an
+    index build that finds its last optime majority committed already makes
+    two checks fewer than one that waits (73 against 71 on a compound
+    index, CI run of 2026-12-10). With the flusher held both servers wait."""
+    client.admin.command("configureFailPoint", "pauseJournalFlusherBeforeFlush", mode="alwaysOn")
+    timer = threading.Timer(
+        seconds,
+        lambda: client.admin.command(
+            "configureFailPoint", "pauseJournalFlusherBeforeFlush", mode="off"
+        ),
+    )
+    timer.start()
+    try:
+        yield
+    finally:
+        timer.cancel()
+        client.admin.command("configureFailPoint", "pauseJournalFlusherBeforeFlush", mode="off")
+
+
+_BUILD_LINE_FIELDS = ("numInterruptChecks", "numYields", "locks", "flowControl")
+
+
+def _build_thread_line(attr: dict) -> dict:
+    out = {k: attr.get(k) for k in _BUILD_LINE_FIELDS}
+    out["admissions"] = attr.get("queues", {}).get("execution", {}).get("admissions")
+    return out
+
+
 @pytest.mark.backlog_fixed("RM-1104")
 @pytest.mark.parametrize("shape", list(_BUILD_SHAPES))
 def test_an_index_build_counts_its_interrupt_checks(
-    rust_mongo: Any, mongod_rs: Any, shape: str
+    rust_mongo_test_commands: Any, mongod_rs_test_commands: Any, shape: str
 ) -> None:
     """mongod 8.2.11's index build thread writes its own `createIndexes`
-    line, whose `numInterruptChecks` is 49 + one for each document its scan
-    reads + one for each key its indexes' bulk loads insert (+ 4 for each
-    thousand documents read). RM-1104 placed the fixed 49 by phase
-    (`hangBeforeBuildingIndex` 13, `hangAfterSettingUpIndexBuild` 19,
-    `hangAfterIndexBuildDumpsInsertsFromBulk` 20 + 2n, ...)."""
+    line. Its `locks` (the build thread's locker, 38 grants for one index
+    over twelve documents), `flowControl`, `queues.execution.admissions`,
+    `numYields` and `numInterruptChecks` (49 + one for each document its scan
+    reads + one for each key its indexes' bulk loads insert, + 4 and a yield
+    for each thousand documents read) all follow from the locks it takes
+    (RM-1104: `index_build_locker`). The journal flusher is held, so that the
+    build waits for its last optime to be majority committed on both."""
     docs, indexes, op = _BUILD_SHAPES[shape]
     answers = {}
     for server, client, is_mongod in (
-        ("rust", rust_mongo, False),
-        ("mongod", mongod_rs, True),
+        ("rust", rust_mongo_test_commands, False),
+        ("mongod", mongod_rs_test_commands, True),
     ):
         with no_timed_yields(client):
             lines, _ = logged(
                 client,
                 is_mongod,
                 _index_build_setup(docs, indexes),
-                op,
+                lambda d, op=op, client=client: _held_flusher_op(client, op, d),
                 keep=frozenset({"createIndexes"}),
             )
-        answers[server] = _line(lines, "createIndexes").get("numInterruptChecks")
+        built = [a for _, a in lines if not a.get("isFromUserConnection")]
+        answers[server] = _build_thread_line(built[-1]) if built else None
     assert answers["mongod"] is not None, shape
     assert answers["rust"] == answers["mongod"], shape
+
+
+def _held_flusher_op(client: Any, op: Any, d: Any) -> Any:
+    with _flusher_paused(client):
+        return op(d)
 
 
 _COMMAND_SHAPES = {
@@ -1846,36 +1886,85 @@ _COMMAND_SHAPES = {
         lambda d: (d.c.insert_many(_n_docs(12)), d.c.create_index("z")),
         lambda d: d.c.create_index("z"),
     ),
+    # Its checks beside a build are 26, or 25 on some runs (the wait for the
+    # build to end), so only its locks and tickets are compared.
+    "a build over documents": (
+        lambda d: d.c.insert_many(_n_docs(12)),
+        lambda d: d.c.create_index("z"),
+    ),
 }
 
 
-@pytest.mark.backlog("RM-1104")
+@pytest.mark.backlog_fixed("RM-1104")
 @pytest.mark.parametrize("shape", list(_COMMAND_SHAPES))
 def test_create_indexes_counts_its_own_interrupt_checks(
-    rust_mongo: Any, mongod_rs: Any, shape: str
+    rust_mongo_test_commands: Any, mongod_rs_test_commands: Any, shape: str
 ) -> None:
     """mongod 8.2.11's `createIndexes` command line (on the connection's
     thread, not the index build thread's) carries `numInterruptChecks` 24 over
     an empty collection, 18 over none and 13 for an index already there
-    (26 beside a build, give or take one a run; measured 2026-12-10). Its
-    locks are not this server's either (the connection's line lists the
-    build's), so the checks the lock grants make cannot match yet."""
+    (measured 2026-12-10), and its own `locks`, `flowControl` and execution
+    admissions: a build's locks are its thread's, not the connection's
+    (RM-1104)."""
     setup, op = _COMMAND_SHAPES[shape]
     answers = {}
     for server, client, is_mongod in (
-        ("rust", rust_mongo, False),
-        ("mongod", mongod_rs, True),
+        ("rust", rust_mongo_test_commands, False),
+        ("mongod", mongod_rs_test_commands, True),
     ):
         with no_timed_yields(client):
-            lines, _ = logged(client, is_mongod, setup, op, keep=frozenset({"createIndexes"}))
+            lines, _ = logged(
+                client,
+                is_mongod,
+                setup,
+                lambda d, op=op, client=client: _held_flusher_op(client, op, d),
+                keep=frozenset({"createIndexes"}),
+            )
+        user = [a for _, a in lines if a.get("isFromUserConnection")]
         answers[server] = [
-            a.get("numInterruptChecks")
+            {
+                **_build_thread_line(a),
+                "numInterruptChecks": (
+                    None if shape == "a build over documents" else a.get("numInterruptChecks")
+                ),
+            }
+            for a in user
+        ]
+    assert answers["mongod"] and answers["mongod"][0]["locks"] is not None, shape
+    assert answers["rust"] == answers["mongod"], shape
+
+
+@pytest.mark.backlog("RM-1104")
+def test_a_failed_index_build_counts_its_interrupt_checks(
+    rust_mongo_test_commands: Any, mongod_rs_test_commands: Any
+) -> None:
+    """A unique index over duplicate keys fails at its commit: mongod 8.2.11
+    writes the build thread's line (73 checks over twelve documents, as for
+    a build that succeeds) and the command's (27, with `errName`
+    `DuplicateKey`). This server's build that fails writes no build line and
+    its command line counts none (measured 2026-12-10)."""
+    answers = {}
+    for server, client, is_mongod in (
+        ("rust", rust_mongo_test_commands, False),
+        ("mongod", mongod_rs_test_commands, True),
+    ):
+        with no_timed_yields(client):
+            lines, _ = logged(
+                client,
+                is_mongod,
+                lambda d: d.c.insert_many([{"_id": i, "z": i % 3} for i in range(12)]),
+                lambda d, client=client: _held_flusher_op(
+                    client, lambda d: d.c.create_index("z", unique=True), d
+                ),
+                keep=frozenset({"createIndexes"}),
+            )
+        answers[server] = sorted(
+            (a.get("isFromUserConnection"), a.get("numInterruptChecks"))
             for _, a in lines
             if next(iter(a.get("command", {})), "") == "createIndexes"
-            and a.get("isFromUserConnection")
-        ]
-    assert answers["mongod"] and answers["mongod"][0] is not None, shape
-    assert answers["rust"] == answers["mongod"], shape
+        )
+    assert answers["mongod"] == [(False, 73), (True, 27)]
+    assert answers["rust"] == answers["mongod"]
 
 
 # ------------------------------------------------------------- RM-361 --

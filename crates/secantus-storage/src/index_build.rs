@@ -1247,14 +1247,14 @@ impl Storage {
                     }
                 }
                 scanned += 1;
-                // One for each document the scan reads, and four for each
-                // thousand it has read: its yield checks for an interrupt
-                // and takes the global, database and collection intents
-                // again, each a counted grant (r8.2.11, measured with
-                // 1,000 to 2,000 documents).
+                // One for each document the scan reads, and a yield for
+                // each thousand it has read: the yield lets go of the
+                // locks and takes them again, whose grants (and their
+                // checks) the command layer's lock model counts
+                // (r8.2.11, measured with 1,000 to 2,000 documents).
                 deadline::count_build_checks(1);
                 if scanned.is_multiple_of(SCAN_YIELD_EVERY) {
-                    deadline::count_build_checks(4);
+                    deadline::count_build_yield();
                 }
             }
         }

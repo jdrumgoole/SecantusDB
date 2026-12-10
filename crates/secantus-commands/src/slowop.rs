@@ -156,15 +156,25 @@ pub(crate) fn statement_line(component: &'static str, mut attr: Document, worked
         let Some(sink) = sink.as_ref() else {
             return;
         };
+        // An index build's line is logged on its own thread: the global IS
+        // taken for it is the server's (`serverStatus.locks`), not the
+        // connection's.
         if let Some(lm) = &sink.locks {
-            crate::lock_manager::log_lock(lm);
+            if component == "STORAGE" {
+                crate::lock_manager::note_server_grant("Global", crate::lock_manager::Mode::Is);
+            } else {
+                crate::lock_manager::log_lock(lm);
+            }
         }
         // A statement's line has its command's admissions; an index
         // build's thread was admitted by no command.
         let admitted = (component != "STORAGE").then(|| sink.admission.as_ref());
         let execution = crate::lock_manager::execution_admission();
         let execution = admitted.and(execution.as_deref());
-        attr.insert("queues", crate::admission::line_queues(admitted, execution));
+        // An index build's line brings the admissions its own locker took.
+        if !attr.contains_key("queues") {
+            attr.insert("queues", crate::admission::line_queues(admitted, execution));
+        }
         attr.insert("workingMillis", worked.as_millis() as i64);
         attr.insert("durationMillis", worked.as_millis() as i64);
         let attr = crate::opdebug::reorder(attr, crate::opdebug::LINE_ORDER);
@@ -780,6 +790,16 @@ pub fn with_interrupt_checks(
                 _ => false,
             },
             "listIndexes" | "listCollections" | "collStats" | "ping" | "buildInfo" => true,
+            // A `createIndexes` that succeeded, over an ordinary collection:
+            // the checks of one that failed (mongod's count then is its
+            // own: 27 for a duplicate key at the commit), of a time-series
+            // collection and of a transaction are not where mongod's are.
+            "createIndexes" => {
+                attr.get("errName").is_none()
+                    && target_collection(name, request).is_some_and(|c| {
+                        crate::opdebug::collection_type(ctx, &ctx.db_name, c) == "normal"
+                    })
+            }
             // Writes, on a member of a replica set: their last op and
             // write-concern waits are counted (`lastop`).
             "insert" | "update" | "delete" => ctx.replica_set_name.is_some(),

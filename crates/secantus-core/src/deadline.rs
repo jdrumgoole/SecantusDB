@@ -160,6 +160,16 @@ pub fn check_for_interrupt() -> Result<(), MaxTimeMsExpired> {
     Ok(())
 }
 
+/// Run `f`, whose interrupt checks are another thread's in mongod (an index
+/// build's, which the build thread's line counts): they are not added to the
+/// running operation's count. A kill or an expired budget still ends them.
+pub fn without_counting<R>(f: impl FnOnce() -> R) -> R {
+    let before = interrupt_checks();
+    let out = f();
+    CHECKS.with(|c| c.store(before, std::sync::atomic::Ordering::Relaxed));
+    out
+}
+
 /// A [`check_for_interrupt`] whose failure its caller handles: counted, and
 /// `true` when the operation was killed or its budget spent, without
 /// failing the command ([`tripped`]) -- mongod's check of a cursor checked
@@ -176,6 +186,13 @@ pub fn count_check() {
     bump_checks();
 }
 
+/// Count `n` checks of the running operation that are mongod's and not
+/// where this server makes them, a fixed number measured for a shape of
+/// command: the checks of a path it has not modelled (RM-1104).
+pub fn count_checks(n: i64) {
+    CHECKS.with(|c| c.fetch_add(n, std::sync::atomic::Ordering::Relaxed));
+}
+
 /// An index build begins on this thread: its own count of interrupt checks
 /// starts at nothing. mongod runs a build on a thread of its own
 /// (`IndexBuildsCoordinatorMongod-N`) whose line carries that thread's
@@ -183,6 +200,19 @@ pub fn count_check() {
 /// command's thread, so the build's checks are kept apart (RM-1104).
 pub fn begin_build_checks() {
     BUILD_CHECKS.with(|c| c.set(0));
+    BUILD_YIELDS.with(|c| c.set(0));
+}
+
+/// The index build's scan yielded: it let go of its locks and took them
+/// again, which the build's lock model counts as the grants they are
+/// (mongod yields every 1,000 documents it reads, RM-1104).
+pub fn count_build_yield() {
+    BUILD_YIELDS.with(|c| c.set(c.get() + 1));
+}
+
+/// The scan's yields so far ([`count_build_yield`]).
+pub fn build_yields() -> i64 {
+    BUILD_YIELDS.with(Cell::get)
 }
 
 /// The index build on this thread made `n` interrupt checks.
@@ -198,6 +228,8 @@ pub fn build_checks() -> i64 {
 thread_local! {
     /// The index build's own interrupt checks (see [`begin_build_checks`]).
     static BUILD_CHECKS: Cell<i64> = const { Cell::new(0) };
+    /// The index build's scan yields (see [`count_build_yield`]).
+    static BUILD_YIELDS: Cell<i64> = const { Cell::new(0) };
 }
 
 /// The running operation's interrupt checks so far.
