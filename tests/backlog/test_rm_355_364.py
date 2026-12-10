@@ -2255,8 +2255,12 @@ def test_a_failed_index_build_counts_its_interrupt_checks(
 ) -> None:
     """A unique index over duplicate keys fails at its commit: mongod 8.2.11
     writes the build thread's line (73 checks over twelve documents, as for
-    a build that succeeds) and the command's (27, with `errName`
-    `DuplicateKey`), measured 2026-12-10. This server's build that failed
+    a build that succeeds) and the command's (20 under `w: 1`, with `errName`
+    `DuplicateKey`), measured 2026-12-10. Under the replica set's default
+    majority concern the command then waits for its last op to be majority
+    committed, which adds 4 to 7 checks as the flusher's timing decides
+    (24, 26 or 27, 27 on most runs), so the test asks for `w: 1`: the wait
+    is not made, and the count is the same on every run. This server's build that failed
     wrote no build line and its command line counted none; the build now
     takes the commit's grants and its last check before the duplicate is
     reported, and the command's wait that threw makes one check more."""
@@ -2271,7 +2275,11 @@ def test_a_failed_index_build_counts_its_interrupt_checks(
                 is_mongod,
                 lambda d: d.c.insert_many([{"_id": i, "z": i % 3} for i in range(12)]),
                 lambda d, client=client: _held_flusher_op(
-                    client, lambda d: d.c.create_index("z", unique=True), d
+                    client,
+                    lambda d: d.c.with_options(write_concern=WriteConcern(w=1)).create_index(
+                        "z", unique=True
+                    ),
+                    d,
                 ),
                 keep=frozenset({"createIndexes"}),
             )
@@ -2280,7 +2288,7 @@ def test_a_failed_index_build_counts_its_interrupt_checks(
             for _, a in lines
             if next(iter(a.get("command", {})), "") == "createIndexes"
         )
-    assert answers["mongod"] == [(False, 73), (True, 27)]
+    assert answers["mongod"] == [(False, 73), (True, 20)]
     assert answers["rust"] == answers["mongod"]
 
 
