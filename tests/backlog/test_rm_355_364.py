@@ -2117,21 +2117,23 @@ def test_a_find_takes_the_hint_document_form_of_an_index_name(
         client.drop_database(d.name)
 
 
-@pytest.mark.backlog("RM-355")
+@pytest.mark.backlog_fixed("RM-355")
 def test_a_session_with_a_row_reads_its_history_twice(tmp_path: Any) -> None:
     """Over a store holding the session's row (a restart; the catalog's
     reaping does the same), mongod 8.2.11 makes a second nested read of
     `config.transactions` in the history read, a `find` line of its own
     (measured 2026-12-10, one-member set: two such lines, the second
-    with global IS 6 and 5 execution admissions, cumulative). This server
-    logs one."""
+    with global IS 6 and 5 execution admissions, cumulative; the first
+    counts a third global IS for the row it found, and the write's line
+    three more global IS, one more ingress, two more execution admissions
+    and eight more interrupt checks). This server logged one."""
     import os
     import subprocess
 
     from tests.backlog.conftest import NO_DELINQUENCY_MILLIS, rust_mongo_server
     from tests.mongod_reference import MONGOD, _free_port, _wait_owned
 
-    def nested_lines(client: Any, is_mongod: bool, sid: Any, txn: int) -> int:
+    def nested_lines(client: Any, is_mongod: bool, sid: Any, txn: int) -> list:
         def op(d: Any) -> None:
             s = client.start_session()
             s._materialize(30)
@@ -2143,7 +2145,29 @@ def test_a_session_with_a_row_reads_its_history_twice(tmp_path: Any) -> None:
             lines, _ = logged(
                 client, is_mongod, seed, op, keep=frozenset({"insert", "find"}), also_ns=_TXNS
             )
-        return len([a for _, a in lines if a.get("ns") == "config.transactions"])
+        keep = (
+            "planSummary",
+            "keysExamined",
+            "docsExamined",
+            "nreturned",
+            "planCacheShapeHash",
+            "queryHash",
+            "planCacheKey",
+            "locks",
+            "queues",
+            "readConcern",
+            "reslen",
+        )
+        write = _line(lines, "insert")
+        return [
+            {k: a.get(k) for k in keep} for _, a in lines if a.get("ns") == "config.transactions"
+        ] + [
+            {
+                "locks": write.get("locks"),
+                "queues": write.get("queues"),
+                "numInterruptChecks": write.get("numInterruptChecks"),
+            }
+        ]
 
     def first_write(client: Any) -> tuple[Any, int]:
         s = client.start_session()
@@ -2215,6 +2239,41 @@ def test_a_session_with_a_row_reads_its_history_twice(tmp_path: Any) -> None:
     with rust_mongo_server(rust_store) as client:
         counts["rust"] = nested_lines(client, False, sid, txn)
     assert counts["rust"] == counts["mongod"]
+
+
+@pytest.mark.backlog("RM-355")
+def test_a_transactions_first_statement_reads_its_history(rust_mongo: Any, mongod_rs: Any) -> None:
+    """The session's history is read at its first checkout whatever the
+    command is, a transaction's first statement included (mongod 8.2.11,
+    measured 2026-12-10, a new client): a `find` of `config.transactions`
+    of its own, logged before the statement's line, and the statement's
+    line counting 2 ingress admissions, 4 execution admissions and 27
+    interrupt checks (a second statement of the transaction: 1, 1 and 4).
+    This server reads nothing and logs one line, with 1 ingress and 2
+    execution admissions and no interrupt checks."""
+    answers = {}
+    for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
+
+        def op(d: Any) -> None:
+            address = d.client.address
+            with (
+                pymongo.MongoClient(*address, directConnection=True) as fresh_client,
+                fresh_client.start_session() as session,
+            ):
+                session.start_transaction()
+                fresh_client[d.name].c.insert_one({"_id": 500}, session=session)
+                session.commit_transaction()
+
+        with no_timed_yields(client):
+            lines, _ = logged(
+                client, is_mongod, seed, op, keep=frozenset({"insert", "find"}), also_ns=_TXNS
+            )
+        answers[server] = (
+            len([a for _, a in lines if a.get("ns") == "config.transactions"]),
+            _line(lines, "insert").get("queues"),
+            _line(lines, "insert").get("numInterruptChecks"),
+        )
+    assert answers["rust"] == answers["mongod"]
 
 
 def _index_build_setup(docs: list, indexes: tuple = ()) -> Any:
