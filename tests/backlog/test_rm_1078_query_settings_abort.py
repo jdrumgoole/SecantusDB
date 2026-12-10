@@ -26,7 +26,13 @@ import pytest
 from bson import Timestamp
 
 from tests.backlog.conftest import _RS_BANNER, RS_BINARY, pymongo
-from tests.mongod_reference import MONGOD, _host_port, _mongod_log, _start_mongod
+from tests.mongod_reference import (
+    MONGOD,
+    _host_port,
+    _mongod_log,
+    _start_mongod,
+    _start_watchdog,
+)
 
 HASH = "A" * 64
 ENTRY = {"queryShapeHash": HASH, "settings": {"reject": True}}
@@ -74,7 +80,10 @@ def _outcome(proc: subprocess.Popen, output: Any) -> tuple[Any, ...]:
     except subprocess.TimeoutExpired:
         return ("alive",)
     fatal = [m for i, m in _fatal_lines(output()) if i == 6384300 and "DBException" in m]
-    return (proc.returncode, fatal)
+    # The Linux x86-64 build writes the nested template's closing brackets
+    # with a space (`> >`), the macOS one without; this server writes
+    # Linux's, the exemplar build's.
+    return (proc.returncode, [m.replace("> >", ">>") for m in fatal])
 
 
 @contextlib.contextmanager
@@ -119,6 +128,7 @@ def _rust_server(store: Any) -> Iterator[tuple[Any, subprocess.Popen, Any]]:
         stderr=subprocess.STDOUT,
         text=True,
     )
+    _start_watchdog(proc, str(store))
     try:
         assert proc.stdout is not None
         said, m = [], None

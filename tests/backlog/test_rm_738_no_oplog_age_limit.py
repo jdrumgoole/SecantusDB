@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 
 from tests.backlog.conftest import _RS_BANNER, RS_BINARY, drain_output, pymongo
+from tests.mongod_reference import _start_watchdog
 
 
 @pytest.mark.backlog_fixed("RM-738")
@@ -37,6 +38,7 @@ def test_an_old_oplog_entry_is_kept_while_the_oplog_is_under_its_size(tmp_path: 
         stderr=subprocess.STDOUT,
         text=True,
     )
+    _start_watchdog(proc, str(tmp_path))
     try:
         assert proc.stdout is not None
         said, banner = [], None

@@ -22,6 +22,7 @@ from typing import Any
 import pytest
 
 from tests.backlog.conftest import _RS_BANNER, RS_BINARY, drain_output, pymongo
+from tests.mongod_reference import _start_watchdog
 
 PAYLOAD = "x" * 100_000
 
@@ -44,6 +45,7 @@ def _server(store: Path, *flags: str) -> Iterator[Any]:
         stderr=subprocess.STDOUT,
         text=True,
     )
+    _start_watchdog(proc, str(store))
     try:
         assert proc.stdout is not None
         said, banner = [], None

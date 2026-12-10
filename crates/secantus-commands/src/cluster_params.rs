@@ -663,9 +663,11 @@ fn abort(code: i32, msg: &str) -> ! {
     let thread = std::thread::current();
     let ctx = thread.name().unwrap_or("conn1").to_string();
     // IDL faults (40414, 40415) are in category 19; every other code is
-    // its own `AssertionException`.
+    // its own `AssertionException`. Linux x86-64 mongod, the exemplar build,
+    // writes the closing brackets of the nested template with a space
+    // (`> >`); macOS arm64's has none.
     let kind = if matches!(code, 40414 | 40415) {
-        "mongo::error_details::ExceptionForCat<(mongo::ErrorCategory)19>"
+        "mongo::error_details::ExceptionForCat<(mongo::ErrorCategory)19> "
     } else {
         "mongo::AssertionException"
     };
