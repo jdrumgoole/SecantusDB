@@ -2087,7 +2087,7 @@ _FLUSHER = "pauseJournalFlusherBeforeFlush"
 
 
 def _held_flusher_op(
-    client: Any, op: Any, d: Any, expect_build: bool = True, settle: float = 0.3
+    client: Any, op: Any, d: Any, expect_build: bool = True, settle: float = 1.0
 ) -> Any:
     """Run `op(d)` with the journal flusher held, so that an index build
     finds its last optime not yet majority committed and waits for it, on
@@ -2099,7 +2099,9 @@ def _held_flusher_op(
     is parked at the failpoint (`waitForFailPoint` on mongod, whose flusher
     may be mid-cycle when the failpoint is set; this server's pause is
     immediate), and ends `settle` seconds after the build's `startIndexBuild`
-    entry is in the oplog, long after its thread has reached its wait.
+    entry is in the oplog, long after its thread has reached its wait
+    (0.3 s was too short on the Linux runners: mongod made 71 checks, not
+    73, for two of the twelve shapes, CI run of 2026-12-10).
     `expect_build` False, for an operation that starts no build, ends the
     hold after 0.6 s as before."""
     oplog = client.local["oplog.rs"]
