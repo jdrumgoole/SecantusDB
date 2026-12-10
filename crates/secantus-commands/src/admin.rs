@@ -2233,6 +2233,17 @@ fn is_falsy(v: &Bson) -> bool {
     }
 }
 
+/// Whether a command's write concern waits for its last op to be majority
+/// committed or journaled once the command is done: on a member of a replica
+/// set, under `majority` (the default) or `j: true`.
+fn waits_for_commit_point(ctx: &CommandContext, doc: &Document) -> bool {
+    ctx.replica_set_name.is_some()
+        && doc.get_document("writeConcern").map_or(true, |wc| {
+            wc.get_bool("j").unwrap_or(false)
+                || wc.get("w").is_none_or(|w| w.as_str() == Some("majority"))
+        })
+}
+
 pub fn create_indexes(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let reply = create_indexes_inner(doc, ctx)?;
     sync_bucket_indexes_after(doc, "createIndexes", ctx, &reply)?;
@@ -2855,11 +2866,7 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
                 // with the grants of the journal wait, as the flusher's
                 // timing decides); `w: 1` waits for nothing: 20 on every
                 // run (measured 8.2.11, 2026-12-10).
-                let waits = ctx.replica_set_name.is_some()
-                    && doc.get_document("writeConcern").map_or(true, |wc| {
-                        wc.get_bool("j").unwrap_or(false)
-                            || wc.get("w").is_none_or(|w| w.as_str() == Some("majority"))
-                    });
+                let waits = waits_for_commit_point(ctx, doc);
                 secantus_core::deadline::count_checks(if waits { 9 } else { 4 });
             }
             return Ok(failed);
@@ -2901,25 +2908,35 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
     if !member && any_created && !created_coll {
         crate::lock_manager::note_server_grant("Global", crate::lock_manager::Mode::Is);
     }
+    // The commit point's wait is part of those numbers under a majority or
+    // journaled write concern, and is not made under `w: 1`: 11, 17 and 9
+    // checks over no collection, an empty one and an index already there
+    // (measured 8.2.11, 2026-12-10, 20 runs of each under load, where the
+    // majority wait's 5, or 4 on some runs, make 18, 24 and 13).
+    let waits = waits_for_commit_point(ctx, doc);
     secantus_core::deadline::count_checks(if created_coll {
-        if member {
+        if member && waits {
             5
         } else {
             0
         }
     } else if build_line.is_some() {
-        if member {
+        if member && waits {
             8
         } else {
             3
         }
     } else if any_created {
         if member {
-            6
+            if waits {
+                6
+            } else {
+                1
+            }
         } else {
             1
         }
-    } else if all_existed && member {
+    } else if all_existed && member && waits {
         2
     } else {
         0

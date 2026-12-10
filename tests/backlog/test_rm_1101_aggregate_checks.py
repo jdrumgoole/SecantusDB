@@ -149,3 +149,29 @@ def test_a_sample_a_facet_and_a_union_count_their_interrupt_checks(
     theirs = _checks(mongod_rs, True, pipeline, _seed_aggregates(n))
     assert theirs and all(c is not None for c in theirs), theirs
     assert _checks(rust_mongo, False, pipeline, _seed_aggregates(n)) == theirs
+
+
+_OVER_NOTHING = {
+    "addFields": [{"$addFields": {"q": 1}}],
+    "two addFields": [{"$addFields": {"q": 1}}, {"$addFields": {"r": 1}}],
+    "sample": [{"$sample": {"size": 3}}],
+    "match": [{"$match": {"x": 1}}],
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("label", list(_OVER_NOTHING))
+def test_an_aggregate_over_a_missing_collection_has_no_cursor_stage(
+    rust_mongo: Any, mongod_rs: Any, label: str
+) -> None:
+    """Over a collection that is not there mongod's pipeline has no cursor
+    stage: no buffer takes the global lock and no `getNext` ticks, so
+    `[{$addFields}]` makes 3 checks, as `[{$match}]` does, not 4 (8.2.11,
+    2026-12-10)."""
+
+    def setup(db: Any) -> None:
+        db.create_collection("other")
+
+    theirs = _checks(mongod_rs, True, _OVER_NOTHING[label], setup)
+    assert theirs == [3], theirs
+    assert _checks(rust_mongo, False, _OVER_NOTHING[label], setup) == theirs

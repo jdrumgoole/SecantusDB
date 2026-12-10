@@ -418,6 +418,7 @@ fn build(
     // through the cursor stage counts the stages after it too, when they
     // are stages whose calls are counted here and run in the classic engine.
     cursor.modelled = modelled && (per_batch || !sbe);
+    cursor.cursor_stage = crate::stats_admin::has_stats(storage, ask.db, ask.coll);
     cursor.counted = cursor.modelled;
     cursor.in_plan = in_plan;
     // A plan chosen by trial is named as it ran (RM-598: mongod 8.2.11's
@@ -1551,6 +1552,11 @@ struct AggStream {
     /// classic engine: each cursor-stage refill takes the global lock, as
     /// mongod's does, and a `getMore` takes none of its own (RM-360).
     modelled: bool,
+    /// The collection is there, so mongod's pipeline has a cursor stage
+    /// whose buffers take the global lock and whose `getNext`s tick; over a
+    /// collection that is not there it has none (measured 8.2.11
+    /// 2026-12-10: `[{$addFields}]` counts 3, not 4).
+    cursor_stage: bool,
     /// Its interrupt checks are made where mongod's are (RM-360): each
     /// cursor-stage refill, and each `getNext` of a stage after it.
     counted: bool,
@@ -1617,6 +1623,7 @@ impl AggStream {
             metas: (false, false),
             geo_near: None,
             modelled: false,
+            cursor_stage: true,
             counted: false,
             in_plan: 0,
             ticks: secantus_core::deadline::FRESH_TICKS,
@@ -1769,7 +1776,7 @@ impl AggStream {
                         // for each refill (`DocumentSourceCursor::loadBatch`):
                         // the global IS, its ticket, and the check the
                         // lock's grant makes (RM-360).
-                        if self.modelled {
+                        if self.modelled && self.cursor_stage {
                             crate::lock_manager::let_statement_ticket_go();
                             crate::lock_manager::global_read()?;
                         }
@@ -1979,7 +1986,8 @@ impl AggStream {
                     + self.owed[at + 1..].iter().sum::<u64>()
             }
             None => {
-                1 + self.stages.len().saturating_sub(self.in_plan) as u64
+                u64::from(self.cursor_stage)
+                    + self.stages.len().saturating_sub(self.in_plan) as u64
                     + self.owed.iter().sum::<u64>()
             }
         }
