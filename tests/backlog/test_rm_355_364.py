@@ -1787,12 +1787,87 @@ def test_a_sorted_or_counts_its_interrupt_checks(rust_mongo: Any, mongod_rs: Any
     assert answers["rust"] == answers["mongod"]
 
 
+def _parked_flusher_op(client: Any, op: Any, d: Any, settle: float = 0.5) -> Any:
+    """Run `op(d)` with the journal flusher held until the operation is
+    PARKED in its majority wait, and not for a time: a hold released on a
+    timer let `mongod` finish the wait before it was entered (25 checks, not
+    26, in 3 of 100 runs of a 0.6 s hold, none of 100 of a 1.5 s hold or of
+    one released on the count; CI run of 2026-12-10), and a flusher left
+    running races the write's own wait the same way. The operation is parked
+    once its `numInterruptChecks`, which `currentOp` lists, has stood still
+    for `settle` seconds."""
+    set_reply = client.admin.command("configureFailPoint", _FLUSHER, mode="alwaysOn")
+    failed: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            op(d)
+        except BaseException as e:  # re-raised on the caller's thread below
+            failed.append(e)
+
+    worker = threading.Thread(target=run, daemon=True)
+    try:
+        if "count" in set_reply:  # mongod reports how often it was entered
+            client.admin.command(
+                {
+                    "waitForFailPoint": _FLUSHER,
+                    "timesEntered": set_reply["count"] + 1,
+                    "maxTimeMS": 10_000,
+                }
+            )
+        worker.start()
+        began = time.monotonic()
+        last: Any = None
+        since = began
+        while worker.is_alive() and time.monotonic() - began < 30:
+            ours = client.admin.aggregate(
+                [
+                    {"$currentOp": {"allUsers": True}},
+                    {"$match": {"ns": f"{d.name}.c", "command.findAndModify": "c"}},
+                ]
+            )
+            now = time.monotonic()
+            checks = next((o.get("numInterruptChecks") for o in ours), None)
+            if checks is None or checks != last:
+                last, since = checks, now
+            elif now - since >= settle:
+                break
+            time.sleep(0.02)
+    finally:
+        client.admin.command("configureFailPoint", _FLUSHER, mode="off")
+    worker.join()
+    if failed:
+        raise failed[0]
+
+
 @pytest.mark.backlog_fixed("RM-1103")
-def test_a_find_and_modify_counts_its_interrupt_checks(rust_mongo: Any, mongod_rs: Any) -> None:
+def test_a_find_and_modify_counts_its_interrupt_checks(
+    rust_mongo_test_commands: Any, mongod_rs_test_commands: Any
+) -> None:
     """mongod 8.2.11's line for a retryable `findAndModify` carries
     `numInterruptChecks` 26 (measured 2026-11-09, time-based yields off).
-    This server printed none until its rounds and plan were mongod's."""
-    _interrupt_checks_match(rust_mongo, mongod_rs, "findAndModify")
+    This server printed none until its rounds and plan were mongod's. The
+    journal flusher is held until the write is parked in its majority wait
+    (`_parked_flusher_op`): a flusher that finishes first spares the wait one
+    check (25), on `mongod` and on this server alike."""
+    answers = {}
+    for server, client, is_mongod in (
+        ("rust", rust_mongo_test_commands, False),
+        ("mongod", mongod_rs_test_commands, True),
+    ):
+        with no_timed_yields(client):
+            lines, _ = logged(
+                client,
+                is_mongod,
+                seed,
+                lambda d, client=client: _parked_flusher_op(
+                    client, lambda d: d.c.find_one_and_update({"_id": 1}, {"$set": {"q": 1}}), d
+                ),
+                keep=frozenset({"findAndModify"}),
+            )
+        answers[server] = _line(lines, "findAndModify").get("numInterruptChecks")
+    assert answers["mongod"] == 26
+    assert answers["rust"] == answers["mongod"]
 
 
 def _no_collection(d: Any) -> Any:
