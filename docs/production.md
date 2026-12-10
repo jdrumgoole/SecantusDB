@@ -116,7 +116,7 @@ cache_size = "4G"                    # size to fit the hot doc subset
 sync_on_commit = true                # per-commit fsync (closes the j:true gap)
 
 [oplog]
-retention_seconds = 86400.0          # 24h, generous for change-stream resume tokens
+min_retention_hours = 24.0            # keep a day of oplog, generous for change-stream resume tokens
 noop_heartbeat_seconds = 10.0        # mongod's default cadence
 ```
 

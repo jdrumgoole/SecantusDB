@@ -229,10 +229,16 @@ fn a_pre_image_expires_with_its_oplog_entry() {
         st.replace_by_id("app", "c", &Bson::Int32(1), &enc(&doc! {"v": "b"}))
             .unwrap();
         let (seq, _) = entries_of(st, "u").pop().unwrap();
-        // Nothing is old enough to go.
-        st.prune_oplog(Some(0)).unwrap();
-        assert_eq!(pre_images(st).len(), 1);
+        // The oplog is under its size: nothing goes, however late it is.
         st.prune_oplog(Some(10_000_000_000)).unwrap();
+        assert_eq!(pre_images(st).len(), 1);
+        // Held to its newest entry, a later insert, the oplog loses the
+        // update's entry, and its pre-image goes with it.
+        st.insert_one("app", "c", &enc(&doc! {"_id": 2})).unwrap();
+        st.flush_oplog();
+        let newest = st.read_oplog(1, 1000).unwrap().pop().unwrap().1.len();
+        st.set_oplog_max_bytes(newest as i64).unwrap();
+        st.prune_oplog(None).unwrap();
         assert!(pre_images(st).is_empty());
         assert!(st.read_preimage(seq).unwrap().is_none());
     });
@@ -261,7 +267,7 @@ fn a_pre_image_expires_after_the_seconds_set() {
         st.set_pre_image_expire_after_seconds(Some(10));
         st.prune_oplog(Some(now + 100)).unwrap();
         assert!(pre_images(st).is_empty());
-        // The oplog keeps its entry (inside its hour's retention).
+        // The oplog keeps its entry (it is under its size).
         assert_eq!(entries_of(st, "u").len(), 1);
     });
 }

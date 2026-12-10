@@ -24,7 +24,7 @@ auth = false                  # default: false; true requires SCRAM-SHA-256 on e
 standalone = false            # default: false (advertise as single-node "secantus" replica set so pymongo change streams work)
 
 [oplog]
-retention_seconds = 3600.0    # default: 3600 (1 hr); resume tokens minted before this fall outside the window
+min_retention_hours = 0.0     # default: 0 (off), mongod's --oplogMinRetentionHours; no oplog entry younger than this is truncated, whatever the size
 # size_mb = 192               # default: 192 on macOS, else 5% of the free disk (990 MB to 50 GB); a new store's oplog size, held in bytes
 noop_heartbeat_seconds = 0.0  # default: 0 (disabled); mongod's default is 10s — set to advance cluster time during idle stretches
 # archive_dir = "/var/lib/secantus/pitr-archive"  # default: off; PITR v2 — archive pruned oplog rows here so recovery can reach before the live floor (pair with secantusAdmin.archiveBaseSnapshot)

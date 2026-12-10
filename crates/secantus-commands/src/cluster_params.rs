@@ -522,7 +522,7 @@ pub(crate) const QUERY_SETTINGS: &str = "querySettings";
 ///   start.
 ///
 /// A `querySettings` document mongod cannot parse aborts mongod as its write
-/// commits. Here it is ignored, as one without a time is.
+/// commits ([`abort`]); one without a time is ignored.
 pub struct ClusterParameters {
     state: RwLock<State>,
     /// Told of each change of `changeStreamOptions`.
@@ -619,7 +619,7 @@ impl ClusterParameters {
 /// directly, before the write commits (measured on mongod 8.2.11,
 /// 2026-12-01): an `_id` that is no string, or names no parameter, is 96, and
 /// the value is parsed as `setClusterParameter` parses it. A malformed
-/// `querySettings` document is not refused here (RM-1078).
+/// `querySettings` document aborts the process (RM-1078, [`abort`]).
 fn check_stored(raw: &[u8]) -> Result<(), (i32, String)> {
     let Ok(row) = crate::bsondoc::from_bytes(raw) else {
         return Ok(());
@@ -629,6 +629,12 @@ fn check_stored(raw: &[u8]) -> Result<(), (i32, String)> {
         _ => return Err((96, "Validate with invalid parameter name".into())),
     };
     if name == QUERY_SETTINGS {
+        // A document without a timestamp is ignored, as it is when read.
+        if matches!(row.get("clusterParameterTime"), Some(Bson::Timestamp(_))) {
+            if let Err((code, msg)) = crate::query_settings::parse_stored(&row) {
+                abort(code, &msg);
+            }
+        }
         return Ok(());
     }
     let Some(param) = PARAMS.iter().find(|p| p.name == name) else {
@@ -643,6 +649,48 @@ fn check_stored(raw: &[u8]) -> Result<(), (i32, String)> {
         check_value(param, &value)
     }
     .map_err(|e| (e.code, e.errmsg))
+}
+
+/// What mongod 8.2.11 does when the op observer cannot parse a `querySettings`
+/// document as its write commits (measured 2026-12-09): the exception escapes
+/// a `noexcept` commit handler, so `std::terminate` logs two fatal lines (id
+/// 6384300, severity `F`, component `CONTROL`, the first the terminate
+/// handler's, the second the exception's `toString` and type) and the process
+/// aborts with SIGABRT (exit status 134 from a shell). The write never
+/// commits, so the document is not there when the process is started again.
+fn abort(code: i32, msg: &str) -> ! {
+    use crate::logbuf::LogEntry;
+    let thread = std::thread::current();
+    let ctx = thread.name().unwrap_or("conn1").to_string();
+    // IDL faults (40414, 40415) are in category 19; every other code is
+    // its own `AssertionException`.
+    let kind = if matches!(code, 40414 | 40415) {
+        "mongo::error_details::ExceptionForCat<(mongo::ErrorCategory)19>"
+    } else {
+        "mongo::AssertionException"
+    };
+    let lines = [
+        "terminate() called. An exception is active; attempting to gather more information\n"
+            .to_string(),
+        format!(
+            "DBException::toString(): {}: {msg}\nActual exception type: \
+             mongo::error_details::ExceptionForCode<(mongo::ErrorCodes::Error){code}, \
+             {kind}>\n\n",
+            crate::util::error_code_name(code)
+        ),
+    ];
+    for message in lines {
+        let line = LogEntry::new(
+            "F",
+            "CONTROL",
+            6384300,
+            ctx.clone(),
+            "Writing fatal message",
+        )
+        .attr(doc! {"message": message});
+        eprintln!("{}", line.render());
+    }
+    std::process::abort()
 }
 
 /// Whether a stored document sets its parameter: it has a time, and one that

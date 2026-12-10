@@ -62,7 +62,7 @@ pub struct ResolvedConfig {
     pub enable_test_commands: bool,
 
     // ---- [oplog] -----------------------------------------------------
-    pub oplog_retention_seconds: f64,
+    pub oplog_min_retention_hours: f64,
     pub oplog_size_mb: Option<u64>,
     pub oplog_archive_dir: Option<String>,
     pub noop_heartbeat_seconds: f64,
@@ -119,7 +119,7 @@ impl Default for ResolvedConfig {
             standalone: false,
             // OFF by default, as mongod is. See the field's doc comment.
             enable_test_commands: false,
-            oplog_retention_seconds: 3600.0,
+            oplog_min_retention_hours: 0.0,
             oplog_size_mb: None,
             oplog_archive_dir: None,
             noop_heartbeat_seconds: 0.0,
@@ -156,7 +156,7 @@ pub struct ConfigOverrides {
     pub auth: Option<bool>,
     pub standalone: Option<bool>,
     pub enable_test_commands: Option<bool>,
-    pub oplog_retention_seconds: Option<f64>,
+    pub oplog_min_retention_hours: Option<f64>,
     pub oplog_size_mb: Option<u64>,
     pub oplog_archive_dir: Option<String>,
     pub noop_heartbeat_seconds: Option<f64>,
@@ -205,7 +205,7 @@ impl ConfigOverrides {
         set_copy!(auth);
         set_copy!(standalone);
         set_copy!(enable_test_commands);
-        set_copy!(oplog_retention_seconds);
+        set_copy!(oplog_min_retention_hours);
         // Option-valued in the base too: `Some(v)` sets, `None` defers.
         if let Some(v) = self.oplog_size_mb {
             base.oplog_size_mb = Some(v);
@@ -396,8 +396,14 @@ pub fn parse_str(text: &str, label: &str) -> Result<ConfigOverrides, String> {
     if let Some(oplog) = get_table(&table, "oplog", label)? {
         for (key, val) in oplog {
             match key.as_str() {
-                "retention_seconds" => {
-                    out.oplog_retention_seconds = Some(as_f64(val, "oplog", key, label)?)
+                "min_retention_hours" => {
+                    let hours = as_f64(val, "oplog", key, label)?;
+                    if !hours.is_finite() || hours < 0.0 {
+                        return Err(format!(
+                            "{label}: [oplog].min_retention_hours must not be negative"
+                        ));
+                    }
+                    out.oplog_min_retention_hours = Some(hours)
                 }
                 "size_mb" => {
                     let mb = as_usize(val, "oplog", key, label)? as u64;
@@ -595,7 +601,7 @@ mod tests {
         assert_eq!(c.log_level, "INFO");
         assert!(!c.auth);
         assert!(!c.standalone);
-        assert_eq!(c.oplog_retention_seconds, 3600.0);
+        assert_eq!(c.oplog_min_retention_hours, 0.0);
         assert_eq!(c.oplog_size_mb, None);
         assert_eq!(c.oplog_archive_dir, None);
         assert_eq!(c.noop_heartbeat_seconds, 0.0);
@@ -674,12 +680,12 @@ mod tests {
     #[test]
     fn renames_applied() {
         let o = parse(
-            "[oplog]\nretention_seconds = 120\nsize_mb = 42\n\
+            "[oplog]\nmin_retention_hours = 2\nsize_mb = 42\n\
              [tls]\ncert_file = \"c.pem\"\nkey_file = \"k.pem\"\n\
              ca_file = \"ca.pem\"\nrequire_client_cert = true\n",
         )
         .unwrap();
-        assert_eq!(o.oplog_retention_seconds, Some(120.0));
+        assert_eq!(o.oplog_min_retention_hours, Some(2.0));
         assert_eq!(o.oplog_size_mb, Some(42));
         assert_eq!(o.tls_cert_file.as_deref(), Some("c.pem"));
         assert_eq!(o.tls_key_file.as_deref(), Some("k.pem"));
@@ -689,10 +695,13 @@ mod tests {
 
     #[test]
     fn seconds_accepts_int_or_float() {
-        let a = parse("[oplog]\nretention_seconds = 90\n").unwrap();
-        assert_eq!(a.oplog_retention_seconds, Some(90.0));
-        let b = parse("[oplog]\nretention_seconds = 90.5\n").unwrap();
-        assert_eq!(b.oplog_retention_seconds, Some(90.5));
+        let a = parse("[oplog]\nmin_retention_hours = 90\n").unwrap();
+        assert_eq!(a.oplog_min_retention_hours, Some(90.0));
+        let b = parse("[oplog]\nmin_retention_hours = 90.5\n").unwrap();
+        assert_eq!(b.oplog_min_retention_hours, Some(90.5));
+        let err = parse("[oplog]\nretention_seconds = 90\n").unwrap_err();
+        assert!(err.contains("retention_seconds"), "{err}");
+        assert!(parse("[oplog]\nmin_retention_hours = -1\n").is_err());
     }
 
     #[test]
