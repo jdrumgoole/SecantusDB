@@ -840,7 +840,11 @@ These are explicit non-goals. Don't add them without a reason.
         leading `$skip` or `$limit`, with a `$match` mongod copies ahead of
         a `$redact`, or before a `$bucket` or `$sortByCount`): a
         `$group` or `$count` with other stages after it, an SBE `$group`
-        with any after it but a `$sort`, a `$sort` with stages after it
+        with stages after it other than a `$sort` or (since 2026-12-10,
+        when the first batch returns every group) stages that pass on one
+        document for each -- its `getMore`s load further buffers, not
+        modelled, and a `$group` on an indexed field still prints none --,
+        a `$sort` with stages after it
         but a `$limit`, a `$sample`
         (4), a `$lookup`,
         `$unionWith`, `$facet`, `$geoNear` or `$out` / `$merge`, a `$group`
@@ -859,10 +863,15 @@ These are explicit non-goals. Don't add them without a reason.
       yield as mongod's is. `includeQueryStatsMetrics` needs the count too
       (RM-170). The decision recorded on RM-360 in e01df2d2 (2026-11-08) still
       governs: each command checked against a probe of its own.
-      Gap tests for five of them, measured 2026-12-09 (mongod 8.2.11, a
+      Gap tests for four of them, measured 2026-12-09 (mongod 8.2.11, a
       one-member set, twelve documents): `$sample` 5, `$lookup` 4,
-      `$unionWith` 8, `$facet` 5 and an SBE `$group` then `$project` 5, each
-      printed with no count here.
+      `$unionWith` 8 and `$facet` 5, each printed with no count here.
+      Measured 2026-12-10 for the next session: this server's count before
+      the stages tick is 4 for each of them, so `$lookup` of twelve matches
+      by accident only (150 documents: mongod 6 and a `getMore` of 8; with
+      a `pipeline` 8; with an `$unwind` after 31); `$sample` is 4 of 150
+      documents with `size: 3`, 9 with `size: 100`; `$unionWith` of 150 is 9
+      and a `getMore` of 11; `$facet` of 150 is 9.
       Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_an_aggregate_line_counts_its_interrupt_checks
       Backlog-ID: RM-1101
 - [ ] **A rooted `$or`, or a shape the enumerator port does not model,
