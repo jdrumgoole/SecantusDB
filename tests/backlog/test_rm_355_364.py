@@ -1562,7 +1562,134 @@ _ENUMERATED = {
         ["y"],
         {"$or": [{"x": 3, "y": 2}, {"w": 1, "y": 2}]},
     ),
+    "a rooted or under a sort no branch serves": (
+        ["x", "y"],
+        {"$or": [{"x": 3}, {"y": 1}]},
+        {"sort": [("z", 1)]},
+    ),
+    "a rooted or under a sort every branch serves": (
+        [[("x", 1), ("z", 1)], [("y", 1), ("z", 1)]],
+        {"$or": [{"x": 3}, {"y": 1}]},
+        {"sort": [("z", 1)]},
+    ),
+    "a rooted or under a sort one branch serves": (
+        [[("x", 1), ("z", 1)], "y"],
+        {"$or": [{"x": 3}, {"y": 1}]},
+        {"sort": [("z", 1)]},
+    ),
+    "a rooted or of three branches under a descending sort": (
+        ["x", "y", "w"],
+        {"$or": [{"x": 3}, {"y": 1}, {"w": 2}]},
+        {"sort": [("x", -1)]},
+    ),
+    "a contained or under a sort": (
+        ["x", "y", [("x", 1), ("w", 1)], [("y", 1), ("w", 1)]],
+        {"$or": [{"x": 3}, {"y": 1}], "w": {"$lt": 3}},
+        {"sort": [("z", 1)]},
+    ),
+    "a contained or under a sort an index serves": (
+        ["x", "y", [("x", 1), ("w", 1)], [("w", 1), ("z", 1)]],
+        {"$or": [{"x": 3}, {"y": 1}], "w": {"$lt": 3}},
+        {"sort": [("z", 1)]},
+    ),
+    "a hint on one of two indexes": (
+        ["x", "y"],
+        {"x": {"$gt": 1}, "y": 1},
+        {"hint": "y_1"},
+    ),
+    "a hint on a compound index": (
+        [[("x", 1), ("y", 1)], "y", "x"],
+        {"x": 3, "y": 1},
+        {"hint": "x_1_y_1"},
+    ),
+    "a hint beside a contained or": (
+        ["x", "y", [("x", 1), ("w", 1)]],
+        {"$or": [{"x": 3}, {"y": 1}], "w": {"$lt": 3}},
+        {"hint": "x_1_w_1"},
+    ),
+    # `min` / `max` bound the hinted index's scan, which counts no scan.
+    "min and max on a hinted index": (
+        ["x", "y"],
+        {"y": 1},
+        {"hint": "x_1", "min": {"x": 2}, "max": {"x": 9}},
+    ),
+    "min and max under a sort the index serves": (
+        ["x", "y"],
+        {"y": 1},
+        {"hint": "x_1", "min": {"x": 2}, "max": {"x": 9}, "sort": [("x", 1)]},
+    ),
+    "min and max beside an or": (
+        ["x", "y"],
+        {"$or": [{"y": 1}, {"x": 2}]},
+        {"hint": "x_1", "min": {"x": 2}, "max": {"x": 9}},
+    ),
+    "an elemMatch on an array field": (
+        ["x", "y"],
+        {"x": {"$elemMatch": {"$gt": 1, "$lt": 5}}, "y": 1},
+    ),
+    "an or of an elemMatch": (
+        ["x", "y"],
+        {"$or": [{"x": {"$elemMatch": {"$gt": 1}}}, {"y": 1}]},
+    ),
+    "a nested or in a branch": (
+        ["x", "y", "w"],
+        {"$or": [{"x": 3}, {"$or": [{"y": 1}, {"w": 2}]}], "z": 0},
+    ),
+    "a rooted or with a nested or": (
+        ["x", "y", "w"],
+        {"$or": [{"x": 3}, {"$or": [{"y": 1}, {"w": 2}]}]},
+    ),
+    "lists of points under a sort": (
+        [[("x", 1), ("y", 1)], [("y", 1), ("x", 1)]],
+        {"x": {"$in": [1, 2]}, "y": {"$in": [1, 2]}},
+        {"sort": [("y", 1)]},
+    ),
+    "a contained or under a limit": (
+        ["x", "y", [("x", 1), ("w", 1)], [("y", 1), ("w", 1)]],
+        {"$or": [{"x": 3}, {"y": 1}], "w": {"$lt": 3}},
+        {"sort": [("z", 1)], "limit": 2},
+    ),
 }
+
+
+_CACHED = {
+    "two indexes beside two predicates": (
+        ["x", "y"],
+        {"x": {"$gt": 1}, "y": 1},
+    ),
+    "a contained or": (
+        ["x", "y", [("x", 1), ("w", 1)], [("y", 1), ("w", 1)]],
+        {"$or": [{"x": 3}, {"y": 1}], "w": {"$lt": 3}},
+    ),
+    "a rooted or": (["x", "y"], {"$or": [{"x": 3}, {"y": 1}]}),
+}
+
+
+@pytest.mark.backlog_fixed("RM-1102")
+@pytest.mark.parametrize("name", list(_CACHED))
+def test_a_plan_the_cache_serves_counts_its_checks_as_mongods_does(
+    name: str, rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """mongod 8.2.11 enumerates and tries the candidate plans of a query
+    shape twice (the first run puts an inactive entry in the plan cache, the
+    second activates it); a third run finds the entry and plans no more. The
+    line of each run counts what that run did."""
+    indexes, query = _CACHED[name]
+    answers = {}
+    for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
+        with no_timed_yields(client):
+            lines, _ = logged(
+                client,
+                is_mongod,
+                _enumerated_setup(indexes, docs=200),
+                lambda d: [list(d.c.find(query)) for _ in range(4)],
+                keep=frozenset({"find"}),
+            )
+        answers[server] = [
+            attr.get("numInterruptChecks") for _, attr in lines if "find" in attr.get("command", {})
+        ]
+    assert len(answers["mongod"]) == 4, name
+    assert answers["rust"] == answers["mongod"], name
 
 
 @pytest.mark.backlog_fixed("RM-1102")
@@ -1590,7 +1717,7 @@ def test_the_checks_of_every_enumerated_plan_are_counted(
     assert answers["rust"] == answers["mongod"], name
 
 
-@pytest.mark.backlog("RM-1102")
+@pytest.mark.backlog_fixed("RM-1102")
 def test_a_sorted_or_counts_its_interrupt_checks(rust_mongo: Any, mongod_rs: Any) -> None:
     """mongod 8.2.11 counts the checks of a sorted `$or` as of an unsorted
     one plus its sort's (the subplanner's branches, sorted); this server's

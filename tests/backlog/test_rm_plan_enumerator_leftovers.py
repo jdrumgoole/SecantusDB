@@ -72,7 +72,7 @@ def test_an_intersection_with_a_multikey_compound_index_is_not_built(
     assert _plans(rust_mongo, ix, q) == _plans(mongod, ix, q)
 
 
-@pytest.mark.backlog("RM-1106")
+@pytest.mark.backlog_fixed("RM-1106")
 def test_an_or_of_two_ranges_of_one_field_beside_a_clause_on_it_keeps_mongods_plan_list(
     rust_mongo: Any, mongod: Any
 ) -> None:
@@ -82,3 +82,68 @@ def test_an_or_of_two_ranges_of_one_field_beside_a_clause_on_it_keeps_mongods_pl
     twice); this server lists two plans."""
     q = {"$or": [{"d": {"$gt": 4}}, {"d": {"$gt": 1}, "b": 3}], "d": 6}
     assert _plans(rust_mongo, ["d"], q) == _plans(mongod, ["d"], q)
+
+
+@pytest.mark.backlog_fixed("RM-1106")
+def test_branches_that_took_a_clause_beside_the_or_are_not_merged_into_one_scan(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """mongod 8.2.11 reads `{$or: [{d: {$lt: 2}}, {d: {$gte: 6}}], d: {$gt:
+    1}}` over `d_1` as an `OR` of two scans: each branch took `d > 1` and is
+    an `AND`, not a leaf, and only leaves of an `OR` merge their bounds."""
+    q = {"$or": [{"d": {"$lt": 2}}, {"d": {"$gte": 6}}], "d": {"$gt": 1}}
+    assert "OR[IXSCAN(d_1),IXSCAN(d_1)]" in "".join(_plans(mongod, ["d"], q))
+    assert _plans(rust_mongo, ["d"], q) == _plans(mongod, ["d"], q)
+
+
+@pytest.mark.backlog_fixed("RM-1106")
+def test_the_or_sorts_its_branches_as_the_access_planner_does_before_collapsing(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """`collapseEquivalentScans` joins neighbouring identical scans, and the
+    neighbours are `sortUsingTags`': by the lowest index a branch uses, then
+    path, match type and children. mongod 8.2.11 keeps three `b_1` scans of
+    `{$or: [{b: {$in: [0, 1]}}, {t: 6, b: {$in: [2, 3]}}, {b: {$gte: 1}, c:
+    {$lt: 0}}], b: 2}`; this server joined two."""
+    q = {
+        "$or": [
+            {"b": {"$in": [0, 1]}},
+            {"t": 6, "b": {"$in": [2, 3]}},
+            {"b": {"$gte": 1}, "c": {"$lt": 0}},
+        ],
+        "b": 2,
+    }
+    ix = ["c", "t", "b"]
+    assert _plans(rust_mongo, ix, q) == _plans(mongod, ix, q)
+
+
+@pytest.mark.backlog_fixed("RM-1106")
+def test_a_collapsed_scan_keeps_the_fetch_of_the_scan_it_collapsed_into(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """The scan `collapseEquivalentScans` keeps stays under its own FETCH,
+    whose filter goes when the other scan had none; a bare scan stays bare.
+    mongod 8.2.11 lists `FETCH[FETCH[IXSCAN]]` for `{$or: [{b: 0, c: {$in:
+    [5, 6]}}, {b: {$in: [5, 6]}}], b: {$in: [2, 3]}, c: {$lt: 2}}`."""
+    q = {
+        "$or": [{"b": 0, "c": {"$in": [5, 6]}}, {"b": {"$in": [5, 6]}}],
+        "b": {"$in": [2, 3]},
+        "c": {"$lt": 2},
+    }
+    ix = ["a", "b", [("t", 1), ("b", 1)], "d"]
+    assert _plans(rust_mongo, ix, q) == _plans(mongod, ix, q)
+
+
+@pytest.mark.backlog("RM-1106")
+def test_an_or_of_equalities_on_a_field_is_an_in_to_the_enumerator(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """mongod 8.2.11 optimises `{$or: [{a: 2}, {a: 3}]}` to `{a: {$in: [2,
+    3]}}` before it plans, so `{$or: [{a: 2}, {a: 3}], a: {$lte: 2}, b: 5}`
+    over `a_1` and `b_1` lists an `AND_SORTED` of the two (the `$in` and the
+    `$lte` bound `a` to the point 2); this server plans the `$or` and lists
+    two plans."""
+    q = {"$or": [{"a": 2}, {"a": 3}], "a": {"$lte": 2}, "b": 5}
+    ix = ["a", "b"]
+    assert len(_plans(mongod, ix, q)) == 3
+    assert _plans(rust_mongo, ix, q) == _plans(mongod, ix, q)
