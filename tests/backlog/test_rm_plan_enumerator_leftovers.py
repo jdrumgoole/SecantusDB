@@ -311,4 +311,3 @@ def test_a_compound_wildcard_index_serves_its_non_wildcard_prefix(
 
     for query in ({"y": 1}, {"y": 1, "x": 3}):
         assert plan(rust_mongo, query) == plan(mongod, query)
-
