@@ -165,19 +165,111 @@ def test_the_modelled_shapes_count_mongods_interrupt_checks(
     assert _checks(rust_mongo, False, indexes, query, **find) == want
 
 
-@pytest.mark.backlog("RM-1102")
+_WILD = [("$**", 1)]
+
+
+@pytest.mark.backlog_fixed("RM-1102")
 def test_a_wildcard_index_under_an_or_counts_its_interrupt_checks(
     rust_mongo: Any, mongod_rs: Any
 ) -> None:
     """mongod 8.2.11 counts 7 checks for `{$or: [{x: 3}, {x: {$gt: 8}}]}`
     over `$**`, and 11 for `{$or: [{x: 3}, {y: 1}]}` over `$**` and `y_1`
-    (measured 2026-12-10); a wildcard entry's scans
-    under an `$or` that names one path twice, or a path another index has
-    too, are not modelled, so this server prints none."""
+    (measured 2026-12-10). A branch read through a wildcard entry is no
+    index of the list the subplanner composes from, so the composition fails
+    and the whole `$or` is planned again: every plan its enumerator offers,
+    the leaves of one path joined into one scan, a pair of `$**` entries
+    counted but never built. A plain index beside the wildcard wins a tie
+    with it, as its shorter key does in the trial."""
     for query, indexes in (
-        ({"$or": [{"x": 3}, {"x": {"$gt": 8}}]}, [[("$**", 1)]]),
-        ({"$or": [{"x": 3}, {"y": 1}]}, [[("$**", 1)], "y"]),
+        ({"$or": [{"x": 3}, {"x": {"$gt": 8}}]}, [_WILD]),
+        ({"$or": [{"x": 3}, {"y": 1}]}, [_WILD, "y"]),
+        ({"$or": [{"x": 3}, {"y": 1}]}, [_WILD]),
+        ({"$or": [{"x": 3}, {"y": 1}, {"z": 0}]}, [_WILD]),
+        ({"$or": [{"y": 1}, {"y": 2}]}, [_WILD, "y"]),
+        ({"$or": [{"x": 3}, {"x": {"$gt": 8}}]}, [_WILD, "x"]),
+        ({"$or": [{"x": 3, "y": 1}, {"z": 0}]}, [_WILD]),
+        ({"$or": [{"x": 3, "y": 1}, {"z": 0}]}, [_WILD, "y"]),
+        ({"$or": [{"x": 3}, {"z": 0}], "y": 1}, [_WILD, "z"]),
+        ({"$or": [{"x": 3}, {"x": {"$gt": 8}}], "y": 1}, [_WILD, "x"]),
+        ({"$or": [{"x": 3}, {"y": 1}], "z": 0}, [_WILD, [("y", 1), ("z", 1)]]),
     ):
         want = _checks(mongod_rs, True, indexes, query)
         assert want is not None
-        assert _checks(rust_mongo, False, indexes, query) == want
+        assert _checks(rust_mongo, False, indexes, query) == want, (query, indexes)
+
+
+@pytest.mark.backlog_fixed("RM-1102")
+def test_a_near_counts_the_one_scan_of_its_geo_index(rust_mongo: Any, mongod_rs: Any) -> None:
+    """A `$near` / `$nearSphere` is a mandatory predicate: the enumerator is
+    left the one index that serves it, whatever else the query names, and
+    mongod 8.2.11 counts 5 checks for each of these (measured 2026-12-10)."""
+    point = {"$geometry": {"type": "Point", "coordinates": [1, 1]}}
+    geo = [("g", "2dsphere")]
+    for query, indexes in (
+        ({"g": {"$near": point}}, [geo]),
+        ({"g": {"$near": point}, "y": 1}, [geo, "y"]),
+        ({"g": {"$nearSphere": point}, "y": 1}, [geo, "y"]),
+        ({"g": {"$near": point}, "y": 1, "z": 0}, [geo, "y", "z"]),
+        ({"g": {"$near": point}, "y": 1}, [[("g", "2dsphere"), ("y", 1)]]),
+        ({"$or": [{"y": 1}, {"y": 2}], "g": {"$near": point}}, [geo, "y"]),
+    ):
+        want = _checks(mongod_rs, True, indexes, query)
+        assert want == 5
+        assert _checks(rust_mongo, False, indexes, query) == want, (query, indexes)
+
+
+@pytest.mark.backlog_fixed("RM-1102")
+def test_a_pair_of_wildcard_entries_is_no_intersection(rust_mongo: Any, mongod_rs: Any) -> None:
+    """`$**` indexes are prohibited from `AND_SORTED` and `AND_HASH`
+    (`buildIndexedAnd`): mongod 8.2.11 lists no intersection for `{x: 3, y:
+    1}` over `$**` and `y_1`, and `FETCH <- IXSCAN y_1` is the third plan."""
+
+    def plans(client: Any) -> list[str]:
+        client.drop_database("rm1102")
+        col = client.rm1102.c
+        col.insert_many([{"_id": n, "x": n, "y": n % 3} for n in range(300)])
+        col.create_index(_WILD)
+        col.create_index("y")
+        got = client.rm1102.command(
+            "explain", {"find": "c", "filter": {"x": 3, "y": 1}}, verbosity="queryPlanner"
+        )["queryPlanner"]
+        return sorted(
+            [p["inputStage"]["indexName"] for p in [got["winningPlan"], *got["rejectedPlans"]]]
+        )
+
+    assert plans(rust_mongo) == plans(mongod_rs) == ["$**_1", "$**_1", "y_1"]
+
+
+@pytest.mark.backlog_fixed("RM-1102")
+def test_a_plain_index_wins_a_tie_with_a_wildcard_entry(rust_mongo: Any, mongod_rs: Any) -> None:
+    """`getIndexBoundsScore` skips the entry's `$_path` as no part of the key
+    but counts it in the key's length, so the shorter `x_1` is the winner of
+    `{x: 3}` over `$**` and `x_1` on mongod 8.2.11, which this server
+    chose the wildcard entry for."""
+
+    def winner(client: Any) -> str:
+        client.drop_database("rm1102b")
+        col = client.rm1102b.c
+        col.insert_many([{"_id": n, "x": n} for n in range(300)])
+        col.create_index(_WILD)
+        col.create_index("x")
+        got = client.rm1102b.command(
+            "explain", {"find": "c", "filter": {"x": 3}}, verbosity="queryPlanner"
+        )["queryPlanner"]
+        return got["winningPlan"]["inputStage"]["indexName"]
+
+    assert winner(rust_mongo) == winner(mongod_rs) == "x_1"
+
+
+@pytest.mark.backlog("RM-1102")
+def test_a_contained_or_of_conjunctions_beside_an_indexed_clause_counts_its_checks(
+    rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """mongod 8.2.11 counts 29 checks for `{$or: [{x: 3, y: 1}, {z: 0}], w:
+    1}` over `$**` and `w_1` (measured 2026-12-10); the port counts 30, so
+    this server prints none."""
+    indexes = [_WILD, "w"]
+    query = {"$or": [{"x": 3, "y": 1}, {"z": 0}], "w": 1}
+    want = _checks(mongod_rs, True, indexes, query)
+    assert want is not None
+    assert _checks(rust_mongo, False, indexes, query) == want

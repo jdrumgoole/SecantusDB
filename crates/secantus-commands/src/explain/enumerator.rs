@@ -42,6 +42,9 @@ const MAX_SELF_INTERSECTIONS: usize = 10;
 pub(crate) struct EIndex {
     /// The key pattern's field names, in order.
     pub key: Vec<String>,
+    /// An entry of a wildcard index: `$**` indexes may not take part in an
+    /// `AND_SORTED` or `AND_HASH` (`buildIndexedAnd`).
+    pub wildcard: bool,
     pub multikey: bool,
     /// Per key field, the components of its path that make the index
     /// multikey; empty when the index has no path-level information.
@@ -352,20 +355,21 @@ pub(crate) fn buildable(choice: &Choice, preds: &[EPred], indexes: &[EIndex]) ->
         [] | [_] if choice.subnodes.is_empty() => true,
         [_, _, ..] if choice.subnodes.is_empty() => choice.assignments.iter().all(|a| {
             let key = &indexes[a.index].key;
-            (0..key.len()).all(|pos| {
-                a.preds
-                    .iter()
-                    .zip(&a.positions)
-                    .chain(a.or_pushdowns.iter().zip(std::iter::repeat(&0)))
-                    .any(|(&p, &at)| {
-                        preds[p].point
-                            && if a.or_pushdowns.contains(&p) {
-                                key[pos] == preds[p].path
-                            } else {
-                                at == pos
-                            }
-                    })
-            })
+            !indexes[a.index].wildcard
+                && (0..key.len()).all(|pos| {
+                    a.preds
+                        .iter()
+                        .zip(&a.positions)
+                        .chain(a.or_pushdowns.iter().zip(std::iter::repeat(&0)))
+                        .any(|(&p, &at)| {
+                            preds[p].point
+                                && if a.or_pushdowns.contains(&p) {
+                                    key[pos] == preds[p].path
+                                } else {
+                                    at == pos
+                                }
+                        })
+                })
         }),
         _ => false,
     }
@@ -914,6 +918,7 @@ mod tests {
 
     fn index(fields: &[&str]) -> EIndex {
         EIndex {
+            wildcard: false,
             key: fields.iter().map(|f| f.to_string()).collect(),
             multikey: false,
             multikey_paths: Vec::new(),

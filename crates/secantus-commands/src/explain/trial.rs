@@ -861,9 +861,12 @@ fn closed(i: &Interval) -> bool {
 
 /// `getIndexBoundsScore`: the longest prefix of single points, of points,
 /// of closed intervals, of any bounds, then the shorter key, packed.
-fn bounds_score(bounds: &[Vec<Interval>]) -> u64 {
+///
+/// A wildcard entry's `$_path` is skipped, as not part of the actual key,
+/// but still counts in the key's length (`getIndexBoundsScore`).
+fn bounds_score(bounds: &[Vec<Interval>], wildcard: bool) -> u64 {
     let (mut single, mut points, mut closed_prefix, mut length) = (0u64, 0u64, 0u64, 0u64);
-    for field in bounds {
+    for field in bounds.iter().skip(usize::from(wildcard)) {
         if matches!(field.as_slice(), [one] if one.is_all()) {
             break;
         }
@@ -903,15 +906,17 @@ fn index_prefix_winners(solutions: &[&Node]) -> Vec<usize> {
         for child in 0..shapes[0].1.len() {
             stack.push(shapes.iter().map(|(_, c)| c[child]).collect());
         }
-        let bounds: Vec<&[Vec<Interval>]> = top
+        let bounds: Vec<(&[Vec<Interval>], bool)> = top
             .iter()
             .filter_map(|n| match n {
-                Node::IxScan(ix) | Node::DistinctScan(ix, _, _) => Some(ix.bounds.as_slice()),
+                Node::IxScan(ix) | Node::DistinctScan(ix, _, _) => {
+                    Some((ix.bounds.as_slice(), ix.index.wildcard.is_some()))
+                }
                 _ => None,
             })
             .collect();
         if bounds.len() == top.len() {
-            let scores: Vec<u64> = bounds.iter().map(|b| bounds_score(b)).collect();
+            let scores: Vec<u64> = bounds.iter().map(|(b, w)| bounds_score(b, *w)).collect();
             let best = scores.iter().copied().max().unwrap_or(0);
             for (i, s) in scores.iter().enumerate() {
                 if *s == best {
