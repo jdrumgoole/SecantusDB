@@ -2700,7 +2700,7 @@ def test_a_transactions_first_statement_over_a_stored_row_reads_it_twice(tmp_pat
     assert got["rust"] == got["mongod"]
 
 
-@pytest.mark.backlog("RM-355")
+@pytest.mark.backlog_fixed("RM-355")
 @pytest.mark.parametrize("read_only", [False, True])
 def test_a_transactions_commit_counts_its_interrupt_checks(
     read_only: bool, rust_mongo: Any, mongod_rs: Any
@@ -4754,3 +4754,30 @@ def test_an_upsert_creating_its_collection_reports_idhack(rust_mongo: Any, mongo
                 _PLAIN.pop().close()
         summaries[server] = _line(lines, "findAndModify").get("planSummary")
     assert summaries["rust"] == summaries["mongod"]
+
+
+@pytest.mark.backlog("RM-355")
+def test_a_count_after_cluster_time_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """A `count` carrying `readConcern.afterClusterTime` (pymongo's causal
+    consistency sends it on every read after a session's first command)
+    prints 8 interrupt checks and 4 execution admissions on mongod 8.2.11
+    (measured 2026-12-11); this server prints no checks and 3 admissions.
+    `find`, `distinct` and `aggregate` match."""
+    got = {}
+    for server, c, m in (("mongod", mongod_rs, True), ("rust", rust_mongo, False)):
+
+        def op(d: Any) -> None:
+            with (
+                pymongo.MongoClient(*d.client.address, directConnection=True) as fc,
+                fc.start_session(causal_consistency=True) as s,
+            ):
+                fc[d.name].c.find_one({"_id": 1}, session=s)
+                fc[d.name].c.count_documents({"_id": 1}, session=s)
+
+        with no_timed_yields(c):
+            lines, _ = logged(c, m, seed, op)
+        a = lines[-1][1]
+        got[server] = (a.get("numInterruptChecks"), a["queues"]["execution"])
+    assert got["rust"] == got["mongod"]

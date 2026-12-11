@@ -372,6 +372,18 @@ fn run_checked(
         {
             registry.first_checkout(lsid);
         }
+        // A commit of an open transaction takes mongod's commit locks, not a
+        // statement's chain (RM-355).
+        if name == "commitTransaction" && ctx.replica_set_name.is_some() && ctx.locks.is_some() {
+            if let (Some(lsid), Some(n), Some(registry)) =
+                (&env.lsid, env.txn_number, &ctx.transactions)
+            {
+                if let Some(plan) = registry.open_for_commit(lsid, n) {
+                    ctx.commit_plan = Some(plan);
+                    ctx.txn_locks = true;
+                }
+            }
+        }
         return crate::run_handler(handler, doc, ctx);
     }
     let (Some(lsid), Some(txn_number)) = (&env.lsid, env.txn_number) else {
@@ -1713,6 +1725,7 @@ fn refresh_session_reads(
     let Some(lm) = ctx.locks.clone() else {
         return Ok(());
     };
+    let _flow = crate::lock_manager::keep_flow_control();
     let grant = |owner, resource: Resource, mode| {
         lm.acquire(owner, &resource, mode).map_err(|e| {
             crate::lock_manager::take_ticket_error().unwrap_or_else(|| CommandError::from(e))

@@ -785,7 +785,7 @@ pub fn with_interrupt_checks(
     let in_transaction = request.contains_key("autocommit");
     let counted = if in_transaction {
         ctx.replica_set_name.is_some()
-            && matches!(
+            && ((matches!(
                 name,
                 "insert"
                     | "update"
@@ -794,8 +794,8 @@ pub fn with_interrupt_checks(
                     | "distinct"
                     | "findAndModify"
                     | "aggregate"
-            )
-            && (name != "aggregate" || pipeline_counted())
+            ) && (name != "aggregate" || pipeline_counted()))
+                || (name == "commitTransaction" && crate::lock_manager::committing()))
     } else {
         match name {
             "find" | "count" | "distinct" => of_collection(target_collection(name, request)),

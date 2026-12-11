@@ -381,6 +381,14 @@ pub struct CommandContext {
     /// statement is counted once and its collection intent lock is not
     /// released at the statement's end.
     pub(crate) txn_locks: bool,
+    /// Set by the session path for a `commitTransaction` that will commit
+    /// an open transaction: the owner whose locks it holds and what its
+    /// statements counted of them, so the commit takes mongod's own locks
+    /// (RM-355, `lock_manager::commit_begin`) in place of a statement's.
+    pub(crate) commit_plan: Option<(
+        Option<lock_manager::Owner>,
+        Option<lock_manager::OperationLockStats>,
+    )>,
     /// The running command's ingress admissions (RM-355), fresh for each
     /// command and kept after it for its `Slow query` line.
     pub ingress_admission: Arc<admission::AdmissionContext>,
@@ -485,6 +493,7 @@ impl CommandContext {
             raw_insert_documents: None,
             locks: None,
             txn_locks: false,
+            commit_plan: None,
             ingress_admission: Arc::default(),
             execution_admission: Arc::default(),
             exec_started: None,
@@ -1083,6 +1092,10 @@ fn dispatch_named(doc: &Document, ctx: &mut CommandContext) -> Document {
             },
         );
     }
+    // A commit that took mongod's commit locks waits for its write
+    // concern as a write that logged its own entry does (RM-355).
+    let counted_write = counted_write || lock_manager::committing();
+    let logged = logged || lock_manager::committing();
     let wait_shape = lastop::wait_shape(client_wc, default_wc.as_ref());
     if counted_write && wait_shape == lastop::WaitShape::Unmatched {
         secantus_core::deadline::unmatched();
@@ -2315,6 +2328,16 @@ fn commit_transaction(doc: &Document, ctx: &mut CommandContext) -> HandlerResult
             if let Some(s) = ctx.storage.as_ref() {
                 s.take_last_commit_ts();
             }
+            // The locks of mongod's commit before it commits (RM-355).
+            let committing = match (ctx.commit_plan.take(), ctx.locks.clone()) {
+                (Some((owner, stats)), Some(lm)) => {
+                    if lock_manager::commit_begin(&lm, owner, stats.as_ref()).is_err() {
+                        return Ok(CommandError::max_time_expired().into_reply());
+                    }
+                    Some(lm)
+                }
+                _ => None,
+            };
             // The commit and its session's row are one operation: the row
             // commits at the timestamp of the commit's entry (RM-746).
             let _op = ctx.storage.as_ref().and_then(|s| s.op_scope());
@@ -2325,6 +2348,12 @@ fn commit_transaction(doc: &Document, ctx: &mut CommandContext) -> HandlerResult
                     // session's `config.transactions` row, as mongod's does.
                     if let Some(s) = ctx.storage.as_ref() {
                         let ts = s.take_last_commit_ts();
+                        // Its row's locks, or a read-only one's no-op write
+                        // (an interruption here ends the checks, and the
+                        // dispatch answers it as it does a write concern's).
+                        if let (Some(lm), true) = (&committing, first) {
+                            let _ = lock_manager::commit_wrote(lm, ts.is_some());
+                        }
                         if first && ts.is_none() {
                             log_read_only_commit(doc, ctx, s.as_ref())?;
                         }
@@ -2738,6 +2767,28 @@ fn run_handler(handler: Handler, doc: &Document, ctx: &mut CommandContext) -> Do
     // before it runs (`ExecCommandDatabase::_initiateCommand`, RM-360).
     if let Err(e) = deadline::check_for_interrupt() {
         return CommandError::from(e).into_reply();
+    }
+    // A read that carries `readConcern.afterClusterTime` waits for the
+    // oplog's earlier writes to be visible before it takes its own locks
+    // (RM-355).
+    if !ctx.txn_locks
+        && !doc.contains_key("autocommit")
+        && ctx.replica_set_name.is_some()
+        && matches!(
+            command_name(doc),
+            "find" | "aggregate" | "distinct" | "count"
+        )
+        && doc
+            .get_document("readConcern")
+            .is_ok_and(|rc| matches!(rc.get("afterClusterTime"), Some(Bson::Timestamp(_))))
+    {
+        if let Some(lm) = ctx.locks.as_ref() {
+            if lock_manager::wait_for_visible_oplog(lm).is_err() {
+                return lock_manager::take_ticket_error()
+                    .unwrap_or_else(CommandError::max_time_expired)
+                    .into_reply();
+            }
+        }
     }
     let _write_block_bypass = misc_admin::write_block_bypass(ctx);
     // Expressions are parsed under the feature compatibility version.
