@@ -889,39 +889,42 @@ These are explicit non-goals. Don't add them without a reason.
       after it, one that `$addFields` precedes (mongod moves it ahead and
       reads it at random: 4), and a random cursor's duplicates, each a
       pull more, which no count can know; and every `getMore` of a `$facet`
-      or `$sample`. **`$lookup` stays open, measured, because mongod
-      runs it in the slot-based engine**: its main read is not counted by
-      the cursor stage's buffers (`localField` / `foreignField` over twelve
-      documents counts 4, the same at 60), and the checks come from the
-      stages of the plan, each with a countdown of its own
-      (`CanInterrupt::checkForInterruptNoYield`, one check in 128 calls of
-      that stage; the yield policy checks by time only, `internalQuery
-      ExecYieldIterations` being -1): with a foreign index and `n` local
-      documents the first batch counts 4 up to 94, 5 from 95 to 100, 6 from
-      101, and a `getMore` 4 at 101, 8 at 128, 9 at 223 and 13 at 300;
-      with a foreign collection of three documents and no index (a hash
-      join) 4, then 5 from 101 and a `getMore` of 4 at every size; with no
-      index and as many foreign as local documents 4, 5 from 101, 7 from 128
-      and 9 at 300 and 11 at 400. The stages and their calls (the choice of
-      nested-loop, indexed nested-loop or hash join by
-      `EqLookupNode::lookupStrategy`, and each stage's calls per outer row)
-      are the slot-based engine's builder's
-      (`query/stage_builder/sbe/builder.cpp`), which this server does not
-      port. Read from r8.2.11 (2026-12-11): `CanInterrupt` gives each stage
-      object a countdown of 128 (`kInterruptCheckPeriod`) that
-      `checkForInterruptNoYield` decrements, a check at zero; a stage built
-      with a yield policy (the root's scans, `attachNewYieldPolicy` only
-      replaces a policy a stage has) checks by time through the policy and
-      counts none, so the count is the sum over the stages without one
-      (`gen_lookup.cpp`'s loop joins, `makeLimitOneCoScanTree`s, unwinds,
-      the foreign `ixscan` / `scan`) of the calls each takes divided by
-      128, from the first. Not ported: the calls each of those stages takes
-      per outer row follow `LoopJoinStage`, `LimitSkipStage`, `UnwindStage`
-      and the `ixseek` / `seek` pair of the lowering in `gen_lookup.cpp`
-      (1,500 lines, three strategies), and the measurements above do not
-      fix them alone; a count built from them without that tree would be a
-      per-shape constant.
-      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_an_aggregate_line_counts_its_interrupt_checks
+      or `$sample`. **A `$lookup` on `localField` / `foreignField` that is the
+      whole pipeline is ported (2026-12-11, r8.2.11;
+      `test_an_aggregate_line_counts_its_interrupt_checks`, 13 shapes, and
+      sweeps of about 400 more over scalar, array, mixed, dotted and missing
+      keys, hash, nested-loop and indexed-loop joins, plain, multikey,
+      hashed and compound indexes, a foreign collection that is empty or
+      not there).** mongod runs it in the slot-based engine, so its main
+      read is not the cursor stage's buffers: a stage built with a yield
+      policy checks by time through it and counts none, and the count is
+      the sum over the stages without one (`coscan`, from
+      `makeLimitOneCoScanTree`s, and `unwind`, which checks with no yield
+      policy of its own) of the calls each makes divided by 128
+      (`CanInterrupt::checkForInterruptNoYield`, a countdown of 128 for each
+      stage object, kept between the cursor's batches), a plan the
+      executor pulls a row at a time for the batch. The calls are the ones
+      the plan `explain` prints (`explain/sbe/`, which builds `gen_lookup.cpp`'s
+      tree for each strategy and runs it) made when it was pulled for the
+      rows handed over so far (`Plan::interrupt_calls`, run again for each
+      batch; `agg_stream.rs`, `check_joined`): a hash join's foreign key
+      stream makes two `coscan` calls for each foreign record, an indexed
+      loop join's local key set an `unwind` call for each key and one more at
+      its end and three `coscan` calls for each key, a join with no match one
+      more, the nested loop one for each row with no match.
+      What is still open: a `$lookup` with a `pipeline` (and `let`), which
+      mongod runs in the classic engine a sub-pipeline for each local
+      document (8 over twelve documents with a `$match`, 9, 11, 12 and 13 at
+      60, 94, 100 and 101 documents, and a `getMore` of 2 at 101, 4 at 128 and
+      10 at 300: each sub-pipeline's own checker and plan); a `$lookup` with
+      stages around it (before it, or after it: `$unwind` folds into it and
+      is pulled a row at a time), under a transaction, over a view, a
+      collation, a clustered or time-series collection, or a foreign
+      collection that has an index kind `lookup_joins` does not build a
+      plan for (each prints none, as before); a join under a collation
+      (the dynamic indexed loop join is built but not probed here); and the
+      wider `$unionWith`, `$facet` and `$sample` shapes above.
+      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_pipeline_lookup_counts_its_interrupt_checks
       Backlog-ID: RM-1101
 - [ ] **A shape the enumerator port does not model prints no
       `numInterruptChecks`.** mongod 8.2.11 checks once per index scan of

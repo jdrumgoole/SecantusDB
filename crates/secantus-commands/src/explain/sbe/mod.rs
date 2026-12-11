@@ -233,6 +233,30 @@ impl Plan {
         }
     }
 
+    /// The `getNext` calls each stage that checks for interrupt on its own
+    /// took when the plan was pulled for `demand` rows (all of them for
+    /// `None`), one entry per stage in the tree's order: a `coscan` (the
+    /// scan and `limit` stages of a stage builder's "one row" subtrees) and
+    /// an `unwind` (`CoScanStage::getNext` and `UnwindStage::getNext` take
+    /// `checkForInterruptAndYield` / `checkForInterruptNoYield` with no
+    /// yield policy of their own: a check on every 128th call of the
+    /// stage, `CanInterrupt`, RM-1101). The plan's other stages hold the
+    /// query's yield policy, which checks by time only. A `coscan` returns
+    /// on every call; an `unwind` is asked once more for each run, at its end.
+    pub(crate) fn interrupt_calls(&self, docs: &[Document], demand: Option<usize>) -> Vec<i64> {
+        if self.eof {
+            return Vec::new();
+        }
+        let _collated = self
+            .collation
+            .as_ref()
+            .map(|c| secantus_core::collation::activate(Some(c)));
+        let (_, counted) = self.root.run(docs, demand);
+        let mut out = Vec::new();
+        interrupt_calls_under(&self.root, &counted, &mut out);
+        out
+    }
+
     /// Run the plan over `docs` and report it as `executionStats`; returns
     /// the stats and what the plan produced.
     pub fn execution_stats(
@@ -359,6 +383,18 @@ impl Plan {
             out.insert("allPlansExecution", Bson::Array(vec![]));
         }
         (out, produced)
+    }
+}
+
+/// [`Plan::interrupt_calls`] for `stage` and the stages under it.
+fn interrupt_calls_under(stage: &Stage, counted: &Counted, out: &mut Vec<i64>) {
+    match stage {
+        Stage::Coscan { .. } => out.push(counted.returned),
+        Stage::Unwind { .. } => out.push(counted.returned + counted.opens.unwrap_or(1)),
+        _ => {}
+    }
+    for (input, below) in stage.inputs().into_iter().zip(counted.children()) {
+        interrupt_calls_under(input, below, out);
     }
 }
 

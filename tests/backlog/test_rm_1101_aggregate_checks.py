@@ -1,7 +1,10 @@
 """Tests for RM-1101: aggregates whose line prints no `numInterruptChecks`
 where mongod 8.2.11 (a one-member replica set, macOS arm64, time-based yields
-off) prints one. Open: `$lookup` (4 over twelve documents, `seed`), which
-mongod's slot-based engine runs (see the item). Fixed, 2026-12-10: `$sample`
+off) prints one. Fixed, 2026-12-11: a `$lookup` on `localField` /
+`foreignField` that is the whole pipeline (mongod's slot-based engine runs it:
+the calls of its plan's `coscan` and `unwind` stages, one check in 128 of
+each). Open: the `$lookup` with a `pipeline`, and one with stages around it.
+Fixed, 2026-12-10: `$sample`
 (through the random cursor or a top-k sorter), `$facet` (its tee buffer) and
 `$unionWith` (a sub-pipeline with a checker of its own).
 
@@ -17,29 +20,94 @@ import pytest
 
 from tests.backlog.opdebug import logged, no_timed_yields, seed
 
-_SHAPES = {
-    "$lookup": [{"$lookup": {"from": "c", "localField": "x", "foreignField": "x", "as": "j"}}],
-}
 
-
-def _checks(client: Any, is_mongod: bool, pipeline: list, setup: Any = seed) -> list:
+def _checks(
+    client: Any,
+    is_mongod: bool,
+    pipeline: list,
+    setup: Any = seed,
+    commands: tuple[str, ...] = ("aggregate",),
+    **options: Any,
+) -> list:
     with no_timed_yields(client):
-        lines, _ = logged(client, is_mongod, setup, lambda d: list(d.c.aggregate(pipeline)))
+        lines, _ = logged(
+            client, is_mongod, setup, lambda d: list(d.c.aggregate(pipeline, **options))
+        )
     return [
         a.get("numInterruptChecks")
         for _, a in lines
-        if next(iter(a.get("command", {})), "") == "aggregate"
+        if next(iter(a.get("command", {})), "") in commands
     ]
 
 
-@pytest.mark.backlog("RM-1101")
-@pytest.mark.parametrize("label", list(_SHAPES))
+_LOOKUP = [{"$lookup": {"from": "f", "localField": "x", "foreignField": "x", "as": "j"}}]
+
+
+def _seed_lookup(n: int, m: int, index: bool = False, keys: str = "scalar") -> Any:
+    """`n` local documents and `m` foreign ones; `keys`: scalar keys, or
+    arrays of them in half the documents."""
+
+    def key(i: int) -> Any:
+        return [i % 5, (i * 3) % 7] if keys == "array" and i % 2 else i % 17
+
+    def setup(db: Any) -> None:
+        db.c.insert_many([{"_id": i, "x": key(i)} for i in range(n)])
+        db.f.insert_many([{"_id": i, "x": key(i + 1)} for i in range(m)])
+        if index:
+            db.f.create_index("x")
+
+    return setup
+
+
+# (local, foreign, indexed, keys, options): mongod 8.2.11 (2026-12-11) joins
+# by hash (a foreign collection of up to 10,000 documents, no index), by a
+# nested loop (`allowDiskUse: false`) or by an indexed loop; each batch's
+# count is the plan's stages' own (`coscan` and `unwind` calls, one check in
+# 128 of each), a `getMore`'s the checks the cursor's stages make in it.
+_JOINS = {
+    "hash 12 over 3": (12, 3, False, "scalar", {}),
+    "hash 300 over 3": (300, 3, False, "scalar", {}),
+    "hash 12 over 600": (12, 600, False, "scalar", {}),
+    "hash 300 over 1000 arrays": (300, 1000, False, "array", {}),
+    "nested loop 100": (100, 50, False, "scalar", {"allowDiskUse": False}),
+    "nested loop 300 arrays": (300, 200, False, "array", {"allowDiskUse": False}),
+    "index 60": (60, 3, True, "scalar", {}),
+    "index 64": (64, 3, True, "scalar", {}),
+    "index 101": (101, 3, True, "scalar", {}),
+    "index 131": (131, 3, True, "scalar", {}),
+    "index 300": (300, 200, True, "scalar", {}),
+    "index 300 arrays": (300, 200, True, "array", {}),
+    "index 300 batches of 50": (300, 40, True, "scalar", {"batchSize": 50}),
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("label", list(_JOINS))
 def test_an_aggregate_line_counts_its_interrupt_checks(
     rust_mongo: Any, mongod_rs: Any, label: str
 ) -> None:
-    theirs = _checks(mongod_rs, True, _SHAPES[label])
-    assert theirs and all(n is not None for n in theirs), theirs
-    assert _checks(rust_mongo, False, _SHAPES[label]) == theirs
+    """A `$lookup` mongod runs whole in its slot-based engine checks for
+    interrupt where its plan's `coscan` and `unwind` stages do, on every
+    128th call each has had; the plan is the one `explain` prints, run over
+    the rows each batch pulled (ported from `gen_lookup.cpp`), once fixed
+    (it printed none)."""
+    n, m, index, keys, options = _JOINS[label]
+    setup = _seed_lookup(n, m, index, keys)
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, _LOOKUP, setup, both, **options)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, _LOOKUP, setup, both, **options) == theirs
+
+
+@pytest.mark.backlog("RM-1101")
+def test_a_pipeline_lookup_counts_its_interrupt_checks(rust_mongo: Any, mongod_rs: Any) -> None:
+    """A `$lookup` with a `pipeline` runs in the classic engine, a
+    sub-pipeline for each local document (8 over twelve documents on mongod
+    8.2.11, 2026-12-11; the Rust server prints none)."""
+    pipeline = [{"$lookup": {"from": "c", "pipeline": [{"$match": {"y": 1}}], "as": "j"}}]
+    theirs = _checks(mongod_rs, True, pipeline)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline) == theirs
 
 
 def _seed_groups(n: int) -> Any:
