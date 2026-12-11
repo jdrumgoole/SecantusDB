@@ -902,8 +902,14 @@ impl Target {
 }
 
 fn target(ctx: &CommandContext, coll: &str) -> Result<Target, CommandError> {
-    let storage = ctx.storage()?;
-    let db = &ctx.db_name;
+    target_in(ctx.storage()?, &ctx.db_name, coll)
+}
+
+fn target_in(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    coll: &str,
+) -> Result<Target, CommandError> {
     let exists = crate::stats_admin::has_stats(storage, db, coll);
     // The multikey paths from the store's own record of them, as a find's
     // planner reads them.
@@ -916,7 +922,7 @@ fn target(ctx: &CommandContext, coll: &str) -> Result<Target, CommandError> {
         exists,
         docs: std::cell::OnceCell::new(),
         catalog,
-        db: db.clone(),
+        db: db.to_string(),
         coll: coll.to_string(),
     })
 }
@@ -3195,7 +3201,8 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                         let disk =
                             !matches!(r.echo.get("allowDiskUse"), Some(Bson::Boolean(false)));
                         lookup_joins(
-                            ctx,
+                            ctx.storage().ok()?,
+                            &db,
                             &front.lookups,
                             local,
                             disk,
@@ -4204,15 +4211,14 @@ fn sbe_front(
 /// `collation` is the query's: an index is seeked only when its collation
 /// is the query's (RM-839). `projection` is the `$project` in front.
 fn lookup_joins(
-    ctx: &CommandContext,
+    storage: &dyn crate::storage::Storage,
+    db: &str,
     specs: &[Document],
     local_docs: &[Document],
     allow_disk_use: bool,
     collation: Option<&Collation>,
     projection: Option<&Document>,
 ) -> Option<Vec<sbe::Join>> {
-    let storage = ctx.storage().ok()?;
-    let db = &ctx.db_name;
     let mut joins = Vec::new();
     for spec in specs {
         let from = spec.get_str("from").ok()?;
@@ -4242,7 +4248,7 @@ fn lookup_joins(
         if options.contains_key("clusteredIndex") {
             return None;
         }
-        let t = target(ctx, from).ok()?;
+        let t = target_in(storage, db, from).ok()?;
         // An index whose first field is a path above or below the foreign
         // field is not one mongod's rules (`determineLookupStrategy`) were
         // measured against here.
@@ -4338,6 +4344,47 @@ fn lookup_joins(
 /// btree before a hashed one, then the lesser key pattern. One whose
 /// collation is not the query's is named by the plan but not seeked: a hash
 /// join. `None` when no index qualifies.
+/// The `getNext` calls of the stages that check for interrupt on their own
+/// ([`sbe::Plan::interrupt_calls`]) in the slot-based plan mongod builds for
+/// `[{$lookup: spec}]` over a plain scan of `coll` (the whole pipeline in the
+/// query layer), pulled for `demand` rows (RM-1101). `None` for a spec this
+/// server has not built a plan for.
+pub(crate) fn lookup_interrupt_calls(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    coll: &str,
+    spec: &Document,
+    allow_disk_use: bool,
+    collation: Option<&Collation>,
+    demand: Option<usize>,
+) -> Option<Vec<i64>> {
+    let t = target_in(storage, db, coll).ok()?;
+    if !t.exists {
+        return None;
+    }
+    let local = t.docs(storage).ok()?;
+    let joins = lookup_joins(
+        storage,
+        db,
+        std::slice::from_ref(spec),
+        local,
+        allow_disk_use,
+        collation,
+        None,
+    )?;
+    let uuid = crate::admin::collection_uuid_text(storage, db, coll);
+    let on = sbe::Front {
+        parsed: parsed::parsed_query(&Document::new()),
+        filter: None,
+        skip: 0,
+        limit: 0,
+        seek: None,
+        range: None,
+    };
+    let plan = sbe::lookup_plan(&uuid, &on, &joins, true, collation, None, None, None)?;
+    Some(plan.interrupt_calls(local, demand))
+}
+
 fn lookup_index(
     catalog: &[Arc<IndexInfo>],
     foreign: &str,

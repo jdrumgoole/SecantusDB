@@ -421,6 +421,16 @@ fn build(
     cursor.cursor_stage = crate::stats_admin::has_stats(storage, ask.db, ask.coll);
     cursor.counted = cursor.modelled;
     cursor.in_plan = in_plan;
+    // A `$lookup` mongod runs whole in its slot-based engine counts the
+    // calls of its plan's stages (RM-1101).
+    if sbe && !buffered && !ask.command.contains_key("autocommit") {
+        cursor.joined = plain_lookup(&hoisted).map(|spec| Joined {
+            spec,
+            allow_disk_use: !matches!(ask.command.get("allowDiskUse"), Some(Bson::Boolean(false))),
+            returned: 0,
+            calls: Vec::new(),
+        });
+    }
     // A plan chosen by trial is named as it ran (RM-598: mongod 8.2.11's
     // line and plan cache entry both name the trial's winner), a rooted
     // `$or`'s by its branches' winners, whose trials buffer nothing (RM-939).
@@ -1574,6 +1584,34 @@ struct AggStream {
     /// A time-series read the slot-based engine unpacks one bucket at a
     /// time, with no doubling cursor-stage buffer (RM-456).
     per_bucket: bool,
+    /// The pipeline is one `$lookup` on `localField` / `foreignField` that
+    /// mongod's slot-based engine runs whole (RM-1101): the stages of its
+    /// plan that check for interrupt on their own.
+    joined: Option<Joined>,
+}
+
+/// What a streamed `$lookup` keeps between its batches: its spec, the rows
+/// it has handed over, and the calls each interrupt-checking stage of its
+/// plan had made when the last batch returned.
+struct Joined {
+    spec: Document,
+    allow_disk_use: bool,
+    returned: usize,
+    calls: Vec<i64>,
+}
+
+/// The `$lookup` that is the whole of `stages`, on `localField` /
+/// `foreignField` with nothing else in its spec.
+fn plain_lookup(stages: &[Bson]) -> Option<Document> {
+    let [only] = stages else {
+        return None;
+    };
+    let spec = only.as_document()?.get_document("$lookup").ok()?;
+    (spec.len() == 4
+        && ["from", "localField", "foreignField", "as"]
+            .iter()
+            .all(|k| spec.get_str(k).is_ok()))
+    .then(|| spec.clone())
 }
 
 pub(crate) fn stage_name(s: &Bson) -> &str {
@@ -1630,7 +1668,50 @@ impl AggStream {
             out_calls: VecDeque::new(),
             per_bucket: false,
             owed: vec![0; stages_len],
+            joined: None,
         }
+    }
+
+    /// The interrupt checks a streamed `$lookup`'s plan made while the batch
+    /// of `rows` was pulled from it: each `coscan` and `unwind` of its tree
+    /// checks on every 128th call it has had, over the cursor's life
+    /// (`CanInterrupt::checkForInterruptNoYield`, RM-1101). The plan is run
+    /// again for the rows handed over so far, its counts the stages' calls.
+    fn check_joined(
+        &mut self,
+        storage: &dyn Storage,
+        rows: usize,
+        over: bool,
+    ) -> Result<(), CommandError> {
+        let Some(joined) = self.joined.as_mut() else {
+            return Ok(());
+        };
+        joined.returned += rows;
+        let demand = (!over).then_some(joined.returned);
+        let calls = secantus_core::deadline::without_counting(|| {
+            let _quiet = crate::topstats::uncounted();
+            crate::explain::lookup_interrupt_calls(
+                storage,
+                &self.db,
+                &self.coll,
+                &joined.spec,
+                joined.allow_disk_use,
+                self.collation.as_ref(),
+                demand,
+            )
+        });
+        let Some(calls) = calls else {
+            return Ok(());
+        };
+        joined.calls.resize(calls.len().max(joined.calls.len()), 0);
+        for (seen, now) in joined.calls.iter_mut().zip(calls) {
+            for _ in 0..(now / 128 - *seen / 128).max(0) {
+                secantus_core::deadline::check_for_interrupt()?;
+            }
+            *seen = now;
+        }
+        secantus_core::deadline::pipeline_counted();
+        Ok(())
     }
 
     /// Whether this cursor reads through a cursor stage whose stages after
@@ -2133,6 +2214,13 @@ impl StreamCursor for AggStream {
         }
         if eof {
             self.tick(self.calls_at_eof() as usize)?;
+        }
+        if self.joined.is_some() {
+            let over = self.out.is_empty()
+                && self.read.is_empty()
+                && self.source_done
+                && self.unions.is_empty();
+            self.check_joined(storage, out.len(), over)?;
         }
         if self.counted {
             secantus_core::deadline::pipeline_counted();
