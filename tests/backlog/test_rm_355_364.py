@@ -2591,7 +2591,10 @@ def test_a_transactions_first_statement_counts_its_interrupt_checks(
 
 
 @pytest.mark.backlog_fixed("RM-355")
-def test_a_transactions_first_statement_over_a_stored_row_reads_it_twice(tmp_path: Any) -> None:
+@pytest.mark.parametrize("row_of", ["a retryable write", "a committed transaction"])
+def test_a_transactions_first_statement_over_a_stored_row_reads_it_twice(
+    tmp_path: Any, row_of: str
+) -> None:
     """Over a store holding the session's row (a restart), a transaction's
     first statement refreshes through the row as a retryable write's does
     (mongod 8.2.11, measured 2026-12-11): the history read takes one more
@@ -2630,7 +2633,12 @@ def test_a_transactions_first_statement_over_a_stored_row_reads_it_twice(tmp_pat
 
     def first_write(client: Any) -> tuple[Any, int]:
         s = client.start_session()
-        client[fresh("hist")].c.insert_one({"_id": 1}, session=s)
+        if row_of == "a committed transaction":
+            s.start_transaction()
+            client[fresh("hist")].c.insert_one({"_id": 1}, session=s)
+            s.commit_transaction()
+        else:
+            client[fresh("hist")].c.insert_one({"_id": 1}, session=s)
         return dict(s.session_id), int(s._server_session.transaction_id)
 
     store = str(tmp_path / "mongod")
@@ -2696,8 +2704,9 @@ def test_a_transactions_first_statement_over_a_stored_row_reads_it_twice(tmp_pat
         sid, txn = first_write(client)
     with rust_mongo_server(rust_store) as client:
         got["rust"] = answers(client, False, sid, txn)
-    assert got["mongod"][2][1] == 44
     assert got["rust"] == got["mongod"]
+    if row_of == "a retryable write":
+        assert got["mongod"][2][1] == 44
 
 
 @pytest.mark.backlog_fixed("RM-355")
@@ -4756,15 +4765,20 @@ def test_an_upsert_creating_its_collection_reports_idhack(rust_mongo: Any, mongo
     assert summaries["rust"] == summaries["mongod"]
 
 
-@pytest.mark.backlog("RM-355")
+@pytest.mark.backlog_fixed("RM-355")
 def test_a_count_after_cluster_time_counts_its_interrupt_checks(
     rust_mongo: Any, mongod_rs: Any
 ) -> None:
     """A `count` carrying `readConcern.afterClusterTime` (pymongo's causal
     consistency sends it on every read after a session's first command)
     prints 8 interrupt checks and 4 execution admissions on mongod 8.2.11
-    (measured 2026-12-11); this server prints no checks and 3 admissions.
-    `find`, `distinct` and `aggregate` match."""
+    (measured 2026-12-11); this server printed no checks and 3 admissions.
+    pymongo's `count_documents` is an `aggregate` of a `$match` and a
+    `$group`: over an `_id` point query mongod runs it in its classic engine,
+    through the cursor stage, which loads the one document taking a global
+    lock and a ticket of its own (with or without `afterClusterTime`: 5
+    checks and 3 admissions, not 4 and 2). A classic `$group` or `$count`
+    with no stage before it was left uncounted here."""
     got = {}
     for server, c, m in (("mongod", mongod_rs, True), ("rust", rust_mongo, False)):
 
@@ -4781,3 +4795,118 @@ def test_a_count_after_cluster_time_counts_its_interrupt_checks(
         a = lines[-1][1]
         got[server] = (a.get("numInterruptChecks"), a["queues"]["execution"])
     assert got["rust"] == got["mongod"]
+
+
+@pytest.mark.backlog_fixed("RM-355")
+@pytest.mark.parametrize(
+    "pipeline",
+    [
+        [{"$match": {"_id": 1}}, {"$group": {"_id": None, "n": {"$sum": 1}}}],
+        [{"$match": {"_id": 1}}, {"$group": {"_id": "$y", "n": {"$addToSet": "$x"}}}],
+        [{"$match": {"_id": 1}}, {"$count": "n"}],
+        [{"$match": {"_id": 99}}, {"$group": {"_id": None, "n": {"$sum": 1}}}],
+        [
+            {"$match": {"_id": 1}},
+            {"$group": {"_id": None, "n": {"$sum": 1}}},
+            {"$project": {"n": 1}},
+        ],
+    ],
+    ids=str,
+)
+def test_a_classic_group_over_an_id_point_query_counts_its_cursor_stage(
+    pipeline: list, rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """mongod runs a pipeline led by an `_id` point query in its classic
+    engine (nothing is pushed down to SBE), so a `$group` or `$count` right
+    behind it reads through the cursor stage like any classic blocking stage
+    (measured 8.2.11, 2026-12-11: 5 checks, 3 admissions, global `r` 2)."""
+    got = {}
+    for server, c, m in (("mongod", mongod_rs, True), ("rust", rust_mongo, False)):
+        with no_timed_yields(c):
+            lines, _ = logged(c, m, seed, lambda d: list(d.c.aggregate(pipeline)))
+        a = [x for _, x in lines if next(iter(x.get("command", {})), "") == "aggregate"][-1]
+        got[server] = (
+            a.get("numInterruptChecks"),
+            a["queues"]["execution"],
+            a.get("locks", {}).get("Global"),
+        )
+    assert got["rust"] == got["mongod"]
+    assert got["mongod"][0] == 5
+
+
+@pytest.mark.backlog_fixed("RM-355")
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("before", ["nothing", "an insert"])
+def test_a_transactions_create_counts_its_interrupt_checks(
+    before: str, causal: bool, rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """A `create` inside a transaction counts its checks as the other
+    statements do (measured 8.2.11, 2026-12-11): 27 as the first statement
+    over a new client's session (the history read's, the barrier, three
+    transition grants and its own locks), 5 after another, and 31 when the
+    transaction carries `readConcern.afterClusterTime` (the wait's four)."""
+    answers = {}
+    for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
+
+        def op(d: Any) -> None:
+            with (
+                pymongo.MongoClient(*d.client.address, directConnection=True) as fc,
+                fc.start_session(causal_consistency=causal) as s,
+            ):
+                if causal:
+                    fc[d.name].c.find_one({"_id": 1}, session=s)
+                s.start_transaction()
+                if before == "an insert":
+                    fc[d.name].c.insert_one({"_id": 700}, session=s)
+                fc[d.name].create_collection("made", session=s)
+                s.commit_transaction()
+
+        with no_timed_yields(client):
+            lines, _ = logged(
+                client, is_mongod, seed, op, keep=frozenset({"create", "insert", "find"})
+            )
+        answers[server] = [
+            (a.get("numInterruptChecks"), a.get("queues"))
+            for _, a in lines
+            if next(iter(a.get("command", {})), "") == "create"
+        ]
+    assert answers["rust"] == answers["mongod"]
+    assert answers["mongod"][0][0] is not None
+
+
+@pytest.mark.backlog("RM-355")
+def test_a_transactions_create_indexes_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """A `createIndexes` inside a transaction, on a collection the
+    transaction created, counts 4 interrupt checks and 1 execution admission
+    on mongod 8.2.11 (measured 2026-12-11); this server prints none, and
+    counted as the other statements are it printed 10: `createIndexes`'s own
+    transaction path is not yet modelled."""
+    answers = {}
+    for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
+
+        def op(d: Any) -> None:
+            with (
+                pymongo.MongoClient(*d.client.address, directConnection=True) as fc,
+                fc.start_session(causal_consistency=False) as s,
+            ):
+                s.start_transaction()
+                fc[d.name].create_collection("made", session=s)
+                fc[d.name].command(
+                    {"createIndexes": "made", "indexes": [{"key": {"y": 1}, "name": "y_1"}]},
+                    session=s,
+                )
+                s.commit_transaction()
+
+        with no_timed_yields(client):
+            lines, _ = logged(
+                client, is_mongod, seed, op, keep=frozenset({"create", "createIndexes"})
+            )
+        answers[server] = [
+            (a.get("numInterruptChecks"), a.get("queues"))
+            for _, a in lines
+            if next(iter(a.get("command", {})), "") == "createIndexes"
+        ]
+    assert answers["mongod"][0][0] == 4
+    assert answers["rust"] == answers["mongod"]

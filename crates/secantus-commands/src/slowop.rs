@@ -794,6 +794,7 @@ pub fn with_interrupt_checks(
                     | "distinct"
                     | "findAndModify"
                     | "aggregate"
+                    | "create"
             ) && (name != "aggregate" || pipeline_counted()))
                 || (name == "commitTransaction" && crate::lock_manager::committing()))
     } else {

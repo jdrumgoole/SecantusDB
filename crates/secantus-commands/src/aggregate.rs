@@ -1629,7 +1629,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         ..
     }) = sorted_after_sbe
         .clone()
-        .filter(|_| !crate::explain::order::is_uncounted() && !doc.contains_key("autocommit"))
+        .filter(|_| !crate::explain::order::is_uncounted())
     {
         // A `$sort` that took in a `$limit` pulls every document it is
         // given, however few it passes on.
@@ -1675,7 +1675,11 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             });
         let total = if limited { input_len } else { total };
         let (mut loaded, mut asked) = (0usize, CURSOR_STAGE_FIRST_BUFFER);
-        loop {
+        // A transaction's statement holds its global lock to the end: each
+        // buffer the cursor stage loads takes it again recursively, which
+        // is no grant and so no check (`Locker::_lockBegin`), and its ticket
+        // is the transaction's (measured 8.2.11, 2026-12-11).
+        while !doc.contains_key("autocommit") {
             crate::lock_manager::let_statement_ticket_go();
             crate::lock_manager::global_read()?;
             loaded += asked;
@@ -9356,7 +9360,6 @@ fn sort_after_cursor_stage(
     if let Some(at) = at {
         let (front, last, after) = (&rest[..at], &rest[at], &rest[at + 1..]);
         if !crate::agg_stream::mentions_meta(last)
-            && !front.is_empty()
             && front.iter().all(|s| one_for_one(s) || refiltered(s))
             && query.skip == 0
             && query.limit == 0
