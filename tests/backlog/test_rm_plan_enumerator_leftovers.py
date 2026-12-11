@@ -577,7 +577,7 @@ def test_a_compound_wildcard_index_led_by_the_wildcard_field_plans_multikey_boun
     assert plans(rust_mongo) == plans(mongod)
 
 
-@pytest.mark.backlog("RM-10000")
+@pytest.mark.backlog_fixed("RM-10000")
 def test_a_partial_filter_is_implied_by_an_in_and_an_all_of_values_it_takes(
     rust_mongo: Any, mongod: Any
 ) -> None:
@@ -601,3 +601,54 @@ def test_a_partial_filter_is_implied_by_an_in_and_an_all_of_values_it_takes(
         return out
 
     assert stages(rust_mongo) == stages(mongod)
+
+
+@pytest.mark.backlog_fixed("RM-10000")
+def test_partial_filter_implication_matches_mongod_on_more_shapes(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """`expression::isSubsetOf` over `$in`, `$all`, `$or` and `$and` of a
+    query and of a partial filter, each pair's winning plan compared with
+    mongod 8.2.11's (a 1,200-pair sweep, 2026-12-11, was identical)."""
+    partials = [
+        {"y": {"$gt": 0}},
+        {"y": {"$in": [1, 2, 3]}},
+        {"$or": [{"y": 1}, {"y": 2}]},
+        {"$and": [{"y": {"$gt": 0}}, {"z": 1}]},
+        {"y": {"$exists": True}, "z": 1},
+    ]
+    queries = [
+        {"y": {"$in": [1, 2]}, "z": 1},
+        {"y": {"$in": [0, 1]}},
+        {"y": {"$in": [1, None]}},
+        {"y": {"$all": [1, 2]}},
+        {"y": {"$all": [0, 1]}},
+        {"$or": [{"y": 1}, {"y": 2}]},
+        {"$or": [{"y": 1}, {"y": 0}]},
+        {"$or": [{"y": 1}, {"z": 1}]},
+        {"y": {"$in": [1, 2]}, "$or": [{"z": 0}, {"z": 1}]},
+        {"y": {"$in": [1, 2], "$gt": 0}},
+        {"$and": [{"y": {"$in": [1, 2]}}, {"z": 1}]},
+        {"y": {"$ne": None}, "z": 1},
+        {"y": {"$exists": True}, "z": {"$in": [1]}},
+    ]
+
+    def plans(client: Any) -> list:
+        out = []
+        for partial in partials:
+            client.drop_database("rm10000b")
+            col = client.rm10000b.c
+            col.insert_many([{"_id": n, "y": n % 4, "z": n % 2} for n in range(24)])
+            col.create_index([("y", 1), ("z", 1)], partialFilterExpression=partial)
+            for query in queries:
+                win = client.rm10000b.command("explain", {"find": "c", "filter": query})[
+                    "queryPlanner"
+                ]["winningPlan"]
+                stages = [win["stage"]]
+                while "inputStage" in win:
+                    win = win["inputStage"]
+                    stages.append(win["stage"])
+                out.append((str(partial), str(query), stages))
+        return out
+
+    assert plans(rust_mongo) == plans(mongod)

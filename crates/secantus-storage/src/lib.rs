@@ -71,6 +71,7 @@ pub mod share_locks;
 pub mod spill;
 
 mod adopt;
+mod implication;
 mod index_build;
 mod ixkeys;
 mod lockfile;
@@ -5578,90 +5579,7 @@ fn op_implies_bound(qop: &str, qv: &Bson, pop: &str, pv: &Bson) -> bool {
     }
 }
 
-/// True if the query clause `qval` (a bare value or an operator dict) guarantees
-/// every constraint in the partial operator dict `pbound` (e.g. `{$lte: 1.5}`).
-/// Mirrors `storage._clause_implies_bounds`.
-fn clause_implies_bounds(qval: &Bson, pbound: &Document) -> bool {
-    let q_constraints: Vec<(&str, &Bson)> = match qval {
-        Bson::Document(d) if is_op_doc(qval) => d.iter().map(|(k, v)| (k.as_str(), v)).collect(),
-        _ => vec![("$eq", qval)],
-    };
-    for (pop, pv) in pbound.iter() {
-        // `$exists: true` is implied by any constraint a MISSING field
-        // cannot satisfy: an equality or range against a non-null value, an
-        // `$in` without null, or `$exists: true` itself. (A comparison WITH
-        // null matches a missing field, so it does not.)
-        if pop == "$exists" && matches!(pv, Bson::Boolean(true)) {
-            let excludes_missing = q_constraints.iter().any(|(qop, qv)| match *qop {
-                "$eq" | "$gt" | "$gte" | "$lt" | "$lte" => !matches!(qv, Bson::Null),
-                "$in" => qv
-                    .as_array()
-                    .is_some_and(|a| !a.is_empty() && !a.iter().any(|v| matches!(v, Bson::Null))),
-                "$exists" => matches!(qv, Bson::Boolean(true)),
-                _ => false,
-            });
-            if !excludes_missing {
-                return false;
-            }
-            continue;
-        }
-        if !matches!(pop.as_str(), "$eq" | "$lt" | "$lte" | "$gt" | "$gte") {
-            return false; // partial filter uses an operator we can't reason about
-        }
-        if !q_constraints
-            .iter()
-            .any(|(qop, qv)| op_implies_bound(qop, qv, pop, pv))
-        {
-            return false;
-        }
-    }
-    true
-}
-
-/// True if every document matching `query` is guaranteed to be in a partial
-/// index whose filter is `partial` — i.e. `query` is at least as restrictive as
-/// `partial` on every partial-filter field. SOUNDNESS is the rule: errs to
-/// `false` (skip the index, full scan) for anything it can't prove implied.
-/// Supports bare-equality partial values and the `$eq`/`$lt`/`$lte`/`$gt`/`$gte`
-/// range operators on both sides. Mirrors `storage._query_implies_partial`.
-pub fn query_implies_partial(query: &Document, partial: &Document) -> bool {
-    partial.iter().all(|(key, pval)| {
-        // A condition on `key` anywhere the query requires it: at the top,
-        // or in a clause of a top-level `$and` (every matching document
-        // satisfies each clause). `{$and: [{a: {$exists: true}}, {c: {$gte:
-        // 1}}]}` implies a partial filter of `{c: {$gte: 1}}` (measured
-        // mongod 8.2.11, RM-155); only the top level was looked at.
-        let mut conditions = Vec::new();
-        required_conditions(query, key, &mut conditions);
-        conditions.iter().any(|qval| {
-            if is_op_doc(pval) {
-                clause_implies_bounds(qval, pval.as_document().unwrap())
-            } else if is_op_doc(qval) {
-                // bare-value partial, operator-form query: only an exact `$eq`
-                // of the same value implies it.
-                qval.as_document().unwrap().get("$eq") == Some(pval)
-            } else {
-                *qval == pval
-            }
-        })
-    })
-}
-
-/// Every condition `query` places on `key` that a matching document must
-/// meet: the top-level one, and those inside a top-level `$and`, however
-/// deeply nested.
-fn required_conditions<'a>(query: &'a Document, key: &str, out: &mut Vec<&'a Bson>) {
-    if let Some(v) = query.get(key) {
-        out.push(v);
-    }
-    if let Some(Bson::Array(clauses)) = query.get("$and") {
-        for clause in clauses {
-            if let Bson::Document(d) = clause {
-                required_conditions(d, key, out);
-            }
-        }
-    }
-}
+pub use implication::query_implies_partial;
 
 /// `(field, direction)` if `sort` is a single `±1` field (not operator-prefixed),
 /// else `(None, 0)`. Mirrors `storage._single_sort_spec`.

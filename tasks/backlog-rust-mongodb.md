@@ -915,7 +915,13 @@ These are explicit non-goals. Don't add them without a reason.
       prints none: a contained `$or` of conjunctions beside a clause a plain
       index serves too, with a wildcard index in the list (mongod 29 for
       `{$or: [{x: 3, y: 1}, {z: 0}], w: 1}` over `$**` and `w_1`; the port
-      makes 30), and a `$near` under a sort or a hint. `$text` has no count
+      makes 30; measured 2026-12-11: the count follows the ORDER of the indexes, which the
+      port does not: with `w_1` created before `$**` mongod counts 30 as the port does,
+      with `$**` first 29, and the same 29 with `$**` and `z_1` or a `{$gt: 1}` on `w`
+      in place of `w: 1` (30 over `$**` and `x_1` or `y_1`; 34 where the port counts
+      35 for a second branch `{w: 0}`), so the missing piece is an order-dependent step
+      of the enumerator's choice among equal assignments of a plain index and a wildcard
+      entry, not a fixed scan), and a `$near` under a sort or a hint. `$text` has no count
       to match: the Rust storage refuses a text index. A compound wildcard
       index is planned wrongly before it is counted (the item below). Split
       from RM-360 (2026-12-09, Joe).
@@ -2888,17 +2894,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       Backlog-ID: RM-1093
 
 ## Found with RM-1121 (2026-12-10)
-
-- [ ] **A partial index's filter is not implied by a query's `$in` or
-      `$all` of values the filter takes.** With `{y: 1, z: 1}` partial on
-      `{y: {$gt: 0}}`, mongod 8.2.11 reads `{y: {$in: [1, 2]}, z: 1}` and
-      `{y: {$all: [1, 2]}}` through the index (`IXSCAN`, bounds `[1, 1]`,
-      `[2, 2]`, and `z` unbounded for the `$all`); this server scans the
-      collection. The same holds for `{y: 1, $**: 1}` with a partial filter
-      (found by a randomised wildcard plan probe, 2026-12-10: 4 of 1,440
-      hinted and unhinted plans, all of them this).
-      Verify: tests/backlog/test_rm_plan_enumerator_leftovers.py::test_a_partial_filter_is_implied_by_an_in_and_an_all_of_values_it_takes
-      Backlog-ID: RM-10000
 
 - [ ] **An `update` with `upsert: true` that creates its collection fails
       with `WiredTiger error: WtError { code: 2, message: "the collection has
