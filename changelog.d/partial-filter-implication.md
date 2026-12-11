@@ -1,0 +1,19 @@
+### A partial index is used for a query that implies its filter the way mongod proves it
+
+Whether a query's filter implies a partial index's filter is now decided by
+a port of `mongod` 8.2.11's `expression::isSubsetOf`, with the parse and
+`optimize()` rewrites that feed it, in place of the earlier clause-by-clause
+check. The index is read where `mongod` reads it and scanned past where
+`mongod` scans.
+
+#### Fixed
+
+- An `$in` implies a partial filter when every value in it does, an `$all`
+  when any value in it does, an `$or` when every branch does, and a filter
+  that is an `$or` or an `$in` is implied by an equality (or an `$or` of
+  equalities, which `mongod` rewrites to an `$in` first) it names.
+  `{y: {$in: [1, 2]}, z: 1}` and `{y: {$all: [1, 2]}}` over `{y: 1, z: 1}`
+  partial on `{y: {$gt: 0}}` read the index; so do the same over a
+  `{y: 1, $**: 1}` index.
+- Fixes RM-10000 (`tests/backlog/test_rm_plan_enumerator_leftovers.py::test_a_partial_filter_is_implied_by_an_in_and_an_all_of_values_it_takes`,
+  `test_partial_filter_implication_matches_mongod_on_more_shapes`).

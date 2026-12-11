@@ -2889,17 +2889,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
 
 ## Found with RM-1121 (2026-12-10)
 
-- [ ] **A partial index's filter is not implied by a query's `$in` or
-      `$all` of values the filter takes.** With `{y: 1, z: 1}` partial on
-      `{y: {$gt: 0}}`, mongod 8.2.11 reads `{y: {$in: [1, 2]}, z: 1}` and
-      `{y: {$all: [1, 2]}}` through the index (`IXSCAN`, bounds `[1, 1]`,
-      `[2, 2]`, and `z` unbounded for the `$all`); this server scans the
-      collection. The same holds for `{y: 1, $**: 1}` with a partial filter
-      (found by a randomised wildcard plan probe, 2026-12-10: 4 of 1,440
-      hinted and unhinted plans, all of them this).
-      Verify: tests/backlog/test_rm_plan_enumerator_leftovers.py::test_a_partial_filter_is_implied_by_an_in_and_an_all_of_values_it_takes
-      Backlog-ID: RM-10000
-
 - [ ] **An `update` with `upsert: true` that creates its collection fails
       with `WiredTiger error: WtError { code: 2, message: "the collection has
       no table" }` now and then.** `tests/backlog/test_rm_057_084.py::
