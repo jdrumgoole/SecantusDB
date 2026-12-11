@@ -2872,8 +2872,34 @@ def _held_flusher_op(
     finally:
         client.admin.command("configureFailPoint", _FLUSHER, mode="off")
     worker.join()
+    if expect_build:
+        _await_build_thread_lines(client, d, oplog.count_documents(is_build) - before)
     if failed:
         raise failed[0]
+
+
+def _await_build_thread_lines(client: Any, d: Any, builds: int) -> None:
+    """Wait until the log holds the line of each of `builds` index builds of
+    `d`'s database. mongod's build thread logs its line when it ends, which
+    is after it has answered the command that waits for it: a log read as
+    the command returns can lack it (CI run 48780468142, attempt 1: no build
+    thread line for two shapes). The wait is for the lines, not for a time."""
+    until = time.monotonic() + 30
+    while True:
+        have = 0
+        for raw in client.admin.command("getLog", "global")["log"]:
+            if '"Slow query"' not in raw:
+                continue
+            attr = json.loads(raw)["attr"]
+            if (
+                not attr.get("isFromUserConnection")
+                and str(attr.get("ns", "")).startswith(d.name + ".")
+                and next(iter(attr.get("command", {})), "") == "createIndexes"
+            ):
+                have += 1
+        if have >= builds or time.monotonic() > until:
+            return
+        time.sleep(0.02)
 
 
 _BUILD_LINE_FIELDS = ("numInterruptChecks", "numYields", "locks", "flowControl")
