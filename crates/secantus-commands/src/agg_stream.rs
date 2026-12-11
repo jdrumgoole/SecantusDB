@@ -100,6 +100,75 @@ fn plain_union<'a>(storage: &dyn Storage, db: &str, stage: &'a Bson) -> Option<&
     .then_some(from)
 }
 
+/// A `$lookup` that runs a sub-pipeline for each document it is given, in the
+/// classic engine: a `pipeline` over a plain collection that exists (no
+/// `localField` / `foreignField`), correlated through its `let` from its
+/// first stage, or not at all (RM-1101). Its `from` and whether its
+/// sub-pipeline is built once, for every document.
+struct PipelineLookup<'a> {
+    from: &'a str,
+    once: bool,
+}
+
+fn pipeline_lookup<'a>(
+    storage: &dyn Storage,
+    db: &str,
+    stage: &'a Bson,
+) -> Option<PipelineLookup<'a>> {
+    let spec = stage.as_document()?.get_document("$lookup").ok()?;
+    let from = spec.get_str("from").ok()?;
+    let pipeline = spec.get_array("pipeline").ok()?;
+    if spec.contains_key("localField") || spec.contains_key("foreignField") {
+        return None;
+    }
+    // The stages its own pipeline runs are ones whose calls are counted.
+    if !pipeline
+        .iter()
+        .all(|s| COUNTED_STAGES.contains(&stage_name(s)))
+    {
+        return None;
+    }
+    let let_spec = spec.get_document("let").ok();
+    let uses = |s: &Bson| crate::aggregate::uses_variable(s, let_spec);
+    let once = !pipeline.iter().any(uses);
+    // A cache over a prefix of the stages that does not reach the first
+    // correlated one is not modelled.
+    if !once && !pipeline.first().is_some_and(uses) {
+        return None;
+    }
+    let options = storage.get_collection_options(db, from).ok()?;
+    (storage.collection_exists(db, from).unwrap_or(false)
+        && !options.contains_key("viewOn")
+        && !options.contains_key("collation")
+        && !options.contains_key("timeseries"))
+    .then_some(PipelineLookup { from, once })
+}
+
+/// Whether the `$lookup` at `at` takes the `$unwind` after it in: one of its
+/// `as` path (the stage the `$unwind` names is the only thing that decides).
+fn absorbs_unwind(stages: &[Bson], at: usize) -> bool {
+    let Some(spec) = stages
+        .get(at)
+        .and_then(Bson::as_document)
+        .and_then(|d| d.get_document("$lookup").ok())
+    else {
+        return false;
+    };
+    let Ok(as_field) = spec.get_str("as") else {
+        return false;
+    };
+    let path = stages
+        .get(at + 1)
+        .and_then(Bson::as_document)
+        .and_then(|d| d.get("$unwind"))
+        .and_then(|u| match u {
+            Bson::String(p) => Some(p.as_str()),
+            Bson::Document(d) => d.get_str("path").ok(),
+            _ => None,
+        });
+    path == Some(format!("${as_field}").as_str())
+}
+
 /// What an `aggregate` over a collection asks to read.
 pub(crate) struct Ask<'a> {
     pub db: &'a str,
@@ -352,6 +421,7 @@ fn build(
         && query.rest.iter().enumerate().all(|(i, s)| {
             COUNTED_STAGES.contains(&stage_name(s))
                 || (stage_name(s) == "$unionWith" && plain_union(storage, ask.db, s).is_some())
+                || pipeline_lookup(storage, ask.db, s).is_some()
                 || (mixed && i == 0)
         });
     let mut stages: Vec<Bson> = query.projection_stage.into_iter().collect();
@@ -1620,6 +1690,17 @@ struct AggStream {
     /// mongod's slot-based engine runs whole (RM-1101): the stages of its
     /// plan that check for interrupt on their own.
     joined: Option<Joined>,
+    /// The interrupt checker of the sub-pipelines of the `$lookup`s: they
+    /// share one expression context, so one checker, over every outer
+    /// document (RM-1101).
+    sub_ticks: u32,
+    /// The `$lookup`s whose uncorrelated sub-pipeline has run, whose result
+    /// mongod's sequential document cache keeps for the rest.
+    cached: Vec<Option<u64>>,
+    /// The `$lookup`s that take the `$unwind` after them in (mongod's
+    /// `DocumentSourceLookUp::doOptimizeAt`): one stage, whose `getNext`
+    /// answers for both.
+    absorbs: Vec<bool>,
 }
 
 /// What a streamed `$lookup` keeps between its batches: its spec, the rows
@@ -1663,6 +1744,7 @@ pub(crate) fn stage_name(s: &Bson) -> &str {
 impl AggStream {
     fn new(feed: Feed, buffer: Option<usize>, stages: Vec<Bson>, ask: &Ask) -> AggStream {
         let stages_len = stages.len();
+        let stages_copy = stages.clone();
         let counts = stages
             .iter()
             .map(|s| match stage_name(s) {
@@ -1709,7 +1791,117 @@ impl AggStream {
             per_bucket: false,
             owed: vec![0; stages_len],
             joined: None,
+            sub_ticks: secantus_core::deadline::FRESH_TICKS,
+            cached: vec![None; stages_len],
+            absorbs: (0..stages_len)
+                .map(|i| absorbs_unwind(&stages_copy, i))
+                .collect(),
         }
+    }
+
+    /// The sub-pipeline of the `$lookup` at `at` for `doc`: planned, read
+    /// through a cursor stage and run by the stages of its own, each a tick
+    /// of the `$lookup`'s own checker (RM-1101).
+    fn run_sub_pipeline(
+        &mut self,
+        storage: &dyn Storage,
+        at: usize,
+        doc: &Document,
+    ) -> Result<(), CommandError> {
+        let Some(sub) = pipeline_lookup(storage, &self.db, &self.stages[at]) else {
+            return Ok(());
+        };
+        // The cache stage that replaces an uncorrelated sub-pipeline hands
+        // over what the first run kept, then reports the end: a `getNext`,
+        // and so a tick of the sub-pipeline's checker, for each.
+        if let (true, Some(kept)) = (sub.once, self.cached[at]) {
+            let outer = secantus_core::deadline::ticks_to_check();
+            secantus_core::deadline::resume_ticks(self.sub_ticks);
+            let ticked = secantus_core::deadline::tick_stages(kept + 1);
+            self.sub_ticks = secantus_core::deadline::ticks_to_check();
+            secantus_core::deadline::resume_ticks(outer);
+            return ticked.map_err(Into::into);
+        }
+        let spec = self.stages[at]
+            .as_document()
+            .and_then(|d| d.get_document("$lookup").ok())
+            .cloned()
+            .unwrap_or_default();
+        let let_spec = spec.get_document("let").ok();
+        let mut vars = self.vars.clone();
+        if let Some(ls) = let_spec {
+            for (k, expr) in ls.iter() {
+                if let Ok(v) = secantus_core::expressions::evaluate_field(doc, expr, &self.vars) {
+                    vars.insert(k.clone(), v);
+                }
+            }
+        }
+        let pipeline: Vec<Bson> = spec
+            .get_array("pipeline")
+            .map(|p| {
+                p.iter()
+                    .map(|s| crate::aggregate::bind_let_constants(s, let_spec, &vars))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let ask = Ask {
+            db: &self.db,
+            coll: sub.from,
+            ns: &self.ns,
+            pipeline: &pipeline,
+            hint: None,
+            vars: &vars,
+            batch_size: 0,
+            command: &self.command,
+            collation: self.collation.as_ref(),
+            direct: false,
+        };
+        // The sub-pipeline's query is planned with the plan cache forced
+        // on (`setForcePlanCache`), so a single plan is multi-planned and
+        // cached too: the first two runs of a shape are trials, each with a
+        // check of its own, and the rest run the cached plan.
+        let spec_key = format!("{}", Bson::Document(spec.clone()));
+        if crate::explain::plan_cache::forced_trial(storage, &self.db, sub.from, &spec_key) {
+            secantus_core::deadline::check_for_interrupt()?;
+        }
+        crate::explain::plans_again();
+        let built = build(storage, &ask, true);
+        crate::explain::plans_nothing();
+        let Some((mut inner, _)) = built? else {
+            self.counted = false;
+            return Ok(());
+        };
+        inner.summary = None;
+        inner.modelled = true;
+        inner.counted = true;
+        inner.ticks = self.sub_ticks;
+        let outer = secantus_core::deadline::ticks_to_check();
+        let mut results = 0;
+        let drained = loop {
+            match inner.next_batch(storage, 0, MAX_GETMORE_BATCH_BYTES) {
+                Ok(b) => {
+                    results += b.docs.len() as u64;
+                    if b.exhausted {
+                        break Ok(());
+                    }
+                }
+                Err(e) => break Err(e),
+            }
+        };
+        self.sub_ticks = inner.ticks;
+        self.cached[at] = sub.once.then_some(results);
+        // The cache stage at the end of the sub-pipeline builds its kept
+        // documents as the first run passes them through.
+        let ticked = if drained.is_ok() && sub.once {
+            secantus_core::deadline::resume_ticks(self.sub_ticks);
+            let t = secantus_core::deadline::tick_stages(results + 1);
+            self.sub_ticks = secantus_core::deadline::ticks_to_check();
+            t.map_err(Into::into)
+        } else {
+            Ok(())
+        };
+        secantus_core::deadline::resume_ticks(outer);
+        drained.and(ticked)
     }
 
     /// The interrupt checks a streamed `$lookup`'s plan made while the batch
@@ -2044,7 +2236,7 @@ impl AggStream {
     ) -> Result<Vec<(Document, u64)>, CommandError> {
         let mut items: Vec<(Document, u64)> = docs.into_iter().map(|d| (d, 1)).collect();
         for i in self.start..self.stages.len() {
-            let own = u64::from(i >= self.in_plan);
+            let own = u64::from(i >= self.in_plan && !self.absorbs[i]);
             let mut owed = std::mem::take(&mut self.owed[i]);
             let mut passed: Vec<(Document, u64)> = Vec::with_capacity(items.len());
             match self.counts[i] {
@@ -2094,6 +2286,11 @@ impl AggStream {
                     passed = items;
                 }
                 None => {
+                    if stage_name(&self.stages[i]) == "$lookup" {
+                        for (doc, _) in &items {
+                            self.run_sub_pipeline(storage, i, doc)?;
+                        }
+                    }
                     let ticks: Vec<u64> = items.iter().map(|(_, t)| *t).collect();
                     let docs = items.into_iter().map(|(d, _)| d).collect();
                     let mut one = vec![self.stages[i].clone()];
@@ -2125,11 +2322,19 @@ impl AggStream {
         match spent {
             Some(at) => {
                 (self.stages.len() - at.max(self.in_plan)) as u64
+                    - self.absorbs[at.max(self.in_plan)..]
+                        .iter()
+                        .filter(|a| **a)
+                        .count() as u64
                     + self.owed[at + 1..].iter().sum::<u64>()
             }
             None => {
                 u64::from(self.cursor_stage)
-                    + self.stages.len().saturating_sub(self.in_plan) as u64
+                    + (self.stages.len().saturating_sub(self.in_plan)
+                        - self.absorbs[self.in_plan.min(self.stages.len())..]
+                            .iter()
+                            .filter(|a| **a)
+                            .count()) as u64
                     + self.owed.iter().sum::<u64>()
             }
         }

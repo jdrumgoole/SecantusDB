@@ -4120,7 +4120,7 @@ pub(crate) fn uses_variable(stage: &Bson, let_spec: Option<&Document>) -> bool {
 
 /// `stage` with each `$$name` of `let_spec` replaced by its value in `vars`,
 /// as a `$literal`; a MISSING one, or one with a path, is left as written.
-fn bind_let_constants(stage: &Bson, let_spec: Option<&Document>, vars: &Vars) -> Bson {
+pub(crate) fn bind_let_constants(stage: &Bson, let_spec: Option<&Document>, vars: &Vars) -> Bson {
     let Some(names) = let_spec else {
         return stage.clone();
     };

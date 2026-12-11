@@ -847,7 +847,7 @@ These are explicit non-goals. Don't add them without a reason.
         document for each -- its `getMore`s load further buffers, not
         modelled, and a `$group` on an indexed field still prints none --,
         a `$sort` with stages after it
-        but a `$limit`, a `$lookup` (open, below), a `$sample`,
+        but a `$limit`, a `$lookup` (the shapes below), a `$sample`,
         `$unionWith` or `$facet` outside the shapes below, a `$geoNear` or
         `$out` / `$merge`, a `$group`
         run classic over the cursor stage (a `$bucket` of 400 buckets: 16
@@ -932,27 +932,43 @@ These are explicit non-goals. Don't add them without a reason.
       mongod's `explain` lists it) the cursor stage pulls the plan in buffers
       of 32 documents, then twice as many, each a global lock grant, and the
       stages tick the pipeline's checker as for any classic read.
-      What is still open: a `$lookup` followed by a `$unwind` of its `as`
-      (mongod absorbs it into a classic `$lookup`: a sub-pipeline for each
-      local document, 8 over one document, 31 over twelve, with no index on
-      the foreign field, 44 with one: about 6 + 2 or 3 for each local
-      document, plus a check on the sub-pipeline's own checker's every 128th
-      call), and a `$lookup` with a `pipeline` (and `let`), which mongod
-      runs the same way (8 over twelve documents with a `$match`, 9, 11, 12
-      and 13 at 60, 94, 100 and 101 documents, and a `getMore` of 2 at 101, 4
-      at 128 and 10 at 300: each sub-pipeline's own checker and plan, and a
-      cache for the sub-pipeline of one that does not read the local
-      document); a `$lookup` behind a blocking `$sort` (the stream does not
-      read it), behind a `$project` of its own (a find layer's projection),
-      or whose pulled buffers are cut by their bytes (a joined array of
-      about 300 documents in each of 200 results: mongod's 6 on the
-      `getMore`, ours 4); a `$lookup` under a transaction, over a view, a
+      **The classic `$lookup` is ported too (2026-12-11, r8.2.11
+      `document_source_lookup.cpp`, `test_a_pipeline_lookup_counts_its_
+      interrupt_checks`, 28 shapes, and sweeps of about 100 more): the
+      `pipeline` form, with or without `let`, and the `$unwind` of its `as`
+      it absorbs.** `doGetNext` builds the sub-pipeline for each local
+      document and drains it. Each is planned and read through a cursor stage
+      of its own (the buffers' global lock grants, the planner's checks) and
+      its stages tick ONE checker, the `$lookup`'s `_fromExpCtx`, which lasts
+      over every local document and every batch. The query runs with
+      `setForcePlanCache(true)`, so a single plan is multi-planned and cached
+      as well: the first two runs of a shape are trials, a check each
+      (`plan_cache::forced_trial`), the rest run the cached plan. A
+      sub-pipeline no `let` variable reaches sits behind a sequential
+      document cache (`_cache`): the first document runs it, the cache stage
+      ticking the checker for each result it keeps and the end, and every
+      other document costs one tick of the checker for each kept result and
+      the end. The `$unwind` it absorbs is the same stage: it ticks once for
+      each output, not each input, and the pair is one stage at the end of
+      the pipeline. 6 + 2 for each document with no foreign index (31 over
+      twelve), 3 with one (43 over twelve) fell out of that, and are not
+      constants here.
+      What is still open: a `$lookup` behind a blocking `$sort` (the stream
+      does not read it; mongod 67 over thirty documents), behind a `$project`
+      of its own that the plan does not take (a find layer's projection), or
+      whose pulled buffers are cut by their bytes (a joined array of about
+      300 documents in each of 200 results: mongod's 6 on the `getMore`,
+      ours 4); a `pipeline` `$lookup` whose first stage no `let` variable
+      reaches but a later one does (the cache serves a prefix), whose own
+      pipeline holds a blocking stage (`$sort`, `$group`), a nested `$lookup`
+      or a `$unionWith`, or that also has `localField` / `foreignField`;
+      a `$lookup` under a transaction, over a view, a
       collation, a clustered or time-series collection, or a foreign
       collection that has an index kind `lookup_joins` does not build a
       plan for (each prints none, as before); a join under a collation
       (the dynamic indexed loop join is built but not probed here); and the
       wider `$unionWith`, `$facet` and `$sample` shapes above.
-      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_pipeline_lookup_counts_its_interrupt_checks
+      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_lookup_behind_a_blocking_sort_counts_its_interrupt_checks
       Backlog-ID: RM-1101
 - [ ] **A `createIndexes` that fails, and the other DDL, print no
       `numInterruptChecks`.** mongod 8.2.11 counts `create` 13 and `drop` 17

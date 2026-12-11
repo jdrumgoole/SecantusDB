@@ -77,6 +77,9 @@ struct Collection {
     catalog: String,
     /// The latest used first.
     entries: Vec<Entry>,
+    /// The runs of each sub-pipeline query of a `$lookup`, whose plan cache
+    /// is forced on (`forced_trial`).
+    forced: HashMap<String, u8>,
 }
 
 /// Each store's collections, by the store's address, database and name.
@@ -103,11 +106,13 @@ fn with<T>(place: &Place, f: impl FnOnce(&mut Collection) -> T) -> T {
         uuid: place.uuid.clone(),
         catalog: place.catalog.clone(),
         entries: Vec::new(),
+        forced: HashMap::new(),
     });
     if cache.uuid != place.uuid || cache.catalog != place.catalog {
         cache.uuid = place.uuid.clone();
         cache.catalog = place.catalog.clone();
         cache.entries.clear();
+        cache.forced.clear();
     }
     f(cache)
 }
@@ -166,9 +171,35 @@ pub(crate) fn set(place: &Place, mut new: Entry) {
 /// `planCacheClear`: every entry, or those of one command shape.
 pub(crate) fn clear(place: &Place, command_shape: Option<&str>) {
     with(place, |c| match command_shape {
-        None => c.entries.clear(),
+        None => {
+            c.entries.clear();
+            c.forced.clear();
+        }
         Some(shape) => c.entries.retain(|e| e.command_shape != shape),
     });
+}
+
+/// A `$lookup`'s sub-pipeline query runs with the plan cache forced on
+/// (`ExpressionContext::setForcePlanCache`), so even a single plan is
+/// multi-planned (`get_executor.cpp`) and written to the cache: an inactive
+/// entry by the first run, an active one by the second, which only the
+/// third and later runs follow. Whether this run of `shape` over
+/// `db.coll` is a trial (RM-1101).
+pub(crate) fn forced_trial(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    coll: &str,
+    shape: &str,
+) -> bool {
+    let Ok(Some(place)) = place_of(storage, db, coll) else {
+        return false;
+    };
+    with(&place, |c| {
+        let runs = c.forced.entry(shape.to_string()).or_insert(0);
+        let trial = *runs < 2;
+        *runs = runs.saturating_add(1);
+        trial
+    })
 }
 
 /// The entries, the latest used first.
