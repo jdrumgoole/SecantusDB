@@ -5164,7 +5164,54 @@ def test_a_transactions_pipeline_stages_count_their_interrupt_checks(
     assert answers["rust"] == answers["mongod"]
 
 
-@pytest.mark.backlog("RM-355")
+@pytest.mark.backlog_fixed("RM-355")
+@pytest.mark.parametrize("label", ["pipeline lookup", "local lookup"])
+@pytest.mark.parametrize("first", ["find f", "find c", "the same aggregate"])
+def test_a_transactions_second_statement_finds_a_collection_it_locked_held(
+    rust_mongo: Any, mongod_rs: Any, label: str, first: str
+) -> None:
+    """A transaction's later statement that reads a collection an earlier one
+    locked takes no grant and makes no check for it (mongod 8.2.11, measured
+    2026-12-11: a `$lookup` after a `find` of its foreign collection counts
+    8, not 9); this server counted it for each statement."""
+    lookup = {
+        "pipeline lookup": {
+            "from": "f",
+            "let": {"v": "$x"},
+            "pipeline": [{"$match": {"$expr": {"$eq": ["$x", "$$v"]}}}],
+            "as": "j",
+        },
+        "local lookup": {"from": "f", "localField": "x", "foreignField": "x", "as": "j"},
+    }[label]
+    pipeline = [{"$lookup": lookup}]
+    answers = {}
+    for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
+
+        def op(d: Any) -> None:
+            with (
+                pymongo.MongoClient(*d.client.address, directConnection=True) as fc,
+                fc.start_session(causal_consistency=False) as s,
+            ):
+                s.start_transaction()
+                if first == "find f":
+                    list(fc[d.name].f.find({}, session=s))
+                elif first == "find c":
+                    list(fc[d.name].c.find({}, session=s))
+                else:
+                    list(fc[d.name].c.aggregate(pipeline, session=s))
+                list(fc[d.name].c.aggregate(pipeline, session=s))
+                s.commit_transaction()
+
+        with no_timed_yields(client):
+            lines, _ = logged(
+                client, is_mongod, _seed_with_foreign, op, keep=frozenset({"aggregate", "find"})
+            )
+        answers[server] = [a.get("numInterruptChecks") for _, a in lines]
+    assert answers["mongod"] and all(n is not None for n in answers["mongod"])
+    assert answers["rust"] == answers["mongod"]
+
+
+@pytest.mark.backlog_fixed("RM-355")
 def test_a_transactions_refused_plan_cache_stats_counts_its_interrupt_checks(
     rust_mongo: Any, mongod_rs: Any
 ) -> None:

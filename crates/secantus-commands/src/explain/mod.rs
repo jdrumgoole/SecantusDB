@@ -4347,7 +4347,7 @@ pub(crate) fn lookup_interrupt_calls(
     storage: &dyn crate::storage::Storage,
     db: &str,
     coll: &str,
-    spec: &Document,
+    spec: &[Document],
     allow_disk_use: bool,
     collation: Option<&Collation>,
     demand: Option<usize>,
@@ -4358,15 +4358,7 @@ pub(crate) fn lookup_interrupt_calls(
         return None;
     }
     let local = t.docs(storage).ok()?;
-    let joins = lookup_joins(
-        storage,
-        db,
-        std::slice::from_ref(spec),
-        local,
-        allow_disk_use,
-        collation,
-        None,
-    )?;
+    let joins = lookup_joins(storage, db, spec, local, allow_disk_use, collation, None)?;
     let uuid = crate::admin::collection_uuid_text(storage, db, coll);
     let on = sbe::Front {
         parsed: parsed::parsed_query(&Document::new()),

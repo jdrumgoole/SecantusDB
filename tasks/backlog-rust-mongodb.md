@@ -670,11 +670,6 @@ These are explicit non-goals. Don't add them without a reason.
         and an `_id` aggregate with `batchSize: 0` makes its express check
         in the `getMore`
         (`test_an_id_aggregate_with_batch_size_zero_makes_its_express_check_in_the_get_more`).
-        Still open (measured 2026-12-11, 8.2.11): a refused
-        `$planCacheStats` in a transaction counts 25, none here; a
-        transaction's second statement over a collection it locked already
-        takes no grant for it again, which is modelled for one statement's
-        sub-pipelines only;
         - mongod's JournalFlusher thread takes lock grants during a majority
           commit wait, which show in `serverStatus.locks`; measured
           server-wide deltas on mongod include other background threads'
@@ -696,7 +691,7 @@ These are explicit non-goals. Don't add them without a reason.
         needs that failpoint (or a build slow enough to observe) first.
       **Decided (Joe, 2026-11-08): build mongod's execution admission control in full, the faithful option: the ingress controller, then the read and write ticket pools with `throughputProbing` (replacing `admission.rs`'s opt-in write tickets), then the per-command admission counts, so the concurrency cap is on by default as on mongod. Several PRs, in that order.** The ingress controller landed 2026-11-08, the ticket pools 2026-11-09, and the per-command admission counts on the line 2026-11-09; what is left is above.
       Backlog-ID: RM-355
-      Verify: tests/backlog/test_rm_355_364.py::test_a_transactions_refused_plan_cache_stats_counts_its_interrupt_checks
+      Verify: none -- what is left (a yield's second admission, the JournalFlusher's grants, the index build's two rows) needs a failpoint or a server-wide count that is racy; no deterministic gap test can show it
 - [ ] **mongod's `validate` sometimes warns on `config.image_collection`'s
       `_id_` after this server served a mongod-written store.** In
       `test_secantus_serves_the_phase_0b_store_mongod_wrote` (RM-723's
@@ -1014,22 +1009,32 @@ These are explicit non-goals. Don't add them without a reason.
       ours 4); a `pipeline` `$lookup` whose first stage no `let` variable
       reaches but a later one does behind a stage that is not a `$match` (the
       cache serves a prefix; `$match`es in a row are one stage and count as
-      one), whose own pipeline holds a `$group` or `$count` (the blocking
-      stage's `getNext`s tick the checker once more than a `$match` alone:
-      68 over thirty local documents where a `$match` counts 67), a `$sort`
-      behind a `$project`, a nested `$lookup` or a `$unionWith`, or that also
-      has `localField` / `foreignField`; a `$lookup` over a view, a
+      one), whose own pipeline holds a nested `$lookup` or a `$unionWith`,
+      or a blocking stage followed by a stage other than a `$project`,
+      `$addFields`-like one, `$limit`, `$skip` or another blocking one, or
+      that also has `localField` / `foreignField`; a `$lookup` over a view, a
       collation, a clustered or time-series collection, or a foreign
       collection that has an index kind `lookup_joins` does not build a
-      plan for (each prints none, as before); a `$lookup` followed by a
-      `$lookup` or an `$unwind` on its `localField` form; a join under a
+      plan for (each prints none, as before); a `$lookup` behind an `$unwind`
+      of another, which runs its sub-pipeline for every document of a local
+      one at once, where mongod runs it as the batch asks for the documents
+      (the first batch counts 2 more here, the next 2 fewer: 301 and 396
+      over a hundred local documents, mongod's 299 and 398); a join under a
       collation (the dynamic indexed loop join is built but not probed here);
       and the wider `$unionWith`, `$facet` and `$sample` shapes above.
       Since 2026-12-11 a sub-pipeline holding a `$sort` (the query layer takes
       it with the `$match` before it) or a `$match` ahead of the correlated
       one counts, and a transaction's `$lookup` too
       (`test_a_lookup_whose_sub_pipeline_sorts_counts_its_interrupt_checks`).
-      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_lookup_whose_sub_pipeline_blocks_counts_its_interrupt_checks
+      Since 2026-12-11 too: a sub-pipeline holding a `$group`, a `$count` or a
+      `$sort` behind a classic stage (with the stages that follow it; the
+      optimizer's moves of a `$limit` and a `$skip`), two `localField`
+      lookups in one plan, a `localField` lookup behind or ahead of an
+      `$unwind`, a `$lookup` ahead of a classic one, and each `$lookup`'s own
+      checker, with the plan cache's entry shared by queries of one shape
+      (`test_a_lookup_whose_sub_pipeline_blocks_counts_its_interrupt_checks`,
+      `test_a_lookup_followed_by_a_lookup_or_an_unwind_counts_its_interrupt_checks`).
+      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_second_lookup_after_an_unwind_runs_only_for_the_documents_a_batch_returns
       Backlog-ID: RM-1101
 - [ ] **A `createIndexes` that fails, and the other DDL, print no
       `numInterruptChecks`.** mongod 8.2.11 counts `create` 13 and `drop` 17

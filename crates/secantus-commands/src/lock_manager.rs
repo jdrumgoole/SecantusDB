@@ -1920,10 +1920,44 @@ pub fn note_nested_collection_create_lock(db: &str) -> Result<(), MaxTimeMsExpir
     secantus_core::deadline::check_for_interrupt()
 }
 
+thread_local! {
+    /// The collections the running transaction statement's transaction has
+    /// locked so far, which a later statement of it locks again without a
+    /// grant (`Locker::_lockBegin` finds the lock held).
+    static HELD_COLLECTIONS: std::cell::RefCell<Option<std::collections::HashSet<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A transaction statement starts on this thread, the transaction having
+/// locked `held` (`db.coll` names) in its earlier statements.
+pub fn begin_held_collections(held: std::collections::HashSet<String>) {
+    HELD_COLLECTIONS.with(|h| *h.borrow_mut() = Some(held));
+}
+
+/// The statement ends: what its transaction has locked now, `primary`
+/// (the collection the statement itself named) included.
+pub fn end_held_collections(primary: Option<String>) -> std::collections::HashSet<String> {
+    let mut held = HELD_COLLECTIONS
+        .with(|h| h.borrow_mut().take())
+        .unwrap_or_default();
+    held.extend(primary);
+    held
+}
+
 /// A transaction's read of a second collection (a slot-based `$lookup`'s
 /// foreign one) locks it in IS beside the first: a grant, and the check it
-/// makes (RM-355).
-pub fn note_secondary_collection_lock() -> Result<(), crate::CommandError> {
+/// makes (RM-355). One the transaction locked in an earlier statement is
+/// held still, and takes neither (measured 8.2.11, 2026-12-11).
+pub fn note_secondary_collection_lock(db: &str, from: &str) -> Result<(), crate::CommandError> {
+    let ns = format!("{db}.{from}");
+    let held = HELD_COLLECTIONS.with(|h| {
+        h.borrow_mut()
+            .as_mut()
+            .is_some_and(|set| !set.insert(ns.clone()))
+    });
+    if held {
+        return Ok(());
+    }
     note_operation_lock("Collection", Mode::Is, false);
     secantus_core::deadline::check_for_interrupt()?;
     Ok(())
