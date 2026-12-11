@@ -1,5 +1,6 @@
 //! What `hostInfo` reports about the machine, read from the operating
-//! system: `sysctl` on macOS, `/proc` and `sysconf` on Linux. A figure a
+//! system: `sysctl` on macOS, `/proc` and `sysconf` on Linux, the Win32
+//! system-information calls on Windows (`hostinfo_windows.rs`). A figure a
 //! platform cannot give is `None`, and the reply leaves it out.
 
 use bson::Document;
@@ -54,7 +55,10 @@ fn available_cores() -> i32 {
 }
 
 /// Bytes as whole MiB, rounded down.
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 fn to_mb(bytes: u64) -> i64 {
     i64::try_from(bytes / (1024 * 1024)).unwrap_or(i64::MAX)
 }
@@ -187,7 +191,11 @@ mod platform {
 #[path = "hostinfo_linux.rs"]
 mod platform;
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+#[path = "hostinfo_windows.rs"]
+pub(crate) mod platform;
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod platform {
     use super::*;
 

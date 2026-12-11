@@ -2029,55 +2029,49 @@ def _capped(d: Any) -> None:
 #: lock, a view's refusal takes a write round and the last-op waits, an upsert
 #: that creates its collection reads its `_id` by IDHACK (measured 8.2.11,
 #: 2026-12-10, RM-1103).
+def _w1_on(d: Any, name: str) -> Any:
+    """`d`'s collection `name` through a client that sends no retryable
+    writes, writing under `w: 1`: `_w1(...).database.x` drops the concern."""
+    return _plain(d).get_collection(name, write_concern=WriteConcern(w=1))
+
+
 _FIND_AND_MODIFY_CAPPED = {
-    "in place": lambda d: _w1(_plain(d)).database.cap.find_one_and_update(
-        {"_id": 2}, {"$set": {"x": 3}}
-    ),
-    "grows": lambda d: _w1(_plain(d)).database.cap.find_one_and_update(
-        {"_id": 1}, {"$set": {"a": 1}}
-    ),
-    "shrinks": lambda d: _w1(_plain(d)).database.cap.find_one_and_update(
-        {"_id": 2}, {"$unset": {"x": 1}}
-    ),
-    "grows by a field": lambda d: _w1(_plain(d)).database.cap.find_one_and_update(
+    "in place": lambda d: _w1_on(d, "cap").find_one_and_update({"_id": 2}, {"$set": {"x": 3}}),
+    "grows": lambda d: _w1_on(d, "cap").find_one_and_update({"_id": 1}, {"$set": {"a": 1}}),
+    "shrinks": lambda d: _w1_on(d, "cap").find_one_and_update({"_id": 2}, {"$unset": {"x": 1}}),
+    "grows by a field": lambda d: _w1_on(d, "cap").find_one_and_update(
         {"x": 1}, {"$set": {"x": 3, "b": "abcdef"}}
     ),
-    "grows, pipeline": lambda d: _w1(_plain(d)).database.cap.find_one_and_update(
+    "grows, pipeline": lambda d: _w1_on(d, "cap").find_one_and_update(
         {"_id": 1}, [{"$set": {"a": 1}}]
     ),
-    "replaces": lambda d: _w1(_plain(d)).database.cap.find_one_and_replace({"_id": 1}, {"zz": 1}),
-    "grows, retryable": lambda d: _w1(d).database.cap.find_one_and_update(
-        {"_id": 1}, {"$set": {"a": 1}}
-    ),
-    "removes": lambda d: _w1(_plain(d)).database.cap.find_one_and_delete({"_id": 2}),
-    "removes nothing": lambda d: _w1(_plain(d)).database.cap.find_one_and_delete({"_id": 9}),
-    "finds nothing": lambda d: _w1(_plain(d)).database.cap.find_one_and_update(
-        {"_id": 9}, {"$set": {"x": 3}}
-    ),
-    "upserts": lambda d: _w1(_plain(d)).database.cap.find_one_and_update(
+    "replaces": lambda d: _w1_on(d, "cap").find_one_and_replace({"_id": 1}, {"zz": 1}),
+    "grows, retryable": lambda d: d.get_collection(
+        "cap", write_concern=WriteConcern(w=1)
+    ).find_one_and_update({"_id": 1}, {"$set": {"a": 1}}),
+    "removes": lambda d: _w1_on(d, "cap").find_one_and_delete({"_id": 2}),
+    "removes nothing": lambda d: _w1_on(d, "cap").find_one_and_delete({"_id": 9}),
+    "finds nothing": lambda d: _w1_on(d, "cap").find_one_and_update({"_id": 9}, {"$set": {"x": 3}}),
+    "upserts": lambda d: _w1_on(d, "cap").find_one_and_update(
         {"_id": 9}, {"$set": {"x": 3}}, upsert=True
     ),
     "a view of it": lambda d: (
         d.command("create", "vw", viewOn="cap", pipeline=[]),
-        _expect_error(
-            lambda: _w1(_plain(d)).database.vw.find_one_and_update({"_id": 1}, {"$set": {"a": 1}})
-        ),
+        _expect_error(lambda: _w1_on(d, "vw").find_one_and_update({"_id": 1}, {"$set": {"a": 1}})),
     ),
     "a view, remove": lambda d: (
         d.command("create", "vw", viewOn="cap", pipeline=[]),
-        _expect_error(lambda: _w1(_plain(d)).database.vw.find_one_and_delete({"_id": 1})),
+        _expect_error(lambda: _w1_on(d, "vw").find_one_and_delete({"_id": 1})),
     ),
-    "an upsert by x creating its collection": lambda d: _w1(
-        _plain(d)
-    ).database.nope.find_one_and_update({"x": 1}, {"$set": {"a": 1}}, upsert=True),
-    "an upsert by an _id in creating its collection": lambda d: _w1(
-        _plain(d)
-    ).database.nope.find_one_and_update({"_id": {"$in": [1]}}, {"$set": {"a": 1}}, upsert=True),
-    "an upsert with a projection creating its collection": lambda d: _w1(
-        _plain(d)
-    ).database.nope.find_one_and_update(
-        {"_id": 1}, {"$set": {"a": 1}}, upsert=True, projection={"a": 1}
+    "an upsert by x creating its collection": lambda d: _w1_on(d, "nope").find_one_and_update(
+        {"x": 1}, {"$set": {"a": 1}}, upsert=True
     ),
+    "an upsert by an _id in creating its collection": lambda d: _w1_on(
+        d, "nope"
+    ).find_one_and_update({"_id": {"$in": [1]}}, {"$set": {"a": 1}}, upsert=True),
+    "an upsert with a projection creating its collection": lambda d: _w1_on(
+        d, "nope"
+    ).find_one_and_update({"_id": 1}, {"$set": {"a": 1}}, upsert=True, projection={"a": 1}),
 }
 
 
@@ -2086,7 +2080,16 @@ _FIND_AND_MODIFY_CAPPED = {
 def test_a_find_and_modify_of_a_capped_collection_a_view_or_a_missing_one_counts_its_checks(
     rust_mongo: Any, mongod_rs: Any, name: str
 ) -> None:
-    """Each count and lock of these lines is mongod 8.2.11's."""
+    """Each count and lock of these lines is mongod 8.2.11's, under `w: 1`:
+    a write under the replica set's default majority concern waits for its
+    optime to be majority committed, which makes two checks, or none when
+    the journal flusher committed it before the wait began (15 for
+    `upserts` against 17, mongod 8.2.12 on a loaded Linux runner, CI run
+    48774140203; 1 run in 2,500 with four to ten busy loops beside it), and
+    one fewer when the flusher's thread and the commit point have both woken
+    the waiter by the time it runs (16, 1 run in 2,000 with the flusher
+    held). Holding the flusher does not pin it, so the writes ask for no
+    wait."""
     answers = {}
     for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
         try:
@@ -2591,7 +2594,10 @@ def test_a_transactions_first_statement_counts_its_interrupt_checks(
 
 
 @pytest.mark.backlog_fixed("RM-355")
-def test_a_transactions_first_statement_over_a_stored_row_reads_it_twice(tmp_path: Any) -> None:
+@pytest.mark.parametrize("row_of", ["a retryable write", "a committed transaction"])
+def test_a_transactions_first_statement_over_a_stored_row_reads_it_twice(
+    tmp_path: Any, row_of: str
+) -> None:
     """Over a store holding the session's row (a restart), a transaction's
     first statement refreshes through the row as a retryable write's does
     (mongod 8.2.11, measured 2026-12-11): the history read takes one more
@@ -2630,7 +2636,12 @@ def test_a_transactions_first_statement_over_a_stored_row_reads_it_twice(tmp_pat
 
     def first_write(client: Any) -> tuple[Any, int]:
         s = client.start_session()
-        client[fresh("hist")].c.insert_one({"_id": 1}, session=s)
+        if row_of == "a committed transaction":
+            s.start_transaction()
+            client[fresh("hist")].c.insert_one({"_id": 1}, session=s)
+            s.commit_transaction()
+        else:
+            client[fresh("hist")].c.insert_one({"_id": 1}, session=s)
         return dict(s.session_id), int(s._server_session.transaction_id)
 
     store = str(tmp_path / "mongod")
@@ -2696,11 +2707,12 @@ def test_a_transactions_first_statement_over_a_stored_row_reads_it_twice(tmp_pat
         sid, txn = first_write(client)
     with rust_mongo_server(rust_store) as client:
         got["rust"] = answers(client, False, sid, txn)
-    assert got["mongod"][2][1] == 44
     assert got["rust"] == got["mongod"]
+    if row_of == "a retryable write":
+        assert got["mongod"][2][1] == 44
 
 
-@pytest.mark.backlog("RM-355")
+@pytest.mark.backlog_fixed("RM-355")
 @pytest.mark.parametrize("read_only", [False, True])
 def test_a_transactions_commit_counts_its_interrupt_checks(
     read_only: bool, rust_mongo: Any, mongod_rs: Any
@@ -2813,10 +2825,16 @@ _BUILD_SHAPES = {
 
 
 _FLUSHER = "pauseJournalFlusherBeforeFlush"
+_VOTE = "hangBeforeVoteCommitIndexBuild"
 
 
 def _held_flusher_op(
-    client: Any, op: Any, d: Any, expect_build: bool = True, settle: float = 1.0
+    client: Any,
+    op: Any,
+    d: Any,
+    expect_build: bool = True,
+    settle: float = 1.0,
+    votes: bool = True,
 ) -> Any:
     """Run `op(d)` with the journal flusher held, so that an index build
     finds its last optime not yet majority committed and waits for it, on
@@ -2832,11 +2850,29 @@ def _held_flusher_op(
     (0.3 s was too short on the Linux runners: mongod made 71 checks, not
     73, for two of the twelve shapes, CI run of 2026-12-10).
     `expect_build` False, for an operation that starts no build, ends the
-    hold after 0.6 s as before."""
+    hold after 0.6 s as before.
+
+    On mongod the build's vote for commit readiness is held too, until its
+    thread has parked on it. The thread sends the vote to its own node over
+    a connection and waits for the answer; the connection's thread signals
+    the commit as soon as it runs the vote (`runVoteCommand`,
+    `ReplIndexBuildState::onVoteRequestScheduled`). When that thread wins the
+    race the build thread finds the commit signalled before it waits and
+    makes two checks fewer (4057 against 4059 for two thousand and one
+    documents, in about one run in thirty on a loaded Linux runner with
+    mongod 8.2.12, 2.5% idle: 71 against 73 for a failed build, CI runs of
+    2026-12-10 and 11; the vote followed the build's log line by 1 or 2 ms
+    in each). `hangBeforeVoteCommitIndexBuild` parks the connection's thread
+    in front of the signal, so the build thread is always the one waiting.
+    `votes` False, for a build that fails before it votes."""
     oplog = client.local["oplog.rs"]
     is_build = {"ns": f"{d.name}.$cmd", "o.startIndexBuild": {"$exists": True}}
     before = oplog.count_documents(is_build)
     set_reply = client.admin.command("configureFailPoint", _FLUSHER, mode="alwaysOn")
+    pin_vote = "count" in set_reply and expect_build and votes
+    vote_reply = (
+        client.admin.command("configureFailPoint", _VOTE, mode="alwaysOn") if pin_vote else None
+    )
     failed: list[BaseException] = []
 
     def run() -> None:
@@ -2871,9 +2907,49 @@ def _held_flusher_op(
             worker.join(0.02)
     finally:
         client.admin.command("configureFailPoint", _FLUSHER, mode="off")
+    try:
+        if vote_reply is not None:
+            # The build, its flusher released, scans, loads its keys and votes.
+            client.admin.command(
+                {
+                    "waitForFailPoint": _VOTE,
+                    "timesEntered": vote_reply["count"] + 1,
+                    "maxTimeMS": 30_000,
+                }
+            )
+            time.sleep(settle / 2)  # its thread is parked on the vote long before
+    finally:
+        if pin_vote:
+            client.admin.command("configureFailPoint", _VOTE, mode="off")
     worker.join()
+    if expect_build:
+        _await_build_thread_lines(client, d, oplog.count_documents(is_build) - before)
     if failed:
         raise failed[0]
+
+
+def _await_build_thread_lines(client: Any, d: Any, builds: int) -> None:
+    """Wait until the log holds the line of each of `builds` index builds of
+    `d`'s database. mongod's build thread logs its line when it ends, which
+    is after it has answered the command that waits for it: a log read as
+    the command returns can lack it (CI run 48780468142, attempt 1: no build
+    thread line for two shapes). The wait is for the lines, not for a time."""
+    until = time.monotonic() + 30
+    while True:
+        have = 0
+        for raw in client.admin.command("getLog", "global")["log"]:
+            if '"Slow query"' not in raw:
+                continue
+            attr = json.loads(raw)["attr"]
+            if (
+                not attr.get("isFromUserConnection")
+                and str(attr.get("ns", "")).startswith(d.name + ".")
+                and next(iter(attr.get("command", {})), "") == "createIndexes"
+            ):
+                have += 1
+        if have >= builds or time.monotonic() > until:
+            return
+        time.sleep(0.02)
 
 
 _BUILD_LINE_FIELDS = ("numInterruptChecks", "numYields", "locks", "flowControl")
@@ -3058,7 +3134,7 @@ def test_a_build_that_meets_parallel_arrays_counts_its_interrupt_checks(
                     [{"_id": i, "a": [1, 2], "b": [3, 4]} for i in range(12)]
                 ),
                 lambda d, client=client: _held_flusher_op(
-                    client, lambda d: d.c.create_index([("a", 1), ("b", 1)]), d
+                    client, lambda d: d.c.create_index([("a", 1), ("b", 1)]), d, votes=False
                 ),
                 keep=frozenset({"createIndexes"}),
             )
@@ -4754,3 +4830,502 @@ def test_an_upsert_creating_its_collection_reports_idhack(rust_mongo: Any, mongo
                 _PLAIN.pop().close()
         summaries[server] = _line(lines, "findAndModify").get("planSummary")
     assert summaries["rust"] == summaries["mongod"]
+
+
+@pytest.mark.backlog_fixed("RM-355")
+def test_a_count_after_cluster_time_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """A `count` carrying `readConcern.afterClusterTime` (pymongo's causal
+    consistency sends it on every read after a session's first command)
+    prints 8 interrupt checks and 4 execution admissions on mongod 8.2.11
+    (measured 2026-12-11); this server printed no checks and 3 admissions.
+    pymongo's `count_documents` is an `aggregate` of a `$match` and a
+    `$group`: over an `_id` point query mongod runs it in its classic engine,
+    through the cursor stage, which loads the one document taking a global
+    lock and a ticket of its own (with or without `afterClusterTime`: 5
+    checks and 3 admissions, not 4 and 2). A classic `$group` or `$count`
+    with no stage before it was left uncounted here."""
+    got = {}
+    for server, c, m in (("mongod", mongod_rs, True), ("rust", rust_mongo, False)):
+
+        def op(d: Any) -> None:
+            with (
+                pymongo.MongoClient(*d.client.address, directConnection=True) as fc,
+                fc.start_session(causal_consistency=True) as s,
+            ):
+                fc[d.name].c.find_one({"_id": 1}, session=s)
+                fc[d.name].c.count_documents({"_id": 1}, session=s)
+
+        with no_timed_yields(c):
+            lines, _ = logged(c, m, seed, op)
+        a = lines[-1][1]
+        got[server] = (a.get("numInterruptChecks"), a["queues"]["execution"])
+    assert got["rust"] == got["mongod"]
+
+
+@pytest.mark.backlog_fixed("RM-355")
+@pytest.mark.parametrize(
+    "pipeline",
+    [
+        [{"$match": {"_id": 1}}, {"$group": {"_id": None, "n": {"$sum": 1}}}],
+        [{"$match": {"_id": 1}}, {"$group": {"_id": "$y", "n": {"$addToSet": "$x"}}}],
+        [{"$match": {"_id": 1}}, {"$count": "n"}],
+        [{"$match": {"_id": 99}}, {"$group": {"_id": None, "n": {"$sum": 1}}}],
+        [
+            {"$match": {"_id": 1}},
+            {"$group": {"_id": None, "n": {"$sum": 1}}},
+            {"$project": {"n": 1}},
+        ],
+    ],
+    ids=str,
+)
+def test_a_classic_group_over_an_id_point_query_counts_its_cursor_stage(
+    pipeline: list, rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """mongod runs a pipeline led by an `_id` point query in its classic
+    engine (nothing is pushed down to SBE), so a `$group` or `$count` right
+    behind it reads through the cursor stage like any classic blocking stage
+    (measured 8.2.11, 2026-12-11: 5 checks, 3 admissions, global `r` 2)."""
+    got = {}
+    for server, c, m in (("mongod", mongod_rs, True), ("rust", rust_mongo, False)):
+        with no_timed_yields(c):
+            lines, _ = logged(c, m, seed, lambda d: list(d.c.aggregate(pipeline)))
+        a = [x for _, x in lines if next(iter(x.get("command", {})), "") == "aggregate"][-1]
+        got[server] = (
+            a.get("numInterruptChecks"),
+            a["queues"]["execution"],
+            a.get("locks", {}).get("Global"),
+        )
+    assert got["rust"] == got["mongod"]
+    assert got["mongod"][0] == 5
+
+
+def _seed_with_foreign(db: Any) -> None:
+    seed(db)
+    db.f.insert_many([{"_id": i, "x": i % 5} for i in range(8)])
+
+
+_FOREIGN_LOOKUP = {"from": "f", "localField": "x", "foreignField": "x", "as": "j"}
+_BEHIND_AN_ID = {
+    "bucket": [{"$bucket": {"groupBy": "$x", "boundaries": [0, 5, 20]}}],
+    "bucketAuto": [{"$bucketAuto": {"groupBy": "$x", "buckets": 2}}],
+    "sortByCount": [{"$sortByCount": "$y"}],
+    "sort then sortByCount": [{"$sort": {"y": 1}}, {"$sortByCount": "$y"}],
+    "facet": [{"$facet": {"a": [{"$match": {"y": 1}}], "b": [{"$project": {"x": 1}}]}}],
+    "facet over a miss": [{"$facet": {"a": [{"$match": {"y": 1}}]}}],
+    "lookup": [{"$lookup": _FOREIGN_LOOKUP}],
+    "lookup then unwind": [{"$lookup": _FOREIGN_LOOKUP}, {"$unwind": "$j"}],
+    "lookup then project": [{"$lookup": _FOREIGN_LOOKUP}, {"$project": {"j": 1}}],
+    "lookup with a pipeline": [
+        {
+            "$lookup": {
+                "from": "f",
+                "let": {"v": "$x"},
+                "pipeline": [{"$match": {"$expr": {"$eq": ["$x", "$$v"]}}}],
+                "as": "j",
+            }
+        }
+    ],
+    "lookup over a miss": [{"$lookup": _FOREIGN_LOOKUP}],
+}
+
+
+@pytest.mark.backlog_fixed("RM-355")
+@pytest.mark.parametrize("label", list(_BEHIND_AN_ID))
+def test_a_classic_stage_behind_an_id_point_query_counts_its_interrupt_checks(
+    label: str, rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """The stages mongod runs in its classic engine behind an `_id` point
+    query count as any classic stage does, over the cursor stage (measured
+    8.2.11, 2026-12-11): `$bucket`, `$bucketAuto` and `$sortByCount` are a
+    `$group` (5 checks), a `$facet` ticks its tee buffer, and a `$lookup`
+    runs its sub-pipeline for the one document (8, or 9 with an index): the
+    `localField` form is the sub-pipeline of one `$match` built from the
+    document (`makeMatchStageFromInput`). They printed none."""
+    miss = label.endswith("miss")
+    pipeline = [{"$match": {"_id": 99 if miss else 1}}, *_BEHIND_AN_ID[label]]
+    got = {}
+    for server, c, m in (("mongod", mongod_rs, True), ("rust", rust_mongo, False)):
+        with no_timed_yields(c):
+            lines, _ = logged(c, m, _seed_with_foreign, lambda d: list(d.c.aggregate(pipeline)))
+        got[server] = [
+            a.get("numInterruptChecks")
+            for _, a in lines
+            if next(iter(a.get("command", {})), "") == "aggregate"
+        ]
+    assert got["mongod"] and all(n is not None for n in got["mongod"]), got
+    assert got["rust"] == got["mongod"]
+
+
+_FACET_PIPELINES = {
+    "count": [{"$count": "n"}],
+    "sort": [{"$sort": {"y": 1}}],
+    "group": [{"$group": {"_id": "$y", "n": {"$sum": 1}}}],
+    "bucket": [{"$bucket": {"groupBy": "$x", "boundaries": [0, 5, 20], "default": "o"}}],
+    "bucketAuto": [{"$bucketAuto": {"groupBy": "$x", "buckets": 2}}],
+    "sortByCount": [{"$sortByCount": "$y"}],
+    "match then count": [{"$match": {"y": 1}}, {"$count": "n"}],
+    "sort then project": [{"$sort": {"y": 1}}, {"$project": {"x": 1}}],
+    "group then sort": [{"$group": {"_id": "$y"}}, {"$sort": {"_id": 1}}],
+}
+
+
+@pytest.mark.backlog_fixed("RM-355")
+@pytest.mark.parametrize("front", ["nothing", "an _id point query"])
+@pytest.mark.parametrize("documents", [1, 12, 100])
+@pytest.mark.parametrize("label", list(_FACET_PIPELINES))
+def test_a_facet_with_a_blocking_stage_counts_its_interrupt_checks(
+    label: str, documents: int, front: str, rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """A `$facet` whose pipelines hold a blocking stage (`$sort`, `$group`,
+    `$count`, `$bucket`, `$bucketAuto`, `$sortByCount`) ticks the one
+    checker of the command for every `getNext` of every stage, as its
+    pipelines of one-for-one stages and `$match`es do: a blocking stage is
+    pulled once for each document it is given and once more for the end, as
+    the stage before it passes them on; `$count`, `$bucket` and
+    `$sortByCount` are two stages (measured 8.2.11, 2026-12-11)."""
+
+    def setup(db: Any) -> None:
+        db.c.insert_many([{"_id": i, "x": i, "y": i % 3, "z": i % 7} for i in range(documents)])
+        db.c.create_index("x")
+
+    pipeline = [{"$facet": {"a": _FACET_PIPELINES[label]}}]
+    if front != "nothing":
+        pipeline.insert(0, {"$match": {"_id": 0}})
+    got = {}
+    for server, c, m in (("mongod", mongod_rs, True), ("rust", rust_mongo, False)):
+        with no_timed_yields(c):
+            lines, _ = logged(c, m, setup, lambda d: list(d.c.aggregate(pipeline)))
+        got[server] = [
+            a.get("numInterruptChecks")
+            for _, a in lines
+            if next(iter(a.get("command", {})), "") in ("aggregate", "getMore")
+        ]
+    assert got["mongod"] and all(n is not None for n in got["mongod"]), got
+    assert got["rust"] == got["mongod"]
+
+
+@pytest.mark.backlog_fixed("RM-355")
+@pytest.mark.parametrize(
+    "pipeline",
+    [
+        [{"$match": {"_id": 1}}, {"$sort": {"x": 1}}],
+        [{"$match": {"_id": 1}}, {"$sort": {"x": -1}}],
+        [{"$match": {"_id": 1}}, {"$sort": {"x": 1}}, {"$limit": 3}],
+        [{"$match": {"_id": 1}}, {"$sort": {"y": 1}}],
+    ],
+    ids=str,
+)
+def test_an_id_point_query_sorted_counts_the_express_executors_one_check(
+    pipeline: list, rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """mongod serves a query on one `_id` from its express executor, sorted
+    or not: it enumerates no plan, so a sort an index could provide
+    (`x_1`) adds no scan to the planner's count (4 on mongod 8.2.11, 2026-12-11;
+    this server counted 5, the enumerator's second plan)."""
+    got = {}
+    for server, c, m in (("mongod", mongod_rs, True), ("rust", rust_mongo, False)):
+        with no_timed_yields(c):
+            lines, _ = logged(c, m, seed, lambda d: list(d.c.aggregate(pipeline)))
+            found, _ = logged(c, m, seed, lambda d: list(d.c.find({"_id": 1}).sort("x", 1)))
+        got[server] = (
+            [a.get("numInterruptChecks") for _, a in lines],
+            [a.get("numInterruptChecks") for _, a in found],
+        )
+    assert got["rust"] == got["mongod"]
+    assert got["mongod"] == ([4], [4])
+
+
+_TXN_CURSORS = {
+    "a find": lambda db, s: list(db.c.find({}, session=s, batch_size=3)),
+    "a sorted find": lambda db, s: list(db.c.find({}, session=s, batch_size=3, sort=[("y", 1)])),
+    "a limited find": lambda db, s: list(db.c.find({}, session=s, batch_size=3, limit=7)),
+    "a pipeline": lambda db, s: list(
+        db.c.aggregate([{"$addFields": {"q": 1}}], session=s, batchSize=3)
+    ),
+    "a sorted pipeline": lambda db, s: list(
+        db.c.aggregate([{"$sort": {"y": 1}}, {"$addFields": {"q": 1}}], session=s, batchSize=5)
+    ),
+    "a match": lambda db, s: list(
+        db.c.aggregate([{"$match": {"x": {"$gte": 0}}}], session=s, batchSize=1)
+    ),
+    "an unwind": lambda db, s: list(db.c.aggregate([{"$unwind": "$x"}], session=s, batchSize=4)),
+    "a pipeline after an insert": lambda db, s: (
+        db.c.insert_one({"_id": 900}, session=s),
+        list(db.c.aggregate([{"$project": {"x": 1}}], session=s, batchSize=5)),
+    ),
+    "an _id point query": lambda db, s: list(
+        db.c.aggregate([{"$match": {"_id": 1}}], session=s, batchSize=1)
+    ),
+}
+
+
+@pytest.mark.backlog_fixed("RM-355")
+@pytest.mark.parametrize("label", list(_TXN_CURSORS))
+def test_a_transactions_get_more_counts_its_interrupt_checks(
+    label: str, rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """A `getMore` inside a transaction counts its checks as a later
+    statement does (measured 8.2.11, 2026-12-11): the dispatch, the
+    transition lock's two grants and the unit of work's, 6 for each batch
+    and 5 for the last, whose read finds no more (a pipeline's as a
+    `find`'s). The statement's global lock is held to its end, so the
+    cursor stage's buffer loads take it again with no grant. Printed none."""
+    answers = {}
+    for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
+
+        def op(d: Any) -> None:
+            with (
+                pymongo.MongoClient(*d.client.address, directConnection=True) as fc,
+                fc.start_session(causal_consistency=False) as s,
+            ):
+                s.start_transaction()
+                _TXN_CURSORS[label](fc[d.name], s)
+                s.commit_transaction()
+
+        with no_timed_yields(client):
+            lines, _ = logged(
+                client, is_mongod, seed, op, keep=frozenset({"find", "aggregate", "getMore"})
+            )
+        answers[server] = [
+            (next(iter(a["command"])), a.get("numInterruptChecks"), a.get("queues"))
+            for _, a in lines
+            if next(iter(a.get("command", {})), "") in ("find", "aggregate", "getMore", "insert")
+        ]
+    assert answers["rust"] == answers["mongod"]
+    assert any(name == "getMore" for name, _, _ in answers["mongod"]) or label.endswith("query")
+    assert all(checks is not None for _, checks, _ in answers["mongod"])
+
+
+@pytest.mark.backlog("RM-355")
+@pytest.mark.parametrize("label", ["lookup", "lookup with a pipeline", "union"])
+def test_a_transactions_pipeline_stages_count_their_interrupt_checks(
+    label: str, rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """A transaction's `$lookup` (29 for a `localField` lookup, 31 for the
+    `pipeline` form) or `$unionWith` (27) over a collection counts the
+    classic stages' checks (measured 8.2.11, 2026-12-11); this server
+    prints none, 42 and none."""
+    stage = {
+        "lookup": {"$lookup": _FOREIGN_LOOKUP},
+        "lookup with a pipeline": {
+            "$lookup": {
+                "from": "f",
+                "let": {"v": "$x"},
+                "pipeline": [{"$match": {"$expr": {"$eq": ["$x", "$$v"]}}}],
+                "as": "j",
+            }
+        },
+        "union": {"$unionWith": "f"},
+    }[label]
+    answers = {}
+    for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
+
+        def op(d: Any) -> None:
+            with (
+                pymongo.MongoClient(*d.client.address, directConnection=True) as fc,
+                fc.start_session(causal_consistency=False) as s,
+            ):
+                s.start_transaction()
+                list(fc[d.name].c.aggregate([stage], session=s))
+                s.commit_transaction()
+
+        with no_timed_yields(client):
+            lines, _ = logged(
+                client, is_mongod, _seed_with_foreign, op, keep=frozenset({"aggregate"})
+            )
+        answers[server] = [
+            a.get("numInterruptChecks")
+            for _, a in lines
+            if next(iter(a.get("command", {})), "") == "aggregate"
+        ]
+    assert answers["mongod"] and all(n is not None for n in answers["mongod"])
+    assert answers["rust"] == answers["mongod"]
+
+
+@pytest.mark.backlog_fixed("RM-355")
+@pytest.mark.parametrize("label", ["lookup", "lookup with a pipeline", "bucket", "facet"])
+@pytest.mark.parametrize("before", ["nothing", "an insert"])
+def test_a_transactions_id_point_query_pipeline_counts_its_interrupt_checks(
+    label: str, before: str, rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """A transaction's pipeline led by an `_id` point query counts its
+    classic stages' checks beside the statement's own (measured 8.2.11,
+    2026-12-11: 30, and 7 as a second statement, for a `$lookup` of the one
+    document): the sub-pipeline's reads take the transaction's global lock
+    again, no grant and no check."""
+    stage = {
+        "lookup": {"$lookup": _FOREIGN_LOOKUP},
+        "lookup with a pipeline": {
+            "$lookup": {
+                "from": "f",
+                "let": {"v": "$x"},
+                "pipeline": [{"$match": {"$expr": {"$eq": ["$x", "$$v"]}}}],
+                "as": "j",
+            }
+        },
+        "bucket": {"$bucket": {"groupBy": "$x", "boundaries": [0, 5, 20]}},
+        "facet": {"$facet": {"a": [{"$match": {"y": 1}}]}},
+    }[label]
+    answers = {}
+    for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
+
+        def op(d: Any) -> None:
+            with (
+                pymongo.MongoClient(*d.client.address, directConnection=True) as fc,
+                fc.start_session(causal_consistency=False) as s,
+            ):
+                s.start_transaction()
+                if before == "an insert":
+                    fc[d.name].c.insert_one({"_id": 900}, session=s)
+                list(fc[d.name].c.aggregate([{"$match": {"_id": 1}}, stage], session=s))
+                s.commit_transaction()
+
+        with no_timed_yields(client):
+            lines, _ = logged(
+                client, is_mongod, _seed_with_foreign, op, keep=frozenset({"aggregate", "insert"})
+            )
+        answers[server] = [
+            (next(iter(a["command"])), a.get("numInterruptChecks"), a.get("queues"))
+            for _, a in lines
+            if next(iter(a.get("command", {})), "") in ("aggregate", "insert")
+        ]
+    assert answers["rust"] == answers["mongod"]
+    assert all(checks is not None for _, checks, _ in answers["mongod"])
+
+
+@pytest.mark.backlog_fixed("RM-355")
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("before", ["nothing", "an insert"])
+def test_a_transactions_create_counts_its_interrupt_checks(
+    before: str, causal: bool, rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """A `create` inside a transaction counts its checks as the other
+    statements do (measured 8.2.11, 2026-12-11): 27 as the first statement
+    over a new client's session (the history read's, the barrier, three
+    transition grants and its own locks), 5 after another, and 31 when the
+    transaction carries `readConcern.afterClusterTime` (the wait's four)."""
+    answers = {}
+    for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
+
+        def op(d: Any) -> None:
+            with (
+                pymongo.MongoClient(*d.client.address, directConnection=True) as fc,
+                fc.start_session(causal_consistency=causal) as s,
+            ):
+                if causal:
+                    fc[d.name].c.find_one({"_id": 1}, session=s)
+                s.start_transaction()
+                if before == "an insert":
+                    fc[d.name].c.insert_one({"_id": 700}, session=s)
+                fc[d.name].create_collection("made", session=s)
+                s.commit_transaction()
+
+        with no_timed_yields(client):
+            lines, _ = logged(
+                client, is_mongod, seed, op, keep=frozenset({"create", "insert", "find"})
+            )
+        answers[server] = [
+            (a.get("numInterruptChecks"), a.get("queues"))
+            for _, a in lines
+            if next(iter(a.get("command", {})), "") == "create"
+        ]
+    assert answers["rust"] == answers["mongod"]
+    assert answers["mongod"][0][0] is not None
+
+
+def _ci(db: Any, s: Any, coll: str, key: dict, name: str, **options: Any) -> None:
+    db.command(
+        {"createIndexes": coll, "indexes": [{"key": key, "name": name, **options}]}, session=s
+    )
+
+
+# (label, statements before it, the transaction's body): each `createIndexes`
+# counts its interrupt checks as the statement it is, over a new client's
+# session (27 for the first, 4 for a later one: the barrier, the transition
+# lock's grants and the locks the statement takes, held by the transaction
+# after), a refusal after the locks the statement took, and a collection it
+# makes itself (the helper's second set of five grants).
+_TXN_CREATE_INDEXES = {
+    "on a collection the transaction created": lambda db, s: (
+        db.create_collection("made", session=s),
+        _ci(db, s, "made", {"y": 1}, "y_1"),
+    ),
+    "refused on an existing collection": lambda db, s: _ci(db, s, "c", {"y": 1}, "y_1"),
+    "already there": lambda db, s: _ci(db, s, "c", {"x": 1}, "x_1"),
+    "a name that conflicts": lambda db, s: _ci(db, s, "c", {"y": 1}, "x_1"),
+    "refused after an insert": lambda db, s: (
+        db.c.insert_one({"_id": 900}, session=s),
+        _ci(db, s, "c", {"y": 1}, "y_1"),
+    ),
+    "refused on a collection holding what the transaction put in it": lambda db, s: (
+        db.create_collection("made", session=s),
+        db.made.insert_one({"_id": 1}, session=s),
+        _ci(db, s, "made", {"y": 1}, "y_1"),
+    ),
+    "that makes the collection": lambda db, s: _ci(db, s, "fresh", {"y": 1}, "y_1"),
+    "that makes the collection, later": lambda db, s: (
+        db.c.insert_one({"_id": 900}, session=s),
+        _ci(db, s, "fresh", {"y": 1}, "y_1"),
+    ),
+    "that makes the collection, then fills it": lambda db, s: (
+        _ci(db, s, "fresh", {"y": 1}, "y_1"),
+        db.fresh.insert_one({"_id": 1}, session=s),
+    ),
+    "two indexes of a collection it makes": lambda db, s: db.command(
+        {
+            "createIndexes": "fresh",
+            "indexes": [{"key": {"y": 1}, "name": "y_1"}, {"key": {"z": 1}, "name": "z_1"}],
+        },
+        session=s,
+    ),
+    "unique, on a collection it created": lambda db, s: (
+        db.create_collection("made", session=s),
+        _ci(db, s, "made", {"y": 1}, "y_1", unique=True),
+    ),
+}
+
+
+@pytest.mark.backlog_fixed("RM-355")
+@pytest.mark.parametrize("label", list(_TXN_CREATE_INDEXES))
+def test_a_transactions_create_indexes_counts_its_interrupt_checks(
+    label: str, rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """A `createIndexes` inside a transaction counts its checks as the
+    statement it is (measured 8.2.11, 2026-12-11): 4 for a later statement on
+    a collection the transaction created, 27 as the first statement over a
+    new client's session whether it builds, finds its indexes there or is
+    refused (`Cannot create new indexes on existing collection`, after the
+    locks the statement took), and five more for the collection it makes
+    itself (32 as the first statement, 10 after another), whose locks the
+    `createCollection` helper takes again. It builds in its own unit of work,
+    so none of the command's non-transactional waits (the build's, the
+    commit point's) are counted; it printed none."""
+    answers = {}
+    for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
+
+        def op(d: Any) -> None:
+            with (
+                pymongo.MongoClient(*d.client.address, directConnection=True) as fc,
+                fc.start_session(causal_consistency=False) as s,
+            ):
+                s.start_transaction()
+                _TXN_CREATE_INDEXES[label](fc[d.name], s)
+                s.commit_transaction()
+
+        with no_timed_yields(client):
+            lines, _ = logged(
+                client,
+                is_mongod,
+                seed,
+                op,
+                keep=frozenset({"create", "createIndexes", "insert"}),
+            )
+        answers[server] = [
+            (next(iter(a["command"])), a.get("numInterruptChecks"), a.get("queues"))
+            for _, a in lines
+            if next(iter(a.get("command", {})), "") in ("create", "createIndexes", "insert")
+        ]
+    assert answers["rust"] == answers["mongod"]
+    assert all(checks is not None for _, checks, _ in answers["mongod"])

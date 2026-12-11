@@ -584,7 +584,7 @@ pub(crate) fn read_concern(request: &Document) -> Document {
 /// Whether mongod prints a write concern for `name`: the commands that
 /// take one, `aggregate` among them whatever its stages.
 pub(crate) fn takes_write_concern(name: &str) -> bool {
-    takes_write_concern_named(name)
+    takes_write_concern_named(name) || name == "commitTransaction"
 }
 
 /// Whether mongod prints a write concern for `request`: a command that
@@ -592,7 +592,10 @@ pub(crate) fn takes_write_concern(name: &str) -> bool {
 /// transaction's, given at commit).
 pub(crate) fn has_write_concern(request: &Document) -> bool {
     let name = request.keys().next().map(String::as_str).unwrap_or("");
-    takes_write_concern_named(name) && request.get_bool("autocommit") != Ok(false)
+    (takes_write_concern_named(name) && request.get_bool("autocommit") != Ok(false))
+        // A commit runs under its transaction's concern (RM-355: mongod 8.2.11
+        // prints it on the commit's line).
+        || name == "commitTransaction"
 }
 
 fn takes_write_concern_named(name: &str) -> bool {

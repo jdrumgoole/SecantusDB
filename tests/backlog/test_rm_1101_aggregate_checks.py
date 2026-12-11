@@ -3,8 +3,11 @@ where mongod 8.2.11 (a one-member replica set, macOS arm64, time-based yields
 off) prints one. Fixed, 2026-12-11: a `$lookup` on `localField` /
 `foreignField` that is the whole pipeline (mongod's slot-based engine runs it:
 the calls of its plan's `coscan` and `unwind` stages, one check in 128 of
-each), and one with a find layer in front or classic stages behind it. Open:
-the `$lookup` with a `pipeline`, and one with an `$unwind` after it.
+each), and one with a find layer in front or classic stages behind it.
+Fixed, 2026-12-11 too: the classic `$lookup` with a `pipeline` (a
+sub-pipeline for each local document, or one cached for them all) and the
+`$unwind` it absorbs, and one behind a blocking `$sort`. Open: a sub-pipeline
+that holds a blocking stage or that a cache serves only in part.
 Fixed, 2026-12-10: `$sample`
 (through the random cursor or a top-k sorter), `$facet` (its tee buffer) and
 `$unionWith` (a sub-pipeline with a checker of its own).
@@ -142,15 +145,145 @@ def test_a_lookup_with_stages_around_it_counts_its_interrupt_checks(
     assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
 
 
-@pytest.mark.backlog("RM-1101")
-def test_a_pipeline_lookup_counts_its_interrupt_checks(rust_mongo: Any, mongod_rs: Any) -> None:
+def _sub(stages: list, let: bool = True, foreign: str = "f") -> dict:
+    spec: dict = {"from": foreign, "pipeline": stages, "as": "j"}
+    if let:
+        spec["let"] = {"v": "$x"}
+    return {"$lookup": spec}
+
+
+_MATCH_V = {"$match": {"$expr": {"$eq": ["$x", "$$v"]}}}
+_CORRELATED = _sub([_MATCH_V])
+_UNCORRELATED = _sub([{"$match": {"y": 1}}], let=False)
+_UNWIND = {"$unwind": "$j"}
+
+# (local, foreign, indexed, pipeline): the sub-pipeline of a classic `$lookup`
+# is planned and run for each local document (the first two runs of its query
+# are trials of the plan cache, which `setForcePlanCache` turns on for a
+# single plan too), its stages ticking the one checker of the `$lookup`'s own
+# expression context; one that no `let` variable reaches is run once, and a
+# cache stage serves the rest. mongod 8.2.11, 2026-12-11.
+_PIPELINES = {
+    "correlated, 1": (1, 12, False, [_CORRELATED]),
+    "correlated, 2": (2, 12, False, [_CORRELATED]),
+    "correlated, 3": (3, 12, False, [_CORRELATED]),
+    "correlated, 12": (12, 12, False, [_CORRELATED]),
+    "correlated, 12 indexed": (12, 12, True, [_CORRELATED]),
+    "correlated, many foreign": (12, 1000, False, [_CORRELATED]),
+    "correlated, 300 spans a getMore": (300, 12, True, [_CORRELATED]),
+    "correlated, sub-pipeline stages": (30, 40, True, [_sub([_MATCH_V, {"$project": {"y": 1}}])]),
+    "correlated, sub-pipeline limit": (30, 40, True, [_sub([_MATCH_V, {"$limit": 1}])]),
+    "uncorrelated, 1": (1, 12, False, [_UNCORRELATED]),
+    "uncorrelated, 12": (12, 12, False, [_UNCORRELATED]),
+    "uncorrelated, 300": (300, 12, False, [_UNCORRELATED]),
+    "uncorrelated, 300, many foreign": (300, 1000, False, [_UNCORRELATED]),
+    "uncorrelated, empty pipeline": (300, 12, False, [_sub([], let=False)]),
+    "correlated, unwound": (30, 40, False, [_CORRELATED, _UNWIND]),
+    "correlated, unwound, 300": (300, 40, False, [_CORRELATED, _UNWIND]),
+    "uncorrelated, unwound": (300, 40, False, [_UNCORRELATED, _UNWIND]),
+    "unwound, then project": (300, 40, True, [_CORRELATED, _UNWIND, {"$project": {"j.y": 1}}]),
+    "unwound, keeping empty": (
+        40,
+        40,
+        False,
+        [_CORRELATED, {"$unwind": {"path": "$j", "preserveNullAndEmptyArrays": True}}],
+    ),
+    "unwound, then limit": (40, 40, False, [_CORRELATED, _UNWIND, {"$limit": 5}]),
+    "project after": (300, 40, True, [_CORRELATED, {"$project": {"x": 1}}]),
+    "match after": (300, 40, False, [_CORRELATED, {"$match": {"j": {"$ne": []}}}]),
+    "project before": (300, 40, False, [{"$project": {"x": 1}}, _CORRELATED]),
+    "match before": (300, 40, True, [{"$match": {"y": 1}}, _CORRELATED]),
+    "limit before": (300, 40, False, [{"$limit": 20}, _CORRELATED]),
+    "skip before": (300, 40, False, [{"$skip": 10}, _CORRELATED]),
+    "limit after": (30, 12, False, [_CORRELATED, {"$limit": 4}]),
+    "two lookups": (10, 12, False, [_CORRELATED, _CORRELATED]),
+}
+
+
+def _seed_sub(n: int, m: int, index: bool) -> Any:
+    def setup(db: Any) -> None:
+        db.c.insert_many([{"_id": i, "x": i % 17, "y": i % 3} for i in range(n)])
+        db.f.insert_many([{"_id": i, "x": i % 17, "y": i % 3} for i in range(m)])
+        if index:
+            db.f.create_index("x")
+
+    return setup
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("label", list(_PIPELINES))
+def test_a_pipeline_lookup_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str
+) -> None:
     """A `$lookup` with a `pipeline` runs in the classic engine, a
-    sub-pipeline for each local document (8 over twelve documents on mongod
-    8.2.11, 2026-12-11; the Rust server prints none)."""
-    pipeline = [{"$lookup": {"from": "c", "pipeline": [{"$match": {"y": 1}}], "as": "j"}}]
-    theirs = _checks(mongod_rs, True, pipeline)
+    sub-pipeline for each local document (6 and 2 for each document over a
+    foreign collection with no index, 3 for each with one, on mongod 8.2.11,
+    2026-12-11; the Rust server printed none)."""
+    n, m, index, pipeline = _PIPELINES[label]
+    setup = _seed_sub(n, m, index)
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both)
     assert theirs and all(c is not None for c in theirs), theirs
-    assert _checks(rust_mongo, False, pipeline) == theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
+
+
+_BLOCKED = {
+    "correlated, 12": (12, 40, False, [{"$sort": {"y": 1}}, _CORRELATED]),
+    "correlated, 30": (30, 40, False, [{"$sort": {"y": 1}}, _CORRELATED]),
+    "correlated, 300 spans a getMore": (300, 40, False, [{"$sort": {"y": 1}}, _CORRELATED]),
+    "correlated, indexed": (30, 40, True, [{"$sort": {"y": 1}}, _CORRELATED]),
+    "correlated, then a limit": (30, 40, False, [{"$sort": {"y": 1}}, {"$limit": 5}, _CORRELATED]),
+    "correlated, then a project": (
+        30,
+        40,
+        False,
+        [{"$sort": {"y": 1}}, _CORRELATED, {"$project": {"j": 1}}],
+    ),
+    "correlated, then an unwind": (30, 40, False, [{"$sort": {"y": 1}}, _CORRELATED, _UNWIND]),
+    "uncorrelated": (30, 40, False, [{"$sort": {"y": 1}}, _UNCORRELATED]),
+    "an addFields": (12, 3, False, [{"$sort": {"y": 1}}, {"$addFields": {"q": 1}}]),
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("label", list(_BLOCKED))
+def test_a_lookup_behind_a_blocking_sort_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str
+) -> None:
+    """A `$sort` ahead of a `$lookup` blocks: every document is read and
+    sorted before the sub-pipelines run, and the stages after the plan pull
+    its sorted rows through the cursor stage as they pull any plan's (67
+    over thirty documents on mongod 8.2.11, 2026-12-11, as with no `$sort`;
+    the Rust server printed none)."""
+    n, m, index, pipeline = _BLOCKED[label]
+    setup = _seed_sub(n, m, index)
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
+
+
+@pytest.mark.backlog("RM-1101")
+@pytest.mark.parametrize("label", ["sort", "group", "count", "a later correlated match"])
+def test_a_lookup_whose_sub_pipeline_blocks_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str
+) -> None:
+    """A `$lookup` whose own pipeline holds a blocking stage (or whose first
+    stage no `let` variable reaches but a later one does) counts the
+    sub-pipelines' checks (31 over twelve documents on mongod 8.2.11,
+    2026-12-11; the Rust server prints none)."""
+    stages = {
+        "sort": [_MATCH_V, {"$sort": {"y": 1}}],
+        "group": [_MATCH_V, {"$group": {"_id": "$y"}}],
+        "count": [_MATCH_V, {"$count": "n"}],
+        "a later correlated match": [{"$match": {"y": 1}}, _MATCH_V],
+    }[label]
+    pipeline = [_sub(stages)]
+    setup = _seed_sub(12, 40, False)
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
 
 
 def _seed_groups(n: int) -> Any:

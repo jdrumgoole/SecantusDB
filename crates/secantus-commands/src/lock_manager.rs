@@ -1579,6 +1579,24 @@ fn takes_flow_control_ticket(inner: &Inner, owner: Owner, resource: &Resource, m
         && !inner.heads.get(resource).is_some_and(|h| h.holds(owner))
 }
 
+/// Keeps the flow control tickets of the operation on this thread as they
+/// stand until dropped: a nested read the operation makes for its session
+/// (`refresh_session_reads`) takes tickets of its own, which mongod's
+/// transaction does not count among its own (RM-355, measured 8.2.11: the
+/// nested `find` of a first statement prints `flowControl: 1` itself, and
+/// the transaction's commit counts 2 whatever the nested read took).
+pub(crate) struct FlowControlKept(i64);
+
+pub(crate) fn keep_flow_control() -> FlowControlKept {
+    FlowControlKept(flow_control_tickets())
+}
+
+impl Drop for FlowControlKept {
+    fn drop(&mut self) {
+        FLOW_CONTROL.with(|n| n.set(self.0));
+    }
+}
+
 fn note_flow_control_ticket() {
     if UNCOUNTED.with(std::cell::Cell::get) {
         return;
@@ -1888,6 +1906,20 @@ pub fn note_nested_db_lock(db: &str) -> Result<(), MaxTimeMsExpired> {
     Ok(())
 }
 
+/// A `createIndexes` of a collection that is not there, in a transaction,
+/// creates it with `createCollection`'s helper, whose locks are not the
+/// statement's own: a second set of the barrier, transition, global and
+/// database grants and the new collection's (RM-355, measured 8.2.11
+/// 2026-12-11 as `serverStatus.locks` deltas: `MultiDocumentTransactions
+/// Barrier`, `Global` and `Database` `w` 1, `ReplicationStateTransition`
+/// `w` 1 and `Collection` `w` 1 beyond a `create` statement's, and 5 more
+/// interrupt checks, as many as grants).
+pub fn note_nested_collection_create_lock(db: &str) -> Result<(), MaxTimeMsExpired> {
+    note_nested_db_lock(db)?;
+    note_operation_lock("Collection", Mode::Ix, false);
+    secantus_core::deadline::check_for_interrupt()
+}
+
 /// The check a transaction statement's line counts whose operation took no
 /// global lock of its own (RM-355).
 pub fn note_statement_finished() {
@@ -1908,6 +1940,97 @@ pub fn note_restored_statement() -> Result<(), MaxTimeMsExpired> {
         secantus_core::deadline::check_for_interrupt()?;
     }
     Ok(())
+}
+
+/// What `commitTransaction` takes before it commits, as mongod 8.2.11
+/// does (RM-355; each grant below is a `Locker::_lockBegin` that checks for
+/// interrupt, traced with a debugger on `_lockBegin` and
+/// `checkForInterruptNoAssert`, 2026-12-11):
+///
+/// - the command's own `ReplicationStateTransitionLockGuard`
+///   (`handleRequest`), and the session's checkout, which checks once;
+/// - the transaction's resources unstashed: its flow control ticket and an
+///   execution admission (`unstashTransactionResources`, exempt priority),
+///   and no lock grant, the transaction's own being re-used;
+/// - `beginOrContinue`'s `ReplicationStateTransitionLockGuard`.
+///
+/// `stats` are the locks the transaction's statements counted, which the
+/// commit's line prints on from.
+pub fn commit_begin(
+    lm: &std::sync::Arc<LockManager>,
+    owner: Option<Owner>,
+    stats: Option<&OperationLockStats>,
+) -> Result<(), MaxTimeMsExpired> {
+    COMMITTING.with(|c| c.set(true));
+    // The two guards lock on the operation's own locker, before the
+    // transaction's replaces it: the server counts them and the line's
+    // `locks` do not.
+    let guard = lm.statement_owner();
+    let taken = lm
+        .acquire(guard, &Resource::ReplicationStateTransition, Mode::Ix)
+        .and_then(|()| secantus_core::deadline::check_for_interrupt())
+        .and_then(|()| lm.acquire(guard, &Resource::ReplicationStateTransition, Mode::Ix));
+    lm.release(guard);
+    taken?;
+    if let Some(stats) = stats {
+        resume_operation_lock_stats(stats);
+    }
+    note_flow_control_ticket();
+    if let Some(owner) = owner {
+        lm.take_global_ticket(owner, &Resource::Global, Mode::Ix)?;
+    }
+    Ok(())
+}
+
+/// The wait of `waitForReadConcern` for a read carrying
+/// `readConcern.afterClusterTime`: the oplog's earlier writes must be
+/// visible (`waitForAllEarlierOplogWritesToBeVisible`), under a
+/// `GlobalLock` in IS, which on a primary takes the transition lock first,
+/// and an execution ticket of its own, let go before the read takes its
+/// locks (RM-355, traced on mongod 8.2.11: two grants, a check for each,
+/// and one for the wait; 7 checks and 3 admissions on a `find`'s line).
+pub fn wait_for_visible_oplog(lm: &std::sync::Arc<LockManager>) -> Result<(), MaxTimeMsExpired> {
+    let owner = lm.statement_owner();
+    let taken = acquire_chain(
+        lm,
+        owner,
+        &[
+            (Resource::ReplicationStateTransition, Mode::Ix),
+            (Resource::Global, Mode::Is),
+        ],
+    )
+    .and_then(|()| secantus_core::deadline::check_for_interrupt());
+    lm.release(owner);
+    taken
+}
+
+/// What `commitTransaction` takes once its storage transaction commits.
+/// A transaction that wrote wrote its session's row under the
+/// transaction's own global, barrier and transition locks, taking only the
+/// row's database and collection (`updateSessionEntry`'s
+/// `acquireCollection`). One that only read writes a no-op to the oplog,
+/// on a locker of its own: the barrier, the transition lock and the global
+/// lock in IX, and so its own ticket (`performNoopWrite`).
+pub fn commit_wrote(lm: &std::sync::Arc<LockManager>, wrote: bool) -> Result<(), MaxTimeMsExpired> {
+    let owner = lm.statement_owner();
+    let chain: Vec<(Resource, Mode)> = if wrote {
+        vec![
+            (Resource::Database("config".to_string()), Mode::Ix),
+            (
+                Resource::Collection("config.transactions".to_string()),
+                Mode::Ix,
+            ),
+        ]
+    } else {
+        vec![
+            (Resource::MdtBarrier, Mode::Ix),
+            (Resource::ReplicationStateTransition, Mode::Ix),
+            (Resource::Global, Mode::Ix),
+        ]
+    };
+    let taken = acquire_chain(lm, owner, &chain);
+    lm.release(owner);
+    taken
 }
 
 /// The locks mongod's profiler takes to write a write statement's own
@@ -2008,6 +2131,15 @@ thread_local! {
     /// state transition lock already, for a nested read of its session's
     /// history.
     static COMMAND_TRANSITION_TAKEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The command on this thread is a `commitTransaction` that takes
+    /// mongod's commit locks ([`commit_begin`]).
+    static COMMITTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the command on this thread commits a transaction, taking the
+/// locks of mongod's `commitTransaction` (RM-355).
+pub fn committing() -> bool {
+    COMMITTING.with(std::cell::Cell::get)
 }
 
 /// A transaction's first statement read its session's history on its own
@@ -2019,6 +2151,7 @@ pub fn note_command_transition_taken() {
 /// An operation starts on this thread: it has taken no global lock yet.
 pub fn begin_operation() {
     COMMAND_TRANSITION_TAKEN.with(|t| t.set(false));
+    COMMITTING.with(|t| t.set(false));
     secantus_core::deadline::begin_operation();
     crate::explain::begin_operation();
     TOOK_GLOBAL.with(|t| t.set(false));
@@ -2163,6 +2296,12 @@ pub fn global_reads(n: usize) {
 /// fills (`DocumentSourceCursor::loadBatch`, RM-360). Refused -- killed,
 /// out of time, or no ticket -- the read fails as mongod's does.
 pub fn global_read() -> Result<(), crate::CommandError> {
+    // A transaction's statement holds its global lock to the end: the
+    // acquisition is recursive, no grant and no check (`Locker::_lockBegin`,
+    // measured 8.2.11, 2026-12-11).
+    if in_transaction_command() {
+        return Ok(());
+    }
     let Some(lm) = CURRENT.with(|c| c.borrow().clone()) else {
         return Ok(());
     };
@@ -2179,6 +2318,11 @@ pub fn global_read() -> Result<(), crate::CommandError> {
 /// global IS and a ticket of its own (`DocumentSourceCursor::loadBatch`,
 /// RM-579) rather than riding the command's.
 pub fn let_statement_ticket_go() {
+    // A transaction's ticket is the transaction's, kept between its
+    // statements, not the statement's to return.
+    if in_transaction_command() {
+        return;
+    }
     let held = CURRENT
         .with(|c| c.borrow().clone())
         .zip(STATEMENT_OWNER.with(std::cell::Cell::get));
@@ -2757,10 +2901,16 @@ pub fn retryable_write_transition_lock(lm: Option<&std::sync::Arc<LockManager>>)
 pub fn journal_wait(lm: Option<&std::sync::Arc<LockManager>>) -> Option<JournalWait> {
     let lm = lm?;
     let owner = lm.statement_owner();
-    let chain = [
-        (Resource::ReplicationStateTransition, Mode::Ix),
-        (Resource::Global, Mode::Is),
-    ];
+    // A commit's operation is still the transaction's, whose `GlobalLock`
+    // takes the barrier in IS beside the others (RM-355, `d_concurrency.cpp`).
+    let barrier = committing().then_some((Resource::MdtBarrier, Mode::Is));
+    let chain: Vec<(Resource, Mode)> = barrier
+        .into_iter()
+        .chain([
+            (Resource::ReplicationStateTransition, Mode::Ix),
+            (Resource::Global, Mode::Is),
+        ])
+        .collect();
     acquire_chain(lm, owner, &chain).ok()?;
     Some(JournalWait {
         lm: lm.clone(),

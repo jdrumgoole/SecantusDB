@@ -1,0 +1,8 @@
+### A transaction's `createIndexes` and `getMore`, and the classic stages behind an `_id` query, count their interrupt checks as mongod does
+
+A `createIndexes` inside a transaction now prints `numInterruptChecks` as the statement it is: 27 as the first statement of a new client's session whether it builds, finds its indexes there or is refused (`Cannot create new indexes on existing collection`, which mongod raises after the statement's locks), 4 after another, and five more for a collection it creates itself. A transaction's `getMore` counts its checks as a later statement does, and the classic stages mongod runs behind an `_id` point query (`$bucket`, `$bucketAuto`, `$sortByCount`, `$facet`, and a `$lookup` on either form) and behind a blocking `$sort` count theirs.
+
+#### Fixed
+
+- RM-355: a `createIndexes` in a transaction (`test_a_transactions_create_indexes_counts_its_interrupt_checks`); a transaction's `getMore` of a `find` or a pipeline (`test_a_transactions_get_more_counts_its_interrupt_checks`); an `_id` point query followed by a `$sort` on an indexed field counted the enumerator's second plan where mongod's express executor makes none (`test_an_id_point_query_sorted_counts_the_express_executors_one_check`); `$bucket`, `$bucketAuto`, `$sortByCount`, `$facet` and `$lookup` behind an `_id` point query (`test_a_classic_stage_behind_an_id_point_query_counts_its_interrupt_checks`, `test_a_transactions_id_point_query_pipeline_counts_its_interrupt_checks`); a `$facet` whose pipelines hold a blocking stage (`test_a_facet_with_a_blocking_stage_counts_its_interrupt_checks`).
+- RM-1101: a `$lookup` behind a blocking `$sort` (`test_a_lookup_behind_a_blocking_sort_counts_its_interrupt_checks`).

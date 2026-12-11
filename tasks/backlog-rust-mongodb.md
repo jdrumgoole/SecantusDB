@@ -606,32 +606,70 @@ These are explicit non-goals. Don't add them without a reason.
         write does
         (`test_a_transactions_first_statement_counts_its_interrupt_checks`,
         `test_a_transactions_first_statement_over_a_stored_row_reads_it_twice`).
-        Still open, measured 2026-12-11 on mongod 8.2.11:
-        - `commitTransaction` prints 16 checks after writes and 17 after
-          reads, which are the dispatch's and one for each grant its
-          operations make: `serverStatus.locks` over a write commit counts
-          global `w` 1 and `r` 3, barrier `r` 2, transition `w` 5 and
-          database and collection `w` 2 (a read-only commit: global `w` 2
-          and `r` 3, barrier `r` 2 and `w` 1, transition `w` 6, database and
-          collection `w` 1), of which its line's own `locks` show five more
-          than the transaction's earlier counts (barrier `r`, transition
-          `w`, global `r`, database `w`, collection `w`); the line prints
-          the transaction's cumulative counts, this server's only the
-          commit's. This server prints no checks for it. Where the other ten
-          grants come from (the commit's oplog and `config.transactions`
-          writes, its write-concern wait's global IS) is not traced;
-        - the same `afterClusterTime` wait (a `GlobalLock` in IS under a
-          ticket, which on a primary takes the transition lock too, and two
-          checks) is made by a non-transaction read carrying the field
-          (pymongo's causal consistency sends it on every read after a
-          session's first command): its line counts 7 checks and 3 execution
-          admissions, `ReplicationStateTransition: {w: 1}` and global `r` 2,
-          where this server's counts 4, 2 and none of them;
-        - a restart with a session row that a committed TRANSACTION left
-          (not a retryable write's) is not measured;
-        - the checks of a transaction's other commands (`create`,
-          `createIndexes`, `count`, a pipeline that does not count its own)
-          are not where mongod's are, and print none.
+        Since 2026-12-11 a transaction's `commitTransaction` counts 16
+        interrupt checks after writes and 17 after reads, and its locks,
+        admissions, flow control tickets and write concern, as mongod 8.2.11
+        does (`test_a_transactions_commit_counts_its_interrupt_checks`): the
+        two guards of the command, the transaction's stashed locker and
+        fresh ticket after its storage commit, `config.transactions` and
+        its database written, the barrier in IS for the write-concern wait.
+        A `find`, `distinct` or `aggregate` carrying `afterClusterTime`
+        takes the oplog-visibility wait's `GlobalLock` (7 checks, 3
+        admissions, transition `w` 1, global `r` 2).
+        Since 2026-12-11 a classic `$group` or `$count` with no stage before
+        it (over an `_id` point query, which mongod runs in its classic
+        engine, so pymongo's `count_documents` is one) counts its cursor
+        stage's buffer load as the pipelines with stages before it do,
+        with or without `afterClusterTime`
+        (`test_a_count_after_cluster_time_counts_its_interrupt_checks`,
+        `test_a_classic_group_over_an_id_point_query_counts_its_cursor_stage`),
+        and in a transaction, where the statement's held global lock makes
+        the buffer load a recursive acquisition, no grant and no check; a
+        transaction's `create` counts as its other statements do
+        (`test_a_transactions_create_counts_its_interrupt_checks`); and a
+        restart over a session row a committed TRANSACTION left reads it
+        twice as a retryable write's row does
+        (`test_a_transactions_first_statement_over_a_stored_row_reads_it_twice`).
+        Since 2026-12-11 a transaction's `createIndexes` counts its checks as
+        the statement it is (27 as a new client's first statement, whether
+        it builds, finds its indexes there or is refused after the
+        statement's locks, 4 after another, five more for a collection it
+        makes itself, whose `createCollection` helper takes the barrier,
+        transition, global, database and collection locks again), none of
+        the command's non-transactional waits counted
+        (`test_a_transactions_create_indexes_counts_its_interrupt_checks`);
+        a transaction's `getMore` of a `find` or a pipeline counts as a
+        later statement does, 6 for a batch and 5 for the last
+        (`test_a_transactions_get_more_counts_its_interrupt_checks`);
+        `$bucket`, `$bucketAuto`, `$sortByCount`, `$facet` (its pipelines
+        holding blocking stages too) and a `$lookup` on either form behind
+        an `_id` point query count theirs, in a transaction too, where the
+        cursor stage's and sub-pipelines' global locks are recursive
+        acquisitions (`test_a_classic_stage_behind_an_id_point_query_counts_its_interrupt_checks`,
+        `test_a_facet_with_a_blocking_stage_counts_its_interrupt_checks`,
+        `test_a_transactions_id_point_query_pipeline_counts_its_interrupt_checks`);
+        and an `_id` point query sorted by an indexed field counts the
+        express executor's one check, not the enumerator's second plan
+        (`test_an_id_point_query_sorted_counts_the_express_executors_one_check`).
+        Still open (measured 2026-12-11, 8.2.11):
+        - a transaction's `$lookup` behind no `_id` point query (mongod 29
+          for a `localField` lookup, 31 for the `pipeline` form, where this
+          server prints none and 42) and its `$unionWith` (27, none here)
+          (`test_a_transactions_pipeline_stages_count_their_interrupt_checks`);
+        - a classic `$lookup` whose sub-pipeline reads take one global grant
+          and ticket here and two on mongod (30 local documents: 63
+          admissions, global `r` 62, against 33 and 32), its checks
+          matching as the ticks of the sub-pipeline's checker make up the
+          difference; `{_id: 1, x: 1}` sorted by `x` over `_id_` and `x_1`
+          counts 8 where mongod counts 5 (the enumerator's plans for an
+          `_id` equality beside another indexed predicate); an `_id` point
+          aggregate with `batchSize: 0` makes its express check in the
+          first batch where mongod makes it in the `getMore`;
+        - mongod's JournalFlusher thread takes lock grants during a majority
+          commit wait, which show in `serverStatus.locks`; measured
+          server-wide deltas on mongod include other background threads'
+          grants (a global `r` of 17 in half a second of idleness), so the
+          flusher's own cannot be told apart by a test that is not racy;
         Since 2026-12-10 a collectionless `aggregate`'s `$lookup`
         and `$unionWith` take an execution ticket for each global IS they
         take (the command's own is let go), so the line's admissions match
@@ -648,7 +686,7 @@ These are explicit non-goals. Don't add them without a reason.
         needs that failpoint (or a build slow enough to observe) first.
       **Decided (Joe, 2026-11-08): build mongod's execution admission control in full, the faithful option: the ingress controller, then the read and write ticket pools with `throughputProbing` (replacing `admission.rs`'s opt-in write tickets), then the per-command admission counts, so the concurrency cap is on by default as on mongod. Several PRs, in that order.** The ingress controller landed 2026-11-08, the ticket pools 2026-11-09, and the per-command admission counts on the line 2026-11-09; what is left is above.
       Backlog-ID: RM-355
-      Verify: tests/backlog/test_rm_355_364.py::test_a_transactions_commit_counts_its_interrupt_checks
+      Verify: tests/backlog/test_rm_355_364.py::test_a_transactions_pipeline_stages_count_their_interrupt_checks
 - [ ] **mongod's `validate` sometimes warns on `config.image_collection`'s
       `_id_` after this server served a mongod-written store.** In
       `test_secantus_serves_the_phase_0b_store_mongod_wrote` (RM-723's
@@ -851,7 +889,7 @@ These are explicit non-goals. Don't add them without a reason.
         document for each -- its `getMore`s load further buffers, not
         modelled, and a `$group` on an indexed field still prints none --,
         a `$sort` with stages after it
-        but a `$limit`, a `$lookup` (open, below), a `$sample`,
+        but a `$limit`, a `$lookup` (the shapes below), a `$sample`,
         `$unionWith` or `$facet` outside the shapes below, a `$geoNear` or
         `$out` / `$merge`, a `$group`
         run classic over the cursor stage (a `$bucket` of 400 buckets: 16
@@ -936,27 +974,44 @@ These are explicit non-goals. Don't add them without a reason.
       mongod's `explain` lists it) the cursor stage pulls the plan in buffers
       of 32 documents, then twice as many, each a global lock grant, and the
       stages tick the pipeline's checker as for any classic read.
-      What is still open: a `$lookup` followed by a `$unwind` of its `as`
-      (mongod absorbs it into a classic `$lookup`: a sub-pipeline for each
-      local document, 8 over one document, 31 over twelve, with no index on
-      the foreign field, 44 with one: about 6 + 2 or 3 for each local
-      document, plus a check on the sub-pipeline's own checker's every 128th
-      call), and a `$lookup` with a `pipeline` (and `let`), which mongod
-      runs the same way (8 over twelve documents with a `$match`, 9, 11, 12
-      and 13 at 60, 94, 100 and 101 documents, and a `getMore` of 2 at 101, 4
-      at 128 and 10 at 300: each sub-pipeline's own checker and plan, and a
-      cache for the sub-pipeline of one that does not read the local
-      document); a `$lookup` behind a blocking `$sort` (the stream does not
-      read it), behind a `$project` of its own (a find layer's projection),
-      or whose pulled buffers are cut by their bytes (a joined array of
-      about 300 documents in each of 200 results: mongod's 6 on the
-      `getMore`, ours 4); a `$lookup` under a transaction, over a view, a
+      **The classic `$lookup` is ported too (2026-12-11, r8.2.11
+      `document_source_lookup.cpp`, `test_a_pipeline_lookup_counts_its_
+      interrupt_checks`, 28 shapes, and sweeps of about 100 more): the
+      `pipeline` form, with or without `let`, and the `$unwind` of its `as`
+      it absorbs.** `doGetNext` builds the sub-pipeline for each local
+      document and drains it. Each is planned and read through a cursor stage
+      of its own (the buffers' global lock grants, the planner's checks) and
+      its stages tick ONE checker, the `$lookup`'s `_fromExpCtx`, which lasts
+      over every local document and every batch. The query runs with
+      `setForcePlanCache(true)`, so a single plan is multi-planned and cached
+      as well: the first two runs of a shape are trials, a check each
+      (`plan_cache::forced_trial`), the rest run the cached plan. A
+      sub-pipeline no `let` variable reaches sits behind a sequential
+      document cache (`_cache`): the first document runs it, the cache stage
+      ticking the checker for each result it keeps and the end, and every
+      other document costs one tick of the checker for each kept result and
+      the end. The `$unwind` it absorbs is the same stage: it ticks once for
+      each output, not each input, and the pair is one stage at the end of
+      the pipeline. 6 + 2 for each document with no foreign index (31 over
+      twelve), 3 with one (43 over twelve) fell out of that, and are not
+      constants here.
+      A `$lookup` behind a blocking `$sort` counts since 2026-12-11
+      (`test_a_lookup_behind_a_blocking_sort_counts_its_interrupt_checks`).
+      What is still open: a `$lookup` behind a `$project`
+      of its own that the plan does not take (a find layer's projection), or
+      whose pulled buffers are cut by their bytes (a joined array of about
+      300 documents in each of 200 results: mongod's 6 on the `getMore`,
+      ours 4); a `pipeline` `$lookup` whose first stage no `let` variable
+      reaches but a later one does (the cache serves a prefix), whose own
+      pipeline holds a blocking stage (`$sort`, `$group`), a nested `$lookup`
+      or a `$unionWith`, or that also has `localField` / `foreignField`;
+      a `$lookup` under a transaction, over a view, a
       collation, a clustered or time-series collection, or a foreign
       collection that has an index kind `lookup_joins` does not build a
       plan for (each prints none, as before); a join under a collation
       (the dynamic indexed loop join is built but not probed here); and the
       wider `$unionWith`, `$facet` and `$sample` shapes above.
-      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_pipeline_lookup_counts_its_interrupt_checks
+      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_lookup_whose_sub_pipeline_blocks_counts_its_interrupt_checks
       Backlog-ID: RM-1101
 - [ ] **A `createIndexes` that fails, and the other DDL, print no
       `numInterruptChecks`.** mongod 8.2.11 counts `create` 13 and `drop` 17
