@@ -4952,40 +4952,6 @@ fn enumerated_scans(q: &Query, catalog: &[Arc<IndexInfo>], node: Option<&Node>) 
     // 8.2.11, 2026-12-10, RM-1102: `{x: 3, y: 1}` over `$**` and `y_1`
     // counts three singles and two pairs).
     let partial_dropped = usable.len() != indexes.len();
-    // A clause beside a contained `$or` of conjunctions that a plain index
-    // serves too, with a wildcard index in the list, counts one scan fewer
-    // than the port does (measured 8.2.11, 2026-12-10: `{$or: [{x: 3, y: 1}, {z: 0}], w:
-    // 1}` over `$**` and `w_1` counts 29 where this makes 30): not modelled.
-    let rooted = parts.len() == 1 && parts[0].len() == 1 && parts[0].contains_key("$or");
-    if !rooted
-        && usable.iter().any(|ix| ix.wildcard.is_some())
-        && parts.iter().any(|p| p.contains_key("$or"))
-    {
-        let mut beside = Vec::new();
-        let own: Vec<Document> = parts
-            .iter()
-            .filter(|p| !p.contains_key("$or"))
-            .cloned()
-            .collect();
-        all_leaves(&own, &mut beside);
-        let conjunction = parts.iter().any(|p| {
-            p.get_array("$or").is_ok_and(|bs| {
-                bs.iter().any(|b| {
-                    b.as_document()
-                        .is_none_or(|d| d.len() > 1 || d.contains_key("$and"))
-                })
-            })
-        });
-        if conjunction
-            && beside.iter().any(|l| {
-                usable.iter().any(|ix| {
-                    ix.wildcard.is_none() && ix.fields().iter().any(|(f, _)| *f == l.path)
-                })
-            })
-        {
-            return None;
-        }
-    }
     let usable = expand_wildcards(&usable, &parts);
     if usable.iter().any(|ix| {
         // A hashed field is the enumerator's like any other: an equality
@@ -5275,12 +5241,49 @@ fn and_scans(
     for tags in plans(&mut memo, root, 64) {
         let at = |id: usize| tags.iter().find(|(i, _)| *i == id).map(|t| t.1);
         let root_choice = memo.choice(root, at(root)?);
-        total += root_choice.assignments.len();
+        // The access planner sorts the root's children by the lowest index
+        // each uses (`sortUsingTags`; an `$or` takes the lowest of its
+        // branches', `tagForSort`, and sorts before a predicate on a tie, its
+        // path being empty), builds them in that order and gives up the
+        // whole `AND` at the first `$or` it cannot build, so the scans of the
+        // children after it are never made (measured 8.2.11, 2026-12-11,
+        // RM-1102: `{$or: [{x: 3, y: 1}, {z: 0}], w: 1}` over `$**` and `w_1`
+        // counts 29 with `$**` created first, 30 with `w_1` first).
+        enum Child {
+            Scan,
+            Or(usize),
+        }
+        let mut children: Vec<(usize, u8, Child)> = Vec::new();
+        for a in &root_choice.assignments {
+            children.push((a.index, 1, Child::Scan));
+        }
         for sub in &root_choice.subnodes {
+            let mut lowest = usize::MAX;
+            for b in &or_branches[sub] {
+                let c = memo.choice(*b, at(*b)?);
+                lowest = lowest.min(
+                    c.assignments
+                        .iter()
+                        .map(|a| a.index)
+                        .min()
+                        .unwrap_or(usize::MAX),
+                );
+            }
+            children.push((lowest, 0, Child::Or(*sub)));
+        }
+        children.sort_by_key(|(lowest, tie, _)| (*lowest, *tie));
+        for (_, _, child) in children {
+            let sub = match child {
+                Child::Scan => {
+                    total += 1;
+                    continue;
+                }
+                Child::Or(sub) => sub,
+            };
             // The `OR` builds its branches in the order of the lowest index
             // each reads and stops at the first it cannot build.
             let mut order: Vec<(usize, usize)> = Vec::new();
-            for &b in &or_branches[sub] {
+            for &b in &or_branches[&sub] {
                 let c = memo.choice(b, at(b)?);
                 order.push((
                     c.assignments
@@ -5295,6 +5298,7 @@ fn and_scans(
             // Branches that are one predicate on an index's leading field
             // share ONE scan of it (the access planner joins their bounds).
             let mut shared: Vec<usize> = Vec::new();
+            let mut built = true;
             for (_, b) in order {
                 let c = memo.choice(b, at(b)?);
                 let lone = match c.assignments.as_slice() {
@@ -5310,8 +5314,12 @@ fn and_scans(
                     None => total += c.assignments.len(),
                 }
                 if !super::enumerator::buildable(c, &preds, &eindexes) {
+                    built = false;
                     break;
                 }
+            }
+            if !built {
+                break;
             }
         }
     }

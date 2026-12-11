@@ -261,15 +261,43 @@ def test_a_plain_index_wins_a_tie_with_a_wildcard_entry(rust_mongo: Any, mongod_
     assert winner(rust_mongo) == winner(mongod_rs) == "x_1"
 
 
-@pytest.mark.backlog("RM-1102")
+@pytest.mark.backlog_fixed("RM-1102")
 def test_a_contained_or_of_conjunctions_beside_an_indexed_clause_counts_its_checks(
     rust_mongo: Any, mongod_rs: Any
 ) -> None:
     """mongod 8.2.11 counts 29 checks for `{$or: [{x: 3, y: 1}, {z: 0}], w:
-    1}` over `$**` and `w_1` (measured 2026-12-10); the port counts 30, so
-    this server prints none."""
-    indexes = [_WILD, "w"]
+    1}` over `$**` and `w_1` created in that order, and 30 over `w_1` and
+    `$**` (measured 2026-12-10, 2026-12-11): the access planner builds the
+    root's children by the lowest index each uses and gives the `AND` up at
+    an `$or` it cannot build (two scans of `$**` entries, which may not be
+    intersected), so the scan of the clause after it is never made."""
     query = {"$or": [{"x": 3, "y": 1}, {"z": 0}], "w": 1}
-    want = _checks(mongod_rs, True, indexes, query)
+    for indexes in (
+        [_WILD, "w"],
+        ["w", _WILD],
+        [_WILD, "w", "y"],
+        ["y", "w", _WILD],
+        [_WILD, "z", "w"],
+    ):
+        want = _checks(mongod_rs, True, indexes, query)
+        assert want is not None
+        assert _checks(rust_mongo, False, indexes, query) == want, indexes
+    # A clause before the `$or` in the tree is no different: the order is the
+    # indexes'.
+    query = {"w": 1, "$or": [{"x": 3, "y": 1}, {"z": 0}]}
+    for indexes in ([_WILD, "w"], ["w", _WILD]):
+        want = _checks(mongod_rs, True, indexes, query)
+        assert _checks(rust_mongo, False, indexes, query) == want, indexes
+
+
+@pytest.mark.backlog("RM-1102")
+def test_a_near_under_a_sort_counts_its_checks(rust_mongo: Any, mongod_rs: Any) -> None:
+    """mongod 8.2.11 counts 5 checks for `{g: {$near: ...}, y: 1}` sorted on
+    `x` over `g_2dsphere` and `y_1` (measured 2026-12-11); the port does not
+    model a `$near` under a sort, so this server prints none."""
+    geo = [("g", "2dsphere")]
+    point = {"$geometry": {"type": "Point", "coordinates": [1, 1]}}
+    query = {"g": {"$near": point}, "y": 1}
+    want = _checks(mongod_rs, True, [geo, "y"], query, sort=[("x", 1)])
     assert want is not None
-    assert _checks(rust_mongo, False, indexes, query) == want
+    assert _checks(rust_mongo, False, [geo, "y"], query, sort=[("x", 1)]) == want
