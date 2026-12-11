@@ -1865,7 +1865,9 @@ impl AggStream {
             secantus_core::deadline::check_for_interrupt()?;
         }
         crate::explain::plans_again();
-        let built = build(storage, &ask, true);
+        // `$indexStats` counts the sub-pipeline's reads where `$lookup` runs
+        // them (RM-966), not again for this model of its checks.
+        let built = crate::explain::order::uncounted(|| build(storage, &ask, true));
         crate::explain::plans_nothing();
         let Some((mut inner, _)) = built? else {
             self.counted = false;
