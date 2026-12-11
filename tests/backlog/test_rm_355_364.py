@@ -2503,18 +2503,218 @@ def test_a_transactions_first_statement_counts_its_admissions(
     assert answers["mongod"][1][0]["execution"]["admissions"] == (5 if causal else 4)
 
 
-@pytest.mark.backlog("RM-355")
+_TXN_STATEMENTS: dict[str, Any] = {
+    "insert": lambda c, s, i: c.insert_one({"_id": 500 + i}, session=s),
+    "update": lambda c, s, i: c.update_one({"_id": 1}, {"$set": {"q": i}}, session=s),
+    "delete": lambda c, s, i: c.delete_one({"_id": 2 + i}, session=s),
+    "find": lambda c, s, i: c.find_one({"_id": 3}, session=s),
+    "distinct": lambda c, s, i: c.distinct("x", session=s),
+    "findAndModify": lambda c, s, i: c.find_one_and_update(
+        {"_id": 4}, {"$set": {"q": i}}, session=s
+    ),
+}
+
+
+def _statement_checks(client: Any, is_mongod: bool, statement: str, before: str) -> list:
+    """The `numInterruptChecks` of the two statements of a transaction on a
+    new client's session, after `before`: nothing, a `find` on a causally
+    consistent session (the transaction's first statement then carries
+    `readConcern.afterClusterTime`), or a transaction."""
+
+    def op(d: Any) -> None:
+        address = d.client.address
+        with (
+            pymongo.MongoClient(*address, directConnection=True) as fresh_client,
+            fresh_client.start_session(causal_consistency=before == "a find") as session,
+        ):
+            coll = fresh_client[d.name].c
+            if before == "a find":
+                coll.find_one({"_id": 1}, session=session)
+            if before == "a transaction":
+                session.start_transaction()
+                coll.find_one({"_id": 1}, session=session)
+                session.commit_transaction()
+            session.start_transaction()
+            _TXN_STATEMENTS[statement](coll, session, 0)
+            _TXN_STATEMENTS[statement](coll, session, 1)
+            session.commit_transaction()
+
+    with no_timed_yields(client):
+        lines, _ = logged(
+            client,
+            is_mongod,
+            seed,
+            op,
+            keep=frozenset({"insert", "find", "update", "delete", "distinct", "findAndModify"}),
+            also_ns=_TXNS,
+        )
+    return [
+        a.get("numInterruptChecks")
+        for _, a in lines
+        if a.get("ns") != "config.transactions"
+        and next(iter(a.get("command", {})), "") in _TXN_STATEMENTS
+    ][-2:]
+
+
+@pytest.mark.backlog_fixed("RM-355")
+@pytest.mark.parametrize("before", ["nothing", "a find", "a transaction"])
+@pytest.mark.parametrize("statement", sorted(_TXN_STATEMENTS))
 def test_a_transactions_first_statement_counts_its_interrupt_checks(
-    rust_mongo: Any, mongod_rs: Any
+    statement: str, before: str, rust_mongo: Any, mongod_rs: Any
 ) -> None:
-    """What is left of a transaction's first statement over a new client's
-    session (mongod 8.2.11, measured 2026-12-10 and 2026-12-11): its own line
-    counts 27 interrupt checks for an insert (this server prints none), 28
-    for an update, a delete, a find, an aggregate and a distinct and 32 for a
-    findAndModify; one that carries `readConcern.afterClusterTime` counts 4
-    more (31 for the insert), and one over a session that has run a
-    transaction 13 for an insert and 14 for a find. A second statement of the
-    transaction: 4, 5 and 5."""
+    """A transaction's statements count their interrupt checks as mongod
+    8.2.11 does (measured 2026-12-11). Every lock grant is a check
+    (`Locker::_lockBegin`) and so is the command's dispatch, and a
+    statement's grants are the ones its unit of work does not already hold:
+
+    - the first takes the transaction's barrier and three transition-lock
+      grants beside its global, database and collection locks, and on a new
+      client's session reads the session's history first (a nested `find`'s
+      fourteen grants and its reads: 27 for an insert, 28 for an update, a
+      delete or a find);
+    - a first statement carrying `readConcern.afterClusterTime` waits for
+      the oplog's earlier writes to be visible under a `GlobalLock` in IS (a
+      barrier, transition and global grant and one check of the wait: 4
+      more);
+    - a later statement takes the transition lock again for each of its two
+      `GlobalLock`s (4 and 5 checks), a `findAndModify` that updates the
+      database lock again inside its collection's (the barrier, transition,
+      global and database grants: 9);
+    - every statement's line counts the check its statistics read makes."""
+    answers = {
+        "rust": _statement_checks(rust_mongo, False, statement, before),
+        "mongod": _statement_checks(mongod_rs, True, statement, before),
+    }
+    assert answers["rust"] == answers["mongod"]
+    if before == "nothing" and statement == "insert":
+        assert answers["mongod"] == [27, 4]
+
+
+@pytest.mark.backlog_fixed("RM-355")
+def test_a_transactions_first_statement_over_a_stored_row_reads_it_twice(tmp_path: Any) -> None:
+    """Over a store holding the session's row (a restart), a transaction's
+    first statement refreshes through the row as a retryable write's does
+    (mongod 8.2.11, measured 2026-12-11): the history read takes one more
+    `GlobalLock`, the `local` database and the oplog (`oplog: {w: 1}` on its
+    nested `find`'s line), and a second nested `find` of the session's
+    children reads on, taking a `GlobalLock`, the database and the collection
+    again: 44 interrupt checks for an insert and 6 execution admissions, 17
+    and 2 more than over a session with no row."""
+    import os
+    import subprocess
+
+    from tests.backlog.conftest import NO_DELINQUENCY_MILLIS, rust_mongo_server
+    from tests.mongod_reference import MONGOD, _free_port, _wait_owned
+
+    def answers(client: Any, is_mongod: bool, sid: Any, txn: int) -> list:
+        def op(d: Any) -> None:
+            s = client.start_session(causal_consistency=False)
+            s._materialize(30)
+            s._server_session.session_id = sid
+            s._server_session._transaction_id = txn
+            s.start_transaction()
+            client[d.name].c.insert_one({"_id": 502}, session=s)
+            client[d.name].c.insert_one({"_id": 503}, session=s)
+            s.commit_transaction()
+
+        with no_timed_yields(client):
+            lines, _ = logged(
+                client, is_mongod, seed, op, keep=frozenset({"insert", "find"}), also_ns=_TXNS
+            )
+        return [
+            (a.get("ns") == "config.transactions", a.get("locks"), a.get("queues"))
+            if a.get("ns") == "config.transactions"
+            else (False, a.get("numInterruptChecks"), a.get("queues"))
+            for _, a in lines
+        ]
+
+    def first_write(client: Any) -> tuple[Any, int]:
+        s = client.start_session()
+        client[fresh("hist")].c.insert_one({"_id": 1}, session=s)
+        return dict(s.session_id), int(s._server_session.transaction_id)
+
+    store = str(tmp_path / "mongod")
+    os.makedirs(store)
+    port = _free_port()
+
+    def start() -> tuple[Any, Any]:
+        proc = subprocess.Popen(
+            [
+                MONGOD,
+                "--port",
+                str(port),
+                "--dbpath",
+                store,
+                "--quiet",
+                "--replSet",
+                "backlog",
+                "--setParameter",
+                f"delinquentAcquisitionIntervalMillis={NO_DELINQUENCY_MILLIS}",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.STDOUT,
+        )
+        assert _wait_owned(proc, port, 30)
+        uri = f"mongodb://127.0.0.1:{port}/"
+        boot = pymongo.MongoClient(uri, directConnection=True, serverSelectionTimeoutMS=10_000)
+        with contextlib.suppress(pymongo.errors.OperationFailure):
+            boot.admin.command(
+                {
+                    "replSetInitiate": {
+                        "_id": "backlog",
+                        "members": [{"_id": 0, "host": f"127.0.0.1:{port}"}],
+                    }
+                }
+            )
+        deadline = time.monotonic() + 60
+        while not (
+            (h := boot.admin.command("hello")).get("isWritablePrimary")
+            and "logicalSessionTimeoutMinutes" in h
+        ):
+            assert time.monotonic() < deadline
+            time.sleep(0.2)
+        boot.close()
+        return proc, pymongo.MongoClient(
+            uri, directConnection=True, serverSelectionTimeoutMS=10_000
+        )
+
+    got = {}
+    proc, client = start()
+    try:
+        sid, txn = first_write(client)
+        client.close()
+        proc.terminate()
+        proc.wait(30)
+        proc, client = start()
+        got["mongod"] = answers(client, True, sid, txn)
+    finally:
+        client.close()
+        proc.terminate()
+        proc.wait(30)
+    rust_store = tmp_path / "rust"
+    with rust_mongo_server(rust_store) as client:
+        sid, txn = first_write(client)
+    with rust_mongo_server(rust_store) as client:
+        got["rust"] = answers(client, False, sid, txn)
+    assert got["mongod"][2][1] == 44
+    assert got["rust"] == got["mongod"]
+
+
+@pytest.mark.backlog("RM-355")
+@pytest.mark.parametrize("read_only", [False, True])
+def test_a_transactions_commit_counts_its_interrupt_checks(
+    read_only: bool, rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """What is left of `commitTransaction`: its line counts 16 interrupt
+    checks after writes and 17 after reads on mongod 8.2.11 (measured
+    2026-12-11; this server prints none). They are the dispatch's and one
+    for each lock grant the commit makes, which `serverStatus.locks` counts
+    server-wide as the global lock in `w` once and `r` three times, the
+    barrier `r` twice, the transition lock `w` five times, and the database
+    and collection `w` twice (a read-only commit: global `w` twice and `r`
+    three times, barrier `r` twice and `w` once, transition `w` six times,
+    database and collection `w` once). Its line's own `locks` print the
+    transaction's cumulative counts, as a statement's `q` lines do."""
     answers = {}
     for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
 
@@ -2525,16 +2725,23 @@ def test_a_transactions_first_statement_counts_its_interrupt_checks(
                 fresh_client.start_session(causal_consistency=False) as session,
             ):
                 session.start_transaction()
-                fresh_client[d.name].c.insert_one({"_id": 500}, session=session)
-                fresh_client[d.name].c.insert_one({"_id": 501}, session=session)
+                if read_only:
+                    fresh_client[d.name].c.find_one({"_id": 1}, session=session)
+                else:
+                    fresh_client[d.name].c.insert_one({"_id": 950}, session=session)
                 session.commit_transaction()
 
         with no_timed_yields(client):
             lines, _ = logged(
-                client, is_mongod, seed, op, keep=frozenset({"insert", "find"}), also_ns=_TXNS
+                client,
+                is_mongod,
+                seed,
+                op,
+                keep=frozenset({"commitTransaction"}),
+                also_ns=frozenset({"admin.$cmd"}),
             )
-        own = [a for _, a in lines if a.get("ns") != "config.transactions"]
-        answers[server] = [a.get("numInterruptChecks") for a in own[-2:]]
+        answers[server] = _line(lines, "commitTransaction").get("numInterruptChecks")
+    assert answers["mongod"] == (17 if read_only else 16)
     assert answers["rust"] == answers["mongod"]
 
 

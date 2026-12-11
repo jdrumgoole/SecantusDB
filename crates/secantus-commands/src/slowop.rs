@@ -162,7 +162,9 @@ pub(crate) fn statement_line(component: &'static str, mut attr: Document, worked
         if let Some(lm) = &sink.locks {
             if component == "STORAGE" {
                 crate::lock_manager::note_server_grant("Global", crate::lock_manager::Mode::Is);
-            } else {
+            } else if !crate::lock_manager::in_transaction_command() {
+                // A transaction's statement line reads no storage
+                // statistics under a lock of its own (RM-355).
                 crate::lock_manager::log_lock(lm);
             }
         }
@@ -775,8 +777,27 @@ pub fn with_interrupt_checks(
     let of_collection = |coll: Option<&str>| {
         coll.is_some_and(|c| crate::opdebug::collection_type(ctx, &ctx.db_name, c) != "view")
     };
-    let counted = !request.contains_key("autocommit")
-        && match name {
+    // A statement of a transaction counts its checks where it takes the
+    // transaction's locks and unstashes it (RM-355): the statements whose
+    // counts are measured against mongod 8.2.11. Others print none until
+    // theirs are (`createIndexes`, `create`, `getMore`, the collection
+    // readers).
+    let in_transaction = request.contains_key("autocommit");
+    let counted = if in_transaction {
+        ctx.replica_set_name.is_some()
+            && matches!(
+                name,
+                "insert"
+                    | "update"
+                    | "delete"
+                    | "find"
+                    | "distinct"
+                    | "findAndModify"
+                    | "aggregate"
+            )
+            && (name != "aggregate" || pipeline_counted())
+    } else {
+        match name {
             "find" | "count" | "distinct" => of_collection(target_collection(name, request)),
             // A pipeline over a collection, when it counted its checks.
             "aggregate" => pipeline_counted() && of_collection(target_collection(name, request)),
@@ -822,7 +843,8 @@ pub fn with_interrupt_checks(
                     })
             }
             _ => false,
-        };
+        }
+    };
     if counted && !secantus_core::deadline::is_unmatched() {
         attr.insert(
             "numInterruptChecks",

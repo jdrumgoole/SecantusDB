@@ -579,55 +579,59 @@ These are explicit non-goals. Don't add them without a reason.
         too), 2 ingress and 3 execution admissions
         (`test_a_transactions_first_statement_logs_its_history_read`), and
         the statement's own line counts the transition lock six times, the
-        nested read having taken its operation's command-level one. Still
-        open, measured 2026-12-11 on mongod 8.2.11 (`numInterruptChecks`
-        of a transaction's statements is not printed at all until these
-        are explained):
-        - the statement's execution admissions (done 2026-12-11): a first
-          statement counts the history read's three (its find of the
-          session's row, the nested `find` and the read of the statistics
-          for the nested line), the unstash's own global lock, and, when it
-          carries `readConcern.afterClusterTime` (pymongo's causal
-          consistency sends it on every statement after a session's first
-          command), one more whose source is NOT yet found (it is not a
-          lock of `waitForReadConcern`, `_waitUntilClusterTimeForRead` or a
-          logged nested command; it also counts 4 interrupt checks): 4
-          over a session no command used, 5 over one a `find` or `ping`
-          used, 2 over a session that ran a transaction or a retryable
-          write, 1 without causal consistency. This server takes the extra
-          one as a global IS under no counted lock
-          (`tests/backlog/test_rm_355_364.py::
-          test_a_transactions_first_statement_counts_its_admissions`), and
-          the statement's own line takes no admission for its statistics
-          read (`log_lock`); the matrix over the session's earlier command
-          and causal consistency matches mongod's;
-        - interrupt checks: a first statement over a new client's session
-          counts 27 for an insert, 28 for update, delete, find, aggregate,
-          count and distinct, 32 for a `findAndModify` (4 more with
-          `afterClusterTime`): 18 more than the
-          same statement over a session already read (9, 10, 14), which is
-          the nested `find`'s 14 lock grants and the four the retryable
-          history read counts (`Locker::lock` checks for interrupt each
-          time a grant succeeds, `locker.cpp` line 982). A later statement
-          counts 4 (insert), 5 (update, delete, find, aggregate, count,
-          distinct) or 9 (`findAndModify`), the first of a later
-          transaction 13, 14 or 18 and its execution admissions 2; this
-          server's transaction statements count 3 or 4 fewer. The restore
-          of the stashed locks (`Locker::restoreLockState`, each grant a
-          check) is 5 for a statement holding five locks, which explains
-          the 5 but not the insert's 4;
-        - `commitTransaction` prints 16 or 17 checks and takes
-          `MultiDocumentTransactionsBarrier` r2, which this server's commit
-          line does not (`Repw1 Glor1w1 Datw1`);
-        - a transaction's statement lines print `r` 1 on the barrier and
-          the global lock (the storage-statistics read, a `GlobalLock` IS);
-          this server's print the global `r` after a refresh and never the
-          barrier's;
-        - a store holding the session's row (a restart) refreshes through
-          the history's row read, which a transaction's refresh does not
-          make here (`row_txn` is `None`).
-        A statement's lock grants are counted by mongod and not here (the
-        `holds_covering` re-use path takes none).
+        nested read having taken its operation's command-level one.
+        Since 2026-12-11 a transaction's statements print
+        `numInterruptChecks`, counted as mongod 8.2.11 counts them: every
+        lock grant is a check (`Locker::_lockBegin`) and so is the command's
+        dispatch. A first statement takes the barrier and three
+        transition-lock grants beside its global, database and collection
+        locks; on a new client's session the history read's nested `find`
+        and its own line's statistics read come first (27 for an insert, 28
+        for an update, a delete or a find); one carrying
+        `readConcern.afterClusterTime` waits for the oplog's earlier writes
+        to be visible first, under a `GlobalLock` in IS (barrier, transition
+        and global grants and one check, 4 more, an execution admission and
+        the barrier `r` 2 on its lines); a later statement takes the
+        transition lock again for each of its two `GlobalLock`s, its other
+        locks being its unit of work's own (`unlockPending`: no grant, no
+        check) -- 4 for an insert or a `distinct`, 5 for the readers and
+        writers that plan; a `findAndModify` that updates takes the
+        database lock again inside its collection's (`performUpdate`'s
+        `AutoGetDb`: barrier, transition, global and database grants), 9; a
+        statement's line counts the one check its statistics read makes, no
+        grant and no ticket; a transaction's nested read takes the barrier
+        in IS beside the global lock (barrier `r` 1 on the statement lines);
+        a store holding the session's row (a restart) reads it through the
+        oplog and a second nested `find` (44 for an insert), as a retryable
+        write does
+        (`test_a_transactions_first_statement_counts_its_interrupt_checks`,
+        `test_a_transactions_first_statement_over_a_stored_row_reads_it_twice`).
+        Still open, measured 2026-12-11 on mongod 8.2.11:
+        - `commitTransaction` prints 16 checks after writes and 17 after
+          reads, which are the dispatch's and one for each grant its
+          operations make: `serverStatus.locks` over a write commit counts
+          global `w` 1 and `r` 3, barrier `r` 2, transition `w` 5 and
+          database and collection `w` 2 (a read-only commit: global `w` 2
+          and `r` 3, barrier `r` 2 and `w` 1, transition `w` 6, database and
+          collection `w` 1), of which its line's own `locks` show five more
+          than the transaction's earlier counts (barrier `r`, transition
+          `w`, global `r`, database `w`, collection `w`); the line prints
+          the transaction's cumulative counts, this server's only the
+          commit's. This server prints no checks for it. Where the other ten
+          grants come from (the commit's oplog and `config.transactions`
+          writes, its write-concern wait's global IS) is not traced;
+        - the same `afterClusterTime` wait (a `GlobalLock` in IS under a
+          ticket, which on a primary takes the transition lock too, and two
+          checks) is made by a non-transaction read carrying the field
+          (pymongo's causal consistency sends it on every read after a
+          session's first command): its line counts 7 checks and 3 execution
+          admissions, `ReplicationStateTransition: {w: 1}` and global `r` 2,
+          where this server's counts 4, 2 and none of them;
+        - a restart with a session row that a committed TRANSACTION left
+          (not a retryable write's) is not measured;
+        - the checks of a transaction's other commands (`create`,
+          `createIndexes`, `count`, a pipeline that does not count its own)
+          are not where mongod's are, and print none.
         Since 2026-12-10 a collectionless `aggregate`'s `$lookup`
         and `$unionWith` take an execution ticket for each global IS they
         take (the command's own is let go), so the line's admissions match
@@ -644,7 +648,7 @@ These are explicit non-goals. Don't add them without a reason.
         needs that failpoint (or a build slow enough to observe) first.
       **Decided (Joe, 2026-11-08): build mongod's execution admission control in full, the faithful option: the ingress controller, then the read and write ticket pools with `throughputProbing` (replacing `admission.rs`'s opt-in write tickets), then the per-command admission counts, so the concurrency cap is on by default as on mongod. Several PRs, in that order.** The ingress controller landed 2026-11-08, the ticket pools 2026-11-09, and the per-command admission counts on the line 2026-11-09; what is left is above.
       Backlog-ID: RM-355
-      Verify: tests/backlog/test_rm_355_364.py::test_a_transactions_first_statement_counts_its_interrupt_checks
+      Verify: tests/backlog/test_rm_355_364.py::test_a_transactions_commit_counts_its_interrupt_checks
 - [ ] **mongod's `validate` sometimes warns on `config.image_collection`'s
       `_id_` after this server served a mongod-written store.** In
       `test_secantus_serves_the_phase_0b_store_mongod_wrote` (RM-723's
