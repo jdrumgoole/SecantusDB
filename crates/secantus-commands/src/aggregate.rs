@@ -1022,6 +1022,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         crate::explain::plans_nothing();
                     }
                 }
+                let checks_before_planning = secantus_core::deadline::interrupt_checks();
                 if geonear_candidate_none || leads_geo_near {
                     let ask = crate::agg_stream::Ask {
                         db: &ctx.db_name,
@@ -1060,7 +1061,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         hint,
                         collation.as_ref(),
                     ) {
-                        let _ = crate::explain::summary::plan_summary(doc, ctx);
+                        plan_checked_unless_express(doc, ctx, checks_before_planning);
                         secantus_core::deadline::pipeline_counted();
                     }
                     // A `$sort` after an SBE `$group`, or after stages that
@@ -1082,7 +1083,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         )
                         .is_some();
                     if sorted_after_sbe {
-                        let _ = crate::explain::summary::plan_summary(doc, ctx);
+                        plan_checked_unless_express(doc, ctx, checks_before_planning);
                         secantus_core::deadline::pipeline_counted();
                     }
                     let deferred = crate::agg_stream::Deferred {
@@ -1914,6 +1915,32 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         },
         "ok": 1.0,
     })
+}
+
+/// Plan `doc`'s front for its planner's interrupt checks, as a `batchSize:
+/// 0` aggregate does, except an `_id` point query's express executor, which
+/// mongod builds when its first `getNext` asks, in the `getMore` that
+/// [`express_get_more_check`] makes it in (measured 8.2.11, 2026-12-11: 4
+/// then 5, not 5 then 4).
+fn plan_checked_unless_express(doc: &Document, ctx: &CommandContext, before: i64) {
+    let summary = crate::explain::summary::plan_summary(doc, ctx);
+    if summary
+        .as_deref()
+        .is_some_and(|s| s.starts_with("EXPRESS_IXSCAN"))
+    {
+        secantus_core::deadline::count_checks(before - secantus_core::deadline::interrupt_checks());
+    }
+}
+
+/// The express executor's planning check, made by the first `getMore` of a
+/// `batchSize: 0` aggregate over an `_id` point query.
+pub(crate) fn express_get_more_check(doc: &Document, ctx: &CommandContext) {
+    let before = secantus_core::deadline::interrupt_checks();
+    let summary = crate::explain::summary::plan_summary(doc, ctx);
+    secantus_core::deadline::count_checks(before - secantus_core::deadline::interrupt_checks());
+    if summary.is_some_and(|s| s.starts_with("EXPRESS_IXSCAN")) {
+        let _ = secantus_core::deadline::check_for_interrupt();
+    }
 }
 
 /// `aggregate` run for its first batch inside another command: a streamed

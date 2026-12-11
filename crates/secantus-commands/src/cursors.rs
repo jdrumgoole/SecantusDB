@@ -1961,6 +1961,7 @@ fn deferred_get_more(
     let size = batch_size.filter(|n| *n > 0).unwrap_or(i64::MAX);
     cursor.insert("batchSize", Bson::Int64(size));
     run.insert("cursor", cursor);
+    crate::aggregate::express_get_more_check(&command, ctx);
     let reply = match crate::aggregate::aggregate(&run, ctx) {
         Ok(reply) if reply.ok_number() != Ok(0.0) => reply,
         Ok(reply) => {

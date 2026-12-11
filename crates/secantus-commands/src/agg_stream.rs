@@ -152,10 +152,12 @@ fn pipeline_lookup<'a>(
     if spec.contains_key("localField") || spec.contains_key("foreignField") {
         return None;
     }
-    // The stages its own pipeline runs are ones whose calls are counted.
+    // The stages its own pipeline runs are ones whose calls are counted, or
+    // a `$sort`, which the query layer takes with the `$match` before it
+    // (RM-1101).
     if !pipeline
         .iter()
-        .all(|s| COUNTED_STAGES.contains(&stage_name(s)))
+        .all(|s| COUNTED_STAGES.contains(&stage_name(s)) || stage_name(s) == "$sort")
     {
         return None;
     }
@@ -163,8 +165,22 @@ fn pipeline_lookup<'a>(
     let uses = |s: &Bson| crate::aggregate::uses_variable(s, let_spec);
     let once = !pipeline.iter().any(uses);
     // A cache over a prefix of the stages that does not reach the first
-    // correlated one is not modelled.
-    if !once && !pipeline.first().is_some_and(uses) {
+    // correlated one is not modelled. The optimizer has moved each `$match`
+    // ahead of a `$sort` and joined the `$match`es in a row into one, so
+    // the first stage is that one (measured 8.2.11, 2026-12-11: `[{$match:
+    // {y: 1}}, {$match: {$expr: ...$$v}}]` counts as the one `$match`, no
+    // cache serving its first).
+    let optimized = crate::explain::hoist::hoist_runnable(pipeline);
+    let matches_in_a_row = optimized
+        .iter()
+        .take_while(|s| stage_name(s) == "$match")
+        .count();
+    let first_correlated = if matches_in_a_row > 0 {
+        optimized[..matches_in_a_row].iter().any(uses)
+    } else {
+        optimized.first().is_some_and(uses)
+    };
+    if !once && !first_correlated {
         return None;
     }
     let options = storage.get_collection_options(db, from).ok()?;
@@ -255,6 +271,15 @@ pub(crate) fn open(ctx: &CommandContext, ask: &Ask) -> Result<Option<Opened>, Co
     let batch = if ask.batch_size == 0 {
         if cursor.counted {
             secantus_core::deadline::pipeline_counted();
+        }
+        // An `_id` point query's express executor is built by its first
+        // `getNext`: the planning check this open made is the `getMore`'s.
+        if summary
+            .as_deref()
+            .is_some_and(|s| s.starts_with("EXPRESS_IXSCAN"))
+        {
+            secantus_core::deadline::count_checks(-1);
+            cursor.express_check_owed = true;
         }
         StreamedBatch {
             docs: Vec::new(),
@@ -422,7 +447,7 @@ fn build(
     // plan's (RM-1101). Its sorter is held to the command's budget, spills
     // and counts as mongod's does (RM-326, RM-399).
     let flags = crate::explain::order::StreamFlags {
-        sorts_documents: !buffered && query.sort.is_some() && !query.rest.is_empty(),
+        sorts_documents: query.sort.is_some() && (buffered || !query.rest.is_empty()),
         ..Default::default()
     };
     let planned = if tries {
@@ -568,7 +593,7 @@ fn build(
     cursor.in_plan = in_plan;
     // A `$lookup` mongod runs whole in its slot-based engine counts the
     // calls of its plan's stages (RM-1101).
-    if sbe && !buffered && !ask.command.contains_key("autocommit") {
+    if sbe && !buffered {
         let joined = lookup_at.filter(|at| mixed || hoisted.len() == at + 1);
         cursor.joined = joined
             .and_then(|at| plain_lookup(&hoisted[at..=at]))
@@ -587,6 +612,13 @@ fn build(
                 streamed: mixed,
                 calls: Vec::new(),
             });
+    }
+    // In a transaction the foreign collection is locked beside the local
+    // one (a lock-free read takes neither): one more grant and check
+    // (measured 8.2.11, 2026-12-11: the plain count plus the statement's
+    // own, plus one).
+    if cursor.joined.is_some() && ask.command.contains_key("autocommit") {
+        crate::lock_manager::note_secondary_collection_lock()?;
     }
     // A plan chosen by trial is named as it ran (RM-598: mongod 8.2.11's
     // line and plan cache entry both name the trial's winner), a rooted
@@ -1753,6 +1785,14 @@ struct AggStream {
     sub_ticks: u32,
     /// The read's filter is an `_id` point query.
     express_lead: bool,
+    /// The planning check of an express executor, which mongod makes when
+    /// its first `getNext` builds it: a `batchSize: 0` aggregate's is the
+    /// first `getMore`'s (measured 8.2.11, 2026-12-11: 4 then 5).
+    express_check_owed: bool,
+    /// A transaction's statement has locked the foreign collection of its
+    /// `$lookup` sub-pipelines: the lock is held to the transaction's end,
+    /// so only the first acquisition is a grant.
+    foreign_locked: bool,
     /// The `$lookup`s whose uncorrelated sub-pipeline has run, whose result
     /// mongod's sequential document cache keeps for the rest.
     cached: Vec<Option<u64>>,
@@ -1853,6 +1893,8 @@ impl AggStream {
             joined: None,
             sub_ticks: secantus_core::deadline::FRESH_TICKS,
             express_lead: false,
+            express_check_owed: false,
+            foreign_locked: false,
             cached: vec![None; stages_len],
             absorbs: (0..stages_len)
                 .map(|i| absorbs_unwind(&stages_copy, i))
@@ -1928,10 +1970,26 @@ impl AggStream {
         // cached too: the first two runs of a shape are trials, each with a
         // check of its own, and the rest run the cached plan.
         let spec_key = format!("{}", Bson::Document(spec.clone()));
-        if crate::explain::plan_cache::forced_trial(storage, &self.db, sub.from, &spec_key) {
-            secantus_core::deadline::check_for_interrupt()?;
+        if self.command.contains_key("autocommit")
+            && !std::mem::replace(&mut self.foreign_locked, true)
+        {
+            crate::lock_manager::note_secondary_collection_lock()?;
         }
+        let trial =
+            crate::explain::plan_cache::forced_trial(storage, &self.db, sub.from, &spec_key);
+        // Its executor is prepared under a lock of its own (the global IS
+        // grant, ticket and check of `AutoGetCollectionForRead`), let go
+        // before the cursor stage's first load takes another (measured
+        // 8.2.11, 2026-12-11: two global grants and two tickets for each
+        // local document).
+        crate::lock_manager::let_statement_ticket_go();
+        crate::lock_manager::global_read()?;
         crate::explain::plans_again();
+        // The runs after the trials follow the cached plan: one check for
+        // each scan, none for the enumeration.
+        if !trial {
+            crate::explain::plan_is_cached();
+        }
         // `$indexStats` counts the sub-pipeline's reads where `$lookup` runs
         // them (RM-966), not again for this model of its checks.
         let built = crate::explain::order::uncounted(|| build(storage, &ask, true));
@@ -2464,6 +2522,9 @@ impl StreamCursor for AggStream {
     ) -> Result<StreamedBatch, CommandError> {
         let _active = secantus_core::collation::activate(self.collation.as_ref());
         let _notablescan = crate::notablescan::aggregate_on(self.notablescan.clone());
+        if std::mem::take(&mut self.express_check_owed) {
+            let _ = secantus_core::deadline::check_for_interrupt();
+        }
         // The pipeline's interrupt checker goes on from where the last
         // batch left it.
         if self.counted {

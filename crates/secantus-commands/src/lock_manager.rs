@@ -1920,6 +1920,15 @@ pub fn note_nested_collection_create_lock(db: &str) -> Result<(), MaxTimeMsExpir
     secantus_core::deadline::check_for_interrupt()
 }
 
+/// A transaction's read of a second collection (a slot-based `$lookup`'s
+/// foreign one) locks it in IS beside the first: a grant, and the check it
+/// makes (RM-355).
+pub fn note_secondary_collection_lock() -> Result<(), crate::CommandError> {
+    note_operation_lock("Collection", Mode::Is, false);
+    secantus_core::deadline::check_for_interrupt()?;
+    Ok(())
+}
+
 /// The check a transaction statement's line counts whose operation took no
 /// global lock of its own (RM-355).
 pub fn note_statement_finished() {

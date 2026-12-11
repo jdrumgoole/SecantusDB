@@ -786,7 +786,21 @@ fn running_refusal(
     }
     if name == "aggregate" {
         if let Some(Bson::Array(pipeline)) = doc.get("pipeline") {
-            return stage_refusal(pipeline);
+            let refusal = stage_refusal(pipeline);
+            // The refused statement ran no plan, and counts its checks as
+            // the statements it would have been: the locks' and dispatch's
+            // (measured 8.2.11, 2026-12-11: 27 for `$unionWith`,
+            // `$collStats`, `$indexStats`, `$out` and `$merge`, a planning
+            // check short of a `$match`'s 28).
+            if refusal.is_some()
+                && !pipeline.iter().any(|s| {
+                    s.as_document()
+                        .is_some_and(|d| d.contains_key("$planCacheStats"))
+                })
+            {
+                secantus_core::deadline::pipeline_counted();
+            }
+            return refusal;
         }
         return None;
     }
@@ -970,7 +984,20 @@ fn statement(
     // new client's transaction, as for one that runs).
     let mut refused_after_locks: Option<Document> = None;
     let target = match before {
-        Before::Abort(reply) if name == "createIndexes" => {
+        // An aggregate's refused stage too: its pipeline is parsed after
+        // the statement's locks are taken (measured 8.2.11, 2026-12-11: 27
+        // for `$unionWith`, `$collStats`, `$indexStats`, `$out` and
+        // `$merge`, a first statement's with no planning check).
+        Before::Abort(reply)
+            if name == "createIndexes"
+                || (name == "aggregate"
+                    && !doc.get_array("pipeline").is_ok_and(|p| {
+                        p.iter().any(|s| {
+                            s.as_document()
+                                .is_some_and(|d| d.contains_key("$planCacheStats"))
+                        })
+                    })) =>
+        {
             refused_after_locks = Some(reply);
             None
         }

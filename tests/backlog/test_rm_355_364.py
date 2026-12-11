@@ -5098,15 +5098,31 @@ def test_a_transactions_get_more_counts_its_interrupt_checks(
     assert all(checks is not None for _, checks, _ in answers["mongod"])
 
 
-@pytest.mark.backlog("RM-355")
-@pytest.mark.parametrize("label", ["lookup", "lookup with a pipeline", "union"])
+@pytest.mark.backlog_fixed("RM-355")
+@pytest.mark.parametrize(
+    "label",
+    [
+        "lookup",
+        "lookup with a pipeline",
+        "union",
+        "collStats",
+        "indexStats",
+        "out",
+        "merge",
+    ],
+)
 def test_a_transactions_pipeline_stages_count_their_interrupt_checks(
     label: str, rust_mongo: Any, mongod_rs: Any
 ) -> None:
-    """A transaction's `$lookup` (29 for a `localField` lookup, 31 for the
-    `pipeline` form) or `$unionWith` (27) over a collection counts the
-    classic stages' checks (measured 8.2.11, 2026-12-11); this server
-    prints none, 42 and none."""
+    """A transaction's `$lookup` over a collection counts the plain count
+    and the statement's, with one more grant for the foreign collection's
+    lock (29 for a `localField` lookup, 31 for the `pipeline` form over
+    twelve documents: the first acquisition is a grant, the transaction
+    holds it after) on mongod 8.2.11 (measured 2026-12-11). The stages a
+    transaction refuses (`$unionWith`, `$collStats`, `$indexStats`, `$out`,
+    `$merge`) are refused after the statement's locks, so their lines
+    count 27, a `$match`'s 28 without its planning check. This server
+    printed none (and 42 for the `pipeline` form)."""
     stage = {
         "lookup": {"$lookup": _FOREIGN_LOOKUP},
         "lookup with a pipeline": {
@@ -5118,6 +5134,10 @@ def test_a_transactions_pipeline_stages_count_their_interrupt_checks(
             }
         },
         "union": {"$unionWith": "f"},
+        "collStats": {"$collStats": {"count": {}}},
+        "indexStats": {"$indexStats": {}},
+        "out": {"$out": "o"},
+        "merge": {"$merge": {"into": "o"}},
     }[label]
     answers = {}
     for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
@@ -5135,6 +5155,36 @@ def test_a_transactions_pipeline_stages_count_their_interrupt_checks(
             lines, _ = logged(
                 client, is_mongod, _seed_with_foreign, op, keep=frozenset({"aggregate"})
             )
+        answers[server] = [
+            a.get("numInterruptChecks")
+            for _, a in lines
+            if next(iter(a.get("command", {})), "") == "aggregate"
+        ]
+    assert answers["mongod"] and all(n is not None for n in answers["mongod"])
+    assert answers["rust"] == answers["mongod"]
+
+
+@pytest.mark.backlog("RM-355")
+def test_a_transactions_refused_plan_cache_stats_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """A transaction's `$planCacheStats` is refused with 25 checks on mongod
+    8.2.11 (measured 2026-12-11), two short of the other refused stages'
+    27: it names no collection's locks the way they do. This server prints
+    none."""
+    answers = {}
+    for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
+
+        def op(d: Any) -> None:
+            with (
+                pymongo.MongoClient(*d.client.address, directConnection=True) as fc,
+                fc.start_session(causal_consistency=False) as s,
+            ):
+                s.start_transaction()
+                list(fc[d.name].c.aggregate([{"$planCacheStats": {}}], session=s))
+
+        with no_timed_yields(client):
+            lines, _ = logged(client, is_mongod, seed, op, keep=frozenset({"aggregate"}))
         answers[server] = [
             a.get("numInterruptChecks")
             for _, a in lines
