@@ -2029,55 +2029,49 @@ def _capped(d: Any) -> None:
 #: lock, a view's refusal takes a write round and the last-op waits, an upsert
 #: that creates its collection reads its `_id` by IDHACK (measured 8.2.11,
 #: 2026-12-10, RM-1103).
+def _w1_on(d: Any, name: str) -> Any:
+    """`d`'s collection `name` through a client that sends no retryable
+    writes, writing under `w: 1`: `_w1(...).database.x` drops the concern."""
+    return _plain(d).get_collection(name, write_concern=WriteConcern(w=1))
+
+
 _FIND_AND_MODIFY_CAPPED = {
-    "in place": lambda d: _w1(_plain(d)).database.cap.find_one_and_update(
-        {"_id": 2}, {"$set": {"x": 3}}
-    ),
-    "grows": lambda d: _w1(_plain(d)).database.cap.find_one_and_update(
-        {"_id": 1}, {"$set": {"a": 1}}
-    ),
-    "shrinks": lambda d: _w1(_plain(d)).database.cap.find_one_and_update(
-        {"_id": 2}, {"$unset": {"x": 1}}
-    ),
-    "grows by a field": lambda d: _w1(_plain(d)).database.cap.find_one_and_update(
+    "in place": lambda d: _w1_on(d, "cap").find_one_and_update({"_id": 2}, {"$set": {"x": 3}}),
+    "grows": lambda d: _w1_on(d, "cap").find_one_and_update({"_id": 1}, {"$set": {"a": 1}}),
+    "shrinks": lambda d: _w1_on(d, "cap").find_one_and_update({"_id": 2}, {"$unset": {"x": 1}}),
+    "grows by a field": lambda d: _w1_on(d, "cap").find_one_and_update(
         {"x": 1}, {"$set": {"x": 3, "b": "abcdef"}}
     ),
-    "grows, pipeline": lambda d: _w1(_plain(d)).database.cap.find_one_and_update(
+    "grows, pipeline": lambda d: _w1_on(d, "cap").find_one_and_update(
         {"_id": 1}, [{"$set": {"a": 1}}]
     ),
-    "replaces": lambda d: _w1(_plain(d)).database.cap.find_one_and_replace({"_id": 1}, {"zz": 1}),
-    "grows, retryable": lambda d: _w1(d).database.cap.find_one_and_update(
-        {"_id": 1}, {"$set": {"a": 1}}
-    ),
-    "removes": lambda d: _w1(_plain(d)).database.cap.find_one_and_delete({"_id": 2}),
-    "removes nothing": lambda d: _w1(_plain(d)).database.cap.find_one_and_delete({"_id": 9}),
-    "finds nothing": lambda d: _w1(_plain(d)).database.cap.find_one_and_update(
-        {"_id": 9}, {"$set": {"x": 3}}
-    ),
-    "upserts": lambda d: _w1(_plain(d)).database.cap.find_one_and_update(
+    "replaces": lambda d: _w1_on(d, "cap").find_one_and_replace({"_id": 1}, {"zz": 1}),
+    "grows, retryable": lambda d: d.get_collection(
+        "cap", write_concern=WriteConcern(w=1)
+    ).find_one_and_update({"_id": 1}, {"$set": {"a": 1}}),
+    "removes": lambda d: _w1_on(d, "cap").find_one_and_delete({"_id": 2}),
+    "removes nothing": lambda d: _w1_on(d, "cap").find_one_and_delete({"_id": 9}),
+    "finds nothing": lambda d: _w1_on(d, "cap").find_one_and_update({"_id": 9}, {"$set": {"x": 3}}),
+    "upserts": lambda d: _w1_on(d, "cap").find_one_and_update(
         {"_id": 9}, {"$set": {"x": 3}}, upsert=True
     ),
     "a view of it": lambda d: (
         d.command("create", "vw", viewOn="cap", pipeline=[]),
-        _expect_error(
-            lambda: _w1(_plain(d)).database.vw.find_one_and_update({"_id": 1}, {"$set": {"a": 1}})
-        ),
+        _expect_error(lambda: _w1_on(d, "vw").find_one_and_update({"_id": 1}, {"$set": {"a": 1}})),
     ),
     "a view, remove": lambda d: (
         d.command("create", "vw", viewOn="cap", pipeline=[]),
-        _expect_error(lambda: _w1(_plain(d)).database.vw.find_one_and_delete({"_id": 1})),
+        _expect_error(lambda: _w1_on(d, "vw").find_one_and_delete({"_id": 1})),
     ),
-    "an upsert by x creating its collection": lambda d: _w1(
-        _plain(d)
-    ).database.nope.find_one_and_update({"x": 1}, {"$set": {"a": 1}}, upsert=True),
-    "an upsert by an _id in creating its collection": lambda d: _w1(
-        _plain(d)
-    ).database.nope.find_one_and_update({"_id": {"$in": [1]}}, {"$set": {"a": 1}}, upsert=True),
-    "an upsert with a projection creating its collection": lambda d: _w1(
-        _plain(d)
-    ).database.nope.find_one_and_update(
-        {"_id": 1}, {"$set": {"a": 1}}, upsert=True, projection={"a": 1}
+    "an upsert by x creating its collection": lambda d: _w1_on(d, "nope").find_one_and_update(
+        {"x": 1}, {"$set": {"a": 1}}, upsert=True
     ),
+    "an upsert by an _id in creating its collection": lambda d: _w1_on(
+        d, "nope"
+    ).find_one_and_update({"_id": {"$in": [1]}}, {"$set": {"a": 1}}, upsert=True),
+    "an upsert with a projection creating its collection": lambda d: _w1_on(
+        d, "nope"
+    ).find_one_and_update({"_id": 1}, {"$set": {"a": 1}}, upsert=True, projection={"a": 1}),
 }
 
 
@@ -2086,7 +2080,16 @@ _FIND_AND_MODIFY_CAPPED = {
 def test_a_find_and_modify_of_a_capped_collection_a_view_or_a_missing_one_counts_its_checks(
     rust_mongo: Any, mongod_rs: Any, name: str
 ) -> None:
-    """Each count and lock of these lines is mongod 8.2.11's."""
+    """Each count and lock of these lines is mongod 8.2.11's, under `w: 1`:
+    a write under the replica set's default majority concern waits for its
+    optime to be majority committed, which makes two checks, or none when
+    the journal flusher committed it before the wait began (15 for
+    `upserts` against 17, mongod 8.2.12 on a loaded Linux runner, CI run
+    48774140203; 1 run in 2,500 with four to ten busy loops beside it), and
+    one fewer when the flusher's thread and the commit point have both woken
+    the waiter by the time it runs (16, 1 run in 2,000 with the flusher
+    held). Holding the flusher does not pin it, so the writes ask for no
+    wait."""
     answers = {}
     for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
         try:
@@ -2822,10 +2825,16 @@ _BUILD_SHAPES = {
 
 
 _FLUSHER = "pauseJournalFlusherBeforeFlush"
+_VOTE = "hangBeforeVoteCommitIndexBuild"
 
 
 def _held_flusher_op(
-    client: Any, op: Any, d: Any, expect_build: bool = True, settle: float = 1.0
+    client: Any,
+    op: Any,
+    d: Any,
+    expect_build: bool = True,
+    settle: float = 1.0,
+    votes: bool = True,
 ) -> Any:
     """Run `op(d)` with the journal flusher held, so that an index build
     finds its last optime not yet majority committed and waits for it, on
@@ -2841,11 +2850,29 @@ def _held_flusher_op(
     (0.3 s was too short on the Linux runners: mongod made 71 checks, not
     73, for two of the twelve shapes, CI run of 2026-12-10).
     `expect_build` False, for an operation that starts no build, ends the
-    hold after 0.6 s as before."""
+    hold after 0.6 s as before.
+
+    On mongod the build's vote for commit readiness is held too, until its
+    thread has parked on it. The thread sends the vote to its own node over
+    a connection and waits for the answer; the connection's thread signals
+    the commit as soon as it runs the vote (`runVoteCommand`,
+    `ReplIndexBuildState::onVoteRequestScheduled`). When that thread wins the
+    race the build thread finds the commit signalled before it waits and
+    makes two checks fewer (4057 against 4059 for two thousand and one
+    documents, in about one run in thirty on a loaded Linux runner with
+    mongod 8.2.12, 2.5% idle: 71 against 73 for a failed build, CI runs of
+    2026-12-10 and 11; the vote followed the build's log line by 1 or 2 ms
+    in each). `hangBeforeVoteCommitIndexBuild` parks the connection's thread
+    in front of the signal, so the build thread is always the one waiting.
+    `votes` False, for a build that fails before it votes."""
     oplog = client.local["oplog.rs"]
     is_build = {"ns": f"{d.name}.$cmd", "o.startIndexBuild": {"$exists": True}}
     before = oplog.count_documents(is_build)
     set_reply = client.admin.command("configureFailPoint", _FLUSHER, mode="alwaysOn")
+    pin_vote = "count" in set_reply and expect_build and votes
+    vote_reply = (
+        client.admin.command("configureFailPoint", _VOTE, mode="alwaysOn") if pin_vote else None
+    )
     failed: list[BaseException] = []
 
     def run() -> None:
@@ -2880,9 +2907,49 @@ def _held_flusher_op(
             worker.join(0.02)
     finally:
         client.admin.command("configureFailPoint", _FLUSHER, mode="off")
+    try:
+        if vote_reply is not None:
+            # The build, its flusher released, scans, loads its keys and votes.
+            client.admin.command(
+                {
+                    "waitForFailPoint": _VOTE,
+                    "timesEntered": vote_reply["count"] + 1,
+                    "maxTimeMS": 30_000,
+                }
+            )
+            time.sleep(settle / 2)  # its thread is parked on the vote long before
+    finally:
+        if pin_vote:
+            client.admin.command("configureFailPoint", _VOTE, mode="off")
     worker.join()
+    if expect_build:
+        _await_build_thread_lines(client, d, oplog.count_documents(is_build) - before)
     if failed:
         raise failed[0]
+
+
+def _await_build_thread_lines(client: Any, d: Any, builds: int) -> None:
+    """Wait until the log holds the line of each of `builds` index builds of
+    `d`'s database. mongod's build thread logs its line when it ends, which
+    is after it has answered the command that waits for it: a log read as
+    the command returns can lack it (CI run 48780468142, attempt 1: no build
+    thread line for two shapes). The wait is for the lines, not for a time."""
+    until = time.monotonic() + 30
+    while True:
+        have = 0
+        for raw in client.admin.command("getLog", "global")["log"]:
+            if '"Slow query"' not in raw:
+                continue
+            attr = json.loads(raw)["attr"]
+            if (
+                not attr.get("isFromUserConnection")
+                and str(attr.get("ns", "")).startswith(d.name + ".")
+                and next(iter(attr.get("command", {})), "") == "createIndexes"
+            ):
+                have += 1
+        if have >= builds or time.monotonic() > until:
+            return
+        time.sleep(0.02)
 
 
 _BUILD_LINE_FIELDS = ("numInterruptChecks", "numYields", "locks", "flowControl")
@@ -3067,7 +3134,7 @@ def test_a_build_that_meets_parallel_arrays_counts_its_interrupt_checks(
                     [{"_id": i, "a": [1, 2], "b": [3, 4]} for i in range(12)]
                 ),
                 lambda d, client=client: _held_flusher_op(
-                    client, lambda d: d.c.create_index([("a", 1), ("b", 1)]), d
+                    client, lambda d: d.c.create_index([("a", 1), ("b", 1)]), d, votes=False
                 ),
                 keep=frozenset({"createIndexes"}),
             )
