@@ -2029,99 +2029,76 @@ def _capped(d: Any) -> None:
 #: lock, a view's refusal takes a write round and the last-op waits, an upsert
 #: that creates its collection reads its `_id` by IDHACK (measured 8.2.11,
 #: 2026-12-10, RM-1103).
+def _w1_on(d: Any, name: str) -> Any:
+    """`d`'s collection `name` through a client that sends no retryable
+    writes, writing under `w: 1`: `_w1(...).database.x` drops the concern."""
+    return _plain(d).get_collection(name, write_concern=WriteConcern(w=1))
+
+
 _FIND_AND_MODIFY_CAPPED = {
-    "in place": lambda d: _w1(_plain(d)).database.cap.find_one_and_update(
-        {"_id": 2}, {"$set": {"x": 3}}
-    ),
-    "grows": lambda d: _w1(_plain(d)).database.cap.find_one_and_update(
-        {"_id": 1}, {"$set": {"a": 1}}
-    ),
-    "shrinks": lambda d: _w1(_plain(d)).database.cap.find_one_and_update(
-        {"_id": 2}, {"$unset": {"x": 1}}
-    ),
-    "grows by a field": lambda d: _w1(_plain(d)).database.cap.find_one_and_update(
+    "in place": lambda d: _w1_on(d, "cap").find_one_and_update({"_id": 2}, {"$set": {"x": 3}}),
+    "grows": lambda d: _w1_on(d, "cap").find_one_and_update({"_id": 1}, {"$set": {"a": 1}}),
+    "shrinks": lambda d: _w1_on(d, "cap").find_one_and_update({"_id": 2}, {"$unset": {"x": 1}}),
+    "grows by a field": lambda d: _w1_on(d, "cap").find_one_and_update(
         {"x": 1}, {"$set": {"x": 3, "b": "abcdef"}}
     ),
-    "grows, pipeline": lambda d: _w1(_plain(d)).database.cap.find_one_and_update(
+    "grows, pipeline": lambda d: _w1_on(d, "cap").find_one_and_update(
         {"_id": 1}, [{"$set": {"a": 1}}]
     ),
-    "replaces": lambda d: _w1(_plain(d)).database.cap.find_one_and_replace({"_id": 1}, {"zz": 1}),
-    "grows, retryable": lambda d: _w1(d).database.cap.find_one_and_update(
-        {"_id": 1}, {"$set": {"a": 1}}
-    ),
-    "removes": lambda d: _w1(_plain(d)).database.cap.find_one_and_delete({"_id": 2}),
-    "removes nothing": lambda d: _w1(_plain(d)).database.cap.find_one_and_delete({"_id": 9}),
-    "finds nothing": lambda d: _w1(_plain(d)).database.cap.find_one_and_update(
-        {"_id": 9}, {"$set": {"x": 3}}
-    ),
-    "upserts": lambda d: _w1(_plain(d)).database.cap.find_one_and_update(
+    "replaces": lambda d: _w1_on(d, "cap").find_one_and_replace({"_id": 1}, {"zz": 1}),
+    "grows, retryable": lambda d: d.get_collection(
+        "cap", write_concern=WriteConcern(w=1)
+    ).find_one_and_update({"_id": 1}, {"$set": {"a": 1}}),
+    "removes": lambda d: _w1_on(d, "cap").find_one_and_delete({"_id": 2}),
+    "removes nothing": lambda d: _w1_on(d, "cap").find_one_and_delete({"_id": 9}),
+    "finds nothing": lambda d: _w1_on(d, "cap").find_one_and_update({"_id": 9}, {"$set": {"x": 3}}),
+    "upserts": lambda d: _w1_on(d, "cap").find_one_and_update(
         {"_id": 9}, {"$set": {"x": 3}}, upsert=True
     ),
     "a view of it": lambda d: (
         d.command("create", "vw", viewOn="cap", pipeline=[]),
-        _expect_error(
-            lambda: _w1(_plain(d)).database.vw.find_one_and_update({"_id": 1}, {"$set": {"a": 1}})
-        ),
+        _expect_error(lambda: _w1_on(d, "vw").find_one_and_update({"_id": 1}, {"$set": {"a": 1}})),
     ),
     "a view, remove": lambda d: (
         d.command("create", "vw", viewOn="cap", pipeline=[]),
-        _expect_error(lambda: _w1(_plain(d)).database.vw.find_one_and_delete({"_id": 1})),
+        _expect_error(lambda: _w1_on(d, "vw").find_one_and_delete({"_id": 1})),
     ),
-    "an upsert by x creating its collection": lambda d: _w1(
-        _plain(d)
-    ).database.nope.find_one_and_update({"x": 1}, {"$set": {"a": 1}}, upsert=True),
-    "an upsert by an _id in creating its collection": lambda d: _w1(
-        _plain(d)
-    ).database.nope.find_one_and_update({"_id": {"$in": [1]}}, {"$set": {"a": 1}}, upsert=True),
-    "an upsert with a projection creating its collection": lambda d: _w1(
-        _plain(d)
-    ).database.nope.find_one_and_update(
-        {"_id": 1}, {"$set": {"a": 1}}, upsert=True, projection={"a": 1}
+    "an upsert by x creating its collection": lambda d: _w1_on(d, "nope").find_one_and_update(
+        {"x": 1}, {"$set": {"a": 1}}, upsert=True
     ),
+    "an upsert by an _id in creating its collection": lambda d: _w1_on(
+        d, "nope"
+    ).find_one_and_update({"_id": {"$in": [1]}}, {"$set": {"a": 1}}, upsert=True),
+    "an upsert with a projection creating its collection": lambda d: _w1_on(
+        d, "nope"
+    ).find_one_and_update({"_id": 1}, {"$set": {"a": 1}}, upsert=True, projection={"a": 1}),
 }
-
-
-#: The shapes of `_FIND_AND_MODIFY_CAPPED` that write nothing: no oplog entry
-#: of their own to wait for.
-_FIND_AND_MODIFY_WRITES_NOTHING = frozenset(
-    {"removes nothing", "finds nothing", "a view of it", "a view, remove"}
-)
 
 
 @pytest.mark.backlog_fixed("RM-1103")
 @pytest.mark.parametrize("name", list(_FIND_AND_MODIFY_CAPPED))
 def test_a_find_and_modify_of_a_capped_collection_a_view_or_a_missing_one_counts_its_checks(
-    rust_mongo_test_commands: Any, mongod_rs_test_commands: Any, name: str
+    rust_mongo: Any, mongod_rs: Any, name: str
 ) -> None:
-    """Each count and lock of these lines is mongod 8.2.11's. These writes
-    run under the default majority concern, which waits for the write's
-    optime to be majority committed: two checks, entering the wait and
-    waking from it, unless the journal flusher has committed it before the
-    wait begins (15 for `upserts` against 17, mongod 8.2.12 on a loaded
-    Linux runner, CI run 48774140203; about one run in 300). A write's
-    flusher is held until it is parked in that wait, so the wait is always
-    made, on both servers (`_held_flusher_op`). A shape that writes nothing
-    has no such wait to pin."""
+    """Each count and lock of these lines is mongod 8.2.11's, under `w: 1`:
+    a write under the replica set's default majority concern waits for its
+    optime to be majority committed, which makes two checks, or none when
+    the journal flusher committed it before the wait began (15 for
+    `upserts` against 17, mongod 8.2.12 on a loaded Linux runner, CI run
+    48774140203; 1 run in 2,500 with four to ten busy loops beside it), and
+    one fewer when the flusher's thread and the commit point have both woken
+    the waiter by the time it runs (16, 1 run in 2,000 with the flusher
+    held). Holding the flusher does not pin it, so the writes ask for no
+    wait."""
     answers = {}
-    for server, client, is_mongod in (
-        ("rust", rust_mongo_test_commands, False),
-        ("mongod", mongod_rs_test_commands, True),
-    ):
-        shape = _FIND_AND_MODIFY_CAPPED[name]
-        op = (
-            shape
-            if name in _FIND_AND_MODIFY_WRITES_NOTHING
-            else lambda d, client=client, shape=shape: _held_flusher_op(
-                client, shape, d, expect_build=False
-            )
-        )
+    for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
         try:
             with no_timed_yields(client):
                 lines, _ = logged(
                     client,
                     is_mongod,
                     _capped,
-                    op,
+                    _FIND_AND_MODIFY_CAPPED[name],
                     keep=frozenset({"findAndModify"}),
                 )
         finally:
