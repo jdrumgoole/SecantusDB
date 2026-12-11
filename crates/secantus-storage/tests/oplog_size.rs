@@ -142,6 +142,12 @@ fn the_oplog_is_held_to_its_size_in_whole_entries() {
         st.collection_data_size("local", "oplog.rs").unwrap(),
         bytes as i64
     );
+    // With unlogged data tables (SECANTUS_DATA_NONLOGGED) the sweep never
+    // truncates past the stable checkpoint, as on mongod; checkpoint first so
+    // the whole excess is below it.
+    if std::env::var_os("SECANTUS_DATA_NONLOGGED").is_some() {
+        st.checkpoint_now().unwrap();
+    }
     let pruned = st.prune_oplog(Some(0)).unwrap();
     assert!(pruned > 0);
     let (after, after_bytes) = held(&st);
