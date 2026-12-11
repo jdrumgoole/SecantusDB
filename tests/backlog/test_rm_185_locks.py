@@ -157,7 +157,10 @@ def _fresh(prefix: str) -> str:
 # is not a count this server can be held to. Every other count of a build is
 # fixed. So the global IS of a `createIndex` is compared as a range (Joe,
 # 2026-10-27): this server's count must be one of the counts mongod gave in
-# its five runs, least to most.
+# its five runs, least to most. With every operation logged as slow, one of
+# those global IS is the build thread's, for its own line, which it can take
+# after the command has answered: `_slow` waits for that line
+# (`_until_build_line`).
 _BUILD_POLLS = ("Global", "r")
 
 
@@ -480,9 +483,44 @@ def _slow(client: Any) -> list:
     """`_slow_cases` with every operation logged as slow."""
     client.admin.command("profile", 0, slowms=0)
     try:
-        return _deltas(client, _slow_cases(client))
+        cases = [
+            (label, _until_build_line(client, fn) if label == "createIndex" else fn)
+            for label, fn in _slow_cases(client)
+        ]
+        return _deltas(client, cases)
     finally:
         client.admin.command("profile", 0, slowms=_NEVER_SLOW)
+
+
+def _until_build_line(client: Any, fn: Callable[[], Any]) -> Callable[[], None]:
+    """`fn`, an index build, and then the wait for its build thread's
+    `Slow query` line, so that the case's window holds the global IS the
+    thread takes for that line. mongod's build thread can write it after
+    the command has answered: on Linux 8.2.12 under CPU load, 4 of 60
+    builds read 3 global IS in the window and the fourth 2 to 5 ms later,
+    each with the build's line after the command's; the 56 whose line came
+    first all read 4 (measured 2026-12-11; CI run 48877108492 read 3 in all
+    five reference runs). `getLog` takes no lock on mongod, logged or not
+    (the same, 2026-12-11), so the wait adds nothing to the window. The wait
+    is for the line, not for a time; a build that never writes one is
+    measured after 30 s."""
+
+    def run() -> None:
+        log = client.admin.command("getLog", "global")["log"]
+        last = log[-1] if log else None
+        try:
+            fn()
+        finally:
+            until = time.monotonic() + 30
+            while time.monotonic() < until and not any(
+                entry.get("msg") == "Slow query"
+                and not entry["attr"].get("isFromUserConnection")
+                and next(iter(entry["attr"].get("command", {})), "") == "createIndexes"
+                for entry in map(_log_line, _lines_after(client, last))
+            ):
+                time.sleep(0.02)
+
+    return run
 
 
 @pytest.mark.backlog_fixed("RM-299")
