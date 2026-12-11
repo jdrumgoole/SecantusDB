@@ -190,6 +190,13 @@ pub(crate) fn planned_apart() -> Timing {
     timing()
 }
 
+/// The query about to be planned is served by the plan cache's active entry:
+/// mongod builds its plan from it, one check per scan (see
+/// [`planning_checks`]).
+pub(crate) fn plan_is_cached() {
+    CACHE_SERVED.with(|c| c.set(true));
+}
+
 /// The operation plans again, as mongod's `$unionWith` does for its
 /// sub-pipeline when its cursor reaches it: its planning makes its checks
 /// again, once ([`plans_nothing`] after it).
@@ -4973,6 +4980,32 @@ fn enumerated_scans(q: &Query, catalog: &[Arc<IndexInfo>], node: Option<&Node>) 
     // counts three singles and two pairs).
     let partial_dropped = usable.len() != indexes.len();
     let usable = expand_wildcards(&usable, &parts);
+    // `QueryPlannerIXSelect::stripUnneededAssignments`: under an AND, the
+    // first equality an index unique on its one field serves is the plan,
+    // every other index's assignment cleared before the enumerator sees it
+    // (as [`candidate_uses`] does for the plans it lists; measured 8.2.11,
+    // 2026-12-11: `{_id: 1, x: 1}` over `_id_` and `x_1` counts 5 sorted by
+    // `x` or not, the one scan and the planner's check).
+    let usable = if parts.len() >= 2 && q.hint == Hint::None {
+        let leaves = leaves_of(&parts);
+        let unique = leaves
+            .iter()
+            .filter(|l| !l.derived && l.pred.len() == 1 && l.pred.contains_key("$eq"))
+            .find_map(|l| {
+                usable.iter().find(|ix| {
+                    ix.unique
+                        && ix.key.len() == 1
+                        && ix.position(&l.path) == Some(0)
+                        && ix.clustered.is_none()
+                })
+            });
+        match unique {
+            Some(ix) => vec![ix.clone()],
+            None => usable,
+        }
+    } else {
+        usable
+    };
     if usable.iter().any(|ix| {
         // A hashed field is the enumerator's like any other: an equality
         // bounds it (measured 8.2.11, 2026-12-10, RM-1102).

@@ -651,20 +651,30 @@ These are explicit non-goals. Don't add them without a reason.
         and an `_id` point query sorted by an indexed field counts the
         express executor's one check, not the enumerator's second plan
         (`test_an_id_point_query_sorted_counts_the_express_executors_one_check`).
-        Still open (measured 2026-12-11, 8.2.11):
-        - a transaction's `$lookup` behind no `_id` point query (mongod 29
-          for a `localField` lookup, 31 for the `pipeline` form, where this
-          server prints none and 42) and its `$unionWith` (27, none here)
-          (`test_a_transactions_pipeline_stages_count_their_interrupt_checks`);
-        - a classic `$lookup` whose sub-pipeline reads take one global grant
-          and ticket here and two on mongod (30 local documents: 63
-          admissions, global `r` 62, against 33 and 32), its checks
-          matching as the ticks of the sub-pipeline's checker make up the
-          difference; `{_id: 1, x: 1}` sorted by `x` over `_id_` and `x_1`
-          counts 8 where mongod counts 5 (the enumerator's plans for an
-          `_id` equality beside another indexed predicate); an `_id` point
-          aggregate with `batchSize: 0` makes its express check in the
-          first batch where mongod makes it in the `getMore`;
+        Since 2026-12-11 a transaction's `$lookup` behind no `_id` point query
+        counts the plain count and the statement's with one more grant for
+        the foreign collection's lock, the first acquisition of it being the
+        grant (29 for a `localField` lookup, 31 for the `pipeline` form over
+        twelve documents), and the stages a transaction refuses (`$unionWith`,
+        `$collStats`, `$indexStats`, `$out`, `$merge`) are refused after the
+        statement's locks and count 27
+        (`test_a_transactions_pipeline_stages_count_their_interrupt_checks`);
+        a classic `$lookup`'s sub-pipeline is prepared under a global grant
+        and ticket of its own and read under another, the plan cache's two
+        trials making the planner's checks and the runs after them one check
+        for each scan the cached plan reads
+        (`test_a_pipeline_lookup_takes_two_global_grants_for_each_local_document`);
+        `{_id: 1, x: 1}` sorted by `x` enumerates one plan, the unique
+        index's equality clearing every other assignment
+        (`test_an_id_equality_beside_an_indexed_predicate_enumerates_one_plan`);
+        and an `_id` aggregate with `batchSize: 0` makes its express check
+        in the `getMore`
+        (`test_an_id_aggregate_with_batch_size_zero_makes_its_express_check_in_the_get_more`).
+        Still open (measured 2026-12-11, 8.2.11): a refused
+        `$planCacheStats` in a transaction counts 25, none here; a
+        transaction's second statement over a collection it locked already
+        takes no grant for it again, which is modelled for one statement's
+        sub-pipelines only;
         - mongod's JournalFlusher thread takes lock grants during a majority
           commit wait, which show in `serverStatus.locks`; measured
           server-wide deltas on mongod include other background threads'
@@ -686,7 +696,7 @@ These are explicit non-goals. Don't add them without a reason.
         needs that failpoint (or a build slow enough to observe) first.
       **Decided (Joe, 2026-11-08): build mongod's execution admission control in full, the faithful option: the ingress controller, then the read and write ticket pools with `throughputProbing` (replacing `admission.rs`'s opt-in write tickets), then the per-command admission counts, so the concurrency cap is on by default as on mongod. Several PRs, in that order.** The ingress controller landed 2026-11-08, the ticket pools 2026-11-09, and the per-command admission counts on the line 2026-11-09; what is left is above.
       Backlog-ID: RM-355
-      Verify: tests/backlog/test_rm_355_364.py::test_a_transactions_pipeline_stages_count_their_interrupt_checks
+      Verify: tests/backlog/test_rm_355_364.py::test_a_transactions_refused_plan_cache_stats_counts_its_interrupt_checks
 - [ ] **mongod's `validate` sometimes warns on `config.image_collection`'s
       `_id_` after this server served a mongod-written store.** In
       `test_secantus_serves_the_phase_0b_store_mongod_wrote` (RM-723's
@@ -1002,15 +1012,23 @@ These are explicit non-goals. Don't add them without a reason.
       whose pulled buffers are cut by their bytes (a joined array of about
       300 documents in each of 200 results: mongod's 6 on the `getMore`,
       ours 4); a `pipeline` `$lookup` whose first stage no `let` variable
-      reaches but a later one does (the cache serves a prefix), whose own
-      pipeline holds a blocking stage (`$sort`, `$group`), a nested `$lookup`
-      or a `$unionWith`, or that also has `localField` / `foreignField`;
-      a `$lookup` under a transaction, over a view, a
+      reaches but a later one does behind a stage that is not a `$match` (the
+      cache serves a prefix; `$match`es in a row are one stage and count as
+      one), whose own pipeline holds a `$group` or `$count` (the blocking
+      stage's `getNext`s tick the checker once more than a `$match` alone:
+      68 over thirty local documents where a `$match` counts 67), a `$sort`
+      behind a `$project`, a nested `$lookup` or a `$unionWith`, or that also
+      has `localField` / `foreignField`; a `$lookup` over a view, a
       collation, a clustered or time-series collection, or a foreign
       collection that has an index kind `lookup_joins` does not build a
-      plan for (each prints none, as before); a join under a collation
-      (the dynamic indexed loop join is built but not probed here); and the
-      wider `$unionWith`, `$facet` and `$sample` shapes above.
+      plan for (each prints none, as before); a `$lookup` followed by a
+      `$lookup` or an `$unwind` on its `localField` form; a join under a
+      collation (the dynamic indexed loop join is built but not probed here);
+      and the wider `$unionWith`, `$facet` and `$sample` shapes above.
+      Since 2026-12-11 a sub-pipeline holding a `$sort` (the query layer takes
+      it with the `$match` before it) or a `$match` ahead of the correlated
+      one counts, and a transaction's `$lookup` too
+      (`test_a_lookup_whose_sub_pipeline_sorts_counts_its_interrupt_checks`).
       Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_lookup_whose_sub_pipeline_blocks_counts_its_interrupt_checks
       Backlog-ID: RM-1101
 - [ ] **A `createIndexes` that fails, and the other DDL, print no

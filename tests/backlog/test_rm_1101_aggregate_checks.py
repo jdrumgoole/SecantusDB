@@ -263,27 +263,170 @@ def test_a_lookup_behind_a_blocking_sort_counts_its_interrupt_checks(
     assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
 
 
-@pytest.mark.backlog("RM-1101")
-@pytest.mark.parametrize("label", ["sort", "group", "count", "a later correlated match"])
-def test_a_lookup_whose_sub_pipeline_blocks_counts_its_interrupt_checks(
-    rust_mongo: Any, mongod_rs: Any, label: str
+_SUB_SORTED = {
+    "sort": [_MATCH_V, {"$sort": {"y": 1}}],
+    "sort on the match's field": [_MATCH_V, {"$sort": {"x": 1}}],
+    "sort on _id": [_MATCH_V, {"$sort": {"_id": -1}}],
+    "sort then limit": [_MATCH_V, {"$sort": {"y": 1}}, {"$limit": 2}],
+    "sort then project": [_MATCH_V, {"$sort": {"y": 1}}, {"$project": {"x": 1}}],
+    "sort ahead of the match": [{"$sort": {"y": 1}}, _MATCH_V],
+    "a later correlated match": [{"$match": {"y": 1}}, _MATCH_V],
+    "a later correlated match and a project": [
+        {"$match": {"y": 1}},
+        _MATCH_V,
+        {"$project": {"x": 1}},
+    ],
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("sizes", [(12, 40), (100, 300)], ids=["12 over 40", "100 over 300"])
+@pytest.mark.parametrize("label", list(_SUB_SORTED))
+def test_a_lookup_whose_sub_pipeline_sorts_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str, sizes: tuple[int, int]
 ) -> None:
-    """A `$lookup` whose own pipeline holds a blocking stage (or whose first
-    stage no `let` variable reaches but a later one does) counts the
-    sub-pipelines' checks (31 over twelve documents on mongod 8.2.11,
-    2026-12-11; the Rust server prints none)."""
-    stages = {
-        "sort": [_MATCH_V, {"$sort": {"y": 1}}],
-        "group": [_MATCH_V, {"$group": {"_id": "$y"}}],
-        "count": [_MATCH_V, {"$count": "n"}],
-        "a later correlated match": [{"$match": {"y": 1}}, _MATCH_V],
-    }[label]
-    pipeline = [_sub(stages)]
-    setup = _seed_sub(12, 40, False)
+    """A `$lookup` whose own pipeline holds a `$sort` (the query layer takes
+    it with the `$match` before it, or the optimizer moves the `$match`
+    ahead of it) or a `$match` ahead of the correlated one (the optimizer
+    joins the two, so no cache serves a prefix) counts as one without
+    (31 over twelve documents on mongod 8.2.11, 2026-12-11; the Rust server
+    printed none)."""
+    pipeline = [_sub(_SUB_SORTED[label])]
+    setup = _seed_sub(*sizes, False)
     both = ("aggregate", "getMore")
     theirs = _checks(mongod_rs, True, pipeline, setup, both)
     assert theirs and all(c is not None for c in theirs), theirs
     assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
+
+
+@pytest.mark.backlog("RM-1101")
+@pytest.mark.parametrize("label", ["group", "count"])
+def test_a_lookup_whose_sub_pipeline_blocks_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str
+) -> None:
+    """A `$lookup` whose own pipeline holds a `$group` or a `$count` counts
+    the sub-pipelines' checks, its blocking stage's `getNext`s ticking the
+    checker once more than a `$match` alone (31 over twelve documents on
+    mongod 8.2.11, 2026-12-11, 68 over thirty where a `$match` counts 67;
+    the Rust server prints none)."""
+    stages = {
+        "group": [_MATCH_V, {"$group": {"_id": "$y"}}],
+        "count": [_MATCH_V, {"$count": "n"}],
+    }[label]
+    pipeline = [_sub(stages)]
+    setup = _seed_sub(30, 40, False)
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
+
+
+def _grants(client: Any, is_mongod: bool, pipeline: list, setup: Any) -> list:
+    """What each `aggregate` or `getMore` line says of its checks, its
+    admissions and its global grants."""
+    with no_timed_yields(client):
+        lines, _ = logged(
+            client, is_mongod, setup, lambda d: list(d.c.aggregate(pipeline)), prefix="grants"
+        )
+    return [
+        (
+            a.get("numInterruptChecks"),
+            a.get("queues"),
+            a.get("locks", {}).get("Global", {}).get("acquireCount"),
+        )
+        for _, a in lines
+        if next(iter(a.get("command", {})), "") in ("aggregate", "getMore")
+    ]
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("label", ["correlated", "indexed", "uncorrelated", "unwound"])
+def test_a_pipeline_lookup_takes_two_global_grants_for_each_local_document(
+    rust_mongo: Any, mongod_rs: Any, label: str
+) -> None:
+    """Each sub-pipeline of a classic `$lookup` is prepared under a global IS
+    of its own and read under another, the cursor stage's load: two grants
+    and two execution tickets for each local document (30 local documents:
+    63 admissions and a global `r` of 62 on mongod 8.2.11, 2026-12-11; the
+    Rust server took one of each for each, and made up the difference in
+    checks, which matched). The runs after the plan cache's two trials
+    follow the cached plan, one check for each scan it reads."""
+    pipeline, index = {
+        "correlated": ([_CORRELATED], False),
+        "indexed": ([_CORRELATED], True),
+        "uncorrelated": ([_UNCORRELATED], False),
+        "unwound": ([_CORRELATED, _UNWIND], False),
+    }[label]
+    setup = _seed_sub(30, 40, index)
+    theirs = _grants(mongod_rs, True, pipeline, setup)
+    assert theirs and all(c is not None for c, _, _ in theirs), theirs
+    assert _grants(rust_mongo, False, pipeline, setup) == theirs
+
+
+_ID_ZERO = {
+    "point": [{"$match": {"_id": 1}}],
+    "miss": [{"$match": {"_id": 99}}],
+    "project": [{"$match": {"_id": 1}}, {"$project": {"x": 1}}],
+    "sort": [{"$match": {"_id": 1}}, {"$sort": {"x": 1}}],
+    "group": [{"$match": {"_id": 1}}, {"$group": {"_id": "$y"}}],
+    "count": [{"$match": {"_id": 1}}, {"$count": "n"}],
+    "limit": [{"$match": {"_id": 1}}, {"$limit": 1}],
+    "lookup": [{"$match": {"_id": 1}}, *_LOOKUP],
+    "in": [{"$match": {"_id": {"$in": [1, 2]}}}],
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("label", list(_ID_ZERO))
+def test_an_id_aggregate_with_batch_size_zero_makes_its_express_check_in_the_get_more(
+    rust_mongo: Any, mongod_rs: Any, label: str
+) -> None:
+    """An `_id` point query's express executor is built when its first
+    `getNext` asks, so an aggregate asked for no first batch (`batchSize:
+    0`) makes the planning check in the `getMore`: 4 and then 5 on mongod
+    8.2.11 (2026-12-11), where this server made it in the first reply (5 and
+    then 4)."""
+    pipeline = _ID_ZERO[label]
+    both = ("aggregate", "getMore")
+    setup = _seed_lookup(12, 8)
+    theirs = _checks(mongod_rs, True, pipeline, setup, both, batchSize=0)
+    assert len(theirs) == 2 and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both, batchSize=0) == theirs
+
+
+_ID_BESIDE = {
+    "equality on an indexed field, sorted by it": (
+        [{"$match": {"_id": 1, "x": 1}}, {"$sort": {"x": 1}}]
+    ),
+    "equality on an indexed field": [{"$match": {"_id": 1, "x": 1}}],
+    "range on an indexed field, sorted descending": (
+        [{"$match": {"_id": 1, "x": {"$gt": 0}}}, {"$sort": {"x": -1}}]
+    ),
+    "the other way round": [{"$match": {"x": 1, "_id": 1}}, {"$sort": {"x": 1}}],
+    "an unindexed field, sorted by the indexed one": (
+        [{"$match": {"_id": 1, "y": 1}}, {"$sort": {"x": 1}}]
+    ),
+    "ranges on both are still enumerated": (
+        [{"$match": {"_id": {"$gt": 1}, "x": {"$gt": 1}}}, {"$sort": {"x": 1}}]
+    ),
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("label", list(_ID_BESIDE))
+def test_an_id_equality_beside_an_indexed_predicate_enumerates_one_plan(
+    rust_mongo: Any, mongod_rs: Any, label: str
+) -> None:
+    """Under an AND the first equality an index unique on its one field
+    serves is the plan and every other index's assignment is cleared before
+    the enumerator sees it (`stripUnneededAssignments`), a sort an index
+    could return included: `{_id: 1, x: 1}` sorted by `x` over `_id_` and
+    `x_1` counts 5, as unsorted, on mongod 8.2.11 (2026-12-11); this server
+    counted 8, the enumerator's plans of both indexes."""
+    pipeline = _ID_BESIDE[label]
+    theirs = _checks(mongod_rs, True, pipeline)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline) == theirs
 
 
 def _seed_groups(n: int) -> Any:
