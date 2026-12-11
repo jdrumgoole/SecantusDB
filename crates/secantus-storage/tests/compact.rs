@@ -128,7 +128,6 @@ fn compact_gives_a_collections_free_space_back() {
     assert!(tables.iter().any(|t| t.starts_with("table:collection-")));
     // The collection's index is a table of its own, after its records.
     assert!(tables.iter().any(|t| t.starts_with("table:index-")));
-    let before = tables_size(&st, &home, target);
 
     // A dry run compacts nothing (mongod 8.2.11 estimated 0 on every shape
     // measured), and a target above the free space skips every file.
@@ -136,6 +135,14 @@ fn compact_gives_a_collections_free_space_back() {
         st.compact(target, true, None).unwrap(),
         CompactOutcome::Freed(0)
     );
+    // But WiredTiger's compaction opens with a FORCED checkpoint, dry run or
+    // not, and a forced checkpoint rewrites a file's checkpoint even when no
+    // page changed, which releases the blocks the last checkpoint freed and
+    // truncates the file after them: the first compact of this store trimmed
+    // 8-50 KB off a file of 87 MB with data tables non-logged (a second one
+    // never does). That is the engine's own; it
+    // is not compaction, so the baseline is the size once one has run.
+    let before = tables_size(&st, &home, target);
     assert_eq!(
         st.compact(target, false, Some(100_000)).unwrap(),
         CompactOutcome::Freed(0)
@@ -168,6 +175,30 @@ fn compact_gives_a_collections_free_space_back() {
 
     // The compacted store reopens with everything in it.
     let st = open(&home);
+    intact(&st, "app", "big", 2_000);
+    drop(st);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// RM-10002: a standalone with its data tables non-logged and timestamped
+/// kept the space of what was deleted behind the oldest timestamp, five
+/// minutes behind the clock, so `compact` gave back about half of it where
+/// a standalone `mongod` 8.2.11 gives back all (40,972,288 of 45,101,056
+/// bytes of a collection three quarters deleted). A replica-set member
+/// keeps the window, and `mongod` as one gives back what it keeps.
+#[test]
+fn a_nonlogged_standalone_compacts_what_it_deleted_at_once() {
+    let home = temp_home();
+    let st = open_like_the_server(&home);
+    mostly_deleted(&st, "app", "big", 20_000);
+    let target = CompactTarget::Collection("app", "big");
+    let before = tables_size(&st, &home, target);
+    let CompactOutcome::Freed(freed) = st.compact(target, false, None).unwrap() else {
+        panic!("compact did not run");
+    };
+    let after = tables_size(&st, &home, target);
+    assert_eq!(freed as u64, before - after);
+    assert!(after < before / 3, "{before} bytes, {after} after compact");
     intact(&st, "app", "big", 2_000);
     drop(st);
     let _ = std::fs::remove_dir_all(&home);
