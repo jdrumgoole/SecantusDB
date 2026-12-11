@@ -41,6 +41,10 @@ rand = "0.9"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# The accept loop's wait on its listeners (`WSAPoll`), as `poll` on Unix.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
+
 [dev-dependencies]
 # Self-signed cert generation for the TLS integration tests (ring backend).
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }

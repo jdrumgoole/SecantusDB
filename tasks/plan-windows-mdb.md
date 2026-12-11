@@ -228,6 +228,25 @@ both on this box, Windows 11 build 26300; `serverStatus`, `dbStats` and
 
 ### Phase 6 -- accepting connections (F5)
 
+**Done (`win-accept-wait`, 2026-12-11):** the accept loop waits in
+`WSAPoll` on its listeners and a loopback-pair waker, as Unix waits in
+`poll`. A new connection's connect-to-first-reply on this box, 300 trials
+each, debug build: p50 5.4 ms -> 0.60 ms, p99 6.0 ms -> 0.79 ms. Idle CPU
+over 20 s halved (250 ms -> 125 ms); a graceful stop is unchanged (~0.5 s).
+RM-960's regression test now runs on Windows and tells the two apart (5.4
+ms against a 5.2 ms budget before; 0.6 ms after). It connects to the IPv4
+address, not the advertised `localhost`: Windows tries `::1` first and spends
+about 2 s on the refused attempt, mongod 8.2.11 started the same way
+included (2028 ms).
+
+Decision, from mongod's source: the pessimistic connectivity check and the
+backlog depth are both `#ifdef __linux__` in 8.2.11
+(`asio_transport_layer.cpp`, `shouldDiscardSocketDueToLostConnectivity` and
+`_trySetListenerSocketBacklogQueueDepth`). Windows mongod has the parameter,
+discards nothing and reports depth 0, as macOS does; so does this server,
+whose `accepted.rs` is Linux-only. The parameter answers alike on both
+(probed on this box).
+
 Replace the 5ms sleep with a real wait: `WSAPoll` on the listeners plus a
 waker (a loopback socket pair, or `WSAEventSelect` + an event). Measure
 connect latency before and after on this box. Probe whether Windows mongod
@@ -338,6 +357,13 @@ confirm with Joe). Un-skip the three smoke tests.
   (`server_process.kill_children_with_this_process`), pinned by
   `tests/test_server_process_cleanup.py` with a control that shows a child
   otherwise survives.
+- **Found, not fixed (Phase 7):** four `secantus-server` unit tests fail on
+  Windows on main -- `service::tests::service_args_default_the_store_and_make_paths_absolute`,
+  `the_plist_runs_the_copied_binary_with_mongods_limits`,
+  `the_unit_quotes_what_systemd_would_split` and
+  `install_replaces_and_uninstall_keeps_the_data` -- because the launchd /
+  systemd paths are joined with `\` (`/Users/ada\.secantus\data`). No CI lane
+  runs that crate's tests on Windows.
 - **Found, not fixed:** `tests/test_crash_stall_watchdog.py::test_stall_fails_fast_with_stacks`
   fails on Windows (the stall report has no "worker thread stacks:"), with
   main's conftest as with this branch's. No Windows lane runs the file.

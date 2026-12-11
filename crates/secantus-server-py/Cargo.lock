@@ -2389,6 +2389,7 @@ dependencies = [
  "secantus-commands",
  "secantus-wire",
  "toml",
+ "windows-sys 0.61.2",
  "x509-parser",
 ]
 
