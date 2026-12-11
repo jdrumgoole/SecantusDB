@@ -37,9 +37,16 @@ sys.path.insert(0, os.path.dirname(__file__))
 # killed worker). POSIX gets this from `mongod_reference`'s watchdog; Windows
 # from a kill-on-close Job Object, set up here so that the controller and
 # each xdist worker (each imports this file) is in its own.
-from server_process import kill_children_with_this_process  # noqa: E402
-
-kill_children_with_this_process()
+# Some tests copy this file ALONE into a temp dir and run pytest there
+# (test_crash_stall_watchdog.py, test_worker_death_fails_run.py), where its
+# sibling module is absent. Such a nested pytest is started by one already in
+# a job, and job membership is inherited, so it is covered all the same.
+try:
+    from server_process import kill_children_with_this_process
+except ModuleNotFoundError:
+    pass
+else:
+    kill_children_with_this_process()
 
 
 def _patch_xdist_loadscope_worker_restart() -> None:

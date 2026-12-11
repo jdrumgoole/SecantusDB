@@ -331,6 +331,9 @@ confirm with Joe). Un-skip the three smoke tests.
   (`server_process.kill_children_with_this_process`), pinned by
   `tests/test_server_process_cleanup.py` with a control that shows a child
   otherwise survives.
+- **Found, not fixed:** `tests/test_crash_stall_watchdog.py::test_stall_fails_fast_with_stacks`
+  fails on Windows (the stall report has no "worker thread stacks:"), with
+  main's conftest as with this branch's. No Windows lane runs the file.
 - **Phase 4, measured:** F4's compression row is stale. Since 2026-11-19
   every table is snappy (zstd for spill) on every platform, Windows
   included, and both are built there. Only lz4 / zlib are missing on
