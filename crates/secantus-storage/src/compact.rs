@@ -171,6 +171,9 @@ impl Storage {
         let mut estimated = 0i64;
         {
             let _gate = self.compaction_gate();
+            if !dry_run {
+                self.release_standalone_history()?;
+            }
             for t in &tables {
                 match compact_table(&session, t, dry_run, free_space_target_mb) {
                     Ok(n) => estimated = estimated.saturating_add(n),
@@ -191,6 +194,37 @@ impl Storage {
         Ok(CompactOutcome::Freed(
             (before as i64).saturating_sub(after as i64).max(0),
         ))
+    }
+
+    /// (RM-10002.) A standalone `mongod` writes nothing at a timestamp, so a deleted
+    /// record's space is free the moment the delete commits (`compact` of a
+    /// collection three quarters deleted answered 40,972,288 `bytesFreed`
+    /// of 45,101,056, mongod 8.2.11). This store's writes carry timestamps,
+    /// and WiredTiger keeps whatever a delete hid until the oldest
+    /// timestamp passes it, which trails the clock by five minutes: the
+    /// same compaction gave back about half, and the rest only after that
+    /// window (and a later checkpoint moved the file's end). A standalone
+    /// has no reader at an older time, so compaction first moves the oldest
+    /// timestamp up to the newest committed entry, as it is for mongod
+    /// where nothing was ever kept. A replica-set member keeps the window,
+    /// as mongod's does (`minSnapshotHistoryWindowInSeconds`).
+    fn release_standalone_history(&self) -> Result<()> {
+        if !self.timestamped {
+            return Ok(());
+        }
+        self.refresh_member();
+        if self.member.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
+        let bound = {
+            let st = self.oplog.lock().unwrap_or_else(|e| e.into_inner());
+            Storage::all_committed_ts_locked(&st)
+        };
+        let session = self.conn.open_session()?;
+        if let Some(position) = crate::newest_entry_at_or_below(&session, &self.oplog_uri, bound)? {
+            crate::set_timestamp_forward(&self.conn, "oldest", position)?;
+        }
+        Ok(())
     }
 
     /// Held while WiredTiger compacts, which checkpoints: the periodic
@@ -228,6 +262,11 @@ impl Storage {
             Vec::new()
         };
         let config = crate::auto_compact::config(enable, run_once, free_space_target_mb, &excluded);
+        if enable {
+            // A standalone keeps no history for the deletes to hide behind
+            // (see `release_standalone_history`).
+            self.release_standalone_history()?;
+        }
         let session = self.conn.open_session()?;
         crate::auto_compact::signal(&session, &config)
     }
