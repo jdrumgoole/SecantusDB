@@ -1906,6 +1906,20 @@ pub fn note_nested_db_lock(db: &str) -> Result<(), MaxTimeMsExpired> {
     Ok(())
 }
 
+/// A `createIndexes` of a collection that is not there, in a transaction,
+/// creates it with `createCollection`'s helper, whose locks are not the
+/// statement's own: a second set of the barrier, transition, global and
+/// database grants and the new collection's (RM-355, measured 8.2.11
+/// 2026-12-11 as `serverStatus.locks` deltas: `MultiDocumentTransactions
+/// Barrier`, `Global` and `Database` `w` 1, `ReplicationStateTransition`
+/// `w` 1 and `Collection` `w` 1 beyond a `create` statement's, and 5 more
+/// interrupt checks, as many as grants).
+pub fn note_nested_collection_create_lock(db: &str) -> Result<(), MaxTimeMsExpired> {
+    note_nested_db_lock(db)?;
+    note_operation_lock("Collection", Mode::Ix, false);
+    secantus_core::deadline::check_for_interrupt()
+}
+
 /// The check a transaction statement's line counts whose operation took no
 /// global lock of its own (RM-355).
 pub fn note_statement_finished() {
@@ -2282,6 +2296,12 @@ pub fn global_reads(n: usize) {
 /// fills (`DocumentSourceCursor::loadBatch`, RM-360). Refused -- killed,
 /// out of time, or no ticket -- the read fails as mongod's does.
 pub fn global_read() -> Result<(), crate::CommandError> {
+    // A transaction's statement holds its global lock to the end: the
+    // acquisition is recursive, no grant and no check (`Locker::_lockBegin`,
+    // measured 8.2.11, 2026-12-11).
+    if in_transaction_command() {
+        return Ok(());
+    }
     let Some(lm) = CURRENT.with(|c| c.borrow().clone()) else {
         return Ok(());
     };
@@ -2298,6 +2318,11 @@ pub fn global_read() -> Result<(), crate::CommandError> {
 /// global IS and a ticket of its own (`DocumentSourceCursor::loadBatch`,
 /// RM-579) rather than riding the command's.
 pub fn let_statement_ticket_go() {
+    // A transaction's ticket is the transaction's, kept between its
+    // statements, not the statement's to return.
+    if in_transaction_command() {
+        return;
+    }
     let held = CURRENT
         .with(|c| c.borrow().clone())
         .zip(STATEMENT_OWNER.with(std::cell::Cell::get));

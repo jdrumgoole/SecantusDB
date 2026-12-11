@@ -962,7 +962,18 @@ fn statement(
             }
         }
     };
+    // A `createIndexes` that the transaction cannot run (a new index on a
+    // collection that existed before it, or on one it has put documents in)
+    // is refused by the command, with the statement's locks taken: the
+    // refusal comes after the grants every statement counts (RM-355,
+    // measured 8.2.11, 2026-12-11: 27 checks for the first statement of a
+    // new client's transaction, as for one that runs).
+    let mut refused_after_locks: Option<Document> = None;
     let target = match before {
+        Before::Abort(reply) if name == "createIndexes" => {
+            refused_after_locks = Some(reply);
+            None
+        }
         Before::Abort(reply) => {
             registry.abort_in_progress(txn);
             return reply;
@@ -1218,7 +1229,14 @@ fn statement(
         crate::finish_txn_statement(registry, txn, &mut reply);
         return reply;
     }
-    let mut result = {
+    let mut result = if let Some(reply) = refused_after_locks {
+        // The command was dispatched, and its check made, before it was
+        // refused (`run_handler`'s, which this statement does not reach).
+        match secantus_core::deadline::check_for_interrupt() {
+            Ok(()) => reply,
+            Err(e) => CommandError::from(e).into_reply(),
+        }
+    } else {
         let mut t = txn.lock().unwrap_or_else(|e| e.into_inner());
         let handle = t.handle.as_mut().expect("handle created above").as_mut();
         // A cause left by an earlier statement is not this one's.

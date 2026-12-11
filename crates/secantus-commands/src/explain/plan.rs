@@ -4894,6 +4894,15 @@ fn sorts_for_write(read: Node) -> Node {
 /// write plan alike (`findAndModify` of `{x: 3, y: 0}` over `x_1` and `y_1`
 /// counts 14, as a `find` of it does, RM-1103).
 fn note_enumerated(q: &Query, catalog: &[Arc<IndexInfo>], node: &Node) {
+    // The express executor serves a query on one `_id` before the planner
+    // runs, sorted or not: it enumerates no plan, so the candidates the
+    // port's list holds (an index's walk for a sort) cost no check
+    // (measured 8.2.11, 2026-12-11: `{_id: 1}` sorted by an indexed field
+    // counts 4, as one sorted by an unindexed field does).
+    if matches!(node, Node::Express { .. } | Node::ExpressWrite { .. }) {
+        MULTI.with(|m| m.set(false));
+        return;
+    }
     if DEPTH.with(std::cell::Cell::get) == 1 {
         let rooted = clauses(q.canonical)
             .iter()

@@ -2877,6 +2877,13 @@ impl Stream {
     /// them examined: a read made whole, as a write's or a `distinct`'s is.
     /// What the plan's blocking sort of documents took in, in the order it
     /// took it, once it has run, when [`Options::keep_sort_input`] asked.
+    pub(crate) fn sort_counts(&self) -> Option<secantus_core::memlimit::SpillReport> {
+        match &self.root {
+            Stage::SortDocs { report, .. } => report.as_deref().cloned(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn take_sort_input(&mut self) -> Option<Vec<Vec<u8>>> {
         match &mut self.root {
             Stage::SortDocs { kept, .. } => kept.take(),

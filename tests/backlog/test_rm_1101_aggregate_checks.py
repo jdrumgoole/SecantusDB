@@ -6,7 +6,7 @@ the calls of its plan's `coscan` and `unwind` stages, one check in 128 of
 each), and one with a find layer in front or classic stages behind it.
 Fixed, 2026-12-11 too: the classic `$lookup` with a `pipeline` (a
 sub-pipeline for each local document, or one cached for them all) and the
-`$unwind` it absorbs. Open: a blocking `$sort` before it, and a sub-pipeline
+`$unwind` it absorbs, and one behind a blocking `$sort`. Open: a sub-pipeline
 that holds a blocking stage or that a cache serves only in part.
 Fixed, 2026-12-10: `$sample`
 (through the random cursor or a top-k sorter), `$facet` (its tee buffer) and
@@ -227,18 +227,63 @@ def test_a_pipeline_lookup_counts_its_interrupt_checks(
     assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
 
 
-@pytest.mark.backlog("RM-1101")
+_BLOCKED = {
+    "correlated, 12": (12, 40, False, [{"$sort": {"y": 1}}, _CORRELATED]),
+    "correlated, 30": (30, 40, False, [{"$sort": {"y": 1}}, _CORRELATED]),
+    "correlated, 300 spans a getMore": (300, 40, False, [{"$sort": {"y": 1}}, _CORRELATED]),
+    "correlated, indexed": (30, 40, True, [{"$sort": {"y": 1}}, _CORRELATED]),
+    "correlated, then a limit": (30, 40, False, [{"$sort": {"y": 1}}, {"$limit": 5}, _CORRELATED]),
+    "correlated, then a project": (
+        30,
+        40,
+        False,
+        [{"$sort": {"y": 1}}, _CORRELATED, {"$project": {"j": 1}}],
+    ),
+    "correlated, then an unwind": (30, 40, False, [{"$sort": {"y": 1}}, _CORRELATED, _UNWIND]),
+    "uncorrelated": (30, 40, False, [{"$sort": {"y": 1}}, _UNCORRELATED]),
+    "an addFields": (12, 3, False, [{"$sort": {"y": 1}}, {"$addFields": {"q": 1}}]),
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("label", list(_BLOCKED))
 def test_a_lookup_behind_a_blocking_sort_counts_its_interrupt_checks(
-    rust_mongo: Any, mongod_rs: Any
+    rust_mongo: Any, mongod_rs: Any, label: str
 ) -> None:
     """A `$sort` ahead of a `$lookup` blocks: every document is read and
-    sorted before the sub-pipelines run (67 over thirty documents on mongod
-    8.2.11, 2026-12-11; the Rust server prints none)."""
-    pipeline = [{"$sort": {"y": 1}}, _CORRELATED]
-    setup = _seed_sub(30, 40, False)
-    theirs = _checks(mongod_rs, True, pipeline, setup)
+    sorted before the sub-pipelines run, and the stages after the plan pull
+    its sorted rows through the cursor stage as they pull any plan's (67
+    over thirty documents on mongod 8.2.11, 2026-12-11, as with no `$sort`;
+    the Rust server printed none)."""
+    n, m, index, pipeline = _BLOCKED[label]
+    setup = _seed_sub(n, m, index)
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both)
     assert theirs and all(c is not None for c in theirs), theirs
-    assert _checks(rust_mongo, False, pipeline, setup) == theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
+
+
+@pytest.mark.backlog("RM-1101")
+@pytest.mark.parametrize("label", ["sort", "group", "count", "a later correlated match"])
+def test_a_lookup_whose_sub_pipeline_blocks_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str
+) -> None:
+    """A `$lookup` whose own pipeline holds a blocking stage (or whose first
+    stage no `let` variable reaches but a later one does) counts the
+    sub-pipelines' checks (31 over twelve documents on mongod 8.2.11,
+    2026-12-11; the Rust server prints none)."""
+    stages = {
+        "sort": [_MATCH_V, {"$sort": {"y": 1}}],
+        "group": [_MATCH_V, {"$group": {"_id": "$y"}}],
+        "count": [_MATCH_V, {"$count": "n"}],
+        "a later correlated match": [{"$match": {"y": 1}}, _MATCH_V],
+    }[label]
+    pipeline = [_sub(stages)]
+    setup = _seed_sub(12, 40, False)
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
 
 
 def _seed_groups(n: int) -> Any:

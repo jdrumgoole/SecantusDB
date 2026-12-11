@@ -630,18 +630,41 @@ These are explicit non-goals. Don't add them without a reason.
         restart over a session row a committed TRANSACTION left reads it
         twice as a retryable write's row does
         (`test_a_transactions_first_statement_over_a_stored_row_reads_it_twice`).
+        Since 2026-12-11 a transaction's `createIndexes` counts its checks as
+        the statement it is (27 as a new client's first statement, whether
+        it builds, finds its indexes there or is refused after the
+        statement's locks, 4 after another, five more for a collection it
+        makes itself, whose `createCollection` helper takes the barrier,
+        transition, global, database and collection locks again), none of
+        the command's non-transactional waits counted
+        (`test_a_transactions_create_indexes_counts_its_interrupt_checks`);
+        a transaction's `getMore` of a `find` or a pipeline counts as a
+        later statement does, 6 for a batch and 5 for the last
+        (`test_a_transactions_get_more_counts_its_interrupt_checks`);
+        `$bucket`, `$bucketAuto`, `$sortByCount`, `$facet` (its pipelines
+        holding blocking stages too) and a `$lookup` on either form behind
+        an `_id` point query count theirs, in a transaction too, where the
+        cursor stage's and sub-pipelines' global locks are recursive
+        acquisitions (`test_a_classic_stage_behind_an_id_point_query_counts_its_interrupt_checks`,
+        `test_a_facet_with_a_blocking_stage_counts_its_interrupt_checks`,
+        `test_a_transactions_id_point_query_pipeline_counts_its_interrupt_checks`);
+        and an `_id` point query sorted by an indexed field counts the
+        express executor's one check, not the enumerator's second plan
+        (`test_an_id_point_query_sorted_counts_the_express_executors_one_check`).
         Still open (measured 2026-12-11, 8.2.11):
-        - a transaction's `createIndexes` prints 20 checks here against
-          mongod's 27 for the refusal on an existing collection (and 10
-          against 4 for one on a collection created in the transaction, 29
-          against 27 for one that exists), so it prints none until
-          `createIndexes`'s own transaction path is traced;
-        - a transaction's `getMore` of a pipeline prints none (mongod 7 or
-          8); a transaction's pipeline led by an `_id` point query with a
-          `$lookup` (31 checks, 8 for the second statement), and outside
-          one a `$bucket`, `$bucketAuto`, `$facet` or `$lookup` behind it,
-          print none; an `_id` point query followed by a `$sort` prints 5
-          where mongod prints 4;
+        - a transaction's `$lookup` behind no `_id` point query (mongod 29
+          for a `localField` lookup, 31 for the `pipeline` form, where this
+          server prints none and 42) and its `$unionWith` (27, none here)
+          (`test_a_transactions_pipeline_stages_count_their_interrupt_checks`);
+        - a classic `$lookup` whose sub-pipeline reads take one global grant
+          and ticket here and two on mongod (30 local documents: 63
+          admissions, global `r` 62, against 33 and 32), its checks
+          matching as the ticks of the sub-pipeline's checker make up the
+          difference; `{_id: 1, x: 1}` sorted by `x` over `_id_` and `x_1`
+          counts 8 where mongod counts 5 (the enumerator's plans for an
+          `_id` equality beside another indexed predicate); an `_id` point
+          aggregate with `batchSize: 0` makes its express check in the
+          first batch where mongod makes it in the `getMore`;
         - mongod's JournalFlusher thread takes lock grants during a majority
           commit wait, which show in `serverStatus.locks`; measured
           server-wide deltas on mongod include other background threads'
@@ -663,7 +686,7 @@ These are explicit non-goals. Don't add them without a reason.
         needs that failpoint (or a build slow enough to observe) first.
       **Decided (Joe, 2026-11-08): build mongod's execution admission control in full, the faithful option: the ingress controller, then the read and write ticket pools with `throughputProbing` (replacing `admission.rs`'s opt-in write tickets), then the per-command admission counts, so the concurrency cap is on by default as on mongod. Several PRs, in that order.** The ingress controller landed 2026-11-08, the ticket pools 2026-11-09, and the per-command admission counts on the line 2026-11-09; what is left is above.
       Backlog-ID: RM-355
-      Verify: tests/backlog/test_rm_355_364.py::test_a_transactions_create_indexes_counts_its_interrupt_checks
+      Verify: tests/backlog/test_rm_355_364.py::test_a_transactions_pipeline_stages_count_their_interrupt_checks
 - [ ] **mongod's `validate` sometimes warns on `config.image_collection`'s
       `_id_` after this server served a mongod-written store.** In
       `test_secantus_serves_the_phase_0b_store_mongod_wrote` (RM-723's
@@ -972,8 +995,9 @@ These are explicit non-goals. Don't add them without a reason.
       the pipeline. 6 + 2 for each document with no foreign index (31 over
       twelve), 3 with one (43 over twelve) fell out of that, and are not
       constants here.
-      What is still open: a `$lookup` behind a blocking `$sort` (the stream
-      does not read it; mongod 67 over thirty documents), behind a `$project`
+      A `$lookup` behind a blocking `$sort` counts since 2026-12-11
+      (`test_a_lookup_behind_a_blocking_sort_counts_its_interrupt_checks`).
+      What is still open: a `$lookup` behind a `$project`
       of its own that the plan does not take (a find layer's projection), or
       whose pulled buffers are cut by their bytes (a joined array of about
       300 documents in each of 200 results: mongod's 6 on the `getMore`,
@@ -987,7 +1011,7 @@ These are explicit non-goals. Don't add them without a reason.
       plan for (each prints none, as before); a join under a collation
       (the dynamic indexed loop join is built but not probed here); and the
       wider `$unionWith`, `$facet` and `$sample` shapes above.
-      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_lookup_behind_a_blocking_sort_counts_its_interrupt_checks
+      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_lookup_whose_sub_pipeline_blocks_counts_its_interrupt_checks
       Backlog-ID: RM-1101
 - [ ] **A `createIndexes` that fails, and the other DDL, print no
       `numInterruptChecks`.** mongod 8.2.11 counts `create` 13 and `drop` 17
