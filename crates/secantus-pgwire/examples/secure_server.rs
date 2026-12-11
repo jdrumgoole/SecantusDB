@@ -23,10 +23,14 @@ fn setup_tls() -> Result<TlsAcceptor, IOError> {
     let key = PrivateKeyDer::from_pem_file("examples/ssl/server.key")
         .map_err(|e| IOError::new(ErrorKind::InvalidData, e))?;
 
-    let mut config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(cert, key)
-        .map_err(|err| IOError::new(ErrorKind::InvalidInput, err))?;
+    let mut config = ServerConfig::builder_with_provider(Arc::new(
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|err| IOError::new(ErrorKind::InvalidInput, err))?
+    .with_no_client_auth()
+    .with_single_cert(cert, key)
+    .map_err(|err| IOError::new(ErrorKind::InvalidInput, err))?;
 
     config.alpn_protocols = vec![b"postgresql".to_vec()];
 
