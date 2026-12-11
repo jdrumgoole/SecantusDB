@@ -2419,6 +2419,10 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
     let created_coll = storage
         .create_collection(&ctx.db_name, &coll)
         .map_err(command_error)?;
+    if created_coll && doc.contains_key("autocommit") {
+        crate::lock_manager::note_nested_collection_create_lock(&ctx.db_name)
+            .map_err(CommandError::from)?;
+    }
 
     let existing = storage
         .list_indexes(&ctx.db_name, &coll)
@@ -2913,8 +2917,15 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
     // checks over no collection, an empty one and an index already there
     // (measured 8.2.11, 2026-12-10, 20 runs of each under load, where the
     // majority wait's 5, or 4 on some runs, make 18, 24 and 13).
+    // A statement of a transaction builds its indexes in its own unit of
+    // work: no build is registered, no thread waited for and no commit
+    // point waited on, so the command makes none of these (RM-355, measured
+    // 8.2.11, 2026-12-11); its locks and dispatch are the transaction's.
     let waits = waits_for_commit_point(ctx, doc);
-    secantus_core::deadline::count_checks(if created_coll {
+    let in_transaction = doc.contains_key("autocommit");
+    secantus_core::deadline::count_checks(if in_transaction {
+        0
+    } else if created_coll {
         if member && waits {
             5
         } else {

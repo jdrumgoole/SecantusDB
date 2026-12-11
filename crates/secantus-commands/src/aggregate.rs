@@ -1290,7 +1290,6 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     if sorted_after_sbe.is_none()
                         && projected_after_sbe.is_none()
                         && !crate::explain::order::is_uncounted()
-                        && !doc.contains_key("autocommit")
                     {
                         faceted = facet_after_cursor_stage(
                             storage,
@@ -9152,15 +9151,34 @@ impl FacetShape {
             let mut cur = docs.clone();
             // The consumer passes on every document.
             ticks += n;
+            let mut units = 0u64;
             for stage in stages {
                 cur = run(cur, stage)?;
-                ticks += cur.len() as u64;
+                // A stage mongod expands into two (`$count` is a `$group`
+                // and a `$project`, `$bucket` and `$sortByCount` a `$group`
+                // and a `$sort`) is two stages pulled, each as often as
+                // the stage passes documents on; a blocking one is pulled
+                // once for each document it is given and once more for the
+                // end, which the stage before it passes on, the same
+                // calls.
+                let parts = facet_stage_units(stage);
+                units += parts;
+                ticks += cur.len() as u64 * parts;
             }
             // The calls that end it: one, or two with a second round.
-            ticks += (stages.len() as u64 + 1) * if facets > 1 { 2 } else { 1 };
+            ticks += (units + 1) * if facets > 1 { 2 } else { 1 };
         }
         // The facet's own result and, when the batch is not full, its end.
         Ok(Some(ticks + 1 + found_end as u64))
+    }
+}
+
+/// How many stages mongod's optimizer makes of one a `$facet`'s pipeline
+/// holds (RM-1101).
+fn facet_stage_units(stage: &Bson) -> u64 {
+    match stage_name(stage) {
+        "$count" | "$bucket" | "$sortByCount" => 2,
+        _ => 1,
     }
 }
 
@@ -9199,8 +9217,19 @@ fn facet_after_cursor_stage(
         let stages = stages.as_array()?;
         if stages.is_empty()
             || !stages.iter().all(|s| {
-                (one_for_one(s) || stage_name(s) == "$match")
+                (one_for_one(s)
+                    || matches!(
+                        stage_name(s),
+                        "$match"
+                            | "$sort"
+                            | "$group"
+                            | "$count"
+                            | "$bucket"
+                            | "$bucketAuto"
+                            | "$sortByCount"
+                    ))
                     && !crate::agg_stream::mentions_meta(s)
+                    && !crate::agg_meta::reads_sort_key(s)
             })
         {
             return None;
@@ -9354,9 +9383,12 @@ fn sort_after_cursor_stage(
             });
         }
     }
-    let at = rest
-        .iter()
-        .position(|s| matches!(name(s).as_str(), "$group" | "$count"));
+    let at = rest.iter().position(|s| {
+        matches!(
+            name(s).as_str(),
+            "$group" | "$count" | "$bucket" | "$bucketAuto" | "$sortByCount"
+        )
+    });
     if let Some(at) = at {
         let (front, last, after) = (&rest[..at], &rest[at], &rest[at + 1..]);
         if !crate::agg_stream::mentions_meta(last)

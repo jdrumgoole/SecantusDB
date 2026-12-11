@@ -768,6 +768,30 @@ fn pipeline_counted() -> bool {
     secantus_core::deadline::is_pipeline_counted()
 }
 
+/// A `getMore` of a cursor whose command counted its checks as mongod does:
+/// a `find`'s over an ordinary collection, or a pipeline's that counted.
+fn of_counted_cursor(_request: &Document, ctx: &CommandContext) -> bool {
+    match ctx
+        .exec_stats
+        .as_ref()
+        .and_then(|e| e.originating_command.as_ref())
+    {
+        Some(o) if o.contains_key("find") => {
+            crate::opdebug::collection_type(
+                ctx,
+                &ctx.db_name,
+                o.get_str("find").unwrap_or_default(),
+            ) != "view"
+        }
+        Some(o) if o.contains_key("aggregate") => {
+            pipeline_counted()
+                && o.get_str("aggregate")
+                    .is_ok_and(|c| crate::opdebug::collection_type(ctx, &ctx.db_name, c) != "view")
+        }
+        _ => false,
+    }
+}
+
 pub fn with_interrupt_checks(
     request: &Document,
     ctx: &CommandContext,
@@ -795,7 +819,9 @@ pub fn with_interrupt_checks(
                     | "findAndModify"
                     | "aggregate"
                     | "create"
+                    | "createIndexes"
             ) && (name != "aggregate" || pipeline_counted()))
+                || (name == "getMore" && of_counted_cursor(request, ctx))
                 || (name == "commitTransaction" && crate::lock_manager::committing()))
     } else {
         match name {

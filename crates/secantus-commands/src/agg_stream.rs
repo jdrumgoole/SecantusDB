@@ -108,15 +108,46 @@ fn plain_union<'a>(storage: &dyn Storage, db: &str, stage: &'a Bson) -> Option<&
 struct PipelineLookup<'a> {
     from: &'a str,
     once: bool,
+    /// The `localField` and `foreignField` of a lookup written without a
+    /// `pipeline`: the classic engine runs it as the sub-pipeline of one
+    /// `$match` built from each document's value
+    /// (`DocumentSourceLookUp::makeMatchStageFromInput`), a correlated one.
+    joins: Option<(&'a str, &'a str)>,
 }
 
 fn pipeline_lookup<'a>(
+    simple: bool,
     storage: &dyn Storage,
     db: &str,
     stage: &'a Bson,
 ) -> Option<PipelineLookup<'a>> {
     let spec = stage.as_document()?.get_document("$lookup").ok()?;
     let from = spec.get_str("from").ok()?;
+    if let Ok(local) = spec.get_str("localField") {
+        // Only behind an `_id` point query, whose express executor leaves
+        // the lookup to the classic engine; elsewhere the slot-based engine
+        // runs it and the find layer's model counts it.
+        if !simple {
+            return None;
+        }
+        // A lookup on `localField` / `foreignField` alone, which the
+        // slot-based engine did not take (the stage is still among the
+        // classic ones): its sub-pipeline is correlated through every
+        // document (measured 8.2.11, 2026-12-11).
+        let foreign = spec.get_str("foreignField").ok()?;
+        let plain = spec.len() == 4 && spec.get_str("as").is_ok();
+        let options = storage.get_collection_options(db, from).ok()?;
+        return (plain
+            && storage.collection_exists(db, from).unwrap_or(false)
+            && !options.contains_key("viewOn")
+            && !options.contains_key("collation")
+            && !options.contains_key("timeseries"))
+        .then_some(PipelineLookup {
+            from,
+            once: false,
+            joins: Some((local, foreign)),
+        });
+    }
     let pipeline = spec.get_array("pipeline").ok()?;
     if spec.contains_key("localField") || spec.contains_key("foreignField") {
         return None;
@@ -141,7 +172,11 @@ fn pipeline_lookup<'a>(
         && !options.contains_key("viewOn")
         && !options.contains_key("collation")
         && !options.contains_key("timeseries"))
-    .then_some(PipelineLookup { from, once })
+    .then_some(PipelineLookup {
+        from,
+        once,
+        joins: None,
+    })
 }
 
 /// Whether the `$lookup` at `at` takes the `$unwind` after it in: one of its
@@ -381,6 +416,15 @@ fn build(
             ..Default::default()
         },
     };
+    // A sort the plan does in memory reads every document for the first
+    // batch, as mongod's `SORT` stage does, and the stages after it pull
+    // from the sorted rows through the cursor stage as they pull from any
+    // plan's (RM-1101). Its sorter is held to the command's budget, spills
+    // and counts as mongod's does (RM-326, RM-399).
+    let flags = crate::explain::order::StreamFlags {
+        sorts_documents: !buffered && query.sort.is_some() && !query.rest.is_empty(),
+        ..Default::default()
+    };
     let planned = if tries {
         crate::explain::order::stream_tried(
             storage,
@@ -389,7 +433,7 @@ fn build(
             limit,
             query.projection.as_ref(),
             false,
-            Default::default(),
+            flags,
         )
     } else {
         crate::explain::order::stream_plan(
@@ -399,7 +443,7 @@ fn build(
             limit,
             query.projection.as_ref(),
             false,
-            Default::default(),
+            flags,
         )
         .map(|plan| plan.map(|plan| (plan, None)))
     };
@@ -421,7 +465,13 @@ fn build(
         && query.rest.iter().enumerate().all(|(i, s)| {
             COUNTED_STAGES.contains(&stage_name(s))
                 || (stage_name(s) == "$unionWith" && plain_union(storage, ask.db, s).is_some())
-                || pipeline_lookup(storage, ask.db, s).is_some()
+                || pipeline_lookup(
+                    crate::explain::is_id_point(&query.filter),
+                    storage,
+                    ask.db,
+                    s,
+                )
+                .is_some()
                 || (mixed && i == 0)
         });
     let mut stages: Vec<Bson> = query.projection_stage.into_iter().collect();
@@ -456,6 +506,10 @@ fn build(
     let opts = crate::explain::stream::Options {
         keys: metas.index_key,
         collation: ask.collation,
+        sort_budget: Some((
+            secantus_core::memlimit::budgets(),
+            ask.command.get_bool("allowDiskUse").unwrap_or(true),
+        )),
         ..Default::default()
     };
     let Some(mut source) =
@@ -503,6 +557,7 @@ fn build(
         ask,
     );
     cursor.sbe = sbe;
+    cursor.express_lead = crate::explain::is_id_point(&query.filter);
     cursor.metas = (metas.record_id, metas.index_key);
     // A read the query layer runs whole checks as a `find` does; one
     // through the cursor stage counts the stages after it too, when they
@@ -1616,6 +1671,8 @@ struct AggStream {
     /// The next cursor-stage buffer, in documents; `None`: the read is the
     /// batch's own, as many as the batch asks.
     buffer: Option<usize>,
+    /// The cursor stage has loaded a buffer of the plan's.
+    loaded: bool,
     stages: Vec<Bson>,
     /// The `$skip` and `$limit` counts still to run, by stage.
     counts: Vec<Option<i64>>,
@@ -1694,6 +1751,8 @@ struct AggStream {
     /// share one expression context, so one checker, over every outer
     /// document (RM-1101).
     sub_ticks: u32,
+    /// The read's filter is an `_id` point query.
+    express_lead: bool,
     /// The `$lookup`s whose uncorrelated sub-pipeline has run, whose result
     /// mongod's sequential document cache keeps for the rest.
     cached: Vec<Option<u64>>,
@@ -1758,6 +1817,7 @@ impl AggStream {
         AggStream {
             feed,
             buffer,
+            loaded: false,
             multiplies: stages.iter().any(|s| stage_name(s) == "$unwind"),
             unions: (0..stages.len())
                 .filter(|i| stage_name(&stages[*i]) == "$unionWith")
@@ -1792,6 +1852,7 @@ impl AggStream {
             owed: vec![0; stages_len],
             joined: None,
             sub_ticks: secantus_core::deadline::FRESH_TICKS,
+            express_lead: false,
             cached: vec![None; stages_len],
             absorbs: (0..stages_len)
                 .map(|i| absorbs_unwind(&stages_copy, i))
@@ -1808,7 +1869,8 @@ impl AggStream {
         at: usize,
         doc: &Document,
     ) -> Result<(), CommandError> {
-        let Some(sub) = pipeline_lookup(storage, &self.db, &self.stages[at]) else {
+        let Some(sub) = pipeline_lookup(self.express_lead, storage, &self.db, &self.stages[at])
+        else {
             return Ok(());
         };
         // The cache stage that replaces an uncorrelated sub-pipeline hands
@@ -1836,14 +1898,19 @@ impl AggStream {
                 }
             }
         }
-        let pipeline: Vec<Bson> = spec
-            .get_array("pipeline")
-            .map(|p| {
-                p.iter()
-                    .map(|s| crate::aggregate::bind_let_constants(s, let_spec, &vars))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let pipeline: Vec<Bson> = match sub.joins {
+            Some((local, foreign)) => vec![Bson::Document(bson::doc! {
+                "$match": crate::aggregate::lookup_filter(doc, local, foreign)
+            })],
+            None => spec
+                .get_array("pipeline")
+                .map(|p| {
+                    p.iter()
+                        .map(|s| crate::aggregate::bind_let_constants(s, let_spec, &vars))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
         let ask = Ask {
             db: &self.db,
             coll: sub.from,
@@ -2117,7 +2184,17 @@ impl AggStream {
                             crate::lock_manager::global_read()?;
                         }
                         self.buffer = Some(n.saturating_mul(2));
-                        source.next_buffer(storage, n, BUFFER_BYTES)
+                        let read = source.next_buffer(storage, n, BUFFER_BYTES);
+                        // A query-layer sort read through the cursor stage
+                        // is reported once for each buffer the stage loads
+                        // (RM-326): the first load ran it and counted it.
+                        if self.loaded {
+                            if let Some(sort) = source.sort_counts() {
+                                secantus_core::memlimit::add_sort_counts(&sort, 1);
+                            }
+                        }
+                        self.loaded = true;
+                        read
                     }
                     None => source.next_batch(storage, left, max_bytes),
                 }

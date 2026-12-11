@@ -4834,6 +4834,300 @@ def test_a_classic_group_over_an_id_point_query_counts_its_cursor_stage(
     assert got["mongod"][0] == 5
 
 
+def _seed_with_foreign(db: Any) -> None:
+    seed(db)
+    db.f.insert_many([{"_id": i, "x": i % 5} for i in range(8)])
+
+
+_FOREIGN_LOOKUP = {"from": "f", "localField": "x", "foreignField": "x", "as": "j"}
+_BEHIND_AN_ID = {
+    "bucket": [{"$bucket": {"groupBy": "$x", "boundaries": [0, 5, 20]}}],
+    "bucketAuto": [{"$bucketAuto": {"groupBy": "$x", "buckets": 2}}],
+    "sortByCount": [{"$sortByCount": "$y"}],
+    "sort then sortByCount": [{"$sort": {"y": 1}}, {"$sortByCount": "$y"}],
+    "facet": [{"$facet": {"a": [{"$match": {"y": 1}}], "b": [{"$project": {"x": 1}}]}}],
+    "facet over a miss": [{"$facet": {"a": [{"$match": {"y": 1}}]}}],
+    "lookup": [{"$lookup": _FOREIGN_LOOKUP}],
+    "lookup then unwind": [{"$lookup": _FOREIGN_LOOKUP}, {"$unwind": "$j"}],
+    "lookup then project": [{"$lookup": _FOREIGN_LOOKUP}, {"$project": {"j": 1}}],
+    "lookup with a pipeline": [
+        {
+            "$lookup": {
+                "from": "f",
+                "let": {"v": "$x"},
+                "pipeline": [{"$match": {"$expr": {"$eq": ["$x", "$$v"]}}}],
+                "as": "j",
+            }
+        }
+    ],
+    "lookup over a miss": [{"$lookup": _FOREIGN_LOOKUP}],
+}
+
+
+@pytest.mark.backlog_fixed("RM-355")
+@pytest.mark.parametrize("label", list(_BEHIND_AN_ID))
+def test_a_classic_stage_behind_an_id_point_query_counts_its_interrupt_checks(
+    label: str, rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """The stages mongod runs in its classic engine behind an `_id` point
+    query count as any classic stage does, over the cursor stage (measured
+    8.2.11, 2026-12-11): `$bucket`, `$bucketAuto` and `$sortByCount` are a
+    `$group` (5 checks), a `$facet` ticks its tee buffer, and a `$lookup`
+    runs its sub-pipeline for the one document (8, or 9 with an index): the
+    `localField` form is the sub-pipeline of one `$match` built from the
+    document (`makeMatchStageFromInput`). They printed none."""
+    miss = label.endswith("miss")
+    pipeline = [{"$match": {"_id": 99 if miss else 1}}, *_BEHIND_AN_ID[label]]
+    got = {}
+    for server, c, m in (("mongod", mongod_rs, True), ("rust", rust_mongo, False)):
+        with no_timed_yields(c):
+            lines, _ = logged(c, m, _seed_with_foreign, lambda d: list(d.c.aggregate(pipeline)))
+        got[server] = [
+            a.get("numInterruptChecks")
+            for _, a in lines
+            if next(iter(a.get("command", {})), "") == "aggregate"
+        ]
+    assert got["mongod"] and all(n is not None for n in got["mongod"]), got
+    assert got["rust"] == got["mongod"]
+
+
+_FACET_PIPELINES = {
+    "count": [{"$count": "n"}],
+    "sort": [{"$sort": {"y": 1}}],
+    "group": [{"$group": {"_id": "$y", "n": {"$sum": 1}}}],
+    "bucket": [{"$bucket": {"groupBy": "$x", "boundaries": [0, 5, 20], "default": "o"}}],
+    "bucketAuto": [{"$bucketAuto": {"groupBy": "$x", "buckets": 2}}],
+    "sortByCount": [{"$sortByCount": "$y"}],
+    "match then count": [{"$match": {"y": 1}}, {"$count": "n"}],
+    "sort then project": [{"$sort": {"y": 1}}, {"$project": {"x": 1}}],
+    "group then sort": [{"$group": {"_id": "$y"}}, {"$sort": {"_id": 1}}],
+}
+
+
+@pytest.mark.backlog_fixed("RM-355")
+@pytest.mark.parametrize("front", ["nothing", "an _id point query"])
+@pytest.mark.parametrize("documents", [1, 12, 100])
+@pytest.mark.parametrize("label", list(_FACET_PIPELINES))
+def test_a_facet_with_a_blocking_stage_counts_its_interrupt_checks(
+    label: str, documents: int, front: str, rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """A `$facet` whose pipelines hold a blocking stage (`$sort`, `$group`,
+    `$count`, `$bucket`, `$bucketAuto`, `$sortByCount`) ticks the one
+    checker of the command for every `getNext` of every stage, as its
+    pipelines of one-for-one stages and `$match`es do: a blocking stage is
+    pulled once for each document it is given and once more for the end, as
+    the stage before it passes them on; `$count`, `$bucket` and
+    `$sortByCount` are two stages (measured 8.2.11, 2026-12-11)."""
+
+    def setup(db: Any) -> None:
+        db.c.insert_many([{"_id": i, "x": i, "y": i % 3, "z": i % 7} for i in range(documents)])
+        db.c.create_index("x")
+
+    pipeline = [{"$facet": {"a": _FACET_PIPELINES[label]}}]
+    if front != "nothing":
+        pipeline.insert(0, {"$match": {"_id": 0}})
+    got = {}
+    for server, c, m in (("mongod", mongod_rs, True), ("rust", rust_mongo, False)):
+        with no_timed_yields(c):
+            lines, _ = logged(c, m, setup, lambda d: list(d.c.aggregate(pipeline)))
+        got[server] = [
+            a.get("numInterruptChecks")
+            for _, a in lines
+            if next(iter(a.get("command", {})), "") in ("aggregate", "getMore")
+        ]
+    assert got["mongod"] and all(n is not None for n in got["mongod"]), got
+    assert got["rust"] == got["mongod"]
+
+
+@pytest.mark.backlog_fixed("RM-355")
+@pytest.mark.parametrize(
+    "pipeline",
+    [
+        [{"$match": {"_id": 1}}, {"$sort": {"x": 1}}],
+        [{"$match": {"_id": 1}}, {"$sort": {"x": -1}}],
+        [{"$match": {"_id": 1}}, {"$sort": {"x": 1}}, {"$limit": 3}],
+        [{"$match": {"_id": 1}}, {"$sort": {"y": 1}}],
+    ],
+    ids=str,
+)
+def test_an_id_point_query_sorted_counts_the_express_executors_one_check(
+    pipeline: list, rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """mongod serves a query on one `_id` from its express executor, sorted
+    or not: it enumerates no plan, so a sort an index could provide
+    (`x_1`) adds no scan to the planner's count (4 on mongod 8.2.11, 2026-12-11;
+    this server counted 5, the enumerator's second plan)."""
+    got = {}
+    for server, c, m in (("mongod", mongod_rs, True), ("rust", rust_mongo, False)):
+        with no_timed_yields(c):
+            lines, _ = logged(c, m, seed, lambda d: list(d.c.aggregate(pipeline)))
+            found, _ = logged(c, m, seed, lambda d: list(d.c.find({"_id": 1}).sort("x", 1)))
+        got[server] = (
+            [a.get("numInterruptChecks") for _, a in lines],
+            [a.get("numInterruptChecks") for _, a in found],
+        )
+    assert got["rust"] == got["mongod"]
+    assert got["mongod"] == ([4], [4])
+
+
+_TXN_CURSORS = {
+    "a find": lambda db, s: list(db.c.find({}, session=s, batch_size=3)),
+    "a sorted find": lambda db, s: list(db.c.find({}, session=s, batch_size=3, sort=[("y", 1)])),
+    "a limited find": lambda db, s: list(db.c.find({}, session=s, batch_size=3, limit=7)),
+    "a pipeline": lambda db, s: list(
+        db.c.aggregate([{"$addFields": {"q": 1}}], session=s, batchSize=3)
+    ),
+    "a sorted pipeline": lambda db, s: list(
+        db.c.aggregate([{"$sort": {"y": 1}}, {"$addFields": {"q": 1}}], session=s, batchSize=5)
+    ),
+    "a match": lambda db, s: list(
+        db.c.aggregate([{"$match": {"x": {"$gte": 0}}}], session=s, batchSize=1)
+    ),
+    "an unwind": lambda db, s: list(db.c.aggregate([{"$unwind": "$x"}], session=s, batchSize=4)),
+    "a pipeline after an insert": lambda db, s: (
+        db.c.insert_one({"_id": 900}, session=s),
+        list(db.c.aggregate([{"$project": {"x": 1}}], session=s, batchSize=5)),
+    ),
+    "an _id point query": lambda db, s: list(
+        db.c.aggregate([{"$match": {"_id": 1}}], session=s, batchSize=1)
+    ),
+}
+
+
+@pytest.mark.backlog_fixed("RM-355")
+@pytest.mark.parametrize("label", list(_TXN_CURSORS))
+def test_a_transactions_get_more_counts_its_interrupt_checks(
+    label: str, rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """A `getMore` inside a transaction counts its checks as a later
+    statement does (measured 8.2.11, 2026-12-11): the dispatch, the
+    transition lock's two grants and the unit of work's, 6 for each batch
+    and 5 for the last, whose read finds no more (a pipeline's as a
+    `find`'s). The statement's global lock is held to its end, so the
+    cursor stage's buffer loads take it again with no grant. Printed none."""
+    answers = {}
+    for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
+
+        def op(d: Any) -> None:
+            with (
+                pymongo.MongoClient(*d.client.address, directConnection=True) as fc,
+                fc.start_session(causal_consistency=False) as s,
+            ):
+                s.start_transaction()
+                _TXN_CURSORS[label](fc[d.name], s)
+                s.commit_transaction()
+
+        with no_timed_yields(client):
+            lines, _ = logged(
+                client, is_mongod, seed, op, keep=frozenset({"find", "aggregate", "getMore"})
+            )
+        answers[server] = [
+            (next(iter(a["command"])), a.get("numInterruptChecks"), a.get("queues"))
+            for _, a in lines
+            if next(iter(a.get("command", {})), "") in ("find", "aggregate", "getMore", "insert")
+        ]
+    assert answers["rust"] == answers["mongod"]
+    assert any(name == "getMore" for name, _, _ in answers["mongod"]) or label.endswith("query")
+    assert all(checks is not None for _, checks, _ in answers["mongod"])
+
+
+@pytest.mark.backlog("RM-355")
+@pytest.mark.parametrize("label", ["lookup", "lookup with a pipeline", "union"])
+def test_a_transactions_pipeline_stages_count_their_interrupt_checks(
+    label: str, rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """A transaction's `$lookup` (29 for a `localField` lookup, 31 for the
+    `pipeline` form) or `$unionWith` (27) over a collection counts the
+    classic stages' checks (measured 8.2.11, 2026-12-11); this server
+    prints none, 42 and none."""
+    stage = {
+        "lookup": {"$lookup": _FOREIGN_LOOKUP},
+        "lookup with a pipeline": {
+            "$lookup": {
+                "from": "f",
+                "let": {"v": "$x"},
+                "pipeline": [{"$match": {"$expr": {"$eq": ["$x", "$$v"]}}}],
+                "as": "j",
+            }
+        },
+        "union": {"$unionWith": "f"},
+    }[label]
+    answers = {}
+    for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
+
+        def op(d: Any) -> None:
+            with (
+                pymongo.MongoClient(*d.client.address, directConnection=True) as fc,
+                fc.start_session(causal_consistency=False) as s,
+            ):
+                s.start_transaction()
+                list(fc[d.name].c.aggregate([stage], session=s))
+                s.commit_transaction()
+
+        with no_timed_yields(client):
+            lines, _ = logged(
+                client, is_mongod, _seed_with_foreign, op, keep=frozenset({"aggregate"})
+            )
+        answers[server] = [
+            a.get("numInterruptChecks")
+            for _, a in lines
+            if next(iter(a.get("command", {})), "") == "aggregate"
+        ]
+    assert answers["mongod"] and all(n is not None for n in answers["mongod"])
+    assert answers["rust"] == answers["mongod"]
+
+
+@pytest.mark.backlog_fixed("RM-355")
+@pytest.mark.parametrize("label", ["lookup", "lookup with a pipeline", "bucket", "facet"])
+@pytest.mark.parametrize("before", ["nothing", "an insert"])
+def test_a_transactions_id_point_query_pipeline_counts_its_interrupt_checks(
+    label: str, before: str, rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """A transaction's pipeline led by an `_id` point query counts its
+    classic stages' checks beside the statement's own (measured 8.2.11,
+    2026-12-11: 30, and 7 as a second statement, for a `$lookup` of the one
+    document): the sub-pipeline's reads take the transaction's global lock
+    again, no grant and no check."""
+    stage = {
+        "lookup": {"$lookup": _FOREIGN_LOOKUP},
+        "lookup with a pipeline": {
+            "$lookup": {
+                "from": "f",
+                "let": {"v": "$x"},
+                "pipeline": [{"$match": {"$expr": {"$eq": ["$x", "$$v"]}}}],
+                "as": "j",
+            }
+        },
+        "bucket": {"$bucket": {"groupBy": "$x", "boundaries": [0, 5, 20]}},
+        "facet": {"$facet": {"a": [{"$match": {"y": 1}}]}},
+    }[label]
+    answers = {}
+    for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
+
+        def op(d: Any) -> None:
+            with (
+                pymongo.MongoClient(*d.client.address, directConnection=True) as fc,
+                fc.start_session(causal_consistency=False) as s,
+            ):
+                s.start_transaction()
+                if before == "an insert":
+                    fc[d.name].c.insert_one({"_id": 900}, session=s)
+                list(fc[d.name].c.aggregate([{"$match": {"_id": 1}}, stage], session=s))
+                s.commit_transaction()
+
+        with no_timed_yields(client):
+            lines, _ = logged(
+                client, is_mongod, _seed_with_foreign, op, keep=frozenset({"aggregate", "insert"})
+            )
+        answers[server] = [
+            (next(iter(a["command"])), a.get("numInterruptChecks"), a.get("queues"))
+            for _, a in lines
+            if next(iter(a.get("command", {})), "") in ("aggregate", "insert")
+        ]
+    assert answers["rust"] == answers["mongod"]
+    assert all(checks is not None for _, checks, _ in answers["mongod"])
+
+
 @pytest.mark.backlog_fixed("RM-355")
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("before", ["nothing", "an insert"])
@@ -4874,15 +5168,73 @@ def test_a_transactions_create_counts_its_interrupt_checks(
     assert answers["mongod"][0][0] is not None
 
 
-@pytest.mark.backlog("RM-355")
+def _ci(db: Any, s: Any, coll: str, key: dict, name: str, **options: Any) -> None:
+    db.command(
+        {"createIndexes": coll, "indexes": [{"key": key, "name": name, **options}]}, session=s
+    )
+
+
+# (label, statements before it, the transaction's body): each `createIndexes`
+# counts its interrupt checks as the statement it is, over a new client's
+# session (27 for the first, 4 for a later one: the barrier, the transition
+# lock's grants and the locks the statement takes, held by the transaction
+# after), a refusal after the locks the statement took, and a collection it
+# makes itself (the helper's second set of five grants).
+_TXN_CREATE_INDEXES = {
+    "on a collection the transaction created": lambda db, s: (
+        db.create_collection("made", session=s),
+        _ci(db, s, "made", {"y": 1}, "y_1"),
+    ),
+    "refused on an existing collection": lambda db, s: _ci(db, s, "c", {"y": 1}, "y_1"),
+    "already there": lambda db, s: _ci(db, s, "c", {"x": 1}, "x_1"),
+    "a name that conflicts": lambda db, s: _ci(db, s, "c", {"y": 1}, "x_1"),
+    "refused after an insert": lambda db, s: (
+        db.c.insert_one({"_id": 900}, session=s),
+        _ci(db, s, "c", {"y": 1}, "y_1"),
+    ),
+    "refused on a collection holding what the transaction put in it": lambda db, s: (
+        db.create_collection("made", session=s),
+        db.made.insert_one({"_id": 1}, session=s),
+        _ci(db, s, "made", {"y": 1}, "y_1"),
+    ),
+    "that makes the collection": lambda db, s: _ci(db, s, "fresh", {"y": 1}, "y_1"),
+    "that makes the collection, later": lambda db, s: (
+        db.c.insert_one({"_id": 900}, session=s),
+        _ci(db, s, "fresh", {"y": 1}, "y_1"),
+    ),
+    "that makes the collection, then fills it": lambda db, s: (
+        _ci(db, s, "fresh", {"y": 1}, "y_1"),
+        db.fresh.insert_one({"_id": 1}, session=s),
+    ),
+    "two indexes of a collection it makes": lambda db, s: db.command(
+        {
+            "createIndexes": "fresh",
+            "indexes": [{"key": {"y": 1}, "name": "y_1"}, {"key": {"z": 1}, "name": "z_1"}],
+        },
+        session=s,
+    ),
+    "unique, on a collection it created": lambda db, s: (
+        db.create_collection("made", session=s),
+        _ci(db, s, "made", {"y": 1}, "y_1", unique=True),
+    ),
+}
+
+
+@pytest.mark.backlog_fixed("RM-355")
+@pytest.mark.parametrize("label", list(_TXN_CREATE_INDEXES))
 def test_a_transactions_create_indexes_counts_its_interrupt_checks(
-    rust_mongo: Any, mongod_rs: Any
+    label: str, rust_mongo: Any, mongod_rs: Any
 ) -> None:
-    """A `createIndexes` inside a transaction, on a collection the
-    transaction created, counts 4 interrupt checks and 1 execution admission
-    on mongod 8.2.11 (measured 2026-12-11); this server prints none, and
-    counted as the other statements are it printed 10: `createIndexes`'s own
-    transaction path is not yet modelled."""
+    """A `createIndexes` inside a transaction counts its checks as the
+    statement it is (measured 8.2.11, 2026-12-11): 4 for a later statement on
+    a collection the transaction created, 27 as the first statement over a
+    new client's session whether it builds, finds its indexes there or is
+    refused (`Cannot create new indexes on existing collection`, after the
+    locks the statement took), and five more for the collection it makes
+    itself (32 as the first statement, 10 after another), whose locks the
+    `createCollection` helper takes again. It builds in its own unit of work,
+    so none of the command's non-transactional waits (the build's, the
+    commit point's) are counted; it printed none."""
     answers = {}
     for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
 
@@ -4892,21 +5244,21 @@ def test_a_transactions_create_indexes_counts_its_interrupt_checks(
                 fc.start_session(causal_consistency=False) as s,
             ):
                 s.start_transaction()
-                fc[d.name].create_collection("made", session=s)
-                fc[d.name].command(
-                    {"createIndexes": "made", "indexes": [{"key": {"y": 1}, "name": "y_1"}]},
-                    session=s,
-                )
+                _TXN_CREATE_INDEXES[label](fc[d.name], s)
                 s.commit_transaction()
 
         with no_timed_yields(client):
             lines, _ = logged(
-                client, is_mongod, seed, op, keep=frozenset({"create", "createIndexes"})
+                client,
+                is_mongod,
+                seed,
+                op,
+                keep=frozenset({"create", "createIndexes", "insert"}),
             )
         answers[server] = [
-            (a.get("numInterruptChecks"), a.get("queues"))
+            (next(iter(a["command"])), a.get("numInterruptChecks"), a.get("queues"))
             for _, a in lines
-            if next(iter(a.get("command", {})), "") == "createIndexes"
+            if next(iter(a.get("command", {})), "") in ("create", "createIndexes", "insert")
         ]
-    assert answers["mongod"][0][0] == 4
     assert answers["rust"] == answers["mongod"]
+    assert all(checks is not None for _, checks, _ in answers["mongod"])
