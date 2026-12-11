@@ -423,7 +423,18 @@ fn run_checked(
     // whatever command it is, a transaction's first statement included.
     if registry.first_checkout(lsid) && ctx.replica_set_name.is_some() {
         let session = logical_session_id(lsid, &authenticated(ctx));
-        if let Err(e) = refresh_session_reads(ctx, &session, None, true) {
+        // A session the catalog has not seen but storage holds a row for (a
+        // restart) refreshes through that row, a transaction's first
+        // statement too (RM-355).
+        let mut row_txn = None;
+        if !registry.knows(lsid) {
+            if let Some(s) = ctx.storage.as_ref() {
+                if let Ok(Some((active, _))) = retryable_history(s.as_ref(), &session) {
+                    row_txn = Some(active);
+                }
+            }
+        }
+        if let Err(e) = refresh_session_reads(ctx, &session, row_txn, true) {
             registry.refresh_failed(lsid);
             return e.into_reply();
         }
@@ -1038,31 +1049,69 @@ fn statement(
             .lock_stats
             .clone()
         {
-            Some(stats) => crate::lock_manager::resume_transaction_lock_stats(&stats),
+            Some(stats) => {
+                crate::lock_manager::resume_transaction_lock_stats(&stats);
+                if crate::lock_manager::note_restored_statement().is_err() {
+                    lm.release(owner);
+                    let mut reply = CommandError::max_time_expired().into_reply();
+                    registry.abort_in_progress(txn);
+                    crate::finish_txn_statement(registry, txn, &mut reply);
+                    return reply;
+                }
+            }
             None => {
-                crate::lock_manager::note_transaction_begun();
+                if crate::lock_manager::note_transaction_begun().is_err() {
+                    lm.release(owner);
+                    let mut reply = CommandError::max_time_expired().into_reply();
+                    registry.abort_in_progress(txn);
+                    crate::finish_txn_statement(registry, txn, &mut reply);
+                    return reply;
+                }
                 // A first statement carrying `readConcern.afterClusterTime`
                 // (a causally consistent session's, every one after the
-                // session's first command) takes one more execution
-                // admission than one without (mongod 8.2.11, measured
-                // 2026-12-11: 5 where a session's first command counts 4,
-                // and 4 more interrupt checks, `waitForReadConcern` running
-                // before the unstash).
+                // session's first command) waits for the oplog writes
+                // before its read time to be visible, in
+                // `waitForReadConcern` and before the unstash: a
+                // `GlobalLock` in IS, which on a transaction's operation
+                // takes the barrier and the transition lock beside the
+                // global lock, one execution admission, and one more check
+                // of its own wait (`waitForAllEarlierOplogWritesToBeVisible`;
+                // measured 8.2.11, 2026-12-11: 5 admissions where a
+                // session's first command counts 4, and 4 more interrupt
+                // checks: the three grants and the wait's).
                 if doc
                     .get_document("readConcern")
                     .is_ok_and(|rc| rc.contains_key("afterClusterTime"))
                 {
-                    let _uncounted = crate::lock_manager::Uncounted::new();
                     let extra = lm.statement_owner();
-                    if lm
+                    let taken = lm
                         .acquire(
                             extra,
-                            &crate::lock_manager::Resource::Global,
+                            &crate::lock_manager::Resource::MdtBarrier,
                             crate::lock_manager::Mode::Is,
                         )
-                        .is_ok()
-                    {
-                        lm.release(extra);
+                        .and_then(|()| {
+                            lm.acquire(
+                                extra,
+                                &crate::lock_manager::Resource::ReplicationStateTransition,
+                                crate::lock_manager::Mode::Ix,
+                            )
+                        })
+                        .and_then(|()| {
+                            lm.acquire(
+                                extra,
+                                &crate::lock_manager::Resource::Global,
+                                crate::lock_manager::Mode::Is,
+                            )
+                        })
+                        .and_then(|()| secantus_core::deadline::check_for_interrupt());
+                    lm.release(extra);
+                    if taken.is_err() {
+                        let mut reply = CommandError::max_time_expired().into_reply();
+                        lm.release(owner);
+                        registry.abort_in_progress(txn);
+                        crate::finish_txn_statement(registry, txn, &mut reply);
+                        return reply;
                     }
                 }
             }
@@ -1088,6 +1137,17 @@ fn statement(
                 failed = Some((res.clone(), *mode, bounded));
                 break;
             }
+        }
+        if failed.is_none()
+            && name == "findAndModify"
+            && !doc.get_bool("remove").unwrap_or(false)
+            && crate::lock_manager::note_nested_db_lock(&ctx.db_name).is_err()
+        {
+            failed = Some((
+                crate::lock_manager::Resource::Global,
+                crate::lock_manager::Mode::Ix,
+                false,
+            ));
         }
         match failed {
             None => {
@@ -1684,9 +1744,26 @@ fn refresh_session_reads(
             .and_then(|()| grant(owner, Resource::Global, Mode::Is))
     };
     // A row found is read through one more global IS (measured 8.2.11,
-    // 2026-12-10: the first nested line counts 4, not 3).
-    if row_txn.is_some() && !in_txn {
-        first = first.and_then(|()| grant(owner, Resource::Global, Mode::Is));
+    // 2026-12-10: the first nested line counts 4, not 3). On a
+    // transaction's operation it is read through the oplog: one more
+    // `GlobalLock`, the `local` database and the oplog (measured 8.2.11,
+    // 2026-12-11: the first nested line counts barrier, transition, global
+    // and database `w` one more, and `oplog: {w: 1}`).
+    if row_txn.is_some() {
+        first = first.and_then(|()| {
+            if in_txn {
+                global_lock(owner)
+                    .and_then(|()| grant(owner, Resource::Database("local".to_string()), Mode::Ix))
+                    .and_then(|()| grant(owner, Resource::Oplog, Mode::Ix))
+                    // The read of the row's oplog entry plans a query, which
+                    // checks as every plan does.
+                    .and_then(|()| {
+                        secantus_core::deadline::check_for_interrupt().map_err(CommandError::from)
+                    })
+            } else {
+                grant(owner, Resource::Global, Mode::Is)
+            }
+        });
     }
     lm.release(owner);
     first?;
@@ -1710,7 +1787,10 @@ fn refresh_session_reads(
     });
     lm.release(owner);
     taken?;
-    nested_session_find(ctx, session, None, started);
+    {
+        let _in_txn = crate::lock_manager::nested_in_txn(in_txn);
+        nested_session_find(ctx, session, None, started);
+    }
     // A session holding a retryable write (its row has no state) refreshes
     // the participants of the write's internal transactions too
     // (`_refreshActiveTransactionParticipantsFromStorageIfNeeded`): a second
@@ -1726,15 +1806,26 @@ fn refresh_session_reads(
                 .admit(&ctx.ingress_admission, false, &mut || Ok(()));
         }
         let started = std::time::Instant::now();
-        // The command's start, and the checks of the transition lock the
-        // find takes (it counts no grant) and of its read of the history.
-        for _ in 0..3 {
-            secantus_core::deadline::check_for_interrupt().map_err(CommandError::from)?;
-        }
         let owner = lm.statement_owner();
-        let taken = grant(owner, Resource::Global, Mode::Is);
+        let taken = if in_txn {
+            // The command's start, then the locks of a read on a
+            // transaction's operation (its transition lock one of them, as
+            // the find of a session without an operation of its own takes
+            // it), and the check of its read of the history.
+            secantus_core::deadline::check_for_interrupt().map_err(CommandError::from)?;
+            secantus_core::deadline::check_for_interrupt().map_err(CommandError::from)?;
+            global_lock(owner).and_then(|()| collection_locks(owner))
+        } else {
+            // The command's start, and the checks of the transition lock the
+            // find takes (it counts no grant) and of its read of the history.
+            for _ in 0..3 {
+                secantus_core::deadline::check_for_interrupt().map_err(CommandError::from)?;
+            }
+            grant(owner, Resource::Global, Mode::Is)
+        };
         lm.release(owner);
         taken?;
+        let _in_txn = crate::lock_manager::nested_in_txn(in_txn);
         nested_session_find(ctx, session, Some(active), started);
     }
     Ok(())

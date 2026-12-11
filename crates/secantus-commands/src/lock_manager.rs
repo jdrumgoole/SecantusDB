@@ -1847,14 +1847,67 @@ pub fn rebase_transaction_statement() {
 /// counts two more, not three (measured 8.2.11, 2026-12-11: a first
 /// statement of a new session's transaction counts transition `w` 6, the
 /// nested `find`'s line 4).
-pub fn note_transaction_begun() {
+///
+/// Each of those grants is a `Locker::lock`, which checks for interrupt as
+/// it succeeds (`locker.cpp` `_lockBegin`): the first statement counts them
+/// among its `numInterruptChecks` (RM-355, measured 8.2.11 2026-12-11: five
+/// more than the same statement counts after its transaction's first).
+pub fn note_transaction_begun() -> Result<(), MaxTimeMsExpired> {
     begin_txn_command();
     note_operation_lock("MultiDocumentTransactionsBarrier", Mode::Ix, false);
+    secantus_core::deadline::check_for_interrupt()?;
     let own_command_took_it = COMMAND_TRANSITION_TAKEN.with(std::cell::Cell::get);
     for _ in 0..(if own_command_took_it { 2 } else { 3 }) {
         note_operation_lock("ReplicationStateTransition", Mode::Ix, false);
+        secantus_core::deadline::check_for_interrupt()?;
     }
     note_flow_control_ticket();
+    Ok(())
+}
+
+/// A transaction's `findAndModify` that updates (not removes) takes the
+/// database lock again inside its collection acquisition, `performUpdate`'s
+/// `AutoGetDb`: the collection's `GlobalLock`, global and database locks are
+/// held by then, so this is no re-use of the unit of work's pending locks but
+/// a nested request, a grant (and a check) of the barrier, the transition
+/// lock, the global lock and the database (RM-355, measured 8.2.11
+/// 2026-12-11: `MultiDocumentTransactionsBarrier`, `Global` and `Database`
+/// `w` 1 and `ReplicationStateTransition` `w` 1 more than an update's, in
+/// every statement of the transaction; `write_ops_exec.cpp`).
+pub fn note_nested_db_lock(db: &str) -> Result<(), MaxTimeMsExpired> {
+    let _ = db;
+    for (kind, mode) in [
+        ("MultiDocumentTransactionsBarrier", Mode::Ix),
+        ("ReplicationStateTransition", Mode::Ix),
+        ("Global", Mode::Ix),
+        ("Database", Mode::Ix),
+    ] {
+        note_operation_lock(kind, mode, false);
+        secantus_core::deadline::check_for_interrupt()?;
+    }
+    Ok(())
+}
+
+/// The check a transaction statement's line counts whose operation took no
+/// global lock of its own (RM-355).
+pub fn note_statement_finished() {
+    secantus_core::deadline::count_check();
+}
+
+/// A transaction's later statement runs on the transaction's stashed
+/// locker, which keeps every lock the transaction took: the global,
+/// database and collection locks the statement asks for again are the
+/// unit of work's own, re-used without a grant or a check
+/// (`Locker::_lockBegin`, `unlockPending`). The replication state
+/// transition lock is not one of them: each of the statement's two
+/// `GlobalLock`s takes it afresh, a grant in `serverStatus.locks` and a
+/// check (RM-355, measured 8.2.11 2026-12-11: an insert after the first
+/// counts 4 checks and `ReplicationStateTransition: {w: 2}`).
+pub fn note_restored_statement() -> Result<(), MaxTimeMsExpired> {
+    for _ in 0..2 {
+        secantus_core::deadline::check_for_interrupt()?;
+    }
+    Ok(())
 }
 
 /// The locks mongod's profiler takes to write a write statement's own
@@ -2012,9 +2065,19 @@ pub fn log_lock(lm: &LockManager) {
     // its own, 4 (mongod 8.2.11, measured 2026-12-11), not a fifth for the
     // line's read, which a later statement's line takes none for.
     let _unadmitted = in_transaction_command().then(|| admission_scope(Default::default()));
-    if lm.acquire(owner, &Resource::Global, Mode::Is).is_ok() {
-        lm.release(owner);
+    // A read on a transaction's operation takes the barrier in IS beside
+    // the global lock (`GlobalLock::GlobalLock`): the nested `find` of a
+    // transaction's first statement reads its line's statistics so, a
+    // barrier `r` 1 and a global `r` 1 of its operation (RM-355, measured
+    // 8.2.11 2026-12-11).
+    let barrier = NESTED_IN_TXN
+        .with(std::cell::Cell::get)
+        .then(|| lm.acquire(owner, &Resource::MdtBarrier, Mode::Is));
+    if barrier.is_none_or(|taken| taken.is_ok()) {
+        // Refused only by a spent deadline (above).
+        let _ = lm.acquire(owner, &Resource::Global, Mode::Is);
     }
+    lm.release(owner);
     drop(_unadmitted);
     if let Some(counted) = counted {
         resume_operation_lock_stats(&counted);
@@ -2023,6 +2086,23 @@ pub fn log_lock(lm: &LockManager) {
 
 thread_local! {
     static IN_TXN_STATEMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static NESTED_IN_TXN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The command this thread runs reads on behalf of a transaction's
+/// operation until dropped: its lines' statistics reads take the
+/// transaction barrier too (`log_lock`).
+pub struct NestedInTxnScope(bool);
+
+pub fn nested_in_txn(in_txn: bool) -> NestedInTxnScope {
+    NestedInTxnScope(NESTED_IN_TXN.with(|f| f.replace(in_txn)))
+}
+
+impl Drop for NestedInTxnScope {
+    fn drop(&mut self) {
+        let previous = self.0;
+        NESTED_IN_TXN.with(|f| f.set(previous));
+    }
 }
 
 /// A statement of a multi-document transaction runs on this thread until

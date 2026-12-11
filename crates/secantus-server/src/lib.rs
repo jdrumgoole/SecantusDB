@@ -1880,7 +1880,14 @@ fn run_dispatch(
         // operation's admissions, and its wait part of the operation's,
         // which the line then prints (`queues.execution`,
         // `storageExecutionMicros`); its `locks` were read before (RM-355).
-        if secantus_commands::lock_manager::took_global() {
+        if secantus_commands::lock_manager::in_transaction_command() {
+            // A transaction's statement reads its storage statistics on
+            // an operation that holds none of the transaction's locks:
+            // mongod 8.2.11 counts no global lock and no admission for it
+            // in `serverStatus` or the line, only the check that read makes
+            // (RM-355, measured 2026-12-11).
+            secantus_commands::lock_manager::note_statement_finished();
+        } else if secantus_commands::lock_manager::took_global() {
             let _admitted =
                 secantus_commands::lock_manager::admission_scope(ctx.execution_admission.clone());
             secantus_commands::lock_manager::log_lock(&shared.locks);
