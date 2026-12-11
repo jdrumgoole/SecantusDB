@@ -400,8 +400,12 @@ mod sys {
     }
 
     pub(super) fn free(loc: &Locale) {
-        // SAFETY: opened by `newlocale`; the handle frees it once.
-        unsafe { libc::freelocale(*loc) }
+        // SAFETY: opened by `newlocale`; the handle frees it once. glibc's
+        // `freelocale` returns nothing; Darwin's returns an `int` (-1 only for
+        // an invalid handle, which this one never is).
+        unsafe {
+            libc::freelocale(*loc);
+        }
     }
 
     /// `strxfrm_l(text)`: bytes whose order is `strcoll_l`'s, which is
