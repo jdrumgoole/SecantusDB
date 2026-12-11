@@ -269,10 +269,25 @@ fn build(
     let pushed =
         crate::explain::sbe_pushdown(storage, ask.db, ask.coll, &hoisted, ask.hint, ask.collation);
     let sbe = pushed.is_some();
-    if sbe && pushed != Some(hoisted.len()) {
+    // A `$lookup` mongod runs in its slot-based engine with classic stages
+    // after it: the plan fills the cursor stage's buffers, which the stages
+    // pull from (RM-1101).
+    // The stages before it are the find layer's: the rows it reads.
+    let lookup_at = hoisted.iter().position(|s| stage_name(s) == "$lookup");
+    let mixed = sbe
+        && !buffered
+        && lookup_at.is_some_and(|at| {
+            pushed == Some(at + 1)
+                && hoisted.len() > at + 1
+                && plain_lookup(&hoisted[at..=at]).is_some()
+                && hoisted[at + 1..]
+                    .iter()
+                    .all(|s| COUNTED_STAGES.contains(&stage_name(s)))
+        });
+    if sbe && pushed != Some(hoisted.len()) && !mixed {
         return Ok(None);
     }
-    let per_batch = !buffered && (query.rest.is_empty() || sbe);
+    let per_batch = !buffered && (query.rest.is_empty() || (sbe && !mixed));
     let limit = query.limit;
     // A plan two or more indexes contest is chosen by mongod's trial, run
     // through its plan cache when the command runs (RM-363, as a `find`'s
@@ -326,13 +341,18 @@ fn build(
     // written, not as `explain` prints it. mongod's plan runs it, so it is
     // not one of the stages after its `$cursor` stage.
     let in_plan = usize::from(query.projection_stage.is_some());
+    let projected = query.projection_stage.is_some();
+    // The plan's stages and the engine markers around them are not stages
+    // after the cursor stage.
+    let in_plan = if mixed { in_plan + 3 } else { in_plan };
     // The stages after mongod's `$cursor` stage, as its `explain` lists
     // them, are the ones this cursor runs.
     let modelled = !buffered
         && !metas_or_sort_keys(&query.rest)
-        && query.rest.iter().all(|s| {
+        && query.rest.iter().enumerate().all(|(i, s)| {
             COUNTED_STAGES.contains(&stage_name(s))
                 || (stage_name(s) == "$unionWith" && plain_union(storage, ask.db, s).is_some())
+                || (mixed && i == 0)
         });
     let mut stages: Vec<Bson> = query.projection_stage.into_iter().collect();
     stages.extend(query.rest);
@@ -394,7 +414,7 @@ fn build(
         crate::explain::order::count_index_use(storage, &order, crate::explain::order::Uses::Find);
     let indexes = ran.unwrap_or_else(|| crate::explain::order::plan_indexes(storage, &order));
     if sbe && !stages.is_empty() {
-        let end = stages.len();
+        let end = if mixed { in_plan - 2 } else { stages.len() };
         stages = secantus_core::sbe::mark(stages, 0, end);
     }
     // A cursor stage over a plan with a limit fills its buffer to the
@@ -417,19 +437,31 @@ fn build(
     // A read the query layer runs whole checks as a `find` does; one
     // through the cursor stage counts the stages after it too, when they
     // are stages whose calls are counted here and run in the classic engine.
-    cursor.modelled = modelled && (per_batch || !sbe);
+    cursor.modelled = modelled && (per_batch || !sbe || mixed);
     cursor.cursor_stage = crate::stats_admin::has_stats(storage, ask.db, ask.coll);
     cursor.counted = cursor.modelled;
     cursor.in_plan = in_plan;
     // A `$lookup` mongod runs whole in its slot-based engine counts the
     // calls of its plan's stages (RM-1101).
     if sbe && !buffered && !ask.command.contains_key("autocommit") {
-        cursor.joined = plain_lookup(&hoisted).map(|spec| Joined {
-            spec,
-            allow_disk_use: !matches!(ask.command.get("allowDiskUse"), Some(Bson::Boolean(false))),
-            returned: 0,
-            calls: Vec::new(),
-        });
+        let joined = lookup_at.filter(|at| mixed || hoisted.len() == at + 1);
+        cursor.joined = joined
+            .and_then(|at| plain_lookup(&hoisted[at..=at]))
+            .filter(|_| !projected)
+            .map(|spec| Joined {
+                // A find layer in front: the rows it hands over are the
+                // plan's local rows.
+                local: lookup_at.filter(|at| *at > 0).map(|_| Vec::new()),
+                spec,
+                allow_disk_use: !matches!(
+                    ask.command.get("allowDiskUse"),
+                    Some(Bson::Boolean(false))
+                ),
+                returned: 0,
+                pulled: 0,
+                streamed: mixed,
+                calls: Vec::new(),
+            });
     }
     // A plan chosen by trial is named as it ran (RM-598: mongod 8.2.11's
     // line and plan cache entry both name the trial's winner), a rooted
@@ -1595,8 +1627,16 @@ struct AggStream {
 /// plan had made when the last batch returned.
 struct Joined {
     spec: Document,
+    /// The rows the find layer handed over so far, when one is in front of
+    /// the `$lookup`; else the plan reads the whole collection.
+    local: Option<Vec<Document>>,
     allow_disk_use: bool,
     returned: usize,
+    /// The rows the plan has handed the cursor stage, which pulls them in
+    /// buffers ahead of the rows the stages after it return.
+    pulled: usize,
+    /// A classic stage follows: the cursor stage pulls the plan.
+    streamed: bool,
     calls: Vec<i64>,
 }
 
@@ -1687,7 +1727,11 @@ impl AggStream {
             return Ok(());
         };
         joined.returned += rows;
-        let demand = (!over).then_some(joined.returned);
+        let demand = (!over).then_some(if joined.streamed {
+            joined.pulled
+        } else {
+            joined.returned
+        });
         let calls = secantus_core::deadline::without_counting(|| {
             let _quiet = crate::topstats::uncounted();
             crate::explain::lookup_interrupt_calls(
@@ -1698,6 +1742,7 @@ impl AggStream {
                 joined.allow_disk_use,
                 self.collation.as_ref(),
                 demand,
+                joined.local.as_deref(),
             )
         });
         let Some(calls) = calls else {
@@ -1835,6 +1880,22 @@ impl AggStream {
     /// The feed's next documents: a cursor-stage buffer, or what the batch
     /// still wants (`left`, 0: as many as fit) when the read is the batch's.
     fn read_feed(
+        &mut self,
+        storage: &dyn Storage,
+        left: usize,
+        max_bytes: usize,
+    ) -> Result<StreamedBatch, CommandError> {
+        let read = self.read_feed_from(storage, left, max_bytes)?;
+        if let Some(joined) = self.joined.as_mut() {
+            joined.pulled += read.docs.len();
+            if let Some(local) = joined.local.as_mut() {
+                local.extend(crate::util::decode_docs(read.docs.clone())?);
+            }
+        }
+        Ok(read)
+    }
+
+    fn read_feed_from(
         &mut self,
         storage: &dyn Storage,
         left: usize,
@@ -2216,10 +2277,16 @@ impl StreamCursor for AggStream {
             self.tick(self.calls_at_eof() as usize)?;
         }
         if self.joined.is_some() {
-            let over = self.out.is_empty()
-                && self.read.is_empty()
-                && self.source_done
-                && self.unions.is_empty();
+            let streamed = self.joined.as_ref().is_some_and(|j| j.streamed);
+            let over = if streamed {
+                // The plan ran dry when the cursor stage read its last buffer.
+                self.source_done
+            } else {
+                self.out.is_empty()
+                    && self.read.is_empty()
+                    && self.source_done
+                    && self.unions.is_empty()
+            };
             self.check_joined(storage, out.len(), over)?;
         }
         if self.counted {

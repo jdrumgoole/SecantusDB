@@ -4336,19 +4336,13 @@ fn lookup_joins(
     Some(joins)
 }
 
-/// The index an indexed loop join of a `$lookup` on `foreign` seeks, as
-/// mongod picks it (`determineForeignIndexForRightSideOfLookupPushdown`):
-/// of the indexes that lead with the field and are btree or hashed, not
-/// sparse and not partial (a hidden one is not in the catalog), those
-/// whose collation is the query's first, then with the fewest fields, a
-/// btree before a hashed one, then the lesser key pattern. One whose
-/// collation is not the query's is named by the plan but not seeked: a hash
-/// join. `None` when no index qualifies.
 /// The `getNext` calls of the stages that check for interrupt on their own
 /// ([`sbe::Plan::interrupt_calls`]) in the slot-based plan mongod builds for
 /// `[{$lookup: spec}]` over a plain scan of `coll` (the whole pipeline in the
 /// query layer), pulled for `demand` rows (RM-1101). `None` for a spec this
-/// server has not built a plan for.
+/// server has not built a plan for. `rows`: the rows a find layer in front
+/// handed over, in place of the collection's.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn lookup_interrupt_calls(
     storage: &dyn crate::storage::Storage,
     db: &str,
@@ -4357,6 +4351,7 @@ pub(crate) fn lookup_interrupt_calls(
     allow_disk_use: bool,
     collation: Option<&Collation>,
     demand: Option<usize>,
+    rows: Option<&[Document]>,
 ) -> Option<Vec<i64>> {
     let t = target_in(storage, db, coll).ok()?;
     if !t.exists {
@@ -4382,9 +4377,18 @@ pub(crate) fn lookup_interrupt_calls(
         range: None,
     };
     let plan = sbe::lookup_plan(&uuid, &on, &joins, true, collation, None, None, None)?;
-    Some(plan.interrupt_calls(local, demand))
+    // Behind a find layer, the rows it handed over are the plan's.
+    Some(plan.interrupt_calls(rows.unwrap_or(local), demand))
 }
 
+/// The index an indexed loop join of a `$lookup` on `foreign` seeks, as
+/// mongod picks it (`determineForeignIndexForRightSideOfLookupPushdown`):
+/// of the indexes that lead with the field and are btree or hashed, not
+/// sparse and not partial (a hidden one is not in the catalog), those
+/// whose collation is the query's first, then with the fewest fields, a
+/// btree before a hashed one, then the lesser key pattern. One whose
+/// collation is not the query's is named by the plan but not seeked: a hash
+/// join. `None` when no index qualifies.
 fn lookup_index(
     catalog: &[Arc<IndexInfo>],
     foreign: &str,

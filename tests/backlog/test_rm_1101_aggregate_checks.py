@@ -3,7 +3,8 @@ where mongod 8.2.11 (a one-member replica set, macOS arm64, time-based yields
 off) prints one. Fixed, 2026-12-11: a `$lookup` on `localField` /
 `foreignField` that is the whole pipeline (mongod's slot-based engine runs it:
 the calls of its plan's `coscan` and `unwind` stages, one check in 128 of
-each). Open: the `$lookup` with a `pipeline`, and one with stages around it.
+each), and one with a find layer in front or classic stages behind it. Open:
+the `$lookup` with a `pipeline`, and one with an `$unwind` after it.
 Fixed, 2026-12-10: `$sample`
 (through the random cursor or a top-k sorter), `$facet` (its tee buffer) and
 `$unionWith` (a sub-pipeline with a checker of its own).
@@ -97,6 +98,48 @@ def test_an_aggregate_line_counts_its_interrupt_checks(
     theirs = _checks(mongod_rs, True, _LOOKUP, setup, both, **options)
     assert theirs and all(c is not None for c in theirs), theirs
     assert _checks(rust_mongo, False, _LOOKUP, setup, both, **options) == theirs
+
+
+_PROJECT = {"$project": {"j": 1}}
+_NONEMPTY = {"$match": {"j": {"$ne": []}}}
+_FRONT = {"$match": {"x": {"$lte": 8}}}
+
+# (local, foreign, indexed, pipeline): the plan of the `$lookup` is pulled by
+# the cursor stage in buffers of 32, 64, ... rows when a classic stage follows
+# it (`$cursor` then `$project`), and reads the rows a find layer in front
+# (`$match`, `$skip`, `$limit`) hands it; mongod 8.2.11, 2026-12-11.
+_AROUND = {
+    "project after, 12": (12, 3, False, [*_LOOKUP, _PROJECT]),
+    "project after, 31": (31, 3, True, [*_LOOKUP, _PROJECT]),
+    "project after, 32": (32, 3, True, [*_LOOKUP, _PROJECT]),
+    "project after, 64": (64, 3, True, [*_LOOKUP, _PROJECT]),
+    "project after, 300": (300, 3, False, [*_LOOKUP, _PROJECT]),
+    "project after, 1000 indexed": (1000, 50, True, [*_LOOKUP, _PROJECT]),
+    "match after, 300": (300, 3, False, [*_LOOKUP, _NONEMPTY]),
+    "addFields after, 300": (300, 3, False, [*_LOOKUP, {"$addFields": {"q": 1}}]),
+    "match before, 300": (300, 200, True, [_FRONT, *_LOOKUP]),
+    "limit before, 300": (300, 3, False, [{"$limit": 150}, *_LOOKUP]),
+    "skip before, 1000": (1000, 50, True, [{"$skip": 20}, *_LOOKUP]),
+    "match before and after, 1000": (1000, 50, True, [_FRONT, *_LOOKUP, _NONEMPTY]),
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("label", list(_AROUND))
+def test_a_lookup_with_stages_around_it_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str
+) -> None:
+    """A `$lookup` mongod runs in its slot-based engine with a find layer in
+    front checks for the rows that layer hands it, and with a classic stage
+    behind it is pulled by the cursor stage, which loads its buffers (a
+    global lock grant each) and ticks the stages' checker as for any read
+    (it printed none)."""
+    n, m, index, pipeline = _AROUND[label]
+    setup = _seed_lookup(n, m, index)
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
 
 
 @pytest.mark.backlog("RM-1101")

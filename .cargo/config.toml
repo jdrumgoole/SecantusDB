@@ -1,0 +1,12 @@
+# WiredTiger's MSVC `wiredtiger.lib` is built against the STATIC C runtime;
+# Rust's MSVC target defaults to the dynamic one. Mixing them is what
+# `LNK4098: defaultlib 'LIBCMT' conflicts` reports: two C runtimes, two heaps
+# in one process, and memory allocated on one side and freed on the other is
+# undefined behaviour -- for a database, not a cosmetic warning. The release
+# workflows always set `+crt-static`; this makes every build (a local
+# `cargo build`, the wheel's CMake build, the weekly storage-engine lane) do
+# the same. A RUSTFLAGS in the environment replaces this list, so anything
+# that sets RUSTFLAGS on Windows must carry the flag itself
+# (tasks/plan-windows-mdb.md, Phase 0).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-Ctarget-feature=+crt-static"]
