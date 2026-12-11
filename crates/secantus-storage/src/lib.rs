@@ -31385,7 +31385,12 @@ mod tests {
                 Some(false),
             )
             .unwrap();
-            assert!(!s.durable);
+            // With unlogged data tables (SECANTUS_DATA_NONLOGGED) the close-time
+            // checkpoint is forced (`durable` is true whatever was asked): as on
+            // mongod, an unjournaled table is only as durable as its last
+            // checkpoint, and a clean shutdown always takes one. The premise
+            // "fast close skips the checkpoint" holds only for logged tables.
+            assert_eq!(s.durable, s.data_nonlogged);
             s.insert(
                 "app",
                 "c",
@@ -32771,7 +32776,12 @@ mod tests {
         // invariant is "write volume alone eventually bounds the oplog".
         // Sync mode passes on the first iteration.
         s.flush_oplog();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // With unlogged data tables the sweep is clamped below the stable
+        // checkpoint (as mongod never truncates past its stable timestamp): the
+        // cadence sweep trims nothing, requests a checkpoint, and the next
+        // sweep (the pruner's 10 s retention backstop) trims. Allow for it.
+        let wait = if s.data_nonlogged { 30 } else { 5 };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait);
         let live = loop {
             let live = s.read_oplog(1, 1_000_000).unwrap().len();
             if live <= 50 || std::time::Instant::now() >= deadline {
