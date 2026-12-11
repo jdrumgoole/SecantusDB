@@ -290,14 +290,54 @@ def test_a_contained_or_of_conjunctions_beside_an_indexed_clause_counts_its_chec
         assert _checks(rust_mongo, False, indexes, query) == want, indexes
 
 
-@pytest.mark.backlog("RM-1102")
+@pytest.mark.backlog_fixed("RM-1102")
 def test_a_near_under_a_sort_counts_its_checks(rust_mongo: Any, mongod_rs: Any) -> None:
     """mongod 8.2.11 counts 5 checks for `{g: {$near: ...}, y: 1}` sorted on
-    `x` over `g_2dsphere` and `y_1` (measured 2026-12-11); the port does not
-    model a `$near` under a sort, so this server prints none."""
+    `x` over `g_2dsphere` and `y_1` (measured 2026-12-11), as it does for
+    the query with no sort: the sort stage is built above the one scan, and
+    a sort on `y`, on `g` or on two fields changes nothing."""
     geo = [("g", "2dsphere")]
     point = {"$geometry": {"type": "Point", "coordinates": [1, 1]}}
     query = {"g": {"$near": point}, "y": 1}
-    want = _checks(mongod_rs, True, [geo, "y"], query, sort=[("x", 1)])
-    assert want is not None
-    assert _checks(rust_mongo, False, [geo, "y"], query, sort=[("x", 1)]) == want
+    for indexes, sort in (
+        ([geo, "y"], [("x", 1)]),
+        ([geo, "y"], [("y", 1)]),
+        ([geo, "y"], [("g", 1)]),
+        ([geo, "y"], [("x", 1), ("y", 1)]),
+        ([geo, "y", "x"], [("x", 1)]),
+    ):
+        want = _checks(mongod_rs, True, indexes, query, sort=sort)
+        assert want == 5
+        assert _checks(rust_mongo, False, indexes, query, sort=sort) == want, (indexes, sort)
+
+
+@pytest.mark.backlog_fixed("RM-1102")
+def test_a_near_under_a_hint_counts_its_checks(rust_mongo: Any, mongod_rs: Any) -> None:
+    """A hint leaves the planner the hinted index alone. A `$near` hinted to
+    its geo index makes the one scan, 5 checks, with a sort or without; a
+    hint to an index that cannot serve it, or to none, is refused by the
+    planner, whose `prepare` makes its one check all the same (4, where a
+    `$natural` hint, refused before planning, makes 3); a hinted compound
+    index no predicate leads into is read whole, with no scan built (4,
+    and 5 beside `y: 1`). Measured 8.2.11, 2026-12-11."""
+    geo = [("g", "2dsphere")]
+    point = {"$geometry": {"type": "Point", "coordinates": [1, 1]}}
+    both = {"g": {"$near": point}, "y": 1}
+    lead = [[("y", 1), ("g", "2dsphere")]]
+    for indexes, query, find, expected in (
+        ([geo, "y"], both, {"hint": "g_2dsphere"}, 5),
+        ([geo], {"g": {"$near": point}}, {"hint": "g_2dsphere"}, 5),
+        ([geo, "y"], both, {"hint": "g_2dsphere", "sort": [("x", 1)]}, 5),
+        ([geo, "y"], both, {"hint": "y_1"}, 4),
+        ([geo, "y"], both, {"hint": "y_1", "sort": [("x", 1)]}, 4),
+        ([geo, "y"], both, {"hint": "nope_1"}, 4),
+        ([geo, "y"], both, {"hint": [("$natural", 1)]}, 3),
+        (["y"], both, {}, 4),
+        (["y"], both, {"sort": [("x", 1)]}, 4),
+        (lead, {"g": {"$near": point}}, {}, 4),
+        (lead, {"g": {"$near": point}}, {"hint": "y_1_g_2dsphere"}, 4),
+        (lead, both, {"hint": "y_1_g_2dsphere", "sort": [("x", 1)]}, 5),
+    ):
+        want = _checks(mongod_rs, True, indexes, query, **find)
+        assert want == expected, (indexes, query, find)
+        assert _checks(rust_mongo, False, indexes, query, **find) == want, (indexes, query, find)

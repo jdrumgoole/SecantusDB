@@ -2452,15 +2452,21 @@ def test_a_transactions_first_statement_logs_its_history_read(
     assert answers["rust"] == answers["mongod"]
 
 
-@pytest.mark.backlog("RM-355")
-def test_a_transactions_first_statement_reads_its_history(rust_mongo: Any, mongod_rs: Any) -> None:
-    """What is left of a transaction's first statement over a new client's
-    session (mongod 8.2.11, measured 2026-12-10 and 2026-12-11): its own line
-    counts 4 execution admissions (this server 5: the history read's 3, as
-    mongod's nested line, and two of the statement's own where mongod's
-    counts one, though a transaction's first statement over a session that
-    has run a transaction counts two on both) and 27 interrupt checks (this
-    server prints none). A second statement of the transaction: 1, 1 and 4."""
+@pytest.mark.backlog_fixed("RM-355")
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("statement", ["insert", "find"])
+def test_a_transactions_first_statement_counts_its_admissions(
+    statement: str, causal: bool, rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """A transaction's first statement over a new client's session counts 2
+    ingress and 4 execution admissions on mongod 8.2.11 (measured
+    2026-12-11): the history read's three (its find of the session's row, the
+    nested `find`, and the read of the statistics for the nested line), and
+    the unstash's own global lock. The statement's own line takes no
+    admission for its statistics read, as a later statement's takes none (1
+    and 1). A first statement that carries `readConcern.afterClusterTime`,
+    which every statement after a session's first command does under pymongo's
+    causal consistency, counts one more execution admission (5)."""
     answers = {}
     for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
 
@@ -2468,21 +2474,67 @@ def test_a_transactions_first_statement_reads_its_history(rust_mongo: Any, mongo
             address = d.client.address
             with (
                 pymongo.MongoClient(*address, directConnection=True) as fresh_client,
-                fresh_client.start_session() as session,
+                fresh_client.start_session(causal_consistency=causal) as session,
             ):
+                coll = fresh_client[d.name].c
+                if causal:
+                    coll.find_one({"_id": 1}, session=session)
                 session.start_transaction()
-                fresh_client[d.name].c.insert_one({"_id": 500}, session=session)
+                if statement == "insert":
+                    coll.insert_one({"_id": 500}, session=session)
+                    coll.insert_one({"_id": 501}, session=session)
+                else:
+                    coll.find_one({"_id": 2}, session=session)
+                    coll.find_one({"_id": 3}, session=session)
                 session.commit_transaction()
 
         with no_timed_yields(client):
             lines, _ = logged(
                 client, is_mongod, seed, op, keep=frozenset({"insert", "find"}), also_ns=_TXNS
             )
+        own = [a for _, a in lines if a.get("ns") != "config.transactions"]
+        history = [a for _, a in lines if a.get("ns") == "config.transactions"]
         answers[server] = (
-            len([a for _, a in lines if a.get("ns") == "config.transactions"]),
-            _line(lines, "insert").get("queues"),
-            _line(lines, "insert").get("numInterruptChecks"),
+            len(history),
+            [a.get("queues") for a in own[-2:]],
         )
+    assert answers["rust"] == answers["mongod"]
+    # The expected count is mongod's, not only the two servers' agreement.
+    assert answers["mongod"][1][0]["execution"]["admissions"] == (5 if causal else 4)
+
+
+@pytest.mark.backlog("RM-355")
+def test_a_transactions_first_statement_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """What is left of a transaction's first statement over a new client's
+    session (mongod 8.2.11, measured 2026-12-10 and 2026-12-11): its own line
+    counts 27 interrupt checks for an insert (this server prints none), 28
+    for an update, a delete, a find, an aggregate and a distinct and 32 for a
+    findAndModify; one that carries `readConcern.afterClusterTime` counts 4
+    more (31 for the insert), and one over a session that has run a
+    transaction 13 for an insert and 14 for a find. A second statement of the
+    transaction: 4, 5 and 5."""
+    answers = {}
+    for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
+
+        def op(d: Any) -> None:
+            address = d.client.address
+            with (
+                pymongo.MongoClient(*address, directConnection=True) as fresh_client,
+                fresh_client.start_session(causal_consistency=False) as session,
+            ):
+                session.start_transaction()
+                fresh_client[d.name].c.insert_one({"_id": 500}, session=session)
+                fresh_client[d.name].c.insert_one({"_id": 501}, session=session)
+                session.commit_transaction()
+
+        with no_timed_yields(client):
+            lines, _ = logged(
+                client, is_mongod, seed, op, keep=frozenset({"insert", "find"}), also_ns=_TXNS
+            )
+        own = [a for _, a in lines if a.get("ns") != "config.transactions"]
+        answers[server] = [a.get("numInterruptChecks") for a in own[-2:]]
     assert answers["rust"] == answers["mongod"]
 
 
