@@ -243,6 +243,46 @@ pub(crate) fn run(
     doc: &Document,
     ctx: &mut CommandContext,
 ) -> Document {
+    // A standalone mongod refuses every command that carries a `txnNumber`
+    // (`initializeOperationSessionInfo`, `initialize_operation_session_info.cpp`
+    // in r8.2.11: IllegalOperation, "Transaction numbers are only allowed on
+    // a replica set member or mongos"), after the type parse of the field
+    // and before the checks of `parse`. The commands that take no
+    // transaction number answer 50889 first, and the commands that kill
+    // sessions pass (measured 8.2.11 without `--replSet`).
+    if ctx.replica_set_name.is_none()
+        && matches!(
+            name,
+            "killSessions" | "killAllSessions" | "killAllSessionsByPattern"
+        )
+    {
+        return crate::run_handler(handler, doc, ctx);
+    }
+    if ctx.replica_set_name.is_none()
+        && !matches!(
+            name,
+            "hello"
+                | "isMaster"
+                | "ismaster"
+                | "ping"
+                | "killSessions"
+                | "killAllSessions"
+                | "killAllSessionsByPattern"
+        )
+    {
+        match fields(name, doc) {
+            Ok((_, Some(_), _, _)) => {
+                return CommandError::new(
+                    20,
+                    "IllegalOperation",
+                    "Transaction numbers are only allowed on a replica set member or mongos",
+                )
+                .into_reply();
+            }
+            Err(e) => return e.into_reply(),
+            Ok(_) => {}
+        }
+    }
     let env = match parse(name, doc) {
         Ok(env) => {
             if let (Some(id), Some(server)) = (&env.lsid, &ctx.server_params) {
