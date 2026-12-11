@@ -905,6 +905,17 @@ mod tests {
     use tokio_rustls::rustls;
     use tokio_rustls::rustls::crypto::CryptoProvider;
 
+    /// The crypto provider the enabled feature selects, passed explicitly
+    /// because `ServerConfig::builder()` / `ClientConfig::builder()` are
+    /// deprecated in favour of `builder_with_provider`.
+    fn test_provider() -> Arc<CryptoProvider> {
+        #[cfg(feature = "_aws-lc-rs")]
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        #[cfg(all(feature = "_ring", not(feature = "_aws-lc-rs")))]
+        let provider = rustls::crypto::ring::default_provider();
+        Arc::new(provider)
+    }
+
     fn load_test_server_config() -> Result<rustls::ServerConfig, IOError> {
         use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
@@ -918,7 +929,9 @@ mod tests {
         let key =
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(generated.key_pair.serialize_der()));
 
-        let mut cfg = rustls::ServerConfig::builder()
+        let mut cfg = rustls::ServerConfig::builder_with_provider(test_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?
             .with_no_client_auth()
             .with_single_cert(certs, key)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
@@ -978,7 +991,9 @@ mod tests {
             }
         }
 
-        let mut cfg = rustls::ClientConfig::builder()
+        let mut cfg = rustls::ClientConfig::builder_with_provider(test_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(IOError::other)?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoCertVerifier))
             .with_no_client_auth();
@@ -1096,7 +1111,9 @@ mod tests {
             }
         }
 
-        let mut client_cfg = rustls::ClientConfig::builder()
+        let mut client_cfg = rustls::ClientConfig::builder_with_provider(test_provider())
+            .with_safe_default_protocol_versions()
+            .expect("safe default protocol versions")
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoCertVerifier))
             .with_no_client_auth();
