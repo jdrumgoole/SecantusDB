@@ -616,18 +616,37 @@ These are explicit non-goals. Don't add them without a reason.
         A `find`, `distinct` or `aggregate` carrying `afterClusterTime`
         takes the oplog-visibility wait's `GlobalLock` (7 checks, 3
         admissions, transition `w` 1, global `r` 2).
-        Still open:
-        - a `count` carrying `readConcern.afterClusterTime` prints 8 checks
-          and 4 admissions on mongod, this server none and 3
-          (`test_a_count_after_cluster_time_counts_its_interrupt_checks`);
+        Since 2026-12-11 a classic `$group` or `$count` with no stage before
+        it (over an `_id` point query, which mongod runs in its classic
+        engine, so pymongo's `count_documents` is one) counts its cursor
+        stage's buffer load as the pipelines with stages before it do,
+        with or without `afterClusterTime`
+        (`test_a_count_after_cluster_time_counts_its_interrupt_checks`,
+        `test_a_classic_group_over_an_id_point_query_counts_its_cursor_stage`),
+        and in a transaction, where the statement's held global lock makes
+        the buffer load a recursive acquisition, no grant and no check; a
+        transaction's `create` counts as its other statements do
+        (`test_a_transactions_create_counts_its_interrupt_checks`); and a
+        restart over a session row a committed TRANSACTION left reads it
+        twice as a retryable write's row does
+        (`test_a_transactions_first_statement_over_a_stored_row_reads_it_twice`).
+        Still open (measured 2026-12-11, 8.2.11):
+        - a transaction's `createIndexes` prints 20 checks here against
+          mongod's 27 for the refusal on an existing collection (and 10
+          against 4 for one on a collection created in the transaction, 29
+          against 27 for one that exists), so it prints none until
+          `createIndexes`'s own transaction path is traced;
+        - a transaction's `getMore` of a pipeline prints none (mongod 7 or
+          8); a transaction's pipeline led by an `_id` point query with a
+          `$lookup` (31 checks, 8 for the second statement), and outside
+          one a `$bucket`, `$bucketAuto`, `$facet` or `$lookup` behind it,
+          print none; an `_id` point query followed by a `$sort` prints 5
+          where mongod prints 4;
         - mongod's JournalFlusher thread takes lock grants during a majority
-          commit wait, which show in `serverStatus.locks` and are not
-          modelled;
-        - a restart with a session row that a committed TRANSACTION left
-          (not a retryable write's) is not measured;
-        - the checks of a transaction's other commands (`create`,
-          `createIndexes`, `count`, a pipeline that does not count its own)
-          are not where mongod's are, and print none.
+          commit wait, which show in `serverStatus.locks`; measured
+          server-wide deltas on mongod include other background threads'
+          grants (a global `r` of 17 in half a second of idleness), so the
+          flusher's own cannot be told apart by a test that is not racy;
         Since 2026-12-10 a collectionless `aggregate`'s `$lookup`
         and `$unionWith` take an execution ticket for each global IS they
         take (the command's own is let go), so the line's admissions match
