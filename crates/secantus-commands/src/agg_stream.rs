@@ -1950,9 +1950,9 @@ struct AggStream {
     ticks: u32,
     /// The `getNext` calls behind each document of `out`, counted when a
     /// batch returns it (see [`run_counted`](Self::run_counted)).
-    out_calls: VecDeque<u64>,
+    out_calls: VecDeque<Pull>,
     /// The calls each stage owes the next document it passes on.
-    owed: Vec<u64>,
+    owed: Vec<Pull>,
     /// A time-series read the slot-based engine unpacks one bucket at a
     /// time, with no doubling cursor-stage buffer (RM-456).
     per_bucket: bool,
@@ -1981,6 +1981,32 @@ struct AggStream {
     /// `DocumentSourceLookUp::doOptimizeAt`): one stage, whose `getNext`
     /// answers for both.
     absorbs: Vec<bool>,
+}
+
+/// What mongod's pipeline does to pull one document out: the `getNext` calls
+/// it makes (each a tick of the interrupt checker), and the sub-pipelines of
+/// the `$lookup`s behind an `$unwind`, which run as the cursor pulls the
+/// document through them, not when the `$unwind` has multiplied the one
+/// before (RM-1101).
+#[derive(Clone, Default)]
+struct Pull {
+    ticks: u64,
+    /// The stage and the document its sub-pipeline runs for.
+    subs: Vec<(usize, Document)>,
+}
+
+impl Pull {
+    fn ticks(ticks: u64) -> Pull {
+        Pull {
+            ticks,
+            subs: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, other: Pull) {
+        self.ticks += other.ticks;
+        self.subs.extend(other.subs);
+    }
 }
 
 /// What a streamed `$lookup` keeps between its batches: its spec, the rows
@@ -2070,7 +2096,7 @@ impl AggStream {
             ticks: secantus_core::deadline::FRESH_TICKS,
             out_calls: VecDeque::new(),
             per_bucket: false,
-            owed: vec![0; stages_len],
+            owed: vec![Pull::default(); stages_len],
             joined: None,
             sub_ticks: vec![secantus_core::deadline::FRESH_TICKS; stages_len],
             express_lead: false,
@@ -2605,12 +2631,13 @@ impl AggStream {
         &mut self,
         storage: &dyn Storage,
         docs: Vec<Document>,
-    ) -> Result<Vec<(Document, u64)>, CommandError> {
-        let mut items: Vec<(Document, u64)> = docs.into_iter().map(|d| (d, 1)).collect();
+    ) -> Result<Vec<(Document, Pull)>, CommandError> {
+        let mut items: Vec<(Document, Pull)> =
+            docs.into_iter().map(|d| (d, Pull::ticks(1))).collect();
         for i in self.start..self.stages.len() {
             let own = u64::from(i >= self.in_plan && !self.absorbs[i]);
             let mut owed = std::mem::take(&mut self.owed[i]);
-            let mut passed: Vec<(Document, u64)> = Vec::with_capacity(items.len());
+            let mut passed: Vec<(Document, Pull)> = Vec::with_capacity(items.len());
             match self.counts[i] {
                 // A `$limit` passes on its count and asks for no more: the
                 // documents after it were never pulled, nor their calls made.
@@ -2623,7 +2650,9 @@ impl AggStream {
                 // `$skip`.
                 Some(left) => {
                     let n = (left.max(0) as usize).min(items.len());
-                    owed += items.drain(..n).map(|(_, t)| t).sum::<u64>();
+                    for (_, t) in items.drain(..n) {
+                        owed.add(t);
+                    }
                     self.counts[i] = Some(left - n as i64);
                     passed = items;
                 }
@@ -2633,7 +2662,7 @@ impl AggStream {
                     for (doc, t) in items {
                         let mut one = vec![self.stages[i].clone()];
                         let made = self.run_stages(storage, vec![doc], &mut one, i)?;
-                        owed += t;
+                        owed.add(t);
                         match <[Document; 1]>::try_from(made) {
                             Ok([d]) => passed.push((d, std::mem::take(&mut owed))),
                             Err(made) if made.is_empty() => {}
@@ -2645,7 +2674,7 @@ impl AggStream {
                     for (doc, t) in items {
                         let mut one = vec![self.stages[i].clone()];
                         let made = self.run_stages(storage, vec![doc], &mut one, i)?;
-                        owed += t;
+                        owed.add(t);
                         for d in made {
                             passed.push((d, std::mem::take(&mut owed)));
                         }
@@ -2658,12 +2687,20 @@ impl AggStream {
                     passed = items;
                 }
                 None => {
+                    // Behind an `$unwind` the cursor pulls the unwound
+                    // documents through the `$lookup` as a batch asks for
+                    // them, so their sub-pipelines run then.
+                    let lazy = (self.start..i).any(|j| stage_name(&self.stages[j]) == "$unwind");
                     if stage_name(&self.stages[i]) == "$lookup" {
-                        for (doc, _) in &items {
-                            self.run_sub_pipeline(storage, i, doc)?;
+                        for (doc, t) in items.iter_mut() {
+                            if lazy {
+                                t.subs.push((i, doc.clone()));
+                            } else {
+                                self.run_sub_pipeline(storage, i, doc)?;
+                            }
                         }
                     }
-                    let ticks: Vec<u64> = items.iter().map(|(_, t)| *t).collect();
+                    let ticks: Vec<Pull> = items.iter().map(|(_, t)| t.clone()).collect();
                     let docs = items.into_iter().map(|(d, _)| d).collect();
                     let mut one = vec![self.stages[i].clone()];
                     let made = self.run_stages(storage, docs, &mut one, i)?;
@@ -2675,7 +2712,8 @@ impl AggStream {
                 }
             }
             for (_, t) in passed.iter_mut() {
-                *t += own + std::mem::take(&mut owed);
+                t.ticks += own;
+                t.add(std::mem::take(&mut owed));
             }
             self.owed[i] = owed;
             items = passed;
@@ -2698,7 +2736,7 @@ impl AggStream {
                         .iter()
                         .filter(|a| **a)
                         .count() as u64
-                    + self.owed[at + 1..].iter().sum::<u64>()
+                    + self.owed[at + 1..].iter().map(|o| o.ticks).sum::<u64>()
             }
             None => {
                 u64::from(self.cursor_stage)
@@ -2707,7 +2745,7 @@ impl AggStream {
                             .iter()
                             .filter(|a| **a)
                             .count()) as u64
-                    + self.owed.iter().sum::<u64>()
+                    + self.owed.iter().map(|o| o.ticks).sum::<u64>()
             }
         }
     }
@@ -2776,11 +2814,14 @@ impl StreamCursor for AggStream {
                 // The calls that pulled it out are this batch's, even when
                 // it is held for the next: mongod's cursor got it and keeps
                 // it for the next batch.
-                let calls = self.out_calls.pop_front().unwrap_or(0);
-                self.tick(calls as usize)?;
+                let pull = self.out_calls.pop_front().unwrap_or_default();
+                self.tick(pull.ticks as usize)?;
+                for (at, doc) in &pull.subs {
+                    self.run_sub_pipeline(storage, *at, doc)?;
+                }
                 if !out.is_empty() && bytes + blob.len() > max_bytes {
                     self.out.push_front(blob);
-                    self.out_calls.push_front(0);
+                    self.out_calls.push_front(Pull::default());
                     break 'batch;
                 }
                 bytes += blob.len();
@@ -2827,7 +2868,8 @@ impl StreamCursor for AggStream {
                 }
                 let all = crate::util::decode_docs(self.read.drain(..).collect())?;
                 let ran = self.run_stages(storage, all, &mut self.stages.clone(), 0)?;
-                self.out_calls.extend(std::iter::repeat_n(0, ran.len()));
+                self.out_calls
+                    .extend(std::iter::repeat_n(Pull::default(), ran.len()));
                 self.out.extend(crate::util::encode_docs(ran)?);
                 continue;
             }
@@ -2843,18 +2885,29 @@ impl StreamCursor for AggStream {
             let docs = crate::util::decode_docs(chunk)?;
             if self.ticking() {
                 let ran = self.run_counted(storage, docs)?;
-                self.out_calls.extend(ran.iter().map(|(_, calls)| *calls));
+                self.out_calls
+                    .extend(ran.iter().map(|(_, pull)| pull.clone()));
                 self.out.extend(crate::util::encode_docs(
                     ran.into_iter().map(|(d, _)| d).collect(),
                 )?);
             } else {
                 let ran = self.run(storage, docs)?;
-                self.out_calls.extend(std::iter::repeat_n(0, ran.len()));
+                self.out_calls
+                    .extend(std::iter::repeat_n(Pull::default(), ran.len()));
                 self.out.extend(crate::util::encode_docs(ran)?);
             }
         }
         if eof {
             self.tick(self.calls_at_eof() as usize)?;
+            // What the stages still owe was pulled before the end too.
+            let owed: Vec<(usize, Document)> = self
+                .owed
+                .iter_mut()
+                .flat_map(|o| std::mem::take(&mut o.subs))
+                .collect();
+            for (at, doc) in &owed {
+                self.run_sub_pipeline(storage, *at, doc)?;
+            }
         }
         if self.joined.is_some() {
             let streamed = self.joined.as_ref().is_some_and(|j| j.streamed);

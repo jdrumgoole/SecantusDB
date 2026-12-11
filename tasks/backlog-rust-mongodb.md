@@ -1001,7 +1001,10 @@ These are explicit non-goals. Don't add them without a reason.
       twelve), 3 with one (43 over twelve) fell out of that, and are not
       constants here.
       A `$lookup` behind a blocking `$sort` counts since 2026-12-11
-      (`test_a_lookup_behind_a_blocking_sort_counts_its_interrupt_checks`).
+      (`test_a_lookup_behind_a_blocking_sort_counts_its_interrupt_checks`),
+      and one behind an `$unwind` of another runs its sub-pipelines as a batch
+      pulls each unwound document
+      (`test_a_second_lookup_after_an_unwind_runs_only_for_the_documents_a_batch_returns`).
       What is still open: a `$lookup` behind a `$project`
       of its own that the plan does not take (a find layer's projection), or
       whose pulled buffers are cut by their bytes (a joined array of about
@@ -1015,11 +1018,7 @@ These are explicit non-goals. Don't add them without a reason.
       that also has `localField` / `foreignField`; a `$lookup` over a view, a
       collation, a clustered or time-series collection, or a foreign
       collection that has an index kind `lookup_joins` does not build a
-      plan for (each prints none, as before); a `$lookup` behind an `$unwind`
-      of another, which runs its sub-pipeline for every document of a local
-      one at once, where mongod runs it as the batch asks for the documents
-      (the first batch counts 2 more here, the next 2 fewer: 301 and 396
-      over a hundred local documents, mongod's 299 and 398); a join under a
+      plan for (each prints none, as before); a join under a
       collation (the dynamic indexed loop join is built but not probed here);
       and the wider `$unionWith`, `$facet` and `$sample` shapes above.
       Since 2026-12-11 a sub-pipeline holding a `$sort` (the query layer takes
@@ -1034,7 +1033,7 @@ These are explicit non-goals. Don't add them without a reason.
       checker, with the plan cache's entry shared by queries of one shape
       (`test_a_lookup_whose_sub_pipeline_blocks_counts_its_interrupt_checks`,
       `test_a_lookup_followed_by_a_lookup_or_an_unwind_counts_its_interrupt_checks`).
-      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_second_lookup_after_an_unwind_runs_only_for_the_documents_a_batch_returns
+      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_lookup_whose_joined_arrays_fill_the_pulled_buffers_by_their_bytes
       Backlog-ID: RM-1101
 - [ ] **A `createIndexes` that fails, and the other DDL, print no
       `numInterruptChecks`.** mongod 8.2.11 counts `create` 13 and `drop` 17

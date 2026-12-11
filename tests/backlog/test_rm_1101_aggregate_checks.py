@@ -415,15 +415,17 @@ def test_a_lookup_followed_by_a_lookup_or_an_unwind_counts_its_interrupt_checks(
     assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
 
 
-@pytest.mark.backlog("RM-1101")
+@pytest.mark.backlog_fixed("RM-1101")
 def test_a_second_lookup_after_an_unwind_runs_only_for_the_documents_a_batch_returns(
     rust_mongo: Any, mongod_rs: Any
 ) -> None:
     """A `$lookup` behind an `$unwind` of another runs its sub-pipeline for
     each document the cursor returns, as the batch asks for them: 299 then
     398 over a hundred local documents (mongod 8.2.11, 2026-12-11). This
-    server runs it for every document of the local one it has unwound at
-    once, so the first batch counts 301 and the second 396: the same 697."""
+    server ran it for every document of the local one it had unwound at
+    once, so the first batch counted 301 and the second 396: the same 697.
+    Each unwound document now carries the sub-pipelines it owes
+    (`agg_stream.rs`'s `Pull`) and they run as a batch pulls it."""
     pipeline = [_local("x", "j"), {"$unwind": "$j"}, _local("x", "k")]
     setup = _seed_sub(100, 40, False)
     both = ("aggregate", "getMore")
@@ -673,3 +675,24 @@ def test_an_aggregate_over_a_missing_collection_has_no_cursor_stage(
     theirs = _checks(mongod_rs, True, _OVER_NOTHING[label], setup)
     assert theirs == [3], theirs
     assert _checks(rust_mongo, False, _OVER_NOTHING[label], setup) == theirs
+
+
+@pytest.mark.backlog("RM-1101")
+def test_a_lookup_whose_joined_arrays_fill_the_pulled_buffers_by_their_bytes(
+    rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """The cursor stage's buffers behind a slot-based `$lookup` are cut by
+    their bytes as well as their rows: 200 results each holding a joined
+    array of 300 documents, then a `$project`, count 13 on the `aggregate`
+    and 6 on the `getMore` on mongod 8.2.11 (2026-12-11); this server's
+    `getMore` counts 4."""
+
+    def setup(db: Any) -> None:
+        db.c.insert_many([{"_id": i, "x": 1} for i in range(200)])
+        db.f.insert_many([{"_id": i, "x": 1} for i in range(300)])
+
+    pipeline = [*_LOOKUP, _PROJECT]
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
