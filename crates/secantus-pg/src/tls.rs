@@ -657,9 +657,9 @@ fn invalid_data(message: String) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        expand_passphrase_command, run_passphrase_command, ClientCert, ClientName, TlsConfig,
-    };
+    #[cfg(unix)]
+    use super::run_passphrase_command;
+    use super::{expand_passphrase_command, ClientCert, ClientName, TlsConfig};
 
     #[test]
     fn a_passphrase_command_takes_the_prompt_and_a_percent() {

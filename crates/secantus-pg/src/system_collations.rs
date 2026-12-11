@@ -11,6 +11,13 @@
 //!
 //! Everything below the host probe is a pure function of `locale -a`'s
 //! output, so the algorithm is tested without the host.
+//!
+//! On Windows PostgreSQL 15 imports no libc collations: the `locale -a`
+//! half of `pg_import_system_collations` is compiled only `!defined(WIN32)`
+//! (16 added an `EnumSystemLocalesEx` import). A store made there starts
+//! with none, and the pure algorithm below goes unused on that host,
+//! though a store made on a POSIX host still carries its list across.
+#![cfg_attr(not(unix), allow(dead_code))]
 
 /// `PG_SQL_ASCII`: a C / POSIX locale, which PostgreSQL does not import
 /// (the catalog has `C` and `POSIX` already).
@@ -393,8 +400,16 @@ fn from_doc(d: &bson::Document) -> Option<LibcCollation> {
     })
 }
 
+/// Windows: none, as PostgreSQL 15 imports none there (see the module
+/// header), and with no warning, which is in the compiled-out half too.
+#[cfg(not(unix))]
+pub(crate) fn import_from_host() -> Vec<LibcCollation> {
+    Vec::new()
+}
+
 /// The host's own answers to what [`import`] asks: `locale -a`'s output,
 /// each locale's CODESET, and the C library's version.
+#[cfg(unix)]
 pub(crate) fn import_from_host() -> Vec<LibcCollation> {
     let listed = std::process::Command::new("locale")
         .arg("-a")
@@ -432,13 +447,14 @@ pub(crate) fn import_from_host() -> Vec<LibcCollation> {
 extern "C" {
     fn nl_langinfo_l(item: libc::nl_item, loc: libc::locale_t) -> *mut libc::c_char;
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 use libc::nl_langinfo_l;
 
 /// `pg_get_encoding_from_locale(locale)`: C and POSIX are SQL_ASCII;
 /// otherwise the locale's CODESET, read without touching the process's
 /// own locale (`newlocale` / `nl_langinfo_l`, where PostgreSQL swaps
 /// `setlocale` back and forth).
+#[cfg(unix)]
 fn host_encoding(locale: &str) -> Option<i32> {
     if locale.eq_ignore_ascii_case("C") || locale.eq_ignore_ascii_case("POSIX") {
         return Some(PG_SQL_ASCII);
@@ -464,6 +480,7 @@ fn host_encoding(locale: &str) -> Option<i32> {
 }
 
 /// The C library's version, where PostgreSQL records one: glibc's.
+#[cfg(unix)]
 fn host_libc_version() -> Option<String> {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {

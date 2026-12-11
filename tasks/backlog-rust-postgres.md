@@ -126,7 +126,8 @@ one beside it.
   imports the host's locales as `initdb` does
   (`pg_import_system_collations`), once, and orders them through the
   host's `strxfrm_l`. (It superseded an earlier decision that only `C` /
-  `POSIX` exist here.) What still diverges is RP-1546.
+  `POSIX` exist here.) What still diverges is RP-1546, and on Windows,
+  where PostgreSQL 15 imports none, RP-2116.
 - **Scope decision — the comparison functions whose magnitude is the
   platform's answer the SIGN only** (Joe, 2026-10-16): `bttextcmp`,
   `bpcharcmp` and `jsonb_cmp` compare under the database collation through
@@ -1499,19 +1500,29 @@ one beside it.
 
 ## Found by a CI run (2026-12-08)
 
-- [ ] **`secantus-pgplan` does not compile on Windows, so the PostgreSQL
-      server has no Windows build.** `collation.rs` opens each libc
-      collation with POSIX `newlocale` / `freelocale` and holds a
-      `libc::locale_t` (RP-1546, RP-1763, commit `e143f41cf`, 2026-12-02);
-      the `libc` crate has none of them on Windows (`error[E0425]` x6).
-      The weekly `psycopg-windows` run has failed on it since 2026-12-06
-      (run 47607951322), as did a dispatch on `rm-611-wiredtiger-12`
-      (48126221280), after the vendored WiredTiger had built. PostgreSQL on
-      Windows opens a libc collation with `_create_locale` and compares
-      with `_wcscoll_l` (`pg_locale.c`); the faithful fix does the same
-      under `cfg(windows)`.
+- [ ] **On Windows, ordering under a libc collation is refused (0A000)
+      where PostgreSQL orders by `_wcscoll_l`.** The build failure this
+      item was filed for is fixed: a libc collation opens with
+      `_create_locale(LC_ALL, ...)` as `pg_locale.c` does on WIN32 (a name
+      the host lacks is still `22023 could not create locale`), and a store
+      made on Windows imports none, as PostgreSQL 15 imports none there.
+      What remains: a store made on Linux or macOS keeps its imported
+      collations, the Windows CRT opens their UTF-8 names (`en_US.utf8`),
+      and PostgreSQL then compares with `_wcscoll_l` --
+      `CompareStringEx(name, SORT_STRINGSORT)` -- tie-broken by the bytes.
+      No Windows sort key matches that comparator: `LCMapStringEx` under
+      the same flags disagrees on 73 BMP characters (a trailing `-` / `'`
+      ranks below a case difference in the comparison, above it in the key;
+      control characters, other dashes, some Arabic, Tibetan and kana
+      marks), and `_wcsxfrm_l` drops `SORT_STRINGSORT` altogether
+      (measured 2026-12-11, Windows 11). This server orders text by byte
+      keys (`__coll_key`), so the real mechanism is a comparator path for
+      these collations, not a key.
+      **Decided (Joe, 2026-12-11):** refuse by name now (no stand-in key),
+      and build the comparator later. The gap test runs on Windows only;
+      CI's verify on Linux reports it ELSEWHERE.
       Backlog-ID: RP-2116
-      Verify: none -- a build failure on Windows, seen only by the Windows CI runs
+      Verify: tests/backlog/test_rp_2116_windows_libc_collation.py::test_a_moved_libc_collation_orders_as_wcscoll_l_on_windows
 
 ## Found by a CI run (2026-12-03)
 

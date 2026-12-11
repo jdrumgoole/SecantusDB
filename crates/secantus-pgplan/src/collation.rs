@@ -366,27 +366,125 @@ fn system_libc_locale(name: &str) -> Option<String> {
         .map(|c| c.locale.clone())
 }
 
-extern "C" {
-    // Both in glibc and in macOS's libc; the `libc` crate binds neither
-    // for these targets.
-    fn strxfrm_l(
-        dest: *mut libc::c_char,
-        src: *const libc::c_char,
-        n: libc::size_t,
-        loc: libc::locale_t,
-    ) -> libc::size_t;
+/// The C library's locale objects, per platform, as `pg_locale.c` opens
+/// them in `pg_newlocale_from_collation` and `varstr_cmp` compares under
+/// them.
+#[cfg(unix)]
+mod sys {
+    use super::{Error, Result};
+
+    extern "C" {
+        // Both in glibc and in macOS's libc; the `libc` crate binds neither
+        // for these targets.
+        fn strxfrm_l(
+            dest: *mut libc::c_char,
+            src: *const libc::c_char,
+            n: libc::size_t,
+            loc: libc::locale_t,
+        ) -> libc::size_t;
+    }
+
+    pub(super) type Locale = libc::locale_t;
+
+    /// `newlocale(LC_COLLATE_MASK | LC_CTYPE_MASK, locale, NULL)`.
+    pub(super) fn open(name: &std::ffi::CStr) -> Option<Locale> {
+        // SAFETY: `name` is a valid C string; a null base makes a new object.
+        let loc = unsafe {
+            libc::newlocale(
+                libc::LC_COLLATE_MASK | libc::LC_CTYPE_MASK,
+                name.as_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        (!loc.is_null()).then_some(loc)
+    }
+
+    pub(super) fn free(loc: &Locale) {
+        // SAFETY: opened by `newlocale`; the handle frees it once.
+        unsafe { libc::freelocale(*loc) }
+    }
+
+    /// `strxfrm_l(text)`: bytes whose order is `strcoll_l`'s, which is
+    /// what `varstr_cmp` compares by on a POSIX host.
+    pub(super) fn key(loc: &Locale, text: &str) -> Result<Vec<u8>> {
+        // A text value never holds a NUL byte (PostgreSQL refuses one).
+        let src = std::ffi::CString::new(text).map_err(|_| {
+            Error::Sqlstate(
+                "22021",
+                "invalid byte sequence for encoding \"UTF8\": 0x00".into(),
+            )
+        })?;
+        let mut buf = vec![0u8; text.len() * 4 + 16];
+        loop {
+            // SAFETY: `buf` holds `buf.len()` bytes; `strxfrm_l` writes at
+            // most that many and answers the length it needs.
+            let need = unsafe { strxfrm_l(buf.as_mut_ptr().cast(), src.as_ptr(), buf.len(), *loc) };
+            if need < buf.len() {
+                buf.truncate(need);
+                return Ok(buf);
+            }
+            buf.resize(need + 1, 0);
+        }
+    }
 }
 
-/// A `locale_t` per locale, opened once a thread, as PostgreSQL caches a
-/// `pg_locale_t` per collation for the backend's life.
-struct LocaleHandle(libc::locale_t);
+/// Windows, as PostgreSQL 15 builds there (`WIN32` in `pg_locale.c` and
+/// `varlena.c`): the locale is `_create_locale(LC_ALL, collcollate)`, and
+/// `varstr_cmp` maps UTF-8 text to UTF-16 and compares with `wcscoll_l`
+/// (`_wcscoll_l`), breaking a tie by the bytes.
+///
+/// The locale is opened as PostgreSQL opens it, so a name the host lacks
+/// is its `could not create locale`. Ordering under it is refused (RP-2116):
+/// the UCRT's `_wcscoll_l` is `CompareStringEx(name, SORT_STRINGSORT)`,
+/// and Windows has no sort key consistent with it. `LCMapStringEx` under
+/// the same flags (and `_wcsxfrm_l`, which drops `SORT_STRINGSORT`)
+/// disagrees on 73 BMP characters -- a trailing `-` or `'` ranks below a
+/// case difference in the comparison, above it in the key (measured
+/// 2026-12-11, Windows 11; PostgreSQL 14 on Windows orders `ab-` before
+/// `aB`). This server orders text by byte keys, so the real mechanism
+/// needs a comparator, not a key.
+#[cfg(windows)]
+mod sys {
+    use super::{Error, Result};
+    use std::os::raw::{c_char, c_int, c_void};
+
+    /// `_locale_t`: an opaque pointer to the CRT's locale object.
+    pub(super) type Locale = *mut c_void;
+
+    const LC_ALL: c_int = 0;
+
+    extern "C" {
+        fn _create_locale(category: c_int, locale: *const c_char) -> Locale;
+        fn _free_locale(loc: Locale);
+    }
+
+    pub(super) fn open(name: &std::ffi::CStr) -> Option<Locale> {
+        // SAFETY: `name` is a valid C string.
+        let loc = unsafe { _create_locale(LC_ALL, name.as_ptr()) };
+        (!loc.is_null()).then_some(loc)
+    }
+
+    pub(super) fn free(loc: &Locale) {
+        // SAFETY: opened by `_create_locale`; the handle frees it once.
+        unsafe { _free_locale(*loc) }
+    }
+
+    pub(super) fn key(_: &Locale, _: &str) -> Result<Vec<u8>> {
+        Err(Error::FeatureNotSupported(
+            "ordering under a libc collation is not supported on Windows: PostgreSQL compares \
+             with _wcscoll_l, which no Windows sort key reproduces (RP-2116)"
+                .into(),
+        ))
+    }
+}
+
+/// A C library locale per locale, opened once a thread, as PostgreSQL
+/// caches a `pg_locale_t` per collation for the backend's life.
+struct LocaleHandle(sys::Locale);
 
 impl Drop for LocaleHandle {
     fn drop(&mut self) {
-        // SAFETY: opened by `newlocale` and freed only here.
-        unsafe {
-            libc::freelocale(self.0);
-        }
+        sys::free(&self.0);
     }
 }
 
@@ -403,46 +501,24 @@ fn libc_locale(locale: &str) -> Result<std::rc::Rc<LocaleHandle>> {
     }
     let name = std::ffi::CString::new(locale)
         .map_err(|_| Error::Sqlstate("22023", format!("could not create locale \"{locale}\"")))?;
-    // SAFETY: `name` is a valid C string; a null base makes a new object.
-    let loc = unsafe {
-        libc::newlocale(
-            libc::LC_COLLATE_MASK | libc::LC_CTYPE_MASK,
-            name.as_ptr(),
-            std::ptr::null_mut(),
-        )
-    };
-    if loc.is_null() {
+    // `report_newlocale_failure`: neither `_create_locale` nor every
+    // `newlocale` sets errno, and PostgreSQL reports ENOENT then.
+    let Some(loc) = sys::open(&name) else {
         return Err(Error::Sqlstate(
             "22023",
             format!("could not create locale \"{locale}\": No such file or directory"),
         ));
-    }
+    };
     let h = std::rc::Rc::new(LocaleHandle(loc));
     LIBC_LOCALES.with(|m| m.borrow_mut().insert(locale.to_string(), h.clone()));
     Ok(h)
 }
 
-/// `strxfrm_l(text)` under `locale`: bytes whose order is `strcoll_l`'s.
+/// The text's key under `locale`: bytes whose order is the C library
+/// comparison `varstr_cmp` makes on this platform.
 fn libc_key(locale: &str, text: &str) -> Result<Vec<u8>> {
     let h = libc_locale(locale)?;
-    // A text value never holds a NUL byte (PostgreSQL refuses one).
-    let src = std::ffi::CString::new(text).map_err(|_| {
-        Error::Sqlstate(
-            "22021",
-            "invalid byte sequence for encoding \"UTF8\": 0x00".into(),
-        )
-    })?;
-    let mut buf = vec![0u8; text.len() * 4 + 16];
-    loop {
-        // SAFETY: `buf` holds `buf.len()` bytes; `strxfrm_l` writes at most
-        // that many and answers the length it needs.
-        let need = unsafe { strxfrm_l(buf.as_mut_ptr().cast(), src.as_ptr(), buf.len(), h.0) };
-        if need < buf.len() {
-            buf.truncate(need);
-            return Ok(buf);
-        }
-        buf.resize(need + 1, 0);
-    }
+    sys::key(&h.0, text)
 }
 
 /// PostgreSQL 15.19's ICU collations, as `pg_collation` lists them there:
@@ -1351,6 +1427,32 @@ mod tests {
         assert_eq!(
             crate::hashpart::hash_bytes_extended(&a, 0) as i64,
             6_114_878_613_555_879_726
+        );
+    }
+
+    /// Windows: a libc collation the host has opens, as in PostgreSQL,
+    /// but ordering under it is refused by name until RP-2116 brings the
+    /// `_wcscoll_l` comparison itself.
+    #[cfg(windows)]
+    #[test]
+    fn windows_refuses_ordering_under_a_libc_collation() {
+        assert!(libc_locale("en_US.utf8").is_ok());
+        let err = libc_key("en_US.utf8", "co-op").unwrap_err();
+        assert!(
+            matches!(&err, Error::FeatureNotSupported(m) if m.contains("RP-2116")),
+            "{err:?}"
+        );
+    }
+
+    /// A locale the host does not have is PostgreSQL's
+    /// `report_newlocale_failure`, on either platform.
+    #[test]
+    fn a_missing_locale_is_could_not_create_locale() {
+        let err = libc_key("xx_NOWHERE.NONE", "a").unwrap_err();
+        assert!(
+            matches!(&err, Error::Sqlstate("22023", m)
+                if m == "could not create locale \"xx_NOWHERE.NONE\": No such file or directory"),
+            "{err:?}"
         );
     }
 }
