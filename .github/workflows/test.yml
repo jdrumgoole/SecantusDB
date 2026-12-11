@@ -1264,6 +1264,60 @@ jobs:
               -o addopts= -p no:cacheprovider -q -rs
           '
 
+      - name: Restore mongod 8.2.11 (Windows)
+        # The reference for the hand-off step below. The archive is 820 MB,
+        # almost all of it debug symbols; only mongod.exe (78 MB) is kept.
+        if: runner.os == 'Windows'
+        id: mongod-win
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: D:/mongod-8.2.11
+          key: mongod-windows-x86_64-8.2.11
+
+      - name: Download mongod 8.2.11 (Windows)
+        if: runner.os == 'Windows' && steps.mongod-win.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          z=mongodb-windows-x86_64-8.2.11.zip
+          curl -fsSL --retry 3 --retry-all-errors -o "$RUNNER_TEMP/$z" "https://fastdl.mongodb.org/windows/$z"
+          # The published checksum, pinned: a changed archive fails here.
+          echo "c6e6d24ff05a8100095e1c590be59c19619c9ec2b8347da01324ed34df1a02b9  $RUNNER_TEMP/$z" | sha256sum -c -
+          # Python's zipfile, not unzip: Git Bash does not promise one.
+          python - "$RUNNER_TEMP/$z" <<'PY'
+          import pathlib, sys, zipfile
+          out = pathlib.Path("D:/mongod-8.2.11")
+          out.mkdir(parents=True, exist_ok=True)
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              (name,) = [n for n in z.namelist() if n.endswith("/bin/mongod.exe")]
+              (out / "mongod.exe").write_bytes(z.read(name))
+          PY
+          rm "$RUNNER_TEMP/$z"
+
+      - name: Store hand-off with mongod 8.2.11 (Windows)
+        # tests/backlog/test_rm_storage_model.py hands stores between
+        # secantusd-mdb and mongod 8.2.11 in both directions, stopped
+        # cleanly and killed. Linux runs it in the backlog shard; on Windows
+        # it had never run, and the one-format promise (a store moves between
+        # platforms and to mongod) is only as good as the platforms it is
+        # checked on (tasks/plan-windows-mdb.md, Phase 4).
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          export PATH="/d/mongod-8.2.11:$PATH"
+          mongod --version | head -1
+          whl=$(ls dist-storage/*.whl)
+          uv run --no-project --with pymongo --with "psycopg[binary]" --with pytest \
+            --with pytest-xdist --with pytest-timeout --with "$whl" bash -c '
+            set -e
+            bin=$(python -c "import shutil,sys; p=shutil.which(\"secantusd-mdb\"); print(p) if p else sys.exit(1)")
+            # -m backlog_fixed: the regression tests, as backlog.py verify
+            # --regressions runs them in the Linux backlog shard. The gap test
+            # of an open item is not a Windows failure.
+            SECANTUSDB_BIN="$bin" python -m pytest -n 4 tests/backlog/test_rm_storage_model.py \
+              -m backlog_fixed -o addopts= -p no:cacheprovider -q -rs --timeout 600
+          '
+
       - name: Storage + Rust-server smoke tests
         # test_rust_storage_smoke.py drives the storage engine; test_rust_server
         # _smoke.py drives the embedded Rust server (R6) end-to-end via pymongo —

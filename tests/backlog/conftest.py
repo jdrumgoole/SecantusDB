@@ -41,12 +41,16 @@ from typing import Any
 
 import pytest
 
+from tests.server_process import SPAWN_KWARGS, executable
+from tests.server_process import stop as stop_server
+
 psycopg = pytest.importorskip("psycopg")
 pymongo = pytest.importorskip("pymongo")
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 RS_BINARY = pathlib.Path(
-    os.environ.get("SECANTUSDB_BIN") or REPO / "crates/secantusdb/target/debug/secantusd-mdb"
+    os.environ.get("SECANTUSDB_BIN")
+    or executable(REPO / "crates/secantusdb/target/debug/secantusd-mdb")
 )
 _RS_BANNER = re.compile(r"secantusd-mdb listening on (\S+):(\d+)")
 PG15_DSN = os.environ.get(
@@ -257,6 +261,7 @@ def rust_mongo_server(store: Any, *extra_args: str, direct: bool = False) -> Ite
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        **SPAWN_KWARGS,
     )
     # The `finally` below never runs when this process is SIGKILLed or
     # abandoned; the server was then reparented to launchd and panicked when
@@ -289,11 +294,11 @@ def rust_mongo_server(store: Any, *extra_args: str, direct: bool = False) -> Ite
         yield client
         client.close()
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=20)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        # A clean stop on every platform: `terminate()` is TerminateProcess on
+        # Windows, which made every "clean" hand-off there a crash
+        # (tests/server_process.py). One that will not stop is killed and
+        # reported.
+        stop_server(proc, timeout=20)
 
 
 @pytest.fixture(scope="module")

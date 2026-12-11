@@ -304,3 +304,24 @@ confirm with Joe). Un-skip the three smoke tests.
   for the other harnesses (`rust_mongo_server`, the smoke tests' own copies).
   The Windows step is `Crash durability of secantusd-mdb (Windows)` in
   `test.yml`'s storage-engine job.
+- **Graceful stops in the backlog harness:** `rust_mongo_server`
+  (`tests/backlog/conftest.py`) and `test_rm_storage_model.py` stop the
+  server with `CTRL_BREAK_EVENT` on Windows. Their `signal.SIGKILL` (which
+  Windows lacks) is now `Popen.kill()`. `tests/mongod_reference.py`'s
+  reference mongod still stops with `terminate()`, so on Windows it is
+  killed; it serves comparisons, not hand-offs, so that is left as is.
+- **Phase 4, measured:** F4's compression row is stale. Since 2026-11-19
+  every table is snappy (zstd for spill) on every platform, Windows
+  included, and both are built there. Only lz4 / zlib are missing on
+  Windows, and only stores from before the format change used them, which
+  the format number refuses anyway. `tests/backlog/test_rm_storage_model.py`
+  (hand-offs both ways with mongod 8.2.11, clean and killed) ran on this
+  box against the wheel's binary: **41 failed, 29 passed** before the
+  harness fixes, every failure a harness artifact (27 `signal.SIGKILL`; the
+  rest "clean" stops that were kills: a lost un-journaled `w:1` write, and
+  mongod's `validate` warning "actively in use"), then **70 passed**. It
+  now runs on Windows in CI (`Store hand-off with mongod 8.2.11 (Windows)`,
+  with mongod.exe 8.2.11 from MongoDB's archive, checksum-pinned and
+  cached). Still open for Phase 4: a store written on Linux opened on
+  Windows and the reverse (it needs a store fixture carried between
+  runners), and the wire-compression check.

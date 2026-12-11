@@ -1,4 +1,4 @@
-### Windows: one C runtime in every build, and the crash tests run there
+### Windows: one C runtime in every build, and the crash and hand-off tests run there
 
 The weekly Windows lane had failed since mid-November in
 `test_crash_recovery.py`, and the binary's crash-durability tests had never
@@ -33,3 +33,10 @@ C runtime, not two.
   hard kill) that fails loudly if the server will not go. It also gives
   them the same narrow, bounded retry of a restart that finds the store's
   lock still held.
+- The store hand-offs with mongod 8.2.11
+  (`tests/backlog/test_rm_storage_model.py`: both directions, stopped
+  cleanly and killed) now run on Windows too, against a checksum-pinned
+  `mongod.exe` 8.2.11. On Windows the backlog harness (`rust_mongo_server`)
+  had stopped the server with `terminate()`, a hard kill there, so every
+  "clean" hand-off in it had really been a crash. It now asks for a clean
+  stop. With that fixed, all 70 pass on Windows.

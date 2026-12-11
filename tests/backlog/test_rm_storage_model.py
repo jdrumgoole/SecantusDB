@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import contextlib
 import shutil
-import signal
 import socket
 import subprocess
 import time
@@ -33,6 +32,8 @@ from tests.backlog.conftest import (
 )
 from tests.mongod_reference import MONGOD, _LostPortRace, _wait_owned
 from tests.server_pipes import watch_server
+from tests.server_process import SPAWN_KWARGS
+from tests.server_process import stop as stop_server
 
 #: `storage.bson` in a mongod 8.2.11 store (phase 0b).
 MONGOD_STORAGE_BSON = {
@@ -840,6 +841,7 @@ def _write_until(
         stderr=subprocess.STDOUT,
         text=True,
         env={**os.environ, **(env or {})},
+        **SPAWN_KWARGS,
     )
     watch_server(proc, str(store))
     try:
@@ -894,15 +896,16 @@ def _write_until(
         t.start()
         time.sleep(kill_after)
         if kill:
-            proc.send_signal(signal.SIGKILL)
+            proc.kill()
             proc.wait()
             stop.set()
             t.join(timeout=30)
         else:
             stop.set()
             t.join(timeout=30)
-            proc.terminate()
-            proc.wait(timeout=60)
+            # A clean stop: on Windows `terminate()` is TerminateProcess,
+            # which would make this branch a second kill.
+            stop_server(proc, timeout=60)
         client.close()
         return int(m.group(2))
     finally:
@@ -933,6 +936,7 @@ def _open_and_kill(
         stderr=subprocess.STDOUT,
         text=True,
         env={**os.environ, **(env or {})},
+        **SPAWN_KWARGS,
     )
     watch_server(proc, str(store))
     try:
@@ -945,7 +949,7 @@ def _open_and_kill(
         drain_output(proc)
         time.sleep(delay)
     finally:
-        proc.send_signal(signal.SIGKILL)
+        proc.kill()
         proc.wait()
 
 
@@ -1182,7 +1186,7 @@ def _after_a_kill(server: str, tmp_path: Path, pause: bool) -> tuple:
             _wait_primary(client, f"127.0.0.1:{port}")
             run(client, pause)
         finally:
-            proc.send_signal(signal.SIGKILL)
+            proc.kill()
             proc.wait()
             client.close()
         proc, client = _mongod_on(store, port, "rs0")
@@ -1278,7 +1282,7 @@ def _killed_secantus_store(store: Path, setup: Any, *extra: str) -> int:
             setup(client)
         return int(m.group(2))
     finally:
-        proc.send_signal(signal.SIGKILL)
+        proc.kill()
         proc.wait()
 
 
@@ -1855,7 +1859,7 @@ def test_secantus_opens_a_standalone_mongod_store_in_both_modes(tmp_path: Path, 
             # catalog still has `v_1` unfinished, which no server opens
             # (RM-812). What a store killed mid-build is, is RM-811's test.
             client.admin.command("fsync")
-            proc.send_signal(signal.SIGKILL)
+            proc.kill()
             proc.wait()
     finally:
         if how == "killed":
@@ -1908,7 +1912,7 @@ def test_secantus_drops_an_index_build_a_standalone_mongod_left_unfinished(
             assert time.monotonic() < deadline, "the build never started"
             time.sleep(0.1)
         client.admin.command("fsync")
-        proc.send_signal(signal.SIGKILL)
+        proc.kill()
         proc.wait()
     finally:
         client.close()
@@ -1973,7 +1977,7 @@ def _mongod_store_at(
             setup(rs)
         if kill:
             time.sleep(1)
-            proc.send_signal(signal.SIGKILL)
+            proc.kill()
             proc.wait()
     finally:
         if not kill:
