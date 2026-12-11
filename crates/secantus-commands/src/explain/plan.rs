@@ -51,6 +51,17 @@ pub(crate) fn begin_operation() {
     CACHE_SERVED.with(|c| c.set(false));
 }
 
+/// A `$near` the planner refuses (no index serves it, a hint names one that
+/// cannot, a hint names none): mongod's `prepare` makes its one check after
+/// `finishPrepare` fails as it does after it succeeds, and no scan was
+/// built, so a refused query counts one where a planned one counts a scan
+/// more (measured 8.2.11, 2026-12-11: 4 beside a plan's 5).
+pub(crate) fn refused_plan() {
+    if !CHECKED.with(|c| c.replace(true)) {
+        let _ = secantus_core::deadline::check_for_interrupt();
+    }
+}
+
 /// The interrupt checks mongod's planning makes, once per operation, from
 /// the outermost call into the planner (RM-360): one per index scan the
 /// access planner builds (`QueryPlannerAccess::makeLeafNode`) and one when
@@ -4964,8 +4975,12 @@ fn enumerated_scans(q: &Query, catalog: &[Arc<IndexInfo>], node: Option<&Node>) 
     // left the one index that serves it, whatever else the query names, so
     // one scan is built (measured 8.2.11, 2026-12-10, RM-1102: 5 checks for
     // a `$near` over `g_2dsphere` and `y_1`, beside `y: 1`, beside an `$or`
-    // or over a compound geo index). `$text` is not modelled, and neither
-    // is a `$near` under a sort or a hint.
+    // or over a compound geo index). A sort or a hint changes nothing: the
+    // sort stage is built above the scan, and a hint leaves the planner the
+    // hinted index alone, which the `$near` needs to be a geo index (a hint
+    // to one that is not is refused, [`refused_plan`]; measured 8.2.11,
+    // 2026-12-11: 5 checks under a sort on `x`, `{x: 1, y: 1}`, `g`, and
+    // under a hint to the geo index). `$text` is not modelled.
     if all_mandatory(&parts) {
         let mut beside = Vec::new();
         let own: Vec<Document> = parts
@@ -4985,11 +5000,15 @@ fn enumerated_scans(q: &Query, catalog: &[Arc<IndexInfo>], node: Option<&Node>) 
             && all.iter().filter(|l| near(l)).count() == 1;
         if once
             && !parts.iter().any(|p| p.contains_key("$text"))
-            && q.sort.is_none()
-            && q.hint == Hint::None
             && usable.iter().any(|ix| ix.geo.is_some())
         {
-            return Some(1);
+            // A hinted index no predicate leads into leaves the enumerator
+            // no assignment: the planner reverts to a scan of the whole
+            // index (`buildWholeIXSoln`), which no leaf node built (measured
+            // 8.2.11, 2026-12-11: `{g: {$near: ...}}` over `y_1_g_2dsphere`
+            // hinted counts 4, beside a `y: 1` that bounds it, 5).
+            let whole = matches!(q.hint, Hint::Index(_)) && node.is_some_and(reverts_to_whole);
+            return Some(usize::from(!whole));
         }
         return None;
     }
@@ -5003,6 +5022,19 @@ fn enumerated_scans(q: &Query, catalog: &[Arc<IndexInfo>], node: Option<&Node>) 
         }
     }
     and_scans(&parts, &usable, q.collation, true)?
+}
+
+/// Whether a plan reads the whole of an index (its scan has no bounds).
+fn reverts_to_whole(node: &Node) -> bool {
+    match node {
+        Node::IxScan(scan) => scan.whole,
+        Node::Fetch { input, .. }
+        | Node::Skip(_, input)
+        | Node::Limit(_, input)
+        | Node::Projection { input, .. }
+        | Node::Sort { input, .. } => reverts_to_whole(input),
+        _ => false,
+    }
 }
 
 /// Whether a clause is a `$near` / `$nearSphere` / `$text`, at any depth.

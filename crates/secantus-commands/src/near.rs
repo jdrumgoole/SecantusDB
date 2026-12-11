@@ -282,6 +282,7 @@ impl Found {
 
     /// mongod's message for a `$near` it could not plan, for `reason`.
     pub(crate) fn unplannable(&self, db: &str, coll: &str, asked: Asked, reason: &str) -> String {
+        crate::explain::refused_plan();
         crate::explain::CanonicalQuery {
             ns: format!("{db}.{coll}"),
             filter: &self.filter,

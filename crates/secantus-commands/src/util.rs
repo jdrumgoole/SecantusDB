@@ -227,6 +227,10 @@ pub(crate) fn validate_hint(
     if hint_is_known(storage, db, coll, hint) {
         return wildcard_hint(storage, db, coll, hint, query);
     }
+    // The planner fails, and `prepare` makes its one check as it does when
+    // it succeeds (measured 8.2.11, 2026-12-11: a `find` with a hint naming
+    // no index counts 4, a plain one 5 less its scans).
+    crate::explain::refused_plan();
     Err(CommandError::new(
         2,
         "BadValue",
