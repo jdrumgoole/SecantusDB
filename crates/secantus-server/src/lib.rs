@@ -1880,7 +1880,16 @@ fn run_dispatch(
         // operation's admissions, and its wait part of the operation's,
         // which the line then prints (`queues.execution`,
         // `storageExecutionMicros`); its `locks` were read before (RM-355).
-        if secantus_commands::lock_manager::in_transaction_command() {
+        if secantus_commands::lock_manager::committing() {
+            // A commit's line reads its storage statistics under the
+            // barrier and the global lock in IS, on the operation's own
+            // locker and its own execution ticket (RM-355, traced on
+            // mongod 8.2.11).
+            let _admitted =
+                secantus_commands::lock_manager::admission_scope(ctx.execution_admission.clone());
+            let _in_txn = secantus_commands::lock_manager::nested_in_txn(true);
+            secantus_commands::lock_manager::log_lock(&shared.locks);
+        } else if secantus_commands::lock_manager::in_transaction_command() {
             // A transaction's statement reads its storage statistics on
             // an operation that holds none of the transaction's locks:
             // mongod 8.2.11 counts no global lock and no admission for it

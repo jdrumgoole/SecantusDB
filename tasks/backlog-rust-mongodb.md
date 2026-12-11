@@ -606,27 +606,23 @@ These are explicit non-goals. Don't add them without a reason.
         write does
         (`test_a_transactions_first_statement_counts_its_interrupt_checks`,
         `test_a_transactions_first_statement_over_a_stored_row_reads_it_twice`).
-        Still open, measured 2026-12-11 on mongod 8.2.11:
-        - `commitTransaction` prints 16 checks after writes and 17 after
-          reads, which are the dispatch's and one for each grant its
-          operations make: `serverStatus.locks` over a write commit counts
-          global `w` 1 and `r` 3, barrier `r` 2, transition `w` 5 and
-          database and collection `w` 2 (a read-only commit: global `w` 2
-          and `r` 3, barrier `r` 2 and `w` 1, transition `w` 6, database and
-          collection `w` 1), of which its line's own `locks` show five more
-          than the transaction's earlier counts (barrier `r`, transition
-          `w`, global `r`, database `w`, collection `w`); the line prints
-          the transaction's cumulative counts, this server's only the
-          commit's. This server prints no checks for it. Where the other ten
-          grants come from (the commit's oplog and `config.transactions`
-          writes, its write-concern wait's global IS) is not traced;
-        - the same `afterClusterTime` wait (a `GlobalLock` in IS under a
-          ticket, which on a primary takes the transition lock too, and two
-          checks) is made by a non-transaction read carrying the field
-          (pymongo's causal consistency sends it on every read after a
-          session's first command): its line counts 7 checks and 3 execution
-          admissions, `ReplicationStateTransition: {w: 1}` and global `r` 2,
-          where this server's counts 4, 2 and none of them;
+        Since 2026-12-11 a transaction's `commitTransaction` counts 16
+        interrupt checks after writes and 17 after reads, and its locks,
+        admissions, flow control tickets and write concern, as mongod 8.2.11
+        does (`test_a_transactions_commit_counts_its_interrupt_checks`): the
+        two guards of the command, the transaction's stashed locker and
+        fresh ticket after its storage commit, `config.transactions` and
+        its database written, the barrier in IS for the write-concern wait.
+        A `find`, `distinct` or `aggregate` carrying `afterClusterTime`
+        takes the oplog-visibility wait's `GlobalLock` (7 checks, 3
+        admissions, transition `w` 1, global `r` 2).
+        Still open:
+        - a `count` carrying `readConcern.afterClusterTime` prints 8 checks
+          and 4 admissions on mongod, this server none and 3
+          (`test_a_count_after_cluster_time_counts_its_interrupt_checks`);
+        - mongod's JournalFlusher thread takes lock grants during a majority
+          commit wait, which show in `serverStatus.locks` and are not
+          modelled;
         - a restart with a session row that a committed TRANSACTION left
           (not a retryable write's) is not measured;
         - the checks of a transaction's other commands (`create`,
@@ -648,7 +644,7 @@ These are explicit non-goals. Don't add them without a reason.
         needs that failpoint (or a build slow enough to observe) first.
       **Decided (Joe, 2026-11-08): build mongod's execution admission control in full, the faithful option: the ingress controller, then the read and write ticket pools with `throughputProbing` (replacing `admission.rs`'s opt-in write tickets), then the per-command admission counts, so the concurrency cap is on by default as on mongod. Several PRs, in that order.** The ingress controller landed 2026-11-08, the ticket pools 2026-11-09, and the per-command admission counts on the line 2026-11-09; what is left is above.
       Backlog-ID: RM-355
-      Verify: tests/backlog/test_rm_355_364.py::test_a_transactions_commit_counts_its_interrupt_checks
+      Verify: tests/backlog/test_rm_355_364.py::test_a_count_after_cluster_time_counts_its_interrupt_checks
 - [ ] **mongod's `validate` sometimes warns on `config.image_collection`'s
       `_id_` after this server served a mongod-written store.** In
       `test_secantus_serves_the_phase_0b_store_mongod_wrote` (RM-723's

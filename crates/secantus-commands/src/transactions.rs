@@ -751,6 +751,32 @@ impl TransactionRegistry {
         self.commit_noting_first(lsid_bytes, txn_number).0
     }
 
+    /// The transaction `(lsid, txnNumber)` names when it is open and a
+    /// `commitTransaction` of it would commit it: its lock owner and the
+    /// locks its statements have counted (RM-355). `None` for a commit that
+    /// repeats an earlier one, or finds nothing to commit, which mongod
+    /// answers before it unstashes anything.
+    pub fn open_for_commit(
+        &self,
+        lsid_bytes: &[u8],
+        txn_number: i64,
+    ) -> Option<(
+        Option<crate::lock_manager::Owner>,
+        Option<crate::lock_manager::OperationLockStats>,
+    )> {
+        let c = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let session = inner.sessions.get(lsid_bytes)?;
+            match &session.kind {
+                Kind::Txn(c) if txn_number == session.active => c.clone(),
+                _ => return None,
+            }
+        };
+        let t = c.try_lock().ok()?;
+        (t.state == TxnState::InProgress && t.handle.is_some())
+            .then(|| (t.lock_owner, t.lock_stats.clone()))
+    }
+
     /// [`commit`](Self::commit), and whether this call is the one that
     /// committed the transaction (not a repeated commit of a committed one).
     pub fn commit_noting_first(
