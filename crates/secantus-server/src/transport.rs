@@ -296,10 +296,30 @@ mod tests {
 
 /// What wakes the accept loop from [`wait_for_connection`] before a
 /// connection or its deadline does: a socket pair, one end written by
-/// `stop`, the other waited on beside the listeners.
+/// `stop`, the other waited on beside the listeners. Windows has no
+/// `socketpair`, so there the pair is two connected loopback TCP sockets,
+/// which `WSAPoll` waits on as it does the listeners.
 pub(crate) struct Waker {
     #[cfg(unix)]
     pair: (UnixStream, UnixStream),
+    #[cfg(windows)]
+    pair: (TcpStream, TcpStream),
+}
+
+/// A connected loopback pair `(read end, write end)`. The ephemeral listener
+/// it is made through takes only the connection from the write end: another
+/// local process that connects first in the moment it is open is dropped.
+#[cfg(windows)]
+fn loopback_pair() -> io::Result<(TcpStream, TcpStream)> {
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let tx = TcpStream::connect(listener.local_addr()?)?;
+    let mine = tx.local_addr()?;
+    loop {
+        let (rx, from) = listener.accept()?;
+        if from == mine {
+            return Ok((rx, tx));
+        }
+    }
 }
 
 impl Waker {
@@ -311,14 +331,22 @@ impl Waker {
             tx.set_nonblocking(true)?;
             Ok(Self { pair: (rx, tx) })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let (rx, tx) = loopback_pair()?;
+            rx.set_nonblocking(true)?;
+            tx.set_nonblocking(true)?;
+            tx.set_nodelay(true)?;
+            Ok(Self { pair: (rx, tx) })
+        }
+        #[cfg(not(any(unix, windows)))]
         Ok(Self {})
     }
 
     /// Wake the waiter. Its readable end stays readable, so every later wait
     /// returns at once too: only `stop` wakes it, and nothing waits after.
     pub(crate) fn wake(&self) {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             // A full buffer already wakes the waiter; nothing else can fail
             // on a connected pair this process holds both ends of.
@@ -352,9 +380,107 @@ pub(crate) fn wait_for_connection(listeners: &[Listener], waker: &Waker, timeout
     unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
 }
 
-/// Where there is no `poll` over the listeners, a short sleep between
-/// accepts.
-#[cfg(not(unix))]
+/// On Windows the same wait through `WSAPoll`: a listener with a connection
+/// to accept is readable (`POLLRDNORM`), as is the waker once woken. Until
+/// this, Windows slept 5 ms between accepts, which put about 5.4 ms on every
+/// new connection's first reply (measured on Windows 11, 2026-12-11).
+#[cfg(windows)]
+pub(crate) fn wait_for_connection(listeners: &[Listener], waker: &Waker, timeout: Duration) {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{WSAPoll, POLLRDNORM, WSAPOLLFD};
+    let mut fds: Vec<WSAPOLLFD> = listeners
+        .iter()
+        .map(|l| match l {
+            Listener::Tcp(l) => l.as_raw_socket(),
+        })
+        .chain(std::iter::once(waker.pair.0.as_raw_socket()))
+        .map(|socket| WSAPOLLFD {
+            fd: socket as usize,
+            events: POLLRDNORM,
+            revents: 0,
+        })
+        .collect();
+    let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+    // SAFETY: `fds` is a live, correctly sized array of WSAPOLLFD over
+    // sockets this process holds open for the call. An error only ends this
+    // wait early; the loop accepts again.
+    unsafe { WSAPoll(fds.as_mut_ptr(), fds.len() as u32, ms) };
+}
+
+/// Where there is neither `poll` nor `WSAPoll` over the listeners, a short
+/// sleep between accepts.
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn wait_for_connection(_: &[Listener], _: &Waker, timeout: Duration) {
     std::thread::sleep(timeout.min(Duration::from_millis(5)));
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod wait_tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn listener() -> Listener {
+        Listener::Tcp(TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap())
+    }
+
+    fn port(l: &Listener) -> u16 {
+        match l {
+            Listener::Tcp(l) => l.local_addr().unwrap().port(),
+            #[cfg(unix)]
+            Listener::Unix(_) => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn an_idle_wait_lasts_its_timeout() {
+        let listeners = [listener()];
+        let waker = Waker::new().unwrap();
+        let t0 = Instant::now();
+        wait_for_connection(&listeners, &waker, Duration::from_millis(200));
+        // The wait blocks rather than spins; a little short allows for a
+        // coarse system clock.
+        assert!(
+            t0.elapsed() >= Duration::from_millis(150),
+            "{:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_pending_connection_ends_the_wait_at_once() {
+        let listeners = [listener()];
+        let waker = Waker::new().unwrap();
+        let _client =
+            TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port(&listeners[0]))).unwrap();
+        let t0 = Instant::now();
+        wait_for_connection(&listeners, &waker, Duration::from_secs(10));
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn a_wake_ends_the_wait_and_every_later_one() {
+        let listeners = [listener()];
+        let waker = Waker::new().unwrap();
+        waker.wake();
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            wait_for_connection(&listeners, &waker, Duration::from_secs(10));
+            assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+        }
+    }
+
+    #[test]
+    fn a_wake_from_another_thread_ends_a_wait_in_progress() {
+        let listeners = [listener()];
+        let waker = std::sync::Arc::new(Waker::new().unwrap());
+        let other = std::sync::Arc::clone(&waker);
+        let t0 = Instant::now();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            other.wake();
+        });
+        wait_for_connection(&listeners, &waker, Duration::from_secs(10));
+        thread.join().unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+    }
 }

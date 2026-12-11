@@ -57,6 +57,13 @@ def test_an_id_against_code_with_scope_is_a_bounded_clustered_scan(
 
 
 def _first_hello_ms(address: tuple[str, int], count: int = 30) -> float:
+    # The IPv4 address both servers listen on, not the name they advertise:
+    # started without --bind_ip, each names itself `localhost` (as mongod
+    # 8.2.11's someHostAndPortForMe does) and binds only 127.0.0.1. Windows
+    # resolves `localhost` to ::1 first and spends about 2 s on that refused
+    # attempt before it tries 127.0.0.1 -- 2028 ms for mongod 8.2.11 itself,
+    # measured 2026-12-11 -- which would time name resolution, not accept.
+    address = (socket.gethostbyname(address[0]), address[1])
     body = bson.encode({"hello": 1, "$db": "admin"})
     msg = struct.pack("<I", 0) + b"\x00" + body
     packet = struct.pack("<iiii", 16 + len(msg), 1, 0, 2013) + msg
