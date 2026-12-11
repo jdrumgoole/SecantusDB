@@ -879,7 +879,20 @@ These are explicit non-goals. Don't add them without a reason.
       `EqLookupNode::lookupStrategy`, and each stage's calls per outer row)
       are the slot-based engine's builder's
       (`query/stage_builder/sbe/builder.cpp`), which this server does not
-      port.
+      port. Read from r8.2.11 (2026-12-11): `CanInterrupt` gives each stage
+      object a countdown of 128 (`kInterruptCheckPeriod`) that
+      `checkForInterruptNoYield` decrements, a check at zero; a stage built
+      with a yield policy (the root's scans, `attachNewYieldPolicy` only
+      replaces a policy a stage has) checks by time through the policy and
+      counts none, so the count is the sum over the stages without one
+      (`gen_lookup.cpp`'s loop joins, `makeLimitOneCoScanTree`s, unwinds,
+      the foreign `ixscan` / `scan`) of the calls each takes divided by
+      128, from the first. Not ported: the calls each of those stages takes
+      per outer row follow `LoopJoinStage`, `LimitSkipStage`, `UnwindStage`
+      and the `ixseek` / `seek` pair of the lowering in `gen_lookup.cpp`
+      (1,500 lines, three strategies), and the measurements above do not
+      fix them alone; a count built from them without that tree would be a
+      per-shape constant.
       Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_an_aggregate_line_counts_its_interrupt_checks
       Backlog-ID: RM-1101
 - [ ] **A shape the enumerator port does not model prints no
@@ -911,21 +924,22 @@ These are explicit non-goals. Don't add them without a reason.
       index wins a tie with a wildcard entry) and a `$near` / `$nearSphere`
       (one scan of the one index that serves it)
       (`test_a_wildcard_index_under_an_or_counts_its_interrupt_checks`,
-      `test_a_near_counts_the_one_scan_of_its_geo_index`). What is left
-      prints none: a contained `$or` of conjunctions beside a clause a plain
-      index serves too, with a wildcard index in the list (mongod 29 for
-      `{$or: [{x: 3, y: 1}, {z: 0}], w: 1}` over `$**` and `w_1`; the port
-      makes 30; measured 2026-12-11: the count follows the ORDER of the indexes, which the
-      port does not: with `w_1` created before `$**` mongod counts 30 as the port does,
-      with `$**` first 29, and the same 29 with `$**` and `z_1` or a `{$gt: 1}` on `w`
-      in place of `w: 1` (30 over `$**` and `x_1` or `y_1`; 34 where the port counts
-      35 for a second branch `{w: 0}`), so the missing piece is an order-dependent step
-      of the enumerator's choice among equal assignments of a plain index and a wildcard
-      entry, not a fixed scan), and a `$near` under a sort or a hint. `$text` has no count
+      `test_a_near_counts_the_one_scan_of_its_geo_index`), and, since
+      2026-12-11, a contained `$or` of conjunctions beside a clause an index
+      serves too, with a wildcard index in the list (the access planner
+      builds the root's children by the lowest index each uses,
+      `sortUsingTags` and `tagForSort`, and gives the `AND` up at the first
+      `$or` it cannot build, so with `$**` created first the clause on `w`
+      is built after the `$or` whose two `$**` scans may not be intersected
+      and its scan is never made: mongod 29, and 30 with `w_1` first)
+      (`test_a_contained_or_of_conjunctions_beside_an_indexed_clause_
+      counts_its_checks`). What is left prints none: a `$near` under a sort
+      or a hint (mongod 5 for `{g: {$near: ...}, y: 1}` sorted on `x` over
+      `g_2dsphere` and `y_1`). `$text` has no count
       to match: the Rust storage refuses a text index. A compound wildcard
       index is planned wrongly before it is counted (the item below). Split
       from RM-360 (2026-12-09, Joe).
-      Verify: tests/backlog/test_rm_1102_unmodelled_checks.py::test_a_contained_or_of_conjunctions_beside_an_indexed_clause_counts_its_checks
+      Verify: tests/backlog/test_rm_1102_unmodelled_checks.py::test_a_near_under_a_sort_counts_its_checks
       Backlog-ID: RM-1102
 - [ ] **A `createIndexes` that fails, and the other DDL, print no
       `numInterruptChecks`.** mongod 8.2.11 counts `create` 13 and `drop` 17
