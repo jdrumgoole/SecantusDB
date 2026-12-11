@@ -52,6 +52,20 @@ flate2 = "1"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# `hostInfo`, `serverStatus.mem` / `extra_info` and `dbStats`' filesystem
+# sizes on Windows, read through the calls mongod's processinfo_windows.cpp
+# makes.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
 # Test-only: the auth-family unit tests drive a SCRAM-SHA-256 *client* to prove
 # the server handshake round-trips end-to-end (same primitives as secantus-auth).
 [dev-dependencies]
