@@ -58,7 +58,37 @@ fn memory_bytes() -> Option<(u64, u64)> {
     Some((resident * page, size * page))
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// mongod 8.2.11 on Windows (`processinfo_windows.cpp`): `resident` is the
+/// process's working set (`GetProcessMemoryInfo`), and `virtual` is the
+/// user-mode address space this process has reserved or committed
+/// (`GlobalMemoryStatusEx`'s `ullTotalVirtual - ullAvailVirtual`, both of
+/// which describe the calling process).
+#[cfg(windows)]
+fn memory_bytes() -> Option<(u64, u64)> {
+    let pmc = process_memory()?;
+    let mse = crate::hostinfo::platform::memory_status()?;
+    Some((
+        pmc.WorkingSetSize as u64,
+        mse.ullTotalVirtual.saturating_sub(mse.ullAvailVirtual),
+    ))
+}
+
+#[cfg(windows)]
+fn process_memory() -> Option<windows_sys::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS> {
+    use windows_sys::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: the zeroed counters are the size the call is told, and the
+    // pseudo-handle of the current process needs no closing.
+    unsafe {
+        let mut pmc: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        (GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, size) != 0).then_some(pmc)
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn memory_bytes() -> Option<(u64, u64)> {
     None
 }
@@ -95,7 +125,27 @@ pub fn extra_info() -> Option<Document> {
     })
 }
 
-#[cfg(not(unix))]
+/// mongod 8.2.11 on Windows: every page fault (`PageFaultCount`, soft
+/// ones included), the page file this process uses, and the machine's page
+/// file and physical memory, each as an int32 of whole megabytes. Each pair
+/// is left out when its call fails, as mongod leaves it out.
+#[cfg(windows)]
+pub fn extra_info() -> Option<Document> {
+    let mut out = doc! { "note": "fields vary by platform" };
+    let mb = |bytes: u64| (bytes / 1024 / 1024) as i32;
+    if let Some(pmc) = process_memory() {
+        out.insert("page_faults", pmc.PageFaultCount as i32);
+        out.insert("usagePageFileMB", mb(pmc.PagefileUsage as u64));
+    }
+    if let Some(mse) = crate::hostinfo::platform::memory_status() {
+        out.insert("totalPageFileMB", mb(mse.ullTotalPageFile));
+        out.insert("availPageFileMB", mb(mse.ullAvailPageFile));
+        out.insert("ramMB", mb(mse.ullTotalPhys));
+    }
+    Some(out)
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn extra_info() -> Option<Document> {
     None
 }
@@ -120,7 +170,20 @@ pub fn fs_space(path: &str) -> Option<(u64, u64)> {
     Some((total.saturating_sub(avail), total))
 }
 
-#[cfg(not(unix))]
+/// `boost::filesystem::space` on Windows is `GetDiskFreeSpaceExW`: the
+/// capacity is the disk's total, and what is available is what the caller
+/// may still use (quotas applied), so `used` is the total less that.
+#[cfg(windows)]
+pub fn fs_space(path: &str) -> Option<(u64, u64)> {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+    // SAFETY: `wide` is NUL-terminated; the three out-pointers are valid.
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) };
+    (ok != 0).then(|| (total.saturating_sub(avail), total))
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn fs_space(_path: &str) -> Option<(u64, u64)> {
     None
 }
