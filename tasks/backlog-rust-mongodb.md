@@ -915,7 +915,13 @@ These are explicit non-goals. Don't add them without a reason.
       prints none: a contained `$or` of conjunctions beside a clause a plain
       index serves too, with a wildcard index in the list (mongod 29 for
       `{$or: [{x: 3, y: 1}, {z: 0}], w: 1}` over `$**` and `w_1`; the port
-      makes 30), and a `$near` under a sort or a hint. `$text` has no count
+      makes 30; measured 2026-12-11: the count follows the ORDER of the indexes, which the
+      port does not: with `w_1` created before `$**` mongod counts 30 as the port does,
+      with `$**` first 29, and the same 29 with `$**` and `z_1` or a `{$gt: 1}` on `w`
+      in place of `w: 1` (30 over `$**` and `x_1` or `y_1`; 34 where the port counts
+      35 for a second branch `{w: 0}`), so the missing piece is an order-dependent step
+      of the enumerator's choice among equal assignments of a plain index and a wildcard
+      entry, not a fixed scan), and a `$near` under a sort or a hint. `$text` has no count
       to match: the Rust storage refuses a text index. A compound wildcard
       index is planned wrongly before it is counted (the item below). Split
       from RM-360 (2026-12-09, Joe).
