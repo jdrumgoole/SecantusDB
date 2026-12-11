@@ -111,7 +111,7 @@ def kill_children_with_this_process() -> None:
     POSIX tests reap orphans with `tests/mongod_reference.py`'s watchdog. On
     Windows that watchdog is a no-op, on the theory that "its children die
     with the job" -- but nothing put them in one. A pytest worker that died
-    or failed before its teardown left its `secantusd-mdb.exe` and reference
+    or failed before its teardown left its MongoDB servers and reference
     `mongod.exe` running, holding their stores and ports: 8 of each outlived
     one failing run of `tests/backlog/test_rm_storage_model.py` on
     2026-12-11 by most of an hour.

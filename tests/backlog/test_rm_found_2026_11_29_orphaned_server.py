@@ -20,7 +20,11 @@ from pathlib import Path
 import pytest
 
 pytestmark = pytest.mark.skipif(
-    sys.platform == "win32", reason="POSIX reparenting; Windows children die with the job"
+    sys.platform == "win32",
+    reason=(
+        "POSIX reparenting; on Windows tests/conftest.py's kill-on-close job reaps "
+        "them (tests/test_server_process_cleanup.py)"
+    ),
 )
 
 ROOT = Path(__file__).resolve().parents[2]

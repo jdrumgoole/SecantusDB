@@ -3,7 +3,7 @@
 `tests/conftest.py` puts every pytest process in a kill-on-close Job Object
 (`server_process.kill_children_with_this_process`). Without it, a pytest
 worker that died, or a test that failed before its teardown, left its
-`secantusd-mdb.exe` and reference `mongod.exe` running: 8 of each outlived
+MongoDB servers and reference `mongod.exe` running: 8 of each outlived
 one failing run on 2026-12-11.
 
 This hard-kills a Python process that has started a child, and checks the
