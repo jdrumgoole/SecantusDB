@@ -1761,16 +1761,22 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             }
             asked *= 2;
         }
-        if let Some(ticks) = shape.ticks(
-            fed,
-            usize::from(found_end),
-            &ctx.db_name,
-            coll.as_deref(),
-            &vars,
-            storage,
-            collation.as_ref(),
-            doc,
-        )? {
+        // The stages are run here only to count their calls: the facet's
+        // own run, which the response comes from, is the one whose sorts
+        // the operation reports, so this one's are kept out of its report.
+        let (ticks, _) = secantus_core::memlimit::captured(|| {
+            shape.ticks(
+                fed,
+                usize::from(found_end),
+                &ctx.db_name,
+                coll.as_deref(),
+                &vars,
+                storage,
+                collation.as_ref(),
+                doc,
+            )
+        });
+        if let Some(ticks) = ticks? {
             secantus_core::deadline::resume_ticks(secantus_core::deadline::FRESH_TICKS);
             secantus_core::deadline::tick_stages(ticks)?;
             secantus_core::deadline::pipeline_counted();
