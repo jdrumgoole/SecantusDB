@@ -2007,9 +2007,15 @@ pub fn log_lock(lm: &LockManager) {
     let counted = IN_TXN_STATEMENT
         .with(std::cell::Cell::get)
         .then(operation_lock_stats);
+    // The ticket it takes is not the statement's own admission either: a
+    // first statement of a transaction counts the history read's three and
+    // its own, 4 (mongod 8.2.11, measured 2026-12-11), not a fifth for the
+    // line's read, which a later statement's line takes none for.
+    let _unadmitted = in_transaction_command().then(|| admission_scope(Default::default()));
     if lm.acquire(owner, &Resource::Global, Mode::Is).is_ok() {
         lm.release(owner);
     }
+    drop(_unadmitted);
     if let Some(counted) = counted {
         resume_operation_lock_stats(&counted);
     }

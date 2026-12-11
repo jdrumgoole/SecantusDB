@@ -583,17 +583,28 @@ These are explicit non-goals. Don't add them without a reason.
         open, measured 2026-12-11 on mongod 8.2.11 (`numInterruptChecks`
         of a transaction's statements is not printed at all until these
         are explained):
-        - the statement's execution admissions: 4 on a new client's first
-          transaction (this server 5); a first statement of a transaction
-          over a session that already ran a transaction, or whose last
-          operation was a plain `find`, counts 2 (as here); one whose
-          session last ran a retryable write counts 1 (here 2). What
-          decides it is the session's earlier history, not the statement;
-          the source read so far (`unstashTransactionResources`,
-          `_releaseTransactionResourcesToOpCtx`) does not say;
+        - the statement's execution admissions (done 2026-12-11): a first
+          statement counts the history read's three (its find of the
+          session's row, the nested `find` and the read of the statistics
+          for the nested line), the unstash's own global lock, and, when it
+          carries `readConcern.afterClusterTime` (pymongo's causal
+          consistency sends it on every statement after a session's first
+          command), one more whose source is NOT yet found (it is not a
+          lock of `waitForReadConcern`, `_waitUntilClusterTimeForRead` or a
+          logged nested command; it also counts 4 interrupt checks): 4
+          over a session no command used, 5 over one a `find` or `ping`
+          used, 2 over a session that ran a transaction or a retryable
+          write, 1 without causal consistency. This server takes the extra
+          one as a global IS under no counted lock
+          (`tests/backlog/test_rm_355_364.py::
+          test_a_transactions_first_statement_counts_its_admissions`), and
+          the statement's own line takes no admission for its statistics
+          read (`log_lock`); the matrix over the session's earlier command
+          and causal consistency matches mongod's;
         - interrupt checks: a first statement over a new client's session
           counts 27 for an insert, 28 for update, delete, find, aggregate,
-          count and distinct, 32 for a `findAndModify`: 18 more than the
+          count and distinct, 32 for a `findAndModify` (4 more with
+          `afterClusterTime`): 18 more than the
           same statement over a session already read (9, 10, 14), which is
           the nested `find`'s 14 lock grants and the four the retryable
           history read counts (`Locker::lock` checks for interrupt each
@@ -633,7 +644,7 @@ These are explicit non-goals. Don't add them without a reason.
         needs that failpoint (or a build slow enough to observe) first.
       **Decided (Joe, 2026-11-08): build mongod's execution admission control in full, the faithful option: the ingress controller, then the read and write ticket pools with `throughputProbing` (replacing `admission.rs`'s opt-in write tickets), then the per-command admission counts, so the concurrency cap is on by default as on mongod. Several PRs, in that order.** The ingress controller landed 2026-11-08, the ticket pools 2026-11-09, and the per-command admission counts on the line 2026-11-09; what is left is above.
       Backlog-ID: RM-355
-      Verify: tests/backlog/test_rm_355_364.py::test_a_transactions_first_statement_reads_its_history
+      Verify: tests/backlog/test_rm_355_364.py::test_a_transactions_first_statement_counts_its_interrupt_checks
 - [ ] **mongod's `validate` sometimes warns on `config.image_collection`'s
       `_id_` after this server served a mongod-written store.** In
       `test_secantus_serves_the_phase_0b_store_mongod_wrote` (RM-723's
@@ -923,52 +934,6 @@ These are explicit non-goals. Don't add them without a reason.
       per-shape constant.
       Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_an_aggregate_line_counts_its_interrupt_checks
       Backlog-ID: RM-1101
-- [ ] **A shape the enumerator port does not model prints no
-      `numInterruptChecks`.** mongod 8.2.11 checks once per index scan of
-      every plan its `PlanEnumerator` builds, an intersection it then fails
-      to build included (`{x: {$gt: 1}, y: 1}` over `x`, `y`: four scans,
-      which with the planner's own and the executor's make 8; three indexes
-      13), and once per scan of the entry for a plan the cache serves. A
-      `find` over leaves, contained and rooted `$or`s (each branch's scans,
-      then the composed plan's), under a sort or a limit, with a hint on an
-      index (the hinted index alone is the enumerator's list), with `min` /
-      `max` (no scan counted), and from the plan cache counts them the
-      same (2026-12-09 and 2026-12-10, `tests/backlog/test_rm_355_364.py::
-      test_the_checks_of_every_enumerated_plan_are_counted`, `..._a_plan_
-      the_cache_serves_...`), and, since 2026-12-10, a hint beside a
-      rooted `$or` (planned whole, whose `OR` of the branches' scans is
-      built from the hinted index alone), an object-form `$elemMatch`
-      through a path index, a hashed field (an equality bounds it), a geo
-      index (`$geoWithin`, `$geoIntersects`), a wildcard index (one entry
-      per queried path it serves) and an index whose collation is not the
-      query's (it serves no predicate on a string and every other)
-      (`tests/backlog/test_rm_1102_unmodelled_checks.py::
-      test_the_modelled_shapes_count_mongods_interrupt_checks`), and, since
-      2026-12-10, a wildcard index under an `$or` (a branch read through a
-      wildcard entry makes the subplanner's composition fail, so the whole
-      `$or` is planned again and every plan of it counted, the leaves of
-      one path joined into one scan and a pair of `$**` entries counted
-      but never built, as `$**` indexes may not be intersected; a plain
-      index wins a tie with a wildcard entry) and a `$near` / `$nearSphere`
-      (one scan of the one index that serves it)
-      (`test_a_wildcard_index_under_an_or_counts_its_interrupt_checks`,
-      `test_a_near_counts_the_one_scan_of_its_geo_index`), and, since
-      2026-12-11, a contained `$or` of conjunctions beside a clause an index
-      serves too, with a wildcard index in the list (the access planner
-      builds the root's children by the lowest index each uses,
-      `sortUsingTags` and `tagForSort`, and gives the `AND` up at the first
-      `$or` it cannot build, so with `$**` created first the clause on `w`
-      is built after the `$or` whose two `$**` scans may not be intersected
-      and its scan is never made: mongod 29, and 30 with `w_1` first)
-      (`test_a_contained_or_of_conjunctions_beside_an_indexed_clause_
-      counts_its_checks`). What is left prints none: a `$near` under a sort
-      or a hint (mongod 5 for `{g: {$near: ...}, y: 1}` sorted on `x` over
-      `g_2dsphere` and `y_1`). `$text` has no count
-      to match: the Rust storage refuses a text index. A compound wildcard
-      index is planned wrongly before it is counted (the item below). Split
-      from RM-360 (2026-12-09, Joe).
-      Verify: tests/backlog/test_rm_1102_unmodelled_checks.py::test_a_near_under_a_sort_counts_its_checks
-      Backlog-ID: RM-1102
 - [ ] **A `createIndexes` that fails, and the other DDL, print no
       `numInterruptChecks`.** mongod 8.2.11 counts `create` 13 and `drop` 17
       (measured 2026-11-07, 2026-11-12). Decided by Joe (2026-12-10): model
@@ -1940,7 +1905,7 @@ A `readConcern` with an `atClusterTime` older than the oldest timestamp is
       `fromPlanCache` and `fromMultiPlanner` too (`explain/order.rs`'s
       `consult` knows whether a read ran a cached plan or a trial), and
       since RM-023 (2026-10-27) `bytesRead` / `readingTimeMicros` from
-      WiredTiger's per-session statistics; not `numInterruptChecks` (RM-1101, RM-1102, RM-1103, RM-1104)
+      WiredTiger's per-session statistics; not `numInterruptChecks` (RM-1101, RM-1103, RM-1104)
       or the three delinquency counters (mongod's execution admission
       control, RM-355), which since 2026-11-09 each operation's execution
       admission context counts (`AdmissionContext::delinquent_acquisitions`

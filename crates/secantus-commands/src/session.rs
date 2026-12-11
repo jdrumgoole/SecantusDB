@@ -1039,7 +1039,33 @@ fn statement(
             .clone()
         {
             Some(stats) => crate::lock_manager::resume_transaction_lock_stats(&stats),
-            None => crate::lock_manager::note_transaction_begun(),
+            None => {
+                crate::lock_manager::note_transaction_begun();
+                // A first statement carrying `readConcern.afterClusterTime`
+                // (a causally consistent session's, every one after the
+                // session's first command) takes one more execution
+                // admission than one without (mongod 8.2.11, measured
+                // 2026-12-11: 5 where a session's first command counts 4,
+                // and 4 more interrupt checks, `waitForReadConcern` running
+                // before the unstash).
+                if doc
+                    .get_document("readConcern")
+                    .is_ok_and(|rc| rc.contains_key("afterClusterTime"))
+                {
+                    let _uncounted = crate::lock_manager::Uncounted::new();
+                    let extra = lm.statement_owner();
+                    if lm
+                        .acquire(
+                            extra,
+                            &crate::lock_manager::Resource::Global,
+                            crate::lock_manager::Mode::Is,
+                        )
+                        .is_ok()
+                    {
+                        lm.release(extra);
+                    }
+                }
+            }
         }
         let mut failed = None;
         for (res, mode) in &chain {
