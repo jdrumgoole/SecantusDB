@@ -2899,21 +2899,3 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       hinted and unhinted plans, all of them this).
       Verify: tests/backlog/test_rm_plan_enumerator_leftovers.py::test_a_partial_filter_is_implied_by_an_in_and_an_all_of_values_it_takes
       Backlog-ID: RM-10000
-
-- [ ] **An `update` with `upsert: true` that creates its collection fails
-      with `WiredTiger error: WtError { code: 2, message: "the collection has
-      no table" }` now and then.** `tests/backlog/test_rm_057_084.py::
-      test_upsert_field_order_from_several_equalities` (40 upserts, each into
-      a collection of its own, on a `secantusd-mdb` beside two other xdist
-      workers) failed with that `InternalError` on `update_one(..., upsert=
-      True)` in about one run in five on a debug build of `origin/main`
-      `0ff14b905` (macOS arm64, `-n 3`, 2026-12-10: 1 of 7, then at the 6th
-      of a second loop), and on a branch that changes only the planner. A
-      sequential loop of 450 such upserts, and four threads of 360 each, did
-      not reproduce it. `no_collection_table` is the error a cursor on a
-      collection with no table answers (`secantus-storage/src/lib.rs`), so a
-      caller that does not read it as empty is reading the collection while
-      the upsert is still creating it. A storage error on a write path is a
-      durability signal, not a flake.
-      Verify: none -- intermittent under a load of three parallel servers; not reproduced in a sequential or threaded loop
-      Backlog-ID: RM-10001
