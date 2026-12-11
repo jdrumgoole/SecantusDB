@@ -71,6 +71,9 @@ pub fn with_transactions(c: &mut CommandContext) {
     use secantus_commands::transactions::{
         Transaction, TransactionRegistry, DEFAULT_LIFETIME_SECONDS,
     };
+    // mongod runs a transaction only as a replica set member or mongos: a
+    // standalone refuses every `txnNumber` (RM-10003).
+    c.replica_set_name.get_or_insert_with(|| "rs0".to_string());
     let commit = c.storage.clone().unwrap();
     let rollback = c.storage.clone().unwrap();
     c.transactions = Some(Arc::new(TransactionRegistry::new(
