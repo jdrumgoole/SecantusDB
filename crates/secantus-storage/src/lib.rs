@@ -19814,7 +19814,7 @@ impl Storage {
                 // Dropped in mongod's in-memory catalog order, which a
                 // `collMod` of an index changes (RM-734).
                 let mut listed = self.iter_indexes(&session, db, coll)?;
-                if let Ok(uuid) = collection_uuid(&session, db, coll) {
+                if let Ok(Some(uuid)) = existing_collection_uuid(&session, db, coll) {
                     let map = self.index_order.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(held) = map.get(&uuid).cloned() {
                         let names: Vec<String> = listed.iter().map(|(n, _, _)| n.clone()).collect();
@@ -19885,7 +19885,7 @@ impl Storage {
         // No index is left to have a place in the in-memory order.
         {
             let session = self.conn.open_session()?;
-            if let Ok(uuid) = collection_uuid(&session, db, coll) {
+            if let Ok(Some(uuid)) = existing_collection_uuid(&session, db, coll) {
                 self.index_order
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -19948,7 +19948,7 @@ impl Storage {
             .unwrap_or_else(|e| e.into_inner())
             .is_empty();
         if let Some(uuid) = moved_any
-            .then(|| collection_uuid(session, db, coll).ok())
+            .then(|| existing_collection_uuid(session, db, coll).ok().flatten())
             .flatten()
         {
             let map = self.index_order.lock().unwrap_or_else(|e| e.into_inner());
@@ -23780,7 +23780,7 @@ impl Storage {
             .unwrap_or_else(|e| e.into_inner())
             .is_empty();
         if let Some(uuid) = moved_any
-            .then(|| collection_uuid(&session, db, coll).ok())
+            .then(|| existing_collection_uuid(&session, db, coll).ok().flatten())
             .flatten()
         {
             let map = self.index_order.lock().unwrap_or_else(|e| e.into_inner());
@@ -30176,20 +30176,33 @@ fn write_coll_options(session: &Session, db: &str, coll: &str, opts: &Document) 
     sync_catalog_entry(session, db, coll)
 }
 
-/// The collection's UUID (16 bytes), minting + persisting one into the options on
-/// first use. Mirrors `storage._collection_uuid`.
-fn collection_uuid(session: &Session, db: &str, coll: &str) -> Result<Vec<u8>> {
-    // The common case, an existing UUID, read from the raw options.
+/// The collection's UUID when it has one already: a READ, which writes
+/// nothing. [`collection_uuid`] mints one into the options when there is
+/// none, and `write_coll_options` upserts the registry row -- so a read that
+/// minted one for a collection that does not exist registered it, with no
+/// table, and the write that then created it found it "already there"
+/// (RM-10001: an upsert's `the collection has no table`). Read paths ask this.
+fn existing_collection_uuid(session: &Session, db: &str, coll: &str) -> Result<Option<Vec<u8>>> {
     if let Some(blob) = coll_options_raw(session, db, coll)? {
         if !blob.is_empty() {
             if let Ok(raw) = bson::RawDocument::from_bytes(&blob) {
                 if let Ok(Some(bson::RawBsonRef::Binary(b))) = raw.get("uuid") {
                     if b.bytes.len() == 16 {
-                        return Ok(b.bytes.to_vec());
+                        return Ok(Some(b.bytes.to_vec()));
                     }
                 }
             }
         }
+    }
+    Ok(None)
+}
+
+/// The collection's UUID (16 bytes), minting + persisting one into the options on
+/// first use. Mirrors `storage._collection_uuid`.
+fn collection_uuid(session: &Session, db: &str, coll: &str) -> Result<Vec<u8>> {
+    // The common case, an existing UUID, read from the raw options.
+    if let Some(uuid) = existing_collection_uuid(session, db, coll)? {
+        return Ok(uuid);
     }
     let mut opts = coll_options(session, db, coll)?.unwrap_or_default();
     if let Some(Bson::Binary(b)) = opts.get("uuid") {
