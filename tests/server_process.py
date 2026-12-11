@@ -100,3 +100,85 @@ def stop(proc: subprocess.Popen[str], *, timeout: float = 60.0) -> None:
         raise AssertionError(
             f"the server did not shut down within {timeout:.0f}s of being asked; killed"
         ) from None
+
+
+_JOB: int | None = None
+
+
+def kill_children_with_this_process() -> None:
+    """On Windows, make every process this one starts die when it does.
+
+    POSIX tests reap orphans with `tests/mongod_reference.py`'s watchdog. On
+    Windows that watchdog is a no-op, on the theory that "its children die
+    with the job" -- but nothing put them in one. A pytest worker that died
+    or failed before its teardown left its `secantusd-mdb.exe` and reference
+    `mongod.exe` running, holding their stores and ports: 8 of each outlived
+    one failing run of `tests/backlog/test_rm_storage_model.py` on
+    2026-12-11 by most of an hour.
+
+    This puts the current process in a Job Object marked
+    KILL_ON_JOB_CLOSE. Children join it as they start, and the job's one
+    handle closes when this process exits, however it exits, so Windows ends
+    them all. Idempotent; a no-op elsewhere. Failure raises: a run that
+    cannot clean up after itself should say so.
+    """
+    global _JOB
+    if not WINDOWS or _JOB is not None:
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    class _IoCounters(ctypes.Structure):
+        _fields_ = [
+            (name, ctypes.c_ulonglong)
+            for name in ("Read", "Write", "Other", "ReadBytes", "WriteBytes", "OtherBytes")
+        ]
+
+    class _Basic(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _Extended(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _Basic),
+            ("IoInfo", _IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    kernel32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+
+    job = kernel32.CreateJobObjectW(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    info = _Extended()
+    info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    extended_limit_information = 9
+    if not kernel32.SetInformationJobObject(
+        job, extended_limit_information, ctypes.byref(info), ctypes.sizeof(info)
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess()):
+        raise ctypes.WinError(ctypes.get_last_error())
+    _JOB = job  # held, never closed: its closing at exit is the point

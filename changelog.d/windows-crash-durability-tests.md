@@ -40,3 +40,9 @@ C runtime, not two.
   had stopped the server with `terminate()`, a hard kill there, so every
   "clean" hand-off in it had really been a crash. It now asks for a clean
   stop. With that fixed, all 70 pass on Windows.
+- On Windows, a server a test starts no longer outlives the test run. The
+  orphan watchdog is POSIX-only, and on Windows a pytest worker that died,
+  or a test that failed before its teardown, left `secantusd-mdb.exe` and
+  `mongod.exe` running. Every pytest process now joins a kill-on-close Job
+  Object (`tests/conftest.py`), checked by
+  `tests/test_server_process_cleanup.py`.

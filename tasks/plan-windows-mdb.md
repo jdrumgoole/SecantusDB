@@ -207,6 +207,18 @@ shape, the MSVC `ENOTSUP`, and the monotonic clocks. Each gets a
 `tests/mongod_live/` comparison that runs where a Windows mongod exists. One
 batch; it is all in `secantus-commands`.
 
+**Measured 2026-12-11** (mongod 8.2.11 and the fast-mode `secantusd-mdb.exe`,
+both on this box, Windows 11 build 26300; `serverStatus`, `dbStats` and
+`hostInfo` through pymongo, compared by field name and type):
+
+| field | mongod 8.2.11 on Windows | secantusd-mdb on Windows |
+| --- | --- | --- |
+| `serverStatus.mem` | `bits`, `resident`, `virtual`, `supported`, `secureAllocByteCount`, `secureAllocBytesInPages` | **absent** |
+| `serverStatus.extra_info` | `note: "fields vary by platform"`, `page_faults`, `usagePageFileMB`, `totalPageFileMB`, `availPageFileMB`, `ramMB` | **absent** |
+| `dbStats` `fsUsedSize` / `fsTotalSize` | doubles | doubles: **already right** (F4's row is stale) |
+| `hostInfo.os` | `Windows`, `Microsoft Windows Workstation (build 26300)`, `10.0 (build 26300)` | `windows`, `windows`, `""` |
+| `hostInfo.extra` | `pageSize`, `cpuString` | empty |
+
 ### Phase 6 -- accepting connections (F5)
 
 Replace the 5ms sleep with a real wait: `WSAPoll` on the listeners plus a
@@ -310,6 +322,15 @@ confirm with Joe). Un-skip the three smoke tests.
   Windows lacks) is now `Popen.kill()`. `tests/mongod_reference.py`'s
   reference mongod still stops with `terminate()`, so on Windows it is
   killed; it serves comparisons, not hand-offs, so that is left as is.
+- **Orphaned servers on Windows (fixed):** the RM-804 watchdog is POSIX-only,
+  on the theory that Windows children "die with the job", but nothing put
+  them in one. The first, failing run of `test_rm_storage_model.py` left 8
+  `secantusd-mdb.exe` and 8 `mongod.exe` running for most of an hour after
+  their pytest workers exited. `tests/conftest.py` now puts every pytest
+  process in a kill-on-close Job Object
+  (`server_process.kill_children_with_this_process`), pinned by
+  `tests/test_server_process_cleanup.py` with a control that shows a child
+  otherwise survives.
 - **Phase 4, measured:** F4's compression row is stale. Since 2026-11-19
   every table is snappy (zstd for spill) on every platform, Windows
   included, and both are built there. Only lz4 / zlib are missing on

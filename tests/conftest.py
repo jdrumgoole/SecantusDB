@@ -32,6 +32,15 @@ import pytest
 # pytest's rootdir/import-mode.
 sys.path.insert(0, os.path.dirname(__file__))
 
+# Every server a test starts dies with the pytest process that started it,
+# however that process ends (a clean finish, a teardown that never ran, a
+# killed worker). POSIX gets this from `mongod_reference`'s watchdog; Windows
+# from a kill-on-close Job Object, set up here so that the controller and
+# each xdist worker (each imports this file) is in its own.
+from server_process import kill_children_with_this_process  # noqa: E402
+
+kill_children_with_this_process()
+
 
 def _patch_xdist_loadscope_worker_restart() -> None:
     """Work around a pytest-xdist loadgroup/loadscope crash-recovery bug.
