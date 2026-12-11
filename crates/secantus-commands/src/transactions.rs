@@ -85,6 +85,9 @@ pub struct Transaction {
     /// before its first takes any: each statement's line counts on from
     /// them, as mongod's stashed locker does (RM-715).
     pub lock_stats: Option<crate::lock_manager::OperationLockStats>,
+    /// The collections (`db.coll`) its statements have locked: a later
+    /// statement finds them held, and takes no grant for them again.
+    pub locked: std::collections::HashSet<String>,
     /// The connection that ran its last statement, as `(connectionId,
     /// client address, client metadata)`: its `idleSession` row names it
     /// (mongod 8.2.11, RM-216).
@@ -118,6 +121,7 @@ impl Transaction {
             created: HashMap::new(),
             lock_owner: None,
             lock_stats: None,
+            locked: std::collections::HashSet::new(),
             last_client: None,
             active_micros: 0,
             read_concern: None,

@@ -792,12 +792,7 @@ fn running_refusal(
             // (measured 8.2.11, 2026-12-11: 27 for `$unionWith`,
             // `$collStats`, `$indexStats`, `$out` and `$merge`, a planning
             // check short of a `$match`'s 28).
-            if refusal.is_some()
-                && !pipeline.iter().any(|s| {
-                    s.as_document()
-                        .is_some_and(|d| d.contains_key("$planCacheStats"))
-                })
-            {
+            if refusal.is_some() {
                 secantus_core::deadline::pipeline_counted();
             }
             return refusal;
@@ -988,16 +983,7 @@ fn statement(
         // the statement's locks are taken (measured 8.2.11, 2026-12-11: 27
         // for `$unionWith`, `$collStats`, `$indexStats`, `$out` and
         // `$merge`, a first statement's with no planning check).
-        Before::Abort(reply)
-            if name == "createIndexes"
-                || (name == "aggregate"
-                    && !doc.get_array("pipeline").is_ok_and(|p| {
-                        p.iter().any(|s| {
-                            s.as_document()
-                                .is_some_and(|d| d.contains_key("$planCacheStats"))
-                        })
-                    })) =>
-        {
+        Before::Abort(reply) if name == "createIndexes" || name == "aggregate" => {
             refused_after_locks = Some(reply);
             None
         }
@@ -1052,6 +1038,20 @@ fn statement(
     let mut _stash = None;
     if let (Some(lm), Some(owner)) = (ctx.locks.clone(), owner) {
         let mut chain = crate::lock_manager::statement_chain(doc, &ctx.db_name);
+        // A `$planCacheStats` a transaction refuses is refused before its
+        // pipeline names a collection to lock: the global lock alone is
+        // taken (measured 8.2.11, 2026-12-11: 25 checks, two short of the
+        // other refused stages' 27).
+        if name == "aggregate"
+            && doc.get_array("pipeline").is_ok_and(|p| {
+                p.iter().any(|s| {
+                    s.as_document()
+                        .is_some_and(|d| d.contains_key("$planCacheStats"))
+                })
+            })
+        {
+            chain.retain(|(res, _)| matches!(res, crate::lock_manager::Resource::Global));
+        }
         // A collection a transaction creates is invisible to everyone else
         // until it commits, and mongod 8.2.11 finds two transactions creating
         // one name at COMMIT (112 "Collection namespace ... is already in
@@ -1265,16 +1265,24 @@ fn statement(
         }
     } else {
         let mut t = txn.lock().unwrap_or_else(|e| e.into_inner());
+        let locked = t.locked.clone();
         let handle = t.handle.as_mut().expect("handle created above").as_mut();
         // A cause left by an earlier statement is not this one's.
         let _ = storage.take_write_conflict_cause();
         let _txn_statement = crate::lock_manager::txn_statement();
         let mut ran: Option<Document> = None;
-        match storage.run_in_user_transaction(handle, &mut || {
+        crate::lock_manager::begin_held_collections(locked);
+        let outcome = storage.run_in_user_transaction(handle, &mut || {
             let reply = crate::run_handler(handler, doc, ctx);
             ran = Some(reply.clone());
             reply
-        }) {
+        });
+        t.locked = crate::lock_manager::end_held_collections(
+            doc.get_str(name)
+                .ok()
+                .map(|c| format!("{}.{c}", ctx.db_name)),
+        );
+        match outcome {
             Ok(r) => r,
             Err(e) => refused_after_statement(name, doc, ran, e),
         }

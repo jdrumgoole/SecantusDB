@@ -155,9 +155,13 @@ fn pipeline_lookup<'a>(
     // The stages its own pipeline runs are ones whose calls are counted, or
     // a `$sort`, which the query layer takes with the `$match` before it
     // (RM-1101).
-    if !pipeline
+    // A blocking stage of the classic engine and the stages after it,
+    // whose own calls are ticks too (RM-1101).
+    let (front, tail) = split_blocking(pipeline);
+    if !front
         .iter()
         .all(|s| COUNTED_STAGES.contains(&stage_name(s)) || stage_name(s) == "$sort")
+        || !counts_blocking(tail)
     {
         return None;
     }
@@ -193,6 +197,164 @@ fn pipeline_lookup<'a>(
         once,
         joins: None,
     })
+}
+
+/// The stages of a sub-pipeline that map one document to one.
+fn maps_one_to_one(stage: &Bson) -> bool {
+    matches!(
+        stage_name(stage),
+        "$project" | "$unset" | "$addFields" | "$set" | "$replaceRoot" | "$replaceWith"
+    )
+}
+
+/// A sub-pipeline split where the classic engine blocks: the stages before
+/// the first `$group`, `$count` or `$sort` that follows a stage of the
+/// classic engine (the query layer takes a `$sort` that follows only
+/// `$match`es), and the stages from it, which pull every document their
+/// source has on their first `getNext` and then pass on theirs (RM-1101).
+fn split_blocking(pipeline: &[Bson]) -> (&[Bson], &[Bson]) {
+    let at = pipeline.iter().enumerate().position(|(i, s)| {
+        matches!(stage_name(s), "$group" | "$count")
+            || (stage_name(s) == "$sort" && pipeline[..i].iter().any(|b| stage_name(b) != "$match"))
+    });
+    match at {
+        Some(at) => pipeline.split_at(at),
+        None => (pipeline, &[]),
+    }
+}
+
+/// Whether the stages from a blocking one are ones whose calls
+/// [`blocking_ticks`] counts: one document for each, a `$limit`, and further
+/// blocking stages.
+fn counts_blocking(tail: &[Bson]) -> bool {
+    tail.iter().all(|s| {
+        maps_one_to_one(s)
+            || matches!(
+                stage_name(s),
+                "$group" | "$count" | "$sort" | "$limit" | "$skip"
+            )
+    })
+}
+
+/// The `getNext` calls of the stages from a blocking one, each a tick of the
+/// sub-pipeline's checker, and the documents they pass on. The last stage is
+/// asked until its end; a stage before a blocking one is drained (every
+/// document and the end); one before a one-to-one stage is asked as often as
+/// it is; one before a `$limit` as often as the limit asks, and the limit
+/// asks its source no more once it has its count. A `$sort` takes in a
+/// `$limit` after it, which is then no stage of its own.
+#[allow(clippy::too_many_arguments)]
+fn blocking_ticks(
+    storage: &dyn Storage,
+    db: &str,
+    coll: &str,
+    vars: &Vars,
+    command: &Document,
+    collation: Option<&secantus_core::collation::Collation>,
+    docs: Vec<Document>,
+    tail: &[Bson],
+) -> Result<(u64, u64), CommandError> {
+    // The optimizer moves a `$limit` or a `$skip` ahead of the stages that
+    // pass on one document for each.
+    let mut moved = tail.to_vec();
+    let mut i = 1;
+    let count = |s: &Bson| {
+        s.as_document()
+            .and_then(|d| d.iter().next())
+            .and_then(|(_, n)| match n {
+                Bson::Int32(n) => Some(i64::from(*n)),
+                Bson::Int64(n) => Some(*n),
+                Bson::Double(n) => Some(*n as i64),
+                _ => None,
+            })
+    };
+    while i < moved.len() {
+        // A `$skip` and the `$limit` after it become a `$limit` of both
+        // counts, and the `$skip`.
+        if stage_name(&moved[i]) == "$limit" && stage_name(&moved[i - 1]) == "$skip" {
+            if let (Some(skip), Some(limit)) = (count(&moved[i - 1]), count(&moved[i])) {
+                moved[i - 1] = Bson::Document(doc! { "$limit": skip + limit });
+                moved[i] = Bson::Document(doc! { "$skip": skip });
+                i = (i - 1).max(1);
+                continue;
+            }
+        }
+        if matches!(stage_name(&moved[i]), "$limit" | "$skip") && maps_one_to_one(&moved[i - 1]) {
+            moved.swap(i - 1, i);
+            i = (i - 1).max(1);
+        } else {
+            i += 1;
+        }
+    }
+    let tail = moved.as_slice();
+    // Each stage, with the documents it passes on and the calls it makes
+    // to its source.
+    let mut stages: Vec<(&Bson, usize, usize)> = Vec::new();
+    let mut docs = docs;
+    let mut at = 0;
+    while at < tail.len() {
+        let stage = &tail[at];
+        let received = docs.len();
+        let mut run = vec![stage.clone()];
+        let mut weight = 1;
+        if stage_name(stage) == "$sort" {
+            // A `$limit` right behind it is the sort's own.
+            if let Some(limit) = tail.get(at + 1).filter(|l| stage_name(l) == "$limit") {
+                run.push(limit.clone());
+                at += 1;
+            }
+        }
+        if stage_name(stage) == "$count" {
+            weight = 2;
+        }
+        docs = crate::aggregate::run_segmented(
+            docs,
+            &run,
+            db,
+            Some(coll),
+            vars,
+            storage,
+            collation,
+            command,
+            None,
+        )?;
+        stages.push((stage, received, docs.len() * weight));
+        at += 1;
+    }
+    let mut total = 0u64;
+    let mut asked = 0usize;
+    let mut results = 0u64;
+    for (j, (stage, received, passed)) in stages.iter().enumerate().rev() {
+        let weight = if stage_name(stage) == "$count" { 2 } else { 1 };
+        let out = passed / weight;
+        if j + 1 == stages.len() {
+            results = out as u64;
+            asked = out + 1;
+        } else {
+            let next = stages[j + 1].0;
+            asked = match stage_name(next) {
+                "$group" | "$count" | "$sort" => out + 1,
+                "$limit" => {
+                    let limit = next
+                        .as_document()
+                        .and_then(|d| d.get("$limit"))
+                        .and_then(|l| match l {
+                            Bson::Int32(n) => Some(*n as usize),
+                            Bson::Int64(n) => Some(*n as usize),
+                            Bson::Double(n) => Some(*n as usize),
+                            _ => None,
+                        })
+                        .unwrap_or(usize::MAX);
+                    stages[j + 1].2.min(limit) + usize::from(out < limit)
+                }
+                "$skip" => out + 1,
+                _ => asked,
+            };
+        }
+        let _ = received;
+        total += (asked * weight) as u64;
+    }
+    Ok((total, results))
 }
 
 /// Whether the `$lookup` at `at` takes the `$unwind` after it in: one of its
@@ -403,15 +565,24 @@ fn build(
     // pull from (RM-1101).
     // The stages before it are the find layer's: the rows it reads.
     let lookup_at = hoisted.iter().position(|s| stage_name(s) == "$lookup");
+    // The plain `$lookup`s in a row from there, which the plan runs together.
+    let plan_lookups = lookup_at.map_or(0, |at| {
+        hoisted[at..]
+            .iter()
+            .take_while(|s| plain_lookup(std::slice::from_ref(s)).is_some())
+            .count()
+            .min(pushed.map_or(usize::MAX, |p| p.saturating_sub(at)))
+    });
     let mixed = sbe
         && !buffered
         && lookup_at.is_some_and(|at| {
-            pushed == Some(at + 1)
-                && hoisted.len() > at + 1
-                && plain_lookup(&hoisted[at..=at]).is_some()
-                && hoisted[at + 1..]
-                    .iter()
-                    .all(|s| COUNTED_STAGES.contains(&stage_name(s)))
+            plan_lookups > 0
+                && pushed == Some(at + plan_lookups)
+                && hoisted.len() > at + plan_lookups
+                && hoisted[at + plan_lookups..].iter().all(|s| {
+                    COUNTED_STAGES.contains(&stage_name(s))
+                        || pipeline_lookup(true, storage, ask.db, s).is_some()
+                })
         });
     if sbe && pushed != Some(hoisted.len()) && !mixed {
         return Ok(None);
@@ -491,13 +662,13 @@ fn build(
             COUNTED_STAGES.contains(&stage_name(s))
                 || (stage_name(s) == "$unionWith" && plain_union(storage, ask.db, s).is_some())
                 || pipeline_lookup(
-                    crate::explain::is_id_point(&query.filter),
+                    crate::explain::is_id_point(&query.filter) || !sbe || mixed,
                     storage,
                     ask.db,
                     s,
                 )
                 .is_some()
-                || (mixed && i == 0)
+                || (mixed && i < plan_lookups)
         });
     let mut stages: Vec<Bson> = query.projection_stage.into_iter().collect();
     stages.extend(query.rest);
@@ -582,7 +753,7 @@ fn build(
         ask,
     );
     cursor.sbe = sbe;
-    cursor.express_lead = crate::explain::is_id_point(&query.filter);
+    cursor.express_lead = crate::explain::is_id_point(&query.filter) || !sbe || mixed;
     cursor.metas = (metas.record_id, metas.index_key);
     // A read the query layer runs whole checks as a `find` does; one
     // through the cursor stage counts the stages after it too, when they
@@ -594,9 +765,15 @@ fn build(
     // A `$lookup` mongod runs whole in its slot-based engine counts the
     // calls of its plan's stages (RM-1101).
     if sbe && !buffered {
-        let joined = lookup_at.filter(|at| mixed || hoisted.len() == at + 1);
+        let joined = lookup_at.filter(|at| mixed || hoisted.len() == at + plan_lookups);
         cursor.joined = joined
-            .and_then(|at| plain_lookup(&hoisted[at..=at]))
+            .filter(|_| plan_lookups > 0)
+            .map(|at| {
+                hoisted[at..at + plan_lookups]
+                    .iter()
+                    .filter_map(|s| plain_lookup(std::slice::from_ref(s)))
+                    .collect::<Vec<_>>()
+            })
             .filter(|_| !projected)
             .map(|spec| Joined {
                 // A find layer in front: the rows it hands over are the
@@ -618,7 +795,11 @@ fn build(
     // (measured 8.2.11, 2026-12-11: the plain count plus the statement's
     // own, plus one).
     if cursor.joined.is_some() && ask.command.contains_key("autocommit") {
-        crate::lock_manager::note_secondary_collection_lock()?;
+        for spec in cursor.joined.iter().flat_map(|j| &j.spec) {
+            if let Ok(from) = spec.get_str("from") {
+                crate::lock_manager::note_secondary_collection_lock(ask.db, from)?;
+            }
+        }
     }
     // A plan chosen by trial is named as it ran (RM-598: mongod 8.2.11's
     // line and plan cache entry both name the trial's winner), a rooted
@@ -1782,7 +1963,7 @@ struct AggStream {
     /// The interrupt checker of the sub-pipelines of the `$lookup`s: they
     /// share one expression context, so one checker, over every outer
     /// document (RM-1101).
-    sub_ticks: u32,
+    sub_ticks: Vec<u32>,
     /// The read's filter is an `_id` point query.
     express_lead: bool,
     /// The planning check of an express executor, which mongod makes when
@@ -1806,7 +1987,7 @@ struct AggStream {
 /// it has handed over, and the calls each interrupt-checking stage of its
 /// plan had made when the last batch returned.
 struct Joined {
-    spec: Document,
+    spec: Vec<Document>,
     /// The rows the find layer handed over so far, when one is in front of
     /// the `$lookup`; else the plan reads the whole collection.
     local: Option<Vec<Document>>,
@@ -1891,7 +2072,7 @@ impl AggStream {
             per_bucket: false,
             owed: vec![0; stages_len],
             joined: None,
-            sub_ticks: secantus_core::deadline::FRESH_TICKS,
+            sub_ticks: vec![secantus_core::deadline::FRESH_TICKS; stages_len],
             express_lead: false,
             express_check_owed: false,
             foreign_locked: false,
@@ -1911,6 +2092,14 @@ impl AggStream {
         at: usize,
         doc: &Document,
     ) -> Result<(), CommandError> {
+        // The `$lookup` the plan runs in the slot-based engine, ahead of
+        // the stages the classic engine runs, has no sub-pipelines.
+        if let Some(joined) = self.joined.as_ref() {
+            let first = self.stages.iter().position(|s| stage_name(s) == "$lookup");
+            if first.is_some_and(|f| (f..f + joined.spec.len()).contains(&at)) {
+                return Ok(());
+            }
+        }
         let Some(sub) = pipeline_lookup(self.express_lead, storage, &self.db, &self.stages[at])
         else {
             return Ok(());
@@ -1920,9 +2109,9 @@ impl AggStream {
         // and so a tick of the sub-pipeline's checker, for each.
         if let (true, Some(kept)) = (sub.once, self.cached[at]) {
             let outer = secantus_core::deadline::ticks_to_check();
-            secantus_core::deadline::resume_ticks(self.sub_ticks);
+            secantus_core::deadline::resume_ticks(self.sub_ticks[at]);
             let ticked = secantus_core::deadline::tick_stages(kept + 1);
-            self.sub_ticks = secantus_core::deadline::ticks_to_check();
+            self.sub_ticks[at] = secantus_core::deadline::ticks_to_check();
             secantus_core::deadline::resume_ticks(outer);
             return ticked.map_err(Into::into);
         }
@@ -1957,7 +2146,7 @@ impl AggStream {
             db: &self.db,
             coll: sub.from,
             ns: &self.ns,
-            pipeline: &pipeline,
+            pipeline: split_blocking(&pipeline).0,
             hint: None,
             vars: &vars,
             batch_size: 0,
@@ -1965,15 +2154,30 @@ impl AggStream {
             collation: self.collation.as_ref(),
             direct: false,
         };
+        let blocking = split_blocking(&pipeline).1;
+        let blocked = !blocking.is_empty();
         // The sub-pipeline's query is planned with the plan cache forced
         // on (`setForcePlanCache`), so a single plan is multi-planned and
         // cached too: the first two runs of a shape are trials, each with a
         // check of its own, and the rest run the cached plan.
-        let spec_key = format!("{}", Bson::Document(spec.clone()));
+        // The plan cache keys the sub-pipeline's query by its shape: two
+        // `$lookup`s of one shape share an entry, whatever their `as`.
+        let spec_key = match sub.joins {
+            Some((_, foreign)) => format!("joins:{foreign}"),
+            None => format!(
+                "{}|{}",
+                Bson::Array(spec.get_array("pipeline").cloned().unwrap_or_default()),
+                let_spec.map_or(String::new(), |l| l
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(","))
+            ),
+        };
         if self.command.contains_key("autocommit")
             && !std::mem::replace(&mut self.foreign_locked, true)
         {
-            crate::lock_manager::note_secondary_collection_lock()?;
+            crate::lock_manager::note_secondary_collection_lock(&self.db, sub.from)?;
         }
         let trial =
             crate::explain::plan_cache::forced_trial(storage, &self.db, sub.from, &spec_key);
@@ -2001,13 +2205,17 @@ impl AggStream {
         inner.summary = None;
         inner.modelled = true;
         inner.counted = true;
-        inner.ticks = self.sub_ticks;
+        inner.ticks = self.sub_ticks[at];
         let outer = secantus_core::deadline::ticks_to_check();
         let mut results = 0;
+        let mut read: Vec<Vec<u8>> = Vec::new();
         let drained = loop {
             match inner.next_batch(storage, 0, MAX_GETMORE_BATCH_BYTES) {
                 Ok(b) => {
                     results += b.docs.len() as u64;
+                    if blocked {
+                        read.extend(b.docs);
+                    }
                     if b.exhausted {
                         break Ok(());
                     }
@@ -2015,14 +2223,41 @@ impl AggStream {
                 Err(e) => break Err(e),
             }
         };
-        self.sub_ticks = inner.ticks;
+        self.sub_ticks[at] = inner.ticks;
+        // The blocking stage the sub-pipeline holds, and those after it,
+        // are asked for their documents and once more for the end: a
+        // `getNext` and so a tick of the checker for each.
+        let drained = match (drained, blocked) {
+            (Ok(()), true) => {
+                let all = crate::util::decode_docs(read)?;
+                let (counted, _) = secantus_core::memlimit::captured(|| {
+                    blocking_ticks(
+                        storage,
+                        &self.db,
+                        &self.coll,
+                        &vars,
+                        &self.command,
+                        self.collation.as_ref(),
+                        all,
+                        blocking,
+                    )
+                });
+                let (calls, out) = counted?;
+                results = out;
+                secantus_core::deadline::resume_ticks(self.sub_ticks[at]);
+                let ticked = secantus_core::deadline::tick_stages(calls);
+                self.sub_ticks[at] = secantus_core::deadline::ticks_to_check();
+                ticked.map_err(Into::into)
+            }
+            (drained, _) => drained,
+        };
         self.cached[at] = sub.once.then_some(results);
         // The cache stage at the end of the sub-pipeline builds its kept
         // documents as the first run passes them through.
         let ticked = if drained.is_ok() && sub.once {
-            secantus_core::deadline::resume_ticks(self.sub_ticks);
+            secantus_core::deadline::resume_ticks(self.sub_ticks[at]);
             let t = secantus_core::deadline::tick_stages(results + 1);
-            self.sub_ticks = secantus_core::deadline::ticks_to_check();
+            self.sub_ticks[at] = secantus_core::deadline::ticks_to_check();
             t.map_err(Into::into)
         } else {
             Ok(())

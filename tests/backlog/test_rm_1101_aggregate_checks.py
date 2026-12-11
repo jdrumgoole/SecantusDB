@@ -299,22 +299,133 @@ def test_a_lookup_whose_sub_pipeline_sorts_counts_its_interrupt_checks(
     assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
 
 
-@pytest.mark.backlog("RM-1101")
-@pytest.mark.parametrize("label", ["group", "count"])
+_PROJECT_Y = {"$project": {"y": 1, "x": 1}}
+_SORT_Y = {"$sort": {"y": 1}}
+
+# The classic engine's blocking stages in a sub-pipeline: a `$group`, a
+# `$count` and a `$sort` that follows a stage the query layer does not take
+# in, each pulling every document its source has on its first `getNext` and
+# then passing on its own, every call a tick of the `$lookup`'s checker.
+# The optimizer moves a `$limit` and a `$skip` ahead of the stages that pass
+# on one document for each, and a `$skip` and the `$limit` after it become a
+# `$limit` of both counts and the `$skip`. mongod 8.2.11, 2026-12-11.
+_BLOCKING = {
+    "group": [_MATCH_V, {"$group": {"_id": "$y"}}],
+    "group by _id": [_MATCH_V, {"$group": {"_id": "$_id", "c": {"$sum": 1}}}],
+    "count": [_MATCH_V, {"$count": "n"}],
+    "group of an uncorrelated match": [{"$match": {"y": 1}}, {"$group": {"_id": "$x"}}],
+    "count of an uncorrelated match": [{"$match": {"y": 1}}, {"$count": "n"}],
+    "group alone": [{"$group": {"_id": "$y"}}],
+    "group of nothing": [{"$match": {"y": 9}}, {"$group": {"_id": "$y"}}],
+    "sort behind a project": [_MATCH_V, _PROJECT_Y, _SORT_Y],
+    "sort behind an addFields": [_MATCH_V, {"$addFields": {"q": 1}}, _SORT_Y],
+    "sort behind a project, then a project": [_MATCH_V, _PROJECT_Y, _SORT_Y, _PROJECT_Y],
+    "sort behind a project, then a limit": [_MATCH_V, _PROJECT_Y, _SORT_Y, {"$limit": 2}],
+    "sort behind a project, a project and a limit": [
+        _MATCH_V,
+        _PROJECT_Y,
+        _SORT_Y,
+        _PROJECT_Y,
+        {"$limit": 2},
+    ],
+    "sort behind a project, then a skip": [_MATCH_V, _PROJECT_Y, _SORT_Y, {"$skip": 1}],
+    "sort behind a project, then a skip and a limit": [
+        _MATCH_V,
+        _PROJECT_Y,
+        _SORT_Y,
+        {"$skip": 1},
+        {"$limit": 1},
+    ],
+    "sort behind a project, then a group": [
+        _MATCH_V,
+        _PROJECT_Y,
+        _SORT_Y,
+        {"$group": {"_id": "$y"}},
+    ],
+    "sort behind a project, then a count": [_MATCH_V, _PROJECT_Y, _SORT_Y, {"$count": "n"}],
+    "group, then a sort": [_MATCH_V, {"$group": {"_id": "$y"}}, {"$sort": {"_id": 1}}],
+    "group, then a skip": [_MATCH_V, {"$group": {"_id": "$_id"}}, {"$skip": 1}],
+    "sort behind a project, then a second sort": [
+        _MATCH_V,
+        _PROJECT_Y,
+        _SORT_Y,
+        {"$sort": {"x": 1}},
+    ],
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("sizes", [(1, 40), (12, 40), (30, 40), (100, 40)], ids=lambda s: str(s))
+@pytest.mark.parametrize("label", list(_BLOCKING))
 def test_a_lookup_whose_sub_pipeline_blocks_counts_its_interrupt_checks(
-    rust_mongo: Any, mongod_rs: Any, label: str
+    rust_mongo: Any, mongod_rs: Any, label: str, sizes: tuple[int, int]
 ) -> None:
-    """A `$lookup` whose own pipeline holds a `$group` or a `$count` counts
-    the sub-pipelines' checks, its blocking stage's `getNext`s ticking the
-    checker once more than a `$match` alone (31 over twelve documents on
-    mongod 8.2.11, 2026-12-11, 68 over thirty where a `$match` counts 67;
-    the Rust server prints none)."""
-    stages = {
-        "group": [_MATCH_V, {"$group": {"_id": "$y"}}],
-        "count": [_MATCH_V, {"$count": "n"}],
-    }[label]
-    pipeline = [_sub(stages)]
-    setup = _seed_sub(30, 40, False)
+    """A `$lookup` whose own pipeline holds a `$group`, a `$count` or a
+    `$sort` the query layer does not take counts the sub-pipelines' checks,
+    the blocking stage's `getNext`s ticking the checker once more than a
+    `$match` alone (31 over twelve documents on mongod 8.2.11, 2026-12-11,
+    68 over thirty where a `$match` counts 67; the Rust server printed
+    none)."""
+    pipeline = [_sub(_BLOCKING[label])]
+    setup = _seed_sub(*sizes, sizes[0] % 2 == 0)
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
+
+
+def _local(field: str, as_field: str) -> dict:
+    return {"$lookup": {"from": "f", "localField": field, "foreignField": field, "as": as_field}}
+
+
+# A `localField` `$lookup` the slot-based engine does not take (one with an
+# `$unwind` after it, which the classic stage absorbs) runs as a
+# sub-pipeline of one `$match` for each document; two the engine takes both
+# make one plan, and one it takes ahead of a classic one is the plan under a
+# cursor stage. Each `$lookup`'s sub-pipelines tick a checker of its own, and
+# two of one query shape share the plan cache's entry. mongod 8.2.11,
+# 2026-12-11.
+_LOCALS = {
+    "two lookups": [_local("x", "j"), _local("x", "k")],
+    "a lookup and an unwind": [_local("x", "j"), {"$unwind": "$j"}],
+    "two lookups and an unwind": [_local("x", "j"), _local("x", "k"), {"$unwind": "$k"}],
+    "an unwound lookup, then a pipeline lookup": [
+        _local("x", "j"),
+        {"$unwind": "$j"},
+        _sub([_MATCH_V]),
+    ],
+    "two unwound pipeline lookups": [_sub([_MATCH_V]), {"$unwind": "$j"}, _sub([_MATCH_V])],
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("sizes", [(1, 3), (12, 40), (30, 3), (100, 3)], ids=lambda s: str(s))
+@pytest.mark.parametrize("label", list(_LOCALS))
+def test_a_lookup_followed_by_a_lookup_or_an_unwind_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str, sizes: tuple[int, int]
+) -> None:
+    """A `localField` `$lookup` followed by another `$lookup` or by the
+    `$unwind` it absorbs counts the checks mongod 8.2.11 makes (the Rust
+    server printed none, 2026-12-11)."""
+    pipeline = _LOCALS[label]
+    setup = _seed_sub(*sizes, sizes[0] % 2 == 0)
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
+
+
+@pytest.mark.backlog("RM-1101")
+def test_a_second_lookup_after_an_unwind_runs_only_for_the_documents_a_batch_returns(
+    rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """A `$lookup` behind an `$unwind` of another runs its sub-pipeline for
+    each document the cursor returns, as the batch asks for them: 299 then
+    398 over a hundred local documents (mongod 8.2.11, 2026-12-11). This
+    server runs it for every document of the local one it has unwound at
+    once, so the first batch counts 301 and the second 396: the same 697."""
+    pipeline = [_local("x", "j"), {"$unwind": "$j"}, _local("x", "k")]
+    setup = _seed_sub(100, 40, False)
     both = ("aggregate", "getMore")
     theirs = _checks(mongod_rs, True, pipeline, setup, both)
     assert theirs and all(c is not None for c in theirs), theirs
