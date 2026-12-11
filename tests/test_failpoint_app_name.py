@@ -29,7 +29,7 @@ def uri(request, tmp_path) -> Iterator[str]:
             yield f"mongodb://{host}:{port}/?directConnection=true"
         return
     _server = pytest.importorskip("_secantus_server")
-    srv = _server.RustServer(str(tmp_path / "wt"), 0)
+    srv = _server.RustServer(str(tmp_path / "wt"), 0, replica_set_name="secantus")
     try:
         host, port = srv.address
         yield f"mongodb://{host}:{port}/?directConnection=true"
