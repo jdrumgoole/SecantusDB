@@ -2081,21 +2081,47 @@ _FIND_AND_MODIFY_CAPPED = {
 }
 
 
+#: The shapes of `_FIND_AND_MODIFY_CAPPED` that write nothing: no oplog entry
+#: of their own to wait for.
+_FIND_AND_MODIFY_WRITES_NOTHING = frozenset(
+    {"removes nothing", "finds nothing", "a view of it", "a view, remove"}
+)
+
+
 @pytest.mark.backlog_fixed("RM-1103")
 @pytest.mark.parametrize("name", list(_FIND_AND_MODIFY_CAPPED))
 def test_a_find_and_modify_of_a_capped_collection_a_view_or_a_missing_one_counts_its_checks(
-    rust_mongo: Any, mongod_rs: Any, name: str
+    rust_mongo_test_commands: Any, mongod_rs_test_commands: Any, name: str
 ) -> None:
-    """Each count and lock of these lines is mongod 8.2.11's."""
+    """Each count and lock of these lines is mongod 8.2.11's. These writes
+    run under the default majority concern, which waits for the write's
+    optime to be majority committed: two checks, entering the wait and
+    waking from it, unless the journal flusher has committed it before the
+    wait begins (15 for `upserts` against 17, mongod 8.2.12 on a loaded
+    Linux runner, CI run 48774140203; about one run in 300). A write's
+    flusher is held until it is parked in that wait, so the wait is always
+    made, on both servers (`_held_flusher_op`). A shape that writes nothing
+    has no such wait to pin."""
     answers = {}
-    for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
+    for server, client, is_mongod in (
+        ("rust", rust_mongo_test_commands, False),
+        ("mongod", mongod_rs_test_commands, True),
+    ):
+        shape = _FIND_AND_MODIFY_CAPPED[name]
+        op = (
+            shape
+            if name in _FIND_AND_MODIFY_WRITES_NOTHING
+            else lambda d, client=client, shape=shape: _held_flusher_op(
+                client, shape, d, expect_build=False
+            )
+        )
         try:
             with no_timed_yields(client):
                 lines, _ = logged(
                     client,
                     is_mongod,
                     _capped,
-                    _FIND_AND_MODIFY_CAPPED[name],
+                    op,
                     keep=frozenset({"findAndModify"}),
                 )
         finally:
@@ -2813,10 +2839,16 @@ _BUILD_SHAPES = {
 
 
 _FLUSHER = "pauseJournalFlusherBeforeFlush"
+_VOTE = "hangBeforeVoteCommitIndexBuild"
 
 
 def _held_flusher_op(
-    client: Any, op: Any, d: Any, expect_build: bool = True, settle: float = 1.0
+    client: Any,
+    op: Any,
+    d: Any,
+    expect_build: bool = True,
+    settle: float = 1.0,
+    votes: bool = True,
 ) -> Any:
     """Run `op(d)` with the journal flusher held, so that an index build
     finds its last optime not yet majority committed and waits for it, on
@@ -2832,11 +2864,29 @@ def _held_flusher_op(
     (0.3 s was too short on the Linux runners: mongod made 71 checks, not
     73, for two of the twelve shapes, CI run of 2026-12-10).
     `expect_build` False, for an operation that starts no build, ends the
-    hold after 0.6 s as before."""
+    hold after 0.6 s as before.
+
+    On mongod the build's vote for commit readiness is held too, until its
+    thread has parked on it. The thread sends the vote to its own node over
+    a connection and waits for the answer; the connection's thread signals
+    the commit as soon as it runs the vote (`runVoteCommand`,
+    `ReplIndexBuildState::onVoteRequestScheduled`). When that thread wins the
+    race the build thread finds the commit signalled before it waits and
+    makes two checks fewer (4057 against 4059 for two thousand and one
+    documents, in about one run in thirty on a loaded Linux runner with
+    mongod 8.2.12, 2.5% idle: 71 against 73 for a failed build, CI runs of
+    2026-12-10 and 11; the vote followed the build's log line by 1 or 2 ms
+    in each). `hangBeforeVoteCommitIndexBuild` parks the connection's thread
+    in front of the signal, so the build thread is always the one waiting.
+    `votes` False, for a build that fails before it votes."""
     oplog = client.local["oplog.rs"]
     is_build = {"ns": f"{d.name}.$cmd", "o.startIndexBuild": {"$exists": True}}
     before = oplog.count_documents(is_build)
     set_reply = client.admin.command("configureFailPoint", _FLUSHER, mode="alwaysOn")
+    pin_vote = "count" in set_reply and expect_build and votes
+    vote_reply = (
+        client.admin.command("configureFailPoint", _VOTE, mode="alwaysOn") if pin_vote else None
+    )
     failed: list[BaseException] = []
 
     def run() -> None:
@@ -2871,6 +2921,20 @@ def _held_flusher_op(
             worker.join(0.02)
     finally:
         client.admin.command("configureFailPoint", _FLUSHER, mode="off")
+    try:
+        if vote_reply is not None:
+            # The build, its flusher released, scans, loads its keys and votes.
+            client.admin.command(
+                {
+                    "waitForFailPoint": _VOTE,
+                    "timesEntered": vote_reply["count"] + 1,
+                    "maxTimeMS": 30_000,
+                }
+            )
+            time.sleep(settle / 2)  # its thread is parked on the vote long before
+    finally:
+        if pin_vote:
+            client.admin.command("configureFailPoint", _VOTE, mode="off")
     worker.join()
     if expect_build:
         _await_build_thread_lines(client, d, oplog.count_documents(is_build) - before)
@@ -3084,7 +3148,7 @@ def test_a_build_that_meets_parallel_arrays_counts_its_interrupt_checks(
                     [{"_id": i, "a": [1, 2], "b": [3, 4]} for i in range(12)]
                 ),
                 lambda d, client=client: _held_flusher_op(
-                    client, lambda d: d.c.create_index([("a", 1), ("b", 1)]), d
+                    client, lambda d: d.c.create_index([("a", 1), ("b", 1)]), d, votes=False
                 ),
                 keep=frozenset({"createIndexes"}),
             )
