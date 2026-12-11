@@ -2,7 +2,9 @@
 
 Written 2026-12-10 from the weekly CI logs and a read of the tree at
 `20ab47c18`. Scope: `secantusd-mdb` and the in-process `_secantus_server`
-extension on `x86_64-pc-windows-msvc`. Phase 1 is done on `rp-windows-locale` (see Decisions); the rest is open.
+extension on `x86_64-pc-windows-msvc`. Phase 1 is done on `rp-windows-locale` (see Decisions);
+Phase 2, Phase 3 and Phase 0's `crt-static` default are done on
+`win-crash-lock-retry` (see "Done on `win-crash-lock-retry`"); the rest is open.
 
 ## Where things stand (measured, not inferred)
 
@@ -205,6 +207,18 @@ shape, the MSVC `ENOTSUP`, and the monotonic clocks. Each gets a
 `tests/mongod_live/` comparison that runs where a Windows mongod exists. One
 batch; it is all in `secantus-commands`.
 
+**Measured 2026-12-11** (mongod 8.2.11 and the fast-mode `secantusd-mdb.exe`,
+both on this box, Windows 11 build 26300; `serverStatus`, `dbStats` and
+`hostInfo` through pymongo, compared by field name and type):
+
+| field | mongod 8.2.11 on Windows | secantusd-mdb on Windows |
+| --- | --- | --- |
+| `serverStatus.mem` | `bits`, `resident`, `virtual`, `supported`, `secureAllocByteCount`, `secureAllocBytesInPages` | **absent** |
+| `serverStatus.extra_info` | `note: "fields vary by platform"`, `page_faults`, `usagePageFileMB`, `totalPageFileMB`, `availPageFileMB`, `ramMB` | **absent** |
+| `dbStats` `fsUsedSize` / `fsTotalSize` | doubles | doubles: **already right** (F4's row is stale) |
+| `hostInfo.os` | `Windows`, `Microsoft Windows Workstation (build 26300)`, `10.0 (build 26300)` | `windows`, `windows`, `""` |
+| `hostInfo.extra` | `pageSize`, `cpuString` | empty |
+
 ### Phase 6 -- accepting connections (F5)
 
 Replace the 5ms sleep with a real wait: `WSAPoll` on the listeners plus a
@@ -279,3 +293,59 @@ confirm with Joe). Un-skip the three smoke tests.
   `secantusd-mdb` reopening the same store replays nothing. Not
   Windows-specific; unexplained. Check on Linux and file it (shared
   storage).
+
+## Done on `win-crash-lock-retry` (2026-12-11)
+
+- **Phase 0, `crt-static`:** `.cargo/config.toml` sets it for
+  `x86_64-pc-windows-msvc`, so the wheel's CMake build and the weekly lane
+  link one CRT too. Checked: the fast-mode wheel built here has no
+  `LNK4098`, and none of its `.pyd` / `.exe` imports a `vcruntime` /
+  `api-ms-win-crt` DLL. A RUSTFLAGS in the environment replaces the config
+  list (cargo's rule), so a Windows build that sets RUSTFLAGS must carry the
+  flag itself. Today only the PGO branches of `CMakeLists.txt` do that, and
+  Windows builds without PGO.
+- **Phase 2:** `test_crash_recovery.py` retries the DBPathInUse text as
+  well as `code: 16`. 4 passed here. Main's version also passed here, twice:
+  this box does not lose the lock-release race at this load, so the fix
+  rests on the CI traceback. The next weekly or dispatched run is the check.
+- **Phase 3:** the three files run on Windows (6 passed, the PG half skipped
+  for want of a `secantusd-pg.exe`), plus a 50-kill MongoDB loop here (see
+  the PR). `tests/server_process.py` gives them a graceful stop and the
+  bounded held-lock retry on restart. The harness-wide graceful stop (the
+  "Test harnesses stop servers with `terminate()`" item above) is still open
+  for the other harnesses (`rust_mongo_server`, the smoke tests' own copies).
+  The Windows step is `Crash durability of secantusd-mdb (Windows)` in
+  `test.yml`'s storage-engine job.
+- **Graceful stops in the backlog harness:** `rust_mongo_server`
+  (`tests/backlog/conftest.py`) and `test_rm_storage_model.py` stop the
+  server with `CTRL_BREAK_EVENT` on Windows. Their `signal.SIGKILL` (which
+  Windows lacks) is now `Popen.kill()`. `tests/mongod_reference.py`'s
+  reference mongod still stops with `terminate()`, so on Windows it is
+  killed; it serves comparisons, not hand-offs, so that is left as is.
+- **Orphaned servers on Windows (fixed):** the RM-804 watchdog is POSIX-only,
+  on the theory that Windows children "die with the job", but nothing put
+  them in one. The first, failing run of `test_rm_storage_model.py` left 8
+  `secantusd-mdb.exe` and 8 `mongod.exe` running for most of an hour after
+  their pytest workers exited. `tests/conftest.py` now puts every pytest
+  process in a kill-on-close Job Object
+  (`server_process.kill_children_with_this_process`), pinned by
+  `tests/test_server_process_cleanup.py` with a control that shows a child
+  otherwise survives.
+- **Found, not fixed:** `tests/test_crash_stall_watchdog.py::test_stall_fails_fast_with_stacks`
+  fails on Windows (the stall report has no "worker thread stacks:"), with
+  main's conftest as with this branch's. No Windows lane runs the file.
+- **Phase 4, measured:** F4's compression row is stale. Since 2026-11-19
+  every table is snappy (zstd for spill) on every platform, Windows
+  included, and both are built there. Only lz4 / zlib are missing on
+  Windows, and only stores from before the format change used them, which
+  the format number refuses anyway. `tests/backlog/test_rm_storage_model.py`
+  (hand-offs both ways with mongod 8.2.11, clean and killed) ran on this
+  box against the wheel's binary: **41 failed, 29 passed** before the
+  harness fixes, every failure a harness artifact (27 `signal.SIGKILL`; the
+  rest "clean" stops that were kills: a lost un-journaled `w:1` write, and
+  mongod's `validate` warning "actively in use"), then **70 passed**. It
+  now runs on Windows in CI (`Store hand-off with mongod 8.2.11 (Windows)`,
+  with mongod.exe 8.2.11 from MongoDB's archive, checksum-pinned and
+  cached). Still open for Phase 4: a store written on Linux opened on
+  Windows and the reverse (it needs a store fixture carried between
+  runners), and the wire-compression check.

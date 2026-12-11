@@ -147,16 +147,32 @@ def _run_killed_load(tmp_path: Path, *, run_seconds: float, checkpoint_seconds: 
     return ranges
 
 
+def _is_held_lock(message: str) -> bool:
+    """The store's lock is still held: mongod's DBPathInUse, or WT's EBUSY."""
+    if "code: 16" in message:
+        return True
+    return (
+        "Unable to lock the lock file:" in message
+        and "Another mongod instance is already running" in message
+    )
+
+
 def _open_after_crash(_secantus_server, tmp_path: Path, *, timeout: float = 30.0):
     """Reopen the crashed store, tolerating a briefly-held lock.
 
     On POSIX the kill releases the store's file handles immediately and the
-    first attempt succeeds. On Windows the first attempt after
-    `TerminateProcess` can answer ``WtError code 16`` (EBUSY) while the OS is
-    still releasing the dead process's handles -- Windows had never run this
-    file, so that difference had never surfaced.
+    first attempt succeeds. On Windows the dead process's handles -- and the
+    `LockFileEx` lock on ``mongod.lock`` with them -- are released
+    asynchronously after `TerminateProcess`, so the first attempt can lose
+    that race. The store then answers mongod 8.2.11's DBPathInUse text
+    (``Unable to lock the lock file: ... Another mongod instance is already
+    running``, from `secantus-storage`'s lockfile.rs), or WiredTiger's own
+    ``WtError code 16`` (EBUSY) on its ``WiredTiger.lock``, whichever lock it
+    reaches first. Retrying only on the WT code -- the text from before the
+    store took ``mongod.lock`` -- re-raised on the first attempt, which is why
+    the weekly Windows lane failed here from 2026-11-16.
 
-    The wait is bounded and NARROW on purpose: only a busy-lock is retried, and
+    The wait is bounded and NARROW on purpose: only a held lock is retried, and
     only for `timeout` seconds. A store that is genuinely unopenable -- the
     thing this harness exists to catch -- still fails, with WiredTiger's own
     error. A real restart after a crash faces exactly the same wait, so this is
@@ -170,7 +186,7 @@ def _open_after_crash(_secantus_server, tmp_path: Path, *, timeout: float = 30.0
                 str(tmp_path / "wt"), 0, host="127.0.0.1", replica_set_name="secantus"
             )
         except RuntimeError as exc:  # noqa: PERF203 — the retry IS the point
-            if "code: 16" not in str(exc):
+            if not _is_held_lock(str(exc)):
                 raise
             last = exc
             time.sleep(0.5)

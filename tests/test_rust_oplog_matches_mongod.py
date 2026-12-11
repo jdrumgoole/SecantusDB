@@ -23,7 +23,6 @@ import os
 import pathlib
 import re
 import subprocess
-import sys
 import threading
 import time
 from typing import Any
@@ -35,6 +34,8 @@ from bson import Binary, Int64, Timestamp, json_util  # noqa: E402
 from bson.objectid import ObjectId  # noqa: E402
 
 from tests.server_pipes import watch_server  # noqa: E402
+from tests.server_process import SPAWN_KWARGS, ServerDidNotStart, executable  # noqa: E402
+from tests.server_process import stop as stop_server  # noqa: E402
 
 _REPO = pathlib.Path(__file__).resolve().parent.parent
 _FIXTURE = _REPO / "tests" / "fixtures" / "storage_model" / "mongod-8.2.11-oplog.json"
@@ -46,16 +47,13 @@ def _binary() -> pathlib.Path | None:
     if env:
         return pathlib.Path(env) if pathlib.Path(env).exists() else None
     for profile in ("debug", "release"):
-        p = _REPO / "crates" / "secantusdb" / "target" / profile / "secantusd-mdb"
+        p = executable(_REPO / "crates" / "secantusdb" / "target" / profile / "secantusd-mdb")
         if p.exists():
             return p
     return None
 
 
-pytestmark = [
-    pytest.mark.skipif(_binary() is None, reason="secantusd-mdb binary not built"),
-    pytest.mark.skipif(sys.platform == "win32", reason="POSIX only"),
-]
+pytestmark = pytest.mark.skipif(_binary() is None, reason="secantusd-mdb binary not built")
 
 #: Steps whose entries are not yet mongod's, and what that loses. None: every
 #: step of the corpus is held to the fixture.
@@ -128,28 +126,28 @@ class _Server:
             stderr=subprocess.STDOUT,
             text=True,
             env=env,
+            **SPAWN_KWARGS,
         )
         watch_server(self.proc, store)
         assert self.proc.stdout is not None
-        line, m = "", None
+        lines: list[str] = []
+        m = None
         for _ in range(50):
             line = self.proc.stdout.readline()
+            lines.append(line)
             m = _BANNER.search(line)
             if m or not line:
                 break
-        assert m, f"secantusd-mdb did not start: {line!r}"
+        if not m:
+            self.proc.kill()
+            self.proc.wait(timeout=10)
+            raise ServerDidNotStart("secantusd-mdb", "".join(lines))
         out = self.proc.stdout
         threading.Thread(target=lambda: [None for _ in out], daemon=True).start()
         self.host, self.port = m.group(1), int(m.group(2))
 
     def stop(self) -> None:
-        if self.proc.poll() is None:
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait(timeout=10)
+        stop_server(self.proc, timeout=30)
 
 
 def test_the_corpus_is_logged_as_mongod_logs_it(tmp_path: pathlib.Path) -> None:
