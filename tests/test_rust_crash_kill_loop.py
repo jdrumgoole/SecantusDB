@@ -37,7 +37,6 @@ import pathlib
 import random
 import re
 import subprocess
-import sys
 import threading
 import time
 from typing import Any
@@ -45,6 +44,8 @@ from typing import Any
 import pytest
 
 from tests.server_pipes import watch_server
+from tests.server_process import SPAWN_KWARGS, ServerDidNotStart, executable, retry_while_locked
+from tests.server_process import stop as stop_server
 
 pymongo = None
 psycopg = None
@@ -59,8 +60,9 @@ _KILLS = int(os.environ.get("SECANTUS_CRASH_KILLS", "4"))
 _CLIENTS = 4
 _SEED = int(os.environ.get("SECANTUS_CRASH_SEED", "0")) or random.SystemRandom().randrange(1 << 30)
 
+# Runs on Windows too: `Popen.kill()` is TerminateProcess there, the same
+# no-handler, no-flush kill as SIGKILL (tests/server_process.py).
 pytestmark = [
-    pytest.mark.skipif(sys.platform == "win32", reason="SIGKILL semantics: POSIX only"),
     # A cycle (start, check, burst, kill, stop) takes about 12 s on a debug
     # build; the default 600 s per test would cut a 50-kill run short.
     pytest.mark.timeout(300 + 40 * _KILLS),
@@ -72,7 +74,7 @@ def _mdb_binary() -> pathlib.Path | None:
     if env:
         return pathlib.Path(env) if pathlib.Path(env).exists() else None
     for profile in ("debug", "release"):
-        p = _REPO / "crates" / "secantusdb" / "target" / profile / "secantusd-mdb"
+        p = executable(_REPO / "crates" / "secantusdb" / "target" / profile / "secantusd-mdb")
         if p.exists():
             return p
     return None
@@ -83,7 +85,7 @@ def _pg_binary() -> pathlib.Path | None:
     if env:
         return pathlib.Path(env) if pathlib.Path(env).exists() else None
     for profile in ("debug", "release"):
-        p = _REPO / "crates" / "secantus-pg" / "target" / profile / "secantusd-pg"
+        p = executable(_REPO / "crates" / "secantus-pg" / "target" / profile / "secantusd-pg")
         if p.exists():
             return p
     return None
@@ -91,12 +93,22 @@ def _pg_binary() -> pathlib.Path | None:
 
 class _Server:
     def __init__(self, argv: list[str], banner: re.Pattern[str]) -> None:
+        # Every start but the first follows a kill, and on Windows the store's
+        # lock can still be held; only that is retried (tests/server_process.py).
+        retry_while_locked(lambda: self._start(argv, banner))
+
+    def _start(self, argv: list[str], banner: re.Pattern[str]) -> None:
         # The shipped default is durable; the suite's fast-storage mode
         # (conftest) would make an acknowledged write non-durable, which is
         # not what a kill -9 test is about.
         env = {k: v for k, v in os.environ.items() if k != "SECANTUS_TEST_FAST_STORAGE"}
         self.proc = subprocess.Popen(
-            argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env=env,
+            **SPAWN_KWARGS,
         )
         watch_server(self.proc, None)
         assert self.proc.stdout is not None
@@ -110,7 +122,10 @@ class _Server:
             m = banner.search(line)
             if m:
                 break
-        assert m, "server did not start:\n" + "".join(self.tail)
+        if not m:
+            self.proc.kill()
+            self.proc.wait(timeout=10)
+            raise ServerDidNotStart("the server", "".join(self.tail))
         out = self.proc.stdout
 
         def _pump() -> None:
@@ -125,13 +140,7 @@ class _Server:
         self.proc.wait(timeout=30)
 
     def stop(self) -> None:
-        if self.proc.poll() is None:
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=60)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait(timeout=10)
+        stop_server(self.proc, timeout=60)
 
 
 class _Backend:

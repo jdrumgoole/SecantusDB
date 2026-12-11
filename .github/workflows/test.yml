@@ -1240,6 +1240,30 @@ jobs:
               -o addopts= -p no:cacheprovider -q
           '
 
+      - name: Crash durability of secantusd-mdb (Windows)
+        # The binary's kill tests had never run on Windows: each skipped as
+        # "SIGKILL semantics: POSIX only", yet `Popen.kill()` there is
+        # TerminateProcess -- the same no-handler, no-flush kill. Windows is
+        # where the lock release (LockFileEx, released asynchronously after a
+        # kill) and the flush (FlushFileBuffers) differ, so this is the
+        # platform they most need to run on (tasks/plan-windows-mdb.md,
+        # Phase 3). Against the wheel's own binary, as the step above.
+        # Linux runs them in the `mdb-binary` job, macOS in the step below;
+        # keep the three lists in step.
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          whl=$(ls dist-storage/*.whl)
+          uv run --no-project --with pymongo --with pytest --with pytest-timeout --with "$whl" bash -c '
+            set -e
+            bin=$(python -c "import shutil,sys; p=shutil.which(\"secantusd-mdb\"); print(p) if p else sys.exit(1)")
+            SECANTUSDB_BIN="$bin" python -m pytest \
+              tests/test_rust_binary_crash_durability.py \
+              tests/test_rust_crash_kill_loop.py \
+              tests/test_rust_oplog_matches_mongod.py \
+              -o addopts= -p no:cacheprovider -q -rs
+          '
+
       - name: Storage + Rust-server smoke tests
         # test_rust_storage_smoke.py drives the storage engine; test_rust_server
         # _smoke.py drives the embedded Rust server (R6) end-to-end via pymongo —

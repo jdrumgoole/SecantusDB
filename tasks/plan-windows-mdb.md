@@ -2,7 +2,9 @@
 
 Written 2026-12-10 from the weekly CI logs and a read of the tree at
 `20ab47c18`. Scope: `secantusd-mdb` and the in-process `_secantus_server`
-extension on `x86_64-pc-windows-msvc`. Phase 1 is done on `rp-windows-locale` (see Decisions); the rest is open.
+extension on `x86_64-pc-windows-msvc`. Phase 1 is done on `rp-windows-locale` (see Decisions);
+Phase 2, Phase 3 and Phase 0's `crt-static` default are done on
+`win-crash-lock-retry` (see "Done on `win-crash-lock-retry`"); the rest is open.
 
 ## Where things stand (measured, not inferred)
 
@@ -279,3 +281,26 @@ confirm with Joe). Un-skip the three smoke tests.
   `secantusd-mdb` reopening the same store replays nothing. Not
   Windows-specific; unexplained. Check on Linux and file it (shared
   storage).
+
+## Done on `win-crash-lock-retry` (2026-12-11)
+
+- **Phase 0, `crt-static`:** `.cargo/config.toml` sets it for
+  `x86_64-pc-windows-msvc`, so the wheel's CMake build and the weekly lane
+  link one CRT too. Checked: the fast-mode wheel built here has no
+  `LNK4098`, and none of its `.pyd` / `.exe` imports a `vcruntime` /
+  `api-ms-win-crt` DLL. A RUSTFLAGS in the environment replaces the config
+  list (cargo's rule), so a Windows build that sets RUSTFLAGS must carry the
+  flag itself. Today only the PGO branches of `CMakeLists.txt` do that, and
+  Windows builds without PGO.
+- **Phase 2:** `test_crash_recovery.py` retries the DBPathInUse text as
+  well as `code: 16`. 4 passed here. Main's version also passed here, twice:
+  this box does not lose the lock-release race at this load, so the fix
+  rests on the CI traceback. The next weekly or dispatched run is the check.
+- **Phase 3:** the three files run on Windows (6 passed, the PG half skipped
+  for want of a `secantusd-pg.exe`), plus a 50-kill MongoDB loop here (see
+  the PR). `tests/server_process.py` gives them a graceful stop and the
+  bounded held-lock retry on restart. The harness-wide graceful stop (the
+  "Test harnesses stop servers with `terminate()`" item above) is still open
+  for the other harnesses (`rust_mongo_server`, the smoke tests' own copies).
+  The Windows step is `Crash durability of secantusd-mdb (Windows)` in
+  `test.yml`'s storage-engine job.

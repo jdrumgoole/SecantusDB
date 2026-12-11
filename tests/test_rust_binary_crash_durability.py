@@ -27,7 +27,6 @@ import pathlib
 import random
 import re
 import subprocess
-import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -39,6 +38,13 @@ pymongo = pytest.importorskip("pymongo")
 from pymongo.write_concern import WriteConcern  # noqa: E402
 
 from tests.server_pipes import watch_server  # noqa: E402
+from tests.server_process import (  # noqa: E402
+    SPAWN_KWARGS,
+    ServerDidNotStart,
+    executable,
+    retry_while_locked,
+)
+from tests.server_process import stop as stop_server  # noqa: E402
 
 _REPO = pathlib.Path(__file__).resolve().parent.parent
 _BANNER = re.compile(r"secantusd-mdb listening on (\S+):(\d+)")
@@ -49,17 +55,16 @@ def _binary() -> pathlib.Path | None:
     if env:
         return pathlib.Path(env) if pathlib.Path(env).exists() else None
     for profile in ("debug", "release"):
-        p = _REPO / "crates" / "secantusdb" / "target" / profile / "secantusd-mdb"
+        p = executable(_REPO / "crates" / "secantusdb" / "target" / profile / "secantusd-mdb")
         if p.exists():
             return p
     return None
 
 
 _BIN = _binary()
-pytestmark = [
-    pytest.mark.skipif(_BIN is None, reason="secantusd-mdb binary not built"),
-    pytest.mark.skipif(sys.platform == "win32", reason="SIGKILL semantics: POSIX only"),
-]
+# Runs on Windows too: `Popen.kill()` is TerminateProcess there, the same
+# no-handler, no-flush kill as SIGKILL (tests/server_process.py).
+pytestmark = pytest.mark.skipif(_BIN is None, reason="secantusd-mdb binary not built")
 
 _CLIENTS = 4
 _SEED = 200  # ids 0.._SEED-1 exist at the start; client k owns ids with id % _CLIENTS == k
@@ -67,23 +72,34 @@ _SEED = 200  # ids 0.._SEED-1 exist at the start; client k owns ids with id % _C
 
 class _Server:
     def __init__(self, store: pathlib.Path, *extra: str) -> None:
+        # A restart after the kill can find the store's lock not yet released
+        # on Windows; only that is retried (tests/server_process.py).
+        retry_while_locked(lambda: self._start(store, extra))
+
+    def _start(self, store: pathlib.Path, extra: tuple[str, ...]) -> None:
         assert _BIN is not None
         self.proc = subprocess.Popen(
             [str(_BIN), "--port", "0", "--storage-path", str(store), *extra],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            **SPAWN_KWARGS,
         )
         watch_server(self.proc, store)
         assert self.proc.stdout is not None
         # A store that recovers says what it replayed before it listens.
-        line, m = "", None
+        lines: list[str] = []
+        m = None
         for _ in range(20):
             line = self.proc.stdout.readline()
+            lines.append(line)
             m = _BANNER.search(line)
             if m or not line:
                 break
-        assert m, f"secantusd-mdb did not start: {line!r}"
+        if not m:
+            self.proc.kill()
+            self.proc.wait(timeout=10)
+            raise ServerDidNotStart("secantusd-mdb", "".join(lines))
         # Keep draining: an unread pipe fills at 64 KiB and blocks the server.
         out = self.proc.stdout
         threading.Thread(target=lambda: [None for _ in out], daemon=True).start()
@@ -99,13 +115,7 @@ class _Server:
         self.proc.wait(timeout=20)
 
     def stop(self) -> None:
-        if self.proc.poll() is None:
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait(timeout=10)
+        stop_server(self.proc, timeout=30)
 
 
 class _Writer(threading.Thread):
