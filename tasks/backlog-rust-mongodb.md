@@ -923,13 +923,30 @@ These are explicit non-goals. Don't add them without a reason.
       loop join's local key set an `unwind` call for each key and one more at
       its end and three `coscan` calls for each key, a join with no match one
       more, the nested loop one for each row with no match.
-      What is still open: a `$lookup` with a `pipeline` (and `let`), which
-      mongod runs in the classic engine a sub-pipeline for each local
-      document (8 over twelve documents with a `$match`, 9, 11, 12 and 13 at
-      60, 94, 100 and 101 documents, and a `getMore` of 2 at 101, 4 at 128 and
-      10 at 300: each sub-pipeline's own checker and plan); a `$lookup` with
-      stages around it (before it, or after it: `$unwind` folds into it and
-      is pulled a row at a time), under a transaction, over a view, a
+      **A `$lookup` with a find layer in front (`$match`, `$skip`, `$limit`)
+      or classic stages behind it (the `COUNTED_STAGES`) is ported too
+      (2026-12-11, `test_a_lookup_with_stages_around_it_counts_its_interrupt_
+      checks`, 12 shapes, and sweeps of about 100 more).** The plan's
+      calls are counted over the rows the find layer hands it (the stream
+      keeps them), and behind a classic stage (`$cursor` then `$project`;
+      mongod's `explain` lists it) the cursor stage pulls the plan in buffers
+      of 32 documents, then twice as many, each a global lock grant, and the
+      stages tick the pipeline's checker as for any classic read.
+      What is still open: a `$lookup` followed by a `$unwind` of its `as`
+      (mongod absorbs it into a classic `$lookup`: a sub-pipeline for each
+      local document, 8 over one document, 31 over twelve, with no index on
+      the foreign field, 44 with one: about 6 + 2 or 3 for each local
+      document, plus a check on the sub-pipeline's own checker's every 128th
+      call), and a `$lookup` with a `pipeline` (and `let`), which mongod
+      runs the same way (8 over twelve documents with a `$match`, 9, 11, 12
+      and 13 at 60, 94, 100 and 101 documents, and a `getMore` of 2 at 101, 4
+      at 128 and 10 at 300: each sub-pipeline's own checker and plan, and a
+      cache for the sub-pipeline of one that does not read the local
+      document); a `$lookup` behind a blocking `$sort` (the stream does not
+      read it), behind a `$project` of its own (a find layer's projection),
+      or whose pulled buffers are cut by their bytes (a joined array of
+      about 300 documents in each of 200 results: mongod's 6 on the
+      `getMore`, ours 4); a `$lookup` under a transaction, over a view, a
       collation, a clustered or time-series collection, or a foreign
       collection that has an index kind `lookup_joins` does not build a
       plan for (each prints none, as before); a join under a collation
