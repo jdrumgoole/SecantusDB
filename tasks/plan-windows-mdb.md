@@ -200,6 +200,13 @@ a test.
 
 ### Phase 5 -- serverStatus / dbStats / hostInfo on Windows (F4, rest)
 
+**Done (RM-10004, `win-serverstatus-hostinfo`):** `hostInfo`, `mem`,
+`extra_info` and the `dbStats` disk sizes, read through the calls of
+mongod's `processinfo_windows.cpp` (r8.2.11). Every machine-wide figure
+equals mongod's on this box. `tests/backlog/test_rm_host_stats_windows.py`
+runs in the Windows hand-off step. Still open from this phase: the MSVC
+`ENOTSUP` (129, not 95) and the monotonic clocks.
+
 Probe mongod 8.2.11 on this box, then implement against its answer:
 `GetProcessMemoryInfo` (`mem`), `extra_info` (`page_faults`, ...),
 `GetDiskFreeSpaceExW` (`fsUsedSize` / `fsTotalSize`), the `hostInfo` Windows

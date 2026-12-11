@@ -1296,7 +1296,10 @@ jobs:
           PY
           rm "$RUNNER_TEMP/$z"
 
-      - name: Store hand-off with mongod 8.2.11 (Windows)
+      - name: Store hand-off and host stats against mongod 8.2.11 (Windows)
+        # tests/backlog/test_rm_host_stats_windows.py (RM-10004) holds
+        # hostInfo, serverStatus mem / extra_info and dbStats' disk sizes to
+        # the mongod beside it; it is Windows-only, so this is where it runs.
         # tests/backlog/test_rm_storage_model.py hands stores between
         # secantusd-mdb and mongod 8.2.11 in both directions, stopped
         # cleanly and killed. Linux runs it in the backlog shard; on Windows
@@ -1317,7 +1320,7 @@ jobs:
             # --regressions runs them in the Linux backlog shard. The gap test
             # of an open item is not a Windows failure.
             SECANTUSDB_BIN="$bin" python -m pytest -n 4 tests/backlog/test_rm_storage_model.py \
-              -m backlog_fixed -o addopts= -p no:cacheprovider -q -rs --timeout 600
+              tests/backlog/test_rm_host_stats_windows.py -m backlog_fixed -o addopts= -p no:cacheprovider -q -rs --timeout 600
           '
 
       - name: Storage + Rust-server smoke tests
