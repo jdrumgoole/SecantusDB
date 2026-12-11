@@ -568,27 +568,55 @@ These are explicit non-goals. Don't add them without a reason.
         update, delete, `findAndModify`), keeps the `parent_lsid` index, and
         over a store holding the session's row (a restart) makes the
         second `find` of the children from the active transaction number on
-        (`_refreshActiveTransactionParticipantsFromStorageIfNeeded`). Still
-        open: a TRANSACTION's first statement. mongod 8.2.11 (measured
-        2026-12-10, a new client) logs the same `find` of
-        `config.transactions` before the statement's line, with locks this
-        server cannot yet explain from the source (`MultiDocumentTransactionsBarrier`
-        `w` 3, transition `w` 4, global `w` 3, database `w` 2, collection
-        `w` 2, no `r`: the same for a read-only transaction), and the
-        statement's line counts 2 ingress and 4 execution admissions (a
-        second statement: 1 and 1) and 27 interrupt checks, which this
-        server's statement lines do not count at all (1, 2 and none). The
-        nested lines' `planningTimeMicros` and storage micros are timing.
-        Measured 2026-12-10 over insert, update, delete, find, aggregate,
-        findAndModify, count and distinct: the first statement's checks are
-        27 for an insert, 28 for update, delete, find, aggregate and
-        distinct, 32 for a findAndModify; a second statement's 4 for an
-        insert, 5 for update, delete, find and aggregate, 9 for a
-        findAndModify; `commitTransaction` prints 16 or 17 and takes
-        `MultiDocumentTransactionsBarrier` r2, which this server's commit
-        line does not (`Repw1 Glor1w1 Datw1`). A statement's lock grants
-        are counted by mongod and not here (the `holds_covering` re-use
-        path takes none).
+        (`_refreshActiveTransactionParticipantsFromStorageIfNeeded`). A TRANSACTION's first statement reads the same history
+        (ported 2026-12-11, `TransactionParticipant::refreshFromStorageIfNeeded`
+        and `Lock::GlobalLock::GlobalLock`, which takes the
+        `MultiDocumentTransactionsBarrier` and the transition lock beside the
+        global lock whenever its operation is in a transaction): the nested
+        `find` of `config.transactions` is logged before the statement's
+        line with mongod's locks (barrier `w` 3, transition `w` 4, global
+        `w` 3, database `w` 2, collection `w` 2, a read-only transaction's
+        too), 2 ingress and 3 execution admissions
+        (`test_a_transactions_first_statement_logs_its_history_read`), and
+        the statement's own line counts the transition lock six times, the
+        nested read having taken its operation's command-level one. Still
+        open, measured 2026-12-11 on mongod 8.2.11 (`numInterruptChecks`
+        of a transaction's statements is not printed at all until these
+        are explained):
+        - the statement's execution admissions: 4 on a new client's first
+          transaction (this server 5); a first statement of a transaction
+          over a session that already ran a transaction, or whose last
+          operation was a plain `find`, counts 2 (as here); one whose
+          session last ran a retryable write counts 1 (here 2). What
+          decides it is the session's earlier history, not the statement;
+          the source read so far (`unstashTransactionResources`,
+          `_releaseTransactionResourcesToOpCtx`) does not say;
+        - interrupt checks: a first statement over a new client's session
+          counts 27 for an insert, 28 for update, delete, find, aggregate,
+          count and distinct, 32 for a `findAndModify`: 18 more than the
+          same statement over a session already read (9, 10, 14), which is
+          the nested `find`'s 14 lock grants and the four the retryable
+          history read counts (`Locker::lock` checks for interrupt each
+          time a grant succeeds, `locker.cpp` line 982). A later statement
+          counts 4 (insert), 5 (update, delete, find, aggregate, count,
+          distinct) or 9 (`findAndModify`), the first of a later
+          transaction 13, 14 or 18 and its execution admissions 2; this
+          server's transaction statements count 3 or 4 fewer. The restore
+          of the stashed locks (`Locker::restoreLockState`, each grant a
+          check) is 5 for a statement holding five locks, which explains
+          the 5 but not the insert's 4;
+        - `commitTransaction` prints 16 or 17 checks and takes
+          `MultiDocumentTransactionsBarrier` r2, which this server's commit
+          line does not (`Repw1 Glor1w1 Datw1`);
+        - a transaction's statement lines print `r` 1 on the barrier and
+          the global lock (the storage-statistics read, a `GlobalLock` IS);
+          this server's print the global `r` after a refresh and never the
+          barrier's;
+        - a store holding the session's row (a restart) refreshes through
+          the history's row read, which a transaction's refresh does not
+          make here (`row_txn` is `None`).
+        A statement's lock grants are counted by mongod and not here (the
+        `holds_covering` re-use path takes none).
         Since 2026-12-10 a collectionless `aggregate`'s `$lookup`
         and `$unionWith` take an execution ticket for each global IS they
         take (the command's own is let go), so the line's admissions match

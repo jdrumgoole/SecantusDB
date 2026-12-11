@@ -1840,10 +1840,18 @@ pub fn rebase_transaction_statement() {
 /// first `update` counts `MultiDocumentTransactionsBarrier: {w: 1}`,
 /// `ReplicationStateTransition: {w: 3}` and `flowControl: {acquireCount:
 /// 1}`, and its later statements none of them again).
+///
+/// The command's own transition lock is taken once by its operation: when the
+/// statement first read its session's history (`refresh_session_reads`), the
+/// nested `find` ran on the same operation and took it, so the statement
+/// counts two more, not three (measured 8.2.11, 2026-12-11: a first
+/// statement of a new session's transaction counts transition `w` 6, the
+/// nested `find`'s line 4).
 pub fn note_transaction_begun() {
     begin_txn_command();
     note_operation_lock("MultiDocumentTransactionsBarrier", Mode::Ix, false);
-    for _ in 0..3 {
+    let own_command_took_it = COMMAND_TRANSITION_TAKEN.with(std::cell::Cell::get);
+    for _ in 0..(if own_command_took_it { 2 } else { 3 }) {
         note_operation_lock("ReplicationStateTransition", Mode::Ix, false);
     }
     note_flow_control_ticket();
@@ -1942,8 +1950,22 @@ pub(crate) fn render_locks(rows: LockRows) -> bson::Document {
     out
 }
 
+thread_local! {
+    /// The operation on this thread has taken its command's replication
+    /// state transition lock already, for a nested read of its session's
+    /// history.
+    static COMMAND_TRANSITION_TAKEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A transaction's first statement read its session's history on its own
+/// operation, whose command-level transition lock the nested `find` took.
+pub fn note_command_transition_taken() {
+    COMMAND_TRANSITION_TAKEN.with(|t| t.set(true));
+}
+
 /// An operation starts on this thread: it has taken no global lock yet.
 pub fn begin_operation() {
+    COMMAND_TRANSITION_TAKEN.with(|t| t.set(false));
     secantus_core::deadline::begin_operation();
     crate::explain::begin_operation();
     TOOK_GLOBAL.with(|t| t.set(false));

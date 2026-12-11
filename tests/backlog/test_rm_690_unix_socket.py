@@ -220,12 +220,32 @@ def _ftdc_listeners(client: Any) -> list:
     raise AssertionError("no FTDC sample")
 
 
+def _kernel_mode(mode: int) -> int:
+    """What this kernel leaves of `mode` after `chmod` on a socket. Linux keeps
+    every bit; macOS drops the sticky bit (01000) of a non-directory for a
+    non-root caller. The server asks `chmod` for the mode the C library read,
+    so the kernel decides what is left, on mongod and here alike."""
+    home = Path(tempfile.mkdtemp(prefix="sx", dir="/tmp"))
+    sock = socket.socket(socket.AF_UNIX)
+    try:
+        path = home / "k.sock"
+        sock.bind(str(path))
+        os.chmod(path, mode)
+        return stat.S_IMODE(os.stat(path).st_mode)
+    finally:
+        sock.close()
+        shutil.rmtree(home, ignore_errors=True)
+
+
 @pytest.mark.backlog_fixed("RM-690")
 @pytest.mark.parametrize(
     ("value", "want"), [("777", 0o1411), ("-1", 0o7777), ("0o700", 2), ("abc", 2)]
 )
 def test_file_permissions_are_read_as_c_reads_them(value: str, want: int) -> None:
-    """A mode, or the exit code of a start refused over it."""
+    """A mode, or the exit code of a start refused over it. A mode is compared
+    as the running kernel leaves it after `chmod` (see `_kernel_mode`)."""
+    if value in ("777", "-1"):
+        want = _kernel_mode(want)
 
     def run(kind: str) -> int:
         home = Path(tempfile.mkdtemp(prefix="sx", dir="/tmp"))

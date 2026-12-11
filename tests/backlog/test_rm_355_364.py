@@ -2405,16 +2405,62 @@ def test_a_session_with_a_row_reads_its_history_twice(tmp_path: Any) -> None:
     assert counts["rust"] == counts["mongod"]
 
 
-@pytest.mark.backlog("RM-355")
-def test_a_transactions_first_statement_reads_its_history(rust_mongo: Any, mongod_rs: Any) -> None:
+@pytest.mark.backlog_fixed("RM-355")
+@pytest.mark.parametrize("read_only", [False, True])
+def test_a_transactions_first_statement_logs_its_history_read(
+    read_only: bool, rust_mongo: Any, mongod_rs: Any
+) -> None:
     """The session's history is read at its first checkout whatever the
     command is, a transaction's first statement included (mongod 8.2.11,
-    measured 2026-12-10, a new client): a `find` of `config.transactions`
-    of its own, logged before the statement's line, and the statement's
-    line counting 2 ingress admissions, 4 execution admissions and 27
-    interrupt checks (a second statement of the transaction: 1, 1 and 4).
-    This server reads nothing and logs one line, with 1 ingress and 2
-    execution admissions and no interrupt checks."""
+    measured 2026-12-11, a new client): a `find` of `config.transactions`
+    of its own, logged before the statement's line. Every `GlobalLock` of a
+    transaction's operation takes the `MultiDocumentTransactionsBarrier` and
+    the transition lock beside the global lock, in IX, and its reads take
+    database and collection locks (no lock-free read): the line counts
+    barrier `w` 3, transition `w` 4, global `w` 3, database `w` 2 and
+    collection `w` 2, 2 ingress and 3 execution admissions, whether the
+    transaction reads or writes. The statement's own line counts the
+    transition lock six times in all (the nested read ran on its operation
+    and took the command's), not seven."""
+    answers = {}
+    for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
+
+        def op(d: Any) -> None:
+            address = d.client.address
+            with (
+                pymongo.MongoClient(*address, directConnection=True) as fresh_client,
+                fresh_client.start_session() as session,
+            ):
+                session.start_transaction()
+                if read_only:
+                    fresh_client[d.name].c.find_one({"_id": 1}, session=session)
+                else:
+                    fresh_client[d.name].c.insert_one({"_id": 500}, session=session)
+                session.commit_transaction()
+
+        with no_timed_yields(client):
+            lines, _ = logged(
+                client, is_mongod, seed, op, keep=frozenset({"insert", "find"}), also_ns=_TXNS
+            )
+        history = [a for _, a in lines if a.get("ns") == "config.transactions"]
+        statement = _line(lines, "find" if read_only else "insert")
+        answers[server] = (
+            [(a.get("queues"), a.get("locks")) for a in history],
+            statement.get("locks", {}).get("ReplicationStateTransition"),
+            statement.get("queues", {}).get("ingress"),
+        )
+    assert answers["rust"] == answers["mongod"]
+
+
+@pytest.mark.backlog("RM-355")
+def test_a_transactions_first_statement_reads_its_history(rust_mongo: Any, mongod_rs: Any) -> None:
+    """What is left of a transaction's first statement over a new client's
+    session (mongod 8.2.11, measured 2026-12-10 and 2026-12-11): its own line
+    counts 4 execution admissions (this server 5: the history read's 3, as
+    mongod's nested line, and two of the statement's own where mongod's
+    counts one, though a transaction's first statement over a session that
+    has run a transaction counts two on both) and 27 interrupt checks (this
+    server prints none). A second statement of the transaction: 1, 1 and 4."""
     answers = {}
     for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
 

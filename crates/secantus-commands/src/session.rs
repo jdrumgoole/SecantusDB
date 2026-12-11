@@ -380,8 +380,15 @@ fn run_checked(
         return crate::run_handler(handler, doc, ctx);
     };
     // The session's participant reads its history at its first checkout,
-    // whatever command it is (a transaction's accounts for it later).
-    registry.first_checkout(lsid);
+    // whatever command it is, a transaction's first statement included.
+    if registry.first_checkout(lsid) && ctx.replica_set_name.is_some() {
+        let session = logical_session_id(lsid, &authenticated(ctx));
+        if let Err(e) = refresh_session_reads(ctx, &session, None, true) {
+            registry.refresh_failed(lsid);
+            return e.into_reply();
+        }
+        crate::lock_manager::note_command_transition_taken();
+    }
     let txn = match registry.for_statement(lsid, txn_number, env.start) {
         Ok(t) => t,
         Err(reply) => return reply,
@@ -1438,7 +1445,7 @@ fn retryable_write(
         return crate::CommandError::from(e).into_reply();
     }
     if first && ctx.replica_set_name.is_some() {
-        if let Err(e) = refresh_session_reads(ctx, &session, row_txn) {
+        if let Err(e) = refresh_session_reads(ctx, &session, row_txn, false) {
             registry.refresh_failed(lsid);
             return e.into_reply();
         }
@@ -1558,10 +1565,23 @@ fn retryable_write(
 /// What the line then prints: one transition lock and four global IS more,
 /// three execution admissions and one exempt ingress admission more, and
 /// eight interrupt checks more than a later write of the session.
+///
+/// A TRANSACTION's first statement reads the same history (`in_txn`), and
+/// there every `Lock::GlobalLock` of the opCtx takes the
+/// `MultiDocumentTransactionsBarrier` and the replication state transition
+/// lock beside the global lock, in IX, and the collections are read with
+/// database and collection locks, not lock-free (`d_concurrency.cpp`,
+/// `GlobalLock::GlobalLock`; measured 8.2.11, 2026-12-11: the nested
+/// `find`'s line counts barrier `w` 3, transition `w` 4, global `w` 3,
+/// database `w` 2 and collection `w` 2, a read-only transaction's too).
+/// The history's read is one `GlobalLock` and one collection acquisition
+/// (which nests a `GlobalLock`), the nested `find` the command's transition
+/// lock and one more of each.
 fn refresh_session_reads(
     ctx: &mut CommandContext,
     session: &Document,
     row_txn: Option<i64>,
+    in_txn: bool,
 ) -> Result<(), CommandError> {
     use crate::lock_manager::{Mode, Resource};
     let Some(lm) = ctx.locks.clone() else {
@@ -1572,13 +1592,34 @@ fn refresh_session_reads(
             crate::lock_manager::take_ticket_error().unwrap_or_else(|| CommandError::from(e))
         })
     };
+    // A `GlobalLock` of a transaction's opCtx, and what a read under it
+    // takes of the collection.
+    let global_lock = |owner| -> Result<(), CommandError> {
+        grant(owner, Resource::MdtBarrier, Mode::Ix)?;
+        grant(owner, Resource::ReplicationStateTransition, Mode::Ix)?;
+        grant(owner, Resource::Global, Mode::Ix)
+    };
+    let collection_locks = |owner| -> Result<(), CommandError> {
+        grant(owner, Resource::Database("config".to_string()), Mode::Ix)?;
+        grant(
+            owner,
+            Resource::Collection("config.transactions".to_string()),
+            Mode::Ix,
+        )
+    };
     // The history's own read.
     let owner = lm.statement_owner();
-    let mut first = grant(owner, Resource::Global, Mode::Is)
-        .and_then(|()| grant(owner, Resource::Global, Mode::Is));
+    let mut first = if in_txn {
+        global_lock(owner)
+            .and_then(|()| global_lock(owner))
+            .and_then(|()| collection_locks(owner))
+    } else {
+        grant(owner, Resource::Global, Mode::Is)
+            .and_then(|()| grant(owner, Resource::Global, Mode::Is))
+    };
     // A row found is read through one more global IS (measured 8.2.11,
     // 2026-12-10: the first nested line counts 4, not 3).
-    if row_txn.is_some() {
+    if row_txn.is_some() && !in_txn {
         first = first.and_then(|()| grant(owner, Resource::Global, Mode::Is));
     }
     lm.release(owner);
@@ -1594,8 +1635,13 @@ fn refresh_session_reads(
     // command is (`ExecCommandDatabase::_initiateCommand`).
     secantus_core::deadline::check_for_interrupt().map_err(CommandError::from)?;
     let owner = lm.statement_owner();
-    let taken = grant(owner, Resource::ReplicationStateTransition, Mode::Ix)
-        .and_then(|()| grant(owner, Resource::Global, Mode::Is));
+    let taken = grant(owner, Resource::ReplicationStateTransition, Mode::Ix).and_then(|()| {
+        if in_txn {
+            global_lock(owner).and_then(|()| collection_locks(owner))
+        } else {
+            grant(owner, Resource::Global, Mode::Is)
+        }
+    });
     lm.release(owner);
     taken?;
     nested_session_find(ctx, session, None, started);
