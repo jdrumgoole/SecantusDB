@@ -145,18 +145,24 @@ class _Server:
         return ("--trust-unknown-users",)
 
     def _readline(self, *, timeout: float) -> str:
-        """The child's first stdout line, or "" if it dies or stalls."""
+        """The child's stdout up to its readiness line, or "" if it dies or
+        stalls before saying anything. A store that recovers says what it
+        replayed before it listens (as `secantusd-mdb` does; the backlog's
+        `rust_mongo_server` reads past those lines too)."""
         self._read: list[tuple[float, str]] = []
         self._read_start = time.monotonic()
 
         def read() -> None:
-            line = self.proc.stdout.readline() if self.proc.stdout else ""
-            self._read.append((time.monotonic() - self._read_start, line))
+            for _ in range(20):
+                line = self.proc.stdout.readline() if self.proc.stdout else ""
+                self._read.append((time.monotonic() - self._read_start, line))
+                if not line or "listening on" in line:
+                    break
 
         self._reader = threading.Thread(target=read, daemon=True)
         self._reader.start()
         self._reader.join(timeout)
-        return self._read[0][1] if self._read else ""
+        return "".join(line for _, line in list(self._read))
 
     def _late_line(self, *, wait: float) -> str:
         """What the reader `_readline` gave up on got, and how long after it
@@ -165,7 +171,7 @@ class _Server:
         if not self._read:
             elapsed = time.monotonic() - self._read_start
             return f"the reader still had no line {elapsed:.1f} s after launch"
-        at, line = self._read[0]
+        at, line = self._read[-1]
         return f"the reader got {line!r} {at:.1f} s after launch"
 
     def __exit__(self, *exc: object) -> None:

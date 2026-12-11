@@ -1,0 +1,281 @@
+# Plan: the Rust MongoDB server on Windows
+
+Written 2026-12-10 from the weekly CI logs and a read of the tree at
+`20ab47c18`. Scope: `secantusd-mdb` and the in-process `_secantus_server`
+extension on `x86_64-pc-windows-msvc`. Phase 1 is done on `rp-windows-locale` (see Decisions); the rest is open.
+
+## Where things stand (measured, not inferred)
+
+Windows runs only on the weekly cron (and on dispatch / release), since
+2026-11-11. Its one MongoDB lane, `storage-engine (windows-latest)` in
+`test.yml`, has been **red three weeks running**, and the other lanes in those
+runs were green:
+
+| run | date | Windows failure |
+| --- | --- | --- |
+| 47763963117 | 2026-12-07 | **build**: `secantus-pgplan` does not compile (6 errors) |
+| 45124225540 | 2026-11-23 | 2 tests in `tests/test_crash_recovery.py` |
+| 43817209031 | 2026-11-16 | the same 2 tests |
+
+(2026-11-30 and 2026-11-09 were cancelled.)
+
+### F1. The extension does not build on Windows (since 2026-12-02)
+
+`crates/secantus-pgplan/src/collation.rs:369-412` calls `libc::newlocale`,
+`freelocale`, `locale_t`, `LC_COLLATE_MASK` / `LC_CTYPE_MASK` and declares
+`strxfrm_l`. These are POSIX APIs and none of them exists in `libc` on Windows.
+This came in with RP-1546 / RP-1763 (`e143f41cf`, 2026-12-02) and RP-1436
+(`41cb97cbc`).
+
+**Why a PG change breaks the MongoDB lane:** `crates/secantus-server-py` has
+`default = ["pgserver"]`, so the `_secantus_server` wheel extension (which
+holds both the MongoDB `RustServer` and `PgServer`) links `secantus-pg` ->
+`secantus-pgplan`. `CMakeLists.txt:484-491` passes no `--features` flag, which
+means the default features are what ship.
+
+Because Windows is cron-only, no PR saw this, and the failure stayed hidden
+for five days.
+
+### F2. `test_crash_recovery.py` cannot retry the post-kill lock (a test bug)
+
+`_open_after_crash` (`tests/test_crash_recovery.py:150-179`) waits up to 30s
+for Windows to release the killed process's handles, but it only retries when
+the error contains `"code: 16"`, WiredTiger's old EBUSY. Since the store took
+mongod's own `mongod.lock` (`crates/secantus-storage/src/lockfile.rs:63-68`),
+a held lock says `Unable to lock the lock file: ... (Resource temporarily
+unavailable)`, mongod 8.2.11's DBPathInUse text. That doesn't match, so the
+test re-raises on its FIRST attempt.
+
+The CI traceback confirms it: the failure is a `RuntimeError` raised inside
+the loop, not the loop's own "stayed locked for 30s" `AssertionError`.
+`LockFileEx` locks are released asynchronously once a process terminates, so
+the first reopen can lose that race. A real restart faces the same race; the
+test's 30s window was always meant to cover it.
+
+I checked one other hypothesis on this box and ruled it out: a venv
+`python.exe` is a launcher that starts the real interpreter as a child.
+`Popen.kill()` kills the launcher, but the child goes too (job object), and it
+was gone within 1s.
+
+### F3. Durability tests are skipped on Windows, citing POSIX SIGKILL
+
+| file | skip reason |
+| --- | --- |
+| `tests/test_rust_binary_crash_durability.py:61` | "SIGKILL semantics: POSIX only" |
+| `tests/test_rust_crash_kill_loop.py:63` | same |
+| `tests/test_rust_oplog_matches_mongod.py:57` | "POSIX only" |
+
+`Popen.kill()` is `TerminateProcess` on Windows, which is the same
+uncatchable, no-cleanup kill. `test_crash_recovery.py` already relies on that
+(its comment at `:129-135` says so). So the binary's crash durability has
+**never been checked on Windows**, the platform with the different lock and
+fsync semantics.
+
+### F4. Windows answers differ from mongod's (served, but not mongod's answer)
+
+Every `#[cfg(unix)]` / Linux-or-macOS path in the MongoDB crates has a
+Windows fallback that returns nothing or a stand-in:
+
+| site | Windows today | mongod on Windows |
+| --- | --- | --- |
+| `secantus-commands/src/procstats.rs:61` `memory_bytes` | `None` (serverStatus `mem` empty) | `GetProcessMemoryInfo` |
+| `procstats.rs:98` `extra_info` | `None` | `page_faults`, `usagePageFileMB`, ... |
+| `procstats.rs:123` `fs_space` | `None` (dbStats `fsUsedSize` / `fsTotalSize` missing) | `GetDiskFreeSpaceEx` via boost |
+| `hostinfo.rs:190` | `COMPUTERNAME` + defaults | `os.type: "Windows"`, version, `extra` |
+| `secantus-storage/src/lib.rs:1288` `ENOTSUP` | 95 (Linux) | MSVC `ENOTSUP` is 129 |
+| `secantus-commands/src/explain/stream.rs:109`, `opdebug.rs:430` | (check) coarse monotonic clock | `QueryPerformanceCounter` |
+| block compression (`secantus-wiredtiger-sys/build.rs:92`, `config.rs:506`) | WiredTiger links no compressor; only `none` | snappy / zlib / zstd built in |
+| wire compression | (check) | snappy / zlib / zstd |
+
+The last two matter most. Defaulting to `none` changes the on-disk files: a
+store written on Windows is uncompressed, and a Linux store copied to Windows
+cannot be opened. That cuts against the one-format promise, so it needs
+measuring first.
+
+### F5. Accepting connections polls on Windows
+
+`secantus-server/src/transport.rs:357` `wait_for_connection` is
+`sleep(min(timeout, 5ms))` on Windows. That gives up to 5ms added latency on
+every new connection, plus idle wakeups; on Unix it is a real `poll` on the
+listeners plus a self-pipe waker. The `accepted.rs` checks
+(`pessimisticConnectivityCheckForAcceptedConnections` and the FTDC backlog
+depth) are Linux mongod behaviour. macOS mongod has neither, so Windows not
+having them is probably correct. Confirm against mongod on Windows.
+
+### F6. Already in the backlog
+
+- **RM-730**: `secantusd-mdb service install` refuses on Windows; a Windows
+  service needs the Service Control Manager. Three skipped smoke tests
+  (`test_rust_binary_smoke.py:420/458/470`) wait on it.
+- **R7 tail** (§7.1): release binaries build `no_pgo` on MSVC; PGO needs an
+  instrumented MSVC build plus an `llvm-profdata` merge.
+- **RM-137**: Windows is excluded from the WiredTiger build cache, which is
+  why the lane takes 55-66 min and why it left PR / push CI.
+- **RM-013**: `scripts/detached_run.py` / `test_opsboard.py` race seen only on
+  Windows (tooling).
+- **Not shipped**: the PyPI wheels are Linux x86_64 + macOS arm64 only; there
+  is no Windows wheel, so `pip install SecantusDB` has no in-process
+  `MongoServer` on Windows.
+
+## The plan
+
+Order: get a Windows signal, go green, then widen what green covers, then
+match mongod on Windows. Each phase is one batch / PR unless noted.
+
+### Phase 0 -- a Windows signal per change, not per week
+
+The root cause of three red weeks is that Windows is checked weekly.
+
+1. **This box builds Windows.** It is a 16-core Windows 11 machine with Rust
+   1.99, VS 2019 and 2022, and libclang under `C:/Users/joe/tools`. It lacks
+   `cmake` on PATH (VS ships one; or `winget install Kitware.CMake`). Get
+   `./inv rust-build` (or the `storage-engine` steps by hand) and the
+   `secantusd-mdb` binary building here first. Then every phase below can be
+   iterated locally in minutes, not by a weekly dispatch.
+2. **A cheap Windows compile gate on PRs.** Add a `windows-latest` job that
+   compiles `secantus-server-py` and `secantusdb` with no PGO and no LTO, so
+   that a POSIX-only API anywhere in the extension's dependency tree fails
+   the PR that adds it. Measure its time on a dispatch before wiring it in.
+   The 55-66 min figure is the PGO + LTO wheel; a dev-profile check should be
+   a fraction of that. (Decision for Joe: worth the PR minutes?)
+
+### Phase 1 -- unbreak the build (F1)
+
+This is a fix in `secantus-pgplan`: **PostgreSQL-server code**. Under the
+one-server-per-session rule it belongs to a PG session.
+
+- **Faithful (recommended):** port `pg_locale.c`'s WIN32 branch:
+  `_create_locale` / `_free_locale` and `_wcsxfrm_l` / `_wcscoll_l` over
+  UTF-16. That is what PostgreSQL itself does for libc collations on
+  Windows. File it as an RP item with a Windows-only gap test.
+- **Stopgap, if the faithful port will not land before the next cron:** gate
+  the libc-collation path with `#[cfg(unix)]`, and on Windows refuse a libc
+  collation by name with `0A000` and a backlog item. Do not use a plausible
+  stand-in.
+- **Not recommended:** building the Windows extension with
+  `--no-default-features`, which drops `PgServer` on Windows. It only hides
+  the break from the MongoDB lane.
+
+Exit: `storage-engine (windows-latest)` builds on a dispatch.
+
+### Phase 2 -- go green (F2)
+
+`tests/test_crash_recovery.py`: retry on the DBPathInUse text that
+`lockfile.rs` now produces. Match its stable prefix `Unable to lock the lock
+file:` plus `Another mongod instance is already running`, not a WT code. Keep
+the 30s bound and the narrowness: any other open error still fails at once.
+Check this box and the next dispatch.
+
+Exit: a whole weekly run green, every test it started accounted for.
+
+### Phase 3 -- check durability on Windows (F3)
+
+Replace the "SIGKILL: POSIX only" skips with `Popen.kill()` (=
+`TerminateProcess`) and run the three files on Windows:
+`test_rust_binary_crash_durability.py`, `test_rust_crash_kill_loop.py`
+(MongoDB half) and `test_rust_oplog_matches_mongod.py`. Whatever they find on
+Windows is a durability bug and the headline (fsync / `FlushFileBuffers`,
+lock release, journal replay). Run the kill loop long on this box.
+`oplog_matches_mongod` needs mongod 8.2.11, which is on PATH here.
+
+Exit: the skips are gone, and the files run in the Windows lane.
+
+### Phase 4 -- the on-disk format on Windows (F4: compression)
+
+1. Measure: does a store `secantusd-mdb` writes on Linux (lz4, the default)
+   open on Windows today, and the reverse? Does mongod 8.2.11 on Windows open
+   a Windows `secantusd-mdb` store? Probe on this box.
+2. Build snappy (already a builtin on every platform per
+   `CMakeLists.txt:195`), plus lz4 / zlib / zstd as WiredTiger extensions on
+   Windows, so that a Windows store uses the same compressor as everywhere
+   else. That is a `cmake/` and `secantus-wiredtiger-sys/build.rs` change in
+   the shared storage build; the PG server links it.
+3. Wire compression: check what `hello` advertises on Windows against mongod
+   on Windows.
+
+Exit: a store moves Linux <-> Windows <-> mongod in each direction, proved by
+a test.
+
+### Phase 5 -- serverStatus / dbStats / hostInfo on Windows (F4, rest)
+
+Probe mongod 8.2.11 on this box, then implement against its answer:
+`GetProcessMemoryInfo` (`mem`), `extra_info` (`page_faults`, ...),
+`GetDiskFreeSpaceExW` (`fsUsedSize` / `fsTotalSize`), the `hostInfo` Windows
+shape, the MSVC `ENOTSUP`, and the monotonic clocks. Each gets a
+`tests/mongod_live/` comparison that runs where a Windows mongod exists. One
+batch; it is all in `secantus-commands`.
+
+### Phase 6 -- accepting connections (F5)
+
+Replace the 5ms sleep with a real wait: `WSAPoll` on the listeners plus a
+waker (a loopback socket pair, or `WSAEventSelect` + an event). Measure
+connect latency before and after on this box. Probe whether Windows mongod
+has the pessimistic connectivity check / backlog depth; if it doesn't, write
+that down beside `accepted.rs` as a decision.
+
+### Phase 7 -- Windows service (RM-730)
+
+`secantusd-mdb service install|uninstall|start|stop` through the Service
+Control Manager: the `windows-service` crate, with the binary answering
+SCM start / stop through the same graceful path `CTRL_BREAK` takes. It runs
+under a per-user account the way the launchd / systemd user units do (to
+confirm with Joe). Un-skip the three smoke tests.
+
+### Phase 8 -- release and packaging (decisions for Joe)
+
+- **PGO on MSVC** (R7 tail): instrumented MSVC build plus an `llvm-profdata`
+  merge in `release-binaries.yml`.
+- **WiredTiger build cache on Windows** (RM-137). This is what would let
+  Windows rejoin push CI for the full lane.
+- **A Windows PyPI wheel** (`cp310-abi3-win_amd64`) so `MongoServer()` runs
+  in-process on Windows. It needs Phase 1 (or a decision about `PgServer`)
+  and adds a matrix cell to `publish-pypi.yml`.
+- RM-013 (the `detached_run` race): tooling, whenever convenient.
+
+## Decisions (Joe, 2026-12-10)
+
+1. **Phase 1: done in this session** (no PG session was working), on
+   branch `rp-windows-locale`. A libc collation opens with
+   `_create_locale` as `pg_locale.c` does, and a Windows store imports
+   none, as PostgreSQL 15 imports none there. Ordering under one (only a
+   store moved from Linux / macOS has any) is **refused with 0A000**
+   (Joe, 2026-12-11): PostgreSQL compares with `_wcscoll_l` =
+   `CompareStringEx(SORT_STRINGSORT)`, and no Windows sort key agrees with
+   it. `_wcsxfrm_l` drops the flag, and `LCMapStringEx` under it still
+   differs on 73 BMP characters. The comparator port stays open as
+   RP-2116, with a Windows-only gap test measured on PostgreSQL 14 for
+   Windows.
+2. **A Windows PyPI wheel is wanted** (Phase 8): a `win_amd64` cell in
+   `publish-pypi.yml`, carrying `secantusd-mdb.exe`, the in-process
+   extension and, once it ships for Windows, `secantusd-pg.exe`.
+3. **The Windows service runs per-user for now** (Phase 7), matching the
+   launchd LaunchAgent and the systemd user unit.
+4. This box gets the MSVC Build Tools (VS 2022, C++ workload), so Windows
+   is built and tested locally rather than by weekly dispatch (Phase 0.1).
+   The PR compile gate (Phase 0.2) is still open.
+
+## Found while doing Phase 1 (2026-12-11)
+
+- **A default local Windows build mixes C runtimes.** Without
+  `RUSTFLAGS=-Ctarget-feature=+crt-static`, linking WiredTiger warns
+  `LNK4098: defaultlib 'LIBCMT' conflicts`: two CRTs and two heaps in one
+  process. CI and the release builds set the flag; a local `cargo build`
+  does not. Put it in a `.cargo/config.toml`
+  `[target.x86_64-pc-windows-msvc] rustflags` so every build is right by
+  default (Phase 0).
+- **Building on this box** also needs `python scripts/wt_sys_refresh.py`
+  (stages WiredTiger for `secantus-wiredtiger-sys`), `cmake` + `ninja`
+  (`uv tool install`), `LIBCLANG_PATH=C:/Users/joe/tools/llvm/bin`, and
+  the MongoDB binary built from `crates/secantusdb` (package
+  `secantus-mdb`). `tests/backlog/conftest.py`'s `RS_BINARY` has no `.exe`
+  suffix, so set `SECANTUSDB_BIN`.
+- **Test harnesses stop servers with `terminate()`**, which on Windows is
+  `TerminateProcess`, a hard kill: every "clean" hand-off in a test is a
+  crash there (`rust_mongo_server`). This is the F2 / F3 family; a graceful
+  stop (`CTRL_BREAK_EVENT`, or the `shutdown` command) belongs in the
+  harness.
+- **`secantusd-pg` replays the oplog when it opens a store `secantusd-mdb`
+  shut down cleanly** (`recover_from_oplog ... applied 1`), where
+  `secantusd-mdb` reopening the same store replays nothing. Not
+  Windows-specific; unexplained. Check on Linux and file it (shared
+  storage).
