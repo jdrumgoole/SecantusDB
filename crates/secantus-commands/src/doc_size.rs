@@ -59,7 +59,7 @@ fn allocated(names: impl Iterator<Item = usize>) -> usize {
 }
 
 fn bson_len(d: &Document) -> Option<usize> {
-    bson::to_vec(d).ok().map(|v| v.len())
+    secantus_core::bsondoc::to_vec(d).ok().map(|v| v.len())
 }
 
 /// `Value::getApproximateSize()` of a value the engine held as BSON.
