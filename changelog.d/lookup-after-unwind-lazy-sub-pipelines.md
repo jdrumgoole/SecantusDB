@@ -22,6 +22,13 @@ in kind; no dbCheck logic changed.
 - `numInterruptChecks` of a `$lookup` behind an `$unwind` of another
   `$lookup`, per batch (Part of RM-1101, which stays open; fix proven by
   `tests/backlog/test_rm_1101_aggregate_checks.py::test_a_second_lookup_after_an_unwind_runs_only_for_the_documents_a_batch_returns`).
-- A load-dependent regression of
+- A load-dependent failure of
   `tests/backlog/test_rm_688_db_check.py::test_an_extra_index_keys_batch_ends_where_the_throttle_ends_it`
-  (RM-688): the debug binary's per-key cost, not the throttle's logic.
+  (RM-688) had two causes, neither in the throttle's logic: the debug
+  binary's per-key cost (above), and the test's premise that no process is
+  held off the CPU for a batch's 500 ms. With the process stopped for 600 ms
+  of each second, mongod 8.2.11 counts `[1, 188, 60]` and `[1, 93, 172]` as
+  this server does. The test now measures the gap between the health-log
+  records, a second each when the throttle's wait ends each batch, and
+  repeats a run in which one is not (up to six times, then fails naming the
+  gaps).
