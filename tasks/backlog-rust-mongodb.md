@@ -1055,18 +1055,41 @@ These are explicit non-goals. Don't add them without a reason.
       collection's (`test_a_lookup_or_union_through_the_plan_cache_counts_its_
       interrupt_checks`, 26 shapes, and
       `test_a_plain_lookup_ahead_of_a_time_series_lookup_counts_its_interrupt_checks`).
+      Since 2026-12-12 too: a contested join through `let` and `$expr` (322
+      and 609: the `find` planner's enumerator takes the twin predicate a
+      contested `$expr` equality or range makes, `$_internalExprEq` and its
+      siblings, as the predicate it bounds, so a contested `$expr` counts the
+      checks of the equality and no longer none on its first two runs;
+      `test_a_find_through_an_expr_twin_counts_its_planning_checks`, 16
+      shapes), a `$match` on the unwound field of a `$lookup` that absorbed
+      its `$unwind` (`DocumentSourceLookUp::doOptimizeAt`, `_additionalFilter`:
+      the predicates, the `as` prefix off, are a `$match` at the end of the
+      sub-pipeline, which the slot-based engine does not run, so it is no
+      stage of the pipeline: 274 and 348, `test_a_match_on_an_unwound_lookup_
+      field_counts_as_the_lookups_own`, 21 shapes over three sizes, and sweeps
+      of about 150 more; the `$match`es in a row are one stage first, and a
+      sub-pipeline's plan cache entry is keyed by its query's shape, constants
+      out, so two lookups that differ in one share it), and a collection-less
+      `$unionWith` (`$documents` is the four stages mongod desugars it into, a
+      `$queue` of one empty document ahead of a `$project`, an `$unwind` and a
+      `$replaceRoot`, with a checker of their own and no collection to lock
+      or plan: 9 and 7, `test_a_union_of_documents_counts_its_interrupt_
+      checks`, 35 shapes, and sweeps of about 150 more).
       What is still open: a `pipeline` `$lookup` whose first stage no
       `let` variable reaches but a later one does behind a stage that is not
       a `$match` (the cache serves a prefix; `$match`es in a row are one stage
       and count as one), a blocking stage followed by a stage other than a
       `$project`, `$addFields`-like one, `$limit`, `$skip` or another blocking
-      one; a contested join through `let` and `$expr` (322 and 609 on mongod,
-      none on the `aggregate` here: the `find` planner counts none for a
-      contested `$expr` equality's first two runs either, the enumerator's
-      scans of its twin predicate not being modelled); a `$match` on the
-      unwound field of a `$lookup` the `$lookup` absorbs
-      (`_additionalFilter`: 274 and 348 on mongod, 279 and 351 here); a collection-less `$unionWith`
-      (`$documents`: 9 and 7, none here); a `$unionWith` of a time-series
+      one; a `$limit` behind a `$unionWith` whose sub-pipeline makes many
+      documents of one with an `$unwind` (4 in the `getMore` on mongod, 5
+      here: mongod stops pulling at the limit, this runs the unwind's burst
+      whole; the gap test); a `$sort` or `$group` in a `$documents` union's
+      pipeline, or behind a `$skip` and `$limit` after one; a `$sort` or
+      `$group` behind a `$lookup` that
+      absorbed an `$unwind` (mongod 31 over twelve, none here), and a
+      `batchSize` of 5 or a 600-document foreign collection under an
+      index (one check off between the batches, with or without the `$match`
+      the `$lookup` absorbs); a `$unionWith` of a time-series
       collection. A
       foreign collection with a sparse, partial, hashed, compound or
       wildcard index, or a join under a collation, counts as mongod's
