@@ -1255,7 +1255,7 @@ def _documents_union(n: int, *tail: dict) -> dict:
     return {"$unionWith": {"pipeline": [{"$documents": docs}, *tail]}}
 
 
-_BLOCKING = {
+_UNION_BLOCKING = {
     "sort": [{"$sort": {"b": -1}}],
     "group": [{"$group": {"_id": "$a", "n": {"$sum": 1}}}],
     "sort then project": [{"$sort": {"b": -1}}, {"$project": {"a": 1}}],
@@ -1276,7 +1276,7 @@ _BLOCKING = {
 @pytest.mark.backlog_fixed("RM-1101")
 @pytest.mark.parametrize("size", [0, 2, 130, 300])
 @pytest.mark.parametrize("batch", [None, 7])
-@pytest.mark.parametrize("label", list(_BLOCKING))
+@pytest.mark.parametrize("label", list(_UNION_BLOCKING))
 def test_a_blocking_stage_in_a_documents_union_counts_its_interrupt_checks(
     rust_mongo: Any, mongod_rs: Any, label: str, batch: Any, size: int
 ) -> None:
@@ -1285,7 +1285,7 @@ def test_a_blocking_stage_in_a_documents_union_counts_its_interrupt_checks(
     first `getNext`, and answers each pull of the cursor with the calls of
     the stages from the last blocking one; the sub-pipeline's checker is its
     own (mongod 8.2.11, 2026-12-12; this server counted none)."""
-    pipeline = [_documents_union(size, *_BLOCKING[label])]
+    pipeline = [_documents_union(size, *_UNION_BLOCKING[label])]
     options = {"batchSize": batch} if batch else {}
     setup = _seed_join(5, 3)
     both = ("aggregate", "getMore")
