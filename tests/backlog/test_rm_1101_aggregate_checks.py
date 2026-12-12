@@ -1638,40 +1638,162 @@ def test_a_blocking_stage_behind_a_lookup_that_took_an_unwind_in_counts_its_inte
     assert _checks(rust_mongo, False, pipeline, setup, both, **options) == theirs
 
 
+_SBE_LOOKUP_TAILS = {
+    "a group on the joined path": [{"$group": {"_id": "$j.x", "n": {"$sum": 1}}}],
+    "a group on a local field": [{"$group": {"_id": "$x", "n": {"$sum": 1}}}],
+    "a group on the id": [{"$group": {"_id": "$_id", "n": {"$sum": 1}}}],
+    "a project then a sort": [{"$project": {"_id": 1, "j": 1}}, {"$sort": {"_id": 1}}],
+    "a project, a sort and a limit": [
+        {"$project": {"_id": 1, "j": 1}},
+        {"$sort": {"_id": -1}},
+        {"$limit": 9},
+    ],
+    "a project, a sort and a project": [
+        {"$project": {"_id": 1, "j": 1}},
+        {"$sort": {"_id": 1}},
+        {"$project": {"_id": 1}},
+    ],
+    "an addFields then a sort": [
+        {"$addFields": {"z": 1}},
+        {"$sort": {"z": 1, "_id": 1}},
+    ],
+    "a project then a group": [
+        {"$project": {"_id": 1, "j": 1}},
+        {"$group": {"_id": "$_id", "n": {"$sum": 1}}},
+    ],
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("batch", [None, 5])
+@pytest.mark.parametrize(
+    "shape", [(12, 3, False), (130, 40, False), (300, 40, True), (50, 600, True)]
+)
+@pytest.mark.parametrize("label", list(_SBE_LOOKUP_TAILS))
+def test_a_group_or_a_sort_behind_a_lookup_the_slot_based_engine_runs_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str, shape: tuple, batch: Any
+) -> None:
+    """A `$lookup` mongod runs in its slot-based engine with a `$group` on
+    top of it (the engine takes the group too: the joins' own checks, 4
+    over twelve documents) or with a `$project` and a `$sort` after it (the
+    classic stages pull its rows through the cursor stage, the sort all of
+    them: 5). This server printed none (mongod 8.2.11, 2026-12-12). A
+    `$group` in the engine leaves the cursor open when a batch of its groups
+    fills exactly."""
+    n, m, index = shape
+    pipeline = [_JOIN, *_SBE_LOOKUP_TAILS[label]]
+    options = {"batchSize": batch} if batch else {}
+    setup = _seed_join(n, m, index)
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both, **options)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both, **options) == theirs
+
+
+def _seed_plain_union(db: Any) -> None:
+    db.c.insert_many([{"_id": i} for i in range(5)])
+    db.o.insert_many([{"_id": i} for i in range(300)])
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("batch", [2, 5, 7, 10, 11])
+def test_a_union_ends_the_stages_ahead_of_it_when_the_cursor_reaches_it(
+    rust_mongo: Any, mongod_rs: Any, batch: int
+) -> None:
+    """The call that opens a `$unionWith` asks the stages ahead of it down
+    to the cursor stage, which answer with their ends: that tick falls in
+    the batch that reaches the union, not at the pipeline's end (mongod
+    8.2.11, 2026-12-12: the outer checker's 128th and 256th ticks fell a
+    document earlier than this server's, a batch earlier at batches of 5)."""
+    pipeline = [{"$unionWith": "o"}]
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, _seed_plain_union, both, batchSize=batch)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, _seed_plain_union, both, batchSize=batch) == theirs
+
+
+_AFTER_BLOCKING_IN_UNION = {
+    "an unwind after a sort": [
+        {"$sort": {"b": -1}},
+        {"$addFields": {"q": [1, 2]}},
+        {"$unwind": "$q"},
+    ],
+    "an unwind of a scalar after a sort": [{"$sort": {"b": -1}}, {"$unwind": "$a"}],
+    "a match after a group": [
+        {"$group": {"_id": "$a", "n": {"$sum": 1}}},
+        {"$match": {"n": {"$gt": 20}}},
+    ],
+    "a match that keeps every group": [
+        {"$group": {"_id": "$a", "n": {"$sum": 1}}},
+        {"$match": {"n": {"$gt": 0}}},
+    ],
+    "a match and a limit after a sort": [
+        {"$sort": {"b": -1}},
+        {"$match": {"a": 1}},
+        {"$limit": 3},
+    ],
+    "an unwind after a group": [
+        {"$group": {"_id": "$a", "n": {"$push": "$b"}}},
+        {"$unwind": "$n"},
+    ],
+    "an unwind and a skip after a sort": [
+        {"$sort": {"b": -1}},
+        {"$addFields": {"q": [1, 2]}},
+        {"$unwind": "$q"},
+        {"$skip": 7},
+    ],
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("batch", [None, 5, 7])
+@pytest.mark.parametrize("n", [5, 30, 200])
+@pytest.mark.parametrize("label", list(_AFTER_BLOCKING_IN_UNION))
+def test_a_stage_after_a_blocking_one_in_a_documents_union_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str, n: int, batch: Any
+) -> None:
+    """A `$match` or an `$unwind` after the `$sort` or `$group` of a
+    `$documents` union's pipeline: each pull of the cursor asks the stages
+    from the blocking one for a document, a `$match` pulls its source until a
+    document passes and an `$unwind` until it has a document to unwind, so
+    the checks fall by the pulls (mongod 8.2.11, 2026-12-12: this server
+    printed none)."""
+    pipeline = [_documents_union(n, *_AFTER_BLOCKING_IN_UNION[label])]
+    options = {"batchSize": batch} if batch else {}
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, _seed_join(5, 3), both, **options)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, _seed_join(5, 3), both, **options) == theirs
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+def test_a_limit_behind_a_union_that_unwinds_one_document_in_batches_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """The sub-pipeline's checker fell one check off between the `getMore`s
+    of a union behind a `$limit` read in batches of 7 (mongod 3 and 5 against
+    4 and 4 on 8.2.11, 2026-12-12): the union's own checker ticked a batch
+    late."""
+    pipeline = [_UNION_UNWINDING, {"$limit": 250}]
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, _seed_one_unwinding, both, batchSize=7)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, _seed_one_unwinding, both, batchSize=7) == theirs
+
+
 # Shapes still open: (pipeline, options, setup), what mongod 8.2.11 counted
-# and this server does not (2026-12-12).
+# and this server does not (2026-12-12). An aggregate over a time-series
+# collection prints no count at all, as a `$unionWith` of one.
 _STILL_OPEN = {
-    # The sub-pipeline's checker falls one check off between the `getMore`s
-    # of a union behind a `$limit` read in batches of 7.
-    "a limit behind a union that unwinds one document, in batches": (
-        [_UNION_UNWINDING, {"$limit": 250}],
-        {"batchSize": 7},
-        _seed_one_unwinding,
-    ),
-    # A `$lookup` the slot-based engine runs, with a `$group` after it
-    # (mongod 4) or a `$project` and a `$sort` (5): no count here.
-    "a group behind a lookup the slot-based engine runs": (
-        [_JOIN, {"$group": {"_id": "$j.x", "n": {"$sum": 1}}}],
+    "a union of a time-series collection": (
+        [{"$unionWith": "t"}],
         {},
-        _seed_join(12, 3),
+        _time_series_setup(5, 40, 1, True),
     ),
-    "a project and a sort behind a lookup the slot-based engine runs": (
-        [_JOIN, {"$project": {"_id": 1, "j": 1}}, {"$sort": {"_id": 1}}],
-        {},
-        _seed_join(12, 3),
-    ),
-    # A `$documents` union's `$sort` with an `$unwind` after it.
-    "an unwind behind a sort in a documents union": (
-        [
-            _documents_union(
-                30,
-                {"$sort": {"b": -1}},
-                {"$addFields": {"q": [1, 2]}},
-                {"$unwind": "$q"},
-            )
-        ],
-        {},
-        _seed_join(5, 3),
+    "a union of a time-series collection, in batches": (
+        [{"$unionWith": "t"}],
+        {"batchSize": 3},
+        _time_series_setup(5, 200, 1, True),
     ),
 }
 

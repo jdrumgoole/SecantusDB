@@ -375,25 +375,208 @@ fn split_blocking(pipeline: &[Bson]) -> (&[Bson], &[Bson]) {
 }
 
 /// Whether the stages from a blocking one are ones whose calls
-/// [`blocking_ticks`] counts: one document for each, a `$limit`, and further
-/// blocking stages.
+/// [`blocking_ticks`] counts: one document for each, a `$match` or an
+/// `$unwind`, a `$limit` or a `$skip`, and further blocking stages.
 fn counts_blocking(tail: &[Bson]) -> bool {
     tail.iter().all(|s| {
         maps_one_to_one(s)
             || matches!(
                 stage_name(s),
-                "$group" | "$count" | "$sort" | "$limit" | "$skip"
+                "$group" | "$count" | "$sort" | "$limit" | "$skip" | "$match" | "$unwind"
             )
     })
 }
 
+/// A stage from a blocking one, as the pull model sees it: the documents it
+/// was given, the ones it passed on, and for a stage that passes on a
+/// number that differs by document (`$match`, `$unwind`) how many each one
+/// it was given made.
+struct Traced<'a> {
+    stage: &'a Bson,
+    out: usize,
+    weight: usize,
+    per_doc: Option<Vec<usize>>,
+}
+
+/// The number a `$limit` or `$skip` stage counts.
+fn stage_count(stage: &Bson) -> Option<usize> {
+    stage
+        .as_document()
+        .and_then(|d| d.iter().next())
+        .and_then(|(_, n)| match n {
+            Bson::Int32(n) => usize::try_from(*n).ok(),
+            Bson::Int64(n) => usize::try_from(*n).ok(),
+            Bson::Double(n) => Some(*n as usize),
+            _ => None,
+        })
+}
+
+/// The calls a stage that passes on a number of documents for each it is
+/// given makes to its source before it has passed on `asked` of them: the
+/// documents it takes in until the one that makes the last of those, or
+/// all of them and the end when it is asked past its last.
+fn source_calls(per_doc: &[usize], asked: usize) -> usize {
+    let out: usize = per_doc.iter().sum();
+    if asked > out {
+        return per_doc.len() + 1;
+    }
+    let mut passed = 0;
+    for (taken, n) in per_doc.iter().enumerate() {
+        passed += n;
+        if passed >= asked {
+            return taken + 1;
+        }
+    }
+    per_doc.len() + 1
+}
+
+/// One stage of the tail, in a pull of the cursor.
+enum Pulled {
+    /// A blocking stage that has read its source: it hands on its
+    /// documents, a call of the checker for each, `weight` for a `$count`
+    /// (a `$group` and the `$project` after it).
+    Blocking {
+        weight: u64,
+        out: usize,
+        given: usize,
+    },
+    /// A stage that passes on `per_doc[i]` documents for the `i`th it takes
+    /// in.
+    Streaming {
+        per_doc: Vec<usize>,
+        taken: usize,
+        buffered: usize,
+    },
+    Skip {
+        count: usize,
+        skipped: bool,
+    },
+    Limit {
+        count: usize,
+        given: usize,
+    },
+}
+
+/// A `getNext` of the stage at `at`: a call of the checker (`DocumentSource::
+/// getNext` checks for interrupt), and a call to the stage ahead of it for
+/// each document it takes in. Whether it passed one on.
+fn pull_stage(stages: &mut [Pulled], at: usize, ticks: &mut u64) -> bool {
+    match &mut stages[at] {
+        Pulled::Blocking { weight, out, given } => {
+            *ticks += *weight;
+            if *given < *out {
+                *given += 1;
+                true
+            } else {
+                false
+            }
+        }
+        Pulled::Streaming { buffered, .. } if *buffered > 0 => {
+            *ticks += 1;
+            *buffered -= 1;
+            true
+        }
+        Pulled::Streaming { .. } => {
+            *ticks += 1;
+            loop {
+                if !pull_stage(stages, at - 1, ticks) {
+                    return false;
+                }
+                let Pulled::Streaming {
+                    per_doc,
+                    taken,
+                    buffered,
+                } = &mut stages[at]
+                else {
+                    return false;
+                };
+                let n = per_doc.get(*taken).copied().unwrap_or(1);
+                *taken += 1;
+                if n > 0 {
+                    *buffered = n - 1;
+                    return true;
+                }
+            }
+        }
+        Pulled::Skip { count, skipped } => {
+            *ticks += 1;
+            if !*skipped {
+                *skipped = true;
+                for _ in 0..*count {
+                    if !pull_stage(stages, at - 1, ticks) {
+                        return false;
+                    }
+                }
+            }
+            pull_stage(stages, at - 1, ticks)
+        }
+        Pulled::Limit { count, given } => {
+            *ticks += 1;
+            if *given >= *count {
+                return false;
+            }
+            if pull_stage(stages, at - 1, ticks) {
+                if let Pulled::Limit { given, .. } = &mut stages[at] {
+                    *given += 1;
+                }
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// The checker's ticks in each pull of the cursor (the one for each result
+/// and the one that finds the end) of the stages from the last blocking one,
+/// by `getNext` as the stages make them.
+fn pull_ticks(traced: &[Traced], last: usize) -> Vec<u64> {
+    let mut stages: Vec<Pulled> = traced[last..]
+        .iter()
+        .enumerate()
+        .map(|(i, t)| match stage_name(t.stage) {
+            _ if i == 0 => Pulled::Blocking {
+                weight: t.weight as u64,
+                out: t.out,
+                given: 0,
+            },
+            "$skip" => Pulled::Skip {
+                count: stage_count(t.stage).unwrap_or(0),
+                skipped: false,
+            },
+            "$limit" => Pulled::Limit {
+                count: stage_count(t.stage).unwrap_or(usize::MAX),
+                given: 0,
+            },
+            _ => Pulled::Streaming {
+                per_doc: t.per_doc.clone().unwrap_or_default(),
+                taken: 0,
+                buffered: 0,
+            },
+        })
+        .collect();
+    let top = stages.len() - 1;
+    let mut pulls = Vec::new();
+    loop {
+        let mut ticks = 0;
+        let more = pull_stage(&mut stages, top, &mut ticks);
+        pulls.push(ticks);
+        if !more {
+            return pulls;
+        }
+    }
+}
+
 /// The `getNext` calls of the stages from a blocking one, each a tick of the
-/// sub-pipeline's checker, and the documents they pass on. The last stage is
-/// asked until its end; a stage before a blocking one is drained (every
-/// document and the end); one before a one-to-one stage is asked as often as
-/// it is; one before a `$limit` as often as the limit asks, and the limit
-/// asks its source no more once it has its count. A `$sort` takes in a
-/// `$limit` after it, which is then no stage of its own.
+/// sub-pipeline's checker, and the documents they pass on, and the calls
+/// the stages from the last blocking one make in each pull of the cursor.
+/// The last stage is asked until its end; a stage before a blocking one is
+/// drained (every document and the end); one before a one-to-one stage is
+/// asked as often as it is; one before a `$limit` as often as the limit
+/// asks, and the limit asks its source no more once it has its count; one
+/// before a `$match` or an `$unwind` as often as it takes documents in to
+/// pass on the ones asked for. A `$sort` takes in a `$limit` after it, which
+/// is then no stage of its own.
 #[allow(clippy::too_many_arguments)]
 fn blocking_ticks(
     storage: &dyn Storage,
@@ -404,21 +587,12 @@ fn blocking_ticks(
     collation: Option<&secantus_core::collation::Collation>,
     docs: Vec<Document>,
     tail: &[Bson],
-) -> Result<(u64, u64), CommandError> {
+) -> Result<(u64, u64, Vec<u64>), CommandError> {
     // The optimizer moves a `$limit` or a `$skip` ahead of the stages that
     // pass on one document for each.
     let mut moved = tail.to_vec();
     let mut i = 1;
-    let count = |s: &Bson| {
-        s.as_document()
-            .and_then(|d| d.iter().next())
-            .and_then(|(_, n)| match n {
-                Bson::Int32(n) => Some(i64::from(*n)),
-                Bson::Int64(n) => Some(*n),
-                Bson::Double(n) => Some(*n as i64),
-                _ => None,
-            })
-    };
+    let count = |s: &Bson| stage_count(s).map(|n| n as i64);
     while i < moved.len() {
         // A `$skip` and the `$limit` after it become a `$limit` of both
         // counts, and the `$skip`.
@@ -438,29 +612,14 @@ fn blocking_ticks(
         }
     }
     let tail = moved.as_slice();
-    // Each stage, with the documents it passes on and the calls it makes
-    // to its source.
-    let mut stages: Vec<(&Bson, usize, usize)> = Vec::new();
+    // Each stage, with the documents it passes on.
+    let mut traced: Vec<Traced> = Vec::new();
     let mut docs = docs;
     let mut at = 0;
-    while at < tail.len() {
-        let stage = &tail[at];
-        let received = docs.len();
-        let mut run = vec![stage.clone()];
-        let mut weight = 1;
-        if stage_name(stage) == "$sort" {
-            // A `$limit` right behind it is the sort's own.
-            if let Some(limit) = tail.get(at + 1).filter(|l| stage_name(l) == "$limit") {
-                run.push(limit.clone());
-                at += 1;
-            }
-        }
-        if stage_name(stage) == "$count" {
-            weight = 2;
-        }
-        docs = crate::aggregate::run_segmented(
+    let run = |docs: Vec<Document>, stages: &[Bson]| {
+        crate::aggregate::run_segmented(
             docs,
-            &run,
+            stages,
             db,
             Some(coll),
             vars,
@@ -468,44 +627,82 @@ fn blocking_ticks(
             collation,
             command,
             None,
-        )?;
-        stages.push((stage, received, docs.len() * weight));
+        )
+    };
+    while at < tail.len() {
+        let stage = &tail[at];
+        let mut weight = 1;
+        let mut per_doc = None;
+        if matches!(stage_name(stage), "$match" | "$unwind") {
+            // Each document on its own, for the number it makes.
+            let mut made = Vec::new();
+            let mut counts = Vec::with_capacity(docs.len());
+            for d in docs {
+                let one = run(vec![d], std::slice::from_ref(stage))?;
+                counts.push(one.len());
+                made.extend(one);
+            }
+            docs = made;
+            per_doc = Some(counts);
+        } else {
+            let mut stages = vec![stage.clone()];
+            if stage_name(stage) == "$sort" {
+                // A `$limit` right behind it is the sort's own.
+                if let Some(limit) = tail.get(at + 1).filter(|l| stage_name(l) == "$limit") {
+                    stages.push(limit.clone());
+                    at += 1;
+                }
+            }
+            if stage_name(stage) == "$count" {
+                weight = 2;
+            }
+            docs = run(docs, &stages)?;
+        }
+        traced.push(Traced {
+            stage,
+            out: docs.len(),
+            weight,
+            per_doc,
+        });
         at += 1;
     }
     let mut total = 0u64;
     let mut asked = 0usize;
     let mut results = 0u64;
-    for (j, (stage, received, passed)) in stages.iter().enumerate().rev() {
-        let weight = if stage_name(stage) == "$count" { 2 } else { 1 };
-        let out = passed / weight;
-        if j + 1 == stages.len() {
+    for (j, this) in traced.iter().enumerate().rev() {
+        let out = this.out;
+        if j + 1 == traced.len() {
             results = out as u64;
             asked = out + 1;
         } else {
-            let next = stages[j + 1].0;
-            asked = match stage_name(next) {
+            let next = &traced[j + 1];
+            asked = match stage_name(next.stage) {
                 "$group" | "$count" | "$sort" => out + 1,
                 "$limit" => {
-                    let limit = next
-                        .as_document()
-                        .and_then(|d| d.get("$limit"))
-                        .and_then(|l| match l {
-                            Bson::Int32(n) => Some(*n as usize),
-                            Bson::Int64(n) => Some(*n as usize),
-                            Bson::Double(n) => Some(*n as usize),
-                            _ => None,
-                        })
-                        .unwrap_or(usize::MAX);
-                    stages[j + 1].2.min(limit) + usize::from(out < limit)
+                    let limit = stage_count(next.stage).unwrap_or(usize::MAX);
+                    next.out.min(limit) + usize::from(out < limit)
                 }
-                "$skip" => out + 1,
+                "$skip" => {
+                    let skip = stage_count(next.stage).unwrap_or(0);
+                    if asked > next.out {
+                        out + 1
+                    } else {
+                        skip + asked
+                    }
+                }
+                "$match" | "$unwind" => {
+                    source_calls(next.per_doc.as_deref().unwrap_or_default(), asked)
+                }
                 _ => asked,
             };
         }
-        let _ = received;
-        total += (asked * weight) as u64;
+        total += (asked * this.weight) as u64;
     }
-    Ok((total, results))
+    let last = traced
+        .iter()
+        .rposition(|t| matches!(stage_name(t.stage), "$group" | "$count" | "$sort"))
+        .unwrap_or(0);
+    Ok((total, results, pull_ticks(&traced, last)))
 }
 
 /// Whether the `$lookup` at `at` takes the `$unwind` after it in: one of its
@@ -841,6 +1038,56 @@ fn mentions_key(value: &Bson, key: &str) -> bool {
     }
 }
 
+/// A pipeline of `$lookup`s (and what the plan takes with them) that mongod's
+/// slot-based engine runs whole, with a `$group` on top of them as its last
+/// stage: the plan reads every row, and the `$group` has no interrupt checks
+/// of its own, so the checks are the joins' (RM-1101; measured 8.2.11,
+/// 2026-12-12: the count of the `$lookup` alone).
+fn group_over_lookups(
+    storage: &dyn Storage,
+    ask: &Ask,
+) -> Result<Option<(AggStream, Vec<String>)>, CommandError> {
+    let Some((last, head)) = ask.pipeline.split_last() else {
+        return Ok(None);
+    };
+    if stage_name(last) != "$group"
+        || !head.iter().any(|s| stage_name(s) == "$lookup")
+        || head.iter().any(|s| stage_name(s) == "$group")
+    {
+        return Ok(None);
+    }
+    let hoisted = crate::explain::hoist::hoist_runnable(ask.pipeline);
+    let pushed =
+        crate::explain::sbe_pushdown(storage, ask.db, ask.coll, &hoisted, ask.hint, ask.collation);
+    if pushed != Some(hoisted.len()) || hoisted.last().map(stage_name) != Some("$group") {
+        return Ok(None);
+    }
+    let inner = Ask {
+        pipeline: head,
+        db: ask.db,
+        coll: ask.coll,
+        ns: ask.ns,
+        hint: ask.hint,
+        vars: ask.vars,
+        batch_size: ask.batch_size,
+        command: ask.command,
+        collation: ask.collation,
+        direct: ask.direct,
+    };
+    let Some((mut cursor, indexes)) = build_read(storage, &inner, false)? else {
+        return Ok(None);
+    };
+    if !cursor.sbe || !cursor.unions.is_empty() || cursor.joined.as_ref().is_none_or(|j| j.streamed)
+    {
+        return Ok(None);
+    }
+    if let Some(joined) = cursor.joined.as_mut() {
+        joined.grouped = true;
+    }
+    cursor.group_on_top(last.clone());
+    Ok(Some((cursor, indexes)))
+}
+
 /// A pipeline whose stages up to a blocking `$sort`, `$group` or `$count`
 /// pull sub-pipelines (a `$lookup`) and whose blocking stage and those after
 /// it are ones [`blocking_ticks`] counts: the cursor of the stages ahead of
@@ -881,7 +1128,15 @@ fn blocking_behind_lookups(
     let Some((mut cursor, indexes)) = build_read(storage, &head, false)? else {
         return Ok(None);
     };
-    if !cursor.counted || cursor.joined.is_some() || cursor.sbe || !cursor.unions.is_empty() {
+    // A `$lookup` the slot-based engine runs, with classic stages after it
+    // that pull its rows through the cursor stage, is read as the blocking
+    // stage pulls it: all of them.
+    let slot_based_rows = cursor.sbe && cursor.joined.as_ref().is_some_and(|j| j.streamed);
+    if !cursor.counted
+        || (cursor.joined.is_some() && !slot_based_rows)
+        || (cursor.sbe && !slot_based_rows)
+        || !cursor.unions.is_empty()
+    {
         return Ok(None);
     }
     cursor.block_on(tail);
@@ -895,6 +1150,11 @@ fn build_read(
 ) -> Result<Option<(AggStream, Vec<String>)>, CommandError> {
     if !buffered {
         if let Some(read) = blocking_behind_lookups(storage, ask)? {
+            return Ok(Some(read));
+        }
+    }
+    if !buffered {
+        if let Some(read) = group_over_lookups(storage, ask)? {
             return Ok(Some(read));
         }
     }
@@ -1215,6 +1475,7 @@ fn build_read(
                 returned: 0,
                 pulled: 0,
                 streamed: mixed,
+                grouped: false,
                 calls: Vec::new(),
             });
     }
@@ -2320,6 +2581,11 @@ struct AggStream {
     /// The `$unionWith` stages not reached yet, by position: each one's
     /// documents run through the stages after it.
     unions: VecDeque<usize>,
+    /// The stages whose end the cursor found when it reached a
+    /// `$unionWith` (the call that opens the union asks each stage ahead of
+    /// it, down to the cursor stage, and they answer with their ends): the
+    /// stages before this position are no more asked at the pipeline's end.
+    paid: Option<usize>,
     /// The first stage the feed's documents run through.
     start: usize,
     /// An `$unwind` can make several documents of one.
@@ -2475,6 +2741,8 @@ struct Joined {
     pulled: usize,
     /// A classic stage follows: the cursor stage pulls the plan.
     streamed: bool,
+    /// A `$group` the plan runs on top of the joins reads every row.
+    grouped: bool,
     calls: Vec<i64>,
 }
 
@@ -2517,6 +2785,7 @@ impl AggStream {
             buffer,
             loaded: false,
             multiplies: stages.iter().any(|s| stage_name(s) == "$unwind"),
+            paid: None,
             unions: (0..stages.len())
                 .filter(|i| stage_name(&stages[*i]) == "$unionWith")
                 .collect(),
@@ -2563,6 +2832,28 @@ impl AggStream {
             live: Vec::new(),
             tail_end: 0,
         }
+    }
+
+    /// A `$group` the slot-based engine runs on top of the plan: run over
+    /// every row the plan hands over, with no calls of its own to count.
+    fn group_on_top(&mut self, group: Bson) {
+        let closing = self.stages.pop();
+        self.counts.push(None);
+        self.stages.push(group);
+        self.owed.push(Pull::default());
+        self.sub_ticks.push(secantus_core::deadline::FRESH_TICKS);
+        self.cached.push(None);
+        if let Some(closing) = closing {
+            self.counts.push(None);
+            self.stages.push(closing);
+            self.owed.push(Pull::default());
+            self.sub_ticks.push(secantus_core::deadline::FRESH_TICKS);
+            self.cached.push(None);
+        }
+        self.absorbs = (0..self.stages.len())
+            .map(|i| absorbs_unwind(&self.stages, i))
+            .collect();
+        self.whole = true;
     }
 
     /// A blocking stage and the stages after it, which the cursor runs
@@ -2800,7 +3091,7 @@ impl AggStream {
                         blocking,
                     )
                 });
-                let (calls, out) = counted?;
+                let (calls, out, _) = counted?;
                 results = out;
                 secantus_core::deadline::resume_ticks(self.sub_ticks[at]);
                 let ticked = secantus_core::deadline::tick_stages(calls);
@@ -2947,7 +3238,7 @@ impl AggStream {
             return Ok(());
         };
         joined.returned += rows;
-        let demand = (!over).then_some(if joined.streamed {
+        let demand = (!over && !joined.grouped).then_some(if joined.streamed {
             joined.pulled
         } else {
             joined.returned
@@ -3540,9 +3831,10 @@ impl AggStream {
             }
             None => {
                 // No cursor stage's call to a collection that is not there.
-                u64::from(self.cursor_stage && !self.nothing_there)
-                    + (self.stages.len().saturating_sub(self.in_plan)
-                        - self.absorbs[self.in_plan.min(self.stages.len())..]
+                let from = self.paid.unwrap_or(self.in_plan).max(self.in_plan);
+                u64::from(self.paid.is_none() && self.cursor_stage && !self.nothing_there)
+                    + (self.stages.len().saturating_sub(from)
+                        - self.absorbs[from.min(self.stages.len())..]
                             .iter()
                             .filter(|a| **a)
                             .count()) as u64
@@ -3600,55 +3892,19 @@ impl AggStream {
                 )
             })
         });
-        let (calls, _) = counted?;
+        let (calls, _, answers) = counted?;
         let ran = self.run_stages(storage, docs.clone(), &mut self.stages[at..].to_vec(), at)?;
         // The stages from the last blocking one answer every pull of the
-        // cursor, and the one that finds its end: the rest is drained by
-        // the first. A `$skip` among them pulls the stages before it for
-        // each document it drops, as well.
-        let last = tail
+        // cursor, and the one that finds its end, with the calls they make
+        // in it: the rest is drained by the first.
+        let answered: u64 = answers.iter().sum();
+        self.tail_end = answers.last().copied().unwrap_or(0);
+        self.tick(calls.saturating_sub(answered) as usize + drained as usize)?;
+        let pulls: Vec<Pull> = answers
             .iter()
-            .rposition(|s| matches!(stage_name(s), "$group" | "$count" | "$sort"))
-            .unwrap_or(0);
-        let answers = tail[last..].iter().all(|s| {
-            matches!(stage_name(s), "$group" | "$count" | "$sort" | "$skip") || maps_one_to_one(s)
-        });
-        let mut answering = if answers {
-            (tail.len() - last) as u64
-        } else {
-            0
-        };
-        answering += tail[last..]
-            .iter()
-            .filter(|s| stage_name(s) == "$count")
-            .count() as u64;
-        let mut dropped = 0u64;
-        if answers {
-            for (q, stage) in tail.iter().enumerate().skip(last) {
-                if stage_name(stage) != "$skip" {
-                    continue;
-                }
-                let skip = stage
-                    .as_document()
-                    .and_then(|d| d.values().next())
-                    .and_then(crate::util::as_i64)
-                    .unwrap_or(0)
-                    .max(0) as usize;
-                let reaching = self
-                    .run_stages(storage, docs.clone(), &mut tail[..q].to_vec(), at)?
-                    .len();
-                dropped += (skip.min(reaching) * (q - last)) as u64;
-            }
-        }
-        let pulls = answering * (ran.len() as u64 + 1);
-        self.tail_end = answering;
-        self.tick(calls.saturating_sub(pulls + dropped) as usize + drained as usize)?;
-        // The documents a `$skip` drops are pulled by the first pull.
-        let mut pulls = vec![Pull::ticks(answering); ran.len()];
-        match pulls.first_mut() {
-            Some(first) => first.ticks += dropped,
-            None => self.tail_end += dropped,
-        }
+            .take(ran.len())
+            .map(|t| Pull::ticks(*t))
+            .collect();
         self.out_calls.extend(pulls);
         self.out.extend(crate::util::encode_docs(ran)?);
         Ok(())
@@ -3766,6 +4022,19 @@ impl StreamCursor for AggStream {
                         break;
                     };
                     if !self.limited(at + 1) {
+                        // The call that reaches the union asks the stages
+                        // ahead of it, which answer with their ends.
+                        let from = self.paid.unwrap_or(self.in_plan.min(at));
+                        let ends = at.saturating_sub(from)
+                            - self.absorbs[from.min(at)..at]
+                                .iter()
+                                .filter(|a| **a)
+                                .count();
+                        let cursor = u64::from(
+                            self.paid.is_none() && self.cursor_stage && !self.nothing_there,
+                        );
+                        self.tick(ends + cursor as usize)?;
+                        self.paid = Some(at);
                         self.feed = self.open_union(storage, at)?;
                         self.start = at + 1;
                         self.source_done = false;
@@ -3865,8 +4134,13 @@ impl StreamCursor for AggStream {
         // Through a cursor stage, mongod knows the pipeline is over only once
         // it asks for a document and gets none: a batch that fills exactly
         // leaves the cursor open (measured 8.2.11, 2026-10-25). A plan
-        // executor's read is over when it reaches the end filling a batch.
+        // executor's read is over when it reaches the end filling a batch;
+        // one with a `$group` on top of its plan knows it only when it asks
+        // for a group and gets none.
+        let group_asked_again =
+            self.joined.as_ref().is_none_or(|j| !j.grouped) || want == 0 || out.len() < want;
         let exhausted = self.out.is_empty()
+            && group_asked_again
             && match self.buffer {
                 Some(_) => eof,
                 None => self.read.is_empty() && self.source_done && self.unions.is_empty(),
