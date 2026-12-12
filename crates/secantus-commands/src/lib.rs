@@ -60,6 +60,7 @@ pub mod dbhash;
 mod ddl_checks;
 pub mod diagnostics;
 pub mod distinct;
+mod doc_size;
 mod explain;
 mod generic;
 mod hybrid;

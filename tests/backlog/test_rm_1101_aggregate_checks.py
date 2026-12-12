@@ -677,7 +677,7 @@ def test_an_aggregate_over_a_missing_collection_has_no_cursor_stage(
     assert _checks(rust_mongo, False, _OVER_NOTHING[label], setup) == theirs
 
 
-@pytest.mark.backlog("RM-1101")
+@pytest.mark.backlog_fixed("RM-1101")
 def test_a_lookup_whose_joined_arrays_fill_the_pulled_buffers_by_their_bytes(
     rust_mongo: Any, mongod_rs: Any
 ) -> None:
@@ -685,13 +685,36 @@ def test_a_lookup_whose_joined_arrays_fill_the_pulled_buffers_by_their_bytes(
     their bytes as well as their rows: 200 results each holding a joined
     array of 300 documents, then a `$project`, count 13 on the `aggregate`
     and 6 on the `getMore` on mongod 8.2.11 (2026-12-11); this server's
-    `getMore` counts 4."""
+    `getMore` counted 4 until 2026-12-12, when its buffers were cut by what
+    `Document::getApproximateSize()` adds up (`doc_size`), as the cursor
+    stage's are (4 MB, a joined document a `Value` over a `Document` over its
+    storage and BSON): the `getMore` jumps from 4 to 6 between 282 and 286
+    joined documents on both servers."""
 
     def setup(db: Any) -> None:
         db.c.insert_many([{"_id": i, "x": 1} for i in range(200)])
         db.f.insert_many([{"_id": i, "x": 1} for i in range(300)])
 
     pipeline = [*_LOOKUP, _PROJECT]
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
+
+
+@pytest.mark.backlog("RM-1101")
+def test_a_lookup_behind_a_find_layer_projection_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """A `$project` the query layer takes ahead of a `$lookup` (150 local
+    documents, 40 foreign): mongod 8.2.11 counts 5 on the `aggregate` and 4
+    on the `getMore` (2026-12-12); this server prints none."""
+
+    def setup(db: Any) -> None:
+        db.c.insert_many([{"_id": i, "x": i % 3} for i in range(150)])
+        db.f.insert_many([{"_id": i, "x": i % 3} for i in range(40)])
+
+    pipeline = [{"$project": {"x": 1}}, *_LOOKUP]
     both = ("aggregate", "getMore")
     theirs = _checks(mongod_rs, True, pipeline, setup, both)
     assert theirs and all(c is not None for c in theirs), theirs

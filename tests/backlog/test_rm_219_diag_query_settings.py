@@ -651,6 +651,28 @@ def _periodic_deltas(client: Any, dbpath: str) -> list:
     ]
 
 
+_ATTEMPTS = 5
+_CHANGED_BY_THE_TEST = {"notablescan", "cursorTimeoutMillis", "changeStreamOptions"}
+
+
+def _parameters_moved_by_others(deltas: list) -> list:
+    """The parameters the `type: 2` documents of `_periodic_deltas` name
+    that the test did not change."""
+    named = []
+    for _, _, collectors in deltas:
+        for _, fields in collectors:
+            if not isinstance(fields, list):
+                continue
+            for name, value in fields:
+                if name in ("start", "end"):
+                    continue
+                if name == "clusterParameters":
+                    named += [p["_id"] for p in value]
+                else:
+                    named.append(name)
+    return sorted({n for n in named if n not in _CHANGED_BY_THE_TEST})
+
+
 @pytest.mark.backlog_fixed("RM-690")
 def test_the_archive_records_each_parameter_change(tmp_path: Any) -> None:
     """mongod 8.2.11 wrote a `type: 2` document for each change of a
@@ -665,13 +687,30 @@ def test_the_archive_records_each_parameter_change(tmp_path: Any) -> None:
         "--setParameter",
         "diagnosticDataCollectionPeriodMillis=100",
     )
-    proc, uri, dbpath = _start_mongod(extra_args=parameters)
-    try:
-        with pymongo.MongoClient(uri, directConnection=True) as client:
-            reference = _periodic_deltas(client, str(dbpath))
-    finally:
-        _stop_mongod(proc, dbpath)
-    assert [count for _, count, _ in reference] == [1, 2, 3, 4], "the probe's own check"
+    # A run in which a delta names a parameter this test did not change
+    # is mongod's own state moving under it, not its answer to the
+    # changes: it is run again, up to a bound, and fails with what moved. A
+    # fifth delta that names only the parameters the test changed is not
+    # excused: the failure shows the whole reference (RM-219; seen once as
+    # [1, 2, 3, 4, 5] under a 12-worker run, not reproduced since).
+    disturbed = []
+    for _ in range(_ATTEMPTS):
+        proc, uri, dbpath = _start_mongod(extra_args=parameters)
+        try:
+            with pymongo.MongoClient(uri, directConnection=True) as client:
+                reference = _periodic_deltas(client, str(dbpath))
+        finally:
+            _stop_mongod(proc, dbpath)
+        moved = _parameters_moved_by_others(reference)
+        if not moved:
+            break
+        disturbed.append(moved)
+    else:
+        pytest.fail(f"mongod moved parameters of its own in each of {_ATTEMPTS} runs: {disturbed}")
+    assert [count for _, count, _ in reference] == [1, 2, 3, 4], (
+        "the probe's own check",
+        reference,
+    )
     store = str(tmp_path / "store")
     with rust_mongo_server(store, "--standalone", *parameters) as rust:
         ours = _periodic_deltas(rust, store)

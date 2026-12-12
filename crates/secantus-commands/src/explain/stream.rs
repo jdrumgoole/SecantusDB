@@ -233,6 +233,10 @@ struct Member {
 }
 
 /// One result, with what a caller may want of it.
+/// What one of a plan's results weighs toward a cursor stage's buffer, or
+/// `None` where it is not worked out.
+pub(crate) type Weigh<'a> = &'a dyn Fn(&[u8]) -> Option<usize>;
+
 struct Found {
     doc: Vec<u8>,
     rid: RecordId,
@@ -2863,7 +2867,7 @@ impl Stream {
         self.limit = (limit > 0).then_some(limit);
         let (mut n, mut keys, mut docs) = (0i64, 0i64, 0i64);
         loop {
-            let batch = self.batch(storage, CHUNK, usize::MAX, false)?;
+            let batch = self.batch(storage, CHUNK, usize::MAX, false, None)?;
             n += batch.docs.len() as i64;
             keys += batch.keys_examined;
             docs += batch.docs_examined;
@@ -2905,7 +2909,7 @@ impl Stream {
     pub(crate) fn read_all(&mut self, storage: &dyn Storage) -> Result<ReadAll, StorageError> {
         let mut out = ReadAll::default();
         loop {
-            let batch = self.batch(storage, CHUNK, usize::MAX, false)?;
+            let batch = self.batch(storage, CHUNK, usize::MAX, false, None)?;
             out.keys_examined += batch.keys_examined;
             out.docs_examined += batch.docs_examined;
             out.rids.extend(batch.rids);
@@ -3032,7 +3036,7 @@ impl Stream {
             self.yields.restored += 1;
             self.restore(storage)?;
         }
-        let out = self.batch(storage, want, max_bytes, false);
+        let out = self.batch(storage, want, max_bytes, false, None);
         // A batch that leaves the cursor open saves the plan for the next
         // `getMore`: `find`'s profile entry counts its save, a `getMore`'s
         // is written before it (measured 8.2.11).
@@ -3077,7 +3081,7 @@ impl Stream {
     ) -> (Result<Batch, StorageError>, Option<StorageError>) {
         self.failed = Some(None);
         self.boundaries = boundaries;
-        let batch = self.batch(storage, want, max_bytes, true);
+        let batch = self.batch(storage, want, max_bytes, true, None);
         self.boundaries = false;
         (batch, self.failed.take().flatten())
     }
@@ -3092,7 +3096,24 @@ impl Stream {
         max_bytes: usize,
     ) -> Result<Batch, StorageError> {
         self.restore(storage)?;
-        self.batch(storage, want, max_bytes, true)
+        self.batch(storage, want, max_bytes, true, None)
+    }
+
+    /// [`next_buffer`](Self::next_buffer) for a plan whose results are not
+    /// the documents it reads: a result counts for what `weigh` says it
+    /// weighs (mongod's cursor stage counts the approximate in-memory size
+    /// of each `Document` its executor returns), the one that takes the
+    /// buffer past `max_bytes` is kept, and the read goes a document at a
+    /// time so none is read that the buffer will not hold.
+    pub(crate) fn next_weighed_buffer(
+        &mut self,
+        storage: &dyn Storage,
+        want: usize,
+        max_bytes: usize,
+        weigh: Weigh,
+    ) -> Result<Batch, StorageError> {
+        self.restore(storage)?;
+        self.batch(storage, want, max_bytes, true, Some(weigh))
     }
 
     /// Restore the plan for another batch, which fails before it returns
@@ -3122,7 +3143,7 @@ impl Stream {
         let mut n = 0;
         while upto.is_none_or(|u| n < u) {
             let want = upto.map_or(CHUNK, |u| (u - n).min(CHUNK));
-            let batch = self.batch(storage, want, usize::MAX, false)?;
+            let batch = self.batch(storage, want, usize::MAX, false, None)?;
             n += batch.docs.len();
             if batch.exhausted {
                 break;
@@ -3261,9 +3282,10 @@ impl Stream {
         want: usize,
         max_bytes: usize,
         reaching: bool,
+        weigh: Option<Weigh>,
     ) -> Result<Batch, StorageError> {
         (self.keys, self.docs) = std::mem::take(&mut self.carried);
-        let result = self.fill(storage, want, max_bytes, reaching);
+        let result = self.fill(storage, want, max_bytes, reaching, weigh);
         // The batch is over: every stage yields, keeping only its position;
         // what was read ahead is read again by the next batch, and counted
         // there.
@@ -3308,7 +3330,9 @@ impl Stream {
         want: usize,
         max_bytes: usize,
         reaching: bool,
+        weigh: Option<Weigh>,
     ) -> Result<Vec<Found>, StorageError> {
+        let weighing = weigh.filter(|_| reaching);
         let mut out: Vec<Found> = Vec::new();
         let mut bytes = 0usize;
         let left = |out: &Vec<Found>, limit: Option<i64>| -> usize {
@@ -3354,11 +3378,13 @@ impl Stream {
                 // With no count to fill, a chunk at a time until the bytes
                 // are spent; skipped results are read too.
                 let ask = match left(&out, self.limit) {
+                    _ if weighing.is_some() => 1 + self.skip.max(0) as usize,
                     0 => CHUNK,
                     n => n + self.skip.max(0) as usize,
                 };
                 // A buffer stops reading at the document that fills it.
-                let budget = (reaching && self.skip <= 0).then(|| max_bytes.saturating_sub(bytes));
+                let budget = (reaching && self.skip <= 0 && weighing.is_none())
+                    .then(|| max_bytes.saturating_sub(bytes));
                 fresh = self.read(storage, ask, budget)?.into();
                 if fresh.is_empty() {
                     self.done = true;
@@ -3391,7 +3417,10 @@ impl Stream {
                     self.stashed = fresh;
                     break 'fill;
                 }
-                bytes += found.doc.len() + self.held_bytes();
+                let weight = weighing
+                    .and_then(|w| w(&found.doc))
+                    .unwrap_or(found.doc.len());
+                bytes += weight + self.held_bytes();
                 out.push(found);
                 if let Some(l) = &mut self.limit {
                     *l -= 1;
@@ -3412,7 +3441,10 @@ impl Stream {
                         break 'fill;
                     }
                 }
-                if (want > 0 && out.len() >= want) || (reaching && bytes >= max_bytes) {
+                if (want > 0 && out.len() >= want)
+                    || (reaching
+                        && (bytes > max_bytes || (bytes == max_bytes && weighing.is_none())))
+                {
                     self.stashed = fresh;
                     break 'fill;
                 }

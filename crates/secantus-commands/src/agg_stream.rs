@@ -2339,6 +2339,40 @@ impl AggStream {
         Ok(())
     }
 
+    /// The stages the plan runs in the slot-based engine, when a cursor stage
+    /// buffers the results of a `$lookup` among them.
+    fn weighing_stages(&self) -> Option<Vec<Bson>> {
+        let joined = self.joined.as_ref().filter(|j| j.streamed)?;
+        if joined
+            .spec
+            .iter()
+            .any(|s| s.get_str("as").is_ok_and(|a| a.contains('.')))
+        {
+            return None;
+        }
+        let end = self.stages.iter().position(|s| {
+            s.as_document()
+                .is_some_and(|d| d.get_bool(secantus_core::sbe::ENGINE_STAGE) == Ok(false))
+        })?;
+        Some(self.stages[..=end].to_vec())
+    }
+
+    /// What the plan's result for the local document `doc` weighs toward
+    /// the cursor stage's buffer ([`crate::doc_size`]): the `$lookup`s run
+    /// for it, uncounted, as the stage is read ahead.
+    fn weigh(&self, storage: &dyn Storage, prefix: &[Bson], doc: &[u8]) -> Option<usize> {
+        let local = crate::util::decode_docs(vec![doc.to_vec()]).ok()?;
+        let made = secantus_core::deadline::without_counting(|| {
+            let _quiet = crate::topstats::uncounted();
+            crate::explain::order::uncounted(|| {
+                self.run_stages(storage, local, &mut prefix.to_vec(), 0)
+            })
+        })
+        .ok()?;
+        let [result] = <[Document; 1]>::try_from(made).ok()?;
+        crate::doc_size::object(&result)
+    }
+
     /// Whether this cursor reads through a cursor stage whose stages after
     /// it are counted (see [`COUNTED_STAGES`]).
     fn ticking(&self) -> bool {
@@ -2489,6 +2523,24 @@ impl AggStream {
         }
         let ns = self.ns.clone();
         let read_error = |e| crate::util::read_error_on_namespace(e, "aggregate", &ns);
+        // A `$lookup`'s joined arrays make the results the plan hands the
+        // cursor stage far larger than the documents it reads: its buffer
+        // is cut by what they weigh (RM-1101).
+        let mut weighed = None;
+        if let (Some(n), Some(prefix)) = (self.buffer, self.weighing_stages()) {
+            if let Feed::Plan(mut source) =
+                std::mem::replace(&mut self.feed, Feed::Read(Vec::new()))
+            {
+                let engine = secantus_core::sbe::enter(self.sbe);
+                let read = {
+                    let weigh = |doc: &[u8]| self.weigh(storage, &prefix, doc);
+                    source.next_weighed_buffer(storage, n, BUFFER_BYTES, &weigh)
+                };
+                drop(engine);
+                self.feed = Feed::Plan(source);
+                weighed = Some(read);
+            }
+        }
         match &mut self.feed {
             Feed::Plan(source) => {
                 let engine = secantus_core::sbe::enter(self.sbe);
@@ -2503,7 +2555,10 @@ impl AggStream {
                             crate::lock_manager::global_read()?;
                         }
                         self.buffer = Some(n.saturating_mul(2));
-                        let read = source.next_buffer(storage, n, BUFFER_BYTES);
+                        let read = match weighed.take() {
+                            Some(read) => read,
+                            None => source.next_buffer(storage, n, BUFFER_BYTES),
+                        };
                         // A query-layer sort read through the cursor stage
                         // is reported once for each buffer the stage loads
                         // (RM-326): the first load ran it and counted it.
