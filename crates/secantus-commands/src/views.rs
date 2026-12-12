@@ -503,6 +503,39 @@ pub(crate) fn involved_namespaces(pipeline: &[Bson], db: &str, out: &mut Vec<(St
     }
 }
 
+/// The collections a pipeline's `$lookup`s read through the executor of the
+/// query itself, which mongod locks beside the main one
+/// (`getForeignExecutionNamespaces`): the `from` of each `$lookup` written
+/// with no `pipeline` -- one with a sub-pipeline names none of its own, and
+/// is not a candidate for the slot-based engine -- and those of the
+/// sub-pipelines of every `$lookup`, `$unionWith` and `$facet` in it.
+pub(crate) fn foreign_execution_namespaces(pipeline: &[Bson], out: &mut Vec<String>) {
+    for stage in pipeline.iter().filter_map(Bson::as_document) {
+        let Some((name, spec)) = stage.iter().next() else {
+            continue;
+        };
+        match (name.as_str(), spec) {
+            ("$lookup", Bson::Document(d)) => match d.get_array("pipeline") {
+                Ok(sub) => foreign_execution_namespaces(sub, out),
+                Err(_) => out.extend(d.get_str("from").ok().map(str::to_string)),
+            },
+            ("$unionWith", Bson::Document(d)) => {
+                if let Ok(sub) = d.get_array("pipeline") {
+                    foreign_execution_namespaces(sub, out);
+                }
+            }
+            ("$facet", Bson::Document(d)) => {
+                for sub in d.values() {
+                    if let Bson::Array(sub) = sub {
+                        foreign_execution_namespaces(sub, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// A view an aggregate reads or writes besides its own namespace must have
 /// the collation the aggregate runs under -- the one it names, else its own
 /// namespace's default, else none -- or mongod refuses the command before it

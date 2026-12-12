@@ -706,6 +706,16 @@ pub(crate) fn sbe_pushdown(
                 .get_collection_options(db, from)
                 .is_ok_and(|o| o.contains_key("timeseries"))
     };
+    // One secondary namespace that is a view leaves no `$lookup` of the
+    // pipeline to the slot-based engine, the others' included
+    // (`MultipleCollectionAccessor::isAnySecondaryNamespaceAViewOrNotFullyLocal`;
+    // measured 8.2.11, 2026-12-12, RM-1101: a plain `$lookup` ahead of one
+    // over a view counts the checks of a classic one, one ahead of a
+    // sub-pipeline lookup over a view the checks of an SBE one).
+    let mut secondary = Vec::new();
+    crate::views::foreign_execution_namespaces(hoisted, &mut secondary);
+    let any_view = secondary.iter().any(|c| is_view(c));
+    let is_view = |from: &str| any_view || is_view(from);
     // `queryFramework: "sbe"` (`trySbeEngine`) runs the find layer in SBE
     // with nothing pushed after it (RM-542).
     let try_sbe_engine =

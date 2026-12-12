@@ -13,7 +13,11 @@ view, one whose sub-pipeline holds a `$lookup` or a `$unionWith`, and one
 with both a `pipeline` and `localField`. Fixed, 2026-12-12 too: a
 `$lookup` over a time-series collection, a `$limit` that cuts a
 sub-pipeline short (the forced plan cache's trial) and a view of a
-collection that is not there.
+collection that is not there. Fixed, 2026-12-12 too: a contested join's plan
+cache entry (a sub-pipeline's query is planned through the collection's
+plan cache), a `$unionWith` of a view, with a pipeline or with a stage
+after it, a `$match` the optimizer moves ahead of a nested `$lookup`, and a
+plain `$lookup` beside one over a view or a time-series collection.
 Fixed, 2026-12-10: `$sample`
 (through the random cursor or a top-k sorter), `$facet` (its tee buffer) and
 `$unionWith` (a sub-pipeline with a checker of its own).
@@ -993,72 +997,245 @@ def test_a_lookup_over_a_view_of_a_missing_collection_counts_its_interrupt_check
     assert _checks(rust_mongo, False, pipeline, setup) == theirs
 
 
-_STILL_OPEN = {
-    "an indexed foreign collection beside a match on _id": (
-        {
-            "$lookup": {
-                "from": "i",
-                "localField": "x",
-                "foreignField": "x",
-                "pipeline": [{"$match": {"_id": {"$gte": 0}}}],
-                "as": "j",
-            }
-        },
-    ),
-    "a union of a view": (
-        {
-            "$lookup": {
-                "from": "f",
-                "let": {"v": "$x"},
-                "pipeline": [*_LET_X_EQ, {"$unionWith": "v"}],
-                "as": "j",
-            }
-        },
-    ),
-    "a union with a pipeline": (
-        {
-            "$lookup": {
-                "from": "f",
-                "let": {"v": "$x"},
-                "pipeline": [
-                    *_LET_X_EQ,
-                    {"$unionWith": {"coll": "o", "pipeline": [{"$match": {"x": 1}}]}},
-                ],
-                "as": "j",
-            }
-        },
-    ),
-    "a union with a stage after it": (
-        {
-            "$lookup": {
-                "from": "f",
-                "let": {"v": "$x"},
-                "pipeline": [*_LET_X_EQ, {"$unionWith": "o"}, {"$match": {"x": {"$gte": 0}}}],
-                "as": "j",
-            }
-        },
-    ),
-    "a limit behind a nested lookup first": (
-        {
-            "$lookup": {
-                "from": "f",
-                "let": {"v": "$x"},
-                "pipeline": [
-                    {"$lookup": {"from": "f", "localField": "x", "foreignField": "x", "as": "k"}},
-                    *_LET_X_EQ,
-                    {"$limit": 3},
-                ],
-                "as": "j",
-            }
-        },
-    ),
-}
-
-
 def _seed_indexed(db: Any) -> None:
     _seed_foreign()(db)
     db.i.insert_many([{"_id": i, "x": i % 17, "y": i % 3} for i in range(40)])
     db.i.create_index("x")
+
+
+def _seed_indexed_n(n: int) -> Any:
+    def setup(db: Any) -> None:
+        _seed_foreign(n)(db)
+        db.i.insert_many([{"_id": i, "x": i % 17, "y": i % 3} for i in range(40)])
+        db.i.create_index("x")
+
+    return setup
+
+
+_IX_JOIN = {"from": "i", "localField": "x", "foreignField": "x", "as": "j"}
+_NESTED_LOOKUP = {"$lookup": {"from": "f", "localField": "x", "foreignField": "x", "as": "k"}}
+
+
+def _sub_lookup(stages: list) -> list:
+    return [{"$lookup": {"from": "f", "let": {"v": "$x"}, "pipeline": stages, "as": "j"}}]
+
+
+# mongod 8.2.11 (2026-12-12) plans a `$lookup` sub-pipeline's query through
+# the collection's plan cache, as any query: a plan two indexes contest is
+# tried for the first two runs of its shape and then served from the
+# cache, one check for its scan; a single plan is tried the same way only
+# because the `$lookup` forces the cache on. A `$unionWith`'s sub-pipeline
+# resolves a view into its pipeline ahead of its own, and a stage after
+# the union moves ahead of it, a copy at the end of its pipeline. A
+# `$lookup` over a view or a time-series collection takes every `$lookup`
+# of the pipeline out of the slot-based engine, and a view's lookup shares
+# the entry of the collection's.
+_FIXED_SHAPES = {
+    "a contested join beside a match on _id": (
+        [{"$lookup": {**_IX_JOIN, "pipeline": [{"$match": {"_id": {"$gte": 0}}}]}}],
+        _seed_indexed,
+    ),
+    "a contested join, a range on another field": (
+        [{"$lookup": {**_IX_JOIN, "pipeline": [{"$match": {"y": 1, "_id": {"$gte": 5}}}]}}],
+        _seed_indexed,
+    ),
+    "a contested join under a limit": (
+        [{"$lookup": {**_IX_JOIN, "pipeline": [{"$match": {"_id": {"$gte": 0}}}, {"$limit": 2}]}}],
+        _seed_indexed,
+    ),
+    "a contested join under a sort": (
+        [
+            {
+                "$lookup": {
+                    **_IX_JOIN,
+                    "pipeline": [{"$match": {"_id": {"$gte": 0}}}, {"$sort": {"y": 1}}],
+                }
+            }
+        ],
+        _seed_indexed,
+    ),
+    "a contested join under a group": (
+        [
+            {
+                "$lookup": {
+                    **_IX_JOIN,
+                    "pipeline": [{"$match": {"_id": {"$gte": 0}}}, {"$group": {"_id": "$y"}}],
+                }
+            }
+        ],
+        _seed_indexed,
+    ),
+    "a contested join under a rooted or": (
+        [{"$lookup": {**_IX_JOIN, "pipeline": [{"$match": {"$or": [{"_id": 1}, {"y": 2}]}}]}}],
+        _seed_indexed,
+    ),
+    "a contested join, then an unwind": (
+        [
+            {"$lookup": {**_IX_JOIN, "pipeline": [{"$match": {"_id": {"$gte": 0}}}]}},
+            {"$unwind": "$j"},
+        ],
+        _seed_indexed,
+    ),
+    "a contested join over few documents": (
+        [{"$lookup": {**_IX_JOIN, "pipeline": [{"$match": {"_id": {"$gte": 0}}}]}}],
+        _seed_indexed_n(5),
+    ),
+    "a union of a view in a sub-pipeline": (
+        _sub_lookup([*_LET_X_EQ, {"$unionWith": "v"}]),
+        _seed_foreign(),
+    ),
+    "a union with a pipeline in a sub-pipeline": (
+        _sub_lookup(
+            [*_LET_X_EQ, {"$unionWith": {"coll": "o", "pipeline": [{"$match": {"x": 1}}]}}]
+        ),
+        _seed_foreign(),
+    ),
+    "a union with a stage after it in a sub-pipeline": (
+        _sub_lookup([*_LET_X_EQ, {"$unionWith": "o"}, {"$match": {"x": {"$gte": 0}}}]),
+        _seed_foreign(),
+    ),
+    "a match behind a nested lookup, then a limit": (
+        _sub_lookup([_NESTED_LOOKUP, *_LET_X_EQ, {"$limit": 3}]),
+        _seed_foreign(),
+    ),
+    "a match behind a nested lookup, then a limit of one": (
+        _sub_lookup([_NESTED_LOOKUP, *_LET_X_EQ, {"$limit": 1}]),
+        _seed_foreign(),
+    ),
+    "a match behind a nested lookup, then a limit of 30": (
+        _sub_lookup([_NESTED_LOOKUP, *_LET_X_EQ, {"$limit": 30}]),
+        _seed_foreign(),
+    ),
+    "a union of a collection": ([{"$unionWith": "o"}], _seed_foreign()),
+    "a union of a view": ([{"$unionWith": "v"}], _seed_foreign()),
+    "a union of a view of a view": ([{"$unionWith": "vv"}], _seed_foreign()),
+    "a union with a pipeline": (
+        [{"$unionWith": {"coll": "o", "pipeline": [{"$match": {"x": 1}}]}}],
+        _seed_foreign(),
+    ),
+    "a union with a transforming pipeline": (
+        [{"$unionWith": {"coll": "o", "pipeline": [{"$addFields": {"q": 1}}]}}],
+        _seed_foreign(),
+    ),
+    "a union, then a match": (
+        [{"$unionWith": "o"}, {"$match": {"x": {"$gte": 0}}}],
+        _seed_foreign(),
+    ),
+    "a union, then an addFields": (
+        [{"$unionWith": "o"}, {"$addFields": {"q": 1}}],
+        _seed_foreign(),
+    ),
+}
+
+
+def _view_setup(local: int) -> Any:
+    def setup(db: Any) -> None:
+        _seed_foreign(local)(db)
+        db.create_collection("vf", viewOn="f", pipeline=[{"$addFields": {"q": 1}}])
+
+    return setup
+
+
+_PLAIN_LOOKUP = {"$lookup": {"from": "f", "localField": "x", "foreignField": "x", "as": "j"}}
+_VIEW_LOOKUP = {"$lookup": {"from": "vf", "localField": "x", "foreignField": "x", "as": "k"}}
+_FIXED_SHAPES |= {
+    "a plain lookup, then one over a view": ([_PLAIN_LOOKUP, _VIEW_LOOKUP], _view_setup(60)),
+    "one over a view, then a plain lookup": ([_VIEW_LOOKUP, _PLAIN_LOOKUP], _view_setup(60)),
+    "a plain lookup, then one over a view, few documents": (
+        [_PLAIN_LOOKUP, _VIEW_LOOKUP],
+        _view_setup(3),
+    ),
+    "two lookups over one view": (
+        [_VIEW_LOOKUP, {"$lookup": {**_VIEW_LOOKUP["$lookup"], "as": "j2"}}],
+        _view_setup(60),
+    ),
+    "a plain lookup, then a pipeline lookup over a view": (
+        [
+            _PLAIN_LOOKUP,
+            {"$lookup": {"from": "vf", "let": {"v": "$x"}, "pipeline": _LET_X_EQ, "as": "k"}},
+        ],
+        _view_setup(60),
+    ),
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("label", list(_FIXED_SHAPES))
+def test_a_lookup_or_union_through_the_plan_cache_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str
+) -> None:
+    """The shapes the open test below held until 2026-12-12 (a contested
+    join's plan cache entry, a union of a view or with a pipeline or a
+    stage after it, a limit behind a nested lookup the optimizer moves a
+    match ahead of), and the neighbours measured with them: this server
+    counted none, or 1 to 4 checks off."""
+    pipeline, setup = _FIXED_SHAPES[label]
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("local", [5, 60, 300])
+def test_a_plain_lookup_ahead_of_a_time_series_lookup_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, local: int
+) -> None:
+    """A time-series collection is a view to the executor's secondary
+    namespaces, so the plain `$lookup` ahead of a lookup of it runs in the
+    classic engine too: mongod 8.2.11 counts 523 and 1017 over 300
+    documents (2026-12-12; this server counted 316 and 612)."""
+    base = _time_series_setup(local, 40, 1, True)
+
+    def setup(db: Any) -> None:
+        base(db)
+        db.f.insert_many([{"_id": i, "x": i % 17, "y": i % 3} for i in range(40)])
+
+    pipeline = [
+        _PLAIN_LOOKUP,
+        {"$lookup": {"from": "t", "localField": "x", "foreignField": "x", "as": "k"}},
+    ]
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
+
+
+# Shapes still open: (pipeline, what mongod 8.2.11 counted, 2026-12-12).
+_STILL_OPEN = {
+    # The `find` planner counts none for a contested `$expr` either: a
+    # `find({$expr: {$eq: ["$x", 3]}, _id: {$gte: 0}})` prints no count on
+    # its first two runs, where mongod counts 8 (the enumerator's scans of
+    # the `$expr` equality's twin predicate are not modelled).
+    "a contested join through let and an expr": (
+        [
+            {
+                "$lookup": {
+                    "from": "i",
+                    "let": {"v": "$x"},
+                    "pipeline": [*_LET_X_EQ, {"$match": {"_id": {"$gte": 0}}}],
+                    "as": "j",
+                }
+            }
+        ],
+        _seed_indexed,
+    ),
+    # mongod absorbs the `$match` on the unwound field into the `$lookup`
+    # (`DocumentSourceLookUp::doOptimizeAt`, `_additionalFilter`: the
+    # predicate with the `as` prefix taken off joins the sub-pipeline's
+    # `$match`), so it is no stage of its own; this server runs it after
+    # the unwind (279 and 351 against 274 and 348).
+    "a lookup, an unwind and a match on the unwound field": (
+        [_PLAIN_LOOKUP, {"$unwind": "$j"}, {"$match": {"j.y": 1}}],
+        _seed_foreign(),
+    ),
+    # A `$unionWith` that makes its own documents (`$documents`, no
+    # collection): mongod counts 9 and 7, this server none.
+    "a union of a collection-less documents pipeline": (
+        [{"$unionWith": {"pipeline": [{"$documents": [{"x": 1}, {"x": 2}]}]}}],
+        _seed_foreign(),
+    ),
+}
 
 
 @pytest.mark.backlog("RM-1101")
@@ -1067,12 +1244,12 @@ def test_a_lookup_shape_not_yet_modelled_counts_its_interrupt_checks(
     rust_mongo: Any, mongod_rs: Any, label: str
 ) -> None:
     """Shapes mongod 8.2.11 counts checks for and this server does not
-    (2026-12-12): an indexed foreign collection with a `$match` on `_id`
-    (322 and 609), a `$unionWith` in a sub-pipeline of a view, with a
-    pipeline of its own, or with a stage after it (522 to 653), and a
-    `$limit` behind a nested `$lookup` that is the first stage (1 to 4 off)."""
-    pipeline = list(_STILL_OPEN[label])
+    (2026-12-12): a contested join through `let` and `$expr` (322 and 609,
+    none on the `aggregate`), a `$match` on an unwound `$lookup` field the
+    `$lookup` absorbs (274 and 348, 5 and 3 off), and a collection-less
+    `$unionWith` (9 and 7, none)."""
+    pipeline, setup = _STILL_OPEN[label]
     both = ("aggregate", "getMore")
-    theirs = _checks(mongod_rs, True, pipeline, _seed_indexed, both)
+    theirs = _checks(mongod_rs, True, pipeline, setup, both)
     assert theirs and all(c is not None for c in theirs), theirs
-    assert _checks(rust_mongo, False, pipeline, _seed_indexed, both) == theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both) == theirs

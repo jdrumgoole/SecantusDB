@@ -1040,21 +1040,34 @@ These are explicit non-goals. Don't add them without a reason.
       documents and 40), a `$limit` that cuts a sub-pipeline short (the
       forced plan cache's trial and replan, `setForcePlanCache`), a view of
       a collection that is not there, and a nested `$lookup` as the first
-      stage count mongod's checks.
+      stage count mongod's checks. Since 2026-12-12 too: a contested join (a
+      plan two indexes contest, in a sub-pipeline: the collection's plan
+      cache serves it as any query, tried twice and then one check for its
+      scan; 322 and 609 beside a `$match` on `_id`), a `$unionWith` in a
+      sub-pipeline or at the top over a view (its pipeline ahead of the
+      union's), with a pipeline of its own, or with stages after it (moved
+      ahead of it with a copy at the end of its pipeline), a `$match` the
+      optimizer moves ahead of a nested `$lookup`, a plain `$lookup` beside
+      one over a view or a time-series collection (one secondary namespace
+      that is a view keeps every `$lookup` out of the slot-based engine,
+      `getForeignExecutionNamespaces`: 523 and 1,017 over 300 documents),
+      and a view's `$lookup` sharing the plan cache entry of its base
+      collection's (`test_a_lookup_or_union_through_the_plan_cache_counts_its_
+      interrupt_checks`, 26 shapes, and
+      `test_a_plain_lookup_ahead_of_a_time_series_lookup_counts_its_interrupt_checks`).
       What is still open: a `pipeline` `$lookup` whose first stage no
       `let` variable reaches but a later one does behind a stage that is not
       a `$match` (the cache serves a prefix; `$match`es in a row are one stage
       and count as one), a blocking stage followed by a stage other than a
       `$project`, `$addFields`-like one, `$limit`, `$skip` or another blocking
-      one; a `$limit` behind a nested `$lookup` that is the sub-pipeline's
-      first stage (1 to 4 checks off: 698 and 1,359 here for mongod's 697 and
-      1,355); a sub-pipeline's `$unionWith` with a stage after it (mongod
-      copies it into the union's pipeline: 523 and 1,017 with a `$project`),
-      with a `pipeline` of its own (522 and 1,014), of a view (653 and 1,274)
-      or of a time-series collection, and one ahead of a `$match`; an
-      indexed foreign collection beside a `$match` on `_id` in the pipeline
-      (322 and 609 on mongod: the contested plan is tried per local document
-      under the forced cache, not modelled for a sub-pipeline); a
+      one; a contested join through `let` and `$expr` (322 and 609 on mongod,
+      none on the `aggregate` here: the `find` planner counts none for a
+      contested `$expr` equality's first two runs either, the enumerator's
+      scans of its twin predicate not being modelled); a `$match` on the
+      unwound field of a `$lookup` the `$lookup` absorbs
+      (`_additionalFilter`: 274 and 348 on mongod, 279 and 351 here); a collection-less `$unionWith`
+      (`$documents`: 9 and 7, none here); a `$unionWith` of a time-series
+      collection. A
       foreign collection with a sparse, partial, hashed, compound or
       wildcard index, or a join under a collation, counts as mongod's
       already; and the wider `$unionWith`, `$facet` and `$sample` shapes
