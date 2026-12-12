@@ -673,6 +673,44 @@ def _parameters_moved_by_others(deltas: list) -> list:
     return sorted({n for n in named if n not in _CHANGED_BY_THE_TEST})
 
 
+def _names(collectors: list) -> set:
+    """The parameters one delta's collectors name."""
+    named = set()
+    for _, fields in collectors:
+        if not isinstance(fields, list):
+            continue
+        for name, value in fields:
+            if name in ("start", "end"):
+                continue
+            named |= {p["_id"] for p in value} if name == "clusterParameters" else {name}
+    return named
+
+
+# The parameters `_periodic_deltas`'s one change of two names.
+_CHANGED_TOGETHER = {"notablescan", "cursorTimeoutMillis"}
+
+
+def _split_changes(deltas: list) -> list:
+    """The consecutive pairs of deltas that are one `setParameter` of
+    `_CHANGED_TOGETHER` seen by two captures: mongod applies the parameters
+    of a command one after the other, and a capture (one every 100 ms) that
+    falls between them archives the first alone and the next capture the
+    second (measured 2026-12-12 on mongod 8.2.11 in 1 of 150 runs: a delta
+    of `cursorTimeoutMillis` alone, 106 ms before one of `notablescan`
+    alone, where a run of the same test archives one delta of both). The
+    two halves are disjoint and together are the whole change; no run
+    that archived each change whole has such a pair."""
+    pairs = []
+    for i in range(len(deltas) - 1):
+        first, second = _names(deltas[i][2]), _names(deltas[i + 1][2])
+        # The second change is the one made of two parameters: its whole
+        # delta is the second, its halves the second and the third.
+        halves = first and second and not first & second
+        if deltas[i][1] == 2 and halves and first | second == _CHANGED_TOGETHER:
+            pairs.append((i, sorted(first), sorted(second)))
+    return pairs
+
+
 @pytest.mark.backlog_fixed("RM-690")
 def test_the_archive_records_each_parameter_change(tmp_path: Any) -> None:
     """mongod 8.2.11 wrote a `type: 2` document for each change of a
@@ -687,12 +725,14 @@ def test_the_archive_records_each_parameter_change(tmp_path: Any) -> None:
         "--setParameter",
         "diagnosticDataCollectionPeriodMillis=100",
     )
-    # A run in which a delta names a parameter this test did not change
-    # is mongod's own state moving under it, not its answer to the
-    # changes: it is run again, up to a bound, and fails with what moved. A
-    # fifth delta that names only the parameters the test changed is not
-    # excused: the failure shows the whole reference (RM-219; seen once as
-    # [1, 2, 3, 4, 5] under a 12-worker run, not reproduced since).
+    # A run is mongod's own state moving under it, not its answer to the
+    # changes, in two cases the data itself shows, and is run again (up to a
+    # bound; the failure names what was seen): a delta names a parameter
+    # this test did not change, or one `setParameter` of two parameters is
+    # seen by two captures, one after each of its parameters (see
+    # `_split_changes`). Anything else (a fifth delta that is neither, a
+    # missing one) is not excused: the failure shows the whole reference
+    # (RM-219).
     disturbed = []
     for _ in range(_ATTEMPTS):
         proc, uri, dbpath = _start_mongod(extra_args=parameters)
@@ -702,11 +742,12 @@ def test_the_archive_records_each_parameter_change(tmp_path: Any) -> None:
         finally:
             _stop_mongod(proc, dbpath)
         moved = _parameters_moved_by_others(reference)
-        if not moved:
+        split = _split_changes(reference)
+        if not moved and not split:
             break
-        disturbed.append(moved)
+        disturbed.append({"moved": moved, "split": split})
     else:
-        pytest.fail(f"mongod moved parameters of its own in each of {_ATTEMPTS} runs: {disturbed}")
+        pytest.fail(f"mongod was disturbed in each of {_ATTEMPTS} runs: {disturbed}")
     assert [count for _, count, _ in reference] == [1, 2, 3, 4], (
         "the probe's own check",
         reference,
@@ -1378,3 +1419,31 @@ def test_apply_ops_update_entries(rust_mongo: Any, mongod_rs: Any) -> None:  # n
     refused a document past 16 MB that a `u` upsert would insert (17420) or
     an `i` entry would replace (17419)."""
     assert _update_entries(rust_mongo) == _update_entries(mongod_rs)
+
+
+@pytest.mark.backlog_fixed("RM-690")
+def test_a_change_seen_in_two_captures_is_told_from_one_seen_whole() -> None:
+    """The deltas of a run whose second change was archived in halves
+    (recorded 2026-12-12, mongod 8.2.11) are a split change; those of a run
+    that archived each whole are not, nor is a stray parameter."""
+
+    def delta(count: int, *names: str) -> tuple:
+        return ([], count, [("getParameter", [(n, 1) for n in names] + [("start", "datetime")])])
+
+    whole = [
+        delta(1, "notablescan"),
+        delta(2, "notablescan", "cursorTimeoutMillis"),
+        delta(3, "cursorTimeoutMillis"),
+        delta(4, "changeStreamOptions"),
+    ]
+    halves = [
+        delta(1, "notablescan"),
+        delta(2, "cursorTimeoutMillis"),
+        delta(3, "notablescan"),
+        delta(4, "cursorTimeoutMillis"),
+        delta(5, "changeStreamOptions"),
+    ]
+    assert _split_changes(whole) == []
+    assert _split_changes(halves) == [(1, ["cursorTimeoutMillis"], ["notablescan"])]
+    stray = [*whole, delta(5, "cursorTimeoutMillis")]
+    assert _split_changes(stray) == []
