@@ -1034,7 +1034,7 @@ impl plan::CacheHook for ReadCache<'_> {
         // An explained query is not one mongod caches (`shouldCacheQuery`):
         // what `explain` runs neither follows an active plan nor leaves an
         // entry. Its trial still runs, for the plan and for its errors.
-        if is_uncounted() {
+        if is_uncounted() && !CACHED_ANYWAY.with(std::cell::Cell::get) {
             return None;
         }
         let top = *q.canonical == self.canonical;
@@ -2342,6 +2342,24 @@ thread_local! {
     /// Set while `explain` runs a command for what it says of itself: an
     /// explained plan uses no index (measured 8.2.11).
     static UNCOUNTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set inside [`uncounted_but_cached`]: the plan cache is consulted and
+    /// written all the same.
+    static CACHED_ANYWAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`uncounted`] for a read mongod's plan cache serves all the same: a
+/// `$lookup`'s sub-pipeline query, whose indexes `$indexStats` counts where
+/// the `$lookup` runs them (RM-966) but whose plans are the collection's
+/// plan cache's (RM-1101). Inside an `explain` it stays uncounted whole.
+pub(crate) fn uncounted_but_cached<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CACHED_ANYWAY.with(|u| u.set(self.0));
+        }
+    }
+    let _restore = Restore(CACHED_ANYWAY.with(|u| u.replace(!is_uncounted())));
+    uncounted(f)
 }
 
 /// Run `f` without counting the indexes its plans read, and without

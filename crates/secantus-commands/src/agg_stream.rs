@@ -81,23 +81,26 @@ fn metas_or_sort_keys(stages: &[Bson]) -> bool {
 }
 
 /// The collection a `$unionWith` stage reads when it is read as mongod
-/// reads it through a cursor stage of its own and has nothing to run in its
-/// pipeline: a plain collection that exists, not a view, a collation or a
-/// time-series collection (RM-1101).
+/// reads it through a cursor stage of its own: a collection that exists, or
+/// a view of one (its pipeline run ahead of the union's own), whose
+/// sub-pipeline holds only stages of the classic engine whose calls are
+/// counted here; not a collation or a time-series collection (RM-1101).
 fn plain_union<'a>(storage: &dyn Storage, db: &str, stage: &'a Bson) -> Option<&'a str> {
-    let from = match stage.as_document()?.get("$unionWith")? {
-        Bson::String(s) => s.as_str(),
-        Bson::Document(d) if d.get_array("pipeline").map_or(true, Vec::is_empty) => {
-            d.get_str("coll").ok()?
-        }
+    let (from, user): (&str, &[Bson]) = match stage.as_document()?.get("$unionWith")? {
+        Bson::String(s) => (s.as_str(), &[]),
+        Bson::Document(d) => (
+            d.get_str("coll").ok()?,
+            d.get_array("pipeline").map_or(&[], Vec::as_slice),
+        ),
         _ => return None,
     };
-    let options = storage.get_collection_options(db, from).ok()?;
-    (storage.collection_exists(db, from).unwrap_or(false)
-        && !options.contains_key("viewOn")
-        && !options.contains_key("collation")
-        && !options.contains_key("timeseries"))
-    .then_some(from)
+    // What its sub-pipeline runs after its cursor stage: the stages of the
+    // views `from` names, then its own, all of the classic engine's counted
+    // ones.
+    let (base, view) = resolve_from(storage, db, from)?;
+    let counted = |s: &Bson| COUNTED_STAGES.contains(&stage_name(s));
+    (storage.collection_exists(db, &base).unwrap_or(false) && view.iter().chain(user).all(counted))
+        .then_some(from)
 }
 
 /// A `$lookup` that runs a sub-pipeline for each document it is given, in the
@@ -207,11 +210,14 @@ fn pipeline_lookup<'a>(
             || (stage_name(s) == "$lookup" && pipeline_lookup(true, storage, db, s).is_some())
             || (stage_name(s) == "$unionWith" && plain_union(storage, db, s).is_some())
     };
-    // A stage after a `$unionWith` is one mongod copies into the union's
-    // own pipeline (`duplicateAcrossUnion`), whose checks are not modelled.
-    if pipeline
+    // A stage after a `$unionWith` is one mongod moves ahead of it, with a
+    // copy at the end of the union's own pipeline (`duplicateAcrossUnion`,
+    // as `hoist` does): the union that stays is the last stage, or ahead of
+    // stages that do not move.
+    let moved = crate::explain::hoist::hoist_runnable(&pipeline);
+    if moved
         .iter()
-        .take(pipeline.len().saturating_sub(1))
+        .take(moved.len().saturating_sub(1))
         .any(|s| stage_name(s) == "$unionWith")
     {
         return None;
@@ -726,7 +732,7 @@ fn build(
     // through its plan cache when the command runs (RM-363, as a `find`'s
     // since RM-349): the pipeline's own read in the classic engine. The
     // query is the one mongod's plan cache keys the pipeline's front by.
-    let tries = !buffered && !sbe;
+    let tries = !sbe;
     let order = crate::explain::order::Ask {
         db: ask.db,
         coll: ask.coll,
@@ -894,7 +900,7 @@ fn build(
     cursor.cursor_stage = crate::stats_admin::has_stats(storage, ask.db, ask.coll);
     cursor.counted = cursor.modelled;
     cursor.in_plan = in_plan;
-    if buffered {
+    if buffered && !tried {
         // `getTrialPeriodNumToReturn`: 101 results, or the query's limit.
         let need = if limit > 0 { limit.min(101) } else { 101 };
         // `shouldCacheQuery`: a query that matches everything and sorts
@@ -2318,6 +2324,9 @@ impl AggStream {
                     .map(|s| crate::aggregate::bind_let_constants(s, let_spec, &vars)),
             );
         }
+        // The optimizer has moved each `$match` ahead of the `$lookup` it
+        // does not read, and the stages after a `$unionWith` ahead of it.
+        let pipeline = crate::explain::hoist::hoist_runnable(&pipeline);
         let ask = Ask {
             db: &self.db,
             coll: &sub.from,
@@ -2337,13 +2346,30 @@ impl AggStream {
         // cached too: the first two runs of a shape are trials, each with a
         // check of its own, and the rest run the cached plan.
         // The plan cache keys the sub-pipeline's query by its shape: two
-        // `$lookup`s of one shape share an entry, whatever their `as`.
+        // `$lookup`s of one shape share an entry, whatever their `as`, and
+        // whatever follows the query the cursor stage holds (the stages of a
+        // view, or the pipeline's own, behind its `$match`): a `$lookup` of
+        // a collection and one of a view of it share the query's entry
+        // (measured 8.2.11, 2026-12-12).
+        let unbound: Vec<Bson> = sub
+            .view
+            .iter()
+            .chain(spec.get_array("pipeline").into_iter().flatten())
+            .cloned()
+            .collect();
+        let queried = crate::explain::pipeline_canonical(
+            &sub.from,
+            &crate::explain::hoist::hoist_runnable(&unbound),
+        );
         let spec_key = format!(
-            "{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}",
             sub.joins
                 .map_or(String::new(), |(_, foreign)| format!("joins:{foreign}")),
-            Bson::Array(sub.view.clone()),
-            Bson::Array(spec.get_array("pipeline").cloned().unwrap_or_default()),
+            queried.filter,
+            queried.sort.map_or(String::new(), |s| s.to_string()),
+            queried.projection.map_or(String::new(), |p| p.to_string()),
+            queried.skip,
+            queried.limit,
             let_spec.map_or(String::new(), |l| l
                 .keys()
                 .cloned()
@@ -2373,7 +2399,7 @@ impl AggStream {
         }
         // `$indexStats` counts the sub-pipeline's reads where `$lookup` runs
         // them (RM-966), not again for this model of its checks.
-        let built = crate::explain::order::uncounted(|| build(storage, &ask, true));
+        let built = crate::explain::order::uncounted_but_cached(|| build(storage, &ask, true));
         crate::explain::plans_nothing();
         let Some((mut inner, _)) = built? else {
             self.counted = false;
@@ -2663,8 +2689,29 @@ impl AggStream {
             ),
             _ => (None, Vec::new()),
         };
-        // A view, a default collation or a time-series collection is read
-        // as the whole pipeline reads it.
+        // A view is read as `$unionWith` resolves it: its pipeline ahead of
+        // the union's own, over the collection it is a view of
+        // (`buildPipelineFromViewDefinition`, RM-1101).
+        let base: String;
+        let (from, pipeline) = match from {
+            Some(name)
+                if storage
+                    .get_collection_options(&self.db, name)
+                    .is_ok_and(|o| o.contains_key("viewOn")) =>
+            {
+                match resolve_from(storage, &self.db, name) {
+                    Some((on, mut resolved)) => {
+                        base = on;
+                        resolved.extend(pipeline);
+                        (Some(base.as_str()), resolved)
+                    }
+                    None => (from, pipeline),
+                }
+            }
+            _ => (from, pipeline),
+        };
+        // A default collation or a time-series collection is read as the
+        // whole pipeline reads it.
         // Under `notablescan` too, whose check of the read is the whole
         // pipeline's.
         let plain = self.notablescan.is_none()
