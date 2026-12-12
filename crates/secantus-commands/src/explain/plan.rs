@@ -62,6 +62,44 @@ pub(crate) fn refused_plan() {
     }
 }
 
+/// The checks of planning `node`'s query again from the start, as
+/// `CachedPlanStage::replan` does when the cached plan ran out of its works:
+/// one for each index scan the access planner builds and one when it is done
+/// (see [`planning_checks`]), over a plan of one candidate (RM-1101).
+pub(crate) fn replanned(node: &Node) {
+    fn leaves(node: &Node) -> Option<usize> {
+        match node {
+            Node::CollScan { .. } => Some(0),
+            Node::IxScan(scan) | Node::CountScan(scan) => Some(usize::from(!scan.whole)),
+            Node::Fetch { input, .. }
+            | Node::Sort { input, .. }
+            | Node::Skip(_, input)
+            | Node::Limit(_, input)
+            | Node::Projection { input, .. }
+            | Node::ReturnKey(input)
+            | Node::SortKeyGenerator(input) => leaves(input),
+            _ => None,
+        }
+    }
+    match leaves(node) {
+        Some(n) => {
+            for _ in 0..=n {
+                let _ = secantus_core::deadline::check_for_interrupt();
+            }
+        }
+        None => secantus_core::deadline::unmatched(),
+    }
+}
+
+/// A collection scan the planner builds for a query this planner does not
+/// run (the buckets of a time-series collection under `$lookup`): its one
+/// check, as [`planning_checks`] makes for a `COLLSCAN` (RM-1101).
+pub(crate) fn planned_collection_scan() {
+    if !CHECKED.with(|c| c.replace(true)) {
+        let _ = secantus_core::deadline::check_for_interrupt();
+    }
+}
+
 /// The interrupt checks mongod's planning makes, once per operation, from
 /// the outermost call into the planner (RM-360): one per index scan the
 /// access planner builds (`QueryPlannerAccess::makeLeafNode`) and one when

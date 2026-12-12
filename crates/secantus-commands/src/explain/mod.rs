@@ -56,7 +56,8 @@ use node::{num, Stats};
 pub(crate) use parsed::parsed_query;
 pub(crate) use plan::{
     begin_operation, is_id_point, near_refusal, plan_is_cached, planned_apart, planning_scope,
-    planning_spent, plans_again, plans_nothing, refused_plan, wildcard_hint_refusal,
+    planned_collection_scan, planning_spent, replanned, plans_again, plans_nothing, refused_plan,
+    wildcard_hint_refusal,
 };
 use plan::{Hint, Query};
 use secantus_core::collation::Collation;
@@ -695,7 +696,16 @@ pub(crate) fn sbe_pushdown(
     ) {
         return None;
     }
-    let is_view = |from: &str| crate::views::is_view(storage, db, from);
+    // A time-series collection is a view to mongod's `$lookup`: it resolves
+    // to the unpacking of its buckets, so the slot-based engine takes no
+    // `$lookup` of it (`DocumentSourceLookUp::determineSbeCompatibility`,
+    // RM-1101).
+    let is_view = |from: &str| {
+        crate::views::is_view(storage, db, from)
+            || storage
+                .get_collection_options(db, from)
+                .is_ok_and(|o| o.contains_key("timeseries"))
+    };
     // `queryFramework: "sbe"` (`trySbeEngine`) runs the find layer in SBE
     // with nothing pushed after it (RM-542).
     let try_sbe_engine =

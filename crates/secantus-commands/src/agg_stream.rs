@@ -119,6 +119,10 @@ struct PipelineLookup<'a> {
     /// The pipelines of the views `from` names, which mongod puts ahead of
     /// the lookup's own stages (`_resolvedPipeline`).
     view: Vec<Bson>,
+    /// `from` is a time-series collection: its view is the unpacking of the
+    /// buckets, read through a cursor stage and one stage of its own that
+    /// unpacks and filters (RM-1101).
+    time_series: bool,
 }
 
 /// The collection a `$lookup`'s `from` reads and the stages of the views
@@ -183,6 +187,9 @@ fn pipeline_lookup<'a>(
     } else if spec.get_array("pipeline").is_err() || spec.contains_key("foreignField") {
         return None;
     }
+    if let Some(sub) = time_series_lookup(storage, db, from, spec, joins) {
+        return Some(sub);
+    }
     let (base, view) = resolve_from(storage, db, from)?;
     // The stages its own pipeline runs: the view's, the `$match` of the join
     // and the lookup's, which are ones whose calls are counted, or a `$sort`
@@ -240,6 +247,52 @@ fn pipeline_lookup<'a>(
         once,
         joins,
         view,
+        time_series: false,
+    })
+}
+
+/// A `$lookup` on `localField` / `foreignField` over a time-series
+/// collection, which mongod runs as over a view: the sub-pipeline is
+/// `$_internalUnpackBucket` (the join's `$match` is its event filter) over
+/// the buckets, whose query carries the bucket-level predicates the filter
+/// gives. `None` for what is not modelled: a `pipeline` beside the join, a
+/// collation, a join on the meta or the time field (the default index
+/// answers those: its plan is another's), and a collection with an index of
+/// its own.
+fn time_series_lookup<'a>(
+    storage: &dyn Storage,
+    db: &str,
+    from: &str,
+    spec: &Document,
+    joins: Option<(&'a str, &'a str)>,
+) -> Option<PipelineLookup<'a>> {
+    let options = storage.get_collection_options(db, from).ok()?;
+    if !options.contains_key("timeseries") {
+        return None;
+    }
+    let (_, foreign) = joins?;
+    if options.contains_key("collation") || spec.contains_key("pipeline") {
+        return None;
+    }
+    let fields = crate::timeseries::Fields::of(&options)?;
+    let on = |path: &str, field: &str| root(path) == root(field);
+    if on(foreign, &fields.time) || fields.meta.as_deref().is_some_and(|m| on(foreign, m)) {
+        return None;
+    }
+    let default = fields.default_index().map(|(name, _)| name);
+    let own = storage.list_indexes(db, from).ok()?.iter().any(|i| {
+        i.get_str("name")
+            .is_ok_and(|n| n != "_id_" && Some(n) != default.as_deref())
+    });
+    if own {
+        return None;
+    }
+    Some(PipelineLookup {
+        from: from.to_string(),
+        once: false,
+        joins,
+        view: Vec::new(),
+        time_series: true,
     })
 }
 
@@ -821,6 +874,15 @@ fn build(
     cursor.cursor_stage = crate::stats_admin::has_stats(storage, ask.db, ask.coll);
     cursor.counted = cursor.modelled;
     cursor.in_plan = in_plan;
+    if buffered {
+        // `getTrialPeriodNumToReturn`: 101 results, or the query's limit.
+        let need = if limit > 0 { limit.min(101) } else { 101 };
+        // `shouldCacheQuery`: a query that matches everything and sorts
+        // nothing is not cached, so its plan is made anew each time.
+        let cacheable = !(query.filter.is_empty() && query.sort.is_none_or(|s| s.is_empty()))
+            && !query.filter.contains_key("$alwaysFalse");
+        cursor.plan = Some((plan.clone(), need, cacheable));
+    }
     // A `$lookup` mongod runs whole in its slot-based engine counts the
     // calls of its plan's stages (RM-1101).
     if sbe && !buffered {
@@ -2022,6 +2084,9 @@ struct AggStream {
     /// share one expression context, so one checker, over every outer
     /// document (RM-1101).
     sub_ticks: Vec<u32>,
+    /// A sub-pipeline's plan and the results its trial stops at, for the
+    /// works its plan cache entry holds (RM-1101).
+    plan: Option<(crate::explain::Node, i64, bool)>,
     /// The read's filter is an `_id` point query.
     express_lead: bool,
     /// The planning check of an express executor, which mongod makes when
@@ -2157,6 +2222,7 @@ impl AggStream {
             owed: vec![Pull::default(); stages_len],
             joined: None,
             sub_ticks: vec![secantus_core::deadline::FRESH_TICKS; stages_len],
+            plan: None,
             express_lead: false,
             express_check_owed: false,
             foreign_locked: false,
@@ -2198,6 +2264,10 @@ impl AggStream {
             self.sub_ticks[at] = secantus_core::deadline::ticks_to_check();
             secantus_core::deadline::resume_ticks(outer);
             return ticked.map_err(Into::into);
+        }
+        if sub.time_series {
+            let joins = sub.joins.map(|(l, f)| (l.to_string(), f.to_string()));
+            return self.run_time_series_sub_pipeline(storage, at, doc, &sub.from, joins);
         }
         let spec = self.stages[at]
             .as_document()
@@ -2262,8 +2332,8 @@ impl AggStream {
         {
             crate::lock_manager::note_secondary_collection_lock(&self.db, &sub.from)?;
         }
-        let trial =
-            crate::explain::plan_cache::forced_trial(storage, &self.db, &sub.from, &spec_key);
+        let forced = crate::explain::plan_cache::forced_run(storage, &self.db, &sub.from, &spec_key);
+        let trial = forced == crate::explain::plan_cache::Forced::Trial;
         // Its executor is prepared under a lock of its own (the global IS
         // grant, ticket and check of `AutoGetCollectionForRead`), let go
         // before the cursor stage's first load takes another (measured
@@ -2285,6 +2355,20 @@ impl AggStream {
             self.counted = false;
             return Ok(());
         };
+        // What the trial or the cached plan's run did to the cache entry.
+        if let Some((plan, need, true)) = inner.plan.take() {
+            crate::explain::order::settle_forced(
+                storage,
+                &self.db,
+                &sub.from,
+                &spec_key,
+                &vars,
+                self.collation.as_ref(),
+                &plan,
+                need,
+                forced,
+            );
+        }
         inner.summary = None;
         inner.modelled = true;
         inner.counted = true;
@@ -2347,6 +2431,83 @@ impl AggStream {
         };
         secantus_core::deadline::resume_ticks(outer);
         drained.and(ticked)
+    }
+
+    /// The sub-pipeline of a `$lookup` over a time-series collection for
+    /// `doc` (RM-1101): `$_internalUnpackBucket`, its event filter the
+    /// join's `$match`, behind a cursor stage over the buckets, run in the
+    /// classic engine (a query on the inner side of a `$lookup` is not SBE's).
+    /// A time-series collection's query is planned each time: the plan cache
+    /// holds none of its plans. Each buffer of buckets the cursor stage loads
+    /// (32, then twice as many) takes the global lock, and the two stages
+    /// tick the sub-pipeline's one checker: the unpacking stage once for each
+    /// measurement it returns and once for the end, the cursor stage once for
+    /// each bucket it hands over and once for its end
+    /// (`DocumentSourceInternalUnpackBucket::doGetNext` asks it for the next
+    /// bucket when its own is spent).
+    fn run_time_series_sub_pipeline(
+        &mut self,
+        storage: &dyn Storage,
+        at: usize,
+        doc: &Document,
+        from: &str,
+        joins: Option<(String, String)>,
+    ) -> Result<(), CommandError> {
+        let Some((local, foreign)) = joins else {
+            return Ok(());
+        };
+        let filter = crate::aggregate::lookup_filter(doc, &local, &foreign);
+        if self.command.contains_key("autocommit")
+            && !std::mem::replace(&mut self.foreign_locked, true)
+        {
+            crate::lock_manager::note_secondary_collection_lock(&self.db, &from)?;
+        }
+        // The executor is prepared under a lock of its own, let go before the
+        // cursor stage's first load takes another.
+        crate::lock_manager::let_statement_ticket_go();
+        crate::lock_manager::global_read()?;
+        crate::explain::plans_again();
+        crate::explain::planned_collection_scan();
+        crate::explain::plans_nothing();
+        let Some(mut scan) =
+            crate::ts_buckets::BucketScan::of(storage, &self.db, from, &self.ns, &filter)?
+        else {
+            self.counted = false;
+            return Ok(());
+        };
+        let (mut returned, mut buckets) = (0u64, 0u64);
+        loop {
+            crate::lock_manager::let_statement_ticket_go();
+            crate::lock_manager::global_read()?;
+            let want = scan.refill_size();
+            let read = scan.next_buffer(storage, want, BUFFER_BYTES)?;
+            buckets += read.buckets as u64;
+            let measurements = crate::util::decode_docs(read.docs)?;
+            let ran = crate::aggregate::run_segmented(
+                measurements,
+                &[Bson::Document(doc! { "$match": filter.clone() })],
+                &self.db,
+                Some(&from),
+                &self.vars,
+                storage,
+                self.collation.as_ref(),
+                &self.command,
+                None,
+            )?;
+            returned += ran.len() as u64;
+            // A buffer the executor fills to its count has not yet found
+            // the end of the buckets: the cursor stage loads again to learn
+            // it (`DocumentSourceCursor::loadBatch` stops at the count).
+            if read.exhausted && read.buckets < want {
+                break;
+            }
+        }
+        let outer = secantus_core::deadline::ticks_to_check();
+        secantus_core::deadline::resume_ticks(self.sub_ticks[at]);
+        let ticked = secantus_core::deadline::tick_stages(returned + 1 + buckets + 1);
+        self.sub_ticks[at] = secantus_core::deadline::ticks_to_check();
+        secantus_core::deadline::resume_ticks(outer);
+        ticked.map_err(Into::into)
     }
 
     /// The interrupt checks a streamed `$lookup`'s plan made while the batch
@@ -2802,7 +2963,12 @@ impl AggStream {
                     // Behind an `$unwind` the cursor pulls the unwound
                     // documents through the `$lookup` as a batch asks for
                     // them, so their sub-pipelines run then.
-                    let lazy = (self.start..i).any(|j| stage_name(&self.stages[j]) == "$unwind");
+                    // A `$limit` behind it pulls the documents as it counts
+                    // its own, and asks for no more once it has them.
+                    let lazy = (self.start..i).any(|j| stage_name(&self.stages[j]) == "$unwind")
+                        || self.stages[i + 1..]
+                            .iter()
+                            .any(|s| stage_name(s) == "$limit");
                     if stage_name(&self.stages[i]) == "$lookup" {
                         for (doc, t) in items.iter_mut() {
                             if lazy {
