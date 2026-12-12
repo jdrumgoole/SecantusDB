@@ -106,13 +106,47 @@ fn plain_union<'a>(storage: &dyn Storage, db: &str, stage: &'a Bson) -> Option<&
 /// first stage, or not at all (RM-1101). Its `from` and whether its
 /// sub-pipeline is built once, for every document.
 struct PipelineLookup<'a> {
-    from: &'a str,
+    /// The collection its query reads: the base of a view.
+    from: String,
     once: bool,
     /// The `localField` and `foreignField` of a lookup written without a
     /// `pipeline`: the classic engine runs it as the sub-pipeline of one
     /// `$match` built from each document's value
     /// (`DocumentSourceLookUp::makeMatchStageFromInput`), a correlated one.
+    /// Written beside a `pipeline`, the `$match` goes ahead of the pipeline's
+    /// stages and no cache serves any of them.
     joins: Option<(&'a str, &'a str)>,
+    /// The pipelines of the views `from` names, which mongod puts ahead of
+    /// the lookup's own stages (`_resolvedPipeline`).
+    view: Vec<Bson>,
+}
+
+/// The collection a `$lookup`'s `from` reads and the stages of the views
+/// between: `None` for a collection that is not there, a time-series one
+/// or one under a collation.
+fn resolve_from(storage: &dyn Storage, db: &str, from: &str) -> Option<(String, Vec<Bson>)> {
+    let mut base = from.to_string();
+    let mut view: Vec<Bson> = Vec::new();
+    for _ in 0..20 {
+        let options = storage.get_collection_options(db, &base).ok()?;
+        if options.contains_key("collation") || options.contains_key("timeseries") {
+            return None;
+        }
+        let Ok(on) = options.get_str("viewOn") else {
+            break;
+        };
+        let mut whole: Vec<Bson> = options
+            .get_array("viewPipeline")
+            .map(|p| p.to_vec())
+            .unwrap_or_default();
+        whole.append(&mut view);
+        view = whole;
+        base = on.to_string();
+    }
+    storage
+        .collection_exists(db, &base)
+        .unwrap_or(false)
+        .then_some((base, view))
 }
 
 fn pipeline_lookup<'a>(
@@ -123,6 +157,8 @@ fn pipeline_lookup<'a>(
 ) -> Option<PipelineLookup<'a>> {
     let spec = stage.as_document()?.get_document("$lookup").ok()?;
     let from = spec.get_str("from").ok()?;
+    let user: &[Bson] = spec.get_array("pipeline").map_or(&[], |p| p.as_slice());
+    let mut joins = None;
     if let Ok(local) = spec.get_str("localField") {
         // Only behind an `_id` point query, whose express executor leaves
         // the lookup to the classic engine; elsewhere the slot-based engine
@@ -130,51 +166,63 @@ fn pipeline_lookup<'a>(
         if !simple {
             return None;
         }
-        // A lookup on `localField` / `foreignField` alone, which the
-        // slot-based engine did not take (the stage is still among the
-        // classic ones): its sub-pipeline is correlated through every
-        // document (measured 8.2.11, 2026-12-11).
+        // A lookup on `localField` / `foreignField`, which the slot-based
+        // engine did not take (the stage is still among the classic ones):
+        // its sub-pipeline is correlated through every document (measured
+        // 8.2.11, 2026-12-11), and so is one beside a `pipeline`
+        // (2026-12-12).
         let foreign = spec.get_str("foreignField").ok()?;
-        let plain = spec.len() == 4 && spec.get_str("as").is_ok();
-        let options = storage.get_collection_options(db, from).ok()?;
-        return (plain
-            && storage.collection_exists(db, from).unwrap_or(false)
-            && !options.contains_key("viewOn")
-            && !options.contains_key("collation")
-            && !options.contains_key("timeseries"))
-        .then_some(PipelineLookup {
-            from,
-            once: false,
-            joins: Some((local, foreign)),
-        });
-    }
-    let pipeline = spec.get_array("pipeline").ok()?;
-    if spec.contains_key("localField") || spec.contains_key("foreignField") {
+        if spec.get_array("pipeline").is_ok() {
+            if spec.len() > 6 || spec.keys().any(|k| !LOOKUP_KEYS.contains(&k.as_str())) {
+                return None;
+            }
+        } else if spec.len() != 4 || spec.get_str("as").is_err() {
+            return None;
+        }
+        joins = Some((local, foreign));
+    } else if spec.get_array("pipeline").is_err() || spec.contains_key("foreignField") {
         return None;
     }
-    // The stages its own pipeline runs are ones whose calls are counted, or
-    // a `$sort`, which the query layer takes with the `$match` before it
-    // (RM-1101).
+    let (base, view) = resolve_from(storage, db, from)?;
+    // The stages its own pipeline runs: the view's, the `$match` of the join
+    // and the lookup's, which are ones whose calls are counted, or a `$sort`
+    // the query layer takes with the `$match` before it (RM-1101).
+    let mut pipeline: Vec<Bson> = view.clone();
+    if joins.is_some() {
+        pipeline.push(Bson::Document(bson::doc! { "$match": {} }));
+    }
+    pipeline.extend(user.iter().cloned());
     // A blocking stage of the classic engine and the stages after it,
     // whose own calls are ticks too (RM-1101).
-    let (front, tail) = split_blocking(pipeline);
-    if !front
+    let (front, tail) = split_blocking(&pipeline);
+    let runs = |s: &Bson| {
+        COUNTED_STAGES.contains(&stage_name(s))
+            || stage_name(s) == "$sort"
+            || (stage_name(s) == "$lookup" && pipeline_lookup(true, storage, db, s).is_some())
+            || (stage_name(s) == "$unionWith" && plain_union(storage, db, s).is_some())
+    };
+    // A stage after a `$unionWith` is one mongod copies into the union's
+    // own pipeline (`duplicateAcrossUnion`), whose checks are not modelled.
+    if pipeline
         .iter()
-        .all(|s| COUNTED_STAGES.contains(&stage_name(s)) || stage_name(s) == "$sort")
-        || !counts_blocking(tail)
+        .take(pipeline.len().saturating_sub(1))
+        .any(|s| stage_name(s) == "$unionWith")
     {
+        return None;
+    }
+    if !front.iter().all(runs) || !counts_blocking(tail) {
         return None;
     }
     let let_spec = spec.get_document("let").ok();
     let uses = |s: &Bson| crate::aggregate::uses_variable(s, let_spec);
-    let once = !pipeline.iter().any(uses);
+    let once = joins.is_none() && !pipeline.iter().any(uses);
     // A cache over a prefix of the stages that does not reach the first
     // correlated one is not modelled. The optimizer has moved each `$match`
     // ahead of a `$sort` and joined the `$match`es in a row into one, so
     // the first stage is that one (measured 8.2.11, 2026-12-11: `[{$match:
     // {y: 1}}, {$match: {$expr: ...$$v}}]` counts as the one `$match`, no
     // cache serving its first).
-    let optimized = crate::explain::hoist::hoist_runnable(pipeline);
+    let optimized = crate::explain::hoist::hoist_runnable(&pipeline);
     let matches_in_a_row = optimized
         .iter()
         .take_while(|s| stage_name(s) == "$match")
@@ -184,20 +232,26 @@ fn pipeline_lookup<'a>(
     } else {
         optimized.first().is_some_and(uses)
     };
-    if !once && !first_correlated {
+    if joins.is_none() && !once && !first_correlated {
         return None;
     }
-    let options = storage.get_collection_options(db, from).ok()?;
-    (storage.collection_exists(db, from).unwrap_or(false)
-        && !options.contains_key("viewOn")
-        && !options.contains_key("collation")
-        && !options.contains_key("timeseries"))
-    .then_some(PipelineLookup {
-        from,
+    Some(PipelineLookup {
+        from: base,
         once,
-        joins: None,
+        joins,
+        view,
     })
 }
+
+/// The fields a `$lookup` on `localField` may carry beside its `pipeline`.
+const LOOKUP_KEYS: &[&str] = &[
+    "from",
+    "localField",
+    "foreignField",
+    "as",
+    "let",
+    "pipeline",
+];
 
 /// The stages of a sub-pipeline that map one document to one.
 fn maps_one_to_one(stage: &Bson) -> bool {
@@ -557,8 +611,14 @@ fn build(
     let hoisted = crate::explain::hoist::hoist_runnable(ask.pipeline);
     // The read and the stages SBE takes run in its engine, as when the
     // pipeline is read whole; a pipeline SBE takes part of is read whole.
-    let pushed =
-        crate::explain::sbe_pushdown(storage, ask.db, ask.coll, &hoisted, ask.hint, ask.collation);
+    // A sub-pipeline's query is run with the plan cache forced on, in the
+    // classic engine: a `$lookup` among its stages is a classic one too
+    // (measured 8.2.11, 2026-12-12).
+    let pushed = if buffered {
+        None
+    } else {
+        crate::explain::sbe_pushdown(storage, ask.db, ask.coll, &hoisted, ask.hint, ask.collation)
+    };
     let sbe = pushed.is_some();
     // A `$lookup` mongod runs in its slot-based engine with classic stages
     // after it: the plan fills the cursor stage's buffers, which the stages
@@ -2153,22 +2213,21 @@ impl AggStream {
                 }
             }
         }
-        let pipeline: Vec<Bson> = match sub.joins {
-            Some((local, foreign)) => vec![Bson::Document(bson::doc! {
+        let mut pipeline: Vec<Bson> = sub.view.clone();
+        if let Some((local, foreign)) = sub.joins {
+            pipeline.push(Bson::Document(bson::doc! {
                 "$match": crate::aggregate::lookup_filter(doc, local, foreign)
-            })],
-            None => spec
-                .get_array("pipeline")
-                .map(|p| {
-                    p.iter()
-                        .map(|s| crate::aggregate::bind_let_constants(s, let_spec, &vars))
-                        .collect()
-                })
-                .unwrap_or_default(),
-        };
+            }));
+        }
+        if let Ok(user) = spec.get_array("pipeline") {
+            pipeline.extend(
+                user.iter()
+                    .map(|s| crate::aggregate::bind_let_constants(s, let_spec, &vars)),
+            );
+        }
         let ask = Ask {
             db: &self.db,
-            coll: sub.from,
+            coll: &sub.from,
             ns: &self.ns,
             pipeline: split_blocking(&pipeline).0,
             hint: None,
@@ -2186,25 +2245,25 @@ impl AggStream {
         // check of its own, and the rest run the cached plan.
         // The plan cache keys the sub-pipeline's query by its shape: two
         // `$lookup`s of one shape share an entry, whatever their `as`.
-        let spec_key = match sub.joins {
-            Some((_, foreign)) => format!("joins:{foreign}"),
-            None => format!(
-                "{}|{}",
-                Bson::Array(spec.get_array("pipeline").cloned().unwrap_or_default()),
-                let_spec.map_or(String::new(), |l| l
-                    .keys()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(","))
-            ),
-        };
+        let spec_key = format!(
+            "{}|{}|{}|{}",
+            sub.joins
+                .map_or(String::new(), |(_, foreign)| format!("joins:{foreign}")),
+            Bson::Array(sub.view.clone()),
+            Bson::Array(spec.get_array("pipeline").cloned().unwrap_or_default()),
+            let_spec.map_or(String::new(), |l| l
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(","))
+        );
         if self.command.contains_key("autocommit")
             && !std::mem::replace(&mut self.foreign_locked, true)
         {
-            crate::lock_manager::note_secondary_collection_lock(&self.db, sub.from)?;
+            crate::lock_manager::note_secondary_collection_lock(&self.db, &sub.from)?;
         }
         let trial =
-            crate::explain::plan_cache::forced_trial(storage, &self.db, sub.from, &spec_key);
+            crate::explain::plan_cache::forced_trial(storage, &self.db, &sub.from, &spec_key);
         // Its executor is prepared under a lock of its own (the global IS
         // grant, ticket and check of `AutoGetCollectionForRead`), let go
         // before the cursor stage's first load takes another (measured

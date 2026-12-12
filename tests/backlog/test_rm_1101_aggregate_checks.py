@@ -8,9 +8,10 @@ Fixed, 2026-12-11 too: the classic `$lookup` with a `pipeline` (a
 sub-pipeline for each local document, or one cached for them all) and the
 `$unwind` it absorbs, and one behind a blocking `$sort`. Fixed, 2026-12-12:
 a `$project` the find layer takes ahead of a `$lookup`, and a `$lookup` over
-a clustered foreign collection. Open: a `$lookup` over a view or a
-time-series collection, one whose sub-pipeline holds a `$lookup` or a
-`$unionWith`, and one with both a `pipeline` and `localField`.
+a clustered foreign collection. Fixed, 2026-12-12 too: a `$lookup` over a
+view, one whose sub-pipeline holds a `$lookup` or a `$unionWith`, and one
+with both a `pipeline` and `localField`. Open: a `$lookup` over a
+time-series collection.
 Fixed, 2026-12-10: `$sample`
 (through the random cursor or a top-k sorter), `$facet` (its tee buffer) and
 `$unionWith` (a sub-pipeline with a checker of its own).
@@ -757,20 +758,161 @@ def test_a_lookup_over_a_clustered_foreign_collection_counts_its_interrupt_check
     assert _checks(rust_mongo, False, _LOOKUP, setup, both) == theirs
 
 
+def _seed_foreign(n: int = 300, m: int = 40) -> Any:
+    """`n` local documents, `m` foreign ones and views over them."""
+
+    def setup(db: Any) -> None:
+        db.c.insert_many([{"_id": i, "x": i % 17, "y": i % 3} for i in range(n)])
+        db.f.insert_many([{"_id": i, "x": i % 17, "y": i % 3} for i in range(m)])
+        db.o.insert_many([{"_id": i, "x": i} for i in range(3)])
+        db.create_collection("v", viewOn="f", pipeline=[{"$match": {}}])
+        db.create_collection(
+            "v2", viewOn="f", pipeline=[{"$match": {"y": {"$lt": 2}}}, {"$project": {"x": 1}}]
+        )
+        db.create_collection("vv", viewOn="v2", pipeline=[{"$addFields": {"q": 1}}])
+
+    return setup
+
+
+def _lookup(from_: str, **spec: Any) -> list:
+    return [{"$lookup": {"from": from_, "as": "j", **spec}}]
+
+
+_LET_X = {"let": {"v": "$x"}}
+_EQ_X = {"$match": {"$expr": {"$eq": ["$x", "$$v"]}}}
+
+# mongod 8.2.11 (2026-12-12) runs a `$lookup` the slot-based engine does not
+# take (a view, a `pipeline` beside `localField`, one in another's
+# sub-pipeline) in the classic engine, a sub-pipeline for each local
+# document: the view's stages first, then the `$match` `localField` makes
+# (`DocumentSourceLookUp::_resolvedPipeline`), then the lookup's own, with a
+# cache over a prefix no `let` variable reaches only where there is no
+# `localField`. A `$lookup` or `$unionWith` among the sub-pipeline's stages
+# runs as one of the top level's does, with an expression context (and so a
+# checker) rebuilt for each document it is given.
+_CLASSIC_SHAPES = {
+    "view": _lookup(from_="v", localField="x", foreignField="x"),
+    "view with a project": _lookup(from_="v2", localField="x", foreignField="x"),
+    "view over a view": _lookup(from_="vv", localField="x", foreignField="x"),
+    "view with a pipeline": _lookup(from_="v2", **_LET_X, pipeline=[_EQ_X]),
+    "view with an uncorrelated pipeline": _lookup(from_="v2", pipeline=[{"$match": {"y": 1}}]),
+    "view then unwind": [
+        *_lookup(from_="v", localField="x", foreignField="x"),
+        {"$unwind": "$j"},
+    ],
+    "pipeline beside localField": _lookup(from_="f", localField="x", foreignField="x", pipeline=[]),
+    "pipeline beside localField with a project": _lookup(
+        from_="f", localField="x", foreignField="x", pipeline=[{"$project": {"y": 1}}]
+    ),
+    "pipeline beside localField with let": _lookup(
+        from_="f",
+        localField="x",
+        foreignField="x",
+        **{"let": {"v": "$y"}},
+        pipeline=[{"$match": {"$expr": {"$eq": ["$y", "$$v"]}}}],
+    ),
+    "pipeline beside localField then unwind": [
+        *_lookup(from_="f", localField="x", foreignField="x", pipeline=[]),
+        {"$unwind": "$j"},
+    ],
+    "nested lookup on localField": _lookup(
+        from_="f",
+        **_LET_X,
+        pipeline=[_EQ_X, *_lookup(from_="f", localField="x", foreignField="x")],
+    ),
+    "nested lookup on a view": _lookup(
+        from_="f",
+        **_LET_X,
+        pipeline=[_EQ_X, *_lookup(from_="v", localField="x", foreignField="x")],
+    ),
+    "nested pipeline lookup": _lookup(
+        from_="f",
+        **_LET_X,
+        pipeline=[
+            _EQ_X,
+            *_lookup(
+                from_="f",
+                **{"let": {"w": "$y"}},
+                pipeline=[{"$match": {"$expr": {"$eq": ["$y", "$$w"]}}}],
+            ),
+        ],
+    ),
+    "nested lookup then a project": _lookup(
+        from_="f",
+        **_LET_X,
+        pipeline=[
+            _EQ_X,
+            *_lookup(from_="f", pipeline=[{"$match": {"y": 1}}]),
+            {"$project": {"j": 1}},
+        ],
+    ),
+    "nested lookup then an unwind": _lookup(
+        from_="f",
+        **_LET_X,
+        pipeline=[
+            _EQ_X,
+            *_lookup(from_="f", pipeline=[{"$match": {"y": 1}}]),
+            {"$unwind": "$j"},
+        ],
+    ),
+    "nested lookup with no match ahead of it": _lookup(
+        from_="f", pipeline=[*_lookup(from_="f", localField="x", foreignField="x")]
+    ),
+    "union": _lookup(from_="f", **_LET_X, pipeline=[_EQ_X, {"$unionWith": "o"}]),
+    "union of a larger collection": _lookup(
+        from_="f", **_LET_X, pipeline=[_EQ_X, {"$unionWith": "c"}]
+    ),
+    "union with nothing before it": _lookup(from_="f", pipeline=[{"$unionWith": "o"}]),
+    "union beside localField": _lookup(
+        from_="f", localField="x", foreignField="x", pipeline=[{"$unionWith": "o"}]
+    ),
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("label", list(_CLASSIC_SHAPES))
+def test_a_classic_lookup_over_a_view_or_with_nested_stages_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str
+) -> None:
+    """300 local documents and 40 foreign ones: a `$lookup` over a view
+    counts 215 on the `aggregate` and 410 on the `getMore`, one beside
+    `localField` and `pipeline` 215 and 410, one in another's sub-pipeline
+    696 and 1,355, as mongod 8.2.11 does (2026-12-12; this server printed
+    none)."""
+    pipeline = _CLASSIC_SHAPES[label]
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, _seed_foreign(), both)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, _seed_foreign(), both) == theirs
+
+
 @pytest.mark.backlog("RM-1101")
-def test_a_lookup_over_a_view_counts_its_interrupt_checks(rust_mongo: Any, mongod_rs: Any) -> None:
-    """A `$lookup` on `localField` whose foreign collection is a view (300
-    local documents, 40 foreign): mongod 8.2.11 runs the view's pipeline as
-    a sub-pipeline for each local document and counts 215 on the `aggregate`
-    and 410 on the `getMore` (2026-12-12); this server prints none, as
-    it builds no plan for a view."""
+def test_a_lookup_over_a_time_series_collection_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """A `$lookup` on `localField` whose foreign collection is a time-series
+    one (300 local documents, 40 foreign): mongod 8.2.11 counts 316 on the
+    `aggregate` and 612 on the `getMore` (2026-12-12); this server counts 5
+    and 4, as over a plain collection. mongod runs the lookup as it does
+    over a view, the unpacking in its slot-based engine: 3 checks for each
+    local document (a plan's, the global lock's grant and the cursor stage's
+    first load, whatever the buckets or measurements) and one tick for each
+    measurement the sub-pipeline returns; the residue (5 more checks over
+    400 measurements for 101 documents, 11 over 800) is not explained."""
+    import datetime
 
     def setup(db: Any) -> None:
         db.c.insert_many([{"_id": i, "x": i % 17} for i in range(300)])
-        db.f.insert_many([{"_id": i, "x": i % 17} for i in range(40)])
-        db.create_collection("v", viewOn="f", pipeline=[{"$match": {}}])
+        db.create_collection("t", timeseries={"timeField": "ts"})
+        start = datetime.datetime(2026, 1, 1)
+        db.t.insert_many(
+            [
+                {"ts": start + datetime.timedelta(minutes=i), "x": i % 17, "meta": 1}
+                for i in range(40)
+            ]
+        )
 
-    lookup = [{"$lookup": {"from": "v", "localField": "x", "foreignField": "x", "as": "j"}}]
+    lookup = [{"$lookup": {"from": "t", "localField": "x", "foreignField": "x", "as": "j"}}]
     both = ("aggregate", "getMore")
     theirs = _checks(mongod_rs, True, lookup, setup, both)
     assert theirs and all(c is not None for c in theirs), theirs
