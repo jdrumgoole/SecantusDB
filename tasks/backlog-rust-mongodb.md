@@ -1005,11 +1005,16 @@ These are explicit non-goals. Don't add them without a reason.
       and one behind an `$unwind` of another runs its sub-pipelines as a batch
       pulls each unwound document
       (`test_a_second_lookup_after_an_unwind_runs_only_for_the_documents_a_batch_returns`).
+      Since 2026-12-12 the cursor stage's pulled buffers behind a slot-based
+      `$lookup` are cut by what the results weigh, as mongod's are
+      (`DocumentSourceCursor` adds up `Document::getApproximateSize()` and
+      stops past 4 MB; `doc_size.rs` ports it, the Linux sizes, a joined
+      document held as BSON), measured against mongod over joined arrays of
+      20 to 1,500 documents
+      (`test_a_lookup_whose_joined_arrays_fill_the_pulled_buffers_by_their_bytes`).
       What is still open: a `$lookup` behind a `$project`
-      of its own that the plan does not take (a find layer's projection), or
-      whose pulled buffers are cut by their bytes (a joined array of about
-      300 documents in each of 200 results: mongod's 6 on the `getMore`,
-      ours 4); a `pipeline` `$lookup` whose first stage no `let` variable
+      of its own that the plan does not take (a find layer's projection;
+      mongod counts 5 and 4 over 150 documents, this server none); a `pipeline` `$lookup` whose first stage no `let` variable
       reaches but a later one does behind a stage that is not a `$match` (the
       cache serves a prefix; `$match`es in a row are one stage and count as
       one), whose own pipeline holds a nested `$lookup` or a `$unionWith`,
@@ -1033,7 +1038,7 @@ These are explicit non-goals. Don't add them without a reason.
       checker, with the plan cache's entry shared by queries of one shape
       (`test_a_lookup_whose_sub_pipeline_blocks_counts_its_interrupt_checks`,
       `test_a_lookup_followed_by_a_lookup_or_an_unwind_counts_its_interrupt_checks`).
-      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_lookup_whose_joined_arrays_fill_the_pulled_buffers_by_their_bytes
+      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_lookup_behind_a_find_layer_projection_counts_its_interrupt_checks
       Backlog-ID: RM-1101
 - [ ] **A `createIndexes` that fails, and the other DDL, print no
       `numInterruptChecks`.** mongod 8.2.11 counts `create` 13 and `drop` 17
