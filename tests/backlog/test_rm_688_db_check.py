@@ -707,6 +707,13 @@ def test_extra_index_keys_batches_end_among_identical_keys(
         # server's runs of cases 1 and 4 ended a batch early twice in 120 s,
         # each with 1.3 s between two health records (2026-12-12). A run with
         # such a gap is made again; six in a row fail, naming the gaps.
+        # mongod 8.2.11 does the same (measured 2026-12-12, macOS arm64):
+        # stopped for 1.3 s at a time with SIGSTOP, then run for 3 to 50 ms
+        # at random, it made 316 runs of cases 0 to 3 of this list; 113 had
+        # a gap of 900 ms or more between health records, and one of them
+        # (case 0, gap 1,309 ms) wrote five batches where an undisturbed
+        # run writes four. The other 112 were stalls between batches, or
+        # before the first one, and changed nothing.
         seen: list = []
         for _ in range(ATTEMPTS):
             out = _run(client, {"dbCheck": "same", **EXTRA, **options}, gaps=seen)

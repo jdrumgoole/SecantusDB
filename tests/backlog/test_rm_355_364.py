@@ -1787,7 +1787,9 @@ def test_a_sorted_or_counts_its_interrupt_checks(rust_mongo: Any, mongod_rs: Any
     assert answers["rust"] == answers["mongod"]
 
 
-def _parked_flusher_op(client: Any, op: Any, d: Any, settle: float = 0.5) -> Any:
+def _parked_flusher_op(
+    client: Any, op: Any, d: Any, settle: float = 0.5, command: str = "findAndModify"
+) -> Any:
     """Run `op(d)` with the journal flusher held until the operation is
     PARKED in its majority wait, and not for a time: a hold released on a
     timer let `mongod` finish the wait before it was entered (25 checks, not
@@ -1795,7 +1797,7 @@ def _parked_flusher_op(client: Any, op: Any, d: Any, settle: float = 0.5) -> Any
     one released on the count; CI run of 2026-12-10), and a flusher left
     running races the write's own wait the same way. The operation is parked
     once its `numInterruptChecks`, which `currentOp` lists, has stood still
-    for `settle` seconds."""
+    for `settle` seconds. `command` names the operation in `currentOp`."""
     set_reply = client.admin.command("configureFailPoint", _FLUSHER, mode="alwaysOn")
     failed: list[BaseException] = []
 
@@ -1823,7 +1825,7 @@ def _parked_flusher_op(client: Any, op: Any, d: Any, settle: float = 0.5) -> Any
             ours = client.admin.aggregate(
                 [
                     {"$currentOp": {"allUsers": True}},
-                    {"$match": {"ns": f"{d.name}.c", "command.findAndModify": "c"}},
+                    {"$match": {"ns": f"{d.name}.c", f"command.{command}": "c"}},
                 ]
             )
             now = time.monotonic()
@@ -2239,18 +2241,27 @@ def test_the_first_retryable_write_of_a_session_reads_its_history(
 
 
 @pytest.mark.backlog_fixed("RM-355")
-def test_a_session_the_catalog_has_seen_reads_no_history(rust_mongo: Any, mongod_rs: Any) -> None:
+def test_a_session_the_catalog_has_seen_reads_no_history(
+    rust_mongo_test_commands: Any, mongod_rs_test_commands: Any
+) -> None:
     """A write of a session the catalog already holds takes none of it (the
-    third write of a session, measured 2026-12-10: 3 admissions, 19 checks)."""
+    third write of a session, measured 2026-12-10: 3 admissions, 19 checks).
+    The journal flusher is held until the write is parked in its majority
+    wait, as for `findAndModify` (`_parked_flusher_op`): a flusher that
+    finishes first spares the wait one check (18, mongod on a Linux runner,
+    CI run 48932945943)."""
     answers = {}
-    for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
+    for server, client, is_mongod in (
+        ("rust", rust_mongo_test_commands, False),
+        ("mongod", mongod_rs_test_commands, True),
+    ):
 
         def setup(d: Any) -> Any:
             seed(d)
             d.c.insert_one({"_id": 600})  # the pooled session's first write
 
-        def op(d: Any) -> None:
-            d.c.insert_one({"_id": 601})
+        def op(d: Any, client: Any = client) -> None:
+            _parked_flusher_op(client, lambda d: d.c.insert_one({"_id": 601}), d, command="insert")
 
         with no_timed_yields(client):
             lines, _ = logged(

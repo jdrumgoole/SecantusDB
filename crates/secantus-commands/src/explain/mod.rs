@@ -4242,12 +4242,8 @@ fn lookup_joins(
             });
             continue;
         }
-        let options = storage.get_collection_options(db, from).unwrap_or_default();
         // A foreign collection's default collation is its indexes': the
         // query's collation decides which of them can be seeked.
-        if options.contains_key("clusteredIndex") {
-            return None;
-        }
         let t = target_in(storage, db, from).ok()?;
         // An index whose first field is a path above or below the foreign
         // field is not one mongod's rules (`determineLookupStrategy`) were
