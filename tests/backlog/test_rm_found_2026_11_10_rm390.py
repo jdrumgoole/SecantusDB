@@ -31,8 +31,36 @@ DOCS = 100_000
 # `REGRESSED RM-390`, with no word of which test or how far its write got.
 SEEN: dict[str, Any] = {}
 
+# A run that wrote nothing is one the machine held off the CPU past the
+# budget before its first interrupt check, and is made again, up to this
+# many times. mongod 8.2.11 does the same under the same hold (measured
+# 2026-12-12, a `deleteMany` of 100,000 clustered documents through index
+# `a_1`, `maxTimeMS: 30`, the process stopped for 100 ms of every 101 ms
+# with SIGSTOP / SIGCONT): 4 of 40 runs wrote 0 documents, the other 36
+# 48 to 100. This server's runs wrote 0 in none of 40 there and in none
+# of 30 under sixteen busy loops, but did once in the RM gate's 12 pytest
+# workers (2026-12-12; elapsed 275 ms of a 30 ms budget, load 6.8). The
+# defect this guards against, a read of every candidate before the first
+# write, writes nothing in EVERY run (about 1.25 s each), so six runs that
+# all wrote nothing fail, naming each one's elapsed time and load.
+ATTEMPTS = 6
+
 
 def _write_out_of_time(client: Any, plan: str, op: str, budget: int = 30) -> tuple:
+    """`_write_out_of_time_once`, made again while it wrote nothing (up to
+    `ATTEMPTS` times); the answer of the last run."""
+    key = type(client).__name__ + str(id(client))
+    runs: list = []
+    for _ in range(ATTEMPTS):
+        answer = _write_out_of_time_once(client, plan, op, budget)
+        runs.append(SEEN[key])
+        SEEN[key] = runs
+        if answer[1] or answer[0] != ("err", 50):
+            break
+    return answer
+
+
+def _write_out_of_time_once(client: Any, plan: str, op: str, budget: int = 30) -> tuple:
     """An updateMany (`$inc: {n: 1}`) or a deleteMany of 100,000 documents
     with `maxTimeMS: budget`, its read `plan`: `clustered-index` reads index
     `a_1` of a collection clustered by `_id`, `clustered-compound` reads

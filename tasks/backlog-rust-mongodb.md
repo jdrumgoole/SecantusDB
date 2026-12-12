@@ -1012,9 +1012,14 @@ These are explicit non-goals. Don't add them without a reason.
       document held as BSON), measured against mongod over joined arrays of
       20 to 1,500 documents
       (`test_a_lookup_whose_joined_arrays_fill_the_pulled_buffers_by_their_bytes`).
-      What is still open: a `$lookup` behind a `$project`
-      of its own that the plan does not take (a find layer's projection;
-      mongod counts 5 and 4 over 150 documents, this server none); a `pipeline` `$lookup` whose first stage no `let` variable
+      Since 2026-12-12 a `$lookup` behind a `$project` the find layer takes
+      counts too
+      (`test_a_lookup_behind_a_find_layer_projection_counts_its_interrupt_checks`;
+      the plan's projection ticks no checker, so the count is the plain
+      `$lookup`'s over the same rows).
+      What is still open: a `$lookup` over a clustered foreign collection
+      (mongod counts 5 and 4 over 150 documents as over a plain one, this
+      server none); a `pipeline` `$lookup` whose first stage no `let` variable
       reaches but a later one does behind a stage that is not a `$match` (the
       cache serves a prefix; `$match`es in a row are one stage and count as
       one), whose own pipeline holds a nested `$lookup` or a `$unionWith`,
@@ -1038,7 +1043,7 @@ These are explicit non-goals. Don't add them without a reason.
       checker, with the plan cache's entry shared by queries of one shape
       (`test_a_lookup_whose_sub_pipeline_blocks_counts_its_interrupt_checks`,
       `test_a_lookup_followed_by_a_lookup_or_an_unwind_counts_its_interrupt_checks`).
-      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_lookup_behind_a_find_layer_projection_counts_its_interrupt_checks
+      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_lookup_over_a_clustered_foreign_collection_counts_its_interrupt_checks
       Backlog-ID: RM-1101
 - [ ] **A `createIndexes` that fails, and the other DDL, print no
       `numInterruptChecks`.** mongod 8.2.11 counts `create` 13 and `drop` 17
@@ -1308,18 +1313,19 @@ about forty such points; these are the ones measured.
       stream does not yet read), or to page each of those reads into the
       write as `bounded_span_pages` does; none of those shapes is probed
       against mongod yet.
-      A `backlog_fixed` RM-390 test regressed once in an RM gate at high
-      load (2026-11-23), unrecorded as to which. Not reproduced: 44 loops
-      of all nine tests (four in parallel, load up to 54, debug build, mongod
-      8.2.11), none failing; mongod alone wrote 5,210-9,064 of 100,000
-      (30 ms, 25 repeats, load ~27) and stopped within 68 ms; this server
-      always wrote 1,000 (one page, 153-185 ms, deadline checked per
-      page), so the one-index shapes cannot write nothing. The suspect is
-      the contested pair (a plan trial of about 30 ms before the first
-      write, against 150 / 400 ms), already widened twice for CI load. The
-      tests now put the plan, budget, written count, elapsed time and
-      load average in their assertion message; read that on the next
-      failure before changing a budget.
+      A `backlog_fixed` RM-390 test regressed in an RM gate (2026-11-23,
+      unrecorded as to which) and again on 2026-12-12 (`..._whatever_its_plan[delete]`:
+      this server wrote nothing, elapsed 275 ms of a 30 ms budget, load 6.8,
+      12 pytest workers). The cause is the process held off the CPU past the
+      budget before its first interrupt check, which mongod does under the
+      same hold (SIGSTOP / SIGCONT, 1 ms running of 101: 4 of 40 runs wrote
+      0, mongod 8.2.11, 2026-12-12); this server wrote 0 in none of 40 there
+      nor in 30 under sixteen busy loops. A run that wrote nothing is now
+      made again (up to six, the defect itself writes nothing every time)
+      and fails naming each run's elapsed time and load. Its first page of
+      about 450 to 1,000 documents is read before the first delete, where
+      mongod's first write is about a millisecond in: no divergence in the
+      answer, a wider window for a hold.
       Backlog-ID: RM-390
       Verify: none -- the compound residual and `$in` reads this item's
       gap tests measured are paged
