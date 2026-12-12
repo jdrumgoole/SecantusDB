@@ -5299,6 +5299,10 @@ fn and_scans(
     for p in parts {
         match p.get_array("$or") {
             Ok(branches) if p.len() == 1 => ors.push(branches),
+            // An `$expr` is no predicate the enumerator tags: its twin
+            // predicates beside it are (`$_internalExprEq` and its range
+            // siblings), planned as the equality or range they bound.
+            _ if p.len() == 1 && p.contains_key("$expr") => {}
             _ if p.keys().any(|k| k.starts_with('$')) => return None,
             _ => own_parts.push(p.clone()),
         }

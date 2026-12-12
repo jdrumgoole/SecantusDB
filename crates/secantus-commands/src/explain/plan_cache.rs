@@ -219,6 +219,27 @@ pub(crate) fn forced_run(
     })
 }
 
+/// The plan cache's shape of a `$lookup` sub-pipeline's query: its filter
+/// with the constants taken out (`encodeClassic`), so that queries that
+/// differ in a constant share an entry as mongod's do (RM-1101). `None`
+/// for a form the key does not encode.
+pub(crate) fn forced_shape(query: &super::PipelineQuery) -> Option<String> {
+    let parsed = super::parsed_query(&query.filter);
+    let e = super::cache_key::parse(&parsed)?;
+    Some(super::cache_key::shape(
+        &e,
+        &super::cache_key::Parts {
+            sort: query.sort.as_ref(),
+            projection: query.projection.as_ref(),
+            collation: None,
+            distinct: None,
+            distinct_backward: false,
+            sbe: false,
+            subplanner: false,
+        },
+    ))
+}
+
 /// How a `$lookup` sub-pipeline's query is run, as [`forced_run`] says.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Forced {

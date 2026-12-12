@@ -103,6 +103,42 @@ fn plain_union<'a>(storage: &dyn Storage, db: &str, stage: &'a Bson) -> Option<&
         .then_some(from)
 }
 
+/// A `$unionWith` with no collection, whose pipeline begins with a
+/// `$documents` of a literal array and holds, after it, only stages of the
+/// classic engine whose calls are counted here: the stages mongod desugars
+/// `$documents` into (`DocumentSourceDocuments::createFromBson`: a `$queue`
+/// of one empty document, a `$project` of the array, an `$unwind` of it and
+/// a `$replaceRoot` of its elements) and those after it, as the optimizer
+/// leaves them, whose calls tick
+/// the sub-pipeline's own checker (RM-1101; r8.2.11).
+fn documents_union(stage: &Bson) -> Option<Vec<Bson>> {
+    let spec = stage.as_document()?.get_document("$unionWith").ok()?;
+    if spec.len() != 1 {
+        return None;
+    }
+    let user = spec.get_array("pipeline").ok()?;
+    let first = user.first()?.as_document()?;
+    let Some(Bson::Array(_)) = first.get("$documents").filter(|_| first.len() == 1) else {
+        return None;
+    };
+    if !user[1..]
+        .iter()
+        .all(|s| COUNTED_STAGES.contains(&stage_name(s)))
+    {
+        return None;
+    }
+    let field = "_tempDocumentsField";
+    let mut stages = vec![
+        Bson::Document(doc! { "$project": { field: first.get("$documents")?.clone() } }),
+        Bson::Document(doc! { "$unwind": format!("${field}") }),
+        Bson::Document(doc! { "$replaceRoot": { "newRoot": format!("${field}") } }),
+    ];
+    stages.extend(user[1..].iter().cloned());
+    // The optimizer moves a `$match` or a `$skip` behind them ahead of the
+    // `$replaceRoot`, as it does in `explain`'s listing.
+    Some(crate::explain::hoist::hoist_runnable(&stages))
+}
+
 /// A `$lookup` that runs a sub-pipeline for each document it is given, in the
 /// classic engine: a `pipeline` over a plain collection that exists (no
 /// `localField` / `foreignField`), correlated through its `let` from its
@@ -617,6 +653,196 @@ fn build(
     ask: &Ask,
     buffered: bool,
 ) -> Result<Option<(AggStream, Vec<String>)>, CommandError> {
+    // A `$match` on the unwound field of a `$lookup` that absorbed its
+    // `$unwind` is a stage of the `$lookup`'s own (RM-1101).
+    let Some(absorbed) = absorb_lookup_matches(storage, ask) else {
+        return build_read(storage, ask, buffered);
+    };
+    let ask = Ask {
+        pipeline: &absorbed,
+        db: ask.db,
+        coll: ask.coll,
+        ns: ask.ns,
+        hint: ask.hint,
+        vars: ask.vars,
+        batch_size: ask.batch_size,
+        command: ask.command,
+        collation: ask.collation,
+        direct: ask.direct,
+    };
+    build_read(storage, &ask, buffered)
+}
+
+/// The pipeline with each `$match` on the field a `$lookup` unwinds that
+/// follows the `$unwind` the `$lookup` absorbed taken into the `$lookup`,
+/// as `DocumentSourceLookUp::doOptimizeAt` does (r8.2.11): the predicates
+/// with the `as` prefix taken off (`_additionalFilter`) are a `$match` at
+/// the end of the sub-pipeline, joined with the one `localField` and
+/// `foreignField` make, so the stage no longer runs in the slot-based
+/// engine (`$LUM` is `notCompatible`) and the `$match` is no stage of the
+/// pipeline. `None` when there is none.
+fn absorb_lookup_matches(storage: &dyn Storage, ask: &Ask) -> Option<Vec<Bson>> {
+    if ask.collation.is_some() || !ask.pipeline.iter().any(|s| stage_name(s) == "$match") {
+        return None;
+    }
+    // `$match`es in a row are one stage by the time the `$lookup` is asked
+    // to absorb one (`DocumentSourceMatch::doOptimizeAt` joins them).
+    let mut joined: Vec<Bson> = Vec::with_capacity(ask.pipeline.len());
+    for stage in ask.pipeline {
+        let this = match_of(stage);
+        let before = joined.last().and_then(match_of);
+        match (before, this) {
+            (Some(before), Some(this)) => {
+                let mut all = match before.get_array("$and") {
+                    Ok(parts) if before.len() == 1 => parts.clone(),
+                    _ => vec![Bson::Document(before.clone())],
+                };
+                all.push(Bson::Document(this.clone()));
+                joined.pop();
+                joined.push(Bson::Document(doc! { "$match": { "$and": all } }));
+            }
+            _ => joined.push(stage.clone()),
+        }
+    }
+    let stages = crate::explain::hoist::hoist_runnable(&joined);
+    let mut out: Vec<Bson> = Vec::with_capacity(stages.len());
+    let mut changed = false;
+    let mut at = 0;
+    while at < stages.len() {
+        out.push(stages[at].clone());
+        at += 1;
+        let Some(lookup) = out.last().and_then(lookup_to_absorb_into) else {
+            continue;
+        };
+        let (from, as_field) = lookup;
+        // An `$unwind` of the `as` that keeps no empty arrays and no
+        // indexes, then the `$match`es on it.
+        let Some(unwind) = stages.get(at) else {
+            continue;
+        };
+        let plain_unwind = match unwind.as_document().filter(|d| d.len() == 1) {
+            Some(d) => match d.get("$unwind") {
+                Some(Bson::String(p)) => p.strip_prefix('$') == Some(as_field.as_str()),
+                Some(Bson::Document(u)) => {
+                    u.get_str("path")
+                        .is_ok_and(|p| p.strip_prefix('$') == Some(as_field.as_str()))
+                        && !u.contains_key("includeArrayIndex")
+                        && !matches!(u.get("preserveNullAndEmptyArrays"), Some(b) if crate::util::truthy(b))
+                        && u.keys()
+                            .all(|k| ["path", "preserveNullAndEmptyArrays"].contains(&k.as_str()))
+                }
+                _ => false,
+            },
+            None => false,
+        };
+        if !plain_unwind {
+            continue;
+        }
+        let from_options = storage.get_collection_options(ask.db, &from).ok()?;
+        if from_options.contains_key("collation") {
+            continue;
+        }
+        let mut filters: Vec<Bson> = Vec::new();
+        let mut taken = 1;
+        while let Some(m) = stages.get(at + taken).and_then(|s| {
+            s.as_document()
+                .filter(|d| d.len() == 1)
+                .and_then(|d| d.get_document("$match").ok())
+        }) {
+            let Some(descended) = descend_filter(m, &as_field) else {
+                break;
+            };
+            filters.push(Bson::Document(descended));
+            taken += 1;
+        }
+        if filters.is_empty() {
+            continue;
+        }
+        let filter = if filters.len() == 1 {
+            filters.remove(0)
+        } else {
+            Bson::Document(doc! { "$and": filters })
+        };
+        let Some(Bson::Document(stage)) = out.last_mut() else {
+            continue;
+        };
+        let Ok(spec) = stage.get_document_mut("$lookup") else {
+            continue;
+        };
+        let mut pipeline = spec.get_array("pipeline").cloned().unwrap_or_default();
+        pipeline.push(Bson::Document(doc! { "$match": filter }));
+        spec.insert("pipeline", Bson::Array(pipeline));
+        // The `$unwind` stays: the `$lookup` absorbs it as before.
+        out.push(stages[at].clone());
+        at += taken;
+        changed = true;
+    }
+    changed.then_some(out)
+}
+
+/// The filter of a stage that is a `$match` and nothing else.
+fn match_of(stage: &Bson) -> Option<&Document> {
+    stage
+        .as_document()
+        .filter(|d| d.len() == 1)?
+        .get_document("$match")
+        .ok()
+}
+
+/// The `from` and `as` of a `$lookup` stage a `$match` can be taken into.
+fn lookup_to_absorb_into(stage: &Bson) -> Option<(String, String)> {
+    let spec = stage
+        .as_document()
+        .filter(|d| d.len() == 1)?
+        .get_document("$lookup")
+        .ok()?;
+    Some((
+        spec.get_str("from").ok()?.to_string(),
+        spec.get_str("as").ok()?.to_string(),
+    ))
+}
+
+/// A filter with the `prefix.` of each path taken off, when every
+/// predicate is on a path under it and none is one the rewrite is not
+/// defined for (`DocumentSourceMatch::descendMatchOnPath`); `None` else.
+fn descend_filter(filter: &Document, prefix: &str) -> Option<Document> {
+    let mut out = Document::new();
+    for (key, value) in filter {
+        match key.as_str() {
+            "$and" | "$or" | "$nor" => {
+                let parts = value
+                    .as_array()?
+                    .iter()
+                    .map(|p| descend_filter(p.as_document()?, prefix).map(Bson::Document))
+                    .collect::<Option<Vec<_>>>()?;
+                out.insert(key.clone(), Bson::Array(parts));
+            }
+            k if k.starts_with('$') => return None,
+            k => {
+                let rest = k.strip_prefix(prefix)?.strip_prefix('.')?;
+                if rest.is_empty() || mentions_key(value, "$elemMatch") {
+                    return None;
+                }
+                out.insert(rest.to_string(), value.clone());
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn mentions_key(value: &Bson, key: &str) -> bool {
+    match value {
+        Bson::Document(d) => d.iter().any(|(k, v)| k == key || mentions_key(v, key)),
+        Bson::Array(a) => a.iter().any(|v| mentions_key(v, key)),
+        _ => false,
+    }
+}
+
+fn build_read(
+    storage: &dyn Storage,
+    ask: &Ask,
+    buffered: bool,
+) -> Result<Option<(AggStream, Vec<String>)>, CommandError> {
     if crate::ts_buckets::bucketed(storage, ask.db, ask.coll).is_some() {
         return Ok(None);
     }
@@ -798,7 +1024,8 @@ fn build(
         && !metas_or_sort_keys(&query.rest)
         && query.rest.iter().enumerate().all(|(i, s)| {
             COUNTED_STAGES.contains(&stage_name(s))
-                || (stage_name(s) == "$unionWith" && plain_union(storage, ask.db, s).is_some())
+                || (stage_name(s) == "$unionWith"
+                    && (plain_union(storage, ask.db, s).is_some() || documents_union(s).is_some()))
                 || pipeline_lookup(
                     crate::explain::is_id_point(&query.filter) || !sbe || mixed,
                     storage,
@@ -2361,11 +2588,15 @@ impl AggStream {
             &sub.from,
             &crate::explain::hoist::hoist_runnable(&unbound),
         );
+        // The query's shape, its constants out: two sub-pipelines that
+        // differ in one share an entry.
+        let shape = crate::explain::plan_cache::forced_shape(&queried)
+            .unwrap_or_else(|| queried.filter.to_string());
         let spec_key = format!(
             "{}|{}|{}|{}|{}|{}|{}",
             sub.joins
                 .map_or(String::new(), |(_, foreign)| format!("joins:{foreign}")),
-            queried.filter,
+            shape,
             queried.sort.map_or(String::new(), |s| s.to_string()),
             queried.projection.map_or(String::new(), |p| p.to_string()),
             queried.skip,
@@ -2681,6 +2912,31 @@ impl AggStream {
             .and_then(|d| d.get("$unionWith"))
             .cloned()
             .unwrap_or(Bson::Null);
+        // A union of `$documents` reads no collection: its stages run over
+        // the one empty document a `$queue` holds, ticking a checker of
+        // their own, with no cursor stage's lock to take.
+        if self.counted {
+            if let Some(stages) = documents_union(&self.stages[at]) {
+                let ask = Ask {
+                    db: &self.db,
+                    coll: &self.coll,
+                    ns: &self.ns,
+                    pipeline: &stages,
+                    hint: None,
+                    vars: &self.vars,
+                    batch_size: 0,
+                    command: &self.command,
+                    collation: self.collation.as_ref(),
+                    direct: false,
+                };
+                let queue = crate::util::encode_docs(vec![Document::new()])?;
+                let mut inner =
+                    AggStream::new(Feed::Read(queue), Some(FIRST_BUFFER), stages.clone(), &ask);
+                inner.modelled = true;
+                inner.counted = true;
+                return Ok(Feed::Union(Box::new(inner)));
+            }
+        }
         let (from, pipeline): (Option<&str>, Vec<Bson>) = match &spec {
             Bson::String(s) => (Some(s.as_str()), Vec::new()),
             Bson::Document(d) => (

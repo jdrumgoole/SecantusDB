@@ -1149,6 +1149,21 @@ _FIXED_SHAPES |= {
         [_VIEW_LOOKUP, {"$lookup": {**_VIEW_LOOKUP["$lookup"], "as": "j2"}}],
         _view_setup(60),
     ),
+    # A contested `$expr` equality is planned through its twin predicate
+    # (`$_internalExprEq`), as the `find` planner does (322 and 609).
+    "a contested join through let and an expr": (
+        [
+            {
+                "$lookup": {
+                    "from": "i",
+                    "let": {"v": "$x"},
+                    "pipeline": [*_LET_X_EQ, {"$match": {"_id": {"$gte": 0}}}],
+                    "as": "j",
+                }
+            }
+        ],
+        _seed_indexed,
+    ),
     "a plain lookup, then a pipeline lookup over a view": (
         [
             _PLAIN_LOOKUP,
@@ -1201,39 +1216,32 @@ def test_a_plain_lookup_ahead_of_a_time_series_lookup_counts_its_interrupt_check
     assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
 
 
+def _seed_one_unwinding(db: Any) -> None:
+    db.c.insert_many([{"_id": i, "x": i} for i in range(3)])
+    db.o.insert_one({"_id": 0})
+
+
 # Shapes still open: (pipeline, what mongod 8.2.11 counted, 2026-12-12).
 _STILL_OPEN = {
-    # The `find` planner counts none for a contested `$expr` either: a
-    # `find({$expr: {$eq: ["$x", 3]}, _id: {$gte: 0}})` prints no count on
-    # its first two runs, where mongod counts 8 (the enumerator's scans of
-    # the `$expr` equality's twin predicate are not modelled).
-    "a contested join through let and an expr": (
+    # A `$limit` behind a `$unionWith` whose sub-pipeline makes many
+    # documents of one (an `$unwind`): mongod stops pulling the sub-pipeline
+    # at the limit and its stages tick as they are asked, where this server
+    # runs the unwind's burst whole: 4 on mongod, 5 here, in the `getMore`.
+    "a limit behind a union that unwinds one document": (
         [
             {
-                "$lookup": {
-                    "from": "i",
-                    "let": {"v": "$x"},
-                    "pipeline": [*_LET_X_EQ, {"$match": {"_id": {"$gte": 0}}}],
-                    "as": "j",
+                "$unionWith": {
+                    "coll": "o",
+                    "pipeline": [
+                        {"$project": {"t": [{"a": j} for j in range(200)]}},
+                        {"$unwind": "$t"},
+                        {"$replaceRoot": {"newRoot": "$t"}},
+                    ],
                 }
-            }
+            },
+            {"$limit": 150},
         ],
-        _seed_indexed,
-    ),
-    # mongod absorbs the `$match` on the unwound field into the `$lookup`
-    # (`DocumentSourceLookUp::doOptimizeAt`, `_additionalFilter`: the
-    # predicate with the `as` prefix taken off joins the sub-pipeline's
-    # `$match`), so it is no stage of its own; this server runs it after
-    # the unwind (279 and 351 against 274 and 348).
-    "a lookup, an unwind and a match on the unwound field": (
-        [_PLAIN_LOOKUP, {"$unwind": "$j"}, {"$match": {"j.y": 1}}],
-        _seed_foreign(),
-    ),
-    # A `$unionWith` that makes its own documents (`$documents`, no
-    # collection): mongod counts 9 and 7, this server none.
-    "a union of a collection-less documents pipeline": (
-        [{"$unionWith": {"pipeline": [{"$documents": [{"x": 1}, {"x": 2}]}]}}],
-        _seed_foreign(),
+        _seed_one_unwinding,
     ),
 }
 
@@ -1243,13 +1251,293 @@ _STILL_OPEN = {
 def test_a_lookup_shape_not_yet_modelled_counts_its_interrupt_checks(
     rust_mongo: Any, mongod_rs: Any, label: str
 ) -> None:
-    """Shapes mongod 8.2.11 counts checks for and this server does not
-    (2026-12-12): a contested join through `let` and `$expr` (322 and 609,
-    none on the `aggregate`), a `$match` on an unwound `$lookup` field the
-    `$lookup` absorbs (274 and 348, 5 and 3 off), and a collection-less
-    `$unionWith` (9 and 7, none)."""
+    """Shapes mongod 8.2.11 counts checks for and this server counts
+    another number for (2026-12-12): a `$limit` behind a `$unionWith` whose
+    sub-pipeline unwinds one document into 200 (4 in the `getMore` on
+    mongod, 5 here)."""
     pipeline, setup = _STILL_OPEN[label]
     both = ("aggregate", "getMore")
     theirs = _checks(mongod_rs, True, pipeline, setup, both)
     assert theirs and all(c is not None for c in theirs), theirs
     assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
+
+
+def _lookup_to(as_: str = "j", **spec: Any) -> dict:
+    return {
+        "$lookup": {
+            "from": "f",
+            "localField": "x",
+            "foreignField": "x",
+            "as": as_,
+            **spec,
+        }
+    }
+
+
+_UNWIND = {"$unwind": "$j"}
+
+
+def _seed_join(n: int, m: int, index: bool = False) -> Any:
+    def setup(db: Any) -> None:
+        db.c.insert_many([{"_id": i, "x": i % 17, "y": i % 3} for i in range(n)])
+        db.f.insert_many(
+            [{"_id": i, "x": i % 17, "y": i % 3, "arr": [i % 4, (i + 1) % 4]} for i in range(m)]
+        )
+        if index:
+            db.f.create_index("x")
+        db.create_collection("v", viewOn="f", pipeline=[{"$match": {}}])
+
+    return setup
+
+
+# A `$match` on the field a `$lookup` unwinds is taken into the `$lookup`
+# (`DocumentSourceLookUp::doOptimizeAt`, `_additionalFilter`): mongod 8.2.11
+# runs the stage in the classic engine (`$LUM` is not SBE-compatible) with
+# the predicates, minus the `as` prefix, joined to the sub-pipeline's own
+# `$match`, so the `$match` is no stage of the pipeline (2026-12-12).
+_ABSORBED = {
+    "one match": [_lookup_to(), _UNWIND, {"$match": {"j.y": 1}}],
+    "a range": [_lookup_to(), _UNWIND, {"$match": {"j.y": {"$gt": 0}}}],
+    "two fields": [_lookup_to(), _UNWIND, {"$match": {"j.y": 1, "j.x": {"$lt": 9}}}],
+    "an or": [_lookup_to(), _UNWIND, {"$match": {"$or": [{"j.y": 1}, {"j.x": 2}]}}],
+    "two matches in a row": [
+        _lookup_to(),
+        _UNWIND,
+        {"$match": {"j.y": 1}},
+        {"$match": {"j.x": {"$lt": 5}}},
+    ],
+    "a match on the local document too": [
+        _lookup_to(),
+        _UNWIND,
+        {"$match": {"y": 1, "j.y": 1}},
+    ],
+    "a local match between two": [
+        _lookup_to(),
+        _UNWIND,
+        {"$match": {"j.y": 1}},
+        {"$match": {"y": 1}},
+        _lookup_to("k"),
+        {"$unwind": "$k"},
+    ],
+    "a project between": [
+        _lookup_to(),
+        _UNWIND,
+        {"$project": {"j": 1}},
+        {"$match": {"j.y": 1}},
+    ],
+    "a stage after": [_lookup_to(), _UNWIND, {"$match": {"j.y": 1}}, {"$addFields": {"q": 1}}],
+    "a limit after": [_lookup_to(), _UNWIND, {"$match": {"j.y": 1}}, {"$limit": 7}],
+    "a pipeline lookup": [
+        {
+            "$lookup": {
+                "from": "f",
+                "let": {"v": "$x"},
+                "pipeline": [{"$match": {"$expr": {"$eq": ["$x", "$$v"]}}}],
+                "as": "j",
+            }
+        },
+        _UNWIND,
+        {"$match": {"j.y": 1}},
+    ],
+    "a pipeline beside localField": [
+        _lookup_to(pipeline=[{"$addFields": {"q": 1}}]),
+        _UNWIND,
+        {"$match": {"j.y": 1}},
+    ],
+    "two lookups of one shape": [
+        _lookup_to(),
+        _UNWIND,
+        {"$match": {"j.y": 1}},
+        _lookup_to("k"),
+        {"$unwind": "$k"},
+        {"$match": {"k.y": 2}},
+    ],
+    "two lookups, the second's match on both": [
+        _lookup_to(),
+        _UNWIND,
+        {"$match": {"j.y": 1}},
+        _lookup_to("k"),
+        {"$unwind": "$k"},
+        {"$match": {"k.y": 2, "j.x": 1}},
+    ],
+    "over a view": [_lookup_to(**{"from": "v"}), _UNWIND, {"$match": {"j.y": 1}}],
+    # Taken in none of these: it would change what the stage returns.
+    "an array predicate": [_lookup_to(), _UNWIND, {"$match": {"j.arr": 2}}],
+    "an elemMatch": [_lookup_to(), _UNWIND, {"$match": {"j": {"$elemMatch": {"y": 1}}}}],
+    "an expr": [_lookup_to(), _UNWIND, {"$match": {"$expr": {"$eq": ["$j.y", 1]}}}],
+    "a preserved empty array": [
+        _lookup_to(),
+        {"$unwind": {"path": "$j", "preserveNullAndEmptyArrays": True}},
+        {"$match": {"j.y": 1}},
+    ],
+    "an array index": [
+        _lookup_to(),
+        {"$unwind": {"path": "$j", "includeArrayIndex": "i"}},
+        {"$match": {"j.y": 1}},
+    ],
+    "no unwind": [_lookup_to(), {"$match": {"j.y": 1}}],
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("label", list(_ABSORBED))
+@pytest.mark.parametrize("size", [(12, 12, False), (300, 40, True), (300, 300, False)])
+def test_a_match_on_an_unwound_lookup_field_counts_as_the_lookups_own(
+    rust_mongo: Any, mongod_rs: Any, label: str, size: tuple[int, int, bool]
+) -> None:
+    """The `$match` mongod's `$lookup` takes into itself is no stage of the
+    pipeline (274 and 348 over 300 and 40, where this server counted 279 and
+    351 for it as a stage after the unwind; 2026-12-12), and the sub-pipeline
+    it joins to is planned and cached as any other: two lookups whose queries
+    differ in a constant share one entry. It also returns what it did."""
+    pipeline = _ABSORBED[label]
+    setup = _seed_join(*size)
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
+
+
+def _seed_union(n: int) -> Any:
+    def setup(db: Any) -> None:
+        db.c.insert_many([{"_id": i, "x": i % 7} for i in range(n)])
+        db.o.insert_many([{"_id": i, "x": i % 5} for i in range(40)])
+
+    return setup
+
+
+def _documents(k: int, *rest: dict) -> dict:
+    return {
+        "$unionWith": {
+            "pipeline": [{"$documents": [{"a": j, "x": j % 4} for j in range(k)]}, *rest]
+        }
+    }
+
+
+# A `$unionWith` with no collection reads `$documents`, which mongod makes
+# four stages of: a `$queue` of one empty document, a `$project` of the array,
+# an `$unwind` of it and a `$replaceRoot` of its elements, ticking the
+# sub-pipeline's own checker, with no collection to lock or plan (r8.2.11
+# `DocumentSourceDocuments::createFromBson`; 2026-12-12).
+_COLLECTIONLESS = {
+    f"{n} local, {k} documents{label}": ([_documents(k, *rest)], n)
+    for n, k in ((5, 2), (5, 126), (5, 600), (300, 2), (300, 129), (300, 600))
+    for label, rest in (
+        ("", ()),
+        (", a match", ({"$match": {"x": {"$gt": 1}}},)),
+        (", a project", ({"$project": {"a": 1}},)),
+        (", a limit", ({"$limit": 2},)),
+        (", a skip and an addFields", ({"$skip": 1}, {"$addFields": {"q": 1}})),
+    )
+} | {
+    "300 local, a match after": ([_documents(200), {"$match": {"x": 1}}], 300),
+    "3 local, a match after": ([_documents(200), {"$match": {"x": 1}}], 3),
+    "two unions": ([_documents(50), _documents(50)], 300),
+    "a collection's then documents": ([{"$unionWith": "o"}, _documents(50)], 120),
+    "an addFields after": ([_documents(3), {"$addFields": {"q": 1}}], 300),
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("label", list(_COLLECTIONLESS))
+def test_a_union_of_documents_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str
+) -> None:
+    """mongod 8.2.11 counts 9 and 7 over 300 documents and a `$unionWith`
+    of two `$documents`, where this server counted none."""
+    pipeline, n = _COLLECTIONLESS[label]
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, _seed_union(n), both)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, _seed_union(n), both) == theirs
+
+
+def _seed_expr(n: int, *indexes: Any, arrays: bool = False) -> Any:
+    def setup(db: Any) -> None:
+        db.c.insert_many(
+            [
+                {
+                    "_id": i,
+                    "x": i % 5,
+                    "y": i % 3,
+                    "z": [i % 3, i % 4] if arrays else i % 2,
+                    "w": {"a": i % 4},
+                    "s": str(i % 3),
+                }
+                for i in range(n)
+            ]
+        )
+        db.c.create_index("x")
+        for spec in indexes:
+            db.c.create_index(spec)
+
+    return setup
+
+
+_EXPR_E = {"$expr": {"$eq": ["$x", 3]}}
+_EXPR_FINDS = {
+    "an equality beside an _id range": (_EXPR_E | {"_id": {"$gte": 0}}, _seed_expr(12), {}),
+    "an equality beside an indexed field": (_EXPR_E | {"y": 1}, _seed_expr(12, "y"), {}),
+    "a range": ({"$expr": {"$lt": ["$x", 3]}, "_id": {"$gte": 0}}, _seed_expr(200), {}),
+    "a range and an equality": (
+        {"$expr": {"$and": [{"$gt": ["$x", 1]}, {"$lt": ["$x", 4]}]}, "y": 1},
+        _seed_expr(12, "y"),
+        {},
+    ),
+    "two of them": (
+        {"$and": [_EXPR_E, {"$expr": {"$eq": ["$y", 1]}}]},
+        _seed_expr(12, "y"),
+        {},
+    ),
+    "beside an or": ({"$or": [{"x": 1}, {"y": 2}]} | _EXPR_E, _seed_expr(12, "y"), {}),
+    "in an or": ({"$or": [_EXPR_E, {"y": 2}]}, _seed_expr(12, "y"), {}),
+    "a compound index": (_EXPR_E | {"y": 1}, _seed_expr(12, [("x", 1), ("y", 1)]), {}),
+    "a string": ({"$expr": {"$eq": ["$s", "1"]}, "y": 1}, _seed_expr(12, "s", "y"), {}),
+    "a dotted path": ({"$expr": {"$eq": ["$w.a", 1]}, "y": 1}, _seed_expr(12, "w.a", "y"), {}),
+    "a sort": (_EXPR_E | {"y": 1}, _seed_expr(12, "y"), {"sort": [("_id", 1)]}),
+    "a limit": (_EXPR_E | {"y": 1}, _seed_expr(12, "y"), {"limit": 2}),
+    "three indexes": (_EXPR_E | {"y": 1, "z": 1}, _seed_expr(12, "y", "z"), {}),
+    # No twin: not an equality or a range on a field and a constant.
+    "a field against a field": (
+        {"$expr": {"$eq": ["$x", "$y"]}, "y": 1},
+        _seed_expr(12, "y"),
+        {},
+    ),
+    "a not-equal": ({"$expr": {"$ne": ["$x", 3]}, "y": 1}, _seed_expr(12, "y"), {}),
+    "a multikey index": (
+        {"$expr": {"$eq": ["$z", 1]}, "y": 1},
+        _seed_expr(12, "z", "y", arrays=True),
+        {},
+    ),
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("label", list(_EXPR_FINDS))
+def test_a_find_through_an_expr_twin_counts_its_planning_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str
+) -> None:
+    """mongod rewrites an `$expr` equality or range of a field and a
+    constant into a twin predicate (`$_internalExprEq`, ...) the planner
+    enumerates, beside the `$expr` that rechecks it: a contested one counts
+    8 on each of its first two runs and 4 on the others (`{$expr: {$eq:
+    ["$x", 3]}, _id: {$gte: 0}}` over `x_1`), where this server counted none
+    on the first two (2026-12-12)."""
+    flt, setup, options = _EXPR_FINDS[label]
+
+    def counts(client: Any, is_mongod: bool) -> list:
+        def run(db: Any) -> None:
+            for _ in range(4):
+                list(db.c.find(flt, **options))
+
+        with no_timed_yields(client):
+            lines, _ = logged(client, is_mongod, setup, run)
+        return [
+            a.get("numInterruptChecks")
+            for _, a in lines
+            if next(iter(a.get("command", {})), "") in ("find", "getMore")
+        ]
+
+    theirs = counts(mongod_rs, True)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert counts(rust_mongo, False) == theirs
