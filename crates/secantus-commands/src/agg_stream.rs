@@ -857,6 +857,15 @@ fn blocking_behind_lookups(
     {
         return Ok(None);
     }
+    // mongod moves a `$sort` ahead of an `$unwind` it reads nothing of, which
+    // shows in the order of what compares equal; only an `$unwind` a
+    // `$lookup` absorbed stays ahead of it, so the stages are run here only
+    // when no other one does.
+    if (0..front.len())
+        .any(|i| stage_name(&front[i]) == "$unwind" && !(i > 0 && absorbs_unwind(front, i - 1)))
+    {
+        return Ok(None);
+    }
     let head = Ask {
         pipeline: front,
         db: ask.db,
