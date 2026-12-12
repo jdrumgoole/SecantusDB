@@ -121,12 +121,6 @@ fn documents_union(stage: &Bson) -> Option<Vec<Bson>> {
     let Some(Bson::Array(_)) = first.get("$documents").filter(|_| first.len() == 1) else {
         return None;
     };
-    if !user[1..]
-        .iter()
-        .all(|s| COUNTED_STAGES.contains(&stage_name(s)))
-    {
-        return None;
-    }
     let field = "_tempDocumentsField";
     let mut stages = vec![
         Bson::Document(doc! { "$project": { field: first.get("$documents")?.clone() } }),
@@ -136,7 +130,16 @@ fn documents_union(stage: &Bson) -> Option<Vec<Bson>> {
     stages.extend(user[1..].iter().cloned());
     // The optimizer moves a `$match` or a `$skip` behind them ahead of the
     // `$replaceRoot`, as it does in `explain`'s listing.
-    Some(crate::explain::hoist::hoist_runnable(&stages))
+    let stages = crate::explain::hoist::hoist_runnable(&stages);
+    // The stages ahead of a blocking one are those whose calls are counted
+    // here, and the blocking one and the stages after it are ones
+    // [`blocking_ticks`] counts.
+    let (front, tail) = split_blocking(&stages);
+    (front
+        .iter()
+        .all(|s| COUNTED_STAGES.contains(&stage_name(s)))
+        && counts_blocking(tail))
+    .then_some(stages)
 }
 
 /// A `$lookup` that runs a sub-pipeline for each document it is given, in the
@@ -838,11 +841,63 @@ fn mentions_key(value: &Bson, key: &str) -> bool {
     }
 }
 
+/// A pipeline whose stages up to a blocking `$sort`, `$group` or `$count`
+/// pull sub-pipelines (a `$lookup`) and whose blocking stage and those after
+/// it are ones [`blocking_ticks`] counts: the cursor of the stages ahead of
+/// it, which the blocking stage drains, with the rest run over what it read.
+fn blocking_behind_lookups(
+    storage: &dyn Storage,
+    ask: &Ask,
+) -> Result<Option<(AggStream, Vec<String>)>, CommandError> {
+    let (front, tail) = split_blocking(ask.pipeline);
+    if tail.is_empty()
+        || !counts_blocking(tail)
+        || !front.iter().any(|s| stage_name(s) == "$lookup")
+        || !front.iter().all(streams)
+    {
+        return Ok(None);
+    }
+    // mongod moves a `$sort` ahead of an `$unwind` it reads nothing of, which
+    // shows in the order of what compares equal; only an `$unwind` a
+    // `$lookup` absorbed stays ahead of it, so the stages are run here only
+    // when no other one does.
+    if (0..front.len())
+        .any(|i| stage_name(&front[i]) == "$unwind" && !(i > 0 && absorbs_unwind(front, i - 1)))
+    {
+        return Ok(None);
+    }
+    let head = Ask {
+        pipeline: front,
+        db: ask.db,
+        coll: ask.coll,
+        ns: ask.ns,
+        hint: ask.hint,
+        vars: ask.vars,
+        batch_size: ask.batch_size,
+        command: ask.command,
+        collation: ask.collation,
+        direct: ask.direct,
+    };
+    let Some((mut cursor, indexes)) = build_read(storage, &head, false)? else {
+        return Ok(None);
+    };
+    if !cursor.counted || cursor.joined.is_some() || cursor.sbe || !cursor.unions.is_empty() {
+        return Ok(None);
+    }
+    cursor.block_on(tail);
+    Ok(Some((cursor, indexes)))
+}
+
 fn build_read(
     storage: &dyn Storage,
     ask: &Ask,
     buffered: bool,
 ) -> Result<Option<(AggStream, Vec<String>)>, CommandError> {
+    if !buffered {
+        if let Some(read) = blocking_behind_lookups(storage, ask)? {
+            return Ok(Some(read));
+        }
+    }
     if crate::ts_buckets::bucketed(storage, ask.db, ask.coll).is_some() {
         return Ok(None);
     }
@@ -2359,6 +2414,18 @@ struct AggStream {
     /// `DocumentSourceLookUp::doOptimizeAt`): one stage, whose `getNext`
     /// answers for both.
     absorbs: Vec<bool>,
+    /// Where the stages that block begin, when a counted pipeline holds
+    /// one: the stages ahead of it are pulled through as the cursor stage's
+    /// are, and the blocking stage and those after it by
+    /// [`blocking_ticks`] (RM-1101).
+    blocking: Option<usize>,
+    /// The sub-pipelines of the `$lookup`s that took an `$unwind` in, opened
+    /// and read as far as the cursor has taken their results.
+    live: Vec<(usize, AggStream)>,
+    /// The calls the stages from the last blocking one make at the end,
+    /// once each: the tail's own ticks, which a pull of the pipeline's end
+    /// makes.
+    tail_end: u64,
 }
 
 /// What mongod's pipeline does to pull one document out: the `getNext` calls
@@ -2371,6 +2438,10 @@ struct Pull {
     ticks: u64,
     /// The stage and the document its sub-pipeline runs for.
     subs: Vec<(usize, Document)>,
+    /// The sub-pipeline of a `$lookup` that took the `$unwind` after it in,
+    /// pulled one result at a time as the cursor takes the documents it
+    /// unwinds: the document it opens for, or none for the next result.
+    steps: Vec<(usize, Option<Document>)>,
 }
 
 impl Pull {
@@ -2378,12 +2449,14 @@ impl Pull {
         Pull {
             ticks,
             subs: Vec::new(),
+            steps: Vec::new(),
         }
     }
 
     fn add(&mut self, other: Pull) {
         self.ticks += other.ticks;
         self.subs.extend(other.subs);
+        self.steps.extend(other.steps);
     }
 }
 
@@ -2486,7 +2559,35 @@ impl AggStream {
             absorbs: (0..stages_len)
                 .map(|i| absorbs_unwind(&stages_copy, i))
                 .collect(),
+            blocking: None,
+            live: Vec::new(),
+            tail_end: 0,
         }
+    }
+
+    /// A blocking stage and the stages after it, which the cursor runs
+    /// when every document ahead of them has been pulled (RM-1101).
+    fn block_on(&mut self, tail: &[Bson]) {
+        let at = self.stages.len();
+        for stage in tail {
+            self.counts.push(match stage_name(stage) {
+                "$skip" | "$limit" => stage
+                    .as_document()
+                    .and_then(|d| d.values().next())
+                    .and_then(crate::util::as_i64),
+                _ => None,
+            });
+            self.stages.push(stage.clone());
+            self.owed.push(Pull::default());
+            self.sub_ticks.push(secantus_core::deadline::FRESH_TICKS);
+            self.cached.push(None);
+        }
+        self.multiplies = self.stages.iter().any(|s| stage_name(s) == "$unwind");
+        self.absorbs = (0..self.stages.len())
+            .map(|i| absorbs_unwind(&self.stages, i))
+            .collect();
+        self.blocking = Some(at);
+        self.whole = true;
     }
 
     /// The sub-pipeline of the `$lookup` at `at` for `doc`: planned, read
@@ -2497,7 +2598,10 @@ impl AggStream {
         storage: &dyn Storage,
         at: usize,
         doc: &Document,
+        lazy: bool,
     ) -> Result<(), CommandError> {
+        // The one before it, of the same `$lookup`, is read to its end.
+        self.close_sub_pipeline(storage, at)?;
         // The `$lookup` the plan runs in the slot-based engine, ahead of
         // the stages the classic engine runs, has no sub-pipelines.
         if let Some(joined) = self.joined.as_ref() {
@@ -2654,6 +2758,12 @@ impl AggStream {
         inner.modelled = true;
         inner.counted = true;
         inner.ticks = self.sub_ticks[at];
+        // A `$lookup` that took the `$unwind` after it in asks its
+        // sub-pipeline for one result for each document it unwinds.
+        if lazy && !blocked && !sub.once {
+            self.live.push((at, inner));
+            return self.step_sub_pipeline(storage, at);
+        }
         let outer = secantus_core::deadline::ticks_to_check();
         let mut results = 0;
         let mut read: Vec<Vec<u8>> = Vec::new();
@@ -2712,6 +2822,37 @@ impl AggStream {
         };
         secantus_core::deadline::resume_ticks(outer);
         drained.and(ticked)
+    }
+
+    /// The next result of the sub-pipeline open for the `$lookup` at `at`,
+    /// its checker going on from where it left off; at its end the
+    /// sub-pipeline is closed.
+    fn step_sub_pipeline(&mut self, storage: &dyn Storage, at: usize) -> Result<(), CommandError> {
+        let Some(k) = self.live.iter().position(|(a, _)| *a == at) else {
+            return Ok(());
+        };
+        let outer = secantus_core::deadline::ticks_to_check();
+        let step = self.live[k]
+            .1
+            .next_batch(storage, 1, MAX_GETMORE_BATCH_BYTES);
+        secantus_core::deadline::resume_ticks(outer);
+        match step {
+            Ok(b) if !(b.docs.is_empty() || b.exhausted) => Ok(()),
+            done => {
+                let (_, inner) = self.live.remove(k);
+                self.sub_ticks[at] = inner.ticks;
+                done.map(|_| ())
+            }
+        }
+    }
+
+    /// Read the open sub-pipeline of the `$lookup` at `at` to its end, as the
+    /// cursor does when it moves on to the next document.
+    fn close_sub_pipeline(&mut self, storage: &dyn Storage, at: usize) -> Result<(), CommandError> {
+        while self.live.iter().any(|(a, _)| *a == at) {
+            self.step_sub_pipeline(storage, at)?;
+        }
+        Ok(())
     }
 
     /// The sub-pipeline of a `$lookup` over a time-series collection for
@@ -2934,6 +3075,11 @@ impl AggStream {
                     AggStream::new(Feed::Read(queue), Some(FIRST_BUFFER), stages.clone(), &ask);
                 inner.modelled = true;
                 inner.counted = true;
+                let (front, tail) = split_blocking(&stages);
+                if !tail.is_empty() {
+                    inner.blocking = Some(front.len());
+                    inner.whole = true;
+                }
                 return Ok(Feed::Union(Box::new(inner)));
             }
         }
@@ -3169,6 +3315,15 @@ impl AggStream {
                 // The sub-pipeline has an expression context, and so an
                 // interrupt checker, of its own.
                 let outer = secantus_core::deadline::ticks_to_check();
+                // A `$limit` behind the union stops asking its source once
+                // it has its count, and mongod's `getNext` pulls one
+                // document through the sub-pipeline's stages at a time: one
+                // is read, so the burst an `$unwind` makes is not pulled
+                // past the document the limit stops at.
+                let counting = self.counts[self.start..].iter().enumerate().any(|(i, c)| {
+                    c.is_some_and(|n| n > 0) && stage_name(&self.stages[self.start + i]) == "$limit"
+                });
+                let left = if counting { 1 } else { left };
                 let read = inner.next_batch(storage, left, max_bytes);
                 secantus_core::deadline::resume_ticks(outer);
                 read
@@ -3246,10 +3401,14 @@ impl AggStream {
     ) -> Result<Vec<(Document, Pull)>, CommandError> {
         let mut items: Vec<(Document, Pull)> =
             docs.into_iter().map(|d| (d, Pull::ticks(1))).collect();
-        for i in self.start..self.stages.len() {
+        for i in self.start..self.blocking.unwrap_or(self.stages.len()) {
             let own = u64::from(i >= self.in_plan && !self.absorbs[i]);
             let mut owed = std::mem::take(&mut self.owed[i]);
             let mut passed: Vec<(Document, Pull)> = Vec::with_capacity(items.len());
+            // What a stage that drops documents owes once the last it passes
+            // on is behind it: the calls of the documents it dropped after it,
+            // which are not those of the documents it passed on.
+            let mut trailing = Pull::default();
             match self.counts[i] {
                 // A `$limit` passes on its count and asks for no more: the
                 // documents after it were never pulled, nor their calls made.
@@ -3281,16 +3440,35 @@ impl AggStream {
                             Err(_) => self.counted = false,
                         }
                     }
+                    trailing = std::mem::take(&mut owed);
                 }
                 None if stage_name(&self.stages[i]) == "$unwind" => {
-                    for (doc, t) in items {
+                    for (doc, mut t) in items {
+                        // The `$lookup` before it that took it in pulls its
+                        // sub-pipeline as the cursor takes each result.
+                        let mut absorbed = Vec::new();
+                        if i > 0 && self.absorbs[i - 1] {
+                            let (mine, rest): (Vec<_>, Vec<_>) =
+                                t.subs.drain(..).partition(|(at, _)| *at == i - 1);
+                            t.subs = rest;
+                            absorbed = mine;
+                        }
                         let mut one = vec![self.stages[i].clone()];
                         let made = self.run_stages(storage, vec![doc], &mut one, i)?;
                         owed.add(t);
-                        for d in made {
-                            passed.push((d, std::mem::take(&mut owed)));
+                        if made.is_empty() {
+                            // No result to take: read at once, to its end.
+                            owed.subs.extend(absorbed.iter().cloned());
+                        }
+                        for (k, d) in made.into_iter().enumerate() {
+                            let mut pull = std::mem::take(&mut owed);
+                            for (at, source) in &absorbed {
+                                pull.steps.push((*at, (k == 0).then(|| source.clone())));
+                            }
+                            passed.push((d, pull));
                         }
                     }
+                    trailing = std::mem::take(&mut owed);
                 }
                 // A `$unionWith` passes on what it is given (the
                 // collection it reads is opened when the cursor reaches
@@ -3304,7 +3482,8 @@ impl AggStream {
                     // them, so their sub-pipelines run then.
                     // A `$limit` behind it pulls the documents as it counts
                     // its own, and asks for no more once it has them.
-                    let lazy = (self.start..i).any(|j| stage_name(&self.stages[j]) == "$unwind")
+                    let lazy = self.absorbs[i]
+                        || (self.start..i).any(|j| stage_name(&self.stages[j]) == "$unwind")
                         || self.stages[i + 1..]
                             .iter()
                             .any(|s| stage_name(s) == "$limit");
@@ -3313,7 +3492,7 @@ impl AggStream {
                             if lazy {
                                 t.subs.push((i, doc.clone()));
                             } else {
-                                self.run_sub_pipeline(storage, i, doc)?;
+                                self.run_sub_pipeline(storage, i, doc, false)?;
                             }
                         }
                     }
@@ -3332,6 +3511,7 @@ impl AggStream {
                 t.ticks += own;
                 t.add(std::mem::take(&mut owed));
             }
+            owed.add(trailing);
             self.owed[i] = owed;
             items = passed;
         }
@@ -3343,6 +3523,9 @@ impl AggStream {
     /// A `$limit` that has passed its count ends the pipeline there: the
     /// calls stop at it, and what the stages before it owe was never made.
     fn calls_at_eof(&self) -> u64 {
+        if self.blocking.is_some() {
+            return self.tail_end;
+        }
         let spent = (0..self.stages.len())
             .rev()
             .find(|&i| self.counts[i] == Some(0) && stage_name(&self.stages[i]) == "$limit");
@@ -3366,6 +3549,131 @@ impl AggStream {
                     + self.owed.iter().map(|o| o.ticks).sum::<u64>()
             }
         }
+    }
+
+    /// A pipeline with a blocking stage at `at`, read whole: the stages
+    /// ahead of it are pulled through for every document and once more for
+    /// the end, all by the blocking stage's first `getNext`, and its tail
+    /// answers each pull of the cursor with the calls of the stages from the
+    /// last blocking one, as [`blocking_ticks`] counts them (RM-1101).
+    fn drain_blocking(
+        &mut self,
+        storage: &dyn Storage,
+        all: Vec<Document>,
+        at: usize,
+    ) -> Result<(), CommandError> {
+        let front = self.run_counted(storage, all)?;
+        let mut drained: u64 = front.iter().map(|(_, pull)| pull.ticks).sum();
+        drained += self.owed[..at].iter().map(|o| o.ticks).sum::<u64>();
+        // The sub-pipelines of the `$lookup`s among them, run for each
+        // document as the blocking stage pulls it.
+        for (_, pull) in &front {
+            self.run_pull(storage, pull)?;
+        }
+        let owed: Vec<Pull> = self.owed[..at].iter_mut().map(std::mem::take).collect();
+        for pull in &owed {
+            self.run_pull(storage, pull)?;
+        }
+        let open: Vec<usize> = self.live.iter().map(|(a, _)| *a).collect();
+        for lookup in open {
+            self.close_sub_pipeline(storage, lookup)?;
+        }
+        // The end of the stages ahead of it: the cursor stage's call, and
+        // each of the stages, once.
+        let from = self.in_plan.min(at);
+        drained += u64::from(self.cursor_stage && !self.nothing_there)
+            + (at - from - self.absorbs[from..at].iter().filter(|a| **a).count()) as u64;
+        let docs: Vec<Document> = front.into_iter().map(|(d, _)| d).collect();
+        let tail = self.stages[at..].to_vec();
+        // Run to count calls, whose checks are not the pipeline's.
+        let (counted, _) = secantus_core::memlimit::captured(|| {
+            secantus_core::deadline::without_counting(|| {
+                blocking_ticks(
+                    storage,
+                    &self.db,
+                    &self.coll,
+                    &self.vars,
+                    &self.command,
+                    self.collation.as_ref(),
+                    docs.clone(),
+                    &tail,
+                )
+            })
+        });
+        let (calls, _) = counted?;
+        let ran = self.run_stages(storage, docs.clone(), &mut self.stages[at..].to_vec(), at)?;
+        // The stages from the last blocking one answer every pull of the
+        // cursor, and the one that finds its end: the rest is drained by
+        // the first. A `$skip` among them pulls the stages before it for
+        // each document it drops, as well.
+        let last = tail
+            .iter()
+            .rposition(|s| matches!(stage_name(s), "$group" | "$count" | "$sort"))
+            .unwrap_or(0);
+        let answers = tail[last..].iter().all(|s| {
+            matches!(stage_name(s), "$group" | "$count" | "$sort" | "$skip") || maps_one_to_one(s)
+        });
+        let mut answering = if answers {
+            (tail.len() - last) as u64
+        } else {
+            0
+        };
+        answering += tail[last..]
+            .iter()
+            .filter(|s| stage_name(s) == "$count")
+            .count() as u64;
+        let mut dropped = 0u64;
+        if answers {
+            for (q, stage) in tail.iter().enumerate().skip(last) {
+                if stage_name(stage) != "$skip" {
+                    continue;
+                }
+                let skip = stage
+                    .as_document()
+                    .and_then(|d| d.values().next())
+                    .and_then(crate::util::as_i64)
+                    .unwrap_or(0)
+                    .max(0) as usize;
+                let reaching = self
+                    .run_stages(storage, docs.clone(), &mut tail[..q].to_vec(), at)?
+                    .len();
+                dropped += (skip.min(reaching) * (q - last)) as u64;
+            }
+        }
+        let pulls = answering * (ran.len() as u64 + 1);
+        self.tail_end = answering;
+        self.tick(calls.saturating_sub(pulls + dropped) as usize + drained as usize)?;
+        // The documents a `$skip` drops are pulled by the first pull.
+        let mut pulls = vec![Pull::ticks(answering); ran.len()];
+        match pulls.first_mut() {
+            Some(first) => first.ticks += dropped,
+            None => self.tail_end += dropped,
+        }
+        self.out_calls.extend(pulls);
+        self.out.extend(crate::util::encode_docs(ran)?);
+        Ok(())
+    }
+
+    /// The sub-pipelines a pull of the cursor runs: the `$lookup`s' for the
+    /// document it takes, or the results it takes of one's.
+    fn run_pull(&mut self, storage: &dyn Storage, pull: &Pull) -> Result<(), CommandError> {
+        for (at, doc) in &pull.subs {
+            self.run_sub_pipeline(storage, *at, doc, false)?;
+        }
+        for (at, doc) in &pull.steps {
+            match doc {
+                // `DocumentSourceLookUp::unwindResult` takes the first
+                // result and the one after it, which it keeps to know
+                // whether more follow; each result it returns takes the
+                // next.
+                Some(doc) => {
+                    self.run_sub_pipeline(storage, *at, doc, true)?;
+                    self.step_sub_pipeline(storage, *at)?;
+                }
+                None => self.step_sub_pipeline(storage, *at)?,
+            }
+        }
+        Ok(())
     }
 
     fn run_stages(
@@ -3434,9 +3742,7 @@ impl StreamCursor for AggStream {
                 // it for the next batch.
                 let pull = self.out_calls.pop_front().unwrap_or_default();
                 self.tick(pull.ticks as usize)?;
-                for (at, doc) in &pull.subs {
-                    self.run_sub_pipeline(storage, *at, doc)?;
-                }
+                self.run_pull(storage, &pull)?;
                 if !out.is_empty() && bytes + blob.len() > max_bytes {
                     self.out.push_front(blob);
                     self.out_calls.push_front(Pull::default());
@@ -3485,6 +3791,10 @@ impl StreamCursor for AggStream {
                     continue;
                 }
                 let all = crate::util::decode_docs(self.read.drain(..).collect())?;
+                if let (true, Some(at)) = (self.ticking(), self.blocking) {
+                    self.drain_blocking(storage, all, at)?;
+                    continue;
+                }
                 let ran = self.run_stages(storage, all, &mut self.stages.clone(), 0)?;
                 self.out_calls
                     .extend(std::iter::repeat_n(Pull::default(), ran.len()));
@@ -3518,13 +3828,21 @@ impl StreamCursor for AggStream {
         if eof {
             self.tick(self.calls_at_eof() as usize)?;
             // What the stages still owe was pulled before the end too.
-            let owed: Vec<(usize, Document)> = self
+            let owed: Vec<Pull> = self
                 .owed
                 .iter_mut()
-                .flat_map(|o| std::mem::take(&mut o.subs))
+                .map(|o| Pull {
+                    ticks: 0,
+                    subs: std::mem::take(&mut o.subs),
+                    steps: std::mem::take(&mut o.steps),
+                })
                 .collect();
-            for (at, doc) in &owed {
-                self.run_sub_pipeline(storage, *at, doc)?;
+            for pull in &owed {
+                self.run_pull(storage, pull)?;
+            }
+            let open: Vec<usize> = self.live.iter().map(|(a, _)| *a).collect();
+            for at in open {
+                self.close_sub_pipeline(storage, at)?;
             }
         }
         if self.joined.is_some() {

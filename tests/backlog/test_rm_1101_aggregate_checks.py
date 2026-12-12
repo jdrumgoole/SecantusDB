@@ -1221,45 +1221,77 @@ def _seed_one_unwinding(db: Any) -> None:
     db.o.insert_one({"_id": 0})
 
 
-# Shapes still open: (pipeline, what mongod 8.2.11 counted, 2026-12-12).
-_STILL_OPEN = {
-    # A `$limit` behind a `$unionWith` whose sub-pipeline makes many
-    # documents of one (an `$unwind`): mongod stops pulling the sub-pipeline
-    # at the limit and its stages tick as they are asked, where this server
-    # runs the unwind's burst whole: 4 on mongod, 5 here, in the `getMore`.
-    "a limit behind a union that unwinds one document": (
-        [
-            {
-                "$unionWith": {
-                    "coll": "o",
-                    "pipeline": [
-                        {"$project": {"t": [{"a": j} for j in range(200)]}},
-                        {"$unwind": "$t"},
-                        {"$replaceRoot": {"newRoot": "$t"}},
-                    ],
-                }
-            },
-            {"$limit": 150},
+_UNION_UNWINDING = {
+    "$unionWith": {
+        "coll": "o",
+        "pipeline": [
+            {"$project": {"t": [{"a": j} for j in range(200)]}},
+            {"$unwind": "$t"},
+            {"$replaceRoot": {"newRoot": "$t"}},
         ],
-        _seed_one_unwinding,
-    ),
+    }
 }
 
 
-@pytest.mark.backlog("RM-1101")
-@pytest.mark.parametrize("label", list(_STILL_OPEN))
-def test_a_lookup_shape_not_yet_modelled_counts_its_interrupt_checks(
-    rust_mongo: Any, mongod_rs: Any, label: str
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("limit", [150, 30, 201])
+def test_a_limit_behind_a_union_that_unwinds_one_document_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, limit: int
 ) -> None:
-    """Shapes mongod 8.2.11 counts checks for and this server counts
-    another number for (2026-12-12): a `$limit` behind a `$unionWith` whose
-    sub-pipeline unwinds one document into 200 (4 in the `getMore` on
-    mongod, 5 here)."""
-    pipeline, setup = _STILL_OPEN[label]
+    """A `$limit` stops asking its source once it has its count, and
+    mongod's `getNext` pulls one document through the union's sub-pipeline
+    at a time: its `$unwind` is not asked for the burst it would make past
+    the limit (4 in the `getMore` on mongod 8.2.11, 2026-12-12; this server
+    counted 5)."""
+    pipeline = [_UNION_UNWINDING, {"$limit": limit}]
     both = ("aggregate", "getMore")
-    theirs = _checks(mongod_rs, True, pipeline, setup, both)
+    theirs = _checks(mongod_rs, True, pipeline, _seed_one_unwinding, both)
     assert theirs and all(c is not None for c in theirs), theirs
-    assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
+    assert _checks(rust_mongo, False, pipeline, _seed_one_unwinding, both) == theirs
+
+
+def _documents_union(n: int, *tail: dict) -> dict:
+    docs = [{"a": i % 7, "b": i} for i in range(n)]
+    return {"$unionWith": {"pipeline": [{"$documents": docs}, *tail]}}
+
+
+_UNION_BLOCKING = {
+    "sort": [{"$sort": {"b": -1}}],
+    "group": [{"$group": {"_id": "$a", "n": {"$sum": 1}}}],
+    "sort then project": [{"$sort": {"b": -1}}, {"$project": {"a": 1}}],
+    "group then sort": [{"$group": {"_id": "$a", "n": {"$sum": 1}}}, {"$sort": {"n": 1}}],
+    "project then sort": [{"$project": {"a": 1}}, {"$sort": {"b": -1}}],
+    "sort then limit": [{"$sort": {"b": -1}}, {"$limit": 5}],
+    "count": [{"$count": "k"}],
+    "sort then skip": [{"$sort": {"b": -1}}, {"$skip": 2}],
+    "match then sort": [{"$match": {"a": 1}}, {"$sort": {"b": -1}}],
+    "sort then skip and limit": [{"$sort": {"b": -1}}, {"$skip": 5}, {"$limit": 4}],
+    "group then group": [
+        {"$group": {"_id": "$a", "n": {"$sum": 1}}},
+        {"$group": {"_id": None, "t": {"$sum": "$n"}}},
+    ],
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("size", [0, 2, 130, 300])
+@pytest.mark.parametrize("batch", [None, 7])
+@pytest.mark.parametrize("label", list(_UNION_BLOCKING))
+def test_a_blocking_stage_in_a_documents_union_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str, batch: Any, size: int
+) -> None:
+    """A `$sort` or `$group` in a `$documents` union's pipeline pulls the
+    stages ahead of it for every document and once more for the end, in its
+    first `getNext`, and answers each pull of the cursor with the calls of
+    the stages from the last blocking one; the sub-pipeline's checker is its
+    own (mongod 8.2.11, 2026-12-12; this server counted none)."""
+    pipeline = [_documents_union(size, *_UNION_BLOCKING[label])]
+    options = {"batchSize": batch} if batch else {}
+    setup = _seed_join(5, 3)
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both, **options)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both, **options) == theirs
 
 
 def _lookup_to(as_: str = "j", **spec: Any) -> dict:
@@ -1541,3 +1573,118 @@ def test_a_find_through_an_expr_twin_counts_its_planning_checks(
     theirs = counts(mongod_rs, True)
     assert theirs and all(c is not None for c in theirs), theirs
     assert counts(rust_mongo, False) == theirs
+
+
+_JOIN = _lookup_to()
+_ABSORBING = {
+    "a lookup and its unwind": [_JOIN, _UNWIND],
+    "with a match it absorbs": [_JOIN, _UNWIND, {"$match": {"j.y": 1}}],
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("batch", [None, 5, 17])
+@pytest.mark.parametrize("shape", [(40, 150, True), (40, 600, False), (40, 600, True)])
+@pytest.mark.parametrize("label", list(_ABSORBING))
+def test_a_lookup_that_took_an_unwind_in_asks_its_sub_pipeline_a_result_at_a_time(
+    rust_mongo: Any, mongod_rs: Any, label: str, shape: tuple, batch: Any
+) -> None:
+    """`DocumentSourceLookUp::unwindResult` takes a sub-pipeline's first
+    result and the one after it, to know whether more follow, and each
+    result it returns takes the next: the checks of a sub-pipeline fall in
+    the batch that pulls its results, not in the one that opened it (mongod
+    8.2.11, 2026-12-12: one check off between the batches before)."""
+    n, m, index = shape
+    options = {"batchSize": batch} if batch else {}
+    setup = _seed_join(n, m, index)
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, _ABSORBING[label], setup, both, **options)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, _ABSORBING[label], setup, both, **options) == theirs
+
+
+_BLOCKED_AFTER = {
+    "sort": [{"$sort": {"_id": 1}}],
+    "group": [{"$group": {"_id": "$j.x", "n": {"$sum": 1}}}],
+    "sort then project": [{"$sort": {"_id": 1}}, {"$project": {"_id": 1}}],
+    "sort then skip": [{"$sort": {"_id": 1}}, {"$skip": 3}],
+    "group then sort": [{"$group": {"_id": "$j.x", "n": {"$sum": 1}}}, {"$sort": {"n": 1}}],
+    "match then sort": [{"$match": {"j.y": 1}}, {"$sort": {"_id": 1}}],
+    "count": [{"$count": "k"}],
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("batch", [None, 7])
+@pytest.mark.parametrize(
+    "shape", [(12, 3, False), (12, 40, True), (50, 40, True), (130, 20, False)]
+)
+@pytest.mark.parametrize("label", list(_BLOCKED_AFTER))
+def test_a_blocking_stage_behind_a_lookup_that_took_an_unwind_in_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str, shape: tuple, batch: Any
+) -> None:
+    """A `$sort` or `$group` behind a `$lookup` that took the `$unwind` after
+    it in (a classic stage, one sub-pipeline for each local document, its
+    checker shared) pulls every document through them in its first `getNext`
+    (mongod 8.2.11, 2026-12-12: 31 over twelve documents; this server
+    counted none)."""
+    n, m, index = shape
+    pipeline = [_JOIN, _UNWIND, *_BLOCKED_AFTER[label]]
+    options = {"batchSize": batch} if batch else {}
+    setup = _seed_join(n, m, index)
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both, **options)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both, **options) == theirs
+
+
+# Shapes still open: (pipeline, options, setup), what mongod 8.2.11 counted
+# and this server does not (2026-12-12).
+_STILL_OPEN = {
+    # The sub-pipeline's checker falls one check off between the `getMore`s
+    # of a union behind a `$limit` read in batches of 7.
+    "a limit behind a union that unwinds one document, in batches": (
+        [_UNION_UNWINDING, {"$limit": 250}],
+        {"batchSize": 7},
+        _seed_one_unwinding,
+    ),
+    # A `$lookup` the slot-based engine runs, with a `$group` after it
+    # (mongod 4) or a `$project` and a `$sort` (5): no count here.
+    "a group behind a lookup the slot-based engine runs": (
+        [_JOIN, {"$group": {"_id": "$j.x", "n": {"$sum": 1}}}],
+        {},
+        _seed_join(12, 3),
+    ),
+    "a project and a sort behind a lookup the slot-based engine runs": (
+        [_JOIN, {"$project": {"_id": 1, "j": 1}}, {"$sort": {"_id": 1}}],
+        {},
+        _seed_join(12, 3),
+    ),
+    # A `$documents` union's `$sort` with an `$unwind` after it.
+    "an unwind behind a sort in a documents union": (
+        [
+            _documents_union(
+                30,
+                {"$sort": {"b": -1}},
+                {"$addFields": {"q": [1, 2]}},
+                {"$unwind": "$q"},
+            )
+        ],
+        {},
+        _seed_join(5, 3),
+    ),
+}
+
+
+@pytest.mark.backlog("RM-1101")
+@pytest.mark.parametrize("label", list(_STILL_OPEN))
+def test_a_lookup_shape_not_yet_modelled_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str
+) -> None:
+    """Shapes mongod 8.2.11 counts checks for and this server counts
+    another number (or none) for (2026-12-12)."""
+    pipeline, options, setup = _STILL_OPEN[label]
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both, **options)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both, **options) == theirs

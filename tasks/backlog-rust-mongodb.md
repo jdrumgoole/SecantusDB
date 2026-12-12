@@ -1075,22 +1075,35 @@ These are explicit non-goals. Don't add them without a reason.
       `$replaceRoot`, with a checker of their own and no collection to lock
       or plan: 9 and 7, `test_a_union_of_documents_counts_its_interrupt_
       checks`, 35 shapes, and sweeps of about 150 more).
+      Since 2026-12-12 too (`test_a_limit_behind_a_union_that_unwinds_one_
+      document_counts_its_interrupt_checks`, `test_a_blocking_stage_in_a_
+      documents_union_counts_its_interrupt_checks`, 88 shapes,
+      `test_a_lookup_that_took_an_unwind_in_asks_its_sub_pipeline_a_result_
+      at_a_time`, `test_a_blocking_stage_behind_a_lookup_that_took_an_unwind_
+      in_counts_its_interrupt_checks`, 56 shapes): a `$limit` behind a
+      `$unionWith` asks its source one document at a time, so the burst of an
+      `$unwind` is not pulled past the limit; a `$sort`, `$group` or `$count`
+      in a `$documents` union's pipeline (the stages ahead of it pulled for
+      every document and the end by its first `getNext`, then
+      [`blocking_ticks`]); a `$lookup` that took an `$unwind` in pulls its
+      sub-pipeline a result at a time, the first and the one after it
+      (`DocumentSourceLookUp::unwindResult`'s `_nextValue`), which moves the
+      sub-pipeline's checks to the batch that returns its results (the
+      batchSize 5 and 600-document foreign collection off-by-one); and a
+      `$sort`, `$group` or `$count` behind such a `$lookup`. The calls a
+      stage that drops documents owes after the last it passes on are its
+      trailing ones, no longer the first document's.
       What is still open: a `pipeline` `$lookup` whose first stage no
       `let` variable reaches but a later one does behind a stage that is not
       a `$match` (the cache serves a prefix; `$match`es in a row are one stage
       and count as one), a blocking stage followed by a stage other than a
       `$project`, `$addFields`-like one, `$limit`, `$skip` or another blocking
-      one; a `$limit` behind a `$unionWith` whose sub-pipeline makes many
-      documents of one with an `$unwind` (4 in the `getMore` on mongod, 5
-      here: mongod stops pulling at the limit, this runs the unwind's burst
-      whole; the gap test); a `$sort` or `$group` in a `$documents` union's
-      pipeline, or behind a `$skip` and `$limit` after one; a `$sort` or
-      `$group` behind a `$lookup` that
-      absorbed an `$unwind` (mongod 31 over twelve, none here), and a
-      `batchSize` of 5 or a 600-document foreign collection under an
-      index (one check off between the batches, with or without the `$match`
-      the `$lookup` absorbs); a `$unionWith` of a time-series
-      collection. A
+      one (an `$unwind` after a `$documents` union's `$sort`, a `$match`
+      after its `$group`); the sub-pipeline's checker one check off between
+      the `getMore`s of a `$unionWith` behind a `$limit` read in batches of 7
+      (mongod 3 and 5 against 4 and 4 at the 18th and 19th); a `$group`, or a
+      `$project` and a `$sort`, behind a `$lookup` the slot-based engine runs
+      (no count); a `$unionWith` of a time-series collection. A
       foreign collection with a sparse, partial, hashed, compound or
       wildcard index, or a join under a collation, counts as mongod's
       already; and the wider `$unionWith`, `$facet` and `$sample` shapes

@@ -1119,7 +1119,9 @@ fn seed_views(c: &mut CommandContext) {
 }
 
 fn agg_docs(c: &mut CommandContext, coll: &str, pipeline: Vec<Document>) -> Vec<Document> {
-    let reply = dispatch(
+    // `dispatch_full`: a pipeline the server streams (a `$lookup` and a
+    // `$sort` behind it now are one) hands its batch over out of band.
+    let reply = common::dispatch_full(
         &doc! {"aggregate": coll, "pipeline": pipeline, "cursor": {}},
         c,
     );
