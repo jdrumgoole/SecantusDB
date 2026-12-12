@@ -289,6 +289,13 @@ def _burst(
     """Run the writers, SIGKILL the server at a random moment, return the kill
     time. Fails if a writer errored while the server was still up."""
     stop = threading.Event()
+    # The writers live across cycles. An error a writer met at the previous
+    # kill is judged already; left in place, it read as a failure before THIS
+    # kill in a writer that did not reach the dead server before `stop`
+    # (Actions runs 47713735329 and 48932945943: each failure's address was
+    # the previous cycle's port, not the one the tail's banner names).
+    for w in writers:
+        w.error = None
     threads = [
         threading.Thread(target=w.run, args=(b, stop), daemon=True)
         for w, b in zip(writers, backends, strict=True)

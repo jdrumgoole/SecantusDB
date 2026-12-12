@@ -3001,17 +3001,3 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       `explain`), or record the sorted answer as a scope decision.
       Verify: tests/backlog/test_rm_found_rm915.py::test_a_collated_descending_sort_reads_as_mongod
       Backlog-ID: RM-1039
-
-## Found gating RM-891 (2026-12-06)
-
-- [ ] **A kill-loop writer's connection is reset while the server is still
-      up.** `tests/test_rust_crash_kill_loop.py::test_mdb_kill_loop` failed
-      once on a Linux runner (Actions run 47713735329, `mdb-binary (live)`):
-      writer 3 got `AutoReconnect(... [Errno 104] Connection reset by peer)`
-      2.86 s BEFORE the kill, with the server not yet exited and no panic
-      in its tail. The writer's port (40769) was not the port the tail's
-      last restart listened on (36017), so it may be a connection kept
-      from an earlier cycle; not established. The rerun of the same commit
-      passed. mongod never resets a live client's socket.
-      Verify: none -- one failure on a Linux runner, not reproduced; `test_mdb_kill_loop` is where it shows
-      Backlog-ID: RM-1093

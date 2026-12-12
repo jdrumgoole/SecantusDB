@@ -19,3 +19,11 @@ foreign scan, a join on `_id`, an index of the collection's own).
   a measurement: `mongod` 8.2.11 under a SIGSTOP duty cycle ended a batch at
   `maxBatchTimeMillis` as this server does (1 of 316 runs, five batches
   where four are written undisturbed). No server change.
+- Two test faults CI found on this branch, neither a server fault. The
+  kill-loop test judged an error a writer met at the previous cycle's kill
+  as a failure before this cycle's (the address in the message was the
+  previous server's port, in both occurrences); the item filed for it,
+  RM-1093, is closed. `test_a_session_the_catalog_has_seen_reads_no_history`
+  holds the journal flusher until the write is parked in its majority wait,
+  as the `findAndModify` test does: a Linux `mongod` whose flusher finished
+  first made 18 checks, not 19.
