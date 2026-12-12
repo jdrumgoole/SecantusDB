@@ -555,6 +555,60 @@ def test_an_extra_index_keys_check_is_throttled(
     assert _extra_keys_row(rust_mongo) == theirs
 
 
+ATTEMPTS = 6
+# What a run of the batch test below does with a second of the throttle: each
+# batch ends where the throttle's wait ends it, so the records are a second
+# apart.
+STEADY_MILLIS = (900, 1100)
+
+
+def _extra_batches(client: Any, size: int, skip: bool) -> tuple[list, list]:
+    """The first three batches' counts of an `extraIndexKeysCheck` of 9,000
+    keys under a 1 MB a second throttle and a 500 ms batch time, and the
+    milliseconds between the start record and the batches' records: a second
+    each when the run was undisturbed (the throttle's own wait ends each
+    batch), the time its counts are a function of.
+
+    The counts are wall-clock ones. A process kept from running for the 500 ms
+    of a batch time at the start of a batch reads one key before its deadline,
+    and gives mongod 8.2.11's `[1, 93, 172]` as it does this server's
+    `[1, 188, 60]` (the process stopped for 600 ms of each second, 2026-12-11):
+    the counts then say how long the machine held the server, not what the
+    server does. A run in which one record is not a second from the one
+    before it is such a run, and is made again."""
+    _seed(client)
+    _set(client, maxDbCheckMBperSec=1, dbCheckHealthLogEveryNBatches=1)
+    keys = client[DB].keys
+    pad = {} if skip else {"pad": "p" * 7000}
+    keys.insert_many([{"_id": i, "x": f"{i:06d}" + "z" * size, **pad} for i in range(9000)])
+    keys.create_index("x")
+    health = client.local["system.healthlog"]
+    skipped = health.count_documents({})
+    options = {"maxDocsPerBatch": 10000, "maxBatchTimeMillis": 500}
+    client[DB].command({"dbCheck": "keys", **EXTRA, **options, "skipLookupForExtraKeys": skip})
+
+    def found() -> list:
+        rows = list(health.find().skip(skipped))
+        return [r for r in rows if r["operation"] in ("dbCheckStart", "dbCheckBatch")]
+
+    _wait("three batches", lambda: len(found()) >= 4)
+    rows = found()[:4]
+    counts = [r["data"]["count"] for r in rows if r["operation"] == "dbCheckBatch"]
+    millis = [
+        (b["timestamp"] - a["timestamp"]).total_seconds() * 1000
+        for a, b in zip(rows, rows[1:], strict=False)
+    ]
+    keys.drop()
+    everything = {"allUsers": True, "idleConnections": True}
+    _wait("still listed", lambda: not _rows(client, **everything))
+    _seed(client)
+    return counts, millis
+
+
+def _steady(millis: list) -> bool:
+    return all(STEADY_MILLIS[0] <= m <= STEADY_MILLIS[1] for m in millis)
+
+
 @pytest.mark.backlog_fixed("RM-688")
 @pytest.mark.parametrize("skip", [True, False], ids=["keys", "keys_and_documents"])
 @pytest.mark.parametrize("size", [300, 2000])
@@ -588,28 +642,11 @@ def test_an_extra_index_keys_batch_ends_where_the_throttle_ends_it(
     server agree on `[136, 130, 131]` and `[95, 77, 80]`."""
 
     def counts(client: Any) -> list:
-        _seed(client)
-        _set(client, maxDbCheckMBperSec=1, dbCheckHealthLogEveryNBatches=1)
-        keys = client[DB].keys
-        pad = {} if skip else {"pad": "p" * 7000}
-        keys.insert_many([{"_id": i, "x": f"{i:06d}" + "z" * size, **pad} for i in range(9000)])
-        keys.create_index("x")
-        health = client.local["system.healthlog"]
-        skipped = health.count_documents({})
-        options = {"maxDocsPerBatch": 10000, "maxBatchTimeMillis": 500}
-        client[DB].command({"dbCheck": "keys", **EXTRA, **options, "skipLookupForExtraKeys": skip})
-
-        def found() -> list:
-            rows = list(health.find().skip(skipped))
-            return [r["data"]["count"] for r in rows if r["operation"] == "dbCheckBatch"]
-
-        _wait("three batches", lambda: len(found()) >= 3)
-        out = found()[:3]
-        keys.drop()
-        everything = {"allUsers": True, "idleConnections": True}
-        _wait("still listed", lambda: not _rows(client, **everything))
-        _seed(client)
-        return out
+        for _ in range(ATTEMPTS):
+            out, millis = _extra_batches(client, size, skip)
+            if _steady(millis):
+                return out
+        raise AssertionError(f"no run was undisturbed in {ATTEMPTS}: {out} at {millis} ms")
 
     assert counts(rust_mongo) == counts(mongod_rs)
 

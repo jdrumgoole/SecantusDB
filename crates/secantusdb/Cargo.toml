@@ -87,6 +87,17 @@ secantus-wire = { version = "=0.5.3-beta.199", path = "../secantus-wire" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 futures-util = "0.3"
 
+# The debug binary the gap and parity tests run: the third-party crates
+# (md-5, bson, serde, ...) at opt-level 2, as `secantus-pg` builds them. An
+# unoptimised MD5 over a dbCheck batch's keys costs about a tenth of a
+# millisecond a 2 KB key, where mongod's costs microseconds, and that moves
+# where `maxBatchTimeMillis` ends each batch once a runner is busy (RM-688:
+# `[513, 442, 576]` against mongod's `[513, 1, 511]` with the process
+# stopped for 18 ms of every 20). `debug-assertions` and `overflow-checks`
+# stay on.
+[profile.dev.package."*"]
+opt-level = 2
+
 # Cross-crate inlining of the hot serde/matcher/aggregate paths (matches the
 # embedded extension's profile).
 [profile.release]
