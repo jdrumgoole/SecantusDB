@@ -1017,20 +1017,24 @@ These are explicit non-goals. Don't add them without a reason.
       (`test_a_lookup_behind_a_find_layer_projection_counts_its_interrupt_checks`;
       the plan's projection ticks no checker, so the count is the plain
       `$lookup`'s over the same rows).
-      What is still open: a `$lookup` over a clustered foreign collection
-      (mongod counts 5 and 4 over 150 documents as over a plain one, this
-      server none); a `pipeline` `$lookup` whose first stage no `let` variable
+      Since 2026-12-12 a `$lookup` over a clustered foreign collection counts
+      as over a plain one (5 and 4 over 150 documents; a join on `_id`, an
+      index of its own or past 10,000 documents too,
+      `test_a_lookup_over_a_clustered_foreign_collection_counts_its_interrupt_checks`).
+      What is still open: a `$lookup` over a view (mongod runs the view's
+      pipeline as a sub-pipeline for each local document: 215 and 410 over
+      300 documents and 40, this server none), and one over a time-series
+      collection (316 and 612, this server 5 and 4 as over a plain collection), measured 2026-12-12; a `pipeline` `$lookup` whose first stage no `let` variable
       reaches but a later one does behind a stage that is not a `$match` (the
       cache serves a prefix; `$match`es in a row are one stage and count as
       one), whose own pipeline holds a nested `$lookup` or a `$unionWith`,
       or a blocking stage followed by a stage other than a `$project`,
       `$addFields`-like one, `$limit`, `$skip` or another blocking one, or
-      that also has `localField` / `foreignField`; a `$lookup` over a view, a
-      collation, a clustered or time-series collection, or a foreign
-      collection that has an index kind `lookup_joins` does not build a
-      plan for (each prints none, as before); a join under a
-      collation (the dynamic indexed loop join is built but not probed here);
-      and the wider `$unionWith`, `$facet` and `$sample` shapes above.
+      that also has `localField` / `foreignField` (each prints none; probed
+      2026-12-12: mongod counts 215 and 409 for the last, 696 and 1,355 for a
+      nested `$lookup`, 537 and 1,043 for a `$unionWith`); a foreign
+      collection with a sparse, partial, hashed, compound or wildcard index,
+      or a join under a collation, counts as mongod's already; and the wider `$unionWith`, `$facet` and `$sample` shapes above.
       Since 2026-12-11 a sub-pipeline holding a `$sort` (the query layer takes
       it with the `$match` before it) or a `$match` ahead of the correlated
       one counts, and a transaction's `$lookup` too
@@ -1043,7 +1047,7 @@ These are explicit non-goals. Don't add them without a reason.
       checker, with the plan cache's entry shared by queries of one shape
       (`test_a_lookup_whose_sub_pipeline_blocks_counts_its_interrupt_checks`,
       `test_a_lookup_followed_by_a_lookup_or_an_unwind_counts_its_interrupt_checks`).
-      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_lookup_over_a_clustered_foreign_collection_counts_its_interrupt_checks
+      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_lookup_over_a_view_counts_its_interrupt_checks
       Backlog-ID: RM-1101
 - [ ] **A `createIndexes` that fails, and the other DDL, print no
       `numInterruptChecks`.** mongod 8.2.11 counts `create` 13 and `drop` 17
