@@ -10,8 +10,10 @@ sub-pipeline for each local document, or one cached for them all) and the
 a `$project` the find layer takes ahead of a `$lookup`, and a `$lookup` over
 a clustered foreign collection. Fixed, 2026-12-12 too: a `$lookup` over a
 view, one whose sub-pipeline holds a `$lookup` or a `$unionWith`, and one
-with both a `pipeline` and `localField`. Open: a `$lookup` over a
-time-series collection.
+with both a `pipeline` and `localField`. Fixed, 2026-12-12 too: a
+`$lookup` over a time-series collection, a `$limit` that cuts a
+sub-pipeline short (the forced plan cache's trial) and a view of a
+collection that is not there.
 Fixed, 2026-12-10: `$sample`
 (through the random cursor or a top-k sorter), `$facet` (its tee buffer) and
 `$unionWith` (a sub-pipeline with a checker of its own).
@@ -886,34 +888,191 @@ def test_a_classic_lookup_over_a_view_or_with_nested_stages_counts_its_interrupt
     assert _checks(rust_mongo, False, pipeline, _seed_foreign(), both) == theirs
 
 
-@pytest.mark.backlog("RM-1101")
-def test_a_lookup_over_a_time_series_collection_counts_its_interrupt_checks(
-    rust_mongo: Any, mongod_rs: Any
-) -> None:
-    """A `$lookup` on `localField` whose foreign collection is a time-series
-    one (300 local documents, 40 foreign): mongod 8.2.11 counts 316 on the
-    `aggregate` and 612 on the `getMore` (2026-12-12); this server counts 5
-    and 4, as over a plain collection. mongod runs the lookup as it does
-    over a view, the unpacking in its slot-based engine: 3 checks for each
-    local document (a plan's, the global lock's grant and the cursor stage's
-    first load, whatever the buckets or measurements) and one tick for each
-    measurement the sub-pipeline returns; the residue (5 more checks over
-    400 measurements for 101 documents, 11 over 800) is not explained."""
+def _time_series_setup(local: int, foreign: int, step: int = 1, meta: bool = True) -> Any:
     import datetime
 
     def setup(db: Any) -> None:
-        db.c.insert_many([{"_id": i, "x": i % 17} for i in range(300)])
+        db.c.insert_many([{"_id": i, "x": i % 17} for i in range(local)])
         db.create_collection("t", timeseries={"timeField": "ts"})
         start = datetime.datetime(2026, 1, 1)
         db.t.insert_many(
             [
-                {"ts": start + datetime.timedelta(minutes=i), "x": i % 17, "meta": 1}
-                for i in range(40)
+                {
+                    "ts": start + datetime.timedelta(minutes=i * step),
+                    "x": i % 17,
+                    **({"meta": 1} if meta else {}),
+                }
+                for i in range(foreign)
             ]
         )
 
+    return setup
+
+
+_TS_SHAPES = {
+    "300 documents, 40 measurements": (300, 40, 1, True),
+    "one document": (1, 40, 1, True),
+    "a bucket each": (40, 40, 60, False),
+    "33 buckets": (60, 33 * 60, 60, False),
+    "32 buckets": (60, 32 * 60, 60, False),
+    "97 buckets": (30, 97, 61, False),
+    "no meta field": (100, 200, 1, False),
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("label", list(_TS_SHAPES))
+def test_a_lookup_over_a_time_series_collection_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str
+) -> None:
+    """A `$lookup` on `localField` whose foreign collection is a time-series
+    one: mongod 8.2.11 (2026-12-12) runs it as over a view, the unpacking
+    after a query over the buckets that is planned afresh for each local
+    document, and counts 316 on the `aggregate` and 612 on the `getMore` over
+    300 local documents and 40 measurements (this server counted 5 and 4)."""
+    setup = _time_series_setup(*_TS_SHAPES[label])
     lookup = [{"$lookup": {"from": "t", "localField": "x", "foreignField": "x", "as": "j"}}]
     both = ("aggregate", "getMore")
     theirs = _checks(mongod_rs, True, lookup, setup, both)
     assert theirs and all(c is not None for c in theirs), theirs
     assert _checks(rust_mongo, False, lookup, setup, both) == theirs
+
+
+_SUB_LIMITS = {
+    "limit 2": [{"$limit": 2}],
+    "limit 1 after a match": [{"$match": {"y": {"$gte": 0}}}, {"$limit": 1}],
+    "limit 3 behind a nested lookup": [
+        {"$lookup": {"from": "f", "localField": "x", "foreignField": "x", "as": "k"}},
+        {"$limit": 3},
+    ],
+}
+_LET_X_EQ = [{"$match": {"$expr": {"$eq": ["$x", "$$v"]}}}]
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("label", list(_SUB_LIMITS))
+@pytest.mark.parametrize("local", [3, 40, 300])
+def test_a_limit_that_cuts_a_lookups_sub_pipeline_short_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str, local: int
+) -> None:
+    """A `$limit` in the sub-pipeline ends it early; mongod 8.2.11's forced
+    plan cache multi-plans even a single plan, a trial that stops at the
+    limit (2026-12-12; this server was 1 or 2 checks off)."""
+    pipeline = [
+        {
+            "$lookup": {
+                "from": "f",
+                "let": {"v": "$x"},
+                "pipeline": [*_LET_X_EQ, *_SUB_LIMITS[label]],
+                "as": "j",
+            }
+        }
+    ]
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, _seed_foreign(local), both)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, _seed_foreign(local), both) == theirs
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("local", [1, 5, 40, 101])
+@pytest.mark.parametrize("spec", [{"localField": "x", "foreignField": "x"}, {"pipeline": []}])
+def test_a_lookup_over_a_view_of_a_missing_collection_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, local: int, spec: dict
+) -> None:
+    """The view's pipeline has no cursor stage to read; mongod 8.2.11 counts
+    211 and none after over 101 local documents (2026-12-12; none here)."""
+
+    def setup(db: Any) -> None:
+        _seed_foreign(local)(db)
+        db.create_collection("vm", viewOn="nothere", pipeline=[{"$addFields": {"q": 1}}])
+
+    pipeline = [{"$lookup": {"from": "vm", "as": "j", **spec}}]
+    theirs = _checks(mongod_rs, True, pipeline, setup)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup) == theirs
+
+
+_STILL_OPEN = {
+    "an indexed foreign collection beside a match on _id": (
+        {
+            "$lookup": {
+                "from": "i",
+                "localField": "x",
+                "foreignField": "x",
+                "pipeline": [{"$match": {"_id": {"$gte": 0}}}],
+                "as": "j",
+            }
+        },
+    ),
+    "a union of a view": (
+        {
+            "$lookup": {
+                "from": "f",
+                "let": {"v": "$x"},
+                "pipeline": [*_LET_X_EQ, {"$unionWith": "v"}],
+                "as": "j",
+            }
+        },
+    ),
+    "a union with a pipeline": (
+        {
+            "$lookup": {
+                "from": "f",
+                "let": {"v": "$x"},
+                "pipeline": [
+                    *_LET_X_EQ,
+                    {"$unionWith": {"coll": "o", "pipeline": [{"$match": {"x": 1}}]}},
+                ],
+                "as": "j",
+            }
+        },
+    ),
+    "a union with a stage after it": (
+        {
+            "$lookup": {
+                "from": "f",
+                "let": {"v": "$x"},
+                "pipeline": [*_LET_X_EQ, {"$unionWith": "o"}, {"$match": {"x": {"$gte": 0}}}],
+                "as": "j",
+            }
+        },
+    ),
+    "a limit behind a nested lookup first": (
+        {
+            "$lookup": {
+                "from": "f",
+                "let": {"v": "$x"},
+                "pipeline": [
+                    {"$lookup": {"from": "f", "localField": "x", "foreignField": "x", "as": "k"}},
+                    *_LET_X_EQ,
+                    {"$limit": 3},
+                ],
+                "as": "j",
+            }
+        },
+    ),
+}
+
+
+def _seed_indexed(db: Any) -> None:
+    _seed_foreign()(db)
+    db.i.insert_many([{"_id": i, "x": i % 17, "y": i % 3} for i in range(40)])
+    db.i.create_index("x")
+
+
+@pytest.mark.backlog("RM-1101")
+@pytest.mark.parametrize("label", list(_STILL_OPEN))
+def test_a_lookup_shape_not_yet_modelled_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str
+) -> None:
+    """Shapes mongod 8.2.11 counts checks for and this server does not
+    (2026-12-12): an indexed foreign collection with a `$match` on `_id`
+    (322 and 609), a `$unionWith` in a sub-pipeline of a view, with a
+    pipeline of its own, or with a stage after it (522 to 653), and a
+    `$limit` behind a nested `$lookup` that is the first stage (1 to 4 off)."""
+    pipeline = list(_STILL_OPEN[label])
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, _seed_indexed, both)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, _seed_indexed, both) == theirs

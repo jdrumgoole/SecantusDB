@@ -147,10 +147,9 @@ fn resolve_from(storage: &dyn Storage, db: &str, from: &str) -> Option<(String, 
         view = whole;
         base = on.to_string();
     }
-    storage
-        .collection_exists(db, &base)
-        .unwrap_or(false)
-        .then_some((base, view))
+    // A view of a collection that is not there is run as any other: its
+    // pipeline has no cursor stage to read (RM-1101).
+    Some((base, view))
 }
 
 fn pipeline_lookup<'a>(
@@ -651,6 +650,27 @@ fn build(
         if let Some(read) = grouped {
             return distinct_group(storage, ask, read);
         }
+    }
+    // A collection that is not there is read as an empty one, by an
+    // executor with no cursor stage load to lock for (RM-1101; measured
+    // 8.2.11, 2026-12-12: one check fewer than an empty collection).
+    if buffered
+        && !storage.collection_exists(ask.db, ask.coll).unwrap_or(false)
+        && ask
+            .pipeline
+            .iter()
+            .all(|s| COUNTED_STAGES.contains(&stage_name(s)))
+    {
+        let mut cursor = AggStream::new(
+            Feed::Read(Vec::new()),
+            Some(FIRST_BUFFER),
+            ask.pipeline.to_vec(),
+            ask,
+        );
+        cursor.modelled = true;
+        cursor.counted = true;
+        cursor.nothing_there = true;
+        return Ok(Some((cursor, Vec::new())));
     }
     // A `$sort` the plan does not read in order blocks: `stream_plan` says.
     let planned = |s: &Bson| streams(s) || s.as_document().is_some_and(|d| d.contains_key("$sort"));
@@ -2059,6 +2079,8 @@ struct AggStream {
     /// collection that is not there it has none (measured 8.2.11
     /// 2026-12-10: `[{$addFields}]` counts 3, not 4).
     cursor_stage: bool,
+    /// The read is of a collection that is not there.
+    nothing_there: bool,
     /// Its interrupt checks are made where mongod's are (RM-360): each
     /// cursor-stage refill, and each `getNext` of a stage after it.
     counted: bool,
@@ -2214,6 +2236,7 @@ impl AggStream {
             geo_near: None,
             modelled: false,
             cursor_stage: true,
+            nothing_there: false,
             counted: false,
             in_plan: 0,
             ticks: secantus_core::deadline::FRESH_TICKS,
@@ -2332,7 +2355,8 @@ impl AggStream {
         {
             crate::lock_manager::note_secondary_collection_lock(&self.db, &sub.from)?;
         }
-        let forced = crate::explain::plan_cache::forced_run(storage, &self.db, &sub.from, &spec_key);
+        let forced =
+            crate::explain::plan_cache::forced_run(storage, &self.db, &sub.from, &spec_key);
         let trial = forced == crate::explain::plan_cache::Forced::Trial;
         // Its executor is prepared under a lock of its own (the global IS
         // grant, ticket and check of `AutoGetCollectionForRead`), let go
@@ -2460,7 +2484,7 @@ impl AggStream {
         if self.command.contains_key("autocommit")
             && !std::mem::replace(&mut self.foreign_locked, true)
         {
-            crate::lock_manager::note_secondary_collection_lock(&self.db, &from)?;
+            crate::lock_manager::note_secondary_collection_lock(&self.db, from)?;
         }
         // The executor is prepared under a lock of its own, let go before the
         // cursor stage's first load takes another.
@@ -2487,7 +2511,7 @@ impl AggStream {
                 measurements,
                 &[Bson::Document(doc! { "$match": filter.clone() })],
                 &self.db,
-                Some(&from),
+                Some(from),
                 &self.vars,
                 storage,
                 self.collation.as_ref(),
@@ -2846,6 +2870,18 @@ impl AggStream {
                 secantus_core::deadline::resume_ticks(outer);
                 read
             }
+            Feed::Read(docs) if self.nothing_there && self.modelled => {
+                // The cursor stage of a read of nothing loads its one buffer
+                // as the others do.
+                crate::lock_manager::let_statement_ticket_go();
+                crate::lock_manager::global_read()?;
+                Ok(StreamedBatch {
+                    docs: std::mem::take(docs),
+                    exhausted: true,
+                    keys_examined: 0,
+                    docs_examined: 0,
+                })
+            }
             Feed::Read(docs) => Ok(StreamedBatch {
                 docs: std::mem::take(docs),
                 exhausted: true,
@@ -3017,7 +3053,8 @@ impl AggStream {
                     + self.owed[at + 1..].iter().map(|o| o.ticks).sum::<u64>()
             }
             None => {
-                u64::from(self.cursor_stage)
+                // No cursor stage's call to a collection that is not there.
+                u64::from(self.cursor_stage && !self.nothing_there)
                     + (self.stages.len().saturating_sub(self.in_plan)
                         - self.absorbs[self.in_plan.min(self.stages.len())..]
                             .iter()

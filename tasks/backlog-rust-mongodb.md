@@ -1035,30 +1035,26 @@ These are explicit non-goals. Don't add them without a reason.
       rebuilt for each document it is given (696 and 1,355 for a nested
       `$lookup`; `test_a_classic_lookup_over_a_view_or_with_nested_stages_
       counts_its_interrupt_checks`, 20 shapes, and sweeps of about 60 more).
-      What is still open: a `$lookup` over a time-series collection (mongod
-      runs it classic, as over a view, and counts 316 and 612 over 300
-      documents and 40; this server counts 5 and 4, as over a plain one:
-      3 checks for each local document whatever the buckets or measurements
-      and a tick for each measurement returned fit 12 to 300 documents over
-      5 to 800 measurements within 1 to 11 checks, the residue growing with
-      the measurements read and not explained, so no model is shipped);
-      a `$lookup` over a view of a collection that is not there (mongod
-      211 and 407, none here); a `pipeline` `$lookup` whose first stage no
+      Since 2026-12-12 a `$lookup` over a time-series collection (planned
+      afresh for each local document as over a view: 316 and 612 over 300
+      documents and 40), a `$limit` that cuts a sub-pipeline short (the
+      forced plan cache's trial and replan, `setForcePlanCache`), a view of
+      a collection that is not there, and a nested `$lookup` as the first
+      stage count mongod's checks.
+      What is still open: a `pipeline` `$lookup` whose first stage no
       `let` variable reaches but a later one does behind a stage that is not
       a `$match` (the cache serves a prefix; `$match`es in a row are one stage
       and count as one), a blocking stage followed by a stage other than a
       `$project`, `$addFields`-like one, `$limit`, `$skip` or another blocking
-      one; a nested `$lookup` that is the sub-pipeline's first stage with a
-      stage correlated through it (8,595 on mongod, 8,496 here); a `$limit`
-      that cuts a sub-pipeline short (mongod 216 and 410 over 300 documents
-      and 40 for a limit of 2, this server 215 and 410: one tick for the
-      end it does not make, already so for the one-level `$lookup`, and what
-      puts a nested one at 697 and 1,355 against 696); a sub-pipeline's
-      `$unionWith` with a stage after it (mongod copies it into the union's
-      pipeline: 523 and 1,017 with a `$project`), with a `pipeline` of its
-      own (522 and 1,014), of a view or of a time-series collection, and
-      one ahead of a `$match` (423 and 817); an indexed foreign collection
-      beside a `$match` on `_id` in the pipeline (322 and 609 on mongod); a
+      one; a `$limit` behind a nested `$lookup` that is the sub-pipeline's
+      first stage (1 to 4 checks off: 698 and 1,359 here for mongod's 697 and
+      1,355); a sub-pipeline's `$unionWith` with a stage after it (mongod
+      copies it into the union's pipeline: 523 and 1,017 with a `$project`),
+      with a `pipeline` of its own (522 and 1,014), of a view (653 and 1,274)
+      or of a time-series collection, and one ahead of a `$match`; an
+      indexed foreign collection beside a `$match` on `_id` in the pipeline
+      (322 and 609 on mongod: the contested plan is tried per local document
+      under the forced cache, not modelled for a sub-pipeline); a
       foreign collection with a sparse, partial, hashed, compound or
       wildcard index, or a join under a collation, counts as mongod's
       already; and the wider `$unionWith`, `$facet` and `$sample` shapes
@@ -1075,7 +1071,7 @@ These are explicit non-goals. Don't add them without a reason.
       checker, with the plan cache's entry shared by queries of one shape
       (`test_a_lookup_whose_sub_pipeline_blocks_counts_its_interrupt_checks`,
       `test_a_lookup_followed_by_a_lookup_or_an_unwind_counts_its_interrupt_checks`).
-      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_lookup_over_a_time_series_collection_counts_its_interrupt_checks
+      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_lookup_shape_not_yet_modelled_counts_its_interrupt_checks
       Backlog-ID: RM-1101
 - [ ] **A `createIndexes` that fails, and the other DDL, print no
       `numInterruptChecks`.** mongod 8.2.11 counts `create` 13 and `drop` 17
