@@ -338,6 +338,89 @@ fn filtered(node: &Node) -> bool {
     }
 }
 
+/// The plan cache entry of a `$lookup` sub-pipeline's query after a run
+/// (RM-1101). The query's single plan is multi-planned each time the cache
+/// holds no active entry for its shape, and the trial's works (`workAllPlans`
+/// rounds, until the plan has handed over `need` results or run out) set
+/// the entry (`plan_cache::forced_set`). An active entry's plan runs under
+/// `CachedPlanStage::pickBestPlan`, within ten times its works
+/// (`internalQueryCacheEvictionRatio`); one that does not hand over `need`
+/// results or run out by then is deactivated and the query planned again.
+/// A collection too large to read whole, or a stage this does not step,
+/// leaves the entry as constant works would.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn settle_forced(
+    storage: &dyn Storage,
+    db: &str,
+    coll: &str,
+    shape: &str,
+    vars: &secantus_core::vars::Vars,
+    collation: Option<&Collation>,
+    plan: &Node,
+    need: i64,
+    forced: super::plan_cache::Forced,
+) {
+    use super::plan_cache::{forced_deactivate, forced_set, Forced};
+    if forced == Forced::Unplaced {
+        return;
+    }
+    let docs = storage
+        .collection_at_most(db, coll, TRIAL_COLLECTION)
+        .ok()
+        .flatten()
+        .and_then(|all| {
+            all.iter()
+                .map(|(_, blob)| secantus_core::bsondoc::from_bytes(blob.as_slice()).ok())
+                .collect::<Option<Vec<Document>>>()
+        });
+    let works = docs.as_ref().and_then(|docs| {
+        let env = env_for(docs, vars, collation, storage, db, coll);
+        if let Forced::Cached(works) = forced {
+            let (done, _) = super::trial::within(plan, &env, need, works.saturating_mul(10))?;
+            if done {
+                return Some(None);
+            }
+            forced_deactivate(storage, db, coll, shape);
+            super::replanned(plan);
+        }
+        let out = super::trial::run(std::slice::from_ref(plan), &env, need, docs.len(), false)?;
+        Some(Some(out.works))
+    });
+    match works {
+        // The cached plan served the run.
+        Some(None) => {}
+        Some(Some(works)) => forced_set(storage, db, coll, shape, works),
+        // No works known: a trial leaves what constant works would.
+        None if forced == Forced::Trial => forced_set(storage, db, coll, shape, 0),
+        None => {}
+    }
+}
+
+fn env_for<'a>(
+    docs: &'a [Document],
+    vars: &'a secantus_core::vars::Vars,
+    collation: Option<&'a Collation>,
+    storage: &dyn Storage,
+    db: &str,
+    coll: &str,
+) -> Env<'a> {
+    Env {
+        failed: None,
+        vars: Some(vars),
+        docs,
+        collation,
+        skip: 0,
+        limit: 0,
+        multi: true,
+        upsert: false,
+        returns: false,
+        upsert_returns: false,
+        known: None,
+        query: None,
+        clustered: exec::is_clustered(storage, db, coll),
+    }
+}
+
 /// Where the plan puts each document of the whole collection it returns,
 /// by RecordId. `None`: the collection is too large to read for it, or a
 /// document does not decode.

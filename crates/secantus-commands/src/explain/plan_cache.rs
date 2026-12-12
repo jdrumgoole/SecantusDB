@@ -77,9 +77,10 @@ struct Collection {
     catalog: String,
     /// The latest used first.
     entries: Vec<Entry>,
-    /// The runs of each sub-pipeline query of a `$lookup`, whose plan cache
-    /// is forced on (`forced_trial`).
-    forced: HashMap<String, u8>,
+    /// The entry each sub-pipeline query of a `$lookup` keeps, whose plan
+    /// cache is forced on (`forced_active`): whether it is active, and its
+    /// works.
+    forced: HashMap<String, (bool, i64)>,
 }
 
 /// Each store's collections, by the store's address, database and name.
@@ -179,27 +180,91 @@ pub(crate) fn clear(place: &Place, command_shape: Option<&str>) {
     });
 }
 
+/// What `PlanCache::set` does to the entry of a shape when a trial of its
+/// plan took `works` (`getNewEntryState`): the entry that results as
+/// `(active, works)`, `None` when the old one stays as it is.
+fn next_entry(old: Option<(bool, i64)>, works: i64) -> Option<(bool, i64)> {
+    match old {
+        None => Some((false, works)),
+        Some((true, w)) if works <= w => Some((true, works)),
+        Some((true, _)) => None,
+        Some((false, w)) if works > w => {
+            // Worse than the inactive entry expected: the bar rises.
+            Some((false, (((w as f64) * GROWTH) as i64).max(w + 1)))
+        }
+        Some((false, _)) => Some((true, works)),
+    }
+}
+
 /// A `$lookup`'s sub-pipeline query runs with the plan cache forced on
 /// (`ExpressionContext::setForcePlanCache`), so even a single plan is
 /// multi-planned (`get_executor.cpp`) and written to the cache: an inactive
-/// entry by the first run, an active one by the second, which only the
-/// third and later runs follow. Whether this run of `shape` over
-/// `db.coll` is a trial (RM-1101).
-pub(crate) fn forced_trial(
+/// entry by the first run, which the next run of no more works activates
+/// (`getNewEntryState`; one of more works only raises the bar, so a query
+/// whose trial ends at its `limit`th result takes more trials the farther
+/// that is), and which only the run after follows. What the run of `shape`
+/// over `db.coll` does (RM-1101).
+pub(crate) fn forced_run(
     storage: &dyn crate::storage::Storage,
     db: &str,
     coll: &str,
     shape: &str,
-) -> bool {
+) -> Forced {
     let Ok(Some(place)) = place_of(storage, db, coll) else {
-        return false;
+        return Forced::Unplaced;
+    };
+    with(&place, |c| match c.forced.get(shape) {
+        Some((true, works)) => Forced::Cached(*works),
+        _ => Forced::Trial,
+    })
+}
+
+/// How a `$lookup` sub-pipeline's query is run, as [`forced_run`] says.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Forced {
+    /// The collection has no cache (it is not there): no trial is run.
+    Unplaced,
+    /// No entry, or an inactive one: a trial of the plan.
+    Trial,
+    /// An active entry of these works: its plan runs, within ten times them.
+    Cached(i64),
+}
+
+/// A trial of `shape` over `db.coll` took `works`: `PlanCache::set`.
+pub(crate) fn forced_set(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    coll: &str,
+    shape: &str,
+    works: i64,
+) {
+    let Ok(Some(place)) = place_of(storage, db, coll) else {
+        return;
     };
     with(&place, |c| {
-        let runs = c.forced.entry(shape.to_string()).or_insert(0);
-        let trial = *runs < 2;
-        *runs = runs.saturating_add(1);
-        trial
-    })
+        let old = c.forced.get(shape).copied();
+        if let Some(new) = next_entry(old, works) {
+            c.forced.insert(shape.to_string(), new);
+        }
+    });
+}
+
+/// `PlanCache::deactivate` for the entry of `shape`: the cached plan
+/// ran out of its budget and the query is planned again.
+pub(crate) fn forced_deactivate(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    coll: &str,
+    shape: &str,
+) {
+    let Ok(Some(place)) = place_of(storage, db, coll) else {
+        return;
+    };
+    with(&place, |c| {
+        if let Some(entry) = c.forced.get_mut(shape) {
+            entry.0 = false;
+        }
+    });
 }
 
 /// The entries, the latest used first.
