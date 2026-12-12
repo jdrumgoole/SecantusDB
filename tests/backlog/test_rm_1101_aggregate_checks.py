@@ -6,8 +6,10 @@ the calls of its plan's `coscan` and `unwind` stages, one check in 128 of
 each), and one with a find layer in front or classic stages behind it.
 Fixed, 2026-12-11 too: the classic `$lookup` with a `pipeline` (a
 sub-pipeline for each local document, or one cached for them all) and the
-`$unwind` it absorbs, and one behind a blocking `$sort`. Open: a sub-pipeline
-that holds a blocking stage or that a cache serves only in part.
+`$unwind` it absorbs, and one behind a blocking `$sort`. Fixed, 2026-12-12:
+a `$project` the find layer takes ahead of a `$lookup`. Open: a `$lookup`
+over a clustered foreign collection, and a sub-pipeline that holds a
+blocking stage or that a cache serves only in part.
 Fixed, 2026-12-10: `$sample`
 (through the random cursor or a top-k sorter), `$facet` (its tee buffer) and
 `$unionWith` (a sub-pipeline with a checker of its own).
@@ -702,20 +704,51 @@ def test_a_lookup_whose_joined_arrays_fill_the_pulled_buffers_by_their_bytes(
     assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
 
 
-@pytest.mark.backlog("RM-1101")
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize(
+    "front",
+    [
+        [{"$project": {"x": 1}}],
+        [{"$project": {"y": 0}}],
+        [{"$match": {"y": {"$gte": 10}}}, {"$project": {"x": 1}}],
+        [{"$sort": {"y": -1}}, {"$project": {"x": 1}}],
+    ],
+    ids=["inclusion", "exclusion", "match then project", "sort then project"],
+)
 def test_a_lookup_behind_a_find_layer_projection_counts_its_interrupt_checks(
-    rust_mongo: Any, mongod_rs: Any
+    rust_mongo: Any, mongod_rs: Any, front: list
 ) -> None:
     """A `$project` the query layer takes ahead of a `$lookup` (150 local
     documents, 40 foreign): mongod 8.2.11 counts 5 on the `aggregate` and 4
-    on the `getMore` (2026-12-12); this server prints none."""
+    on the `getMore` (2026-12-12); this server printed none, for its `$lookup`
+    counting had left the pipelines whose find layer projects out."""
 
     def setup(db: Any) -> None:
-        db.c.insert_many([{"_id": i, "x": i % 3} for i in range(150)])
+        db.c.insert_many([{"_id": i, "x": i % 3, "y": i} for i in range(150)])
         db.f.insert_many([{"_id": i, "x": i % 3} for i in range(40)])
 
-    pipeline = [{"$project": {"x": 1}}, *_LOOKUP]
+    pipeline = [*front, *_LOOKUP]
     both = ("aggregate", "getMore")
     theirs = _checks(mongod_rs, True, pipeline, setup, both)
     assert theirs and all(c is not None for c in theirs), theirs
     assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
+
+
+@pytest.mark.backlog("RM-1101")
+def test_a_lookup_over_a_clustered_foreign_collection_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """A `$lookup` on `localField` whose foreign collection is clustered by
+    `_id` (150 local documents, 40 foreign): mongod 8.2.11 counts 5 on the
+    `aggregate` and 4 on the `getMore` (2026-12-12), as over a plain one; this
+    server prints none, for `lookup_joins` builds no plan for it."""
+
+    def setup(db: Any) -> None:
+        db.create_collection("f", clusteredIndex={"key": {"_id": 1}, "unique": True})
+        db.c.insert_many([{"_id": i, "x": i % 3} for i in range(150)])
+        db.f.insert_many([{"_id": i, "x": i % 3} for i in range(40)])
+
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, _LOOKUP, setup, both)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, _LOOKUP, setup, both) == theirs

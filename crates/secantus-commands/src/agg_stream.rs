@@ -650,7 +650,6 @@ fn build(
     // written, not as `explain` prints it. mongod's plan runs it, so it is
     // not one of the stages after its `$cursor` stage.
     let in_plan = usize::from(query.projection_stage.is_some());
-    let projected = query.projection_stage.is_some();
     // The plan's stages and the engine markers around them are not stages
     // after the cursor stage.
     let in_plan = if mixed { in_plan + 3 } else { in_plan };
@@ -774,7 +773,6 @@ fn build(
                     .filter_map(|s| plain_lookup(std::slice::from_ref(s)))
                     .collect::<Vec<_>>()
             })
-            .filter(|_| !projected)
             .map(|spec| Joined {
                 // A find layer in front: the rows it hands over are the
                 // plan's local rows.

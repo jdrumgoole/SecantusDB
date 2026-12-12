@@ -58,10 +58,12 @@ def _error(client: Any, db: str, cmd: dict) -> Any:
         return e.code, head, sorted(types.strip("'[]").split(", "))
 
 
-def _run(client: Any, cmd: dict, db: str = DB) -> Any:
+def _run(client: Any, cmd: dict, db: str = DB, gaps: list | None = None) -> Any:
     """What `cmd` leaves in the oplog and the health log, once it is done.
     mongod writes the health log after the oplog, through a deferred
-    writer: its stop record is the last thing a run writes."""
+    writer: its stop record is the last thing a run writes. `gaps`, when
+    given, gets the longest time between two of the run's health records
+    in milliseconds."""
     oplog, health = client.local["oplog.rs"], client.local["system.healthlog"]
     start = oplog.find_one(sort=[("$natural", -1)])["ts"]
     skip = health.count_documents({})
@@ -73,9 +75,18 @@ def _run(client: Any, cmd: dict, db: str = DB) -> Any:
         lambda: any(r["operation"] == "dbCheckStop" for r in health.find().skip(skip)),
     )
     entries = oplog.find({"ts": {"$gt": start}, "o.dbCheck": {"$exists": True}})
+    rows = list(health.find().skip(skip))
+    if gaps is not None:
+        times = [r["timestamp"] for r in rows]
+        gaps.append(
+            max(
+                ((b - a).total_seconds() * 1000 for a, b in zip(times, times[1:], strict=False)),
+                default=0,
+            )
+        )
     return (
         [(e["ns"], _stable(e["o"])) for e in entries],
-        [_stable(r) for r in health.find().skip(skip)],
+        [_stable(r) for r in rows],
     )
 
 
@@ -556,6 +567,9 @@ def test_an_extra_index_keys_check_is_throttled(
 
 
 ATTEMPTS = 6
+# The longest time between two health records of a run no batch time reached:
+# `maxBatchTimeMillis` is a second.
+STEADY_GAP_MILLIS = 900
 # What a run of the batch test below does with a second of the throttle: each
 # batch ends where the throttle's wait ends it, so the records are a second
 # apart.
@@ -687,7 +701,18 @@ def test_extra_index_keys_batches_end_among_identical_keys(
             coll.drop()
             coll.insert_many([{"_id": i, "x": v} for i, v in enumerate(values)])
             coll.create_index("x")
-        return _run(client, {"dbCheck": "same", **EXTRA, **options})
+        # A batch ends at `maxBatchTimeMillis` (a second) as well as at its
+        # counts, so a run the machine held for that long inside a batch ends
+        # one early: with the process stopped for 1,300 ms of every 1,302 this
+        # server's runs of cases 1 and 4 ended a batch early twice in 120 s,
+        # each with 1.3 s between two health records (2026-12-12). A run with
+        # such a gap is made again; six in a row fail, naming the gaps.
+        seen: list = []
+        for _ in range(ATTEMPTS):
+            out = _run(client, {"dbCheck": "same", **EXTRA, **options}, gaps=seen)
+            if seen[-1] < STEADY_GAP_MILLIS:
+                return out
+        raise AssertionError(f"every run of {case} held off for a batch time: gaps {seen} ms")
 
     for client in (rust_mongo, mongod_rs):
         _seed(client)
