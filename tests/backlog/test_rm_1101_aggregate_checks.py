@@ -22,7 +22,11 @@ Fixed, 2026-12-13: an aggregate over a time-series collection (the buckets
 read in order through a cursor stage and the unpacking stage), a
 `$unionWith` of one, and a `pipeline` `$lookup` whose first correlated stage
 is not its first (the sequential document cache over the stages ahead of
-it). Fixed, 2026-12-10: `$sample`
+it). Fixed, 2026-12-13 too (rmchecks15): a time-series aggregate with a
+`$sort`, a `$count` or counting `$group`, a slot-based `$group`, an
+inclusion `$project` or a `$replaceRoot`, under a collation or beside an
+index of the collection's own, and a `pipeline` `$lookup` whose cached
+prefix holds a `$skip`, a `$limit` or an `$unwind`. Fixed, 2026-12-10: `$sample`
 (through the random cursor or a top-k sorter), `$facet` (its tee buffer) and
 `$unionWith` (a sub-pipeline with a checker of its own).
 
@@ -2003,22 +2007,504 @@ def test_a_pipeline_lookup_behind_a_cached_prefix_counts_its_interrupt_checks(
     assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
 
 
-# Shapes still open: (pipeline, options, shape of the time-series
-# collection), what mongod 8.2.11 counted and this server does not
-# (2026-12-13): an aggregate of a time-series collection with a blocking
-# stage, an inclusion `$project` or a `$replaceRoot` the slot-based engine or
-# the unpacking stage takes, or a `$match` that follows a `$unionWith` of one
-# behind a stage of the union's pipeline.
-_STILL_OPEN = {
-    "a sort": ([{"$sort": {"x": 1}}], {}, "t", (1, 200, 1, True)),
-    "a group": ([{"$group": {"_id": "$x", "n": {"$sum": 1}}}], {}, "t", (1, 200, 1, True)),
-    "an inclusion project": ([{"$project": {"x": 1}}], {}, "t", (1, 200, 1, True)),
-    "a replaceRoot": (
+def _blocking_setup(shape: tuple) -> Any:
+    """The collection of a `_TS_BLOCKING` shape: `(local, measurements, step,
+    meta)`, or `("custom", measurements, step[, indexes])` for string meta
+    and string measurement fields, beside indexes of its own."""
+    if shape[0] != "custom":
+        return _time_series_setup(*shape)
+    import datetime
+
+    _, n, step, *rest = shape
+
+    def setup(db: Any) -> None:
+        db.create_collection("t", timeseries={"timeField": "ts", "metaField": "meta"})
+        start = datetime.datetime(2026, 1, 1)
+        db.t.insert_many(
+            [
+                {
+                    "ts": start + datetime.timedelta(minutes=i * step),
+                    "meta": f"m{i % 3}",
+                    "x": i % 17,
+                    "s": f"s{i % 40}",
+                }
+                for i in range(n)
+            ]
+        )
+        for spec in rest[0] if rest else []:
+            db.t.create_index(spec)
+
+    return setup
+
+
+_TS_BLOCKING = {
+    "sort n=1 s=1 m=True": ([{"$sort": {"x": 1}}], {}, "t", (1, 1, 1, True)),
+    "sort n=50 s=1 m=True": ([{"$sort": {"x": 1}}], {}, "t", (1, 50, 1, True)),
+    "sort n=100 s=1 m=True": ([{"$sort": {"x": 1}}], {}, "t", (1, 100, 1, True)),
+    "sort n=200 s=1 m=True": ([{"$sort": {"x": 1}}], {}, "t", (1, 200, 1, True)),
+    "sort n=300 s=1 m=True": ([{"$sort": {"x": 1}}], {}, "t", (1, 300, 1, True)),
+    "sort n=200 s=61 m=False": ([{"$sort": {"x": 1}}], {}, "t", (1, 200, 61, False)),
+    "sort n=2000 s=1 m=True": ([{"$sort": {"x": 1}}], {}, "t", (1, 2000, 1, True)),
+    "project n=1 s=1 m=True": ([{"$project": {"x": 1}}], {}, "t", (1, 1, 1, True)),
+    "project n=50 s=1 m=True": ([{"$project": {"x": 1}}], {}, "t", (1, 50, 1, True)),
+    "project n=100 s=1 m=True": ([{"$project": {"x": 1}}], {}, "t", (1, 100, 1, True)),
+    "project n=200 s=1 m=True": ([{"$project": {"x": 1}}], {}, "t", (1, 200, 1, True)),
+    "project n=300 s=1 m=True": ([{"$project": {"x": 1}}], {}, "t", (1, 300, 1, True)),
+    "project n=200 s=61 m=False": ([{"$project": {"x": 1}}], {}, "t", (1, 200, 61, False)),
+    "project n=2000 s=1 m=True": ([{"$project": {"x": 1}}], {}, "t", (1, 2000, 1, True)),
+    "replaceRoot n=1 s=1 m=True": (
         [{"$replaceRoot": {"newRoot": "$$ROOT"}}],
         {},
         "t",
-        (1, 1000, 1, True),
+        (1, 1, 1, True),
     ),
+    "replaceRoot n=50 s=1 m=True": (
+        [{"$replaceRoot": {"newRoot": "$$ROOT"}}],
+        {},
+        "t",
+        (1, 50, 1, True),
+    ),
+    "replaceRoot n=100 s=1 m=True": (
+        [{"$replaceRoot": {"newRoot": "$$ROOT"}}],
+        {},
+        "t",
+        (1, 100, 1, True),
+    ),
+    "replaceRoot n=200 s=1 m=True": (
+        [{"$replaceRoot": {"newRoot": "$$ROOT"}}],
+        {},
+        "t",
+        (1, 200, 1, True),
+    ),
+    "replaceRoot n=300 s=1 m=True": (
+        [{"$replaceRoot": {"newRoot": "$$ROOT"}}],
+        {},
+        "t",
+        (1, 300, 1, True),
+    ),
+    "replaceRoot n=200 s=61 m=False": (
+        [{"$replaceRoot": {"newRoot": "$$ROOT"}}],
+        {},
+        "t",
+        (1, 200, 61, False),
+    ),
+    "replaceRoot n=2000 s=1 m=True": (
+        [{"$replaceRoot": {"newRoot": "$$ROOT"}}],
+        {},
+        "t",
+        (1, 2000, 1, True),
+    ),
+    "count n=1 s=1 m=True": ([{"$count": "c"}], {}, "t", (1, 1, 1, True)),
+    "count n=200 s=1 m=True": ([{"$count": "c"}], {}, "t", (1, 200, 1, True)),
+    "count n=200 s=61 m=False": ([{"$count": "c"}], {}, "t", (1, 200, 61, False)),
+    "sort n=62": ([{"$sort": {"x": 1}}], {}, "t", (1, 62, 1, True)),
+    "sort n=127": ([{"$sort": {"x": 1}}], {}, "t", (1, 127, 1, True)),
+    "count n=2000 s=1 m=True": ([{"$count": "c"}], {}, "t", (1, 2000, 1, True)),
+    "count n=2000 s=61 m=False": ([{"$count": "c"}], {}, "t", (1, 2000, 61, False)),
+    "count n=7000 s=1 m=True": ([{"$count": "c"}], {}, "t", (1, 7000, 1, True)),
+    "group null n=1 s=1 m=True": (
+        [{"$group": {"_id": None, "c": {"$sum": 1}}}],
+        {},
+        "t",
+        (1, 1, 1, True),
+    ),
+    "group null n=200 s=1 m=True": (
+        [{"$group": {"_id": None, "c": {"$sum": 1}}}],
+        {},
+        "t",
+        (1, 200, 1, True),
+    ),
+    "group null n=200 s=61 m=False": (
+        [{"$group": {"_id": None, "c": {"$sum": 1}}}],
+        {},
+        "t",
+        (1, 200, 61, False),
+    ),
+    "group null n=2000 s=61 m=False": (
+        [{"$group": {"_id": None, "c": {"$sum": 1}}}],
+        {},
+        "t",
+        (1, 2000, 61, False),
+    ),
+    "sort 200 s61": ([{"$sort": {"x": 1}}], {}, "t", (1, 200, 61, False)),
+    "project n=62": ([{"$project": {"x": 1}}], {}, "t", (1, 62, 1, True)),
+    "project n=127": ([{"$project": {"x": 1}}], {}, "t", (1, 127, 1, True)),
+    "project n=256": ([{"$project": {"x": 1}}], {}, "t", (1, 256, 1, True)),
+    "project n=385": ([{"$project": {"x": 1}}], {}, "t", (1, 385, 1, True)),
+    "rr n=62": ([{"$replaceWith": "$$ROOT"}], {}, "t", (1, 62, 1, True)),
+    "rr n=127": ([{"$replaceWith": "$$ROOT"}], {}, "t", (1, 127, 1, True)),
+    "rr n=300": ([{"$replaceWith": "$$ROOT"}], {}, "t", (1, 300, 1, True)),
+    "project 2": ([{"$project": {"x": 1, "_id": 0}}], {}, "t", (1, 200, 1, True)),
+    "project ts": ([{"$project": {"ts": 1}}], {}, "t", (1, 200, 1, True)),
+    "project 2 stage": (
+        [{"$project": {"x": 1}}, {"$project": {"x": 1}}],
+        {},
+        "t",
+        (1, 200, 1, True),
+    ),
+    "project then add": (
+        [{"$project": {"x": 1}}, {"$addFields": {"w": 1}}],
+        {},
+        "t",
+        (1, 200, 1, True),
+    ),
+    "add then project": (
+        [{"$addFields": {"w": 1}}, {"$project": {"w": 1}}],
+        {},
+        "t",
+        (1, 200, 1, True),
+    ),
+    "sort then limit": ([{"$sort": {"x": 1}}, {"$limit": 10}], {}, "t", (1, 200, 1, True)),
+    "sort then skip": ([{"$sort": {"x": 1}}, {"$skip": 10}], {}, "t", (1, 200, 1, True)),
+    "sort two keys": ([{"$sort": {"x": 1, "ts": -1}}], {}, "t", (1, 200, 1, True)),
+    "sort meta": ([{"$sort": {"meta": 1}}], {}, "t", (1, 200, 1, True)),
+    "match sort": (
+        [{"$match": {"x": {"$lt": 5}}}, {"$sort": {"x": 1}}],
+        {},
+        "t",
+        (1, 200, 1, True),
+    ),
+    "add sort": ([{"$addFields": {"w": 1}}, {"$sort": {"w": 1}}], {}, "t", (1, 200, 1, True)),
+    "sort project": ([{"$sort": {"x": 1}}, {"$project": {"x": 1}}], {}, "t", (1, 200, 1, True)),
+    "sort add": ([{"$sort": {"x": 1}}, {"$addFields": {"w": 1}}], {}, "t", (1, 200, 1, True)),
+    "sort batch 7": ([{"$sort": {"x": 1}}], {"batchSize": 7}, "t", (1, 100, 1, True)),
+    "group count": ([{"$group": {"_id": None, "c": {"$sum": 1}}}], {}, "t", (1, 200, 1, True)),
+    "group const": ([{"$group": {"_id": "k", "c": {"$sum": 1}}}], {}, "t", (1, 200, 1, True)),
+    "group count then sort": (
+        [{"$group": {"_id": None, "c": {"$sum": 1}}}, {"$sort": {"c": 1}}],
+        {},
+        "t",
+        (1, 200, 1, True),
+    ),
+    "group min": ([{"$group": {"_id": None, "c": {"$min": "$x"}}}], {}, "t", (1, 200, 1, True)),
+    "group max meta": (
+        [{"$group": {"_id": None, "c": {"$max": "$x"}}}],
+        {},
+        "t",
+        (1, 200, 1, True),
+    ),
+    "group sum x": ([{"$group": {"_id": None, "c": {"$sum": "$x"}}}], {}, "t", (1, 200, 1, True)),
+    "group by x": ([{"$group": {"_id": "$x", "c": {"$sum": 1}}}], {}, "t", (1, 200, 1, True)),
+    "group by x sum": (
+        [{"$group": {"_id": "$x", "c": {"$sum": "$x"}}}],
+        {},
+        "t",
+        (1, 200, 1, True),
+    ),
+    "group by x avg": (
+        [{"$group": {"_id": "$x", "c": {"$avg": "$x"}}}],
+        {},
+        "t",
+        (1, 200, 1, True),
+    ),
+    "group by x big": (
+        [{"$group": {"_id": "$x", "c": {"$sum": 1}}}],
+        {},
+        "t",
+        (1, 3000, 61, False),
+    ),
+    "match group": (
+        [{"$match": {"x": {"$lt": 5}}}, {"$group": {"_id": "$x", "c": {"$sum": 1}}}],
+        {},
+        "t",
+        (1, 200, 1, True),
+    ),
+    "sort unwind": (
+        [{"$addFields": {"a": [1, 2]}}, {"$sort": {"x": 1}}, {"$unwind": "$a"}],
+        {},
+        "t",
+        (1, 200, 1, True),
+    ),
+    "sort match": (
+        [{"$sort": {"x": 1}}, {"$match": {"x": {"$lt": 3}}}],
+        {},
+        "t",
+        (1, 200, 1, True),
+    ),
+    "sort limit skip": (
+        [{"$sort": {"x": 1}}, {"$skip": 3}, {"$limit": 150}],
+        {},
+        "t",
+        (1, 400, 1, True),
+    ),
+    "limit sort": ([{"$limit": 150}, {"$sort": {"x": 1}}], {}, "t", (1, 400, 1, True)),
+    "skip sort": ([{"$skip": 5}, {"$sort": {"x": 1}}], {}, "t", (1, 400, 1, True)),
+    "sort group": (
+        [{"$sort": {"x": 1}}, {"$group": {"_id": "$x", "n": {"$sum": 1}}}],
+        {},
+        "t",
+        (1, 400, 1, True),
+    ),
+    "add group": (
+        [{"$addFields": {"w": 1}}, {"$group": {"_id": "$w", "n": {"$sum": 1}}}],
+        {},
+        "t",
+        (1, 400, 1, True),
+    ),
+    "add group count": (
+        [{"$addFields": {"w": 1}}, {"$group": {"_id": None, "n": {"$sum": 1}}}],
+        {},
+        "t",
+        (1, 400, 1, True),
+    ),
+    "group n": (
+        [{"$group": {"_id": "$x", "n": {"$sum": 1}}}],
+        {"batchSize": 2},
+        "t",
+        (1, 400, 1, True),
+    ),
+    "group null min": (
+        [{"$group": {"_id": None, "n": {"$min": "$x"}, "m": {"$max": "$x"}}}],
+        {},
+        "t",
+        (1, 400, 1, True),
+    ),
+    "group sum 2": ([{"$group": {"_id": None, "n": {"$sum": 2}}}], {}, "t", (1, 400, 1, True)),
+    "group count meta": (
+        [{"$group": {"_id": "$meta", "n": {"$sum": 1}}}],
+        {},
+        "t",
+        (1, 400, 1, True),
+    ),
+    "sort ties many": ([{"$sort": {"meta": 1, "x": 1}}], {}, "t", (1, 400, 1, True)),
+    "sort unset": ([{"$sort": {"x": 1}}, {"$unset": "x"}], {}, "t", (1, 200, 1, True)),
+    "sort project excl": (
+        [{"$sort": {"x": 1}}, {"$project": {"w": 0}}],
+        {},
+        "t",
+        (1, 200, 1, True),
+    ),
+    "add then project n130": (
+        [{"$addFields": {"w": 1}}, {"$project": {"w": 1}}],
+        {},
+        "t",
+        (1, 130, 1, True),
+    ),
+    "project then add n64": (
+        [{"$project": {"x": 1}}, {"$addFields": {"w": 1}}],
+        {},
+        "t",
+        (1, 64, 1, True),
+    ),
+    "sort ts second": ([{"$sort": {"ts": 1, "x": 1}}], {}, "t", (1, 200, 1, True)),
+    "project x w": ([{"$project": {"x": 1, "w": {"$add": ["$x", 1]}}}], {}, "t", (1, 200, 1, True)),
+    "project nested": ([{"$project": {"a.b": 1}}], {}, "t", (1, 200, 1, True)),
+    "project no id": (
+        [{"$project": {"_id": 0, "x": 1}}, {"$limit": 150}],
+        {},
+        "t",
+        (1, 400, 1, True),
+    ),
+    "project computed then sort": (
+        [{"$project": {"x": 1, "w": {"$add": ["$x", 1]}}}, {"$sort": {"w": 1}}],
+        {},
+        "t",
+        (1, 200, 1, True),
+    ),
+    "project dotted first": (
+        [{"$project": {"x": 1}}, {"$project": {"a.b": 1}}],
+        {},
+        "t",
+        (1, 200, 1, True),
+    ),
+    "project then unset": ([{"$project": {"x": 1}}, {"$unset": "x"}], {}, "t", (1, 200, 1, True)),
+    "project w exclude id": (
+        [{"$project": {"x": 1, "_id": 0}}],
+        {"batchSize": 10},
+        "t",
+        (1, 400, 1, True),
+    ),
+    "project 3000": ([{"$project": {"x": 1}}], {}, "t", (1, 3000, 61, False)),
+    "collation empty": ([], {"collation": {"locale": "en"}}, "t", (1, 200, 1, True)),
+    "collation add": (
+        [{"$addFields": {"w": 1}}],
+        {"collation": {"locale": "en"}},
+        "t",
+        (1, 200, 1, True),
+    ),
+    "collation sort": (
+        [{"$sort": {"x": 1}}],
+        {"collation": {"locale": "en"}},
+        "t",
+        (1, 200, 1, True),
+    ),
+    "collation match": (
+        [{"$match": {"x": {"$lt": 5}}}],
+        {"collation": {"locale": "en"}},
+        "t",
+        (1, 200, 1, True),
+    ),
+    "hint natural": ([{"$addFields": {"w": 1}}], {"hint": {"$natural": 1}}, "t", (1, 200, 1, True)),
+    "hint natural -1": (
+        [{"$addFields": {"w": 1}}],
+        {"hint": {"$natural": -1}},
+        "t",
+        (1, 200, 1, True),
+    ),
+    "hint natural sort": ([{"$sort": {"x": 1}}], {"hint": {"$natural": 1}}, "t", (1, 200, 1, True)),
+    "meta addFields": ([{"$addFields": {"w": "$meta"}}], {}, "t", (1, 200, 1, True)),
+    "meta project": ([{"$project": {"meta": 1}}], {}, "t", (1, 200, 1, True)),
+    "meta project excl": ([{"$project": {"meta": 0}}], {}, "t", (1, 200, 1, True)),
+    "meta match": ([{"$match": {"meta": 1}}], {}, "t", (1, 200, 1, True)),
+    "meta sort": ([{"$sort": {"meta": 1}}], {}, "t", (1, 200, 1, True)),
+    "meta set": ([{"$set": {"meta": 2}}], {}, "t", (1, 200, 1, True)),
+    "meta unset": ([{"$unset": "meta"}], {}, "t", (1, 200, 1, True)),
+    "meta group": ([{"$group": {"_id": "$meta", "n": {"$sum": 1}}}], {}, "t", (1, 200, 1, True)),
+    "meta match add": (
+        [{"$match": {"meta": 1}}, {"$addFields": {"w": 1}}],
+        {},
+        "t",
+        (1, 200, 1, True),
+    ),
+    "meta replaceRoot": (
+        [{"$replaceRoot": {"newRoot": {"m": "$meta"}}}],
+        {},
+        "t",
+        (1, 200, 1, True),
+    ),
+    "replaceRoot x": ([{"$replaceRoot": {"newRoot": {"m": "$x"}}}], {}, "t", (1, 200, 1, True)),
+    "replaceWith x": ([{"$replaceWith": {"m": "$x"}}], {}, "t", (1, 200, 1, True)),
+    "empty": ([], {}, "t", (1, 200, 1, True)),
+    "empty collation": ([], {"collation": {"locale": "en"}}, "t", (1, 200, 1, True)),
+    "empty collation simple": ([], {"collation": {"locale": "simple"}}, "t", (1, 200, 1, True)),
+    "add": ([{"$addFields": {"w": 1}}], {}, "t", (1, 200, 1, True)),
+    "add collation": (
+        [{"$addFields": {"w": 1}}],
+        {"collation": {"locale": "en"}},
+        "t",
+        (1, 200, 1, True),
+    ),
+    "sort": ([{"$sort": {"x": 1}}], {}, "t", (1, 200, 1, True)),
+    "sort collation": (
+        [{"$sort": {"x": 1}}],
+        {"collation": {"locale": "en"}},
+        "t",
+        (1, 200, 1, True),
+    ),
+    "match": ([{"$match": {"x": {"$lt": 5}}}], {}, "t", (1, 200, 1, True)),
+    "match collation": (
+        [{"$match": {"x": {"$lt": 5}}}],
+        {"collation": {"locale": "en"}},
+        "t",
+        (1, 200, 1, True),
+    ),
+    "match coll str": (
+        [{"$match": {"meta": {"$lt": 5}}}],
+        {"collation": {"locale": "en"}},
+        "t",
+        (1, 200, 1, True),
+    ),
+    "strmatch": ([{"$match": {"s": {"$gte": "s30"}}}], {}, "t", ("custom", 300, 1)),
+    "strmatch coll": (
+        [{"$match": {"s": {"$gte": "s30"}}}],
+        {"collation": {"locale": "en"}},
+        "t",
+        ("custom", 300, 1),
+    ),
+    "strmatch coll numeric": (
+        [{"$match": {"s": {"$gte": "s30"}}}],
+        {"collation": {"locale": "en", "numericOrdering": True}},
+        "t",
+        ("custom", 300, 1),
+    ),
+    "sort s coll": (
+        [{"$sort": {"s": 1}}],
+        {"collation": {"locale": "en"}},
+        "t",
+        ("custom", 300, 1),
+    ),
+    "sort s": ([{"$sort": {"s": 1}}], {}, "t", ("custom", 300, 1)),
+    "idx add": ([{"$addFields": {"w": 1}}], {}, "t", ("custom", 300, 1, [[("x", 1)]])),
+    "idx match other": ([{"$match": {"s": "s3"}}], {}, "t", ("custom", 300, 1, [[("x", 1)]])),
+    "idx sort": ([{"$sort": {"x": 1}}], {}, "t", ("custom", 300, 1, [[("x", 1)]])),
+    "idx meta": (
+        [{"$addFields": {"w": 1}}],
+        {},
+        "t",
+        ("custom", 300, 1, [[("meta", 1), ("x", 1)]]),
+    ),
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("label", list(_TS_BLOCKING))
+def test_a_time_series_aggregate_with_a_blocking_stage_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str
+) -> None:
+    """A `$sort`, a `$count` or a `$group` that counts, an inclusion
+    `$project` and a `$replaceRoot` over a time-series collection (mongod
+    8.2.11, 2026-12-13): the classic engine's `$cursor` and
+    `$_internalUnpackBucket` (a `$project` the unpacking internalizes and a
+    `$replaceRoot` of `$$ROOT` are no stage), a `$sort` or `$group` pulling
+    every measurement on its first `getNext`, and `rewriteGroupStage`'s
+    group over the buckets' own `control.count` in place of the unpacking
+    (a tick for each bucket and none for each measurement); and a `$group`
+    the slot-based engine runs with block processing, whose checks are the
+    locks' (5, and 5 more for each `getMore`'s locks of the view and the
+    buckets). This server printed no count for any of them."""
+    pipeline, options, coll, shape = _TS_BLOCKING[label]
+    setup = _blocking_setup(shape)
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both, coll, **options)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both, coll, **options) == theirs
+
+
+_PREFIX_BEHIND_LIMITS = {
+    "a skip, then the match": ([{"$skip": 3}, _PREFIX_EQ], (30, 40)),
+    "a limit, then the match": ([{"$limit": 10}, _PREFIX_EQ], (30, 40)),
+    "a limit, then the variable": ([{"$limit": 10}, {"$addFields": {"z": "$$v"}}], (30, 40)),
+    "a skip, then the variable": ([{"$skip": 5}, {"$addFields": {"z": "$$v"}}], (30, 40)),
+    "an unwind, then the variable": (
+        [{"$addFields": {"a": [1, 2]}}, {"$unwind": "$a"}, {"$addFields": {"z": "$$v"}}],
+        (30, 40),
+    ),
+    "an addFields and a limit, then the variable": (
+        [{"$addFields": {"w": 1}}, {"$limit": 7}, {"$addFields": {"z": "$$v"}}],
+        (30, 40),
+    ),
+    "a limit over 300 documents": (
+        [{"$limit": 150}, {"$addFields": {"z": "$$v"}}],
+        (300, 200),
+    ),
+    "the variable, then a skip": (
+        [{"$addFields": {"w": 1}}, {"$addFields": {"z": "$$v"}}, {"$skip": 5}],
+        (30, 40),
+    ),
+    "the variable, then an unwind": (
+        [
+            {"$addFields": {"w": 1}},
+            {"$addFields": {"z": "$$v", "a": [1, 2]}},
+            {"$unwind": "$a"},
+        ],
+        (30, 40),
+    ),
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("label", list(_PREFIX_BEHIND_LIMITS))
+def test_a_pipeline_lookup_whose_cached_prefix_skips_limits_or_unwinds_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str
+) -> None:
+    """The cached prefix of a `$lookup`'s sub-pipeline may hold a `$skip`, a
+    `$limit` or an `$unwind` (mongod 8.2.11, 2026-12-13): the first document
+    runs it, the cache keeps what it passes on and each document reads that.
+    This server printed none."""
+    stages, (n, m) = _PREFIX_BEHIND_LIMITS[label]
+    pipeline = [{"$lookup": {"from": "f", "let": _PREFIX_LET, "pipeline": stages, "as": "j"}}]
+    setup = _seed_foreign(n, m)
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
+
+
+# Shapes still open: (pipeline, options, collection, shape of the
+# time-series collection), what mongod 8.2.11 counted and this server does
+# not (2026-12-13): a `$match` that follows a `$unionWith` of a time-series
+# collection behind a stage of the union's pipeline.
+_STILL_OPEN = {
     "a union before a match behind a stage of its pipeline": (
         [
             {"$unionWith": {"coll": "t", "pipeline": [_TS_FIELD]}},
@@ -2027,6 +2513,56 @@ _STILL_OPEN = {
         {},
         "c",
         (5, 700, 1, True),
+    ),
+    "a sort on the time field alone": ([{"$sort": {"ts": 1}}], {}, "t", (1, 200, 1, True)),
+    "a count behind a match": (
+        [{"$match": {"x": {"$lt": 5}}}, {"$count": "c"}],
+        {},
+        "t",
+        (1, 200, 1, True),
+    ),
+    "a group behind a slot-based group": (
+        [{"$group": {"_id": "$x", "c": {"$sum": 1}}}, {"$sort": {"c": 1}}],
+        {},
+        "t",
+        (1, 200, 1, True),
+    ),
+    "a group the slot-based engine runs row by row": (
+        [{"$group": {"_id": None, "n": {"$sum": 1}, "m": {"$push": "$x"}}}],
+        {},
+        "t",
+        (1, 400, 1, True),
+    ),
+    "a match behind an inclusion project": (
+        [{"$project": {"x": 1}}, {"$match": {"x": 1}}],
+        {},
+        "t",
+        (1, 200, 1, True),
+    ),
+    "a match then a computed project": (
+        [{"$match": {"x": {"$lt": 9}}}, {"$project": {"x": 1, "w": {"$add": ["$x", 1]}}}],
+        {},
+        "t",
+        (1, 200, 1, True),
+    ),
+    "a hint of the default index": (
+        [{"$addFields": {"w": 1}}],
+        {"hint": {"meta": 1, "ts": 1}},
+        "t",
+        (1, 200, 1, True),
+    ),
+    "a match on the meta field": ([{"$match": {"meta": "m1"}}], {}, "t", ("custom", 300, 1)),
+    "a match on the meta field under a collation": (
+        [{"$match": {"meta": "m1"}}],
+        {"collation": {"locale": "en"}},
+        "t",
+        ("custom", 300, 1),
+    ),
+    "a match on a field with an index of the collection's own": (
+        [{"$match": {"x": 3}}],
+        {},
+        "t",
+        ("custom", 300, 1, [[("x", 1)]]),
     ),
 }
 
@@ -2039,8 +2575,50 @@ def test_a_shape_not_yet_modelled_counts_its_interrupt_checks(
     """Shapes mongod 8.2.11 counts checks for and this server counts
     another number (or none) for (2026-12-13)."""
     pipeline, options, coll, shape = _STILL_OPEN[label]
-    setup = _time_series_setup(*shape)
+    setup = _blocking_setup(shape)
     both = ("aggregate", "getMore")
     theirs = _checks(mongod_rs, True, pipeline, setup, both, coll, **options)
     assert theirs and all(c is not None for c in theirs), theirs
     assert _checks(rust_mongo, False, pipeline, setup, both, coll, **options) == theirs
+
+
+_LOOKUP_BLOCKS_BEHIND_ITS_CACHE = {
+    "a sort ahead of the variable": ([{"$sort": {"x": 1}}, {"$addFields": {"z": "$$v"}}], (30, 40)),
+    "a sort and an addFields ahead of the variable": (
+        [{"$addFields": {"w": 1}}, {"$sort": {"x": 1}}, {"$addFields": {"z": "$$v"}}],
+        (30, 40),
+    ),
+    "a sort behind the variable": (
+        [{"$addFields": {"w": 1}}, {"$addFields": {"z": "$$v"}}, {"$sort": {"x": 1}}],
+        (30, 40),
+    ),
+    "a group behind the variable": (
+        [
+            {"$addFields": {"w": 1}},
+            {"$addFields": {"z": "$$v"}},
+            {"$group": {"_id": "$z", "n": {"$sum": 1}}},
+        ],
+        (30, 40),
+    ),
+    "a limit behind the variable": (
+        [{"$addFields": {"w": 1}}, {"$addFields": {"z": "$$v"}}, {"$limit": 5}],
+        (30, 40),
+    ),
+}
+
+
+@pytest.mark.backlog("RM-1101")
+@pytest.mark.parametrize("label", list(_LOOKUP_BLOCKS_BEHIND_ITS_CACHE))
+def test_a_pipeline_lookup_whose_stages_block_around_its_cache_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str
+) -> None:
+    """A `$lookup` whose sub-pipeline has a stage that blocks, or a `$limit`,
+    beside the stages its cache stands between (mongod 8.2.11, 2026-12-13).
+    This server prints none."""
+    stages, (n, m) = _LOOKUP_BLOCKS_BEHIND_ITS_CACHE[label]
+    pipeline = [{"$lookup": {"from": "f", "let": _PREFIX_LET, "pipeline": stages, "as": "j"}}]
+    setup = _seed_foreign(n, m)
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
