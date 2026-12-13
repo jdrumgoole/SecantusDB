@@ -1731,27 +1731,50 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // more for the end (RM-1101, measured 8.2.11 2026-12-10:
     // `[{$group}, {$project}]` of 3 groups 5, of 31 groups 5, of 33 6;
     // with an `$addFields` too, 3 groups 5). Counted when the first batch
-    // returns every group: a `getMore` loads on, which is not modelled.
+    // returns every group: outside a transaction a `getMore` loads on,
+    // which is not modelled.
     // In a transaction the statement holds its global lock to the end, so
     // the buffers take it again with no grant and no check; the ticks are
     // the same (measured 8.2.11, 2026-12-13: 10, then 5 for a second
-    // statement, as the `$group` alone).
-    if let Some(stages) =
-        projected_after_sbe.filter(|_| cursor_id == 0 && !crate::explain::order::is_uncounted())
+    // statement, as the `$group` alone). A cursor left open there is
+    // counted too (RM-1101, 2026-12-14): the first batch pulls each of its
+    // groups through the cursor stage and the stages behind it and no
+    // more, since it never meets the end; each `getMore` goes on from the
+    // ticks to the next check, and the one that returns the last group
+    // makes one pull more, which finds the end (`getFirstBatch`,
+    // `PlanExecutorPipeline::getNext`: 12 then 5 for 101 groups, 12 then 8
+    // for 300, 11 then 6 ... 5 for batches of 10, where a check falls in
+    // every 128th tick and the cursor's check-in makes the sixth of each
+    // `getMore` that leaves it open).
+    let in_txn = doc.contains_key("autocommit");
+    let mut group_streams = None;
+    if let Some(stages) = projected_after_sbe
+        .filter(|_| (cursor_id == 0 || in_txn) && !crate::explain::order::is_uncounted())
     {
         let (mut loaded, mut asked) = (0usize, CURSOR_STAGE_FIRST_BUFFER);
-        while !doc.contains_key("autocommit") {
-            crate::lock_manager::let_statement_ticket_go();
-            crate::lock_manager::global_read()?;
-            loaded += asked;
-            if loaded > total {
-                break;
+        if !in_txn {
+            loop {
+                crate::lock_manager::let_statement_ticket_go();
+                crate::lock_manager::global_read()?;
+                loaded += asked;
+                if loaded > total {
+                    break;
+                }
+                asked *= 2;
             }
-            asked *= 2;
         }
         secantus_core::deadline::resume_ticks(secantus_core::deadline::FRESH_TICKS);
-        secantus_core::deadline::tick_stages(((stages + 1) * (total + 1)) as u64)?;
+        let pulls = if cursor_id == 0 {
+            total + 1
+        } else {
+            first_batch.len()
+        };
+        secantus_core::deadline::tick_stages(((stages + 1) * pulls) as u64)?;
         secantus_core::deadline::pipeline_counted();
+        if cursor_id != 0 {
+            ticks_left = Some(secantus_core::deadline::ticks_to_check());
+            group_streams = Some(stages + 1);
+        }
     }
     // A `$facet` pulls every document through its tee buffer, which loads
     // them from the cursor stage (taking the global lock for each buffer of
@@ -1877,7 +1900,8 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             c.has_sort_stage = has_sort_stage;
             c.loads = loads;
             c.ticks = ticks_left;
-            c.tick_streams = sorted_after_sbe.as_ref().map_or(1, |a| a.passing + 1);
+            c.tick_streams = group_streams
+                .unwrap_or_else(|| sorted_after_sbe.as_ref().map_or(1, |a| a.passing + 1));
             c.tail = tail;
         });
         // Its `getMore`s read the documents the cursor stage loaded, and

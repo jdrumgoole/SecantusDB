@@ -112,7 +112,7 @@ fn time_series_union<'a>(
     db: &str,
     command: &Document,
     stage: &'a Bson,
-) -> Option<(&'a str, usize, bool)> {
+) -> Option<(&'a str, usize, bool, bool)> {
     let (from, user): (&str, &[Bson]) = match stage.as_document()?.get("$unionWith")? {
         Bson::String(s) => (s.as_str(), &[]),
         Bson::Document(d) => (
@@ -161,15 +161,33 @@ fn time_series_union<'a>(
     let time = crate::timeseries::Fields::of(&options).map(|f| f.time);
     let has = |name: &str| user.iter().any(|s| stage_name(s) == name);
     let classic = has("$project") && has("$match");
-    if classic
-        && !user.iter().filter(|s| stage_name(s) == "$match").all(|s| {
-            match s.as_document().and_then(|d| d.get_document("$match").ok()) {
-                Some(m) => guarded_filter(m, meta.as_deref(), time.as_deref()),
-                None => false,
-            }
-        })
-    {
-        return None;
+    // A `$match` that names no guarded predicate leaves the buckets'
+    // predicate with no `$expr`, so the unpacking is pushed into the
+    // slot-based engine, `$project` and all, as at the top level; but a
+    // sub-pipeline is a `Pipeline` over a `$cursor` stage always, where the
+    // top level hands the executor itself to the cursor when the whole
+    // pipeline is pushed down. Modelled for a `$match` and a `$project`
+    // alone: the slot-based plan, read through a cursor stage of its own.
+    let kinds = |stage: &Bson| -> (bool, bool) {
+        let m = stage
+            .as_document()
+            .and_then(|d| d.get_document("$match").ok());
+        match m {
+            Some(m) => guard_kinds(m, meta.as_deref(), time.as_deref()),
+            None => (false, true),
+        }
+    };
+    // Whether a predicate with a guard in it is mixed with one that has
+    // none (`{x: {$lt: 9}, ...}` beside `{x: {$ne: 3}}`) is not shown: those
+    // decline.
+    let matches = || user.iter().filter(|s| stage_name(s) == "$match");
+    let any_guarded = matches().any(|s| kinds(s).0);
+    let any_unguarded = matches().any(|s| kinds(s).1);
+    if classic && any_unguarded {
+        let only = user
+            .iter()
+            .all(|s| matches!(stage_name(s), "$match" | "$project"));
+        return (only && kept == 0 && !any_guarded).then_some((from, kept, false, true));
     }
     let written = &user[..user.len() - kept];
     if !classic && later_match(written) && written.iter().any(|s| stage_name(s) == "$project") {
@@ -180,7 +198,7 @@ fn time_series_union<'a>(
             TIME_SERIES_COUNTED.contains(&stage_name(s))
                 && (stage_name(s) == "$match" || !names_field(s, meta.as_deref()))
         })
-        .then_some((from, kept, classic))
+        .then_some((from, kept, classic, false))
 }
 
 /// Whether every predicate of `filter` is one that keeps the mixed-schema
@@ -214,6 +232,29 @@ fn guarded_filter(filter: &Document, meta: Option<&str>, time: Option<&str>) -> 
             other => plain(other),
         },
     })
+}
+
+/// Whether `filter` holds a predicate that keeps the mixed-schema guard and
+/// whether it holds one that does not ([`guarded_filter`]'s reading of each).
+fn guard_kinds(filter: &Document, meta: Option<&str>, time: Option<&str>) -> (bool, bool) {
+    let mut kinds = (false, false);
+    for (path, v) in filter {
+        let one = Document::from_iter([(path.clone(), v.clone())]);
+        let (g, u) = match path.as_str() {
+            "$or" | "$and" => v.as_array().map_or((false, true), |branches| {
+                branches.iter().fold((false, false), |acc, b| {
+                    let (g, u) = b
+                        .as_document()
+                        .map_or((false, true), |d| guard_kinds(d, meta, time));
+                    (acc.0 || g, acc.1 || u)
+                })
+            }),
+            _ if guarded_filter(&one, meta, time) => (true, false),
+            _ => (false, true),
+        };
+        kinds = (kinds.0 || g, kinds.1 || u);
+    }
+    kinds
 }
 
 /// How many stages at the end of the pipeline of `stage`, a `$unionWith` of
@@ -2638,7 +2679,7 @@ fn time_series_read(
             && ask.pipeline[..g].iter().all(|s| stage_name(s) == "$match")
             && (stage_name(&ask.pipeline[g]) == "$count" || g + 1 < ask.pipeline.len())
             && (stage_name(&ask.pipeline[g]) == "$count"
-                || blocks_groupwise(&ask.pipeline[g]).is_some())
+                || blocks_groupwise(&ask.pipeline[g], &time).is_some())
             && ask.pipeline[g + 1..].iter().all(|s| {
                 TIME_SERIES_COUNTED.contains(&stage_name(s))
                     || matches!(
@@ -2673,8 +2714,8 @@ fn time_series_read(
         head.unpacks = true;
         head.cursor_stage = false;
         head.whole = true;
-        head.group_rows = blocks_groupwise(&group) == Some(false);
-        head.agg_rows = blocks_groupwise(&group) == Some(true);
+        head.group_rows = blocks_groupwise(&group, &time) == Some(false);
+        head.agg_rows = blocks_groupwise(&group, &time) == Some(true);
         head.nested = true;
         let blocks_at = rest
             .iter()
@@ -2716,7 +2757,7 @@ fn time_series_read(
         && ask.collation.is_none()
         && hoisted
             .last()
-            .is_some_and(|s| stage_name(s) == "$group" && blocks_groupwise(s).is_some())
+            .is_some_and(|s| stage_name(s) == "$group" && blocks_groupwise(s, &time).is_some())
         && hoisted[..hoisted.len() - 1]
             .iter()
             .all(|s| stage_name(s) == "$match");
@@ -2728,7 +2769,7 @@ fn time_series_read(
     }
     // A `$group` the block-processing builder does not take reads its input
     // a row at a time, behind the `block_to_row` that ticks for each.
-    let mode = hoisted.last().and_then(blocks_groupwise);
+    let mode = hoisted.last().and_then(|s| blocks_groupwise(s, &time));
     cursor.group_rows = slot_based && mode == Some(false);
     cursor.agg_rows = slot_based && mode == Some(true);
     if slot_based || rows_in_sbe {
@@ -3024,7 +3065,7 @@ enum SorterState {
 /// and the accumulators' inputs vectorize. Else it is built a row at a time
 /// behind a `block_to_row` of its input. `None` where whether an expression
 /// vectorizes is not known here.
-fn blocks_groupwise(stage: &Bson) -> Option<bool> {
+fn blocks_groupwise(stage: &Bson, time: &str) -> Option<bool> {
     let group = stage.as_document()?.get_document("$group").ok()?;
     let mut block = true;
     let mut seen: Vec<Option<bool>> = vec![group.get("_id").and_then(vectorizes)];
@@ -3039,7 +3080,7 @@ fn blocks_groupwise(stage: &Bson) -> Option<bool> {
             // Block builders too (`buildAccumBlockExprsTopBottomN`): the
             // output and the sort key each have to vectorize.
             "$top" | "$bottom" | "$topN" | "$bottomN" => {
-                seen.push(Some(top_bottom_vectorizes(arg)?));
+                seen.push(Some(top_bottom_vectorizes(arg, time)?));
             }
             _ => block = false,
         }
@@ -3059,21 +3100,39 @@ fn blocks_groupwise(stage: &Bson) -> Option<bool> {
 /// is `getSortKeyAsc` / `getSortKeyDesc` of the field's slot
 /// (`generateSortTraverse` at the last level), which the vectorizer turns into
 /// `valueBlockGetSortKey{Asc,Desc}`; a dotted part is a `traverseP` over the
-/// top-level field, which it does not take. A sort of several parts adds the
-/// parallel-arrays check to its first key, and a path under a common prefix or
-/// the whole document is `generateCheapSortKey`: none of them worked out here
-/// (`None`).
-fn top_bottom_vectorizes(arg: &Bson) -> Option<bool> {
+/// top-level field, which it does not take.
+///
+/// A sort of several parts adds the parallel-arrays check
+/// (`buildSortKeys`, `gen_helpers.cpp`) to the first key as
+/// `if(check, key, fail(...))`. Each part's test is
+/// `not(fillEmpty(isArray(slot), false))`, and the optimizer, told that the
+/// time field's slot holds dates (`makeTsBucketToCellBlock`), folds the test
+/// of that one to `true`. For two parts the check is `or(t0, t1)`: with the
+/// time field first `ExpressionConstEval` folds `true || rhs` to `true` and
+/// nothing is left to vectorize, but with it second the node is
+/// `or(block, true)`, which it does not fold (only `lhs || false`) and
+/// `Vectorizer::vectorizeLogicalOp` refuses ("reject vectorization of scalar
+/// vs vector"): the whole `$group` is built a row at a time. For three parts
+/// or more the check is `lte(add(cmp3w(isArray(p), false)...), 1)`, an
+/// arithmetic node, which takes a block beside a scalar. A path under a
+/// common prefix or the whole document is `generateCheapSortKey`: not worked
+/// out here (`None`).
+fn top_bottom_vectorizes(arg: &Bson, time: &str) -> Option<bool> {
     let spec = arg.as_document()?;
     let sort = spec.get_document("sortBy").ok()?;
     let output = spec.get("output")?;
-    if sort.len() != 1 {
+    if sort.is_empty() || sort.len() > 3 {
         return None;
     }
-    let (field, dir) = sort.iter().next()?;
-    if !matches!(dir, Bson::Int32(1 | -1) | Bson::Int64(1 | -1)) || field.is_empty() {
-        return None;
+    let mut dotted = false;
+    for (field, dir) in sort {
+        if !matches!(dir, Bson::Int32(1 | -1) | Bson::Int64(1 | -1)) || field.is_empty() {
+            return None;
+        }
+        dotted |= field.contains('.');
     }
+    // The check's second operand is the time field's: a scalar.
+    let scalar_or = sort.len() == 2 && sort.keys().nth(1).is_some_and(|k| k == time);
     // An object literal is built by `makeBsonObj` over its fields, a function
     // the vectorizer has no block form of: the builder falls back to rows.
     let value = if matches!(output, Bson::Document(d) if d.keys().all(|k| !k.starts_with('$'))) {
@@ -3081,7 +3140,7 @@ fn top_bottom_vectorizes(arg: &Bson) -> Option<bool> {
     } else {
         vectorizes(output)?
     };
-    Some(value && !field.contains('.'))
+    Some(value && !dotted && !scalar_or)
 }
 
 /// Whether the slot-based engine vectorizes expression `e` over blocks: an
@@ -4515,7 +4574,7 @@ impl AggStream {
         // A union of a time-series collection reads the buckets through the
         // cursor stage and the unpacking stage, as the whole pipeline does.
         if self.counted {
-            if let Some((from, kept, classic)) =
+            if let Some((from, kept, classic, sbe_cursor)) =
                 time_series_union(storage, &self.db, &self.command, &self.stages[at])
             {
                 let user = match &spec {
@@ -4544,6 +4603,22 @@ impl AggStream {
                         inner.summary = None;
                         crate::lock_manager::let_statement_ticket_go();
                         crate::lock_manager::global_read()?;
+                        if sbe_cursor {
+                            // The slot-based plan is the one buffer's source
+                            // of a cursor stage of its own, as under a `$group`.
+                            inner.nested = true;
+                            let mut outer = AggStream::new(
+                                Feed::Union(Box::new(inner)),
+                                Some(FIRST_BUFFER),
+                                Vec::new(),
+                                &ask,
+                            );
+                            outer.modelled = true;
+                            outer.counted = true;
+                            outer.cursor_stage = true;
+                            outer.sbe_head = true;
+                            return Ok(Feed::Union(Box::new(outer)));
+                        }
                         return Ok(Feed::Union(Box::new(inner)));
                     }
                 }

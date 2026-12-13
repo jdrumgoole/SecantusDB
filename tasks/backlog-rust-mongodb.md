@@ -1236,61 +1236,59 @@ These are explicit non-goals. Don't add them without a reason.
       + 1` calls of one checker, `+ 1` for each stage behind the limit
       (26 for two stages and a limit of 5: 101 over 30 local documents; the
       old model's one tick for the cache stage gave 100).
-      What is still open (`_STILL_OPEN`,
-      `test_a_pipeline_lookup_whose_cache_never_freezes_counts_its_interrupt_checks`
-      and `test_a_grouped_transaction_that_needs_a_getmore_counts_its_interrupt_checks`).
-      Each declines (prints no count) rather than printing another:
-      a `$unionWith` of a time-series collection with a `$project` and a
-      `$match` that has no mixed-schema guard (`$ne`, `$exists`, a bound on
-      the time field: the buckets' predicate has no `$expr`, so the unpacking
-      is pushed into SBE, and mongod counts the `$project` after it at more
-      than a classic `$addFields` costs: 10 and 21 over 700 measurements
-      where the classic model gives 10 and 16, the gap growing with the
-      measurements and not with the documents that pass. Measured
-      2026-12-14 over 100, 200, 300, 500, 700 and 1000 measurements and 5
-      local documents: `[$match $ne]` alone 8 (100 measurements), then 9 and
-      4, 6, 8, 12, 16 on the `getMore` (the model's); `[$match $ne,
-      $addFields]` 9, then 10 and 4, 7, 11, 16, 22; `[$match $ne,
-      $project]` 9, then 10 and 7, 11, 14, 21, 27, which is the match alone
-      and a tick or more for each measurement, about 1.3, where the same pipeline at the top level is cheaper than the
-      match (the `$project` is taken into the slot-based plan). Treated as the
-      match's slot-based read with the `$project` absorbed this server
-      counted 7, then 8 and 6, 8, 10, 14, 18, so the sub-pipeline's `$project` is
-      neither absorbed nor one classic stage's ticks; what it costs was not
-      traced); a time-series
-      `$group` of a `$top` with a sort of two parts whose second is the time
-      field (mongod counts the row-by-row 6 over 200 measurements and 10
-      over 700; two parts in any other order or fields, three parts and the
-      time field first are built for blocks, 5: the sort keys of a
-      multi-part sort go through `getBlockTopBottomNSortByExpr`, whose
-      `parallelArraysCheckExpr` is wrapped round the first key as
-      `if(check, key, fail(...))`, and why the vectorizer takes that for
-      every pair but one over the time field is not traced, but the form is
-      (r8.2.11, 2026-12-14: `buildSortKeys`, `gen_helpers.cpp`: for two parts
-      the check is `or(not(isArrayCheck(p0)), not(isArrayCheck(p1)))`, for
-      three or more `lte(add(cmp3w(isArrayCheck(p), false)...), 1)`, which
-      is why three parts are built for blocks whatever they are:
-      `Vectorizer::vectorizeLogicalOp` takes an `or` only when both sides are
-      blocks or both scalars, and `vectorizeArithmeticOp` takes a block beside
-      a scalar; whether the time field's `isArray` is the scalar side of the
-      `or` was not shown, since mongod's `logUnsupportedConversion`, id
-      8141600 at debug 2 of the query component, was not written for it on a
-      standalone `mongod`, and the sort key's parts are not in the plan's
-      explain); and a slot-based `$group` then `$project` in a
-      transaction whose groups fill more than one batch (12 then 5 for 101
-      groups, 12 then 8 for 300, 12 then 11 for 500; outside a transaction
-      9 and 2, 9 and 7, 9 and 11: the `getMore` continues the cursor stage's
-      buffers and the stages' ticks, which the closed form for the first
-      batch does not. Measured 2026-12-14 in a transaction, groups of one
-      document each: a first batch is 10 (3 or 31 groups), 11 (97, 100 or
-      101 with a batch of 200), 12 (a default batch of 101 over 101 or more
-      groups), 14 (300 groups in one batch of 500); with a batch of one a
-      first batch is 11 and each `getMore` that returns a group 6, 7 at
-      every 32nd group, and the last, which ends the cursor, 5; so a
-      `getMore` costs 5 and one more for the group it returns, a check for
-      each 32-group buffer the cursor stage loads even in a transaction, and
-      the ticks of two stages for each group; how a batch of 101 reaches 12
-      where 100 groups reach 11 is not accounted for by those).
+      Closed 2026-12-14 (the three shapes of `_STILL_OPEN`, traced in
+      r8.2.11):
+      - a `$unionWith` of a time-series collection whose `$match` has no
+        mixed-schema guard (`$ne`, `$exists`, a time bound, `$nin`) beside a
+        `$project`
+        (`test_a_union_of_an_unguarded_match_and_a_project_uses_a_cursor_stage`,
+        40 shapes). The buckets' predicate has no `$expr`, so the unpacking
+        and the `$project` are pushed into the slot-based plan (explain shows
+        `PROJECTION_DEFAULT` over `UNPACK_TS_BUCKET`), a plan with a
+        `block_to_row` ticking its own countdown for each row. At the top
+        level that executor is the cursor itself (6 then 9 over 700
+        measurements); a sub-pipeline is a `Pipeline` over a `$cursor` stage
+        always, so the same plan is read through the cursor stage's buffers
+        (the global lock for each, a tick for each document in the
+        sub-pipeline's own checker): 10 then 21. Not a classic `$project`:
+        no mixture of the classic model's stages gave it, and the equation
+        that found it was that the union's `[$match, $project, $addFields]`
+        counts (11 then 25) less what an `$addFields` adds (1 then 4).
+        Modelled for a `$match` and an inclusion `$project` alone; any other
+        stage beside an unguarded `$match` still declines;
+      - a time-series `$group` of a `$top` with a sort of two parts whose
+        second is the time field (row by row: 6 over 200 measurements, 10
+        over 700; every other pair and three or more parts are built for
+        blocks, 5) (`test_a_time_series_group_of_a_top_counts_its_interrupt_checks`).
+        `buildSortKeys` (`gen_helpers.cpp`) makes the parallel-arrays check
+        `or(not(isArray(p0)), not(isArray(p1)))`; the time field's slot is
+        typed as dates (`makeTsBucketToCellBlock`), so the optimizer folds
+        its `isArray` away, `ExpressionConstEval` folds `true || rhs` to
+        `true` but an `or(block, true)` it leaves (only `lhs || false`
+        goes), and `Vectorizer::vectorizeLogicalOp` refuses a block beside a
+        scalar: the whole `$group` is built a row at a time when the time
+        field is second, and nothing is left to vectorize when it is first.
+        Three parts or more are `lte(add(cmp3w(...)...), 1)`, an arithmetic
+        node that takes a block beside a scalar;
+      - a slot-based `$group` then `$project` in a transaction whose groups
+        fill more than one batch (`test_a_grouped_transaction_that_needs_a_getmore_counts_its_interrupt_checks`,
+        20 shapes). The first batch pulls each group through the cursor
+        stage and the `$project` (two ticks of the pipeline's checker) and
+        never meets the end (`getFirstBatch` stops at the batch size), and
+        a cursor left open is checked back in (`CursorManager::
+        checkInCursor`): one check more. Each `getMore` goes on from the
+        ticks the last left; the one that returns the last group pulls once
+        more, to find the end, and closes the cursor with no check-in. The
+        buffers' checks the backlog had suspected are absent in a
+        transaction: the 7s are the 128th ticks (`getMore`s of 10 groups
+        count 6 and 7 where a tick check falls).
+      Still open (the gap test is
+      `test_a_grouped_getmore_outside_a_transaction_counts_its_interrupt_checks`
+      and the other shapes above): the same `$group` and `$project` outside
+      a transaction, whose first batch fills (mongod 9 then 2 for 101 groups,
+      9 then 3 for 130, 9 then 7 for 300: the buffers are lock grants there,
+      loaded as the batches pull, and one more for the buffer that finds the
+      end); this server prints none for it.
       A
       foreign collection with a sparse, partial, hashed, compound or
       wildcard index, or a join under a collation, counts as mongod's
@@ -1308,7 +1306,7 @@ These are explicit non-goals. Don't add them without a reason.
       checker, with the plan cache's entry shared by queries of one shape
       (`test_a_lookup_whose_sub_pipeline_blocks_counts_its_interrupt_checks`,
       `test_a_lookup_followed_by_a_lookup_or_an_unwind_counts_its_interrupt_checks`).
-      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_shape_not_yet_modelled_counts_its_interrupt_checks, tests/backlog/test_rm_1101_aggregate_checks.py::test_a_grouped_transaction_that_needs_a_getmore_counts_its_interrupt_checks
+      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_grouped_getmore_outside_a_transaction_counts_its_interrupt_checks
       Backlog-ID: RM-1101
 - [ ] **A `createIndexes` that fails, and the other DDL, print no
       `numInterruptChecks`.** mongod 8.2.11 counts `create` 13 and `drop` 17
