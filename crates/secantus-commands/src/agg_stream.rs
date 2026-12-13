@@ -107,7 +107,12 @@ fn plain_union<'a>(storage: &dyn Storage, db: &str, stage: &'a Bson) -> Option<&
 /// whose pipeline holds only stages [`time_series`] counts: mongod resolves
 /// it as a view over the buckets, so its sub-pipeline is the unpacking, then
 /// the union's own stages (RM-1101).
-fn time_series_union<'a>(storage: &dyn Storage, db: &str, stage: &'a Bson) -> Option<&'a str> {
+fn time_series_union<'a>(
+    storage: &dyn Storage,
+    db: &str,
+    command: &Document,
+    stage: &'a Bson,
+) -> Option<(&'a str, usize)> {
     let (from, user): (&str, &[Bson]) = match stage.as_document()?.get("$unionWith")? {
         Bson::String(s) => (s.as_str(), &[]),
         Bson::Document(d) => (
@@ -121,15 +126,23 @@ fn time_series_union<'a>(storage: &dyn Storage, db: &str, stage: &'a Bson) -> Op
         return None;
     }
     let meta = crate::timeseries::Fields::of(&options).and_then(|f| f.meta);
-    // A `$match` behind another stage is either the union's own, which the
-    // optimizer moves ahead of it, or the copy `duplicateAcrossUnion`
-    // appended, which stays where it was put (measured 8.2.11, 2026-12-13:
-    // `[$unionWith: {pipeline: [$addFields]}, $match]` ticks the `$match`
-    // as a stage of its own): the two are not told apart here.
-    let moved = user.iter().enumerate().any(|(i, s)| {
-        stage_name(s) == "$match" && user[..i].iter().any(|b| stage_name(b) != "$match")
-    });
-    if moved {
+    // The stages behind the union that the optimizer moved ahead of it are
+    // copied to the end of its pipeline once that was optimized
+    // (`duplicateAcrossUnion`): they stay where they were put, while a
+    // `$match` the user wrote behind another stage of it is moved ahead
+    // (measured 8.2.11, 2026-12-13).
+    let kept = union_copies(command, stage)?;
+    let written = &user[..user.len().checked_sub(kept)?];
+    // Where the optimizer reorders what the user wrote past a `$project`, or
+    // reorders the copies among themselves, the count is not modelled.
+    let later_match = |stages: &[Bson]| {
+        stages.iter().enumerate().any(|(i, s)| {
+            stage_name(s) == "$match" && stages[..i].iter().any(|b| stage_name(b) != "$match")
+        })
+    };
+    if later_match(&user[user.len() - kept..])
+        || (later_match(written) && written.iter().any(|s| stage_name(s) == "$project"))
+    {
         return None;
     }
     user.iter()
@@ -137,7 +150,33 @@ fn time_series_union<'a>(storage: &dyn Storage, db: &str, stage: &'a Bson) -> Op
             TIME_SERIES_COUNTED.contains(&stage_name(s))
                 && (stage_name(s) == "$match" || !names_field(s, meta.as_deref()))
         })
-        .then_some(from)
+        .then_some((from, kept))
+}
+
+/// How many stages at the end of the pipeline of `stage`, a `$unionWith` of
+/// the pipeline the optimizer left, are copies it was given of the stages
+/// behind it: the pipeline as the command wrote it (`command`'s) is a prefix
+/// of it. `None` where no union of the command's is.
+fn union_copies(command: &Document, stage: &Bson) -> Option<usize> {
+    let pipeline_of = |stage: &Bson| -> Option<(String, Vec<Bson>)> {
+        match stage.as_document()?.get("$unionWith")? {
+            Bson::String(s) => Some((s.clone(), Vec::new())),
+            Bson::Document(d) => Some((
+                d.get_str("coll").ok()?.to_string(),
+                d.get_array("pipeline").cloned().unwrap_or_default(),
+            )),
+            _ => None,
+        }
+    };
+    let (coll, optimized) = pipeline_of(stage)?;
+    command
+        .get_array("pipeline")
+        .ok()?
+        .iter()
+        .filter_map(pipeline_of)
+        .filter(|(c, written)| *c == coll && optimized.starts_with(written))
+        .map(|(_, written)| optimized.len() - written.len())
+        .min()
 }
 
 /// The stages [`time_series`] counts the interrupt checks of, behind the
@@ -820,6 +859,10 @@ pub(crate) struct Ask<'a> {
     pub collation: Option<&'a secantus_core::collation::Collation>,
     /// The cursor names the collection it reads, not a view over it.
     pub direct: bool,
+    /// How many stages at the end of `pipeline` the optimizer did not
+    /// touch: the copies a `$unionWith` was given of the stages behind it
+    /// (`duplicateAcrossUnion`), added after its sub-pipeline was optimized.
+    pub kept: usize,
 }
 
 /// An opened cursor: the reply, and the first batch that goes in it.
@@ -945,6 +988,7 @@ fn build(
         command: ask.command,
         collation: ask.collation,
         direct: ask.direct,
+        kept: 0,
     };
     build_read(storage, &ask, buffered)
 }
@@ -1149,6 +1193,7 @@ fn group_over_lookups(
         command: ask.command,
         collation: ask.collation,
         direct: ask.direct,
+        kept: 0,
     };
     let Some((mut cursor, indexes)) = build_read(storage, &inner, false)? else {
         return Ok(None);
@@ -1200,6 +1245,7 @@ fn blocking_behind_lookups(
         command: ask.command,
         collation: ask.collation,
         direct: ask.direct,
+        kept: 0,
     };
     let Some((mut cursor, indexes)) = build_read(storage, &head, false)? else {
         return Ok(None);
@@ -1418,7 +1464,7 @@ fn build_read(
                 || (stage_name(s) == "$unionWith"
                     && (plain_union(storage, ask.db, s).is_some()
                         || documents_union(s).is_some()
-                        || (time_series_union(storage, ask.db, s).is_some()
+                        || (time_series_union(storage, ask.db, ask.command, s).is_some()
                             && !ask.command.contains_key("autocommit"))))
                 || pipeline_lookup(
                     crate::explain::is_id_point(&query.filter) || !sbe || mixed,
@@ -1994,6 +2040,23 @@ fn time_series(
     storage: &dyn Storage,
     ask: &Ask,
 ) -> Result<Option<(AggStream, Vec<String>)>, CommandError> {
+    let built = time_series_read(storage, ask)?;
+    // A transaction's statement locks the view's buckets as well as the
+    // view: a collection lock of its own, a grant and a check the first time
+    // the transaction reads it (measured 8.2.11, 2026-12-13).
+    if built.is_some() && ask.command.contains_key("autocommit") {
+        crate::lock_manager::note_secondary_collection_lock(
+            ask.db,
+            &crate::ts_store::buckets_ns(ask.coll),
+        )?;
+    }
+    Ok(built)
+}
+
+fn time_series_read(
+    storage: &dyn Storage,
+    ask: &Ask,
+) -> Result<Option<(AggStream, Vec<String>)>, CommandError> {
     // mongod's optimizer drops a `$replaceRoot` of the document itself
     // (`isNoop`) before it lays the stages out.
     let own: Vec<Bson> = ask
@@ -2067,6 +2130,9 @@ fn time_series(
     }
     let time = fields.as_ref().map(|f| f.time.clone()).unwrap_or_default();
     let meta = fields.as_ref().and_then(|f| f.meta.clone());
+    if let Some(bounded) = bounded_sort_read(storage, ask, &time)? {
+        return Ok(Some((bounded, Vec::new())));
+    }
     // `count_documents` sends an empty `$match` before its `$group`.
     let lead = ask
         .pipeline
@@ -2140,7 +2206,21 @@ fn time_series(
     }
     // mongod rewrites a `$group` on the meta field that only counts to a
     // group over the buckets themselves, in the classic engine.
-    let hoisted = crate::explain::hoist::hoist_runnable(ask.pipeline);
+    // A copy at the end stays a stage of its own, unless only `$match`es
+    // stand ahead of it: those the unpacking stage takes in the read.
+    let mut user_len = ask.pipeline.len() - ask.kept.min(ask.pipeline.len());
+    if ask.pipeline[..user_len]
+        .iter()
+        .all(|s| stage_name(s) == "$match")
+    {
+        user_len += ask.pipeline[user_len..]
+            .iter()
+            .take_while(|s| stage_name(s) == "$match")
+            .count();
+    }
+    let mut hoisted = crate::explain::hoist::hoist_runnable(&ask.pipeline[..user_len]);
+    let user_hoisted = hoisted.len();
+    hoisted.extend(ask.pipeline[user_len..].iter().cloned());
     let sbe =
         crate::explain::sbe_pushdown(storage, ask.db, ask.coll, &hoisted, None, None).is_some();
     if !meta_group && sbe {
@@ -2202,7 +2282,7 @@ fn time_series(
     // over the buckets, or a filter whose fields are not plain paths, is
     // read whole.
     if !own.is_empty() {
-        let filter = crate::explain::pipeline_canonical(ask.coll, ask.pipeline).filter;
+        let filter = crate::explain::pipeline_canonical(ask.coll, &ask.pipeline[..user_len]).filter;
         let mut paths = Vec::new();
         if !filter_paths(&filter, &mut paths)
             || paths
@@ -2240,7 +2320,7 @@ fn time_series(
         },
     };
     let default_index = default_index.map(|(name, _)| name);
-    let filter = crate::explain::pipeline_canonical(ask.coll, ask.pipeline).filter;
+    let filter = crate::explain::pipeline_canonical(ask.coll, &ask.pipeline[..user_len]).filter;
     // Under a collation the buckets are read in order through the cursor
     // stage, as with none (measured 8.2.11: 2,303 after the delete, RM-701),
     // each batch matched under it. `control.min` / `control.max` compare
@@ -2412,8 +2492,7 @@ fn time_series(
         && !hoisted
             .iter()
             .filter(|s| stage_name(s) != "$match")
-            .any(|s| names_field(s, meta.as_deref()))
-        && !ask.command.contains_key("autocommit");
+            .any(|s| names_field(s, meta.as_deref()));
     if projected && !only_projects && !counted {
         return Ok(None);
     }
@@ -2429,7 +2508,6 @@ fn time_series(
         plain_sbe_scan
             && !per_bucket
             && !only_projects
-            && !ask.command.contains_key("autocommit")
             && ask.collation.is_none()
             && ask.pipeline[..g].iter().all(|s| stage_name(s) == "$match")
             && (stage_name(&ask.pipeline[g]) == "$count" || g + 1 < ask.pipeline.len())
@@ -2509,7 +2587,6 @@ fn time_series(
     let slot_based = plain_sbe_scan
         && !per_bucket
         && !only_projects
-        && !ask.command.contains_key("autocommit")
         && ask.collation.is_none()
         && hoisted
             .last()
@@ -2519,10 +2596,7 @@ fn time_series(
             .all(|s| stage_name(s) == "$match");
     // The same engine runs a `$match` and a `$project` over the buckets:
     // no cursor stage, and the rows come through `block_to_row`.
-    let rows_in_sbe = per_bucket
-        && plain_sbe_scan
-        && !ask.command.contains_key("autocommit")
-        && ask.collation.is_none();
+    let rows_in_sbe = per_bucket && plain_sbe_scan && ask.collation.is_none();
     if rows_in_sbe {
         cursor.block_rows = true;
     }
@@ -2550,7 +2624,7 @@ fn time_series(
         // (`DocumentSourceInternalUnpackBucket::doOptimizeAt`): they are no
         // stages of their own. A `$match` behind the projection stays one
         // (`hasAlreadyAbsorbedProjectSpec`).
-        let matches = hoisted
+        let matches = hoisted[..user_hoisted]
             .iter()
             .take_while(|s| stage_name(s) == "$match")
             .count();
@@ -2589,6 +2663,232 @@ fn time_series(
         .iter()
         .any(|s| matches!(stage_name(s), "$sort" | "$group" | "$count"));
     Ok(Some((cursor, Vec::new())))
+}
+
+/// The sort of a `$sort` on the time field alone, `1` or `-1`.
+fn time_sort_direction(stage: &Bson, time: &str) -> Option<i32> {
+    let sort = stage.as_document()?.get_document("$sort").ok()?;
+    if sort.len() != 1 {
+        return None;
+    }
+    match sort.get(time)? {
+        Bson::Int32(1) => Some(1),
+        Bson::Int32(-1) => Some(-1),
+        Bson::Int64(1) => Some(1),
+        Bson::Int64(-1) => Some(-1),
+        Bson::Double(d) if *d == 1.0 => Some(1),
+        Bson::Double(d) if *d == -1.0 => Some(-1),
+        _ => None,
+    }
+}
+
+/// A `$sort` on the time field alone over a time-series collection, which
+/// mongod's `PipelineD::performBoundedSortOptimization` replaces with
+/// `$_internalBoundedSort`: the planner is asked for a traversal of the
+/// clustered collection in the sort's direction (`createTimeSeriesTraversal
+/// Preference`), and a collection scan that agrees with the sort lets the
+/// stage take the buckets' own `control.min.<time>` as the bound on every
+/// document still to come (`supportsSort`). A descending sort reads the
+/// buckets backward, whose bound is the bucket's minimum plus the span a
+/// bucket covers, with a `$match` on the span ahead of the unpacking stage.
+/// The slot-based engine does not take a pipeline that sorts on time.
+/// `None` for any other pipeline.
+fn bounded_sort_read(
+    storage: &dyn Storage,
+    ask: &Ask,
+    time: &str,
+) -> Result<Option<AggStream>, CommandError> {
+    let Some(stage) = ask.pipeline.first() else {
+        return Ok(None);
+    };
+    let Some(direction) = time_sort_direction(stage, time) else {
+        return Ok(None);
+    };
+    // The stages after the sort: its `$limit`, which it takes in, then
+    // stages that pass on a document for each.
+    let mut rest = &ask.pipeline[1..];
+    let limit = match rest.first().filter(|s| stage_name(s) == "$limit") {
+        Some(l) => {
+            rest = &rest[1..];
+            match stage_count(l) {
+                Some(n) if n > 0 => Some(n),
+                _ => return Ok(None),
+            }
+        }
+        None => None,
+    };
+    if !rest
+        .iter()
+        .all(|s| maps_one_to_one(s) || (limit.is_none() && stage_name(s) == "$skip"))
+    {
+        return Ok(None);
+    }
+    // A `$natural` hint that agrees with the sort is the traversal the
+    // planner was asked for; any other hint decides the plan.
+    let natural = crate::argtypes::natural_direction(ask.hint);
+    if ask.hint.is_some() && natural != Some(direction) {
+        return Ok(None);
+    }
+    if ask.collation.is_some() {
+        return Ok(None);
+    }
+    let read_error = |e| crate::util::read_error_on_namespace(e, "aggregate", ask.ns);
+    // An index of the collection's own over the time field can serve the
+    // sort instead (not modelled); the others have no predicate to serve.
+    let default_name = storage
+        .get_collection_options(ask.db, ask.coll)
+        .ok()
+        .and_then(|o| crate::timeseries::Fields::of(&o))
+        .and_then(|f| f.default_index())
+        .map(|(name, _)| name);
+    let listed = storage.list_indexes(ask.db, ask.coll).map_err(read_error)?;
+    if listed.iter().any(|spec| {
+        spec.get_str("name")
+            .is_ok_and(|n| n != "_id_" && Some(n) != default_name.as_deref())
+            && spec.get_document("key").is_ok_and(|k| {
+                k.keys()
+                    .any(|f| root(f) == time || f.starts_with("control."))
+            })
+    }) {
+        return Ok(None);
+    }
+    let Some(mut scan) =
+        crate::ts_buckets::BucketScan::of(storage, ask.db, ask.coll, ask.ns, &Document::new())?
+    else {
+        return Ok(None);
+    };
+    scan.read_backward(direction < 0);
+    let span_ms = scan.span_ms();
+    let stages: Vec<Bson> = std::iter::once(stage.clone())
+        .chain(rest.iter().cloned())
+        .collect();
+    let mut cursor = AggStream::new(
+        Feed::Buckets(Box::new(scan)),
+        Some(FIRST_BUFFER),
+        stages,
+        ask,
+    );
+    secantus_core::memlimit::note_sort_stage();
+    cursor.modelled = true;
+    cursor.counted = true;
+    cursor.unpacks = true;
+    // The sort's documents are the stages after it's to run.
+    cursor.start = 1;
+    cursor.bounded = Some(BoundedSort {
+        limit,
+        sorted: 0,
+        time: time.to_string(),
+        ascending: direction > 0,
+        span_ms,
+        heap: std::collections::BinaryHeap::new(),
+        min: None,
+        done: false,
+        added: 0,
+    });
+    Ok(Some(cursor))
+}
+
+/// One document the bounded sorter holds.
+struct Held {
+    /// The document's time, as the sort orders it (negated when
+    /// descending), then the order it arrived in.
+    key: (i64, u64),
+    blob: Vec<u8>,
+}
+
+impl PartialEq for Held {
+    fn eq(&self, other: &Held) -> bool {
+        self.key == other.key
+    }
+}
+impl Eq for Held {}
+impl PartialOrd for Held {
+    fn partial_cmp(&self, other: &Held) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Held {
+    /// A min-heap: `BinaryHeap` pops the greatest.
+    fn cmp(&self, other: &Held) -> std::cmp::Ordering {
+        other.key.cmp(&self.key)
+    }
+}
+
+/// mongod's `BoundedSorter` (`sorter_template_defs.h`) behind
+/// `$_internalBoundedSort`: each document added gives a bound on those still
+/// to arrive, and the smallest document held is returned once it is below the
+/// tightest bound seen, or when the input is over.
+struct BoundedSort {
+    /// A `$limit` right behind the sort, which the sorter takes in.
+    limit: Option<usize>,
+    /// The documents it has returned.
+    sorted: usize,
+    time: String,
+    ascending: bool,
+    /// The span a bucket covers, in milliseconds.
+    span_ms: i64,
+    heap: std::collections::BinaryHeap<Held>,
+    /// The tightest bound, in the sort's order.
+    min: Option<i64>,
+    done: bool,
+    added: u64,
+}
+
+impl BoundedSort {
+    /// A time, as the sort compares it.
+    fn ordered(&self, t: i64) -> i64 {
+        if self.ascending {
+            t
+        } else {
+            t.saturating_neg()
+        }
+    }
+
+    /// `BoundedSorter::add`: the bound is the bucket's minimum time, plus
+    /// the span when the buckets were read backward.
+    fn add(&mut self, key: i64, bucket_min: i64, blob: Vec<u8>) {
+        let bound = if self.ascending {
+            bucket_min
+        } else {
+            bucket_min.saturating_add(self.span_ms)
+        };
+        let bound = self.ordered(bound);
+        if self.min.is_none_or(|m| m < bound) {
+            self.min = Some(bound);
+        }
+        let key = (self.ordered(key), self.added);
+        self.added += 1;
+        self.heap.push(Held { key, blob });
+    }
+
+    /// `BoundedSorter::getState`: a document is ready, or the sorter waits
+    /// for input, or it is done.
+    fn state(&self) -> SorterState {
+        if self.limit.is_some_and(|l| l == self.sorted) {
+            return SorterState::Done;
+        }
+        if self.done {
+            return if self.heap.is_empty() {
+                SorterState::Done
+            } else {
+                SorterState::Ready
+            };
+        }
+        let Some(top) = self.heap.peek() else {
+            return SorterState::Wait;
+        };
+        if self.min.is_some_and(|m| top.key.0 < m) {
+            SorterState::Ready
+        } else {
+            SorterState::Wait
+        }
+    }
+}
+
+enum SorterState {
+    Wait,
+    Ready,
+    Done,
 }
 
 /// Whether `stage`, a `$group` the slot-based engine runs over unpacked
@@ -3182,6 +3482,19 @@ struct AggStream {
     fresh_extra: Vec<u64>,
     /// The same for the chunk [`run_counted`](Self::run_counted) is given.
     chunk_extra: Vec<u64>,
+    /// The pipeline is one `$sort` on the time field, which mongod runs as
+    /// `$_internalBoundedSort` over the buckets in order.
+    bounded: Option<BoundedSort>,
+    /// Each document's bucket's `control.min` time, for the buffer just read.
+    fresh_bound: Vec<i64>,
+    /// What the bounded sort has been given and not yet taken in: the
+    /// documents, the calls behind each beyond the unpacking stage's, and
+    /// the `control.min` of the bucket each is from.
+    sort_in: VecDeque<Vec<u8>>,
+    sort_in_extra: VecDeque<u64>,
+    sort_in_bound: VecDeque<i64>,
+    /// The cursor stage has handed over its last buffer.
+    sort_in_done: bool,
 }
 
 /// What mongod's pipeline does to pull one document out: the `getNext` calls
@@ -3335,6 +3648,12 @@ impl AggStream {
             read_extra: VecDeque::new(),
             fresh_extra: Vec::new(),
             chunk_extra: Vec::new(),
+            bounded: None,
+            fresh_bound: Vec::new(),
+            sort_in: VecDeque::new(),
+            sort_in_extra: VecDeque::new(),
+            sort_in_bound: VecDeque::new(),
+            sort_in_done: false,
         }
     }
 
@@ -3483,6 +3802,7 @@ impl AggStream {
             command: &self.command,
             collation: self.collation.as_ref(),
             direct: false,
+            kept: 0,
         };
         let blocking = split_blocking(&pipeline).1;
         let blocked = prefix.is_none() && !blocking.is_empty();
@@ -3668,6 +3988,7 @@ impl AggStream {
             command: &self.command,
             collation: self.collation.as_ref(),
             direct: false,
+            kept: 0,
         };
         let mut inner = AggStream::new(Feed::Read(docs), Some(FIRST_BUFFER), suffix.to_vec(), &ask);
         inner.modelled = true;
@@ -3950,6 +4271,7 @@ impl AggStream {
                     command: &self.command,
                     collation: self.collation.as_ref(),
                     direct: false,
+                    kept: 0,
                 };
                 let queue = crate::util::encode_docs(vec![Document::new()])?;
                 let mut inner =
@@ -3967,7 +4289,9 @@ impl AggStream {
         // A union of a time-series collection reads the buckets through the
         // cursor stage and the unpacking stage, as the whole pipeline does.
         if self.counted {
-            if let Some(from) = time_series_union(storage, &self.db, &self.stages[at]) {
+            if let Some((from, kept)) =
+                time_series_union(storage, &self.db, &self.command, &self.stages[at])
+            {
                 let user = match &spec {
                     Bson::Document(d) => d.get_array("pipeline").cloned().unwrap_or_default(),
                     _ => Vec::new(),
@@ -3983,6 +4307,7 @@ impl AggStream {
                     command: &self.command,
                     collation: self.collation.as_ref(),
                     direct: false,
+                    kept,
                 };
                 crate::explain::plans_again();
                 let built = time_series(storage, &ask);
@@ -4052,6 +4377,7 @@ impl AggStream {
                 command: &self.command,
                 collation: self.collation.as_ref(),
                 direct: false,
+                kept: 0,
             };
             let counted =
                 self.counted && plain_union(storage, &self.db, &self.stages[at]).is_some();
@@ -4225,10 +4551,19 @@ impl AggStream {
                 }
                 let read = scan.next_buffer(storage, n, BUFFER_BYTES)?;
                 if self.unpacks {
+                    // A descending bounded sort has a `$match` on each
+                    // bucket's span ahead of the unpacking stage: a call
+                    // of its own for each bucket.
+                    let first = 1 + u64::from(self.bounded.as_ref().is_some_and(|b| !b.ascending));
                     for size in &read.sizes {
-                        self.fresh_extra.push(1);
+                        self.fresh_extra.push(first);
                         self.fresh_extra
                             .extend(std::iter::repeat_n(0, size.saturating_sub(1)));
+                    }
+                }
+                if self.bounded.is_some() {
+                    for (size, min) in read.sizes.iter().zip(&read.mins) {
+                        self.fresh_bound.extend(std::iter::repeat_n(*min, *size));
                     }
                 }
                 Ok(StreamedBatch {
@@ -4476,11 +4811,85 @@ impl AggStream {
         Ok(items)
     }
 
+    /// The next document `$_internalBoundedSort` returns, pulling its source
+    /// only as far as `BoundedSorter` needs to have one ready
+    /// (`DocumentSourceSort::doGetNext`): a call of its own, then for each
+    /// document it takes in a call of the unpacking stage and, for the first
+    /// of a bucket, of the cursor stage; the call that finds the source's end
+    /// asks the unpacking stage and the cursor stage once more. `false`: the
+    /// sorter is done and holds no more.
+    fn bounded_next(
+        &mut self,
+        storage: &dyn Storage,
+        max_bytes: usize,
+        keys: &mut i64,
+        examined: &mut i64,
+    ) -> Result<bool, CommandError> {
+        let mut ticks = 1u64;
+        loop {
+            let Some(sorter) = self.bounded.as_mut() else {
+                return Ok(false);
+            };
+            match sorter.state() {
+                SorterState::Ready => {
+                    let held = sorter.heap.pop().map(|h| h.blob).unwrap_or_default();
+                    sorter.sorted += 1;
+                    // The sort's own call is the one the stages after it
+                    // count; what it pulled from its source goes with it.
+                    self.read.push_back(held);
+                    self.read_extra.push_back(ticks - 1);
+                    return Ok(true);
+                }
+                SorterState::Done => return Ok(false),
+                SorterState::Wait => {}
+            }
+            if self.sort_in.is_empty() {
+                if self.sort_in_done {
+                    // The source's end: the unpacking stage asks the cursor
+                    // stage, which has nothing more (and so does a `$match`
+                    // ahead of the unpacking of a descending sort).
+                    ticks += u64::from(self.unpacks)
+                        + u64::from(self.cursor_stage && !self.nothing_there)
+                        + u64::from(!sorter.ascending);
+                    sorter.done = true;
+                    continue;
+                }
+                let read = self.read_feed(storage, 0, max_bytes)?;
+                *keys += read.keys_examined;
+                *examined += read.docs_examined;
+                self.sort_in_done = read.exhausted;
+                self.sort_in.extend(read.docs);
+                self.sort_in_extra
+                    .extend(std::mem::take(&mut self.fresh_extra));
+                self.sort_in_bound
+                    .extend(std::mem::take(&mut self.fresh_bound));
+                continue;
+            }
+            let blob = self.sort_in.pop_front().unwrap_or_default();
+            let extra = self.sort_in_extra.pop_front().unwrap_or(0);
+            let bucket_min = self.sort_in_bound.pop_front().unwrap_or(0);
+            let doc = secantus_core::bsondoc::from_bytes(&blob[..])
+                .map_err(|e| CommandError::new(8, "UnknownError", e.to_string()))?;
+            let at = match doc.get(&sorter.time) {
+                Some(Bson::DateTime(t)) => t.timestamp_millis(),
+                _ => 0,
+            };
+            ticks += 1 + extra;
+            sorter.add(at, bucket_min, blob);
+        }
+    }
+
     /// The `getNext` calls that find the pipeline over: one of each stage,
     /// down to the cursor stage, and those the stages still owe.
     /// A `$limit` that has passed its count ends the pipeline there: the
     /// calls stop at it, and what the stages before it owe was never made.
     fn calls_at_eof(&self) -> u64 {
+        // The bounded sort found the source's end when it was last asked
+        // for a document; this call finds its own.
+        if self.bounded.is_some() {
+            return (self.stages.len() - self.absorbs.iter().filter(|a| **a).count()) as u64
+                + self.owed.iter().map(|o| o.ticks).sum::<u64>();
+        }
         if self.blocking.is_some() {
             return self.tail_end;
         }
@@ -4697,6 +5106,14 @@ impl StreamCursor for AggStream {
                 self.source_done = true;
             }
             if self.read.is_empty() {
+                // The bounded sort returns a document as the stages after it
+                // ask for one.
+                if self.bounded.is_some() {
+                    if self.bounded_next(storage, max_bytes, &mut keys, &mut examined)? {
+                        continue;
+                    }
+                    self.source_done = true;
+                }
                 if self.source_done {
                     // The next `$unionWith`, opened as the cursor reaches it.
                     let Some(at) = self.unions.pop_front() else {
@@ -4866,6 +5283,13 @@ impl StreamCursor for AggStream {
 
     fn plan_summary(&self) -> Option<String> {
         self.summary.clone()
+    }
+
+    /// `$_internalBoundedSort` is a `DocumentSourceSort`: mongod reports
+    /// `hasSortStage` on every batch of a time-series read that uses it
+    /// (measured 8.2.11).
+    fn has_sort_stage(&self) -> bool {
+        self.bounded.is_some()
     }
 
     fn originating_command(&self) -> Document {

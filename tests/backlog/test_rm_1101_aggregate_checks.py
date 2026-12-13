@@ -1931,6 +1931,46 @@ _UNION_OF_TS = {
         (5, 700, 1, True),
     ),
     "a union before a skip": ([{"$unionWith": "t"}, {"$skip": 3}], {}, (5, 700, 1, True)),
+    "a union before a match behind a stage of its pipeline": (
+        [{"$unionWith": {"coll": "t", "pipeline": [_TS_FIELD]}}, {"$match": {"x": {"$lt": 9}}}],
+        {},
+        (5, 700, 1, True),
+    ),
+    "a union with a match, before a match": (
+        [
+            {"$unionWith": {"coll": "t", "pipeline": [{"$match": {"x": {"$lt": 9}}}]}},
+            {"$match": {"x": {"$lt": 9}}},
+        ],
+        {},
+        (5, 700, 1, True),
+    ),
+    "a union with two matches behind a stage": (
+        [
+            {
+                "$unionWith": {
+                    "coll": "t",
+                    "pipeline": [
+                        _TS_FIELD,
+                        {"$match": {"x": {"$gt": 2}}},
+                        {"$match": {"x": {"$lt": 9}}},
+                    ],
+                }
+            },
+            {"$match": {"x": {"$lt": 9}}},
+        ],
+        {},
+        (5, 700, 1, True),
+    ),
+    "a union with a match behind a stage of its pipeline": (
+        [{"$unionWith": {"coll": "t", "pipeline": [_TS_FIELD, {"$match": {"x": {"$lt": 9}}}]}}],
+        {},
+        (5, 700, 1, True),
+    ),
+    "a union and two matches": (
+        [{"$unionWith": "t"}, {"$match": {"x": {"$lt": 9}}}, {"$match": {"x": {"$gt": 2}}}],
+        {},
+        (5, 700, 1, True),
+    ),
 }
 
 
@@ -2693,19 +2733,35 @@ def test_a_time_series_group_the_slot_based_engine_runs_counts_its_block_to_row_
 
 # Shapes still open: (pipeline, options, collection, shape of the
 # time-series collection), what mongod 8.2.11 counted and this server does
-# not (2026-12-13): a `$match` that follows a `$unionWith` of a time-series
-# collection behind a stage of the union's pipeline.
+# not (2026-12-13): the copies of stages the optimizer gave a `$unionWith` of
+# a time-series collection, reordered among themselves, and a `$match` behind
+# a `$project` in its pipeline.
 _STILL_OPEN = {
-    "a union before a match behind a stage of its pipeline": (
+    "a time-series group of a top": (
+        [{"$group": {"_id": "$m", "t": {"$top": {"sortBy": {"x": 1}, "output": "$x"}}}}],
+        {},
+        "t",
+        (1, 200, 1, True),
+    ),
+    "a union before a match behind a transform and a match": (
+        [{"$unionWith": "t"}, _TS_FIELD, {"$match": {"x": {"$lt": 9}}}],
+        {},
+        "c",
+        (5, 700, 1, True),
+    ),
+    "a union of a project and a match": (
         [
-            {"$unionWith": {"coll": "t", "pipeline": [_TS_FIELD]}},
-            {"$match": {"x": {"$lt": 9}}},
+            {
+                "$unionWith": {
+                    "coll": "t",
+                    "pipeline": [{"$project": {"x": 1}}, {"$match": {"x": {"$lt": 9}}}],
+                }
+            }
         ],
         {},
         "c",
         (5, 700, 1, True),
     ),
-    "a sort on the time field alone": ([{"$sort": {"ts": 1}}], {}, "t", (1, 200, 1, True)),
 }
 
 
@@ -2722,6 +2778,134 @@ def test_a_shape_not_yet_modelled_counts_its_interrupt_checks(
     theirs = _checks(mongod_rs, True, pipeline, setup, both, coll, **options)
     assert theirs and all(c is not None for c in theirs), theirs
     assert _checks(rust_mongo, False, pipeline, setup, both, coll, **options) == theirs
+
+
+def _bounded(direction: int, *after: dict, **options: Any) -> tuple:
+    return ([{"$sort": {"ts": direction}}, *after], options)
+
+
+# mongod 8.2.11 (2026-12-13) replaces a `$sort` on the time field alone with
+# `$_internalBoundedSort` (`PipelineD::performBoundedSortOptimization`): the
+# planner is asked for the buckets in the sort's direction, and the stage
+# pulls its source only as far as `BoundedSorter` needs to have a document
+# ready (one below the tightest bound a bucket's `control.min` gives; a
+# descending sort adds the bucket span to it and has a `$match` on that span
+# ahead of the unpacking stage).
+_TS_BOUNDED_SORT = {
+    "ascending, one bucket": (*_bounded(1), (1, 50, 1, True)),
+    "ascending, two buckets": (*_bounded(1), (1, 100, 1, True)),
+    "ascending, four buckets": (*_bounded(1), (1, 200, 1, True)),
+    "ascending, a bucket each": (*_bounded(1), (1, 200, 61, False)),
+    "ascending, 34 buckets": (*_bounded(1), (1, 2000, 1, True)),
+    "descending, four buckets": (*_bounded(-1), (1, 200, 1, True)),
+    "descending, a bucket each": (*_bounded(-1), (1, 200, 61, False)),
+    "descending, 34 buckets": (*_bounded(-1), (1, 2000, 1, True)),
+    "ascending, batches of 7": (*_bounded(1, batchSize=7), (1, 200, 1, True)),
+    "descending, batches of 120": (*_bounded(-1, batchSize=120), (1, 300, 61, False)),
+    "ascending, a disk-use sort": (*_bounded(1, allowDiskUse=True), (1, 200, 1, True)),
+    "ascending, a natural hint": (*_bounded(1, hint={"$natural": 1}), (1, 200, 1, True)),
+    "ascending, with a limit": (*_bounded(1, {"$limit": 5}), (1, 200, 1, True)),
+    "ascending, with a limit past the first batch": (
+        *_bounded(1, {"$limit": 150}),
+        (1, 200, 1, True),
+    ),
+    "descending, with a limit": (*_bounded(-1, {"$limit": 120}), (1, 300, 61, False)),
+    "ascending, then an addFields": (*_bounded(1, {"$addFields": {"z": 1}}), (1, 200, 1, True)),
+    "ascending, a limit then a project": (
+        *_bounded(1, {"$limit": 120}, {"$project": {"x": 1}}),
+        (1, 200, 1, True),
+    ),
+    "ascending, then a skip": (*_bounded(1, {"$skip": 3}), (1, 200, 1, True)),
+    "descending, then a skip": (*_bounded(-1, {"$skip": 130}), (1, 200, 1, True)),
+    "ascending, then a skip and an addFields": (
+        *_bounded(1, {"$skip": 3}, {"$addFields": {"q": 1}}, batchSize=9),
+        (1, 200, 1, True),
+    ),
+    "ascending, with a meta field": (*_bounded(1), ("custom", 200, 1)),
+    "descending, with a meta field": (*_bounded(-1), ("custom", 200, 1)),
+    "ascending, with a meta field and a bucket each": (*_bounded(1), ("custom", 300, 61)),
+    "ascending, an index beside it": (*_bounded(1), ("custom", 150, 1, [{"x": 1}])),
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("label", list(_TS_BOUNDED_SORT))
+def test_a_time_series_sort_on_the_time_field_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str
+) -> None:
+    """The bounded sort over the buckets in order, as `BoundedSorter` pulls
+    them (`DocumentSourceSort::doGetNext`): a call of the sort for each
+    document, and for each document it takes in a call of the unpacking
+    stage and, for the first of a bucket, of the cursor stage. This server
+    printed no count."""
+    pipeline, options, shape = _TS_BOUNDED_SORT[label]
+    setup = _blocking_setup(shape)
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both, "t", **options)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both, "t", **options) == theirs
+
+
+_TS_IN_A_TRANSACTION = {
+    "an addFields": [{"$addFields": {"z": 1}}],
+    "a sort": [{"$sort": {"x": 1}}],
+    "no stage": [],
+    "a match": [{"$match": {"x": 1}}],
+    "a match and a project": [{"$match": {"x": {"$lt": 9}}}, {"$project": {"x": 1}}],
+    "a group": [{"$group": {"_id": "$x", "n": {"$sum": 1}}}],
+    "a group and a project": [{"$group": {"_id": "$x", "n": {"$sum": 1}}}, {"$project": {"n": 1}}],
+    "a count": [{"$count": "n"}],
+    "a sort on time": [{"$sort": {"ts": 1}}],
+    "a descending sort on time and a limit": [{"$sort": {"ts": -1}}, {"$limit": 5}],
+    "a limit": [{"$limit": 7}],
+    "an unwind": [{"$addFields": {"a": [1, 2]}}, {"$unwind": "$a"}],
+}
+
+
+def _in_a_transaction(
+    client: Any, is_mongod: bool, pipeline: list, shape: tuple, read: str
+) -> list:
+    """The checks of the aggregates `read` names, one after another in one
+    transaction (`t`: the time-series collection, `c`: a plain one)."""
+
+    def op(db: Any) -> None:
+        with db.client.start_session() as s, s.start_transaction():
+            for name in read.split(","):
+                list(db[name].aggregate(pipeline, session=s))
+
+    with no_timed_yields(client):
+        lines, _ = logged(client, is_mongod, _blocking_setup(shape), op)
+    return [
+        a.get("numInterruptChecks")
+        for _, a in lines
+        if next(iter(a.get("command", {})), "") in ("aggregate", "getMore")
+    ]
+
+
+# (A plain collection's `$group` then `$project` inside a transaction prints
+# no count on this server yet: its own gap, not the time-series one.)
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize(
+    "label,read",
+    [
+        (label, read)
+        for label in _TS_IN_A_TRANSACTION
+        for read in ("t", "t,t", "c,t", "t,c")
+        if not (label == "a group and a project" and "c" in read)
+    ],
+)
+def test_a_time_series_aggregate_in_a_transaction_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str, read: str
+) -> None:
+    """A transaction's statement holds its global lock to the end, so the
+    cursor stage's buffers are no grants; the transaction's first read of
+    the view's buckets is a collection lock of its own, a grant and a check
+    (mongod 8.2.11, 2026-12-13). This server printed no count."""
+    pipeline = _TS_IN_A_TRANSACTION[label]
+    for shape in ((1, 50, 1, True), (1, 200, 61, False), (1, 2000, 1, True)):
+        theirs = _in_a_transaction(mongod_rs, True, pipeline, shape, read)
+        assert theirs and all(c is not None for c in theirs), theirs
+        assert _in_a_transaction(rust_mongo, False, pipeline, shape, read) == theirs, shape
 
 
 _LOOKUP_BLOCKS_BEHIND_ITS_CACHE = {
