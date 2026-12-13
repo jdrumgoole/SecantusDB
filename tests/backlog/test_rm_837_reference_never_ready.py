@@ -64,12 +64,23 @@ def test_a_mongod_that_never_answers_fails_with_its_log(tmp_path: Path, monkeypa
         "MONGOD",
         _fake_mongod(tmp_path, 'echo "waiting for something that never comes" >&2; exec sleep 120'),
     )
+
     # The 30 s readiness wait is not what is under test: its answer is
     # "nothing answered", which `_wait_owned` returns once its time is up.
-    # (After the half second the script needs to write its line.)
-    monkeypatch.setattr(
-        mongod_reference, "_wait_owned", lambda proc, port, timeout: time.sleep(0.5) or False
-    )
+    # The stand-in waits for the script's line to reach the log, not for a
+    # fixed half second: a loaded box (a gate with six workers) took longer
+    # than that to start `/bin/sh` (the log was empty, 2026-12-14).
+    def answered_nothing(proc: Any, port: int, timeout: float) -> bool:
+        dbpath = proc.args[proc.args.index("--dbpath") + 1]
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            with open(mongod_reference._mongod_log(dbpath), "rb") as log:
+                if b"never comes" in log.read():
+                    break
+            time.sleep(0.05)
+        return False
+
+    monkeypatch.setattr(mongod_reference, "_wait_owned", answered_nothing)
     before = _probe_stores()
     with pytest.raises(RuntimeError) as failure:
         mongod_reference._start_mongod_once()
