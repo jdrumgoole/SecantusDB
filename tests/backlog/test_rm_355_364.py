@@ -1788,7 +1788,12 @@ def test_a_sorted_or_counts_its_interrupt_checks(rust_mongo: Any, mongod_rs: Any
 
 
 def _parked_flusher_op(
-    client: Any, op: Any, d: Any, settle: float = 0.5, command: str = "findAndModify"
+    client: Any,
+    op: Any,
+    d: Any,
+    settle: float = 0.5,
+    command: str = "findAndModify",
+    match: dict | None = None,
 ) -> Any:
     """Run `op(d)` with the journal flusher held until the operation is
     PARKED in its majority wait, and not for a time: a hold released on a
@@ -1797,7 +1802,9 @@ def _parked_flusher_op(
     one released on the count; CI run of 2026-12-10), and a flusher left
     running races the write's own wait the same way. The operation is parked
     once its `numInterruptChecks`, which `currentOp` lists, has stood still
-    for `settle` seconds. `command` names the operation in `currentOp`."""
+    for `settle` seconds. `command` names the operation in `currentOp`;
+    `match` replaces the `$match` that finds it (a commit has no namespace
+    of the collection)."""
     set_reply = client.admin.command("configureFailPoint", _FLUSHER, mode="alwaysOn")
     failed: list[BaseException] = []
 
@@ -1825,7 +1832,7 @@ def _parked_flusher_op(
             ours = client.admin.aggregate(
                 [
                     {"$currentOp": {"allUsers": True}},
-                    {"$match": {"ns": f"{d.name}.c", f"command.{command}": "c"}},
+                    {"$match": match or {"ns": f"{d.name}.c", f"command.{command}": "c"}},
                 ]
             )
             now = time.monotonic()
@@ -2726,7 +2733,7 @@ def test_a_transactions_first_statement_over_a_stored_row_reads_it_twice(
 @pytest.mark.backlog_fixed("RM-355")
 @pytest.mark.parametrize("read_only", [False, True])
 def test_a_transactions_commit_counts_its_interrupt_checks(
-    read_only: bool, rust_mongo: Any, mongod_rs: Any
+    read_only: bool, rust_mongo_test_commands: Any, mongod_rs_test_commands: Any
 ) -> None:
     """What is left of `commitTransaction`: its line counts 16 interrupt
     checks after writes and 17 after reads on mongod 8.2.11 (measured
@@ -2737,11 +2744,20 @@ def test_a_transactions_commit_counts_its_interrupt_checks(
     and collection `w` twice (a read-only commit: global `w` twice and `r`
     three times, barrier `r` twice and `w` once, transition `w` six times,
     database and collection `w` once). Its line's own `locks` print the
-    transaction's cumulative counts, as a statement's `q` lines do."""
-    answers = {}
-    for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
+    transaction's cumulative counts, as a statement's `q` lines do.
 
-        def op(d: Any) -> None:
+    A write's commit waits for its journal flush, and a flusher that
+    finishes first spares the wait checks (14, not 16, on `mongod` under a
+    loaded machine: the full backlog sweep of 2026-12-13, which passed alone
+    three times). The journal flusher is held until the commit is parked in
+    that wait (`_parked_flusher_op`), as for `findAndModify`."""
+    answers = {}
+    for server, client, is_mongod in (
+        ("rust", rust_mongo_test_commands, False),
+        ("mongod", mongod_rs_test_commands, True),
+    ):
+
+        def op(d: Any, client: Any = client) -> None:
             address = d.client.address
             with (
                 pymongo.MongoClient(*address, directConnection=True) as fresh_client,
@@ -2750,9 +2766,15 @@ def test_a_transactions_commit_counts_its_interrupt_checks(
                 session.start_transaction()
                 if read_only:
                     fresh_client[d.name].c.find_one({"_id": 1}, session=session)
+                    session.commit_transaction()
                 else:
                     fresh_client[d.name].c.insert_one({"_id": 950}, session=session)
-                session.commit_transaction()
+                    _parked_flusher_op(
+                        client,
+                        lambda d: session.commit_transaction(),
+                        d,
+                        match={"command.commitTransaction": {"$exists": True}},
+                    )
 
         with no_timed_yields(client):
             lines, _ = logged(

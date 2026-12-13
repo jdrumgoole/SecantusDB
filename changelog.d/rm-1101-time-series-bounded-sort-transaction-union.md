@@ -13,3 +13,8 @@ behind a stage of its pipeline.
   `::test_a_time_series_aggregate_in_a_transaction_counts_its_interrupt_checks`,
   `::test_a_union_of_a_time_series_collection_counts_its_interrupt_checks`).
   The shapes still open decline rather than print another count.
+
+#### Fixed
+
+- A time-series read through the bounded sort reports `hasSortStage` on its line and profile entry, on every batch, as `mongod` 8.2.11 does (RM-363).
+- The commit's interrupt-check test holds the journal flusher until the commit is parked in its wait: `mongod` counted 14, not 16, when the flusher finished first under load (`tests/backlog/test_rm_355_364.py::test_a_transactions_commit_counts_its_interrupt_checks`).

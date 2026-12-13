@@ -436,6 +436,12 @@ pub static SORT_METRICS: SortCounters = SortCounters {
     total_keys_sorted: Counter::new(),
 };
 
+/// The operation's plan has a sort stage that counts no keys of its own
+/// (`$_internalBoundedSort`): its profile entry and line say `hasSortStage`.
+pub fn note_sort_stage() {
+    REPORT.with(|r| r.borrow_mut().has_sort_stage = true);
+}
+
 /// A sort that ran: `keys` documents, `bytes` counted, in memory or not.
 /// `metrics.query.sort` counts them when the operation ends
 /// ([`count_sorted`]).

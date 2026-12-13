@@ -2768,6 +2768,7 @@ fn bounded_sort_read(
         stages,
         ask,
     );
+    secantus_core::memlimit::note_sort_stage();
     cursor.modelled = true;
     cursor.counted = true;
     cursor.unpacks = true;
@@ -5282,6 +5283,13 @@ impl StreamCursor for AggStream {
 
     fn plan_summary(&self) -> Option<String> {
         self.summary.clone()
+    }
+
+    /// `$_internalBoundedSort` is a `DocumentSourceSort`: mongod reports
+    /// `hasSortStage` on every batch of a time-series read that uses it
+    /// (measured 8.2.11).
+    fn has_sort_stage(&self) -> bool {
+        self.bounded.is_some()
     }
 
     fn originating_command(&self) -> Document {
