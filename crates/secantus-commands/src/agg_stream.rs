@@ -2025,12 +2025,20 @@ fn time_series(
     // buffer (measured 8.2.11, 2026-11-15: the rest of the first bucket
     // after a delete, 71, RM-456). An inclusion `$project` alone is read
     // through the cursor stage's buffer like the stages above (2,303).
-    let per_bucket = ask.pipeline.iter().any(project)
+    // A `$project` that computes a field is the find layer's too, and
+    // compiled by the slot-based engine (`PROJECTION_DEFAULT`).
+    let computes = |s: &Bson| {
+        stage_name(s) == "$project"
+            && s.as_document()
+                .and_then(|d| d.get("$project"))
+                .is_some_and(|p| !includes_only(p) && !excludes_only(p))
+    };
+    let per_bucket = ask.pipeline.iter().any(|s| project(s) || computes(s))
         && ask.pipeline.iter().any(|s| stage_name(s) == "$match")
         && ask
             .pipeline
             .iter()
-            .all(|s| project(s) || stage_name(s) == "$match");
+            .all(|s| project(s) || computes(s) || stage_name(s) == "$match");
     let only_projects = !ask.pipeline.is_empty() && ask.pipeline.iter().all(project);
     let fields = storage
         .get_collection_options(ask.db, ask.coll)
@@ -2432,7 +2440,16 @@ fn time_series(
         && hoisted[..hoisted.len() - 1]
             .iter()
             .all(|s| stage_name(s) == "$match");
-    if slot_based {
+    // The same engine runs a `$match` and a `$project` over the buckets:
+    // no cursor stage, and the rows come through `block_to_row`.
+    let rows_in_sbe = per_bucket
+        && plain_sbe_scan
+        && !ask.command.contains_key("autocommit")
+        && ask.collation.is_none();
+    if rows_in_sbe {
+        cursor.block_rows = true;
+    }
+    if slot_based || rows_in_sbe {
         crate::explain::planned_collection_scan();
         cursor.modelled = true;
         cursor.counted = true;
@@ -2953,6 +2970,10 @@ struct AggStream {
     /// A time-series read the slot-based engine unpacks one bucket at a
     /// time, with no doubling cursor-stage buffer (RM-456).
     per_bucket: bool,
+    /// The slot-based engine runs the whole pipeline over unpacked buckets
+    /// and hands the rows over through a `block_to_row`, which ticks the
+    /// checker for each row it gives and for the call that finds the end.
+    block_rows: bool,
     /// The pipeline is one `$lookup` on `localField` / `foreignField` that
     /// mongod's slot-based engine runs whole (RM-1101): the stages of its
     /// plan that check for interrupt on their own.
@@ -3142,6 +3163,7 @@ impl AggStream {
             ticks: secantus_core::deadline::FRESH_TICKS,
             out_calls: VecDeque::new(),
             per_bucket: false,
+            block_rows: false,
             owed: vec![Pull::default(); stages_len],
             joined: None,
             sub_ticks: vec![secantus_core::deadline::FRESH_TICKS; stages_len],
@@ -4576,6 +4598,9 @@ impl StreamCursor for AggStream {
                     .extend(std::iter::repeat_n(Pull::default(), ran.len()));
                 self.out.extend(crate::util::encode_docs(ran)?);
             }
+        }
+        if self.block_rows {
+            secantus_core::deadline::tick_stages((out.len() + usize::from(eof)) as u64)?;
         }
         if eof {
             self.tick(self.calls_at_eof() as usize)?;
