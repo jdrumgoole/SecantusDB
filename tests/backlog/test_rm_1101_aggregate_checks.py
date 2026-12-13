@@ -2789,6 +2789,66 @@ def test_a_time_series_sort_on_the_time_field_counts_its_interrupt_checks(
     assert _checks(rust_mongo, False, pipeline, setup, both, "t", **options) == theirs
 
 
+_TS_IN_A_TRANSACTION = {
+    "an addFields": [{"$addFields": {"z": 1}}],
+    "a sort": [{"$sort": {"x": 1}}],
+    "no stage": [],
+    "a match": [{"$match": {"x": 1}}],
+    "a match and a project": [{"$match": {"x": {"$lt": 9}}}, {"$project": {"x": 1}}],
+    "a group": [{"$group": {"_id": "$x", "n": {"$sum": 1}}}],
+    "a group and a project": [{"$group": {"_id": "$x", "n": {"$sum": 1}}}, {"$project": {"n": 1}}],
+    "a count": [{"$count": "n"}],
+    "a sort on time": [{"$sort": {"ts": 1}}],
+    "a descending sort on time and a limit": [{"$sort": {"ts": -1}}, {"$limit": 5}],
+    "a limit": [{"$limit": 7}],
+    "an unwind": [{"$addFields": {"a": [1, 2]}}, {"$unwind": "$a"}],
+}
+
+
+def _in_a_transaction(client: Any, is_mongod: bool, pipeline: list, shape: tuple, read: str) -> list:
+    """The checks of the aggregates `read` names, one after another in one
+    transaction (`t`: the time-series collection, `c`: a plain one)."""
+
+    def op(db: Any) -> None:
+        with db.client.start_session() as s, s.start_transaction():
+            for name in read.split(","):
+                list(db[name].aggregate(pipeline, session=s))
+
+    with no_timed_yields(client):
+        lines, _ = logged(client, is_mongod, _blocking_setup(shape), op)
+    return [
+        a.get("numInterruptChecks")
+        for _, a in lines
+        if next(iter(a.get("command", {})), "") in ("aggregate", "getMore")
+    ]
+
+
+# (A plain collection's `$group` then `$project` inside a transaction prints
+# no count on this server yet: its own gap, not the time-series one.)
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize(
+    "label,read",
+    [
+        (label, read)
+        for label in _TS_IN_A_TRANSACTION
+        for read in ("t", "t,t", "c,t", "t,c")
+        if not (label == "a group and a project" and "c" in read)
+    ],
+)
+def test_a_time_series_aggregate_in_a_transaction_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str, read: str
+) -> None:
+    """A transaction's statement holds its global lock to the end, so the
+    cursor stage's buffers are no grants; the transaction's first read of
+    the view's buckets is a collection lock of its own, a grant and a check
+    (mongod 8.2.11, 2026-12-13). This server printed no count."""
+    pipeline = _TS_IN_A_TRANSACTION[label]
+    for shape in ((1, 50, 1, True), (1, 200, 61, False), (1, 2000, 1, True)):
+        theirs = _in_a_transaction(mongod_rs, True, pipeline, shape, read)
+        assert theirs and all(c is not None for c in theirs), theirs
+        assert _in_a_transaction(rust_mongo, False, pipeline, shape, read) == theirs, shape
+
+
 _LOOKUP_BLOCKS_BEHIND_ITS_CACHE = {
     "a sort ahead of the variable": ([{"$sort": {"x": 1}}, {"$addFields": {"z": "$$v"}}], (30, 40)),
     "a sort and an addFields ahead of the variable": (

@@ -1994,6 +1994,23 @@ fn time_series(
     storage: &dyn Storage,
     ask: &Ask,
 ) -> Result<Option<(AggStream, Vec<String>)>, CommandError> {
+    let built = time_series_read(storage, ask)?;
+    // A transaction's statement locks the view's buckets as well as the
+    // view: a collection lock of its own, a grant and a check the first time
+    // the transaction reads it (measured 8.2.11, 2026-12-13).
+    if built.is_some() && ask.command.contains_key("autocommit") {
+        crate::lock_manager::note_secondary_collection_lock(
+            ask.db,
+            &crate::ts_store::buckets_ns(ask.coll),
+        )?;
+    }
+    Ok(built)
+}
+
+fn time_series_read(
+    storage: &dyn Storage,
+    ask: &Ask,
+) -> Result<Option<(AggStream, Vec<String>)>, CommandError> {
     // mongod's optimizer drops a `$replaceRoot` of the document itself
     // (`isNoop`) before it lays the stages out.
     let own: Vec<Bson> = ask
@@ -2415,8 +2432,7 @@ fn time_series(
         && !hoisted
             .iter()
             .filter(|s| stage_name(s) != "$match")
-            .any(|s| names_field(s, meta.as_deref()))
-        && !ask.command.contains_key("autocommit");
+            .any(|s| names_field(s, meta.as_deref()));
     if projected && !only_projects && !counted {
         return Ok(None);
     }
@@ -2432,7 +2448,6 @@ fn time_series(
         plain_sbe_scan
             && !per_bucket
             && !only_projects
-            && !ask.command.contains_key("autocommit")
             && ask.collation.is_none()
             && ask.pipeline[..g].iter().all(|s| stage_name(s) == "$match")
             && (stage_name(&ask.pipeline[g]) == "$count" || g + 1 < ask.pipeline.len())
@@ -2512,7 +2527,6 @@ fn time_series(
     let slot_based = plain_sbe_scan
         && !per_bucket
         && !only_projects
-        && !ask.command.contains_key("autocommit")
         && ask.collation.is_none()
         && hoisted
             .last()
@@ -2524,7 +2538,6 @@ fn time_series(
     // no cursor stage, and the rows come through `block_to_row`.
     let rows_in_sbe = per_bucket
         && plain_sbe_scan
-        && !ask.command.contains_key("autocommit")
         && ask.collation.is_none();
     if rows_in_sbe {
         cursor.block_rows = true;
@@ -2658,7 +2671,7 @@ fn bounded_sort_read(
     if ask.hint.is_some() && natural != Some(direction) {
         return Ok(None);
     }
-    if ask.collation.is_some() || ask.command.contains_key("autocommit") {
+    if ask.collation.is_some() {
         return Ok(None);
     }
     let read_error = |e| crate::util::read_error_on_namespace(e, "aggregate", ask.ns);
