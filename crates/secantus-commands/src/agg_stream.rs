@@ -2119,6 +2119,7 @@ fn time_series(
     // An inclusion `$project` among stages that stay classic: read through
     // the cursor stage, as one alone is (counted below, or not at all).
     let projected = !per_bucket
+        && !ask.pipeline.iter().all(fits)
         && ask.pipeline.iter().any(|s| stage_name(s) == "$project")
         && ask
             .pipeline
