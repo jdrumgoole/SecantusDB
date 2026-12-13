@@ -1180,16 +1180,40 @@ These are explicit non-goals. Don't add them without a reason.
       behind a stage of its pipeline, the copies the optimizer left at the
       end of its pipeline kept apart from the stages the user wrote
       (`Ask::kept`).
+      Since 2026-12-13 too (`test_a_time_series_group_of_a_top_counts_its_
+      interrupt_checks`, 42 shapes, `test_a_union_whose_copies_are_reordered_
+      counts_its_interrupt_checks`, 8 shapes, and sweeps of about 200 more,
+      `test_an_sbe_group_then_project_in_a_transaction_counts_its_interrupt_
+      checks`, 24 shapes): a time-series `$group` of `$top`, `$bottom`, `$topN`
+      or `$bottomN` (`buildAccumBlockExprsTopBottomN` vectorizes each element
+      of the output and the sort key, which for one undotted key is
+      `getSortKeyAsc` / `getSortKeyDesc` of the field's slot; a dotted path
+      is a `traverseP` and an object literal a `makeBsonObj`, neither of which
+      the vectorizer has a block form of, so those groups run row by row); a
+      `$unionWith` of a time-series collection whose copies are a `$match`
+      behind another stage (the sub-pipeline's own optimization moves the
+      `$match` ahead, as it does the user's: `[$unionWith, $addFields,
+      $match]` counts as `[$unionWith, $match, $addFields]`); and a
+      slot-based `$group` with stages after it that pass one document on for
+      each, inside a transaction (no grant per buffer, the same ticks).
       What is still open (`_STILL_OPEN` and
       `test_a_pipeline_lookup_whose_stages_block_around_its_cache_counts_its_interrupt_checks`):
-      a time-series `$group` whose inputs this server cannot tell vectorize
-      (`$top` and the like: `buildGroupImplBlock`'s test is not ported); a
-      `$unionWith` of one whose copies are reordered among themselves, or
-      with a `$match` behind a `$project` in its pipeline; and a `pipeline`
-      `$lookup` whose cache stands behind or ahead of a `$sort` or `$group`,
-      or has a `$limit` behind its first correlated stage (mongod counted
-      101 where the stages count 13: not explained). Each declines (prints
-      no count) rather than printing another.
+      a time-series `$group` of a top with a sort of several keys (mongod
+      counts the row-by-row 6 over 200 measurements; why the parallel-arrays
+      check on the first key stops the vectorizer is not traced in the
+      source); a `$unionWith` of one with a `$project` and a `$match` in its
+      pipeline, written or copied (mongod counts them as classic stages, as
+      for `$addFields` and `$match`: `[$project {x: 1}, $match]` 10 and 9 over
+      700 measurements, where this server's top-level model of a `$match`
+      and an inclusion `$project` -- the slot-based engine's -- gives 8 and
+      9; no source reason for a union's sub-pipeline not taking that route
+      was found); and a `pipeline` `$lookup` whose cache stands behind or
+      ahead of a `$sort` or `$group`, or has a `$limit` behind its first
+      correlated stage (mongod counted 101 where the stages count 13: not
+      explained). A slot-based `$group` then `$project` in a transaction
+      whose groups fill more than one batch (a `getMore` loads on) also
+      prints none. Each declines (prints no count) rather than printing
+      another.
       A
       foreign collection with a sparse, partial, hashed, compound or
       wildcard index, or a join under a collation, counts as mongod's

@@ -1731,11 +1731,15 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // `[{$group}, {$project}]` of 3 groups 5, of 31 groups 5, of 33 6;
     // with an `$addFields` too, 3 groups 5). Counted when the first batch
     // returns every group: a `getMore` loads on, which is not modelled.
-    if let Some(stages) = projected_after_sbe.filter(|_| {
-        cursor_id == 0 && !crate::explain::order::is_uncounted() && !doc.contains_key("autocommit")
-    }) {
+    // In a transaction the statement holds its global lock to the end, so
+    // the buffers take it again with no grant and no check; the ticks are
+    // the same (measured 8.2.11, 2026-12-13: 10, then 5 for a second
+    // statement, as the `$group` alone).
+    if let Some(stages) =
+        projected_after_sbe.filter(|_| cursor_id == 0 && !crate::explain::order::is_uncounted())
+    {
         let (mut loaded, mut asked) = (0usize, CURSOR_STAGE_FIRST_BUFFER);
-        loop {
+        while !doc.contains_key("autocommit") {
             crate::lock_manager::let_statement_ticket_go();
             crate::lock_manager::global_read()?;
             loaded += asked;

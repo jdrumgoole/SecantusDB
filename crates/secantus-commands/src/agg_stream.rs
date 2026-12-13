@@ -127,22 +127,28 @@ fn time_series_union<'a>(
     }
     let meta = crate::timeseries::Fields::of(&options).and_then(|f| f.meta);
     // The stages behind the union that the optimizer moved ahead of it are
-    // copied to the end of its pipeline once that was optimized
-    // (`duplicateAcrossUnion`): they stay where they were put, while a
-    // `$match` the user wrote behind another stage of it is moved ahead
-    // (measured 8.2.11, 2026-12-13).
+    // copied to the end of its pipeline (`DocumentSourceUnionWith::
+    // doOptimizeAt`, `duplicateAcrossUnion`): they stay where they were put,
+    // while a `$match` the user wrote behind another stage of it is moved
+    // ahead (measured 8.2.11, 2026-12-13). Where the copies are themselves
+    // a `$match` behind another stage, the sub-pipeline's optimization
+    // moves that ahead too, as it does the user's own (`[$unionWith, $addFields,
+    // $match]` counts as `[$unionWith, $match, $addFields]` does, 8.2.11,
+    // 2026-12-13): they are no longer kept apart.
     let kept = union_copies(command, stage)?;
-    let written = &user[..user.len().checked_sub(kept)?];
-    // Where the optimizer reorders what the user wrote past a `$project`, or
-    // reorders the copies among themselves, the count is not modelled.
+    // Past a `$project` the optimizer's reordering is not modelled.
     let later_match = |stages: &[Bson]| {
         stages.iter().enumerate().any(|(i, s)| {
             stage_name(s) == "$match" && stages[..i].iter().any(|b| stage_name(b) != "$match")
         })
     };
-    if later_match(&user[user.len() - kept..])
-        || (later_match(written) && written.iter().any(|s| stage_name(s) == "$project"))
-    {
+    let kept = if later_match(user.get(user.len().checked_sub(kept)?..)?) {
+        0
+    } else {
+        kept
+    };
+    let written = &user[..user.len() - kept];
+    if later_match(written) && written.iter().any(|s| stage_name(s) == "$project") {
         return None;
     }
     user.iter()
@@ -2910,9 +2916,11 @@ fn blocks_groupwise(stage: &Bson) -> Option<bool> {
         match op.as_str() {
             "$sum" | "$min" | "$max" | "$avg" => seen.push(vectorizes(arg)),
             "$count" => {}
-            // Block builders too (`$top`, `$bottom`, `$topN`, `$bottomN`),
-            // whose inputs are not worked out here.
-            "$top" | "$bottom" | "$topN" | "$bottomN" => return None,
+            // Block builders too (`buildAccumBlockExprsTopBottomN`): the
+            // output and the sort key each have to vectorize.
+            "$top" | "$bottom" | "$topN" | "$bottomN" => {
+                seen.push(Some(top_bottom_vectorizes(arg)?));
+            }
             _ => block = false,
         }
     }
@@ -2923,6 +2931,37 @@ fn blocks_groupwise(stage: &Bson) -> Option<bool> {
         return None;
     }
     Some(block)
+}
+
+/// Whether the inputs of a `$top`, `$bottom`, `$topN` or `$bottomN` vectorize
+/// (`buildAccumBlockExprsTopBottomN`, r8.2.11): its `output` (each element of
+/// an array literal on its own) and its sort key. A sort of one undotted part
+/// is `getSortKeyAsc` / `getSortKeyDesc` of the field's slot
+/// (`generateSortTraverse` at the last level), which the vectorizer turns into
+/// `valueBlockGetSortKey{Asc,Desc}`; a dotted part is a `traverseP` over the
+/// top-level field, which it does not take. A sort of several parts adds the
+/// parallel-arrays check to its first key, and a path under a common prefix or
+/// the whole document is `generateCheapSortKey`: none of them worked out here
+/// (`None`).
+fn top_bottom_vectorizes(arg: &Bson) -> Option<bool> {
+    let spec = arg.as_document()?;
+    let sort = spec.get_document("sortBy").ok()?;
+    let output = spec.get("output")?;
+    if sort.len() != 1 {
+        return None;
+    }
+    let (field, dir) = sort.iter().next()?;
+    if !matches!(dir, Bson::Int32(1 | -1) | Bson::Int64(1 | -1)) || field.is_empty() {
+        return None;
+    }
+    // An object literal is built by `makeBsonObj` over its fields, a function
+    // the vectorizer has no block form of: the builder falls back to rows.
+    let value = if matches!(output, Bson::Document(d) if d.keys().all(|k| !k.starts_with('$'))) {
+        false
+    } else {
+        vectorizes(output)?
+    };
+    Some(value && !field.contains('.'))
 }
 
 /// Whether the slot-based engine vectorizes expression `e` over blocks: an

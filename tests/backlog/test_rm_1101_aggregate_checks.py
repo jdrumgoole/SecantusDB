@@ -2737,18 +2737,6 @@ def test_a_time_series_group_the_slot_based_engine_runs_counts_its_block_to_row_
 # a time-series collection, reordered among themselves, and a `$match` behind
 # a `$project` in its pipeline.
 _STILL_OPEN = {
-    "a time-series group of a top": (
-        [{"$group": {"_id": "$m", "t": {"$top": {"sortBy": {"x": 1}, "output": "$x"}}}}],
-        {},
-        "t",
-        (1, 200, 1, True),
-    ),
-    "a union before a match behind a transform and a match": (
-        [{"$unionWith": "t"}, _TS_FIELD, {"$match": {"x": {"$lt": 9}}}],
-        {},
-        "c",
-        (5, 700, 1, True),
-    ),
     "a union of a project and a match": (
         [
             {
@@ -2778,6 +2766,188 @@ def test_a_shape_not_yet_modelled_counts_its_interrupt_checks(
     theirs = _checks(mongod_rs, True, pipeline, setup, both, coll, **options)
     assert theirs and all(c is not None for c in theirs), theirs
     assert _checks(rust_mongo, False, pipeline, setup, both, coll, **options) == theirs
+
+
+_TOP_ONE = {"$top": {"sortBy": {"x": 1}, "output": "$x"}}
+_TS_TOP = {
+    "top, ascending": ([{"$group": {"_id": "$meta", "t": _TOP_ONE}}], {}),
+    "top, descending": (
+        [{"$group": {"_id": "$meta", "t": {"$top": {"sortBy": {"x": -1}, "output": "$x"}}}}],
+        {},
+    ),
+    "bottom": (
+        [{"$group": {"_id": "$meta", "t": {"$bottom": {"sortBy": {"x": 1}, "output": "$x"}}}}],
+        {},
+    ),
+    "topN": (
+        [
+            {
+                "$group": {
+                    "_id": "$meta",
+                    "t": {"$topN": {"n": 2, "sortBy": {"x": 1}, "output": "$x"}},
+                }
+            }
+        ],
+        {},
+    ),
+    "bottomN of two fields": (
+        [
+            {
+                "$group": {
+                    "_id": "$x",
+                    "t": {"$bottomN": {"n": 50, "sortBy": {"ts": -1}, "output": ["$x", "$ts"]}},
+                }
+            }
+        ],
+        {},
+    ),
+    "computed output": (
+        [
+            {
+                "$group": {
+                    "_id": "$meta",
+                    "t": {"$top": {"sortBy": {"x": 1}, "output": {"$add": ["$x", 1]}}},
+                }
+            }
+        ],
+        {},
+    ),
+    "a dotted output reads rows": (
+        [{"$group": {"_id": "$meta", "t": {"$top": {"sortBy": {"x": 1}, "output": "$a.b"}}}}],
+        {},
+    ),
+    "a dotted sort key reads rows": (
+        [{"$group": {"_id": "$meta", "t": {"$top": {"sortBy": {"a.b": 1}, "output": "$x"}}}}],
+        {},
+    ),
+    "an object output reads rows": (
+        [{"$group": {"_id": "$meta", "t": {"$top": {"sortBy": {"x": 1}, "output": {"a": "$x"}}}}}],
+        {},
+    ),
+    "beside a sum": (
+        [{"$group": {"_id": "$meta", "t": _TOP_ONE, "n": {"$sum": 1}}}],
+        {},
+    ),
+    "beside a push, which has no block builder": (
+        [{"$group": {"_id": "$meta", "t": _TOP_ONE, "n": {"$push": "$x"}}}],
+        {},
+    ),
+    "keyed by a field, then a sort": (
+        [{"$group": {"_id": "$x", "t": _TOP_ONE}}, {"$sort": {"_id": 1}}],
+        {},
+    ),
+    "keyed by a field, in batches of 3": (
+        [{"$group": {"_id": "$x", "t": _TOP_ONE}}],
+        {"batchSize": 3},
+    ),
+    "after a match": (
+        [{"$match": {"x": {"$lt": 5}}}, {"$group": {"_id": "$x", "t": _TOP_ONE}}],
+        {},
+    ),
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("label", list(_TS_TOP))
+@pytest.mark.parametrize("shape", [(1, 200, 1, True), (1, 3000, 61, False), (1, 700, 1, True)])
+def test_a_time_series_group_of_a_top_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str, shape: tuple
+) -> None:
+    """`$top`, `$bottom`, `$topN` and `$bottomN` have block builders
+    (`buildAccumBlockExprsTopBottomN`, r8.2.11): the `$group` is built for
+    block processing when the output and the sort key vectorize (an undotted
+    sort key is `getSortKeyAsc` of the field's slot), and row by row behind a
+    `block_to_row` when they do not (a dotted path, an object literal), the
+    two counts apart (5 and 6 over 200 measurements, 8.2.11, 2026-12-13).
+    This server printed no count."""
+    pipeline, options = _TS_TOP[label]
+    setup = _blocking_setup(shape)
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both, "t", **options)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both, "t", **options) == theirs
+
+
+_F = {"$addFields": {"q": 1}}
+_M_LT = {"$match": {"x": {"$lt": 9}}}
+_M_GT = {"$match": {"x": {"$gt": 1}}}
+_UNION_COPIES = {
+    "a transform then a match": ([{"$unionWith": "t"}, _F, _M_LT], (5, 700, 1, True)),
+    "two transforms then a match": ([{"$unionWith": "t"}, _F, _F, _M_LT], (5, 700, 1, True)),
+    "a transform and two matches": ([{"$unionWith": "t"}, _F, _M_LT, _M_GT], (5, 700, 1, True)),
+    "a match, a transform, a match": (
+        [{"$unionWith": "t"}, _M_GT, _F, _M_LT],
+        (5, 700, 1, True),
+    ),
+    "a transform that sets the matched field": (
+        [{"$unionWith": "t"}, {"$set": {"x": 3}}, _M_LT],
+        (5, 700, 1, True),
+    ),
+    "a bucket each": ([{"$unionWith": "t"}, _F, _M_LT], (5, 3000, 61, False)),
+    "many local documents": ([{"$unionWith": "t"}, _F, _M_LT], (30, 2000, 1, True)),
+    "a small union": ([{"$unionWith": "t"}, _F, _F, _M_LT], (5, 100, 1, True)),
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("label", list(_UNION_COPIES))
+def test_a_union_whose_copies_are_reordered_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str
+) -> None:
+    """The stages behind a `$unionWith` are copied to the end of its
+    pipeline (`DocumentSourceUnionWith::doOptimizeAt`); a copy of a `$match`
+    behind a copy of another stage is moved ahead of it by the sub-pipeline's
+    own optimization, so `[$unionWith, $addFields, $match]` counts as
+    `[$unionWith, $match, $addFields]` does (mongod 8.2.11, 2026-12-13). This
+    server printed no count."""
+    pipeline, shape = _UNION_COPIES[label]
+    setup = _blocking_setup(shape)
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both, "c")
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both, "c") == theirs
+
+
+def _group_in_a_transaction(
+    client: Any, is_mongod: bool, pipeline: list, n: int, reads: int
+) -> list:
+    def op(db: Any) -> None:
+        with db.client.start_session() as s, s.start_transaction():
+            for _ in range(reads):
+                list(db.c.aggregate(pipeline, session=s))
+
+    with no_timed_yields(client):
+        lines, _ = logged(client, is_mongod, _seed_groups(n), op)
+    return [
+        a.get("numInterruptChecks")
+        for _, a in lines
+        if next(iter(a.get("command", {})), "") in ("aggregate", "getMore")
+    ]
+
+
+_GROUP_PROJECT = [{"$group": {"_id": "$w"}}, {"$project": {"_id": 1}}]
+_IN_A_TRANSACTION = {
+    "a group and a project": _GROUP_PROJECT,
+    "and a set": [*_GROUP_PROJECT, {"$set": {"q": 1}}],
+    "a computed key": [{"$group": {"_id": {"$mod": ["$w", 50]}}}, {"$project": {"_id": 1}}],
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("label", list(_IN_A_TRANSACTION))
+@pytest.mark.parametrize("n", [3, 31, 33, 97])
+@pytest.mark.parametrize("reads", [1, 2])
+def test_an_sbe_group_then_project_in_a_transaction_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str, n: int, reads: int
+) -> None:
+    """A transaction's statement holds its global lock to the end, so the
+    cursor stage's buffers are no grants and no checks, and the stages' ticks
+    are the same as outside one (mongod 8.2.11, 2026-12-13). This server
+    printed no count."""
+    pipeline = _IN_A_TRANSACTION[label]
+    theirs = _group_in_a_transaction(mongod_rs, True, pipeline, n, reads)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _group_in_a_transaction(rust_mongo, False, pipeline, n, reads) == theirs
 
 
 def _bounded(direction: int, *after: dict, **options: Any) -> tuple:
@@ -2882,8 +3052,6 @@ def _in_a_transaction(
     ]
 
 
-# (A plain collection's `$group` then `$project` inside a transaction prints
-# no count on this server yet: its own gap, not the time-series one.)
 @pytest.mark.backlog_fixed("RM-1101")
 @pytest.mark.parametrize(
     "label,read",
