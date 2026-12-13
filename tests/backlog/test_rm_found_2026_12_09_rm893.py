@@ -46,7 +46,7 @@ def test_a_wrap_from_a_scan_holds_the_empty_patterns_key(rust_mongo: Any, mongod
         assert _figures(rust_mongo, pipeline, 3) == _figures(mongod, pipeline, 3), pipeline
 
 
-@pytest.mark.backlog("RM-1098")
+@pytest.mark.backlog_fixed("RM-1098")
 def test_a_window_behind_an_inhibit_reports_its_memory(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11: the window reports `maxTotalMemoryUsageBytes` 977,
     this server 0."""
@@ -54,13 +54,40 @@ def test_a_window_behind_an_inhibit_reports_its_memory(rust_mongo: Any, mongod: 
     assert _figures(rust_mongo, pipeline) == _figures(mongod, pipeline)
 
 
-@pytest.mark.backlog("RM-1099")
-def test_a_field_set_to_root_holds_the_scanned_sort_key(rust_mongo: Any, mongod: Any) -> None:
+@pytest.mark.backlog_fixed("RM-1099")
+def test_an_added_field_set_to_root_holds_the_scanned_sort_key(
+    rust_mongo: Any, mongod: Any
+) -> None:
     """mongod 8.2.11: `$addFields: {docs: "$$ROOT"}` before a ranking
-    window, `$sort` 968 (this server 657); `$project: {docs: "$$ROOT"}` 769
-    (424)."""
+    window, `$sort` 968 for one document (657 without the key the query
+    attaches to each scanned document, 311 bytes); the same for `$$CURRENT`,
+    a field holding it in an array, a document or a dotted path, and a
+    second `$addFields` that holds the first's."""
     for pipeline in (
         [{"$addFields": {"docs": "$$ROOT"}}, RANK],
-        [{"$project": {"docs": "$$ROOT"}}, RANK],
+        [{"$addFields": {"docs": "$$CURRENT"}}, RANK],
+        [{"$addFields": {"docs": ["$$ROOT"]}}, RANK],
+        [{"$addFields": {"docs": {"a": "$$ROOT"}}}, RANK],
+        [{"$addFields": {"a.b": "$$ROOT"}}, RANK],
+        [{"$addFields": {"a": "$$ROOT"}}, {"$addFields": {"b": "$$ROOT"}}, RANK],
+        [
+            {"$addFields": {"docs": "$$ROOT"}},
+            {"$sort": {"x": 1}},
+            {"$project": {"k": {"$meta": "sortKey"}}},
+        ],
     ):
-        assert _figures(rust_mongo, pipeline) == _figures(mongod, pipeline), pipeline
+        assert _figures(rust_mongo, pipeline, 2) == _figures(mongod, pipeline, 2), pipeline
+
+
+@pytest.mark.backlog("RM-1099")
+def test_a_field_set_to_root_holds_the_scanned_sort_key(rust_mongo: Any, mongod: Any) -> None:
+    """mongod 8.2.11: `$project: {docs: "$$ROOT"}` before a ranking window,
+    `$sort` 769 (this server 424); behind a wrap a `$sort` and a
+    `{$meta: "sortKey"}` read follow (`[{$replaceRoot: {newRoot: {docs:
+    "$$ROOT"}}}, {$sort: {"docs.x": 1}}, {$project: {k: {$meta:
+    "sortKey"}}}]`, two documents): `$sort` 1984, this server 1362."""
+    for pipeline in (
+        [{"$project": {"docs": "$$ROOT"}}, RANK],
+        [WRAP, {"$sort": {"docs.x": 1}}, {"$project": {"k": {"$meta": "sortKey"}}}],
+    ):
+        assert _figures(rust_mongo, pipeline, 2) == _figures(mongod, pipeline, 2), pipeline
