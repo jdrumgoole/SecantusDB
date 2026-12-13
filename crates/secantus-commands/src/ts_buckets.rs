@@ -674,6 +674,13 @@ impl BucketScan {
         self.indexes.is_empty() && !self.sbe && self.trial == 0
     }
 
+    /// The scan reads the buckets in order through no index, with no trial
+    /// before it, as the slot-based engine's scan stage does (no cursor
+    /// stage, and no stage whose calls the checker counts).
+    pub(crate) fn plain_in_sbe(&self) -> bool {
+        self.indexes.is_empty() && self.sbe && self.trial == 0
+    }
+
     /// How many buckets the cursor stage's next buffer takes: each buffer
     /// reaches the next of 32, 96, 224, ... buckets in all (the sizes 32, 64,
     /// 128, ... that doubling gives, measured 8.2.11, 2026-11-28), and the

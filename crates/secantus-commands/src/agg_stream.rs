@@ -143,6 +143,8 @@ fn time_series_union<'a>(storage: &dyn Storage, db: &str, stage: &'a Bson) -> Op
 /// The stages [`time_series`] counts the interrupt checks of, behind the
 /// unpacking.
 const TIME_SERIES_COUNTED: &[&str] = &[
+    "$replaceRoot",
+    "$replaceWith",
     "$addFields",
     "$set",
     "$unset",
@@ -346,11 +348,14 @@ fn pipeline_lookup<'a>(
     let mut prefix = None;
     if joins.is_none() && !once && !first_correlated {
         let at = optimized.iter().position(uses)?;
-        let plain = |s: &Bson| {
-            COUNTED_STAGES.contains(&stage_name(s))
-                && !matches!(stage_name(s), "$redact" | "$skip" | "$limit" | "$unwind")
-        };
-        if !tail.is_empty() || !optimized.iter().all(plain) {
+        let plain =
+            |s: &Bson| COUNTED_STAGES.contains(&stage_name(s)) && stage_name(s) != "$redact";
+        // (a `$limit` behind the first correlated stage is not modelled:
+        // measured 8.2.11, 2026-12-13, 101 where the stages count 13)
+        if !tail.is_empty()
+            || !optimized.iter().all(plain)
+            || optimized[at..].iter().any(|s| stage_name(s) == "$limit")
+        {
             return None;
         }
         prefix = Some((at, optimized.len()));
@@ -1579,6 +1584,8 @@ fn build_read(
 /// only some fields (an inclusion `$project`), mongod reads it otherwise,
 /// one bucket at a time, and the pipeline is read whole here.
 const TIME_SERIES_STAGES: &[&str] = &[
+    "$replaceRoot",
+    "$replaceWith",
     "$match",
     "$addFields",
     "$set",
@@ -1987,6 +1994,18 @@ fn time_series(
     storage: &dyn Storage,
     ask: &Ask,
 ) -> Result<Option<(AggStream, Vec<String>)>, CommandError> {
+    // mongod's optimizer drops a `$replaceRoot` of the document itself
+    // (`isNoop`) before it lays the stages out.
+    let own: Vec<Bson> = ask
+        .pipeline
+        .iter()
+        .filter(|s| !crate::explain::hoist::replaces_with_itself(s))
+        .cloned()
+        .collect();
+    let ask = &Ask {
+        pipeline: &own,
+        ..*ask
+    };
     let fits = |s: &Bson| {
         let name = stage_name(s);
         TIME_SERIES_STAGES.contains(&name)
@@ -2097,7 +2116,16 @@ fn time_series(
         group_beside(ask.pipeline, meta.as_deref(), &time, own, fits)
     };
     let meta_group = alone || beside.is_some();
-    if !(per_bucket || only_projects || meta_group || ask.pipeline.iter().all(fits))
+    // An inclusion `$project` among stages that stay classic: read through
+    // the cursor stage, as one alone is (counted below, or not at all).
+    let projected = !per_bucket
+        && !ask.pipeline.iter().all(fits)
+        && ask.pipeline.iter().any(|s| stage_name(s) == "$project")
+        && ask
+            .pipeline
+            .iter()
+            .all(|s| fits(s) || stage_name(s) == "$project");
+    if !(per_bucket || only_projects || projected || meta_group || ask.pipeline.iter().all(fits))
         || ask.pipeline.iter().any(mentions_meta)
     {
         return Ok(None);
@@ -2302,6 +2330,7 @@ fn time_series(
     let mut scan = scan;
     scan.limit_buckets(bucket_limit(ask.pipeline, meta.as_deref()));
     let plain_scan = scan.plain();
+    let plain_sbe_scan = scan.plain_in_sbe();
     // A `$limit` before the `$group` ends the read once it has passed its
     // count: the stages up to the last one are a cursor of their own, which
     // the rest reads whole (measured 8.2.11, 2026-11-30: 32 of 300 buckets
@@ -2337,12 +2366,38 @@ fn time_series(
     // `$_internalUnpackBucket` do (RM-1101): the stages as mongod's
     // optimizer leaves them (a `$match` moved ahead of the stages that do
     // not write what it reads).
+    // A `$sort`, `$group` or `$count` behind the unpacking blocks: it pulls
+    // every measurement on its first `getNext` (`block_on`).
+    let blocks_at = hoisted
+        .iter()
+        .position(|s| matches!(stage_name(s), "$sort" | "$group" | "$count"))
+        .unwrap_or(hoisted.len());
+    let (front, tail) = hoisted.split_at(blocks_at);
     let counted = plain_scan
         && !per_bucket
-        && !only_projects
-        && hoisted.iter().all(|s| {
-            TIME_SERIES_COUNTED.contains(&stage_name(s))
+        && front
+            .iter()
+            .all(|s| TIME_SERIES_COUNTED.contains(&stage_name(s)))
+        && tail.iter().all(|s| {
+            matches!(
+                stage_name(s),
+                "$sort"
+                    | "$group"
+                    | "$count"
+                    | "$limit"
+                    | "$skip"
+                    | "$addFields"
+                    | "$set"
+                    | "$match"
+                    | "$unwind"
+                    | "$project"
+                    | "$unset"
+            )
+                // A `$sort` on the time field alone is the bounded sort over
+                // buckets (`$_internalBoundedSort`): not modelled.
+                && (stage_name(s) != "$sort" || !sorts_only_on(s, &time))
         })
+        && counts_blocking(tail)
         // A stage that reads or writes the meta field has parts pushed
         // below the unpacking (`extractProjectForPushDown`,
         // `pushDownComputedMetaProjection`): not modelled.
@@ -2350,24 +2405,47 @@ fn time_series(
             .iter()
             .filter(|s| stage_name(s) != "$match")
             .any(|s| names_field(s, meta.as_deref()))
-        && !ask.command.contains_key("autocommit")
-        && ask.collation.is_none();
+        && !ask.command.contains_key("autocommit");
+    if projected && !only_projects && !counted {
+        return Ok(None);
+    }
     let mut cursor = AggStream::new(
         Feed::Buckets(Box::new(scan)),
         Some(if per_bucket { 1 } else { FIRST_BUFFER }),
         if counted {
-            hoisted.clone()
+            front.to_vec()
         } else {
             ask.pipeline.to_vec()
         },
         ask,
     );
     cursor.per_bucket = per_bucket;
+    // A `$group` the slot-based engine runs over the buckets (with the
+    // `$match`es ahead of it) has no cursor stage and no stage whose calls
+    // the checker counts: its checks are the locks' and the planner's.
+    let slot_based = plain_sbe_scan
+        && !per_bucket
+        && !only_projects
+        && !ask.command.contains_key("autocommit")
+        && ask.collation.is_none()
+        && hoisted.last().is_some_and(blocks_groupwise)
+        && hoisted[..hoisted.len() - 1]
+            .iter()
+            .all(|s| stage_name(s) == "$match");
+    if slot_based {
+        crate::explain::planned_collection_scan();
+        cursor.modelled = true;
+        cursor.counted = true;
+        cursor.sbe = true;
+        cursor.unpacks = true;
+        cursor.cursor_stage = false;
+    }
     if counted {
         crate::explain::planned_collection_scan();
         cursor.modelled = true;
         cursor.counted = true;
         cursor.unpacks = true;
+        cursor.bucket_level = front.is_empty() && tail.first().is_some_and(counts_buckets);
         // The unpacking stage takes the `$match`es that follow it in as its
         // event filter, and then the exclusion projection after them
         // (`DocumentSourceInternalUnpackBucket::doOptimizeAt`): they are no
@@ -2389,7 +2467,20 @@ fn time_series(
                             .is_some_and(excludes_only))
             })
             .count();
-        cursor.in_plan = matches + projects;
+        // The first stage an inclusion `$project` is the unpacking stage's
+        // own (`internalizeProject`): no stage of its own either.
+        let internalized = matches == 0
+            && projects == 0
+            && hoisted.first().is_some_and(|s| {
+                project(s)
+                    && s.as_document()
+                        .and_then(|d| d.get_document("$project").ok())
+                        .is_some_and(|spec| spec.keys().all(|k| !k.contains('.')))
+            });
+        cursor.in_plan = matches + projects + usize::from(internalized);
+        if !tail.is_empty() {
+            cursor.block_on(tail);
+        }
     }
     // A `$sort` or a `$group` blocks: it runs once over every bucket the
     // cursor stage unpacked, which mongod counts examined (five of five,
@@ -2399,6 +2490,74 @@ fn time_series(
         .iter()
         .any(|s| matches!(stage_name(s), "$sort" | "$group" | "$count"));
     Ok(Some((cursor, Vec::new())))
+}
+
+/// A `$group` the slot-based engine runs with block processing over the
+/// unpacked buckets (`block_group`), which makes no check of its own for the
+/// rows: a field path or null for `_id`, and accumulators of the kinds it
+/// takes over a field path or a constant (the others, a `$push` or an
+/// `$addToSet`, group row by row behind a `block_to_row` that checks every
+/// 128th row).
+fn blocks_groupwise(stage: &Bson) -> bool {
+    let Some(group) = stage
+        .as_document()
+        .and_then(|d| d.get_document("$group").ok())
+    else {
+        return false;
+    };
+    let path = |v: &Bson| matches!(v, Bson::String(s) if s.starts_with('$') && !s.starts_with("$$") && !s[1..].contains('.'));
+    let id = match group.get("_id") {
+        Some(Bson::Null) => true,
+        Some(v) => path(v),
+        None => false,
+    };
+    id && group.iter().filter(|(k, _)| *k != "_id").all(|(_, acc)| {
+        acc.as_document().filter(|a| a.len() == 1).is_some_and(|a| {
+            let (op, arg) = a.iter().next().unwrap();
+            matches!(op.as_str(), "$sum" | "$min" | "$max" | "$avg")
+                && (path(arg) || matches!(arg, Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_)))
+        })
+    })
+}
+
+/// Whether a `$sort` has no key but `name`.
+fn sorts_only_on(stage: &Bson, name: &str) -> bool {
+    stage
+        .as_document()
+        .and_then(|d| d.get_document("$sort").ok())
+        .is_some_and(|d| d.len() == 1 && d.keys().all(|k| root(k) == name))
+}
+
+/// A `$count`, or a `$group` of a constant `_id` that only counts
+/// (`{$sum: 1}`), as `rewriteGroupStage` rewrites over the buckets' own
+/// `control.count`, in place of the unpacking stage that stood ahead of it.
+fn counts_buckets(stage: &Bson) -> bool {
+    let Some(d) = stage.as_document() else {
+        return false;
+    };
+    if d.contains_key("$count") {
+        return true;
+    }
+    let Ok(group) = d.get_document("$group") else {
+        return false;
+    };
+    let constant = match group.get("_id") {
+        Some(Bson::Null | Bson::Boolean(_) | Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_)) => {
+            true
+        }
+        Some(Bson::String(s)) => !s.starts_with('$'),
+        _ => false,
+    };
+    constant
+        && group.iter().filter(|(k, _)| *k != "_id").all(|(_, acc)| {
+            acc.as_document()
+                .filter(|a| a.len() == 1)
+                .and_then(|a| a.get("$sum"))
+                .is_some_and(|v| {
+                    matches!(v, Bson::Int32(1) | Bson::Int64(1))
+                        || matches!(v, Bson::Double(f) if *f == 1.0)
+                })
+        })
 }
 
 /// A key of `stage`, or a path in a string of it (`"$m"`, `"m.a"`), is the
@@ -2843,6 +3002,13 @@ struct AggStream {
     /// pulls each measurement, and the cursor stage's is the call that
     /// fetches each bucket (RM-1101).
     unpacks: bool,
+    /// The unpacking stage is not there: a `$group` or `$count` counting the
+    /// buckets' own `control.count` took its place
+    /// (`DocumentSourceInternalUnpackBucket::rewriteGroupStage`), so only the
+    /// cursor stage's call for each bucket is made (RM-1101).
+    bucket_level: bool,
+    /// A batch has been asked of this cursor.
+    served: bool,
     /// The calls the cursor stage makes for the documents of `read` beyond
     /// the unpacking stage's own: one for the first measurement of each
     /// bucket.
@@ -2992,6 +3158,8 @@ impl AggStream {
             live: Vec::new(),
             tail_end: 0,
             unpacks: false,
+            bucket_level: false,
+            served: false,
             read_extra: VecDeque::new(),
             fresh_extra: Vec::new(),
             chunk_extra: Vec::new(),
@@ -3538,7 +3706,7 @@ impl AggStream {
     /// Whether this cursor reads through a cursor stage whose stages after
     /// it are counted (see [`COUNTED_STAGES`]).
     fn ticking(&self) -> bool {
-        self.counted && self.buffer.is_some()
+        self.counted && self.buffer.is_some() && !(self.sbe && self.unpacks)
     }
 
     /// mongod's stages' `getNext` calls, `n` of them, each a tick of the
@@ -3971,7 +4139,12 @@ impl AggStream {
         let mut items: Vec<(Document, Pull)> = docs
             .into_iter()
             .enumerate()
-            .map(|(i, d)| (d, Pull::ticks(1 + extra.get(i).copied().unwrap_or(0))))
+            .map(|(i, d)| {
+                (
+                    d,
+                    Pull::ticks(u64::from(!self.bucket_level) + extra.get(i).copied().unwrap_or(0)),
+                )
+            })
             .collect();
         for i in self.start..self.blocking.unwrap_or(self.stages.len()) {
             let own = u64::from(i >= self.in_plan && !self.absorbs[i]);
@@ -4164,6 +4337,7 @@ impl AggStream {
         // each of the stages, once.
         let from = self.in_plan.min(at);
         drained += u64::from(self.cursor_stage && !self.nothing_there)
+            + u64::from(self.unpacks && !self.bucket_level)
             + (at - from - self.absorbs[from..at].iter().filter(|a| **a).count()) as u64;
         let docs: Vec<Document> = front.into_iter().map(|(d, _)| d).collect();
         let tail = self.stages[at..].to_vec();
@@ -4267,6 +4441,13 @@ impl StreamCursor for AggStream {
     ) -> Result<StreamedBatch, CommandError> {
         let _active = secantus_core::collation::activate(self.collation.as_ref());
         let _notablescan = crate::notablescan::aggregate_on(self.notablescan.clone());
+        // A `getMore` of the slot-based engine's plan over a time-series
+        // collection takes the locks of the view and of the buckets again
+        // (measured 8.2.11, 2026-12-13: 5 checks for each, against the
+        // classic engine's 3).
+        if self.sbe && self.unpacks && self.counted && std::mem::replace(&mut self.served, true) {
+            crate::lock_manager::global_read()?;
+        }
         if std::mem::take(&mut self.express_check_owed) {
             let _ = secantus_core::deadline::check_for_interrupt();
         }
@@ -4354,7 +4535,9 @@ impl StreamCursor for AggStream {
                         .extend(std::mem::take(&mut self.fresh_extra));
                     continue;
                 }
-                self.read_extra.clear();
+                // The cursor stage's call for each bucket is made as the
+                // blocking stage pulls the measurements out.
+                self.chunk_extra = std::mem::take(&mut self.read_extra).into();
                 let all = crate::util::decode_docs(self.read.drain(..).collect())?;
                 if let (true, Some(at)) = (self.ticking(), self.blocking) {
                     self.drain_blocking(storage, all, at)?;

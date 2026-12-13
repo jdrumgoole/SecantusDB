@@ -773,7 +773,7 @@ fn sample_rates_parsed(filter: &Document) -> Document {
 /// itself (`$$ROOT`, `$$CURRENT`), which mongod's optimizer drops (measured
 /// 8.2.11, RM-538: `[{$replaceWith: "$$ROOT"}, {$match: {a: 1}}]` is the
 /// query `{a: {$eq: 1}}` and no stage).
-fn replaces_with_itself(stage: &Bson) -> bool {
+pub(crate) fn replaces_with_itself(stage: &Bson) -> bool {
     let Some(d) = stage.as_document().filter(|d| d.len() == 1) else {
         return false;
     };
