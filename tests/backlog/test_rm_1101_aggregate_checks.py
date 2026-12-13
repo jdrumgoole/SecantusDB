@@ -36,6 +36,7 @@ group (`test_an_sbe_group_then_project_counts_its_interrupt_checks`)."""
 
 from __future__ import annotations
 
+import datetime
 from typing import Any
 
 import pytest
@@ -2731,58 +2732,45 @@ def test_a_time_series_group_the_slot_based_engine_runs_counts_its_block_to_row_
     assert _checks(rust_mongo, False, pipeline, setup, both, "t", **options) == theirs
 
 
-# Shapes still open: (pipeline, options, collection, shape of the
-# time-series collection), what mongod 8.2.11 counted and this server does
-# not (2026-12-13).
-_M_NE = {"$match": {"x": {"$ne": 3}}}
 _P_X = {"$project": {"x": 1}}
-_STILL_OPEN = {
-    # A `$match` whose bucket predicate has no mixed-schema guard (`$ne`,
-    # `$exists`, a bound on the time field) leaves the cursor SBE-eligible,
-    # and its `$project` costs more than `$addFields` does (mongod 10 and 21
-    # over 700 measurements; the classic model gives 10 and 16): declined.
-    "a union of a match with no mixed-schema guard and a project": (
-        [{"$unionWith": {"coll": "t", "pipeline": [_M_NE, _P_X]}}],
-        {},
-        "c",
-        (5, 700, 1, True),
-    ),
-    # A sort of two parts, the second the time field: mongod reads it row by
-    # row (6 over 200 measurements, 10 over 700) where a sort on any other two
-    # fields, or the time field first, is built for blocks (5). Two parts
-    # check for parallel arrays with an `or` of two `not(isArray)`s, three or
-    # more with a sum of `cmp3w`s (`buildSortKeys`, r8.2.11), and the
-    # vectorizer takes an `or` only of two blocks or two scalars: whether the
-    # time field's side is the scalar one was not shown (2026-12-14).
-    "a top whose second sort key is the time field": (
-        [
-            {
-                "$group": {
-                    "_id": "$meta",
-                    "t": {"$top": {"sortBy": {"x": 1, "ts": -1}, "output": "$x"}},
-                }
-            }
-        ],
-        {},
-        "t",
-        (1, 700, 1, True),
-    ),
+_UNGUARDED = {
+    "x ne": {"x": {"$ne": 3}},
+    "x exists": {"x": {"$exists": True}},
+    "a time bound": {"ts": {"$gte": datetime.datetime(2000, 1, 1)}},
+    "x not in": {"x": {"$nin": [1, 2]}},
+    "an or of two": {"$or": [{"x": {"$ne": 3}}, {"x": {"$exists": False}}]},
 }
 
 
-@pytest.mark.backlog("RM-1101")
-@pytest.mark.parametrize("label", list(_STILL_OPEN))
-def test_a_shape_not_yet_modelled_counts_its_interrupt_checks(
-    rust_mongo: Any, mongod_rs: Any, label: str
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize(
+    "shape", [(5, 100, 1, True), (5, 700, 1, True), (5, 3000, 61, False), (30, 2000, 1, True)]
+)
+@pytest.mark.parametrize("order", ["match then project", "project then match"])
+@pytest.mark.parametrize("pred", list(_UNGUARDED))
+def test_a_union_of_an_unguarded_match_and_a_project_uses_a_cursor_stage(
+    rust_mongo: Any, mongod_rs: Any, pred: str, order: str, shape: tuple
 ) -> None:
-    """Shapes mongod 8.2.11 counts checks for and this server counts
-    another number (or none) for (2026-12-13)."""
-    pipeline, options, coll, shape = _STILL_OPEN[label]
+    """A `$match` with no mixed-schema guard (`$ne`, `$exists`, a bound on
+    the time field) leaves the buckets' predicate with no `$expr`, so the
+    unpacking is pushed into the slot-based engine with the `$project`, as
+    at the top level (explain shows `PROJECTION_DEFAULT` over
+    `UNPACK_TS_BUCKET`); but a sub-pipeline is a `Pipeline` over a `$cursor`
+    stage always, where the top level hands the executor itself to the
+    cursor when the whole pipeline is pushed down. The count is the plan's
+    own (a `block_to_row` ticking for each row, its own countdown) read
+    through a cursor stage's buffers and ticks (mongod 8.2.11, 2026-12-14:
+    10 then 21 over 700 measurements, where the top level counts 6 then 9
+    and the classic model 10 then 16). This server declined it."""
+    match = {"$match": _UNGUARDED[pred]}
+    project = {"$project": {"x": 1, "ts": 1}}
+    sub = [match, project] if order == "match then project" else [project, match]
+    pipeline = [{"$unionWith": {"coll": "t", "pipeline": sub}}]
     setup = _blocking_setup(shape)
     both = ("aggregate", "getMore")
-    theirs = _checks(mongod_rs, True, pipeline, setup, both, coll, **options)
+    theirs = _checks(mongod_rs, True, pipeline, setup, both, "c")
     assert theirs and all(c is not None for c in theirs), theirs
-    assert _checks(rust_mongo, False, pipeline, setup, both, coll, **options) == theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both, "c") == theirs
 
 
 _UNION_X = {"$match": {"x": {"$lt": 9}}}
@@ -2903,6 +2891,83 @@ _TS_TOP = {
         [{"$group": {"_id": "$meta", "t": {"$top": {"sortBy": {"x": 1}, "output": {"a": "$x"}}}}}],
         {},
     ),
+    "a sort of two parts, the second the time field": (
+        [
+            {
+                "$group": {
+                    "_id": "$meta",
+                    "t": {"$top": {"sortBy": {"x": 1, "ts": -1}, "output": "$x"}},
+                }
+            }
+        ],
+        {},
+    ),
+    "a sort of two parts, the time field first": (
+        [
+            {
+                "$group": {
+                    "_id": "$meta",
+                    "t": {"$top": {"sortBy": {"ts": 1, "x": 1}, "output": "$x"}},
+                }
+            }
+        ],
+        {},
+    ),
+    "a sort of two parts, neither the time field": (
+        [
+            {
+                "$group": {
+                    "_id": "$meta",
+                    "t": {"$top": {"sortBy": {"x": 1, "meta": -1}, "output": "$x"}},
+                }
+            }
+        ],
+        {},
+    ),
+    "a sort of two parts, the meta field and the time field": (
+        [
+            {
+                "$group": {
+                    "_id": "$meta",
+                    "t": {"$top": {"sortBy": {"meta": 1, "ts": 1}, "output": "$x"}},
+                }
+            }
+        ],
+        {},
+    ),
+    "a sort of three parts, the time field last": (
+        [
+            {
+                "$group": {
+                    "_id": "$meta",
+                    "t": {"$top": {"sortBy": {"x": 1, "meta": 1, "ts": 1}, "output": "$x"}},
+                }
+            }
+        ],
+        {},
+    ),
+    "a sort of three parts, the time field first": (
+        [
+            {
+                "$group": {
+                    "_id": "$meta",
+                    "t": {"$top": {"sortBy": {"ts": 1, "x": 1, "meta": 1}, "output": "$x"}},
+                }
+            }
+        ],
+        {},
+    ),
+    "a bottomN with a sort of two parts, the second the time field": (
+        [
+            {
+                "$group": {
+                    "_id": "$x",
+                    "t": {"$bottomN": {"n": 3, "sortBy": {"meta": -1, "ts": 1}, "output": "$x"}},
+                }
+            }
+        ],
+        {},
+    ),
     "beside a sum": (
         [{"$group": {"_id": "$meta", "t": _TOP_ONE, "n": {"$sum": 1}}}],
         {},
@@ -2938,7 +3003,13 @@ def test_a_time_series_group_of_a_top_counts_its_interrupt_checks(
     sort key is `getSortKeyAsc` of the field's slot), and row by row behind a
     `block_to_row` when they do not (a dotted path, an object literal), the
     two counts apart (5 and 6 over 200 measurements, 8.2.11, 2026-12-13).
-    This server printed no count."""
+    A sort of two parts whose second is the time field is row by row too:
+    its parallel-arrays check is `or(not(isArray(first)), true)`, the
+    optimizer having folded the date-typed time field's own test to `true`
+    but folding `true || x` only, and the vectorizer refuses an `or` of a
+    block and a scalar (`buildSortKeys`, `ExpressionConstEval`,
+    `Vectorizer::vectorizeLogicalOp`, r8.2.11). This server printed no
+    count."""
     pipeline, options = _TS_TOP[label]
     setup = _blocking_setup(shape)
     both = ("aggregate", "getMore")
@@ -2988,12 +3059,14 @@ def test_a_union_whose_copies_are_reordered_counts_its_interrupt_checks(
 
 
 def _group_in_a_transaction(
-    client: Any, is_mongod: bool, pipeline: list, n: int, reads: int
+    client: Any, is_mongod: bool, pipeline: list, n: int, reads: int, batch: Any = None
 ) -> list:
+    options = {"batchSize": batch} if batch else {}
+
     def op(db: Any) -> None:
         with db.client.start_session() as s, s.start_transaction():
             for _ in range(reads):
-                list(db.c.aggregate(pipeline, session=s))
+                list(db.c.aggregate(pipeline, session=s, **options))
 
     with no_timed_yields(client):
         lines, _ = logged(client, is_mongod, _seed_groups(n), op)
@@ -3343,15 +3416,54 @@ def test_a_pipeline_lookup_whose_cache_never_freezes_counts_its_interrupt_checks
     assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
 
 
-# A slot-based `$group` then `$project` inside a transaction whose groups fill
-# more than one batch: mongod continues the cursor stage's buffers and the
-# stages' ticks in the `getMore` (12 then 5 for 101 groups, 12 then 8 for
-# 300); the first batch alone is counted, so the pair is declined.
-@pytest.mark.backlog("RM-1101")
-@pytest.mark.parametrize("n", [101, 300])
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("batch", [None, 10, 101, 1000])
+@pytest.mark.parametrize("n", [100, 101, 130, 203, 300])
 def test_a_grouped_transaction_that_needs_a_getmore_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, n: int, batch: Any
+) -> None:
+    """A slot-based `$group` then `$project` inside a transaction whose
+    groups fill more than one batch (mongod 8.2.11, 2026-12-14): the first
+    batch pulls each group through the cursor stage and the `$project`
+    (two ticks of the pipeline's checker) and never meets the end; each
+    `getMore` goes on from the ticks the last left, and the one that returns
+    the last group pulls once more to find the end. A check falls in every
+    128th tick, the cursor stage's buffers take no grant in a transaction,
+    and each batch that leaves the cursor open checks it back in
+    (`CursorManager::checkInCursor`): 12 then 5 for 101 groups, 12 then 8
+    for 300, and for batches of 10 a 6 for each `getMore` and a 7 where a
+    tick check falls. The buffers' checks were read as the cause of the 7s
+    in the backlog: they are the ticks'. This server printed no count."""
+    theirs = _group_in_a_transaction(mongod_rs, True, _GROUP_PROJECT, n, 1, batch)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _group_in_a_transaction(rust_mongo, False, _GROUP_PROJECT, n, 1, batch) == theirs
+
+
+@pytest.mark.backlog("RM-1101")
+@pytest.mark.parametrize("n", [101, 130, 300])
+def test_a_grouped_getmore_outside_a_transaction_counts_its_interrupt_checks(
     rust_mongo: Any, mongod_rs: Any, n: int
 ) -> None:
-    theirs = _group_in_a_transaction(mongod_rs, True, _GROUP_PROJECT, n, 1)
+    """The same `$group` then `$project` outside a transaction, whose first
+    batch fills (mongod 8.2.11, 2026-12-14: 9 then 2 for 101 groups, 9 then 3
+    for 130, 9 then 7 for 300). The `getMore` goes on from the ticks the
+    first left as in a transaction, but the cursor stage's buffers are lock
+    grants there: the first batch loads only as many as it pulls, and the
+    `getMore` loads on, each a check, and one more for the buffer that finds
+    the end. Not modelled: this server prints none."""
+
+    def lines(client: Any, is_mongod: bool) -> list:
+        def op(db: Any) -> None:
+            list(db.c.aggregate(_GROUP_PROJECT))
+
+        with no_timed_yields(client):
+            got, _ = logged(client, is_mongod, _seed_groups(n), op)
+        return [
+            a.get("numInterruptChecks")
+            for _, a in got
+            if next(iter(a.get("command", {})), "") in ("aggregate", "getMore")
+        ]
+
+    theirs = lines(mongod_rs, True)
     assert len(theirs) == 2 and all(c is not None for c in theirs), theirs
-    assert _group_in_a_transaction(rust_mongo, False, _GROUP_PROJECT, n, 1) == theirs
+    assert lines(rust_mongo, False) == theirs
