@@ -1223,6 +1223,19 @@ These are explicit non-goals. Don't add them without a reason.
       correlated stage (run over the kept documents for each local one) count
       as mongod's, and so does a `$limit` behind it that the source does not
       fill (the cache freezes at the end of its source).
+      Since 2026-12-14 (`test_a_pipeline_lookup_whose_cache_never_freezes_counts_its_interrupt_checks`,
+      16 shapes over 12 and 30 local documents): a `$lookup` whose `$limit` behind
+      the first correlated stage has its count before the source runs dry. The
+      limit answers end-of-input without asking its source again, so
+      `DocumentSourceSequentialDocumentCache::doGetNext` never sees the end that
+      freezes the cache, and each local document runs every stage again: the
+      stages ahead of the cache ask the cursor stage for only as many
+      documents as the limit takes (a refill, a lock grant and a check, for
+      each buffer of 32, 64, ... past the first), and the cache and every stage
+      behind it are asked for each of them, so a run is `(stages + 2) * limit
+      + 1` calls of one checker, `+ 1` for each stage behind the limit
+      (26 for two stages and a limit of 5: 101 over 30 local documents; the
+      old model's one tick for the cache stage gave 100).
       What is still open (`_STILL_OPEN`,
       `test_a_pipeline_lookup_whose_cache_never_freezes_counts_its_interrupt_checks`
       and `test_a_grouped_transaction_that_needs_a_getmore_counts_its_interrupt_checks`).
@@ -1233,7 +1246,18 @@ These are explicit non-goals. Don't add them without a reason.
       is pushed into SBE, and mongod counts the `$project` after it at more
       than a classic `$addFields` costs: 10 and 21 over 700 measurements
       where the classic model gives 10 and 16, the gap growing with the
-      measurements and not with the documents that pass); a time-series
+      measurements and not with the documents that pass. Measured
+      2026-12-14 over 100, 200, 300, 500, 700 and 1000 measurements and 5
+      local documents: `[$match $ne]` alone 8 (100 measurements), then 9 and
+      4, 6, 8, 12, 16 on the `getMore` (the model's); `[$match $ne,
+      $addFields]` 9, then 10 and 4, 7, 11, 16, 22; `[$match $ne,
+      $project]` 9, then 10 and 7, 11, 14, 21, 27, which is the match alone
+      and a tick or more for each measurement, about 1.3, where the same pipeline at the top level is cheaper than the
+      match (the `$project` is taken into the slot-based plan). Treated as the
+      match's slot-based read with the `$project` absorbed this server
+      counted 7, then 8 and 6, 8, 10, 14, 18, so the sub-pipeline's `$project` is
+      neither absorbed nor one classic stage's ticks; what it costs was not
+      traced); a time-series
       `$group` of a `$top` with a sort of two parts whose second is the time
       field (mongod counts the row-by-row 6 over 200 measurements and 10
       over 700; two parts in any other order or fields, three parts and the
@@ -1241,21 +1265,32 @@ These are explicit non-goals. Don't add them without a reason.
       multi-part sort go through `getBlockTopBottomNSortByExpr`, whose
       `parallelArraysCheckExpr` is wrapped round the first key as
       `if(check, key, fail(...))`, and why the vectorizer takes that for
-      every pair but one over the time field is not traced: `vectorizer.cpp`
-      has block forms of `if`, `fail`, `isArray`, `fillEmpty`, `or` and
-      `not`); a `$lookup` whose `$limit` behind the first correlated stage
-      has its count before its source runs dry (a limit of 5 or 40 over 40
-      documents: the cache is never frozen, since a limit answers
-      end-of-input without asking again, so every local document runs every
-      stage again: 101 for a limit of 5 over 30 local documents where the
-      stages and one tick for the cache stage give 100, and 172 for a limit
-      of 40 where they give 133; one past the source's size counts as a
-      frozen cache); and a slot-based `$group` then `$project` in a
+      every pair but one over the time field is not traced, but the form is
+      (r8.2.11, 2026-12-14: `buildSortKeys`, `gen_helpers.cpp`: for two parts
+      the check is `or(not(isArrayCheck(p0)), not(isArrayCheck(p1)))`, for
+      three or more `lte(add(cmp3w(isArrayCheck(p), false)...), 1)`, which
+      is why three parts are built for blocks whatever they are:
+      `Vectorizer::vectorizeLogicalOp` takes an `or` only when both sides are
+      blocks or both scalars, and `vectorizeArithmeticOp` takes a block beside
+      a scalar; whether the time field's `isArray` is the scalar side of the
+      `or` was not shown, since mongod's `logUnsupportedConversion`, id
+      8141600 at debug 2 of the query component, was not written for it on a
+      standalone `mongod`, and the sort key's parts are not in the plan's
+      explain); and a slot-based `$group` then `$project` in a
       transaction whose groups fill more than one batch (12 then 5 for 101
       groups, 12 then 8 for 300, 12 then 11 for 500; outside a transaction
       9 and 2, 9 and 7, 9 and 11: the `getMore` continues the cursor stage's
       buffers and the stages' ticks, which the closed form for the first
-      batch does not).
+      batch does not. Measured 2026-12-14 in a transaction, groups of one
+      document each: a first batch is 10 (3 or 31 groups), 11 (97, 100 or
+      101 with a batch of 200), 12 (a default batch of 101 over 101 or more
+      groups), 14 (300 groups in one batch of 500); with a batch of one a
+      first batch is 11 and each `getMore` that returns a group 6, 7 at
+      every 32nd group, and the last, which ends the cursor, 5; so a
+      `getMore` costs 5 and one more for the group it returns, a check for
+      each 32-group buffer the cursor stage loads even in a transaction, and
+      the ticks of two stages for each group; how a batch of 101 reaches 12
+      where 100 groups reach 11 is not accounted for by those).
       A
       foreign collection with a sparse, partial, hashed, compound or
       wildcard index, or a join under a collation, counts as mongod's
@@ -1273,7 +1308,7 @@ These are explicit non-goals. Don't add them without a reason.
       checker, with the plan cache's entry shared by queries of one shape
       (`test_a_lookup_whose_sub_pipeline_blocks_counts_its_interrupt_checks`,
       `test_a_lookup_followed_by_a_lookup_or_an_unwind_counts_its_interrupt_checks`).
-      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_shape_not_yet_modelled_counts_its_interrupt_checks, tests/backlog/test_rm_1101_aggregate_checks.py::test_a_pipeline_lookup_whose_cache_never_freezes_counts_its_interrupt_checks, tests/backlog/test_rm_1101_aggregate_checks.py::test_a_grouped_transaction_that_needs_a_getmore_counts_its_interrupt_checks
+      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_shape_not_yet_modelled_counts_its_interrupt_checks, tests/backlog/test_rm_1101_aggregate_checks.py::test_a_grouped_transaction_that_needs_a_getmore_counts_its_interrupt_checks
       Backlog-ID: RM-1101
 - [ ] **A `createIndexes` that fails, and the other DDL, print no
       `numInterruptChecks`.** mongod 8.2.11 counts `create` 13 and `drop` 17

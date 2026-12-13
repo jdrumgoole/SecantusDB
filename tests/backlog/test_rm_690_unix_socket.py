@@ -32,6 +32,8 @@ pymongo = pytest.importorskip("pymongo")
 #: What both servers call a client that came over the socket: a test that
 #: compares it has proved it did not go over TCP.
 UNIX_PEER = "anonymous unix socket:27017"
+#: How long a client looks for a server that is up (see `Server.client`).
+SELECTION_MS = 30_000
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="no Unix socket on Windows")
 
@@ -68,9 +70,17 @@ class Server:
         """A client that stays on the socket. This server says it is a
         replica set's primary and names its TCP address, so a client left
         to discover the set moves to TCP and tests nothing here; the
-        standalone mongod's does not. `directConnection` keeps both."""
+        standalone mongod's does not. `directConnection` keeps both.
+
+        The selection timeout is generous: no test here expects a refusal
+        from a server that is up, and 3 seconds was too few for the first
+        handshake of a server on a machine at a load of 28 with its memory
+        full (three of these tests failed with "No servers found yet,
+        Timeout: 3.0s" and a ping the client gave up on, 2026-12-14)."""
         uri = "mongodb://" + urllib.parse.quote(str(self.path), safe="")
-        return pymongo.MongoClient(uri, directConnection=True, serverSelectionTimeoutMS=3000)
+        return pymongo.MongoClient(
+            uri, directConnection=True, serverSelectionTimeoutMS=SELECTION_MS
+        )
 
     def stop(self, sig: int = signal.SIGTERM) -> None:
         if self.proc.poll() is None:
@@ -177,7 +187,7 @@ def test_the_socket_is_listed_before_tcp() -> None:
 
     def run(kind: str) -> tuple:
         with _server(kind, "--filePermissions", "0700") as s:
-            client = pymongo.MongoClient("127.0.0.1", s.port, serverSelectionTimeoutMS=3000)
+            client = pymongo.MongoClient("127.0.0.1", s.port, serverSelectionTimeoutMS=SELECTION_MS)
 
             def named(text: str) -> str:
                 return text.replace(str(s.home), "HOME").replace(str(s.port), "PORT")
