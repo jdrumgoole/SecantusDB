@@ -1196,24 +1196,66 @@ These are explicit non-goals. Don't add them without a reason.
       $match]` counts as `[$unionWith, $match, $addFields]`); and a
       slot-based `$group` with stages after it that pass one document on for
       each, inside a transaction (no grant per buffer, the same ticks).
-      What is still open (`_STILL_OPEN` and
-      `test_a_pipeline_lookup_whose_stages_block_around_its_cache_counts_its_interrupt_checks`):
-      a time-series `$group` of a top with a sort of several keys (mongod
-      counts the row-by-row 6 over 200 measurements; why the parallel-arrays
-      check on the first key stops the vectorizer is not traced in the
-      source); a `$unionWith` of one with a `$project` and a `$match` in its
-      pipeline, written or copied (mongod counts them as classic stages, as
-      for `$addFields` and `$match`: `[$project {x: 1}, $match]` 10 and 9 over
-      700 measurements, where this server's top-level model of a `$match`
-      and an inclusion `$project` -- the slot-based engine's -- gives 8 and
-      9; no source reason for a union's sub-pipeline not taking that route
-      was found); and a `pipeline` `$lookup` whose cache stands behind or
-      ahead of a `$sort` or `$group`, or has a `$limit` behind its first
-      correlated stage (mongod counted 101 where the stages count 13: not
-      explained). A slot-based `$group` then `$project` in a transaction
-      whose groups fill more than one batch (a `getMore` loads on) also
-      prints none. Each declines (prints no count) rather than printing
-      another.
+      Since 2026-12-13 too (`test_a_union_sub_pipeline_with_a_match_and_a_
+      project_is_run_classic`, 34 shapes, and sweeps of about 190 more over
+      predicates, stage mixes and sizes; `test_a_pipeline_lookup_whose_stages_
+      block_around_its_cache_counts_its_interrupt_checks`, 13 shapes at three
+      sizes): a `$unionWith` of a time-series collection whose pipeline holds a
+      `$match` and a `$project` is classic stages. The union's sub-pipeline is
+      parsed for the name `t`, thrown back by `preparePipelineForExecution` as
+      the view's definition (`buildPipelineFromViewDefinition`) and built
+      again from that and the serialized sub-pipeline: the view's
+      `$_internalUnpackBucket` has lost `assumeNoMixedSchemaData` (the log of
+      `$unionWith POST pipeline prep` and the top-level `explain` show it),
+      so a comparison on a measurement keeps the mixed-schema guard in the
+      buckets' predicate (`$or` of `$expr` over `$type` of `control.min` and
+      `control.max`), an `$expr` the slot-based engine does not take, and the
+      query is classic (`isQuerySbeCompatible`). The same pipeline over a
+      collection with `timeseriesBucketsMayHaveMixedSchemaData` counts the
+      same classic stages at the top level (`collMod: "t",
+      timeseriesBucketsMayHaveMixedSchemaData: true`; 8 and 6, as
+      `[$addFields, $match]` does), which is how it was proved. A
+      `$lookup`'s cache stands behind the stages that come first and no
+      `let` variable reaches (`DocumentSourceSequentialDocumentCache::
+      doOptimizeAt`): a `$sort` among them (the query layer's when only
+      `$match`es are ahead of it, else run by the first document and its
+      output kept) and a `$sort`, `$group` or `$count` behind the first
+      correlated stage (run over the kept documents for each local one) count
+      as mongod's, and so does a `$limit` behind it that the source does not
+      fill (the cache freezes at the end of its source).
+      What is still open (`_STILL_OPEN`,
+      `test_a_pipeline_lookup_whose_cache_never_freezes_counts_its_interrupt_checks`
+      and `test_a_grouped_transaction_that_needs_a_getmore_counts_its_interrupt_checks`).
+      Each declines (prints no count) rather than printing another:
+      a `$unionWith` of a time-series collection with a `$project` and a
+      `$match` that has no mixed-schema guard (`$ne`, `$exists`, a bound on
+      the time field: the buckets' predicate has no `$expr`, so the unpacking
+      is pushed into SBE, and mongod counts the `$project` after it at more
+      than a classic `$addFields` costs: 10 and 21 over 700 measurements
+      where the classic model gives 10 and 16, the gap growing with the
+      measurements and not with the documents that pass); a time-series
+      `$group` of a `$top` with a sort of two parts whose second is the time
+      field (mongod counts the row-by-row 6 over 200 measurements and 10
+      over 700; two parts in any other order or fields, three parts and the
+      time field first are built for blocks, 5: the sort keys of a
+      multi-part sort go through `getBlockTopBottomNSortByExpr`, whose
+      `parallelArraysCheckExpr` is wrapped round the first key as
+      `if(check, key, fail(...))`, and why the vectorizer takes that for
+      every pair but one over the time field is not traced: `vectorizer.cpp`
+      has block forms of `if`, `fail`, `isArray`, `fillEmpty`, `or` and
+      `not`); a `$lookup` whose `$limit` behind the first correlated stage
+      has its count before its source runs dry (a limit of 5 or 40 over 40
+      documents: the cache is never frozen, since a limit answers
+      end-of-input without asking again, so every local document runs every
+      stage again: 101 for a limit of 5 over 30 local documents where the
+      stages and one tick for the cache stage give 100, and 172 for a limit
+      of 40 where they give 133; one past the source's size counts as a
+      frozen cache); and a slot-based `$group` then `$project` in a
+      transaction whose groups fill more than one batch (12 then 5 for 101
+      groups, 12 then 8 for 300, 12 then 11 for 500; outside a transaction
+      9 and 2, 9 and 7, 9 and 11: the `getMore` continues the cursor stage's
+      buffers and the stages' ticks, which the closed form for the first
+      batch does not).
       A
       foreign collection with a sparse, partial, hashed, compound or
       wildcard index, or a join under a collation, counts as mongod's
@@ -1231,7 +1273,7 @@ These are explicit non-goals. Don't add them without a reason.
       checker, with the plan cache's entry shared by queries of one shape
       (`test_a_lookup_whose_sub_pipeline_blocks_counts_its_interrupt_checks`,
       `test_a_lookup_followed_by_a_lookup_or_an_unwind_counts_its_interrupt_checks`).
-      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_shape_not_yet_modelled_counts_its_interrupt_checks, tests/backlog/test_rm_1101_aggregate_checks.py::test_a_pipeline_lookup_whose_stages_block_around_its_cache_counts_its_interrupt_checks
+      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_shape_not_yet_modelled_counts_its_interrupt_checks, tests/backlog/test_rm_1101_aggregate_checks.py::test_a_pipeline_lookup_whose_cache_never_freezes_counts_its_interrupt_checks, tests/backlog/test_rm_1101_aggregate_checks.py::test_a_grouped_transaction_that_needs_a_getmore_counts_its_interrupt_checks
       Backlog-ID: RM-1101
 - [ ] **A `createIndexes` that fails, and the other DDL, print no
       `numInterruptChecks`.** mongod 8.2.11 counts `create` 13 and `drop` 17

@@ -2733,22 +2733,35 @@ def test_a_time_series_group_the_slot_based_engine_runs_counts_its_block_to_row_
 
 # Shapes still open: (pipeline, options, collection, shape of the
 # time-series collection), what mongod 8.2.11 counted and this server does
-# not (2026-12-13): the copies of stages the optimizer gave a `$unionWith` of
-# a time-series collection, reordered among themselves, and a `$match` behind
-# a `$project` in its pipeline.
+# not (2026-12-13).
+_M_NE = {"$match": {"x": {"$ne": 3}}}
+_P_X = {"$project": {"x": 1}}
 _STILL_OPEN = {
-    "a union of a project and a match": (
+    # A `$match` whose bucket predicate has no mixed-schema guard (`$ne`,
+    # `$exists`, a bound on the time field) leaves the cursor SBE-eligible,
+    # and its `$project` costs more than `$addFields` does (mongod 10 and 21
+    # over 700 measurements; the classic model gives 10 and 16): declined.
+    "a union of a match with no mixed-schema guard and a project": (
+        [{"$unionWith": {"coll": "t", "pipeline": [_M_NE, _P_X]}}],
+        {},
+        "c",
+        (5, 700, 1, True),
+    ),
+    # A sort of two parts, the second the time field: mongod reads it row by
+    # row (6 over 200 measurements, 10 over 700) where a sort on any other two
+    # fields, or the time field first, is built for blocks (5): not traced.
+    "a top whose second sort key is the time field": (
         [
             {
-                "$unionWith": {
-                    "coll": "t",
-                    "pipeline": [{"$project": {"x": 1}}, {"$match": {"x": {"$lt": 9}}}],
+                "$group": {
+                    "_id": "$meta",
+                    "t": {"$top": {"sortBy": {"x": 1, "ts": -1}, "output": "$x"}},
                 }
             }
         ],
         {},
-        "c",
-        (5, 700, 1, True),
+        "t",
+        (1, 700, 1, True),
     ),
 }
 
@@ -2766,6 +2779,68 @@ def test_a_shape_not_yet_modelled_counts_its_interrupt_checks(
     theirs = _checks(mongod_rs, True, pipeline, setup, both, coll, **options)
     assert theirs and all(c is not None for c in theirs), theirs
     assert _checks(rust_mongo, False, pipeline, setup, both, coll, **options) == theirs
+
+
+_UNION_X = {"$match": {"x": {"$lt": 9}}}
+_UNION_PROJECT = {
+    "a match and a project": lambda m: [m, _P_X],
+    "a project and a match": lambda m: [_P_X, m],
+    "a match, a project and a limit": lambda m: [m, _P_X, {"$limit": 5}],
+    "a match, a project and a skip": lambda m: [m, _P_X, {"$skip": 5}],
+    "a match, a project and an unwind": lambda m: [m, _P_X, {"$unwind": "$x"}],
+    "a match, an addFields and a project": lambda m: [m, {"$addFields": {"q": 1}}, _P_X],
+    "a match and a computed project": lambda m: [
+        m,
+        {"$project": {"x": 1, "y": {"$add": ["$x", 1]}}},
+    ],
+    "a match and an exclusion": lambda m: [m, {"$project": {"s": 0}}],
+}
+_UNION_GUARDED = {
+    "x lt": {"x": {"$lt": 9}},
+    "x lte": {"x": {"$lte": 9}},
+    "x gt": {"x": {"$gt": 9}},
+    "x eq": {"x": 3},
+    "x in": {"x": {"$in": [1, 2]}},
+    "x range": {"x": {"$gt": 2, "$lt": 9}},
+    "x or": {"$or": [{"x": 1}, {"x": 2}]},
+    "a string": {"s": {"$gte": "s10"}},
+    "the meta field": {"meta": "m1"},
+}
+
+
+_UNION_COMBOS = [("a match and a project", p) for p in _UNION_GUARDED] + [
+    (q, "x lt") for q in _UNION_PROJECT if q != "a match and a project"
+]
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("shape", [(5, 700, 1, True), (5, 3000, 61, False)])
+@pytest.mark.parametrize("pipe,pred", _UNION_COMBOS)
+def test_a_union_sub_pipeline_with_a_match_and_a_project_is_run_classic(
+    rust_mongo: Any, mongod_rs: Any, pred: str, pipe: str, shape: tuple
+) -> None:
+    """A `$unionWith` of a time-series collection builds the view's pipeline
+    from the pipeline `preparePipelineForExecution` throws for a view, which
+    lacks `assumeNoMixedSchemaData`: a comparison on a measurement keeps the
+    mixed-schema guard (`$expr` over the types of `control.min` and
+    `control.max`) in the buckets' predicate, so the query is not SBE's and a
+    `$match` beside an inclusion `$project` is classic stages, as the same
+    pipeline over a collection that may hold mixed data is (mongod 8.2.11,
+    2026-12-13: `[$project {x: 1}, $match]` 10 and 9 over 700 measurements,
+    which the top-level route gave as 8 and 9)."""
+    pipeline = [
+        {
+            "$unionWith": {
+                "coll": "t",
+                "pipeline": _UNION_PROJECT[pipe]({"$match": _UNION_GUARDED[pred]}),
+            }
+        }
+    ]
+    setup = _blocking_setup(shape)
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both, "c")
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both, "c") == theirs
 
 
 _TOP_ONE = {"$top": {"sortBy": {"x": 1}, "output": "$x"}}
@@ -3082,6 +3157,37 @@ _LOOKUP_BLOCKS_BEHIND_ITS_CACHE = {
         [{"$addFields": {"w": 1}}, {"$sort": {"x": 1}}, {"$addFields": {"z": "$$v"}}],
         (30, 40),
     ),
+    "a sort, an addFields and the variable": (
+        [
+            {"$addFields": {"w": 1}},
+            {"$sort": {"x": 1}},
+            {"$set": {"w2": 1}},
+            {"$addFields": {"z": "$$v"}},
+        ],
+        (30, 40),
+    ),
+    "a match and a sort ahead of the variable": (
+        [{"$match": {"y": {"$lt": 2}}}, {"$sort": {"x": 1}}, {"$addFields": {"z": "$$v"}}],
+        (30, 40),
+    ),
+    "sorts ahead of and behind the variable": (
+        [
+            {"$addFields": {"w": 1}},
+            {"$sort": {"x": 1}},
+            {"$addFields": {"z": "$$v"}},
+            {"$sort": {"y": 1}},
+        ],
+        (30, 40),
+    ),
+    "a sort ahead and a group behind": (
+        [
+            {"$addFields": {"w": 1}},
+            {"$sort": {"x": -1}},
+            {"$addFields": {"z": "$$v"}},
+            {"$group": {"_id": "$z", "n": {"$sum": 1}}},
+        ],
+        (30, 40),
+    ),
     "a sort behind the variable": (
         [{"$addFields": {"w": 1}}, {"$addFields": {"z": "$$v"}}, {"$sort": {"x": 1}}],
         (30, 40),
@@ -3094,25 +3200,112 @@ _LOOKUP_BLOCKS_BEHIND_ITS_CACHE = {
         ],
         (30, 40),
     ),
-    "a limit behind the variable": (
-        [{"$addFields": {"w": 1}}, {"$addFields": {"z": "$$v"}}, {"$limit": 5}],
+    "a count behind the variable": (
+        [{"$addFields": {"w": 1}}, {"$addFields": {"z": "$$v"}}, {"$count": "n"}],
         (30, 40),
+    ),
+    "a group, then a sort": (
+        [
+            {"$addFields": {"w": 1}},
+            {"$addFields": {"z": "$$v"}},
+            {"$group": {"_id": "$z", "n": {"$sum": 1}}},
+            {"$sort": {"n": 1}},
+        ],
+        (30, 40),
+    ),
+    "a sort, then a stage": (
+        [
+            {"$addFields": {"w": 1}},
+            {"$addFields": {"z": "$$v"}},
+            {"$sort": {"x": 1}},
+            {"$addFields": {"w": 1}},
+        ],
+        (30, 40),
+    ),
+    "a limit that the source does not fill": (
+        [{"$addFields": {"w": 1}}, {"$addFields": {"z": "$$v"}}, {"$limit": 100}],
+        (30, 40),
+    ),
+    "a limit one past the source": (
+        [{"$addFields": {"w": 1}}, {"$addFields": {"z": "$$v"}}, {"$limit": 41}],
+        (150, 40),
     ),
 }
 
 
-@pytest.mark.backlog("RM-1101")
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("n", [10, 30, 150])
 @pytest.mark.parametrize("label", list(_LOOKUP_BLOCKS_BEHIND_ITS_CACHE))
 def test_a_pipeline_lookup_whose_stages_block_around_its_cache_counts_its_interrupt_checks(
-    rust_mongo: Any, mongod_rs: Any, label: str
+    rust_mongo: Any, mongod_rs: Any, label: str, n: int
 ) -> None:
-    """A `$lookup` whose sub-pipeline has a stage that blocks, or a `$limit`,
-    beside the stages its cache stands between (mongod 8.2.11, 2026-12-13).
-    This server prints none."""
-    stages, (n, m) = _LOOKUP_BLOCKS_BEHIND_ITS_CACHE[label]
+    """A `$lookup` whose sub-pipeline has a stage that blocks around the
+    cache (mongod 8.2.11, 2026-12-13). The cache stands behind the stages no
+    variable reaches: a `$sort` among them is run by the first document and
+    its output kept (the same documents), and a `$sort` or a `$group` behind
+    the first correlated stage runs over the kept documents for each one
+    (`DocumentSourceSequentialDocumentCache::doOptimizeAt`). A `$limit` the
+    source does not fill leaves the source to run dry, which freezes the
+    cache. This server printed none."""
+    stages, (_, m) = _LOOKUP_BLOCKS_BEHIND_ITS_CACHE[label]
     pipeline = [{"$lookup": {"from": "f", "let": _PREFIX_LET, "pipeline": stages, "as": "j"}}]
     setup = _seed_foreign(n, m)
     both = ("aggregate", "getMore")
     theirs = _checks(mongod_rs, True, pipeline, setup, both)
     assert theirs and all(c is not None for c in theirs), theirs
     assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
+
+
+# A `$limit` behind the first correlated stage that has its count before the
+# source runs dry (a limit of 5 over 40 documents; one of 40 too: a limit
+# answers end-of-input without asking its source again) never lets the cache
+# freeze, so every local document runs every stage again, and the cache stage
+# in building mode ticks for each document it hands on. mongod 101 over 30
+# local documents for a limit of 5 where the stages and one tick for the
+# cache give 100, and 172 for a limit of 40 where they give 133: declined.
+_LOOKUP_UNFROZEN = {
+    "a limit of 5": [{"$addFields": {"w": 1}}, {"$addFields": {"z": "$$v"}}, {"$limit": 5}],
+    "a limit of the source's size": [
+        {"$addFields": {"w": 1}},
+        {"$addFields": {"z": "$$v"}},
+        {"$limit": 40},
+    ],
+}
+
+
+@pytest.mark.backlog("RM-1101")
+@pytest.mark.parametrize("label", list(_LOOKUP_UNFROZEN))
+def test_a_pipeline_lookup_whose_cache_never_freezes_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str
+) -> None:
+    """A `$lookup` whose `$limit` behind the first correlated stage has its
+    count before the cached source runs dry (mongod 8.2.11, 2026-12-13)."""
+    pipeline = [
+        {
+            "$lookup": {
+                "from": "f",
+                "let": _PREFIX_LET,
+                "pipeline": _LOOKUP_UNFROZEN[label],
+                "as": "j",
+            }
+        }
+    ]
+    setup = _seed_foreign(30, 40)
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
+
+
+# A slot-based `$group` then `$project` inside a transaction whose groups fill
+# more than one batch: mongod continues the cursor stage's buffers and the
+# stages' ticks in the `getMore` (12 then 5 for 101 groups, 12 then 8 for
+# 300); the first batch alone is counted, so the pair is declined.
+@pytest.mark.backlog("RM-1101")
+@pytest.mark.parametrize("n", [101, 300])
+def test_a_grouped_transaction_that_needs_a_getmore_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, n: int
+) -> None:
+    theirs = _group_in_a_transaction(mongod_rs, True, _GROUP_PROJECT, n, 1)
+    assert len(theirs) == 2 and all(c is not None for c in theirs), theirs
+    assert _group_in_a_transaction(rust_mongo, False, _GROUP_PROJECT, n, 1) == theirs

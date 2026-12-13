@@ -1036,6 +1036,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         collation: collation.as_ref(),
                         direct: c == asked,
                         kept: 0,
+                        in_union: false,
                     };
                     if let Some(opened) = crate::agg_stream::open(ctx, &ask)? {
                         ctx.pending_batch = Some(crate::PendingBatch {

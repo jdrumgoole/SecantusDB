@@ -529,8 +529,18 @@ def test_a_queued_db_check_counts_one_interrupt_check(rust_mongo: Any) -> None:
     client[DB].command({"dbCheck": "other"})
     _wait("not listed", lambda: len(_rows(client, **everything)) == 2)
     _wait("not started", lambda: any(r["ns"] for r in _rows(client, **everything)))
-    (queued,) = [r for r in _rows(client, **everything) if not r["ns"]]
-    checks = queued.get("numInterruptChecks")
+    # The row is listed before its thread reaches the wait that counts the
+    # check, so a single read can come first (CI, under load): wait for the
+    # count to appear, then it must be one.
+    seen: list = []
+
+    def counted() -> bool:
+        (queued,) = [r for r in _rows(client, **everything) if not r["ns"]]
+        seen[:] = [queued.get("numInterruptChecks")]
+        return bool(seen[0])
+
+    _wait("no check counted", counted)
+    checks = seen[0]
     client[DB].big.drop()
     _wait("still listed", lambda: not _rows(client, **everything))
     _seed(client)
