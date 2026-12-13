@@ -112,7 +112,7 @@ fn time_series_union<'a>(
     db: &str,
     command: &Document,
     stage: &'a Bson,
-) -> Option<(&'a str, usize)> {
+) -> Option<(&'a str, usize, bool)> {
     let (from, user): (&str, &[Bson]) = match stage.as_document()?.get("$unionWith")? {
         Bson::String(s) => (s.as_str(), &[]),
         Bson::Document(d) => (
@@ -147,8 +147,32 @@ fn time_series_union<'a>(
     } else {
         kept
     };
+    // The sub-pipeline is not the view's: it comes from the exception
+    // `preparePipelineForExecution` throws for a view, whose pipeline has no
+    // `assumeNoMixedSchemaData`, so a comparison on a measurement keeps its
+    // mixed-schema guard (`$expr` over the types of `control.min` and
+    // `control.max`) in the buckets' predicate, and a pipeline with a
+    // `$match` on one, then a `$project`, is no slot-based one (8.2.11,
+    // 2026-12-13: the same count as the same pipeline over a collection that
+    // may hold mixed data, and `$addFields` for the `$project`). A `$match`
+    // that names no guarded predicate (a time-field bound, `$ne`, `$exists`)
+    // pushes the unpacking into the slot-based engine, which a union's
+    // sub-pipeline is not modelled in: those decline.
+    let time = crate::timeseries::Fields::of(&options).map(|f| f.time);
+    let has = |name: &str| user.iter().any(|s| stage_name(s) == name);
+    let classic = has("$project") && has("$match");
+    if classic
+        && !user.iter().filter(|s| stage_name(s) == "$match").all(|s| {
+            match s.as_document().and_then(|d| d.get_document("$match").ok()) {
+                Some(m) => guarded_filter(m, meta.as_deref(), time.as_deref()),
+                None => false,
+            }
+        })
+    {
+        return None;
+    }
     let written = &user[..user.len() - kept];
-    if later_match(written) && written.iter().any(|s| stage_name(s) == "$project") {
+    if !classic && later_match(written) && written.iter().any(|s| stage_name(s) == "$project") {
         return None;
     }
     user.iter()
@@ -156,7 +180,40 @@ fn time_series_union<'a>(
             TIME_SERIES_COUNTED.contains(&stage_name(s))
                 && (stage_name(s) == "$match" || !names_field(s, meta.as_deref()))
         })
-        .then_some((from, kept))
+        .then_some((from, kept, classic))
+}
+
+/// Whether every predicate of `filter` is one that keeps the mixed-schema
+/// guard in a bucket's predicate when the collection may hold mixed data
+/// (`$lt`, `$lte`, `$gt`, `$gte`, `$eq`, `$in` and an implicit equality, of
+/// a number or a string, on a field that is not the time field), or names
+/// the meta field alone, which goes to the buckets whole.
+fn guarded_filter(filter: &Document, meta: Option<&str>, time: Option<&str>) -> bool {
+    let plain = |v: &Bson| {
+        matches!(
+            v,
+            Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) | Bson::String(_)
+        )
+    };
+    filter.iter().all(|(path, v)| match path.as_str() {
+        "$or" | "$and" => v.as_array().is_some_and(|branches| {
+            branches.iter().all(|b| {
+                b.as_document()
+                    .is_some_and(|d| guarded_filter(d, meta, time))
+            })
+        }),
+        p if p.starts_with('$') => false,
+        p if Some(root(p)) == meta => true,
+        p if Some(root(p)) == time => false,
+        _ => match v {
+            Bson::Document(ops) => ops.iter().all(|(op, arg)| match op.as_str() {
+                "$lt" | "$lte" | "$gt" | "$gte" | "$eq" => plain(arg),
+                "$in" => arg.as_array().is_some_and(|a| a.iter().all(plain)),
+                _ => false,
+            }),
+            other => plain(other),
+        },
+    })
 }
 
 /// How many stages at the end of the pipeline of `stage`, a `$unionWith` of
@@ -269,6 +326,11 @@ struct PipelineLookup<'a> {
     /// (`DocumentSourceSequentialDocumentCache::doOptimizeAt`, RM-1101), of
     /// that many stages in all.
     prefix: Option<(usize, usize)>,
+    /// The count of a `$limit` behind the first correlated stage, with
+    /// stages between that pass one document for each: the cache is
+    /// frozen only when its source runs dry, which a `$limit` that has its
+    /// count before then never makes it do (see `run_sub_pipeline`).
+    suffix_limit: Option<usize>,
 }
 
 /// The collection a `$lookup`'s `from` reads and the stages of the views
@@ -391,17 +453,59 @@ fn pipeline_lookup<'a>(
     // `let` variable reaches; modelled for stages that pass documents one
     // for one or drop some, with nothing blocking.
     let mut prefix = None;
+    let mut suffix_limit = None;
     if joins.is_none() && !once && !first_correlated {
         let at = optimized.iter().position(uses)?;
-        let plain =
-            |s: &Bson| COUNTED_STAGES.contains(&stage_name(s)) && stage_name(s) != "$redact";
-        // (a `$limit` behind the first correlated stage is not modelled:
-        // measured 8.2.11, 2026-12-13, 101 where the stages count 13)
-        if !tail.is_empty()
-            || !optimized.iter().all(plain)
-            || optimized[at..].iter().any(|s| stage_name(s) == "$limit")
+        // A `$sort` behind only `$match`es is the query layer's, read by
+        // the cursor stage (`split_blocking`); one behind a classic stage
+        // and a `$group` block, and are run behind the cache when they come
+        // after the first correlated stage.
+        let (ahead, blocks) = split_blocking(&optimized);
+        let plain = |s: &Bson| {
+            (COUNTED_STAGES.contains(&stage_name(s)) && stage_name(s) != "$redact")
+                || stage_name(s) == "$sort"
+        };
+        // A `$sort` ahead of the first correlated stage, with stages that
+        // pass one document for each between them, is run by the first
+        // document and its output kept: the same documents, in its order.
+        let blocks_ahead = at.saturating_sub(ahead.len());
+        let sorted_ahead = blocks_ahead == 0
+            || (stage_name(&blocks[0]) == "$sort"
+                && blocks[1..blocks_ahead].iter().all(maps_one_to_one));
+        if !ahead.iter().all(plain)
+            || !counts_blocking(blocks)
+            || !sorted_ahead
+            || (ahead.len() == at && !blocks.is_empty())
         {
             return None;
+        }
+        // A `$limit` behind the first correlated stage: the sequential
+        // document cache is frozen at the end of its source
+        // (`DocumentSourceSequentialDocumentCache::doGetNext` sees EOF), and
+        // a `$limit` that has its count answers EOF without asking its source
+        // again, so the cache never freezes and every document runs the whole
+        // sub-pipeline again (measured 8.2.11, 2026-12-13: 101 over 30 local
+        // documents where a serving cache counts 13). Whether it has its count
+        // before the end of the source depends on how many documents the
+        // stages ahead of the cache pass on, which is known here only for
+        // stages that pass one for each over a collection.
+        let limits: Vec<usize> = optimized[at..]
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| stage_name(s) == "$limit")
+            .map(|(i, _)| i)
+            .collect();
+        if !limits.is_empty() {
+            let [only] = limits[..] else { return None };
+            let count = stage_count(&optimized[at + only])?;
+            let one_for_one = |s: &Bson| maps_one_to_one(s);
+            if !view.is_empty()
+                || !optimized[..at].iter().all(one_for_one)
+                || !optimized[at..at + only].iter().all(one_for_one)
+            {
+                return None;
+            }
+            suffix_limit = Some(count);
         }
         prefix = Some((at, optimized.len()));
     }
@@ -412,6 +516,7 @@ fn pipeline_lookup<'a>(
         view,
         time_series: false,
         prefix,
+        suffix_limit,
     })
 }
 
@@ -458,6 +563,7 @@ fn time_series_lookup<'a>(
         view: Vec::new(),
         time_series: true,
         prefix: None,
+        suffix_limit: None,
     })
 }
 
@@ -869,6 +975,15 @@ pub(crate) struct Ask<'a> {
     /// touch: the copies a `$unionWith` was given of the stages behind it
     /// (`duplicateAcrossUnion`), added after its sub-pipeline was optimized.
     pub kept: usize,
+    /// The read is a `$unionWith`'s sub-pipeline over a time-series
+    /// collection. The view's definition reaches it through the exception
+    /// `preparePipelineForExecution` throws, whose pipeline has no
+    /// `assumeNoMixedSchemaData`, so the buckets' predicate keeps the
+    /// mixed-schema guard (`$expr` of the types of `control.min` and
+    /// `control.max`) and mongod runs the pipeline classic: never in SBE
+    /// (r8.2.11, `$unionWith`'s debug lines; the same pipeline over a
+    /// collection that may hold mixed data counts the same at the top level).
+    pub in_union: bool,
 }
 
 /// An opened cursor: the reply, and the first batch that goes in it.
@@ -995,6 +1110,7 @@ fn build(
         collation: ask.collation,
         direct: ask.direct,
         kept: 0,
+        in_union: false,
     };
     build_read(storage, &ask, buffered)
 }
@@ -1200,6 +1316,7 @@ fn group_over_lookups(
         collation: ask.collation,
         direct: ask.direct,
         kept: 0,
+        in_union: false,
     };
     let Some((mut cursor, indexes)) = build_read(storage, &inner, false)? else {
         return Ok(None);
@@ -1252,6 +1369,7 @@ fn blocking_behind_lookups(
         collation: ask.collation,
         direct: ask.direct,
         kept: 0,
+        in_union: false,
     };
     let Some((mut cursor, indexes)) = build_read(storage, &head, false)? else {
         return Ok(None);
@@ -2102,7 +2220,8 @@ fn time_series_read(
                 .and_then(|d| d.get("$project"))
                 .is_some_and(|p| !includes_only(p) && !excludes_only(p))
     };
-    let per_bucket = ask.pipeline.iter().any(|s| project(s) || computes(s))
+    let per_bucket = !ask.in_union
+        && ask.pipeline.iter().any(|s| project(s) || computes(s))
         && ask.pipeline.iter().any(|s| stage_name(s) == "$match")
         && ask
             .pipeline
@@ -2343,9 +2462,10 @@ fn time_series_read(
     else {
         return Ok(None);
     };
-    scan.run_in_sbe(crate::explain::time_series_in_sbe(
-        storage, ask.db, ask.coll, &hoisted, sbe,
-    ));
+    scan.run_in_sbe(
+        !ask.in_union
+            && crate::explain::time_series_in_sbe(storage, ask.db, ask.coll, &hoisted, sbe),
+    );
     // A filter on the meta field is mongod's scan of the default index
     // over the buckets (RM-457).
     // (a hint, a `$natural` one among them, settles the access: RM-363)
@@ -3824,17 +3944,39 @@ impl AggStream {
             }
             None => None,
         };
+        // A `$limit` behind the first correlated stage that has its count
+        // before the source runs dry leaves the cache building for ever, and
+        // each document runs every stage again. What that costs is not
+        // modelled (the cache stage ticks more than once for each document
+        // it hands on, and past a buffer of the cursor stage the count
+        // leaves the stages': measured 8.2.11, 2026-12-13, 101 over 30
+        // local documents for a limit of 5 where the stages and one tick
+        // for the cache give 100, and 172 for a limit of 40 where they give
+        // 133): decline rather than print another count.
+        if let (Some(_), Some(limit)) = (prefix, sub.suffix_limit) {
+            let held = storage
+                .count_matching(&self.db, &sub.from, &Document::new())
+                .unwrap_or(0);
+            if held >= limit {
+                self.counted = false;
+                return Ok(());
+            }
+        }
         if let (Some(at_cache), Some(docs)) = (prefix, self.prefix_docs[at].clone()) {
             return self.run_cached_suffix(storage, at, &pipeline[at_cache..], docs, &vars);
         }
+        // The stages the first document runs: the whole pipeline, or those
+        // ahead of the cache, with a `$sort` among them blocking as it does
+        // anywhere.
+        let (read_stages, blocking) = split_blocking(match prefix {
+            Some(at_cache) => &pipeline[..at_cache],
+            None => &pipeline[..],
+        });
         let ask = Ask {
             db: &self.db,
             coll: &sub.from,
             ns: &self.ns,
-            pipeline: match prefix {
-                Some(at_cache) => &pipeline[..at_cache],
-                None => split_blocking(&pipeline).0,
-            },
+            pipeline: read_stages,
             hint: None,
             vars: &vars,
             batch_size: 0,
@@ -3842,9 +3984,9 @@ impl AggStream {
             collation: self.collation.as_ref(),
             direct: false,
             kept: 0,
+            in_union: false,
         };
-        let blocking = split_blocking(&pipeline).1;
-        let blocked = prefix.is_none() && !blocking.is_empty();
+        let blocked = !blocking.is_empty();
         // The sub-pipeline's query is planned with the plan cache forced
         // on (`setForcePlanCache`), so a single plan is multi-planned and
         // cached too: the first two runs of a shape are trials, each with a
@@ -3960,7 +4102,11 @@ impl AggStream {
         // `getNext` and so a tick of the checker for each.
         let drained = match (drained, blocked) {
             (Ok(()), true) => {
-                let all = crate::util::decode_docs(std::mem::take(&mut read))?;
+                let all = crate::util::decode_docs(if prefix.is_some() {
+                    read.clone()
+                } else {
+                    std::mem::take(&mut read)
+                })?;
                 let (counted, _) = secantus_core::memlimit::captured(|| {
                     blocking_ticks(
                         storage,
@@ -4016,11 +4162,12 @@ impl AggStream {
         docs: Vec<Vec<u8>>,
         vars: &Vars,
     ) -> Result<(), CommandError> {
+        let (front, blocks) = split_blocking(suffix);
         let ask = Ask {
             db: &self.db,
             coll: &self.coll,
             ns: &self.ns,
-            pipeline: suffix,
+            pipeline: front,
             hint: None,
             vars,
             batch_size: 0,
@@ -4028,10 +4175,14 @@ impl AggStream {
             collation: self.collation.as_ref(),
             direct: false,
             kept: 0,
+            in_union: false,
         };
-        let mut inner = AggStream::new(Feed::Read(docs), Some(FIRST_BUFFER), suffix.to_vec(), &ask);
+        let mut inner = AggStream::new(Feed::Read(docs), Some(FIRST_BUFFER), front.to_vec(), &ask);
         inner.modelled = true;
         inner.counted = true;
+        if !blocks.is_empty() {
+            inner.block_on(blocks);
+        }
         inner.ticks = self.sub_ticks[at];
         let outer = secantus_core::deadline::ticks_to_check();
         let drained = loop {
@@ -4311,6 +4462,7 @@ impl AggStream {
                     collation: self.collation.as_ref(),
                     direct: false,
                     kept: 0,
+                    in_union: false,
                 };
                 let queue = crate::util::encode_docs(vec![Document::new()])?;
                 let mut inner =
@@ -4328,7 +4480,7 @@ impl AggStream {
         // A union of a time-series collection reads the buckets through the
         // cursor stage and the unpacking stage, as the whole pipeline does.
         if self.counted {
-            if let Some((from, kept)) =
+            if let Some((from, kept, classic)) =
                 time_series_union(storage, &self.db, &self.command, &self.stages[at])
             {
                 let user = match &spec {
@@ -4347,6 +4499,7 @@ impl AggStream {
                     collation: self.collation.as_ref(),
                     direct: false,
                     kept,
+                    in_union: classic,
                 };
                 crate::explain::plans_again();
                 let built = time_series(storage, &ask);
@@ -4417,6 +4570,7 @@ impl AggStream {
                 collation: self.collation.as_ref(),
                 direct: false,
                 kept: 0,
+                in_union: false,
             };
             let counted =
                 self.counted && plain_union(storage, &self.db, &self.stages[at]).is_some();
