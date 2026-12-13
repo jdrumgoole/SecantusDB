@@ -2458,60 +2458,51 @@ What is left, all on the RUST MongoDB server:
       short (the group's `docs` 1470 against 3096), so sending the sort
       through the sorter now gives a wrong non-zero figure, and the verify
       test still fails. Fix the wrapped-root sizing, then route the sort.
-      **Re-measured 2026-12-09 after RM-893: unchanged** (window 1158,
-      group `docs` 1470, sort 0). RM-893 covers `$setWindowFields`; the
-      fusion's `$_internalSetWindowFields` straight behind the wrap is
-      RM-1100, which reproduces with no fusion at all -- fix it first. The
-      fusion's `rank_prep` also wraps in code of its own, outside
-      `apply_pipeline`'s storage model, so once RM-1100 is fixed the
-      faithful route is to run the desugared stages through
-      `apply_pipeline` itself.
+      **Re-measured 2026-12-13, after RM-1100 closed:** the window, group
+      and sort of a `$rankFusion` run through `apply_pipeline` with no
+      fusion at all now report mongod's figures (a `$sort` and a wrap
+      ahead of an `$_internalSetWindowFields`, a `$group` taking the
+      wrapped root `$first`, a `$sort` after it), but the fusion itself
+      is unchanged (window 1158 against 2152, group `docs` 1470 against
+      3096, sort 0), because `rank_prep` wraps, and `$_secantusFuse`
+      sorts, in code of its own, outside `apply_pipeline`'s storage model.
+      The faithful route, not taken here: run the desugared stages
+      through `apply_pipeline` itself.
       Verify: tests/backlog/test_rm_found_2026_11_15_rm426.py::test_a_fusions_sort_reports_its_size_as_mongod_does
       Backlog-ID: RM-830
-- [ ] **A `$_internalSetWindowFields` behind `$_internalInhibitOptimization`
-      reports no memory.** mongod 8.2.11, one `{_id: 1, x: 1}`,
-      `[{$_internalInhibitOptimization: {}}, {$replaceRoot: {newRoot: {docs:
-      "$$ROOT"}}}, {$setWindowFields: {sortBy: {order: 1}, output: {r:
-      {$rank: {}}}}}]`: the window's `maxTotalMemoryUsageBytes` is 977, this
-      server's 0 (its `$sort`, 641, agrees). Found 2026-12-09 working RM-893.
-      Verify: tests/backlog/test_rm_found_2026_12_09_rm893.py::test_a_window_behind_an_inhibit_reports_its_memory
-      Backlog-ID: RM-1098
-- [ ] **A field `$addFields` sets to `$$ROOT` is sized short of the sort-key
-      metadata the query attaches when a later stage ranks.** mongod 8.2.11,
-      one `{_id: 1, x: 1}`, `[{$addFields: {docs: "$$ROOT"}},
-      {$setWindowFields: {sortBy: {order: 1}, output: {r: {$rank: {}}}}}]`:
-      the window's `$sort` reports 968, this server 657 -- the 311 bytes
-      (`sizeof(MetadataHolder)` with the empty pattern's key) that the
-      `SORT_KEY_GENERATOR` gives each scanned document, which the field's
-      `$$ROOT` holds. RM-893 models it for a `$replaceRoot` that builds its
-      root (`scanned_sort_keys`); the `$addFields` path does not reach it,
-      nor `{$project: {docs: "$$ROOT"}}` (mongod 769, this server 424), nor
-      a wrap a `$sort` and a `{$meta: "sortKey"}` read follow
-      (`[{$replaceRoot: {newRoot: {docs: "$$ROOT"}}}, {$sort: {"docs.x":
-      1}}, {$project: {k: {$meta: "sortKey"}}}]`, two documents: mongod's
-      `$sort` 1984, this server 1362, 311 a document). Found 2026-12-09
-      working RM-893.
+- [ ] **A field `$project` sets to `$$ROOT` is sized short of the sort-key
+      metadata the query attaches when a later stage ranks, and so is a
+      wrap a `$sort` and a `{$meta: "sortKey"}` read follow.** mongod 8.2.11,
+      one `{_id: 1, x: 1}`, `[{$project: {docs: "$$ROOT"}}, {$setWindowFields:
+      {sortBy: {order: 1}, output: {r: {$rank: {}}}}}]`: the window's `$sort`
+      reports 769, this server 424 (with `y: 1` beside it 801, with `_id: 0`
+      609 against 415). An `$addFields` / `$set` that holds `$$ROOT` is right
+      since 2026-12-13 (`holds_root`, `added_storage`: the field holds the
+      input's own storage, metadata and all). Tried for `$project` the same
+      way (`docstore::computed_value` holding the input's storage): the
+      figure overshot mongod's by 311, so the output of an inclusion
+      `$project` and the storage its `$$ROOT` holds do not yet split the
+      metadata and the cached `_id` as mongod's `ProjectionNode` does
+      (unmeasured: `_id: 0` is 160 bytes lighter in mongod, 9 here). The
+      `$meta` case, `[{$replaceRoot: {newRoot: {docs: "$$ROOT"}}}, {$sort:
+      {"docs.x": 1}}, {$project: {k: {$meta: "sortKey"}}}]`, two documents:
+      mongod's `$sort` 1984, this server 1362 -- the command layer rewrites
+      the read to a `{$literal: []}` the sizing cannot tell from a literal,
+      so `scanned_sort_keys` never sees a read. Found 2026-12-09 working
+      RM-893.
       Verify: tests/backlog/test_rm_found_2026_12_09_rm893.py::test_a_field_set_to_root_holds_the_scanned_sort_key
       Backlog-ID: RM-1099
-- [ ] **An `$_internalSetWindowFields` straight behind a `$sort` and a
-      wrap of `$$ROOT` sizes the wrapped documents short, and so does
-      every stage after it.** mongod 8.2.11, six `{_id, x}`, `[{$sort: {x:
-      1}}, {$replaceRoot: {newRoot: {docs: "$$ROOT"}}},
+- [ ] **An `$_internalSetWindowFields` straight behind a wrap of `$$ROOT`
+      with no `$sort` ahead of it holds the wrapped documents short of the
+      key the query attached.** mongod 8.2.11, three `{_id, x}` documents,
+      `[{$replaceRoot: {newRoot: {docs: "$$ROOT"}}},
       {$_internalSetWindowFields: {sortBy: {order: 1}, output: {r: {$rank:
-      {}}}}}, {$group: {_id: "$docs._id", docs: {$first: "$docs"}, s:
-      {$max: "$r"}}}, {$sort: {s: -1, _id: 1}}]`: window
-      `maxTotalMemoryUsageBytes` 2152, group `docs` 3096, `$sort` 4470;
-      this server 1158, 1470 and 2844. The same pipeline with
-      `$setWindowFields` (which sorts first) is right since RM-893; this is
-      the shape a `$rankFusion` input runs, and blocks RM-830. Found
-      2026-12-09 working RM-830: in `apply_pipeline` the window branch
-      drops the storages because the documents carry the hidden sort-key
-      field and the stage before is the `$_secantusCarry`, not a `$sort`;
-      using the storages anyway moved the window to 1610 only, and the
-      wrapper's storages showed no metadata from `scanned_sort_keys`, so
-      the key the wrapped root holds is not yet modelled for this shape.
-      Verify: tests/backlog/test_rm_found_2026_12_09_rm830.py::test_an_internal_window_behind_a_sorted_wrap_sizes_it_as_mongod_does
-      Backlog-ID: RM-1100
+      {}}}}}]`: the window's `maxTotalMemoryUsageBytes` is 2352, this
+      server's 1690 (662 short, 221 a document: the empty pattern's
+      `[]` key, 311 bytes, is not all of it). Behind a `$sort` it is right
+      since RM-1100. Found 2026-12-13 working RM-1100.
+      Verify: tests/backlog/test_rm_found_2026_12_13_rm1100.py::test_an_unsorted_wrap_ahead_of_an_internal_window_holds_the_scanned_key
+      Backlog-ID: RM-10005
 
 ### 7.074 Change streams, command by command -- 2026-10-11
 

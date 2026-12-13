@@ -656,6 +656,19 @@ pub(crate) fn rewrite_sort_metadata(
         let mut stage = stage;
         let name = name(&stage).to_string();
         let keeps = KEEPS_SORT_METADATA.contains(&name.as_str());
+        // The `$sort` a `$setWindowFields` parses into writes each document's
+        // sort key itself (`outputSortKeyMetadata`), so a window `explain` runs
+        // behind `$_internalInhibitOptimization` as its two stages still ranks
+        // by it: the dependency analysis that left the key unasked-for ends
+        // there (mongod 8.2.11: the window reports its memory, RM-1098).
+        if name == "$sort"
+            && stage
+                .as_document()
+                .and_then(|d| d.get("$sort"))
+                .is_some_and(secantus_core::aggregate::is_window_sort)
+        {
+            keyless = false;
+        }
         // The key an outer rewrite gave a `$unionWith`'s documents
         // ([`key_union_documents`]) is in place behind it, for a reader
         // mongod moved into the sub-pipeline (RM-1007).

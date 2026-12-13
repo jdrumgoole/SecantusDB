@@ -2603,6 +2603,12 @@ fn run_group(
     let mut index: HashMap<GKey, usize> = HashMap::new();
     let mut ids: Vec<Bson> = Vec::new();
     let mut states: Vec<Vec<Acc>> = Vec::new();
+    let input_stores = INPUT_STORES
+        .with(|s| s.borrow_mut().take())
+        .filter(|st| st.len() == docs.len());
+    // The input document each group began with.
+    let mut first_of: Vec<usize> = Vec::new();
+    OUTPUT_SHARED.with(|o| o.borrow_mut().clear());
 
     // mongod's estimate of the groups held in memory: each key and each
     // accumulator's state (RM-211). SBE never spills a group whose key is a
@@ -2632,13 +2638,15 @@ fn run_group(
             .sum()
     };
 
-    for d in docs {
+    for (at, d) in docs.iter().enumerate() {
         crate::deadline::check()?;
         let key_val = group_key(id_expr, d, vars)?;
         let gk = gkey(&key_val)?;
+        let mut began = false;
         let idx = match index.get(&gk) {
             Some(i) => *i,
             None => {
+                began = true;
                 let i = ids.len();
                 index.insert(gk, i);
                 mem += if sbe {
@@ -2647,6 +2655,7 @@ fn run_group(
                     classic_key_size(id_expr, &key_val)
                 };
                 ids.push(key_val);
+                first_of.push(at);
                 let mut accs = Vec::with_capacity(compiled.len());
                 for (j, c) in compiled.iter().enumerate() {
                     let acc = new_acc(c.op)?;
@@ -2661,8 +2670,16 @@ fn run_group(
         for (j, (c, acc)) in compiled.iter().zip(states[idx].iter_mut()).enumerate() {
             let before = acc_memory(acc);
             apply_acc(acc, c.arg, d, vars)?;
-            mem = mem - before + acc_memory(acc);
-            acc_mem[j] = acc_mem[j] - before + acc_memory(acc);
+            // The `$first` of a whole field holds the `Value` the document
+            // kept it in, which shares its storage (RM-1100).
+            let shared = match (&input_stores, began, c.op, c.arg.as_str()) {
+                (Some(st), true, "$first", Some(f)) if !f.contains('.') => {
+                    f.strip_prefix('$').map_or(0, |f| st[at].held_metadata(f))
+                }
+                _ => 0,
+            };
+            mem = mem - before + acc_memory(acc) + shared;
+            acc_mem[j] = acc_mem[j] - before + acc_memory(acc) + shared;
             acc_max[j] = acc_max[j].max(acc_mem[j]);
         }
         // SBE holds its hash table to its own budget
@@ -2706,10 +2723,12 @@ fn run_group(
             )?;
             mem = 0;
             acc_mem.iter_mut().for_each(|m| *m = 0);
+            first_of.clear();
         }
     }
 
-    let out = if !spills.is_empty() {
+    let spilled = !spills.is_empty();
+    let out = if spilled {
         // What is still in memory is spilled too, and every group comes out
         // of the merge, in key order.
         let held = if sbe { sbe_spilled(&ids, &states) } else { mem };
@@ -2725,6 +2744,18 @@ fn run_group(
         }
         out
     };
+    let shared = match &input_stores {
+        Some(st) if !spilled && first_of.len() == out.len() => {
+            shared_metadata(st, &first_of, &compiled)
+        }
+        _ => Vec::new(),
+    };
+    let shared_of = |at: usize, name: &str| -> usize {
+        shared
+            .get(at)
+            .and_then(|f| f.iter().find(|(n, _)| n == name))
+            .map_or(0, |(_, m)| *m)
+    };
     let wide = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
     memlimit::record_group(|| memlimit::GroupStats {
         max_accumulator_memory: compiled
@@ -2734,14 +2765,69 @@ fn run_group(
             .collect(),
         total_output_data_size: out
             .iter()
-            .map(|d| {
+            .enumerate()
+            .map(|(at, d)| {
                 wide(memlimit::built_document_size_with(d, |name, v| {
-                    output_held(id_expr, &compiled, name, v)
+                    output_held(id_expr, &compiled, name, v) + shared_of(at, name)
                 }))
             })
             .sum(),
     });
+    OUTPUT_SHARED.with(|o| *o.borrow_mut() = shared);
     Ok(out)
+}
+
+thread_local! {
+    /// The storage of each document the `$group` about to run takes, when
+    /// the stages ahead kept it (RM-1100).
+    static INPUT_STORES: std::cell::RefCell<Option<Vec<crate::docstore::Stored>>> =
+        const { std::cell::RefCell::new(None) };
+    /// What each document the last classic `$group` returned holds beyond
+    /// its fields' own sizes: the metadata of a storage a `$first` took
+    /// whole, by output field.
+    static OUTPUT_SHARED: std::cell::RefCell<Vec<Vec<(String, usize)>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Hands the `$group` run next the storage of its input documents;
+/// whatever it did not take is dropped with the guard.
+pub struct InputStores;
+
+impl InputStores {
+    pub fn set(stores: Vec<crate::docstore::Stored>) -> Self {
+        INPUT_STORES.with(|s| *s.borrow_mut() = Some(stores));
+        InputStores
+    }
+}
+
+impl Drop for InputStores {
+    fn drop(&mut self) {
+        INPUT_STORES.with(|s| *s.borrow_mut() = None);
+    }
+}
+
+/// The metadata each group's `$first` of a whole field holds: that value is
+/// the first document's own `Value`, which shares the storage the document
+/// kept the field in (`$group`'s `$first` copies the `Value`).
+fn shared_metadata(
+    stores: &[crate::docstore::Stored],
+    first: &[usize],
+    compiled: &[Compiled],
+) -> Vec<Vec<(String, usize)>> {
+    first
+        .iter()
+        .map(|&at| {
+            compiled
+                .iter()
+                .filter(|c| c.op == "$first")
+                .filter_map(|c| {
+                    let field = c.arg.as_str()?.strip_prefix('$')?;
+                    let held = stores.get(at)?.held_metadata(field);
+                    (held > 0 && !field.contains('.')).then(|| (c.field.to_string(), held))
+                })
+                .collect()
+        })
+        .collect()
 }
 
 /// The fields of an `_id` that is an expression object: mongod groups on
@@ -2836,11 +2922,22 @@ pub(crate) fn output_stores(spec: &Bson, out: &[Document]) -> Vec<crate::docstor
             Some(Compiled { field, op, arg })
         })
         .collect();
+    let shared = OUTPUT_SHARED.with(|o| std::mem::take(&mut *o.borrow_mut()));
+    let shared = if shared.len() == out.len() {
+        shared
+    } else {
+        vec![Vec::new(); out.len()]
+    };
     out.iter()
-        .map(|d| {
+        .zip(&shared)
+        .map(|(d, shared)| {
             let mut st = crate::docstore::Stored::reserved(d.len());
             for (name, v) in d {
-                st.add_field(name, output_held(id_expr, &compiled, name, v));
+                let more = shared
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map_or(0, |(_, m)| *m);
+                st.add_field(name, output_held(id_expr, &compiled, name, v) + more);
             }
             st
         })

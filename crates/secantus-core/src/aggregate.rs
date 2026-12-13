@@ -266,10 +266,33 @@ pub fn apply_pipeline(
                 && docs
                     .iter()
                     .any(|d| d.contains_key(windowfields::SORT_KEY_FIELD));
-            let cache: Option<Vec<usize>> = stores
-                .take()
-                .filter(|_| !keyed)
-                .map(|st| st.iter().map(docstore::Stored::approximate).collect());
+            let held = stores.take();
+            // The documents come out in the order they went in, each with
+            // the rank set, unless a stage fused behind it drops some.
+            let kept = held.clone();
+            let cache: Option<Vec<usize>> = match held {
+                Some(st) if !keyed => Some(st.iter().map(docstore::Stored::approximate).collect()),
+                // A document carrying the key as a hidden field holds it as
+                // metadata beside whatever storage the stages ahead gave it
+                // (a wrapped root's own, RM-1100).
+                Some(st) if st.len() == docs.len() => Some(
+                    st.iter()
+                        .zip(&docs)
+                        .map(|(s, d)| {
+                            // A one-field sort's key is its value, not an array.
+                            let key = d.get(windowfields::SORT_KEY_FIELD).map(|k| match k {
+                                Bson::Array(a) if a.len() == 1 => a[0].clone(),
+                                k => k.clone(),
+                            });
+                            s.approximate() - s.metadata()
+                                + key.map_or(0, |k| {
+                                    memlimit::SORT_KEY_METADATA + memlimit::classic_size(&k)
+                                })
+                        })
+                        .collect(),
+                ),
+                _ => None,
+            };
             let (out, next) = window_fields_streamed(
                 spec,
                 docs,
@@ -280,6 +303,7 @@ pub fn apply_pipeline(
                 true,
                 cache.as_deref(),
             )?;
+            stores = kept.filter(|st| next == 0 && st.len() == out.len());
             docs = out;
             i += 1 + next;
             continue;
@@ -581,10 +605,16 @@ pub fn apply_pipeline(
         {
             stores = Some(docs.iter().map(docstore::sbe_built).collect());
         }
+        // A `$group` takes the storage its input kept, to size what a
+        // `$first` holds of it (RM-1100).
+        let _group_input = (name == "$group")
+            .then(|| stores.take().filter(|st| st.len() == docs.len()))
+            .flatten()
+            .map(group::InputStores::set);
         if !modelled {
             stores = None;
         }
-        if builds_root {
+        if builds_root || holds_root(name, spec) {
             if let Some(st) = stores.as_mut() {
                 scanned_sort_keys(&pipeline[..i], &pipeline[i + 1..], &docs, st)?;
             }
@@ -1068,6 +1098,29 @@ fn hoists_to_front(before: &[Bson], by: Option<&Bson>, sort_by: Option<&Document
     })
 }
 
+/// Whether an `$addFields` / `$set` stores `$$ROOT` itself in a field: the
+/// field then holds the input's own storage, sort-key metadata and all, as
+/// a root built around it does (RM-1099). Measured 8.2.11: `{docs:
+/// "$$ROOT"}`, `{docs: ["$$ROOT"]}`, `{docs: {a: "$$ROOT"}}` and a dotted
+/// field each add the query's 311 bytes a document. Only these forms, which
+/// `docstore::produced_over` builds from the storage; an operator that
+/// returns it (`$ifNull`, `$cond`) or makes a new document of it
+/// (`$mergeObjects`) is not modelled.
+fn holds_root(name: &str, spec: &Bson) -> bool {
+    fn holds(value: &Bson) -> bool {
+        match value {
+            Bson::String(s) => s == "$$ROOT" || s == "$$CURRENT",
+            Bson::Array(a) => a.iter().any(holds),
+            Bson::Document(d) => {
+                !d.keys().next().is_some_and(|k| k.starts_with('$')) && d.values().any(holds)
+            }
+            _ => false,
+        }
+    }
+    matches!(name, "$addFields" | "$set")
+        && spec.as_document().is_some_and(|d| d.values().any(holds))
+}
+
 /// Whether a stage ahead counts the storage of the documents it takes.
 fn counts_storage(rest: &[Bson]) -> bool {
     rest.iter().any(|st| {
@@ -1292,6 +1345,11 @@ fn added_storage(
         return s;
     };
     let mut written: Vec<&str> = Vec::new();
+    // The input as the stage began: a `$$ROOT` in an expression is a `Value`
+    // that holds its storage, which the output no longer shares once it
+    // writes (RM-1099).
+    let root =
+        holds_root("$addFields", &Bson::Document(spec.clone())).then(|| docstore::root_handle(&s));
     for (n, (k, expr)) in spec.iter().enumerate() {
         let mut read = Vec::new();
         docstore::paths_read(expr, &mut read);
@@ -1318,13 +1376,17 @@ fn added_storage(
         };
         if top == k {
             if !shares(&mut s) {
-                match out.get(k) {
-                    Some(v) => s.set_produced(k, expr, v),
-                    None => s.set_field(k, 0),
+                match (out.get(k), &root) {
+                    (Some(v), Some(root)) => s.set_produced_over(k, expr, v, root),
+                    (Some(v), None) => s.set_produced(k, expr, v),
+                    (None, _) => s.set_field(k, 0),
                 }
             }
         } else {
-            let leaf = paths::get_path(out, k).map_or(0, |v| docstore::produced_held(expr, v));
+            let leaf = paths::get_path(out, k).map_or(0, |v| match &root {
+                Some(root) => docstore::produced_held_over(expr, v, root),
+                None => docstore::produced_held(expr, v),
+            });
             s.set_path(Some(input), out, k, leaf);
         }
         written.push(top);
@@ -1431,7 +1493,7 @@ pub fn window_sorts(specs: Vec<Document>) -> WindowSorts {
     WindowSorts(WINDOW_SORTS.with(|w| std::mem::replace(&mut *w.borrow_mut(), specs)))
 }
 
-fn is_window_sort(spec: &Bson) -> bool {
+pub fn is_window_sort(spec: &Bson) -> bool {
     spec.as_document()
         .is_some_and(|spec| WINDOW_SORTS.with(|w| w.borrow().iter().any(|s| s == spec)))
 }
@@ -3727,6 +3789,23 @@ mod tests {
                 .sort_total_data_size
         };
         assert_eq!(sorted(vec![wrap, rank]), 5712);
+    }
+
+    #[test]
+    fn an_added_field_set_to_root_holds_the_sort_key_the_query_attached() {
+        // mongod 8.2.11 (RM-1099): one `{_id: 1, x: 1}`, `$addFields:
+        // {docs: "$$ROOT"}` ahead of a rank, the window's `$sort` 968, 311
+        // bytes of it the key the query attached, which the field holds.
+        let docs = vec![doc! {"_id": 1, "x": 1}];
+        let rank =
+            doc! {"$setWindowFields": {"sortBy": {"order": 1}, "output": {"r": {"$rank": {}}}}};
+        let sorted = |first: Document| {
+            let pipeline = vec![Bson::Document(first), Bson::Document(rank.clone())];
+            memlimit::captured(|| run(docs.clone(), pipeline))
+                .1
+                .sort_total_data_size
+        };
+        assert_eq!(sorted(doc! {"$addFields": {"docs": "$$ROOT"}}), 968);
     }
 
     #[test]

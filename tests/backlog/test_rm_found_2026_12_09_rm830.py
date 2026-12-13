@@ -40,7 +40,7 @@ def _figures(client: Any) -> list:
     ]
 
 
-@pytest.mark.backlog("RM-1100")
+@pytest.mark.backlog_fixed("RM-1100")
 def test_an_internal_window_behind_a_sorted_wrap_sizes_it_as_mongod_does(
     rust_mongo: Any, mongod: Any
 ) -> None:

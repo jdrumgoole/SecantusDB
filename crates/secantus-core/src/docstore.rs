@@ -437,6 +437,16 @@ impl Stored {
         self.append(name, Held::Bytes(held));
     }
 
+    /// The metadata the document the cached field `name` holds carries: a
+    /// value that shares a storage (a wrapped `$$ROOT`) counts it as the
+    /// storage does, wherever the value goes next (RM-1100).
+    pub fn held_metadata(&self, name: &str) -> usize {
+        match self.fields.iter().find(|(n, _)| n == name) {
+            Some((_, Held::Document(s))) => s.borrow().metadata,
+            _ => 0,
+        }
+    }
+
     /// What the cached field `name`'s value holds, when it is cached: a
     /// copy of the `Value`, which shares a sub-document's storage.
     fn held_of(&self, name: &str) -> Option<Held> {
@@ -452,6 +462,19 @@ impl Stored {
     /// ([`produced_held`]).
     pub fn set_produced(&mut self, name: &str, expr: &Bson, v: &Bson) {
         self.set_held(name, produced(expr, v));
+    }
+
+    /// [`Stored::set_produced`] where the expression's `$$ROOT` /
+    /// `$$CURRENT` is the document `root`: its `Value` shares that storage
+    /// (an `$addFields` holds the input it began from, RM-1099).
+    pub fn set_produced_over(
+        &mut self,
+        name: &str,
+        expr: &Bson,
+        v: &Bson,
+        root: &Rc<RefCell<Stored>>,
+    ) {
+        self.set_held(name, produced_over(expr, v, Some(root)));
     }
 
     /// `name`, a cached array an expression built, set to its element `at`
@@ -542,6 +565,16 @@ fn is_object_expression(expr: &Document) -> bool {
 /// its elements. Anything else is sized as a value read from BSON.
 pub fn produced_held(expr: &Bson, v: &Bson) -> usize {
     produced(expr, v).size()
+}
+
+/// [`produced_held`] where `$$ROOT` is the document `root` (RM-1099).
+pub fn produced_held_over(expr: &Bson, v: &Bson, root: &Rc<RefCell<Stored>>) -> usize {
+    produced_over(expr, v, Some(root)).size()
+}
+
+/// A shared handle on a copy of `s`, as an expression's `$$ROOT` holds it.
+pub fn root_handle(s: &Stored) -> Rc<RefCell<Stored>> {
+    Rc::new(RefCell::new(s.clone()))
 }
 
 /// What `v`, the value `expr` evaluated to, holds, as [`produced_held`]
