@@ -1155,36 +1155,38 @@ These are explicit non-goals. Don't add them without a reason.
       plan of its own (`run_cached_suffix`).
       Since 2026-12-13 a time-series aggregate with a `$sort` (not on the time
       field alone), a `$count` or a `$group` that only counts (mongod's
-      `rewriteGroupStage` over `control.count`), a block-processed `$group`
-      of the slot-based engine, an inclusion `$project`, a `$replaceRoot`, a
-      collation or an index of the collection's own beside a filter it cannot
-      serve counts as mongod's does
-      (`test_a_time_series_aggregate_with_a_blocking_stage_counts_its_interrupt_checks`),
+      `rewriteGroupStage` over `control.count`), a `$count` behind a
+      `$match`, a `$group` of the slot-based engine (block-processed or, by
+      `buildGroupImplBlock`'s rule, row by row: a `$push`, an `$addToSet`, a
+      dotted key) with the classic stages and the `$group` behind it, an
+      inclusion or computed `$project` beside a `$match` (the engine's
+      `block_to_row` ticks), a `$replaceRoot`, a collation, a hint of the
+      default index, and a `$match` on the meta field or on an indexed field
+      (one index scan: `planned_scans`) counts as mongod's does
+      (`test_a_time_series_aggregate_with_a_blocking_stage_counts_its_interrupt_checks`,
+      `test_a_time_series_match_and_project_the_slot_based_engine_runs_count_their_rows`,
+      `test_a_time_series_read_through_one_index_scan_counts_its_planning_checks`,
+      `test_a_time_series_group_the_slot_based_engine_runs_counts_its_block_to_row_ticks`),
       and so does a `pipeline` `$lookup` whose cached prefix holds a `$skip`,
-      a `$limit` or an `$unwind`.
+      a `$limit` or an `$unwind`. A plan the trial runs several candidates
+      for, and a blocking stage behind an index scan of the buckets, print no
+      count (not modelled).
       What is still open (`_STILL_OPEN` and
       `test_a_pipeline_lookup_whose_stages_block_around_its_cache_counts_its_interrupt_checks`):
-      a time-series `$sort` on the time field alone (`$_internalBoundedSort`),
-      a `$count` behind a `$match` (the event filter bars the rewrite), a
-      `$group` behind a `$group` (the second is classic over SBE rows), a
-      `$group` of `$push` or `$addToSet` (row by row behind `block_to_row`,
-      a check every 128th row), an inclusion `$project` followed by a
-      `$match` or a `$match` ahead of a computed `$project` (the slot-based
-      engine's), a hint of an index over the buckets, a `$match` on the meta
-      field (also under a collation) or on a field of an index of the
-      collection's own (the planner's scan of the buckets), a statement
-      inside a transaction; a `$unionWith` of one with a `$match` behind a
-      stage of its pipeline (the optimizer moves a `$match` of the outer
-      pipeline ahead of the union and leaves a copy at the end of the union's
-      pipeline, which mongod does not move ahead of the stage before it
-      there, while a `$match` the user wrote in the union's pipeline is
-      moved: the two are not told apart here); and a `pipeline` `$lookup`
-      whose cache stands behind or ahead of a `$sort` or `$group`, or has a
-      `$limit` behind its first correlated stage (mongod counted 101 where
-      the stages count 13: not explained). Two shapes print a number that is
-      not mongod's rather than none (a `$match` ahead of a computed
-      `$project`, 6 and none for the `getMore`; a `$match` on the meta field
-      under a collation, 5 for 6). A
+      a time-series `$sort` on the time field alone (`$_internalBoundedSort`,
+      pulling buckets lazily), a statement inside a transaction, a `$group`
+      whose key or inputs this server cannot tell vectorize (`$top` and the
+      like), a meta-field filter behind a blocking stage; a `$unionWith` of
+      one with a `$match` behind a stage of its pipeline (the optimizer moves
+      a `$match` of the outer pipeline ahead of the union and leaves a copy at
+      the end of the union's pipeline, which mongod does not move ahead of
+      the stage before it there, while a `$match` the user wrote in the
+      union's pipeline is moved: the two are not told apart here); and a
+      `pipeline` `$lookup` whose cache stands behind or ahead of a `$sort` or
+      `$group`, or has a `$limit` behind its first correlated stage (mongod
+      counted 101 where the stages count 13: not explained). Each declines
+      (prints no count) rather than printing another.
+      A
       foreign collection with a sparse, partial, hashed, compound or
       wildcard index, or a join under a collation, counts as mongod's
       already; and the wider `$unionWith`, `$facet` and `$sample` shapes

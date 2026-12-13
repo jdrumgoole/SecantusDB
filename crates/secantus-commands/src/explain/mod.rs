@@ -56,8 +56,8 @@ use node::{num, Stats};
 pub(crate) use parsed::parsed_query;
 pub(crate) use plan::{
     begin_operation, is_id_point, near_refusal, plan_is_cached, planned_apart,
-    planned_collection_scan, planning_scope, planning_spent, plans_again, plans_nothing,
-    refused_plan, replanned, wildcard_hint_refusal,
+    planned_collection_scan, planned_scans, planning_scope, planning_spent, plans_again,
+    plans_nothing, refused_plan, replanned, wildcard_hint_refusal,
 };
 use plan::{Hint, Query};
 use secantus_core::collation::Collation;
@@ -381,6 +381,9 @@ pub(crate) struct BucketPlan {
     /// 20, 40, 100 and 300 that match, against 32 with one plan). 0 when no
     /// trial ran.
     pub buffered: usize,
+    /// Several candidates ran a trial: the planner's checks are the leaves of
+    /// all of them, which this planner does not build.
+    pub contested: bool,
 }
 
 /// The plan for `bucket_filter`, a read's bucket-level predicates, over
@@ -400,6 +403,7 @@ pub(crate) fn bucket_access(
     let unsure = BucketPlan {
         access: BucketAccess::Unsure,
         buffered: 0,
+        contested: false,
     };
     let catalog: Vec<_> = catalog(storage, db, buckets, None)
         .map_err(command_error)?
@@ -478,6 +482,7 @@ pub(crate) fn bucket_access(
         return Ok(BucketPlan {
             access,
             buffered: buffer.map_or(0, |b| b.results),
+            contested: true,
         });
     }
     let access = match plan::plan(&q, &catalog) {
@@ -487,6 +492,7 @@ pub(crate) fn bucket_access(
     Ok(BucketPlan {
         access,
         buffered: 0,
+        contested: false,
     })
 }
 

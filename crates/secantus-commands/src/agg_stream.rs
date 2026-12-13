@@ -2025,12 +2025,20 @@ fn time_series(
     // buffer (measured 8.2.11, 2026-11-15: the rest of the first bucket
     // after a delete, 71, RM-456). An inclusion `$project` alone is read
     // through the cursor stage's buffer like the stages above (2,303).
-    let per_bucket = ask.pipeline.iter().any(project)
+    // A `$project` that computes a field is the find layer's too, and
+    // compiled by the slot-based engine (`PROJECTION_DEFAULT`).
+    let computes = |s: &Bson| {
+        stage_name(s) == "$project"
+            && s.as_document()
+                .and_then(|d| d.get("$project"))
+                .is_some_and(|p| !includes_only(p) && !excludes_only(p))
+    };
+    let per_bucket = ask.pipeline.iter().any(|s| project(s) || computes(s))
         && ask.pipeline.iter().any(|s| stage_name(s) == "$match")
         && ask
             .pipeline
             .iter()
-            .all(|s| project(s) || stage_name(s) == "$match");
+            .all(|s| project(s) || computes(s) || stage_name(s) == "$match");
     let only_projects = !ask.pipeline.is_empty() && ask.pipeline.iter().all(project);
     let fields = storage
         .get_collection_options(ask.db, ask.coll)
@@ -2258,13 +2266,6 @@ fn time_series(
     // Under a collation only a meta filter that compares with no string
     // keeps its bounds (measured 8.2.11, 2026-11-28: `m < 40` beside a
     // string filter, 1,151 after the delete, RM-701).
-    if ask.collation.is_some()
-        && ask.hint.is_none()
-        && scan.filters_meta()
-        && has_string(&Bson::Document(scan.bucket_filter().clone()))
-    {
-        return Ok(None);
-    }
     let through = |name: &str,
                    bounds: Option<crate::ts_buckets::UnionScan>,
                    scan: crate::ts_buckets::BucketScan| {
@@ -2305,6 +2306,9 @@ fn time_series(
         )?;
         let mut scan = scan;
         scan.buffer_trial(planned.buffered);
+        if planned.contested {
+            scan.contested();
+        }
         match planned.access {
             crate::explain::BucketAccess::Scan => scan,
             crate::explain::BucketAccess::Index(name, bounds) => {
@@ -2329,7 +2333,8 @@ fn time_series(
     };
     let mut scan = scan;
     scan.limit_buckets(bucket_limit(ask.pipeline, meta.as_deref()));
-    let plain_scan = scan.plain();
+    let plain_scan = scan.plain() || scan.one_index_scan();
+    let scan_leaves = scan.index_scans();
     let plain_sbe_scan = scan.plain_in_sbe();
     // A `$limit` before the `$group` ends the read once it has passed its
     // count: the stages up to the last one are a cursor of their own, which
@@ -2373,7 +2378,10 @@ fn time_series(
         .position(|s| matches!(stage_name(s), "$sort" | "$group" | "$count"))
         .unwrap_or(hoisted.len());
     let (front, tail) = hoisted.split_at(blocks_at);
+    // (A blocking stage behind an index scan of the buckets is not modelled:
+    // a meta filter lets `rewriteGroupStage` count the buckets themselves.)
     let counted = plain_scan
+        && !(scan_leaves > 0 && !tail.is_empty())
         && !per_bucket
         && front
             .iter()
@@ -2409,6 +2417,81 @@ fn time_series(
     if projected && !only_projects && !counted {
         return Ok(None);
     }
+    // A `$group` (or a `$count`, which is one and a `$project`) the
+    // slot-based engine runs over the unpacked buckets, with classic stages
+    // after it: the cursor stage reads its groups and the stages tick for
+    // each (`$cursor` over a `GROUP` of `UNPACK_TS_BUCKET`).
+    let group_at = ask
+        .pipeline
+        .iter()
+        .position(|s| matches!(stage_name(s), "$group" | "$count"));
+    if let Some(g) = group_at.filter(|&g| {
+        plain_sbe_scan
+            && !per_bucket
+            && !only_projects
+            && !ask.command.contains_key("autocommit")
+            && ask.collation.is_none()
+            && ask.pipeline[..g].iter().all(|s| stage_name(s) == "$match")
+            && (stage_name(&ask.pipeline[g]) == "$count" || g + 1 < ask.pipeline.len())
+            && (stage_name(&ask.pipeline[g]) == "$count"
+                || blocks_groupwise(&ask.pipeline[g]).is_some())
+            && ask.pipeline[g + 1..].iter().all(|s| {
+                TIME_SERIES_COUNTED.contains(&stage_name(s))
+                    || matches!(
+                        stage_name(s),
+                        "$sort" | "$group" | "$count" | "$limit" | "$skip" | "$match" | "$unwind"
+                    )
+            })
+    }) {
+        let (group, mut rest): (Bson, Vec<Bson>) = match ask.pipeline[g]
+            .as_document()
+            .and_then(|d| d.get_str("$count").ok())
+        {
+            Some(name) => (
+                Bson::Document(doc! { "$group": { "_id": Bson::Null, name: { "$sum": 1 } } }),
+                vec![Bson::Document(doc! { "$project": { "_id": 0, name: 1 } })],
+            ),
+            None => (ask.pipeline[g].clone(), Vec::new()),
+        };
+        rest.extend(ask.pipeline[g + 1..].iter().cloned());
+        let mut head_stages: Vec<Bson> = ask.pipeline[..g].to_vec();
+        head_stages.push(group.clone());
+        crate::explain::planned_collection_scan();
+        let mut head = AggStream::new(
+            Feed::Buckets(Box::new(scan)),
+            Some(FIRST_BUFFER),
+            head_stages,
+            ask,
+        );
+        head.modelled = true;
+        head.counted = true;
+        head.sbe = true;
+        head.unpacks = true;
+        head.cursor_stage = false;
+        head.whole = true;
+        head.group_rows = blocks_groupwise(&group) == Some(false);
+        head.agg_rows = blocks_groupwise(&group) == Some(true);
+        head.nested = true;
+        let blocks_at = rest
+            .iter()
+            .position(|s| matches!(stage_name(s), "$sort" | "$group" | "$count"))
+            .unwrap_or(rest.len());
+        let (front_r, tail_r) = rest.split_at(blocks_at);
+        let mut outer = AggStream::new(
+            Feed::Union(Box::new(head)),
+            Some(FIRST_BUFFER),
+            front_r.to_vec(),
+            ask,
+        );
+        outer.modelled = true;
+        outer.counted = true;
+        outer.cursor_stage = true;
+        outer.sbe_head = true;
+        if !tail_r.is_empty() {
+            outer.block_on(tail_r);
+        }
+        return Ok(Some((outer, Vec::new())));
+    }
     let mut cursor = AggStream::new(
         Feed::Buckets(Box::new(scan)),
         Some(if per_bucket { 1 } else { FIRST_BUFFER }),
@@ -2428,11 +2511,27 @@ fn time_series(
         && !only_projects
         && !ask.command.contains_key("autocommit")
         && ask.collation.is_none()
-        && hoisted.last().is_some_and(blocks_groupwise)
+        && hoisted
+            .last()
+            .is_some_and(|s| stage_name(s) == "$group" && blocks_groupwise(s).is_some())
         && hoisted[..hoisted.len() - 1]
             .iter()
             .all(|s| stage_name(s) == "$match");
-    if slot_based {
+    // The same engine runs a `$match` and a `$project` over the buckets:
+    // no cursor stage, and the rows come through `block_to_row`.
+    let rows_in_sbe = per_bucket
+        && plain_sbe_scan
+        && !ask.command.contains_key("autocommit")
+        && ask.collation.is_none();
+    if rows_in_sbe {
+        cursor.block_rows = true;
+    }
+    // A `$group` the block-processing builder does not take reads its input
+    // a row at a time, behind the `block_to_row` that ticks for each.
+    let mode = hoisted.last().and_then(blocks_groupwise);
+    cursor.group_rows = slot_based && mode == Some(false);
+    cursor.agg_rows = slot_based && mode == Some(true);
+    if slot_based || rows_in_sbe {
         crate::explain::planned_collection_scan();
         cursor.modelled = true;
         cursor.counted = true;
@@ -2441,7 +2540,7 @@ fn time_series(
         cursor.cursor_stage = false;
     }
     if counted {
-        crate::explain::planned_collection_scan();
+        crate::explain::planned_scans(scan_leaves);
         cursor.modelled = true;
         cursor.counted = true;
         cursor.unpacks = true;
@@ -2492,32 +2591,77 @@ fn time_series(
     Ok(Some((cursor, Vec::new())))
 }
 
-/// A `$group` the slot-based engine runs with block processing over the
-/// unpacked buckets (`block_group`), which makes no check of its own for the
-/// rows: a field path or null for `_id`, and accumulators of the kinds it
-/// takes over a field path or a constant (the others, a `$push` or an
-/// `$addToSet`, group row by row behind a `block_to_row` that checks every
-/// 128th row).
-fn blocks_groupwise(stage: &Bson) -> bool {
-    let Some(group) = stage
-        .as_document()
-        .and_then(|d| d.get_document("$group").ok())
-    else {
-        return false;
-    };
-    let path = |v: &Bson| matches!(v, Bson::String(s) if s.starts_with('$') && !s.starts_with("$$") && !s[1..].contains('.'));
-    let id = match group.get("_id") {
-        Some(Bson::Null) => true,
-        Some(v) => path(v),
-        None => false,
-    };
-    id && group.iter().filter(|(k, _)| *k != "_id").all(|(_, acc)| {
-        acc.as_document().filter(|a| a.len() == 1).is_some_and(|a| {
-            let (op, arg) = a.iter().next().unwrap();
-            matches!(op.as_str(), "$sum" | "$min" | "$max" | "$avg")
-                && (path(arg) || matches!(arg, Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_)))
-        })
-    })
+/// Whether `stage`, a `$group` the slot-based engine runs over unpacked
+/// buckets, is built for block processing
+/// (`SlotBasedStageBuilder::buildGroupImplBlock`, r8.2.11): every accumulator
+/// has block builders (`$sum`, `$min`, `$max`, `$avg`, `$count`) and the key
+/// and the accumulators' inputs vectorize. Else it is built a row at a time
+/// behind a `block_to_row` of its input. `None` where whether an expression
+/// vectorizes is not known here.
+fn blocks_groupwise(stage: &Bson) -> Option<bool> {
+    let group = stage.as_document()?.get_document("$group").ok()?;
+    let mut block = true;
+    let mut seen: Vec<Option<bool>> = vec![group.get("_id").and_then(vectorizes)];
+    for (_, acc) in group.iter().filter(|(k, _)| *k != "_id") {
+        let (op, arg) = acc
+            .as_document()
+            .filter(|a| a.len() == 1)
+            .and_then(|a| a.iter().next())?;
+        match op.as_str() {
+            "$sum" | "$min" | "$max" | "$avg" => seen.push(vectorizes(arg)),
+            "$count" => {}
+            // Block builders too (`$top`, `$bottom`, `$topN`, `$bottomN`),
+            // whose inputs are not worked out here.
+            "$top" | "$bottom" | "$topN" | "$bottomN" => return None,
+            _ => block = false,
+        }
+    }
+    if seen.contains(&Some(false)) {
+        block = false;
+    }
+    if block && seen.iter().any(Option::is_none) {
+        return None;
+    }
+    Some(block)
+}
+
+/// Whether the slot-based engine vectorizes expression `e` over blocks: an
+/// undotted field path or a constant does, a dotted path does not (block
+/// processing has no dotted references to block data), and arithmetic over
+/// those does. `None` for anything else.
+fn vectorizes(e: &Bson) -> Option<bool> {
+    match e {
+        Bson::String(s) if s.starts_with("$$") => None,
+        Bson::String(s) if s.starts_with('$') => Some(!s[1..].contains('.')),
+        Bson::String(_)
+        | Bson::Null
+        | Bson::Boolean(_)
+        | Bson::Int32(_)
+        | Bson::Int64(_)
+        | Bson::Double(_) => Some(true),
+        Bson::Array(items) => items
+            .iter()
+            .try_fold(true, |all, v| Some(all && vectorizes(v)?)),
+        Bson::Document(d) if d.keys().all(|k| !k.starts_with('$')) => d
+            .values()
+            .try_fold(true, |all, v| Some(all && vectorizes(v)?)),
+        Bson::Document(d) if d.len() == 1 => {
+            let (op, args) = d.iter().next()?;
+            matches!(
+                op.as_str(),
+                "$add"
+                    | "$subtract"
+                    | "$multiply"
+                    | "$divide"
+                    | "$mod"
+                    | "$abs"
+                    | "$ceil"
+                    | "$floor"
+            )
+            .then(|| vectorizes(args))?
+        }
+        _ => None,
+    }
 }
 
 /// Whether a `$sort` has no key but `name`.
@@ -2953,6 +3097,27 @@ struct AggStream {
     /// A time-series read the slot-based engine unpacks one bucket at a
     /// time, with no doubling cursor-stage buffer (RM-456).
     per_bucket: bool,
+    /// The slot-based engine runs the whole pipeline over unpacked buckets
+    /// and hands the rows over through a `block_to_row`, which ticks the
+    /// checker for each row it gives and for the call that finds the end.
+    block_rows: bool,
+    /// A `$group` of the slot-based engine over unpacked buckets that takes
+    /// its rows one at a time behind a `block_to_row`.
+    group_rows: bool,
+    /// The `block_to_row` stage's own countdown to its next check, kept
+    /// between batches (`CanInterrupt`: one for each stage object).
+    block_countdown: u32,
+    /// The slot-based `GROUP` ticks the same way for each group it hands
+    /// on and the call that finds its end (`HashAggStage::getNext`).
+    agg_rows: bool,
+    /// The plan is read by an outer stream's cursor stage: its second call
+    /// is no `getMore` of the statement and takes no lock of its own.
+    nested: bool,
+    agg_countdown: u32,
+    /// The stream's source is the slot-based engine's `$group`, which the
+    /// cursor stage reads buffer by buffer; the groups it has handed over,
+    /// the groups its buffers have held and the size of the next one.
+    sbe_head: bool,
     /// The pipeline is one `$lookup` on `localField` / `foreignField` that
     /// mongod's slot-based engine runs whole (RM-1101): the stages of its
     /// plan that check for interrupt on their own.
@@ -3142,6 +3307,13 @@ impl AggStream {
             ticks: secantus_core::deadline::FRESH_TICKS,
             out_calls: VecDeque::new(),
             per_bucket: false,
+            block_rows: false,
+            group_rows: false,
+            block_countdown: secantus_core::deadline::FRESH_TICKS,
+            agg_rows: false,
+            nested: false,
+            agg_countdown: secantus_core::deadline::FRESH_TICKS,
+            sbe_head: false,
             owed: vec![Pull::default(); stages_len],
             joined: None,
             sub_ticks: vec![secantus_core::deadline::FRESH_TICKS; stages_len],
@@ -3711,6 +3883,25 @@ impl AggStream {
 
     /// mongod's stages' `getNext` calls, `n` of them, each a tick of the
     /// pipeline's interrupt checker.
+    /// `n` calls of a `block_to_row`, whose checker is its own.
+    fn block_tick(&mut self, n: usize) -> Result<(), CommandError> {
+        let pipeline = secantus_core::deadline::ticks_to_check();
+        secantus_core::deadline::resume_ticks(self.block_countdown);
+        let ran = secantus_core::deadline::tick_stages(n as u64);
+        self.block_countdown = secantus_core::deadline::ticks_to_check();
+        secantus_core::deadline::resume_ticks(pipeline);
+        Ok(ran?)
+    }
+
+    fn agg_tick(&mut self, n: usize) -> Result<(), CommandError> {
+        let pipeline = secantus_core::deadline::ticks_to_check();
+        secantus_core::deadline::resume_ticks(self.agg_countdown);
+        let ran = secantus_core::deadline::tick_stages(n as u64);
+        self.agg_countdown = secantus_core::deadline::ticks_to_check();
+        secantus_core::deadline::resume_ticks(pipeline);
+        Ok(ran?)
+    }
+
     fn tick(&self, n: usize) -> Result<(), CommandError> {
         if self.ticking() {
             secantus_core::deadline::tick_stages(n as u64)?;
@@ -4060,6 +4251,20 @@ impl AggStream {
                     c.is_some_and(|n| n > 0) && stage_name(&self.stages[self.start + i]) == "$limit"
                 });
                 let left = if counting { 1 } else { left };
+                // The cursor stage over the slot-based plan takes the global
+                // lock for each buffer it loads (32 groups, then twice as
+                // many) and asks the plan for all of them at once.
+                let left = if self.sbe_head {
+                    if self.modelled {
+                        crate::lock_manager::let_statement_ticket_go();
+                        crate::lock_manager::global_read()?;
+                    }
+                    let n = self.buffer.unwrap_or(FIRST_BUFFER);
+                    self.buffer = Some(n.saturating_mul(2));
+                    n
+                } else {
+                    left
+                };
                 let read = inner.next_batch(storage, left, max_bytes);
                 secantus_core::deadline::resume_ticks(outer);
                 read
@@ -4445,7 +4650,12 @@ impl StreamCursor for AggStream {
         // collection takes the locks of the view and of the buckets again
         // (measured 8.2.11, 2026-12-13: 5 checks for each, against the
         // classic engine's 3).
-        if self.sbe && self.unpacks && self.counted && std::mem::replace(&mut self.served, true) {
+        if self.sbe
+            && self.unpacks
+            && self.counted
+            && std::mem::replace(&mut self.served, true)
+            && !self.nested
+        {
             crate::lock_manager::global_read()?;
         }
         if std::mem::take(&mut self.express_check_owed) {
@@ -4539,6 +4749,18 @@ impl StreamCursor for AggStream {
                 // blocking stage pulls the measurements out.
                 self.chunk_extra = std::mem::take(&mut self.read_extra).into();
                 let all = crate::util::decode_docs(self.read.drain(..).collect())?;
+                if self.group_rows {
+                    let mut matches: Vec<Bson> = self
+                        .stages
+                        .iter()
+                        .take_while(|s| stage_name(s) == "$match")
+                        .cloned()
+                        .collect();
+                    let rows = self
+                        .run_stages(storage, all.clone(), &mut matches, 0)?
+                        .len();
+                    self.block_tick(rows + 1)?;
+                }
                 if let (true, Some(at)) = (self.ticking(), self.blocking) {
                     self.drain_blocking(storage, all, at)?;
                     continue;
@@ -4576,6 +4798,12 @@ impl StreamCursor for AggStream {
                     .extend(std::iter::repeat_n(Pull::default(), ran.len()));
                 self.out.extend(crate::util::encode_docs(ran)?);
             }
+        }
+        if self.block_rows {
+            self.block_tick(out.len() + usize::from(eof))?;
+        }
+        if self.agg_rows {
+            self.agg_tick(out.len() + usize::from(eof))?;
         }
         if eof {
             self.tick(self.calls_at_eof() as usize)?;

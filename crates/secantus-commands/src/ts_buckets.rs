@@ -320,6 +320,8 @@ pub(crate) struct BucketScan {
     /// The buckets a trial between several plans handed over before the
     /// first read: the cursor stage's first buffer holds them all (RM-810).
     trial: usize,
+    /// Several plans ran a trial for this read.
+    contested: bool,
     /// The buckets passing the filter that earlier buffers took.
     taken: usize,
     /// mongod runs this read in its slot-based engine.
@@ -535,6 +537,7 @@ impl BucketScan {
             at: 0,
             seen: Default::default(),
             trial: 0,
+            contested: false,
             taken: 0,
             sbe: false,
             limit: None,
@@ -668,17 +671,34 @@ impl BucketScan {
         self.trial = buckets;
     }
 
+    /// Several candidate plans ran a trial for this read, whatever the
+    /// winner handed over.
+    pub(crate) fn contested(&mut self) {
+        self.contested = true;
+    }
+
     /// The scan reads the buckets in order by the classic engine, through no
     /// index, with no trial before it.
     pub(crate) fn plain(&self) -> bool {
-        self.indexes.is_empty() && !self.sbe && self.trial == 0
+        self.indexes.is_empty() && !self.sbe && self.trial == 0 && !self.contested
+    }
+
+    /// The scan reads the buckets through one index scan in the classic
+    /// engine, with no trial before it (a plan of one candidate).
+    pub(crate) fn one_index_scan(&self) -> bool {
+        self.indexes.len() == 1 && !self.sbe && self.trial == 0 && !self.contested
+    }
+
+    /// The index scans the scan reads through.
+    pub(crate) fn index_scans(&self) -> usize {
+        self.indexes.len()
     }
 
     /// The scan reads the buckets in order through no index, with no trial
     /// before it, as the slot-based engine's scan stage does (no cursor
     /// stage, and no stage whose calls the checker counts).
     pub(crate) fn plain_in_sbe(&self) -> bool {
-        self.indexes.is_empty() && self.sbe && self.trial == 0
+        self.indexes.is_empty() && self.sbe && self.trial == 0 && !self.contested
     }
 
     /// How many buckets the cursor stage's next buffer takes: each buffer

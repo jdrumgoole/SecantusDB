@@ -1266,7 +1266,15 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     hint,
                     collation.as_ref(),
                 ) {
-                    secantus_core::deadline::pipeline_counted();
+                    // A time-series collection is a view of its buckets:
+                    // mongod runs the view's pipeline, which no `find` of
+                    // the collection counts (RM-1101).
+                    if !storage
+                        .get_collection_options(&ctx.db_name, c)
+                        .is_ok_and(|o| o.contains_key("timeseries"))
+                    {
+                        secantus_core::deadline::pipeline_counted();
+                    }
                 } else if c == asked
                     && crate::ts_buckets::bucketed(storage, &ctx.db_name, c).is_none()
                 {
