@@ -108,14 +108,23 @@ def _string_valued_answers(client: Any, value_format: str) -> dict:
 @pytest.mark.parametrize("value_format", ["value_format=S", "value_format=8t", "value_format=5s"])
 def test_a_string_valued_collection_reads_back_empty_and_validates_invalid(
     rust_mongo: Any,  # noqa: F811
-    mongod: Any,  # noqa: F811
     value_format: str,
 ) -> None:
     """`{a: 1}` is `0c 00 00 00 ...`: kept as a C string it is `0c`, and mongod
-    reads it back as `{}`, counts it, builds an index over it and has `validate`
-    name its record as invalid. (A second read, an update or a delete of such a
-    record reads whatever follows it in the page and, in mongod, may die, so
-    they are not compared.)"""
-    assert _string_valued_answers(rust_mongo, value_format) == _string_valued_answers(
-        mongod, value_format
-    )
+    8.2.11 on macOS arm64 reads it back as `{}`, counts it, builds an index
+    over it and has `validate` name its record as invalid (measured
+    2026-12-13). The expected answer is a literal, not a live mongod: a
+    second read, an update or a delete of such a record reads whatever follows
+    it in the page and mongod may die on it, and the Linux build did on the
+    first read (CI, 2026-12-13), so no live comparison can hold."""
+    assert _string_valued_answers(rust_mongo, value_format) == {
+        "find": [{}],
+        "count": 1,
+        "dup": "err",
+        "index": "a_1",
+        "valid": False,
+        "errors": ["Detected one or more invalid documents. See logs."],
+        "nInvalidDocuments": 1,
+        "nrecords": 1,
+        "corruptRecords": [1],
+    }
