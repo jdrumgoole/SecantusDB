@@ -2306,6 +2306,9 @@ fn time_series(
         )?;
         let mut scan = scan;
         scan.buffer_trial(planned.buffered);
+        if planned.contested {
+            scan.contested();
+        }
         match planned.access {
             crate::explain::BucketAccess::Scan => scan,
             crate::explain::BucketAccess::Index(name, bounds) => {
@@ -2375,7 +2378,10 @@ fn time_series(
         .position(|s| matches!(stage_name(s), "$sort" | "$group" | "$count"))
         .unwrap_or(hoisted.len());
     let (front, tail) = hoisted.split_at(blocks_at);
+    // (A blocking stage behind an index scan of the buckets is not modelled:
+    // a meta filter lets `rewriteGroupStage` count the buckets themselves.)
     let counted = plain_scan
+        && !(scan_leaves > 0 && !tail.is_empty())
         && !per_bucket
         && front
             .iter()
@@ -2610,7 +2616,7 @@ fn blocks_groupwise(stage: &Bson) -> Option<bool> {
             _ => block = false,
         }
     }
-    if seen.iter().any(|v| *v == Some(false)) {
+    if seen.contains(&Some(false)) {
         block = false;
     }
     if block && seen.iter().any(Option::is_none) {
@@ -2633,15 +2639,24 @@ fn vectorizes(e: &Bson) -> Option<bool> {
         | Bson::Int32(_)
         | Bson::Int64(_)
         | Bson::Double(_) => Some(true),
-        Bson::Array(items) => items.iter().try_fold(true, |all, v| Some(all && vectorizes(v)?)),
-        Bson::Document(d) if d.keys().all(|k| !k.starts_with('$')) => {
-            d.values().try_fold(true, |all, v| Some(all && vectorizes(v)?))
-        }
+        Bson::Array(items) => items
+            .iter()
+            .try_fold(true, |all, v| Some(all && vectorizes(v)?)),
+        Bson::Document(d) if d.keys().all(|k| !k.starts_with('$')) => d
+            .values()
+            .try_fold(true, |all, v| Some(all && vectorizes(v)?)),
         Bson::Document(d) if d.len() == 1 => {
             let (op, args) = d.iter().next()?;
             matches!(
                 op.as_str(),
-                "$add" | "$subtract" | "$multiply" | "$divide" | "$mod" | "$abs" | "$ceil" | "$floor"
+                "$add"
+                    | "$subtract"
+                    | "$multiply"
+                    | "$divide"
+                    | "$mod"
+                    | "$abs"
+                    | "$ceil"
+                    | "$floor"
             )
             .then(|| vectorizes(args))?
         }
@@ -4741,7 +4756,9 @@ impl StreamCursor for AggStream {
                         .take_while(|s| stage_name(s) == "$match")
                         .cloned()
                         .collect();
-                    let rows = self.run_stages(storage, all.clone(), &mut matches, 0)?.len();
+                    let rows = self
+                        .run_stages(storage, all.clone(), &mut matches, 0)?
+                        .len();
                     self.block_tick(rows + 1)?;
                 }
                 if let (true, Some(at)) = (self.ticking(), self.blocking) {

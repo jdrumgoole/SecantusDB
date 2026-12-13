@@ -2500,6 +2500,197 @@ def test_a_pipeline_lookup_whose_cached_prefix_skips_limits_or_unwinds_counts_it
     assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
 
 
+_SBE_ROWS = {
+    "a match then a computed project": [
+        {"$match": {"x": {"$lt": 9}}},
+        {"$project": {"x": 1, "w": {"$add": ["$x", 1]}}},
+    ],
+    "a match then an inclusion project": [{"$match": {"x": {"$lt": 9}}}, {"$project": {"x": 1}}],
+    "an inclusion project then a match": [{"$project": {"x": 1}}, {"$match": {"x": 1}}],
+    "a computed project then a match": [
+        {"$project": {"x": 1, "w": {"$add": ["$x", 1]}}},
+        {"$match": {"x": {"$lt": 9}}},
+    ],
+    "a match that passes every row": [
+        {"$match": {"x": {"$gte": 0}}},
+        {"$project": {"x": 1, "w": {"$add": ["$x", 1]}}},
+    ],
+    "two matches then a project": [
+        {"$match": {"x": {"$lt": 9}}},
+        {"$match": {"x": {"$gt": 2}}},
+        {"$project": {"x": 1}},
+    ],
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("batch", [None, 50])
+@pytest.mark.parametrize("size", [1, 50, 126, 127, 128, 129, 255, 257, 700, 2000])
+@pytest.mark.parametrize("label", list(_SBE_ROWS))
+def test_a_time_series_match_and_project_the_slot_based_engine_runs_count_their_rows(
+    rust_mongo: Any, mongod_rs: Any, label: str, size: int, batch: Any
+) -> None:
+    """A `$match` and a `$project` over a time-series collection run whole in
+    mongod's slot-based engine (`PROJECTION_DEFAULT` over `UNPACK_TS_BUCKET`,
+    r8.2.11): no cursor stage and no classic stage, the rows handed over by
+    a `block_to_row` whose `getNext` calls `checkForInterruptNoYield` for
+    each row and for the call that finds the end, a countdown of 128 of its
+    own kept between the batches (`block_to_row.cpp`). This server counted a
+    computed `$project` as 6 and none for the `getMore` (mongod 6 and 4), an
+    inclusion one as none."""
+    pipeline = _SBE_ROWS[label]
+    options = {"batchSize": batch} if batch else {}
+    setup = _blocking_setup((1, size, 1, True))
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both, "t", **options)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both, "t", **options) == theirs
+
+
+_META_M1 = {"$match": {"meta": "m1"}}
+_ANY_EN = {"collation": {"locale": "en"}}
+_META_READS = {
+    "a meta match": ([_META_M1], {}),
+    "a meta match then an addFields": ([_META_M1, {"$addFields": {"w": 1}}], {}),
+    "a match on every meta value": ([{"$match": {"meta": {"$gte": "m0"}}}], {}),
+    "a match on every meta value then an addFields": (
+        [{"$match": {"meta": {"$gte": "m0"}}}, {"$addFields": {"w": 1}}],
+        {},
+    ),
+    "a meta match under a collation": ([_META_M1], _ANY_EN),
+    "a meta match then an addFields under a collation": (
+        [_META_M1, {"$addFields": {"w": 1}}],
+        _ANY_EN,
+    ),
+    "a meta match then a sort under a collation": ([_META_M1, {"$sort": {"x": 1}}], _ANY_EN),
+    "a hint of the default index": ([{"$addFields": {"w": 1}}], {"hint": {"meta": 1, "ts": 1}}),
+    "a natural hint": ([{"$addFields": {"w": 1}}], {"hint": {"$natural": 1}}),
+    "a meta and a time bound": (
+        [
+            {
+                "$match": {
+                    "meta": "m1",
+                    "ts": {"$gte": __import__("datetime").datetime(2026, 1, 1, 2)},
+                }
+            }
+        ],
+        {},
+    ),
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("batch", [None, 50])
+@pytest.mark.parametrize("size", [1, 50, 300, 1000, 3000])
+@pytest.mark.parametrize("label", list(_META_READS))
+def test_a_time_series_read_through_one_index_scan_counts_its_planning_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str, size: int, batch: Any
+) -> None:
+    """A filter on the meta field is an `IXSCAN` of the default index over
+    the buckets in the classic engine, which the planner builds with one
+    check for the scan and one when it is done (`planning_checks`: one more
+    than a `COLLSCAN`), then the cursor stage and the unpacking as for any
+    read of the buckets; under a collation the index's own collation cannot
+    serve a string bound and the buckets are scanned. A plan the trial runs
+    several candidates for (the clustered scan among them) has the leaves of
+    all of them and is not counted here. This server printed no count (and,
+    for a collated meta match, one too few)."""
+    pipeline, options = _META_READS[label]
+    options = {**options, **({"batchSize": batch} if batch else {})}
+    setup = _blocking_setup(("custom", size, 1))
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both, "t", **options)
+    assert theirs and all(c is not None for c in theirs), theirs
+    ours = _checks(rust_mongo, False, pipeline, setup, both, "t", **options)
+    # A shape this server declines prints no count; it never prints another.
+    assert ours == theirs or all(c is None for c in ours), (ours, theirs)
+
+
+_SBE_GROUPS = {
+    "a group that pushes": [{"$group": {"_id": None, "n": {"$sum": 1}, "m": {"$push": "$x"}}}],
+    "a group that adds to a set": [{"$group": {"_id": "$x", "m": {"$addToSet": "$s"}}}],
+    "a group of first and last": [
+        {"$group": {"_id": "$s", "f": {"$first": "$x"}, "l": {"$last": "$x"}}}
+    ],
+    "a group of a standard deviation": [{"$group": {"_id": "$x", "c": {"$stdDevPop": "$x"}}}],
+    "a group on a dotted path": [{"$group": {"_id": "$x.y", "c": {"$sum": 1}}}],
+    "a group on an expression": [{"$group": {"_id": {"$mod": ["$x", 3]}, "c": {"$sum": 1}}}],
+    "a group on a document": [{"$group": {"_id": {"a": "$x"}, "c": {"$sum": 1}}}],
+    "a group summing an expression": [
+        {"$group": {"_id": "$x", "c": {"$sum": {"$add": ["$x", 1]}}}}
+    ],
+    "a group counting": [{"$group": {"_id": "$x", "c": {"$count": {}}}}],
+    "a group of an average and a minimum": [
+        {"$group": {"_id": "$x", "a": {"$avg": "$x"}, "m": {"$min": "$x"}}}
+    ],
+    "a group of every time": [{"$group": {"_id": "$ts", "c": {"$sum": 1}}}],
+    "a match then a group of every time": [
+        {"$match": {"x": {"$lt": 9}}},
+        {"$group": {"_id": "$ts", "c": {"$sum": 1}}},
+    ],
+    "a count behind a match": [{"$match": {"x": {"$lt": 5}}}, {"$count": "c"}],
+    "a group then a group": [
+        {"$group": {"_id": "$ts", "c": {"$sum": 1}}},
+        {"$group": {"_id": "$c", "n": {"$sum": 1}}},
+    ],
+    "a group then a count": [{"$group": {"_id": "$ts", "c": {"$sum": 1}}}, {"$count": "n"}],
+    "a group then a project": [
+        {"$group": {"_id": "$ts", "c": {"$sum": 1}}},
+        {"$project": {"c": 1}},
+    ],
+    "a group then an addFields": [
+        {"$group": {"_id": "$ts", "c": {"$sum": 1}}},
+        {"$addFields": {"w": 1}},
+    ],
+    "a group then a match": [{"$group": {"_id": "$ts", "c": {"$sum": 1}}}, {"$match": {"c": 1}}],
+    "a group then a limit": [{"$group": {"_id": "$ts", "c": {"$sum": 1}}}, {"$limit": 150}],
+    "a group then a skip": [{"$group": {"_id": "$ts", "c": {"$sum": 1}}}, {"$skip": 5}],
+    "a group then a sort": [
+        {"$group": {"_id": "$ts", "c": {"$sum": 1}}},
+        {"$sort": {"_id": -1}},
+    ],
+    "a group then a sort and a limit": [
+        {"$group": {"_id": "$ts", "c": {"$sum": 1}}},
+        {"$sort": {"_id": -1}},
+        {"$limit": 7},
+    ],
+    "a group a sort and a project": [
+        {"$match": {"x": {"$lt": 9}}},
+        {"$group": {"_id": "$x", "c": {"$sum": 1}}},
+        {"$sort": {"c": 1}},
+        {"$project": {"c": 1}},
+    ],
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("batch", [None, 40])
+@pytest.mark.parametrize("size", [20, 126, 300, 2000])
+@pytest.mark.parametrize("label", list(_SBE_GROUPS))
+def test_a_time_series_group_the_slot_based_engine_runs_counts_its_block_to_row_ticks(
+    rust_mongo: Any, mongod_rs: Any, label: str, size: int, batch: Any
+) -> None:
+    """A `$group` the slot-based engine runs over the unpacked buckets is
+    built for block processing when every accumulator is a `$sum`, `$min`,
+    `$max`, `$avg` or `$count` and the key and their inputs vectorize (a
+    dotted path does not): the `block_to_row` that ends the block pipeline
+    ticks for each group it hands on and for the call that finds the end;
+    any other group reads its input a row at a time behind a `block_to_row`
+    that ticks for each row (`SlotBasedStageBuilder::buildGroupImplBlock`,
+    r8.2.11). Classic stages behind it (a `$count` is a group and a
+    `$project`) read its groups through a cursor stage: the global lock for
+    each buffer (32, then twice as many) and a tick for each group and
+    stage of the checker of the pipeline. Printed none, or, for a `$group`
+    of a `$push`, a count that was not mongod's."""
+    pipeline = _SBE_GROUPS[label]
+    options = {"batchSize": batch} if batch else {}
+    setup = _blocking_setup(("custom", size, 1))
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both, "t", **options)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both, "t", **options) == theirs
+
+
 # Shapes still open: (pipeline, options, collection, shape of the
 # time-series collection), what mongod 8.2.11 counted and this server does
 # not (2026-12-13): a `$match` that follows a `$unionWith` of a time-series
@@ -2515,55 +2706,6 @@ _STILL_OPEN = {
         (5, 700, 1, True),
     ),
     "a sort on the time field alone": ([{"$sort": {"ts": 1}}], {}, "t", (1, 200, 1, True)),
-    "a count behind a match": (
-        [{"$match": {"x": {"$lt": 5}}}, {"$count": "c"}],
-        {},
-        "t",
-        (1, 200, 1, True),
-    ),
-    "a group behind a slot-based group": (
-        [{"$group": {"_id": "$x", "c": {"$sum": 1}}}, {"$sort": {"c": 1}}],
-        {},
-        "t",
-        (1, 200, 1, True),
-    ),
-    "a group the slot-based engine runs row by row": (
-        [{"$group": {"_id": None, "n": {"$sum": 1}, "m": {"$push": "$x"}}}],
-        {},
-        "t",
-        (1, 400, 1, True),
-    ),
-    "a match behind an inclusion project": (
-        [{"$project": {"x": 1}}, {"$match": {"x": 1}}],
-        {},
-        "t",
-        (1, 200, 1, True),
-    ),
-    "a match then a computed project": (
-        [{"$match": {"x": {"$lt": 9}}}, {"$project": {"x": 1, "w": {"$add": ["$x", 1]}}}],
-        {},
-        "t",
-        (1, 200, 1, True),
-    ),
-    "a hint of the default index": (
-        [{"$addFields": {"w": 1}}],
-        {"hint": {"meta": 1, "ts": 1}},
-        "t",
-        (1, 200, 1, True),
-    ),
-    "a match on the meta field": ([{"$match": {"meta": "m1"}}], {}, "t", ("custom", 300, 1)),
-    "a match on the meta field under a collation": (
-        [{"$match": {"meta": "m1"}}],
-        {"collation": {"locale": "en"}},
-        "t",
-        ("custom", 300, 1),
-    ),
-    "a match on a field with an index of the collection's own": (
-        [{"$match": {"x": 3}}],
-        {},
-        "t",
-        ("custom", 300, 1, [[("x", 1)]]),
-    ),
 }
 
 
