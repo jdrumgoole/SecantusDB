@@ -264,3 +264,52 @@ fn transaction_end_callbacks_hear_how_it_ended() {
     drop(conn);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// RM-802: a table made with `value_format=S` holds a document as a C string,
+/// cut at its first NUL, and reads back as the empty document; a number or a
+/// pad byte keeps nothing of it. No format drops the connection.
+#[test]
+fn a_table_whose_value_format_is_not_u_holds_a_document_as_mongod_does() {
+    let home = temp_home();
+    let (_conn, session) = open(&home);
+    for (n, format) in ["S", "5s", "q", "i", "8t", "x"].iter().enumerate() {
+        let uri = format!("table:v{n}");
+        session
+            .create(&uri, &format!("key_format=q,value_format={format}"))
+            .unwrap();
+        let cur = session.open_cursor(&uri, None).unwrap();
+        assert!(cur.value_is_string(), "{format}");
+        // `{a: 1}`: its size header is `0c 00 00 00`, so a string holds `0c`.
+        let doc = [0x0c, 0, 0, 0, 0x10, b'a', 0, 1, 0, 0, 0, 0];
+        cur.set_key_q(1);
+        cur.set_value_u(&doc);
+        cur.insert().unwrap();
+        cur.reset().unwrap();
+        assert!(cur.next().unwrap());
+        assert_eq!(cur.get_value_u().unwrap(), [5, 0, 0, 0, 0], "{format}");
+    }
+    let cur = session.open_cursor("table:v0", None).unwrap();
+    cur.set_key_q(2);
+    cur.set_value_u(&[0x0c, 0, 0, 0]);
+    cur.insert().unwrap();
+    // A table of several columns holds no document: nothing to set, and WT refuses.
+    session
+        .create("table:many", "key_format=q,value_format=SS")
+        .unwrap();
+    let cur = session.open_cursor("table:many", None).unwrap();
+    cur.set_key_q(1);
+    cur.set_value_u(&[1, 2, 3]);
+    assert!(cur.insert().is_err());
+    // `u` is still a raw item.
+    session
+        .create("table:raw", "key_format=q,value_format=u")
+        .unwrap();
+    let cur = session.open_cursor("table:raw", None).unwrap();
+    assert!(!cur.value_is_string());
+    cur.set_key_q(1);
+    cur.set_value_u(&[0x0c, 0, 0, 0, 7]);
+    cur.insert().unwrap();
+    cur.reset().unwrap();
+    assert!(cur.next().unwrap());
+    assert_eq!(cur.get_value_u().unwrap(), [0x0c, 0, 0, 0, 7]);
+}

@@ -6261,9 +6261,11 @@ pub fn validate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let extra: i64 = checked.values().map(|ix| count(ix, "extra")).sum();
     let mut errors: Vec<Bson> = Vec::new();
     if undecodable > 0 {
-        errors.push(Bson::String(format!(
-            "Detected {undecodable} documents that could not be read."
-        )));
+        // mongod's wording (measured 8.2.11, RM-802): it counts them in
+        // `nInvalidDocuments` and names the records in `corruptRecords`.
+        errors.push(Bson::String(
+            "Detected one or more invalid documents. See logs.".to_string(),
+        ));
     }
     if missing > 0 {
         errors.push(Bson::String(format!(
@@ -6388,7 +6390,11 @@ pub fn validate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         "nInvalidDocuments": int_bson(undecodable),
         "nNonCompliantDocuments": 0_i32,
         "nrecords": int_bson(nrecords),
-        "corruptRecords": Bson::Array(vec![]),
+        "corruptRecords": check
+            .as_ref()
+            .and_then(|c| c.get_array("corrupt").ok())
+            .cloned()
+            .unwrap_or_default(),
         "nIndexes": n_indexes,
         "keysPerIndex": keys_per_index,
         "indexDetails": index_details,
