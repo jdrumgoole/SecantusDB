@@ -161,7 +161,7 @@ def test_a_running_commands_row_counts_its_interrupt_checks(rust_mongo: Any, mon
     assert _running_row(rust_mongo) >= wanted
 
 
-def _get_more_cursor(client: Any) -> set:
+def _get_more_cursor(client: Any) -> tuple[list, list]:
     slow = Slow(client)
     slow.seed(2, per_doc=1.0)
     first = slow.run({"find": "c", "filter": SLOW, "batchSize": 1})["cursor"]
@@ -187,13 +187,13 @@ def _get_more_cursor(client: Any) -> set:
     finally:
         thread.join()
     assert len(rows) == 1, rows
-    return set(rows[0]["cursor"])
+    return list(rows[0]["cursor"]), list(rows[0])
 
 
-@pytest.mark.backlog("RM-216")
+@pytest.mark.backlog_fixed("RM-216")
 def test_a_running_get_mores_cursor_block_has_mongods_fields(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11's row of a running `getMore` has a `cursor` block with
-    the cursor's dates, counts and `originatingCommand`; this server's has
-    only `cursorId` and `operationUsingCursorId`. Only the names are
-    compared."""
+    the cursor's dates, counts and `originatingCommand`, then the operation
+    using it, listed after the plan and with no `queryShapeHash`. Only the
+    names, and their order, are compared."""
     assert _get_more_cursor(rust_mongo) == _get_more_cursor(mongod)

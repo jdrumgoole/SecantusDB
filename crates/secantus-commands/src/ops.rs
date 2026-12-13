@@ -409,17 +409,22 @@ impl RunningOp {
             None => Default::default(),
         };
         out.insert("command", command.clone());
-        if let Some(id) = cursor_id {
-            out.insert(
-                "cursor",
-                doc! {"cursorId": Bson::Int64(id), "operationUsingCursorId": Bson::Int64(self.opid)},
-            );
-        }
         if let Some(framework) = plan.framework {
             out.insert("queryFramework", framework);
         }
         if let Some(summary) = plan.summary {
             out.insert("planSummary", summary);
+        }
+        // A running `getMore` lists its cursor after the plan: the cursor's
+        // dates, counts and the command that opened it, then the operation
+        // using it (measured 8.2.11, 2026-12-13).
+        if let Some(id) = cursor_id {
+            let mut block = cursors
+                .and_then(|c| c.snapshot_of(id))
+                .map(|snap| cursor_block(&snap))
+                .unwrap_or_else(|| doc! {"cursorId": Bson::Int64(id)});
+            block.insert("operationUsingCursorId", Bson::Int64(self.opid));
+            out.insert("cursor", block);
         }
         // It reads on one snapshot, letting go of nothing until it ends: it
         // never yields.
@@ -433,8 +438,11 @@ impl RunningOp {
             out.insert("currentQueue", current);
         }
         // mongod 8.2.11 lists it after the queues (measured 2026-12-09).
-        if let Some(hash) = crate::query_shape::hash(&self.db, planned) {
-            out.insert("queryShapeHash", hash);
+        // (a `getMore`'s row has none: measured 2026-12-13)
+        if cursor_id.is_none() {
+            if let Some(hash) = crate::query_shape::hash(&self.db, planned) {
+                out.insert("queryShapeHash", hash);
+            }
         }
         let (held, pending, taken) = self.locks_now();
         out.insert("locks", held);
@@ -993,6 +1001,14 @@ fn idle_cursor_row(
             out.insert("planSummary", summary);
         }
     }
+    out.insert("cursor", cursor_block(snap));
+    out
+}
+
+/// A cursor's `cursor` block of a `$currentOp` row, in mongod 8.2.11's field
+/// order: its id, dates and counts, its flags and the command that opened it.
+fn cursor_block(snap: &crate::cursors::CursorSnapshot) -> Document {
+    let listing = &snap.listing;
     let mut cursor = doc! {
         "cursorId": Bson::Int64(snap.cursor_id),
         "createdDate": listing.created,
@@ -1006,6 +1022,5 @@ fn idle_cursor_row(
     if let Some(origin) = &listing.origin {
         cursor.insert("originatingCommand", origin.clone());
     }
-    out.insert("cursor", cursor);
-    out
+    cursor
 }

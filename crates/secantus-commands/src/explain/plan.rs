@@ -5937,7 +5937,13 @@ fn clustered_scan(
     Some(Access {
         scan: Node::CollScan {
             filter,
-            backward: backward.or(backward_by_sort).unwrap_or(false),
+            // The direction follows the sort only where the query's
+            // collation is the table's (`determineClusteredScanDirection`,
+            // r8.2.11): beside another one the scan reads forward though
+            // the sort is taken as provided (measured 8.2.11, RM-1039).
+            backward: backward
+                .or(backward_by_sort.filter(|_| !collated))
+                .unwrap_or(false),
             range,
             oplog: None,
         },

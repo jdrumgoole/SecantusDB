@@ -1354,6 +1354,27 @@ These are explicit non-goals. Don't add them without a reason.
       own journal-flush grants. The coarse `deadline::check_now` polls of the
       index build are this server's own, uncounted; `bulkWrite` too.
       Split from RM-360 (2026-12-09, Joe).
+      Read from r8.2.11 and measured 2026-12-13 for the parallel-arrays
+      failure (two-phase, the journal flusher held so the scan waits): the
+      build line's locks, flow control (2) and admissions (3) are exactly
+      `BuildLocker::set_up` and `scan_start` plus the line's own ticket
+      (16 grants: RSTL 4, global and database `w` 3 and `r` 1, collection `w`
+      2 and `W` 1, oplog `r` 1), and its failure is not a lock grant: the
+      abort runs on an alternate client (`runOnAlternateContext`), so its
+      locks are not this line's. The checks are 13 (set up) + 2 (the wait) +
+      4 (the scan's grants) + 1 for each document the scan loop reaches
+      (`_doCollectionScan`'s `checkForInterrupt`: 23, 24, 26, 28 for the
+      failing document first, second, fourth, sixth; the keys of the
+      documents before it add none, they are checked in
+      `dumpInsertsFromBulk`, which a failed scan never reaches) = 20 for the
+      first, and 23 are counted. `currentOp` at `hangIndexBuildBeforeAbortCleanUp`
+      reads 21: one check between the scan loop's and the abort that
+      `_doCollectionScan`, `insertAllDocumentsInCollection` and the
+      coordinator's catch do not make in the source read, and two more
+      after it (one the line's own, as a build that succeeds has). The same
+      23 for a hashed index met with an array, so the cause is the failure
+      path, not parallel arrays. Not built: a build line with those three
+      checks fitted would be a constant, not the mechanism.
       Verify: tests/backlog/test_rm_355_364.py::test_a_build_that_meets_parallel_arrays_counts_its_interrupt_checks
       Backlog-ID: RM-1104
 - [ ] **Operations this server runs another way than mongod's plan say
@@ -1364,20 +1385,23 @@ These are explicit non-goals. Don't add them without a reason.
       - contested geo and hinted writes, still declined and not compared;
       - a time-series `$group` mongod reads another way
         (`agg_stream::group_beside` and `time_series_distinct` decline
-        them): a `$sort` on the time field with a `$limit` after it
-        (a bounded sort, 96 of 300 buckets), or a `$match` on measurements
-        and a `$limit` (11 of 300 buckets whatever the limit, 1 to 20, and
-        12 on some runs, so not where the limit fills; 16 under `{v: {$lt:
-        600}}`, 32 under `{v: {$gte: 400}}`; not yet explained, measured
-        2026-12-07); after a `$match` on a renamed meta field, or with a
-        `$match` after the `$group`; one with no accumulator after a
-        `$sort` or `$project` of the meta field (a DISTINCT_SCAN); and one after a `$sort`, or a distinct one, beside
-        indexes of the collection's own. (The other shapes
-        `test_a_time_series_group_*` compare count as mongod's do.)
+        them): a `$match` on measurements and a `$limit` (11 of 300
+        buckets whatever the limit, 1 to 20, and 12 on some runs, so not
+        where the limit fills; 16 under `{v: {$lt: 600}}`, 32 under `{v:
+        {$gte: 400}}`; not yet explained, measured 2026-12-07); after a
+        `$match` after the `$group`; one with no accumulator after a `$project` that drops the meta field
+        (a COLLSCAN of the 300 buckets) or a `$sort` on the time field
+        (300 documents and a SORT); and one after a `$sort`, or a distinct
+        one, beside indexes of the collection's own. (The other shapes
+        `test_a_time_series_group_*` compare count as mongod's do; closed
+        2026-12-13: a `$sort` on the time field and a `$limit` ahead of a
+        `$group` or `$count`, a `$sort` on the meta field or an inclusion
+        `$project` that keeps it ahead of a `$group` on it, a `$match` on a
+        field a `$set` renamed from the meta field.)
       (A `$text` read is out of scope with text search, §4.)
       Measured 2026-11-30.
       Backlog-ID: RM-363
-      Verify: tests/backlog/test_rm_355_364.py::test_a_time_series_group_read_another_way_counts_what_it_examined
+      Verify: tests/backlog/test_rm_355_364.py::test_a_time_series_group_after_a_match_on_measurements_and_a_limit_counts_what_it_examined
 - [ ] **WiredTiger 11's interruptible cache wait is not on the line.**
       mongod 8.2.11's WiredTiger splits a cache wait into the share spent
       in interruptible eviction (`timeWaitingMicros.cacheInterruptibleMicros`)
@@ -1735,15 +1759,15 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       inactive times and its `readConcern`). Since 2026-12-09 a command's
       row has `numInterruptChecks` (live, the count its slow-query line
       prints; mongod's own count of a slow `$expr` filter ran ~20x higher)
-      and `queryShapeHash`. Open:
+      and `queryShapeHash`; since 2026-12-13 a running `getMore`'s `cursor`
+      block has the cursor's dates, counts and `originatingCommand`. Open:
       - `delinquencyInfo` is absent from a command's row;
       - `allUsers` is not applied (every user's operations are listed);
-      - a running getMore's `cursor` block has only its id and opid;
       - an `idleSession` row's `readTimestamp` is listed only for a
         transaction at `local` (mongod's Timestamp(0, 0)); a `majority` or
         `snapshot` one's read timestamp is not kept, so it is absent.
       Backlog-ID: RM-216
-      Verify: tests/backlog/test_rm_216_current_op_fields.py::test_a_running_get_mores_cursor_block_has_mongods_fields
+      Verify: none -- what is left is each a field mongod's row has: `delinquencyInfo`, `allUsers` (no test names a user's row that would differ) and a majority or snapshot transaction's read timestamp, which this server does not keep
 - [ ] **A queued `dbCheck` run counts no interrupt check; `applyOps` does not import a collection.**
       Since 2026-11-30 `dbCheck` parses its options, bounds its batches,
       queues its background runs, throttles its checks, reads an
@@ -3248,17 +3272,3 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       say so in each PR.
       Verify: none -- the open parts are structure (a lock and snapshot held across a single-document write's scan) no measured shape shows as different yet; a probe that does is its gap test
       Backlog-ID: RM-843
-
-## Found working RM-915, collated clustered scans (2026-12-01)
-
-- [ ] **A descending sort on a clustered `_id` under another collation.**
-      mongod 8.2.11 reads FORWARD and does not sort where the `_id` bounds
-      hold no string: over the `_id`s 1..3, `{_id: {$gt: 1}}` sorted
-      `{_id: -1}` with `collation: {locale: "en"}` returns `[2, 3]`,
-      the wrong order (`limit: 2` takes the wrong end). This server scans
-      backward and returns `[3, 2]`. It did before RM-915.
-      **Decision needed (2026-12-01):** reproduce mongod's order (faithful;
-      one condition on `backward` in `clustered_scan`, for the read and its
-      `explain`), or record the sorted answer as a scope decision.
-      Verify: tests/backlog/test_rm_found_rm915.py::test_a_collated_descending_sort_reads_as_mongod
-      Backlog-ID: RM-1039

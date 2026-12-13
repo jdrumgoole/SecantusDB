@@ -1,0 +1,9 @@
+### A time-series group reads as mongod's does after a sort, a project or a renamed match, and a running getMore lists its cursor
+
+Four reads that this server counted differently from mongod 8.2.11 now count the same keys and documents, and answer the same.
+
+#### Fixed
+
+- A `$group` with no accumulator on the meta field of a time-series collection, behind a `$sort` on the meta field (either direction) or an inclusion `$project` that keeps it, is mongod's DISTINCT_SCAN of the default index: 224 keys and no document in the first batch over 300 buckets, as `[{$group: {_id: "$m"}}]` is. A `$sort` on the time field with a `$limit` ahead of a `$group` or `$count` reads the 96 of 300 buckets mongod's bounded sort does, and a `$match` on a field a `$set` renamed from the meta field moves ahead of the `$set` as mongod's optimizer moves it, and reads the buckets through the meta index. Part of RM-363 (tests/backlog/test_rm_355_364.py::test_a_time_series_group_read_another_way_counts_what_it_examined); the `$match` on measurements with a `$limit` stays open there.
+- A `find` with a `sort` on a clustered `_id` under a query collation the collection does not have, whose `_id` bounds hold no string, reads forward with no SORT stage, as mongod 8.2.11 does (`determineClusteredScanDirection` follows the sort only where the collations match): `[2, 3]` for `{_id: -1}`, and `limit: 2` takes the same end. Fixes RM-1039 (tests/backlog/test_rm_found_rm915.py::test_a_collated_descending_sort_reads_as_mongod).
+- A running `getMore`'s `$currentOp` row has the `cursor` block mongod lists (the cursor's dates and counts, its flags and `originatingCommand`, then `operationUsingCursorId`), after the plan, and no `queryShapeHash`. Part of RM-216 (tests/backlog/test_rm_216_current_op_fields.py::test_a_running_get_mores_cursor_block_has_mongods_fields).

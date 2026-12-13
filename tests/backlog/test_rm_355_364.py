@@ -4719,14 +4719,22 @@ def test_a_time_series_group_reads_as_many_buckets_as_mongod(
     _same_line_counts(rust_mongo, mongod_rs, lambda d: list(d.ts.aggregate(pipeline)), _many_series)
 
 
-@pytest.mark.backlog("RM-363")
+@pytest.mark.backlog_fixed("RM-363")
 @pytest.mark.parametrize(
     "pipeline",
     [
         [{"$sort": {"t": 1}}, {"$limit": 9}, _TOTAL],
-        [{"$match": {"v": {"$gte": 2}}}, {"$limit": 7}, _TOTAL],
+        [{"$sort": {"t": -1}}, {"$limit": 9}, _TOTAL],
+        [{"$sort": {"t": 1}}, {"$limit": 9}, {"$count": "n"}],
+        [{"$sort": {"t": 1}}, {"$limit": 150}, _TOTAL],
+        [{"$sort": {"t": 1}}, {"$limit": 9}, {"$set": {"z": 1}}, _TOTAL],
         [{"$sort": {"m": 1}}, {"$group": {"_id": "$m"}}],
+        [{"$sort": {"m": -1}}, {"$group": {"_id": "$m"}}],
+        [{"$sort": {"m": -1}}, {"$group": {"_id": "$m"}}, {"$limit": 3}],
         [{"$project": {"m": 1}}, {"$group": {"_id": "$m"}}],
+        [{"$project": {"m": 1, "v": 1}}, {"$group": {"_id": "$m"}}],
+        [{"$sort": {"m": 1}}, {"$project": {"m": 1}}, {"$group": {"_id": "$m"}}],
+        [{"$match": {"m": {"$lt": 50}}}, {"$sort": {"m": 1}}, {"$group": {"_id": "$m"}}],
         [{"$set": {"w": "$m"}}, {"$match": {"w": {"$gte": 2}}}, _TOTAL],
     ],
     ids=str,
@@ -4734,9 +4742,37 @@ def test_a_time_series_group_reads_as_many_buckets_as_mongod(
 def test_a_time_series_group_read_another_way_counts_what_it_examined(
     rust_mongo: Any, mongod_rs: Any, pipeline: list
 ) -> None:
-    """mongod 8.2.11 reads these through the default index, a bounded sort,
-    the slot-based engine's limit or a DISTINCT_SCAN, and counts it
-    (measured 2026-11-30). This server counts none."""
+    """mongod 8.2.11 reads these through the default index (a `$sort` on the
+    meta field and an inclusion `$project` that keeps it ahead of a `$group`
+    on it are a DISTINCT_SCAN of 224 keys in the first batch over 300
+    buckets), a bounded sort (96 of 300 buckets for `{$sort: {t: 1}},
+    {$limit: 9}` ahead of a `$group`) or a `$match` that moved before the
+    `$set` renaming its field (298 keys and documents), and counts it
+    (measured 2026-11-30 and 2026-12-13). The answers are the same too."""
+    got = _both(rust_mongo, mongod_rs, lambda d: list(d.ts.aggregate(pipeline)), _many_series)
+    answers = {s: [_counts(a) for _, a in lines] for s, (lines, _) in got.items()}
+    assert any("docsExamined" in a for a in answers["mongod"])
+    assert answers["rust"] == answers["mongod"]
+    results = {}
+    for name, client in (("rust", rust_mongo), ("mongod", mongod_rs)):
+        db = client[fresh("ts_answer")]
+        try:
+            _many_series(db)
+            results[name] = sorted(map(str, db.ts.aggregate(pipeline)))
+        finally:
+            client.drop_database(db.name)
+    assert results["rust"] == results["mongod"]
+
+
+@pytest.mark.backlog("RM-363")
+def test_a_time_series_group_after_a_match_on_measurements_and_a_limit_counts_what_it_examined(
+    rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """mongod 8.2.11 reads 11 of 300 buckets for `{$match: {v: {$gte: 2}}},
+    {$limit: 7}` ahead of a `$group`, whatever the limit (1 to 20; 12 on some
+    runs; 16 under `{v: {$lt: 600}}`, 32 under `{v: {$gte: 400}}`; not
+    explained, measured 2026-12-07). This server counts none."""
+    pipeline = [{"$match": {"v": {"$gte": 2}}}, {"$limit": 7}, _TOTAL]
     got = _both(rust_mongo, mongod_rs, lambda d: list(d.ts.aggregate(pipeline)), _many_series)
     answers = {s: [_counts(a) for _, a in lines] for s, (lines, _) in got.items()}
     assert any("docsExamined" in a for a in answers["mongod"])
