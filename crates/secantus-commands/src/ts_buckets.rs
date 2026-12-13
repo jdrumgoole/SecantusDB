@@ -674,6 +674,17 @@ impl BucketScan {
         self.indexes.is_empty() && !self.sbe && self.trial == 0
     }
 
+    /// The scan reads the buckets through one index scan in the classic
+    /// engine, with no trial before it (a plan of one candidate).
+    pub(crate) fn one_index_scan(&self) -> bool {
+        self.indexes.len() == 1 && !self.sbe && self.trial == 0
+    }
+
+    /// The index scans the scan reads through.
+    pub(crate) fn index_scans(&self) -> usize {
+        self.indexes.len()
+    }
+
     /// The scan reads the buckets in order through no index, with no trial
     /// before it, as the slot-based engine's scan stage does (no cursor
     /// stage, and no stage whose calls the checker counts).

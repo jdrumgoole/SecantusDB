@@ -95,8 +95,19 @@ pub(crate) fn replanned(node: &Node) {
 /// run (the buckets of a time-series collection under `$lookup`): its one
 /// check, as [`planning_checks`] makes for a `COLLSCAN` (RM-1101).
 pub(crate) fn planned_collection_scan() {
+    planned_scans(0);
+}
+
+/// The checks of a plan of `index_scans` index scans the access planner
+/// builds (`makeLeafNode`, one each) and the one `prepare` makes when it
+/// is done, for a query this planner does not run (the buckets of a
+/// time-series collection): a collection scan is the case of none
+/// (RM-1101).
+pub(crate) fn planned_scans(index_scans: usize) {
     if !CHECKED.with(|c| c.replace(true)) {
-        let _ = secantus_core::deadline::check_for_interrupt();
+        for _ in 0..=index_scans {
+            let _ = secantus_core::deadline::check_for_interrupt();
+        }
     }
 }
 

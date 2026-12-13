@@ -2266,13 +2266,6 @@ fn time_series(
     // Under a collation only a meta filter that compares with no string
     // keeps its bounds (measured 8.2.11, 2026-11-28: `m < 40` beside a
     // string filter, 1,151 after the delete, RM-701).
-    if ask.collation.is_some()
-        && ask.hint.is_none()
-        && scan.filters_meta()
-        && has_string(&Bson::Document(scan.bucket_filter().clone()))
-    {
-        return Ok(None);
-    }
     let through = |name: &str,
                    bounds: Option<crate::ts_buckets::UnionScan>,
                    scan: crate::ts_buckets::BucketScan| {
@@ -2337,7 +2330,8 @@ fn time_series(
     };
     let mut scan = scan;
     scan.limit_buckets(bucket_limit(ask.pipeline, meta.as_deref()));
-    let plain_scan = scan.plain();
+    let plain_scan = scan.plain() || scan.one_index_scan();
+    let scan_leaves = scan.index_scans();
     let plain_sbe_scan = scan.plain_in_sbe();
     // A `$limit` before the `$group` ends the read once it has passed its
     // count: the stages up to the last one are a cursor of their own, which
@@ -2458,7 +2452,7 @@ fn time_series(
         cursor.cursor_stage = false;
     }
     if counted {
-        crate::explain::planned_collection_scan();
+        crate::explain::planned_scans(scan_leaves);
         cursor.modelled = true;
         cursor.counted = true;
         cursor.unpacks = true;

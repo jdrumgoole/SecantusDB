@@ -56,7 +56,7 @@ use node::{num, Stats};
 pub(crate) use parsed::parsed_query;
 pub(crate) use plan::{
     begin_operation, is_id_point, near_refusal, plan_is_cached, planned_apart,
-    planned_collection_scan, planning_scope, planning_spent, plans_again, plans_nothing,
+    planned_collection_scan, planned_scans, planning_scope, planning_spent, plans_again, plans_nothing,
     refused_plan, replanned, wildcard_hint_refusal,
 };
 use plan::{Hint, Query};
