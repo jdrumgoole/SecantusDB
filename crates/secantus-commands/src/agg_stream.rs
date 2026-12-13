@@ -2427,6 +2427,8 @@ fn time_series(
             && ask.collation.is_none()
             && ask.pipeline[..g].iter().all(|s| stage_name(s) == "$match")
             && (stage_name(&ask.pipeline[g]) == "$count" || g + 1 < ask.pipeline.len())
+            && (stage_name(&ask.pipeline[g]) == "$count"
+                || blocks_groupwise(&ask.pipeline[g]).is_some())
             && ask.pipeline[g + 1..].iter().all(|s| {
                 TIME_SERIES_COUNTED.contains(&stage_name(s))
                     || matches!(
@@ -2461,8 +2463,8 @@ fn time_series(
         head.unpacks = true;
         head.cursor_stage = false;
         head.whole = true;
-        head.group_rows = !blocks_groupwise(&group);
-        head.agg_rows = true;
+        head.group_rows = blocks_groupwise(&group) == Some(false);
+        head.agg_rows = blocks_groupwise(&group) == Some(true);
         head.nested = true;
         let blocks_at = rest
             .iter()
@@ -2503,7 +2505,9 @@ fn time_series(
         && !only_projects
         && !ask.command.contains_key("autocommit")
         && ask.collation.is_none()
-        && hoisted.last().is_some_and(|s| stage_name(s) == "$group")
+        && hoisted
+            .last()
+            .is_some_and(|s| stage_name(s) == "$group" && blocks_groupwise(s).is_some())
         && hoisted[..hoisted.len() - 1]
             .iter()
             .all(|s| stage_name(s) == "$match");
@@ -2518,8 +2522,9 @@ fn time_series(
     }
     // A `$group` the block-processing builder does not take reads its input
     // a row at a time, behind the `block_to_row` that ticks for each.
-    cursor.group_rows = slot_based && !hoisted.last().is_some_and(blocks_groupwise);
-    cursor.agg_rows = slot_based;
+    let mode = hoisted.last().and_then(blocks_groupwise);
+    cursor.group_rows = slot_based && mode == Some(false);
+    cursor.agg_rows = slot_based && mode == Some(true);
     if slot_based || rows_in_sbe {
         crate::explain::planned_collection_scan();
         cursor.modelled = true;
@@ -2580,32 +2585,68 @@ fn time_series(
     Ok(Some((cursor, Vec::new())))
 }
 
-/// A `$group` the slot-based engine runs with block processing over the
-/// unpacked buckets (`block_group`), which makes no check of its own for the
-/// rows: a field path or null for `_id`, and accumulators of the kinds it
-/// takes over a field path or a constant (the others, a `$push` or an
-/// `$addToSet`, group row by row behind a `block_to_row` that checks every
-/// 128th row).
-fn blocks_groupwise(stage: &Bson) -> bool {
-    let Some(group) = stage
-        .as_document()
-        .and_then(|d| d.get_document("$group").ok())
-    else {
-        return false;
-    };
-    let path = |v: &Bson| matches!(v, Bson::String(s) if s.starts_with('$') && !s.starts_with("$$") && !s[1..].contains('.'));
-    let id = match group.get("_id") {
-        Some(Bson::Null) => true,
-        Some(v) => path(v),
-        None => false,
-    };
-    id && group.iter().filter(|(k, _)| *k != "_id").all(|(_, acc)| {
-        acc.as_document().filter(|a| a.len() == 1).is_some_and(|a| {
-            let (op, arg) = a.iter().next().unwrap();
-            matches!(op.as_str(), "$sum" | "$min" | "$max" | "$avg")
-                && (path(arg) || matches!(arg, Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_)))
-        })
-    })
+/// Whether `stage`, a `$group` the slot-based engine runs over unpacked
+/// buckets, is built for block processing
+/// (`SlotBasedStageBuilder::buildGroupImplBlock`, r8.2.11): every accumulator
+/// has block builders (`$sum`, `$min`, `$max`, `$avg`, `$count`) and the key
+/// and the accumulators' inputs vectorize. Else it is built a row at a time
+/// behind a `block_to_row` of its input. `None` where whether an expression
+/// vectorizes is not known here.
+fn blocks_groupwise(stage: &Bson) -> Option<bool> {
+    let group = stage.as_document()?.get_document("$group").ok()?;
+    let mut block = true;
+    let mut seen: Vec<Option<bool>> = vec![group.get("_id").and_then(vectorizes)];
+    for (_, acc) in group.iter().filter(|(k, _)| *k != "_id") {
+        let (op, arg) = acc
+            .as_document()
+            .filter(|a| a.len() == 1)
+            .and_then(|a| a.iter().next())?;
+        match op.as_str() {
+            "$sum" | "$min" | "$max" | "$avg" => seen.push(vectorizes(arg)),
+            "$count" => {}
+            // Block builders too (`$top`, `$bottom`, `$topN`, `$bottomN`),
+            // whose inputs are not worked out here.
+            "$top" | "$bottom" | "$topN" | "$bottomN" => return None,
+            _ => block = false,
+        }
+    }
+    if seen.iter().any(|v| *v == Some(false)) {
+        block = false;
+    }
+    if block && seen.iter().any(Option::is_none) {
+        return None;
+    }
+    Some(block)
+}
+
+/// Whether the slot-based engine vectorizes expression `e` over blocks: an
+/// undotted field path or a constant does, a dotted path does not (block
+/// processing has no dotted references to block data), and arithmetic over
+/// those does. `None` for anything else.
+fn vectorizes(e: &Bson) -> Option<bool> {
+    match e {
+        Bson::String(s) if s.starts_with("$$") => None,
+        Bson::String(s) if s.starts_with('$') => Some(!s[1..].contains('.')),
+        Bson::String(_)
+        | Bson::Null
+        | Bson::Boolean(_)
+        | Bson::Int32(_)
+        | Bson::Int64(_)
+        | Bson::Double(_) => Some(true),
+        Bson::Array(items) => items.iter().try_fold(true, |all, v| Some(all && vectorizes(v)?)),
+        Bson::Document(d) if d.keys().all(|k| !k.starts_with('$')) => {
+            d.values().try_fold(true, |all, v| Some(all && vectorizes(v)?))
+        }
+        Bson::Document(d) if d.len() == 1 => {
+            let (op, args) = d.iter().next()?;
+            matches!(
+                op.as_str(),
+                "$add" | "$subtract" | "$multiply" | "$divide" | "$mod" | "$abs" | "$ceil" | "$floor"
+            )
+            .then(|| vectorizes(args))?
+        }
+        _ => None,
+    }
 }
 
 /// Whether a `$sort` has no key but `name`.
