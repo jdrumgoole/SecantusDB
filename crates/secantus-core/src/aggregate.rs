@@ -243,8 +243,16 @@ pub fn apply_pipeline(
                 }
             }
             let cache = sizes.as_ref().map(|(_, cache)| cache.as_slice());
-            let (out, next) =
-                window_fields_streamed(spec, docs, pipeline, i, vars, coll, false, cache)?;
+            let (out, next) = window_fields_streamed(
+                spec,
+                docs,
+                pipeline,
+                i,
+                vars,
+                coll,
+                false,
+                cache.map(|c| (c, None)),
+            )?;
             docs = out;
             i += 1 + next;
             continue;
@@ -293,6 +301,25 @@ pub fn apply_pipeline(
                 ),
                 _ => None,
             };
+            // Behind a `$sort` that set the keys, the rank holds the key it
+            // set, which the documents do not carry as a field.
+            let kept_keys: Option<Vec<Option<Bson>>> = match (resorted, cache.is_some()) {
+                (true, true) => {
+                    let fields = pipeline[i - 1]
+                        .as_document()
+                        .and_then(|d| d.get("$sort"))
+                        .map(sort_fields)
+                        .transpose()?;
+                    fields
+                        .map(|f| {
+                            docs.iter()
+                                .map(|d| sort_key_values(d, &f).map(|k| Some(Bson::Array(k))))
+                                .collect::<R<Vec<_>>>()
+                        })
+                        .transpose()?
+                }
+                _ => None,
+            };
             let (out, next) = window_fields_streamed(
                 spec,
                 docs,
@@ -301,7 +328,7 @@ pub fn apply_pipeline(
                 vars,
                 coll,
                 true,
-                cache.as_deref(),
+                cache.as_deref().map(|c| (c, kept_keys.as_deref())),
             )?;
             stores = kept.filter(|st| next == 0 && st.len() == out.len());
             docs = out;
@@ -1313,6 +1340,7 @@ fn replaced_storage(
         }
         return st;
     }
+    let metadata = s.metadata();
     let found = match root {
         Some(Bson::String(p)) if p == "$$ROOT" || p == "$$CURRENT" => return s,
         Some(Bson::String(p)) if p.starts_with('$') && !p.starts_with("$$") => {
@@ -1323,7 +1351,12 @@ fn replaced_storage(
         }
         _ => None,
     };
-    found.unwrap_or_else(|| docstore::Stored::read(memlimit::bson_len(out)))
+    // `ReplaceRootTransformation` copies the input's metadata onto the new
+    // root (`copyMetaDataFrom`): the sort key the query attached is held by
+    // the new root as well as by the document it wraps.
+    let mut st = found.unwrap_or_else(|| docstore::Stored::read(memlimit::bson_len(out)));
+    st.set_metadata(metadata);
+    st
 }
 
 /// The storage of what `$addFields` / `$set` makes of `input`
@@ -1597,7 +1630,7 @@ fn window_fields_streamed(
     vars: &Vars,
     coll: Option<&Collation>,
     presorted: bool,
-    sizes: Option<&[usize]>,
+    sizes: Option<windowfields::Cached<'_>>,
 ) -> R<(Vec<Document>, usize)> {
     let rest = &pipeline[at + 1..];
     let fused = rest
@@ -3789,6 +3822,27 @@ mod tests {
                 .sort_total_data_size
         };
         assert_eq!(sorted(vec![wrap, rank]), 5712);
+    }
+
+    #[test]
+    fn a_new_root_copies_the_metadata_of_the_root_it_wraps() {
+        // `ReplaceRootTransformation` copies the input's metadata onto the
+        // new root, so each wrap level holds the sort key the query
+        // attached once more, and the rank holds one (mongod 8.2.11,
+        // RM-10005): an internal window's `maxTotalMemoryUsageBytes` over
+        // three `{_id, x}` documents behind no `$sort`, 2352 behind one
+        // wrap and 3448 behind two. (Behind a `$sort` the command layer
+        // writes the key; `tests/backlog/test_rm_found_2026_12_13_rm1100.py`.)
+        let docs: Vec<Document> = (1..=3).map(|n| doc! {"_id": n, "x": n}).collect();
+        let wrap = doc! {"$replaceRoot": {"newRoot": {"docs": "$$ROOT"}}};
+        let window = doc! {"$_internalSetWindowFields":
+        {"sortBy": {"order": 1}, "output": {"r": {"$rank": {}}}}};
+        let memory = |pipeline: Vec<Document>| {
+            let pipeline = pipeline.into_iter().map(Bson::Document).collect();
+            memlimit::captured(|| run(docs.clone(), pipeline)).1.windows[0].max_total_memory
+        };
+        assert_eq!(memory(vec![wrap.clone(), window.clone()]), 2352);
+        assert_eq!(memory(vec![wrap.clone(), wrap, window]), 3448);
     }
 
     #[test]

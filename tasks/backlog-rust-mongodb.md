@@ -2468,41 +2468,61 @@ What is left, all on the RUST MongoDB server:
       sorts, in code of its own, outside `apply_pipeline`'s storage model.
       The faithful route, not taken here: run the desugared stages
       through `apply_pipeline` itself.
+      **Re-measured 2026-12-14 after RM-10005 and RM-1099 (the wrap's key
+      copies):** the window (1158 against mongod's 2152), the group `docs`
+      (1470 against 3096) and the sort (0 against 8208) are unchanged,
+      because `rank_prep` and `rank_fuse` never reach `apply_pipeline`'s
+      storage model, which now sizes a wrap behind a sorted input and an
+      unsorted one as mongod does (a wrap, a double wrap, an array key). Not
+      attempted: the desugared stages are three bespoke ones
+      (`$_secantusFusePrep`, `$_secantusFuse`, and `$_secantusCarry` around
+      the input's stages) whose hidden score fields stand for score
+      metadata, which the engine has no stage for (`$setMetadata` exists
+      only in the explain's synthesis, `explain/hybrid.rs`,
+      `query_shape.rs`), and the explain, `$scoreFusion` and `scoreDetails`
+      all read them. Running the fusion through `apply_pipeline` means an
+      engine `$setMetadata` and a `$sort` on `{$meta: "score"}` first, with
+      the score a copy of metadata the way `copyMetaDataFrom` carries it.
       Verify: tests/backlog/test_rm_found_2026_11_15_rm426.py::test_a_fusions_sort_reports_its_size_as_mongod_does
       Backlog-ID: RM-830
-- [ ] **A field `$project` sets to `$$ROOT` is sized short of the sort-key
-      metadata the query attaches when a later stage ranks, and so is a
-      wrap a `$sort` and a `{$meta: "sortKey"}` read follow.** mongod 8.2.11,
-      one `{_id: 1, x: 1}`, `[{$project: {docs: "$$ROOT"}}, {$setWindowFields:
-      {sortBy: {order: 1}, output: {r: {$rank: {}}}}}]`: the window's `$sort`
-      reports 769, this server 424 (with `y: 1` beside it 801, with `_id: 0`
-      609 against 415). An `$addFields` / `$set` that holds `$$ROOT` is right
-      since 2026-12-13 (`holds_root`, `added_storage`: the field holds the
-      input's own storage, metadata and all). Tried for `$project` the same
-      way (`docstore::computed_value` holding the input's storage): the
-      figure overshot mongod's by 311, so the output of an inclusion
-      `$project` and the storage its `$$ROOT` holds do not yet split the
-      metadata and the cached `_id` as mongod's `ProjectionNode` does
-      (unmeasured: `_id: 0` is 160 bytes lighter in mongod, 9 here). The
-      `$meta` case, `[{$replaceRoot: {newRoot: {docs: "$$ROOT"}}}, {$sort:
-      {"docs.x": 1}}, {$project: {k: {$meta: "sortKey"}}}]`, two documents:
-      mongod's `$sort` 1984, this server 1362 -- the command layer rewrites
-      the read to a `{$literal: []}` the sizing cannot tell from a literal,
-      so `scanned_sort_keys` never sees a read. Found 2026-12-09 working
-      RM-893.
-      Verify: tests/backlog/test_rm_found_2026_12_09_rm893.py::test_a_field_set_to_root_holds_the_scanned_sort_key
+- [ ] **A field `$project` sets to `$$ROOT` is sized short of what mongod's
+      projection holds.** mongod 8.2.11, one `{_id: 1, x: 1}`, `[{$project:
+      {docs: "$$ROOT"}}, {$setWindowFields: {sortBy: {order: 1}, output: {r:
+      {$rank: {}}}}}]`: the window's `$sort` reports 769, this server 424
+      (with `x: 1` beside it 801 against 431, with `_id: 0` 609 against
+      415). The wrap's half of this is closed (a `$replaceRoot` copies the
+      input's metadata, `copyMetaDataFrom`, 2026-12-14); the `$project` half
+      is not the key. Measured 2026-12-14: a plain inclusion
+      (`{x: 1}`) matches (404, and 395 with `_id: 0`), so the projection
+      copies no key, but a COMPUTED field is 112 bytes heavier in mongod
+      than here with no `$$ROOT` in it at all (`{y: {$literal: 1}}` 516
+      against 404, `{y: "$x"}` 516 against 404; 484 against 395 with `_id:
+      0`, 89 heavier), and what is left of the `$$ROOT` case (233 more
+      with `docs` alone, 258 with `x: 1` beside it) is not a constant, so
+      it is the held root's own size under `ProjectionNode`, not a metadata
+      figure. A port of the `$addFields` hold (`computed_value` holding the
+      input's storage) overshot by 311, as it counts a metadata copy
+      mongod's projection does not make. Model what `InclusionNode` builds
+      for a computed field first (`MutableDocument` of its own, not the
+      input's storage); then the `$$ROOT` hold falls out of it.
+      Found 2026-12-09 working RM-893.
+      Verify: tests/backlog/test_rm_found_2026_12_09_rm893.py::test_a_project_field_set_to_root_holds_the_scanned_sort_key
       Backlog-ID: RM-1099
-- [ ] **An `$_internalSetWindowFields` straight behind a wrap of `$$ROOT`
-      with no `$sort` ahead of it holds the wrapped documents short of the
-      key the query attached.** mongod 8.2.11, three `{_id, x}` documents,
-      `[{$replaceRoot: {newRoot: {docs: "$$ROOT"}}},
-      {$_internalSetWindowFields: {sortBy: {order: 1}, output: {r: {$rank:
-      {}}}}}]`: the window's `maxTotalMemoryUsageBytes` is 2352, this
-      server's 1690 (662 short, 221 a document: the empty pattern's
-      `[]` key, 311 bytes, is not all of it). Behind a `$sort` it is right
-      since RM-1100. Found 2026-12-13 working RM-1100.
-      Verify: tests/backlog/test_rm_found_2026_12_13_rm1100.py::test_an_unsorted_wrap_ahead_of_an_internal_window_holds_the_scanned_key
-      Backlog-ID: RM-10005
+- [ ] **An `$addFields` or `$project` straight ahead of an unsorted
+      `$_internalSetWindowFields` does not carry the key the query
+      attached.** mongod 8.2.11, one `{_id: 1, x: 1}`, `[{$addFields: {y:
+      1}}, {$_internalSetWindowFields: {sortBy: {order: 1}, output: {r:
+      {$rank: {}}}}}]`: `maxTotalMemoryUsageBytes` 948, this server 637 (two
+      documents 1512 against 890; `{$project: {docs: "$$ROOT"}}` 1185
+      against 840). The same window with nothing ahead of it is right (820),
+      and so is a wrap (RM-10005, closed 2026-12-14): the stage reads the
+      key, so the query attaches the empty pattern's, and an `$addFields`'
+      output, which mutates a copy of the input's storage, holds it. Behind
+      a `$sort` ahead of the `$addFields` the figure is 868 against this
+      server's 905, so the added field's own size is also off there.
+      Found 2026-12-14 working RM-10005.
+      Verify: tests/backlog/test_rm_found_2026_12_14_rm10005.py::test_an_added_field_ahead_of_an_unsorted_internal_window_holds_the_key
+      Backlog-ID: RM-10006
 
 ### 7.074 Change streams, command by command -- 2026-10-11
 
