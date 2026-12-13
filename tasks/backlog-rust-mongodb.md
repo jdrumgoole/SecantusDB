@@ -899,7 +899,7 @@ These are explicit non-goals. Don't add them without a reason.
         `$out` / `$merge`, a `$group`
         run classic over the cursor stage (a `$bucket` of 400 buckets: 16
         and a `getMore` of 4 on mongod), one over a
-        view or a time-series collection;
+        view or (blocking stages of) a time-series collection;
       - a write whose write concern waits in a way not modelled: `fsync`,
         a numbered `w` above 1, a tag, `w: 0`, or `majority` with `j:
         false` (mongod 8.2.11 counts 13 for it, as for `majority`, and
@@ -1116,15 +1116,58 @@ These are explicit non-goals. Don't add them without a reason.
       batch of groups that fills exactly leaves the cursor open), and a
       `$project` and a `$sort` after one (the cursor stage pulls the plan's
       rows, the sort all of them).
-      What is still open: an aggregate over a time-series collection prints no
-      count at all, nor does a `$unionWith` of one (mongod resolves it as a
-      view over the buckets collection: the cursor stage over the buckets, the
-      `$_internalUnpackBucket` and the stages of the union's pipeline, each
-      call a tick of the sub-pipeline's checker; 8 over 5 local documents and
-      40 measurements, 6 on the same read at the top); a `pipeline` `$lookup`
-      whose first stage no `let` variable reaches but a later one does behind
-      a stage that is not a `$match` (the cache serves a prefix; `$match`es in
-      a row are one stage and count as one). A
+      Since 2026-12-13 an aggregate over a time-series collection counts as
+      mongod's (r8.2.11, `test_an_aggregate_of_a_time_series_collection_counts_
+      its_interrupt_checks`, 34 shapes, and sweeps of about 270 more over
+      bucket and measurement counts, batch sizes and stage mixes), as does a
+      `$unionWith` of one (`test_a_union_of_a_time_series_collection_counts_
+      its_interrupt_checks`, 10 shapes, and sweeps of about 60 more) and a
+      `pipeline` `$lookup` whose first correlated stage is not its first
+      (`test_a_pipeline_lookup_behind_a_cached_prefix_counts_its_interrupt_
+      checks`, 8 shapes, and sweeps of about 70 more).
+      `runAggregate` takes the view's locks, finds a view, lets them go and
+      runs the resolved pipeline over the buckets under locks of its own
+      (`runAggregateOnView`): the global IS twice, a grant and a check each
+      (`statement_rounds`), and the cursor stage takes it again for each
+      buffer it loads. The pipeline is `$cursor` over the buckets,
+      `$_internalUnpackBucket` and the stages after it as the optimizer
+      leaves them (`hoist_runnable`): the unpacking stage's `getNext` is the
+      call that pulls each measurement and the cursor stage's the call that
+      fetches each bucket (`Buffered::sizes`, `AggStream::read_extra`), one
+      more of each at the end, every call a tick of the pipeline's checker. The
+      unpacking stage's `doOptimizeAt` takes the `$match`es that follow it in
+      as its event filter, so they are no stage of their own (a document it
+      drops makes no `getNext`, and the bucket fetches it owed go to the next
+      document it passes on), or, with no event filter, the exclusion
+      `$project` (`extractOrBuildProjectToInternalize` needs
+      `!_eventFilter`, and a `$match` behind the absorbed projection stays a
+      stage, `hasAlreadyAbsorbedProjectSpec`): one or the other. A `$limit`
+      the unpacking pushes below it fills the cursor stage's buffer to the
+      count. A `$unionWith` of a time-series collection builds the same
+      sub-pipeline when the cursor reaches the union, planned afresh and
+      locked again. The sequential document cache of a `$lookup`'s
+      sub-pipeline (`DocumentSourceSequentialDocumentCache::doOptimizeAt`)
+      stands behind the stages no `let` variable reaches: the first local
+      document runs them (cursor stage, planner, locks, stages) and the cache
+      keeps what they pass on, and each document, the first included, reads
+      the cache as the cursor stage of the stages behind it, a tick of the
+      checker for each kept document and the end, with no query, lock or
+      plan of its own (`run_cached_suffix`).
+      What is still open: an aggregate over a time-series collection with a
+      `$sort`, `$group` or `$count`, an inclusion `$project` or a `$match` on
+      measurements read in the slot-based engine, a `$replaceRoot` or
+      `$replaceWith`, a stage that names the meta field (the unpacking stage
+      pushes parts of it below itself: `extractProjectForPushDown`,
+      `pushDownComputedMetaProjection`), a collation, a hint or an index of
+      the collection's own (the planner's scan of the buckets), a statement
+      inside a transaction; a `$unionWith` of one with a `$match` behind a
+      stage of its pipeline (the optimizer moves a `$match` of the outer
+      pipeline ahead of the union and leaves a copy at the end of the union's
+      pipeline, which mongod does not move ahead of the stage before it
+      there, while a `$match` the user wrote in the union's pipeline is
+      moved: the two are not told apart here); and a `pipeline` `$lookup`
+      whose cached prefix holds a `$skip`, `$limit` or `$unwind`, or whose
+      stages behind the cache block. A
       foreign collection with a sparse, partial, hashed, compound or
       wildcard index, or a join under a collation, counts as mongod's
       already; and the wider `$unionWith`, `$facet` and `$sample` shapes
@@ -1141,7 +1184,7 @@ These are explicit non-goals. Don't add them without a reason.
       checker, with the plan cache's entry shared by queries of one shape
       (`test_a_lookup_whose_sub_pipeline_blocks_counts_its_interrupt_checks`,
       `test_a_lookup_followed_by_a_lookup_or_an_unwind_counts_its_interrupt_checks`).
-      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_lookup_shape_not_yet_modelled_counts_its_interrupt_checks
+      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_shape_not_yet_modelled_counts_its_interrupt_checks
       Backlog-ID: RM-1101
 - [ ] **A `createIndexes` that fails, and the other DDL, print no
       `numInterruptChecks`.** mongod 8.2.11 counts `create` 13 and `drop` 17

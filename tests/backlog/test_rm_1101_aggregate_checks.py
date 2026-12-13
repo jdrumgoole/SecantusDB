@@ -18,7 +18,11 @@ cache entry (a sub-pipeline's query is planned through the collection's
 plan cache), a `$unionWith` of a view, with a pipeline or with a stage
 after it, a `$match` the optimizer moves ahead of a nested `$lookup`, and a
 plain `$lookup` beside one over a view or a time-series collection.
-Fixed, 2026-12-10: `$sample`
+Fixed, 2026-12-13: an aggregate over a time-series collection (the buckets
+read in order through a cursor stage and the unpacking stage), a
+`$unionWith` of one, and a `pipeline` `$lookup` whose first correlated stage
+is not its first (the sequential document cache over the stages ahead of
+it). Fixed, 2026-12-10: `$sample`
 (through the random cursor or a top-k sorter), `$facet` (its tee buffer) and
 `$unionWith` (a sub-pipeline with a checker of its own).
 
@@ -41,11 +45,12 @@ def _checks(
     pipeline: list,
     setup: Any = seed,
     commands: tuple[str, ...] = ("aggregate",),
+    coll: str = "c",
     **options: Any,
 ) -> list:
     with no_timed_yields(client):
         lines, _ = logged(
-            client, is_mongod, setup, lambda d: list(d.c.aggregate(pipeline, **options))
+            client, is_mongod, setup, lambda d: list(d[coll].aggregate(pipeline, **options))
         )
     return [
         a.get("numInterruptChecks")
@@ -1781,32 +1786,261 @@ def test_a_limit_behind_a_union_that_unwinds_one_document_in_batches_counts_its_
     assert _checks(rust_mongo, False, pipeline, _seed_one_unwinding, both, batchSize=7) == theirs
 
 
-# Shapes still open: (pipeline, options, setup), what mongod 8.2.11 counted
-# and this server does not (2026-12-12). An aggregate over a time-series
-# collection prints no count at all, as a `$unionWith` of one.
-_STILL_OPEN = {
-    "a union of a time-series collection": (
-        [{"$unionWith": "t"}],
+_TS_FIELD = {"$addFields": {"q": 1}}
+_TS_SCAN = {
+    "no stage, one bucket": ([], {}, (1, 40, 1, True)),
+    "no stage, four buckets": ([], {}, (1, 200, 1, True)),
+    "no stage, a bucket each": ([], {}, (1, 200, 61, False)),
+    "no stage, 3,000 measurements": ([], {}, (1, 3000, 1, True)),
+    "no stage, 3,000 buckets": ([], {}, (1, 3000, 61, False)),
+    "no stage, in batches of 3": ([], {"batchSize": 3}, (1, 200, 1, True)),
+    "no stage, in batches of 50": ([], {"batchSize": 50}, (1, 400, 1, True)),
+    "an addFields": ([_TS_FIELD], {}, (1, 3000, 1, True)),
+    "an addFields, a bucket each": ([_TS_FIELD], {}, (1, 3000, 61, False)),
+    "an addFields, in batches": ([_TS_FIELD], {"batchSize": 50}, (1, 400, 1, True)),
+    "a set and an unset": ([{"$set": {"q": 1}}, {"$unset": "x"}], {}, (1, 3000, 1, True)),
+    "an exclusion project the unpacking takes in": (
+        [{"$project": {"x": 0}}],
         {},
-        _time_series_setup(5, 40, 1, True),
+        (1, 3000, 1, True),
     ),
-    "a union of a time-series collection, in batches": (
-        [{"$unionWith": "t"}],
-        {"batchSize": 3},
-        _time_series_setup(5, 200, 1, True),
+    "two exclusion projects": (
+        [{"$project": {"x": 0}}, {"$project": {"q": 0}}],
+        {},
+        (1, 3000, 1, True),
+    ),
+    "an exclusion project behind a skip": (
+        [{"$skip": 10}, {"$project": {"x": 0}}],
+        {},
+        (1, 3000, 1, True),
+    ),
+    "a skip": ([{"$skip": 500}], {}, (1, 3000, 1, True)),
+    "a skip and a limit": ([{"$skip": 100}, {"$limit": 300}], {}, (1, 3000, 61, False)),
+    "a limit behind an addFields": ([_TS_FIELD, {"$limit": 700}], {}, (1, 3000, 1, True)),
+    "a limit the unpacking takes below it": ([{"$limit": 500}], {}, (1, 3000, 1, True)),
+    "a small limit": ([{"$limit": 5}], {}, (1, 3000, 1, True)),
+    "a match the unpacking takes in": ([{"$match": {"x": {"$lt": 5}}}], {}, (1, 3000, 1, True)),
+    "a match that passes all": ([{"$match": {"x": {"$gte": 0}}}], {}, (1, 3000, 1, True)),
+    "a match that passes none": ([{"$match": {"x": {"$gt": 100}}}], {}, (1, 3000, 1, True)),
+    "a match, a bucket each": ([{"$match": {"x": {"$lt": 5}}}], {}, (1, 3000, 61, False)),
+    "a match on a field the buckets never hold": (
+        [{"$match": {"x": 3}}],
+        {},
+        (1, 250, 300, False),
+    ),
+    "a match then an addFields": (
+        [{"$match": {"x": {"$lt": 5}}}, _TS_FIELD],
+        {},
+        (1, 3000, 1, True),
+    ),
+    "an addFields then a match the optimizer moves ahead of it": (
+        [_TS_FIELD, {"$match": {"x": {"$lt": 5}}}],
+        {},
+        (1, 3000, 1, True),
+    ),
+    "a match behind an exclusion project of its field": (
+        [{"$project": {"x": 0}}, {"$match": {"x": {"$lt": 5}}}],
+        {"batchSize": 7},
+        (1, 1300, 7, True),
+    ),
+    "an unwind": (
+        [{"$addFields": {"arr": [1, 2, 3]}}, {"$unwind": "$arr"}],
+        {},
+        (1, 3000, 1, True),
+    ),
+    "an unwind in batches": (
+        [{"$addFields": {"arr": [1, 2, 3]}}, {"$unwind": "$arr"}],
+        {"batchSize": 100},
+        (1, 400, 1, True),
+    ),
+    "an unwind of a field that is no array": ([{"$unwind": "$x"}], {}, (1, 3000, 1, True)),
+    "an unwind then a match": (
+        [{"$addFields": {"arr": [1, 2]}}, {"$unwind": "$arr"}, {"$match": {"arr": 2}}],
+        {},
+        (1, 3000, 61, False),
+    ),
+    "an unwind then a limit": (
+        [{"$addFields": {"arr": [1, 2]}}, {"$unwind": "$arr"}, {"$limit": 700}],
+        {},
+        (1, 3000, 61, False),
+    ),
+    "an unwind of an empty array": (
+        [{"$addFields": {"arr": []}}, {"$unwind": "$arr"}],
+        {},
+        (1, 3000, 61, False),
+    ),
+    "a match ahead of an exclusion project the unpacking leaves": (
+        [{"$match": {"x": {"$lt": 5}}}, {"$project": {"meta": 0}}],
+        {},
+        (1, 3000, 1, True),
+    ),
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("label", list(_TS_SCAN))
+def test_an_aggregate_of_a_time_series_collection_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str
+) -> None:
+    """A classic read of the buckets in order, unpacked, through stages
+    whose calls are counted: mongod 8.2.11 (2026-12-13) resolves the
+    collection as a view, takes the global lock for the view, for the
+    buckets and for each buffer its cursor stage loads (32 buckets, then
+    twice as many), and ticks the pipeline's checker for each `getNext` of
+    the unpacking stage (one a measurement) and of the cursor stage (one a
+    bucket); a `$match` the unpacking takes in as its event filter, or an
+    exclusion `$project` (not both: the filter bars the projection and the
+    projection the next `$match`), is no stage of its own. This server
+    printed no count at all."""
+    pipeline, options, shape = _TS_SCAN[label]
+    setup = _time_series_setup(*shape)
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both, "t", **options)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both, "t", **options) == theirs
+
+
+_UNION_OF_TS = {
+    "a union": ([{"$unionWith": "t"}], {}, (5, 40, 1, True)),
+    "a union, in batches": ([{"$unionWith": "t"}], {"batchSize": 3}, (5, 200, 1, True)),
+    "a union over many measurements": ([{"$unionWith": "t"}], {}, (5, 2000, 1, True)),
+    "a union over many buckets": ([{"$unionWith": "t"}], {}, (5, 2000, 61, False)),
+    "a union and many local documents": ([{"$unionWith": "t"}], {}, (300, 2000, 61, False)),
+    "a union with a pipeline": (
+        [{"$unionWith": {"coll": "t", "pipeline": [{"$match": {"x": {"$lt": 5}}}]}}],
+        {},
+        (5, 2000, 1, True),
+    ),
+    "a union with an addFields": (
+        [{"$unionWith": {"coll": "t", "pipeline": [_TS_FIELD]}}],
+        {"batchSize": 50},
+        (40, 2500, 61, False),
+    ),
+    "a union after an addFields": (
+        [{"$addFields": {"w": 1}}, {"$unionWith": "t"}],
+        {},
+        (5, 700, 1, True),
+    ),
+    "a union before an addFields": (
+        [{"$unionWith": "t"}, {"$addFields": {"w": 1}}],
+        {},
+        (5, 700, 1, True),
+    ),
+    "a union before a skip": ([{"$unionWith": "t"}, {"$skip": 3}], {}, (5, 700, 1, True)),
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("label", list(_UNION_OF_TS))
+def test_a_union_of_a_time_series_collection_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str
+) -> None:
+    """`$unionWith` of a time-series collection (mongod 8.2.11, 2026-12-13):
+    the view's unpacking stage and the union's own, over a cursor stage on
+    the buckets with a checker of its own, planned and locked when the
+    cursor reaches the union (8 over 5 local documents and 40 measurements;
+    this server printed none)."""
+    pipeline, options, (local, foreign, step, meta) = _UNION_OF_TS[label]
+    setup = _time_series_setup(local, foreign, step, meta)
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both, **options)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both, **options) == theirs
+
+
+_PREFIX_LET = {"v": "$x", "w": "$y"}
+_PREFIX_EQ = {"$match": {"$expr": {"$eq": ["$x", "$$v"]}}}
+_PREFIX_SHAPES = {
+    "an addFields then one that reads the variable": (
+        [{"$addFields": {"w": 1}}, {"$addFields": {"z": "$$v"}}],
+        (30, 40),
+    ),
+    "an addFields then one that reads the variable, over 300": (
+        [{"$addFields": {"w": 1}}, {"$addFields": {"z": "$$v"}}],
+        (300, 40),
+    ),
+    "an addFields then one that reads the variable, over 12": (
+        [{"$addFields": {"w": 1}}, {"$addFields": {"z": "$$v"}}],
+        (12, 40),
+    ),
+    "two uncorrelated stages, then the variable": (
+        [{"$addFields": {"w": 1}}, {"$set": {"w2": 2}}, {"$addFields": {"z": "$$v"}}],
+        (30, 40),
+    ),
+    "the variable, then an uncorrelated stage": (
+        [{"$addFields": {"w": 1}}, {"$addFields": {"z": "$$v"}}, {"$addFields": {"t": 3}}],
+        (30, 40),
+    ),
+    "a project, then the variable": (
+        [{"$project": {"x": 1}}, {"$addFields": {"z": "$$v"}}],
+        (300, 40),
+    ),
+    "a match, then the variable": ([{"$match": {"y": 1}}, {"$addFields": {"z": "$$v"}}], (30, 40)),
+    "an addFields that writes the field a match then reads": (
+        [{"$addFields": {"x": {"$add": ["$x", 0]}}}, _PREFIX_EQ],
+        (30, 40),
+    ),
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("label", list(_PREFIX_SHAPES))
+def test_a_pipeline_lookup_behind_a_cached_prefix_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str
+) -> None:
+    """The sequential document cache of a `$lookup`'s sub-pipeline stands
+    behind the stages no `let` variable reaches (mongod 8.2.11, 2026-12-13):
+    the first local document runs them and the cache keeps what they pass
+    on, each later one reads the cache (a tick of the checker for each
+    kept document and the end) and runs the stages behind it. This server
+    printed none for a first correlated stage that is not the first."""
+    stages, (n, m) = _PREFIX_SHAPES[label]
+    pipeline = [{"$lookup": {"from": "f", "let": _PREFIX_LET, "pipeline": stages, "as": "j"}}]
+    setup = _seed_foreign(n, m)
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
+
+
+# Shapes still open: (pipeline, options, shape of the time-series
+# collection), what mongod 8.2.11 counted and this server does not
+# (2026-12-13): an aggregate of a time-series collection with a blocking
+# stage, an inclusion `$project` or a `$replaceRoot` the slot-based engine or
+# the unpacking stage takes, or a `$match` that follows a `$unionWith` of one
+# behind a stage of the union's pipeline.
+_STILL_OPEN = {
+    "a sort": ([{"$sort": {"x": 1}}], {}, "t", (1, 200, 1, True)),
+    "a group": ([{"$group": {"_id": "$x", "n": {"$sum": 1}}}], {}, "t", (1, 200, 1, True)),
+    "an inclusion project": ([{"$project": {"x": 1}}], {}, "t", (1, 200, 1, True)),
+    "a replaceRoot": (
+        [{"$replaceRoot": {"newRoot": "$$ROOT"}}],
+        {},
+        "t",
+        (1, 1000, 1, True),
+    ),
+    "a union before a match behind a stage of its pipeline": (
+        [
+            {"$unionWith": {"coll": "t", "pipeline": [_TS_FIELD]}},
+            {"$match": {"x": {"$lt": 9}}},
+        ],
+        {},
+        "c",
+        (5, 700, 1, True),
     ),
 }
 
 
 @pytest.mark.backlog("RM-1101")
 @pytest.mark.parametrize("label", list(_STILL_OPEN))
-def test_a_lookup_shape_not_yet_modelled_counts_its_interrupt_checks(
+def test_a_shape_not_yet_modelled_counts_its_interrupt_checks(
     rust_mongo: Any, mongod_rs: Any, label: str
 ) -> None:
     """Shapes mongod 8.2.11 counts checks for and this server counts
-    another number (or none) for (2026-12-12)."""
-    pipeline, options, setup = _STILL_OPEN[label]
+    another number (or none) for (2026-12-13)."""
+    pipeline, options, coll, shape = _STILL_OPEN[label]
+    setup = _time_series_setup(*shape)
     both = ("aggregate", "getMore")
-    theirs = _checks(mongod_rs, True, pipeline, setup, both, **options)
+    theirs = _checks(mongod_rs, True, pipeline, setup, both, coll, **options)
     assert theirs and all(c is not None for c in theirs), theirs
-    assert _checks(rust_mongo, False, pipeline, setup, both, **options) == theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both, coll, **options) == theirs

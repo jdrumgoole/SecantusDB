@@ -496,6 +496,8 @@ pub(crate) struct Buffered {
     pub keys: i64,
     /// The buckets that passed the filter and were unpacked.
     pub buckets: usize,
+    /// How many measurements each of those buckets unpacked to, in order.
+    pub sizes: Vec<usize>,
 }
 
 impl BucketScan {
@@ -666,6 +668,12 @@ impl BucketScan {
         self.trial = buckets;
     }
 
+    /// The scan reads the buckets in order by the classic engine, through no
+    /// index, with no trial before it.
+    pub(crate) fn plain(&self) -> bool {
+        self.indexes.is_empty() && !self.sbe && self.trial == 0
+    }
+
     /// How many buckets the cursor stage's next buffer takes: each buffer
     /// reaches the next of 32, 96, 224, ... buckets in all (the sizes 32, 64,
     /// 128, ... that doubling gives, measured 8.2.11, 2026-11-28), and the
@@ -701,6 +709,7 @@ impl BucketScan {
             examined: 0,
             keys: 0,
             buckets: 0,
+            sizes: Vec::new(),
         };
         let (mut count, mut bytes) = (0usize, 0usize);
         for raw in rows {
@@ -743,12 +752,14 @@ impl BucketScan {
             }
             bytes += raw.len();
             count += 1;
+            let before = out.docs.len();
             for m in crate::ts_store::unpack(&document, &self.layout)? {
                 out.docs.push(
                     crate::bsondoc::to_vec(&m)
                         .map_err(|e| CommandError::new(8, "UnknownError", e.to_string()))?,
                 );
             }
+            out.sizes.push(out.docs.len() - before);
         }
         out.buckets = count;
         self.taken += count;
@@ -773,6 +784,7 @@ impl BucketScan {
             examined: 0,
             keys: 0,
             buckets: 0,
+            sizes: Vec::new(),
         };
         let (mut count, mut bytes) = (0usize, 0usize);
         const CHUNK: usize = 64;
@@ -860,12 +872,14 @@ impl BucketScan {
                 }
                 bytes += raw.len();
                 count += 1;
+                let before = out.docs.len();
                 for m in crate::ts_store::unpack(&document, &self.layout)? {
                     out.docs.push(
                         crate::bsondoc::to_vec(&m)
                             .map_err(|e| CommandError::new(8, "UnknownError", e.to_string()))?,
                     );
                 }
+                out.sizes.push(out.docs.len() - before);
             }
             if stopped {
                 out.buckets = count;
