@@ -107,7 +107,12 @@ fn plain_union<'a>(storage: &dyn Storage, db: &str, stage: &'a Bson) -> Option<&
 /// whose pipeline holds only stages [`time_series`] counts: mongod resolves
 /// it as a view over the buckets, so its sub-pipeline is the unpacking, then
 /// the union's own stages (RM-1101).
-fn time_series_union<'a>(storage: &dyn Storage, db: &str, stage: &'a Bson) -> Option<&'a str> {
+fn time_series_union<'a>(
+    storage: &dyn Storage,
+    db: &str,
+    command: &Document,
+    stage: &'a Bson,
+) -> Option<(&'a str, usize)> {
     let (from, user): (&str, &[Bson]) = match stage.as_document()?.get("$unionWith")? {
         Bson::String(s) => (s.as_str(), &[]),
         Bson::Document(d) => (
@@ -121,15 +126,23 @@ fn time_series_union<'a>(storage: &dyn Storage, db: &str, stage: &'a Bson) -> Op
         return None;
     }
     let meta = crate::timeseries::Fields::of(&options).and_then(|f| f.meta);
-    // A `$match` behind another stage is either the union's own, which the
-    // optimizer moves ahead of it, or the copy `duplicateAcrossUnion`
-    // appended, which stays where it was put (measured 8.2.11, 2026-12-13:
-    // `[$unionWith: {pipeline: [$addFields]}, $match]` ticks the `$match`
-    // as a stage of its own): the two are not told apart here.
-    let moved = user.iter().enumerate().any(|(i, s)| {
-        stage_name(s) == "$match" && user[..i].iter().any(|b| stage_name(b) != "$match")
-    });
-    if moved {
+    // The stages behind the union that the optimizer moved ahead of it are
+    // copied to the end of its pipeline once that was optimized
+    // (`duplicateAcrossUnion`): they stay where they were put, while a
+    // `$match` the user wrote behind another stage of it is moved ahead
+    // (measured 8.2.11, 2026-12-13).
+    let kept = union_copies(command, stage)?;
+    let written = &user[..user.len().checked_sub(kept)?];
+    // Where the optimizer reorders what the user wrote past a `$project`, or
+    // reorders the copies among themselves, the count is not modelled.
+    let later_match = |stages: &[Bson]| {
+        stages.iter().enumerate().any(|(i, s)| {
+            stage_name(s) == "$match" && stages[..i].iter().any(|b| stage_name(b) != "$match")
+        })
+    };
+    if later_match(&user[user.len() - kept..])
+        || (later_match(written) && written.iter().any(|s| stage_name(s) == "$project"))
+    {
         return None;
     }
     user.iter()
@@ -137,7 +150,33 @@ fn time_series_union<'a>(storage: &dyn Storage, db: &str, stage: &'a Bson) -> Op
             TIME_SERIES_COUNTED.contains(&stage_name(s))
                 && (stage_name(s) == "$match" || !names_field(s, meta.as_deref()))
         })
-        .then_some(from)
+        .then_some((from, kept))
+}
+
+/// How many stages at the end of the pipeline of `stage`, a `$unionWith` of
+/// the pipeline the optimizer left, are copies it was given of the stages
+/// behind it: the pipeline as the command wrote it (`command`'s) is a prefix
+/// of it. `None` where no union of the command's is.
+fn union_copies(command: &Document, stage: &Bson) -> Option<usize> {
+    let pipeline_of = |stage: &Bson| -> Option<(String, Vec<Bson>)> {
+        match stage.as_document()?.get("$unionWith")? {
+            Bson::String(s) => Some((s.clone(), Vec::new())),
+            Bson::Document(d) => Some((
+                d.get_str("coll").ok()?.to_string(),
+                d.get_array("pipeline").cloned().unwrap_or_default(),
+            )),
+            _ => None,
+        }
+    };
+    let (coll, optimized) = pipeline_of(stage)?;
+    command
+        .get_array("pipeline")
+        .ok()?
+        .iter()
+        .filter_map(pipeline_of)
+        .filter(|(c, written)| *c == coll && optimized.starts_with(written))
+        .map(|(_, written)| optimized.len() - written.len())
+        .min()
 }
 
 /// The stages [`time_series`] counts the interrupt checks of, behind the
@@ -820,6 +859,10 @@ pub(crate) struct Ask<'a> {
     pub collation: Option<&'a secantus_core::collation::Collation>,
     /// The cursor names the collection it reads, not a view over it.
     pub direct: bool,
+    /// How many stages at the end of `pipeline` the optimizer did not
+    /// touch: the copies a `$unionWith` was given of the stages behind it
+    /// (`duplicateAcrossUnion`), added after its sub-pipeline was optimized.
+    pub kept: usize,
 }
 
 /// An opened cursor: the reply, and the first batch that goes in it.
@@ -945,6 +988,7 @@ fn build(
         command: ask.command,
         collation: ask.collation,
         direct: ask.direct,
+        kept: 0,
     };
     build_read(storage, &ask, buffered)
 }
@@ -1149,6 +1193,7 @@ fn group_over_lookups(
         command: ask.command,
         collation: ask.collation,
         direct: ask.direct,
+        kept: 0,
     };
     let Some((mut cursor, indexes)) = build_read(storage, &inner, false)? else {
         return Ok(None);
@@ -1200,6 +1245,7 @@ fn blocking_behind_lookups(
         command: ask.command,
         collation: ask.collation,
         direct: ask.direct,
+        kept: 0,
     };
     let Some((mut cursor, indexes)) = build_read(storage, &head, false)? else {
         return Ok(None);
@@ -1418,7 +1464,7 @@ fn build_read(
                 || (stage_name(s) == "$unionWith"
                     && (plain_union(storage, ask.db, s).is_some()
                         || documents_union(s).is_some()
-                        || (time_series_union(storage, ask.db, s).is_some()
+                        || (time_series_union(storage, ask.db, ask.command, s).is_some()
                             && !ask.command.contains_key("autocommit"))))
                 || pipeline_lookup(
                     crate::explain::is_id_point(&query.filter) || !sbe || mixed,
@@ -2160,7 +2206,21 @@ fn time_series_read(
     }
     // mongod rewrites a `$group` on the meta field that only counts to a
     // group over the buckets themselves, in the classic engine.
-    let hoisted = crate::explain::hoist::hoist_runnable(ask.pipeline);
+    // A copy at the end stays a stage of its own, unless only `$match`es
+    // stand ahead of it: those the unpacking stage takes in the read.
+    let mut user_len = ask.pipeline.len() - ask.kept.min(ask.pipeline.len());
+    if ask.pipeline[..user_len]
+        .iter()
+        .all(|s| stage_name(s) == "$match")
+    {
+        user_len += ask.pipeline[user_len..]
+            .iter()
+            .take_while(|s| stage_name(s) == "$match")
+            .count();
+    }
+    let mut hoisted = crate::explain::hoist::hoist_runnable(&ask.pipeline[..user_len]);
+    let user_hoisted = hoisted.len();
+    hoisted.extend(ask.pipeline[user_len..].iter().cloned());
     let sbe =
         crate::explain::sbe_pushdown(storage, ask.db, ask.coll, &hoisted, None, None).is_some();
     if !meta_group && sbe {
@@ -2222,7 +2282,7 @@ fn time_series_read(
     // over the buckets, or a filter whose fields are not plain paths, is
     // read whole.
     if !own.is_empty() {
-        let filter = crate::explain::pipeline_canonical(ask.coll, ask.pipeline).filter;
+        let filter = crate::explain::pipeline_canonical(ask.coll, &ask.pipeline[..user_len]).filter;
         let mut paths = Vec::new();
         if !filter_paths(&filter, &mut paths)
             || paths
@@ -2260,7 +2320,7 @@ fn time_series_read(
         },
     };
     let default_index = default_index.map(|(name, _)| name);
-    let filter = crate::explain::pipeline_canonical(ask.coll, ask.pipeline).filter;
+    let filter = crate::explain::pipeline_canonical(ask.coll, &ask.pipeline[..user_len]).filter;
     // Under a collation the buckets are read in order through the cursor
     // stage, as with none (measured 8.2.11: 2,303 after the delete, RM-701),
     // each batch matched under it. `control.min` / `control.max` compare
@@ -2536,9 +2596,7 @@ fn time_series_read(
             .all(|s| stage_name(s) == "$match");
     // The same engine runs a `$match` and a `$project` over the buckets:
     // no cursor stage, and the rows come through `block_to_row`.
-    let rows_in_sbe = per_bucket
-        && plain_sbe_scan
-        && ask.collation.is_none();
+    let rows_in_sbe = per_bucket && plain_sbe_scan && ask.collation.is_none();
     if rows_in_sbe {
         cursor.block_rows = true;
     }
@@ -2566,7 +2624,7 @@ fn time_series_read(
         // (`DocumentSourceInternalUnpackBucket::doOptimizeAt`): they are no
         // stages of their own. A `$match` behind the projection stays one
         // (`hasAlreadyAbsorbedProjectSpec`).
-        let matches = hoisted
+        let matches = hoisted[..user_hoisted]
             .iter()
             .take_while(|s| stage_name(s) == "$match")
             .count();
@@ -2687,9 +2745,10 @@ fn bounded_sort_read(
     if listed.iter().any(|spec| {
         spec.get_str("name")
             .is_ok_and(|n| n != "_id_" && Some(n) != default_name.as_deref())
-            && spec
-                .get_document("key")
-                .is_ok_and(|k| k.keys().any(|f| root(f) == time || f.starts_with("control.")))
+            && spec.get_document("key").is_ok_and(|k| {
+                k.keys()
+                    .any(|f| root(f) == time || f.starts_with("control."))
+            })
     }) {
         return Ok(None);
     }
@@ -3742,6 +3801,7 @@ impl AggStream {
             command: &self.command,
             collation: self.collation.as_ref(),
             direct: false,
+            kept: 0,
         };
         let blocking = split_blocking(&pipeline).1;
         let blocked = prefix.is_none() && !blocking.is_empty();
@@ -3927,6 +3987,7 @@ impl AggStream {
             command: &self.command,
             collation: self.collation.as_ref(),
             direct: false,
+            kept: 0,
         };
         let mut inner = AggStream::new(Feed::Read(docs), Some(FIRST_BUFFER), suffix.to_vec(), &ask);
         inner.modelled = true;
@@ -4209,6 +4270,7 @@ impl AggStream {
                     command: &self.command,
                     collation: self.collation.as_ref(),
                     direct: false,
+                    kept: 0,
                 };
                 let queue = crate::util::encode_docs(vec![Document::new()])?;
                 let mut inner =
@@ -4226,7 +4288,9 @@ impl AggStream {
         // A union of a time-series collection reads the buckets through the
         // cursor stage and the unpacking stage, as the whole pipeline does.
         if self.counted {
-            if let Some(from) = time_series_union(storage, &self.db, &self.stages[at]) {
+            if let Some((from, kept)) =
+                time_series_union(storage, &self.db, &self.command, &self.stages[at])
+            {
                 let user = match &spec {
                     Bson::Document(d) => d.get_array("pipeline").cloned().unwrap_or_default(),
                     _ => Vec::new(),
@@ -4242,6 +4306,7 @@ impl AggStream {
                     command: &self.command,
                     collation: self.collation.as_ref(),
                     direct: false,
+                    kept,
                 };
                 crate::explain::plans_again();
                 let built = time_series(storage, &ask);
@@ -4311,6 +4376,7 @@ impl AggStream {
                 command: &self.command,
                 collation: self.collation.as_ref(),
                 direct: false,
+                kept: 0,
             };
             let counted =
                 self.counted && plain_union(storage, &self.db, &self.stages[at]).is_some();

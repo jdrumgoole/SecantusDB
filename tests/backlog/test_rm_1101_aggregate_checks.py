@@ -1931,6 +1931,46 @@ _UNION_OF_TS = {
         (5, 700, 1, True),
     ),
     "a union before a skip": ([{"$unionWith": "t"}, {"$skip": 3}], {}, (5, 700, 1, True)),
+    "a union before a match behind a stage of its pipeline": (
+        [{"$unionWith": {"coll": "t", "pipeline": [_TS_FIELD]}}, {"$match": {"x": {"$lt": 9}}}],
+        {},
+        (5, 700, 1, True),
+    ),
+    "a union with a match, before a match": (
+        [
+            {"$unionWith": {"coll": "t", "pipeline": [{"$match": {"x": {"$lt": 9}}}]}},
+            {"$match": {"x": {"$lt": 9}}},
+        ],
+        {},
+        (5, 700, 1, True),
+    ),
+    "a union with two matches behind a stage": (
+        [
+            {
+                "$unionWith": {
+                    "coll": "t",
+                    "pipeline": [
+                        _TS_FIELD,
+                        {"$match": {"x": {"$gt": 2}}},
+                        {"$match": {"x": {"$lt": 9}}},
+                    ],
+                }
+            },
+            {"$match": {"x": {"$lt": 9}}},
+        ],
+        {},
+        (5, 700, 1, True),
+    ),
+    "a union with a match behind a stage of its pipeline": (
+        [{"$unionWith": {"coll": "t", "pipeline": [_TS_FIELD, {"$match": {"x": {"$lt": 9}}}]}}],
+        {},
+        (5, 700, 1, True),
+    ),
+    "a union and two matches": (
+        [{"$unionWith": "t"}, {"$match": {"x": {"$lt": 9}}}, {"$match": {"x": {"$gt": 2}}}],
+        {},
+        (5, 700, 1, True),
+    ),
 }
 
 
@@ -2693,13 +2733,30 @@ def test_a_time_series_group_the_slot_based_engine_runs_counts_its_block_to_row_
 
 # Shapes still open: (pipeline, options, collection, shape of the
 # time-series collection), what mongod 8.2.11 counted and this server does
-# not (2026-12-13): a `$match` that follows a `$unionWith` of a time-series
-# collection behind a stage of the union's pipeline.
+# not (2026-12-13): the copies of stages the optimizer gave a `$unionWith` of
+# a time-series collection, reordered among themselves, and a `$match` behind
+# a `$project` in its pipeline.
 _STILL_OPEN = {
-    "a union before a match behind a stage of its pipeline": (
+    "a time-series group of a top": (
+        [{"$group": {"_id": "$m", "t": {"$top": {"sortBy": {"x": 1}, "output": "$x"}}}}],
+        {},
+        "t",
+        (1, 200, 1, True),
+    ),
+    "a union before a match behind a transform and a match": (
+        [{"$unionWith": "t"}, _TS_FIELD, {"$match": {"x": {"$lt": 9}}}],
+        {},
+        "c",
+        (5, 700, 1, True),
+    ),
+    "a union of a project and a match": (
         [
-            {"$unionWith": {"coll": "t", "pipeline": [_TS_FIELD]}},
-            {"$match": {"x": {"$lt": 9}}},
+            {
+                "$unionWith": {
+                    "coll": "t",
+                    "pipeline": [{"$project": {"x": 1}}, {"$match": {"x": {"$lt": 9}}}],
+                }
+            }
         ],
         {},
         "c",
@@ -2805,7 +2862,9 @@ _TS_IN_A_TRANSACTION = {
 }
 
 
-def _in_a_transaction(client: Any, is_mongod: bool, pipeline: list, shape: tuple, read: str) -> list:
+def _in_a_transaction(
+    client: Any, is_mongod: bool, pipeline: list, shape: tuple, read: str
+) -> list:
     """The checks of the aggregates `read` names, one after another in one
     transaction (`t`: the time-series collection, `c`: a plain one)."""
 

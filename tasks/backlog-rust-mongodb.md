@@ -1171,21 +1171,25 @@ These are explicit non-goals. Don't add them without a reason.
       a `$limit` or an `$unwind`. A plan the trial runs several candidates
       for, and a blocking stage behind an index scan of the buckets, print no
       count (not modelled).
+      Since 2026-12-13 too: a time-series `$sort` on the time field alone
+      (`$_internalBoundedSort`, ported from `BoundedSorter`: one pull below
+      the tightest `control.min` bound, a descending sort with its span
+      `$match`), a time-series statement inside a transaction (the buckets'
+      collection lock is a grant and a check of its own the first time the
+      transaction reads it), and a `$unionWith` of one with a `$match`
+      behind a stage of its pipeline, the copies the optimizer left at the
+      end of its pipeline kept apart from the stages the user wrote
+      (`Ask::kept`).
       What is still open (`_STILL_OPEN` and
       `test_a_pipeline_lookup_whose_stages_block_around_its_cache_counts_its_interrupt_checks`):
-      a time-series `$sort` on the time field alone (`$_internalBoundedSort`,
-      pulling buckets lazily), a statement inside a transaction, a `$group`
-      whose key or inputs this server cannot tell vectorize (`$top` and the
-      like), a meta-field filter behind a blocking stage; a `$unionWith` of
-      one with a `$match` behind a stage of its pipeline (the optimizer moves
-      a `$match` of the outer pipeline ahead of the union and leaves a copy at
-      the end of the union's pipeline, which mongod does not move ahead of
-      the stage before it there, while a `$match` the user wrote in the
-      union's pipeline is moved: the two are not told apart here); and a
-      `pipeline` `$lookup` whose cache stands behind or ahead of a `$sort` or
-      `$group`, or has a `$limit` behind its first correlated stage (mongod
-      counted 101 where the stages count 13: not explained). Each declines
-      (prints no count) rather than printing another.
+      a time-series `$group` whose inputs this server cannot tell vectorize
+      (`$top` and the like: `buildGroupImplBlock`'s test is not ported); a
+      `$unionWith` of one whose copies are reordered among themselves, or
+      with a `$match` behind a `$project` in its pipeline; and a `pipeline`
+      `$lookup` whose cache stands behind or ahead of a `$sort` or `$group`,
+      or has a `$limit` behind its first correlated stage (mongod counted
+      101 where the stages count 13: not explained). Each declines (prints
+      no count) rather than printing another.
       A
       foreign collection with a sparse, partial, hashed, compound or
       wildcard index, or a join under a collation, counts as mongod's
