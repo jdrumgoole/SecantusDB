@@ -103,6 +103,56 @@ fn plain_union<'a>(storage: &dyn Storage, db: &str, stage: &'a Bson) -> Option<&
         .then_some(from)
 }
 
+/// A `$unionWith` of a time-series collection (itself, not a view over one)
+/// whose pipeline holds only stages [`time_series`] counts: mongod resolves
+/// it as a view over the buckets, so its sub-pipeline is the unpacking, then
+/// the union's own stages (RM-1101).
+fn time_series_union<'a>(storage: &dyn Storage, db: &str, stage: &'a Bson) -> Option<&'a str> {
+    let (from, user): (&str, &[Bson]) = match stage.as_document()?.get("$unionWith")? {
+        Bson::String(s) => (s.as_str(), &[]),
+        Bson::Document(d) => (
+            d.get_str("coll").ok()?,
+            d.get_array("pipeline").map_or(&[], Vec::as_slice),
+        ),
+        _ => return None,
+    };
+    let options = storage.get_collection_options(db, from).ok()?;
+    if options.contains_key("collation") || !options.contains_key("timeseries") {
+        return None;
+    }
+    let meta = crate::timeseries::Fields::of(&options).and_then(|f| f.meta);
+    // A `$match` behind another stage is either the union's own, which the
+    // optimizer moves ahead of it, or the copy `duplicateAcrossUnion`
+    // appended, which stays where it was put (measured 8.2.11, 2026-12-13:
+    // `[$unionWith: {pipeline: [$addFields]}, $match]` ticks the `$match`
+    // as a stage of its own): the two are not told apart here.
+    let moved = user.iter().enumerate().any(|(i, s)| {
+        stage_name(s) == "$match" && user[..i].iter().any(|b| stage_name(b) != "$match")
+    });
+    if moved {
+        return None;
+    }
+    user.iter()
+        .all(|s| {
+            TIME_SERIES_COUNTED.contains(&stage_name(s))
+                && (stage_name(s) == "$match" || !names_field(s, meta.as_deref()))
+        })
+        .then_some(from)
+}
+
+/// The stages [`time_series`] counts the interrupt checks of, behind the
+/// unpacking.
+const TIME_SERIES_COUNTED: &[&str] = &[
+    "$addFields",
+    "$set",
+    "$unset",
+    "$project",
+    "$skip",
+    "$limit",
+    "$match",
+    "$unwind",
+];
+
 /// A `$unionWith` with no collection, whose pipeline begins with a
 /// `$documents` of a literal array and holds, after it, only stages of the
 /// classic engine whose calls are counted here: the stages mongod desugars
@@ -165,6 +215,13 @@ struct PipelineLookup<'a> {
     /// buckets, read through a cursor stage and one stage of its own that
     /// unpacks and filters (RM-1101).
     time_series: bool,
+    /// The sequential document cache sits behind this many of the
+    /// optimized stages, the ones no `let` variable reaches: the first
+    /// document runs them and the cache keeps what they pass on, the rest
+    /// read it and run the stages behind it
+    /// (`DocumentSourceSequentialDocumentCache::doOptimizeAt`, RM-1101), of
+    /// that many stages in all.
+    prefix: Option<(usize, usize)>,
 }
 
 /// The collection a `$lookup`'s `from` reads and the stages of the views
@@ -283,8 +340,20 @@ fn pipeline_lookup<'a>(
     } else {
         optimized.first().is_some_and(uses)
     };
+    // The cache stands behind the stages that come before the first one a
+    // `let` variable reaches; modelled for stages that pass documents one
+    // for one or drop some, with nothing blocking.
+    let mut prefix = None;
     if joins.is_none() && !once && !first_correlated {
-        return None;
+        let at = optimized.iter().position(uses)?;
+        let plain = |s: &Bson| {
+            COUNTED_STAGES.contains(&stage_name(s))
+                && !matches!(stage_name(s), "$redact" | "$skip" | "$limit" | "$unwind")
+        };
+        if !tail.is_empty() || !optimized.iter().all(plain) {
+            return None;
+        }
+        prefix = Some((at, optimized.len()));
     }
     Some(PipelineLookup {
         from: base,
@@ -292,6 +361,7 @@ fn pipeline_lookup<'a>(
         joins,
         view,
         time_series: false,
+        prefix,
     })
 }
 
@@ -337,6 +407,7 @@ fn time_series_lookup<'a>(
         joins,
         view: Vec::new(),
         time_series: true,
+        prefix: None,
     })
 }
 
@@ -1340,7 +1411,10 @@ fn build_read(
         && query.rest.iter().enumerate().all(|(i, s)| {
             COUNTED_STAGES.contains(&stage_name(s))
                 || (stage_name(s) == "$unionWith"
-                    && (plain_union(storage, ask.db, s).is_some() || documents_union(s).is_some()))
+                    && (plain_union(storage, ask.db, s).is_some()
+                        || documents_union(s).is_some()
+                        || (time_series_union(storage, ask.db, s).is_some()
+                            && !ask.command.contains_key("autocommit"))))
                 || pipeline_lookup(
                     crate::explain::is_id_point(&query.filter) || !sbe || mixed,
                     storage,
@@ -2227,6 +2301,7 @@ fn time_series(
     };
     let mut scan = scan;
     scan.limit_buckets(bucket_limit(ask.pipeline, meta.as_deref()));
+    let plain_scan = scan.plain();
     // A `$limit` before the `$group` ends the read once it has passed its
     // count: the stages up to the last one are a cursor of their own, which
     // the rest reads whole (measured 8.2.11, 2026-11-30: 32 of 300 buckets
@@ -2257,13 +2332,65 @@ fn time_series(
         cursor.whole = true;
         return Ok(Some((cursor, Vec::new())));
     }
+    // A classic read of the buckets in order, through stages whose calls are
+    // counted, counts its interrupt checks as mongod's `$cursor` and
+    // `$_internalUnpackBucket` do (RM-1101): the stages as mongod's
+    // optimizer leaves them (a `$match` moved ahead of the stages that do
+    // not write what it reads).
+    let counted = plain_scan
+        && !per_bucket
+        && !only_projects
+        && hoisted.iter().all(|s| {
+            TIME_SERIES_COUNTED.contains(&stage_name(s))
+        })
+        // A stage that reads or writes the meta field has parts pushed
+        // below the unpacking (`extractProjectForPushDown`,
+        // `pushDownComputedMetaProjection`): not modelled.
+        && !hoisted
+            .iter()
+            .filter(|s| stage_name(s) != "$match")
+            .any(|s| names_field(s, meta.as_deref()))
+        && !ask.command.contains_key("autocommit")
+        && ask.collation.is_none();
     let mut cursor = AggStream::new(
         Feed::Buckets(Box::new(scan)),
         Some(if per_bucket { 1 } else { FIRST_BUFFER }),
-        ask.pipeline.to_vec(),
+        if counted {
+            hoisted.clone()
+        } else {
+            ask.pipeline.to_vec()
+        },
         ask,
     );
     cursor.per_bucket = per_bucket;
+    if counted {
+        crate::explain::planned_collection_scan();
+        cursor.modelled = true;
+        cursor.counted = true;
+        cursor.unpacks = true;
+        // The unpacking stage takes the `$match`es that follow it in as its
+        // event filter, and then the exclusion projection after them
+        // (`DocumentSourceInternalUnpackBucket::doOptimizeAt`): they are no
+        // stages of their own. A `$match` behind the projection stays one
+        // (`hasAlreadyAbsorbedProjectSpec`).
+        let matches = hoisted
+            .iter()
+            .take_while(|s| stage_name(s) == "$match")
+            .count();
+        // (`_eventFilter` bars the projection, `hasAlreadyAbsorbedProjectSpec`
+        // the `$match`: one or the other.)
+        let projects = hoisted[matches..]
+            .iter()
+            .take_while(|s| {
+                matches == 0
+                    && (stage_name(s) == "$unset"
+                        || s.as_document()
+                            .and_then(|d| d.get("$project"))
+                            .is_some_and(excludes_only))
+            })
+            .count();
+        cursor.in_plan = matches + projects;
+    }
     // A `$sort` or a `$group` blocks: it runs once over every bucket the
     // cursor stage unpacked, which mongod counts examined (five of five,
     // RM-363).
@@ -2272,6 +2399,21 @@ fn time_series(
         .iter()
         .any(|s| matches!(stage_name(s), "$sort" | "$group" | "$count"));
     Ok(Some((cursor, Vec::new())))
+}
+
+/// A key of `stage`, or a path in a string of it (`"$m"`, `"m.a"`), is the
+/// field `name` or inside it; `true` when the stage reads or writes it.
+fn names_field(stage: &Bson, name: Option<&str>) -> bool {
+    let Some(name) = name else { return false };
+    let is = |p: &str| root(p.strip_prefix('$').unwrap_or(p)) == name;
+    match stage {
+        Bson::String(p) => is(p),
+        Bson::Array(a) => a.iter().any(|v| names_field(v, Some(name))),
+        Bson::Document(d) => d
+            .iter()
+            .any(|(k, v)| (!k.starts_with('$') && is(k)) || names_field(v, Some(name))),
+        _ => false,
+    }
 }
 
 /// The first segment of dotted path `p`.
@@ -2676,6 +2818,10 @@ struct AggStream {
     /// The `$lookup`s whose uncorrelated sub-pipeline has run, whose result
     /// mongod's sequential document cache keeps for the rest.
     cached: Vec<Option<u64>>,
+    /// What the sequential document cache of a `$lookup` keeps of the
+    /// stages ahead of the first correlated one (see
+    /// [`PipelineLookup::prefix`]).
+    prefix_docs: Vec<Option<Vec<Vec<u8>>>>,
     /// The `$lookup`s that take the `$unwind` after them in (mongod's
     /// `DocumentSourceLookUp::doOptimizeAt`): one stage, whose `getNext`
     /// answers for both.
@@ -2692,6 +2838,19 @@ struct AggStream {
     /// once each: the tail's own ticks, which a pull of the pipeline's end
     /// makes.
     tail_end: u64,
+    /// The cursor stage feeds `$_internalUnpackBucket` (a classic read of a
+    /// time-series collection): the stage's `getNext` is the call that
+    /// pulls each measurement, and the cursor stage's is the call that
+    /// fetches each bucket (RM-1101).
+    unpacks: bool,
+    /// The calls the cursor stage makes for the documents of `read` beyond
+    /// the unpacking stage's own: one for the first measurement of each
+    /// bucket.
+    read_extra: VecDeque<u64>,
+    /// The same for the buffer just read, until it joins `read`.
+    fresh_extra: Vec<u64>,
+    /// The same for the chunk [`run_counted`](Self::run_counted) is given.
+    chunk_extra: Vec<u64>,
 }
 
 /// What mongod's pipeline does to pull one document out: the `getNext` calls
@@ -2825,12 +2984,17 @@ impl AggStream {
             express_check_owed: false,
             foreign_locked: false,
             cached: vec![None; stages_len],
+            prefix_docs: vec![None; stages_len],
             absorbs: (0..stages_len)
                 .map(|i| absorbs_unwind(&stages_copy, i))
                 .collect(),
             blocking: None,
             live: Vec::new(),
             tail_end: 0,
+            unpacks: false,
+            read_extra: VecDeque::new(),
+            fresh_extra: Vec::new(),
+            chunk_extra: Vec::new(),
         }
     }
 
@@ -2843,12 +3007,14 @@ impl AggStream {
         self.owed.push(Pull::default());
         self.sub_ticks.push(secantus_core::deadline::FRESH_TICKS);
         self.cached.push(None);
+        self.prefix_docs.push(None);
         if let Some(closing) = closing {
             self.counts.push(None);
             self.stages.push(closing);
             self.owed.push(Pull::default());
             self.sub_ticks.push(secantus_core::deadline::FRESH_TICKS);
             self.cached.push(None);
+            self.prefix_docs.push(None);
         }
         self.absorbs = (0..self.stages.len())
             .map(|i| absorbs_unwind(&self.stages, i))
@@ -2872,6 +3038,7 @@ impl AggStream {
             self.owed.push(Pull::default());
             self.sub_ticks.push(secantus_core::deadline::FRESH_TICKS);
             self.cached.push(None);
+            self.prefix_docs.push(None);
         }
         self.multiplies = self.stages.iter().any(|s| stage_name(s) == "$unwind");
         self.absorbs = (0..self.stages.len())
@@ -2949,11 +3116,27 @@ impl AggStream {
         // The optimizer has moved each `$match` ahead of the `$lookup` it
         // does not read, and the stages after a `$unionWith` ahead of it.
         let pipeline = crate::explain::hoist::hoist_runnable(&pipeline);
+        // The stages behind the sequential document cache, run over what it
+        // kept of the ones ahead of it.
+        let prefix = match sub.prefix {
+            Some((at, total)) if total == pipeline.len() && !lazy => Some(at),
+            Some(_) => {
+                self.counted = false;
+                return Ok(());
+            }
+            None => None,
+        };
+        if let (Some(at_cache), Some(docs)) = (prefix, self.prefix_docs[at].clone()) {
+            return self.run_cached_suffix(storage, at, &pipeline[at_cache..], docs, &vars);
+        }
         let ask = Ask {
             db: &self.db,
             coll: &sub.from,
             ns: &self.ns,
-            pipeline: split_blocking(&pipeline).0,
+            pipeline: match prefix {
+                Some(at_cache) => &pipeline[..at_cache],
+                None => split_blocking(&pipeline).0,
+            },
             hint: None,
             vars: &vars,
             batch_size: 0,
@@ -2962,7 +3145,7 @@ impl AggStream {
             direct: false,
         };
         let blocking = split_blocking(&pipeline).1;
-        let blocked = !blocking.is_empty();
+        let blocked = prefix.is_none() && !blocking.is_empty();
         // The sub-pipeline's query is planned with the plan cache forced
         // on (`setForcePlanCache`), so a single plan is multi-planned and
         // cached too: the first two runs of a shape are trials, each with a
@@ -3062,7 +3245,7 @@ impl AggStream {
             match inner.next_batch(storage, 0, MAX_GETMORE_BATCH_BYTES) {
                 Ok(b) => {
                     results += b.docs.len() as u64;
-                    if blocked {
+                    if blocked || prefix.is_some() {
                         read.extend(b.docs);
                     }
                     if b.exhausted {
@@ -3078,7 +3261,7 @@ impl AggStream {
         // `getNext` and so a tick of the checker for each.
         let drained = match (drained, blocked) {
             (Ok(()), true) => {
-                let all = crate::util::decode_docs(read)?;
+                let all = crate::util::decode_docs(std::mem::take(&mut read))?;
                 let (counted, _) = secantus_core::memlimit::captured(|| {
                     blocking_ticks(
                         storage,
@@ -3101,6 +3284,13 @@ impl AggStream {
             (drained, _) => drained,
         };
         self.cached[at] = sub.once.then_some(results);
+        // The cache keeps what the stages ahead of it passed on, and the
+        // stages behind it run over that, as for every later document.
+        if let (Some(at_cache), Ok(())) = (prefix, &drained) {
+            secantus_core::deadline::resume_ticks(outer);
+            self.prefix_docs[at] = Some(read.clone());
+            return self.run_cached_suffix(storage, at, &pipeline[at_cache..], read, &vars);
+        }
         // The cache stage at the end of the sub-pipeline builds its kept
         // documents as the first run passes them through.
         let ticked = if drained.is_ok() && sub.once {
@@ -3113,6 +3303,47 @@ impl AggStream {
         };
         secantus_core::deadline::resume_ticks(outer);
         drained.and(ticked)
+    }
+
+    /// The stages of a `$lookup`'s sub-pipeline behind its sequential
+    /// document cache, over the documents the cache keeps: the cache stage
+    /// is their source, and each `getNext` of it, and of the stages behind
+    /// it, ticks the sub-pipeline's checker (RM-1101).
+    fn run_cached_suffix(
+        &mut self,
+        storage: &dyn Storage,
+        at: usize,
+        suffix: &[Bson],
+        docs: Vec<Vec<u8>>,
+        vars: &Vars,
+    ) -> Result<(), CommandError> {
+        let ask = Ask {
+            db: &self.db,
+            coll: &self.coll,
+            ns: &self.ns,
+            pipeline: suffix,
+            hint: None,
+            vars,
+            batch_size: 0,
+            command: &self.command,
+            collation: self.collation.as_ref(),
+            direct: false,
+        };
+        let mut inner = AggStream::new(Feed::Read(docs), Some(FIRST_BUFFER), suffix.to_vec(), &ask);
+        inner.modelled = true;
+        inner.counted = true;
+        inner.ticks = self.sub_ticks[at];
+        let outer = secantus_core::deadline::ticks_to_check();
+        let drained = loop {
+            match inner.next_batch(storage, 0, MAX_GETMORE_BATCH_BYTES) {
+                Ok(b) if b.exhausted => break Ok(()),
+                Ok(_) => {}
+                Err(e) => break Err(e),
+            }
+        };
+        self.sub_ticks[at] = inner.ticks;
+        secantus_core::deadline::resume_ticks(outer);
+        drained
     }
 
     /// The next result of the sub-pipeline open for the `$lookup` at `at`,
@@ -3374,6 +3605,39 @@ impl AggStream {
                 return Ok(Feed::Union(Box::new(inner)));
             }
         }
+        // A union of a time-series collection reads the buckets through the
+        // cursor stage and the unpacking stage, as the whole pipeline does.
+        if self.counted {
+            if let Some(from) = time_series_union(storage, &self.db, &self.stages[at]) {
+                let user = match &spec {
+                    Bson::Document(d) => d.get_array("pipeline").cloned().unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                let ask = Ask {
+                    db: &self.db,
+                    coll: from,
+                    ns: &self.ns,
+                    pipeline: &user,
+                    hint: None,
+                    vars: &self.vars,
+                    batch_size: 0,
+                    command: &self.command,
+                    collation: self.collation.as_ref(),
+                    direct: false,
+                };
+                crate::explain::plans_again();
+                let built = time_series(storage, &ask);
+                crate::explain::plans_nothing();
+                if let Some((mut inner, _)) = built? {
+                    if inner.counted {
+                        inner.summary = None;
+                        crate::lock_manager::let_statement_ticket_go();
+                        crate::lock_manager::global_read()?;
+                        return Ok(Feed::Union(Box::new(inner)));
+                    }
+                }
+            }
+        }
         let (from, pipeline): (Option<&str>, Vec<Bson>) = match &spec {
             Bson::String(s) => (Some(s.as_str()), Vec::new()),
             Bson::Document(d) => (
@@ -3594,7 +3858,20 @@ impl AggStream {
                 } else {
                     scan.refill_size()
                 };
+                // The cursor stage takes the global lock for each buffer it
+                // loads, as over any collection (RM-1101).
+                if self.modelled && self.cursor_stage {
+                    crate::lock_manager::let_statement_ticket_go();
+                    crate::lock_manager::global_read()?;
+                }
                 let read = scan.next_buffer(storage, n, BUFFER_BYTES)?;
+                if self.unpacks {
+                    for size in &read.sizes {
+                        self.fresh_extra.push(1);
+                        self.fresh_extra
+                            .extend(std::iter::repeat_n(0, size.saturating_sub(1)));
+                    }
+                }
                 Ok(StreamedBatch {
                     docs: read.docs,
                     exhausted: read.exhausted || scan.limit_reached(),
@@ -3690,8 +3967,12 @@ impl AggStream {
         storage: &dyn Storage,
         docs: Vec<Document>,
     ) -> Result<Vec<(Document, Pull)>, CommandError> {
-        let mut items: Vec<(Document, Pull)> =
-            docs.into_iter().map(|d| (d, Pull::ticks(1))).collect();
+        let extra = std::mem::take(&mut self.chunk_extra);
+        let mut items: Vec<(Document, Pull)> = docs
+            .into_iter()
+            .enumerate()
+            .map(|(i, d)| (d, Pull::ticks(1 + extra.get(i).copied().unwrap_or(0))))
+            .collect();
         for i in self.start..self.blocking.unwrap_or(self.stages.len()) {
             let own = u64::from(i >= self.in_plan && !self.absorbs[i]);
             let mut owed = std::mem::take(&mut self.owed[i]);
@@ -3721,10 +4002,18 @@ impl AggStream {
                 // A filter pulls from its source until a document passes:
                 // those it drops owe their calls to the next it passes on.
                 None if matches!(stage_name(&self.stages[i]), "$match" | "$redact") => {
+                    // A `$match` the unpacking stage took in drops its
+                    // measurements without a `getNext` of its own: what
+                    // it owes the next it passes on is the bucket fetches.
+                    let absorbed = self.unpacks && i < self.in_plan;
                     for (doc, t) in items {
                         let mut one = vec![self.stages[i].clone()];
                         let made = self.run_stages(storage, vec![doc], &mut one, i)?;
-                        owed.add(t);
+                        owed.add(if absorbed && made.is_empty() {
+                            Pull::ticks(t.ticks.saturating_sub(1))
+                        } else {
+                            t
+                        });
                         match <[Document; 1]>::try_from(made) {
                             Ok([d]) => passed.push((d, std::mem::take(&mut owed))),
                             Err(made) if made.is_empty() => {}
@@ -3832,7 +4121,8 @@ impl AggStream {
             None => {
                 // No cursor stage's call to a collection that is not there.
                 let from = self.paid.unwrap_or(self.in_plan).max(self.in_plan);
-                u64::from(self.paid.is_none() && self.cursor_stage && !self.nothing_there)
+                u64::from(self.unpacks)
+                    + u64::from(self.paid.is_none() && self.cursor_stage && !self.nothing_there)
                     + (self.stages.len().saturating_sub(from)
                         - self.absorbs[from.min(self.stages.len())..]
                             .iter()
@@ -4012,6 +4302,7 @@ impl StreamCursor for AggStream {
             }
             if self.limited(self.start) {
                 self.read.clear();
+                self.read_extra.clear();
                 self.source_done = true;
             }
             if self.read.is_empty() {
@@ -4047,6 +4338,8 @@ impl StreamCursor for AggStream {
                 examined += read.docs_examined;
                 self.source_done = read.exhausted;
                 self.read.extend(read.docs);
+                self.read_extra
+                    .extend(std::mem::take(&mut self.fresh_extra));
                 continue;
             }
             // A blocking stage runs once, over everything read.
@@ -4057,8 +4350,11 @@ impl StreamCursor for AggStream {
                     examined += read.docs_examined;
                     self.source_done = read.exhausted;
                     self.read.extend(read.docs);
+                    self.read_extra
+                        .extend(std::mem::take(&mut self.fresh_extra));
                     continue;
                 }
+                self.read_extra.clear();
                 let all = crate::util::decode_docs(self.read.drain(..).collect())?;
                 if let (true, Some(at)) = (self.ticking(), self.blocking) {
                     self.drain_blocking(storage, all, at)?;
@@ -4079,6 +4375,10 @@ impl StreamCursor for AggStream {
                 _ => (want - out.len()).clamp(1, self.read.len()),
             };
             let chunk: Vec<Vec<u8>> = self.read.drain(..take).collect();
+            self.chunk_extra = self
+                .read_extra
+                .drain(..take.min(self.read_extra.len()))
+                .collect();
             let docs = crate::util::decode_docs(chunk)?;
             if self.ticking() {
                 let ran = self.run_counted(storage, docs)?;

@@ -897,6 +897,11 @@ pub trait Facts {
     fn is_view(&self, _coll: &str) -> bool {
         false
     }
+    /// The collection is a time-series one, which mongod reads as a view
+    /// over its buckets.
+    fn is_time_series(&self, _coll: &str) -> bool {
+        false
+    }
 }
 
 /// [`Facts`] off a server's storage; with none (unit tests), every
@@ -915,6 +920,12 @@ impl Facts for StorageFacts<'_> {
     fn is_view(&self, coll: &str) -> bool {
         self.storage
             .is_some_and(|s| crate::views::is_view(s.as_ref(), self.db, coll))
+    }
+    fn is_time_series(&self, coll: &str) -> bool {
+        self.storage.is_some_and(|s| {
+            s.get_collection_options(self.db, coll)
+                .is_ok_and(|o| o.contains_key("timeseries"))
+        })
     }
     fn exists(&self, coll: &str) -> bool {
         self.storage
@@ -1137,6 +1148,14 @@ pub fn statement_rounds(
                 // own (measured 8.2.11, 2026-11-09).
                 if collectionless_without_reads(doc) {
                     return Some(Vec::new());
+                }
+                // A time-series collection is a view over its buckets:
+                // `runAggregate` takes the view's locks, finds the view,
+                // lets them go and runs the resolved pipeline over the
+                // buckets under locks of its own (`runAggregateOnView`;
+                // measured 8.2.11, 2026-12-13: the global IS twice).
+                if coll.is_some_and(|c| facts.is_time_series(c)) {
+                    return Some(vec![vec![(Resource::Global, Is)]; 2]);
                 }
                 return read();
             }
