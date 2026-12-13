@@ -87,16 +87,25 @@ def test_a_comparison_of_any_type_bounds_the_scan(rust_mongo: Any, mongod: Any, 
     assert read(rust_mongo) == expected
 
 
-@pytest.mark.backlog("RM-1039")
+@pytest.mark.backlog_fixed("RM-1039")
 def test_a_collated_descending_sort_reads_as_mongod(rust_mongo: Any, mongod: Any) -> None:
-    def read(client: Any) -> list:
+    """mongod 8.2.11 reads FORWARD, with no SORT, where the `_id` bounds hold
+    no string under a collation the table does not have: the sort is taken
+    as provided (`hasCompatibleCollation`) but the direction follows it only
+    where the collations match (`determineClusteredScanDirection`). The
+    answer is `[2, 3]` for `{_id: -1}`, and `limit: 2` takes the wrong end."""
+
+    def read(client: Any) -> tuple:
         db = _db(client)
         db.c.insert_many([{"_id": i} for i in (1, 2, 3)])
         find = {"find": "c", "filter": {"_id": {"$gt": 1}}, "sort": {"_id": -1}, "collation": _EN}
-        return [d["_id"] for d in db.command(find)["cursor"]["firstBatch"]]
+        first = [d["_id"] for d in db.command(find)["cursor"]["firstBatch"]]
+        limited = [d["_id"] for d in db.command({**find, "limit": 2})["cursor"]["firstBatch"]]
+        win = _win(db, filter=find["filter"], sort=find["sort"], collation=_EN)
+        return first, limited, win["stage"], win.get("direction"), win["n"]
 
     expected = read(mongod)
-    assert expected == [2, 3], expected
+    assert expected[0] == [2, 3], expected
     assert read(rust_mongo) == expected
 
 

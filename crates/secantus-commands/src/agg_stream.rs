@@ -2089,9 +2089,52 @@ fn time_series_distinct(
         .iter()
         .take_while(|s| matches_meta_only(s, Some(meta)))
         .count();
+    // A `$sort` on the meta field alone, in either direction, and an
+    // inclusion `$project` that keeps it, stand between the `$match`es and
+    // the `$group` without changing its read (measured 8.2.11, 2026-12-13:
+    // 224 keys and no document in the first batch over 300 buckets for
+    // `[{$sort: {m: 1}}, {$group: {_id: "$m"}}]`, `{m: -1}` and
+    // `[{$project: {m: 1}}, ...]` alike). The sort is the scan's order; a
+    // `$project` that drops the meta field leaves a group of nothing, which
+    // mongod reads from every bucket and this server does not take.
+    let mut at = matches;
+    let mut sort: Option<Document> = None;
+    let mut seen_project = false;
+    while let Some(stage) = ask.pipeline.get(at) {
+        match (stage_name(stage), stage.as_document()) {
+            ("$sort", Some(d)) if sort.is_none() && !seen_project => {
+                let Some(Bson::Document(by)) = d.get("$sort") else {
+                    return Ok(None);
+                };
+                let keyed = !by.is_empty()
+                    && by.iter().all(|(k, v)| {
+                        k == meta && matches!(v, Bson::Int32(1 | -1) | Bson::Int64(1 | -1))
+                    });
+                if !keyed {
+                    return Ok(None);
+                }
+                sort = Some(by.clone());
+            }
+            ("$project", Some(d)) if !seen_project => {
+                let kept = d.get("$project").is_some_and(includes_only)
+                    && d.get_document("$project").is_ok_and(|p| {
+                        matches!(
+                            p.get(meta),
+                            Some(Bson::Boolean(true) | Bson::Int32(1) | Bson::Int64(1))
+                        )
+                    });
+                if !kept {
+                    return Ok(None);
+                }
+                seen_project = true;
+            }
+            _ => break,
+        }
+        at += 1;
+    }
     let Some(Bson::Document(spec)) = ask
         .pipeline
-        .get(matches)
+        .get(at)
         .and_then(Bson::as_document)
         .and_then(|d| d.get("$group"))
     else {
@@ -2110,7 +2153,7 @@ fn time_series_distinct(
         _ => return Ok(None),
     };
     // A `$match` after the `$group` may move before it.
-    let rest = &ask.pipeline[matches + 1..];
+    let rest = &ask.pipeline[at + 1..];
     if !rest.iter().all(|s| {
         stage_name(s) != "$match"
             && (fits(s) || counts_stage(s) || matches!(stage_name(s), "$group" | "$project"))
@@ -2130,10 +2173,15 @@ fn time_series_distinct(
     else {
         return Ok(None);
     };
-    let mut pipeline = vec![
-        Bson::Document(doc! { "$match": scan.bucket_filter().clone() }),
-        Bson::Document(doc! { "$group": { "_id": id } }),
-    ];
+    let mut pipeline = vec![Bson::Document(
+        doc! { "$match": scan.bucket_filter().clone() },
+    )];
+    if let Some(by) = sort {
+        pipeline.push(Bson::Document(doc! { "$sort": {
+            "meta": by.get(meta).cloned().unwrap_or(Bson::Int32(1))
+        } }));
+    }
+    pipeline.push(Bson::Document(doc! { "$group": { "_id": id } }));
     pipeline.extend(rest.iter().cloned());
     let Some(read) =
         crate::explain::distinct_group_read(storage, ask.db, &buckets, &pipeline, None)
@@ -2312,7 +2360,10 @@ fn time_series_read(
             Some(f) => has_own_index(storage, ask, f).map_err(read_error)?,
             None => true,
         };
-        group_beside(ask.pipeline, meta.as_deref(), &time, own, fits)
+        // mongod's optimizer moves a `$match` on a renamed field ahead of
+        // the `$set` that renames it before it lays the buckets' read out.
+        let laid_out = crate::explain::hoist::hoist_runnable(ask.pipeline);
+        group_beside(&laid_out, meta.as_deref(), &time, own, fits)
     };
     let meta_group = alone || beside.is_some();
     // An inclusion `$project` among stages that stay classic: read through
@@ -2843,10 +2894,11 @@ fn bounded_sort_read(
         }
         None => None,
     };
-    if !rest
-        .iter()
-        .all(|s| maps_one_to_one(s) || (limit.is_none() && stage_name(s) == "$skip"))
-    {
+    if !rest.iter().all(|s| {
+        maps_one_to_one(s)
+            || (limit.is_none() && stage_name(s) == "$skip")
+            || (limit.is_some() && (stage_name(s) == "$group" || counts_stage(s)))
+    }) {
         return Ok(None);
     }
     // A `$natural` hint that agrees with the sort is the traversal the
@@ -2885,6 +2937,14 @@ fn bounded_sort_read(
     };
     scan.read_backward(direction < 0);
     let span_ms = scan.span_ms();
+    // A `$group` or `$count` after the limited sort pulls every document
+    // the sort emits on its first `getNext`: the sort and what maps its
+    // documents one to one are a cursor of their own, which the rest reads
+    // whole, as for a `$limit` ahead of a `$group` (RM-363).
+    let blocking = rest
+        .iter()
+        .position(|s| stage_name(s) == "$group" || counts_stage(s));
+    let (rest, after) = rest.split_at(blocking.unwrap_or(rest.len()));
     let stages: Vec<Bson> = std::iter::once(stage.clone())
         .chain(rest.iter().cloned())
         .collect();
@@ -2911,7 +2971,17 @@ fn bounded_sort_read(
         done: false,
         added: 0,
     });
-    Ok(Some(cursor))
+    if after.is_empty() {
+        return Ok(Some(cursor));
+    }
+    let mut outer = AggStream::new(
+        Feed::Union(Box::new(cursor)),
+        Some(FIRST_BUFFER),
+        after.to_vec(),
+        ask,
+    );
+    outer.whole = true;
+    Ok(Some(outer))
 }
 
 /// One document the bounded sorter holds.

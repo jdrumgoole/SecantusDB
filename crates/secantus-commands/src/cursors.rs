@@ -1325,6 +1325,21 @@ impl CursorRegistry {
         self.len() == 0
     }
 
+    /// One live cursor as [`CursorRegistry::snapshot`] describes it.
+    pub fn snapshot_of(&self, cursor_id: i64) -> Option<CursorSnapshot> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.cursors.get(&cursor_id).map(|e| CursorSnapshot {
+            cursor_id,
+            namespace: e.namespace.clone(),
+            remaining: e.remaining.len(),
+            last_access: e.last_access,
+            tailable: e.tailable,
+            await_data: e.await_data,
+            no_cursor_timeout: e.no_cursor_timeout,
+            listing: e.listing.clone(),
+        })
+    }
+
     /// Describe the live cursors (for `currentOp` / admin), sorted by id.
     pub fn snapshot(&self) -> Vec<CursorSnapshot> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
