@@ -2705,7 +2705,6 @@ _STILL_OPEN = {
         "c",
         (5, 700, 1, True),
     ),
-    "a sort on the time field alone": ([{"$sort": {"ts": 1}}], {}, "t", (1, 200, 1, True)),
 }
 
 
@@ -2722,6 +2721,72 @@ def test_a_shape_not_yet_modelled_counts_its_interrupt_checks(
     theirs = _checks(mongod_rs, True, pipeline, setup, both, coll, **options)
     assert theirs and all(c is not None for c in theirs), theirs
     assert _checks(rust_mongo, False, pipeline, setup, both, coll, **options) == theirs
+
+
+def _bounded(direction: int, *after: dict, **options: Any) -> tuple:
+    return ([{"$sort": {"ts": direction}}, *after], options)
+
+
+# mongod 8.2.11 (2026-12-13) replaces a `$sort` on the time field alone with
+# `$_internalBoundedSort` (`PipelineD::performBoundedSortOptimization`): the
+# planner is asked for the buckets in the sort's direction, and the stage
+# pulls its source only as far as `BoundedSorter` needs to have a document
+# ready (one below the tightest bound a bucket's `control.min` gives; a
+# descending sort adds the bucket span to it and has a `$match` on that span
+# ahead of the unpacking stage).
+_TS_BOUNDED_SORT = {
+    "ascending, one bucket": (*_bounded(1), (1, 50, 1, True)),
+    "ascending, two buckets": (*_bounded(1), (1, 100, 1, True)),
+    "ascending, four buckets": (*_bounded(1), (1, 200, 1, True)),
+    "ascending, a bucket each": (*_bounded(1), (1, 200, 61, False)),
+    "ascending, 34 buckets": (*_bounded(1), (1, 2000, 1, True)),
+    "descending, four buckets": (*_bounded(-1), (1, 200, 1, True)),
+    "descending, a bucket each": (*_bounded(-1), (1, 200, 61, False)),
+    "descending, 34 buckets": (*_bounded(-1), (1, 2000, 1, True)),
+    "ascending, batches of 7": (*_bounded(1, batchSize=7), (1, 200, 1, True)),
+    "descending, batches of 120": (*_bounded(-1, batchSize=120), (1, 300, 61, False)),
+    "ascending, a disk-use sort": (*_bounded(1, allowDiskUse=True), (1, 200, 1, True)),
+    "ascending, a natural hint": (*_bounded(1, hint={"$natural": 1}), (1, 200, 1, True)),
+    "ascending, with a limit": (*_bounded(1, {"$limit": 5}), (1, 200, 1, True)),
+    "ascending, with a limit past the first batch": (
+        *_bounded(1, {"$limit": 150}),
+        (1, 200, 1, True),
+    ),
+    "descending, with a limit": (*_bounded(-1, {"$limit": 120}), (1, 300, 61, False)),
+    "ascending, then an addFields": (*_bounded(1, {"$addFields": {"z": 1}}), (1, 200, 1, True)),
+    "ascending, a limit then a project": (
+        *_bounded(1, {"$limit": 120}, {"$project": {"x": 1}}),
+        (1, 200, 1, True),
+    ),
+    "ascending, then a skip": (*_bounded(1, {"$skip": 3}), (1, 200, 1, True)),
+    "descending, then a skip": (*_bounded(-1, {"$skip": 130}), (1, 200, 1, True)),
+    "ascending, then a skip and an addFields": (
+        *_bounded(1, {"$skip": 3}, {"$addFields": {"q": 1}}, batchSize=9),
+        (1, 200, 1, True),
+    ),
+    "ascending, with a meta field": (*_bounded(1), ("custom", 200, 1)),
+    "descending, with a meta field": (*_bounded(-1), ("custom", 200, 1)),
+    "ascending, with a meta field and a bucket each": (*_bounded(1), ("custom", 300, 61)),
+    "ascending, an index beside it": (*_bounded(1), ("custom", 150, 1, [{"x": 1}])),
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("label", list(_TS_BOUNDED_SORT))
+def test_a_time_series_sort_on_the_time_field_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str
+) -> None:
+    """The bounded sort over the buckets in order, as `BoundedSorter` pulls
+    them (`DocumentSourceSort::doGetNext`): a call of the sort for each
+    document, and for each document it takes in a call of the unpacking
+    stage and, for the first of a bucket, of the cursor stage. This server
+    printed no count."""
+    pipeline, options, shape = _TS_BOUNDED_SORT[label]
+    setup = _blocking_setup(shape)
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both, "t", **options)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both, "t", **options) == theirs
 
 
 _LOOKUP_BLOCKS_BEHIND_ITS_CACHE = {

@@ -2067,6 +2067,9 @@ fn time_series(
     }
     let time = fields.as_ref().map(|f| f.time.clone()).unwrap_or_default();
     let meta = fields.as_ref().and_then(|f| f.meta.clone());
+    if let Some(bounded) = bounded_sort_read(storage, ask, &time)? {
+        return Ok(Some((bounded, Vec::new())));
+    }
     // `count_documents` sends an empty `$match` before its `$group`.
     let lead = ask
         .pipeline
@@ -2589,6 +2592,230 @@ fn time_series(
         .iter()
         .any(|s| matches!(stage_name(s), "$sort" | "$group" | "$count"));
     Ok(Some((cursor, Vec::new())))
+}
+
+/// The sort of a `$sort` on the time field alone, `1` or `-1`.
+fn time_sort_direction(stage: &Bson, time: &str) -> Option<i32> {
+    let sort = stage.as_document()?.get_document("$sort").ok()?;
+    if sort.len() != 1 {
+        return None;
+    }
+    match sort.get(time)? {
+        Bson::Int32(1) => Some(1),
+        Bson::Int32(-1) => Some(-1),
+        Bson::Int64(1) => Some(1),
+        Bson::Int64(-1) => Some(-1),
+        Bson::Double(d) if *d == 1.0 => Some(1),
+        Bson::Double(d) if *d == -1.0 => Some(-1),
+        _ => None,
+    }
+}
+
+/// A `$sort` on the time field alone over a time-series collection, which
+/// mongod's `PipelineD::performBoundedSortOptimization` replaces with
+/// `$_internalBoundedSort`: the planner is asked for a traversal of the
+/// clustered collection in the sort's direction (`createTimeSeriesTraversal
+/// Preference`), and a collection scan that agrees with the sort lets the
+/// stage take the buckets' own `control.min.<time>` as the bound on every
+/// document still to come (`supportsSort`). A descending sort reads the
+/// buckets backward, whose bound is the bucket's minimum plus the span a
+/// bucket covers, with a `$match` on the span ahead of the unpacking stage.
+/// The slot-based engine does not take a pipeline that sorts on time.
+/// `None` for any other pipeline.
+fn bounded_sort_read(
+    storage: &dyn Storage,
+    ask: &Ask,
+    time: &str,
+) -> Result<Option<AggStream>, CommandError> {
+    let Some(stage) = ask.pipeline.first() else {
+        return Ok(None);
+    };
+    let Some(direction) = time_sort_direction(stage, time) else {
+        return Ok(None);
+    };
+    // The stages after the sort: its `$limit`, which it takes in, then
+    // stages that pass on a document for each.
+    let mut rest = &ask.pipeline[1..];
+    let limit = match rest.first().filter(|s| stage_name(s) == "$limit") {
+        Some(l) => {
+            rest = &rest[1..];
+            match stage_count(l) {
+                Some(n) if n > 0 => Some(n),
+                _ => return Ok(None),
+            }
+        }
+        None => None,
+    };
+    if !rest
+        .iter()
+        .all(|s| maps_one_to_one(s) || (limit.is_none() && stage_name(s) == "$skip"))
+    {
+        return Ok(None);
+    }
+    // A `$natural` hint that agrees with the sort is the traversal the
+    // planner was asked for; any other hint decides the plan.
+    let natural = crate::argtypes::natural_direction(ask.hint);
+    if ask.hint.is_some() && natural != Some(direction) {
+        return Ok(None);
+    }
+    if ask.collation.is_some() || ask.command.contains_key("autocommit") {
+        return Ok(None);
+    }
+    let read_error = |e| crate::util::read_error_on_namespace(e, "aggregate", ask.ns);
+    // An index of the collection's own over the time field can serve the
+    // sort instead (not modelled); the others have no predicate to serve.
+    let default_name = storage
+        .get_collection_options(ask.db, ask.coll)
+        .ok()
+        .and_then(|o| crate::timeseries::Fields::of(&o))
+        .and_then(|f| f.default_index())
+        .map(|(name, _)| name);
+    let listed = storage.list_indexes(ask.db, ask.coll).map_err(read_error)?;
+    if listed.iter().any(|spec| {
+        spec.get_str("name")
+            .is_ok_and(|n| n != "_id_" && Some(n) != default_name.as_deref())
+            && spec
+                .get_document("key")
+                .is_ok_and(|k| k.keys().any(|f| root(f) == time || f.starts_with("control.")))
+    }) {
+        return Ok(None);
+    }
+    let Some(mut scan) =
+        crate::ts_buckets::BucketScan::of(storage, ask.db, ask.coll, ask.ns, &Document::new())?
+    else {
+        return Ok(None);
+    };
+    scan.read_backward(direction < 0);
+    let span_ms = scan.span_ms();
+    let stages: Vec<Bson> = std::iter::once(stage.clone())
+        .chain(rest.iter().cloned())
+        .collect();
+    let mut cursor = AggStream::new(
+        Feed::Buckets(Box::new(scan)),
+        Some(FIRST_BUFFER),
+        stages,
+        ask,
+    );
+    cursor.modelled = true;
+    cursor.counted = true;
+    cursor.unpacks = true;
+    // The sort's documents are the stages after it's to run.
+    cursor.start = 1;
+    cursor.bounded = Some(BoundedSort {
+        limit,
+        sorted: 0,
+        time: time.to_string(),
+        ascending: direction > 0,
+        span_ms,
+        heap: std::collections::BinaryHeap::new(),
+        min: None,
+        done: false,
+        added: 0,
+    });
+    Ok(Some(cursor))
+}
+
+/// One document the bounded sorter holds.
+struct Held {
+    /// The document's time, as the sort orders it (negated when
+    /// descending), then the order it arrived in.
+    key: (i64, u64),
+    blob: Vec<u8>,
+}
+
+impl PartialEq for Held {
+    fn eq(&self, other: &Held) -> bool {
+        self.key == other.key
+    }
+}
+impl Eq for Held {}
+impl PartialOrd for Held {
+    fn partial_cmp(&self, other: &Held) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Held {
+    /// A min-heap: `BinaryHeap` pops the greatest.
+    fn cmp(&self, other: &Held) -> std::cmp::Ordering {
+        other.key.cmp(&self.key)
+    }
+}
+
+/// mongod's `BoundedSorter` (`sorter_template_defs.h`) behind
+/// `$_internalBoundedSort`: each document added gives a bound on those still
+/// to arrive, and the smallest document held is returned once it is below the
+/// tightest bound seen, or when the input is over.
+struct BoundedSort {
+    /// A `$limit` right behind the sort, which the sorter takes in.
+    limit: Option<usize>,
+    /// The documents it has returned.
+    sorted: usize,
+    time: String,
+    ascending: bool,
+    /// The span a bucket covers, in milliseconds.
+    span_ms: i64,
+    heap: std::collections::BinaryHeap<Held>,
+    /// The tightest bound, in the sort's order.
+    min: Option<i64>,
+    done: bool,
+    added: u64,
+}
+
+impl BoundedSort {
+    /// A time, as the sort compares it.
+    fn ordered(&self, t: i64) -> i64 {
+        if self.ascending {
+            t
+        } else {
+            t.saturating_neg()
+        }
+    }
+
+    /// `BoundedSorter::add`: the bound is the bucket's minimum time, plus
+    /// the span when the buckets were read backward.
+    fn add(&mut self, key: i64, bucket_min: i64, blob: Vec<u8>) {
+        let bound = if self.ascending {
+            bucket_min
+        } else {
+            bucket_min.saturating_add(self.span_ms)
+        };
+        let bound = self.ordered(bound);
+        if self.min.is_none_or(|m| m < bound) {
+            self.min = Some(bound);
+        }
+        let key = (self.ordered(key), self.added);
+        self.added += 1;
+        self.heap.push(Held { key, blob });
+    }
+
+    /// `BoundedSorter::getState`: a document is ready, or the sorter waits
+    /// for input, or it is done.
+    fn state(&self) -> SorterState {
+        if self.limit.is_some_and(|l| l == self.sorted) {
+            return SorterState::Done;
+        }
+        if self.done {
+            return if self.heap.is_empty() {
+                SorterState::Done
+            } else {
+                SorterState::Ready
+            };
+        }
+        let Some(top) = self.heap.peek() else {
+            return SorterState::Wait;
+        };
+        if self.min.is_some_and(|m| top.key.0 < m) {
+            SorterState::Ready
+        } else {
+            SorterState::Wait
+        }
+    }
+}
+
+enum SorterState {
+    Wait,
+    Ready,
+    Done,
 }
 
 /// Whether `stage`, a `$group` the slot-based engine runs over unpacked
@@ -3182,6 +3409,19 @@ struct AggStream {
     fresh_extra: Vec<u64>,
     /// The same for the chunk [`run_counted`](Self::run_counted) is given.
     chunk_extra: Vec<u64>,
+    /// The pipeline is one `$sort` on the time field, which mongod runs as
+    /// `$_internalBoundedSort` over the buckets in order.
+    bounded: Option<BoundedSort>,
+    /// Each document's bucket's `control.min` time, for the buffer just read.
+    fresh_bound: Vec<i64>,
+    /// What the bounded sort has been given and not yet taken in: the
+    /// documents, the calls behind each beyond the unpacking stage's, and
+    /// the `control.min` of the bucket each is from.
+    sort_in: VecDeque<Vec<u8>>,
+    sort_in_extra: VecDeque<u64>,
+    sort_in_bound: VecDeque<i64>,
+    /// The cursor stage has handed over its last buffer.
+    sort_in_done: bool,
 }
 
 /// What mongod's pipeline does to pull one document out: the `getNext` calls
@@ -3335,6 +3575,12 @@ impl AggStream {
             read_extra: VecDeque::new(),
             fresh_extra: Vec::new(),
             chunk_extra: Vec::new(),
+            bounded: None,
+            fresh_bound: Vec::new(),
+            sort_in: VecDeque::new(),
+            sort_in_extra: VecDeque::new(),
+            sort_in_bound: VecDeque::new(),
+            sort_in_done: false,
         }
     }
 
@@ -4225,10 +4471,19 @@ impl AggStream {
                 }
                 let read = scan.next_buffer(storage, n, BUFFER_BYTES)?;
                 if self.unpacks {
+                    // A descending bounded sort has a `$match` on each
+                    // bucket's span ahead of the unpacking stage: a call
+                    // of its own for each bucket.
+                    let first = 1 + u64::from(self.bounded.as_ref().is_some_and(|b| !b.ascending));
                     for size in &read.sizes {
-                        self.fresh_extra.push(1);
+                        self.fresh_extra.push(first);
                         self.fresh_extra
                             .extend(std::iter::repeat_n(0, size.saturating_sub(1)));
+                    }
+                }
+                if self.bounded.is_some() {
+                    for (size, min) in read.sizes.iter().zip(&read.mins) {
+                        self.fresh_bound.extend(std::iter::repeat_n(*min, *size));
                     }
                 }
                 Ok(StreamedBatch {
@@ -4476,11 +4731,85 @@ impl AggStream {
         Ok(items)
     }
 
+    /// The next document `$_internalBoundedSort` returns, pulling its source
+    /// only as far as `BoundedSorter` needs to have one ready
+    /// (`DocumentSourceSort::doGetNext`): a call of its own, then for each
+    /// document it takes in a call of the unpacking stage and, for the first
+    /// of a bucket, of the cursor stage; the call that finds the source's end
+    /// asks the unpacking stage and the cursor stage once more. `false`: the
+    /// sorter is done and holds no more.
+    fn bounded_next(
+        &mut self,
+        storage: &dyn Storage,
+        max_bytes: usize,
+        keys: &mut i64,
+        examined: &mut i64,
+    ) -> Result<bool, CommandError> {
+        let mut ticks = 1u64;
+        loop {
+            let Some(sorter) = self.bounded.as_mut() else {
+                return Ok(false);
+            };
+            match sorter.state() {
+                SorterState::Ready => {
+                    let held = sorter.heap.pop().map(|h| h.blob).unwrap_or_default();
+                    sorter.sorted += 1;
+                    // The sort's own call is the one the stages after it
+                    // count; what it pulled from its source goes with it.
+                    self.read.push_back(held);
+                    self.read_extra.push_back(ticks - 1);
+                    return Ok(true);
+                }
+                SorterState::Done => return Ok(false),
+                SorterState::Wait => {}
+            }
+            if self.sort_in.is_empty() {
+                if self.sort_in_done {
+                    // The source's end: the unpacking stage asks the cursor
+                    // stage, which has nothing more (and so does a `$match`
+                    // ahead of the unpacking of a descending sort).
+                    ticks += u64::from(self.unpacks)
+                        + u64::from(self.cursor_stage && !self.nothing_there)
+                        + u64::from(!sorter.ascending);
+                    sorter.done = true;
+                    continue;
+                }
+                let read = self.read_feed(storage, 0, max_bytes)?;
+                *keys += read.keys_examined;
+                *examined += read.docs_examined;
+                self.sort_in_done = read.exhausted;
+                self.sort_in.extend(read.docs);
+                self.sort_in_extra
+                    .extend(std::mem::take(&mut self.fresh_extra));
+                self.sort_in_bound
+                    .extend(std::mem::take(&mut self.fresh_bound));
+                continue;
+            }
+            let blob = self.sort_in.pop_front().unwrap_or_default();
+            let extra = self.sort_in_extra.pop_front().unwrap_or(0);
+            let bucket_min = self.sort_in_bound.pop_front().unwrap_or(0);
+            let doc = secantus_core::bsondoc::from_bytes(&blob[..])
+                .map_err(|e| CommandError::new(8, "UnknownError", e.to_string()))?;
+            let at = match doc.get(&sorter.time) {
+                Some(Bson::DateTime(t)) => t.timestamp_millis(),
+                _ => 0,
+            };
+            ticks += 1 + extra;
+            sorter.add(at, bucket_min, blob);
+        }
+    }
+
     /// The `getNext` calls that find the pipeline over: one of each stage,
     /// down to the cursor stage, and those the stages still owe.
     /// A `$limit` that has passed its count ends the pipeline there: the
     /// calls stop at it, and what the stages before it owe was never made.
     fn calls_at_eof(&self) -> u64 {
+        // The bounded sort found the source's end when it was last asked
+        // for a document; this call finds its own.
+        if self.bounded.is_some() {
+            return (self.stages.len() - self.absorbs.iter().filter(|a| **a).count()) as u64
+                + self.owed.iter().map(|o| o.ticks).sum::<u64>();
+        }
         if self.blocking.is_some() {
             return self.tail_end;
         }
@@ -4697,6 +5026,14 @@ impl StreamCursor for AggStream {
                 self.source_done = true;
             }
             if self.read.is_empty() {
+                // The bounded sort returns a document as the stages after it
+                // ask for one.
+                if self.bounded.is_some() {
+                    if self.bounded_next(storage, max_bytes, &mut keys, &mut examined)? {
+                        continue;
+                    }
+                    self.source_done = true;
+                }
                 if self.source_done {
                     // The next `$unionWith`, opened as the cursor reaches it.
                     let Some(at) = self.unions.pop_front() else {

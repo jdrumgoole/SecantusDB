@@ -500,6 +500,8 @@ pub(crate) struct Buffered {
     pub buckets: usize,
     /// How many measurements each of those buckets unpacked to, in order.
     pub sizes: Vec<usize>,
+    /// Each of those buckets' `control.min` time, in milliseconds.
+    pub mins: Vec<i64>,
 }
 
 impl BucketScan {
@@ -616,6 +618,11 @@ impl BucketScan {
         }
         self.indexes = positions;
         Ok(Some(self))
+    }
+
+    /// The span a bucket covers, in milliseconds.
+    pub(crate) fn span_ms(&self) -> i64 {
+        self.layout.span_ms
     }
 
     /// The bucket-level filter the scan applies.
@@ -737,6 +744,7 @@ impl BucketScan {
             keys: 0,
             buckets: 0,
             sizes: Vec::new(),
+            mins: Vec::new(),
         };
         let (mut count, mut bytes) = (0usize, 0usize);
         for raw in rows {
@@ -787,6 +795,7 @@ impl BucketScan {
                 );
             }
             out.sizes.push(out.docs.len() - before);
+            out.mins.push(self.control_min(&document));
         }
         out.buckets = count;
         self.taken += count;
@@ -795,6 +804,15 @@ impl BucketScan {
 }
 
 impl BucketScan {
+    /// The bucket's `control.min` time, in milliseconds.
+    fn control_min(&self, bucket: &Document) -> i64 {
+        bucket
+            .get_document("control")
+            .and_then(|c| c.get_document("min"))
+            .map(|m| self.layout.time_of(m))
+            .unwrap_or(0)
+    }
+
     /// [`Self::next_buffer`] through the indexes: the entries of each from
     /// the last one reached, in turn, each bucket fetched as it is now.
     fn next_indexed(
@@ -812,6 +830,7 @@ impl BucketScan {
             keys: 0,
             buckets: 0,
             sizes: Vec::new(),
+            mins: Vec::new(),
         };
         let (mut count, mut bytes) = (0usize, 0usize);
         const CHUNK: usize = 64;
@@ -907,6 +926,7 @@ impl BucketScan {
                     );
                 }
                 out.sizes.push(out.docs.len() - before);
+                out.mins.push(self.control_min(&document));
             }
             if stopped {
                 out.buckets = count;
