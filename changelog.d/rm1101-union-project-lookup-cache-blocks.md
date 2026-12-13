@@ -8,3 +8,5 @@
 - A `$lookup` whose sub-pipeline has a `$sort` ahead of the first stage a `let` variable reaches, or a `$sort`, `$group` or `$count` behind it, is counted: the sequential document cache stands behind the stages no variable reaches, the first document runs them and keeps their output, and the stages behind it run over the kept documents for each local document. A `$limit` behind that stage that the source does not fill is counted too; one that has its count before the source runs dry (the cache never freezes) still prints none.
 
 Partly fixes RM-1101 (`tests/backlog/test_rm_1101_aggregate_checks.py::test_a_union_sub_pipeline_with_a_match_and_a_project_is_run_classic`, `::test_a_pipeline_lookup_whose_stages_block_around_its_cache_counts_its_interrupt_checks`).
+
+The RM-688 gap test `test_a_queued_db_check_counts_one_interrupt_check` read the queued row once, which can come before the run's thread reaches the wait that counts its check (read as 0 on a loaded CI runner); it now waits for the count to appear.
