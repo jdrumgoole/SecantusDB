@@ -1093,17 +1093,38 @@ These are explicit non-goals. Don't add them without a reason.
       `$sort`, `$group` or `$count` behind such a `$lookup`. The calls a
       stage that drops documents owes after the last it passes on are its
       trailing ones, no longer the first document's.
-      What is still open: a `pipeline` `$lookup` whose first stage no
-      `let` variable reaches but a later one does behind a stage that is not
-      a `$match` (the cache serves a prefix; `$match`es in a row are one stage
-      and count as one), a blocking stage followed by a stage other than a
-      `$project`, `$addFields`-like one, `$limit`, `$skip` or another blocking
-      one (an `$unwind` after a `$documents` union's `$sort`, a `$match`
-      after its `$group`); the sub-pipeline's checker one check off between
-      the `getMore`s of a `$unionWith` behind a `$limit` read in batches of 7
-      (mongod 3 and 5 against 4 and 4 at the 18th and 19th); a `$group`, or a
-      `$project` and a `$sort`, behind a `$lookup` the slot-based engine runs
-      (no count); a `$unionWith` of a time-series collection. A
+      Since 2026-12-12 too (`test_a_stage_after_a_blocking_one_in_a_documents_
+      union_counts_its_interrupt_checks`, `test_a_union_ends_the_stages_ahead_
+      of_it_when_the_cursor_reaches_it`, `test_a_group_or_a_sort_behind_a_
+      lookup_the_slot_based_engine_runs_counts_its_interrupt_checks`,
+      `test_a_limit_behind_a_union_that_unwinds_one_document_in_batches_
+      counts_its_interrupt_checks`): a `$match` or an `$unwind` after the
+      blocking stage of a sub-pipeline (the stages from the last blocking one
+      are pulled as `exec::agg::Stage::getNext` pulls them, a tick of the
+      checker for each call: `pull_ticks` plays the cursor's pulls over the
+      stages, so a `$match` pulls its source until a document passes, an
+      `$unwind` until it has one to unwind, a `$skip` its count at the first
+      pull and a `$limit` asks no more once it has its count; the stages
+      ahead of the last blocking one are drained by the first); the call
+      that opens a `$unionWith` asks the stages ahead of it down to the cursor
+      stage, which answer with their ends, so their tick falls in the batch
+      that reaches the union and not at the pipeline's end (the outer
+      checker's 128th and 256th ticks fell a document late: batches of 5, 2
+      and 10 over a 300-document union, which also fixes the `$limit` read in
+      batches of 7); a `$group` on top of a `$lookup` the slot-based engine
+      runs whole (the engine takes the group: the joins' checks alone, and a
+      batch of groups that fills exactly leaves the cursor open), and a
+      `$project` and a `$sort` after one (the cursor stage pulls the plan's
+      rows, the sort all of them).
+      What is still open: an aggregate over a time-series collection prints no
+      count at all, nor does a `$unionWith` of one (mongod resolves it as a
+      view over the buckets collection: the cursor stage over the buckets, the
+      `$_internalUnpackBucket` and the stages of the union's pipeline, each
+      call a tick of the sub-pipeline's checker; 8 over 5 local documents and
+      40 measurements, 6 on the same read at the top); a `pipeline` `$lookup`
+      whose first stage no `let` variable reaches but a later one does behind
+      a stage that is not a `$match` (the cache serves a prefix; `$match`es in
+      a row are one stage and count as one). A
       foreign collection with a sparse, partial, hashed, compound or
       wildcard index, or a join under a collation, counts as mongod's
       already; and the wider `$unionWith`, `$facet` and `$sample` shapes
