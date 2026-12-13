@@ -2411,6 +2411,79 @@ fn time_series(
     if projected && !only_projects && !counted {
         return Ok(None);
     }
+    // A `$group` (or a `$count`, which is one and a `$project`) the
+    // slot-based engine runs over the unpacked buckets, with classic stages
+    // after it: the cursor stage reads its groups and the stages tick for
+    // each (`$cursor` over a `GROUP` of `UNPACK_TS_BUCKET`).
+    let group_at = ask
+        .pipeline
+        .iter()
+        .position(|s| matches!(stage_name(s), "$group" | "$count"));
+    if let Some(g) = group_at.filter(|&g| {
+        plain_sbe_scan
+            && !per_bucket
+            && !only_projects
+            && !ask.command.contains_key("autocommit")
+            && ask.collation.is_none()
+            && ask.pipeline[..g].iter().all(|s| stage_name(s) == "$match")
+            && (stage_name(&ask.pipeline[g]) == "$count" || g + 1 < ask.pipeline.len())
+            && ask.pipeline[g + 1..].iter().all(|s| {
+                TIME_SERIES_COUNTED.contains(&stage_name(s))
+                    || matches!(
+                        stage_name(s),
+                        "$sort" | "$group" | "$count" | "$limit" | "$skip" | "$match" | "$unwind"
+                    )
+            })
+    }) {
+        let (group, mut rest): (Bson, Vec<Bson>) = match ask.pipeline[g]
+            .as_document()
+            .and_then(|d| d.get_str("$count").ok())
+        {
+            Some(name) => (
+                Bson::Document(doc! { "$group": { "_id": Bson::Null, name: { "$sum": 1 } } }),
+                vec![Bson::Document(doc! { "$project": { "_id": 0, name: 1 } })],
+            ),
+            None => (ask.pipeline[g].clone(), Vec::new()),
+        };
+        rest.extend(ask.pipeline[g + 1..].iter().cloned());
+        let mut head_stages: Vec<Bson> = ask.pipeline[..g].to_vec();
+        head_stages.push(group.clone());
+        crate::explain::planned_collection_scan();
+        let mut head = AggStream::new(
+            Feed::Buckets(Box::new(scan)),
+            Some(FIRST_BUFFER),
+            head_stages,
+            ask,
+        );
+        head.modelled = true;
+        head.counted = true;
+        head.sbe = true;
+        head.unpacks = true;
+        head.cursor_stage = false;
+        head.whole = true;
+        head.group_rows = !blocks_groupwise(&group);
+        head.agg_rows = true;
+        head.nested = true;
+        let blocks_at = rest
+            .iter()
+            .position(|s| matches!(stage_name(s), "$sort" | "$group" | "$count"))
+            .unwrap_or(rest.len());
+        let (front_r, tail_r) = rest.split_at(blocks_at);
+        let mut outer = AggStream::new(
+            Feed::Union(Box::new(head)),
+            Some(FIRST_BUFFER),
+            front_r.to_vec(),
+            ask,
+        );
+        outer.modelled = true;
+        outer.counted = true;
+        outer.cursor_stage = true;
+        outer.sbe_head = true;
+        if !tail_r.is_empty() {
+            outer.block_on(tail_r);
+        }
+        return Ok(Some((outer, Vec::new())));
+    }
     let mut cursor = AggStream::new(
         Feed::Buckets(Box::new(scan)),
         Some(if per_bucket { 1 } else { FIRST_BUFFER }),
@@ -2430,7 +2503,7 @@ fn time_series(
         && !only_projects
         && !ask.command.contains_key("autocommit")
         && ask.collation.is_none()
-        && hoisted.last().is_some_and(blocks_groupwise)
+        && hoisted.last().is_some_and(|s| stage_name(s) == "$group")
         && hoisted[..hoisted.len() - 1]
             .iter()
             .all(|s| stage_name(s) == "$match");
@@ -2443,6 +2516,10 @@ fn time_series(
     if rows_in_sbe {
         cursor.block_rows = true;
     }
+    // A `$group` the block-processing builder does not take reads its input
+    // a row at a time, behind the `block_to_row` that ticks for each.
+    cursor.group_rows = slot_based && !hoisted.last().is_some_and(blocks_groupwise);
+    cursor.agg_rows = slot_based;
     if slot_based || rows_in_sbe {
         crate::explain::planned_collection_scan();
         cursor.modelled = true;
@@ -2968,6 +3045,23 @@ struct AggStream {
     /// and hands the rows over through a `block_to_row`, which ticks the
     /// checker for each row it gives and for the call that finds the end.
     block_rows: bool,
+    /// A `$group` of the slot-based engine over unpacked buckets that takes
+    /// its rows one at a time behind a `block_to_row`.
+    group_rows: bool,
+    /// The `block_to_row` stage's own countdown to its next check, kept
+    /// between batches (`CanInterrupt`: one for each stage object).
+    block_countdown: u32,
+    /// The slot-based `GROUP` ticks the same way for each group it hands
+    /// on and the call that finds its end (`HashAggStage::getNext`).
+    agg_rows: bool,
+    /// The plan is read by an outer stream's cursor stage: its second call
+    /// is no `getMore` of the statement and takes no lock of its own.
+    nested: bool,
+    agg_countdown: u32,
+    /// The stream's source is the slot-based engine's `$group`, which the
+    /// cursor stage reads buffer by buffer; the groups it has handed over,
+    /// the groups its buffers have held and the size of the next one.
+    sbe_head: bool,
     /// The pipeline is one `$lookup` on `localField` / `foreignField` that
     /// mongod's slot-based engine runs whole (RM-1101): the stages of its
     /// plan that check for interrupt on their own.
@@ -3158,6 +3252,12 @@ impl AggStream {
             out_calls: VecDeque::new(),
             per_bucket: false,
             block_rows: false,
+            group_rows: false,
+            block_countdown: secantus_core::deadline::FRESH_TICKS,
+            agg_rows: false,
+            nested: false,
+            agg_countdown: secantus_core::deadline::FRESH_TICKS,
+            sbe_head: false,
             owed: vec![Pull::default(); stages_len],
             joined: None,
             sub_ticks: vec![secantus_core::deadline::FRESH_TICKS; stages_len],
@@ -3727,6 +3827,25 @@ impl AggStream {
 
     /// mongod's stages' `getNext` calls, `n` of them, each a tick of the
     /// pipeline's interrupt checker.
+    /// `n` calls of a `block_to_row`, whose checker is its own.
+    fn block_tick(&mut self, n: usize) -> Result<(), CommandError> {
+        let pipeline = secantus_core::deadline::ticks_to_check();
+        secantus_core::deadline::resume_ticks(self.block_countdown);
+        let ran = secantus_core::deadline::tick_stages(n as u64);
+        self.block_countdown = secantus_core::deadline::ticks_to_check();
+        secantus_core::deadline::resume_ticks(pipeline);
+        Ok(ran?)
+    }
+
+    fn agg_tick(&mut self, n: usize) -> Result<(), CommandError> {
+        let pipeline = secantus_core::deadline::ticks_to_check();
+        secantus_core::deadline::resume_ticks(self.agg_countdown);
+        let ran = secantus_core::deadline::tick_stages(n as u64);
+        self.agg_countdown = secantus_core::deadline::ticks_to_check();
+        secantus_core::deadline::resume_ticks(pipeline);
+        Ok(ran?)
+    }
+
     fn tick(&self, n: usize) -> Result<(), CommandError> {
         if self.ticking() {
             secantus_core::deadline::tick_stages(n as u64)?;
@@ -4076,6 +4195,20 @@ impl AggStream {
                     c.is_some_and(|n| n > 0) && stage_name(&self.stages[self.start + i]) == "$limit"
                 });
                 let left = if counting { 1 } else { left };
+                // The cursor stage over the slot-based plan takes the global
+                // lock for each buffer it loads (32 groups, then twice as
+                // many) and asks the plan for all of them at once.
+                let left = if self.sbe_head {
+                    if self.modelled {
+                        crate::lock_manager::let_statement_ticket_go();
+                        crate::lock_manager::global_read()?;
+                    }
+                    let n = self.buffer.unwrap_or(FIRST_BUFFER);
+                    self.buffer = Some(n.saturating_mul(2));
+                    n
+                } else {
+                    left
+                };
                 let read = inner.next_batch(storage, left, max_bytes);
                 secantus_core::deadline::resume_ticks(outer);
                 read
@@ -4461,7 +4594,12 @@ impl StreamCursor for AggStream {
         // collection takes the locks of the view and of the buckets again
         // (measured 8.2.11, 2026-12-13: 5 checks for each, against the
         // classic engine's 3).
-        if self.sbe && self.unpacks && self.counted && std::mem::replace(&mut self.served, true) {
+        if self.sbe
+            && self.unpacks
+            && self.counted
+            && std::mem::replace(&mut self.served, true)
+            && !self.nested
+        {
             crate::lock_manager::global_read()?;
         }
         if std::mem::take(&mut self.express_check_owed) {
@@ -4555,6 +4693,16 @@ impl StreamCursor for AggStream {
                 // blocking stage pulls the measurements out.
                 self.chunk_extra = std::mem::take(&mut self.read_extra).into();
                 let all = crate::util::decode_docs(self.read.drain(..).collect())?;
+                if self.group_rows {
+                    let mut matches: Vec<Bson> = self
+                        .stages
+                        .iter()
+                        .take_while(|s| stage_name(s) == "$match")
+                        .cloned()
+                        .collect();
+                    let rows = self.run_stages(storage, all.clone(), &mut matches, 0)?.len();
+                    self.block_tick(rows + 1)?;
+                }
                 if let (true, Some(at)) = (self.ticking(), self.blocking) {
                     self.drain_blocking(storage, all, at)?;
                     continue;
@@ -4594,7 +4742,10 @@ impl StreamCursor for AggStream {
             }
         }
         if self.block_rows {
-            secantus_core::deadline::tick_stages((out.len() + usize::from(eof)) as u64)?;
+            self.block_tick(out.len() + usize::from(eof))?;
+        }
+        if self.agg_rows {
+            self.agg_tick(out.len() + usize::from(eof))?;
         }
         if eof {
             self.tick(self.calls_at_eof() as usize)?;
