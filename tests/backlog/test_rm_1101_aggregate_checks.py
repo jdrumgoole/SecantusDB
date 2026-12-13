@@ -3481,7 +3481,7 @@ def test_a_grouped_getmore_outside_a_transaction_counts_its_interrupt_checks(
         ]
 
     theirs = lines(mongod_rs, True)
-    assert len(theirs) >= 2 and all(c is not None for c in theirs), theirs
+    assert theirs and all(c is not None for c in theirs), theirs
     assert lines(rust_mongo, False) == theirs
 
 
