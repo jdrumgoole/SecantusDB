@@ -769,6 +769,7 @@ impl Session {
             key_strs_hold: RefCell::new(Vec::new()),
             key_bytes_hold: RefCell::new(Vec::new()),
             val_bytes_hold: RefCell::new(Vec::new()),
+            val_str_hold: RefCell::new(None),
         })
     }
 
@@ -1156,6 +1157,7 @@ impl Session {
                 key_strs_hold: RefCell::new(Vec::new()),
                 key_bytes_hold: RefCell::new(Vec::new()),
                 val_bytes_hold: RefCell::new(Vec::new()),
+                val_str_hold: RefCell::new(None),
             });
         }
         let cursor = held.as_ref().unwrap();
@@ -1285,6 +1287,42 @@ impl Drop for Session {
 // Cursor
 // ---------------------------------------------------------------------------
 
+/// What a table's `value_format` makes of a document ([`Cursor::value_kind`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValueKind {
+    /// `u`: the document as it is.
+    Raw,
+    /// `S`, or `Ns` of a fixed width: a string.
+    Str(Option<usize>),
+    /// One integer column (`b`, `h`, `i`, `l`, `q`, `r`, `t`, `8t`, and their
+    /// unsigned forms).
+    Int,
+    /// `x`, a pad byte: no value.
+    None,
+    /// More than one column, or one WiredTiger gives no single argument.
+    Many,
+}
+
+impl ValueKind {
+    fn of(format: &[u8]) -> ValueKind {
+        if format == b"u" || format == b"U" {
+            return ValueKind::Raw;
+        }
+        let digits = format.iter().take_while(|b| b.is_ascii_digit()).count();
+        let count: Option<usize> = std::str::from_utf8(&format[..digits])
+            .ok()
+            .and_then(|d| d.parse().ok());
+        match &format[digits..] {
+            b"S" if digits == 0 => ValueKind::Str(None),
+            b"s" => ValueKind::Str(Some(count.unwrap_or(1))),
+            b"x" if digits == 0 => ValueKind::None,
+            b"t" => ValueKind::Int,
+            [c] if b"bBhHiIlLqQr".contains(c) && digits == 0 => ValueKind::Int,
+            _ => ValueKind::Many,
+        }
+    }
+}
+
 /// A WiredTiger cursor. Key/value setters mirror the table's `key_format`; it's
 /// the caller's job to use the variant matching the table.
 ///
@@ -1298,6 +1336,7 @@ pub struct Cursor {
     key_strs_hold: RefCell<Vec<CString>>,
     key_bytes_hold: RefCell<Vec<u8>>,
     val_bytes_hold: RefCell<Vec<u8>>,
+    val_str_hold: RefCell<Option<CString>>,
 }
 
 /// Fetch a cursor method function pointer. Always used inside an `unsafe` block
@@ -1395,7 +1434,61 @@ impl Cursor {
     // --- value (most SecantusDB tables use value_format=u; the natural-order
     // reverse index uses value_format=q) ---
 
+    /// How the table holds a value. A collection made with
+    /// `storageEngine.wiredTiger.configString: "value_format=S"` (or any
+    /// other `value_format` WiredTiger accepts) has a table whose value is
+    /// not the raw item every other table holds (RM-802).
+    pub fn value_kind(&self) -> ValueKind {
+        let f = unsafe { (*self.ptr).value_format };
+        if f.is_null() {
+            return ValueKind::Raw;
+        }
+        ValueKind::of(unsafe { CStr::from_ptr(f) }.to_bytes())
+    }
+
+    /// Whether the table's value is not the raw item a document is stored as.
+    pub fn value_is_string(&self) -> bool {
+        self.value_kind() != ValueKind::Raw
+    }
+
     pub fn set_value_u(&self, v: &[u8]) {
+        match self.value_kind() {
+            ValueKind::Raw => {}
+            // mongod 8.2.11 hands WiredTiger the bytes of a document as the
+            // column it asked for. For `S` WiredTiger keeps a C string: what
+            // lies before the first NUL, so a document's own size header
+            // (`{a: 1}` is `0c 00 00 00 ...`) ends it there.
+            ValueKind::Str(None) => {
+                let end = v.iter().position(|&b| b == 0).unwrap_or(v.len());
+                let c = CString::new(&v[..end]).expect("cut at the first NUL");
+                unsafe { cur_fn!(self, set_value)(self.ptr, c.as_ptr()) };
+                *self.val_str_hold.borrow_mut() = Some(c);
+                return;
+            }
+            // `Ns` keeps N bytes, the document's first N, short of a NUL.
+            ValueKind::Str(Some(width)) => {
+                let end = v.iter().position(|&b| b == 0).unwrap_or(v.len());
+                let mut bytes = v[..end].to_vec();
+                bytes.resize(width + 1, 0);
+                unsafe { cur_fn!(self, set_value)(self.ptr, bytes.as_ptr() as *const c_char) };
+                *self.val_bytes_hold.borrow_mut() = bytes;
+                return;
+            }
+            // A number is stored where mongod stored the address of its
+            // buffer: nothing of the document, so zero.
+            ValueKind::Int => {
+                unsafe { cur_fn!(self, set_value)(self.ptr, 0_i64) };
+                return;
+            }
+            // A pad byte takes no argument.
+            ValueKind::None => {
+                unsafe { cur_fn!(self, set_value)(self.ptr) };
+                return;
+            }
+            // Several columns: mongod reads past the arguments it was given
+            // and dies. No value is set, and WiredTiger refuses the write.
+            ValueKind::Many => return,
+        }
         let owned = v.to_vec();
         let it = item(&owned);
         unsafe { cur_fn!(self, set_value)(self.ptr, &it as *const sys::WT_ITEM) };
@@ -1548,6 +1641,9 @@ impl Cursor {
     /// sits in the cursor's buffer, which holds it only until the cursor
     /// next moves.
     pub fn with_value_u<T>(&self, f: impl FnOnce(&[u8]) -> T) -> Result<T> {
+        if self.value_kind() != ValueKind::Raw {
+            return Ok(f(&self.get_value_string_bytes()?));
+        }
         let mut it: sys::WT_ITEM = unsafe { std::mem::zeroed() };
         self.check(unsafe { cur_fn!(self, get_value)(self.ptr, &mut it as *mut sys::WT_ITEM) })?;
         let value: &[u8] = if it.data.is_null() || it.size == 0 {
@@ -1558,7 +1654,41 @@ impl Cursor {
         Ok(f(value))
     }
 
+    /// What a record of a `value_format=S` table reads as: an empty document.
+    /// WiredTiger gives back the string it kept, which is the document cut at
+    /// its first NUL, so the size header and no more (`0c` for `{a: 1}`);
+    /// mongod 8.2.11 reads the document's length from that header and what it
+    /// takes for the rest is whatever follows the string in the page, which
+    /// for a record alone there is zeros: no element, `{}` (measured:
+    /// `{a: 1}`, `{_id: 1}` and a 140-byte document all read back `{}`). The
+    /// string is read, so a damaged page still fails here, but it is not
+    /// returned: no document of it survives.
+    fn get_value_string_bytes(&self) -> Result<Vec<u8>> {
+        match self.value_kind() {
+            ValueKind::Raw => unreachable!("a raw value is read as an item"),
+            ValueKind::Many => {
+                return Err(WtError {
+                    code: 22, // EINVAL
+                    message: "a value_format of several columns holds no document".to_string(),
+                });
+            }
+            ValueKind::None => {
+                self.check(unsafe { cur_fn!(self, get_value)(self.ptr) })?;
+            }
+            // Room for the widest column WiredTiger writes through a
+            // pointer, a string's address or a 64-bit integer.
+            ValueKind::Str(_) | ValueKind::Int => {
+                let mut slot: [u64; 2] = [0; 2];
+                self.check(unsafe { cur_fn!(self, get_value)(self.ptr, slot.as_mut_ptr()) })?;
+            }
+        }
+        Ok(vec![5, 0, 0, 0, 0])
+    }
+
     pub fn get_value_u(&self) -> Result<Vec<u8>> {
+        if self.value_kind() != ValueKind::Raw {
+            return self.get_value_string_bytes();
+        }
         let mut it: sys::WT_ITEM = unsafe { std::mem::zeroed() };
         self.check(unsafe { cur_fn!(self, get_value)(self.ptr, &mut it as *mut sys::WT_ITEM) })?;
         Ok(unsafe { item_bytes(&it) })

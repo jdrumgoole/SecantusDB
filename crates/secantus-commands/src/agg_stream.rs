@@ -173,16 +173,29 @@ fn time_series_union<'a>(
             .as_document()
             .and_then(|d| d.get_document("$match").ok());
         match m {
-            Some(m) => guard_kinds(m, meta.as_deref(), time.as_deref()),
+            Some(m) => {
+                let guarded = bucket_predicate(m, meta.as_deref(), time.as_deref()) == Some(true);
+                (guarded, !guarded)
+            }
             None => (false, true),
         }
     };
-    // Whether a predicate with a guard in it is mixed with one that has
-    // none (`{x: {$lt: 9}, ...}` beside `{x: {$ne: 3}}`) is not shown: those
-    // decline.
+    // A `$match` is guarded when its buckets' predicate has the guard
+    // anywhere in it ([`bucket_predicate`]): `{x: {$lt: 9, $ne: 3}}` is, as
+    // an `$and` of one with and one without, and `{$or: [{x: {$lt: 9}},
+    // {x: {$ne: 3}}]}` is not, there being no predicate for the branch that
+    // names `$ne` (measured 8.2.11, 2026-12-14: 48 mixed shapes).
     let matches = || user.iter().filter(|s| stage_name(s) == "$match");
     let any_guarded = matches().any(|s| kinds(s).0);
     let any_unguarded = matches().any(|s| kinds(s).1);
+    // Not shown: a `$match` behind a `$project` whose fields the project
+    // keeps in part (the optimizer splits it, the part that depends only on
+    // the kept ones moving ahead of the `$project`), and a guarded one
+    // beside an `$exists` (a count that was not the classic model's over
+    // 3000 measurements in 61 buckets): those decline.
+    if split_behind_a_project(user) || (any_guarded && matches().any(names_exists)) {
+        return None;
+    }
     if classic && any_unguarded {
         let only = user
             .iter()
@@ -201,60 +214,144 @@ fn time_series_union<'a>(
         .then_some((from, kept, classic, false))
 }
 
-/// Whether every predicate of `filter` is one that keeps the mixed-schema
-/// guard in a bucket's predicate when the collection may hold mixed data
-/// (`$lt`, `$lte`, `$gt`, `$gte`, `$eq`, `$in` and an implicit equality, of
-/// a number or a string, on a field that is not the time field), or names
-/// the meta field alone, which goes to the buckets whole.
-fn guarded_filter(filter: &Document, meta: Option<&str>, time: Option<&str>) -> bool {
+/// The predicate a `$match` leaves on the buckets of a time-series
+/// collection, as `createPredicatesOnBucketLevelField` builds it (r8.2.11),
+/// reduced to whether it has one and whether it keeps the mixed-schema guard
+/// (an `$expr` over the types of `control.min` and `control.max`) that a
+/// collection that may hold mixed data adds: `None` when there is no
+/// bucket-level predicate, `Some(true)` when there is one with the guard in
+/// it, `Some(false)` when it has none.
+///
+/// A comparison (`$lt`, `$lte`, `$gt`, `$gte`, `$eq`, `$in`, an implicit
+/// equality) of a number or a string on a field that is neither the time
+/// field nor the meta field has a predicate, with the guard in it; one on the
+/// time field has one with none; a predicate on the meta field goes to the
+/// buckets whole, with none; anything else (`$ne`, `$nin`, `$exists`, a
+/// comparison with another type) has none. An `$and` has the predicates of
+/// those of its branches that have one, and the guard when any does; an
+/// `$or` has one only when every branch has, and the guard when any does.
+fn bucket_predicate(filter: &Document, meta: Option<&str>, time: Option<&str>) -> Option<bool> {
     let plain = |v: &Bson| {
         matches!(
             v,
             Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) | Bson::String(_)
         )
     };
-    filter.iter().all(|(path, v)| match path.as_str() {
-        "$or" | "$and" => v.as_array().is_some_and(|branches| {
-            branches.iter().all(|b| {
-                b.as_document()
-                    .is_some_and(|d| guarded_filter(d, meta, time))
-            })
-        }),
-        p if p.starts_with('$') => false,
-        p if Some(root(p)) == meta => true,
-        p if Some(root(p)) == time => false,
-        _ => match v {
-            Bson::Document(ops) => ops.iter().all(|(op, arg)| match op.as_str() {
-                "$lt" | "$lte" | "$gt" | "$gte" | "$eq" => plain(arg),
-                "$in" => arg.as_array().is_some_and(|a| a.iter().all(plain)),
-                _ => false,
+    let and = |parts: Vec<Option<bool>>| -> Option<bool> {
+        let present: Vec<bool> = parts.into_iter().flatten().collect();
+        (!present.is_empty()).then(|| present.contains(&true))
+    };
+    let branches = |v: &Bson| -> Option<Vec<Option<bool>>> {
+        v.as_array()?
+            .iter()
+            .map(|b| Some(bucket_predicate(b.as_document()?, meta, time)))
+            .collect()
+    };
+    let parts = filter
+        .iter()
+        .map(|(path, v)| match path.as_str() {
+            "$and" => branches(v).and_then(and),
+            "$or" => branches(v).and_then(|parts| {
+                parts
+                    .iter()
+                    .all(Option::is_some)
+                    .then(|| parts.contains(&Some(true)))
             }),
-            other => plain(other),
-        },
-    })
+            p if p.starts_with('$') => None,
+            p if Some(root(p)) == meta => Some(false),
+            p => {
+                let on_time = Some(root(p)) == time;
+                let one = |op: &str, arg: &Bson| -> Option<bool> {
+                    let ok = match op {
+                        "$lt" | "$lte" | "$gt" | "$gte" | "$eq" => {
+                            plain(arg) || (on_time && matches!(arg, Bson::DateTime(_)))
+                        }
+                        "$in" => arg.as_array().is_some_and(|a| a.iter().all(plain)),
+                        _ => false,
+                    };
+                    (ok && !(on_time && matches!(arg, Bson::Array(_)))).then_some(!on_time)
+                };
+                match v {
+                    Bson::Document(ops) if ops.keys().all(|k| k.starts_with('$')) => {
+                        and(ops.iter().map(|(op, arg)| one(op, arg)).collect())
+                    }
+                    other => one("$eq", other),
+                }
+            }
+        })
+        .collect();
+    and(parts)
 }
 
-/// Whether `filter` holds a predicate that keeps the mixed-schema guard and
-/// whether it holds one that does not ([`guarded_filter`]'s reading of each).
-fn guard_kinds(filter: &Document, meta: Option<&str>, time: Option<&str>) -> (bool, bool) {
-    let mut kinds = (false, false);
-    for (path, v) in filter {
-        let one = Document::from_iter([(path.clone(), v.clone())]);
-        let (g, u) = match path.as_str() {
-            "$or" | "$and" => v.as_array().map_or((false, true), |branches| {
-                branches.iter().fold((false, false), |acc, b| {
-                    let (g, u) = b
-                        .as_document()
-                        .map_or((false, true), |d| guard_kinds(d, meta, time));
-                    (acc.0 || g, acc.1 || u)
-                })
-            }),
-            _ if guarded_filter(&one, meta, time) => (true, false),
-            _ => (false, true),
-        };
-        kinds = (kinds.0 || g, kinds.1 || u);
+/// Whether `stage` names `$exists` anywhere.
+fn names_exists(stage: &Bson) -> bool {
+    fn walk(v: &Bson) -> bool {
+        match v {
+            Bson::Document(d) => d.iter().any(|(k, v)| k == "$exists" || walk(v)),
+            Bson::Array(a) => a.iter().any(walk),
+            _ => false,
+        }
     }
-    kinds
+    walk(stage)
+}
+
+/// The top-level fields (a path's first part) a filter names, through its
+/// `$and`, `$or` and `$nor`; `None` when it names a construct whose fields
+/// are not read off its keys (`$expr`, `$where`, `$text`, ...).
+fn match_roots(filter: &Document, roots: &mut Vec<String>) -> Option<()> {
+    for (path, v) in filter {
+        match path.as_str() {
+            "$and" | "$or" | "$nor" => {
+                for b in v.as_array()? {
+                    match_roots(b.as_document()?, roots)?;
+                }
+            }
+            p if p.starts_with('$') => return None,
+            p => roots.push(root(p).to_string()),
+        }
+    }
+    Some(())
+}
+
+/// A `$match` behind an inclusion `$project` that names fields the project
+/// keeps and fields it drops: the optimizer splits it
+/// (`DocumentSourceMatch::splitSourceBy`), which is not modelled.
+fn split_behind_a_project(user: &[Bson]) -> bool {
+    let mut kept: Option<Vec<String>> = None;
+    for stage in user {
+        match stage_name(stage) {
+            "$project" => {
+                let spec = stage
+                    .as_document()
+                    .and_then(|d| d.get_document("$project").ok());
+                kept = spec.map(|spec| {
+                    let mut fields: Vec<String> = spec
+                        .iter()
+                        .filter(|(_, v)| {
+                            !matches!(v, Bson::Int32(0) | Bson::Int64(0) | Bson::Boolean(false))
+                        })
+                        .map(|(k, _)| root(k).to_string())
+                        .collect();
+                    fields.push("_id".to_string());
+                    fields
+                });
+            }
+            "$match" => {
+                let Some(kept) = &kept else { continue };
+                let mut roots = Vec::new();
+                let known = stage
+                    .as_document()
+                    .and_then(|d| d.get_document("$match").ok())
+                    .is_some_and(|m| match_roots(m, &mut roots).is_some());
+                let inside = roots.iter().filter(|r| kept.contains(r)).count();
+                if known && inside != 0 && inside != roots.len() {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// How many stages at the end of the pipeline of `stage`, a `$unionWith` of

@@ -21795,12 +21795,28 @@ impl Storage {
         let mut keys: HashMap<String, i64> = HashMap::new();
         let mut ids: HashSet<RecordId> = HashSet::new();
         let (mut records, mut undecodable, mut id_missing) = (0i64, 0i64, 0i64);
+        let mut corrupt: Vec<Bson> = Vec::new();
         let id_ix = self.id_index(session, db, coll, None)?;
+        // A table made with `value_format=S` holds each document as a C
+        // string, cut at its first NUL, and a BSON document ends in one: no
+        // record of it is a whole document, and mongod's `validate` says so
+        // of every one (RM-802).
+        let string_valued = open_doc_cursor(session, db, coll, None)
+            .map(|c| c.cur.value_is_string())
+            .unwrap_or(false);
         for (recordid, blob) in self.scan_docs(session, db, coll)? {
             records += 1;
             ids.insert(recordid.clone());
-            let Ok(doc) = secantus_core::bsondoc::from_bytes(&blob) else {
+            let decoded = if string_valued {
+                None
+            } else {
+                secantus_core::bsondoc::from_bytes(&blob).ok()
+            };
+            let Some(doc) = decoded else {
                 undecodable += 1;
+                if let Some(r) = recordid.as_long() {
+                    corrupt.push(Bson::Int64(r));
+                }
                 continue;
             };
             if id_ix.cur.is_some()
@@ -21897,7 +21913,12 @@ impl Storage {
                 "unknown": true,
             }));
         }
-        Ok(bson::doc! { "records": records, "undecodable": undecodable, "indexes": indexes })
+        Ok(bson::doc! {
+            "records": records,
+            "undecodable": undecodable,
+            "corrupt": corrupt,
+            "indexes": indexes,
+        })
     }
 
     /// Introspection: the entries of index `name` as `(key, RecordId)` in the

@@ -1748,27 +1748,24 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // `getMore` that leaves it open).
     let in_txn = doc.contains_key("autocommit");
     let mut group_streams = None;
-    if let Some(stages) = projected_after_sbe
-        .filter(|_| (cursor_id == 0 || in_txn) && !crate::explain::order::is_uncounted())
-    {
-        let (mut loaded, mut asked) = (0usize, CURSOR_STAGE_FIRST_BUFFER);
-        if !in_txn {
-            loop {
-                crate::lock_manager::let_statement_ticket_go();
-                crate::lock_manager::global_read()?;
-                loaded += asked;
-                if loaded > total {
-                    break;
-                }
-                asked *= 2;
-            }
-        }
+    let mut group_loads = None;
+    if let Some(stages) = projected_after_sbe.filter(|_| !crate::explain::order::is_uncounted()) {
         secantus_core::deadline::resume_ticks(secantus_core::deadline::FRESH_TICKS);
         let pulls = if cursor_id == 0 {
             total + 1
         } else {
             first_batch.len()
         };
+        // Outside a transaction each buffer the stages need takes the global
+        // lock (the first batch of a cursor that stays open loads only as
+        // many as it pulls, and its `getMore`s load on).
+        if !in_txn {
+            let mut loads = crate::cursors::GroupLoads::new(total, CURSOR_STAGE_FIRST_BUFFER);
+            loads.pull(pulls)?;
+            if cursor_id != 0 {
+                group_loads = Some(loads);
+            }
+        }
         secantus_core::deadline::tick_stages(((stages + 1) * pulls) as u64)?;
         secantus_core::deadline::pipeline_counted();
         if cursor_id != 0 {
@@ -1903,6 +1900,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             c.tick_streams = group_streams
                 .unwrap_or_else(|| sorted_after_sbe.as_ref().map_or(1, |a| a.passing + 1));
             c.tail = tail;
+            c.group_loads = group_loads;
         });
         // Its `getMore`s read the documents the cursor stage loaded, and
         // take no lock of their own (RM-360).

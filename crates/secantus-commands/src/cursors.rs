@@ -308,6 +308,65 @@ pub struct CursorCounts {
     /// The stages after a `$group` that drop or stop (`$skip`, `$limit`),
     /// which tick as they pull, in place of `tick_streams` (RM-360).
     pub tail: Option<TickTail>,
+    /// A `$group` and its `$project` read through mongod's cursor stage
+    /// outside a transaction: the buffers it has loaded, which each
+    /// `getMore` goes on filling as the stages pull (RM-1101).
+    pub group_loads: Option<GroupLoads>,
+}
+
+/// The buffers of mongod's cursor stage (`DocumentSourceCursor::loadBatch`)
+/// as a pipeline pulls through them over several operations. Each load takes
+/// the global lock again, a grant and so an interrupt check, and loads 32
+/// documents, then twice as many each time
+/// (`DocumentSourceCursor::pullDataFromExecutor` doubles `_batchSizeCount`
+/// when a buffer fills). A load that does not fill its buffer met the end of
+/// the executor, which then has nothing more to load; one that fills it
+/// exactly does not, and the pull that finds the end loads once more.
+/// A `getMore` that loads at all restores the executor it had saved (its
+/// catalog resources and storage position) once more than the grants, one
+/// more check (measured 8.2.11, 2026-12-14: 2, 3, 4, 6 and 7 for 101, 130,
+/// 223, 224 and 300 groups, the loads of a batch of 10 and of 50 groups).
+#[derive(Debug, Clone)]
+pub struct GroupLoads {
+    /// The documents the executor holds in all.
+    pub total: usize,
+    /// The documents the buffers have taken so far.
+    pub loaded: usize,
+    /// The documents the next buffer takes.
+    pub asked: usize,
+    /// The documents the stages have pulled so far, the end's pull
+    /// counted.
+    pub pulled: usize,
+    /// The executor met its end.
+    pub ended: bool,
+}
+
+impl GroupLoads {
+    pub fn new(total: usize, first_buffer: usize) -> Self {
+        GroupLoads {
+            total,
+            loaded: 0,
+            asked: first_buffer,
+            pulled: 0,
+            ended: false,
+        }
+    }
+
+    /// `pulls` more pulls of the stage under the buffers: the buffers they
+    /// need are loaded, each a global lock. Returns how many were.
+    pub fn pull(&mut self, pulls: usize) -> Result<usize, CommandError> {
+        self.pulled += pulls;
+        let mut loads = 0;
+        while self.loaded < self.pulled && !self.ended {
+            crate::lock_manager::let_statement_ticket_go();
+            crate::lock_manager::global_read()?;
+            self.loaded += self.asked;
+            self.asked *= 2;
+            self.ended = self.loaded > self.total;
+            loads += 1;
+        }
+        Ok(loads)
+    }
 }
 
 /// A stage after the blocking stage a pipeline read through mongod's
@@ -1909,6 +1968,14 @@ fn report_counts(
 ) -> Result<(), CommandError> {
     secantus_core::memlimit::add_report(&counts.reported);
     let found_end = exhausted && batch_size.is_none_or(|n| (returned as i64) < n);
+    // A `$group` and its `$project` outside a transaction: the stages pull
+    // through the cursor stage, which loads a buffer, a global lock, as they
+    // reach the end of the last one; a `getMore` that loads any restores its
+    // saved executor, one check more (RM-1101).
+    if let Some(mut loads) = counts.group_loads.clone() {
+        loads.pull(returned + usize::from(found_end))?;
+        cursors.update_counts(cursor_id, |c| c.group_loads = Some(loads));
+    }
     // The `$sort` after the cursor stage passes on each document with one
     // `getNext`, and one more finds its end, each a tick of the pipeline's
     // checker, which goes on from the batch before (RM-360).
