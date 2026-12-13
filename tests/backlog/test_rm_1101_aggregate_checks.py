@@ -2749,7 +2749,11 @@ _STILL_OPEN = {
     ),
     # A sort of two parts, the second the time field: mongod reads it row by
     # row (6 over 200 measurements, 10 over 700) where a sort on any other two
-    # fields, or the time field first, is built for blocks (5): not traced.
+    # fields, or the time field first, is built for blocks (5). Two parts
+    # check for parallel arrays with an `or` of two `not(isArray)`s, three or
+    # more with a sum of `cmp3w`s (`buildSortKeys`, r8.2.11), and the
+    # vectorizer takes an `or` only of two blocks or two scalars: whether the
+    # time field's side is the scalar one was not shown (2026-12-14).
     "a top whose second sort key is the time field": (
         [
             {
@@ -3259,10 +3263,16 @@ def test_a_pipeline_lookup_whose_stages_block_around_its_cache_counts_its_interr
 # A `$limit` behind the first correlated stage that has its count before the
 # source runs dry (a limit of 5 over 40 documents; one of 40 too: a limit
 # answers end-of-input without asking its source again) never lets the cache
-# freeze, so every local document runs every stage again, and the cache stage
-# in building mode ticks for each document it hands on. mongod 101 over 30
-# local documents for a limit of 5 where the stages and one tick for the
-# cache give 100, and 172 for a limit of 40 where they give 133: declined.
+# freeze (`DocumentSourceSequentialDocumentCache::doGetNext` freezes it only
+# when its source answers the end), so every local document runs every stage
+# again. mongod 8.2.11 (2026-12-13, 2026-12-14): the stages ahead of the cache
+# ask the cursor stage for only as many documents as the limit takes (a buffer
+# of 32 for each document asked past it, then twice as many: a limit past 32 is
+# a second load, a lock grant and a check for each local document), and the
+# cache and every stage behind it are asked for each of them, so a run is
+# `(stages + 2) * limit + 1 + (stages behind the limit)` calls of one checker:
+# 26 for the two stages and a limit of 5, which 101 over 30 local documents
+# counts. This server counted the cache's stage once and printed none.
 _LOOKUP_UNFROZEN = {
     "a limit of 5": [{"$addFields": {"w": 1}}, {"$addFields": {"z": "$$v"}}, {"$limit": 5}],
     "a limit of the source's size": [
@@ -3270,16 +3280,52 @@ _LOOKUP_UNFROZEN = {
         {"$addFields": {"z": "$$v"}},
         {"$limit": 40},
     ],
+    "a limit past the first buffer": [
+        {"$addFields": {"w": 1}},
+        {"$addFields": {"z": "$$v"}},
+        {"$limit": 33},
+    ],
+    "a limit of a buffer": [
+        {"$addFields": {"w": 1}},
+        {"$addFields": {"z": "$$v"}},
+        {"$limit": 32},
+    ],
+    "two stages ahead of the cache": [
+        {"$addFields": {"w": 1}},
+        {"$set": {"w2": 2}},
+        {"$addFields": {"z": "$$v"}},
+        {"$limit": 7},
+    ],
+    "a stage behind the correlated one": [
+        {"$addFields": {"w": 1}},
+        {"$addFields": {"z": "$$v"}},
+        {"$addFields": {"t": 1}},
+        {"$limit": 33},
+    ],
+    "a project ahead of the cache": [
+        {"$project": {"x": 1}},
+        {"$addFields": {"z": "$$v"}},
+        {"$limit": 40},
+    ],
+    "stages behind the limit": [
+        {"$addFields": {"w": 1}},
+        {"$addFields": {"z": "$$v"}},
+        {"$limit": 5},
+        {"$addFields": {"q": 1}},
+        {"$project": {"q": 1}},
+    ],
 }
 
 
-@pytest.mark.backlog("RM-1101")
+@pytest.mark.backlog_fixed("RM-1101")
 @pytest.mark.parametrize("label", list(_LOOKUP_UNFROZEN))
+@pytest.mark.parametrize("n", [12, 30])
 def test_a_pipeline_lookup_whose_cache_never_freezes_counts_its_interrupt_checks(
-    rust_mongo: Any, mongod_rs: Any, label: str
+    rust_mongo: Any, mongod_rs: Any, label: str, n: int
 ) -> None:
     """A `$lookup` whose `$limit` behind the first correlated stage has its
-    count before the cached source runs dry (mongod 8.2.11, 2026-12-13)."""
+    count before the cached source runs dry (mongod 8.2.11, 2026-12-13). This
+    server printed no count for it."""
     pipeline = [
         {
             "$lookup": {
@@ -3290,7 +3336,7 @@ def test_a_pipeline_lookup_whose_cache_never_freezes_counts_its_interrupt_checks
             }
         }
     ]
-    setup = _seed_foreign(30, 40)
+    setup = _seed_foreign(n, 40)
     both = ("aggregate", "getMore")
     theirs = _checks(mongod_rs, True, pipeline, setup, both)
     assert theirs and all(c is not None for c in theirs), theirs

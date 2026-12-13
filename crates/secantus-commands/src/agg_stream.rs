@@ -3945,33 +3945,45 @@ impl AggStream {
             None => None,
         };
         // A `$limit` behind the first correlated stage that has its count
-        // before the source runs dry leaves the cache building for ever, and
-        // each document runs every stage again. What that costs is not
-        // modelled (the cache stage ticks more than once for each document
-        // it hands on, and past a buffer of the cursor stage the count
-        // leaves the stages': measured 8.2.11, 2026-12-13, 101 over 30
-        // local documents for a limit of 5 where the stages and one tick
-        // for the cache give 100, and 172 for a limit of 40 where they give
-        // 133): decline rather than print another count.
-        if let (Some(_), Some(limit)) = (prefix, sub.suffix_limit) {
+        // before the source runs dry leaves the cache building for ever: the
+        // limit answers end-of-input without asking its source again, so
+        // `DocumentSourceSequentialDocumentCache::doGetNext` never sees the
+        // end that freezes it, and each document runs every stage again
+        // (measured 8.2.11, 2026-12-13). The stages ahead of the cache read
+        // only as many documents as the limit takes, and the cache and the
+        // stages behind it are asked for each one of them.
+        let mut unfrozen: Option<(usize, usize)> = None;
+        if let (Some(at_cache), Some(limit)) = (prefix, sub.suffix_limit) {
             let held = storage
                 .count_matching(&self.db, &sub.from, &Document::new())
                 .unwrap_or(0);
             if held >= limit {
-                self.counted = false;
-                return Ok(());
+                // The stages behind the limit pass one document for each
+                // (`pipeline_lookup` has not looked at them).
+                let at_limit = pipeline.iter().rposition(|s| stage_name(s) == "$limit");
+                match at_limit {
+                    Some(l) if pipeline[l + 1..].iter().all(maps_one_to_one) => {
+                        unfrozen = Some((at_cache, limit));
+                    }
+                    _ => {
+                        self.counted = false;
+                        return Ok(());
+                    }
+                }
             }
         }
+        let prefix = if unfrozen.is_some() { None } else { prefix };
         if let (Some(at_cache), Some(docs)) = (prefix, self.prefix_docs[at].clone()) {
             return self.run_cached_suffix(storage, at, &pipeline[at_cache..], docs, &vars);
         }
         // The stages the first document runs: the whole pipeline, or those
         // ahead of the cache, with a `$sort` among them blocking as it does
         // anywhere.
-        let (read_stages, blocking) = split_blocking(match prefix {
-            Some(at_cache) => &pipeline[..at_cache],
-            None => &pipeline[..],
-        });
+        let (read_stages, blocking) = match (prefix, unfrozen) {
+            (_, Some((at_cache, _))) => split_blocking(&pipeline[..at_cache]),
+            (Some(at_cache), None) => split_blocking(&pipeline[..at_cache]),
+            (None, None) => split_blocking(&pipeline[..]),
+        };
         let ask = Ask {
             db: &self.db,
             coll: &sub.from,
@@ -4083,13 +4095,19 @@ impl AggStream {
         let mut results = 0;
         let mut read: Vec<Vec<u8>> = Vec::new();
         let drained = loop {
-            match inner.next_batch(storage, 0, MAX_GETMORE_BATCH_BYTES) {
+            // The stages ahead of an unfrozen cache are asked for as many
+            // documents as the limit takes, and no more: the cursor stage
+            // loads a buffer for each 32, 64, ... of them.
+            let want = unfrozen.map_or(0, |(_, limit)| {
+                limit.saturating_sub(results as usize).max(1)
+            });
+            match inner.next_batch(storage, want, MAX_GETMORE_BATCH_BYTES) {
                 Ok(b) => {
                     results += b.docs.len() as u64;
                     if blocked || prefix.is_some() {
                         read.extend(b.docs);
                     }
-                    if b.exhausted {
+                    if b.exhausted || unfrozen.is_some_and(|(_, limit)| results as usize >= limit) {
                         break Ok(());
                     }
                 }
@@ -4097,6 +4115,23 @@ impl AggStream {
             }
         };
         self.sub_ticks[at] = inner.ticks;
+        // The cache stage and each stage behind it are asked for each
+        // document the limit takes, and the limit, last in the pipeline, is
+        // asked once more and answers the end.
+        let drained = match (drained, unfrozen) {
+            (Ok(()), Some((at_cache, limit))) => {
+                secantus_core::deadline::resume_ticks(self.sub_ticks[at]);
+                // The end is asked of the last stage, and each stage down to
+                // the limit answers it.
+                let at_limit = pipeline.iter().rposition(|s| stage_name(s) == "$limit");
+                let ends = at_limit.map_or(1, |l| pipeline.len() - l) as u64;
+                let calls = (pipeline.len() - at_cache + 1) as u64 * limit as u64 + ends;
+                let ticked = secantus_core::deadline::tick_stages(calls);
+                self.sub_ticks[at] = secantus_core::deadline::ticks_to_check();
+                ticked.map_err(Into::into)
+            }
+            (drained, _) => drained,
+        };
         // The blocking stage the sub-pipeline holds, and those after it,
         // are asked for their documents and once more for the end: a
         // `getNext` and so a tick of the checker for each.
