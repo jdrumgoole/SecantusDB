@@ -3439,22 +3439,38 @@ def test_a_grouped_transaction_that_needs_a_getmore_counts_its_interrupt_checks(
     assert _group_in_a_transaction(rust_mongo, False, _GROUP_PROJECT, n, 1, batch) == theirs
 
 
-@pytest.mark.backlog("RM-1101")
-@pytest.mark.parametrize("n", [101, 130, 300])
+_GROUPED_OUTSIDE = {
+    "a group and a project": _GROUP_PROJECT,
+    "and a set": [*_GROUP_PROJECT, {"$set": {"q": 1}}],
+    "a computed key": [{"$group": {"_id": {"$mod": ["$w", 150]}}}, {"$project": {"_id": 1}}],
+}
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("batch", [None, 7, 10, 50, 150])
+@pytest.mark.parametrize("n", [101, 130, 223, 224, 300, 700])
+@pytest.mark.parametrize("label", list(_GROUPED_OUTSIDE))
 def test_a_grouped_getmore_outside_a_transaction_counts_its_interrupt_checks(
-    rust_mongo: Any, mongod_rs: Any, n: int
+    rust_mongo: Any, mongod_rs: Any, label: str, n: int, batch: Any
 ) -> None:
     """The same `$group` then `$project` outside a transaction, whose first
     batch fills (mongod 8.2.11, 2026-12-14: 9 then 2 for 101 groups, 9 then 3
-    for 130, 9 then 7 for 300). The `getMore` goes on from the ticks the
-    first left as in a transaction, but the cursor stage's buffers are lock
-    grants there: the first batch loads only as many as it pulls, and the
-    `getMore` loads on, each a check, and one more for the buffer that finds
-    the end. Not modelled: this server prints none."""
+    for 130, 9 then 4 for 223, 9 then 6 for 224, 9 then 7 for 300). The
+    `getMore` goes on from the ticks the first left as in a transaction, but
+    the cursor stage's buffers are lock grants here
+    (`DocumentSourceCursor::loadBatch`): 32 documents, then twice as many,
+    loaded as the stages pull them. A buffer that is not filled met the end of
+    the executor; one filled exactly (224 = 32 + 64 + 128) does not, and the
+    pull that finds the end loads one more, a grant. A first batch loads only
+    as many as it pulls and never meets the end; the cursor stays open for
+    the `getMore`, whose own count is the ticks it makes, the grants of the
+    buffers it loads and the cursor's check-in. This server printed none for
+    a cursor left open."""
 
     def lines(client: Any, is_mongod: bool) -> list:
         def op(db: Any) -> None:
-            list(db.c.aggregate(_GROUP_PROJECT))
+            options = {"batchSize": batch} if batch else {}
+            list(db.c.aggregate(_GROUPED_OUTSIDE[label], **options))
 
         with no_timed_yields(client):
             got, _ = logged(client, is_mongod, _seed_groups(n), op)
@@ -3465,5 +3481,85 @@ def test_a_grouped_getmore_outside_a_transaction_counts_its_interrupt_checks(
         ]
 
     theirs = lines(mongod_rs, True)
-    assert len(theirs) == 2 and all(c is not None for c in theirs), theirs
+    assert len(theirs) >= 2 and all(c is not None for c in theirs), theirs
     assert lines(rust_mongo, False) == theirs
+
+
+_UNION_MIXED = {
+    "lt and ne": ({"x": {"$lt": 9, "$ne": 3}}, ("mp", "pm")),
+    "an and of lt and ne": ({"$and": [{"x": {"$lt": 9}}, {"x": {"$ne": 3}}]}, ("mp", "pm")),
+    "lt and a time bound": (
+        {"x": {"$lt": 9}, "ts": {"$gte": datetime.datetime(2000, 1, 1)}},
+        ("mp", "pm"),
+    ),
+    "an or of lt and ne": ({"$or": [{"x": {"$lt": 2}}, {"x": {"$ne": 3}}]}, ("mp", "pm")),
+    "in and nin": ({"x": {"$in": [1, 2, 5]}, "s": {"$nin": ["a"]}}, ("mp",)),
+    "ne and the meta field": ({"x": {"$ne": 3}, "meta": "m1"}, ("mp",)),
+    "ne on x and a string bound": ({"x": {"$ne": 3}, "s": {"$gte": "s10"}}, ("mp",)),
+}
+_UNION_MIXED_CASES = [(p, o) for p, (_, orders) in _UNION_MIXED.items() for o in orders]
+
+
+@pytest.mark.backlog_fixed("RM-1101")
+@pytest.mark.parametrize("shape", [(5, 100, 1, True), (5, 700, 1, True), (5, 3000, 61, False)])
+@pytest.mark.parametrize("pred,order", _UNION_MIXED_CASES)
+def test_a_union_match_that_mixes_guarded_and_unguarded_predicates_counts_its_checks(
+    rust_mongo: Any, mongod_rs: Any, pred: str, order: str, shape: tuple
+) -> None:
+    """Whether the buckets' predicate keeps the mixed-schema guard
+    (`createPredicatesOnBucketLevelField`, r8.2.11) decides the plan: an `$and`
+    has the predicates of its branches that have one (`$ne`, `$nin` and
+    `$exists` have none), so one guarded branch keeps the guard for the whole
+    (the classic stages: `x: {$lt: 9, $ne: 3}` counts as `x: {$lt: 9}`), while
+    an `$or` has a predicate only if every branch does, so a branch that names
+    `$ne` leaves it none and the plan is the slot-based one of an unguarded
+    `$match` (mongod 8.2.11, 2026-12-14: 48 shapes measured). Printed none, or a count
+    that was not mongod's (`x: {$lt: 9, $ne: 3}` read as unguarded: 11, not 8).
+    Not shown, declined: a `$match` behind a `$project` that keeps some of its
+    fields (the optimizer splits it), and a guarded one beside `$exists`."""
+    match = {"$match": _UNION_MIXED[pred][0]}
+    project = {"$project": {"x": 1, "ts": 1}}
+    sub = [match, project] if order == "mp" else [project, match]
+    pipeline = [{"$unionWith": {"coll": "t", "pipeline": sub}}]
+    setup = _blocking_setup(shape)
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both, "c")
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both, "c") == theirs
+
+
+_UNION_SPLIT = {
+    "lt and exists": ({"x": {"$lt": 9}, "s": {"$exists": True}}, ("mp", "pm")),
+    "in and nin": ({"x": {"$in": [1, 2, 5]}, "s": {"$nin": ["a"]}}, ("pm",)),
+    "ne and the meta field": ({"x": {"$ne": 3}, "meta": "m1"}, ("pm",)),
+    "ne on x and a string bound": ({"x": {"$ne": 3}, "s": {"$gte": "s10"}}, ("pm",)),
+}
+_UNION_SPLIT_CASES = [(p, o) for p, (_, orders) in _UNION_SPLIT.items() for o in orders]
+
+
+@pytest.mark.backlog("RM-1101")
+@pytest.mark.parametrize("shape", [(5, 700, 1, True), (5, 3000, 61, False)])
+@pytest.mark.parametrize("pred,order", _UNION_SPLIT_CASES)
+def test_a_union_match_the_optimizer_splits_around_a_project_counts_its_checks(
+    rust_mongo: Any, mongod_rs: Any, pred: str, order: str, shape: tuple
+) -> None:
+    """The mixed `$match` shapes of a time-series `$unionWith` this server
+    declines (mongod 8.2.11, 2026-12-14): a `$match` behind a `$project` that
+    keeps some of the fields it names, which `DocumentSourceMatch::
+    splitSourceBy` splits (the part on kept fields moves ahead of the
+    `$project`, the rest stays behind it; `ne and the meta field` behind
+    `{x: 1, ts: 1}` counts 22 over 700 measurements, 58 over 3000 in 61
+    buckets, where the plan of the unsplit `$match` counts 18 and 81), and a
+    guarded comparison beside an `$exists` (`x: {$lt: 9}, s: {$exists: true}`
+    counts 8, 25 and 13, 50 by the order of the stages and the shape, where
+    the same guarded `$match` with a `$ne` counts 8 and 49). Not modelled:
+    this server prints none."""
+    match = {"$match": _UNION_SPLIT[pred][0]}
+    project = {"$project": {"x": 1, "ts": 1}}
+    sub = [match, project] if order == "mp" else [project, match]
+    pipeline = [{"$unionWith": {"coll": "t", "pipeline": sub}}]
+    setup = _blocking_setup(shape)
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both, "c")
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both, "c") == theirs

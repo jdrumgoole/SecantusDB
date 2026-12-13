@@ -1282,13 +1282,41 @@ These are explicit non-goals. Don't add them without a reason.
         buffers' checks the backlog had suspected are absent in a
         transaction: the 7s are the 128th ticks (`getMore`s of 10 groups
         count 6 and 7 where a tick check falls).
+      Closed 2026-12-14 (`test_a_grouped_getmore_outside_a_transaction_counts_
+      its_interrupt_checks`, 90 shapes over 101 to 700 groups and batches of
+      7, 10, 50 and 150): the same `$group` and `$project` outside a
+      transaction, whose first batch fills. The cursor stage's buffers are
+      lock grants there (`DocumentSourceCursor::loadBatch`: 32 documents, then
+      twice as many, `pullDataFromExecutor` doubling `_batchSizeCount` when
+      one fills); a first batch loads only as many as it pulls and never meets
+      the end, and the `getMore`s load on as the stages pull (`GroupLoads`).
+      A buffer filled exactly (224 = 32 + 64 + 128) does not meet the end, so
+      the pull that finds it loads one more, which is the `9 then 6` of 224
+      groups against the `9 then 4` of 223. The backlog's "one more for the
+      buffer that finds the end" was this, and the model's other counts (the
+      ticks' checks and the cursor's check-in) were the transaction's.
+      Closed 2026-12-14 (`test_a_union_match_that_mixes_guarded_and_unguarded_
+      predicates_counts_its_checks`, 33 shapes): a time-series `$unionWith`
+      whose `$match` holds both kinds of predicate. Whether the buckets'
+      predicate keeps the mixed-schema guard is
+      `createPredicatesOnBucketLevelField`'s (r8.2.11): an `$and` takes the
+      predicates of its branches that have one (`$ne`, `$nin` and `$exists`
+      have none) and keeps the guard when any does, so `x: {$lt: 9, $ne: 3}`
+      is the classic stages of `x: {$lt: 9}`; an `$or` has a predicate only
+      when every branch does, so `{$or: [{x: {$lt: 2}}, {x: {$ne: 3}}]}` has
+      none and is the slot-based plan of an unguarded `$match` (10 then 21
+      over 700 measurements). This server read each path whole, so
+      `x: {$lt: 9, $ne: 3}` came out unguarded and counted 11 where mongod
+      counts 8.
       Still open (the gap test is
-      `test_a_grouped_getmore_outside_a_transaction_counts_its_interrupt_checks`
-      and the other shapes above): the same `$group` and `$project` outside
-      a transaction, whose first batch fills (mongod 9 then 2 for 101 groups,
-      9 then 3 for 130, 9 then 7 for 300: the buffers are lock grants there,
-      loaded as the batches pull, and one more for the buffer that finds the
-      end); this server prints none for it.
+      `test_a_union_match_the_optimizer_splits_around_a_project_counts_its_checks`,
+      and the other shapes above; this server prints none for them): a
+      `$match` behind a `$project` that keeps some of the fields it names
+      (`DocumentSourceMatch::splitSourceBy` moves the part on kept fields
+      ahead; `{x: {$ne: 3}, meta: "m1"}` behind `{x: 1, ts: 1}` counts 22 over
+      700 measurements and 58 over 3000 in 61 buckets), and a guarded
+      comparison beside an `$exists` (`{x: {$lt: 9}, s: {$exists: true}}`
+      counts 8, 25, 13 and 50 by the order and the shape, not as a `$ne` does).
       A
       foreign collection with a sparse, partial, hashed, compound or
       wildcard index, or a join under a collation, counts as mongod's
@@ -1306,7 +1334,7 @@ These are explicit non-goals. Don't add them without a reason.
       checker, with the plan cache's entry shared by queries of one shape
       (`test_a_lookup_whose_sub_pipeline_blocks_counts_its_interrupt_checks`,
       `test_a_lookup_followed_by_a_lookup_or_an_unwind_counts_its_interrupt_checks`).
-      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_grouped_getmore_outside_a_transaction_counts_its_interrupt_checks
+      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_union_match_the_optimizer_splits_around_a_project_counts_its_checks
       Backlog-ID: RM-1101
 - [ ] **A `createIndexes` that fails, and the other DDL, print no
       `numInterruptChecks`.** mongod 8.2.11 counts `create` 13 and `drop` 17
@@ -3192,23 +3220,6 @@ wrote and stopped (the forward direction of RM-723).
 
 ## Found working RM-734 (index spec fidelity, 2026-11-24)
 
-- [ ] **Decision needed: a collection's `configString` cannot set
-      `value_format`.** The rest of the string is applied as mongod 8.2.11
-      applies it (RM-802's first slice, 2026-11-29): the defaults, the
-      string, then `exclusive=true,key_format=q,
-      app_metadata=(formatVersion=1)` and the logging mode (with
-      `value_format=u` after `key_format` when the string names
-      `value_format`). mongod leaves
-      `value_format` to the string, so `value_format=S` makes a string-valued
-      table; mongod then stores a BSON document there as a C string and
-      reads `{a: 1}` back as `{}` (measured 2026-11-29). `secantusd-mdb`
-      writes raw items, and a `value_format=S` table made it drop the
-      inserting connection, so `value_format=u` follows such a string. Joe's
-      call: copy mongod's mechanism (the table made as asked, documents
-      written as WiredTiger strings, losing what follows a NUL), or refuse
-      the option by name, or keep the table `u` as now.
-      Verify: tests/backlog/test_rm_collection_config_string.py::test_a_collection_config_string_sets_its_value_format
-      Backlog-ID: RM-802
 
 ## Found working RM-746 (storage-model phase 7b, 2026-11-22)
 

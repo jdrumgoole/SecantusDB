@@ -62,10 +62,60 @@ def test_a_collection_table_is_made_from_its_config_string(rust_mongo: Any, mong
     assert not differences, pprint.pformat(differences, width=120)
 
 
-@pytest.mark.backlog("RM-802")
+@pytest.mark.backlog_fixed("RM-802")
 def test_a_collection_config_string_sets_its_value_format(rust_mongo: Any, mongod: Any) -> None:  # noqa: F811
-    """mongod makes the table with `value_format=S` when the string says so
-    (and then reads an inserted document back as `{}`); `secantusd-mdb` keeps
-    `value_format=u`."""
-    differences = _differences(rust_mongo, mongod, ("value_format=S",))
+    """mongod makes the table with the `value_format` the string names, any
+    one WiredTiger accepts, and refuses one it does not."""
+    differences = _differences(
+        rust_mongo,
+        mongod,
+        (
+            "value_format=S",
+            "value_format=8t",
+            "value_format=x",
+            "value_format=5s",
+            "value_format=q",
+            "value_format=U",
+            "value_format=Z",
+        ),
+    )
     assert not differences, pprint.pformat(differences, width=120)
+
+
+def _string_valued_answers(client: Any, value_format: str) -> dict:
+    """What a collection whose table holds a string, a number or nothing reads,
+    counts and validates as, with one document in it (mongod 8.2.11 stores
+    the document as the string WiredTiger keeps, cut at its first NUL)."""
+    db = client["cfg_sv"]
+    db.drop_collection("q")
+    db.create_collection("q", storageEngine={"wiredTiger": {"configString": value_format}})
+    db.q.insert_one({"_id": 1, "a": 1})
+    checked = db.command("validate", "q")
+    return {
+        "find": list(db.q.find()),
+        "count": db.q.count_documents({}),
+        "dup": mongo_answer(lambda: db.q.insert_one({"_id": 1}))[0],
+        "index": db.q.create_index("a"),
+        "valid": checked["valid"],
+        "errors": checked["errors"],
+        "nInvalidDocuments": checked["nInvalidDocuments"],
+        "nrecords": checked["nrecords"],
+        "corruptRecords": checked["corruptRecords"],
+    }
+
+
+@pytest.mark.backlog_fixed("RM-802")
+@pytest.mark.parametrize("value_format", ["value_format=S", "value_format=8t", "value_format=5s"])
+def test_a_string_valued_collection_reads_back_empty_and_validates_invalid(
+    rust_mongo: Any,  # noqa: F811
+    mongod: Any,  # noqa: F811
+    value_format: str,
+) -> None:
+    """`{a: 1}` is `0c 00 00 00 ...`: kept as a C string it is `0c`, and mongod
+    reads it back as `{}`, counts it, builds an index over it and has `validate`
+    name its record as invalid. (A second read, an update or a delete of such a
+    record reads whatever follows it in the page and, in mongod, may die, so
+    they are not compared.)"""
+    assert _string_valued_answers(rust_mongo, value_format) == _string_valued_answers(
+        mongod, value_format
+    )

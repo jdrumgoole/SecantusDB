@@ -59,10 +59,10 @@ pub fn clustered_collection_table_cfg(buckets: bool) -> String {
 /// `generateCreateString` lays it out (read off WiredTiger's own parse error,
 /// RM-802): the defaults, the server-wide slot (empty), the user's string,
 /// then what it cannot change -- `exclusive`, `key_format`, `app_metadata`
-/// and the logging mode. mongod leaves `value_format` to the string (its
-/// default `u`); here a string naming it is followed by `value_format=u`,
-/// as this server writes every document as a raw item, which a
-/// `value_format=S` table cannot hold (RM-802's remainder).
+/// and the logging mode. `value_format` is left to the string (WiredTiger's
+/// default is `u`), as mongod leaves it: `value_format=S` makes a string-valued
+/// table, whose records `secantus-wt`'s cursor reads and writes as C strings
+/// (Joe's decision, 2026-12-13: copy mongod's mechanism, RM-802).
 pub fn user_collection_table_cfg(
     clustered: bool,
     buckets: bool,
@@ -72,17 +72,10 @@ pub fn user_collection_table_cfg(
     let compressor = if buckets { "zstd" } else { "snappy" };
     let key_format = if clustered { "u" } else { "q" };
     let tail = if logged { ",log=(enabled=true)" } else { "" };
-    // Only a string that names `value_format` gets the override, so the
-    // layout (and WiredTiger's parse errors quoting it) is mongod's otherwise.
-    let value_format = if user.contains("value_format") {
-        "value_format=u,"
-    } else {
-        ""
-    };
     format!(
         "type=file,memory_page_max=10m,split_pct=90,leaf_value_max=64MB,checksum=on,\
          block_compressor={compressor},,{user},,exclusive=true,key_format={key_format},\
-         {value_format}app_metadata=(formatVersion=1){tail}"
+         app_metadata=(formatVersion=1){tail}"
     )
 }
 
