@@ -55,6 +55,7 @@ def test_each_wrap_level_and_an_array_key_hold_the_key_once_more(
         [{"$sort": {"x": 1, "_id": 1}}, WRAP, WRAP, WINDOW],
     ):
         for n in (1, 3):
-            assert _window_memory(rust_mongo, pipeline, n) == _window_memory(
-                mongod, pipeline, n
-            ), (pipeline, n)
+            assert _window_memory(rust_mongo, pipeline, n) == _window_memory(mongod, pipeline, n), (
+                pipeline,
+                n,
+            )

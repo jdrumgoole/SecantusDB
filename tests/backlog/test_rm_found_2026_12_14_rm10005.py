@@ -31,8 +31,12 @@ def test_an_added_field_ahead_of_an_unsorted_internal_window_holds_the_key(
     """mongod 8.2.11, one `{_id, x}` document: the window's
     `maxTotalMemoryUsageBytes` 948 behind `$addFields: {y: 1}`, this
     server 637."""
-    for pipeline in ([{"$addFields": {"y": 1}}, WINDOW], [{"$project": {"docs": "$$ROOT"}}, WINDOW]):
+    for pipeline in (
+        [{"$addFields": {"y": 1}}, WINDOW],
+        [{"$project": {"docs": "$$ROOT"}}, WINDOW],
+    ):
         for n in (1, 2):
-            assert _window_memory(rust_mongo, pipeline, n) == _window_memory(
-                mongod, pipeline, n
-            ), (pipeline, n)
+            assert _window_memory(rust_mongo, pipeline, n) == _window_memory(mongod, pipeline, n), (
+                pipeline,
+                n,
+            )
