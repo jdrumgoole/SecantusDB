@@ -3395,8 +3395,9 @@ pub fn wt_config(
 // zlib tables; dropping the extension would make that data unreadable. Only
 // newly created tables get lz4, and a mixed store is fine.
 //
-// **Windows** WiredTiger is built without zlib and lz4 (no default libz), but
-// with snappy and zstd, which are compiled from mongo's copies everywhere.
+// **Windows** WiredTiger is built without lz4 (mongod 8.2.11 there refuses it
+// too), but with snappy, zstd and zlib, which are compiled from mongo's copies
+// everywhere (zlib since 2026-12-14, RM-10013).
 // RecordId keying: the doc table is keyed by (db, coll, RecordId:i64) — the
 // monotonic per-collection insertion seq — not by id_key. This puts the table in
 // insertion order and cuts write amplification 4->3. The `_id_` index table

@@ -10,8 +10,7 @@
 //!
 //! Internal to SecantusDB: there is no semver promise.
 
-// Referenced so the linker keeps the zlib WiredTiger's builtin zlib extension
-// calls into. lz4 is compiled by build.rs.
-extern crate libz_sys;
-// And the snappy and zstd its builtin snappy and zstd extensions call.
+// Referenced so the linker keeps the snappy, zstd and zlib WiredTiger's
+// builtin extensions call into: mongo's own copies. lz4 is compiled by
+// build.rs.
 extern crate secantus_compressors;
