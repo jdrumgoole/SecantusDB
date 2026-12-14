@@ -1341,20 +1341,26 @@ These are explicit non-goals. Don't add them without a reason.
       is (`TickTail`), over the groups the cursor stage holds (a `$skip`
       returns fewer), and the cursor stage's buffers load for each pull of it,
       a dropped group costing one tick and a grant at each buffer's end.
+      Closed 2026-12-14 (`test_a_pipeline_lookup_whose_cache_has_stages_that_
+      drop_or_stop_counts_its_checks`, 12 shapes, and sweeps of about 280
+      more): a `pipeline` `$lookup` whose sequential document cache stands
+      behind a `$skip`, a `$match` or a `$limit`, with a `$limit`, a `$skip`
+      or a `$match` behind the correlated stage. The stages behind the cache
+      are pulled as mongod's chain pulls them (`CacheChain`), asking the
+      stages ahead of it for what the chain takes, so the cache freezes when
+      they run dry and stays building when a `$limit` has its count first;
+      a `$replaceWith` of `$$ROOT` that opens the pipeline stays ahead of
+      the cache (28); a `$limit` a `$sort` takes ahead of a `$project` lets
+      the `$skip` behind it move ahead too (the hoist goes on until nothing
+      moves; it counted 9 where mongod counts 8).
       Still open, with a gap test of its own (`test_a_pipeline_lookup_whose_
-      cache_has_stages_that_drop_or_stop_counts_its_checks`, 7 shapes, mongod
-      8.2.11 2026-12-14; a random sweep of 70 `pipeline` `$lookup` shapes
-      found 16 differences, all of these kinds): a `$lookup` whose cache
-      stands behind a `$skip`, a `$match` or a `$limit` and whose `$limit`
-      behind the correlated stage has its count (the model asks the cursor
-      stage for as many documents as stages that pass one for each leave
-      it, so this server prints none: 42, 19, 16, 42, 65 over 40 foreign
-      documents), a `$skip` and a `$limit` side by side behind the
-      correlated stage (42), a `$limit` then a `$skip` behind a `$sort` (8,
-      where this server counts 9), and a `$replaceWith` of `$$ROOT` that
-      opens the pipeline (28: the optimizer drops it after the cache is
-      placed behind it; this server counted 144, and declines since
-      2026-12-14). The rest of the `$lookup` shapes above counts.
+      skip_takes_what_a_limit_passes_counts_its_checks`, 4 shapes, mongod
+      8.2.11 2026-12-14): a `$skip` that takes every document a `$limit`
+      ahead of it passes (`[$addFields, {$limit: 5}, {$skip: 5}]` counts 14
+      over 3 local documents, 41 over 12). mongod folds the pair into the
+      query; the pull chain gives 18 and 59, so this server declines the
+      shape (it printed those wrong counts before 2026-12-14). The rest of
+      the `$lookup` shapes above counts.
       A
       foreign collection with a sparse, partial, hashed, compound or
       wildcard index, or a join under a collation, counts as mongod's
@@ -1372,7 +1378,7 @@ These are explicit non-goals. Don't add them without a reason.
       checker, with the plan cache's entry shared by queries of one shape
       (`test_a_lookup_whose_sub_pipeline_blocks_counts_its_interrupt_checks`,
       `test_a_lookup_followed_by_a_lookup_or_an_unwind_counts_its_interrupt_checks`).
-      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_pipeline_lookup_whose_cache_has_stages_that_drop_or_stop_counts_its_checks
+      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_pipeline_lookup_whose_skip_takes_what_a_limit_passes_counts_its_checks
       Backlog-ID: RM-1101
 - [ ] **A `createIndexes` that fails, and the other DDL, print no
       `numInterruptChecks`.** mongod 8.2.11 counts `create` 13 and `drop` 17
