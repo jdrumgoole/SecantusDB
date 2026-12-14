@@ -82,7 +82,7 @@ FINDS = [
 ]
 
 
-@pytest.mark.backlog("RM-543")
+@pytest.mark.backlog_fixed("RM-543")
 @pytest.mark.parametrize("cmd,index", FINDS, ids=["covered compound range", "covered compound $ne"])
 def test_sbe_find_shapes_are_explained_as_sbe(
     rust_mongo: Any,
@@ -93,6 +93,24 @@ def test_sbe_find_shapes_are_explained_as_sbe(
     """mongod explains these `find`s as the slot-based plans it runs: an
     `ixscan_generic` over the bounds of two fields, covering the projection."""
     assert _engine(rust_mongo, cmd, index) == _engine(mongod_rs_no_yield, cmd, index)
+
+
+@pytest.mark.backlog("RM-543")
+def test_sbe_sort_over_a_covered_projection_is_mongods(
+    rust_mongo: Any,
+    mongod_rs_no_yield: Any,
+) -> None:
+    """mongod runs a blocking sort over a covered projection in SBE (`SORT`
+    over `PROJECTION_COVERED`, its keys `getSortKeyAsc` of the key fields'
+    slots); this server explains it in the classic shape."""
+    cmd = {
+        "find": "a",
+        "filter": {"x": {"$gt": 1}},
+        "projection": {"_id": 0, "x": 1, "y": 1},
+        "sort": {"y": 1},
+    }
+    index = [("x", 1), ("y", 1)]
+    assert _built(rust_mongo, cmd, index) == _built(mongod_rs_no_yield, cmd, index)
 
 
 def _find(**fields: Any) -> dict:

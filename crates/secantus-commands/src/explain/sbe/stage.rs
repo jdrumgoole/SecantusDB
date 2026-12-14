@@ -3,6 +3,7 @@
 //! each one keeps (`PlanStageStats` / `SpecificStats`), and printed as
 //! mongod's `debugPrint` prints them.
 
+use super::bounds_checker::GenericBounds;
 use super::corr;
 use super::expr::{compare, Env, Expr, Slot, Value};
 use bson::{Bson, Document};
@@ -215,7 +216,7 @@ pub(crate) enum Stage {
         record_id: Slot,
         bounds: String,
         keys: IndexKeys,
-        intervals: Vec<(Vec<u8>, Vec<u8>)>,
+        checker: std::sync::Arc<super::bounds_checker::GenericBounds>,
         index: String,
         uuid: String,
         fetch: Option<(Slot, Slot, Slot)>,
@@ -571,10 +572,10 @@ impl Stage {
             Stage::IxScanGeneric {
                 record_id,
                 keys,
-                intervals,
+                checker,
                 columns,
                 ..
-            } => generic_scan(*record_id, keys, intervals, columns, docs, demand),
+            } => generic_scan(*record_id, keys, checker, columns, docs, demand),
             Stage::Filter {
                 predicate, input, ..
             } => {
@@ -807,7 +808,16 @@ impl IndexKeys {
     /// reversed for a backward scan. A document has an entry for each
     /// distinct key its arrays give it, null for a missing field.
     fn entries(&self, docs: &[Document]) -> Vec<(Vec<u8>, i64)> {
-        let mut out: Vec<(Vec<u8>, i64)> = Vec::new();
+        self.entries_with_values(docs)
+            .into_iter()
+            .map(|(k, id, _)| (k, id))
+            .collect()
+    }
+
+    /// [`Self::entries`] with each key's values, as the bounds checker
+    /// reads them back from the KeyString.
+    fn entries_with_values(&self, docs: &[Document]) -> Vec<(Vec<u8>, i64, Vec<Bson>)> {
+        let mut out: Vec<(Vec<u8>, i64, Vec<Bson>)> = Vec::new();
         for (i, d) in docs.iter().enumerate() {
             let mut keys: Vec<Vec<Bson>> = vec![vec![]];
             for (field, _) in &self.fields {
@@ -826,22 +836,23 @@ impl IndexKeys {
                     })
                     .collect();
             }
-            let mut encoded: Vec<Vec<u8>> = keys
-                .iter()
+            let mut encoded: Vec<(Vec<u8>, Vec<Bson>)> = keys
+                .into_iter()
                 .filter_map(|key| {
                     let parts: Vec<(&Bson, bool)> = key
                         .iter()
                         .zip(&self.fields)
                         .map(|(v, (_, descending))| (v, *descending))
                         .collect();
-                    crate::key_string::encode_key(&parts, None).ok()
+                    let bytes = crate::key_string::encode_key(&parts, None).ok()?;
+                    Some((bytes, key))
                 })
                 .collect();
-            encoded.sort();
-            encoded.dedup();
-            out.extend(encoded.into_iter().map(|k| (k, i as i64 + 1)));
+            encoded.sort_by(|a, b| a.0.cmp(&b.0));
+            encoded.dedup_by(|a, b| a.0 == b.0);
+            out.extend(encoded.into_iter().map(|(k, v)| (k, i as i64 + 1, v)));
         }
-        out.sort();
+        out.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
         if self.backward {
             out.reverse();
         }
@@ -915,84 +926,84 @@ fn unique(
     )
 }
 
-/// An `ixscan_generic` over `intervals` (RM-861), as
-/// `GenericIndexScanStage` reads with an `IndexBoundsChecker`: it seeks to
-/// the first interval, then reads key after key. A key inside the interval
-/// the previous key was in passes on a cheap check of that interval's end
-/// (`keyCheckSkipped`); any other is checked against the bounds whole: in a
-/// later interval it is returned, in a gap the scan seeks to the start of
-/// the next interval, past them all it ends. The index's own end is one
-/// read more (measured 8.2.11: `$ne` 14 keys, 2 seeks, 15 reads, 11
-/// skipped; `$nin` 9, 3, 10, 6).
+/// An `ixscan_generic` over `bounds`, as `GenericIndexScanStage` runs it
+/// (RM-861, RM-543): it starts at the checker's start seek point, then reads
+/// key after key. A key no later than the end key the last valid one left
+/// passes unchecked (`keyCheckSkipped`); any other is checked by the
+/// `IndexBoundsChecker` (`bounds_checker.rs`), which says the key is valid
+/// (and what end key follows), that the scan must seek on to a seek point,
+/// or that it is done. A seek is `numReads` and `seeks` too, and the end
+/// of the index is one read more.
 fn generic_scan(
     record_id: Slot,
     keys: &IndexKeys,
-    intervals: &[(Vec<u8>, Vec<u8>)],
+    bounds: &GenericBounds,
     columns: &[(usize, Slot)],
     docs: &[Document],
     demand: Option<usize>,
 ) -> (Vec<Row>, Counted) {
-    let entries = keys.entries(docs);
-    let inside = |k: &[u8], at: usize| {
-        let (low, high) = &intervals[at];
-        keys.between(k, low, high)
-    };
-    let past_start = |k: &[u8], at: usize| {
-        let low = intervals[at].0.as_slice();
-        if keys.backward {
-            k < low
-        } else {
-            k > low
-        }
-    };
+    use super::bounds_checker::{end_key, seek_key, Checker, KeyState, SeekPoint};
+    let entries = keys.entries_with_values(docs);
+    let forward = !keys.backward;
+    let past = |k: &[u8], seek: &[u8]| if forward { k > seek } else { k < seek };
+    let mut checker = Checker::new(bounds);
     let mut rows = Vec::new();
-    let (mut examined, mut reads, mut seeks, mut skipped) = (0_i64, 0_i64, 1_i64, 0_i64);
+    let (mut examined, mut reads, mut seeks, mut skipped) = (0_i64, 0_i64, 0_i64, 0_i64);
     let mut eof = true;
-    let mut at = 0;
-    // The first entry past the first interval's start.
-    let mut pos = entries.iter().position(|(k, _)| past_start(k, 0));
-    let mut checked = false;
-    'scan: loop {
+    let mut end: Option<Vec<u8>> = None;
+    let mut seek_point: Option<SeekPoint> = checker.start_seek_point();
+    // `Some(i)`: the next entry to read is `i`; `None`: a seek is due.
+    let mut next: Option<usize> = None;
+    let mut finished = seek_point.is_none();
+    while !finished {
         if demand.is_some_and(|d| rows.len() >= d) {
             eof = false;
             break;
         }
-        let Some(i) = pos.filter(|i| *i < entries.len()) else {
-            reads += 1;
+        let at = match next {
+            None => {
+                seeks += 1;
+                reads += 1;
+                let Some(key) = seek_point.as_ref().and_then(|p| seek_key(p, bounds)) else {
+                    break;
+                };
+                entries.iter().position(|(k, ..)| past(k, &key))
+            }
+            Some(i) => {
+                reads += 1;
+                Some(i)
+            }
+        };
+        let Some(i) = at.filter(|i| *i < entries.len()) else {
             break;
         };
-        let (k, id) = &entries[i];
+        let (k, id, values) = &entries[i];
         examined += 1;
-        reads += 1;
-        if checked && inside(k, at) {
-            skipped += 1;
-        } else {
-            loop {
-                if inside(k, at) {
-                    break;
-                }
-                if at + 1 < intervals.len() && past_start(k, at + 1) {
-                    at += 1;
-                    continue;
-                }
-                if at + 1 == intervals.len() {
-                    // Past every interval.
-                    break 'scan;
-                }
-                // In the gap before the next interval: seek to its start.
-                at += 1;
-                seeks += 1;
-                checked = false;
-                pos = entries.iter().position(|(k, _)| past_start(k, at));
-                continue 'scan;
+        next = Some(i + 1);
+        if let Some(e) = &end {
+            if (forward && k.as_slice() <= e.as_slice())
+                || (!forward && k.as_slice() >= e.as_slice())
+            {
+                skipped += 1;
+                rows.push(entry_row(record_id, keys, columns, *id, docs));
+                continue;
             }
-            checked = true;
         }
-        let mut row = Row::new();
-        row.insert(record_id, Some(Bson::Int64(*id)));
-        keys.read(columns, *id, docs, &mut row);
-        rows.push(row);
-        pos = Some(i + 1);
+        let state = checker.check_key(values);
+        end = None;
+        match state {
+            KeyState::Valid => {
+                if let Some((vals, inclusive)) = checker.end_position() {
+                    end = end_key(&vals, inclusive, bounds);
+                }
+                rows.push(entry_row(record_id, keys, columns, *id, docs));
+            }
+            KeyState::Done => finished = true,
+            KeyState::MustAdvance(point) => {
+                seek_point = Some(point);
+                next = None;
+            }
+        }
     }
     let n = rows.len() as i64;
     (
@@ -1007,6 +1018,19 @@ fn generic_scan(
             ..Counted::default()
         },
     )
+}
+
+fn entry_row(
+    record_id: Slot,
+    keys: &IndexKeys,
+    columns: &[(usize, Slot)],
+    id: i64,
+    docs: &[Document],
+) -> Row {
+    let mut row = Row::new();
+    row.insert(record_id, Some(Bson::Int64(id)));
+    keys.read(columns, id, docs, &mut row);
+    row
 }
 
 /// The seeks of an index scan of several intervals of the collection

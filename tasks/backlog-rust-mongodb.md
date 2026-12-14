@@ -1733,17 +1733,19 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       Verify: none -- unmeasured: a probe must find mongod's plan text for
       each shape before a test can assert it
       Backlog-ID: RM-1087
-- [ ] **A `$lookup` beside other pushed stages is explained as a classic
-      stage.** mongod 8.2.11 runs a `$lookup` in SBE with a `$group` on
-      the `as` field of two joins or of a dotted `as`; this server explains
-      each as a classic `$cursor` and `$lookup` (a `$sort` that reads the
+- [ ] **A `$lookup` beside some other pushed stages is explained as a classic
+      stage.** mongod 8.2.11 runs a `$lookup` in SBE beside stages this
+      server still explains as a classic `$cursor` and `$lookup` (a `$sort` that reads the
       `as`, or stands behind an `$addFields`, stays classic behind a
       `$cursor` holding the `$lookup`'s SBE plan). Built since 2026-12-13:
       a `$group` in front of the one `$lookup` (the join reads the groups,
       `newObj`s), a `$group` on the `as` field of one join (the projection
       under the join is asked for the field it does not keep, so the plan's
       Nothing slot is taken before the projection's own), a `$group` then a
-      `$limit`, and a `$skip` or `$limit` before a `$count`.
+      `$limit`, and a `$skip` or `$limit` before a `$count`. Built since
+      2026-12-14: a `$group` on the `as` field of two joins, and on a
+      dotted `as` (the `as` field reads `nothing` unless a sort sits
+      between; each join binds its own `as` field's read).
       Built since 2026-12-09: a `$group` on any top-level fields (the scan
       reads them, sorted; each join's object has them read by `getField`
       in one project; not behind a sort). Built since 2026-12-07: a `$group` on the local field (or a constant)
@@ -1773,7 +1775,8 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       after puts `newBsonObj` of the fields it reads, from scan field
       slots, under the join and reads its keys with `getField` over the
       joined object. Found 2026-11-26 working RM-683.
-      Verify: tests/backlog/test_rm_lookup_sbe.py::test_a_lookup_among_other_pushed_stages_is_explained_as_sbe
+      Verify: none -- unmeasured: a probe must find mongod's plan text for
+      each remaining shape before a test can assert it
       Backlog-ID: RM-827
 - [ ] **`currentOp` ignores `allUsers`, and a running command's row lacks some of mongod's fields.** Since
       2026-10-20 a registry of running operations stands behind
@@ -1889,13 +1892,12 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       `filter` over the `ixseek` on the key field's slot, no `traverseF`)
       (`explain/sbe/find.rs`). Also not
       built: any other key filter over a covered `IXSCAN`, or one on a key
-      field the projection does not read (unmeasured); a covered
-      projection over an `ixscan_generic` of bounds on two or more fields
-      (`{x: {$gt: 1}, y: {$gt: 0}}`, or `{x: {$ne: 3}}` over `{x: 1, y: 1}`),
-      which needs the multi-field `IndexBoundsChecker::checkKey` and the
-      generic scan's skip counting ported rather than fitted (one field is
-      built since 2026-12-13, forward or backward, with a skip, a limit, a
-      sort the index gives and a key filter); and, measured 2026-11-30 on 8.2.11, a blocking sort over a
+      field the projection does not read (unmeasured); an `ixscan_generic`
+      over the bounds of two or more fields, covering or fetching, is built
+      since 2026-12-14 (`explain/sbe/bounds_checker.rs` ports mongod's
+      `IndexBoundsChecker::checkKey` and the generic scan's seek and skip
+      counting; forward or backward, with a skip, a limit, a sort the index
+      gives and a key filter); and, measured 2026-11-30 on 8.2.11, a blocking sort over a
       covered projection (`SORT` over `PROJECTION_COVERED`, its keys
       `getSortKeyAsc` of the key fields' slots, carrying the object). Also
       not built: a sort of index keys below the fetch (a `SORT` of type
@@ -1911,7 +1913,7 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       `$project`ed, or whose `$addFields` compute, is explained classic
       (its `queryHash` and `planCacheKey` are mongod's). Found 2026-11-10
       (RM-418).
-      Verify: tests/backlog/test_rm_found_2026_11_10_rm418.py::test_sbe_find_shapes_are_explained_as_sbe
+      Verify: tests/backlog/test_rm_found_2026_11_10_rm418.py::test_sbe_sort_over_a_covered_projection_is_mongods
       Backlog-ID: RM-543
 
 ### 7.085 The shared Rust storage, audited -- 2026-10-20
@@ -2442,13 +2444,20 @@ What is left, all on the RUST MongoDB server:
       all are regexes; a constant of another type; mongod keeps the `$bits*` tests
       classic too), the `$in` an `$or` of equalities on one path becomes, ...), a sorted,
       projected or index-served front (`IXSCAN` / `FETCH` under a group
-      that reads a field; the single-interval `FETCH` under one that reads
+      that reads top-level fields is built since 2026-12-14, over a single
+      field or index bounds of several; still classic here, measured
+      2026-12-14: a compound index whose group reads a key field after a
+      range on the first, a dotted key, a `$$ROOT` key and a `$bucket`
+      over the indexed field itself (`PROJECTION_COVERED`); the single-interval `FETCH` under one that reads
       none is built since 2026-11-27, RM-695; the `COUNT_SCAN` of a single-field
       index under a group that reads no field is built since 2026-11-14,
       RM-072), a skip or limit with a group that reads a dotted path (its
       projection is a `PROJECTION_DEFAULT`, a `makeBsonObj` stage) or
       `_id`,
-      a `$bucket` over an expression (`groupBy: {$add: ...}`; one over a
+      a `$bucket` over an expression other than an `$add` of fields and
+      numbers (that is built since 2026-12-14, `group.rs`'s `compile_add`:
+      `ExpressionAdd`'s fast path, a null or type check per field operand
+      balanced as `makeBalancedTree` does, in `_id` of a `$group` too; one over a
       field or a path, with its `default` and `output`, is built since
       2026-12-13, its `$group` on a `$switch` compiled by `group.rs`'s
       `compile`, as is a `$switch` or `$cond` key whose cases compare a field
@@ -2473,11 +2482,11 @@ What is left, all on the RUST MongoDB server:
       mongod 8.2.11's SBE stage builders for these shapes and EXECUTE the
       slot programs, so `queryPlan`, `slotBasedPlan` and the SBE execution
       stats all come from running the plan. Not a printed stand-in.
-      Found 2026-12-13: a `$group` that `$push`es `$$ROOT` and then a `$sort`
-      (or a `$bucket` with that `output`) counts 28,102 sorted bytes here
-      against mongod's 14,329 (30 documents), whatever the stage.
+      The `$push: "$$ROOT"` group then `$sort` count (28,102 against 14,329
+      sorted bytes) is fixed since 2026-12-14: a record read from storage is
+      sized as classic `Value`s over its bytes (`docstore.rs`'s `Backed`).
       Backlog-ID: RM-071
-      Verify: tests/backlog/test_rm_057_084.py::test_explain_of_a_bucket_over_an_expression_in_sbe
+      Verify: tests/backlog/test_rm_057_084.py::test_explain_of_a_group_over_an_index_in_sbe
 - [ ] **`$scoreFusion` runs in code of its own, so its `$group` and `$sort`
       report no memory.** mongod 8.2.11, six `{_id, x}`, the `$scoreFusion`
       of two `$score` inputs (`normalization: "none"`): its `$group` reports

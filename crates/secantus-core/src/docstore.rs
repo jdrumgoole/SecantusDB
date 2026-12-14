@@ -660,11 +660,59 @@ fn produced_over(expr: &Bson, v: &Bson, root: Option<&Rc<RefCell<Stored>>>) -> H
 /// over an empty BSON object, each sub-document a storage of its own built
 /// the same way (measured 8.2.11, RM-435).
 pub fn sbe_built(doc: &Document) -> Stored {
+    sbe_built_over(doc, &std::collections::BTreeMap::new())
+}
+
+/// What SBE took of the record for an output field (see
+/// [`sbe_built_over`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Backed {
+    /// The value is the record's own BSON.
+    Whole,
+    /// The value is (an array of) objects the plan built whose fields in
+    /// the set are the record's own BSON (`$push: {q: "$a", r: "$d"}`).
+    Fields(std::collections::BTreeSet<String>),
+}
+
+/// [`sbe_built`] where the fields in `backed` hold values SBE took from the
+/// record itself (a `$push` or `$first` of `$$ROOT` or of a field): SBE
+/// holds those as the record's BSON (`bsonObject`, `bsonArray`), which
+/// the classic engine reads as a document over its BSON, each a
+/// `Value` and a storage with no cache, not as one built field by field
+/// (measured 8.2.11: a pushed `$$ROOT` of 28 bytes counts 148 a document,
+/// `Value` 16 and 104 over its BSON, beside the 132 of the same
+/// document's own `getApproximateSize`).
+pub fn sbe_built_over(
+    doc: &Document,
+    backed: &std::collections::BTreeMap<String, Backed>,
+) -> Stored {
     let mut s = Stored::built();
     for (k, v) in doc {
-        s.append(k, sbe_value(v));
+        s.append(
+            k,
+            match backed.get(k) {
+                Some(Backed::Whole) => Held::read(v),
+                Some(Backed::Fields(fields)) => sbe_object_of(v, fields),
+                None => sbe_value(v),
+            },
+        );
     }
     s
+}
+
+/// An object (or array of them) the plan built, `fields` of it the record's.
+fn sbe_object_of(v: &Bson, fields: &std::collections::BTreeSet<String>) -> Held {
+    match v {
+        Bson::Array(a) => Held::Array(a.iter().map(|e| sbe_object_of(e, fields)).collect()),
+        Bson::Document(d) => {
+            let backed = fields
+                .iter()
+                .map(|f| (f.clone(), Backed::Whole))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            Held::Document(Rc::new(RefCell::new(sbe_built_over(d, &backed))))
+        }
+        other => sbe_value(other),
+    }
 }
 
 fn sbe_value(v: &Bson) -> Held {
