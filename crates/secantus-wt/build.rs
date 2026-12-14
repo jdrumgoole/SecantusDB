@@ -94,13 +94,12 @@ fn main() {
     // CARGO_CFG_TARGET_OS is set by cargo to the *target* OS (correct under
     // cross-compilation too), unlike a host-evaluated cfg!.
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    // `z` (zlib): WT is built with the builtin zlib block-compressor extension
-    // (HAVE_BUILTIN_EXTENSION_ZLIB), whose `zlib_compress.c.o` — now inside
-    // libwiredtiger_static — references libz's inflate/deflate. libz is a system
-    // library on macOS (SDK) and Linux (manylinux/musl ship zlib).
-    // `SECANTUS_WT_STATIC_COMPRESSORS=1` links zlib and lz4 from their static
-    // archives instead of the system shared objects, so the resulting binary
-    // needs nothing but libc. It is OPT-IN rather than the default because the
+    // zlib is not linked here: WT's builtin zlib extension calls mongo's copy,
+    // which secantus-compressors (a dependency of this crate) compiles and
+    // links on every platform (RM-10013), as it does snappy and zstd.
+    // `SECANTUS_WT_STATIC_COMPRESSORS=1` links lz4 from its static archive
+    // instead of the system shared object, so the resulting binary needs
+    // nothing but libc. It is OPT-IN rather than the default because the
     // manylinux / musl WHEEL lanes are happy with shared compressors —
     // auditwheel bundles them — and flipping the default would silently change
     // what those wheels contain. The standalone-binary release lanes set it;
@@ -109,14 +108,14 @@ fn main() {
     println!("cargo:rerun-if-env-changed=SECANTUS_WT_STATIC_COMPRESSORS");
     let static_compressors = env::var_os("SECANTUS_WT_STATIC_COMPRESSORS").is_some();
     let sys_libs: &[&str] = match target_os.as_str() {
-        // zlib and lz4 are absent here: both are compressors, and their link
-        // KIND is decided below rather than forced to dylib.
+        // lz4 is absent here: a compressor, whose link KIND is decided below
+        // rather than forced to dylib.
         "linux" => &["pthread", "rt", "dl"],
         // lz4 is absent here on purpose too: macOS picks its link KIND below,
         // in the same place it picks the search path, because it is the target
         // where a dylib cannot be assumed to exist on the machine that runs the
-        // binary. zlib IS a system library there (the macOS SDK ships it).
-        "macos" => &["pthread", "dl", "z"],
+        // binary.
+        "macos" => &["pthread", "dl"],
         "windows" => &[],
         // Other POSIX targets (the BSDs etc.): pthread is the safe baseline.
         _ => &["pthread"],
@@ -125,28 +124,19 @@ fn main() {
         println!("cargo:rustc-link-lib=dylib={l}");
     }
     if target_os == "linux" {
-        // `z` (zlib) and `lz4`: WT is built with both as BUILTIN block-compressor
-        // extensions (HAVE_BUILTIN_EXTENSION_ZLIB / _LZ4), so `zlib_compress.c.o`
-        // and `lz4_compress.c.o` sit inside libwiredtiger_static and reference
-        // each library's symbols. Which is why they are linked at all.
+        // `lz4`: WT is built with it as a BUILTIN block-compressor extension
+        // (HAVE_BUILTIN_EXTENSION_LZ4), so `lz4_compress.c.o` sits inside
+        // libwiredtiger_static and references the library's symbols.
         let kind = if static_compressors {
             "static"
         } else {
             "dylib"
         };
-        for l in ["z", "lz4"] {
-            println!("cargo:rustc-link-lib={kind}={l}");
-        }
+        println!("cargo:rustc-link-lib={kind}=lz4");
     }
 
-    // lz4 is in `sys_libs` above because it is the default block compressor and
-    // WiredTiger's builtin extension references it. zlib stays linked too: a
-    // store created before the lz4 switch has zlib tables, and
-    // `block_compressor` is recorded at create time, so dropping zlib would
-    // make existing data unreadable.
-    //
-    // snappy and zstd are mongo's own copies, compiled and linked by the
-    // secantus-compressors dependency on every platform.
+    // snappy, zstd and zlib are mongo's own copies, compiled and linked by
+    // the secantus-compressors dependency on every platform.
     // `SECANTUS_WT_EXTRA_LIBDIR` adds a search path (e.g. Homebrew's
     // /opt/homebrew/lib) for any of them.
     println!("cargo:rerun-if-env-changed=SECANTUS_WT_EXTRA_LIBDIR");

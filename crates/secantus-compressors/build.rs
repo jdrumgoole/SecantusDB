@@ -1,13 +1,14 @@
 //! Build script for `secantus-compressors`.
 //!
-//! Compiles the snappy and zstd that `mongod` 8.2 links -- mongo's own copies,
-//! `vendor/snappy` and `vendor/zstandard` (from `mongodb/mongo` r8.2.11,
-//! `src/third_party/`) -- into two static libraries, with the source lists,
-//! include directories and defines of mongo's `BUILD.bazel` files.
+//! Compiles the snappy, zstd and zlib that `mongod` 8.2 links -- mongo's own
+//! copies, `vendor/snappy`, `vendor/zstandard` and `vendor/zlib` (from
+//! `mongodb/mongo` r8.2.11, `src/third_party/`) -- into three static
+//! libraries, with the source lists, include directories and defines of
+//! mongo's `BUILD.bazel` files.
 //!
 //! Publishes the include directories to dependants (`links =
 //! "secantus_compressors"`): `secantus-wiredtiger-sys` configures WiredTiger's
-//! builtin snappy and zstd extensions with them.
+//! builtin snappy, zstd and zlib extensions with them.
 use std::env;
 use std::path::{Path, PathBuf};
 
@@ -53,6 +54,25 @@ const ZSTD_SOURCES: &[&str] = &[
     "zstd/lib/dictBuilder/zdict.c",
 ];
 
+/// mongo's `z` srcs (`vendor/zlib/BUILD.bazel`), the `.c` files.
+const ZLIB_SOURCES: &[&str] = &[
+    "adler32.c",
+    "compress.c",
+    "crc32.c",
+    "deflate.c",
+    "gzclose.c",
+    "gzlib.c",
+    "gzread.c",
+    "gzwrite.c",
+    "infback.c",
+    "inffast.c",
+    "inflate.c",
+    "inftrees.c",
+    "trees.c",
+    "uncompr.c",
+    "zutil.c",
+];
+
 fn main() {
     // docs.rs only runs rustdoc, which links nothing.
     if env::var_os("DOCS_RS").is_some() {
@@ -65,8 +85,10 @@ fn main() {
 
     let snappy = vendored(&manifest, "snappy");
     let zstd = vendored(&manifest, "zstandard");
+    let zlib = vendored(&manifest, "zlib");
     println!("cargo:rerun-if-changed={}", snappy.display());
     println!("cargo:rerun-if-changed={}", zstd.display());
+    println!("cargo:rerun-if-changed={}", zlib.display());
 
     // On glibc Linux, link the C++ runtime statically, as secantus-icu does
     // (and mongod): a released binary must not need the host's libstdc++.
@@ -148,15 +170,29 @@ fn main() {
     }
     z.compile("secantus_zstd");
 
+    // zlib: mongo exposes the headers from a copy of the directory and adds
+    // only warning switches (`copts`), which `warnings(false)` covers; no
+    // defines. It is the zlib on every platform, Windows included, where
+    // there is no system one (RM-10013).
+    let mut zl = cc::Build::new();
+    zl.inherit_rustflags(false)
+        .files(ZLIB_SOURCES.iter().map(|s| zlib.join(s)))
+        .include(&zlib)
+        .opt_level(2)
+        .warnings(false);
+    zl.compile("secantus_zlib");
+
     if let Some(dir) = &static_stdcxx {
         println!("cargo:rustc-link-search=native={}", dir.display());
         println!("cargo:rustc-link-lib=static=stdc++");
     }
 
     // For dependants' build scripts: DEP_SECANTUS_COMPRESSORS_SNAPPY_INCLUDE
-    // (the directory holding snappy-c.h) and ..._ZSTD_INCLUDE (zstd.h).
+    // (the directory holding snappy-c.h), ..._ZSTD_INCLUDE (zstd.h) and
+    // ..._ZLIB_INCLUDE (zlib.h).
     println!("cargo:snappy_include={}", snappy.join("dist").display());
     println!("cargo:zstd_include={}", zstd_lib.display());
+    println!("cargo:zlib_include={}", zlib.display());
 }
 
 /// The vendored tree: packaged into the crate (`<name>/`) or, in a SecantusDB

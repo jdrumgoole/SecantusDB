@@ -99,8 +99,8 @@ def _stage(dest: Path, order: tuple[str, ...]) -> None:
             # packaged crate has to carry its own (`include` names it).
             shutil.copytree(REPO / "vendor" / "icu4c-57.1", dest / name / "icu4c-57.1")
         if name == "secantus-compressors":
-            # Likewise mongo's snappy and zstd.
-            for lib in ("snappy", "zstandard"):
+            # Likewise mongo's snappy, zstd and zlib.
+            for lib in ("snappy", "zstandard", "zlib"):
                 shutil.copytree(REPO / "vendor" / lib, dest / name / lib)
         manifest = dest / name / "Cargo.toml"
         # Each WiredTiger-linked crate declares its own empty [workspace] so it
