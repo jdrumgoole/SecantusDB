@@ -1226,7 +1226,7 @@ jobs:
         shell: bash
         run: |
           whl=$(ls dist-storage/*.whl)
-          uv run --no-project --with pymongo --with pytest --with "$whl" bash -c '
+          uv run --no-project --with pymongo --with pytest --with pytest-timeout --with "$whl" bash -c '
             set -e
             # Resolve through Python, not `command -v`: under Git Bash the latter
             # returns an MSYS path with no .exe (/d/a/.../Scripts/secantusd-mdb),
@@ -1309,6 +1309,12 @@ jobs:
         # it had never run, and the one-format promise (a store moves between
         # platforms and to mongod) is only as good as the platforms it is
         # checked on (tasks/plan-windows-mdb.md, Phase 4).
+        # The config-string refusal (RM-796) quotes the C runtime's ENOTSUP,
+        # 129 under MSVC; Windows sent Linux's 95 until it ran here. Only that
+        # test of the file runs: its neighbour makes a zlib table, which
+        # mongod on Windows makes and this build cannot yet (zlib is not built
+        # into WiredTiger on Windows; plan Phase 4). The whole file joins when
+        # it is.
         if: runner.os == 'Windows'
         shell: bash
         run: |
@@ -1324,6 +1330,7 @@ jobs:
             # of an open item is not a Windows failure.
             SECANTUSDB_BIN="$bin" python -m pytest -n 4 tests/backlog/test_rm_storage_model.py \
               tests/backlog/test_rm_host_stats_windows.py tests/backlog/test_rm_1091_960.py \
+              "tests/backlog/test_rm_index_config_string.py::test_a_table_that_cannot_be_made_fails_the_build_as_mongod_fails_it" \
               -m backlog_fixed -o addopts= -p no:cacheprovider -q -rs --timeout 600
           '
 
@@ -1353,7 +1360,7 @@ jobs:
         # workers on the same cores would distort.
         shell: bash
         run: >-
-          uv run --no-project --with pymongo --with pytest --with pytest-xdist
+          uv run --no-project --with pymongo --with pytest --with pytest-xdist --with pytest-timeout
           --with "psycopg[binary]" --with trustme
           --with "$(ls dist-storage/*.whl)"
           python -m pytest -n auto --dist=loadgroup tests/test_rust_storage_smoke.py tests/test_rust_server_smoke.py
@@ -1398,7 +1405,7 @@ jobs:
         # 2026-10-20, so they run nowhere by decision.
         shell: bash
         run: >-
-          uv run --no-project --with pymongo --with pytest
+          uv run --no-project --with pymongo --with pytest --with pytest-timeout
           --with "$(ls dist-storage/*.whl)"
           python -m pytest tests/test_mongo_server_concurrency.py
           -k rust -o addopts= -p no:cacheprovider -q

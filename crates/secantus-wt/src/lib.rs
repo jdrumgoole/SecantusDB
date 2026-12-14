@@ -49,6 +49,14 @@ use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};
 use std::ptr;
 
+/// WiredTiger's text for an error code, from `wiredtiger_strerror`: its own
+/// codes' names, and for a system error the C runtime's `strerror`, save
+/// `ENOTSUP`, which it names itself because MSVC's `strerror` has no
+/// "Operation not supported" (`conn/api_strerror.c`).
+pub fn strerror(code: i32) -> String {
+    WtError::from_code(code).message
+}
+
 /// A WiredTiger error: the raw return code plus its `wiredtiger_strerror` text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WtError {
@@ -1881,6 +1889,30 @@ fn step(code: c_int) -> Result<bool> {
         Ok(false)
     } else {
         Err(WtError::from_code(code))
+    }
+}
+
+#[cfg(test)]
+mod strerror_tests {
+    use super::*;
+
+    /// The platform's `ENOTSUP` reads as mongod quotes it on every platform,
+    /// MSVC's included, where the CRT's own text is "not supported" and Rust's
+    /// `io::Error` reads 129 as a Win32 error.
+    #[test]
+    fn enotsup_reads_as_mongod_quotes_it() {
+        let enotsup = WtError {
+            code: if cfg!(windows) {
+                129
+            } else if cfg!(target_os = "linux") {
+                95
+            } else {
+                45
+            },
+            message: String::new(),
+        };
+        assert!(enotsup.is_not_supported());
+        assert_eq!(strerror(enotsup.code), "Operation not supported");
     }
 }
 
