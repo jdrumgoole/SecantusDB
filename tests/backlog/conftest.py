@@ -298,7 +298,17 @@ def rust_mongo_server(store: Any, *extra_args: str, direct: bool = False) -> Ite
         # Windows, which made every "clean" hand-off there a crash
         # (tests/server_process.py). One that will not stop is killed and
         # reported.
-        stop_server(proc, timeout=20)
+        #
+        # The budget is the close checkpoint's, which is one F_FULLFSYNC per
+        # table the module dirtied (`sample` of the stopping
+        # server: 95% of the time in `fcntl` under `__checkpoint_db_wrapper`
+        # -> `__bm_sync`). A module that creates 400+ collections is ~860
+        # tables: 4.7 s idle, 9-10 s beside three fsync-heavy writers and
+        # five other servers stopping at once, and a full verify's six
+        # workers run past 20 s. mongod 8.2.11 stopped the same stores in
+        # 4.2 s and 9.1-11.7 s, per file the same as this server. A server
+        # that is stuck still fails here, just later.
+        stop_server(proc, timeout=120)
 
 
 @pytest.fixture(scope="module")

@@ -9,6 +9,7 @@ needs transactions or change streams. The Rust server is `secantusd-mdb`
 from __future__ import annotations
 
 import contextlib
+import json
 import re
 import shutil
 import subprocess
@@ -520,16 +521,40 @@ def test_explain_of_bucket_in_sbe(
         {"$add": ["$a", "$b", "$a"]},
         {"$add": ["$a", "$b", "$a", "$b", "$a"]},
         {"$add": ["$b", 0.5]},
+        {"$multiply": ["$b", 2]},
+        {"$multiply": [2, "$b"]},
+        {"$multiply": ["$a", "$b"]},
+        {"$multiply": ["$a", "$b", 2]},
+        {"$multiply": ["$a", "$b", "$a", "$b"]},
+        {"$multiply": ["$b"]},
+        {"$multiply": ["$b", 1.5]},
     ],
-    ids=["b+1", "1+b", "a+b", "b+1+2", "a+b+1", "a+b+a", "five", "b+0.5"],
+    ids=[
+        "b+1",
+        "1+b",
+        "a+b",
+        "b+1+2",
+        "a+b+1",
+        "a+b+a",
+        "five",
+        "b+0.5",
+        "b*2",
+        "2*b",
+        "a*b",
+        "a*b*2",
+        "four",
+        "b*",
+        "b*1.5",
+    ],
 )
 def test_explain_of_a_bucket_over_an_expression_in_sbe(
     rust_mongo: Any, mongod: Any, group_by: dict, verbosity: str
 ) -> None:
-    """A `$bucket` whose `groupBy` is an `$add` of fields and numbers: the
-    `$add` is compiled as `ExpressionAdd`'s fast path is (a null or type
-    check per field operand, balanced over the operands), under the
-    `$switch` the `$bucket` makes. Fixed 2026-12-14."""
+    """A `$bucket` whose `groupBy` is an `$add` or a `$multiply` of fields
+    and numbers: the expression is compiled as `ExpressionAdd`'s and
+    `ExpressionMultiply`'s fast paths are (a null or type check per field
+    operand, balanced over the operands), under the `$switch` the `$bucket`
+    makes. Fixed 2026-12-14."""
     pipeline = [{"$bucket": {"groupBy": group_by, "boundaries": [0, 3, 8], "default": "o"}}]
     # A string in a sum is an error on both servers, and an `$add` runs
     # when the plan does.
@@ -539,18 +564,42 @@ def test_explain_of_a_bucket_over_an_expression_in_sbe(
     )
 
 
-def _sbe_group_over_index(client: Any, pipeline: list[Any], index: list) -> Any:
+@pytest.mark.backlog("RM-071")
+@pytest.mark.parametrize(
+    "group_by",
+    [{"$subtract": ["$b", 1]}, {"$abs": "$b"}, {"$cond": [{"$gt": ["$b", 3]}, 1, 2]}],
+    ids=["$subtract", "$abs", "$cond"],
+)
+def test_explain_of_a_bucket_over_another_expression_in_sbe(
+    rust_mongo: Any, mongod: Any, group_by: dict
+) -> None:
+    """mongod 8.2.11 compiles any expression `gen_expression.cpp` has a
+    visitor for under a `$bucket`'s `$switch` and explains the aggregate as
+    SBE (`explainVersion` "2"); the `$add` and the `$multiply` of fields and
+    numbers are built here, any other is explained classic."""
+    pipeline = [{"$bucket": {"groupBy": group_by, "boundaries": [0, 3, 8], "default": "o"}}]
+    ours = _sbe_bucket(rust_mongo, pipeline, "queryPlanner")
+    theirs = _sbe_bucket(mongod, pipeline, "queryPlanner")
+    assert ours["explainVersion"] == theirs["explainVersion"]
+    assert ours == theirs
+
+
+def _sbe_group_over_index(
+    client: Any, pipeline: list[Any], index: list, verbosity: str = "queryPlanner"
+) -> Any:
     db = client["rm071i"]
     name = _name()
     db[name].insert_many(
-        [{"a": i, "b": i % 7, "d": {"e": i % 5}, "s": f"x{i % 4}"} for i in range(30)]
+        [{"a": i, "b": i % 7, "c": i % 3, "d": {"e": i % 5}, "s": f"x{i % 4}"} for i in range(30)]
+        + [{"a": 1}, {"a": 1, "b": None}, {"a": 3, "b": 2.5}]
     )
-    db[name].create_index(index)
+    for ix in index:
+        db[name].create_index(ix)
     uuid_ = _uuid_text(db, name)
     ex = db.command(
         {
             "explain": {"aggregate": name, "pipeline": pipeline, "cursor": {}},
-            "verbosity": "queryPlanner",
+            "verbosity": verbosity,
         }
     )
 
@@ -558,6 +607,7 @@ def _sbe_group_over_index(client: Any, pipeline: list[Any], index: list) -> Any:
         if isinstance(x, dict):
             skip = {"serverInfo", "serverParameters", "command", "queryShapeHash", "ok"}
             skip |= {"$clusterTime", "operationTime", "optimizationTimeMillis"}
+            skip |= {"executionTimeMillis", "executionTimeMillisEstimate"}
             return {k: clean(v) for k, v in x.items() if k not in skip}
         if isinstance(x, list):
             return [clean(v) for v in x]
@@ -566,36 +616,68 @@ def _sbe_group_over_index(client: Any, pipeline: list[Any], index: list) -> Any:
     return clean(ex)
 
 
+def _gt(**match: Any) -> dict:
+    return {"$match": match}
+
+
+_BA = [[("b", 1), ("a", 1)]]
+_A = [[("a", 1)]]
 _OVER_INDEX = [
-    (
-        [{"$match": {"b": {"$gt": 1}}}, {"$group": {"_id": "$a", "n": {"$sum": 1}}}],
-        [("b", 1), ("a", 1)],
-    ),
-    ([{"$match": {"a": {"$gt": 3}}}, {"$group": {"_id": "$d.e"}}], [("a", 1)]),
-    ([{"$match": {"a": {"$gt": 3}}}, {"$group": {"_id": "$$ROOT"}}], [("a", 1)]),
+    ([_gt(b={"$gt": 1}), {"$group": {"_id": "$a", "n": {"$sum": 1}}}], _BA),
+    ([_gt(a={"$gt": 3}), {"$group": {"_id": "$d.e"}}], _A),
+    ([_gt(a={"$gt": 3}), {"$group": {"_id": "$$ROOT"}}], _A),
     (
         [
-            {"$match": {"a": {"$gt": 3}}},
+            _gt(a={"$gt": 3}),
             {"$bucket": {"groupBy": "$a", "boundaries": [0, 3, 8, 100], "default": "o"}},
         ],
-        [("a", 1)],
+        _A,
     ),
+    ([_gt(b={"$gt": 1}), {"$group": {"_id": "$a", "t": {"$sum": "$a"}}}], _BA),
+    ([_gt(b={"$gt": 1}), {"$group": {"_id": "$b", "t": {"$sum": "$a"}}}], _BA),
+    ([_gt(b={"$gt": 1}), {"$group": {"_id": "$b", "t": {"$avg": "$a"}}}], _BA),
+    ([_gt(b=3), {"$group": {"_id": "$a"}}], _BA),
+    (
+        [_gt(b={"$gt": 1}), {"$group": {"_id": {"x": "$a", "y": "$c"}}}],
+        [[("b", 1), ("a", 1), ("c", 1)]],
+    ),
+    ([_gt(a={"$gt": 3}), {"$group": {"_id": "$a"}}], _A),
+    ([_gt(a={"$gt": 3}), {"$group": {"_id": "$b", "n": {"$sum": "$a"}}}], [[("a", 1), ("b", 1)]]),
+    ([{"$group": {"_id": "$a"}}], _A),
+    ([_gt(a={"$gt": 3}), {"$group": {"_id": "$b", "all": {"$push": "$$ROOT"}}}], _A),
+    ([_gt(a={"$gt": 3}), {"$group": {"_id": "$b", "f": {"$first": "$$ROOT"}}}], _A),
+    ([_gt(a={"$gt": 3}), {"$group": {"_id": "$d.e", "t": {"$sum": "$b"}}}], _A),
+    ([_gt(a={"$gt": 3}), {"$group": {"_id": "$d.e"}}], [[("a", 1)], [("d.e", 1)]]),
+    ([_gt(**{"d.e": {"$gt": 1}}), {"$group": {"_id": "$d.e"}}], [[("d.e", 1)]]),
+    (
+        [
+            _gt(b={"$gt": 3}),
+            {"$bucket": {"groupBy": "$a", "boundaries": [0, 3, 8, 100], "default": "o"}},
+        ],
+        _BA,
+    ),
+    ([_gt(b={"$gt": 3}), {"$sortByCount": "$a"}], _BA),
+    ([_gt(a={"$gt": 3, "$lt": 9}), {"$group": {"_id": "$a", "n": {"$sum": 1}}}], _A),
+    ([_gt(a={"$ne": 3}), {"$group": {"_id": "$a"}}], _A),
 ]
 
 
-@pytest.mark.backlog("RM-071")
+@pytest.mark.backlog_fixed("RM-071")
+@pytest.mark.parametrize("verbosity", ["queryPlanner", "executionStats"])
 @pytest.mark.parametrize(
-    "pipeline,index",
-    _OVER_INDEX,
-    ids=["compound index", "dotted key", "$$ROOT key", "bucket over its own index"],
+    "pipeline,index", _OVER_INDEX, ids=[json.dumps(p, default=str)[:70] for p, _ in _OVER_INDEX]
 )
 def test_explain_of_a_group_over_an_index_in_sbe(
-    rust_mongo: Any, mongod: Any, pipeline: list, index: list
+    rust_mongo: Any, mongod: Any, pipeline: list, index: list, verbosity: str
 ) -> None:
-    """mongod runs these groups over an index scan in SBE (a `FETCH` under
-    the `GROUP`, or the covered keys); this server explains them classic."""
-    assert _sbe_group_over_index(rust_mongo, pipeline, index) == _sbe_group_over_index(
-        mongod, pipeline, index
+    """mongod runs a group over an index scan in SBE: a `FETCH` under the
+    `GROUP` (a dotted key, `$$ROOT`), or, when the index holds every field
+    the group reads, the `PROJECTION_COVERED` of its dependency projection
+    over the `IXSCAN`, whose `ixseek` reads those key fields (a compound
+    index read after a range on its first field, a `$bucket` over its own
+    indexed field). Fixed 2026-12-14."""
+    assert _sbe_group_over_index(rust_mongo, pipeline, index, verbosity) == _sbe_group_over_index(
+        mongod, pipeline, index, verbosity
     )
 
 

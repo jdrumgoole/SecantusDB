@@ -1279,6 +1279,296 @@ pub(super) fn sorted(
     })
 }
 
+/// The plan for the `find` whose query is `front`, an index scan that
+/// covers its plain inclusion `spec` (`PROJECTION_COVERED`), sorted on
+/// `keys`, all fields of the key (RM-543).
+///
+/// With the keys kept and no limit mongod's `buildSort` takes the generic
+/// path: the projection under the sort, so `makeBsonObj` of the fields the
+/// `ixseek` read, then the sort's `project` of each key's `getSortKeyAsc` /
+/// `getSortKeyDesc` of the key field's slot (and the parallel-arrays check
+/// for two or more), both the `SORT` node's, the result the slot the sort
+/// carries. A skip is a `limitskip none` over the sort, its slot after the
+/// keys' (measured 8.2.11, 2026-12-14).
+///
+/// With a limit, or a key the projection drops, the projection is over the
+/// sort and `buildSortCovered` builds it: the `ixseek` reads every field of
+/// the key the projection or the sort needs, the sort's `project` is each
+/// key's slot `?: null`, and the sort carries all the slots read (its
+/// limit's slot after the keys', then a skip's `limitskip`, then the
+/// projection's). A skip with a limit is not built: its two slots' order
+/// differs between mongod's platforms.
+pub(super) fn build_sorted_covered(
+    uuid: &str,
+    front: &Front,
+    keys: &[(String, bool)],
+    spec: &Document,
+) -> Option<Plan> {
+    let seek = front.seek.as_ref()?;
+    if seek.fetched || seek.keys.multikey || keys.is_empty() {
+        return None;
+    }
+    let p = projection(spec)?;
+    if !p.inclusion
+        || p.nested()
+        || keys
+            .iter()
+            .any(|(f, _)| f.is_empty() || f.contains('.') || f.starts_with('$'))
+    {
+        return None;
+    }
+    let distinct: BTreeSet<&str> = keys.iter().map(|(f, _)| f.as_str()).collect();
+    if distinct.len() != keys.len() {
+        return None;
+    }
+    let under = front.limit <= 0 && p.keeps(keys);
+    if !under && front.skip > 0 && front.limit > 0 {
+        return None;
+    }
+    let kept: Vec<String> = p.fields.iter().map(|f| f.name.clone()).collect();
+    let mut slots = Slots(0);
+    let several = interval_slots(seek, &mut slots);
+    let record_id = slots.next();
+    let mut fields = Vec::new();
+    let mut columns = Vec::new();
+    let mut by_key: Vec<(&str, Slot)> = Vec::new();
+    for (at, (name, _)) in seek.keys.fields.iter().enumerate() {
+        let is_kept = kept.iter().any(|k| k == name);
+        if is_kept || keys.iter().any(|(f, _)| f == name) {
+            let s = slots.next();
+            columns.push((at, s));
+            by_key.push((name.as_str(), s));
+            if is_kept {
+                fields.push(SpecField {
+                    name: name.clone(),
+                    sub: None,
+                });
+            }
+        }
+    }
+    if fields.len() != kept.len() {
+        return None;
+    }
+    let slot_of = |f: &str| by_key.iter().find(|(n, _)| *n == f).map(|(_, s)| *s);
+    let values: Vec<Slot> = fields.iter().filter_map(|f| slot_of(&f.name)).collect();
+    let sources: Vec<Slot> = keys
+        .iter()
+        .map(|(f, _)| slot_of(f))
+        .collect::<Option<_>>()?;
+    let carried: Vec<Slot> = by_key.iter().map(|(_, s)| *s).collect();
+    let predicate = match (&seek.fetch_filter, &front.filter) {
+        (None, _) => None,
+        (Some(_), Some(filter)) => Some(filter.key_program(&slot_of)?),
+        (Some(_), None) => return None,
+    };
+    let mut env = Vec::new();
+    let mut root = index_seeks(seek, uuid, several, record_id, None, columns, &mut env);
+    if let Some(predicate) = predicate {
+        root = Stage::Filter {
+            node: 1,
+            predicate,
+            input: Box::new(root),
+        };
+    }
+    let mut query_plan = doc! { "stage": "IXSCAN", "planNodeId": 1 };
+    query_plan.extend(seek.described.clone());
+    let mut pattern = Document::new();
+    for (field, desc) in keys {
+        pattern.insert(field.clone(), if *desc { -1 } else { 1 });
+    }
+    let sort_plan = |limit: Option<i64>, node: u32, input: Document| {
+        let mut sort = doc! {
+            "stage": "SORT",
+            "planNodeId": node as i32,
+            "sortPattern": pattern.clone(),
+            "memLimit": 104_857_600_i32,
+        };
+        if let Some(n) = limit {
+            sort.insert("limitAmount", super::number(n));
+        }
+        sort.insert("type", "default");
+        sort.insert("inputStage", input);
+        sort
+    };
+    let skip_plan = |node: u32, input: Document| {
+        doc! {
+            "stage": "SKIP",
+            "planNodeId": node as i32,
+            "skipAmount": super::number(front.skip),
+            "inputStage": input,
+        }
+    };
+    let object = |slots: &mut Slots| {
+        let result = slots.next();
+        let spec_expr = Expr::AddSpec {
+            added: fields.iter().map(|f| f.name.clone()).collect(),
+            fields: fields.clone(),
+        };
+        let mut args = vec![spec_expr, Expr::Const(Some(Bson::Null))];
+        args.extend(values.iter().copied().map(Expr::Slot));
+        (result, Expr::func("makeBsonObj", args))
+    };
+    let result;
+    if under {
+        // The projection, node 2, under the sort, node 3.
+        let (r, built) = object(&mut slots);
+        result = r;
+        root = Stage::Project {
+            node: 2,
+            binds: vec![(result, built)],
+            input: Box::new(root),
+        };
+        query_plan = doc! {
+            "stage": "PROJECTION_COVERED",
+            "planNodeId": 2,
+            "transformBy": p.transform_by.clone(),
+            "inputStage": query_plan,
+        };
+        let mut binds = Vec::new();
+        let mut sort_keys = Vec::new();
+        for ((_, desc), source) in keys.iter().zip(&sources) {
+            let key = slots.next();
+            let get = if *desc {
+                "getSortKeyDesc"
+            } else {
+                "getSortKeyAsc"
+            };
+            binds.push((key, Expr::func(get, vec![Expr::Slot(*source)])));
+            sort_keys.push((key, *desc));
+        }
+        if sources.len() > 1 {
+            let is_array = |i: usize| {
+                Expr::fill_empty(
+                    Expr::func("isArray", vec![Expr::Slot(sources[i])]),
+                    Expr::Const(Some(Bson::Boolean(false))),
+                )
+            };
+            let fail = Expr::func(
+                "fail",
+                vec![
+                    Expr::Const(Some(Bson::Int32(2))),
+                    Expr::Const(Some(Bson::String(
+                        "cannot sort with keys that are parallel arrays".into(),
+                    ))),
+                ],
+            );
+            let ok = if sources.len() == 2 {
+                Expr::bin(
+                    BinOp::LogicOr,
+                    Expr::Not(Box::new(is_array(0))),
+                    Expr::Not(Box::new(is_array(1))),
+                )
+            } else {
+                let count = (0..sources.len())
+                    .map(|s| {
+                        Expr::bin(
+                            BinOp::Cmp3w,
+                            is_array(s),
+                            Expr::Const(Some(Bson::Boolean(false))),
+                        )
+                    })
+                    .reduce(|l, r| Expr::bin(BinOp::Add, l, r))?;
+                Expr::bin(BinOp::Lte, count, Expr::Const(Some(Bson::Int32(1))))
+            };
+            binds.push((slots.next(), Expr::bin(BinOp::LogicOr, ok, fail)));
+        }
+        root = Stage::Project {
+            node: 3,
+            binds,
+            input: Box::new(root),
+        };
+        root = Stage::Sort {
+            node: 3,
+            keys: sort_keys,
+            outputs: vec![result],
+            limit: None,
+            limit_expr: None,
+            input: Box::new(root),
+        };
+        query_plan = sort_plan(None, 3, query_plan);
+        if front.skip > 0 {
+            let skip = slots.next();
+            env.push((skip, front.skip.to_string()));
+            root = Stage::LimitSkip {
+                node: 4,
+                limit: None,
+                skip: Some((skip, front.skip)),
+                input: Box::new(root),
+            };
+            query_plan = skip_plan(4, query_plan);
+        }
+    } else {
+        // The sort, node 2, over the key's slots; the projection over it.
+        let mut binds = Vec::new();
+        let mut sort_keys = Vec::new();
+        for ((_, desc), source) in keys.iter().zip(&sources) {
+            let key = slots.next();
+            binds.push((
+                key,
+                Expr::fill_empty(Expr::Slot(*source), Expr::Const(Some(Bson::Null))),
+            ));
+            sort_keys.push((key, *desc));
+        }
+        let limit = (front.limit > 0).then(|| {
+            let s = slots.next();
+            env.push((s, front.limit.to_string()));
+            (s, front.limit)
+        });
+        let skip = (front.skip > 0).then(|| {
+            let s = slots.next();
+            env.push((s, front.skip.to_string()));
+            (s, front.skip)
+        });
+        root = Stage::Project {
+            node: 2,
+            binds,
+            input: Box::new(root),
+        };
+        root = Stage::Sort {
+            node: 2,
+            keys: sort_keys,
+            outputs: carried,
+            limit,
+            limit_expr: None,
+            input: Box::new(root),
+        };
+        query_plan = sort_plan(limit.map(|(_, n)| n), 2, query_plan);
+        let mut node = 2;
+        if let Some((s, _)) = skip {
+            node += 1;
+            root = Stage::LimitSkip {
+                node,
+                limit: None,
+                skip: Some((s, front.skip)),
+                input: Box::new(root),
+            };
+            query_plan = skip_plan(node, query_plan);
+        }
+        node += 1;
+        let (r, built) = object(&mut slots);
+        result = r;
+        root = Stage::Project {
+            node,
+            binds: vec![(result, built)],
+            input: Box::new(root),
+        };
+        query_plan = doc! {
+            "stage": "PROJECTION_COVERED",
+            "planNodeId": node as i32,
+            "transformBy": p.transform_by.clone(),
+            "inputStage": query_plan,
+        };
+    }
+    Some(Plan {
+        root,
+        result,
+        env,
+        query_plan,
+        eof: false,
+        collation: None,
+    })
+}
+
 /// The first component of a dotted path.
 fn path_root(path: &str) -> &str {
     path.split('.').next().unwrap_or(path)
@@ -1467,7 +1757,7 @@ pub(super) fn build_added(uuid: &str, front: &Front, adds: &[Document]) -> Optio
 
 #[cfg(test)]
 mod tests {
-    use super::{build, build_covered};
+    use super::{build, build_covered, build_sorted_covered};
     use crate::explain::sbe::{Filter, Front, IndexKeys, Seek};
     use bson::{doc, Document};
 
@@ -1494,6 +1784,69 @@ mod tests {
             sbp.get_str("slots").unwrap().to_string(),
             sbp.get_str("stages").unwrap().to_string(),
         )
+    }
+
+    /// A blocking sort over a covered projection, measured on mongod
+    /// 8.2.11 2026-12-14: the projection under the sort when it keeps the
+    /// keys and there is no limit, over it otherwise.
+    #[test]
+    fn sorted_covered_plans_are_mongods() {
+        let (low, high) = (vec![0x2B, 0x02, 0xF0, 254], vec![0x33, 0xFF, 0xF0, 254]);
+        let paged = |skip: i64, limit: i64| {
+            let mut f = front(doc! {}, skip, limit);
+            f.seek = Some(Seek {
+                low: low.clone(),
+                high: high.clone(),
+                keys: IndexKeys {
+                    fields: vec![("x".into(), false), ("y".into(), false)],
+                    backward: false,
+                    multikey: false,
+                },
+                index: "x_1_y_1".into(),
+                key_pattern: String::new(),
+                described: doc! {},
+                fetch_filter: None,
+                fetched: false,
+                skip_under: None,
+                generic: None,
+                intervals: vec![(low.clone(), high.clone())],
+            });
+            f
+        };
+        let f = paged(0, 0);
+        let stages = |f: &Front, keys: &[(String, bool)], spec: &Document| {
+            let plan = build_sorted_covered("u", f, keys, spec)?;
+            let plan = plan.winning_plan(false);
+            let sbp = plan.get_document("slotBasedPlan").unwrap();
+            Some(sbp.get_str("stages").unwrap().trim_end().to_string())
+        };
+        let y = [("y".to_string(), false)];
+        let both = doc! { "_id": 0, "x": 1, "y": 1 };
+        assert_eq!(
+            stages(&f, &y, &both).unwrap(),
+            "[3] sort [s5] [asc] [s4] \n\
+             [3] project [s5 = getSortKeyAsc(s3)] \n\
+             [2] project [s4 = makeBsonObj(MakeObjSpec([x = Add(0), y = Add(1)], Closed, NewObj, 0), null, s2, s3)] \n\
+             [1] ixseek KS(2B02F0FE) KS(33FFF0FE) none s1 none none [s2 = 0, s3 = 1] @\"u\" @\"x_1_y_1\" true"
+        );
+        // A key the projection drops: the projection over the sort, which
+        // carries every slot the scan read.
+        assert_eq!(
+            stages(&f, &y, &doc! { "_id": 0, "x": 1 }).unwrap(),
+            "[3] project [s5 = makeBsonObj(MakeObjSpec([x = Add(0)], Closed, NewObj, 0), null, s2)] \n\
+             [2] sort [s4] [asc] [s2, s3] \n\
+             [2] project [s4 = (s3 ?: null)] \n\
+             [1] ixseek KS(2B02F0FE) KS(33FFF0FE) none s1 none none [s2 = 0, s3 = 1] @\"u\" @\"x_1_y_1\" true"
+        );
+        // A limit puts it over the sort too, in the sort's top-k slot.
+        assert!(stages(&paged(0, 2), &y, &both)
+            .unwrap()
+            .contains("[2] sort [s4] [asc] [s2, s3] s5 \n"));
+        // A skip with a limit orders its two slots by platform: not built.
+        assert!(stages(&paged(1, 2), &y, &both).is_none());
+        // A path, or a field the key lacks, is not built.
+        assert!(stages(&f, &[("d.e".to_string(), false)], &both).is_none());
+        assert!(stages(&f, &[("z".to_string(), false)], &both).is_none());
     }
 
     /// A covered projection, measured on mongod 8.2.11 2026-11-30: the key
