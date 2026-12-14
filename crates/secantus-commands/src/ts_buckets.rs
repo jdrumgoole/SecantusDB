@@ -328,6 +328,16 @@ pub(crate) struct BucketScan {
     sbe: bool,
     /// The buckets a `$limit` mongod pushes below the unpacking lets pass.
     limit: Option<usize>,
+    /// The filters of the `$match`es mongod's slot-based engine runs over
+    /// the unpacked buckets, when its cursor stage buffers the rows they
+    /// pass (32, then 64, 128, ...) rather than a count of buckets
+    /// ([`BucketScan::count_rows`]).
+    rows: Option<Vec<Document>>,
+    /// The rows of the last bucket read that a full buffer left for the
+    /// next (the block-to-row stage hands a block over a row at a time).
+    pending: Vec<Vec<u8>>,
+    /// The rows earlier buffers took.
+    rows_taken: usize,
 }
 
 /// The buckets the next buffer takes when `taken` are read and a trial left
@@ -543,6 +553,9 @@ impl BucketScan {
             taken: 0,
             sbe: false,
             limit: None,
+            rows: None,
+            pending: Vec::new(),
+            rows_taken: 0,
         }))
     }
 
@@ -667,6 +680,16 @@ impl BucketScan {
         self.limit = limit;
     }
 
+    /// The cursor stage over mongod's slot-based plan of these buckets
+    /// buffers the rows `filters` (the `$match`es it runs over the unpacked
+    /// measurements) pass, 32 first and then twice as many again, and the
+    /// plan reads a bucket at a time until it has them (measured 8.2.11,
+    /// 2026-12-14: 11 of 300 buckets of 3 measurements for a buffer of 32
+    /// rows, 32 for the 96 after the second, whatever the `$limit` above).
+    pub(crate) fn count_rows(&mut self, filters: Vec<Document>) {
+        self.rows = Some(filters);
+    }
+
     /// The scan has read all the buckets its limit lets pass.
     pub(crate) fn limit_reached(&self) -> bool {
         self.limit.is_some_and(|l| self.taken >= l)
@@ -714,6 +737,9 @@ impl BucketScan {
     /// first holds a trial's whole buffer where that is more (101 buckets,
     /// then the buffer that reaches 224).
     pub(crate) fn refill_size(&self) -> usize {
+        if self.rows.is_some() {
+            return refill(self.rows_taken, 0);
+        }
         match self.limit {
             // A plan with a limit fills its buffer to it.
             Some(limit) => limit.saturating_sub(self.taken),
@@ -747,6 +773,20 @@ impl BucketScan {
             mins: Vec::new(),
         };
         let (mut count, mut bytes) = (0usize, 0usize);
+        let by_rows = self.rows.is_some();
+        if by_rows {
+            let take = want.min(self.pending.len());
+            out.docs.extend(self.pending.drain(..take));
+            if take > 0 {
+                out.sizes.push(take);
+                out.mins.push(0);
+            }
+            if !self.pending.is_empty() {
+                out.exhausted = false;
+                self.rows_taken += out.docs.len();
+                return Ok(out);
+            }
+        }
         for raw in rows {
             let document = secantus_core::bsondoc::from_bytes(&raw[..])
                 .map_err(|e| CommandError::new(8, "UnknownError", e.to_string()))?;
@@ -773,7 +813,12 @@ impl BucketScan {
             if self.sbe && bounds.past_end(&key, self.backward) {
                 break;
             }
-            if count >= want || (count > 0 && bytes > max_bytes) {
+            let full = if by_rows {
+                out.docs.len() >= want
+            } else {
+                count >= want
+            };
+            if full || (count > 0 && bytes > max_bytes) {
                 out.exhausted = false;
                 break;
             }
@@ -785,22 +830,58 @@ impl BucketScan {
             if !self.filter.is_empty() && !bucket_matches(&document, &self.filter)? {
                 continue;
             }
-            bytes += raw.len();
-            count += 1;
             let before = out.docs.len();
             for m in crate::ts_store::unpack(&document, &self.layout)? {
+                if let Some(filters) = &self.rows {
+                    if !row_passes(&m, filters)? {
+                        continue;
+                    }
+                }
                 out.docs.push(
                     crate::bsondoc::to_vec(&m)
                         .map_err(|e| CommandError::new(8, "UnknownError", e.to_string()))?,
                 );
             }
+            // The slot-based plan skips a bucket none of whose measurements
+            // pass.
+            if by_rows && out.docs.len() == before {
+                continue;
+            }
+            bytes += raw.len();
+            count += 1;
             out.sizes.push(out.docs.len() - before);
             out.mins.push(self.control_min(&document));
         }
+        if by_rows && out.docs.len() > want {
+            let excess = out.docs.len() - want;
+            self.pending = out.docs.split_off(want);
+            if let Some(last) = out.sizes.last_mut() {
+                *last -= excess;
+            }
+            out.exhausted = false;
+        }
         out.buckets = count;
         self.taken += count;
+        self.rows_taken += out.docs.len();
         Ok(out)
     }
+}
+
+/// Whether the measurement `m` passes every one of `filters`.
+fn row_passes(m: &Document, filters: &[Document]) -> Result<bool, CommandError> {
+    for filter in filters {
+        let ok = secantus_core::query::matches(m, filter, &secantus_core::vars::Vars::new(), None)
+            .map_err(|f| match f {
+                secantus_core::fallback::Fallback::Mongo { code, message, .. } => {
+                    CommandError::new(code, crate::util::error_code_name(code), message)
+                }
+                _ => CommandError::new(2, "BadValue", "unsupported match"),
+            })?;
+        if !ok {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 impl BucketScan {
