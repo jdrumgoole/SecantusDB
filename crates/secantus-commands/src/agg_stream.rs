@@ -2207,6 +2207,33 @@ fn bucket_limit(pipeline: &[Bson], meta: Option<&str>) -> Option<usize> {
     limit
 }
 
+/// `stages` with each `$skip` ahead of a `$limit` behind it: mongod's
+/// `DocumentSourceSkip::doOptimizeAt` swaps the pair, the `$limit` taking the
+/// skipped documents in (`[$skip 2, $limit 7]` is `[$limit 9, $skip 2]`).
+fn skips_behind_limits(mut stages: Vec<Bson>) -> Vec<Bson> {
+    let mut i = stages.len();
+    // From the back, so that a `$skip` is carried past every `$limit`
+    // behind it, as the optimizer's repeated passes do.
+    while i > 1 {
+        i -= 1;
+        if stage_name(&stages[i - 1]) == "$skip" && stage_name(&stages[i]) == "$limit" {
+            let (Some(skip), Some(limit)) = (stage_count(&stages[i - 1]), stage_count(&stages[i]))
+            else {
+                continue;
+            };
+            let Ok(taken) = i64::try_from(skip.saturating_add(limit)) else {
+                continue;
+            };
+            let skipped = stages[i - 1].clone();
+            stages[i - 1] = Bson::Document(doc! { "$limit": taken });
+            stages[i] = skipped;
+            // The `$skip` may go on past another `$limit`.
+            i = (i + 2).min(stages.len());
+        }
+    }
+    stages
+}
+
 /// A `$match` whose every path is the meta field or in it (or of none).
 pub(crate) fn matches_meta_only(stage: &Bson, meta: Option<&str>) -> bool {
     let Some(Bson::Document(m)) = stage.as_document().and_then(|d| d.get("$match")) else {
@@ -2261,10 +2288,28 @@ fn group_beside(
     let (head, rest) = (&pipeline[matches..at], &pipeline[at + 1..]);
     let sure =
         |s: &Bson| matches!(spec(s), Some(Bson::Document(m)) if filter_paths(&m, &mut Vec::new()));
+    // A `$match` behind the last `$limit` of the stages that read stays
+    // where it is: it cannot move ahead of the `$limit`, so it filters what
+    // the `$limit` let pass and bounds nothing (measured 8.2.11,
+    // 2026-12-14: 16 of 300 buckets for `[$match {v}, $limit 7, $set {v: 1},
+    // $match {v: 1}, $group]`, as for the `$set` alone). Only where the
+    // leading `$match`es reach measurements, whose read is by rows.
+    let measured_front = !pipeline[..matches]
+        .iter()
+        .all(|s| matches_meta_only(s, meta));
+    let last_limit_at = head.iter().rposition(|s| stage_name(s) == "$limit");
+    let loose_match = |i: usize, s: &Bson| {
+        stage_name(s) == "$match"
+            && measured_front
+            && i < head.len()
+            && last_limit_at.is_some_and(|l| i > l)
+            && sure(s)
+    };
     if !pipeline[..matches].iter().all(sure)
         || pipeline[matches..]
             .iter()
-            .any(|s| stage_name(s) == "$match")
+            .enumerate()
+            .any(|(i, s)| stage_name(s) == "$match" && !loose_match(i, s))
         || !head.iter().all(|s| fits(s) || stage_name(s) == "$project")
         || !rest
             .iter()
@@ -2324,21 +2369,25 @@ fn group_beside(
     let last_limit = head.iter().rposition(|s| stage_name(s) == "$limit");
     let rows_ok = last_limit.is_some_and(|l| {
         head[..l].iter().all(|s| stage_name(s) == "$limit")
-            && head[l + 1..]
-                .iter()
-                .all(|s| match (stage_name(s), spec(s)) {
-                    // A `$sort` on the time field ahead of a `$group` leaves
-                    // the slot-based engine (32 of 300 buckets, as with none
-                    // of the `$group`, measured 2026-12-14): not modelled.
-                    ("$sort", Some(Bson::Document(by))) => {
-                        sorts || by.keys().all(|k| root(k) != time)
-                    }
-                    (name, _) => matches!(name, "$set" | "$addFields"),
-                })
+            && head[l + 1..].iter().all(|s| {
+                // (A `$sort` on the time field ahead of a `$group` leaves
+                // the slot-based engine, and the buckets are read as
+                // for the `$sort` alone, 32 of 300, measured
+                // 2026-12-14: `time_series_read` reads that way.)
+                matches!(
+                    stage_name(s),
+                    "$set" | "$addFields" | "$skip" | "$sort" | "$match"
+                )
+            })
     });
+    // A blocking `$sort` ahead of the `$limit` sorts every measurement the
+    // plan hands it: the buckets are read whole, as for the `$sort` alone
+    // (300 of 300, measured 2026-12-14), whatever the `$match` ahead.
+    let sorted_first =
+        last_limit.is_some_and(|l| head[..l].iter().any(|s| stage_name(s) == "$sort"));
     // (A `$sort` of its own is no one's blocking stage unless it is this.)
     let sort_ok = !sorts || (limited && measured);
-    (sort_ok && (!(limited && measured) || rows_ok)).then_some(at)
+    (sort_ok && (!(limited && measured) || rows_ok || sorted_first)).then_some(at)
 }
 
 /// Whether `ask`'s time-series collection has an index besides `_id_` and
@@ -2518,6 +2567,17 @@ fn time_series_read(
     storage: &dyn Storage,
     ask: &Ask,
 ) -> Result<Option<(AggStream, Vec<String>)>, CommandError> {
+    time_series_read_in(storage, ask, false)
+}
+
+/// [`time_series_read`]; `by_meta` when `ask.pipeline` is what stood behind a
+/// leading `$sort` on the meta field, ascending, which the read through the
+/// default index over the buckets gives (their order).
+fn time_series_read_in(
+    storage: &dyn Storage,
+    ask: &Ask,
+    by_meta: bool,
+) -> Result<Option<(AggStream, Vec<String>)>, CommandError> {
     // mongod's optimizer drops a `$replaceRoot` of the document itself
     // (`isNoop`) before it lays the stages out.
     let own: Vec<Bson> = ask
@@ -2587,6 +2647,48 @@ fn time_series_read(
             .and_then(|d| d.get("$sort"))
             .and_then(Bson::as_document);
         if leading.is_some_and(|s| crate::ts_store::meta_sort(&layout, s).is_some()) {
+            // A `$sort` on the meta field that opens the pipeline, ahead of
+            // a `$match` on measurements: mongod pushes the sort into the
+            // cursor over the buckets, which the default index gives in
+            // order whole, and the `$match` and the stages behind it run
+            // over the rows it unpacks (measured 8.2.11, 2026-12-14: 16 of
+            // 300 buckets for `[$sort {m: 1}, $match {v}, $limit 7,
+            // $group]`, 48 for a `$limit` of 70). Read through that index
+            // for the stages behind the sort.
+            let sort_first = ask.pipeline.first().and_then(|s| {
+                let by = s.as_document()?.get_document("$sort").ok()?;
+                (!by_meta
+                    && by.len() == 1
+                    && meta.is_some_and(|m| {
+                        matches!(by.get(m), Some(Bson::Int32(1) | Bson::Int64(1)))
+                    }))
+                .then_some(())
+            });
+            let behind = &ask.pipeline[1..];
+            let measured = behind
+                .iter()
+                .take_while(|s| stage_name(s) == "$match")
+                .all(|s| {
+                    let mut paths = Vec::new();
+                    s.as_document()
+                        .and_then(|d| d.get_document("$match").ok())
+                        .is_some_and(|m| {
+                            !m.contains_key("$expr")
+                                && filter_paths(m, &mut paths)
+                                && paths.iter().all(|p| Some(root(p)) != meta)
+                        })
+                })
+                && behind.first().is_some_and(|s| stage_name(s) == "$match");
+            if sort_first.is_some() && measured && ask.hint.is_none() && ask.collation.is_none() {
+                return time_series_read_in(
+                    storage,
+                    &Ask {
+                        pipeline: behind,
+                        ..*ask
+                    },
+                    true,
+                );
+            }
             return Ok(None);
         }
     }
@@ -2594,6 +2696,22 @@ fn time_series_read(
     let meta = fields.as_ref().and_then(|f| f.meta.clone());
     if let Some(bounded) = bounded_sort_read(storage, ask, &time)? {
         return Ok(Some((bounded, Vec::new())));
+    }
+    // A `$sort` on the time field alone with a `$limit` right behind it,
+    // after a `$match` the optimizer moved ahead of it, is the bounded sort
+    // too, which reads the buckets up to its bound (96 of 300 for `[$sort
+    // {t: 1}, $match {v}, $limit 7]`, measured 8.2.11, 2026-12-14): not
+    // modelled behind a `$match`, so the read is not counted here, rather
+    // than counted as a read of every bucket.
+    if crate::explain::hoist::hoist_runnable(ask.pipeline)
+        .windows(2)
+        .any(|w| {
+            stage_name(&w[0]) == "$sort"
+                && sorts_only_on(&w[0], &time)
+                && stage_name(&w[1]) == "$limit"
+        })
+    {
+        return Ok(None);
     }
     // `count_documents` sends an empty `$match` before its `$group`.
     let lead = ask
@@ -2643,7 +2761,7 @@ fn time_series_read(
     let alone = meta_group || measurement_group;
     // mongod's optimizer moves a `$match` on a renamed field ahead of
     // the `$set` that renames it before it lays the buckets' read out.
-    let laid_out = crate::explain::hoist::hoist_runnable(ask.pipeline);
+    let laid_out = skips_behind_limits(crate::explain::hoist::hoist_runnable(ask.pipeline));
     let beside = if alone {
         None
     } else {
@@ -2654,6 +2772,11 @@ fn time_series_read(
         };
         group_beside(&laid_out, meta.as_deref(), &time, own, fits)
     };
+    // Behind the sort on the meta field only the rows read by buffers of
+    // measurements are modelled (`group_beside`).
+    if by_meta && beside.is_none() {
+        return Ok(None);
+    }
     let meta_group = alone || beside.is_some();
     // An inclusion `$project` among stages that stay classic: read through
     // the cursor stage, as one alone is (counted below, or not at all).
@@ -2842,6 +2965,15 @@ fn time_series_read(
     scan.read_backward(natural == Some(-1));
     let scan = if natural_hint {
         scan
+    } else if by_meta {
+        // The sort's order is the default index's: a scan of it whole.
+        match default_index.as_deref() {
+            Some(name) if !planned_own && hinted.is_none() => match through(name, None, scan)? {
+                Some(scan) => scan,
+                None => return Ok(None),
+            },
+            _ => return Ok(None),
+        }
     } else if planned_own || planned_default || hinted.is_some() {
         // With indexes of its own the buckets' access is mongod's planner's:
         // the index it takes, or a scan of the buckets (RM-701).
@@ -2911,14 +3043,40 @@ fn time_series_read(
     // the cursor stage's buffers of rows (`BucketScan::count_rows`). With a
     // `$sort` behind the `$limit` the plan is the classic engine's, which
     // reads the buckets a buffer of 32 at a time.
+    // (A blocking `$sort` ahead of the last `$limit` reads every bucket and
+    // is no cursor of rows: the generic read below counts it.)
     let rows_shape = beside.is_some_and(|at| {
-        order[..at].iter().any(|s| stage_name(s) == "$limit")
-            && order[..at]
-                .iter()
-                .any(|s| stage_name(s) == "$match" && !matches_meta_only(s, meta.as_deref()))
+        order[..at]
+            .iter()
+            .rposition(|s| stage_name(s) == "$limit")
+            .is_some_and(|last| {
+                order[..last]
+                    .iter()
+                    .any(|s| stage_name(s) == "$match" && !matches_meta_only(s, meta.as_deref()))
+                    && !order[..last].iter().any(|s| stage_name(s) == "$sort")
+            })
     });
     if rows_shape {
-        let sorted = beside.is_some_and(|at| stage_name(&order[at]) == "$sort");
+        // A `$sort` on the time field behind the last `$limit` leaves the
+        // slot-based engine as the `$sort` that ends the read does: the
+        // buckets are read through the cursor stage's buffers of 32 (32 of
+        // 300, measured 2026-12-14, with a `$group` behind it too).
+        let sorted = beside.is_some_and(|at| {
+            stage_name(&order[at]) == "$sort"
+                || order[..at]
+                    .iter()
+                    .rposition(|s| stage_name(s) == "$limit")
+                    .is_some_and(|last| {
+                        order[last + 1..at]
+                            .iter()
+                            .any(|s| stage_name(s) == "$sort" && sorts_only_on(s, &time))
+                    })
+        });
+        // (With a `$group` behind it the pipeline was a candidate for the
+        // slot-based engine, which the `$sort` on time leaves.)
+        if sorted {
+            scan.run_in_sbe(false);
+        }
         let reads = if sorted {
             scan.plain() || scan.one_index_scan()
         } else {

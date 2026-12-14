@@ -1449,13 +1449,21 @@ These are explicit non-goals. Don't add them without a reason.
         2026-12-14, `BucketScan::count_rows`, beside a `$match` on the meta
         field, a `$set` after the `$limit`, a `$group` with no accumulator,
         merged `$limit`s and `$match`es, and a `$sort` after the `$limit`,
-        with a `$group` or none). Still declined, where mongod's read is
-        another (measured 2026-12-14): a `$sort` ahead of the `$match` (16
-        of 300 buckets on `m`, 96 on `t`; this server prints 7 for the
-        first), a `$sort` between the `$match` and the `$limit` (300), a
-        `$skip` beside the `$limit`, a `$sort` on `t` behind the `$limit`
-        ahead of a `$group` (32), and a `$set` of a measurement a later
-        `$match` reads. Which buckets the first rows come from is
+        with a `$group` or none; since 2026-12-14 too a `$sort` on `m`
+        ahead of the `$match`, read through the default index, a `$sort` on
+        `m` or `v` between the `$match` and the `$limit`, a `$skip` beside
+        the `$limit` (the optimizer swaps `[$skip s, $limit n]` into
+        `[$limit s+n, $skip s]`), a `$sort` on `t` behind the `$limit`
+        ahead of a `$group`, and a `$match` behind the `$limit` that reads
+        a field a `$set` wrote). Still not read as mongod reads it
+        (measured 2026-12-14), and printing NO count, never a wrong one
+        (`test_a_time_series_read_it_does_not_model_prints_no_count_rather_
+        than_a_wrong_one`): a `$sort` on `t` beside a `$match` on
+        measurements (mongod moves the `$match` ahead and runs
+        `$_internalBoundedSort`, 96 of 300 buckets), and a `$sort` on `m`
+        ahead of a `$match` with no `$limit` or `$group` (300 keys through
+        the index; 32 for a `$limit` with no `$group`), or beside a `$match`
+        that names the meta field too (16). Which buckets the first rows come from is
         mongod's insert order, a hash table's: the buckets of `v` 0 and 1
         are among the first 11 or not, so `{v: {$gte: 2}}` reads 11
         buckets on most runs and 12 on some, and a `$match` that drops rows
