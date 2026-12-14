@@ -761,7 +761,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let mut sorted_after_sbe: Option<AfterCursorStage> = None;
     // The number of stages after a `$group` mongod's slot-based engine
     // runs, when each passes on one document for each (RM-1101).
-    let mut projected_after_sbe: Option<usize> = None;
+    let mut projected_after_sbe: Option<(Vec<crate::cursors::TailStage>, usize)> = None;
     // A leading `$sample` mongod reads through the record store's random
     // cursor: its size and the stages after it (RM-1101).
     let mut sampled_at_random: Option<(usize, usize)> = None;
@@ -1551,6 +1551,15 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             };
             let totals = before.into_iter().chain(places(totals)).collect();
             secantus_core::passed::watch(start, places(stages), totals)
+        })
+        // A `$skip` or `$limit` after a `$group` and its `$project`: how
+        // many groups reach the first of them is how many the cursor stage
+        // is pulled for (RM-1101).
+        .or_else(|| {
+            let (stages, written) = projected_after_sbe.as_ref()?;
+            let stops = stages.iter().any(|t| *t != crate::cursors::TailStage::One);
+            let start = working_pipeline.len().checked_sub(*written)?;
+            stops.then(|| secantus_core::passed::watch(start, Vec::new(), Vec::new()))
         });
     let result = run_segmented(
         input,
@@ -1701,6 +1710,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             .map(|(stages, kept)| crate::cursors::TickTail {
                 stages,
                 left: kept.map_or(sorted, |k| sorted.min(k)),
+                pulled: 0,
                 each: passed
                     .iter()
                     .flat_map(|p| p.each.values())
@@ -1773,28 +1783,57 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let in_txn = doc.contains_key("autocommit");
     let mut group_streams = None;
     let mut group_loads = None;
-    if let Some(stages) = projected_after_sbe.filter(|_| !crate::explain::order::is_uncounted()) {
+    let mut group_tail = None;
+    if let Some((stages, _)) =
+        projected_after_sbe.filter(|_| !crate::explain::order::is_uncounted())
+    {
         secantus_core::deadline::resume_ticks(secantus_core::deadline::FRESH_TICKS);
-        let pulls = if cursor_id == 0 {
-            total + 1
+        // A `$skip` or `$limit` changes what the stages pull, and when:
+        // the groups are pulled through the stages that tick as they go
+        // (measured 8.2.11, 2026-12-14).
+        let stops = stages.iter().any(|t| *t != crate::cursors::TailStage::One);
+        let wanted = if batch_size < 0 {
+            DEFAULT_BATCH_SIZE as usize
         } else {
-            first_batch.len()
+            batch_size as usize
+        };
+        // The groups the cursor stage holds, which a `$skip` or `$limit`
+        // may return fewer of.
+        let groups = passed.as_ref().map_or(total, |p| p.reaching);
+        let (pulls, ticks) = if stops {
+            let mut t = crate::cursors::TickTail {
+                stages: stages.clone(),
+                left: groups,
+                each: Vec::new(),
+                pulled: 0,
+            };
+            let (ticks, _) = t.batch(Some(wanted));
+            let pulls = t.pulled;
+            group_tail = Some(t);
+            (pulls, ticks)
+        } else {
+            let pulls = if cursor_id == 0 {
+                total + 1
+            } else {
+                first_batch.len()
+            };
+            (pulls, ((stages.len() + 1) * pulls) as u64)
         };
         // Outside a transaction each buffer the stages need takes the global
         // lock (the first batch of a cursor that stays open loads only as
         // many as it pulls, and its `getMore`s load on).
         if !in_txn {
-            let mut loads = crate::cursors::GroupLoads::new(total, CURSOR_STAGE_FIRST_BUFFER);
+            let mut loads = crate::cursors::GroupLoads::new(groups, CURSOR_STAGE_FIRST_BUFFER);
             loads.pull(pulls)?;
             if cursor_id != 0 {
                 group_loads = Some(loads);
             }
         }
-        secantus_core::deadline::tick_stages(((stages + 1) * pulls) as u64)?;
+        secantus_core::deadline::tick_stages(ticks)?;
         secantus_core::deadline::pipeline_counted();
         if cursor_id != 0 {
             ticks_left = Some(secantus_core::deadline::ticks_to_check());
-            group_streams = Some(stages + 1);
+            group_streams = Some(stages.len() + 1);
         }
     }
     // A `$facet` pulls every document through its tee buffer, which loads
@@ -1923,7 +1962,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             c.ticks = ticks_left;
             c.tick_streams = group_streams
                 .unwrap_or_else(|| sorted_after_sbe.as_ref().map_or(1, |a| a.passing + 1));
-            c.tail = tail;
+            c.tail = tail.or(group_tail);
             c.group_loads = group_loads;
         });
         // Its `getMore`s read the documents the cursor stage loaded, and
@@ -9125,7 +9164,9 @@ impl AfterCursorStage {
 
 /// The stages after a `$group` that ends what mongod's slot-based engine
 /// runs, when there are some and each passes on one document for each it
-/// takes (RM-1101): their number.
+/// takes, or is a `$skip` or `$limit` (RM-1101): as the stages a pull
+/// goes through, the `$skip`s and `$limit`s side by side folded as
+/// mongod's optimizer folds them, and how many stages were written.
 fn projected_after_sbe_group(
     storage: &dyn crate::storage::Storage,
     db: &str,
@@ -9133,7 +9174,8 @@ fn projected_after_sbe_group(
     pipeline: &[Bson],
     hint: Option<&Bson>,
     collation: Option<&secantus_core::collation::Collation>,
-) -> Option<usize> {
+) -> Option<(Vec<crate::cursors::TailStage>, usize)> {
+    use crate::cursors::TailStage;
     let hoisted = crate::explain::hoist::hoist_runnable(pipeline);
     let pushed = crate::explain::sbe_pushdown(storage, db, coll, &hoisted, hint, collation)?;
     let name = |s: &Bson| {
@@ -9148,11 +9190,36 @@ fn projected_after_sbe_group(
             "$project" | "$unset" | "$addFields" | "$set" | "$replaceRoot" | "$replaceWith"
         ) && !crate::agg_stream::mentions_meta(s)
     };
-    (pushed > 0
-        && name(&hoisted[pushed - 1]) == "$group"
-        && !after.is_empty()
-        && after.iter().all(one_for_one))
-    .then_some(after.len())
+    if pushed == 0 || name(&hoisted[pushed - 1]) != "$group" || after.is_empty() {
+        return None;
+    }
+    let mut tail = Vec::new();
+    for s in after {
+        if one_for_one(s) {
+            tail.push(TailStage::One);
+            continue;
+        }
+        let n = match name(s).as_str() {
+            "$skip" | "$limit" => {
+                s.as_document()
+                    .and_then(|d| d.values().next())
+                    .and_then(|v| match v {
+                        Bson::Int32(n) if *n >= 0 => Some(*n as usize),
+                        Bson::Int64(n) if *n >= 0 => Some(*n as usize),
+                        _ => None,
+                    })?
+            }
+            _ => return None,
+        };
+        tail.push(if name(s) == "$skip" {
+            TailStage::Skip(n)
+        } else {
+            TailStage::Limit(n)
+        });
+    }
+    let written = tail.len();
+    fold_skips_and_limits(&mut tail);
+    Some((tail, written))
 }
 
 /// Whether mongod reads a `$sample` through the record store's random cursor

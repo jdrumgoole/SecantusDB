@@ -3590,7 +3590,7 @@ _GROUPED_TAIL = {
 }
 
 
-@pytest.mark.backlog("RM-1101")
+@pytest.mark.backlog_fixed("RM-1101")
 @pytest.mark.parametrize("batch", [None, 50])
 @pytest.mark.parametrize("n", [130, 300])
 @pytest.mark.parametrize("label", list(_GROUPED_TAIL))
@@ -3603,8 +3603,17 @@ def test_a_grouped_getmore_with_a_skip_or_a_limit_counts_its_interrupt_checks(
     20, 8, 6 then 2 for batches of 50). The stages tick as they pull and the
     cursor stage's buffers are loaded as they are pulled
     (`test_a_grouped_getmore_outside_a_transaction_counts_its_interrupt_checks`)
-    but a `$skip` and a `$limit` change what is pulled, and when. This server
-    prints none."""
+    but a `$skip` and a `$limit` change what is pulled, and when. Closed
+    2026-12-14: the stages are one `TickTail` over the groups, as a `$sort`'s
+    are, and the buffers load for the pulls it makes of the cursor stage
+    (`GroupLoads`), over the groups the cursor stage holds, not the fewer a
+    `$skip` returns. mongod's optimizer moves a `$skip` or `$limit` ahead of
+    the `$project` (explain: `[$cursor, $skip, $project]`), which
+    `hoist_runnable` already does, so a dropped group costs one tick (the
+    cursor stage's) and a returned one three. Swept over 240 more shapes
+    (50 to 700 groups, batches of 7, 40, 150, a `$skip` and a `$limit` side
+    by side and apart, behind a `$set`, in a transaction) with no
+    difference. This server printed none."""
 
     def lines(client: Any, is_mongod: bool) -> list:
         def op(db: Any) -> None:
@@ -3622,3 +3631,56 @@ def test_a_grouped_getmore_with_a_skip_or_a_limit_counts_its_interrupt_checks(
     theirs = lines(mongod_rs, True)
     assert theirs and all(c is not None for c in theirs), theirs
     assert lines(rust_mongo, False) == theirs
+
+
+_AZ = {"$addFields": {"z": "$$v"}}
+_LOOKUP_CACHE_OPEN = {
+    "a skip and a limit behind the correlated stage": (
+        12,
+        [{"$project": {"x": 1, "y": 1}}, _AZ, {"$skip": 2}, {"$limit": 4}],
+    ),
+    "a skip ahead of a correlated match and a limit": (
+        30,
+        [{"$skip": 3}, _PREFIX_EQ, {"$limit": 33}],
+    ),
+    "a match ahead of the cache and a limit": (
+        12,
+        [{"$match": {"y": {"$lt": 2}}}, {"$addFields": {"z": {"$add": ["$x", "$$v"]}}}]
+        + [{"$limit": 33}],
+    ),
+    "a limit ahead of the cache and a limit behind": (
+        12,
+        [{"$limit": 20}, {"$addFields": {"z": {"$add": ["$x", "$$v"]}}}, {"$limit": 5}],
+    ),
+    "a skip ahead of the cache and a limit": (12, [{"$skip": 3}, _AZ, {"$limit": 33}]),
+    "a whole-document replace ahead of the cache": (30, [{"$replaceWith": "$$ROOT"}, _AZ]),
+    "a sort, a correlated project, a limit and a skip": (
+        12,
+        [{"$sort": {"x": 1}}, {"$project": {"z": "$$v", "x": 1}}, {"$limit": 4}, {"$skip": 2}],
+    ),
+}
+
+
+@pytest.mark.backlog("RM-1101")
+@pytest.mark.parametrize("label", list(_LOOKUP_CACHE_OPEN))
+def test_a_pipeline_lookup_whose_cache_has_stages_that_drop_or_stop_counts_its_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str
+) -> None:
+    """A `$lookup` whose sequential document cache stands behind stages that
+    pass on fewer documents than they take (a `$skip`, a `$match`, a `$limit`)
+    or whose `$limit` and `$skip` side by side the optimizer folds (mongod
+    8.2.11, 2026-12-14, over 40 foreign documents and 12 or 30 local ones: 42,
+    19, 16, 42, 65, 28 and 8). The unfrozen-cache model asks for as many
+    documents as the stages ahead of the cache pass on one for each, so
+    these decline (this server printed none), and a `$replaceWith` of
+    `$$ROOT` that opens the pipeline, which the optimizer drops after the
+    cache is placed behind it, counted as no cache serves (144 where mongod
+    counts 28; declined since 2026-12-14); a `$limit` then a `$skip` behind a
+    `$sort` counts 9 where mongod counts 8."""
+    n, sub = _LOOKUP_CACHE_OPEN[label]
+    pipeline = [{"$lookup": {"from": "f", "let": _PREFIX_LET, "pipeline": sub, "as": "j"}}]
+    setup = _seed_foreign(n, 40)
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
