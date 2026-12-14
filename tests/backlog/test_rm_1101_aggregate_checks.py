@@ -3530,6 +3530,16 @@ def test_a_union_match_that_mixes_guarded_and_unguarded_predicates_counts_its_ch
 
 _UNION_SPLIT = {
     "lt and exists": ({"x": {"$lt": 9}, "s": {"$exists": True}}, ("mp", "pm")),
+    "lt and exists false": ({"x": {"$lt": 9}, "s": {"$exists": False}}, ("mp", "pm")),
+    "an and of lt and exists": (
+        {"$and": [{"x": {"$lt": 9}}, {"s": {"$exists": True}}]},
+        ("mp", "pm"),
+    ),
+    "gte and exists on the meta field": (
+        {"x": {"$gte": 3}, "meta": {"$exists": True}},
+        ("mp", "pm"),
+    ),
+    "lt, exists and ne": ({"x": {"$lt": 9}, "s": {"$exists": True}, "y": {"$ne": 3}}, ("mp", "pm")),
     "in and nin": ({"x": {"$in": [1, 2, 5]}, "s": {"$nin": ["a"]}}, ("pm",)),
     "ne and the meta field": ({"x": {"$ne": 3}, "meta": "m1"}, ("pm",)),
     "ne on x and a string bound": ({"x": {"$ne": 3}, "s": {"$gte": "s10"}}, ("pm",)),
@@ -3537,7 +3547,7 @@ _UNION_SPLIT = {
 _UNION_SPLIT_CASES = [(p, o) for p, (_, orders) in _UNION_SPLIT.items() for o in orders]
 
 
-@pytest.mark.backlog("RM-1101")
+@pytest.mark.backlog_fixed("RM-1101")
 @pytest.mark.parametrize("shape", [(5, 700, 1, True), (5, 3000, 61, False)])
 @pytest.mark.parametrize("pred,order", _UNION_SPLIT_CASES)
 def test_a_union_match_the_optimizer_splits_around_a_project_counts_its_checks(
@@ -3552,8 +3562,13 @@ def test_a_union_match_the_optimizer_splits_around_a_project_counts_its_checks(
     buckets, where the plan of the unsplit `$match` counts 18 and 81), and a
     guarded comparison beside an `$exists` (`x: {$lt: 9}, s: {$exists: true}`
     counts 8, 25 and 13, 50 by the order of the stages and the shape, where
-    the same guarded `$match` with a `$ne` counts 8 and 49). Not modelled:
-    this server prints none."""
+    the same guarded `$match` with a `$ne` counts 8 and 49: the collection has
+    no field `s`, so `$ne` passes every measurement and `$exists` none, and
+    the sub-pipeline of a union, having lost `assumeNoMixedSchemaData`, has no
+    bucket predicate for `$exists`, so it prunes no bucket and every one is
+    unpacked). Closed 2026-12-14: the split is `splitMatchExpressionBy`'s,
+    the part ahead of the `$project` deciding the plan and the part behind it
+    a classic stage after the cursor stage; this server printed none."""
     match = {"$match": _UNION_SPLIT[pred][0]}
     project = {"$project": {"x": 1, "ts": 1}}
     sub = [match, project] if order == "mp" else [project, match]
@@ -3563,3 +3578,47 @@ def test_a_union_match_the_optimizer_splits_around_a_project_counts_its_checks(
     theirs = _checks(mongod_rs, True, pipeline, setup, both, "c")
     assert theirs and all(c is not None for c in theirs), theirs
     assert _checks(rust_mongo, False, pipeline, setup, both, "c") == theirs
+
+
+_GROUPED_TAIL = {
+    "a skip": [*_GROUP_PROJECT, {"$skip": 5}],
+    "a limit": [*_GROUP_PROJECT, {"$limit": 150}],
+    "a skip and a limit": [*_GROUP_PROJECT, {"$skip": 5}, {"$limit": 150}],
+    "a limit and a skip": [*_GROUP_PROJECT, {"$limit": 150}, {"$skip": 5}],
+    "a skip past most of them": [*_GROUP_PROJECT, {"$skip": 120}],
+    "a small limit": [*_GROUP_PROJECT, {"$limit": 20}],
+}
+
+
+@pytest.mark.backlog("RM-1101")
+@pytest.mark.parametrize("batch", [None, 50])
+@pytest.mark.parametrize("n", [130, 300])
+@pytest.mark.parametrize("label", list(_GROUPED_TAIL))
+def test_a_grouped_getmore_with_a_skip_or_a_limit_counts_its_interrupt_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str, n: int, batch: Any
+) -> None:
+    """An SBE `$group` and `$project` followed by a `$skip` or a `$limit`,
+    whose cursor stays open (mongod 8.2.11, 2026-12-14: 10 then 2 for 130
+    groups behind a `$skip`, 10 then 3 behind a `$limit`, 5 for a `$limit` of
+    20, 8, 6 then 2 for batches of 50). The stages tick as they pull and the
+    cursor stage's buffers are loaded as they are pulled
+    (`test_a_grouped_getmore_outside_a_transaction_counts_its_interrupt_checks`)
+    but a `$skip` and a `$limit` change what is pulled, and when. This server
+    prints none."""
+
+    def lines(client: Any, is_mongod: bool) -> list:
+        def op(db: Any) -> None:
+            options = {"batchSize": batch} if batch else {}
+            list(db.c.aggregate(_GROUPED_TAIL[label], **options))
+
+        with no_timed_yields(client):
+            got, _ = logged(client, is_mongod, _seed_groups(n), op)
+        return [
+            a.get("numInterruptChecks")
+            for _, a in got
+            if next(iter(a.get("command", {})), "") in ("aggregate", "getMore")
+        ]
+
+    theirs = lines(mongod_rs, True)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert lines(rust_mongo, False) == theirs

@@ -1308,15 +1308,37 @@ These are explicit non-goals. Don't add them without a reason.
       over 700 measurements). This server read each path whole, so
       `x: {$lt: 9, $ne: 3}` came out unguarded and counted 11 where mongod
       counts 8.
+      Closed 2026-12-14 (`test_a_union_match_the_optimizer_splits_around_a_
+      project_counts_its_checks`, 26 shapes): a time-series `$unionWith`
+      whose `$match` stands behind an inclusion `$project` that keeps some
+      of the fields it names. `DocumentSourceMatch::splitMatchByModifiedFields`
+      treats the `$project` as modifying every path it does not keep
+      (`kAllExcept`), and `splitMatchExpressionBy` moves ahead of it each
+      conjunct whose dependencies are all kept paths (an `$and` by its
+      branches; an `$or`, `$nor` or `$expr` whole), leaving the rest behind:
+      `{x: {$ne: 3}, meta: "m1"}` behind `{x: 1, ts: 1}` is `[{x: {$ne: 3}},
+      $project, {meta: "m1"}]`, which counts as written (22 over 700
+      measurements, 58 over 3000 in 61 buckets). The part ahead decides the
+      plan as a `$match` and a `$project` do; an unguarded one is the
+      slot-based plan read through the cursor stage, with the part behind as
+      a classic stage after it, a guarded one the classic stages whole. And
+      the guarded comparison beside an `$exists` was no mechanism of its own:
+      the sub-pipeline of a union has lost `assumeNoMixedSchemaData`, so an
+      `$exists` has no bucket predicate (`createPredicatesOnBucketLevelField`)
+      and prunes no bucket, where this server's read pruned by it (a field
+      that no measurement has: 25 over 3000, every bucket unpacked, not 8).
+      Still declined: a `$match` all of whose conjuncts depend on dropped
+      fields behind a `$project` beside an `$or` that names `$exists`
+      (`[$project, {$or: [{x: {$lt: 9}}, {s: {$exists: true}}]}]` counts
+      11 and 11 over 700), a split with a stage besides the two, and a
+      `$match` ahead of the `$project` too.
       Still open (the gap test is
-      `test_a_union_match_the_optimizer_splits_around_a_project_counts_its_checks`,
-      and the other shapes above; this server prints none for them): a
-      `$match` behind a `$project` that keeps some of the fields it names
-      (`DocumentSourceMatch::splitSourceBy` moves the part on kept fields
-      ahead; `{x: {$ne: 3}, meta: "m1"}` behind `{x: 1, ts: 1}` counts 22 over
-      700 measurements and 58 over 3000 in 61 buckets), and a guarded
-      comparison beside an `$exists` (`{x: {$lt: 9}, s: {$exists: true}}`
-      counts 8, 25, 13 and 50 by the order and the shape, not as a `$ne` does).
+      `test_a_grouped_getmore_with_a_skip_or_a_limit_counts_its_interrupt_checks`,
+      24 shapes, mongod 8.2.11 2026-12-14: 10 then 2 for 130 groups behind a
+      `$skip` of 5, 10 then 3 behind a `$limit` of 150, 5 for a `$limit` of
+      20, 8, 6 then 2 at a batch of 50; this server prints none): an SBE
+      `$group` and `$project` followed by a `$skip` or a `$limit` whose
+      cursor stays open. The `$lookup` shapes above stay open too.
       A
       foreign collection with a sparse, partial, hashed, compound or
       wildcard index, or a join under a collation, counts as mongod's
@@ -1334,7 +1356,7 @@ These are explicit non-goals. Don't add them without a reason.
       checker, with the plan cache's entry shared by queries of one shape
       (`test_a_lookup_whose_sub_pipeline_blocks_counts_its_interrupt_checks`,
       `test_a_lookup_followed_by_a_lookup_or_an_unwind_counts_its_interrupt_checks`).
-      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_union_match_the_optimizer_splits_around_a_project_counts_its_checks
+      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_grouped_getmore_with_a_skip_or_a_limit_counts_its_interrupt_checks
       Backlog-ID: RM-1101
 - [ ] **A `createIndexes` that fails, and the other DDL, print no
       `numInterruptChecks`.** mongod 8.2.11 counts `create` 13 and `drop` 17
