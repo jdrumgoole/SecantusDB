@@ -25,9 +25,30 @@ from bson import Binary, Int64, Timestamp
 from pymongo.errors import OperationFailure
 
 from tests.backlog.conftest import _RS_BANNER, RS_BINARY, drain_output, mongo_answer
+from tests.backlog.opdebug import no_timed_yields_on
 from tests.server_pipes import watch_server
 
 # ------------------------------------------------------------- fixtures --
+
+
+@pytest.fixture(autouse=True)
+def no_timed_yields_beside_mongod(request: pytest.FixtureRequest) -> Iterator[None]:
+    """A test that compares `rust_mongo` with `mongod` runs neither with
+    time-based plan yields on. An `executionStats` tree reports each stage's
+    `saveState` / `restoreState`, and an executor yields once its work has
+    run past `internalQueryExecYieldPeriodMS` (10 ms): under load mongod
+    yielded once on a group over an index (one save and restore on every
+    stage) where this server, quicker, made none -- a different case on each
+    run of the suite at six workers. Both are set to a period out of reach,
+    as `mongod_rs_no_yield` and `rust_mongo` are (RM-1085)."""
+    names = request.fixturenames
+    if "mongod" not in names or "rust_mongo" not in names:
+        yield
+        return
+    with no_timed_yields_on(
+        request.getfixturevalue("rust_mongo"), request.getfixturevalue("mongod")
+    ):
+        yield
 
 
 @pytest.fixture(scope="module")
