@@ -32,16 +32,18 @@ def _config(creation: str) -> dict[str, str]:
 def _normal(answer: tuple) -> tuple:
     """A refusal with what differs on every run taken out: build and
     collection UUIDs, and WiredTiger's time, process, thread and source line,
-    which its build and version decide (the same as `_wiredtiger_text`)."""
+    which its build and version decide (the same as `_wiredtiger_text`).
+    An MSVC build (mongod's and ours on Windows) prints the thread in decimal
+    and the function as its whole signature, `int __cdecl f(...)`."""
     if answer[0] != "err":
         return answer
     text = re.sub(
         r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", "<uuid>", answer[2]
     )
-    text = re.sub(r"\[\d+:\d+\]\[\d+:0x[0-9a-f]+\], ", "<time and thread>, ", text)
+    text = re.sub(r"\[\d+:\d+\]\[\d+:(?:0x[0-9a-f]+|\d+)\], ", "<time and thread>, ", text)
     text = re.sub(
         r"(wiredtiger_config_validate: \[WT_VERB_DEFAULT\]\[ERROR\]: )"
-        r"(?:int )?\w+(?:\(.*?\))?, \d+: ",
+        r"(?:int )?(?:__cdecl )?\w+(?:\(.*?\))?, \d+: ",
         r"\1<function, line>: ",
         text,
     )

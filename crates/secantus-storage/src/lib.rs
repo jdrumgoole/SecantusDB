@@ -1284,21 +1284,23 @@ fn create_user_configured_table(
 
 /// `ENOTSUP`, the code WiredTiger returns for a table type it cannot make:
 /// the platform's own, since mongod quotes the number its build was given
-/// (95 on Linux, the exemplar build; 45 on macOS).
+/// (95 on Linux, the exemplar build; 45 on macOS; 129 in MSVC's C runtime,
+/// `129: Operation not supported` from mongod 8.2.11 on Windows).
 #[cfg(target_os = "macos")]
 const ENOTSUP: i32 = 45;
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+const ENOTSUP: i32 = 129;
+#[cfg(not(any(target_os = "macos", windows)))]
 const ENOTSUP: i32 = 95;
 
-/// The C library's text for an `errno`, as WiredTiger's `wiredtiger_strerror`
-/// gives it for a system error: Rust's own message without its
-/// " (os error N)" suffix.
-fn os_error_text(code: i32) -> String {
-    let text = std::io::Error::from_raw_os_error(code).to_string();
-    match text.rfind(" (os error ") {
-        Some(at) => text[..at].to_owned(),
-        None => text,
-    }
+/// The text for an `errno` as mongod quotes it: WiredTiger's own
+/// `wiredtiger_strerror`. Not Rust's `io::Error`, which on Windows reads a
+/// raw code as a Win32 error (`FormatMessageW`), another numbering: 95 came
+/// out as "OS Error 95 (FormatMessageW() returned error 317)"; nor the CRT's
+/// `strerror` alone, whose MSVC text for `ENOTSUP` is "not supported" where
+/// WiredTiger, and so mongod, says "Operation not supported".
+pub(crate) fn os_error_text(code: i32) -> String {
+    secantus_wt::strerror(code)
 }
 
 /// The last `type` a configuration string sets at its top level, however it
