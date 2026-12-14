@@ -36,6 +36,8 @@ pub(crate) enum BinOp {
     Add,
     /// `*`.
     Mul,
+    /// `-`.
+    Sub,
 }
 
 /// A compiled regex constant and what it prints.
@@ -567,6 +569,7 @@ impl Expr {
                                 _ => add(&x, &y),
                             },
                             BinOp::Mul => core_binary("$multiply", &x, &y),
+                            BinOp::Sub => core_binary("$subtract", &x, &y),
                             BinOp::Div => {
                                 let (p, q) = (as_f64(&x)?, as_f64(&y)?);
                                 (q != 0.0).then(|| Bson::Double(p / q))
@@ -764,6 +767,27 @@ impl Expr {
                 None
             }
             "isNumber" => args[0].eval(env).map(|v| Bson::Boolean(is_number(&v))),
+            // `abs(x)`: the magnitude, in the number's own type.
+            "abs" => {
+                let v = args[0].eval(env)?;
+                secantus_core::expressions::evaluate(
+                    &Document::new(),
+                    &Bson::Document(bson::doc! { "$abs": { "$literal": v } }),
+                    &secantus_core::vars::Vars::new(),
+                )
+                .ok()
+            }
+            // `coerceToBool(x)`: the truth value of a BSON value.
+            "coerceToBool" => args[0].eval(env).map(|v| {
+                Bson::Boolean(match v {
+                    Bson::Boolean(b) => b,
+                    Bson::Null | Bson::Undefined => false,
+                    Bson::Int32(n) => n != 0,
+                    Bson::Int64(n) => n != 0,
+                    Bson::Double(d) => d != 0.0,
+                    _ => true,
+                })
+            }),
             "isDate" => args[0]
                 .eval(env)
                 .map(|v| Bson::Boolean(matches!(v, Bson::DateTime(_)))),
