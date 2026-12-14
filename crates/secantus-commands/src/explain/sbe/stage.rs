@@ -340,6 +340,16 @@ pub(crate) enum Stage {
         outer: Box<Stage>,
         inner: Box<Stage>,
     },
+    /// `SortedMergeStage` (`smerge`): its inputs' rows, each input sorted
+    /// on its `keys`, merged in `desc` order; each input's `vals` are read
+    /// into `outputs` (RM-543). Under it a `SORT_MERGE`'s scans, one per
+    /// point of an `$in`.
+    SMerge {
+        node: u32,
+        desc: Vec<bool>,
+        outputs: Vec<Slot>,
+        inputs: Vec<MergeInput>,
+    },
     /// `HashLookupStage`: `inner` yields each foreign record (`inner_value`)
     /// with its set of join keys (`inner_key`); each `outer` row, with its
     /// own keys in `outer_key`, gets the array of the records it matches in
@@ -357,6 +367,15 @@ pub(crate) enum Stage {
         /// The slot of the collator the keys are compared under.
         collator: Option<Slot>,
     },
+}
+
+/// An input of a [`Stage::SMerge`]: the slots its rows are sorted on, the
+/// slots it hands over, and the stage that makes them.
+#[derive(Clone, Debug)]
+pub(crate) struct MergeInput {
+    pub keys: Vec<Slot>,
+    pub vals: Vec<Slot>,
+    pub input: Stage,
 }
 
 /// What running a stage counted (`CommonStats` and the stage's own).
@@ -478,6 +497,7 @@ impl Stage {
             | Stage::UniqueRoaring { node, .. }
             | Stage::IndexJoin { node, .. }
             | Stage::HashLookup { node, .. }
+            | Stage::SMerge { node, .. }
             | Stage::Group { node, .. } => *node,
         }
     }
@@ -761,6 +781,88 @@ impl Stage {
                         returned: n,
                         eof: true,
                         input: Some(Box::new(below)),
+                        ..Counted::default()
+                    },
+                )
+            }
+            Stage::SMerge {
+                desc,
+                outputs,
+                inputs,
+                ..
+            } => {
+                // Each input in full, then the merge: the least key first,
+                // an input before the ones after it on a tie.
+                let ran: Vec<(Vec<Row>, Counted)> =
+                    inputs.iter().map(|i| i.input.run(docs, None)).collect();
+                let mut at = vec![0_usize; inputs.len()];
+                let mut out: Vec<Row> = Vec::new();
+                let mut from: Vec<usize> = Vec::new();
+                loop {
+                    let mut best: Option<usize> = None;
+                    for (i, (rows, _)) in ran.iter().enumerate() {
+                        let Some(row) = rows.get(at[i]) else {
+                            continue;
+                        };
+                        best = match best {
+                            None => Some(i),
+                            Some(b) => {
+                                let other = &ran[b].0[at[b]];
+                                let mut order = Ordering::Equal;
+                                for (k, d) in desc.iter().enumerate() {
+                                    let x = row.get(&inputs[i].keys[k]).cloned().flatten();
+                                    let y = other.get(&inputs[b].keys[k]).cloned().flatten();
+                                    let o = compare(&x, &y);
+                                    order = if *d { o.reverse() } else { o };
+                                    if order != Ordering::Equal {
+                                        break;
+                                    }
+                                }
+                                if order == Ordering::Less {
+                                    Some(i)
+                                } else {
+                                    Some(b)
+                                }
+                            }
+                        };
+                    }
+                    let Some(i) = best else { break };
+                    let row = &ran[i].0[at[i]];
+                    at[i] += 1;
+                    let mut made = Row::new();
+                    for (slot, val) in outputs.iter().zip(&inputs[i].vals) {
+                        made.insert(*slot, row.get(val).cloned().flatten());
+                    }
+                    out.push(made);
+                    from.push(i);
+                }
+                let total = out.len();
+                let drained = demand.is_none_or(|d| d > total);
+                let m = demand.map_or(total, |d| d.min(total));
+                out.truncate(m);
+                // Opening pulls each input once; each row returned but
+                // the last pulls its input again (all of them to the end
+                // when the consumer asks past the last row).
+                let kids: Vec<Counted> = inputs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, input)| {
+                        let popped = from[..m].iter().filter(|f| **f == i).count();
+                        let last = usize::from(m > 0 && from[m - 1] == i);
+                        let pulled = if drained {
+                            popped + 1
+                        } else {
+                            (1 + popped).saturating_sub(last)
+                        };
+                        input.input.run(docs, Some(pulled)).1
+                    })
+                    .collect();
+                (
+                    out,
+                    Counted {
+                        returned: m as i64,
+                        eof: drained,
+                        kids,
                         ..Counted::default()
                     },
                 )
@@ -1309,6 +1411,7 @@ impl Stage {
             Stage::UniqueRoaring { .. } => "unique_roaring",
             Stage::IndexJoin { .. } => "nlj",
             Stage::HashLookup { .. } => "hash_lookup",
+            Stage::SMerge { .. } => "smerge",
         }
     }
 
@@ -1317,6 +1420,7 @@ impl Stage {
         match self {
             Stage::Branch { then_, else_, .. } => vec![then_, else_],
             Stage::Union { inputs, .. } => inputs.iter().map(|(_, s)| s).collect(),
+            Stage::SMerge { inputs, .. } => inputs.iter().map(|i| &i.input).collect(),
             Stage::Nlj { outer, inner, .. }
             | Stage::IndexJoin { outer, inner, .. }
             | Stage::HashLookup { outer, inner, .. } => {
@@ -1334,6 +1438,7 @@ impl Stage {
             | Stage::Coscan { .. }
             | Stage::Branch { .. }
             | Stage::Union { .. }
+            | Stage::SMerge { .. }
             | Stage::Nlj { .. }
             | Stage::Seek { .. }
             | Stage::IxSeekBounds { .. }

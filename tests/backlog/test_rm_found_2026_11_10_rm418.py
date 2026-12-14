@@ -176,28 +176,62 @@ def test_sbe_sort_over_a_covered_projection_is_mongods(
     assert _built(rust_mongo, cmd, index) == _built(mongod_rs_no_yield, cmd, index)
 
 
-@pytest.mark.backlog("RM-543")
+_XYZ_COVERED = {"_id": 0, "x": 1, "y": 1, "z": 1}
+MERGED_SORTS = [
+    (_find(filter={"x": {"$in": [1, 2]}}, projection=_COVERED, sort={"y": 1}), _XY),
+    (_find(filter={"x": {"$in": [1, 2, 3]}}, projection={"_id": 0, "x": 1}, sort={"y": 1}), _XY),
+    (_find(filter={"x": {"$in": [1, 2]}}, projection={"_id": 0, "y": 1}, sort={"y": -1}), _XY),
+    (_find(filter={"x": {"$in": [1, 2]}}, projection=_COVERED, sort={"y": 1}, limit=1), _XY),
+    (_find(filter={"x": {"$in": [1, 2]}}, projection=_COVERED, sort={"y": 1}, skip=1), _XY),
+    (
+        _find(filter={"x": {"$in": [1, 2]}}, projection=_COVERED, sort={"y": 1}, skip=1, limit=2),
+        _XY,
+    ),
+    (
+        _find(filter={"x": {"$in": [1, 2, 3, 4]}}, projection=_COVERED, sort={"y": -1}, limit=3),
+        _XY,
+    ),
+    (_find(filter={"x": {"$in": [2, 1, 2]}}, projection=_COVERED, sort={"y": 1}), _XY),
+    (_find(filter={"x": {"$in": [1, 2]}}, projection=_XYZ_COVERED, sort={"y": 1}), _XYZ),
+    (_find(filter={"x": {"$in": [1, 2]}}, projection={"_id": 0, "z": 1}, sort={"y": -1}), _XYZ),
+    (
+        _find(filter={"x": {"$in": [1, 2]}}, projection=_COVERED, sort={"y": 1}),
+        [("x", -1), ("y", -1)],
+    ),
+    (
+        _find(filter={"x": {"$in": [1, 2]}}, projection=_COVERED, sort={"y": -1}),
+        [("x", -1), ("y", -1)],
+    ),
+    (
+        _find(
+            filter={"x": {"$in": [1, 2]}}, projection=_COVERED, sort={"y": 1}, hint={"x": 1, "y": 1}
+        ),
+        _XY,
+    ),
+]
+
+
+@pytest.mark.backlog_fixed("RM-543")
+@pytest.mark.parametrize(
+    "cmd,index",
+    MERGED_SORTS,
+    ids=lambda c: str({k: v for k, v in c.items() if k != "find"}) if isinstance(c, dict) else "",
+)
 def test_sbe_sort_over_a_covered_projection_of_several_points_is_mongods(
     rust_mongo: Any,
     mongod_rs_no_yield: Any,
+    cmd: dict,
+    index: list,
 ) -> None:
-    """The points of an `$in` under a blocking sort that a covered
-    projection sits on are read by mongod 8.2.11 as an `smerge` of an
-    `ixseek` per point (`[4] project` over `[3] smerge`, the sort the index
-    gives), explained as SBE; this server explains it in the classic shape.
-    The `smerge` is not built, so neither is the sort over it."""
-    cmd = {
-        "find": "a",
-        "filter": {"x": {"$in": [1, 2]}},
-        "projection": {"_id": 0, "x": 1, "y": 1},
-        "sort": {"y": 1},
-    }
-    ours = _explained(rust_mongo, cmd, {"queryFramework": "sbe"}, _XY)
-    theirs = _explained(mongod_rs_no_yield, cmd, {"queryFramework": "sbe"}, _XY)
-    assert ours["explainVersion"] == theirs["explainVersion"]
-    assert sorted(ours["queryPlanner"]["winningPlan"]) == sorted(
-        theirs["queryPlanner"]["winningPlan"]
-    )
+    """The points of an `$in` under a blocking sort that a projection sits
+    on are read by mongod 8.2.11 as an `smerge` of an `ixseek` per point
+    (`[4] project` over `[3] smerge`, the sort the index gives), explained
+    as SBE: each scan reads the kept fields' keys and the sort's, the merge
+    hands over their values and the sort key, and the projection is a
+    `PROJECTION_DEFAULT` of `makeBsonObj`, under its skip and limit. The
+    plan and its run (the scans pulled once each, and again for each row
+    they supply) are mongod's. Fixed 2026-12-14."""
+    assert _built(rust_mongo, cmd, index) == _built(mongod_rs_no_yield, cmd, index)
 
 
 BUILT_FINDS = [
@@ -836,7 +870,9 @@ HINTED_FINDS = [
     ([("x", 1), ("y", 1)], _find(filter={"x": {"$gt": 1}}, hint={"x": 1, "y": 1})),
     (
         [("x", 1), ("y", 1)],
-        _find(filter={"x": {"$gt": 1}}, hint={"x": 1, "y": 1}, projection={"_id": 0, "x": 1, "y": 1}),
+        _find(
+            filter={"x": {"$gt": 1}}, hint={"x": 1, "y": 1}, projection={"_id": 0, "x": 1, "y": 1}
+        ),
     ),
     ([("x", 1), ("y", 1)], _find(filter={"x": {"$gt": 1}}, hint="x_1_y_1", skip=1, limit=2)),
     (
@@ -871,3 +907,50 @@ def test_sbe_hinted_find_is_mongods(
     `$natural` makes, its `queryHash` and `planCacheKey` hashing the hint.
     It was explained in the classic shape until 2026-12-14."""
     assert _built(rust_mongo, cmd, keys) == _built(mongod_rs_no_yield, cmd, keys)
+
+
+def _stages(node: Any) -> list[str]:
+    out: list[str] = []
+    while isinstance(node, dict) and "stage" in node:
+        out.append(node["stage"])
+        for child in node.get("inputStages", []):
+            out.append(_stages(child))  # type: ignore[arg-type]
+        node = node.get("inputStage")
+    return out
+
+
+EXPLODED_SORTS = [
+    ({"x": {"$in": [1, 2]}, "y": {"$in": [3, 4]}}, {"z": 1}),
+    ({"x": {"$in": [1, 2]}, "y": 3}, {"z": 1}),
+    ({"x": {"$in": [1, 2]}}, {"y": 1, "z": 1}),
+    ({"x": {"$in": [1, 2]}}, {"y": 1, "z": 1, "x": 1}),
+    ({"x": {"$in": [1, 2]}}, {"y": 1, "x": -1}),
+    ({"x": {"$in": [1, 2]}, "y": 3}, {"y": 1, "z": 1}),
+    ({"x": {"$in": [1, 2]}, "y": 3}, {"z": 1, "y": 1}),
+    ({"x": 3, "y": {"$in": [1, 2]}}, {"z": 1}),
+    ({"x": 3, "y": {"$in": [1, 2]}}, {"x": 1, "z": 1}),
+    ({"x": {"$in": [1, 2]}}, {"y": 1}),
+]
+
+
+@pytest.mark.backlog_fixed("RM-543")
+@pytest.mark.parametrize("filter_,sort", EXPLODED_SORTS, ids=lambda c: str(c))
+def test_a_sort_over_the_points_of_an_in_is_merged_only_when_it_is_the_fields_left(
+    rust_mongo: Any,
+    mongod_rs_no_yield: Any,
+    filter_: dict,
+    sort: dict,
+) -> None:
+    """`explodeForSort` merges an `IXSCAN` per point of an `$in` only when
+    the sort is the key fields left after the leading points, in order,
+    points of one value left out: a sort that names a point field (`{y: 1,
+    x: 1}` over `x_1_y_1`, `{y: 1, z: 1}` with `y: 3`) is a `SORT` over one
+    scan. Found 2026-12-14 beside RM-543; the classic plan was a
+    `SORT_MERGE` here."""
+    cmd = {"find": "a", "filter": filter_, "sort": sort}
+
+    def stages(client: Any) -> list:
+        e = _explained(client, cmd, None, [("x", 1), ("y", 1), ("z", 1)])
+        return _stages(e["queryPlanner"]["winningPlan"])
+
+    assert stages(rust_mongo) == stages(mongod_rs_no_yield)

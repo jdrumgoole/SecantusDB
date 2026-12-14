@@ -660,6 +660,43 @@ fn stage(st: &Stage, level: usize, lines: &mut Vec<String>) {
                 *first = format!("{pad}[{}] {rest}", slots(else_slots));
             }
         }
+        Stage::SMerge {
+            node,
+            desc,
+            outputs,
+            inputs,
+        } => {
+            let dirs: Vec<&str> = desc.iter().map(|d| if *d { "desc" } else { "asc" }).collect();
+            push(
+                lines,
+                level,
+                format!(
+                    "[{node}] smerge [{}] [{}] [",
+                    slots(outputs),
+                    dirs.join(", ")
+                ),
+            );
+            let last = inputs.len().saturating_sub(1);
+            for (i, input) in inputs.iter().enumerate() {
+                let mark = lines.len();
+                stage(&input.input, level + 1, lines);
+                let pad = (level + 1) * 4;
+                if let Some(first) = lines.get_mut(mark) {
+                    let (blank, rest) = first.split_at(pad);
+                    *first = format!(
+                        "{blank}[{}] [{}] {rest}",
+                        slots(&input.keys),
+                        slots(&input.vals)
+                    );
+                }
+                if i != last {
+                    if let Some(end) = lines.last_mut() {
+                        end.push_str(", ");
+                    }
+                }
+            }
+            lines.push(format!("{}] ", " ".repeat((level * 4).saturating_sub(1))));
+        }
         Stage::Union {
             node,
             inputs,
@@ -1092,6 +1129,29 @@ pub(super) fn specific_stats(st: &Stage, counted: &Counted, out: &mut Document) 
             out.insert("thenSlots", list(then_slots));
             out.insert("elseSlots", list(else_slots));
             out.insert("outputSlots", list(outputs));
+        }
+        Stage::SMerge {
+            desc,
+            outputs,
+            inputs,
+            ..
+        } => {
+            let list =
+                |v: Vec<u32>| -> Vec<Bson> { v.iter().map(|s| Bson::Int64(*s as i64)).collect() };
+            let mut keys = Vec::new();
+            for input in inputs {
+                for (slot, d) in input.keys.iter().zip(desc) {
+                    let mut one = Document::new();
+                    one.insert(slot.to_string(), if *d { "desc" } else { "asc" });
+                    keys.push(Bson::Document(one));
+                }
+            }
+            out.insert("inputKeySlots", keys);
+            out.insert(
+                "inputValSlots",
+                list(inputs.iter().flat_map(|i| i.vals.iter().copied()).collect()),
+            );
+            out.insert("outputSlots", list(outputs.clone()));
         }
         Stage::Union {
             inputs, outputs, ..

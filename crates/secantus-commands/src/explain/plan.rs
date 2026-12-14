@@ -1758,6 +1758,20 @@ fn explode_bounds(
         let Some(backward) = serves_sort(index, &probe, sort) else {
             continue;
         };
+        // `explodeForSort` wants the sort to be the key fields left after
+        // the leading points, in order: a sort that names a point field
+        // too (`{y: 1, x: 1}` over `x_1_y_1`, `x` exploded) is sorted, not
+        // merged (measured 8.2.11, 2026-12-14).
+        let rest: Vec<&str> = fields
+            .iter()
+            .zip(bounds)
+            .skip(pos + 1)
+            .filter(|(_, b)| !matches!(b.as_slice(), [one] if one.is_point()))
+            .map(|((f, _), _)| *f)
+            .collect();
+        if sort.len() > rest.len() || !sort.keys().zip(&rest).all(|(k, f)| k == f) {
+            continue;
+        }
         let mut combos: Vec<Vec<Vec<Interval>>> = vec![bounds.to_vec()];
         for &at in &exploded {
             let mut points = bounds[at].clone();
