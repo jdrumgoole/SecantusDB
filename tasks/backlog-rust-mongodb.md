@@ -2487,28 +2487,12 @@ What is left, all on the RUST MongoDB server:
       sized as classic `Value`s over its bytes (`docstore.rs`'s `Backed`).
       Backlog-ID: RM-071
       Verify: tests/backlog/test_rm_057_084.py::test_explain_of_a_group_over_an_index_in_sbe
-- [ ] **`$scoreFusion` runs in code of its own, so its `$group` and `$sort`
-      report no memory.** mongod 8.2.11, six `{_id, x}`, the `$scoreFusion`
-      of two `$score` inputs (`normalization: "none"`): its `$group` reports
-      `maxAccumulatorMemoryUsageBytes` `_internal_scoreFusion_docs` 4002 and
-      `_internal_scoreFusion_internal_fields` 3250, `totalOutputDataSizeBytes`
-      8242, and its `$sort` `totalDataSizeSortedBytesEstimate` 7254; this
-      server reports neither (`$_secantusFusePrep` and `$_secantusFuse` of
-      kind `score` in `secantus-core/src/hybrid.rs`). The route is the one
-      RM-830 took for `$rankFusion` (2026-12-14): `expand` in
-      `secantus-commands/src/hybrid.rs` turns the two markers into the stages
-      `explain/hybrid.rs` already lists for them (`score_prep`, `score_fuse`),
-      run through `apply_pipeline` with `$_secantusSetMetadata`; the score
-      fusion's `$minMaxScaler` window and its `$score` metadata reads are
-      what is left to carry.
-      Verify: tests/backlog/test_rm_found_2026_12_14_rm830.py::test_a_score_fusions_group_and_sort_report_their_memory_as_mongod_does
-      Backlog-ID: RM-10007
 - [ ] **A `$sort` behind a `$rankFusion` counts the BSON of the documents the
       fusion left, not their storage.** mongod 8.2.11, six `{_id, x, y,
       s}`, `[<fusion>, {$sort: {y: 1, _id: 1}}, {$limit: 3}]`: the `$sort`
       reports 1854 (the closing `$replaceRoot: {newRoot: "$docs"}` takes the
       sub-document a `$group`'s `$first` held, which keeps its own storage and
-      metadata); this server 567. The `$group`'s output storages hold a
+      metadata); this server 1497 (567 before RM-10007's group work). The `$group`'s output storages hold a
       `$first` of a whole field as bytes (`group::output_stores`,
       `shared_metadata`), not as the shared storage `replaced_storage` reads a
       `newRoot: "$field"` from, so the root the fusion ends on is sized as
@@ -2537,6 +2521,25 @@ What is left, all on the RUST MongoDB server:
       its `$sort`. Found 2026-12-14 working RM-830.
       Verify: tests/backlog/test_rm_found_2026_12_14_rm830.py::test_a_union_with_a_rank_fusion_lists_the_stages_it_desugars_into
       Backlog-ID: RM-10010
+- [ ] **A `$scoreFusion` with `scoreDetails: true` counts 648 bytes less in
+      its closing `$sort` than mongod, and `normalization: "minMaxScaler"`
+      is not desugared.** mongod 8.2.11 sorts 27536 bytes; this server
+      26888 (the `$group`'s accumulator and output sizes agree). The
+      difference sits in the `calculatedScoreDetails` the closing
+      `$addFields` builds (a `$mergeObjects` over `$reduce`) and the storage
+      it leaves. `minMaxScaler` runs in `secantus-core`'s own stages, since
+      the window engine has no `$minMaxScaler`, so its figures differ too.
+      Found 2026-12-14 working RM-10007.
+      Verify: tests/backlog/test_rm_found_2026_12_14_rm830.py::test_a_score_fusion_with_details_counts_the_sort_it_closes_with
+      Backlog-ID: RM-10011
+- [ ] **A `$rankFusion` inside a `$facet` runs in `secantus-core`'s own
+      fusion code.** Its group, sort and window memory figures are not those
+      of the stages mongod desugars it into (the facet's sub-pipeline does
+      not go through `hybrid::expand`). A fusion with no `$sort` in its
+      input is refused by mongod, so only the facet case is real. Found
+      2026-12-14 working RM-830.
+      Verify: tests/backlog/test_rm_found_2026_12_14_rm830.py::test_a_rank_fusion_inside_a_facet_reports_the_memory_of_its_desugared_stages
+      Backlog-ID: RM-10012
 
 ### 7.074 Change streams, command by command -- 2026-10-11
 

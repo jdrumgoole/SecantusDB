@@ -558,7 +558,7 @@ pub fn apply_pipeline(
         // carry the sort key past it is the same wrap: the key is metadata
         // to mongod, no field of either document (RM-893).
         if let Some((inner_name, inner_spec, fields)) = carried_root(name, spec) {
-            if counts_storage(&pipeline[i + 1..]) {
+            if counts_storage(&pipeline[i + 1..]) || keeps_stores() {
                 let strip = |d: &Document| {
                     let mut d = d.clone();
                     for f in &fields {
@@ -608,9 +608,14 @@ pub fn apply_pipeline(
                 .as_document()
                 .and_then(docstore::Inclusion::parse)
                 .is_some_and(|inc| inc.computed());
-        let changes =
-            builds_root || computes || matches!(name.as_str(), "$unwind" | "$addFields" | "$set");
-        let fresh = stores.is_none() && changes && counts_storage(&pipeline[i + 1..]);
+        let changes = builds_root
+            || computes
+            || matches!(
+                name.as_str(),
+                "$unwind" | "$addFields" | "$set" | "$_secantusSetMetadata"
+            );
+        let fresh =
+            stores.is_none() && changes && (counts_storage(&pipeline[i + 1..]) || keeps_stores());
         if fresh {
             stores = Some(read_stores(&docs));
         }
@@ -690,7 +695,10 @@ pub fn apply_pipeline(
             apply_stage(name, spec, docs, vars, coll)?
         };
         // A `$group` builds the documents it returns (RM-408).
-        if name == "$group" && !crate::sbe::active() && counts_storage(&pipeline[i + 1..]) {
+        if name == "$group"
+            && !crate::sbe::active()
+            && (counts_storage(&pipeline[i + 1..]) || keeps_stores())
+        {
             stores = Some(group::output_stores(spec, &docs));
         }
         i += 1;
@@ -877,6 +885,24 @@ fn apply_stage(
             let carried: Vec<Vec<Option<Bson>>> = docs
                 .iter()
                 .map(|d| fields.iter().map(|f| d.get(f).cloned()).collect())
+                .collect();
+            // The metadata is not part of `$$ROOT`, which a new root built
+            // around it must not hold.
+            // Unless the stage reads the metadata (a user's `newRoot` of
+            // `{$meta: "score"}`, rewritten to the hidden field).
+            let reads = {
+                let text = format!("{inner_spec:?}");
+                text.contains(crate::hybrid::SCORE) || text.contains(crate::hybrid::SCORE_DETAILS)
+            };
+            let docs = docs
+                .into_iter()
+                .map(|mut d| {
+                    if !reads {
+                        d.remove(crate::hybrid::SCORE);
+                        d.remove(crate::hybrid::SCORE_DETAILS);
+                    }
+                    d
+                })
                 .collect();
             let out = apply_stage(inner_name, inner_spec, docs, vars, coll)?;
             let mut out = crate::hybrid::restore_metadata(out, kept)?;
@@ -1206,6 +1232,12 @@ fn holds_root(name: &str, spec: &Bson) -> bool {
 }
 
 /// Whether a stage ahead counts the storage of the documents it takes.
+/// Whether the caller wants the storages the pipeline ends with
+/// ([`keep_left_stores`]): a later stage, outside the pipeline, counts them.
+fn keeps_stores() -> bool {
+    KEEP_LEFT.with(std::cell::Cell::get)
+}
+
 fn counts_storage(rest: &[Bson]) -> bool {
     rest.iter().any(|st| {
         matches!(
@@ -1288,11 +1320,15 @@ fn stored_stage(
                 }
             }
             // The score the stage sets makes the document carry metadata
-            // (`MetadataHolder`) beside its fields.
+            // (`MetadataHolder`) beside its fields, and the expressions it
+            // evaluates read their fields into its cache.
             "$_secantusSetMetadata" => {
                 if let [o] = one.as_slice() {
                     let mut s = s;
                     let held: usize = spec.as_document().map_or(0, |m| {
+                        for (_, expr) in m {
+                            read_by_metadata(&mut s, &d, expr);
+                        }
                         m.iter()
                             .filter_map(|(k, expr)| {
                                 let hidden = match k.as_str() {
@@ -1303,6 +1339,26 @@ fn stored_stage(
                             })
                             .sum()
                     });
+                    s.set_metadata(memlimit::SORT_KEY_METADATA + held);
+                    // `MutableDocument` cloned the storage to set it.
+                    s.mark_modified();
+                    kept.push(s);
+                }
+            }
+            // `$score`: mongod's `$setMetadata` of the score (and, with
+            // `scoreDetails`, of its details), around the wrapping that
+            // hands the original document on.
+            "$_secantusScore" => {
+                if let [o] = one.as_slice() {
+                    let mut s = s;
+                    if let Some(expr) = spec.as_document().and_then(|m| m.get("score")) {
+                        read_by_metadata(&mut s, &d, expr);
+                    }
+                    let held: usize = [crate::hybrid::SCORE, crate::hybrid::SCORE_DETAILS]
+                        .iter()
+                        .filter_map(|k| o.get(*k))
+                        .map(|v| memlimit::VALUE + docstore::produced_held(&Bson::Null, v))
+                        .sum();
                     s.set_metadata(memlimit::SORT_KEY_METADATA + held);
                     kept.push(s);
                 }
@@ -1322,6 +1378,17 @@ fn stored_stage(
         out.extend(one);
     }
     Ok((out, kept, each))
+}
+
+/// The fields an expression a `$setMetadata` evaluates reads from `doc`,
+/// into the cache of its storage `s`; the hidden fields that stand for
+/// metadata are no field.
+fn read_by_metadata(s: &mut docstore::Stored, doc: &Document, expr: &Bson) {
+    let mut paths = Vec::new();
+    docstore::paths_read(expr, &mut paths);
+    for path in paths.iter().filter(|p| !p.starts_with("__secantus_")) {
+        s.read_path(doc, path);
+    }
 }
 
 /// How many documents a stage had read when it gave each of its outputs,
@@ -1433,6 +1500,11 @@ fn replaced_storage(
     // the new root as well as by the document it wraps.
     let mut st = found.unwrap_or_else(|| docstore::Stored::read(memlimit::bson_len(out)));
     st.set_metadata(metadata);
+    // `copyMetaDataFrom` writes to the new root, which a storage the input
+    // still holds is cloned for.
+    if matches!(root, Some(Bson::String(p)) if p != "$$ROOT" && p != "$$CURRENT") {
+        st.mark_modified();
+    }
     st
 }
 
@@ -1454,6 +1526,12 @@ fn added_storage(
     let Some(spec) = spec.as_document() else {
         return s;
     };
+    // A sub-document in the spec is the paths below it (`{a: {b: 1}}` is
+    // `{"a.b": 1}`): written into the sub-document the output has there.
+    let flat: Document = crate::projection::flatten_projection_spec(spec)
+        .map(|f| f.into_iter().collect())
+        .unwrap_or_else(|_| spec.clone());
+    let spec = &flat;
     let mut written: Vec<&str> = Vec::new();
     // The input as the stage began: a `$$ROOT` in an expression is a `Value`
     // that holds its storage, which the output no longer shares once it
@@ -1493,9 +1571,13 @@ fn added_storage(
                 }
             }
         } else {
-            let leaf = paths::get_path(out, k).map_or(0, |v| match &root {
-                Some(root) => docstore::produced_held_over(expr, v, root),
-                None => docstore::produced_held(expr, v),
+            // A `$mergeObjects` there copies the `Value`s the document's
+            // cache holds.
+            let merged_root = (root.is_none() && format!("{expr:?}").contains("$mergeObjects"))
+                .then(|| docstore::root_handle(&s));
+            let leaf = paths::get_path(out, k).map_or(0, |v| match (&root, &merged_root) {
+                (Some(root), _) | (None, Some(root)) => docstore::produced_held_over(expr, v, root),
+                _ => docstore::produced_held(expr, v),
             });
             s.set_path(Some(input), out, k, leaf);
         }
@@ -1542,6 +1624,17 @@ fn excluded_storage(
 /// The paths an exclusion `$project` removes, flattened from its nested
 /// form (`{e: {y: 0}}` is `e.y`); `None` unless every leaf is a false or a
 /// zero (an inclusion, an expression or an operator is another projection).
+/// Whether a projection flag keeps its field (`1`, `true`).
+fn flag_kept(v: &Bson) -> bool {
+    match v {
+        Bson::Boolean(b) => *b,
+        Bson::Int32(n) => *n != 0,
+        Bson::Int64(n) => *n != 0,
+        Bson::Double(n) => *n != 0.0,
+        _ => false,
+    }
+}
+
 pub(crate) fn exclusion_paths(spec: &Document) -> Option<Vec<String>> {
     fn walk(prefix: &str, d: &Document, out: &mut Vec<String>) -> bool {
         for (k, v) in d {
@@ -1553,6 +1646,10 @@ pub(crate) fn exclusion_paths(spec: &Document) -> Option<Vec<String>> {
             } else {
                 format!("{prefix}.{k}")
             };
+            // `_id: <true>` beside an exclusion is the default it states.
+            if prefix.is_empty() && k == "_id" && flag_kept(v) {
+                continue;
+            }
             let excluded = match v {
                 Bson::Boolean(b) => !*b,
                 Bson::Int32(n) => *n == 0,
@@ -1623,6 +1720,7 @@ fn is_modelled(name: &str, spec: &Bson) -> bool {
             | "$replaceRoot"
             | "$replaceWith"
             | "$_secantusSetMetadata"
+            | "$_secantusScore"
     ) || name == crate::sbe::ENGINE_STAGE
         || name == INHIBIT_OPTIMIZATION
         || (name == "$project"
@@ -2757,7 +2855,21 @@ fn stage_name_of(stage: &Bson) -> &str {
 /// each document it is given, one for one. A `$lookup` / `$graphLookup`
 /// that takes in the `$unwind` after it does not.
 pub fn swaps_with_skip_and_limit(stage: &Bson, next: Option<&Bson>) -> bool {
+    // A stage the command layer wrapped to carry the score metadata past it
+    // is the stage it wraps; one that sets that metadata hands each
+    // document on.
+    if let Some(inner) = stage
+        .as_document()
+        .and_then(|d| d.get_document("$_secantusCarry").ok())
+        .and_then(|c| c.get_document("stage").ok())
+    {
+        return matches!(
+            inner.keys().next().map(String::as_str),
+            Some("$replaceRoot" | "$replaceWith")
+        );
+    }
     match stage_name_of(stage) {
+        "$_secantusSetMetadata" => true,
         "$project"
         | "$addFields"
         | "$set"
@@ -3461,8 +3573,13 @@ fn carried_root(name: &str, spec: &Bson) -> Option<(String, Bson, Vec<String>)> 
         "$replaceWith" => inner_spec,
         _ => return None,
     };
-    let built =
-        matches!(root, Bson::Document(e) if !e.keys().next().is_some_and(|k| k.starts_with('$')));
+    // An expression object builds a storage of its own; a field path hands
+    // on the storage of the sub-document the field holds.
+    let built = match root {
+        Bson::Document(e) => !e.keys().next().is_some_and(|k| k.starts_with('$')),
+        Bson::String(p) => p.starts_with('$') && !p.starts_with("$$"),
+        _ => false,
+    };
     let mut fields: Vec<String> = match carry.get("fields") {
         None => Vec::new(),
         Some(Bson::Array(f)) => f
@@ -3476,6 +3593,8 @@ fn carried_root(name: &str, spec: &Bson) -> Option<(String, Bson, Vec<String>)> 
         [
             windowfields::SORT_KEY_FIELD,
             windowfields::NO_SORT_KEY_FIELD,
+            crate::hybrid::SCORE,
+            crate::hybrid::SCORE_DETAILS,
         ]
         .map(str::to_string),
     );

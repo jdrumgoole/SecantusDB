@@ -3,6 +3,7 @@ into (RM-830, 2026-12-14), and what is left, compared with a live mongod."""
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import pytest
@@ -143,7 +144,7 @@ SCORE_FUSION = {
 }
 
 
-@pytest.mark.backlog("RM-10007")
+@pytest.mark.backlog_fixed("RM-10007")
 def test_a_score_fusions_group_and_sort_report_their_memory_as_mongod_does(
     rust_mongo: Any, mongod: Any
 ) -> None:
@@ -220,3 +221,52 @@ def test_a_union_with_a_rank_fusion_lists_the_stages_it_desugars_into(
     pipeline as the user wrote it (`$match`, `$sort`, `$limit`)."""
     want = _union_names(mongod)
     assert want and _union_names(rust_mongo) == want
+
+
+SCORE_DETAILS = {
+    "$scoreFusion": {
+        "input": SCORE_FUSION["$scoreFusion"]["input"],
+        "scoreDetails": True,
+    }
+}
+
+
+@pytest.mark.backlog("RM-10011")
+def test_a_score_fusion_with_details_counts_the_sort_it_closes_with(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """mongod 8.2.11: a `$scoreFusion` with `scoreDetails: true` sorts 27536
+    bytes (its `$group` and output sizes agree with this server's); this
+    server counts 26888. `normalization: "minMaxScaler"` is not desugared
+    here at all, and its memory figures differ."""
+    want = _stats(mongod, [SCORE_DETAILS])
+    assert want and _stats(rust_mongo, [SCORE_DETAILS]) == want
+
+
+def _facet_stats(client: Any) -> list:
+    client.drop_database("rm830g")
+    db = client.rm830g
+    db.d.insert_many(
+        [{"_id": i, "x": i, "y": (i * 7) % 5, "s": f"str{i % 4}"} for i in range(1, 7)]
+    )
+    reply = db.command(
+        "explain",
+        {"aggregate": "d", "pipeline": [{"$facet": {"f": [FUSIONS["plain"][0]]}}], "cursor": {}},
+        verbosity="executionStats",
+    )
+    return re.findall(
+        r"'(?:maxAccumulatorMemoryUsageBytes|totalOutputDataSizeBytes|"
+        r"totalDataSizeSortedBytesEstimate|maxTotalMemoryUsageBytes)': [^,}]*",
+        str(reply["stages"]),
+    )
+
+
+@pytest.mark.backlog("RM-10012")
+def test_a_rank_fusion_inside_a_facet_reports_the_memory_of_its_desugared_stages(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """A `$rankFusion` inside a `$facet` runs here in the bespoke fusion code
+    of `secantus-core`, not the stages mongod desugars it into, so its group,
+    sort and window figures differ."""
+    want = _facet_stats(mongod)
+    assert want and _facet_stats(rust_mongo) == want

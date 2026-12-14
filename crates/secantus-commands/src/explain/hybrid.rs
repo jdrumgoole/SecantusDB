@@ -251,7 +251,7 @@ fn numbers(spec: &Document, key: &str) -> Vec<f64> {
 }
 
 /// `$score {score, normalization, weight, scoreDetails}`.
-fn score(spec: &Document) -> Vec<Document> {
+pub(crate) fn score(spec: &Document) -> Vec<Document> {
     let expr = spec.get("score").cloned().unwrap_or(Bson::Null);
     let normalization = spec.get_str("normalization").unwrap_or("none");
     let weight = number(spec, "weight");
@@ -320,7 +320,7 @@ pub(crate) fn rank_prep(spec: &Document) -> Vec<Document> {
 
 /// The end of one `$scoreFusion` input pipeline: each document wrapped,
 /// with its score there normalised and weighted.
-fn score_prep(spec: &Document) -> Vec<Document> {
+pub(crate) fn score_prep(spec: &Document) -> Vec<Document> {
     let name = spec.get_str("name").unwrap_or_default();
     let normalization = spec.get_str("normalization").unwrap_or("none");
     let field = |suffix: &str| format!("{name}_{suffix}");
@@ -426,7 +426,7 @@ pub(crate) fn rank_fuse(spec: &Document) -> Vec<Document> {
 }
 
 /// `$scoreFusion`'s end: one document per `_id`, its scores combined.
-fn score_fuse(spec: &Document) -> Vec<Document> {
+pub(crate) fn score_fuse(spec: &Document) -> Vec<Document> {
     let names = strings(spec, "names");
     let weights = numbers(spec, "weights");
     let details = flag(spec, "details");
