@@ -1734,14 +1734,16 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       each shape before a test can assert it
       Backlog-ID: RM-1087
 - [ ] **A `$lookup` beside other pushed stages is explained as a classic
-      stage.** mongod 8.2.11 runs a `$lookup` in SBE after a `$group`
-      in front, and with a `$group` after it on its `as` field, a
-      `$group` followed by a `$limit`, and
-      a `$count` behind a `$skip` (a `$sort` that reads the
+      stage.** mongod 8.2.11 runs a `$lookup` in SBE with a `$group` on
+      the `as` field of two joins or of a dotted `as`; this server explains
+      each as a classic `$cursor` and `$lookup` (a `$sort` that reads the
       `as`, or stands behind an `$addFields`, stays classic behind a
-      `$cursor` holding the `$lookup`'s SBE plan); this server explains
-      each as a classic `$cursor` and `$lookup`. Measured: a `$group` on the
-      `as` field numbers each slot one higher than the local-field case.
+      `$cursor` holding the `$lookup`'s SBE plan). Built since 2026-12-13:
+      a `$group` in front of the one `$lookup` (the join reads the groups,
+      `newObj`s), a `$group` on the `as` field of one join (the projection
+      under the join is asked for the field it does not keep, so the plan's
+      Nothing slot is taken before the projection's own), a `$group` then a
+      `$limit`, and a `$skip` or `$limit` before a `$count`.
       Built since 2026-12-09: a `$group` on any top-level fields (the scan
       reads them, sorted; each join's object has them read by `getField`
       in one project; not behind a sort). Built since 2026-12-07: a `$group` on the local field (or a constant)
@@ -1888,8 +1890,12 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       (`explain/sbe/find.rs`). Also not
       built: any other key filter over a covered `IXSCAN`, or one on a key
       field the projection does not read (unmeasured); a covered
-      projection over an `ixscan_generic` (`{x: {$ne: 3}}`, measured
-      2026-12-09); and, measured 2026-11-30 on 8.2.11, a blocking sort over a
+      projection over an `ixscan_generic` of bounds on two or more fields
+      (`{x: {$gt: 1}, y: {$gt: 0}}`, or `{x: {$ne: 3}}` over `{x: 1, y: 1}`),
+      which needs the multi-field `IndexBoundsChecker::checkKey` and the
+      generic scan's skip counting ported rather than fitted (one field is
+      built since 2026-12-13, forward or backward, with a skip, a limit, a
+      sort the index gives and a key filter); and, measured 2026-11-30 on 8.2.11, a blocking sort over a
       covered projection (`SORT` over `PROJECTION_COVERED`, its keys
       `getSortKeyAsc` of the key fields' slots, carrying the object). Also
       not built: a sort of index keys below the fetch (a `SORT` of type
@@ -2442,11 +2448,17 @@ What is left, all on the RUST MongoDB server:
       RM-072), a skip or limit with a group that reads a dotted path (its
       projection is a `PROJECTION_DEFAULT`, a `makeBsonObj` stage) or
       `_id`,
-      `$bucket` (its `$group` on a `$switch` of a branch per pair of
-      boundaries needs the expression compiler; a `$sortByCount` is built
-      since 2026-12-09), any other
+      a `$bucket` over an expression (`groupBy: {$add: ...}`; one over a
+      field or a path, with its `default` and `output`, is built since
+      2026-12-13, its `$group` on a `$switch` compiled by `group.rs`'s
+      `compile`, as is a `$switch` or `$cond` key whose cases compare a field
+      with number or string constants, and a `$sortByCount` since
+      2026-12-09; the `$sort` after either reports its memory since
+      2026-12-13), any other
       accumulator or expression (the expression compiler of
-      `gen_expression.cpp`), a collation (its env slot), and two or more
+      `gen_expression.cpp`), a group in front over an index or a
+      projection (`$match` on an indexed field then a `$bucket` over it:
+      `PROJECTION_COVERED` under the group), a collation (its env slot), and two or more
       distinct dotted paths (mongod orders their slots by an
       `absl::flat_hash_map` salted per process, so its own order varies
       from run to run). The SBE stages never spill here (`usedDisk` is
@@ -2461,8 +2473,11 @@ What is left, all on the RUST MongoDB server:
       mongod 8.2.11's SBE stage builders for these shapes and EXECUTE the
       slot programs, so `queryPlan`, `slotBasedPlan` and the SBE execution
       stats all come from running the plan. Not a printed stand-in.
+      Found 2026-12-13: a `$group` that `$push`es `$$ROOT` and then a `$sort`
+      (or a `$bucket` with that `output`) counts 28,102 sorted bytes here
+      against mongod's 14,329 (30 documents), whatever the stage.
       Backlog-ID: RM-071
-      Verify: tests/backlog/test_rm_057_084.py::test_explain_of_bucket_in_sbe
+      Verify: tests/backlog/test_rm_057_084.py::test_explain_of_a_bucket_over_an_expression_in_sbe
 - [ ] **`$scoreFusion` runs in code of its own, so its `$group` and `$sort`
       report no memory.** mongod 8.2.11, six `{_id, x}`, the `$scoreFusion`
       of two `$score` inputs (`normalization: "none"`): its `$group` reports

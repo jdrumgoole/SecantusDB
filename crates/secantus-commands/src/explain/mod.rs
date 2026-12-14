@@ -2953,7 +2953,12 @@ fn pulled_counts(
     if from == 0 {
         Some(demand)
     } else {
-        counts[from - 1] = counts[from - 1].min(demand);
+        // A `$sortByCount` or `$bucket` ends in a `$sort`, which takes the
+        // `$limit` and reads everything the group made: the group hands
+        // over all of it (measured 8.2.11).
+        if shape::runnable_desugar(&rest[from - 1]).is_none() {
+            counts[from - 1] = counts[from - 1].min(demand);
+        }
         None
     }
 }
@@ -3020,6 +3025,36 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 // attach one to each document (RM-893).
                 let _keyed = secantus_core::aggregate::sort_key_read_after(&after);
                 let (n, report) = count_and_spills(ctx, &source, &prefix, &s.options);
+                // A `$sortByCount` or `$bucket` is a `$group` and a `$sort`
+                // to mongod, and its stage reports what they did: the run
+                // is of the stages as mongod runs them.
+                let desugared: Vec<Option<Vec<Document>>> =
+                    prefix.iter().map(shape::runnable_desugar).collect();
+                let report = if desugared.iter().any(Option::is_some) {
+                    let mut run = Vec::new();
+                    for (at, (stage, split)) in prefix.iter().zip(desugared).enumerate() {
+                        match split {
+                            Some(stages) => {
+                                run.extend(stages);
+                                // Its `$sort` takes the `$limit` behind it,
+                                // as a `$sort` of the pipeline does.
+                                if at == taken + i {
+                                    if let Some(k) =
+                                        secantus_core::aggregate::limit_for_pushdown(&after)
+                                    {
+                                        run.push(
+                                            doc! { "$limit": i64::try_from(k).unwrap_or(i64::MAX) },
+                                        );
+                                    }
+                                }
+                            }
+                            None => run.push(stage.clone()),
+                        }
+                    }
+                    count_and_spills(ctx, &source, &run, &s.options).1
+                } else {
+                    report
+                };
                 stage_spills.push(report.less(&before));
                 before = report;
                 n
@@ -3153,7 +3188,9 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             // whether or not other plans were tried (RM-695).
             // Under a `$lookup` the query is fetched as a `find`'s is, its
             // paging with it (RM-827).
-            let seek = if !front.lookups.is_empty() {
+            let seek = if front.group_first {
+                None
+            } else if !front.lookups.is_empty() {
                 // So is one an index sorts; a blocking sort is no `FETCH`.
                 find_fetch_seek(&plan)
             } else if s.skip == 0 && s.limit == 0 {
@@ -3192,7 +3229,48 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             let sought = on.seek.is_some();
             let uuid = crate::admin::collection_uuid_text(storage, &db, &s.coll);
             let last = front.tail.is_empty() && s.rest.len() == front.pushed;
-            if front.lookups.is_empty() {
+            if front.group_first {
+                // The groups are what the join reads: a plan of the group
+                // alone, then the join over it.
+                let group_stage = [Bson::Document(doc! {
+                    "$group": front.group.clone().unwrap_or_default()
+                })];
+                let groups: Vec<Document> = t
+                    .docs(storage)
+                    .ok()
+                    .and_then(|docs| {
+                        secantus_core::aggregate::apply_pipeline(
+                            docs.to_vec(),
+                            &group_stage,
+                            &secantus_core::vars::Vars::new(),
+                            None,
+                        )
+                        .ok()
+                    })
+                    .unwrap_or_default();
+                let disk = !matches!(r.echo.get("allowDiskUse"), Some(Bson::Boolean(false)));
+                if forward_scan && filtered && on.seek.is_none() {
+                    ctx.storage().ok().and_then(|st| {
+                        lookup_joins(st, &db, &front.lookups, &groups, disk, None, None)
+                    })
+                } else {
+                    None
+                }
+                .and_then(|joins| {
+                    sbe::lookup_plan(
+                        &uuid,
+                        &on,
+                        &joins,
+                        last,
+                        None,
+                        None,
+                        None,
+                        None,
+                        false,
+                        front.group.as_ref(),
+                    )
+                })
+            } else if front.lookups.is_empty() {
                 front
                     .group
                     .as_ref()
@@ -3218,8 +3296,17 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 let projection = projection.as_ref();
                 // mongod leaves one that computes a field to the pipeline
                 // behind a skip or limit, and the `$lookup` with it.
-                let computes =
-                    projection.is_some_and(|p| p.values().any(|v| !matches!(v, Bson::Boolean(_))));
+                // The projection a `$group` after the joins makes of the
+                // fields it reads is of numbers, not booleans: it keeps and
+                // computes nothing.
+                let computes = projection.is_some_and(|p| {
+                    p.values().any(|v| {
+                        !matches!(
+                            v,
+                            Bson::Boolean(_) | Bson::Int32(0 | 1) | Bson::Int64(0 | 1)
+                        )
+                    })
+                });
                 if computes && (s.skip > 0 || s.limit > 0) {
                     None
                 } else {
@@ -3238,10 +3325,12 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                     })
                 }
                 .and_then(|joins| {
-                    // A `$group` after the joins: the fields it reads, none
-                    // of them a join's `as`, and the projection under the
-                    // joins those and the local field (RM-827).
-                    let reads = match &front.group {
+                    // A `$group` after the joins: the fields it reads, and
+                    // the projection under the joins those and the local
+                    // field (RM-827). One of the fields may be the `as` of
+                    // the only join: the projection does not keep it and
+                    // is asked for it all the same.
+                    let (reads, nothing) = match &front.group {
                         // A seek under the join is not measured with a group.
                         Some(_) if sought => return None,
                         Some(g) => {
@@ -3255,15 +3344,31 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                                 })
                                 .collect::<Result<_, _>>()
                                 .ok()?;
-                            let joined = front.lookups.iter().any(|l| {
-                                l.get_str("as").is_ok_and(|a| {
-                                    let root = a.split('.').next().unwrap_or(a);
-                                    reads.contains(root)
-                                })
-                            });
+                            let roots: Vec<&str> = front
+                                .lookups
+                                .iter()
+                                .filter_map(|l| l.get_str("as").ok())
+                                .map(|a| a.split('.').next().unwrap_or(a))
+                                .collect();
+                            let asked = reads.iter().any(|r| roots.contains(&r.as_str()));
+                            // Only a plain `as` of the one join is measured.
+                            if asked
+                                && (front.lookups.len() != 1
+                                    || front.lookups[0]
+                                        .get_str("as")
+                                        .is_ok_and(|a| a.contains('.'))
+                                    || locals.iter().any(|l| roots.contains(l)))
+                            {
+                                return None;
+                            }
+                            let scanned: std::collections::BTreeSet<String> = reads
+                                .iter()
+                                .filter(|r| !roots.contains(&r.as_str()))
+                                .cloned()
+                                .collect();
                             let kept: std::collections::BTreeSet<&str> = locals
                                 .into_iter()
-                                .chain(reads.iter().map(String::as_str))
+                                .chain(scanned.iter().map(String::as_str))
                                 .filter(|k| *k != "_id")
                                 .collect();
                             let projected = s.projection.as_ref().is_some_and(|p| {
@@ -3274,12 +3379,12 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                                     ) && kept.contains(k.as_str())
                                 }) && kept.iter().all(|k| p.contains_key(*k))
                             });
-                            if joined || !projected {
+                            if !projected {
                                 return None;
                             }
-                            Some(reads)
+                            (Some(scanned), asked)
                         }
-                        None => None,
+                        None => (None, false),
                     };
                     let plan = sbe::lookup_plan(
                         &uuid,
@@ -3290,6 +3395,8 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                         sort.as_deref(),
                         projection,
                         reads.as_ref(),
+                        nothing,
+                        None,
                     )?;
                     match &front.group {
                         Some(g) => sbe::group_after(plan, g, last),
@@ -3809,7 +3916,7 @@ fn fetch_seek(plan: &Node) -> Option<sbe::Seek> {
     let mut described = Node::IxScan(ix.clone()).to_doc(None);
     described.remove("stage");
     index_seek(ix, described.clone(), Some(filter.clone()), true)
-        .or_else(|| generic_seek(ix, described, filter.clone()))
+        .or_else(|| generic_seek(ix, described, Some(filter.clone()), true))
 }
 
 /// The `ixscan_generic` mongod 8.2.11 builds under that `FETCH` when the
@@ -3819,7 +3926,8 @@ fn fetch_seek(plan: &Node) -> Option<sbe::Seek> {
 fn generic_seek(
     ix: &node::IxScan,
     described: Document,
-    fetch_filter: Document,
+    fetch_filter: Option<Document>,
+    fetched: bool,
 ) -> Option<sbe::Seek> {
     let [(field, dir)] = ix.index.fields()[..] else {
         return None;
@@ -3853,6 +3961,14 @@ fn generic_seek(
         };
         intervals.push((seek_key(lo, lo_incl)?, seek_key(hi, !hi_incl)?));
     }
+    // A backward scan reads the same intervals last first, each from its
+    // far end.
+    if ix.backward {
+        intervals.reverse();
+        for (low, high) in &mut intervals {
+            std::mem::swap(low, high);
+        }
+    }
     // `IndexBounds::toString`: each field's intervals as the plan's
     // `indexBounds` lists them.
     let shown = described
@@ -3868,14 +3984,14 @@ fn generic_seek(
         high,
         keys: sbe::IndexKeys {
             fields: vec![(field.to_string(), descending)],
-            backward: false,
+            backward: ix.backward,
             multikey: false,
         },
         index: ix.index.name.clone(),
         key_pattern: format!("{{\"{field}\" : {dir}}}"),
         described,
-        fetch_filter: Some(fetch_filter),
-        fetched: true,
+        fetch_filter,
+        fetched,
         skip_under: None,
         intervals,
         generic: Some(generic),
@@ -3950,7 +4066,13 @@ fn find_covered_seek(plan: &Node) -> Option<sbe::Seek> {
     let mut described = Node::IxScan(ix.clone()).to_doc(None);
     described.remove("stage");
     // As under a fetch, the intervals may be several.
-    let mut seek = index_seek(ix, described, key_filter, true)?;
+    let mut seek = match index_seek(ix, described.clone(), key_filter.clone(), true) {
+        Some(seek) => seek,
+        // Intervals that are not points, or a range on two fields: the
+        // `ixscan_generic` over the bounds, under a covered projection too
+        // (measured 8.2.11, RM-543: `{x: {$ne: 3}}`, `{_id: 0, x: 1}`).
+        None => generic_seek(ix, described, key_filter, true)?,
+    };
     seek.fetched = false;
     Some(seek)
 }
@@ -4102,6 +4224,9 @@ struct SbeFront {
     /// The classic stages a pushed stage leaves after the plan: a
     /// `$count`'s `$project`.
     tail: Vec<Document>,
+    /// The `$group` comes first and the one `$lookup` joins its groups
+    /// (RM-827).
+    group_first: bool,
 }
 
 /// How many of the stages after the query mongod runs in SBE with it, and
@@ -4126,6 +4251,28 @@ fn sbe_front(
     let pushed = n.checked_sub(taken)?;
     if pushed == 0 {
         return None;
+    }
+    // A `$group` and the one `$lookup` after it, alone: mongod runs the
+    // group in SBE and joins its groups (measured 8.2.11, RM-827).
+    if let ([first, second], 2, true) = (&s.rest[..], pushed, exists) {
+        if let (Ok(g), Ok(l)) = (first.get_document("$group"), second.get_document("$lookup")) {
+            if collation.is_none()
+                && s.sort.is_none()
+                && s.projection_stage.is_none()
+                && s.hint.is_none()
+                && s.skip == 0
+                && s.limit == 0
+                && s.filter.is_empty()
+            {
+                return Some(SbeFront {
+                    pushed,
+                    group: Some(g.clone()),
+                    lookups: vec![l.clone()],
+                    tail: vec![],
+                    group_first: true,
+                });
+            }
+        }
     }
     // A `$lookup` on join fields, or several in a row, over a plain query.
     let lookups: Vec<Document> = s.rest[..pushed]
@@ -4155,7 +4302,18 @@ fn sbe_front(
                 Some(doc! { "_id": e.clone(), "count": { "$sum": 1 } }),
                 shape::listed_stage(first, db).into_iter().skip(1).collect(),
             ),
-            None => (None, vec![]),
+            // `$bucket` is a `$group` on a `$switch` of its boundaries
+            // and then a `$sort` on `_id`, which stays classic (RM-071).
+            None => match first.get_document("$bucket") {
+                Ok(spec) => (
+                    shape::listed_bucket(spec).map(|mut g| {
+                        g.remove("$willBeMerged");
+                        g
+                    }),
+                    shape::listed_stage(first, db).into_iter().skip(1).collect(),
+                ),
+                Err(_) => (None, vec![]),
+            },
         },
     };
     // What follows must hand on whole documents: mongod puts a projection
@@ -4197,7 +4355,8 @@ fn sbe_front(
     let grouped = group.is_some()
         && !lookups.is_empty()
         && lookups.len() + 1 == pushed
-        && after.is_empty()
+        && matches!(after, [] | [_])
+        && after.iter().all(|st| st.contains_key("$limit"))
         && s.projection_stage.is_none()
         && s.sort.is_none()
         && collation.is_none()
@@ -4223,6 +4382,7 @@ fn sbe_front(
         group,
         lookups,
         tail,
+        group_first: false,
     })
 }
 
@@ -4390,7 +4550,9 @@ pub(crate) fn lookup_interrupt_calls(
         seek: None,
         range: None,
     };
-    let plan = sbe::lookup_plan(&uuid, &on, &joins, true, collation, None, None, None)?;
+    let plan = sbe::lookup_plan(
+        &uuid, &on, &joins, true, collation, None, None, None, false, None,
+    )?;
     // Behind a find layer, the rows it handed over are the plan's.
     Some(plan.interrupt_calls(rows.unwrap_or(local), demand))
 }
@@ -4578,6 +4740,18 @@ fn sbe_reply(
             p.plan
                 .execution_stats(p.docs, sbe::Pull::Batches { limit, handed }, all_plans);
         let mut stats = stats;
+        // A stage after the `$cursor` pulls its documents inside the
+        // pipeline's own run, so an error in the pushed plan fails the
+        // command; it is the plan's own `executionSuccess: false` only when
+        // nothing follows (measured 8.2.11, 2026-12-13: `$group` on a
+        // `$mod` of a string, then `$sort`).
+        if stats.get_bool("executionSuccess") == Ok(false) {
+            if let (Ok(code), Ok(message)) =
+                (stats.get_i32("errorCode"), stats.get_str("errorMessage"))
+            {
+                return Err(CommandError::new(code, format!("Location{code}"), message));
+            }
+        }
         if let Some(trials) = p.trials.as_ref().filter(|_| all_plans) {
             stats.insert("allPlansExecution", trials.clone());
         }
@@ -4596,6 +4770,13 @@ fn sbe_reply(
     let mut stages = vec![Bson::Document(first)];
     for listed in p.tail {
         let mut listed = listed.clone();
+        // The sort a `$sortByCount` or `$bucket` ends with sorted what the
+        // stage ran in the pipeline's own run: its memory is that run's.
+        if let Some(spilled) = p.pushed.checked_sub(1).and_then(|i| p.stage_spills.get(i)) {
+            if listed.contains_key("$sort") {
+                spill_fields(&mut listed, spilled);
+            }
+        }
         if let Some(n) = p.pushed.checked_sub(1).and_then(|i| p.stage_counts.get(i)) {
             counted(&mut listed, *n);
         }

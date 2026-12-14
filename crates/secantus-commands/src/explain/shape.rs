@@ -1512,7 +1512,7 @@ fn listed_bucket_auto(spec: &Document) -> Option<Document> {
 
 /// A `$bucket` as the `$group` mongod turns it into: a `$switch` over the
 /// boundaries.
-fn listed_bucket(spec: &Document) -> Option<Document> {
+pub(crate) fn listed_bucket(spec: &Document) -> Option<Document> {
     let by = constified(spec.get("groupBy")?);
     let bounds = spec.get_array("boundaries").ok()?;
     let branches: Vec<Bson> = bounds
@@ -1546,6 +1546,47 @@ fn listed_bucket(spec: &Document) -> Option<Document> {
     }
     group.insert("$willBeMerged", false);
     Some(group)
+}
+
+/// The stages a `$sortByCount` or a `$bucket` runs as, in the form this
+/// server executes (a `$literal` where mongod's listing writes `$const`):
+/// the `$group` and the `$sort` after it, whose memory the explain of the
+/// stage reports (RM-071).
+pub(crate) fn runnable_desugar(stage: &Document) -> Option<Vec<Document>> {
+    fn literal(v: &Bson) -> Bson {
+        match v {
+            Bson::Document(d) => Bson::Document(
+                d.iter()
+                    .map(|(k, v)| {
+                        let k = if k == "$const" {
+                            "$literal"
+                        } else {
+                            k.as_str()
+                        };
+                        (k.to_string(), literal(v))
+                    })
+                    .collect(),
+            ),
+            Bson::Array(a) => Bson::Array(a.iter().map(literal).collect()),
+            other => other.clone(),
+        }
+    }
+    let (group, sort) = match stage.iter().next()? {
+        (name, by) if name == "$sortByCount" => (
+            doc! { "_id": by.clone(), "count": { "$sum": 1 } },
+            doc! { "count": -1 },
+        ),
+        (name, Bson::Document(spec)) if name == "$bucket" => {
+            let mut group = listed_bucket(spec)?;
+            group.remove("$willBeMerged");
+            (
+                literal(&Bson::Document(group)).as_document()?.clone(),
+                doc! { "_id": 1 },
+            )
+        }
+        _ => return None,
+    };
+    Some(vec![doc! { "$group": group }, doc! { "$sort": sort }])
 }
 
 /// Whether a stage reads something other than the collection's documents,

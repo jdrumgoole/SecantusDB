@@ -110,8 +110,10 @@ pub(crate) fn added_plan(uuid: &str, front: &Front, adds: &[Document]) -> Option
 /// is `uuid` (RM-683), under the `$project` in front `projection`
 /// (RM-827); `last`: nothing classic follows; `reads`: the fields a
 /// `$group` after the joins reads, which the scan reads under a projection
-/// of several fields (RM-827). `None` when it is outside what is built
-/// here.
+/// of several fields (RM-827); `nothing`: that group reads the `as` field,
+/// which the projection under the join is asked for and does not keep;
+/// `group`: a `$group` in front of the joins, whose groups they read.
+/// `None` when it is outside what is built here.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn lookup_plan(
     uuid: &str,
@@ -122,8 +124,12 @@ pub(crate) fn lookup_plan(
     sort: Option<&[(String, bool)]>,
     projection: Option<&Document>,
     reads: Option<&std::collections::BTreeSet<String>>,
+    nothing: bool,
+    group: Option<&Document>,
 ) -> Option<Plan> {
-    lookup::build(uuid, front, joins, last, collation, sort, projection, reads)
+    lookup::build(
+        uuid, front, joins, last, collation, sort, projection, reads, nothing, group,
+    )
 }
 
 /// `group` (a `$group` spec) over `plan`, the `$lookup`s it follows

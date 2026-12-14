@@ -50,10 +50,145 @@ pub(super) enum Arg {
     /// An object of top-level fields, as a `$push` / `$addToSet` argument:
     /// `newObj` over their scan slots (RM-693).
     Obj(Vec<(String, String)>),
+    /// A `$switch` (or the array form of `$cond`) whose cases compare a
+    /// field with constants and whose results are constants: what a
+    /// `$bucket` is desugared into (RM-071). `default` is `None` when the
+    /// stage names none, and mongod's program fails there.
+    Switch {
+        branches: Vec<(Test, Bson)>,
+        default: Option<Bson>,
+    },
+}
+
+/// A comparison operator of a `$switch` case.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Cmp {
+    Eq,
+    Ne,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+}
+
+/// A case of a [`Arg::Switch`]: a comparison of a field (or path) with a
+/// constant, or an `$and` of two or more of them.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Test {
+    Compare(Cmp, Box<Arg>, Bson),
+    And(Vec<Test>),
+}
+
+/// The constants a `$switch` case compares with and results in: numbers and
+/// strings, whose constants print as measured.
+fn is_comparable(v: &Bson) -> bool {
+    matches!(
+        v,
+        Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) | Bson::String(_)
+    )
+}
+
+fn test_of(v: &Bson) -> Option<Test> {
+    let d = v.as_document().filter(|d| d.len() == 1)?;
+    let (op, args) = d.iter().next()?;
+    let args = args.as_array()?;
+    if op == "$and" {
+        let tests: Option<Vec<Test>> = args.iter().map(test_of).collect();
+        return tests.filter(|t| t.len() >= 2).map(Test::And);
+    }
+    let cmp = match op.as_str() {
+        "$eq" => Cmp::Eq,
+        "$ne" => Cmp::Ne,
+        "$gt" => Cmp::Gt,
+        "$gte" => Cmp::Gte,
+        "$lt" => Cmp::Lt,
+        "$lte" => Cmp::Lte,
+        _ => return None,
+    };
+    let [operand, constant] = args.as_slice() else {
+        return None;
+    };
+    let operand = match arg_of(operand)? {
+        a @ (Arg::Field(_) | Arg::Path(_)) => a,
+        _ => return None,
+    };
+    match arg_of(constant)? {
+        Arg::Const(c) if is_comparable(&c) => Some(Test::Compare(cmp, Box::new(operand), c)),
+        _ => None,
+    }
+}
+
+/// The result of a `$switch` branch or its default: a constant.
+fn result_of(v: &Bson) -> Option<Bson> {
+    match arg_of(v)? {
+        Arg::Const(c) => Some(c),
+        _ => None,
+    }
+}
+
+/// `{$switch: {branches: [{case, then}, ...], default}}` or
+/// `{$cond: [case, then, else]}` as an [`Arg::Switch`].
+fn switch_of(d: &Document) -> Option<Arg> {
+    if d.len() != 1 {
+        return None;
+    }
+    if let Some(Bson::Array(a)) = d.get("$cond") {
+        let [case, then, otherwise] = a.as_slice() else {
+            return None;
+        };
+        return Some(Arg::Switch {
+            branches: vec![(test_of(case)?, result_of(then)?)],
+            default: Some(result_of(otherwise)?),
+        });
+    }
+    let spec = d.get_document("$switch").ok()?;
+    if spec.keys().any(|k| k != "branches" && k != "default") {
+        return None;
+    }
+    let mut branches = Vec::new();
+    for b in spec.get_array("branches").ok()? {
+        let b = b.as_document().filter(|b| b.len() == 2)?;
+        branches.push((test_of(b.get("case")?)?, result_of(b.get("then")?)?));
+    }
+    if branches.is_empty() {
+        return None;
+    }
+    let default = match spec.get("default") {
+        Some(v) => Some(result_of(v)?),
+        None => None,
+    };
+    Some(Arg::Switch { branches, default })
+}
+
+/// The fields and paths a [`Test`] reads.
+fn test_operands<'a>(t: &'a Test, out: &mut Vec<&'a Arg>) {
+    match t {
+        Test::Compare(_, operand, _) => out.push(operand),
+        Test::And(tests) => tests.iter().for_each(|t| test_operands(t, out)),
+    }
+}
+
+/// `a` itself, or for a switch the fields and paths its cases read.
+fn operands(a: &Arg) -> Vec<&Arg> {
+    match a {
+        Arg::Switch { branches, .. } => {
+            let mut out = Vec::new();
+            for (test, _) in branches {
+                test_operands(test, &mut out);
+            }
+            out
+        }
+        other => vec![other],
+    }
 }
 
 /// An `_id` part: [`arg_of`], or a `$mod` of a field by a number.
 fn id_arg_of(v: &Bson) -> Option<Arg> {
+    if let Bson::Document(d) = v {
+        if let Some(sw) = switch_of(d) {
+            return Some(sw);
+        }
+    }
     if let Bson::Document(d) = v {
         if let (1, Some(Bson::Array(a))) = (d.len(), d.get("$mod")) {
             return match (a.as_slice(), a.first().and_then(arg_of)) {
@@ -795,6 +930,8 @@ pub(super) fn build(group: &Document, uuid: &str, last: bool, front: &Front) -> 
         Id::Object(children) => children.iter().map(|(_, a)| a).collect(),
     };
     args.extend(accs.iter().filter_map(|a| a.arg.as_ref()));
+    // A switch reads what its cases compare.
+    let args: Vec<&Arg> = args.into_iter().flat_map(operands).collect();
     let paths: Vec<&Vec<String>> = {
         let mut seen: Vec<&Vec<String>> = Vec::new();
         for a in &args {
@@ -863,8 +1000,9 @@ pub(super) fn build(group: &Document, uuid: &str, last: bool, front: &Front) -> 
             input: Box::new(root),
         };
     }
-    let gen = |a: &Arg| -> Option<Expr> {
+    let leaf = |a: &Arg| -> Option<Expr> {
         Some(match a {
+            Arg::Switch { .. } => return None,
             Arg::Root => Expr::Slot(record),
             Arg::Field(f) => Expr::Slot(field_slot(f)?),
             Arg::Path(_) => Expr::Slot(path_slot?),
@@ -904,6 +1042,7 @@ pub(super) fn build(group: &Document, uuid: &str, last: bool, front: &Front) -> 
         })
     };
 
+    let gen = |a: &Arg| compile(a, &leaf);
     let (root, result) = finish(&id, &accs, &gen, root, &mut slots, node, last)?;
     Some(Plan {
         root,
@@ -1003,6 +1142,103 @@ pub(super) fn after(plan: Plan, group: &Document, last: bool) -> Option<Plan> {
     })
 }
 
+/// `makeFillEmptyNull`: `e ?: null`, left off an expression that cannot be
+/// Nothing (a constant, or a conditional whose every result is one).
+fn fill_null(e: Expr) -> Expr {
+    if can_be_nothing(&e) {
+        Expr::fill_empty(e, Expr::null())
+    } else {
+        e
+    }
+}
+
+fn can_be_nothing(e: &Expr) -> bool {
+    match e {
+        Expr::Const(v) => v.is_none(),
+        Expr::Int64(_) => false,
+        Expr::If(_, then, otherwise) => can_be_nothing(then) || can_be_nothing(otherwise),
+        _ => true,
+    }
+}
+
+/// `generateExpression` for an argument: a switch as the conditional chain
+/// mongod's `ExpressionSwitch` visitor builds, anything else by `leaf`.
+fn compile(a: &Arg, leaf: &dyn Fn(&Arg) -> Option<Expr>) -> Option<Expr> {
+    let Arg::Switch { branches, default } = a else {
+        return leaf(a);
+    };
+    // The last `else`: the default, or the failure of a `$switch` with none.
+    let mut chain = match default {
+        Some(d) => Expr::Const(Some(d.clone())),
+        None => Expr::func(
+            "fail",
+            vec![
+                Expr::Const(Some(Bson::Int32(7158303))),
+                Expr::Const(Some(Bson::String(
+                    "$switch could not find a matching branch for an input, and no default was specified."
+                        .into(),
+                ))),
+            ],
+        ),
+    };
+    for (test, then) in branches.iter().rev() {
+        chain = Expr::if_(
+            compile_test(test, leaf)?,
+            Expr::Const(Some(then.clone())),
+            chain,
+        );
+    }
+    Some(chain)
+}
+
+/// A case: `ExpressionCompare` is the three-way comparison against the
+/// constant read as `op 0`, falling back (when the field is missing, so
+/// the comparison is Nothing) to whether it exists and is not undefined
+/// against `true`; `$eq` falls back to that test alone. `$and` is `&&`
+/// nested to the right.
+fn compile_test(t: &Test, leaf: &dyn Fn(&Arg) -> Option<Expr>) -> Option<Expr> {
+    match t {
+        Test::Compare(cmp, operand, constant) => {
+            let x = leaf(operand)?;
+            let op = match cmp {
+                Cmp::Eq => BinOp::Eq,
+                Cmp::Ne => BinOp::Neq,
+                Cmp::Gt => BinOp::Gt,
+                Cmp::Gte => BinOp::Gte,
+                Cmp::Lt => BinOp::Lt,
+                Cmp::Lte => BinOp::Lte,
+            };
+            let compared = Expr::bin(
+                op,
+                Expr::bin(BinOp::Cmp3w, x.clone(), Expr::Const(Some(constant.clone()))),
+                Expr::Const(Some(Bson::Int32(0))),
+            );
+            let present = Expr::bin(
+                BinOp::LogicAnd,
+                Expr::func("exists", vec![x.clone()]),
+                Expr::TypeMatch(Box::new(x), UNDEFINED_NOT_MASK),
+            );
+            let fallback = match cmp {
+                Cmp::Eq => present,
+                _ => Expr::bin(op, present, Expr::Const(Some(Bson::Boolean(true)))),
+            };
+            Some(Expr::fill_empty(compared, fallback))
+        }
+        Test::And(tests) => {
+            let mut parts = tests.iter().rev();
+            let mut chain = compile_test(parts.next()?, leaf)?;
+            for t in parts {
+                chain = Expr::bin(BinOp::LogicAnd, compile_test(t, leaf)?, chain);
+            }
+            Some(chain)
+        }
+    }
+}
+
+/// `typeMatch`'s mask for every type but undefined (`~getBSONTypeMask(
+/// Undefined)`, printed -65).
+const UNDEFINED_NOT_MASK: u32 = !(1 << 6);
+
 /// The group's accumulators, keys and output object over `root`, each
 /// argument generated by `gen`; the stage and the slot of its result.
 fn finish(
@@ -1035,7 +1271,7 @@ fn finish(
         Id::One(Arg::Const(c)) => IdOut::Constant(Expr::Const(Some(c.clone()))),
         Id::One(a) => {
             let s = slots.next();
-            key_binds.push((s, Expr::fill_empty(gen(a)?, Expr::null())));
+            key_binds.push((s, fill_null(gen(a)?)));
             keys.push(s);
             IdOut::Key(s)
         }
@@ -1044,7 +1280,7 @@ fn finish(
             let s = slots.next();
             let e = match a {
                 Arg::Const(c) => Expr::Const(Some(c.clone())),
-                other => Expr::fill_empty(gen(other)?, Expr::null()),
+                other => fill_null(gen(other)?),
             };
             key_binds.push((s, e));
             keys.push(s);
@@ -1302,4 +1538,70 @@ fn traverse(input: Expr, rest: &[String], frame: u32) -> Expr {
             Expr::Const(Some(Bson::Int32(1))),
         ],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan_text(group: Document) -> String {
+        let front = Front {
+            parsed: doc! {},
+            filter: None,
+            skip: 0,
+            limit: 0,
+            seek: None,
+            range: None,
+        };
+        let plan = build(&group, "u", false, &front).expect("built");
+        let wp = plan.winning_plan(false);
+        wp.get_document("slotBasedPlan")
+            .unwrap()
+            .get_str("stages")
+            .unwrap()
+            .to_string()
+    }
+
+    /// A `$switch` group key as mongod 8.2.11 prints it (measured
+    /// 2026-12-13): each case a three-way comparison read against 0 with a
+    /// fallback for a missing field, nested to the right in `$and`, `fail`
+    /// when no default is named (and `?: null` after it, which a constant
+    /// default leaves off).
+    #[test]
+    fn a_switch_key_is_mongods() {
+        let case = |lo: i32, hi: i32| {
+            doc! { "$and": [
+                { "$gte": ["$b", lo] },
+                { "$lt": ["$b", hi] },
+            ] }
+        };
+        let switch = |default: Option<&str>| {
+            let mut spec = doc! { "branches": [
+                { "case": case(0, 5), "then": 0 },
+                { "case": case(5, 10), "then": 5 },
+            ] };
+            if let Some(d) = default {
+                spec.insert("default", d);
+            }
+            doc! { "_id": { "$switch": spec }, "count": { "$sum": 1 } }
+        };
+        let both = |lo: i32, hi: i32| {
+            let c = |s: &str, op: &str, k: i32| {
+                format!("(((s3 <=> {k}) {op} 0) ?: ((exists(s3) && typeMatch(s3, -65)) {op} true))")
+                    .replace('s', s)
+            };
+            format!("({} && {})", c("s", ">=", lo), c("s", "<", hi))
+        };
+        let with_default = plan_text(switch(Some("o")));
+        assert!(with_default.contains(&format!(
+            "[3] project [s5 = \n    if {} \n    then 0 \n    else \n        if {} \n        then 5 \n        else \"o\" \n] \n",
+            both(0, 5),
+            both(5, 10),
+        )));
+        let failing = plan_text(switch(None));
+        assert!(failing.contains(
+            "else fail(7158303, \"$switch could not find a matching branch for an input, and no default was specified.\") \n?: null)] \n"
+        ));
+        assert!(failing.contains("[3] project [s5 = (\n    if "));
+    }
 }
