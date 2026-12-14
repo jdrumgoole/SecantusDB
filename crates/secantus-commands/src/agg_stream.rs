@@ -2184,10 +2184,13 @@ fn group_beside(
             _ => {}
         }
     }
+    // A `$limit` after a `$match` on measurements is the slot-based engine's
+    // too, which [`time_series_read`] reads by the rows the `$match` passes
+    // when nothing else stands between them.
     let measured = !pipeline[..matches]
         .iter()
         .all(|s| matches_meta_only(s, meta));
-    (!(limited && measured)).then_some(at)
+    (!(limited && measured) || head.iter().all(|s| stage_name(s) == "$limit")).then_some(at)
 }
 
 /// Whether `ask`'s time-series collection has an index besides `_id_` and
@@ -2490,6 +2493,9 @@ fn time_series_read(
             .is_some_and(|s| stage_name(s) == "$group")
         && ask.pipeline[matches + 1..].iter().all(fits);
     let alone = meta_group || measurement_group;
+    // mongod's optimizer moves a `$match` on a renamed field ahead of
+    // the `$set` that renames it before it lays the buckets' read out.
+    let laid_out = crate::explain::hoist::hoist_runnable(ask.pipeline);
     let beside = if alone {
         None
     } else {
@@ -2498,9 +2504,6 @@ fn time_series_read(
             Some(f) => has_own_index(storage, ask, f).map_err(read_error)?,
             None => true,
         };
-        // mongod's optimizer moves a `$match` on a renamed field ahead of
-        // the `$set` that renames it before it lays the buckets' read out.
-        let laid_out = crate::explain::hoist::hoist_runnable(ask.pipeline);
         group_beside(&laid_out, meta.as_deref(), &time, own, fits)
     };
     let meta_group = alone || beside.is_some();
@@ -2744,6 +2747,41 @@ fn time_series_read(
             .any(|s| stage_name(s) == "$sort"))
         .then_some(last + 1)
     });
+    // After a `$match` on measurements the `$limit` is not pushed below the
+    // unpacking: the slot-based plan of the buckets and the `$match` fills
+    // the cursor stage's buffers of rows (`BucketScan::count_rows`).
+    let rows_shape = beside.is_some_and(|at| {
+        laid_out[..at].iter().any(|s| stage_name(s) == "$limit")
+            && laid_out[..at]
+                .iter()
+                .any(|s| stage_name(s) == "$match" && !matches_meta_only(s, meta.as_deref()))
+    });
+    let by_rows = rows_shape && split.is_some();
+    if rows_shape {
+        // (Stages mongod's optimizer merges, two `$match`es or two
+        // `$limit`s, are not laid out as the command gave them.)
+        if !by_rows
+            || laid_out.len() != ask.pipeline.len()
+            || !plain_sbe_scan
+            || ask.collation.is_some()
+            || ask.hint.is_some()
+            || ask.pipeline[..split.unwrap_or(0)]
+                .iter()
+                .filter(|s| stage_name(s) == "$limit")
+                .count()
+                > 1
+        {
+            return Ok(None);
+        }
+        let filters = ask.pipeline[..split.unwrap_or(0)]
+            .iter()
+            .filter_map(|s| match s.as_document().and_then(|d| d.get("$match")) {
+                Some(Bson::Document(m)) => Some(m.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        scan.count_rows(filters);
+    }
     if let Some(split) = split {
         let (head, rest) = ask.pipeline.split_at(split);
         let head = AggStream::new(

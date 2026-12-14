@@ -1411,10 +1411,7 @@ These are explicit non-goals. Don't add them without a reason.
       - contested geo and hinted writes, still declined and not compared;
       - a time-series `$group` mongod reads another way
         (`agg_stream::group_beside` and `time_series_distinct` decline
-        them): a `$match` on measurements and a `$limit` (11 of 300
-        buckets whatever the limit, 1 to 20, and 12 on some runs, so not
-        where the limit fills; 16 under `{v: {$lt: 600}}`, 32 under `{v:
-        {$gte: 400}}`; not yet explained, measured 2026-12-07); after a
+        them): after a
         `$match` after the `$group`; one with no accumulator after a `$project` that drops the meta field
         (a COLLSCAN of the 300 buckets) or a `$sort` on the time field
         (300 documents and a SORT); and one after a `$sort`, or a distinct
@@ -1424,10 +1421,25 @@ These are explicit non-goals. Don't add them without a reason.
         `$group` or `$count`, a `$sort` on the meta field or an inclusion
         `$project` that keeps it ahead of a `$group` on it, a `$match` on a
         field a `$set` renamed from the meta field.)
+      - a time-series `$match` on measurements and a `$limit` ahead of a
+        `$group` is read as mongod's slot-based plan reads it (the cursor
+        stage's buffers of 32, 64, ... rows, a bucket at a time; since
+        2026-12-14, `BucketScan::count_rows`). Still declined where
+        mongod's read is the same one: a `$match` on the meta field beside
+        or ahead of the measurements', a `$set` between, a `$group` with no
+        accumulator, two `$limit`s or two `$match`es (which mongod merges)
+        and a `$sort` after the `$limit` (16 of 300 buckets for rows of 2),
+        and a `$match`, `$limit` and `$sort` with no `$group` counts 300
+        where mongod's is 32. Which buckets the first rows come from is
+        mongod's insert order, a hash table's: the buckets of `v` 0 and 1
+        are among the first 11 or not, so `{v: {$gte: 2}}` reads 11
+        buckets on most runs and 12 on some. This server reads its own
+        insert order, so its count for such a filter is one mongod can
+        print, not the one it usually does.
       (A `$text` read is out of scope with text search, §4.)
       Measured 2026-11-30.
       Backlog-ID: RM-363
-      Verify: tests/backlog/test_rm_355_364.py::test_a_time_series_group_after_a_match_on_measurements_and_a_limit_counts_what_it_examined
+      Verify: tests/backlog/test_rm_355_364.py::test_a_time_series_group_after_a_match_on_measurements_and_a_limit_beside_more_stages
 - [ ] **WiredTiger 11's interruptible cache wait is not on the line.**
       mongod 8.2.11's WiredTiger splits a cache wait into the share spent
       in interruptible eviction (`timeWaitingMicros.cacheInterruptibleMicros`)
