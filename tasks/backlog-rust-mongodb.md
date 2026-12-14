@@ -1897,10 +1897,15 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       since 2026-12-14 (`explain/sbe/bounds_checker.rs` ports mongod's
       `IndexBoundsChecker::checkKey` and the generic scan's seek and skip
       counting; forward or backward, with a skip, a limit, a sort the index
-      gives and a key filter); and, measured 2026-11-30 on 8.2.11, a blocking sort over a
-      covered projection (`SORT` over `PROJECTION_COVERED`, its keys
-      `getSortKeyAsc` of the key fields' slots, carrying the object). Also
-      not built: a sort of index keys below the fetch (a `SORT` of type
+      gives and a key filter); a blocking sort over a covered projection is
+      built since 2026-12-14 (`SORT` over `PROJECTION_COVERED` when the
+      projection keeps the keys and there is no limit, its keys
+      `getSortKeyAsc` of the key fields' slots, carrying the object; with a
+      limit or a dropped key the projection over the `SORT` of
+      `buildSortCovered`, each key's slot `?: null`; plain fields only, and
+      not a skip with a limit, whose two slots mongod numbers by platform).
+      Also not built: that sort over the points of an `$in` (an `smerge`
+      of an `ixseek` per point, measured 2026-12-14); a sort of index keys below the fetch (a `SORT` of type
       `default`); an index on a path, alone or in a compound key; two
       sort keys under one root field (mongod's
       `generateSortKey(SortSpec(...))`); a computed field under or
@@ -1913,7 +1918,7 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       `$project`ed, or whose `$addFields` compute, is explained classic
       (its `queryHash` and `planCacheKey` are mongod's). Found 2026-11-10
       (RM-418).
-      Verify: tests/backlog/test_rm_found_2026_11_10_rm418.py::test_sbe_sort_over_a_covered_projection_is_mongods
+      Verify: tests/backlog/test_rm_found_2026_11_10_rm418.py::test_sbe_sort_over_a_covered_projection_of_several_points_is_mongods
       Backlog-ID: RM-543
 
 ### 7.085 The shared Rust storage, audited -- 2026-10-20

@@ -3495,11 +3495,57 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 } => find_fetch_seek(input),
                 _ => None,
             });
-            let sort_scan = sort_scan || sort_seek.is_some();
+            // A blocking sort over a covered projection of an index scan,
+            // which fetches nothing (RM-543): the projection under the
+            // sort.
+            let sort_covered = sorted.as_ref().and_then(|_| {
+                // The projection under the sort, or over it (and over the
+                // skip over it) when a limit or a dropped key puts it
+                // there.
+                let (top, over) = match &plan {
+                    Node::Projection {
+                        name: "PROJECTION_COVERED",
+                        input,
+                        ..
+                    } => (&**input, true),
+                    plan => (plan, false),
+                };
+                let top = match top {
+                    Node::Skip(_, input) => &**input,
+                    top => top,
+                };
+                let Node::Sort {
+                    on_keys: true,
+                    keeps_metadata: false,
+                    input,
+                    ..
+                } = top
+                else {
+                    return None;
+                };
+                let ix = match (&**input, over) {
+                    (
+                        Node::Projection {
+                            name: "PROJECTION_COVERED",
+                            input,
+                            ..
+                        },
+                        false,
+                    ) => &**input,
+                    (input, true) => input,
+                    _ => return None,
+                };
+                match ix {
+                    Node::IxScan(ix) => covered_ix_seek(ix),
+                    _ => None,
+                }
+            });
+            let is_sort_covered = sort_covered.is_some();
+            let sort_scan = sort_scan || sort_seek.is_some() || is_sort_covered;
             // One whose projection the index covers fetches nothing.
             let covered = own_read.then(|| find_covered_seek(&plan)).flatten();
             let is_covered = covered.is_some();
-            let seek = covered.or_else(|| {
+            let seek = covered.or(sort_covered).or_else(|| {
                 own_read
                     .then(|| sort_seek.or_else(|| find_fetch_seek(&plan)))
                     .flatten()
@@ -3537,6 +3583,12 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             // An `aggregate`'s projection is not built here.
             let projected = s.projection.as_ref().is_some_and(|p| !p.is_empty());
             let built = |()| match added.as_slice() {
+                [] if is_sort_covered => sbe::sorted_covered_plan(
+                    &uuid,
+                    &on,
+                    sorted.as_ref()?,
+                    s.projection.as_ref()?,
+                ),
                 [] if sort_scan => {
                     sbe::sorted_plan(&uuid, &on, sorted.as_ref()?, s.projection.as_ref())
                 }
@@ -4123,6 +4175,11 @@ fn find_covered_seek(plan: &Node) -> Option<sbe::Seek> {
     let Node::IxScan(ix) = &**input else {
         return None;
     };
+    covered_ix_seek(ix)
+}
+
+/// [`find_covered_seek`]'s scan of `ix`.
+fn covered_ix_seek(ix: &node::IxScan) -> Option<sbe::Seek> {
     // A filter the index scan checks against its keys is a `filter` over
     // the `ixseek`, on the key fields' slots (measured 8.2.11, 2026-11-30).
     let key_filter = ix.filter.clone();
