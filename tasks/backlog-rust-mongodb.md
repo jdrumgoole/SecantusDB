@@ -65,6 +65,21 @@ These work end-to-end but cut corners.
   wrapper, registered with `sc.exe create`.
   Backlog-ID: RM-730
   Verify: none -- needs the Windows Service Control Manager, and no backlog lane runs on Windows
+- [ ] **`block_compressor=zlib` is refused on Windows.** mongod 8.2.11 on
+  Windows makes a zlib collection and a zlib index; `secantusd-mdb` refuses
+  both with `22: Invalid argument - `, since its WiredTiger is built
+  without zlib on Windows (`CMakeLists.txt`'s `WT_ZLIB_ARG`,
+  `secantus-wiredtiger-sys/build.rs`'s `target_os != "windows"` branch).
+  So a store with a zlib table, from mongod on Windows or an older store
+  from anywhere, cannot be opened there. Measured 2026-12-14 (Windows 11
+  build 26300): both servers make snappy, zstd and none and refuse lz4;
+  only zlib differs. The fix builds zlib into WiredTiger on Windows in
+  both builds (the wheel's CMake build has no system zlib to probe), as
+  `tasks/plan-windows-mdb.md` Phase 4 has it; then
+  `tests/backlog/test_rm_index_config_string.py` runs whole in the
+  Windows lane.
+  Backlog-ID: RM-10013
+  Verify: tests/backlog/test_rm_windows_zlib.py::test_a_zlib_table_is_made_on_windows
 
 ## 3. Deferred work (skipped from a slice, ready to come back)
 
