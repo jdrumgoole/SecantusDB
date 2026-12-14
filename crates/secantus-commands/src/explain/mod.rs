@@ -3570,7 +3570,6 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             });
             let simple =
                 (s.sort.as_ref().is_none_or(Document::is_empty) || sort_scan || seek.is_some())
-                    && s.hint.is_none()
                     && collation.is_none()
                     && s.min_max.is_none()
                     && !s.return_key

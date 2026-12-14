@@ -830,3 +830,44 @@ def test_sbe_computed_projection_of_a_key_is_mongods(
     with no fetch, was explained classic; it now prints and runs mongod's
     `newBsonObj` of the key's slots."""
     assert _built(rust_mongo, cmd, True) == _built(mongod_rs_no_yield, cmd, True)
+
+
+HINTED_FINDS = [
+    ([("x", 1), ("y", 1)], _find(filter={"x": {"$gt": 1}}, hint={"x": 1, "y": 1})),
+    (
+        [("x", 1), ("y", 1)],
+        _find(filter={"x": {"$gt": 1}}, hint={"x": 1, "y": 1}, projection={"_id": 0, "x": 1, "y": 1}),
+    ),
+    ([("x", 1), ("y", 1)], _find(filter={"x": {"$gt": 1}}, hint="x_1_y_1", skip=1, limit=2)),
+    (
+        [("x", 1), ("y", 1)],
+        _find(
+            filter={"x": {"$gt": 1}},
+            hint={"x": 1, "y": 1},
+            sort={"y": 1},
+            projection={"_id": 0, "x": 1, "y": 1},
+        ),
+    ),
+    ([("x", 1), ("y", 1)], _find(filter={}, hint={"x": 1, "y": 1})),
+    ([("x", 1), ("y", 1)], _find(filter={"y": 1}, hint={"x": 1, "y": 1})),
+    ([("x", 1), ("y", 1)], _find(filter={"x": {"$in": [1, 2]}}, hint={"x": 1, "y": 1})),
+    ([("x", 1), ("y", 1)], _find(filter={"x": {"$gt": 1}}, hint={"$natural": 1})),
+    ([("x", 1), ("y", 1)], _find(filter={"x": {"$gt": 1}}, hint={"_id": 1})),
+]
+
+
+@pytest.mark.backlog_fixed("RM-543")
+@pytest.mark.parametrize(
+    "keys,cmd", HINTED_FINDS, ids=lambda c: str(c if isinstance(c, list) else list(c.items())[1:])
+)
+def test_sbe_hinted_find_is_mongods(
+    rust_mongo: Any,
+    mongod_rs_no_yield: Any,
+    keys: list,
+    cmd: dict,
+) -> None:
+    """A `find` with a `hint` is the plan its hint chooses, explained and
+    run in SBE as the same `find` without one: the plan the hinted index or
+    `$natural` makes, its `queryHash` and `planCacheKey` hashing the hint.
+    It was explained in the classic shape until 2026-12-14."""
+    assert _built(rust_mongo, cmd, keys) == _built(mongod_rs_no_yield, cmd, keys)
