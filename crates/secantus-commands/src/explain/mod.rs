@@ -2011,6 +2011,18 @@ fn distinct_group_with(
         {
             return None;
         }
+        // A `$group` wants each key once: the scan skips to the next value
+        // of the field, which only a scan whose bounds on the fields before
+        // it are one point each (an equality, `$in` of one value) can do;
+        // over a range or the points of an `$in` the same value comes again
+        // under the next prefix, so mongod reads the index as any query
+        // and groups in SBE (measured 8.2.11, 2026-12-14).
+        if !ix.bounds[..width - 1]
+            .iter()
+            .all(|b| matches!(b.as_slice(), [i] if i.is_point()))
+        {
+            return None;
+        }
         let fetching = scan_fetches || !holds(&ix.index);
         ix.backward = sorted_by(&ix.index).unwrap_or(false) != last;
         let scan = Node::DistinctScan(ix.clone(), width, fetching);

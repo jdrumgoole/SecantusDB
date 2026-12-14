@@ -724,6 +724,16 @@ _OVER_INDEX = [
     ([_gt(b={"$gt": 3}), {"$sortByCount": "$a"}], _BA),
     ([_gt(a={"$gt": 3, "$lt": 9}), {"$group": {"_id": "$a", "n": {"$sum": 1}}}], _A),
     ([_gt(a={"$ne": 3}), {"$group": {"_id": "$a"}}], _A),
+    # A group with no accumulator is a DISTINCT_SCAN only when the bounds on
+    # the index fields before its key are one point each (RM-071).
+    ([_gt(b={"$in": [1, 3]}), {"$group": {"_id": "$a"}}], _BA),
+    ([_gt(b={"$in": [3]}), {"$group": {"_id": "$a"}}], _BA),
+    ([_gt(b={"$gt": 1}), {"$group": {"_id": "$a"}}], [[("b", -1), ("a", -1)]]),
+    ([_gt(b={"$gt": 1}), {"$group": {"_id": "$a"}}], _BA),
+    ([_gt(b={"$in": [1, 3]}), {"$group": {"_id": "$a"}}], [[("b", -1), ("a", -1)]]),
+    ([_gt(b={"$in": [1, 3]}), {"$group": {"_id": "$a", "f": {"$first": "$a"}}}], _BA),
+    ([_gt(c=1, b={"$gt": 1}), {"$group": {"_id": "$a"}}], [[("c", 1), ("b", 1), ("a", 1)]]),
+    ([_gt(c=1, b=2), {"$group": {"_id": "$a"}}], [[("c", 1), ("b", 1), ("a", 1)]]),
 ]
 
 
@@ -740,7 +750,10 @@ def test_explain_of_a_group_over_an_index_in_sbe(
     the group reads, the `PROJECTION_COVERED` of its dependency projection
     over the `IXSCAN`, whose `ixseek` reads those key fields (a compound
     index read after a range on its first field, a `$bucket` over its own
-    indexed field). Fixed 2026-12-14."""
+    indexed field); a group with no accumulator is read through a
+    DISTINCT_SCAN only when the bounds before its key are one point each,
+    and over the points of an `$in` or a range on a descending index mongod
+    reads the `IXSCAN` and groups it in SBE. Fixed 2026-12-14."""
     assert _sbe_group_over_index(rust_mongo, pipeline, index, verbosity) == _sbe_group_over_index(
         mongod, pipeline, index, verbosity
     )
