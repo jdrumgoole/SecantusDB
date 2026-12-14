@@ -3004,7 +3004,10 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 // does its run here, or its counters are those of a sort of
                 // everything (measured 8.2.11, RM-516: 131400 bytes for the
                 // top 200 of 300 documents, not 197100).
-                if r.pipeline[taken + i].contains_key("$sort") {
+                // The sort a `$rankFusion` / `$scoreFusion` ends on is one.
+                if r.pipeline[taken + i].contains_key("$sort")
+                    || r.pipeline[taken + i].contains_key("$_secantusFuse")
+                {
                     if let Some(k) = secantus_core::aggregate::limit_for_pushdown(&after) {
                         prefix.push(doc! { "$limit": i64::try_from(k).unwrap_or(i64::MAX) });
                     }
