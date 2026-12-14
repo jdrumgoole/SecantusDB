@@ -184,10 +184,25 @@ pub fn set_metadata_stage(mut docs: Vec<Document>, spec: &Bson, vars: &Vars) -> 
         let mut score = None;
         let mut details = None;
         for (key, expr) in spec {
-            let v = crate::expressions::evaluate(d, expr, vars)?;
+            let v = crate::expressions::evaluate_or_missing(d, expr, vars)?;
             match key.as_str() {
-                "score" => score = Some(v),
-                "scoreDetails" => details = Some(v),
+                "score" => {
+                    // The score is a number (`setMetaFieldFromValue`).
+                    if as_score(&v).is_none() {
+                        let found = match v {
+                            Bson::Undefined => "missing",
+                            other => crate::query::bson_type_name(&other),
+                        };
+                        return Err(Fallback::mongo(
+                            14,
+                            format!("Meta field 'score' requires numeric type, found {found}"),
+                        )
+                        .with_folded(false));
+                    }
+                    // Held as a double (`setScore`).
+                    score = as_score(&v).map(Bson::Double);
+                }
+                "scoreDetails" => details = Some(if v == Bson::Undefined { Bson::Null } else { v }),
                 _ => return Err(Fallback::Defer),
             }
         }

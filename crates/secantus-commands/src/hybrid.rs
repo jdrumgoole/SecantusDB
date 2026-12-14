@@ -687,7 +687,43 @@ pub(crate) fn expand(pipeline: Vec<Bson>) -> Vec<Bson> {
             }
             ("$_secantusFuse", Bson::Document(fuse)) if fuse.get_str("kind") == Ok("rank") => {
                 for s in crate::explain::hybrid::rank_fuse(fuse) {
-                    out.push(Bson::Document(as_run(s)));
+                    out.push(Bson::Document(as_run(s, true)));
+                }
+            }
+            ("$_secantusScore", Bson::Document(spec))
+                if spec.get_str("normalization") != Ok("minMaxScaler") =>
+            {
+                let mut stages = crate::explain::hybrid::score(spec);
+                // What runs is the expression as the user wrote it, not
+                // the constant-folded one `explain` lists.
+                if let (Some(first), Some(expr)) = (stages.first_mut(), spec.get("score")) {
+                    if let Some(Bson::Document(m)) = first.get_mut("$setMetadata") {
+                        m.insert("score", expr.clone());
+                    }
+                }
+                for s in stages {
+                    out.push(Bson::Document(hide_metadata(as_run(s, true))));
+                }
+            }
+            ("$_secantusFusePrep", Bson::Document(prep))
+                if prep.get_str("kind") == Ok("score")
+                    && prep.get_str("normalization") != Ok("minMaxScaler") =>
+            {
+                // The score is in the documents' metadata as far as the
+                // wrapping `$replaceRoot`, which carries it past (and takes
+                // it out of the `$$ROOT` it wraps).
+                for s in crate::explain::hybrid::score_prep(prep) {
+                    out.push(Bson::Document(hide_metadata(as_run(s, true))));
+                }
+            }
+            ("$_secantusFuse", Bson::Document(fuse))
+                if fuse.get_str("kind") == Ok("score")
+                    && fuse.get_str("normalization") != Ok("minMaxScaler") =>
+            {
+                // The `$group` ahead of these dropped the metadata: only
+                // what `$setMetadata` sets after it is carried.
+                for s in crate::explain::hybrid::score_fuse(fuse) {
+                    out.push(Bson::Document(hide_metadata(as_run(s, false))));
                 }
             }
             ("$unionWith", Bson::Document(u)) => {
@@ -716,7 +752,7 @@ pub(crate) fn expand(pipeline: Vec<Bson>) -> Vec<Bson> {
 /// `$group` without the flag `explain` adds, the sort as its pattern, the
 /// metadata stage as the engine's, and the closing `$replaceRoot` carrying
 /// the score metadata past it.
-fn as_run(mut stage: Document) -> Document {
+fn as_run(mut stage: Document, carry: bool) -> Document {
     let Some(name) = stage.keys().next().cloned() else {
         return stage;
     };
@@ -739,7 +775,7 @@ fn as_run(mut stage: Document) -> Document {
             let spec = stage.remove("$setMetadata").unwrap_or(Bson::Null);
             doc! { "$_secantusSetMetadata": spec }
         }
-        "$replaceRoot" => doc! { "$_secantusCarry": { "stage": stage } },
+        "$replaceRoot" if carry => doc! { "$_secantusCarry": { "stage": stage } },
         _ => stage,
     }
 }
@@ -878,6 +914,40 @@ fn mentions(v: &Bson, kind: &str) -> bool {
     }
 }
 
+/// `$sort: {f: {$meta: "score"}}` -- now `{f: "$<SCORE>"}` -- sorts by the
+/// score, highest first.
+fn sort_by_score(stage: &mut Bson) {
+    if let Some(Bson::Document(spec)) = stage.as_document_mut().and_then(|d| d.get_mut("$sort")) {
+        let read = Bson::String(format!("${SCORE}"));
+        let rewritten: Document = spec
+            .iter()
+            .map(|(k, v)| {
+                if *v == read {
+                    (SCORE.to_string(), Bson::Int32(-1))
+                } else {
+                    (k.clone(), v.clone())
+                }
+            })
+            .collect();
+        *spec = rewritten;
+    }
+}
+
+/// A stage of a `$scoreFusion`'s expansion, which reads the score and its
+/// details as metadata, as a read of the hidden fields that stand for them.
+fn hide_metadata(stage: Document) -> Document {
+    let mut stage = Bson::Document(stage);
+    crate::agg_meta::replace(&mut stage, "score", SCORE);
+    crate::agg_meta::replace(&mut stage, "scoreDetails", SCORE_DETAILS);
+    if stage_name(&stage) == "$sort" {
+        sort_by_score(&mut stage);
+    }
+    match stage {
+        Bson::Document(d) => d,
+        _ => Document::new(),
+    }
+}
+
 fn unavailable(kind: &str) -> CommandError {
     err(
         40218,
@@ -922,25 +992,8 @@ fn rewrite_metadata(stages: &mut Vec<Bson>) -> Result<(), CommandError> {
             crate::agg_meta::replace(&mut stage, "score", SCORE);
             crate::agg_meta::replace(&mut stage, "scoreDetails", SCORE_DETAILS);
         }
-        // `$sort: {f: {$meta: "score"}}` -- now `{f: "$<SCORE>"}` -- sorts by
-        // the score, highest first.
         if name == "$sort" {
-            if let Some(Bson::Document(spec)) =
-                stage.as_document_mut().and_then(|d| d.get_mut("$sort"))
-            {
-                let read = Bson::String(format!("${SCORE}"));
-                let rewritten: Document = spec
-                    .iter()
-                    .map(|(k, v)| {
-                        if *v == read {
-                            (SCORE.to_string(), Bson::Int32(-1))
-                        } else {
-                            (k.clone(), v.clone())
-                        }
-                    })
-                    .collect();
-                *spec = rewritten;
-            }
+            sort_by_score(&mut stage);
         }
         if live && ends {
             // `$group` reads the metadata and drops it with the documents.

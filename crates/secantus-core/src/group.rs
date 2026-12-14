@@ -970,7 +970,7 @@ pub(crate) fn apply_acc(acc: &mut Acc, arg: &Bson, doc: &Document, vars: &Vars) 
         Acc::Last(slot) => *slot = Some(eval_or_missing(arg, doc, vars)?),
         Acc::Push(list) => {
             if let Some(v) = eval_or_missing(arg, doc, vars)? {
-                let size = crate::docstore::produced_size(arg, &v);
+                let size = counted_size(arg, &v);
                 list.push_sized(v, size)?;
             }
         }
@@ -978,7 +978,7 @@ pub(crate) fn apply_acc(acc: &mut Acc, arg: &Bson, doc: &Document, vars: &Vars) 
             let Some(v) = eval_or_missing(arg, doc, vars)? else {
                 return Ok(());
             };
-            let size = crate::docstore::produced_size(arg, &v);
+            let size = counted_size(arg, &v);
             list.add_sized(v, size)?;
         }
         Acc::MergeObjects(merged) => {
@@ -2603,9 +2603,20 @@ fn run_group(
     let mut index: HashMap<GKey, usize> = HashMap::new();
     let mut ids: Vec<Bson> = Vec::new();
     let mut states: Vec<Vec<Acc>> = Vec::new();
-    let input_stores = INPUT_STORES
+    let mut input_stores = INPUT_STORES
         .with(|s| s.borrow_mut().take())
         .filter(|st| st.len() == docs.len());
+    // The paths the key and the accumulators read of each document: a read
+    // inside a document a field holds is made on the storage it shares.
+    let read_paths: Vec<String> = {
+        let mut paths = Vec::new();
+        crate::docstore::paths_read(id_expr, &mut paths);
+        for c in &compiled {
+            crate::docstore::paths_read(c.arg, &mut paths);
+        }
+        paths.retain(|p| p.contains('.'));
+        paths
+    };
     // The input document each group began with.
     let mut first_of: Vec<usize> = Vec::new();
     OUTPUT_SHARED.with(|o| o.borrow_mut().clear());
@@ -2641,6 +2652,11 @@ fn run_group(
     for (at, d) in docs.iter().enumerate() {
         crate::deadline::check()?;
         let key_val = group_key(id_expr, d, vars)?;
+        if let Some(st) = input_stores.as_mut() {
+            for path in &read_paths {
+                st[at].read_path(d, path);
+            }
+        }
         let gk = gkey(&key_val)?;
         let mut began = false;
         let idx = match index.get(&gk) {
@@ -2667,6 +2683,7 @@ fn run_group(
                 i
             }
         };
+        ROW_STORE.with(|r| *r.borrow_mut() = input_stores.as_ref().map(|st| st[at].clone()));
         for (j, (c, acc)) in compiled.iter().zip(states[idx].iter_mut()).enumerate() {
             let before = acc_memory(acc);
             apply_acc(acc, c.arg, d, vars)?;
@@ -2674,7 +2691,7 @@ fn run_group(
             // kept it in, which shares its storage (RM-1100).
             let shared = match (&input_stores, began, c.op, c.arg.as_str()) {
                 (Some(st), true, "$first", Some(f)) if !f.contains('.') => {
-                    f.strip_prefix('$').map_or(0, |f| st[at].held_metadata(f))
+                    f.strip_prefix('$').map_or(0, |f| st[at].held_extra(f))
                 }
                 _ => 0,
             };
@@ -2727,6 +2744,10 @@ fn run_group(
         }
     }
 
+    ROW_STORE.with(|r| *r.borrow_mut() = None);
+    // What each group's `$push` counted its array at, with the input's
+    // storage behind it.
+    let mut pushed: Vec<Vec<(String, usize)>> = Vec::new();
     let spilled = !spills.is_empty();
     let out = if spilled {
         // What is still in memory is spilled too, and every group comes out
@@ -2738,23 +2759,47 @@ fn run_group(
         crate::group_spill::merge(spills, &accs, &shape, vars)?
     } else {
         let mut out = Vec::with_capacity(ids.len());
+        if input_stores.is_some() && !sbe {
+            pushed = states
+                .iter()
+                .map(|accs| {
+                    compiled
+                        .iter()
+                        .zip(accs)
+                        .filter_map(|(c, acc)| match acc {
+                            Acc::Push(list) => {
+                                Some((c.field.to_string(), memlimit::RC_VECTOR + list.mem))
+                            }
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .collect();
+        }
         for (id, accs) in ids.into_iter().zip(states) {
             let paired: Vec<(&str, Acc)> = compiled.iter().map(|c| c.field).zip(accs).collect();
             out.push(finalize(id, paired)?);
         }
         out
     };
-    let shared = match &input_stores {
+    let mut shared = match &input_stores {
         Some(st) if !spilled && first_of.len() == out.len() => {
             shared_metadata(st, &first_of, &compiled)
         }
         _ => Vec::new(),
     };
+    if !spilled && pushed.len() == out.len() && shared.len() == out.len() {
+        for (fields, sizes) in shared.iter_mut().zip(pushed) {
+            for (name, size) in sizes {
+                fields.push((name, 0, None, Some(size)));
+            }
+        }
+    }
     let shared_of = |at: usize, name: &str| -> usize {
         shared
             .get(at)
-            .and_then(|f| f.iter().find(|(n, _)| n == name))
-            .map_or(0, |(_, m)| *m)
+            .and_then(|f| f.iter().find(|(n, ..)| n == name))
+            .map_or(0, |(_, m, ..)| *m)
     };
     let wide = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
     memlimit::record_group(|| memlimit::GroupStats {
@@ -2767,14 +2812,34 @@ fn run_group(
             .iter()
             .enumerate()
             .map(|(at, d)| {
-                wide(memlimit::built_document_size_with(d, |name, v| {
-                    output_held(id_expr, &compiled, name, v) + shared_of(at, name)
-                }))
+                wide(memlimit::built_document_size_with(
+                    d,
+                    |name, v| match pushed_size(&shared, at, name) {
+                        Some(size) => size,
+                        None => output_held(id_expr, &compiled, name, v) + shared_of(at, name),
+                    },
+                ))
             })
             .sum(),
     });
     OUTPUT_SHARED.with(|o| *o.borrow_mut() = shared);
     Ok(out)
+}
+
+thread_local! {
+    /// The storage of the document a classic `$group` is accumulating, when
+    /// the stages ahead kept it.
+    static ROW_STORE: std::cell::RefCell<Option<crate::docstore::Stored>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `Value::getApproximateSize` of `v`, an accumulator's input: a field of the
+/// document it reads is the `Value` its storage holds.
+fn counted_size(arg: &Bson, v: &Bson) -> usize {
+    ROW_STORE.with(|r| match &*r.borrow() {
+        Some(st) => st.produced_size_reading(arg, v),
+        None => crate::docstore::produced_size(arg, v),
+    })
 }
 
 thread_local! {
@@ -2785,7 +2850,7 @@ thread_local! {
     /// What each document the last classic `$group` returned holds beyond
     /// its fields' own sizes: the metadata of a storage a `$first` took
     /// whole, by output field.
-    static OUTPUT_SHARED: std::cell::RefCell<Vec<Vec<(String, usize)>>> =
+    static OUTPUT_SHARED: std::cell::RefCell<Vec<Vec<SharedField>>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -2806,14 +2871,32 @@ impl Drop for InputStores {
     }
 }
 
-/// The metadata each group's `$first` of a whole field holds: that value is
-/// the first document's own `Value`, which shares the storage the document
-/// kept the field in (`$group`'s `$first` copies the `Value`).
+/// What the group `at` counted its `$push` array `name` at, when it did.
+fn pushed_size(shared: &[Vec<SharedField>], at: usize, name: &str) -> Option<usize> {
+    shared
+        .get(at)?
+        .iter()
+        .find(|(n, ..)| n == name)
+        .and_then(|(.., size)| *size)
+}
+
+/// A group's output field that is the first document's own `Value`: what
+/// it holds beyond its BSON, and the `Value` itself.
+type SharedField = (
+    String,
+    usize,
+    Option<crate::docstore::SharedValue>,
+    Option<usize>,
+);
+
+/// What each group's `$first` of a whole field holds: that value is the
+/// first document's own `Value`, which shares the storage the document kept
+/// the field in (`$group`'s `$first` copies the `Value`).
 fn shared_metadata(
     stores: &[crate::docstore::Stored],
     first: &[usize],
     compiled: &[Compiled],
-) -> Vec<Vec<(String, usize)>> {
+) -> Vec<Vec<SharedField>> {
     first
         .iter()
         .map(|&at| {
@@ -2822,8 +2905,10 @@ fn shared_metadata(
                 .filter(|c| c.op == "$first")
                 .filter_map(|c| {
                     let field = c.arg.as_str()?.strip_prefix('$')?;
-                    let held = stores.get(at)?.held_metadata(field);
-                    (held > 0 && !field.contains('.')).then(|| (c.field.to_string(), held))
+                    let st = stores.get(at)?;
+                    let held = st.held_extra(field);
+                    (!field.contains('.') && held > 0 && st.shared_value(field).is_some())
+                        .then(|| (c.field.to_string(), held, st.shared_value(field), None))
                 })
                 .collect()
         })
@@ -2942,11 +3027,13 @@ pub(crate) fn output_stores(spec: &Bson, out: &[Document]) -> Vec<crate::docstor
         .map(|(d, shared)| {
             let mut st = crate::docstore::Stored::reserved(d.len());
             for (name, v) in d {
-                let more = shared
-                    .iter()
-                    .find(|(n, _)| n == name)
-                    .map_or(0, |(_, m)| *m);
-                st.add_field(name, output_held(id_expr, &compiled, name, v) + more);
+                match shared.iter().find(|(n, ..)| n == name) {
+                    // The `Value` the group took whole, with its storage.
+                    Some((_, _, Some(value), _)) => st.add_shared(name, value.clone()),
+                    // An array the group pushed, as it counted it.
+                    Some((_, _, _, Some(size))) => st.add_field(name, *size),
+                    _ => st.add_field(name, output_held(id_expr, &compiled, name, v)),
+                }
             }
             st
         })

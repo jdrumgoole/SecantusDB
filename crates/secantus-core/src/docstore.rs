@@ -169,6 +169,11 @@ impl Held {
     }
 }
 
+/// A `Value` a document's cache holds, for another to hold too
+/// ([`Stored::shared_value`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedValue(Held);
+
 /// One document's storage.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stored {
@@ -437,14 +442,56 @@ impl Stored {
         self.append(name, Held::Bytes(held));
     }
 
-    /// The metadata the document the cached field `name` holds carries: a
-    /// value that shares a storage (a wrapped `$$ROOT`) counts it as the
-    /// storage does, wherever the value goes next (RM-1100).
-    pub fn held_metadata(&self, name: &str) -> usize {
+    /// What the document the cached field `name` holds carries beyond its
+    /// BSON, which a value that shares its storage counts as the storage
+    /// does, wherever the value goes next (RM-1100): its metadata, and --
+    /// once a stage wrote to it (`MutableDocument` cloned it) -- its cache.
+    /// A document still as it was read counts its BSON alone, for the
+    /// fields read from it are no part of its size.
+    pub fn held_extra(&self, name: &str) -> usize {
         match self.fields.iter().find(|(n, _)| n == name) {
-            Some((_, Held::Document(s))) => s.borrow().metadata,
+            Some((_, Held::Document(s))) => {
+                let s = s.borrow();
+                s.metadata
+                    + if s.modified {
+                        s.allocated + s.fields.iter().map(|(_, h)| h.size()).sum::<usize>()
+                    } else {
+                        0
+                    }
+            }
             _ => 0,
         }
+    }
+
+    /// The `Value` the cached field `name` holds, to be set on another
+    /// document ([`Stored::add_shared`]): a copy of it, which shares a
+    /// sub-document's storage.
+    pub fn shared_value(&self, name: &str) -> Option<SharedValue> {
+        match self.held_of(name)? {
+            // A document no stage wrote to counts its BSON and metadata
+            // alone, however many fields were read from it: those reads
+            // are no part of its size once it is a value a `$group` holds.
+            Held::Document(s) if !s.borrow().modified => {
+                let mut plain = s.borrow().clone();
+                plain.allocated = 0;
+                plain.fields.clear();
+                Some(SharedValue(Held::Document(Rc::new(RefCell::new(plain)))))
+            }
+            h @ Held::Document(_) => Some(SharedValue(h)),
+            _ => None,
+        }
+    }
+
+    /// `MutableDocument::addField` of a value another document shares.
+    pub fn add_shared(&mut self, name: &str, v: SharedValue) {
+        self.modified = true;
+        self.append(name, v.0);
+    }
+
+    /// A stage wrote to this document: a copy-on-write of its storage
+    /// (`MutableDocument` cloned it), whose cache is its own from then on.
+    pub fn mark_modified(&mut self) {
+        self.modified = true;
     }
 
     /// What the cached field `name`'s value holds, when it is cached: a
@@ -454,6 +501,18 @@ impl Stored {
             .iter()
             .find(|(n, _)| n == name)
             .map(|(_, h)| h.clone())
+    }
+
+    /// What the field at the dotted `path` holds, when each field on the way
+    /// is cached (a sub-document's storage is followed).
+    fn held_at(&self, path: &str) -> Option<Held> {
+        match path.split_once('.') {
+            None => self.held_of(path),
+            Some((top, rest)) => match self.fields.iter().find(|(n, _)| n == top)?.1 {
+                Held::Document(ref sub) => sub.borrow().held_at(rest),
+                _ => None,
+            },
+        }
     }
 
     /// `Value::getApproximateSize` of `v`, the value `expr` evaluated to
@@ -466,9 +525,8 @@ impl Stored {
 
     fn produced_reading(&self, expr: &Bson, v: &Bson) -> Held {
         match (expr, v) {
-            (Bson::String(p), _) if p.starts_with('$') && !p.starts_with("$$") => p[1..]
-                .split_once('.')
-                .map_or_else(|| self.held_of(&p[1..]), |_| None)
+            (Bson::String(p), _) if p.starts_with('$') && !p.starts_with("$$") => self
+                .held_at(&p[1..])
                 .unwrap_or_else(|| Held::Bytes(held(v))),
             (Bson::Document(e), Bson::Document(d)) if is_object_expression(e) => {
                 let mut s = Stored::built();
@@ -638,12 +696,51 @@ fn produced_over(expr: &Bson, v: &Bson, root: Option<&Rc<RefCell<Stored>>>) -> H
         (Bson::Document(e), Bson::Document(d))
             if e.len() == 1 && e.contains_key("$mergeObjects") =>
         {
+            // Each field is the `Value` of the argument that set it last,
+            // which shares what that document's cache holds for it.
+            let mut sources: Vec<(String, Held)> = Vec::new();
+            let args: Vec<&Bson> = match e.get("$mergeObjects") {
+                Some(Bson::Array(a)) => a.iter().collect(),
+                Some(one) => vec![one],
+                None => Vec::new(),
+            };
+            for arg in args {
+                let from = match (arg, root) {
+                    (Bson::String(p), Some(r)) if p == "$$ROOT" || p == "$$CURRENT" => {
+                        Some(Rc::clone(r))
+                    }
+                    (Bson::String(p), Some(r)) if p.starts_with('$') && !p.starts_with("$$") => {
+                        r.borrow().shared(&p[1..])
+                    }
+                    _ => None,
+                };
+                if let Some(from) = from {
+                    for (n, h) in &from.borrow().fields {
+                        match sources.iter_mut().find(|(k, _)| k == n) {
+                            Some((_, old)) => *old = h.clone(),
+                            None => sources.push((n.clone(), h.clone())),
+                        }
+                    }
+                }
+            }
             let mut s = Stored::built();
             for (k, val) in d {
                 s.modified = true;
-                s.append(k, Held::read(val));
+                let held = sources
+                    .iter()
+                    .find(|(n, _)| n == k)
+                    .map_or_else(|| Held::read(val), |(_, h)| h.clone());
+                s.append(k, held);
             }
             Held::Document(Rc::new(RefCell::new(s)))
+        }
+        // `$reduce` answers with what its last `in` made (an empty input
+        // answers with the `initialValue`, which `in` did not make).
+        (Bson::Document(e), v) if e.len() == 1 && e.contains_key("$reduce") => {
+            match e.get_document("$reduce").ok().and_then(|r| r.get("in")) {
+                Some(body) => produced_over(body, v, root),
+                None => Held::Bytes(held(v)),
+            }
         }
         (Bson::Array(es), Bson::Array(vs)) if es.len() == vs.len() => Held::Array(
             es.iter()
