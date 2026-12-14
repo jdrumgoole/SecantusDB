@@ -296,7 +296,7 @@ fn score(spec: &Document) -> Vec<Document> {
 
 /// The end of one `$rankFusion` input pipeline: each document's rank there,
 /// and its weighted reciprocal.
-fn rank_prep(spec: &Document) -> Vec<Document> {
+pub(crate) fn rank_prep(spec: &Document) -> Vec<Document> {
     let name = spec.get_str("name").unwrap_or_default();
     let rank = format!("{name}_rank");
     let mut out = vec![
@@ -357,7 +357,7 @@ fn score_prep(spec: &Document) -> Vec<Document> {
 }
 
 /// `$rankFusion`'s end: one document per `_id`, its ranks summed.
-fn rank_fuse(spec: &Document) -> Vec<Document> {
+pub(crate) fn rank_fuse(spec: &Document) -> Vec<Document> {
     let names = strings(spec, "names");
     let weights = numbers(spec, "weights");
     let details = flag(spec, "details");

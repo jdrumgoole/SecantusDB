@@ -1,0 +1,222 @@
+"""What a `$rankFusion` reports once it runs as the stages mongod desugars it
+into (RM-830, 2026-12-14), and what is left, compared with a live mongod."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+MEMORY = (
+    "maxTotalMemoryUsageBytes",
+    "maxFunctionMemoryUsageBytes",
+    "totalOutputDataSizeBytes",
+    "totalDataSizeSortedBytesEstimate",
+    "maxAccumulatorMemoryUsageBytes",
+)
+
+SORT_A = [{"$sort": {"x": 1}}]
+SORT_B = [{"$match": {"x": {"$gt": 2}}}, {"$sort": {"y": -1, "x": 1}}, {"$limit": 4}]
+SORT_C = [{"$sort": {"s": 1, "_id": -1}}]
+
+
+def _fusion(pipelines: dict, **options: Any) -> dict:
+    return {"$rankFusion": {"input": {"pipelines": pipelines}, **options}}
+
+
+def _stats(client: Any, pipeline: list, n: int = 6) -> list:
+    """The memory figures of every stage, in order, those of a `$unionWith`'s
+    pipeline in line."""
+    client.drop_database("rm830f")
+    db = client.rm830f
+    db.d.insert_many(
+        [
+            {"_id": i, "x": i, "y": (i * 7) % 5, "s": f"str{i % 4}" * (1 + i % 3)}
+            for i in range(1, n + 1)
+        ]
+    )
+    reply = db.command(
+        "explain",
+        {"aggregate": "d", "pipeline": pipeline, "cursor": {}},
+        verbosity="executionStats",
+    )
+    out: list = []
+
+    def walk(stages: list) -> None:
+        for stage in stages:
+            name = next(iter(stage))
+            figures = {k: v for k, v in stage.items() if k in MEMORY}
+            if figures:
+                out.append((name, figures))
+            if name == "$unionWith":
+                walk(stage[name]["pipeline"])
+
+    walk(reply["stages"])
+    return out
+
+
+FUSIONS = {
+    "plain": [_fusion({"a": SORT_A, "b": SORT_B})],
+    "details": [_fusion({"a": SORT_A, "b": SORT_B}, scoreDetails=True)],
+    "weights": [_fusion({"a": SORT_A, "b": SORT_B}, combination={"weights": {"a": 2, "b": 0.5}})],
+    "three": [_fusion({"a": SORT_A, "b": SORT_B, "c": SORT_C}, scoreDetails=True)],
+    "one": [_fusion({"a": SORT_A})],
+}
+
+
+@pytest.mark.backlog_fixed("RM-830")
+@pytest.mark.parametrize("n", [6, 25])
+@pytest.mark.parametrize("name", sorted(FUSIONS))
+def test_a_rank_fusions_stages_report_their_memory_as_mongod_does(
+    rust_mongo: Any, mongod: Any, name: str, n: int
+) -> None:
+    """mongod 8.2.11 counts the documents its `$rankFusion` desugars into: the
+    window of each input (`maxTotalMemoryUsageBytes`), the `$group` and its
+    output, and the `$sort` of the score (`totalDataSizeSortedBytesEstimate`),
+    each a storage the stages before it built. This server ran the fusion in
+    code of its own and reported the window 1158 against 2152, the group's
+    `docs` 1470 against 3096, and no sort at all."""
+    pipeline = FUSIONS[name]
+    want = _stats(mongod, pipeline, n)
+    assert want and _stats(rust_mongo, pipeline, n) == want
+
+
+def _user_desugared(client: Any) -> list:
+    wrap = {"$replaceRoot": {"newRoot": {"docs": "$$ROOT"}}}
+
+    def rank(name: str) -> list:
+        return [
+            wrap,
+            {
+                "$_internalSetWindowFields": {
+                    "sortBy": {"order": 1},
+                    "output": {name + "_rank": {"$rank": {}}},
+                }
+            },
+            {
+                "$addFields": {
+                    name + "_score": {"$divide": [1, {"$add": ["$" + name + "_rank", 60]}]}
+                }
+            },
+        ]
+
+    pipeline = [
+        *SORT_A,
+        *rank("a"),
+        {"$unionWith": {"coll": "d", "pipeline": [*SORT_B, *rank("b")]}},
+        {
+            "$group": {
+                "_id": "$docs._id",
+                "docs": {"$first": "$docs"},
+                "a_score": {"$max": {"$ifNull": ["$a_score", 0]}},
+            }
+        },
+    ]
+    return _stats(client, pipeline)
+
+
+@pytest.mark.backlog_fixed("RM-830")
+def test_a_window_a_score_and_a_union_ahead_of_a_group_keep_the_held_root(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """The stages of a fusion written out: a per-document stage right behind
+    an internal window, and a `$unionWith` between the windows and the
+    `$group`, each used to drop the storage a `$first` of the wrapped root
+    holds (mongod 8.2.11: `docs` 3096; this server 1470)."""
+    want = _user_desugared(mongod)
+    assert want and _user_desugared(rust_mongo) == want
+
+
+SCORE_FUSION = {
+    "$scoreFusion": {
+        "input": {
+            "pipelines": {
+                "a": [{"$score": {"score": "$x"}}],
+                "b": [
+                    {"$match": {"x": {"$lt": 5}}},
+                    {"$score": {"score": {"$multiply": ["$x", 2]}}},
+                ],
+            },
+            "normalization": "none",
+        }
+    }
+}
+
+
+@pytest.mark.backlog("RM-10007")
+def test_a_score_fusions_group_and_sort_report_their_memory_as_mongod_does(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """mongod 8.2.11's `$scoreFusion` desugars into a `$group` (its
+    `maxAccumulatorMemoryUsageBytes` 4002 / 3250, `totalOutputDataSizeBytes`
+    8242 for six documents) and a `$sort` of 7254; this server runs it in code
+    of its own and reports neither."""
+    want = _stats(mongod, [SCORE_FUSION])
+    assert want and _stats(rust_mongo, [SCORE_FUSION]) == want
+
+
+@pytest.mark.backlog("RM-10008")
+def test_a_sort_behind_a_rank_fusion_counts_the_storage_the_fusion_left(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """mongod 8.2.11: `[<fusion>, {$sort: {y: 1, _id: 1}}, {$limit: 3}]`
+    sorts 1854 bytes (the fusion's closing `$replaceRoot` takes the `docs` a
+    `$first` held, its storage and metadata); this server counts the BSON, 567."""
+    pipeline = [FUSIONS["plain"][0], {"$sort": {"y": 1, "_id": 1}}, {"$limit": 3}]
+    want = _stats(mongod, pipeline)
+    assert want and _stats(rust_mongo, pipeline) == want
+
+
+@pytest.mark.backlog("RM-10009")
+def test_a_match_behind_a_rank_fusion_moves_in_front_of_its_closing_stages(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """mongod 8.2.11 moves a `$match` on `y` behind a `$rankFusion` ahead of
+    the fusion's score stages (rewritten to `docs.y`, past the `$sort`), so
+    its `$sort` counts the four documents that match, 5564 bytes, not six;
+    this server runs the `$match` last and sorts all six, 8346."""
+    pipeline = [FUSIONS["plain"][0], {"$match": {"y": {"$gt": 1}}}]
+    want = _stats(mongod, pipeline)
+    assert want and _stats(rust_mongo, pipeline) == want
+
+
+def _union_names(client: Any) -> list:
+    client.drop_database("rm830u")
+    db = client.rm830u
+    db.d.insert_many([{"_id": i, "x": i, "y": (i * 7) % 5} for i in range(1, 7)])
+    reply = db.command(
+        "explain",
+        {
+            "aggregate": "d",
+            "pipeline": [
+                {"$limit": 1},
+                {"$unionWith": {"coll": "d", "pipeline": [FUSIONS["plain"][0]]}},
+            ],
+            "cursor": {},
+        },
+        verbosity="executionStats",
+    )
+    names: list = []
+
+    def walk(stages: list) -> None:
+        for stage in stages:
+            names.append(next(iter(stage)))
+            if "$unionWith" in stage:
+                walk(stage["$unionWith"]["pipeline"])
+
+    for stage in reply["stages"]:
+        if "$unionWith" in stage:
+            walk(stage["$unionWith"]["pipeline"])
+    return names
+
+
+@pytest.mark.backlog("RM-10010")
+def test_a_union_with_a_rank_fusion_lists_the_stages_it_desugars_into(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """mongod 8.2.11 lists (under `executionStats`) a `$rankFusion` inside a
+    `$unionWith`'s pipeline as the stages it desugars into, the `$unionWith`
+    of its second input too, behind a `$cursor`; this server lists that inner
+    pipeline as the user wrote it (`$match`, `$sort`, `$limit`)."""
+    want = _union_names(mongod)
+    assert want and _union_names(rust_mongo) == want

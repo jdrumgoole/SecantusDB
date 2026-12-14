@@ -2902,6 +2902,15 @@ fn output_held(id_expr: &Bson, compiled: &[Compiled], name: &str, v: &Bson) -> u
                     .map(|item| produced_size(c.arg, item))
                     .sum::<usize>()
         }
+        // `$mergeObjects` merges its documents into a `MutableDocument`
+        // (`AccumulatorMergeObjects`), a storage built a field at a time.
+        (Some(c), Bson::Document(d)) if c.op == "$mergeObjects" => {
+            let mut s = Stored::built();
+            for (k, fv) in d {
+                s.set_field(k, held(fv));
+            }
+            s.approximate()
+        }
         _ => held(v),
     }
 }
