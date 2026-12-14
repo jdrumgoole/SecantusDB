@@ -400,6 +400,9 @@ pub struct TickTail {
     /// For each [`TailStage::Many`], how many documents it passes on for
     /// each it takes, in order, and how many it has taken.
     pub each: Vec<(std::sync::Arc<[usize]>, usize)>,
+    /// How many times the source under the stages has been asked, the
+    /// end's ask included.
+    pub pulled: usize,
 }
 
 impl TickTail {
@@ -408,6 +411,7 @@ impl TickTail {
     fn pull(&mut self, i: usize, ticks: &mut u64) -> bool {
         *ticks += 1;
         if i == 0 {
+            self.pulled += 1;
             if self.left == 0 {
                 return false;
             }
@@ -1972,20 +1976,33 @@ fn report_counts(
     // through the cursor stage, which loads a buffer, a global lock, as they
     // reach the end of the last one; a `getMore` that loads any restores its
     // saved executor, one check more (RM-1101).
-    if let Some(mut loads) = counts.group_loads.clone() {
-        loads.pull(returned + usize::from(found_end))?;
-        cursors.update_counts(cursor_id, |c| c.group_loads = Some(loads));
-    }
+    let mut group_loads = counts.group_loads.clone();
     // The `$sort` after the cursor stage passes on each document with one
     // `getNext`, and one more finds its end, each a tick of the pipeline's
     // checker, which goes on from the batch before (RM-360).
     if let Some(ticks) = counts.ticks {
-        secantus_core::deadline::resume_ticks(ticks);
         let mut tail = counts.tail.clone();
+        let mut pulls = returned + usize::from(found_end);
         let n = match tail.as_mut() {
-            Some(t) => t.batch(batch_size.filter(|n| *n > 0).map(|n| n as usize)).0,
+            Some(t) => {
+                let before = t.pulled;
+                let (n, _) = t.batch(batch_size.filter(|n| *n > 0).map(|n| n as usize));
+                // The buffers are loaded for what the `$skip`s and
+                // `$limit`s pulled from the groups, not for what they
+                // returned (RM-1101).
+                pulls = t.pulled - before;
+                n
+            }
             None => (counts.tick_streams.max(1) * (returned + usize::from(found_end))) as u64,
         };
+        // A `$group` and its `$project` outside a transaction: the stages
+        // pull through the cursor stage, which loads a buffer, a global
+        // lock, as they reach the end of the last one; a `getMore` that
+        // loads any restores its saved executor, one check more (RM-1101).
+        if let Some(loads) = group_loads.as_mut() {
+            loads.pull(pulls)?;
+        }
+        secantus_core::deadline::resume_ticks(ticks);
         secantus_core::deadline::tick_stages(n)?;
         secantus_core::deadline::pipeline_counted();
         let left = secantus_core::deadline::ticks_to_check();
@@ -1993,6 +2010,11 @@ fn report_counts(
             c.ticks = Some(left);
             c.tail = tail;
         });
+    } else if let Some(loads) = group_loads.as_mut() {
+        loads.pull(returned + usize::from(found_end))?;
+    }
+    if let Some(loads) = group_loads {
+        cursors.update_counts(cursor_id, |c| c.group_loads = Some(loads));
     }
     let Some(mut loads) = counts.loads.clone() else {
         return Ok(());
@@ -2761,6 +2783,7 @@ mod tick_tail_tests {
         let mut t = TickTail {
             stages: vec![TailStage::Skip(7)],
             left: 300,
+            pulled: 0,
             each: Vec::new(),
         };
         assert_eq!(t.batch(None), (294 + 301, 293));
@@ -2769,6 +2792,7 @@ mod tick_tail_tests {
         let mut t = TickTail {
             stages: vec![TailStage::Limit(2)],
             left: 3,
+            pulled: 0,
             each: Vec::new(),
         };
         assert_eq!(t.batch(None), (5, 2));
@@ -2776,6 +2800,7 @@ mod tick_tail_tests {
         let mut t = TickTail {
             stages: vec![TailStage::Limit(5)],
             left: 10,
+            pulled: 0,
             each: Vec::new(),
         };
         assert_eq!(t.batch(Some(3)), (6, 3));
@@ -2794,6 +2819,7 @@ mod tick_tail_tests {
                 keeps: false,
             }],
             left: 4,
+            pulled: 0,
             each: vec![([0, 1, 0, 1].into(), 0)],
         };
         assert_eq!(t.batch(None), (3 + 5, 2));
@@ -2811,6 +2837,7 @@ mod tick_tail_tests {
                 keeps: false,
             }],
             left: 3,
+            pulled: 0,
             each: vec![([2, 0, 3].into(), 0)],
         };
         assert_eq!(t.batch(Some(3)), (3 + 3, 3));

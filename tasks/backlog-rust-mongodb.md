@@ -889,10 +889,10 @@ These are explicit non-goals. Don't add them without a reason.
         leading `$skip` or `$limit`, with a `$match` mongod copies ahead of
         a `$redact`, or before a `$bucket` or `$sortByCount`): a
         `$group` or `$count` with other stages after it, an SBE `$group`
-        with stages after it other than a `$sort` or (since 2026-12-10,
-        when the first batch returns every group) stages that pass on one
-        document for each -- its `getMore`s load further buffers, not
-        modelled, and a `$group` on an indexed field still prints none --,
+        with stages after it other than a `$sort` or (since 2026-12-10)
+        stages that pass on one document for each, `$skip`s and `$limit`s
+        (since 2026-12-14, its `getMore`s loading further buffers too) -- a
+        `$group` on an indexed field still prints none --,
         a `$sort` with stages after it
         but a `$limit`, a `$lookup` (the shapes below), a `$sample`,
         `$unionWith` or `$facet` outside the shapes below, a `$geoNear` or
@@ -1332,13 +1332,16 @@ These are explicit non-goals. Don't add them without a reason.
       (`[$project, {$or: [{x: {$lt: 9}}, {s: {$exists: true}}]}]` counts
       11 and 11 over 700), a split with a stage besides the two, and a
       `$match` ahead of the `$project` too.
-      Still open (the gap test is
-      `test_a_grouped_getmore_with_a_skip_or_a_limit_counts_its_interrupt_checks`,
-      24 shapes, mongod 8.2.11 2026-12-14: 10 then 2 for 130 groups behind a
-      `$skip` of 5, 10 then 3 behind a `$limit` of 150, 5 for a `$limit` of
-      20, 8, 6 then 2 at a batch of 50; this server prints none): an SBE
-      `$group` and `$project` followed by a `$skip` or a `$limit` whose
-      cursor stays open. The `$lookup` shapes above stay open too.
+      Closed 2026-12-14 (`test_a_grouped_getmore_with_a_skip_or_a_limit_counts_
+      its_interrupt_checks`, 24 shapes, and sweeps of about 240 more, in a
+      transaction too): an SBE `$group` and `$project` followed by a `$skip`
+      or a `$limit`, whose cursor stays open or not. mongod's optimizer moves
+      the `$skip` or `$limit` ahead of the `$project` (explain:
+      `[$cursor, $skip, $project]`); the stages are pulled as a `$sort`'s tail
+      is (`TickTail`), over the groups the cursor stage holds (a `$skip`
+      returns fewer), and the cursor stage's buffers load for each pull of it,
+      a dropped group costing one tick and a grant at each buffer's end.
+      The `$lookup` shapes above stay open.
       A
       foreign collection with a sparse, partial, hashed, compound or
       wildcard index, or a join under a collation, counts as mongod's
@@ -1356,7 +1359,7 @@ These are explicit non-goals. Don't add them without a reason.
       checker, with the plan cache's entry shared by queries of one shape
       (`test_a_lookup_whose_sub_pipeline_blocks_counts_its_interrupt_checks`,
       `test_a_lookup_followed_by_a_lookup_or_an_unwind_counts_its_interrupt_checks`).
-      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_grouped_getmore_with_a_skip_or_a_limit_counts_its_interrupt_checks
+      Verify: none -- the lines listed above that still print none, each checked against a probe of its own
       Backlog-ID: RM-1101
 - [ ] **A `createIndexes` that fails, and the other DDL, print no
       `numInterruptChecks`.** mongod 8.2.11 counts `create` 13 and `drop` 17

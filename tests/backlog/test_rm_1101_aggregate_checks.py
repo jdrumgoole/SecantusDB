@@ -3590,7 +3590,7 @@ _GROUPED_TAIL = {
 }
 
 
-@pytest.mark.backlog("RM-1101")
+@pytest.mark.backlog_fixed("RM-1101")
 @pytest.mark.parametrize("batch", [None, 50])
 @pytest.mark.parametrize("n", [130, 300])
 @pytest.mark.parametrize("label", list(_GROUPED_TAIL))
@@ -3603,8 +3603,17 @@ def test_a_grouped_getmore_with_a_skip_or_a_limit_counts_its_interrupt_checks(
     20, 8, 6 then 2 for batches of 50). The stages tick as they pull and the
     cursor stage's buffers are loaded as they are pulled
     (`test_a_grouped_getmore_outside_a_transaction_counts_its_interrupt_checks`)
-    but a `$skip` and a `$limit` change what is pulled, and when. This server
-    prints none."""
+    but a `$skip` and a `$limit` change what is pulled, and when. Closed
+    2026-12-14: the stages are one `TickTail` over the groups, as a `$sort`'s
+    are, and the buffers load for the pulls it makes of the cursor stage
+    (`GroupLoads`), over the groups the cursor stage holds, not the fewer a
+    `$skip` returns. mongod's optimizer moves a `$skip` or `$limit` ahead of
+    the `$project` (explain: `[$cursor, $skip, $project]`), which
+    `hoist_runnable` already does, so a dropped group costs one tick (the
+    cursor stage's) and a returned one three. Swept over 240 more shapes
+    (50 to 700 groups, batches of 7, 40, 150, a `$skip` and a `$limit` side
+    by side and apart, behind a `$set`, in a transaction) with no
+    difference. This server printed none."""
 
     def lines(client: Any, is_mongod: bool) -> list:
         def op(db: Any) -> None:
