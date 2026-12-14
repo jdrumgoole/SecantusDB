@@ -3201,6 +3201,11 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                     .then(|| count_seek(&plan).or_else(|| points_seek(&plan)))
                     .flatten()
                     .or_else(|| fetch_seek(&plan))
+                    .or_else(|| {
+                        (tried.len() <= 1)
+                            .then(|| group_fetch_seek(&plan))
+                            .flatten()
+                    })
             } else {
                 None
             };
@@ -3351,17 +3356,15 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                                 .lookups
                                 .iter()
                                 .filter_map(|l| l.get_str("as").ok())
-                                .map(|a| a.split('.').next().unwrap_or(a))
+                                // A dotted `as` sets a path of the document
+                                // the scan reads: its root is not a field
+                                // the plan leaves to the join.
+                                .filter(|a| !a.contains('.'))
                                 .collect();
                             let asked = reads.iter().any(|r| roots.contains(&r.as_str()));
-                            // Only a plain `as` of the one join is measured.
-                            if asked
-                                && (front.lookups.len() != 1
-                                    || front.lookups[0]
-                                        .get_str("as")
-                                        .is_ok_and(|a| a.contains('.'))
-                                    || locals.iter().any(|l| roots.contains(l)))
-                            {
+                            // A join that reads another's `as` is not
+                            // measured.
+                            if asked && locals.iter().any(|l| roots.contains(l)) {
                                 return None;
                             }
                             let scanned: std::collections::BTreeSet<String> = reads
@@ -3385,7 +3388,10 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                             if !projected {
                                 return None;
                             }
-                            (Some(scanned), asked)
+                            // The joins read them all; the scan only
+                            // the ones that are not an `as` (the build
+                            // takes those out).
+                            (Some(reads.clone()), asked)
                         }
                         None => (None, false),
                     };
@@ -3922,83 +3928,144 @@ fn fetch_seek(plan: &Node) -> Option<sbe::Seek> {
         .or_else(|| generic_seek(ix, described, Some(filter.clone()), true))
 }
 
-/// The `ixscan_generic` mongod 8.2.11 builds under that `FETCH` when the
-/// intervals are not all points (RM-861: `{b: {$ne: 1}}`, `$nin`): one
-/// scan over the `IndexBounds`, which seeks past each gap between them.
-/// Built for the one-field forward indexes [`fetch_seek`] serves.
+/// The `ixscan_generic` mongod 8.2.11 builds when the intervals are not
+/// all seekable one by one (RM-861: `{b: {$ne: 1}}`, `$nin`; RM-543: a
+/// range on two fields): one scan over the `IndexBounds` of every field,
+/// which seeks past each gap between them as the `IndexBoundsChecker`
+/// says (`sbe/bounds_checker.rs`). Built for the forward or backward
+/// scans of plain indexes on top-level fields that [`fetchable`] and
+/// [`fetch_seek`] serve.
 fn generic_seek(
     ix: &node::IxScan,
     described: Document,
     fetch_filter: Option<Document>,
     fetched: bool,
 ) -> Option<sbe::Seek> {
-    let [(field, dir)] = ix.index.fields()[..] else {
-        return None;
-    };
-    let [list] = &ix.bounds[..] else {
-        return None;
-    };
-    if list.len() < 2 {
+    use sbe::bounds_checker::{GenericBounds, Interval};
+    let fields = ix.index.fields();
+    if fields.is_empty() || ix.bounds.len() != fields.len() || ix.bounds.iter().any(Vec::is_empty) {
         return None;
     }
-    let descending = dir < 0;
-    let seek_key = |value: &Bson, before: bool| -> Option<Vec<u8>> {
-        let mut key = crate::key_string::encode_key(&[(value, descending)], None).ok()?;
-        key.pop();
-        key.push(if before { 1 } else { 254 });
-        Some(key)
-    };
-    // The bounds are ascending: a descending index reads them last first,
-    // each from its high end.
-    let ordered: Vec<&bounds::Interval> = if descending {
-        list.iter().rev().collect()
-    } else {
-        list.iter().collect()
-    };
-    let mut intervals = Vec::with_capacity(list.len());
-    for one in ordered {
-        let (lo, lo_incl, hi, hi_incl) = if descending {
-            (&one.hi, one.hi_incl, &one.lo, one.lo_incl)
-        } else {
-            (&one.lo, one.lo_incl, &one.hi, one.hi_incl)
+    // One field with one interval is a seek, not this.
+    if fields.len() == 1 && ix.bounds[0].len() < 2 {
+        return None;
+    }
+    // The checker holds each field's intervals in the scan's order. The
+    // plan's are ascending: a field the scan reads descending (a descending
+    // index read forward, an ascending one read backward) reads them last
+    // first, each from its high end.
+    let mut per_field = Vec::with_capacity(fields.len());
+    let mut descending = Vec::with_capacity(fields.len());
+    for (list, (_, dir)) in ix.bounds.iter().zip(&fields) {
+        let key_desc = *dir < 0;
+        descending.push(key_desc);
+        let against = key_desc != ix.backward;
+        let one = |i: &bounds::Interval| {
+            if against {
+                Interval {
+                    start: i.hi.clone(),
+                    end: i.lo.clone(),
+                    start_incl: i.hi_incl,
+                    end_incl: i.lo_incl,
+                }
+            } else {
+                Interval {
+                    start: i.lo.clone(),
+                    end: i.hi.clone(),
+                    start_incl: i.lo_incl,
+                    end_incl: i.hi_incl,
+                }
+            }
         };
-        intervals.push((seek_key(lo, lo_incl)?, seek_key(hi, !hi_incl)?));
+        let intervals: Vec<Interval> = if against {
+            list.iter().rev().map(one).collect()
+        } else {
+            list.iter().map(one).collect()
+        };
+        per_field.push(intervals);
     }
-    // A backward scan reads the same intervals last first, each from its
-    // far end.
-    if ix.backward {
-        intervals.reverse();
-        for (low, high) in &mut intervals {
-            std::mem::swap(low, high);
-        }
-    }
+    let checker = GenericBounds {
+        fields: per_field,
+        descending,
+        backward: ix.backward,
+    };
     // `IndexBounds::toString`: each field's intervals as the plan's
     // `indexBounds` lists them.
-    let shown = described
-        .get_document("indexBounds")
-        .ok()?
-        .get_array(field)
-        .ok()?;
-    let shown: Vec<&str> = shown.iter().filter_map(Bson::as_str).collect();
-    let generic = format!("field #0['{field}']: {}", shown.join(", "));
-    let (low, high) = intervals[0].clone();
+    let shown_bounds = described.get_document("indexBounds").ok()?;
+    let mut parts = Vec::with_capacity(fields.len());
+    for (at, (field, _)) in fields.iter().enumerate() {
+        let shown = shown_bounds.get_array(field).ok()?;
+        let shown: Vec<&str> = shown.iter().filter_map(Bson::as_str).collect();
+        parts.push(format!("field #{at}['{field}']: {}", shown.join(", ")));
+    }
+    let generic = parts.join(", ");
+    let start = checker_start(&checker)?;
+    let pattern: Vec<String> = fields
+        .iter()
+        .map(|(field, dir)| format!("\"{field}\" : {dir}"))
+        .collect();
     Some(sbe::Seek {
-        low,
-        high,
+        low: start.clone(),
+        high: start.clone(),
         keys: sbe::IndexKeys {
-            fields: vec![(field.to_string(), descending)],
+            fields: fields
+                .iter()
+                .map(|(field, dir)| (field.to_string(), *dir < 0))
+                .collect(),
             backward: ix.backward,
             multikey: false,
         },
         index: ix.index.name.clone(),
-        key_pattern: format!("{{\"{field}\" : {dir}}}"),
+        key_pattern: format!("{{{}}}", pattern.join(", ")),
         described,
         fetch_filter,
         fetched,
         skip_under: None,
-        intervals,
-        generic: Some(generic),
+        intervals: vec![(start.clone(), start)],
+        generic: Some((generic, checker)),
     })
+}
+
+/// The KeyString the scan first seeks to, for the fields the plan prints.
+fn checker_start(bounds: &sbe::bounds_checker::GenericBounds) -> Option<Vec<u8>> {
+    let checker = sbe::bounds_checker::Checker::new(bounds);
+    sbe::bounds_checker::seek_key(&checker.start_seek_point()?, bounds)
+}
+
+/// The `FETCH` with no filter of its own over an `IXSCAN` that a group
+/// reading fields sits on (RM-071): the `nlj` of an index scan and a `seek`
+/// of each document that reads the group's fields, built as a `find`'s
+/// fetch is ([`find_fetch_seek`]) without its paging.
+fn group_fetch_seek(plan: &Node) -> Option<sbe::Seek> {
+    // The dependency projection the group's fields make is not a stage of
+    // the slot-based plan (the scan reads only those fields).
+    let plan = match plan {
+        Node::Projection {
+            name: "PROJECTION_SIMPLE",
+            input,
+            ..
+        } => input,
+        plan => plan,
+    };
+    let Node::Fetch {
+        filter: None,
+        input,
+    } = plan
+    else {
+        return None;
+    };
+    let Node::IxScan(ix) = &**input else {
+        return None;
+    };
+    if !fetchable(ix) {
+        return None;
+    }
+    let mut described = Node::IxScan(ix.clone()).to_doc(None);
+    described.remove("stage");
+    let mut seek = index_seek(ix, described.clone(), None, true)
+        .or_else(|| generic_seek(ix, described, None, true))?;
+    seek.skip_under = Some(false);
+    Some(seek)
 }
 
 /// The `FETCH` over an `IXSCAN` mongod 8.2.11 builds for a `find` under
@@ -4026,7 +4093,10 @@ fn find_fetch_seek(plan: &Node) -> Option<sbe::Seek> {
     }
     let mut described = Node::IxScan(ix.clone()).to_doc(None);
     described.remove("stage");
-    let mut seek = index_seek(ix, described, filter.clone(), true)?;
+    // Bounds that cannot be seeked one by one (`$ne`, a range on two
+    // fields) are an `ixscan_generic` under the `FETCH` too (RM-543).
+    let mut seek = index_seek(ix, described.clone(), filter.clone(), true)
+        .or_else(|| generic_seek(ix, described, filter.clone(), true))?;
     seek.skip_under = Some(skip_under);
     Some(seek)
 }

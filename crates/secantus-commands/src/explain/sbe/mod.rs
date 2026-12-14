@@ -30,6 +30,7 @@
 //! explained in the classic shape (`tasks/backlog-rust-mongodb.md`, RM-071,
 //! RM-543).
 
+pub(crate) mod bounds_checker;
 mod corr;
 mod expr;
 mod filter;

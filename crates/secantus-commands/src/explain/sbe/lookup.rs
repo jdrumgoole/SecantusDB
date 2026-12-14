@@ -275,18 +275,32 @@ pub(super) fn build(
     nothing: bool,
     group: Option<&Document>,
 ) -> Option<Plan> {
+    // The scan reads the fields a `$group` reads that no join sets.
+    let as_roots: Vec<&str> = joins
+        .iter()
+        .filter(|j| !j.as_field.contains('.'))
+        .map(|j| j.as_field.as_str())
+        .collect();
+    let scanned: Option<BTreeSet<String>> = reads.map(|r| {
+        r.iter()
+            .filter(|f| !as_roots.contains(&f.as_str()))
+            .cloned()
+            .collect()
+    });
     // A sorted query is measured with a group on the first join's local
     // field only.
-    let only_local = reads.is_none_or(|r| {
+    let only_local = scanned.as_ref().is_none_or(|r| {
         r.iter()
             .all(|f| joins.first().is_some_and(|j| *f == j.local_field))
     });
-    if sort.is_some() && !(only_local && joins.len() == 1) && reads.is_some_and(|r| !r.is_empty()) {
+    if sort.is_some()
+        && !(only_local && joins.len() == 1)
+        && scanned.as_ref().is_some_and(|r| !r.is_empty())
+    {
         return None;
     }
-    // A group on the `as` field is measured over an unsorted query and one
-    // join.
-    if nothing && (sort.is_some() || joins.len() != 1) {
+    // A group on the `as` field is measured over an unsorted query.
+    if nothing && sort.is_some() {
         return None;
     }
     // A query an index serves is fetched under the first join as a `find`'s
@@ -368,7 +382,14 @@ pub(super) fn build(
             collation.is_some(),
             &mut slots,
         )?,
-        (None, None) => super::find::unsorted(uuid, front, projection, reads, nothing, &mut slots)?,
+        (None, None) => super::find::unsorted(
+            uuid,
+            front,
+            projection,
+            scanned.as_ref(),
+            nothing,
+            &mut slots,
+        )?,
     };
     // The collator's slot is the first after the query's scan and paging,
     // or the one a sort took for its keys (measured 8.2.11, RM-1062).

@@ -433,6 +433,12 @@ pub fn apply_pipeline(
                     // A key that is a sub-document is the group's built one,
                     // not a document read from BSON as the sorter sizes it.
                     let fields = sort_fields(spec)?;
+                    let backed = if before.is_empty() {
+                        facet_group(&ahead).map(|(g, _)| record_backed(g))
+                    } else {
+                        sbe_group_of(before).map(record_backed)
+                    }
+                    .unwrap_or_default();
                     docs.iter()
                         .map(|d| {
                             let key: usize = sort_key_values(d, &fields)?
@@ -443,7 +449,7 @@ pub fn apply_pipeline(
                                         - memlimit::document_size(k)
                                 })
                                 .sum();
-                            Ok(docstore::sbe_built(d).for_sorter() + key)
+                            Ok(docstore::sbe_built_over(d, &backed).for_sorter() + key)
                         })
                         .collect::<R<Vec<usize>>>()
                         .map(Some)?
@@ -625,7 +631,14 @@ pub fn apply_pipeline(
                 .is_some_and(|st| !counts_storage(std::slice::from_ref(st)))
             && counts_storage(&pipeline[i + 1..])
         {
-            stores = Some(docs.iter().map(docstore::sbe_built).collect());
+            let backed = sbe_group_of(&pipeline[..=i])
+                .map(record_backed)
+                .unwrap_or_default();
+            stores = Some(
+                docs.iter()
+                    .map(|d| docstore::sbe_built_over(d, &backed))
+                    .collect(),
+            );
         }
         // A `$group` takes the storage its input kept, to size what a
         // `$first` holds of it (RM-1100).
@@ -3012,6 +3025,61 @@ fn after_sbe_group(before: &[Bson]) -> bool {
         }
         _ => false,
     }
+}
+
+/// The `$group` spec of the SBE section [`after_sbe_group`] sees at the end
+/// of `before`.
+fn sbe_group_of(before: &[Bson]) -> Option<&Bson> {
+    match before {
+        [.., group, _] => group.as_document()?.get("$group"),
+        _ => None,
+    }
+}
+
+/// The output fields of a `$group` whose values SBE takes from the record
+/// as the record's own BSON: a `$push`, `$addToSet`, `$first`, `$last`,
+/// `$min` or `$max` of `$$ROOT` or of a field path (`gen_accumulator.cpp`
+/// reads them from the scan's record or field slots, not from an object it
+/// builds), and of an object whose fields are such paths, the fields that are.
+fn record_backed(group: &Bson) -> std::collections::BTreeMap<String, docstore::Backed> {
+    use docstore::Backed;
+    let mut out = std::collections::BTreeMap::new();
+    let Some(spec) = group.as_document() else {
+        return out;
+    };
+    let is_path = |v: &Bson| {
+        matches!(v, Bson::String(a) if a.starts_with('$') && !a.starts_with("$$")
+            || a == "$$ROOT" || a == "$$CURRENT")
+    };
+    for (name, acc) in spec {
+        if name == "_id" {
+            continue;
+        }
+        let Some((op, arg)) = acc.as_document().and_then(|d| d.iter().next()) else {
+            continue;
+        };
+        if !matches!(
+            op.as_str(),
+            "$push" | "$addToSet" | "$first" | "$last" | "$min" | "$max"
+        ) {
+            continue;
+        }
+        if is_path(arg) {
+            out.insert(name.clone(), Backed::Whole);
+        } else if let Bson::Document(obj) = arg {
+            if !obj.is_empty() && !obj.keys().any(|k| k.starts_with('$')) {
+                let fields: std::collections::BTreeSet<String> = obj
+                    .iter()
+                    .filter(|(_, v)| is_path(v))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                if !fields.is_empty() {
+                    out.insert(name.clone(), Backed::Fields(fields));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Which of mongod's sorts a `$sort` after `before` is, for what each

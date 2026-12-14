@@ -447,14 +447,15 @@ def test_explain_of_sort_by_count_in_sbe(rust_mongo: Any, mongod: Any) -> None:
     assert _sbe_stage_versions(rust_mongo, pipeline) == _sbe_stage_versions(mongod, pipeline)
 
 
-def _sbe_bucket(client: Any, pipeline: list[Any], verbosity: str) -> Any:
+def _sbe_bucket(client: Any, pipeline: list[Any], verbosity: str, strings: bool = True) -> Any:
     """A `$bucket`'s explain, with the collection's UUID taken out and what
     only a clock changes."""
     db = client["rm071b"]
     name = _name()
     db[name].insert_many(
         [{"a": i, "b": i % 7, "d": {"e": i % 5}, "s": f"x{i % 4}"} for i in range(30)]
-        + [{"a": 1}, {"a": 1, "b": None}, {"a": 2, "b": "str"}, {"a": 3, "b": 2.5}]
+        + [{"a": 1}, {"a": 1, "b": None}, {"a": 2, "b": "str"} if strings else {"a": 2}]
+        + [{"a": 3, "b": 2.5}]
     )
     uuid_ = _uuid_text(db, name)
     ex = db.command(
@@ -506,17 +507,112 @@ def test_explain_of_bucket_in_sbe(
     assert _sbe_bucket(rust_mongo, pipeline, verbosity) == _sbe_bucket(mongod, pipeline, verbosity)
 
 
-@pytest.mark.backlog("RM-071")
-def test_explain_of_a_bucket_over_an_expression_in_sbe(rust_mongo: Any, mongod: Any) -> None:
-    """The same `$bucket` over an expression (`groupBy: {$add: [...]}`) needs
-    the expression compiler of `gen_expression.cpp`: mongod runs it in SBE
-    and this server still explains it as classic ("1")."""
-    pipeline = [
-        {"$bucket": {"groupBy": {"$add": ["$b", 1]}, "boundaries": [0, 3, 8], "default": "o"}}
-    ]
-    assert _sbe_bucket(rust_mongo, pipeline, "queryPlanner") == _sbe_bucket(
-        mongod, pipeline, "queryPlanner"
+@pytest.mark.backlog_fixed("RM-071")
+@pytest.mark.parametrize("verbosity", ["queryPlanner", "executionStats"])
+@pytest.mark.parametrize(
+    "group_by",
+    [
+        {"$add": ["$b", 1]},
+        {"$add": [1, "$b"]},
+        {"$add": ["$a", "$b"]},
+        {"$add": ["$b", 1, 2]},
+        {"$add": ["$a", "$b", 1]},
+        {"$add": ["$a", "$b", "$a"]},
+        {"$add": ["$a", "$b", "$a", "$b", "$a"]},
+        {"$add": ["$b", 0.5]},
+    ],
+    ids=["b+1", "1+b", "a+b", "b+1+2", "a+b+1", "a+b+a", "five", "b+0.5"],
+)
+def test_explain_of_a_bucket_over_an_expression_in_sbe(
+    rust_mongo: Any, mongod: Any, group_by: dict, verbosity: str
+) -> None:
+    """A `$bucket` whose `groupBy` is an `$add` of fields and numbers: the
+    `$add` is compiled as `ExpressionAdd`'s fast path is (a null or type
+    check per field operand, balanced over the operands), under the
+    `$switch` the `$bucket` makes. Fixed 2026-12-14."""
+    pipeline = [{"$bucket": {"groupBy": group_by, "boundaries": [0, 3, 8], "default": "o"}}]
+    # A string in a sum is an error on both servers, and an `$add` runs
+    # when the plan does.
+    strings = verbosity != "executionStats"
+    assert _sbe_bucket(rust_mongo, pipeline, verbosity, strings) == _sbe_bucket(
+        mongod, pipeline, verbosity, strings
     )
+
+
+def _sbe_group_over_index(client: Any, pipeline: list[Any], index: list) -> Any:
+    db = client["rm071i"]
+    name = _name()
+    db[name].insert_many(
+        [{"a": i, "b": i % 7, "d": {"e": i % 5}, "s": f"x{i % 4}"} for i in range(30)]
+    )
+    db[name].create_index(index)
+    uuid_ = _uuid_text(db, name)
+    ex = db.command(
+        {
+            "explain": {"aggregate": name, "pipeline": pipeline, "cursor": {}},
+            "verbosity": "queryPlanner",
+        }
+    )
+
+    def clean(x: Any) -> Any:
+        if isinstance(x, dict):
+            skip = {"serverInfo", "serverParameters", "command", "queryShapeHash", "ok"}
+            skip |= {"$clusterTime", "operationTime", "optimizationTimeMillis"}
+            return {k: clean(v) for k, v in x.items() if k not in skip}
+        if isinstance(x, list):
+            return [clean(v) for v in x]
+        return x.replace(uuid_, "<uuid>").replace(name, "<coll>") if isinstance(x, str) else x
+
+    return clean(ex)
+
+
+_OVER_INDEX = [
+    (
+        [{"$match": {"b": {"$gt": 1}}}, {"$group": {"_id": "$a", "n": {"$sum": 1}}}],
+        [("b", 1), ("a", 1)],
+    ),
+    ([{"$match": {"a": {"$gt": 3}}}, {"$group": {"_id": "$d.e"}}], [("a", 1)]),
+    ([{"$match": {"a": {"$gt": 3}}}, {"$group": {"_id": "$$ROOT"}}], [("a", 1)]),
+    (
+        [
+            {"$match": {"a": {"$gt": 3}}},
+            {"$bucket": {"groupBy": "$a", "boundaries": [0, 3, 8, 100], "default": "o"}},
+        ],
+        [("a", 1)],
+    ),
+]
+
+
+@pytest.mark.backlog("RM-071")
+@pytest.mark.parametrize(
+    "pipeline,index",
+    _OVER_INDEX,
+    ids=["compound index", "dotted key", "$$ROOT key", "bucket over its own index"],
+)
+def test_explain_of_a_group_over_an_index_in_sbe(
+    rust_mongo: Any, mongod: Any, pipeline: list, index: list
+) -> None:
+    """mongod runs these groups over an index scan in SBE (a `FETCH` under
+    the `GROUP`, or the covered keys); this server explains them classic."""
+    assert _sbe_group_over_index(rust_mongo, pipeline, index) == _sbe_group_over_index(
+        mongod, pipeline, index
+    )
+
+
+@pytest.mark.backlog_fixed("RM-071")
+@pytest.mark.parametrize("verbosity", ["queryPlanner", "executionStats"])
+@pytest.mark.parametrize("sort", [{"_id": 1}, {"n": -1}], ids=["by _id", "by n"])
+def test_explain_of_a_pushed_root_group_and_sort_counts_the_sort(
+    rust_mongo: Any, mongod: Any, sort: dict, verbosity: str
+) -> None:
+    """A `$group` that `$push`es `$$ROOT` and a `$sort` behind it counts the
+    sorted bytes of records read from storage (14,329 for 30 documents),
+    not of documents built. Fixed 2026-12-14."""
+    pipeline = [
+        {"$group": {"_id": "$b", "n": {"$sum": 1}, "all": {"$push": "$$ROOT"}}},
+        {"$sort": sort},
+    ]
+    assert _sbe_bucket(rust_mongo, pipeline, verbosity) == _sbe_bucket(mongod, pipeline, verbosity)
 
 
 @pytest.mark.backlog_fixed("RM-071")
