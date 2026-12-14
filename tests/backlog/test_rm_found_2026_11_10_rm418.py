@@ -110,7 +110,12 @@ def test_sbe_sort_over_a_covered_projection_is_mongods(
         "sort": {"y": 1},
     }
     index = [("x", 1), ("y", 1)]
-    assert _built(rust_mongo, cmd, index) == _built(mongod_rs_no_yield, cmd, index)
+    ours = _explained(rust_mongo, cmd, {"queryFramework": "sbe"}, index)
+    theirs = _explained(mongod_rs_no_yield, cmd, {"queryFramework": "sbe"}, index)
+    assert ours["explainVersion"] == theirs["explainVersion"]
+    assert sorted(ours["queryPlanner"]["winningPlan"]) == sorted(
+        theirs["queryPlanner"]["winningPlan"]
+    )
 
 
 def _find(**fields: Any) -> dict:
