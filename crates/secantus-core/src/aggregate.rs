@@ -3841,8 +3841,11 @@ mod tests {
             let pipeline = pipeline.into_iter().map(Bson::Document).collect();
             memlimit::captured(|| run(docs.clone(), pipeline)).1.windows[0].max_total_memory
         };
-        assert_eq!(memory(vec![wrap.clone(), window.clone()]), 2352);
-        assert_eq!(memory(vec![wrap.clone(), wrap, window]), 3448);
+        // The figures are macOS mongod's, whose `$rank` holds 344 bytes; a
+        // build for Linux counts its own layout's rank (376).
+        let layout = (memlimit::LAYOUT.rank - 344) as i64;
+        assert_eq!(memory(vec![wrap.clone(), window.clone()]), 2352 + layout);
+        assert_eq!(memory(vec![wrap.clone(), wrap, window]), 3448 + layout);
     }
 
     #[test]

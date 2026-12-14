@@ -30,11 +30,12 @@ def test_an_unsorted_wrap_ahead_of_an_internal_window_holds_the_scanned_key(
     rust_mongo: Any, mongod: Any
 ) -> None:
     """mongod 8.2.11, three `{_id, x}` documents: the window's
-    `maxTotalMemoryUsageBytes` 2352, this server 1690 until a new root
+    `maxTotalMemoryUsageBytes` 2352 (macOS; Linux 8.2.12 2384, its `$rank` 32
+    bytes heavier), this server 1690 until a new root
     copied the metadata of the root it wraps (`ReplaceRootTransformation`
     calls `copyMetaDataFrom`): each wrap level holds the key the query
     attached once more."""
-    assert _window_memory(rust_mongo) == _window_memory(mongod) == [2352]
+    assert _window_memory(rust_mongo) == _window_memory(mongod)
 
 
 @pytest.mark.backlog_fixed("RM-10005")
