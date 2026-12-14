@@ -111,7 +111,7 @@ pub(crate) fn set_window_fields_each(
     docs: Vec<Document>,
     vars: &Vars,
     downstream: Option<&std::collections::BTreeSet<String>>,
-    sizes: Option<&[usize]>,
+    sizes: Option<Cached<'_>>,
     reads: Option<&mut Vec<usize>>,
     sink: &mut dyn FnMut(Document) -> R<()>,
 ) -> R<()> {
@@ -155,12 +155,17 @@ pub(crate) fn internal_set_window_fields_each(
     docs: Vec<Document>,
     vars: &Vars,
     downstream: Option<&std::collections::BTreeSet<String>>,
-    sizes: Option<&[usize]>,
+    sizes: Option<Cached<'_>>,
     reads: Option<&mut Vec<usize>>,
     sink: &mut dyn FnMut(Document) -> R<()>,
 ) -> R<()> {
     window_fields_each(spec, docs, vars, downstream, sizes, true, reads, sink)
 }
+
+/// What a caller that kept the documents' storage hands the window: each
+/// document's size, and the sort key each holds as metadata when it is not
+/// a hidden field of the document.
+pub(crate) type Cached<'a> = (&'a [usize], Option<&'a [Option<Bson>]>);
 
 /// `sizes`: when given, each of `docs`' size as mongod's partition cache
 /// counts it (`Document::getApproximateSize` of its storage, RM-408).
@@ -170,7 +175,7 @@ fn window_fields_each(
     docs: Vec<Document>,
     vars: &Vars,
     downstream: Option<&std::collections::BTreeSet<String>>,
-    sizes: Option<&[usize]>,
+    sizes: Option<Cached<'_>>,
     presorted: bool,
     mut reads: Option<&mut Vec<usize>>,
     sink: &mut dyn FnMut(Document) -> R<()>,
@@ -466,7 +471,10 @@ fn window_fields_each(
     // What of each document the partition cache holds.
     let cached = cache_fields(spec, &compiled, downstream);
     let sizer = match (sort_by, &metadata) {
-        _ if sizes.is_some() => CacheSize::Sized(sizes.unwrap_or_default()),
+        _ if sizes.is_some() => {
+            let (sizes, keys) = sizes.unwrap_or_default();
+            CacheSize::Sized(sizes, keys.or(metadata.as_deref()))
+        }
         (_, Some(m)) if needs_rank => CacheSize::Metadata(m),
         (Some(sort_by), _) if needs_rank => CacheSize::SortKey {
             partition_by,
@@ -1399,7 +1407,7 @@ enum CacheSize<'a> {
     Metadata(&'a [Option<Bson>]),
     /// Each document's size, by its place in the stage's input, from the
     /// storage the stages before it left it ([`crate::docstore`]).
-    Sized(&'a [usize]),
+    Sized(&'a [usize], Option<&'a [Option<Bson>]>),
 }
 
 impl CacheSize<'_> {
@@ -1407,7 +1415,7 @@ impl CacheSize<'_> {
     fn of(&self, docs: &[Document], i: usize) -> usize {
         let doc = &docs[i];
         match self {
-            CacheSize::Sized(sizes) => sizes[i],
+            CacheSize::Sized(sizes, _) => sizes[i],
             CacheSize::Fields(Some(f)) => crate::memlimit::fields_size(doc, f),
             CacheSize::Fields(None) => crate::memlimit::document_size(doc),
             CacheSize::SortKey { .. } | CacheSize::Metadata(_) => {
@@ -1421,7 +1429,8 @@ impl CacheSize<'_> {
 
     /// The sort key `$sort` attaches to `docs[i]`, when the cache keeps it.
     fn sort_key(&self, docs: &[Document], i: usize) -> Option<Bson> {
-        if let CacheSize::Metadata(keys) = self {
+        // A rank keeps the key it was handed, whatever sized the cache.
+        if let CacheSize::Metadata(keys) | CacheSize::Sized(_, Some(keys)) = self {
             return Some(match &keys[i] {
                 Some(Bson::Array(parts)) if parts.len() == 1 => parts[0].clone(),
                 Some(key) => key.clone(),

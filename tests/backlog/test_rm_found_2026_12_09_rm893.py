@@ -79,15 +79,24 @@ def test_an_added_field_set_to_root_holds_the_scanned_sort_key(
         assert _figures(rust_mongo, pipeline, 2) == _figures(mongod, pipeline, 2), pipeline
 
 
+@pytest.mark.backlog_fixed("RM-1099")
+def test_a_wrap_a_sort_and_a_sort_key_read_hold_the_scanned_sort_key(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """mongod 8.2.11: behind a wrap a `$sort` and a `{$meta: "sortKey"}`
+    read follow (`[{$replaceRoot: {newRoot: {docs: "$$ROOT"}}}, {$sort:
+    {"docs.x": 1}}, {$project: {k: {$meta: "sortKey"}}}]`, two documents):
+    `$sort` 1984, this server 1362 until the wrapped root held the
+    query's key."""
+    pipeline = [WRAP, {"$sort": {"docs.x": 1}}, {"$project": {"k": {"$meta": "sortKey"}}}]
+    assert _figures(rust_mongo, pipeline, 2) == _figures(mongod, pipeline, 2)
+
+
 @pytest.mark.backlog("RM-1099")
-def test_a_field_set_to_root_holds_the_scanned_sort_key(rust_mongo: Any, mongod: Any) -> None:
+def test_a_project_field_set_to_root_holds_the_scanned_sort_key(
+    rust_mongo: Any, mongod: Any
+) -> None:
     """mongod 8.2.11: `$project: {docs: "$$ROOT"}` before a ranking window,
-    `$sort` 769 (this server 424); behind a wrap a `$sort` and a
-    `{$meta: "sortKey"}` read follow (`[{$replaceRoot: {newRoot: {docs:
-    "$$ROOT"}}}, {$sort: {"docs.x": 1}}, {$project: {k: {$meta:
-    "sortKey"}}}]`, two documents): `$sort` 1984, this server 1362."""
-    for pipeline in (
-        [{"$project": {"docs": "$$ROOT"}}, RANK],
-        [WRAP, {"$sort": {"docs.x": 1}}, {"$project": {"k": {"$meta": "sortKey"}}}],
-    ):
-        assert _figures(rust_mongo, pipeline, 2) == _figures(mongod, pipeline, 2), pipeline
+    `$sort` 769 (this server 424)."""
+    pipeline = [{"$project": {"docs": "$$ROOT"}}, RANK]
+    assert _figures(rust_mongo, pipeline, 2) == _figures(mongod, pipeline, 2)
