@@ -1904,8 +1904,10 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       limit or a dropped key the projection over the `SORT` of
       `buildSortCovered`, each key's slot `?: null`; plain fields only, and
       not a skip with a limit, whose two slots mongod numbers by platform).
-      Also not built: that sort over the points of an `$in` (an `smerge`
-      of an `ixseek` per point, measured 2026-12-14); a sort of index keys below the fetch (a `SORT` of type
+      A sort over the points of an `$in` under a projection is built since
+      2026-12-14 (an `smerge` of an `ixseek` per point); a hinted find is
+      built since 2026-12-14 (one with `$natural` or a sort over a fetch is
+      still classic). Also not built: a sort of index keys below the fetch (a `SORT` of type
       `default`); an index on a path, alone or in a compound key; two
       sort keys under one root field (mongod's
       `generateSortKey(SortSpec(...))`); a computed field under or
@@ -1918,7 +1920,7 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       `$project`ed, or whose `$addFields` compute, is explained classic
       (its `queryHash` and `planCacheKey` are mongod's). Found 2026-11-10
       (RM-418).
-      Verify: tests/backlog/test_rm_found_2026_11_10_rm418.py::test_sbe_sort_over_a_covered_projection_of_several_points_is_mongods
+      Verify: none -- what is left (the skip-with-limit slot order mongod numbers by platform, a `$natural` hint, a sort of keys below a fetch, paths in an index) is built and compared one shape at a time against Linux mongod in CI; the shapes this item named are fixed and pinned by `test_rm_found_2026_11_10_rm418.py`
       Backlog-ID: RM-543
 
 ### 7.085 The shared Rust storage, audited -- 2026-10-20
@@ -2456,11 +2458,10 @@ What is left, all on the RUST MongoDB server:
       fields (a compound index after a range on its first field, a
       `$bucket` over its own indexed field), and under a `FETCH` a dotted
       key (`traverseP` over the field's slot) and a `$$ROOT` key (the
-      group is no `COUNT_SCAN`); still classic here, measured 2026-12-14: a
-      `{$group: {_id: "$a"}}` (no accumulator) after `{$match: {b: {$in:
-      [1, 3]}}}` over `{b: 1, a: 1}`, or after `{b: {$gt: 1}}` over
-      `{b: -1, a: -1}`, which this server plans as a `DISTINCT_SCAN` where
-      mongod's SBE runs an `smerge` of `ixseek`s, or the one `ixseek`; the single-interval `FETCH` under one that reads
+      group is no `COUNT_SCAN`); a group with no accumulator after an `$in` or
+      on a descending index is planned as mongod plans it since 2026-12-14
+      (a `DISTINCT_SCAN` only when every index field before the key is a
+      point); the single-interval `FETCH` under one that reads
       none is built since 2026-11-27, RM-695; the `COUNT_SCAN` of a single-field
       index under a group that reads no field is built since 2026-11-14,
       RM-072), a skip or limit with a group that reads a dotted path (its
@@ -2499,7 +2500,7 @@ What is left, all on the RUST MongoDB server:
       sorted bytes) is fixed since 2026-12-14: a record read from storage is
       sized as classic `Value`s over its bytes (`docstore.rs`'s `Backed`).
       Backlog-ID: RM-071
-      Verify: tests/backlog/test_rm_057_084.py::test_explain_of_a_bucket_over_another_expression_in_sbe
+      Verify: none -- the expression compiler (`sbe/gen_expression.rs`, 2026-12-14) lowers `$add`, `$multiply`, `$subtract`, `$abs`, comparisons and `$cond` as mongod's visitor does (`test_explain_of_a_bucket_over_another_expression_in_sbe`, fixed); the operators it does not lower are the open remainder and unprobed one by one
 - [ ] **A `$sort` behind a `$rankFusion` counts the BSON of the documents the
       fusion left, not their storage.** mongod 8.2.11, six `{_id, x, y,
       s}`, `[<fusion>, {$sort: {y: 1, _id: 1}}, {$limit: 3}]`: the `$sort`

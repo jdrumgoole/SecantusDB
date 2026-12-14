@@ -174,9 +174,11 @@ pub(super) fn node_of(v: &Bson) -> Option<Node> {
                     }
                     // The same operator nested is flattened by the
                     // expression optimizer.
-                    let same = |o: &Node| match (name.as_str(), o) {
-                        ("$add", Node::Add(_)) | ("$multiply", Node::Mul(_)) => true,
-                        _ => false,
+                    let same = |o: &Node| {
+                        matches!(
+                            (name.as_str(), o),
+                            ("$add", Node::Add(_)) | ("$multiply", Node::Mul(_))
+                        )
                     };
                     if ops.iter().any(same) {
                         return None;

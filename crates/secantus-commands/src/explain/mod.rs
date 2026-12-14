@@ -3594,8 +3594,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 Some(f) => sbe::Filter::parse_find(&parsed, f),
                 None => None,
             };
-            let filtered =
-                s.filter.is_empty() || left.is_none() || filter.is_some() || is_merged;
+            let filtered = s.filter.is_empty() || left.is_none() || filter.is_some() || is_merged;
             let on = sbe::Front {
                 range: None,
                 parsed,

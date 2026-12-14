@@ -666,7 +666,10 @@ fn stage(st: &Stage, level: usize, lines: &mut Vec<String>) {
             outputs,
             inputs,
         } => {
-            let dirs: Vec<&str> = desc.iter().map(|d| if *d { "desc" } else { "asc" }).collect();
+            let dirs: Vec<&str> = desc
+                .iter()
+                .map(|d| if *d { "desc" } else { "asc" })
+                .collect();
             push(
                 lines,
                 level,
