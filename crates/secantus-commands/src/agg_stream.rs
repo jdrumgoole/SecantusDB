@@ -673,6 +673,21 @@ fn pipeline_lookup<'a>(
     if !front.iter().all(runs) || !counts_blocking(tail) {
         return None;
     }
+    // The optimizer drops a `$replaceRoot` / `$replaceWith` of `$$ROOT` that
+    // opens the pipeline, but mongod places the sequential document cache
+    // before it does, so the cache's prefix still holds the stage: not
+    // modelled (measured 8.2.11, 2026-12-14: `[{$replaceWith: "$$ROOT"},
+    // {$addFields: {z: "$$v"}}]` over 30 local documents counts 28, as any
+    // one stage ahead of the cache does).
+    if user.first().is_some_and(|s| {
+        s.as_document().is_some_and(|d| {
+            d.get("$replaceWith").is_some_and(is_root_path)
+                || d.get_document("$replaceRoot")
+                    .is_ok_and(|r| r.get("newRoot").is_some_and(is_root_path))
+        })
+    }) {
+        return None;
+    }
     let let_spec = spec.get_document("let").ok();
     let uses = |s: &Bson| crate::aggregate::uses_variable(s, let_spec);
     let once = joins.is_none() && !pipeline.iter().any(uses);
@@ -819,6 +834,11 @@ const LOOKUP_KEYS: &[&str] = &[
     "let",
     "pipeline",
 ];
+
+/// Whether `v` is the whole document, `$$ROOT` or `$$CURRENT`.
+fn is_root_path(v: &Bson) -> bool {
+    matches!(v, Bson::String(s) if s == "$$ROOT" || s == "$$CURRENT")
+}
 
 /// The stages of a sub-pipeline that map one document to one.
 fn maps_one_to_one(stage: &Bson) -> bool {

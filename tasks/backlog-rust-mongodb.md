@@ -1341,7 +1341,20 @@ These are explicit non-goals. Don't add them without a reason.
       is (`TickTail`), over the groups the cursor stage holds (a `$skip`
       returns fewer), and the cursor stage's buffers load for each pull of it,
       a dropped group costing one tick and a grant at each buffer's end.
-      The `$lookup` shapes above stay open.
+      Still open, with a gap test of its own (`test_a_pipeline_lookup_whose_
+      cache_has_stages_that_drop_or_stop_counts_its_checks`, 7 shapes, mongod
+      8.2.11 2026-12-14; a random sweep of 70 `pipeline` `$lookup` shapes
+      found 16 differences, all of these kinds): a `$lookup` whose cache
+      stands behind a `$skip`, a `$match` or a `$limit` and whose `$limit`
+      behind the correlated stage has its count (the model asks the cursor
+      stage for as many documents as stages that pass one for each leave
+      it, so this server prints none: 42, 19, 16, 42, 65 over 40 foreign
+      documents), a `$skip` and a `$limit` side by side behind the
+      correlated stage (42), a `$limit` then a `$skip` behind a `$sort` (8,
+      where this server counts 9), and a `$replaceWith` of `$$ROOT` that
+      opens the pipeline (28: the optimizer drops it after the cache is
+      placed behind it; this server counted 144, and declines since
+      2026-12-14). The rest of the `$lookup` shapes above counts.
       A
       foreign collection with a sparse, partial, hashed, compound or
       wildcard index, or a join under a collation, counts as mongod's
@@ -1359,7 +1372,7 @@ These are explicit non-goals. Don't add them without a reason.
       checker, with the plan cache's entry shared by queries of one shape
       (`test_a_lookup_whose_sub_pipeline_blocks_counts_its_interrupt_checks`,
       `test_a_lookup_followed_by_a_lookup_or_an_unwind_counts_its_interrupt_checks`).
-      Verify: none -- the lines listed above that still print none, each checked against a probe of its own
+      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_pipeline_lookup_whose_cache_has_stages_that_drop_or_stop_counts_its_checks
       Backlog-ID: RM-1101
 - [ ] **A `createIndexes` that fails, and the other DDL, print no
       `numInterruptChecks`.** mongod 8.2.11 counts `create` 13 and `drop` 17
