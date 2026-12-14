@@ -73,6 +73,15 @@ const ZLIB_SOURCES: &[&str] = &[
     "zutil.c",
 ];
 
+/// mongo's `z` copts off Windows (`vendor/zlib/BUILD.bazel`'s
+/// `@//bazel/config:not_windows`).
+const ZLIB_COPTS: &[&str] = &[
+    "-Wno-deprecated-non-prototype",
+    "-Wno-unused-variable",
+    "-Wno-implicit-function-declaration",
+    "-Wno-implicit-fallthrough",
+];
+
 fn main() {
     // docs.rs only runs rustdoc, which links nothing.
     if env::var_os("DOCS_RS").is_some() {
@@ -170,16 +179,23 @@ fn main() {
     }
     z.compile("secantus_zstd");
 
-    // zlib: mongo exposes the headers from a copy of the directory and adds
-    // only warning switches (`copts`), which `warnings(false)` covers; no
-    // defines. It is the zlib on every platform, Windows included, where
-    // there is no system one (RM-10013).
+    // zlib: mongo exposes the headers from a copy of the directory, defines
+    // nothing, and off Windows passes its `copts`. They are not cosmetic:
+    // `gzlib.c` calls `lseek` with no `<unistd.h>` (zlib's own build would
+    // generate a zconf.h that includes it), which GCC 14 and clang 16 make
+    // an error unless `-Wno-implicit-function-declaration` demotes it. It is
+    // the zlib on every platform, Windows included (RM-10013).
     let mut zl = cc::Build::new();
     zl.inherit_rustflags(false)
         .files(ZLIB_SOURCES.iter().map(|s| zlib.join(s)))
         .include(&zlib)
         .opt_level(2)
         .warnings(false);
+    if target_os != "windows" {
+        for f in ZLIB_COPTS {
+            zl.flag_if_supported(f);
+        }
+    }
     zl.compile("secantus_zlib");
 
     if let Some(dir) = &static_stdcxx {

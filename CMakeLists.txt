@@ -239,8 +239,10 @@ endif()
 add_library(secantus_zstd STATIC ${_zstd_sources})
 target_include_directories(secantus_zstd PRIVATE ${ZSTD_LIB_DIR})
 set_target_properties(secantus_zstd PROPERTIES POSITION_INDEPENDENT_CODE ON)
-# mongo's `z` srcs (vendor/zlib/BUILD.bazel); its copts are warning switches
-# only, and it defines nothing.
+# mongo's `z` srcs and, off Windows, its copts (vendor/zlib/BUILD.bazel); it
+# defines nothing. The copts are not cosmetic: gzlib.c calls lseek with no
+# <unistd.h>, which GCC 14 and clang 16 make an error unless
+# -Wno-implicit-function-declaration demotes it.
 add_library(secantus_zlib STATIC
     ${ZLIB_DIR}/adler32.c ${ZLIB_DIR}/compress.c ${ZLIB_DIR}/crc32.c
     ${ZLIB_DIR}/deflate.c ${ZLIB_DIR}/gzclose.c ${ZLIB_DIR}/gzlib.c
@@ -249,6 +251,17 @@ add_library(secantus_zlib STATIC
     ${ZLIB_DIR}/trees.c ${ZLIB_DIR}/uncompr.c ${ZLIB_DIR}/zutil.c)
 target_include_directories(secantus_zlib PRIVATE ${ZLIB_DIR})
 set_target_properties(secantus_zlib PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(NOT WIN32)
+    include(CheckCCompilerFlag)
+    foreach(_zflag -Wno-deprecated-non-prototype -Wno-unused-variable
+            -Wno-implicit-function-declaration -Wno-implicit-fallthrough)
+        string(MAKE_C_IDENTIFIER "HAVE_C_FLAG${_zflag}" _zvar)
+        check_c_compiler_flag(${_zflag} ${_zvar})
+        if(${_zvar})
+            target_compile_options(secantus_zlib PRIVATE ${_zflag})
+        endif()
+    endforeach()
+endif()
 
 if(WIN32)
     set(_wt_cxx_runtime "")
