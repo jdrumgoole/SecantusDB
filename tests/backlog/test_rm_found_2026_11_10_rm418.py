@@ -95,31 +95,109 @@ def test_sbe_find_shapes_are_explained_as_sbe(
     assert _engine(rust_mongo, cmd, index) == _engine(mongod_rs_no_yield, cmd, index)
 
 
-@pytest.mark.backlog("RM-543")
+def _find(**fields: Any) -> dict:
+    return {"find": "a", **fields}
+
+
+_XY = [("x", 1), ("y", 1)]
+_XYZ = [("x", 1), ("y", 1), ("z", 1)]
+_COVERED = {"_id": 0, "x": 1, "y": 1}
+COVERED_SORTS = [
+    (_find(filter={"x": {"$gt": 1}}, projection=_COVERED, sort={"y": 1}), _XY),
+    (_find(filter={"x": {"$gt": 1}}, projection=_COVERED, sort={"y": -1}), _XY),
+    (_find(filter={"x": {"$gt": 1}}, projection=_COVERED, sort={"y": -1}, skip=1), _XY),
+    (_find(filter={"x": 1}, projection=_COVERED, sort={"y": 1}), _XY),
+    (_find(filter={"x": {"$ne": 3}}, projection=_COVERED, sort={"y": 1}), _XY),
+    (
+        _find(filter={"x": {"$gt": 1}, "y": {"$mod": [2, 0]}}, projection=_COVERED, sort={"y": 1}),
+        _XY,
+    ),
+    (
+        _find(
+            filter={"x": {"$gt": 1}},
+            projection={"_id": 0, "x": 1, "y": 1, "z": 1},
+            sort={"y": 1, "z": -1},
+        ),
+        _XYZ,
+    ),
+    (
+        _find(
+            filter={"x": {"$gt": 1}},
+            projection={"_id": 0, "x": 1, "y": 1, "z": 1},
+            sort={"x": 1, "y": 1, "z": -1},
+        ),
+        _XYZ,
+    ),
+    # With a limit, or a key the projection drops, the projection is over
+    # the sort (`buildSortCovered`).
+    (_find(filter={"x": {"$gt": 1}}, projection=_COVERED, sort={"y": 1}, limit=2), _XY),
+    (_find(filter={"x": {"$gt": 1}}, projection=_COVERED, sort={"y": -1}, limit=3), _XY),
+    (_find(filter={"x": {"$gt": 1}}, projection={"_id": 0, "x": 1}, sort={"y": 1}), _XY),
+    (_find(filter={"x": {"$gt": 1}}, projection={"_id": 0, "x": 1}, sort={"y": 1}, skip=2), _XY),
+    (_find(filter={"x": {"$gt": 1}}, projection={"_id": 0, "x": 1}, sort={"y": 1}, limit=3), _XYZ),
+    (
+        _find(filter={"x": {"$gt": 1}}, projection={"_id": 0, "x": 1, "z": 1}, sort={"y": 1}),
+        _XYZ,
+    ),
+    (
+        _find(filter={"x": {"$gt": 1}}, projection={"_id": 0, "x": 1}, sort={"y": 1, "z": -1}),
+        _XYZ,
+    ),
+    (
+        _find(
+            filter={"x": {"$gt": 1}},
+            projection={"_id": 0, "x": 1, "y": 1, "z": 1},
+            sort={"y": 1, "z": -1},
+            limit=3,
+        ),
+        _XYZ,
+    ),
+    (_find(filter={"x": {"$ne": 3}}, projection=_COVERED, sort={"y": 1}, limit=2), _XY),
+]
+
+
+@pytest.mark.backlog_fixed("RM-543")
+@pytest.mark.parametrize(
+    "cmd,index",
+    COVERED_SORTS,
+    ids=lambda c: str({k: v for k, v in c.items() if k != "find"}) if isinstance(c, dict) else "",
+)
 def test_sbe_sort_over_a_covered_projection_is_mongods(
     rust_mongo: Any,
     mongod_rs_no_yield: Any,
+    cmd: dict,
+    index: list,
 ) -> None:
-    """mongod runs a blocking sort over a covered projection in SBE (`SORT`
-    over `PROJECTION_COVERED`, its keys `getSortKeyAsc` of the key fields'
-    slots); this server explains it in the classic shape."""
+    """mongod runs a blocking sort over a covered projection in SBE: the
+    projection under the `SORT` when it keeps the keys and there is no
+    limit (`getSortKeyAsc` of the key fields' slots, the object carried),
+    over it otherwise (`buildSortCovered`: each key's slot `?: null`, every
+    slot the scan read carried). The plan and its run are mongod's."""
+    assert _built(rust_mongo, cmd, index) == _built(mongod_rs_no_yield, cmd, index)
+
+
+@pytest.mark.backlog("RM-543")
+def test_sbe_sort_over_a_covered_projection_of_several_points_is_mongods(
+    rust_mongo: Any,
+    mongod_rs_no_yield: Any,
+) -> None:
+    """The points of an `$in` under a blocking sort that a covered
+    projection sits on are read by mongod 8.2.11 as an `smerge` of an
+    `ixseek` per point (`[4] project` over `[3] smerge`, the sort the index
+    gives), explained as SBE; this server explains it in the classic shape.
+    The `smerge` is not built, so neither is the sort over it."""
     cmd = {
         "find": "a",
-        "filter": {"x": {"$gt": 1}},
+        "filter": {"x": {"$in": [1, 2]}},
         "projection": {"_id": 0, "x": 1, "y": 1},
         "sort": {"y": 1},
     }
-    index = [("x", 1), ("y", 1)]
-    ours = _explained(rust_mongo, cmd, {"queryFramework": "sbe"}, index)
-    theirs = _explained(mongod_rs_no_yield, cmd, {"queryFramework": "sbe"}, index)
+    ours = _explained(rust_mongo, cmd, {"queryFramework": "sbe"}, _XY)
+    theirs = _explained(mongod_rs_no_yield, cmd, {"queryFramework": "sbe"}, _XY)
     assert ours["explainVersion"] == theirs["explainVersion"]
     assert sorted(ours["queryPlanner"]["winningPlan"]) == sorted(
         theirs["queryPlanner"]["winningPlan"]
     )
-
-
-def _find(**fields: Any) -> dict:
-    return {"find": "a", **fields}
 
 
 BUILT_FINDS = [

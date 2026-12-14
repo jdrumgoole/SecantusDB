@@ -99,6 +99,23 @@ pub(crate) fn sorted_plan(
     find::build_sorted(uuid, front, keys, projection)
 }
 
+/// The plan for a `find` whose query is `front`, an index scan that covers
+/// its `projection`, sorted on `keys` (RM-543), under `queryFramework:
+/// "sbe"`. `None` when it is outside what is built here.
+pub(crate) fn sorted_covered_plan(
+    uuid: &str,
+    front: &Front,
+    keys: &[(String, bool)],
+    projection: &Document,
+) -> Option<Plan> {
+    find::build_sorted_covered(uuid, front, keys, projection)
+}
+
+/// Whether `group` reads each document whole (`$$ROOT`).
+pub(crate) fn group_reads_document(group: &Document) -> bool {
+    group::reads_document(group)
+}
+
 /// The plan for a query `front` with `adds` (`$addFields` specs, in
 /// order) over it, as `aggregate` runs it under `queryFramework: "sbe"`
 /// (RM-542). `None` when a spec is outside what is built here.

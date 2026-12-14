@@ -62,6 +62,9 @@ pub(super) enum Arg {
     /// compared with its boundaries (RM-071): `ExpressionAdd`'s program,
     /// whose operands here are top-level fields and numeric constants.
     Add(Vec<AddOperand>),
+    /// `{$multiply: [<field or number>, ...]}` likewise: `ExpressionMultiply`'s
+    /// program (measured 8.2.11, 2026-12-14).
+    Mul(Vec<AddOperand>),
 }
 
 /// An operand of an [`Arg::Add`].
@@ -120,7 +123,7 @@ fn test_of(v: &Bson) -> Option<Test> {
         return None;
     };
     let operand = match add_of(operand).or_else(|| arg_of(operand))? {
-        a @ (Arg::Field(_) | Arg::Path(_) | Arg::Add(_)) => a,
+        a @ (Arg::Field(_) | Arg::Path(_) | Arg::Add(_) | Arg::Mul(_)) => a,
         _ => return None,
     };
     match arg_of(constant)? {
@@ -142,7 +145,12 @@ fn result_of(v: &Bson) -> Option<Bson> {
 /// linear program below that: `kArgumentCountForBinaryTree`).
 fn add_of(v: &Bson) -> Option<Arg> {
     let d = v.as_document().filter(|d| d.len() == 1)?;
-    let ops = d.get("$add")?.as_array()?;
+    let (name, ops) = d.iter().next()?;
+    let multiply = name == "$multiply";
+    if !multiply && name != "$add" {
+        return None;
+    }
+    let ops = ops.as_array()?;
     if ops.is_empty() || ops.len() >= 100 {
         return None;
     }
@@ -158,7 +166,11 @@ fn add_of(v: &Bson) -> Option<Arg> {
     }
     out.iter()
         .any(|o| matches!(o, AddOperand::Field(_)))
-        .then_some(Arg::Add(out))
+        .then_some(if multiply {
+            Arg::Mul(out)
+        } else {
+            Arg::Add(out)
+        })
 }
 
 /// `{$switch: {branches: [{case, then}, ...], default}}` or
@@ -476,8 +488,14 @@ pub(super) fn scan(
         return fetch_scan(front, seek, uuid, fields, slots);
     }
     if let Some(seek) = &front.seek {
-        if front.filter.is_some() || skip > 0 || limit > 0 || !fields.is_empty() {
+        if front.filter.is_some() || skip > 0 || limit > 0 {
             return None;
+        }
+        // Fields an index scan with no fetch gives: the group's
+        // dependency projection is a `PROJECTION_COVERED` over it
+        // (RM-071); with none, the scan is a `COUNT_SCAN` below.
+        if !fields.is_empty() {
+            return covered_scan(seek, uuid, fields, slots);
         }
         let several = interval_slots(seek, slots);
         let record_id = slots.next();
@@ -615,6 +633,64 @@ pub(super) fn scan(
         env,
         query_plan,
         collator,
+    })
+}
+
+/// The index scan of `seek` whose keys hold every one of `fields`, under
+/// the `PROJECTION_COVERED` a group over them gets from the dependency
+/// pushdown (`transformBy` the fields, then `_id: false`): the `ixseek`
+/// reads each field's key column into a slot, in the key's order, the
+/// record id first (measured 8.2.11, 2026-12-14: `{b: {$gt: 1}}` then
+/// `{$group: {_id: "$a"}}` over `{b: 1, a: 1}` is `ixseek ... s1 none none
+/// [s2 = 1]`). A filter the scan checks, or a multikey index, is not
+/// built.
+fn covered_scan(
+    seek: &Seek,
+    uuid: &str,
+    fields: BTreeSet<String>,
+    slots: &mut Slots,
+) -> Option<Scanned> {
+    if seek.fetched || seek.keys.multikey || seek.fetch_filter.is_some() || fields.contains("_id") {
+        return None;
+    }
+    if !fields
+        .iter()
+        .all(|f| seek.keys.fields.iter().any(|(k, _)| k == f))
+    {
+        return None;
+    }
+    let several = interval_slots(seek, slots);
+    let record_id = slots.next();
+    let mut columns = Vec::new();
+    let mut scan_fields = Vec::new();
+    for (at, (name, _)) in seek.keys.fields.iter().enumerate() {
+        if fields.contains(name) {
+            let s = slots.next();
+            columns.push((at, s));
+            scan_fields.push((name.clone(), s));
+        }
+    }
+    let mut env = Vec::new();
+    let root = index_seeks(seek, uuid, several, record_id, None, columns, &mut env);
+    let mut ixscan = doc! { "stage": "IXSCAN", "planNodeId": 1 };
+    ixscan.extend(seek.described.clone());
+    let mut transform = Document::new();
+    for f in &fields {
+        transform.insert(f.clone(), true);
+    }
+    transform.insert("_id", false);
+    Some(Scanned {
+        root,
+        record: 0,
+        fields: scan_fields,
+        env,
+        query_plan: doc! {
+            "stage": "PROJECTION_COVERED",
+            "planNodeId": 2,
+            "transformBy": transform,
+            "inputStage": ixscan,
+        },
+        collator: None,
     })
 }
 
@@ -989,7 +1065,7 @@ pub(super) fn build(group: &Document, uuid: &str, last: bool, front: &Front) -> 
         .iter()
         .flat_map(|a| match a {
             Arg::Field(f) | Arg::Mod(f, _) => vec![f.clone()],
-            Arg::Add(ops) => ops
+            Arg::Add(ops) | Arg::Mul(ops) => ops
                 .iter()
                 .filter_map(|o| match o {
                     AddOperand::Field(f) => Some(f.clone()),
@@ -1002,9 +1078,6 @@ pub(super) fn build(group: &Document, uuid: &str, last: bool, front: &Front) -> 
         })
         .collect();
     let whole_document = args.iter().any(|a| matches!(a, Arg::Root));
-    if front.seek.is_some() && (whole_document || !paths.is_empty()) {
-        return None;
-    }
     let projected = !fields.is_empty() && !whole_document;
     // Under paging, a dotted path's projection is a `PROJECTION_DEFAULT`
     // that builds a `makeBsonObj` stage, not built here.
@@ -1052,6 +1125,7 @@ pub(super) fn build(group: &Document, uuid: &str, last: bool, front: &Front) -> 
             Arg::Switch { .. } => return None,
             // Under a comparison, `compile_test` binds it.
             Arg::Add(ops) => compile_add(ops, &field_expr)?,
+            Arg::Mul(ops) => compile_mul(ops, &field_expr)?,
             Arg::Root => Expr::Slot(record),
             Arg::Field(f) => Expr::Slot(field_slot(f)?),
             Arg::Path(_) => Expr::Slot(path_slot?),
@@ -1115,6 +1189,22 @@ pub(super) fn build(group: &Document, uuid: &str, last: bool, front: &Front) -> 
         eof: false,
         collation: None,
     })
+}
+
+/// Whether `group` reads each document whole (`$$ROOT` or `$$CURRENT`): the
+/// plan then has no dependency projection, and fetches the documents.
+pub(super) fn reads_document(group: &Document) -> bool {
+    let Some((id, accs)) = parse(group) else {
+        return false;
+    };
+    let mut args: Vec<&Arg> = match &id {
+        Id::One(a) => vec![a],
+        Id::Object(children) => children.iter().map(|(_, a)| a).collect(),
+    };
+    args.extend(accs.iter().filter_map(|a| a.arg.as_ref()));
+    args.into_iter()
+        .flat_map(operands)
+        .any(|a| matches!(a, Arg::Root))
 }
 
 /// The top-level fields `group` reads, in the order mongod's scan and
@@ -1226,13 +1316,15 @@ fn can_be_nothing(e: &Expr) -> bool {
 fn builder_frames(a: &Arg) -> u32 {
     fn of_test(t: &Test) -> u32 {
         match t {
-            Test::Compare(_, operand, _) => 1 + u32::from(matches!(**operand, Arg::Add(_))),
+            Test::Compare(_, operand, _) => {
+                1 + u32::from(matches!(**operand, Arg::Add(_) | Arg::Mul(_)))
+            }
             Test::And(tests) => tests.iter().map(of_test).sum(),
         }
     }
     match a {
         Arg::Switch { branches, .. } => branches.iter().map(|(t, _)| of_test(t)).sum(),
-        Arg::Add(_) => 1,
+        Arg::Add(_) | Arg::Mul(_) => 1,
         _ => 0,
     }
 }
@@ -1350,6 +1442,57 @@ fn compile_add(ops: &[AddOperand], field: &dyn Fn(&str) -> Option<Expr>) -> Opti
     ))
 }
 
+/// `ExpressionMultiply` over `ops`, as the optimizer leaves it: null when a
+/// field is null or missing, else the product once every field is a number
+/// (the checks balanced trees, the product folded left in argument order,
+/// constants in place).
+fn compile_mul(ops: &[AddOperand], field: &dyn Fn(&str) -> Option<Expr>) -> Option<Expr> {
+    let mut nulls: Vec<Expr> = Vec::new();
+    let mut numbers: Vec<Expr> = Vec::new();
+    let mut values: Vec<Expr> = Vec::new();
+    for op in ops {
+        match op {
+            AddOperand::Field(f) => {
+                let x = field(f)?;
+                nulls.push(Expr::fill_empty(
+                    Expr::TypeMatch(Box::new(x.clone()), NULLISH_MASK),
+                    Expr::Const(Some(Bson::Boolean(true))),
+                ));
+                numbers.push(Expr::func("isNumber", vec![x.clone()]));
+                values.push(x);
+            }
+            AddOperand::Const(c) => values.push(Expr::Const(Some(c.clone()))),
+        }
+    }
+    fn tree(mut leaves: Vec<Expr>, op: BinOp) -> Expr {
+        if leaves.len() == 1 {
+            return leaves.remove(0);
+        }
+        let right = leaves.split_off(leaves.len() / 2);
+        Expr::bin(op, tree(leaves, op), tree(right, op))
+    }
+    let product = values
+        .into_iter()
+        .reduce(|l, r| Expr::bin(BinOp::Mul, l, r))?;
+    Some(Expr::if_(
+        tree(nulls, BinOp::LogicOr),
+        Expr::null(),
+        Expr::if_(
+            tree(numbers, BinOp::LogicAnd),
+            product,
+            Expr::func(
+                "fail",
+                vec![
+                    Expr::Const(Some(Bson::Int32(7157721))),
+                    Expr::Const(Some(Bson::String(
+                        "only numbers are allowed in an $multiply expression".into(),
+                    ))),
+                ],
+            ),
+        ),
+    ))
+}
+
 /// A case: `ExpressionCompare` is the three-way comparison against the
 /// constant read as `op 0`, falling back (when the field is missing, so
 /// the comparison is Nothing) to whether it exists and is not undefined
@@ -1369,6 +1512,11 @@ fn compile_test(
                     let frame = lowered.get();
                     lowered.set(frame + 1);
                     Some((frame, compile_add(ops, field)?))
+                }
+                Arg::Mul(ops) => {
+                    let frame = lowered.get();
+                    lowered.set(frame + 1);
+                    Some((frame, compile_mul(ops, field)?))
                 }
                 _ => None,
             };
