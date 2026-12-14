@@ -875,11 +875,19 @@ fn apply_stage(
                 .collect();
             // The metadata is not part of `$$ROOT`, which a new root built
             // around it must not hold.
+            // Unless the stage reads the metadata (a user's `newRoot` of
+            // `{$meta: "score"}`, rewritten to the hidden field).
+            let reads = {
+                let text = format!("{inner_spec:?}");
+                text.contains(crate::hybrid::SCORE) || text.contains(crate::hybrid::SCORE_DETAILS)
+            };
             let docs = docs
                 .into_iter()
                 .map(|mut d| {
-                    d.remove(crate::hybrid::SCORE);
-                    d.remove(crate::hybrid::SCORE_DETAILS);
+                    if !reads {
+                        d.remove(crate::hybrid::SCORE);
+                        d.remove(crate::hybrid::SCORE_DETAILS);
+                    }
                     d
                 })
                 .collect();
