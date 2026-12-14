@@ -4815,7 +4815,7 @@ def test_a_time_series_group_after_a_match_on_measurements_and_a_limit_beside_ot
     assert answers["rust"] == answers["mongod"]
 
 
-@pytest.mark.backlog("RM-363")
+@pytest.mark.backlog_fixed("RM-363")
 @pytest.mark.parametrize(
     "pipeline",
     [
@@ -4827,6 +4827,13 @@ def test_a_time_series_group_after_a_match_on_measurements_and_a_limit_beside_ot
         [_LT, {"$match": {"v": {"$gte": 0}}}, {"$limit": 7}, _TOTAL],
         [_LT, {"$limit": 7}, {"$sort": {"v": 1}}, _TOTAL],
         [_LT, {"$limit": 7}, {"$sort": {"v": 1}}],
+        [_LT, {"$limit": 7}, {"$sort": {"t": 1}}],
+        [_LT, {"$limit": 200}, {"$sort": {"v": 1}}],
+        [{"$match": {"m": {"$gte": 100}}}, _LT, {"$limit": 7}, {"$sort": {"v": 1}}],
+        [{"$match": {"m": {"$gte": 100}}}, _LT, {"$limit": 7}, {"$sort": {"m": 1}}, _TOTAL],
+        [_LT, {"$limit": 7}, {"$sort": {"m": -1}}, _TOTAL],
+        [_LT, {"$limit": 70}, {"$limit": 40}, {"$limit": 7}, _TOTAL],
+        [{"$match": {"m": {"$gte": 100}}}, _LT, {"$limit": 7}, {"$group": {"_id": "$m"}}],
     ],
     ids=str,
 )
@@ -4839,9 +4846,38 @@ def test_a_time_series_group_after_a_match_on_measurements_and_a_limit_beside_mo
     of the measurements' (16 keys over the default index too), a `$set`, a
     `$group` with no accumulator, two `$limit`s (merged to the smaller) or two
     `$match`es (merged), and a `$sort` after the `$limit`, with a `$group`
-    or none (32 buckets in the classic engine's buffer; this server's read
-    of the last counts 300). This server declines the first seven and counts
-    the eighth wrong."""
+    or none (32 buckets in the classic engine's buffer without the `$group`,
+    16 with it). This server declined the first seven and counted the eighth
+    300."""
+    got = _both(rust_mongo, mongod_rs, lambda d: list(d.ts.aggregate(pipeline)), _many_series)
+    answers = {s: [_counts(a) for _, a in lines] for s, (lines, _) in got.items()}
+    assert any("docsExamined" in a for a in answers["mongod"])
+    assert answers["rust"] == answers["mongod"]
+
+
+@pytest.mark.backlog("RM-363")
+@pytest.mark.parametrize(
+    "pipeline",
+    [
+        [{"$sort": {"m": 1}}, _LT, {"$limit": 7}, _TOTAL],
+        [{"$sort": {"t": 1}}, _LT, {"$limit": 7}, _TOTAL],
+        [_LT, {"$sort": {"v": 1}}, {"$limit": 7}, _TOTAL],
+        [_LT, {"$limit": 7}, {"$skip": 2}, _TOTAL],
+        [_LT, {"$skip": 2}, {"$limit": 7}, {"$sort": {"v": 1}}, _TOTAL],
+        [_LT, {"$limit": 7}, {"$sort": {"t": 1}}, _TOTAL],
+        [_LT, {"$limit": 7}, {"$set": {"v": 1}}, {"$match": {"v": 1}}, _TOTAL],
+    ],
+    ids=str,
+)
+def test_a_time_series_group_after_a_match_on_measurements_and_a_limit_beside_stages_still_open(
+    rust_mongo: Any, mongod_rs: Any, pipeline: list
+) -> None:
+    """The rows read (RM-363) beside the shapes the stages above leave:
+    mongod 8.2.11 reads these in the plans its optimizer gives them (16 of
+    300 buckets after a `$sort` on `m`, 96 after one on `t`, 300 for a
+    `$sort` ahead of the `$limit`, 32 beside a `$sort` on `t` behind it;
+    measured 2026-12-14). This server declines them, or counts the first
+    wrong."""
     got = _both(rust_mongo, mongod_rs, lambda d: list(d.ts.aggregate(pipeline)), _many_series)
     answers = {s: [_counts(a) for _, a in lines] for s, (lines, _) in got.items()}
     assert any("docsExamined" in a for a in answers["mongod"])

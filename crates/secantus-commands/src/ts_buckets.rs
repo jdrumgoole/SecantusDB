@@ -731,6 +731,12 @@ impl BucketScan {
         self.indexes.is_empty() && self.sbe && self.trial == 0 && !self.contested
     }
 
+    /// The scan reads the buckets through one index scan in the slot-based
+    /// engine, with no trial before it.
+    pub(crate) fn one_index_in_sbe(&self) -> bool {
+        self.indexes.len() == 1 && self.sbe && self.trial == 0 && !self.contested
+    }
+
     /// How many buckets the cursor stage's next buffer takes: each buffer
     /// reaches the next of 32, 96, 224, ... buckets in all (the sizes 32, 64,
     /// 128, ... that doubling gives, measured 8.2.11, 2026-11-28), and the
@@ -915,17 +921,31 @@ impl BucketScan {
         };
         let (mut count, mut bytes) = (0usize, 0usize);
         const CHUNK: usize = 64;
-        loop {
-            if count >= want || (count > 0 && bytes > max_bytes) {
-                out.buckets = count;
-                self.taken += count;
+        let by_rows = self.rows.is_some();
+        if by_rows {
+            let take = want.min(self.pending.len());
+            out.docs.extend(self.pending.drain(..take));
+            if take > 0 {
+                out.sizes.push(take);
+                out.mins.push(0);
+            }
+            if !self.pending.is_empty() {
+                self.rows_taken += out.docs.len();
                 return Ok(out);
+            }
+        }
+        loop {
+            let full = if by_rows {
+                out.docs.len() >= want
+            } else {
+                count >= want
+            };
+            if full || (count > 0 && bytes > max_bytes) {
+                return Ok(self.indexed_buffer(out, count, want));
             }
             let Some(pos) = self.indexes.get(self.at) else {
                 out.exhausted = true;
-                out.buckets = count;
-                self.taken += count;
-                return Ok(out);
+                return Ok(self.indexed_buffer(out, count, want));
             };
             let (from, after) = match &pos.last {
                 Some((k, rid)) => (IndexFrom::Resume(k), Some(rid.clone())),
@@ -942,7 +962,12 @@ impl BucketScan {
             }
             let mut stopped = false;
             for IndexEntry { raw, resume, rid } in entries {
-                if count >= want || (count > 0 && bytes > max_bytes) {
+                let full = if by_rows {
+                    out.docs.len() >= want
+                } else {
+                    count >= want
+                };
+                if full || (count > 0 && bytes > max_bytes) {
                     stopped = true;
                     break;
                 }
@@ -997,24 +1022,49 @@ impl BucketScan {
                 if !passes || (!single && !self.seen.insert(rid)) {
                     continue;
                 }
-                bytes += raw.len();
-                count += 1;
                 let before = out.docs.len();
                 for m in crate::ts_store::unpack(&document, &self.layout)? {
+                    if let Some(filters) = &self.rows {
+                        if !row_passes(&m, filters)? {
+                            continue;
+                        }
+                    }
                     out.docs.push(
                         crate::bsondoc::to_vec(&m)
                             .map_err(|e| CommandError::new(8, "UnknownError", e.to_string()))?,
                     );
                 }
+                // The slot-based plan skips a bucket none of whose
+                // measurements pass.
+                if by_rows && out.docs.len() == before {
+                    continue;
+                }
+                bytes += raw.len();
+                count += 1;
                 out.sizes.push(out.docs.len() - before);
                 out.mins.push(self.control_min(&document));
             }
             if stopped {
-                out.buckets = count;
-                self.taken += count;
-                return Ok(out);
+                return Ok(self.indexed_buffer(out, count, want));
             }
         }
+    }
+
+    /// The buffer an indexed read ends with: the rows of the last bucket past
+    /// `want` wait for the next one when the buffer is of rows.
+    fn indexed_buffer(&mut self, mut out: Buffered, count: usize, want: usize) -> Buffered {
+        if self.rows.is_some() && out.docs.len() > want {
+            let excess = out.docs.len() - want;
+            self.pending = out.docs.split_off(want);
+            if let Some(last) = out.sizes.last_mut() {
+                *last -= excess;
+            }
+            out.exhausted = false;
+        }
+        out.buckets = count;
+        self.taken += count;
+        self.rows_taken += out.docs.len();
+        out
     }
 }
 

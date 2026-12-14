@@ -1462,22 +1462,26 @@ These are explicit non-goals. Don't add them without a reason.
       - a time-series `$match` on measurements and a `$limit` ahead of a
         `$group` is read as mongod's slot-based plan reads it (the cursor
         stage's buffers of 32, 64, ... rows, a bucket at a time; since
-        2026-12-14, `BucketScan::count_rows`). Still declined where
-        mongod's read is the same one: a `$match` on the meta field beside
-        or ahead of the measurements', a `$set` between, a `$group` with no
-        accumulator, two `$limit`s or two `$match`es (which mongod merges)
-        and a `$sort` after the `$limit` (16 of 300 buckets for rows of 2),
-        and a `$match`, `$limit` and `$sort` with no `$group` counts 300
-        where mongod's is 32. Which buckets the first rows come from is
+        2026-12-14, `BucketScan::count_rows`, beside a `$match` on the meta
+        field, a `$set` after the `$limit`, a `$group` with no accumulator,
+        merged `$limit`s and `$match`es, and a `$sort` after the `$limit`,
+        with a `$group` or none). Still declined, where mongod's read is
+        another (measured 2026-12-14): a `$sort` ahead of the `$match` (16
+        of 300 buckets on `m`, 96 on `t`; this server prints 7 for the
+        first), a `$sort` between the `$match` and the `$limit` (300), a
+        `$skip` beside the `$limit`, a `$sort` on `t` behind the `$limit`
+        ahead of a `$group` (32), and a `$set` of a measurement a later
+        `$match` reads. Which buckets the first rows come from is
         mongod's insert order, a hash table's: the buckets of `v` 0 and 1
         are among the first 11 or not, so `{v: {$gte: 2}}` reads 11
-        buckets on most runs and 12 on some. This server reads its own
+        buckets on most runs and 12 on some, and a `$match` that drops rows
+        of the first buckets reads 16 or 17. This server reads its own
         insert order, so its count for such a filter is one mongod can
         print, not the one it usually does.
       (A `$text` read is out of scope with text search, §4.)
       Measured 2026-11-30.
       Backlog-ID: RM-363
-      Verify: tests/backlog/test_rm_355_364.py::test_a_time_series_group_after_a_match_on_measurements_and_a_limit_beside_more_stages
+      Verify: tests/backlog/test_rm_355_364.py::test_a_time_series_group_after_a_match_on_measurements_and_a_limit_beside_stages_still_open
 - [ ] **WiredTiger 11's interruptible cache wait is not on the line.**
       mongod 8.2.11's WiredTiger splits a cache wait into the share spent
       in interruptible eviction (`timeWaitingMicros.cacheInterruptibleMicros`)
