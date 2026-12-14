@@ -3194,13 +3194,16 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 // So is one an index sorts; a blocking sort is no `FETCH`.
                 find_fetch_seek(&plan)
             } else if s.skip == 0 && s.limit == 0 {
-                (tried.len() <= 1)
+                // A group that reads each document whole is no count: its
+                // `FETCH` stays one (measured 8.2.11, 2026-12-14).
+                let whole = front.group.as_ref().is_some_and(sbe::group_reads_document);
+                (tried.len() <= 1 && !whole)
                     .then(|| count_seek(&plan).or_else(|| points_seek(&plan)))
                     .flatten()
                     .or_else(|| fetch_seek(&plan))
                     .or_else(|| {
                         (tried.len() <= 1)
-                            .then(|| group_fetch_seek(&plan))
+                            .then(|| group_fetch_seek(&plan).or_else(|| group_covered_seek(&plan)))
                             .flatten()
                     })
             } else {
@@ -3583,12 +3586,9 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             // An `aggregate`'s projection is not built here.
             let projected = s.projection.as_ref().is_some_and(|p| !p.is_empty());
             let built = |()| match added.as_slice() {
-                [] if is_sort_covered => sbe::sorted_covered_plan(
-                    &uuid,
-                    &on,
-                    sorted.as_ref()?,
-                    s.projection.as_ref()?,
-                ),
+                [] if is_sort_covered => {
+                    sbe::sorted_covered_plan(&uuid, &on, sorted.as_ref()?, s.projection.as_ref()?)
+                }
                 [] if sort_scan => {
                     sbe::sorted_plan(&uuid, &on, sorted.as_ref()?, s.projection.as_ref())
                 }
@@ -4090,7 +4090,7 @@ fn group_fetch_seek(plan: &Node) -> Option<sbe::Seek> {
     // the slot-based plan (the scan reads only those fields).
     let plan = match plan {
         Node::Projection {
-            name: "PROJECTION_SIMPLE",
+            name: "PROJECTION_SIMPLE" | "PROJECTION_DEFAULT",
             input,
             ..
         } => input,
@@ -4115,6 +4115,24 @@ fn group_fetch_seek(plan: &Node) -> Option<sbe::Seek> {
         .or_else(|| generic_seek(ix, described, None, true))?;
     seek.skip_under = Some(false);
     Some(seek)
+}
+
+/// The `IXSCAN` a group that reads only fields of its key sits on, under
+/// the `PROJECTION_COVERED` the dependency pushdown makes of them (RM-071):
+/// no fetch, the `ixseek` reading those key fields.
+fn group_covered_seek(plan: &Node) -> Option<sbe::Seek> {
+    let Node::Projection {
+        name: "PROJECTION_COVERED",
+        input,
+        ..
+    } = plan
+    else {
+        return None;
+    };
+    let Node::IxScan(ix) = &**input else {
+        return None;
+    };
+    covered_ix_seek(ix)
 }
 
 /// The `FETCH` over an `IXSCAN` mongod 8.2.11 builds for a `find` under

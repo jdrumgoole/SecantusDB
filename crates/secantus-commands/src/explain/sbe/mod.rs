@@ -111,6 +111,11 @@ pub(crate) fn sorted_covered_plan(
     find::build_sorted_covered(uuid, front, keys, projection)
 }
 
+/// Whether `group` reads each document whole (`$$ROOT`).
+pub(crate) fn group_reads_document(group: &Document) -> bool {
+    group::reads_document(group)
+}
+
 /// The plan for a query `front` with `adds` (`$addFields` specs, in
 /// order) over it, as `aggregate` runs it under `queryFramework: "sbe"`
 /// (RM-542). `None` when a spec is outside what is built here.
