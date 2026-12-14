@@ -543,6 +543,9 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         let wrapped = doc! { "explain": doc.clone(), "verbosity": verbosity, "$inline": true };
         return crate::explain::explain(&wrapped, ctx);
     }
+    // The stages a `$rankFusion` stands for, as mongod runs them (RM-830);
+    // `explain` above lists the stages it made of them.
+    let pipeline = crate::hybrid::expand(pipeline);
 
     // The stages that hold pipelines are parsed, and refuse what those
     // pipelines hold, before the pipeline itself is checked as a whole
@@ -3656,6 +3659,13 @@ pub(crate) fn run_segmented(
         .unwrap_or_else(|| format!("{db}.{}", coll.unwrap_or("")));
     let _constant_vars = secantus_core::expr_rewrite::constant_vars(vars);
     let mut docs = input;
+    // The storage of each document in `docs`, when the run of stages that
+    // made them kept it (a `$unionWith` hands it on).
+    let mut carried: Option<Vec<secantus_core::docstore::Stored>> = None;
+    let _keep = pipeline
+        .iter()
+        .any(|s| stage_name(s) == "$unionWith")
+        .then(secantus_core::aggregate::keep_left_stores);
     let mut buffer: Vec<Bson> = Vec::new();
     for (at, stage) in pipeline.iter().enumerate() {
         let name = stage_name(stage);
@@ -3676,6 +3686,7 @@ pub(crate) fn run_segmented(
             // (`totalBytesSorted`, and the memory budget, RM-686, 8.2.11).
             documents_stage(spec, vars, coll, at)?;
             docs = vec![Document::new()];
+            carried = None;
             if let Some(spec) = spec {
                 buffer.push(Bson::Document(
                     bson::doc! {"$addFields": {"_tempDocumentsField": spec.clone()}},
@@ -3693,6 +3704,7 @@ pub(crate) fn run_segmented(
                 buffer.clear();
             }
             docs = crate::list_catalog::entries(storage, db, coll)?;
+            carried = None;
         } else if is_source_stage(name) {
             // Source stages (e.g. `$currentOp` / `$listLocalSessions`) ignore the
             // input and emit a synthetic row. Run (and discard) any buffered
@@ -3702,6 +3714,7 @@ pub(crate) fn run_segmented(
                 let _ = core_run(docs, &buffer, vars, collation, Some(&ns))?;
                 buffer.clear();
             }
+            carried = None;
             docs = if name == "$querySettings" {
                 // Every query setting (RM-219).
                 crate::query_settings::stage_rows(
@@ -3742,7 +3755,9 @@ pub(crate) fn run_segmented(
             if !buffer.is_empty() {
                 // The stages from this one on run after the buffered ones.
                 let _after = secantus_core::aggregate::downstream(&pipeline[at..]);
+                secantus_core::aggregate::carry_stores(carried.take());
                 docs = core_run(docs, &buffer, vars, collation, Some(&ns))?;
+                carried = secantus_core::aggregate::take_left_stores();
                 buffer.clear();
             }
             let spec = stage.as_document().and_then(|d| d.get(name)).cloned();
@@ -3751,6 +3766,8 @@ pub(crate) fn run_segmented(
             // (RM-1080).
             let _ahead =
                 (name == "$facet").then(|| secantus_core::aggregate::facet_ahead(&pipeline[..at]));
+            let before = docs.len();
+            secantus_core::aggregate::set_left_stores(None);
             docs = apply_storage_stage(
                 name,
                 spec.as_ref(),
@@ -3762,12 +3779,25 @@ pub(crate) fn run_segmented(
                 collation,
                 bypass,
             )?;
+            // A `$unionWith` passes the documents ahead of it on as they
+            // are and adds those its pipeline made, each as stored.
+            let added = secantus_core::aggregate::take_left_stores();
+            carried = match (name, carried.take(), added) {
+                ("$unionWith", Some(mut ahead), Some(made))
+                    if ahead.len() == before && ahead.len() + made.len() == docs.len() =>
+                {
+                    ahead.extend(made);
+                    Some(ahead)
+                }
+                _ => None,
+            };
         } else {
             buffer.push(stage.clone());
         }
     }
     if !buffer.is_empty() {
         let _after = secantus_core::aggregate::downstream(&[]);
+        secantus_core::aggregate::carry_stores(carried.take());
         docs = core_run(docs, &buffer, vars, collation, Some(&ns))?;
     }
     Ok(docs)
@@ -4988,6 +5018,7 @@ fn apply_union_with(
             None,
         )?;
         docs.append(&mut made);
+        secantus_core::aggregate::set_left_stores(None);
         return Ok(docs);
     };
     if let Some(sub) = sub_pipeline {
@@ -5057,8 +5088,16 @@ fn apply_union_with(
             &Document::new(),
             None,
         )?;
+        // What the pipeline's documents are stored as, for the stages after
+        // this one to size them (the `$group` that holds one whole).
+        let kept =
+            secantus_core::aggregate::take_left_stores().filter(|st| st.len() == foreign.len());
+        docs.append(&mut foreign);
+        secantus_core::aggregate::set_left_stores(kept);
+        return Ok(docs);
     }
     docs.append(&mut foreign);
+    secantus_core::aggregate::set_left_stores(None);
     Ok(docs)
 }
 

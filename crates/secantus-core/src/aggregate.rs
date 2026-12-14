@@ -80,7 +80,11 @@ pub fn apply_pipeline(
     // Each document's storage as mongod would have it, once a stage has
     // changed it in a way a later sort or window counts (RM-408). `None`:
     // every document is as it was read.
-    let mut stores: Option<Vec<docstore::Stored>> = None;
+    // The storages a run ahead of this one left its documents in, when the
+    // caller carried them across a stage it runs itself (a `$unionWith`).
+    let mut stores: Option<Vec<docstore::Stored>> = CARRIED_STORES
+        .with(|c| c.borrow_mut().take())
+        .filter(|st| st.len() == docs.len());
     // A facet takes the documents the stages ahead of the `$facet` handed
     // it, stored as they left them: a classic `$group`'s built field by field, which
     // a sort in the facet counts as it would with no `$facet` (measured
@@ -243,7 +247,7 @@ pub fn apply_pipeline(
                 }
             }
             let cache = sizes.as_ref().map(|(_, cache)| cache.as_slice());
-            let (out, next) = window_fields_streamed(
+            let (out, next, _) = window_fields_streamed(
                 spec,
                 docs,
                 pipeline,
@@ -252,6 +256,7 @@ pub fn apply_pipeline(
                 coll,
                 false,
                 cache.map(|c| (c, None)),
+                None,
             )?;
             docs = out;
             i += 1 + next;
@@ -320,7 +325,7 @@ pub fn apply_pipeline(
                 }
                 _ => None,
             };
-            let (out, next) = window_fields_streamed(
+            let (out, next, kept) = window_fields_streamed(
                 spec,
                 docs,
                 pipeline,
@@ -329,8 +334,9 @@ pub fn apply_pipeline(
                 coll,
                 true,
                 cache.as_deref().map(|c| (c, kept_keys.as_deref())),
+                kept,
             )?;
-            stores = kept.filter(|st| next == 0 && st.len() == out.len());
+            stores = kept;
             docs = out;
             i += 1 + next;
             continue;
@@ -584,38 +590,22 @@ pub fn apply_pipeline(
         // (`$unset` starts none: at the front mongod's scan takes it, as a
         // projection that reads each document into new BSON. Nor does an
         // inclusion `$project`, RM-519.)
-        let modelled = matches!(
-            name.as_str(),
-            "$match"
-                | "$unwind"
-                | "$addFields"
-                | "$set"
-                | "$unset"
-                | "$limit"
-                | "$skip"
-                | "$replaceRoot"
-                | "$replaceWith"
-        ) || name == crate::sbe::ENGINE_STAGE
-            || name == INHIBIT_OPTIMIZATION
-            || (name == "$project"
-                && spec.as_document().is_some_and(|d| {
-                    docstore::Inclusion::parse(d).is_some() || exclusion_paths(d).is_some()
-                }));
+        let modelled = is_modelled(name, spec);
         // A new root an expression object builds is a storage of its own,
         // holding what it points at -- the input's own, for `$$ROOT`
         // (RM-893).
-        let builds_root = match name.as_str() {
-            "$replaceRoot" => spec
+        let builds_root = builds_new_root(name, spec);
+        // A projection with a computed field builds each document
+        // (`MutableDocument`); one with none copies its BSON (RM-519).
+        let computes = name == "$project"
+            && spec
                 .as_document()
-                .and_then(|d| d.get("newRoot"))
-                .is_some_and(|r| matches!(r, Bson::Document(e) if !e.keys().next().is_some_and(|k| k.starts_with('$')))),
-            "$replaceWith" => {
-                matches!(spec, Bson::Document(e) if !e.keys().next().is_some_and(|k| k.starts_with('$')))
-            }
-            _ => false,
-        };
-        let changes = builds_root || matches!(name.as_str(), "$unwind" | "$addFields" | "$set");
-        if stores.is_none() && changes && counts_storage(&pipeline[i + 1..]) {
+                .and_then(docstore::Inclusion::parse)
+                .is_some_and(|inc| inc.computed());
+        let changes =
+            builds_root || computes || matches!(name.as_str(), "$unwind" | "$addFields" | "$set");
+        let fresh = stores.is_none() && changes && counts_storage(&pipeline[i + 1..]);
+        if fresh {
             stores = Some(read_stores(&docs));
         }
         // The groups an SBE `$group` hands back are built field by field
@@ -641,7 +631,7 @@ pub fn apply_pipeline(
         if !modelled {
             stores = None;
         }
-        if builds_root || holds_root(name, spec) {
+        if builds_root || holds_root(name, spec) || fresh {
             if let Some(st) = stores.as_mut() {
                 scanned_sort_keys(&pipeline[..i], &pipeline[i + 1..], &docs, st)?;
             }
@@ -696,7 +686,60 @@ pub fn apply_pipeline(
     keeper.reach(pipeline.len(), docs.len());
     keeper.finish();
     deadline::check_now()?;
+    if KEEP_LEFT.with(std::cell::Cell::get) {
+        LEFT_STORES.with(|l| *l.borrow_mut() = stores.take().filter(|st| st.len() == docs.len()));
+    }
     Ok(docs)
+}
+
+thread_local! {
+    /// Whether `apply_pipeline` keeps the storages it ends with.
+    static KEEP_LEFT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The storage of each document the pipeline `apply_pipeline` ran last
+    /// left, when its stages kept them.
+    static LEFT_STORES: std::cell::RefCell<Option<Vec<docstore::Stored>>> =
+        const { std::cell::RefCell::new(None) };
+    /// What the next `apply_pipeline` takes as the storage of its documents.
+    static CARRIED_STORES: std::cell::RefCell<Option<Vec<docstore::Stored>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// While the guard lives, `apply_pipeline` keeps the storage its documents
+/// end with for [`take_left_stores`] (they are dropped otherwise).
+pub struct KeepLeft(bool);
+
+impl Drop for KeepLeft {
+    fn drop(&mut self) {
+        KEEP_LEFT.with(|k| k.set(self.0));
+        if !self.0 {
+            LEFT_STORES.with(|l| l.borrow_mut().take());
+        }
+    }
+}
+
+pub fn keep_left_stores() -> KeepLeft {
+    KeepLeft(KEEP_LEFT.with(|k| k.replace(true)))
+}
+
+/// The storage of the documents the last `apply_pipeline` on this thread
+/// left, for a caller that runs a stage between two of its runs and hands
+/// the documents on ([`carry_stores`]); `None` when its stages kept none.
+pub fn take_left_stores() -> Option<Vec<docstore::Stored>> {
+    LEFT_STORES.with(|l| l.borrow_mut().take())
+}
+
+/// Sets what [`take_left_stores`] gives, for a stage between two runs that
+/// knows the storage of the documents it made.
+pub fn set_left_stores(stores: Option<Vec<docstore::Stored>>) {
+    LEFT_STORES.with(|l| *l.borrow_mut() = stores);
+}
+
+/// Hands the storages to the next `apply_pipeline` on this thread, for the
+/// documents it is given (a `$unionWith`'s output is the documents ahead of
+/// it and those its pipeline made, each with the storage it had: mongod
+/// passes the documents on as they are).
+pub fn carry_stores(stores: Option<Vec<docstore::Stored>>) {
+    CARRIED_STORES.with(|c| *c.borrow_mut() = stores);
 }
 
 fn apply_stage(
@@ -800,6 +843,7 @@ fn apply_stage(
         "$sort" => sort_stage(docs, spec),
         "$_secantusSortKey" => sort_key_stage(docs, spec, vars),
         "$_secantusScore" => crate::hybrid::score_stage(docs, spec, vars),
+        "$_secantusSetMetadata" => crate::hybrid::set_metadata_stage(docs, spec, vars),
         // A one-for-one stage that makes new documents (`$replaceRoot`),
         // run so the score metadata, and the hidden `fields` the command
         // layer names (a sort key, the `$geoNear` metadata), stay with each
@@ -1230,6 +1274,26 @@ fn stored_stage(
                     kept.push(excluded_storage(&unset_paths(spec)?, &d, s, o));
                 }
             }
+            // The score the stage sets makes the document carry metadata
+            // (`MetadataHolder`) beside its fields.
+            "$_secantusSetMetadata" => {
+                if let [o] = one.as_slice() {
+                    let mut s = s;
+                    let held: usize = spec.as_document().map_or(0, |m| {
+                        m.iter()
+                            .filter_map(|(k, expr)| {
+                                let hidden = match k.as_str() {
+                                    "score" => crate::hybrid::SCORE,
+                                    _ => crate::hybrid::SCORE_DETAILS,
+                                };
+                                o.get(hidden).map(|v| s.produced_size_reading(expr, v))
+                            })
+                            .sum()
+                    });
+                    s.set_metadata(memlimit::SORT_KEY_METADATA + held);
+                    kept.push(s);
+                }
+            }
             "$project" => match (one.as_slice(), &inclusion, &exclusion) {
                 ([o], Some(inc), _) => kept.push(inc.apply(&d, &s, o, vars)),
                 ([o], None, Some(paths)) => kept.push(excluded_storage(paths, &d, s, o)),
@@ -1531,6 +1595,46 @@ pub fn is_window_sort(spec: &Bson) -> bool {
         .is_some_and(|spec| WINDOW_SORTS.with(|w| w.borrow().iter().any(|s| s == spec)))
 }
 
+/// Whether stage `name`'s effect on a document's storage is modelled
+/// (`stored_stage`).
+fn is_modelled(name: &str, spec: &Bson) -> bool {
+    matches!(
+        name,
+        "$match"
+            | "$unwind"
+            | "$addFields"
+            | "$set"
+            | "$unset"
+            | "$limit"
+            | "$skip"
+            | "$replaceRoot"
+            | "$replaceWith"
+            | "$_secantusSetMetadata"
+    ) || name == crate::sbe::ENGINE_STAGE
+        || name == INHIBIT_OPTIMIZATION
+        || (name == "$project"
+            && spec.as_document().is_some_and(|d| {
+                docstore::Inclusion::parse(d).is_some() || exclusion_paths(d).is_some()
+            }))
+}
+
+/// Whether the stage makes a new root out of an expression object, a
+/// storage of its own (`$replaceRoot` / `$replaceWith`).
+fn builds_new_root(name: &str, spec: &Bson) -> bool {
+    match name {
+        "$replaceRoot" => spec
+            .as_document()
+            .and_then(|d| d.get("newRoot"))
+            .is_some_and(|r| {
+                matches!(r, Bson::Document(e) if !e.keys().next().is_some_and(|k| k.starts_with('$')))
+            }),
+        "$replaceWith" => {
+            matches!(spec, Bson::Document(e) if !e.keys().next().is_some_and(|k| k.starts_with('$')))
+        }
+        _ => false,
+    }
+}
+
 /// The stages that take one document and give back at most one, which run
 /// on each `$setWindowFields` output as it is made.
 const PER_DOCUMENT: &[&str] = &[
@@ -1631,7 +1735,8 @@ fn window_fields_streamed(
     coll: Option<&Collation>,
     presorted: bool,
     sizes: Option<windowfields::Cached<'_>>,
-) -> R<(Vec<Document>, usize)> {
+    stores: Option<Vec<docstore::Stored>>,
+) -> R<(Vec<Document>, usize, Option<Vec<docstore::Stored>>)> {
     let rest = &pipeline[at + 1..];
     let fused = rest
         .iter()
@@ -1642,6 +1747,25 @@ fn window_fields_streamed(
                 .is_some_and(|k| PER_DOCUMENT.contains(&k.as_str()))
         })
         .count();
+    // The storages the window's documents kept, followed through the fused
+    // stages when each is one whose effect on a storage is modelled and
+    // none builds or holds a root (those read the whole input's keys,
+    // `scanned_sort_keys`); the window hands them on in the order it took
+    // them. A window's fused stage is this engine's streaming, not
+    // mongod's: the storages go through it as they would stage by stage.
+    let followed = stores.filter(|st| {
+        st.len() == docs.len()
+            && rest[..fused].iter().all(|stage| {
+                stage
+                    .as_document()
+                    .and_then(|d| d.iter().next())
+                    .is_some_and(|(n, sp)| {
+                        is_modelled(n, sp) && !builds_new_root(n, sp) && !holds_root(n, sp)
+                    })
+            })
+    });
+    let mut next_store = followed.map(Vec::into_iter);
+    let mut kept: Option<Vec<docstore::Stored>> = next_store.as_ref().map(|_| Vec::new());
     let mut after: Vec<Bson> = rest.to_vec();
     DOWNSTREAM.with(|d| after.extend(d.borrow().iter().cloned()));
     let fields = group::downstream_fields(&after);
@@ -1675,12 +1799,22 @@ fn window_fields_streamed(
         tracks.then_some(&mut window_reads),
         &mut |d| {
             let mut one = vec![d];
+            let mut held: Option<Vec<docstore::Stored>> = next_store
+                .as_mut()
+                .map(|it| it.next().into_iter().collect());
             for (f, stage) in rest[..fused].iter().enumerate() {
                 let (name, spec) = stage
                     .as_document()
                     .and_then(|s| s.iter().next())
                     .ok_or(Fallback::Defer)?;
-                one = apply_stage(name, spec, one, vars, coll)?;
+                match held.take() {
+                    Some(st) if st.len() == one.len() => {
+                        let (o, k, _) = stored_stage(name, spec, one, st, vars, coll)?;
+                        one = o;
+                        held = Some(k);
+                    }
+                    _ => one = apply_stage(name, spec, one, vars, coll)?,
+                }
                 if tracks {
                     let (seen, reads) = &mut fused_reads[f];
                     *seen += 1;
@@ -1691,6 +1825,10 @@ fn window_fields_streamed(
                 if one.is_empty() {
                     break;
                 }
+            }
+            match (kept.as_mut(), held) {
+                (Some(k), Some(h)) if h.len() == one.len() => k.extend(h),
+                _ => kept = None,
             }
             out.extend(one);
             if wanted.is_some_and(|n| out.len() >= n) {
@@ -1711,7 +1849,8 @@ fn window_fields_streamed(
             memlimit::note_stage_reads(at + 1 + f, reads);
         }
     }
-    Ok((out, fused))
+    let kept = kept.filter(|k| k.len() == out.len());
+    Ok((out, fused, kept))
 }
 
 /// `$facet` — run each named sub-pipeline over a copy of the same input docs and
@@ -3846,6 +3985,66 @@ mod tests {
         let layout = (memlimit::LAYOUT.rank - 344) as i64;
         assert_eq!(memory(vec![wrap.clone(), window.clone()]), 2352 + layout);
         assert_eq!(memory(vec![wrap.clone(), wrap, window]), 3448 + layout);
+    }
+
+    #[test]
+    fn a_stage_fused_behind_a_window_keeps_the_storage_a_group_holds() {
+        // The window streams the per-document stages behind it, which used to
+        // drop the storages: a `$group` taking the wrapped root `$first` then
+        // held none of the metadata it carries (RM-830). The pipeline
+        // mongod desugars a `$rankFusion` input into, with and without the
+        // `$addFields` that sets the score.
+        let docs: Vec<Document> = (1..=6).map(|n| doc! {"_id": n, "x": n}).collect();
+        let wrap = doc! {"$replaceRoot": {"newRoot": {"docs": "$$ROOT"}}};
+        let window = doc! {"$_internalSetWindowFields":
+        {"sortBy": {"order": 1}, "output": {"a_rank": {"$rank": {}}}}};
+        let score = doc! {"$addFields": {"a_score": {"$divide": [1, {"$add": ["$a_rank", 60]}]}}};
+        let group = doc! {"$group": {"_id": "$docs._id", "docs": {"$first": "$docs"}}};
+        let held = |pipeline: Vec<Document>| {
+            let pipeline = pipeline.into_iter().map(Bson::Document).collect();
+            memlimit::captured(|| run(docs.clone(), pipeline)).1.groups[0]
+                .max_accumulator_memory
+                .clone()
+        };
+        let plain = held(vec![wrap.clone(), window.clone(), group.clone()]);
+        assert_eq!(held(vec![wrap, window, score, group]), plain);
+    }
+
+    #[test]
+    fn a_projection_that_computes_a_field_builds_each_document() {
+        // `InclusionNode` builds a document with a computed field in a
+        // `MutableDocument`, which a plain inclusion (copied from its BSON)
+        // is not (measured 8.2.11, RM-1099: a `$sort` behind either, 404
+        // and 516 for one `{_id, x}`).
+        let docs = vec![doc! {"_id": 1, "x": 1}];
+        let sort = doc! {"$sort": {"y": 1}};
+        let sorted = |project: Document| {
+            let pipeline = vec![Bson::Document(project), Bson::Document(sort.clone())];
+            memlimit::captured(|| run(docs.clone(), pipeline))
+                .1
+                .sort_total_data_size
+        };
+        let plain = sorted(doc! {"$project": {"x": 1}});
+        let computed = sorted(doc! {"$project": {"x": 1, "y": {"$literal": 1}}});
+        assert!(computed > plain);
+    }
+
+    #[test]
+    fn a_root_a_projection_holds_carries_no_metadata() {
+        // The output document takes the input's metadata; the `$$ROOT` a
+        // computed field holds does not count it (RM-1099, 8.2.11: a
+        // `$project: {docs: "$$ROOT"}` ahead of a rank holds the input
+        // storage less the key the query attached).
+        let docs = vec![doc! {"_id": 1, "x": 1}];
+        let window = doc! {"$_internalSetWindowFields":
+        {"sortBy": {"order": 1}, "output": {"r": {"$rank": {}}}}};
+        let memory = |project: Document| {
+            let pipeline = vec![Bson::Document(project), Bson::Document(window.clone())];
+            memlimit::captured(|| run(docs.clone(), pipeline)).1.windows[0].max_total_memory
+        };
+        let layout = (memlimit::LAYOUT.rank - 344) as i64;
+        assert_eq!(memory(doc! {"$project": {"docs": "$$ROOT"}}), 1185 + layout);
+        assert_eq!(memory(doc! {"$addFields": {"y": 1}}), 948 + layout);
     }
 
     #[test]

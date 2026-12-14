@@ -648,6 +648,102 @@ fn prepared_as(
     Ok(out)
 }
 
+/// The stages of a `$rankFusion` as mongod runs them, for the two stages of
+/// [`prepare`]'s that stand for them (RM-830): the end of an input pipeline
+/// that ranks by a `$sort` (`$replaceRoot`, `$_internalSetWindowFields`,
+/// `$addFields`) and the fusion's end (`$group`, `$addFields`, `$setMetadata`,
+/// `$sort` on `{score: -1, _id: 1}` and `$replaceRoot` of the first
+/// document). `apply_pipeline` runs them as it runs any pipeline, so their
+/// documents are the storages mongod's stages hold and their windows, group
+/// and sort report as mongod's do, which the stages that stand for them in
+/// `secantus_core::hybrid` could not (they ran in code of their own, outside
+/// the storage model). The score is still the hidden field the metadata
+/// stands for, set by `$_secantusSetMetadata`, and the closing
+/// `$replaceRoot` is carried past it. Called on the pipeline a command runs,
+/// not the one `explain` lists. An input with no `$sort` ranks by position,
+/// and a fusion inside a `$facet` has no sort key to rank by (the facet's
+/// sub-pipelines run without the command layer's key stages), so both keep
+/// the stages of `secantus_core::hybrid` that run in code of their own.
+pub(crate) fn expand(pipeline: Vec<Bson>) -> Vec<Bson> {
+    let mut out = Vec::with_capacity(pipeline.len());
+    for mut stage in pipeline {
+        let Some((name, spec)) = stage
+            .as_document()
+            .and_then(|d| d.iter().next())
+            .map(|(n, s)| (n.clone(), s.clone()))
+        else {
+            out.push(stage);
+            continue;
+        };
+        match (name.as_str(), &spec) {
+            ("$_secantusFusePrep", Bson::Document(prep))
+                if prep.get_str("kind") == Ok("rank") && prep.contains_key("by") =>
+            {
+                out.extend(
+                    crate::explain::hybrid::rank_prep(prep)
+                        .into_iter()
+                        .map(Bson::Document),
+                );
+            }
+            ("$_secantusFuse", Bson::Document(fuse)) if fuse.get_str("kind") == Ok("rank") => {
+                for s in crate::explain::hybrid::rank_fuse(fuse) {
+                    out.push(Bson::Document(as_run(s)));
+                }
+            }
+            ("$unionWith", Bson::Document(u)) => {
+                if let Some(Bson::Array(p)) = u.get("pipeline") {
+                    let mut u = u.clone();
+                    u.insert("pipeline", expand(p.clone()));
+                    stage = Bson::Document(doc! { "$unionWith": u });
+                }
+                out.push(stage);
+            }
+            ("$lookup", Bson::Document(l)) => {
+                if let Some(Bson::Array(p)) = l.get("pipeline") {
+                    let mut l = l.clone();
+                    l.insert("pipeline", expand(p.clone()));
+                    stage = Bson::Document(doc! { "$lookup": l });
+                }
+                out.push(stage);
+            }
+            _ => out.push(stage),
+        }
+    }
+    out
+}
+
+/// A stage of the fusion's end as `explain` lists it, as it runs: the
+/// `$group` without the flag `explain` adds, the sort as its pattern, the
+/// metadata stage as the engine's, and the closing `$replaceRoot` carrying
+/// the score metadata past it.
+fn as_run(mut stage: Document) -> Document {
+    let Some(name) = stage.keys().next().cloned() else {
+        return stage;
+    };
+    match name.as_str() {
+        "$group" => {
+            if let Some(Bson::Document(g)) = stage.get_mut("$group") {
+                g.remove("$willBeMerged");
+            }
+            stage
+        }
+        "$sort" => match stage
+            .get_document("$sort")
+            .ok()
+            .and_then(|s| s.get_document("sortKey").ok())
+        {
+            Some(key) => doc! { "$sort": key.clone() },
+            None => stage,
+        },
+        "$setMetadata" => {
+            let spec = stage.remove("$setMetadata").unwrap_or(Bson::Null);
+            doc! { "$_secantusSetMetadata": spec }
+        }
+        "$replaceRoot" => doc! { "$_secantusCarry": { "stage": stage } },
+        _ => stage,
+    }
+}
+
 thread_local! {
     static PREPARED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

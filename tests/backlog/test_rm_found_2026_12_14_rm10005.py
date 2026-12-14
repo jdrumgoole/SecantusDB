@@ -24,7 +24,7 @@ def _window_memory(client: Any, pipeline: list, n: int) -> list:
     ]
 
 
-@pytest.mark.backlog("RM-10006")
+@pytest.mark.backlog_fixed("RM-10006")
 def test_an_added_field_ahead_of_an_unsorted_internal_window_holds_the_key(
     rust_mongo: Any, mongod: Any
 ) -> None:

@@ -456,6 +456,35 @@ impl Stored {
             .map(|(_, h)| h.clone())
     }
 
+    /// `Value::getApproximateSize` of `v`, the value `expr` evaluated to
+    /// over this document: a field path to a field it caches is that
+    /// field's `Value`, which shares what it holds, and an expression
+    /// object builds a storage of its own around such values.
+    pub fn produced_size_reading(&self, expr: &Bson, v: &Bson) -> usize {
+        memlimit::VALUE + self.produced_reading(expr, v).size()
+    }
+
+    fn produced_reading(&self, expr: &Bson, v: &Bson) -> Held {
+        match (expr, v) {
+            (Bson::String(p), _) if p.starts_with('$') && !p.starts_with("$$") => p[1..]
+                .split_once('.')
+                .map_or_else(|| self.held_of(&p[1..]), |_| None)
+                .unwrap_or_else(|| Held::Bytes(held(v))),
+            (Bson::Document(e), Bson::Document(d)) if is_object_expression(e) => {
+                let mut s = Stored::built();
+                for (k, sub) in e {
+                    let h = d
+                        .get(k)
+                        .map_or(Held::Bytes(0), |val| self.produced_reading(sub, val));
+                    s.modified = true;
+                    s.append(k, h);
+                }
+                Held::Document(Rc::new(RefCell::new(s)))
+            }
+            _ => produced(expr, v),
+        }
+    }
+
     /// `name` set to `v`, the value `expr` evaluated to
     /// (`MutableDocument::setField` with an expression's result): a document
     /// or an array the expression built keeps its own storage
@@ -600,6 +629,19 @@ fn produced_over(expr: &Bson, v: &Bson, root: Option<&Rc<RefCell<Stored>>>) -> H
                     .map_or(Held::Bytes(0), |val| produced_over(sub, val, root));
                 s.modified = true;
                 s.append(k, h);
+            }
+            Held::Document(Rc::new(RefCell::new(s)))
+        }
+        // `$mergeObjects` merges its documents into a `MutableDocument`
+        // (`ExpressionMergeObjects::evaluate`): a storage built a field at
+        // a time.
+        (Bson::Document(e), Bson::Document(d))
+            if e.len() == 1 && e.contains_key("$mergeObjects") =>
+        {
+            let mut s = Stored::built();
+            for (k, val) in d {
+                s.modified = true;
+                s.append(k, Held::read(val));
             }
             Held::Document(Rc::new(RefCell::new(s)))
         }
@@ -793,7 +835,7 @@ impl Inclusion {
     }
 
     /// `subtreeContainsComputedFields`.
-    fn computed(&self) -> bool {
+    pub fn computed(&self) -> bool {
         !self.expressions.is_empty() || self.children.iter().any(|(_, c)| c.computed())
     }
 
@@ -824,7 +866,14 @@ impl Inclusion {
             let (mut st, mut fields) = self.project_doc(input, Some(&mut s_in));
             self.read_paths(input, &mut s_in);
             if self.computed() {
-                self.apply_expressions(&mut st, &mut fields, input, Some(&s_in), vars);
+                // A `$$ROOT` a computed field holds is a `Value` that points
+                // at the input's storage as the projection left it, the
+                // fields it copied cached in it, and no metadata: the
+                // output document took that (measured 8.2.11, RM-1099).
+                let mut held = s_in.clone();
+                held.set_metadata(0);
+                let root = root_handle(&held);
+                self.apply_expressions(&mut st, &mut fields, input, Some(&s_in), &root, vars);
             }
             st
         };
@@ -898,6 +947,7 @@ impl Inclusion {
         fields: &mut Vec<(String, Built)>,
         root: &Document,
         input: Option<&Stored>,
+        held_root: &Rc<RefCell<Stored>>,
         vars: &Vars,
     ) {
         for name in &self.order {
@@ -908,7 +958,7 @@ impl Inclusion {
                         .find(|(n, _)| n == name)
                         .map(|(_, v)| std::mem::replace(v, Built::Missing))
                         .unwrap_or(Built::Missing);
-                    child.expressions_to_value(current, root, vars)
+                    child.expressions_to_value(current, root, held_root, vars)
                 }
                 None => {
                     let expr = self
@@ -917,7 +967,7 @@ impl Inclusion {
                         .find(|(n, _)| n == name)
                         .map(|(_, e)| e)
                         .expect("an expression or a child");
-                    computed_value(expr, root, input, vars)
+                    computed_value(expr, root, input, held_root, vars)
                 }
             };
             set_built(st, fields, name, v);
@@ -925,15 +975,21 @@ impl Inclusion {
     }
 
     /// `applyExpressionsToValue`.
-    fn expressions_to_value(&self, v: Built, root: &Document, vars: &Vars) -> Built {
+    fn expressions_to_value(
+        &self,
+        v: Built,
+        root: &Document,
+        held_root: &Rc<RefCell<Stored>>,
+        vars: &Vars,
+    ) -> Built {
         match v {
             Built::Doc(mut st, mut fields) => {
-                self.apply_expressions(&mut st, &mut fields, root, None, vars);
+                self.apply_expressions(&mut st, &mut fields, root, None, held_root, vars);
                 Built::Doc(st, fields)
             }
             Built::Array(vs) => Built::Array(
                 vs.into_iter()
-                    .map(|e| self.expressions_to_value(e, root, vars))
+                    .map(|e| self.expressions_to_value(e, root, held_root, vars))
                     .collect(),
             ),
             _ if self.computed() => {
@@ -941,7 +997,7 @@ impl Inclusion {
                 // the computed ones (`{"a.b": {$literal: 1}}` over `{a: 1}`).
                 let mut st = Stored::built();
                 let mut fields = Vec::new();
-                self.apply_expressions(&mut st, &mut fields, root, None, vars);
+                self.apply_expressions(&mut st, &mut fields, root, None, held_root, vars);
                 Built::Doc(st, fields)
             }
             _ => Built::Missing,
@@ -952,7 +1008,13 @@ impl Inclusion {
 /// What a computed field's expression gives over `root`: a field path to
 /// a value the input caches is that value, sharing a sub-document's
 /// storage.
-fn computed_value(expr: &Bson, root: &Document, input: Option<&Stored>, vars: &Vars) -> Built {
+fn computed_value(
+    expr: &Bson,
+    root: &Document,
+    input: Option<&Stored>,
+    held_root: &Rc<RefCell<Stored>>,
+    vars: &Vars,
+) -> Built {
     if let (Bson::String(p), Some(s)) = (expr, input) {
         if let Some(path) = p.strip_prefix('$').filter(|f| !f.starts_with('$')) {
             if let Some(sub) = s.shared(path) {
@@ -966,7 +1028,7 @@ fn computed_value(expr: &Bson, root: &Document, input: Option<&Stored>, vars: &V
     match crate::expressions::evaluate_field(root, expr, vars) {
         Ok(crate::expressions::Field::Missing) | Err(_) => Built::Missing,
         Ok(crate::expressions::Field::Value(v)) => {
-            Built::Leaf(Held::Bytes(produced_held(expr, &v)))
+            Built::Leaf(produced_over(expr, &v, Some(held_root)))
         }
     }
 }

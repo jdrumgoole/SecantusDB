@@ -92,7 +92,7 @@ def test_a_wrap_a_sort_and_a_sort_key_read_hold_the_scanned_sort_key(
     assert _figures(rust_mongo, pipeline, 2) == _figures(mongod, pipeline, 2)
 
 
-@pytest.mark.backlog("RM-1099")
+@pytest.mark.backlog_fixed("RM-1099")
 def test_a_project_field_set_to_root_holds_the_scanned_sort_key(
     rust_mongo: Any, mongod: Any
 ) -> None:

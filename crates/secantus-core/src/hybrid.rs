@@ -172,6 +172,43 @@ pub fn score_stage(docs: Vec<Document>, spec: &Bson, vars: &Vars) -> R<Vec<Docum
         .collect())
 }
 
+/// `$setMetadata` (mongod's `DocumentSourceSetMetadata`, which a client
+/// cannot send and `$rankFusion` / `$scoreFusion` desugar into): `{score:
+/// <expr>}` and / or `{scoreDetails: <expr>}` set the document's metadata,
+/// here the hidden fields [`SCORE`] and [`SCORE_DETAILS`]. A `scoreDetails`
+/// with no `score` beside it also gives the score, its `value`, as the
+/// fusion's score does when the details are asked for.
+pub fn set_metadata_stage(mut docs: Vec<Document>, spec: &Bson, vars: &Vars) -> R<Vec<Document>> {
+    let spec = spec.as_document().ok_or(Fallback::Defer)?;
+    for d in &mut docs {
+        let mut score = None;
+        let mut details = None;
+        for (key, expr) in spec {
+            let v = crate::expressions::evaluate(d, expr, vars)?;
+            match key.as_str() {
+                "score" => score = Some(v),
+                "scoreDetails" => details = Some(v),
+                _ => return Err(Fallback::Defer),
+            }
+        }
+        if score.is_none() {
+            score = details
+                .as_ref()
+                .and_then(Bson::as_document)
+                .and_then(|d| d.get("value"))
+                .filter(|v| as_score(v).is_some())
+                .cloned();
+        }
+        if let Some(v) = score {
+            d.insert(SCORE, v);
+        }
+        if let Some(v) = details {
+            d.insert(SCORE_DETAILS, v);
+        }
+    }
+    Ok(docs)
+}
+
 /// Each document's score metadata, for [`restore_metadata`].
 pub fn take_metadata(docs: &[Document]) -> Vec<(Option<Bson>, Option<Bson>)> {
     docs.iter()

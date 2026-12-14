@@ -2478,94 +2478,56 @@ What is left, all on the RUST MongoDB server:
       against mongod's 14,329 (30 documents), whatever the stage.
       Backlog-ID: RM-071
       Verify: tests/backlog/test_rm_057_084.py::test_explain_of_a_bucket_over_an_expression_in_sbe
-- [ ] **A fusion's `$sort` reports no size, and its other memory figures
-      fall short of mongod's.** At `executionStats`, mongod 8.2.11 gives the
-      `$sort` a `$rankFusion` ends on `totalDataSizeSortedBytesEstimate`
-      8208 for six documents (5046 without `$setMetadata`: it counts the
-      score metadata); this server reports 0, as `$_secantusFuse` sorts in
-      code of its own (`secantus-core/src/hybrid.rs`, `sorted_by_score`)
-      and never calls `memlimit::record_sort`. Since 2026-12-07 the rank
-      fusion's window and group run in the window and group engines, as
-      mongod's desugaring lists them, so their keys match and `a_rank` is
-      mongod's 344; their byte totals do not until RM-893 is fixed (window
-      `maxTotalMemoryUsageBytes` 1158 against 2152, the group's `docs`
-      1470 against 3096 and `totalOutputDataSizeBytes` 2556 against 4182).
-      `$scoreFusion` still ranks and groups in code of its own
-      (`fuse_prep_stage` / `fuse_stage`): its `minMaxScaler` window and
-      its `$group` report nothing yet. The faithful rest: run the sort in
-      the sorter with the score as metadata, and move `$scoreFusion` the
-      same way, carrying its normalisation and `scoreDetails`.
-      **RM-893 came first** (2026-12-07, a lane session; it closed
-      2026-12-09, so re-measure before routing the sort): the sort's 8208
-      counts the same grouped `docs` documents whose sizing RM-893 leaves
-      short (the group's `docs` 1470 against 3096), so sending the sort
-      through the sorter now gives a wrong non-zero figure, and the verify
-      test still fails. Fix the wrapped-root sizing, then route the sort.
-      **Re-measured 2026-12-13, after RM-1100 closed:** the window, group
-      and sort of a `$rankFusion` run through `apply_pipeline` with no
-      fusion at all now report mongod's figures (a `$sort` and a wrap
-      ahead of an `$_internalSetWindowFields`, a `$group` taking the
-      wrapped root `$first`, a `$sort` after it), but the fusion itself
-      is unchanged (window 1158 against 2152, group `docs` 1470 against
-      3096, sort 0), because `rank_prep` wraps, and `$_secantusFuse`
-      sorts, in code of its own, outside `apply_pipeline`'s storage model.
-      The faithful route, not taken here: run the desugared stages
-      through `apply_pipeline` itself.
-      **Re-measured 2026-12-14 after RM-10005 and RM-1099 (the wrap's key
-      copies):** the window (1158 against mongod's 2152), the group `docs`
-      (1470 against 3096) and the sort (0 against 8208) are unchanged,
-      because `rank_prep` and `rank_fuse` never reach `apply_pipeline`'s
-      storage model, which now sizes a wrap behind a sorted input and an
-      unsorted one as mongod does (a wrap, a double wrap, an array key). Not
-      attempted: the desugared stages are three bespoke ones
-      (`$_secantusFusePrep`, `$_secantusFuse`, and `$_secantusCarry` around
-      the input's stages) whose hidden score fields stand for score
-      metadata, which the engine has no stage for (`$setMetadata` exists
-      only in the explain's synthesis, `explain/hybrid.rs`,
-      `query_shape.rs`), and the explain, `$scoreFusion` and `scoreDetails`
-      all read them. Running the fusion through `apply_pipeline` means an
-      engine `$setMetadata` and a `$sort` on `{$meta: "score"}` first, with
-      the score a copy of metadata the way `copyMetaDataFrom` carries it.
-      Verify: tests/backlog/test_rm_found_2026_11_15_rm426.py::test_a_fusions_sort_reports_its_size_as_mongod_does
-      Backlog-ID: RM-830
-- [ ] **A field `$project` sets to `$$ROOT` is sized short of what mongod's
-      projection holds.** mongod 8.2.11, one `{_id: 1, x: 1}`, `[{$project:
-      {docs: "$$ROOT"}}, {$setWindowFields: {sortBy: {order: 1}, output: {r:
-      {$rank: {}}}}}]`: the window's `$sort` reports 769, this server 424
-      (with `x: 1` beside it 801 against 431, with `_id: 0` 609 against
-      415). The wrap's half of this is closed (a `$replaceRoot` copies the
-      input's metadata, `copyMetaDataFrom`, 2026-12-14); the `$project` half
-      is not the key. Measured 2026-12-14: a plain inclusion
-      (`{x: 1}`) matches (404, and 395 with `_id: 0`), so the projection
-      copies no key, but a COMPUTED field is 112 bytes heavier in mongod
-      than here with no `$$ROOT` in it at all (`{y: {$literal: 1}}` 516
-      against 404, `{y: "$x"}` 516 against 404; 484 against 395 with `_id:
-      0`, 89 heavier), and what is left of the `$$ROOT` case (233 more
-      with `docs` alone, 258 with `x: 1` beside it) is not a constant, so
-      it is the held root's own size under `ProjectionNode`, not a metadata
-      figure. A port of the `$addFields` hold (`computed_value` holding the
-      input's storage) overshot by 311, as it counts a metadata copy
-      mongod's projection does not make. Model what `InclusionNode` builds
-      for a computed field first (`MutableDocument` of its own, not the
-      input's storage); then the `$$ROOT` hold falls out of it.
-      Found 2026-12-09 working RM-893.
-      Verify: tests/backlog/test_rm_found_2026_12_09_rm893.py::test_a_project_field_set_to_root_holds_the_scanned_sort_key
-      Backlog-ID: RM-1099
-- [ ] **An `$addFields` or `$project` straight ahead of an unsorted
-      `$_internalSetWindowFields` does not carry the key the query
-      attached.** mongod 8.2.11, one `{_id: 1, x: 1}`, `[{$addFields: {y:
-      1}}, {$_internalSetWindowFields: {sortBy: {order: 1}, output: {r:
-      {$rank: {}}}}}]`: `maxTotalMemoryUsageBytes` 948, this server 637 (two
-      documents 1512 against 890; `{$project: {docs: "$$ROOT"}}` 1185
-      against 840). The same window with nothing ahead of it is right (820),
-      and so is a wrap (RM-10005, closed 2026-12-14): the stage reads the
-      key, so the query attaches the empty pattern's, and an `$addFields`'
-      output, which mutates a copy of the input's storage, holds it. Behind
-      a `$sort` ahead of the `$addFields` the figure is 868 against this
-      server's 905, so the added field's own size is also off there.
-      Found 2026-12-14 working RM-10005.
-      Verify: tests/backlog/test_rm_found_2026_12_14_rm10005.py::test_an_added_field_ahead_of_an_unsorted_internal_window_holds_the_key
-      Backlog-ID: RM-10006
+- [ ] **`$scoreFusion` runs in code of its own, so its `$group` and `$sort`
+      report no memory.** mongod 8.2.11, six `{_id, x}`, the `$scoreFusion`
+      of two `$score` inputs (`normalization: "none"`): its `$group` reports
+      `maxAccumulatorMemoryUsageBytes` `_internal_scoreFusion_docs` 4002 and
+      `_internal_scoreFusion_internal_fields` 3250, `totalOutputDataSizeBytes`
+      8242, and its `$sort` `totalDataSizeSortedBytesEstimate` 7254; this
+      server reports neither (`$_secantusFusePrep` and `$_secantusFuse` of
+      kind `score` in `secantus-core/src/hybrid.rs`). The route is the one
+      RM-830 took for `$rankFusion` (2026-12-14): `expand` in
+      `secantus-commands/src/hybrid.rs` turns the two markers into the stages
+      `explain/hybrid.rs` already lists for them (`score_prep`, `score_fuse`),
+      run through `apply_pipeline` with `$_secantusSetMetadata`; the score
+      fusion's `$minMaxScaler` window and its `$score` metadata reads are
+      what is left to carry.
+      Verify: tests/backlog/test_rm_found_2026_12_14_rm830.py::test_a_score_fusions_group_and_sort_report_their_memory_as_mongod_does
+      Backlog-ID: RM-10007
+- [ ] **A `$sort` behind a `$rankFusion` counts the BSON of the documents the
+      fusion left, not their storage.** mongod 8.2.11, six `{_id, x, y,
+      s}`, `[<fusion>, {$sort: {y: 1, _id: 1}}, {$limit: 3}]`: the `$sort`
+      reports 1854 (the closing `$replaceRoot: {newRoot: "$docs"}` takes the
+      sub-document a `$group`'s `$first` held, which keeps its own storage and
+      metadata); this server 567. The `$group`'s output storages hold a
+      `$first` of a whole field as bytes (`group::output_stores`,
+      `shared_metadata`), not as the shared storage `replaced_storage` reads a
+      `newRoot: "$field"` from, so the root the fusion ends on is sized as
+      read BSON. Found 2026-12-14 working RM-830.
+      Verify: tests/backlog/test_rm_found_2026_12_14_rm830.py::test_a_sort_behind_a_rank_fusion_counts_the_storage_the_fusion_left
+      Backlog-ID: RM-10008
+- [ ] **A `$match` behind a `$rankFusion` is not moved in front of its
+      closing stages.** mongod 8.2.11, six `{_id, x, y, s}`,
+      `[<fusion>, {$match: {y: {$gt: 1}}}]`: the `$match` is rewritten to
+      `docs.y` and moved ahead of the fusion's score `$addFields`, past its
+      `$setMetadata` and `$sort`, so the stages from there on pass four
+      documents and the `$sort` counts 5564 bytes; this server runs the
+      `$match` last, passes six through them and its `$sort` counts 8346.
+      The optimizer's `$match` move across a `$replaceRoot` (`{y}` to
+      `{docs.y}`) and past a `$sort` and a metadata stage is not modelled for
+      the stages the fusion expands into. Found 2026-12-14 working RM-830.
+      Verify: tests/backlog/test_rm_found_2026_12_14_rm830.py::test_a_match_behind_a_rank_fusion_moves_in_front_of_its_closing_stages
+      Backlog-ID: RM-10009
+- [ ] **A `$rankFusion` in a `$unionWith`'s pipeline lists its own second
+      input's `$unionWith` as the stages the user wrote.** mongod 8.2.11
+      lists the inner `$unionWith` of `[{$limit: 1}, {$unionWith: {coll: "d",
+      pipeline: [<fusion>]}}]`, under `executionStats`, as `$cursor`,
+      `$replaceRoot`, `$_internalSetWindowFields`, `$addFields`,
+      `$addFields`; this server lists the input pipeline unprepared
+      (`$match`, `$sort`, `$limit`, ...) when the input has stages ahead of
+      its `$sort`. Found 2026-12-14 working RM-830.
+      Verify: tests/backlog/test_rm_found_2026_12_14_rm830.py::test_a_union_with_a_rank_fusion_lists_the_stages_it_desugars_into
+      Backlog-ID: RM-10010
 
 ### 7.074 Change streams, command by command -- 2026-10-11
 

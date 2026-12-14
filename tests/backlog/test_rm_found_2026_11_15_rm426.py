@@ -234,7 +234,7 @@ def _fusion_sort_size(reply: dict) -> list:
     ]
 
 
-@pytest.mark.backlog("RM-830")
+@pytest.mark.backlog_fixed("RM-830")
 def test_a_fusions_sort_reports_its_size_as_mongod_does(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11's `$sort` at the end of a `$rankFusion` reports
     `totalDataSizeSortedBytesEstimate` 8208 for six documents (the score

@@ -28,7 +28,7 @@ mod enumerator;
 mod exec;
 pub(crate) mod geo;
 pub(crate) mod hoist;
-mod hybrid;
+pub(crate) mod hybrid;
 mod json_schema;
 pub(crate) mod multi_planner;
 mod node;
