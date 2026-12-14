@@ -2501,57 +2501,45 @@ What is left, all on the RUST MongoDB server:
       sized as classic `Value`s over its bytes (`docstore.rs`'s `Backed`).
       Backlog-ID: RM-071
       Verify: none -- the expression compiler (`sbe/gen_expression.rs`, 2026-12-14) lowers `$add`, `$multiply`, `$subtract`, `$abs`, comparisons and `$cond` as mongod's visitor does (`test_explain_of_a_bucket_over_another_expression_in_sbe`, fixed); the operators it does not lower are the open remainder and unprobed one by one
-- [ ] **A `$sort` behind a `$rankFusion` counts the BSON of the documents the
-      fusion left, not their storage.** mongod 8.2.11, six `{_id, x, y,
-      s}`, `[<fusion>, {$sort: {y: 1, _id: 1}}, {$limit: 3}]`: the `$sort`
-      reports 1854 (the closing `$replaceRoot: {newRoot: "$docs"}` takes the
-      sub-document a `$group`'s `$first` held, which keeps its own storage and
-      metadata); this server 1497 (567 before RM-10007's group work). The `$group`'s output storages hold a
-      `$first` of a whole field as bytes (`group::output_stores`,
-      `shared_metadata`), not as the shared storage `replaced_storage` reads a
-      `newRoot: "$field"` from, so the root the fusion ends on is sized as
-      read BSON. Found 2026-12-14 working RM-830.
-      Verify: tests/backlog/test_rm_found_2026_12_14_rm830.py::test_a_sort_behind_a_rank_fusion_counts_the_storage_the_fusion_left
-      Backlog-ID: RM-10008
-- [ ] **A `$match` behind a `$rankFusion` is not moved in front of its
-      closing stages.** mongod 8.2.11, six `{_id, x, y, s}`,
-      `[<fusion>, {$match: {y: {$gt: 1}}}]`: the `$match` is rewritten to
-      `docs.y` and moved ahead of the fusion's score `$addFields`, past its
-      `$setMetadata` and `$sort`, so the stages from there on pass four
-      documents and the `$sort` counts 5564 bytes; this server runs the
-      `$match` last, passes six through them and its `$sort` counts 8346.
-      The optimizer's `$match` move across a `$replaceRoot` (`{y}` to
-      `{docs.y}`) and past a `$sort` and a metadata stage is not modelled for
-      the stages the fusion expands into. Found 2026-12-14 working RM-830.
-      Verify: tests/backlog/test_rm_found_2026_12_14_rm830.py::test_a_match_behind_a_rank_fusion_moves_in_front_of_its_closing_stages
-      Backlog-ID: RM-10009
-- [ ] **A `$rankFusion` in a `$unionWith`'s pipeline lists its own second
-      input's `$unionWith` as the stages the user wrote.** mongod 8.2.11
-      lists the inner `$unionWith` of `[{$limit: 1}, {$unionWith: {coll: "d",
-      pipeline: [<fusion>]}}]`, under `executionStats`, as `$cursor`,
-      `$replaceRoot`, `$_internalSetWindowFields`, `$addFields`,
-      `$addFields`; this server lists the input pipeline unprepared
-      (`$match`, `$sort`, `$limit`, ...) when the input has stages ahead of
-      its `$sort`. Found 2026-12-14 working RM-830.
-      Verify: tests/backlog/test_rm_found_2026_12_14_rm830.py::test_a_union_with_a_rank_fusion_lists_the_stages_it_desugars_into
-      Backlog-ID: RM-10010
-- [ ] **A `$scoreFusion` with `scoreDetails: true` counts 648 bytes less in
-      its closing `$sort` than mongod, and `normalization: "minMaxScaler"`
-      is not desugared.** mongod 8.2.11 sorts 27536 bytes; this server
-      26888 (the `$group`'s accumulator and output sizes agree). The
-      difference sits in the `calculatedScoreDetails` the closing
-      `$addFields` builds (a `$mergeObjects` over `$reduce`) and the storage
-      it leaves. `minMaxScaler` runs in `secantus-core`'s own stages, since
-      the window engine has no `$minMaxScaler`, so its figures differ too.
-      Found 2026-12-14 working RM-10007.
+- [ ] **A `$scoreFusion` with `scoreDetails: true` counts 108 bytes a
+      document less in its closing `$sort` than mongod, and `normalization:
+      "minMaxScaler"` is not desugared.** mongod 8.2.11 sorts 27536 bytes for
+      six documents; this server 26888 (648, and 432 for the four a `$match`
+      behind it leaves: 108 a document either way; the `$group`'s accumulator
+      and output sizes agree). The difference sits in the
+      `calculatedScoreDetails` the closing `$addFields` builds (an array of
+      `$mergeObjects` over objects built from the input's scores and
+      `scoreDetails`): what each merged document's `Value`s hold, which
+      `docstore::produced_over` reads as BSON where mongod shares the
+      storage they came from. Not isolated to a figure: a plain `$addFields`
+      of the same expression followed by a `$sort` on its field differs by
+      far more (10038 against 6780), so that probe measures another count
+      (the sort's own key) and is no model of this one. `minMaxScaler` runs
+      in `secantus-core`'s own stages, since the window engine has no
+      `$minMaxScaler`, so its figures differ too (mongod: a window per input
+      with `maxFunctionMemoryUsageBytes` 80 for the scaled field, and a
+      group, a sort of 7254); a faithful port needs mongod's
+      `window_function_min_max_scaler` (r8.2.11), whose source is not in this
+      repository. Found 2026-12-14 working RM-10007.
       Verify: tests/backlog/test_rm_found_2026_12_14_rm830.py::test_a_score_fusion_with_details_counts_the_sort_it_closes_with
       Backlog-ID: RM-10011
-- [ ] **A `$rankFusion` inside a `$facet` runs in `secantus-core`'s own
-      fusion code.** Its group, sort and window memory figures are not those
-      of the stages mongod desugars it into (the facet's sub-pipeline does
-      not go through `hybrid::expand`). A fusion with no `$sort` in its
-      input is refused by mongod, so only the facet case is real. Found
-      2026-12-14 working RM-830.
+- [ ] **A `$rankFusion` inside a `$facet` reports the memory of its
+      desugared stages only in part.** Since 2026-12-14 the facet's
+      sub-pipelines go through `hybrid::expand` (and the `$sort` a rank reads
+      its key from is the one that writes it, `outputSortKeyMetadata`), so
+      the stages' own figures agree with mongod 8.2.11's: the first `$sort`
+      2538, the group's `docs` 3210 and output 4296, the closing `$sort`
+      8322. What differs: the first input's window counts 2230 against 2190
+      (`$rank` holds 384 against 344: a sort key of one value held as an
+      array, 40 bytes, where mongod holds the value); the facet lists no
+      stats for the `$unionWith` of the second input (`explain_unions` is
+      top level only: mongod lists its `$cursor`, window and `$addFields`);
+      and the facet's `$cursor` plans a COLLSCAN where mongod lists
+      SORT_KEY_GENERATOR over it. The bespoke fusion code of
+      `secantus_core::hybrid` stays: a `$rankFusion` input that starts on
+      `$geoNear` has no `$sort` and ranks by position (`rank_prep` with no
+      `by`), and `$scoreFusion`'s `minMaxScaler` runs there (RM-10011).
+      Found 2026-12-14 working RM-830.
       Verify: tests/backlog/test_rm_found_2026_12_14_rm830.py::test_a_rank_fusion_inside_a_facet_reports_the_memory_of_its_desugared_stages
       Backlog-ID: RM-10012
 

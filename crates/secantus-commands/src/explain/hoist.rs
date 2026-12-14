@@ -97,6 +97,12 @@ fn is_pushed(stage: &Bson) -> bool {
 /// document).
 fn new_root_path(stage: &Bson) -> Option<&str> {
     let d = stage.as_document().filter(|d| d.len() == 1)?;
+    // The `$replaceRoot` a fusion ends on is carried past the score
+    // metadata, which a `$match` moving ahead of it does not see.
+    let d = match d.get_document("$_secantusCarry") {
+        Ok(carry) => carry.get_document("stage").ok().filter(|d| d.len() == 1)?,
+        Err(_) => d,
+    };
     let root = match (d.get_document("$replaceRoot"), d.get("$replaceWith")) {
         (Ok(spec), _) => spec.get_str("newRoot").ok()?,
         (_, Some(Bson::String(root))) => root.as_str(),
@@ -532,6 +538,14 @@ fn reshapes(stage: &Bson) -> Option<Reshape> {
     let d = stage.as_document().filter(|d| d.len() == 1)?;
     if let Some(unwind) = d.get("$unwind") {
         return unwind_paths(unwind).map(writes);
+    }
+    // The score a fusion sets as metadata is no field, but for the hidden
+    // ones that stand for it, which a `$match` that reads them stays behind.
+    if d.contains_key("$_secantusSetMetadata") {
+        return Some(writes(vec![
+            secantus_core::hybrid::SCORE.to_string(),
+            secantus_core::hybrid::SCORE_DETAILS.to_string(),
+        ]));
     }
     // A `$lookup` writes only its `as` field (mongod 8.2
     // `DocumentSourceLookUp::getModifiedPaths`): a `$match` that does not
@@ -1572,6 +1586,22 @@ fn hoist(pipeline: &[Bson]) -> Vec<Bson> {
             },
         )
         .collect();
+    // A fusion a `$match` follows is the stages mongod runs it as,
+    // which the `$match` moves through (RM-10009).
+    let mut at = 0;
+    while at + 1 < out.len() {
+        let fuse = out[at]
+            .as_document()
+            .is_some_and(|d| d.contains_key("$_secantusFuse"));
+        if fuse && out[at + 1..].iter().any(|s| as_match(s).is_some()) {
+            let stages = crate::hybrid::expand(vec![out[at].clone()]);
+            let n = stages.len();
+            out.splice(at..=at, stages);
+            at += n;
+        } else {
+            at += 1;
+        }
+    }
     unions_take_stages(&mut out);
     copy_matches_ahead_of_redacts(&mut out);
     // A `$skip` / `$limit` is a wall a `$match` never crosses, but mongod

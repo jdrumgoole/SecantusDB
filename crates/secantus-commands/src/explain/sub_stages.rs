@@ -95,13 +95,16 @@ fn facet(
             return;
         };
         // As mongod's optimizer leaves the pipeline (RM-538).
-        let stages: Vec<Document> = super::hoist::optimized_sub_pipeline(stages)
-            .into_iter()
-            .filter_map(|s| match s {
-                Bson::Document(d) => Some(d),
-                _ => None,
-            })
-            .collect();
+        // The `$sort` a `$rankFusion` input ranks by writes the sort key
+        // (`outputSortKeyMetadata`): no query layer runs it in a facet.
+        let stages: Vec<Document> =
+            super::hybrid::rank_sorts(&super::hoist::optimized_sub_pipeline(stages))
+                .into_iter()
+                .filter_map(|s| match s {
+                    Bson::Document(d) => Some(d),
+                    _ => None,
+                })
+                .collect();
         let mut tee = doc! { "$internalFacetTeeConsumer": {} };
         counted(&mut tee, taken);
         let mut pipeline = vec![Bson::Document(tee)];

@@ -582,6 +582,8 @@ pub(super) fn constified(v: &Bson) -> Bson {
         Bson::Document(d) if d.len() == 1 && d.contains_key("$literal") => {
             Bson::Document(doc! { "$const": d.get("$literal").cloned().unwrap_or(Bson::Null) })
         }
+        // A constant already is one.
+        Bson::Document(d) if d.len() == 1 && d.contains_key("$const") => v.clone(),
         Bson::String(s) if s.starts_with('$') => v.clone(),
         // mongod rewrites `$sigmoid` when it parses it, and prints the
         // rewrite (8.2.11).
