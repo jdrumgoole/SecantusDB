@@ -4,7 +4,13 @@ Written 2026-12-10 from the weekly CI logs and a read of the tree at
 `20ab47c18`. Scope: `secantusd-mdb` and the in-process `_secantus_server`
 extension on `x86_64-pc-windows-msvc`. Phase 1 is done on `rp-windows-locale` (see Decisions);
 Phase 2, Phase 3 and Phase 0's `crt-static` default are done on
-`win-crash-lock-retry` (see "Done on `win-crash-lock-retry`"); the rest is open.
+`win-crash-lock-retry` (see "Done on `win-crash-lock-retry`"); Phase 5's
+host stats and Phase 6 are done (their sections say so); the MSVC
+`ENOTSUP` and the clocks are settled on `win-enotsup` (see "Done on
+`win-enotsup`"); the rest is open. **The weekly Windows lane is green**
+since 2026-12-14 (run 49227818105): every pytest step reported its summary
+(9 + 5 skipped, 8 + 1 skipped, 79, 1262 + 5 skipped, 15), the skips being
+the PG half for want of a `secantusd-pg.exe` and RM-730's service tests.
 
 ## Where things stand (measured, not inferred)
 
@@ -169,6 +175,7 @@ the 30s bound and the narrowness: any other open error still fails at once.
 Check this box and the next dispatch.
 
 Exit: a whole weekly run green, every test it started accounted for.
+**Met 2026-12-14** (run 49227818105).
 
 ### Phase 3 -- check durability on Windows (F3)
 
@@ -204,7 +211,8 @@ a test.
 `extra_info` and the `dbStats` disk sizes, read through the calls of
 mongod's `processinfo_windows.cpp` (r8.2.11). Every machine-wide figure
 equals mongod's on this box. `tests/backlog/test_rm_host_stats_windows.py`
-runs in the Windows hand-off step. Still open from this phase: the MSVC
+runs in the Windows hand-off step. The MSVC `ENOTSUP` and the clocks
+are settled on `win-enotsup` (below). Was open from this phase: the MSVC
 `ENOTSUP` (129, not 95) and the monotonic clocks.
 
 Probe mongod 8.2.11 on this box, then implement against its answer:
@@ -382,3 +390,40 @@ confirm with Joe). Un-skip the three smoke tests.
   cached). Still open for Phase 4: a store written on Linux opened on
   Windows and the reverse (it needs a store fixture carried between
   runners), and the wire-compression check.
+
+## Done on `win-enotsup` (2026-12-14)
+
+- **Phase 5, `ENOTSUP`:** a table type WiredTiger cannot make
+  (`type = lsm`, `type=ls`) is refused with mongod's
+  `129: Operation not supported - ` on Windows. Before, Windows sent
+  Linux's 95 and Rust's Win32 reading of it, `OS Error 95
+  (FormatMessageW() returned error 317)`. The text now comes from
+  WiredTiger's own `wiredtiger_strerror` on every platform, as mongod's
+  does: MSVC's `strerror(129)` alone says "not supported", and WiredTiger
+  names `ENOTSUP` itself (`conn/api_strerror.c`). The `autoCompact` busy
+  text (`EBUSY`, 16) had the same Win32 misreading and takes the same
+  path. RM-796's regression test caught it the first time it ran on
+  Windows and now runs in the Windows hand-off step.
+- **Phase 5, the clocks:** nothing to change. mongod 8.2.11 on Windows
+  writes no `cpuNanos` to the profiler or the slow-query log, and this
+  server reads none off Linux (`opdebug.rs`). `coarse_ms`
+  (`explain/stream.rs`) reads `Instant`, which is
+  `QueryPerformanceCounter` on Windows; it feeds
+  `executionTimeMillisEstimate`, an estimate on mongod too, and no probe
+  tells the two apart.
+- **Phase 4, compressors, measured:** mongod 8.2.11 on Windows makes
+  snappy, zlib, zstd and none tables and refuses lz4; this server differs
+  only on zlib, which it refuses (`22: Invalid argument`). Filed as
+  **RM-10013** with a Windows-only gap test
+  (`tests/backlog/test_rm_windows_zlib.py`). That is the remaining work of
+  Phase 4 step 2: zlib only, not lz4.
+- **The Windows lane's pytest steps had no per-test deadline:** the binary
+  smoke, storage / Rust-server smoke and concurrency steps ran without
+  `pytest-timeout` ("Unknown config option: timeout"), so a hung test would
+  have run to the job's timeout unnamed. All three now carry it, on every
+  OS in the matrix.
+- **Found, not fixed:** `secantus-storage`'s integration tests
+  `drop_chunk`, `rename_chunk` and `size_storer` do not compile on Windows
+  (`std::os::unix`, `ExitStatus::signal`), so `cargo clippy
+  --all-targets` / `cargo test` for that crate fail there. No lane builds
+  them on Windows.

@@ -78,9 +78,7 @@ pub(crate) fn signal(session: &Session, config: &str) -> Result<AutoCompactOutco
                 return Ok(AutoCompactOutcome::AlreadyRunning);
             }
             if e.is_busy() {
-                let text = std::io::Error::from_raw_os_error(16).to_string();
-                let text = text.split(" (os error").next().unwrap_or(&text).to_string();
-                return Ok(AutoCompactOutcome::Busy(text));
+                return Ok(AutoCompactOutcome::Busy(crate::os_error_text(16)));
             }
             Err(e.into())
         }

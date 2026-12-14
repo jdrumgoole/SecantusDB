@@ -673,6 +673,21 @@ fn pipeline_lookup<'a>(
     if !front.iter().all(runs) || !counts_blocking(tail) {
         return None;
     }
+    // The optimizer drops a `$replaceRoot` / `$replaceWith` of `$$ROOT` that
+    // opens the pipeline, but mongod places the sequential document cache
+    // before it does, so the cache's prefix still holds the stage: not
+    // modelled (measured 8.2.11, 2026-12-14: `[{$replaceWith: "$$ROOT"},
+    // {$addFields: {z: "$$v"}}]` over 30 local documents counts 28, as any
+    // one stage ahead of the cache does).
+    if user.first().is_some_and(|s| {
+        s.as_document().is_some_and(|d| {
+            d.get("$replaceWith").is_some_and(is_root_path)
+                || d.get_document("$replaceRoot")
+                    .is_ok_and(|r| r.get("newRoot").is_some_and(is_root_path))
+        })
+    }) {
+        return None;
+    }
     let let_spec = spec.get_document("let").ok();
     let uses = |s: &Bson| crate::aggregate::uses_variable(s, let_spec);
     let once = joins.is_none() && !pipeline.iter().any(uses);
@@ -819,6 +834,11 @@ const LOOKUP_KEYS: &[&str] = &[
     "let",
     "pipeline",
 ];
+
+/// Whether `v` is the whole document, `$$ROOT` or `$$CURRENT`.
+fn is_root_path(v: &Bson) -> bool {
+    matches!(v, Bson::String(s) if s == "$$ROOT" || s == "$$CURRENT")
+}
 
 /// The stages of a sub-pipeline that map one document to one.
 fn maps_one_to_one(stage: &Bson) -> bool {
@@ -2239,7 +2259,21 @@ fn group_beside(
 ) -> Option<usize> {
     let spec = |s: &Bson| s.as_document().and_then(|d| d.values().next()).cloned();
     let blocks = |s: &Bson| stage_name(s) == "$group" || counts_stage(s);
-    let at = pipeline.iter().position(blocks)?;
+    // With no `$group` a `$sort` behind a `$limit` is the blocking stage: it
+    // sorts what the `$limit` let pass, and the read stops where the
+    // `$limit` is filled (32 of 300 buckets for a `$match` on measurements,
+    // a `$limit` and a `$sort`, measured 8.2.11, 2026-12-14).
+    let sorts = pipeline.iter().all(|s| !blocks(s));
+    let at = if sorts {
+        let limit = pipeline.iter().position(|s| stage_name(s) == "$limit")?;
+        limit
+            + 1
+            + pipeline[limit + 1..]
+                .iter()
+                .position(|s| stage_name(s) == "$sort")?
+    } else {
+        pipeline.iter().position(blocks)?
+    };
     let matches = pipeline
         .iter()
         .take_while(|s| stage_name(s) == "$match")
@@ -2270,32 +2304,61 @@ fn group_beside(
             })
         })
     };
+    // A `$limit` after a `$match` on measurements is the slot-based engine's
+    // too, which [`time_series_read`] reads by the rows the `$match` passes.
+    let measured = !pipeline[..matches]
+        .iter()
+        .all(|s| matches_meta_only(s, meta));
+    let limited_here = head.iter().any(|s| stage_name(s) == "$limit");
     let bare = stage_name(&pipeline[at]) == "$group"
         && matches!(spec(&pipeline[at]), Some(Bson::Document(g)) if g.len() == 1 && !in_meta(&g));
-    if bare {
+    // (No DISTINCT_SCAN reads past a `$limit`: it is a plan of the
+    // `$group` alone, 16 of 300 buckets here, measured 2026-12-14.)
+    if bare && !(limited_here && measured) {
         return None;
     }
     let mut limited = false;
-    for stage in head.iter().rev() {
+    let past_limit = if limited_here && measured {
+        head.iter().rposition(|s| stage_name(s) == "$limit")
+    } else {
+        None
+    };
+    for (i, stage) in head.iter().enumerate().rev() {
         match (stage_name(stage), spec(stage)) {
             ("$limit", _) => limited = true,
+            // (A `$sort` behind the `$limit` of the rows read sorts what
+            // it let pass, on any key.)
             ("$sort", Some(Bson::Document(by)))
                 if own
-                    || by.keys().all(|k| Some(root(k)) == meta)
-                    || (limited && by.keys().any(|k| root(k) == time)) =>
+                    || (past_limit.is_none_or(|l| i < l)
+                        && (by.keys().all(|k| Some(root(k)) == meta)
+                            || (limited && by.keys().any(|k| root(k) == time)))) =>
             {
                 return None;
             }
             _ => {}
         }
     }
-    // A `$limit` after a `$match` on measurements is the slot-based engine's
-    // too, which [`time_series_read`] reads by the rows the `$match` passes
-    // when nothing else stands between them.
-    let measured = !pipeline[..matches]
-        .iter()
-        .all(|s| matches_meta_only(s, meta));
-    (!(limited && measured) || head.iter().all(|s| stage_name(s) == "$limit")).then_some(at)
+    // ... when only `$limit`s stand between them, and after the last one a
+    // `$set` or a `$sort` (the cursor stage's rows go on through them).
+    let last_limit = head.iter().rposition(|s| stage_name(s) == "$limit");
+    let rows_ok = last_limit.is_some_and(|l| {
+        head[..l].iter().all(|s| stage_name(s) == "$limit")
+            && head[l + 1..]
+                .iter()
+                .all(|s| match (stage_name(s), spec(s)) {
+                    // A `$sort` on the time field ahead of a `$group` leaves
+                    // the slot-based engine (32 of 300 buckets, as with none
+                    // of the `$group`, measured 2026-12-14): not modelled.
+                    ("$sort", Some(Bson::Document(by))) => {
+                        sorts || by.keys().all(|k| root(k) != time)
+                    }
+                    (name, _) => matches!(name, "$set" | "$addFields"),
+                })
+    });
+    // (A `$sort` of its own is no one's blocking stage unless it is this.)
+    let sort_ok = !sorts || (limited && measured);
+    (sort_ok && (!(limited && measured) || rows_ok)).then_some(at)
 }
 
 /// Whether `ask`'s time-series collection has an index besides `_id_` and
@@ -2849,56 +2912,54 @@ fn time_series_read(
     let plain_scan = scan.plain() || scan.one_index_scan();
     let scan_leaves = scan.index_scans();
     let plain_sbe_scan = scan.plain_in_sbe();
+    let one_index_sbe = scan.one_index_in_sbe();
     // A `$limit` before the `$group` ends the read once it has passed its
     // count: the stages up to the last one are a cursor of their own, which
     // the rest reads whole (measured 8.2.11, 2026-11-30: 32 of 300 buckets
     // for a `$skip` and a `$limit`). A `$sort` among them blocks there.
+    // (The stages as mongod's optimizer lays them out, where it merges two
+    // `$limit`s into the smaller and two `$match`es into one.)
+    let order = &laid_out;
     let split = beside.and_then(|at| {
-        let last = ask.pipeline[..at]
+        let last = order[..at]
             .iter()
             .rposition(|s| stage_name(s) == "$limit")?;
-        (!ask.pipeline[..last]
-            .iter()
-            .any(|s| stage_name(s) == "$sort"))
-        .then_some(last + 1)
+        (!order[..last].iter().any(|s| stage_name(s) == "$sort")).then_some(last + 1)
     });
     // After a `$match` on measurements the `$limit` is not pushed below the
     // unpacking: the slot-based plan of the buckets and the `$match` fills
-    // the cursor stage's buffers of rows (`BucketScan::count_rows`).
+    // the cursor stage's buffers of rows (`BucketScan::count_rows`). With a
+    // `$sort` behind the `$limit` the plan is the classic engine's, which
+    // reads the buckets a buffer of 32 at a time.
     let rows_shape = beside.is_some_and(|at| {
-        laid_out[..at].iter().any(|s| stage_name(s) == "$limit")
-            && laid_out[..at]
+        order[..at].iter().any(|s| stage_name(s) == "$limit")
+            && order[..at]
                 .iter()
                 .any(|s| stage_name(s) == "$match" && !matches_meta_only(s, meta.as_deref()))
     });
-    let by_rows = rows_shape && split.is_some();
     if rows_shape {
-        // (Stages mongod's optimizer merges, two `$match`es or two
-        // `$limit`s, are not laid out as the command gave them.)
-        if !by_rows
-            || laid_out.len() != ask.pipeline.len()
-            || !plain_sbe_scan
-            || ask.collation.is_some()
-            || ask.hint.is_some()
-            || ask.pipeline[..split.unwrap_or(0)]
-                .iter()
-                .filter(|s| stage_name(s) == "$limit")
-                .count()
-                > 1
-        {
+        let sorted = beside.is_some_and(|at| stage_name(&order[at]) == "$sort");
+        let reads = if sorted {
+            scan.plain() || scan.one_index_scan()
+        } else {
+            plain_sbe_scan || one_index_sbe
+        };
+        if split.is_none() || !reads || ask.collation.is_some() || ask.hint.is_some() {
             return Ok(None);
         }
-        let filters = ask.pipeline[..split.unwrap_or(0)]
-            .iter()
-            .filter_map(|s| match s.as_document().and_then(|d| d.get("$match")) {
-                Some(Bson::Document(m)) => Some(m.clone()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        scan.count_rows(filters);
+        if !sorted {
+            let filters = order[..split.unwrap_or(0)]
+                .iter()
+                .filter_map(|s| match s.as_document().and_then(|d| d.get("$match")) {
+                    Some(Bson::Document(m)) => Some(m.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            scan.count_rows(filters);
+        }
     }
     if let Some(split) = split {
-        let (head, rest) = ask.pipeline.split_at(split);
+        let (head, rest) = order.split_at(split);
         let head = AggStream::new(
             Feed::Buckets(Box::new(scan)),
             Some(FIRST_BUFFER),

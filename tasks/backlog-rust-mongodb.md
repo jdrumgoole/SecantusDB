@@ -65,6 +65,21 @@ These work end-to-end but cut corners.
   wrapper, registered with `sc.exe create`.
   Backlog-ID: RM-730
   Verify: none -- needs the Windows Service Control Manager, and no backlog lane runs on Windows
+- [ ] **`block_compressor=zlib` is refused on Windows.** mongod 8.2.11 on
+  Windows makes a zlib collection and a zlib index; `secantusd-mdb` refuses
+  both with `22: Invalid argument - `, since its WiredTiger is built
+  without zlib on Windows (`CMakeLists.txt`'s `WT_ZLIB_ARG`,
+  `secantus-wiredtiger-sys/build.rs`'s `target_os != "windows"` branch).
+  So a store with a zlib table, from mongod on Windows or an older store
+  from anywhere, cannot be opened there. Measured 2026-12-14 (Windows 11
+  build 26300): both servers make snappy, zstd and none and refuse lz4;
+  only zlib differs. The fix builds zlib into WiredTiger on Windows in
+  both builds (the wheel's CMake build has no system zlib to probe), as
+  `tasks/plan-windows-mdb.md` Phase 4 has it; then
+  `tests/backlog/test_rm_index_config_string.py` runs whole in the
+  Windows lane.
+  Backlog-ID: RM-10013
+  Verify: tests/backlog/test_rm_windows_zlib.py::test_a_zlib_table_is_made_on_windows
 
 ## 3. Deferred work (skipped from a slice, ready to come back)
 
@@ -889,10 +904,10 @@ These are explicit non-goals. Don't add them without a reason.
         leading `$skip` or `$limit`, with a `$match` mongod copies ahead of
         a `$redact`, or before a `$bucket` or `$sortByCount`): a
         `$group` or `$count` with other stages after it, an SBE `$group`
-        with stages after it other than a `$sort` or (since 2026-12-10,
-        when the first batch returns every group) stages that pass on one
-        document for each -- its `getMore`s load further buffers, not
-        modelled, and a `$group` on an indexed field still prints none --,
+        with stages after it other than a `$sort` or (since 2026-12-10)
+        stages that pass on one document for each, `$skip`s and `$limit`s
+        (since 2026-12-14, its `getMore`s loading further buffers too) -- a
+        `$group` on an indexed field still prints none --,
         a `$sort` with stages after it
         but a `$limit`, a `$lookup` (the shapes below), a `$sample`,
         `$unionWith` or `$facet` outside the shapes below, a `$geoNear` or
@@ -1332,13 +1347,29 @@ These are explicit non-goals. Don't add them without a reason.
       (`[$project, {$or: [{x: {$lt: 9}}, {s: {$exists: true}}]}]` counts
       11 and 11 over 700), a split with a stage besides the two, and a
       `$match` ahead of the `$project` too.
-      Still open (the gap test is
-      `test_a_grouped_getmore_with_a_skip_or_a_limit_counts_its_interrupt_checks`,
-      24 shapes, mongod 8.2.11 2026-12-14: 10 then 2 for 130 groups behind a
-      `$skip` of 5, 10 then 3 behind a `$limit` of 150, 5 for a `$limit` of
-      20, 8, 6 then 2 at a batch of 50; this server prints none): an SBE
-      `$group` and `$project` followed by a `$skip` or a `$limit` whose
-      cursor stays open. The `$lookup` shapes above stay open too.
+      Closed 2026-12-14 (`test_a_grouped_getmore_with_a_skip_or_a_limit_counts_
+      its_interrupt_checks`, 24 shapes, and sweeps of about 240 more, in a
+      transaction too): an SBE `$group` and `$project` followed by a `$skip`
+      or a `$limit`, whose cursor stays open or not. mongod's optimizer moves
+      the `$skip` or `$limit` ahead of the `$project` (explain:
+      `[$cursor, $skip, $project]`); the stages are pulled as a `$sort`'s tail
+      is (`TickTail`), over the groups the cursor stage holds (a `$skip`
+      returns fewer), and the cursor stage's buffers load for each pull of it,
+      a dropped group costing one tick and a grant at each buffer's end.
+      Still open, with a gap test of its own (`test_a_pipeline_lookup_whose_
+      cache_has_stages_that_drop_or_stop_counts_its_checks`, 7 shapes, mongod
+      8.2.11 2026-12-14; a random sweep of 70 `pipeline` `$lookup` shapes
+      found 16 differences, all of these kinds): a `$lookup` whose cache
+      stands behind a `$skip`, a `$match` or a `$limit` and whose `$limit`
+      behind the correlated stage has its count (the model asks the cursor
+      stage for as many documents as stages that pass one for each leave
+      it, so this server prints none: 42, 19, 16, 42, 65 over 40 foreign
+      documents), a `$skip` and a `$limit` side by side behind the
+      correlated stage (42), a `$limit` then a `$skip` behind a `$sort` (8,
+      where this server counts 9), and a `$replaceWith` of `$$ROOT` that
+      opens the pipeline (28: the optimizer drops it after the cache is
+      placed behind it; this server counted 144, and declines since
+      2026-12-14). The rest of the `$lookup` shapes above counts.
       A
       foreign collection with a sparse, partial, hashed, compound or
       wildcard index, or a join under a collation, counts as mongod's
@@ -1356,7 +1387,7 @@ These are explicit non-goals. Don't add them without a reason.
       checker, with the plan cache's entry shared by queries of one shape
       (`test_a_lookup_whose_sub_pipeline_blocks_counts_its_interrupt_checks`,
       `test_a_lookup_followed_by_a_lookup_or_an_unwind_counts_its_interrupt_checks`).
-      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_grouped_getmore_with_a_skip_or_a_limit_counts_its_interrupt_checks
+      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_pipeline_lookup_whose_cache_has_stages_that_drop_or_stop_counts_its_checks
       Backlog-ID: RM-1101
 - [ ] **A `createIndexes` that fails, and the other DDL, print no
       `numInterruptChecks`.** mongod 8.2.11 counts `create` 13 and `drop` 17
@@ -1446,22 +1477,26 @@ These are explicit non-goals. Don't add them without a reason.
       - a time-series `$match` on measurements and a `$limit` ahead of a
         `$group` is read as mongod's slot-based plan reads it (the cursor
         stage's buffers of 32, 64, ... rows, a bucket at a time; since
-        2026-12-14, `BucketScan::count_rows`). Still declined where
-        mongod's read is the same one: a `$match` on the meta field beside
-        or ahead of the measurements', a `$set` between, a `$group` with no
-        accumulator, two `$limit`s or two `$match`es (which mongod merges)
-        and a `$sort` after the `$limit` (16 of 300 buckets for rows of 2),
-        and a `$match`, `$limit` and `$sort` with no `$group` counts 300
-        where mongod's is 32. Which buckets the first rows come from is
+        2026-12-14, `BucketScan::count_rows`, beside a `$match` on the meta
+        field, a `$set` after the `$limit`, a `$group` with no accumulator,
+        merged `$limit`s and `$match`es, and a `$sort` after the `$limit`,
+        with a `$group` or none). Still declined, where mongod's read is
+        another (measured 2026-12-14): a `$sort` ahead of the `$match` (16
+        of 300 buckets on `m`, 96 on `t`; this server prints 7 for the
+        first), a `$sort` between the `$match` and the `$limit` (300), a
+        `$skip` beside the `$limit`, a `$sort` on `t` behind the `$limit`
+        ahead of a `$group` (32), and a `$set` of a measurement a later
+        `$match` reads. Which buckets the first rows come from is
         mongod's insert order, a hash table's: the buckets of `v` 0 and 1
         are among the first 11 or not, so `{v: {$gte: 2}}` reads 11
-        buckets on most runs and 12 on some. This server reads its own
+        buckets on most runs and 12 on some, and a `$match` that drops rows
+        of the first buckets reads 16 or 17. This server reads its own
         insert order, so its count for such a filter is one mongod can
         print, not the one it usually does.
       (A `$text` read is out of scope with text search, §4.)
       Measured 2026-11-30.
       Backlog-ID: RM-363
-      Verify: tests/backlog/test_rm_355_364.py::test_a_time_series_group_after_a_match_on_measurements_and_a_limit_beside_more_stages
+      Verify: tests/backlog/test_rm_355_364.py::test_a_time_series_group_after_a_match_on_measurements_and_a_limit_beside_stages_still_open
 - [ ] **WiredTiger 11's interruptible cache wait is not on the line.**
       mongod 8.2.11's WiredTiger splits a cache wait into the share spent
       in interruptible eviction (`timeWaitingMicros.cacheInterruptibleMicros`)
