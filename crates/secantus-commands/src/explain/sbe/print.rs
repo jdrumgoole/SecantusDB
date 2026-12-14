@@ -356,6 +356,7 @@ fn op_text(op: BinOp) -> &'static str {
     match op {
         BinOp::FillEmpty => "?:",
         BinOp::Eq => "==",
+        BinOp::Neq => "!=",
         BinOp::Lt => "<",
         BinOp::Lte => "<=",
         BinOp::Gt => ">",
@@ -939,7 +940,9 @@ pub(super) fn specific_stats(st: &Stage, counted: &Counted, out: &mut Document) 
             for (k, v) in std::mem::take(out) {
                 let after_reads = k == "numReads";
                 ordered.insert(k, v);
-                if after_reads {
+                // Left out when no key's check was skipped (measured 8.2.11,
+                // `{$nin: [1, 3]}`).
+                if after_reads && counted.key_check_skipped > 0 {
                     ordered.insert("keyCheckSkipped", super::number(counted.key_check_skipped));
                 }
             }

@@ -246,11 +246,12 @@ def test_a_lookup_on_a_large_foreign_collection_is_a_nested_loop_join(
 def _shapes(client: Any) -> dict:
     """The shapes still open; what is built is in the `backlog_fixed` tests."""
     pipelines = {
-        "match after on another field": [_join(), {"$match": {"a": 1}}],
-        "group before": [{"$group": {"_id": "$a"}}, _join(localField="_id")],
-        "group on the as field": [_join(), {"$group": {"_id": "$z"}}],
-        "group then limit": [_join(), {"$group": {"_id": "$a"}}, {"$limit": 1}],
-        "skip before a count": [{"$skip": 1}, _join(), {"$count": "n"}],
+        "group on the as field of two joins": [
+            _join(),
+            _join(**{"as": "w"}),
+            {"$group": {"_id": "$z"}},
+        ],
+        "group on a dotted as field": [_join(**{"as": "z.y"}), {"$group": {"_id": "$z"}}],
     }
     local = [{"_id": n, "a": n, "b": n} for n in range(1, 4)]
     return {name: _top(client, p, _FOREIGN, local=local) for name, p in pipelines.items()}
@@ -261,11 +262,80 @@ def test_a_lookup_among_other_pushed_stages_is_explained_as_sbe(
     rust_mongo: Any,
     mongod_rs: Any,  # noqa: F811
 ) -> None:
-    """mongod 8.2.11 runs a `$lookup` in SBE beside a `$group` before it, a
-    `$group` after it on its `as` field, a `$group` with a `$limit` after
-    it, and a `$count` behind a `$skip`;
-    this server explains each as a classic `$cursor` and `$lookup`."""
+    """mongod 8.2.11 runs a `$lookup` in SBE beside a `$group` on the `as`
+    field of two joins, and on a dotted `as`; this server explains each as a
+    classic `$cursor` and `$lookup` (a `$group` on the `as` field of one
+    join is built since 2026-12-13)."""
     assert _shapes(rust_mongo) == _shapes(mongod_rs)
+
+
+def _group_and_lookup(client: Any) -> dict:
+    group = {"$group": {"_id": "$a"}}
+    pipelines = {
+        "group before, on _id": [group, _join(localField="_id")],
+        "group before, on a count": [
+            {"$group": {"_id": "$b", "n": {"$sum": 1}}},
+            _join(localField="n"),
+        ],
+        "group before, a constant key": [
+            {"$group": {"_id": None, "n": {"$sum": 1}}},
+            _join(localField="n"),
+        ],
+        "group before, an object key": [
+            {"$group": {"_id": {"k": "$a"}}},
+            _join(localField="_id.k"),
+        ],
+        "group before, another as": [group, _join(localField="_id", **{"as": "q"})],
+        "group on the as field": [_join(), {"$group": {"_id": "$z"}}],
+        "group on the as field and the local one": [
+            _join(),
+            {"$group": {"_id": "$a", "n": {"$sum": 1}}},
+        ],
+        "group on the as field with accumulators": [
+            _join(),
+            {"$group": {"_id": "$a", "p": {"$push": "$z"}, "f": {"$first": "$z"}}},
+        ],
+        "group on the as field in an object": [
+            _join(),
+            {"$group": {"_id": {"x": "$z", "y": "$b"}}},
+        ],
+        "group on the as field, a skip in front": [
+            {"$skip": 1},
+            _join(),
+            {"$group": {"_id": "$z"}},
+        ],
+        "group on the as field, a limit in front": [
+            {"$limit": 2},
+            _join(),
+            {"$group": {"_id": "$z"}},
+        ],
+        "group on the as field, a match in front": [
+            {"$match": {"b": {"$gt": 1}}},
+            _join(),
+            {"$group": {"_id": "$z"}},
+        ],
+        "group then limit": [_join(), group, {"$limit": 1}],
+        "skip before a count": [{"$skip": 1}, _join(), {"$count": "n"}],
+        "limit before a count": [{"$limit": 2}, _join(), {"$count": "n"}],
+        "skip before a group": [{"$skip": 1}, _join(), group],
+    }
+    return {name: _sbe_run(client, p) for name, p in pipelines.items()}
+
+
+@pytest.mark.backlog_fixed("RM-827")
+def test_a_lookup_beside_a_group_is_explained_as_sbe(
+    rust_mongo: Any,
+    mongod_rs_no_yield: Any,
+) -> None:
+    """mongod 8.2.11 runs a `$lookup` in SBE after a `$group` (the join
+    reads the groups, `newObj`s), before a `$group` on its `as` field (the
+    projection under the join is asked for the field it does not keep, so
+    the plan's Nothing slot is taken before the projection's own), before a
+    `$group` and a `$limit`, and behind a `$skip` or `$limit` before a
+    `$count`. Fixed 2026-12-13."""
+    theirs = _group_and_lookup(mongod_rs_no_yield)
+    assert all(shape is not None for shape in theirs.values())
+    assert _group_and_lookup(rust_mongo) == theirs
 
 
 def _projected_after(client: Any) -> dict:

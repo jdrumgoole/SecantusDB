@@ -21,6 +21,8 @@ pub(crate) type Slot = u32;
 pub(crate) enum BinOp {
     FillEmpty,
     Eq,
+    /// `!=`.
+    Neq,
     Lt,
     Lte,
     Gt,
@@ -379,12 +381,13 @@ fn sbe_compare(op: BinOp, x: &Bson, y: &Bson) -> Value {
             _ => secantus_core::order::cmp(x, y),
         },
         (true, true) => Ordering::Equal,
-        _ => return Some(Bson::Boolean(false)),
+        _ => return Some(Bson::Boolean(op == BinOp::Neq)),
     };
     Some(Bson::Boolean(match op {
         BinOp::Eq => o == Ordering::Equal,
         BinOp::Lt => o == Ordering::Less,
         BinOp::Lte => o != Ordering::Greater,
+        BinOp::Neq => o != Ordering::Equal,
         BinOp::Gt => o == Ordering::Greater,
         BinOp::Gte => o != Ordering::Less,
         _ => return None,

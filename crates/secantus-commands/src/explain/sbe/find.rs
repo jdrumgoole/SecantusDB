@@ -654,7 +654,7 @@ impl ComputedProjection {
 /// The plan for the `find` whose query is `front` and whose projection is
 /// `spec` (`None` or empty: none), over the collection whose UUID is `uuid`.
 pub(super) fn build(uuid: &str, front: &Front, spec: Option<&Document>) -> Option<Plan> {
-    unsorted(uuid, front, spec, None, &mut Slots(0)).map(|on| on.plan)
+    unsorted(uuid, front, spec, None, false, &mut Slots(0)).map(|on| on.plan)
 }
 
 /// A query's plan, as a `$lookup` builds on it (RM-827).
@@ -677,6 +677,7 @@ pub(super) fn unsorted(
     front: &Front,
     spec: Option<&Document>,
     reads: Option<&BTreeSet<String>>,
+    nothing: bool,
     slots: &mut Slots,
 ) -> Option<Under> {
     let filter_frames = front.filter.as_ref().map_or(0, |f| f.frames());
@@ -742,6 +743,13 @@ pub(super) fn unsorted(
         collator,
     } = scan(&under, uuid, read, slots)?;
     let node = under.nodes() + 1;
+    // A field the parent asks of the projection that it does not keep (the
+    // `as` field of a join a `$group` reads) is the plan's shared Nothing
+    // slot, an environment slot taken after the child's and before the
+    // projection's own (measured 8.2.11, RM-827).
+    if nothing {
+        env.push((slots.next(), "Nothing (nothing)".to_string()));
+    }
     let (mut root, result, mut query_plan) = match &c {
         Some(c) => c.stage(&fields, record, node, slots, root, query_plan)?,
         None => p?.stage(&fields, record, node, slots, root, query_plan)?,
