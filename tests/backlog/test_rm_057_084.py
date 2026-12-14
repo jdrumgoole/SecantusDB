@@ -447,13 +447,101 @@ def test_explain_of_sort_by_count_in_sbe(rust_mongo: Any, mongod: Any) -> None:
     assert _sbe_stage_versions(rust_mongo, pipeline) == _sbe_stage_versions(mongod, pipeline)
 
 
+def _sbe_bucket(client: Any, pipeline: list[Any], verbosity: str) -> Any:
+    """A `$bucket`'s explain, with the collection's UUID taken out and what
+    only a clock changes."""
+    db = client["rm071b"]
+    name = _name()
+    db[name].insert_many(
+        [{"a": i, "b": i % 7, "d": {"e": i % 5}, "s": f"x{i % 4}"} for i in range(30)]
+        + [{"a": 1}, {"a": 1, "b": None}, {"a": 2, "b": "str"}, {"a": 3, "b": 2.5}]
+    )
+    uuid_ = _uuid_text(db, name)
+    ex = db.command(
+        {"explain": {"aggregate": name, "pipeline": pipeline, "cursor": {}}, "verbosity": verbosity}
+    )
+
+    def clean(x: Any) -> Any:
+        if isinstance(x, dict):
+            skip = {"serverInfo", "serverParameters", "command", "queryShapeHash"}
+            skip |= {"executionTimeMillis", "executionTimeMillisEstimate", "ok"}
+            skip |= {"$clusterTime", "operationTime", "optimizationTimeMillis"}
+            return {k: clean(v) for k, v in x.items() if k not in skip}
+        if isinstance(x, list):
+            return [clean(v) for v in x]
+        return x.replace(uuid_, "<uuid>").replace(name, "<coll>") if isinstance(x, str) else x
+
+    return clean(ex)
+
+
+_BUCKETS = [
+    {"groupBy": "$b", "boundaries": [0, 3, 7], "default": "o"},
+    {"groupBy": "$b", "boundaries": [0, 3, 7, 20], "default": 99},
+    {"groupBy": "$b", "boundaries": [0.5, 3, 7.5], "default": "o"},
+    {"groupBy": "$d.e", "boundaries": [0, 3, 7], "default": "o"},
+    {"groupBy": "$s", "boundaries": ["a", "x2", "z"], "default": "zz"},
+    {"groupBy": "$a", "boundaries": [0, 10, 50]},
+    {
+        "groupBy": "$b",
+        "boundaries": [0, 3, 7],
+        "default": "o",
+        "output": {"n": {"$sum": 1}, "t": {"$sum": "$a"}, "m": {"$avg": "$a"}},
+    },
+]
+
+
+@pytest.mark.backlog_fixed("RM-071")
+@pytest.mark.parametrize("verbosity", ["queryPlanner", "executionStats"])
+@pytest.mark.parametrize("bucket", _BUCKETS, ids=lambda b: str(b)[:60])
+def test_explain_of_bucket_in_sbe(
+    rust_mongo: Any, mongod: Any, bucket: dict, verbosity: str
+) -> None:
+    """mongod 8.2.11 runs a `$bucket` in SBE (`explainVersion` "2"): the
+    `$group` on a `$switch` of its boundaries, each case a three-way
+    comparison with the fallback for a missing field, `fail(7158303)` when
+    no `default` is named, then the `$sort` on `_id` classic behind the
+    `$cursor` with the memory its `$group` and `$sort` counted. Fixed
+    2026-12-13."""
+    pipeline = [{"$bucket": bucket}]
+    assert _sbe_bucket(rust_mongo, pipeline, verbosity) == _sbe_bucket(mongod, pipeline, verbosity)
+
+
 @pytest.mark.backlog("RM-071")
-def test_explain_of_bucket_in_sbe(rust_mongo: Any, mongod: Any) -> None:
-    """mongod 8.2.11 runs a `$bucket` in SBE (`explainVersion` "2", the
-    `$group` on a `$switch` of its boundaries, measured 2026-12-07); this
-    server explains it as classic ("1")."""
-    pipeline = [{"$bucket": {"groupBy": "$b", "boundaries": [0, 5, 10]}}]
-    assert _sbe_stage_versions(rust_mongo, pipeline) == _sbe_stage_versions(mongod, pipeline)
+def test_explain_of_a_bucket_over_an_expression_in_sbe(rust_mongo: Any, mongod: Any) -> None:
+    """The same `$bucket` over an expression (`groupBy: {$add: [...]}`) needs
+    the expression compiler of `gen_expression.cpp`: mongod runs it in SBE
+    and this server still explains it as classic ("1")."""
+    pipeline = [
+        {"$bucket": {"groupBy": {"$add": ["$b", 1]}, "boundaries": [0, 3, 8], "default": "o"}}
+    ]
+    assert _sbe_bucket(rust_mongo, pipeline, "queryPlanner") == _sbe_bucket(
+        mongod, pipeline, "queryPlanner"
+    )
+
+
+@pytest.mark.backlog_fixed("RM-071")
+@pytest.mark.parametrize("verbosity", ["queryPlanner", "executionStats"])
+@pytest.mark.parametrize(
+    "pipeline",
+    [
+        [{"$bucket": {"groupBy": "$b", "boundaries": [0, 3, 7], "default": "o"}}, {"$limit": 1}],
+        [{"$sortByCount": "$b"}, {"$limit": 1}],
+        [{"$sortByCount": "$b"}],
+        [
+            {"$bucket": {"groupBy": "$b", "boundaries": [0, 3, 7], "default": "o"}},
+            {"$bucket": {"groupBy": "$_id", "boundaries": [0, 3, 7], "default": "o"}},
+        ],
+    ],
+    ids=["bucket-limit", "sortbycount-limit", "sortbycount", "bucket-bucket"],
+)
+def test_explain_of_a_group_and_sort_stage_counts_the_sort(
+    rust_mongo: Any, mongod: Any, pipeline: list, verbosity: str
+) -> None:
+    """The `$sort` a `$sortByCount` or `$bucket` ends with reports the memory
+    mongod counts for it (`totalDataSizeSortedBytesEstimate`), with the
+    `$limit` behind it folded in, and its `$cursor` hands over every group
+    the `$sort` read. Fixed 2026-12-13."""
+    assert _sbe_bucket(rust_mongo, pipeline, verbosity) == _sbe_bucket(mongod, pipeline, verbosity)
 
 
 def _sbe_elem_match(client: Any) -> Any:

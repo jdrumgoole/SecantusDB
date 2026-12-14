@@ -41,7 +41,7 @@ def _explained(
         _clear(client)
 
 
-def _engine(client: Any, cmd: dict, index: bool = False) -> tuple:
+def _engine(client: Any, cmd: dict, index: bool | list = False) -> tuple:
     e = _explained(client, cmd, {"queryFramework": "sbe"}, index)
     qp = e["queryPlanner"] if "queryPlanner" in e else e["stages"][0]["$cursor"]["queryPlanner"]
     return e["explainVersion"], sorted(qp["winningPlan"]), qp["queryHash"]
@@ -68,27 +68,30 @@ def test_sbe_framework_pushes_an_aggregate_and_a_distinct(
 
 FINDS = [
     (
-        {"find": "a", "filter": {"x": {"$ne": 3}}, "projection": {"_id": 0, "x": 1}},
-        True,
+        {
+            "find": "a",
+            "filter": {"x": {"$gt": 1}, "y": {"$gt": 0}},
+            "projection": {"_id": 0, "x": 1, "y": 1},
+        },
+        [("x", 1), ("y", 1)],
+    ),
+    (
+        {"find": "a", "filter": {"x": {"$ne": 3}}, "projection": {"_id": 0, "x": 1, "y": 1}},
+        [("x", 1), ("y", 1)],
     ),
 ]
 
 
 @pytest.mark.backlog("RM-543")
-@pytest.mark.parametrize(
-    "cmd,index",
-    FINDS,
-    ids=[
-        "covered ixscan_generic",
-    ],
-)
+@pytest.mark.parametrize("cmd,index", FINDS, ids=["covered compound range", "covered compound $ne"])
 def test_sbe_find_shapes_are_explained_as_sbe(
     rust_mongo: Any,
     mongod_rs_no_yield: Any,
     cmd: dict,
-    index: bool,
+    index: list,
 ) -> None:
-    """mongod explains these `find`s as the slot-based plans it runs."""
+    """mongod explains these `find`s as the slot-based plans it runs: an
+    `ixscan_generic` over the bounds of two fields, covering the projection."""
     assert _engine(rust_mongo, cmd, index) == _engine(mongod_rs_no_yield, cmd, index)
 
 
@@ -607,6 +610,16 @@ COVERED_FINDS = [
         ),
     ),
     ([("x", 1)], _find(filter={"x": {"$mod": [2, 1]}}, projection={"_id": 0, "z": "$x"})),
+    # Bounds that are not points, one field: an `ixscan_generic` under the
+    # projection (2026-12-13).
+    ([("x", 1)], _find(filter={"x": {"$ne": 3}}, projection=COVERED)),
+    ([("x", 1)], _find(filter={"x": {"$ne": 3}}, projection=COVERED, skip=1, limit=2)),
+    ([("x", 1)], _find(filter={"x": {"$nin": [1, 3]}}, projection=COVERED)),
+    ([("x", -1)], _find(filter={"x": {"$ne": 3}}, projection=COVERED)),
+    ([("x", 1)], _find(filter={"x": {"$ne": 3}}, projection=COVERED, sort={"x": -1})),
+    ([("x", 1)], _find(filter={"x": {"$ne": 3}}, projection=COVERED, sort={"x": 1})),
+    ([("x", 1)], _find(filter={"x": {"$ne": 3, "$mod": [2, 0]}}, projection=COVERED)),
+    ([("x", 1)], _find(filter={"x": {"$ne": 3}}, projection={"_id": 0, "z": "$x"})),
 ]
 
 

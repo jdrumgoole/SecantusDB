@@ -272,6 +272,8 @@ pub(super) fn build(
     sort: Option<&[(String, bool)]>,
     projection: Option<&Document>,
     reads: Option<&BTreeSet<String>>,
+    nothing: bool,
+    group: Option<&Document>,
 ) -> Option<Plan> {
     // A sorted query is measured with a group on the first join's local
     // field only.
@@ -280,6 +282,11 @@ pub(super) fn build(
             .all(|f| joins.first().is_some_and(|j| *f == j.local_field))
     });
     if sort.is_some() && !(only_local && joins.len() == 1) && reads.is_some_and(|r| !r.is_empty()) {
+        return None;
+    }
+    // A group on the `as` field is measured over an unsorted query and one
+    // join.
+    if nothing && (sort.is_some() || joins.len() != 1) {
         return None;
     }
     // A query an index serves is fetched under the first join as a `find`'s
@@ -328,8 +335,32 @@ pub(super) fn build(
         mut node,
         frames: mut frame_base,
         collator: under_collator,
-    } = match sort {
-        Some(keys) => super::find::sorted(
+    } = match (sort, group) {
+        // A `$group` in front: the joins read its groups, `newObj`s, from
+        // the node after it. Over a plain scan, nothing else in front.
+        (None, Some(g)) => {
+            if front.filter.is_some()
+                || front.skip > 0
+                || front.limit > 0
+                || front.seek.is_some()
+                || collation.is_some()
+                || projection.is_some()
+                || super::group::reads(g).is_none()
+            {
+                return None;
+            }
+            let plan = super::group::build(g, uuid, false, front)?;
+            let node = u32::try_from(plan.query_plan.get_i32("planNodeId").ok()?).ok()?;
+            slots = Slots(plan.result);
+            Under {
+                plan,
+                node,
+                frames: 0,
+                collator: None,
+            }
+        }
+        (_, Some(_)) => return None,
+        (Some(keys), None) => super::find::sorted(
             uuid,
             front,
             keys,
@@ -337,7 +368,7 @@ pub(super) fn build(
             collation.is_some(),
             &mut slots,
         )?,
-        None => super::find::unsorted(uuid, front, projection, reads, &mut slots)?,
+        (None, None) => super::find::unsorted(uuid, front, projection, reads, nothing, &mut slots)?,
     };
     // The collator's slot is the first after the query's scan and paging,
     // or the one a sort took for its keys (measured 8.2.11, RM-1062).
