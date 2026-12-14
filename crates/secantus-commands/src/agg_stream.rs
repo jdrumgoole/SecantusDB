@@ -189,11 +189,23 @@ fn time_series_union<'a>(
     let any_guarded = matches().any(|s| kinds(s).0);
     let any_unguarded = matches().any(|s| kinds(s).1);
     // Not shown: a `$match` behind a `$project` whose fields the project
-    // keeps in part (the optimizer splits it, the part that depends only on
-    // the kept ones moving ahead of the `$project`), and a guarded one
-    // beside an `$exists` (a count that was not the classic model's over
-    // 3000 measurements in 61 buckets): those decline.
-    if split_behind_a_project(user) || (any_guarded && matches().any(names_exists)) {
+    // keeps in part, outside the two-stage pipeline [`split_around_a_project`]
+    // lays out: those decline.
+    // A `$match` the optimizer splits around an inclusion `$project`: the
+    // part on kept fields is the one ahead of it, whose buckets' predicate
+    // decides the plan as a `$match` and a `$project` do, and the part behind
+    // is a classic stage after the cursor stage the plan is read through
+    // (`open_union`). Modelled where the part ahead has no guard.
+    if kept == 0 {
+        if let Some((prefix, _)) = split_around_a_project(user) {
+            return Some(if kinds(&prefix[0]).1 {
+                (from, 0, false, true)
+            } else {
+                (from, 0, true, false)
+            });
+        }
+    }
+    if split_behind_a_project(user) {
         return None;
     }
     if classic && any_unguarded {
@@ -283,16 +295,48 @@ fn bucket_predicate(filter: &Document, meta: Option<&str>, time: Option<&str>) -
     and(parts)
 }
 
-/// Whether `stage` names `$exists` anywhere.
-fn names_exists(stage: &Bson) -> bool {
-    fn walk(v: &Bson) -> bool {
+/// `filter` without the `$exists` predicates a time-series collection that
+/// may hold mixed-schema buckets pushes nothing down for: an `$and`'s
+/// branches have none, an `$or` with one has none whole.
+fn without_exists(filter: &Document) -> Document {
+    fn has(v: &Bson) -> bool {
         match v {
-            Bson::Document(d) => d.iter().any(|(k, v)| k == "$exists" || walk(v)),
-            Bson::Array(a) => a.iter().any(walk),
+            Bson::Document(d) => d.iter().any(|(k, v)| k == "$exists" || has(v)),
+            Bson::Array(a) => a.iter().any(has),
             _ => false,
         }
     }
-    walk(stage)
+    let mut out = Document::new();
+    for (path, v) in filter {
+        match (path.as_str(), v) {
+            ("$or", v) if has(v) => {}
+            ("$and", Bson::Array(branches)) => {
+                let kept: Vec<Bson> = branches
+                    .iter()
+                    .filter_map(|b| b.as_document())
+                    .map(|b| Bson::Document(without_exists(b)))
+                    .filter(|b| b.as_document().is_some_and(|d| !d.is_empty()))
+                    .collect();
+                if !kept.is_empty() {
+                    out.insert("$and", kept);
+                }
+            }
+            (p, Bson::Document(ops)) if !p.starts_with('$') && ops.contains_key("$exists") => {
+                let rest: Document = ops
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != "$exists")
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                if !rest.is_empty() {
+                    out.insert(path.clone(), rest);
+                }
+            }
+            _ => {
+                out.insert(path.clone(), v.clone());
+            }
+        }
+    }
+    out
 }
 
 /// The top-level fields (a path's first part) a filter names, through its
@@ -311,6 +355,67 @@ fn match_roots(filter: &Document, roots: &mut Vec<String>) -> Option<()> {
         }
     }
     Some(())
+}
+
+/// A `$match` behind an inclusion `$project`, as the optimizer lays them out
+/// (`DocumentSourceMatch::splitMatchByModifiedFields`, r8.2.11): the
+/// `$project` modifies every path it does not keep (`kAllExcept`), and
+/// `splitMatchExpressionBy` moves ahead of it each conjunct of the `$match`
+/// that depends on kept paths alone (`isIndependentOf` of the rest), leaving
+/// the others behind. A logical `$or` / `$nor` or a `$expr` is one conjunct
+/// whole; an `$and` is its branches. Returns the stages up to and including
+/// the `$project` (the `$match` moved ahead of it first) and the `$match`
+/// left behind it, for a sub-pipeline of just the two stages that the split
+/// breaks in two; `None` for any other.
+fn split_around_a_project(user: &[Bson]) -> Option<(Vec<Bson>, Vec<Bson>)> {
+    let [project, found] = user else { return None };
+    let spec = project.as_document()?.get("$project")?;
+    if stage_name(project) != "$project" || !includes_only(spec) {
+        return None;
+    }
+    let spec = spec.as_document()?;
+    if spec.keys().any(|k| k.contains('.')) {
+        return None;
+    }
+    let mut kept: Vec<String> = spec
+        .iter()
+        .filter(|(_, v)| !matches!(v, Bson::Int32(0) | Bson::Int64(0) | Bson::Boolean(false)))
+        .map(|(k, _)| k.clone())
+        .collect();
+    kept.push("_id".to_string());
+    let filter = found.as_document()?.get_document("$match").ok()?;
+    fn split(
+        filter: &Document,
+        kept: &[String],
+        ahead: &mut Document,
+        behind: &mut Document,
+    ) -> Option<()> {
+        for (path, v) in filter {
+            if path == "$and" {
+                for branch in v.as_array()? {
+                    split(branch.as_document()?, kept, ahead, behind)?;
+                }
+                continue;
+            }
+            let mut roots = Vec::new();
+            match_roots(&doc! { path.clone(): v.clone() }, &mut roots)?;
+            let inside = roots.iter().all(|r| kept.contains(r));
+            let side = if inside { &mut *ahead } else { &mut *behind };
+            if side.insert(path.clone(), v.clone()).is_some() {
+                return None;
+            }
+        }
+        Some(())
+    }
+    let (mut ahead, mut behind) = (Document::new(), Document::new());
+    split(filter, &kept, &mut ahead, &mut behind)?;
+    if ahead.is_empty() || behind.is_empty() {
+        return None;
+    }
+    Some((
+        vec![Bson::Document(doc! { "$match": ahead }), project.clone()],
+        vec![Bson::Document(doc! { "$match": behind })],
+    ))
 }
 
 /// A `$match` behind an inclusion `$project` that names fields the project
@@ -2649,6 +2754,16 @@ fn time_series_read(
         Some(_) => without_strings(&filter, meta.as_deref()),
         None => filter.clone(),
     };
+    // A sub-pipeline of a union has lost `assumeNoMixedSchemaData`, so an
+    // `$exists` has no predicate on the buckets and prunes none
+    // (`createPredicatesOnBucketLevelField`, r8.2.11: 3000 measurements in 61
+    // buckets, `x: {$lt: 9}, s: {$exists: true}` beside no field `s` counts
+    // 25, as a read of every bucket does).
+    let bounding = if ask.in_union {
+        without_exists(&bounding)
+    } else {
+        bounding
+    };
     let Some(mut scan) =
         crate::ts_buckets::BucketScan::of(storage, ask.db, ask.coll, ask.ns, &bounding)?
     else {
@@ -4786,6 +4901,19 @@ impl AggStream {
                     Bson::Document(d) => d.get_array("pipeline").cloned().unwrap_or_default(),
                     _ => Vec::new(),
                 };
+                // A `$match` split around a `$project` leaves the part
+                // behind it to the cursor stage's own pipeline.
+                let (user, behind) = match kept {
+                    0 => split_around_a_project(&user).unwrap_or((user, Vec::new())),
+                    _ => (user, Vec::new()),
+                };
+                // A guarded one is the classic stages whole, the split
+                // `$match`es among them.
+                let (user, behind) = if classic {
+                    (user.into_iter().chain(behind).collect(), Vec::new())
+                } else {
+                    (user, behind)
+                };
                 let ask = Ask {
                     db: &self.db,
                     coll: from,
@@ -4815,7 +4943,7 @@ impl AggStream {
                             let mut outer = AggStream::new(
                                 Feed::Union(Box::new(inner)),
                                 Some(FIRST_BUFFER),
-                                Vec::new(),
+                                behind,
                                 &ask,
                             );
                             outer.modelled = true;
