@@ -198,6 +198,11 @@ pub struct Stored {
     /// Whether a stage wrote to it (`_modified`): a document still as it
     /// was read is "trivially convertible" back to its BSON.
     modified: bool,
+    /// A copy of an unmodified document's storage a `$group` holds as a
+    /// value: what was read into its cache is no part of its size until a
+    /// stage writes to it, or takes it as a new root, which clones the
+    /// cache along with it ([`Stored::root`]).
+    value_only: bool,
 }
 
 impl Stored {
@@ -213,6 +218,7 @@ impl Stored {
             fields: Vec::new(),
             metadata: 0,
             modified: false,
+            value_only: false,
         }
     }
 
@@ -473,8 +479,7 @@ impl Stored {
             // are no part of its size once it is a value a `$group` holds.
             Held::Document(s) if !s.borrow().modified => {
                 let mut plain = s.borrow().clone();
-                plain.allocated = 0;
-                plain.fields.clear();
+                plain.value_only = true;
                 Some(SharedValue(Held::Document(Rc::new(RefCell::new(plain)))))
             }
             h @ Held::Document(_) => Some(SharedValue(h)),
@@ -583,7 +588,11 @@ impl Stored {
     /// `None` when the cache holds no sub-document there.
     pub fn root(&mut self, doc: &Document, path: &str) -> Option<Stored> {
         self.read_path(doc, path);
-        self.shared(path).map(|s| s.borrow().clone())
+        self.shared(path).map(|s| {
+            let mut root = s.borrow().clone();
+            root.value_only = false;
+            root
+        })
     }
 
     /// The storage of the document `expr`, an expression object, built as
@@ -615,11 +624,12 @@ impl Stored {
 
     /// `DocumentStorage::currentApproximateSize`.
     pub fn current(&self) -> usize {
-        STORAGE
-            + self.allocated
-            + self.metadata
-            + self.bson
-            + self.fields.iter().map(|(_, h)| h.size()).sum::<usize>()
+        let cache = if self.value_only && !self.modified {
+            0
+        } else {
+            self.allocated + self.fields.iter().map(|(_, h)| h.size()).sum::<usize>()
+        };
+        STORAGE + cache + self.metadata + self.bson
     }
 
     /// `Document::getApproximateSize`.

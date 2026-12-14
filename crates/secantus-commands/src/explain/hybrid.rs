@@ -40,6 +40,8 @@ pub(super) fn listed(stage: &Document, db: &str) -> Option<Vec<Document>> {
         }),
         // Where the hidden fields come off: no stage of mongod's.
         ("$unset", spec) if *spec == hidden() => Some(Vec::new()),
+        // The stage the fusion's `$setMetadata` runs as.
+        ("$_secantusSetMetadata", spec) => Some(vec![doc! { "$setMetadata": unhide(spec) }]),
         ("$_secantusCarry", Bson::Document(spec)) => {
             let inner = spec.get_document("stage").ok()?;
             Some(listed_stage(&unhide_stage(inner), db))
@@ -168,7 +170,7 @@ fn unhide(v: &Bson) -> Bson {
 /// A facet sub-pipeline with the `$sort` a `$rankFusion` input ranks by as
 /// the `$sort` that keeps its sort key, which mongod lists with
 /// `outputSortKeyMetadata` (at the top level the cursor absorbs it).
-fn rank_sorts(stages: &[Bson]) -> Vec<Bson> {
+pub(super) fn rank_sorts(stages: &[Bson]) -> Vec<Bson> {
     let mut out: Vec<Bson> = stages.to_vec();
     for (k, stage) in stages.iter().enumerate() {
         let rank_prep = stage

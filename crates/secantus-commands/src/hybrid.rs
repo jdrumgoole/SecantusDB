@@ -660,10 +660,12 @@ fn prepared_as(
 /// the storage model). The score is still the hidden field the metadata
 /// stands for, set by `$_secantusSetMetadata`, and the closing
 /// `$replaceRoot` is carried past it. Called on the pipeline a command runs,
-/// not the one `explain` lists. An input with no `$sort` ranks by position,
-/// and a fusion inside a `$facet` has no sort key to rank by (the facet's
-/// sub-pipelines run without the command layer's key stages), so both keep
-/// the stages of `secantus_core::hybrid` that run in code of their own.
+/// not the one `explain` lists (which hands the optimizer these stages when a
+/// `$match` follows, RM-10009). An input with no `$sort` (one that starts on
+/// `$geoNear`) ranks by position, and keeps the stages of
+/// `secantus_core::hybrid` that run in code of their own. A `$facet`'s
+/// sub-pipelines are expanded too, the `$sort` a rank reads its key from
+/// writing it ([`in_facet`]).
 pub(crate) fn expand(pipeline: Vec<Bson>) -> Vec<Bson> {
     let mut out = Vec::with_capacity(pipeline.len());
     for mut stage in pipeline {
@@ -734,6 +736,15 @@ pub(crate) fn expand(pipeline: Vec<Bson>) -> Vec<Bson> {
                 }
                 out.push(stage);
             }
+            ("$facet", Bson::Document(facets)) => {
+                let mut facets = facets.clone();
+                for (_, sub) in facets.iter_mut() {
+                    if let Bson::Array(p) = sub {
+                        *p = in_facet(p.clone());
+                    }
+                }
+                out.push(Bson::Document(doc! { "$facet": facets }));
+            }
             ("$lookup", Bson::Document(l)) => {
                 if let Some(Bson::Array(p)) = l.get("pipeline") {
                     let mut l = l.clone();
@@ -746,6 +757,28 @@ pub(crate) fn expand(pipeline: Vec<Bson>) -> Vec<Bson> {
         }
     }
     out
+}
+
+/// A `$facet`'s sub-pipeline with its fusion expanded. The `$sort` a rank
+/// reads its key from is made to write it, as mongod builds it with
+/// `outputSortKeyMetadata` (explain lists it so): in a facet no query layer
+/// runs it.
+fn in_facet(pipeline: Vec<Bson>) -> Vec<Bson> {
+    let mut stages = expand(pipeline);
+    let first_rank = stages
+        .iter()
+        .position(|s| stage_name(s) == "$_internalSetWindowFields");
+    let sort = first_rank.and_then(|r| {
+        stages[..r]
+            .iter()
+            .rev()
+            .find_map(|s| s.as_document().and_then(|d| d.get_document("$sort").ok()))
+            .cloned()
+    });
+    if sort.is_some() {
+        crate::agg_meta::rewrite_sort_metadata(&mut stages, || sort);
+    }
+    stages
 }
 
 /// A stage of the fusion's end as `explain` lists it, as it runs: the
