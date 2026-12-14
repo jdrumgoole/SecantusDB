@@ -1,15 +1,28 @@
 //! `secantusd-mdb service install | uninstall | status`: run the server as a
-//! per-user background service under the operating system's own service
-//! manager, the way mongod's packages run mongod (a systemd unit on Linux,
-//! the launchd plist `brew services` writes on macOS). The server itself
-//! stays a foreground process; the service manager starts it, captures its
-//! output and stops it with SIGTERM, which closes WiredTiger cleanly.
+//! background service under the operating system's own service manager, the
+//! way mongod's packages run mongod (a systemd unit on Linux, the launchd
+//! plist `brew services` writes on macOS, `mongod --install` on Windows). On
+//! macOS and Linux it is a per-user service: the server stays a foreground
+//! process, and the service manager starts it, captures its output and stops
+//! it with SIGTERM, which closes WiredTiger cleanly.
+//!
+//! On Windows it is a Service Control Manager service, as `mongod --install`
+//! makes one (Joe, 2026-12-14: the SCM, not a per-user logon task): own
+//! process, started automatically at boot, run as LocalSystem, no restart on
+//! failure, a 10-minute preshutdown timeout. Installing one needs an elevated
+//! prompt, as mongod's does. The service runs `secantusd-mdb service run`,
+//! which answers the SCM's STOP and PRESHUTDOWN with the same clean close a
+//! console Ctrl event gives, and writes the server's output to the log. Its
+//! binary goes under `%ProgramFiles%\SecantusDB\bin`, where only
+//! administrators can replace it: a LocalSystem service running a file in the
+//! user's profile would hand SYSTEM to any program the user runs. The store,
+//! config and log stay under the installing user's `~/.secantus`.
 //!
 //! Everything lives under `~/.secantus`:
 //!
 //! | path | what |
 //! | --- | --- |
-//! | `~/.secantus/bin/secantusd-mdb` | the binary the service runs, copied there by `install` |
+//! | `~/.secantus/bin/secantusd-mdb` | the binary the service runs, copied there by `install` (Windows: `%ProgramFiles%\SecantusDB\bin\secantusd-mdb.exe`) |
 //! | `~/.secantus/data` | the store, unless the install names another `--storage-path` / `--dbpath` |
 //! | `~/.secantus/secantusd-mdb.log` | the server's output |
 //! | `~/.secantus/secantusd.toml` | the config file the server already auto-discovers (optional) |
@@ -17,7 +30,8 @@
 //! The service file itself goes where the service manager looks:
 //! `~/Library/LaunchAgents/com.secantusdb.secantusd-mdb.plist` (a launchd
 //! LaunchAgent) or `~/.config/systemd/user/secantusd-mdb.service` (a systemd
-//! user unit). `uninstall` removes the service file and the copied binary
+//! user unit); a Windows service is registered with the SCM as
+//! `secantusd-mdb`. `uninstall` removes the service and the copied binary
 //! and keeps the data, the config and the log.
 //!
 //! Like mongod's own unit and Homebrew's plist, the service does not restart
@@ -51,6 +65,18 @@ pub const LAUNCHD_STOP_SECS: u32 = 60;
 /// Seconds systemd waits for a clean stop before SIGKILL: its own default,
 /// written out so the unit says it.
 pub const SYSTEMD_STOP_SECS: u32 = 90;
+/// The Windows service's name (`sc.exe query secantusd-mdb`).
+pub const SCM_SERVICE: &str = "secantusd-mdb";
+/// Its display name in services.msc.
+pub const SCM_DISPLAY: &str = "SecantusDB (secantusd-mdb)";
+/// Its description: the systemd unit's.
+pub const SCM_DESCRIPTION: &str = "SecantusDB MongoDB-compatible server (secantusd-mdb)";
+/// Milliseconds the SCM gives a service at system shutdown: mongod sets 10
+/// minutes (`SERVICE_CONFIG_PRESHUTDOWN_INFO`, ntservice.cpp, r8.2.11).
+pub const SCM_PRESHUTDOWN_MS: u32 = 600_000;
+/// The wait hint reported while stopping, renewed every half of it until the
+/// store has closed: mongod's `kStopWaitHintMillis`.
+pub const SCM_STOP_WAIT_HINT_MS: u32 = 30_000;
 /// How long `install` waits for the server to report it is listening.
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
 /// The line the server prints once it accepts connections.
@@ -74,12 +100,15 @@ Usage:
   secantusd-mdb service uninstall [--dry-run]
   secantusd-mdb service status
 
-Run secantusd-mdb as a background service for this user, started at login,
-under the operating system's service manager: a launchd LaunchAgent on macOS,
-a systemd user unit on Linux.
+Run secantusd-mdb as a background service under the operating system's
+service manager: for this user, started at login, as a launchd LaunchAgent on
+macOS or a systemd user unit on Linux; on Windows as a Service Control Manager
+service started at boot, as mongod --install makes one (install and uninstall
+need an elevated prompt there).
 
-  install    Copy this binary to ~/.secantus/bin, write the service file and
-             start the service, then wait until the server is listening.
+  install    Copy this binary to ~/.secantus/bin (on Windows to
+             %ProgramFiles%\\SecantusDB\\bin), register the service and start
+             it, then wait until the server is listening.
              SERVER OPTIONS are the flags the service runs the server with
              (see secantusd-mdb --help); without --storage-path or --dbpath
              the store is ~/.secantus/data. ~/.secantus/secantusd.toml, if
@@ -106,6 +135,9 @@ pub enum Manager {
     Launchd,
     /// Linux: a systemd user unit.
     Systemd,
+    /// Windows: a Service Control Manager service, as `mongod --install`
+    /// makes one.
+    Scm,
 }
 
 impl Manager {
@@ -115,10 +147,13 @@ impl Manager {
             Ok(Manager::Launchd)
         } else if cfg!(target_os = "linux") {
             Ok(Manager::Systemd)
+        } else if cfg!(windows) {
+            Ok(Manager::Scm)
         } else {
             Err(
-                "secantusd-mdb service supports launchd (macOS) and systemd (Linux); \
-                 on this platform run secantusd-mdb under your own service manager"
+                "secantusd-mdb service supports launchd (macOS), systemd (Linux) and the \
+                 Windows Service Control Manager; on this platform run secantusd-mdb under \
+                 your own service manager"
                     .to_string(),
             )
         }
@@ -128,6 +163,16 @@ impl Manager {
         match self {
             Manager::Launchd => "launchd",
             Manager::Systemd => "systemd",
+            Manager::Scm => "Service Control Manager",
+        }
+    }
+
+    /// The service install made, as its report names it.
+    fn kind(self) -> &'static str {
+        match self {
+            Manager::Launchd => "a launchd",
+            Manager::Systemd => "a systemd",
+            Manager::Scm => "a Windows",
         }
     }
 }
@@ -143,29 +188,57 @@ pub struct Layout {
     pub data: PathBuf,
     /// The server's output.
     pub log: PathBuf,
-    /// The service file the manager reads.
-    pub service_file: PathBuf,
+    /// The service file the manager reads; none for the Windows SCM, which
+    /// keeps its services in the registry.
+    pub service_file: Option<PathBuf>,
 }
 
 impl Layout {
     /// The layout for `manager` under `home`. `xdg_config` is
-    /// `$XDG_CONFIG_HOME`, which moves systemd's user unit directory.
-    pub fn new(manager: Manager, home: &Path, xdg_config: Option<&Path>) -> Self {
+    /// `$XDG_CONFIG_HOME`, which moves systemd's user unit directory;
+    /// `program_files` is `%ProgramFiles%`, where a Windows service's binary
+    /// goes.
+    pub fn new(
+        manager: Manager,
+        home: &Path,
+        xdg_config: Option<&Path>,
+        program_files: Option<&Path>,
+    ) -> Self {
         let root = home.join(".secantus");
-        let service_file = match manager {
-            Manager::Launchd => home
-                .join("Library")
-                .join("LaunchAgents")
-                .join(format!("{LAUNCHD_LABEL}.plist")),
-            Manager::Systemd => xdg_config
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| home.join(".config"))
-                .join("systemd")
-                .join("user")
-                .join(SYSTEMD_UNIT),
+        let (binary, service_file) = match manager {
+            Manager::Launchd => (
+                root.join("bin").join("secantusd-mdb"),
+                Some(
+                    home.join("Library")
+                        .join("LaunchAgents")
+                        .join(format!("{LAUNCHD_LABEL}.plist")),
+                ),
+            ),
+            Manager::Systemd => (
+                root.join("bin").join("secantusd-mdb"),
+                Some(
+                    xdg_config
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| home.join(".config"))
+                        .join("systemd")
+                        .join("user")
+                        .join(SYSTEMD_UNIT),
+                ),
+            ),
+            // Where only administrators can write: the service runs it as
+            // LocalSystem.
+            Manager::Scm => (
+                program_files
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
+                    .join("SecantusDB")
+                    .join("bin")
+                    .join("secantusd-mdb.exe"),
+                None,
+            ),
         };
         Layout {
-            binary: root.join("bin").join("secantusd-mdb"),
+            binary,
             data: root.join("data"),
             log: root.join("secantusd-mdb.log"),
             root,
@@ -291,6 +364,53 @@ WantedBy=default.target
     )
 }
 
+/// Quote one argument so that `CommandLineToArgvW` and the MSVC runtime --
+/// Rust's `std::env::args` among them -- read it back unchanged.
+pub fn windows_arg(s: &str) -> String {
+    if !s.is_empty() && !s.contains([' ', '\t', '\n', '\x0b', '"']) {
+        return s.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut backslashes = 0;
+    for c in s.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.push_str(&"\\".repeat(backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                out.push_str(&"\\".repeat(backslashes));
+                out.push(c);
+                backslashes = 0;
+            }
+        }
+    }
+    out.push_str(&"\\".repeat(backslashes * 2));
+    out.push('"');
+    out
+}
+
+/// The command line the Windows service is registered with: the binary,
+/// always quoted (an unquoted path with a space is how a service runs the
+/// wrong program), then `service run --home <home>` and the server options.
+pub fn scm_command_line(layout: &Layout, args: &[String]) -> String {
+    let home = layout.root.parent().unwrap_or(&layout.root);
+    let mut line = format!("\"{}\"", layout.binary.display());
+    let head = [
+        "service".to_string(),
+        "run".to_string(),
+        "--home".to_string(),
+        home.to_string_lossy().into_owned(),
+    ];
+    for word in head.iter().chain(args) {
+        line.push(' ');
+        line.push_str(&windows_arg(word));
+    }
+    line
+}
+
 /// What `service` was asked to do.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -411,6 +531,13 @@ pub enum Step {
     /// returns while the job is still stopping, and a `bootstrap` of the
     /// same label before it is gone fails with `5: Input/output error`.
     WaitUnloaded(String),
+    /// Stop the Windows service if it runs, wait until it has stopped, and
+    /// delete it, as `mongod --remove` does; nothing when not installed.
+    ScmRemove(String),
+    /// Register the Windows service with this command line.
+    ScmCreate { name: String, command_line: String },
+    /// Start the Windows service.
+    ScmStart(String),
 }
 
 impl std::fmt::Display for Step {
@@ -429,6 +556,17 @@ impl std::fmt::Display for Step {
                     "wait until `launchctl print {target}` no longer finds it"
                 )
             }
+            Step::ScmRemove(name) => write!(
+                f,
+                "sc.exe stop {name}, wait until it has stopped, sc.exe delete {name} (if installed)"
+            ),
+            Step::ScmCreate { name, command_line } => write!(
+                f,
+                "create Windows service {name} ({SCM_DISPLAY}):\n  command line: {command_line}\n  \
+                 start: automatic; account: LocalSystem; on failure: no restart; \
+                 preshutdown timeout: {SCM_PRESHUTDOWN_MS} ms"
+            ),
+            Step::ScmStart(name) => write!(f, "sc.exe start {name}"),
         }
     }
 }
@@ -463,29 +601,33 @@ pub fn install_steps(
     {
         steps.push(Step::MakeDir(layout.data.clone()));
     }
+    if manager == Manager::Scm {
+        // Install replaces an installed service, and its binary cannot be
+        // replaced while it runs: stop and remove it first.
+        steps.push(Step::ScmRemove(SCM_SERVICE.to_string()));
+    }
     if exe != layout.binary {
         steps.push(Step::CopyBinary {
             from: exe.to_path_buf(),
             to: layout.binary.clone(),
         });
     }
-    steps.push(Step::MakeDir(
-        layout
-            .service_file
-            .parent()
-            .expect("service dir")
-            .to_path_buf(),
-    ));
+    if let Some(service_file) = &layout.service_file {
+        steps.push(Step::MakeDir(
+            service_file.parent().expect("service dir").to_path_buf(),
+        ));
+    }
+    let service_file = || layout.service_file.clone().expect("a service file");
     match manager {
         Manager::Launchd => {
             let domain = launchd_domain(uid);
             let target = format!("{domain}/{LAUNCHD_LABEL}");
-            let plist = layout.service_file.to_string_lossy().into_owned();
+            let plist = service_file().to_string_lossy().into_owned();
             // An installed service is stopped first: install replaces it.
             steps.push(run_argv(&["launchctl", "bootout", &target], true));
             steps.push(Step::WaitUnloaded(target.clone()));
             steps.push(Step::Write {
-                path: layout.service_file.clone(),
+                path: service_file(),
                 contents: launchd_plist(layout, args),
             });
             steps.push(run_argv(
@@ -495,7 +637,7 @@ pub fn install_steps(
         }
         Manager::Systemd => {
             steps.push(Step::Write {
-                path: layout.service_file.clone(),
+                path: service_file(),
                 contents: systemd_unit(layout, args),
             });
             steps.push(run_argv(&["systemctl", "--user", "daemon-reload"], false));
@@ -509,6 +651,13 @@ pub fn install_steps(
                 false,
             ));
         }
+        Manager::Scm => {
+            steps.push(Step::ScmCreate {
+                name: SCM_SERVICE.to_string(),
+                command_line: scm_command_line(layout, args),
+            });
+            steps.push(Step::ScmStart(SCM_SERVICE.to_string()));
+        }
     }
     steps
 }
@@ -521,16 +670,17 @@ pub fn uninstall_steps(manager: Manager, layout: &Layout, uid: &str) -> Vec<Step
             let target = format!("{}/{LAUNCHD_LABEL}", launchd_domain(uid));
             steps.push(run_argv(&["launchctl", "bootout", &target], true));
             steps.push(Step::WaitUnloaded(target.clone()));
-            steps.push(Step::Remove(layout.service_file.clone()));
+            steps.extend(layout.service_file.clone().map(Step::Remove));
         }
         Manager::Systemd => {
             steps.push(run_argv(
                 &["systemctl", "--user", "disable", "--now", SYSTEMD_UNIT],
                 true,
             ));
-            steps.push(Step::Remove(layout.service_file.clone()));
+            steps.extend(layout.service_file.clone().map(Step::Remove));
             steps.push(run_argv(&["systemctl", "--user", "daemon-reload"], false));
         }
+        Manager::Scm => steps.push(Step::ScmRemove(SCM_SERVICE.to_string())),
     }
     steps.push(Step::Remove(layout.binary.clone()));
     steps
@@ -553,16 +703,59 @@ pub fn run(words: &[String]) -> Result<u8, String> {
         return Ok(0);
     }
     let manager = Manager::current()?;
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or("HOME is not set: the service lives under ~/.secantus")?;
+    let home = home_dir().ok_or("HOME is not set: the service lives under ~/.secantus")?;
     let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
-    let layout = Layout::new(manager, &home, xdg.as_deref());
+    let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from);
+    let layout = Layout::new(manager, &home, xdg.as_deref(), program_files.as_deref());
     match action {
         Action::Install { args, dry_run } => install(manager, &layout, &args, dry_run),
         Action::Uninstall { dry_run } => uninstall(manager, &layout, dry_run),
         Action::Status => status(manager, &layout),
         Action::Help => unreachable!("handled above"),
+    }
+}
+
+/// The user's home: `$HOME`, or on Windows `%USERPROFILE%`, as the config
+/// file's discovery reads it.
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| {
+            if cfg!(windows) {
+                std::env::var_os("USERPROFILE")
+            } else {
+                None
+            }
+        })
+        .map(PathBuf::from)
+}
+
+/// `path` without Windows' `\\?\` prefix where it names a plain drive path,
+/// as `canonicalize` returns it: the service's paths are printed and stored.
+fn plain_path(path: PathBuf) -> PathBuf {
+    if cfg!(windows) {
+        if let Some(rest) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+            if rest.as_bytes().get(1) == Some(&b':') {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
+/// Whether the service is installed.
+fn installed(manager: Manager, layout: &Layout) -> Result<bool, String> {
+    match manager {
+        Manager::Scm => Ok(scm::query(SCM_SERVICE)?.is_some()),
+        _ => Ok(layout.service_file.as_ref().is_some_and(|p| p.exists())),
+    }
+}
+
+/// The uid launchd's domain is named for; the other managers need none.
+fn uid_for(manager: Manager) -> Result<String, String> {
+    if manager == Manager::Launchd {
+        current_uid()
+    } else {
+        Ok(String::new())
     }
 }
 
@@ -626,6 +819,9 @@ fn execute(step: &Step) -> Result<(), String> {
                 std::thread::sleep(Duration::from_millis(250));
             }
         }
+        Step::ScmRemove(name) => scm::remove(name),
+        Step::ScmCreate { name, command_line } => scm::create(name, command_line),
+        Step::ScmStart(name) => scm::start(name),
         Step::Run { argv, may_fail } => {
             let out = Command::new(&argv[0])
                 .args(&argv[1..])
@@ -654,15 +850,20 @@ fn install(
     let cwd = std::env::current_dir().map_err(|e| format!("reading the current directory: {e}"))?;
     let exe = std::env::current_exe()
         .and_then(|p| p.canonicalize())
+        .map(plain_path)
         .map_err(|e| format!("finding this binary: {e}"))?;
     let args = service_args(args, &cwd, layout);
-    let uid = current_uid()?;
+    let uid = uid_for(manager)?;
     let steps = install_steps(manager, layout, &exe, &args, &uid);
     if dry_run {
         for step in &steps {
             println!("{step}");
         }
         return Ok(0);
+    }
+    if manager == Manager::Scm {
+        // Before anything is copied: a standard user gets mongod's refusal.
+        scm::require_admin()?;
     }
     // Where the log ends now: the new server's lines start after it.
     let log_start = std::fs::metadata(&layout.log).map(|m| m.len()).unwrap_or(0);
@@ -672,12 +873,10 @@ fn install(
     match wait_listening(layout, log_start, READY_TIMEOUT) {
         Some(address) => {
             println!(
-                "secantusd-mdb is running as a {} service, listening on {address}",
-                manager.name()
+                "secantusd-mdb is running as {} service, listening on {address}",
+                manager.kind()
             );
-            println!("  service file: {}", layout.service_file.display());
-            println!("  binary:       {}", layout.binary.display());
-            println!("  log:          {}", layout.log.display());
+            print_where(manager, layout);
             println!("Check it with `secantusd-mdb service status`; remove it with `secantusd-mdb service uninstall`.");
             if manager == Manager::Systemd {
                 println!("A user service stops at logout unless lingering is on: loginctl enable-linger $USER");
@@ -691,6 +890,20 @@ fn install(
             log_tail(&layout.log, log_start)
         )),
     }
+}
+
+/// Where the service's files are: the service file or the SCM service, the
+/// binary and the log.
+fn print_where(manager: Manager, layout: &Layout) {
+    match &layout.service_file {
+        Some(file) => println!("  service file: {}", file.display()),
+        None => println!(
+            "  service:      {SCM_SERVICE} ({}; sc.exe query {SCM_SERVICE})",
+            manager.name()
+        ),
+    }
+    println!("  binary:       {}", layout.binary.display());
+    println!("  log:          {}", layout.log.display());
 }
 
 /// Wait for the server to print its listening line past `from` in the log,
@@ -741,7 +954,7 @@ fn log_tail(path: &Path, from: u64) -> String {
 }
 
 fn uninstall(manager: Manager, layout: &Layout, dry_run: bool) -> Result<u8, String> {
-    let uid = current_uid()?;
+    let uid = uid_for(manager)?;
     let steps = uninstall_steps(manager, layout, &uid);
     if dry_run {
         for step in &steps {
@@ -749,7 +962,7 @@ fn uninstall(manager: Manager, layout: &Layout, dry_run: bool) -> Result<u8, Str
         }
         return Ok(0);
     }
-    let installed = layout.service_file.exists();
+    let installed = installed(manager, layout)?;
     for step in &steps {
         execute(step)?;
     }
@@ -818,12 +1031,18 @@ pub fn parse_systemd_state(out: &str) -> State {
 }
 
 fn query_state(manager: Manager) -> Result<State, String> {
+    if manager == Manager::Scm {
+        return Ok(scm::query(SCM_SERVICE)?.unwrap_or(State {
+            running: false,
+            pid: None,
+        }));
+    }
     let out = match manager {
         Manager::Launchd => {
             let target = format!("{}/{LAUNCHD_LABEL}", launchd_domain(&current_uid()?));
             Command::new("launchctl").args(["print", &target]).output()
         }
-        Manager::Systemd => Command::new("systemctl")
+        Manager::Systemd | Manager::Scm => Command::new("systemctl")
             .args([
                 "--user",
                 "show",
@@ -846,12 +1065,12 @@ fn query_state(manager: Manager) -> Result<State, String> {
     let text = String::from_utf8_lossy(&out.stdout);
     Ok(match manager {
         Manager::Launchd => parse_launchd_state(&text),
-        Manager::Systemd => parse_systemd_state(&text),
+        Manager::Systemd | Manager::Scm => parse_systemd_state(&text),
     })
 }
 
 fn status(manager: Manager, layout: &Layout) -> Result<u8, String> {
-    if !layout.service_file.exists() {
+    if !installed(manager, layout)? {
         println!("secantusd-mdb service: not installed");
         println!("Install it with `secantusd-mdb service install [SERVER OPTIONS...]`.");
         return Ok(3);
@@ -870,10 +1089,525 @@ fn status(manager: Manager, layout: &Layout) -> Result<u8, String> {
             manager.name()
         );
     }
-    println!("  service file: {}", layout.service_file.display());
-    println!("  binary:       {}", layout.binary.display());
-    println!("  log:          {}", layout.log.display());
+    print_where(manager, layout);
     Ok(if state.running { 0 } else { 3 })
+}
+
+/// The Windows Service Control Manager: registering, starting, stopping and
+/// removing the service, and running as it (`service run`). Modelled on
+/// mongod's `ntservice.cpp` (r8.2.11); the differences are named where they
+/// are made.
+#[cfg(windows)]
+pub mod scm {
+    use super::{Layout, Manager, SCM_STOP_WAIT_HINT_MS};
+    use super::{State, SCM_DESCRIPTION, SCM_DISPLAY, SCM_PRESHUTDOWN_MS, SCM_SERVICE};
+    use std::ffi::c_void;
+    use std::io;
+    use std::path::PathBuf;
+    use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_CANNOT_ACCEPT_CTRL,
+        ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE,
+        ERROR_SERVICE_SPECIFIC_ERROR, HANDLE, NO_ERROR,
+    };
+    use windows_sys::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+    use windows_sys::Win32::System::Services::*;
+
+    /// The standard `DELETE` access right.
+    const DELETE: u32 = 0x0001_0000;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+
+    /// An open SCM handle, closed on drop.
+    struct Handle(SC_HANDLE);
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            // SAFETY: a handle OpenSCManagerW / OpenServiceW / CreateServiceW
+            // returned, closed once.
+            unsafe { CloseServiceHandle(self.0) };
+        }
+    }
+
+    fn manager(access: u32) -> io::Result<Handle> {
+        // SAFETY: null machine and database name: the local SCM.
+        let h = unsafe { OpenSCManagerW(null(), null(), access) };
+        if h.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(Handle(h))
+        }
+    }
+
+    /// The service `name`, or `None` when it is not installed.
+    fn open(m: &Handle, name: &str, access: u32) -> io::Result<Option<Handle>> {
+        let n = wide(name);
+        // SAFETY: a live manager handle and a NUL-terminated name.
+        let h = unsafe { OpenServiceW(m.0, n.as_ptr(), access) };
+        if !h.is_null() {
+            return Ok(Some(Handle(h)));
+        }
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) {
+            Ok(None)
+        } else {
+            Err(e)
+        }
+    }
+
+    /// `what` failed with `e`; an access refusal names the elevated prompt
+    /// it needs, as `mongod --install` is refused ("Access is denied. (5)").
+    fn refused(what: &str, e: io::Error) -> String {
+        if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+            format!(
+                "{what} needs an elevated prompt (Run as administrator), as mongod --install \
+                 does: {e}"
+            )
+        } else {
+            format!("{what}: {e}")
+        }
+    }
+
+    fn status(h: &Handle) -> io::Result<SERVICE_STATUS_PROCESS> {
+        // SAFETY: a zeroed plain-data struct the call fills.
+        let mut s: SERVICE_STATUS_PROCESS = unsafe { std::mem::zeroed() };
+        let mut needed = 0u32;
+        // SAFETY: the buffer is a SERVICE_STATUS_PROCESS of the size passed.
+        let ok = unsafe {
+            QueryServiceStatusEx(
+                h.0,
+                SC_STATUS_PROCESS_INFO,
+                (&mut s as *mut SERVICE_STATUS_PROCESS).cast(),
+                std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(s)
+        }
+    }
+
+    /// Fails unless this process may register a service.
+    pub fn require_admin() -> Result<(), String> {
+        manager(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)
+            .map(drop)
+            .map_err(|e| refused("installing a Windows service", e))
+    }
+
+    /// The service's state, or `None` when it is not installed. A standard
+    /// user may ask.
+    pub fn query(name: &str) -> Result<Option<State>, String> {
+        let m = manager(SC_MANAGER_CONNECT)
+            .map_err(|e| format!("connecting to the Service Control Manager: {e}"))?;
+        let Some(h) = open(&m, name, SERVICE_QUERY_STATUS)
+            .map_err(|e| format!("opening Windows service {name}: {e}"))?
+        else {
+            return Ok(None);
+        };
+        let s = status(&h).map_err(|e| format!("querying Windows service {name}: {e}"))?;
+        let running = s.dwCurrentState == SERVICE_RUNNING;
+        Ok(Some(State {
+            running,
+            pid: Some(s.dwProcessId).filter(|p| running && *p != 0),
+        }))
+    }
+
+    /// Stop the service if it runs and delete it, as `mongod --remove` does:
+    /// STOP, then poll each second while it is stopping. Unlike mongod, a
+    /// service still starting is waited for first (it accepts no STOP until
+    /// it runs, and deleting it then would leave the server running), and
+    /// the wait is bounded by the preshutdown timeout.
+    pub fn remove(name: &str) -> Result<(), String> {
+        let what = format!("removing Windows service {name}");
+        let m = manager(SC_MANAGER_CONNECT).map_err(|e| refused(&what, e))?;
+        let Some(h) = open(&m, name, SERVICE_QUERY_STATUS | SERVICE_STOP | DELETE)
+            .map_err(|e| refused(&what, e))?
+        else {
+            return Ok(());
+        };
+        let deadline = Instant::now() + Duration::from_millis(u64::from(SCM_PRESHUTDOWN_MS));
+        loop {
+            let s = status(&h).map_err(|e| format!("{what}: {e}"))?;
+            match s.dwCurrentState {
+                SERVICE_STOPPED => break,
+                SERVICE_START_PENDING | SERVICE_STOP_PENDING => {}
+                _ => {
+                    // SAFETY: a zeroed status the call fills.
+                    let mut ss: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+                    // SAFETY: a live service handle opened with SERVICE_STOP.
+                    if unsafe { ControlService(h.0, SERVICE_CONTROL_STOP, &mut ss) } == 0 {
+                        let e = io::Error::last_os_error();
+                        let benign = [ERROR_SERVICE_NOT_ACTIVE, ERROR_SERVICE_CANNOT_ACCEPT_CTRL];
+                        if !benign.iter().any(|c| e.raw_os_error() == Some(*c as i32)) {
+                            return Err(format!("{what}: stopping it: {e}"));
+                        }
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "{what}: it did not stop within {}s",
+                    SCM_PRESHUTDOWN_MS / 1000
+                ));
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        // SAFETY: a live service handle opened with DELETE.
+        if unsafe { DeleteService(h.0) } == 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() != Some(ERROR_SERVICE_MARKED_FOR_DELETE as i32) {
+                return Err(format!("{what}: {e}"));
+            }
+        }
+        drop(h);
+        // The service goes when its last handle closes; mongod --reinstall
+        // waits for that in 500 ms steps.
+        for _ in 0..20 {
+            match open(&m, name, SERVICE_QUERY_STATUS) {
+                Ok(None) => return Ok(()),
+                Ok(Some(_)) => std::thread::sleep(Duration::from_millis(500)),
+                Err(e) => return Err(format!("{what}: {e}")),
+            }
+        }
+        Err(format!(
+            "{what}: it is marked for deletion and still present; close what holds it open \
+             (services.msc, Event Viewer) and run the command again"
+        ))
+    }
+
+    /// Register the service as `mongod --install` does: own process,
+    /// automatic start, normal error control, LocalSystem (no account named),
+    /// no failure actions, mongod's preshutdown timeout.
+    pub fn create(name: &str, command_line: &str) -> Result<(), String> {
+        let what = format!("creating Windows service {name}");
+        let m = manager(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)
+            .map_err(|e| refused(&what, e))?;
+        let (n, d, c) = (wide(name), wide(SCM_DISPLAY), wide(command_line));
+        // SAFETY: NUL-terminated strings that outlive the call; null load
+        // order group, tag, dependencies, account (LocalSystem) and password.
+        let h = unsafe {
+            CreateServiceW(
+                m.0,
+                n.as_ptr(),
+                d.as_ptr(),
+                SERVICE_ALL_ACCESS,
+                SERVICE_WIN32_OWN_PROCESS,
+                SERVICE_AUTO_START,
+                SERVICE_ERROR_NORMAL,
+                c.as_ptr(),
+                null(),
+                null_mut(),
+                null(),
+                null(),
+                null(),
+            )
+        };
+        if h.is_null() {
+            return Err(refused(&what, io::Error::last_os_error()));
+        }
+        let h = Handle(h);
+        let mut desc = wide(SCM_DESCRIPTION);
+        let description = SERVICE_DESCRIPTIONW {
+            lpDescription: desc.as_mut_ptr(),
+        };
+        let preshutdown = SERVICE_PRESHUTDOWN_INFO {
+            dwPreshutdownTimeout: SCM_PRESHUTDOWN_MS,
+        };
+        for (level, info, of) in [
+            (
+                SERVICE_CONFIG_DESCRIPTION,
+                (&description as *const SERVICE_DESCRIPTIONW).cast::<c_void>(),
+                "description",
+            ),
+            (
+                SERVICE_CONFIG_PRESHUTDOWN_INFO,
+                (&preshutdown as *const SERVICE_PRESHUTDOWN_INFO).cast::<c_void>(),
+                "preshutdown timeout",
+            ),
+        ] {
+            // SAFETY: `info` points at the struct `level` names, alive here.
+            if unsafe { ChangeServiceConfig2W(h.0, level, info) } == 0 {
+                return Err(format!(
+                    "{what}: setting its {of}: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Start the service.
+    pub fn start(name: &str) -> Result<(), String> {
+        let what = format!("starting Windows service {name}");
+        let m = manager(SC_MANAGER_CONNECT).map_err(|e| refused(&what, e))?;
+        let h = open(&m, name, SERVICE_START)
+            .map_err(|e| refused(&what, e))?
+            .ok_or_else(|| format!("{what}: it is not installed"))?;
+        // SAFETY: a live service handle opened with SERVICE_START; no args.
+        if unsafe { StartServiceW(h.0, 0, null()) } == 0 {
+            return Err(format!("{what}: {}", io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+
+    /// What the server gets when it runs as the service.
+    pub struct ServiceRun {
+        /// The stop channel: the SCM's STOP and PRESHUTDOWN send on it, as a
+        /// console Ctrl event does in a foreground server; the `shutdown`
+        /// command sends on a clone of the sender.
+        pub stop: (Sender<()>, Receiver<()>),
+        /// Called once the server is listening: the service reports RUNNING.
+        pub ready: Box<dyn FnOnce() + Send>,
+    }
+
+    /// The server body `service run` runs: the server's options, and the
+    /// service's stop channel and readiness callback. Returns the exit code.
+    pub type Serve = fn(&[String], ServiceRun) -> u8;
+
+    struct Pending {
+        serve: Serve,
+        home: PathBuf,
+        args: Vec<String>,
+    }
+
+    static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
+    static EXIT: AtomicU8 = AtomicU8::new(1);
+
+    /// The service's status as the SCM is told it.
+    struct Reporter {
+        handle: AtomicUsize,
+        state: AtomicU32,
+        checkpoint: AtomicU32,
+        done: AtomicBool,
+        lock: Mutex<()>,
+        stop: Mutex<Option<Sender<()>>>,
+    }
+
+    impl Reporter {
+        /// Tell the SCM `state`. As mongod's `reportStatus`: STOP and
+        /// PRESHUTDOWN are accepted except while pending or stopped, and the
+        /// checkpoint advances on every pending report.
+        fn report(&self, state: u32, wait_hint: u32, exit: u8) {
+            let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+            if self.done.load(Ordering::SeqCst) {
+                return;
+            }
+            let pending = !matches!(state, SERVICE_RUNNING | SERVICE_STOPPED);
+            let status = SERVICE_STATUS {
+                dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+                dwCurrentState: state,
+                dwControlsAccepted: if pending || state == SERVICE_STOPPED {
+                    0
+                } else {
+                    SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_PRESHUTDOWN
+                },
+                dwWin32ExitCode: if exit == 0 {
+                    NO_ERROR
+                } else {
+                    ERROR_SERVICE_SPECIFIC_ERROR
+                },
+                dwServiceSpecificExitCode: u32::from(exit),
+                dwCheckPoint: if pending {
+                    self.checkpoint.fetch_add(1, Ordering::SeqCst) + 1
+                } else {
+                    0
+                },
+                dwWaitHint: wait_hint,
+            };
+            self.state.store(state, Ordering::SeqCst);
+            if state == SERVICE_STOPPED {
+                self.done.store(true, Ordering::SeqCst);
+            }
+            // SAFETY: the handle RegisterServiceCtrlHandlerExW returned,
+            // valid for the life of the process.
+            unsafe {
+                SetServiceStatus(
+                    self.handle.load(Ordering::SeqCst) as SERVICE_STATUS_HANDLE,
+                    &status,
+                )
+            };
+        }
+    }
+
+    /// Run as the installed service: `service run --home <home> [SERVER
+    /// OPTIONS]`, the command line `install` registers. Connects to the SCM
+    /// and returns once the service has stopped, with its exit code.
+    pub fn run_service(words: &[String], serve: Serve) -> Result<u8, String> {
+        let (home, args) = match words {
+            [flag, home, rest @ ..] if flag == "--home" => (PathBuf::from(home), rest.to_vec()),
+            _ => return Err("expected --home <dir> and the server's options".to_string()),
+        };
+        *PENDING.lock().unwrap_or_else(|p| p.into_inner()) = Some(Pending { serve, home, args });
+        let mut name = wide(SCM_SERVICE);
+        let table = [
+            SERVICE_TABLE_ENTRYW {
+                lpServiceName: name.as_mut_ptr(),
+                lpServiceProc: Some(service_main),
+            },
+            SERVICE_TABLE_ENTRYW {
+                lpServiceName: null_mut(),
+                lpServiceProc: None,
+            },
+        ];
+        // SAFETY: a null-terminated table whose name outlives the call,
+        // which returns when the service has stopped.
+        if unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) } == 0 {
+            return Err(format!(
+                "the Service Control Manager starts the installed service with this; it is not \
+                 run by hand ({})",
+                io::Error::last_os_error()
+            ));
+        }
+        Ok(EXIT.load(Ordering::SeqCst))
+    }
+
+    /// Point the process's standard output and error at the log, and give
+    /// the server the installing user's home and `~/.secantus` as its
+    /// working directory, as the launchd and systemd services run it: the
+    /// config file is discovered there as usual.
+    fn prepare(home: &PathBuf) -> Result<(), String> {
+        use std::os::windows::io::IntoRawHandle;
+        let layout = Layout::new(Manager::Scm, home, None, None);
+        std::fs::create_dir_all(&layout.root)
+            .map_err(|e| format!("creating {}: {e}", layout.root.display()))?;
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&layout.log)
+            .map_err(|e| format!("opening {}: {e}", layout.log.display()))?;
+        let handle = log.into_raw_handle() as HANDLE;
+        // SAFETY: a file handle owned from here to process exit.
+        unsafe {
+            SetStdHandle(STD_OUTPUT_HANDLE, handle);
+            SetStdHandle(STD_ERROR_HANDLE, handle);
+        }
+        std::env::set_var("HOME", home);
+        std::env::set_current_dir(&layout.root)
+            .map_err(|e| format!("entering {}: {e}", layout.root.display()))
+    }
+
+    unsafe extern "system" fn control(
+        control: u32,
+        _event_type: u32,
+        _event_data: *mut c_void,
+        context: *mut c_void,
+    ) -> u32 {
+        // SAFETY: the leaked Reporter service_main registered.
+        let reporter = unsafe { &*(context as *const Reporter) };
+        match control {
+            SERVICE_CONTROL_STOP | SERVICE_CONTROL_PRESHUTDOWN => {
+                reporter.report(SERVICE_STOP_PENDING, SCM_STOP_WAIT_HINT_MS, 0);
+                if let Some(tx) = reporter
+                    .stop
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                {
+                    let _ = tx.send(());
+                }
+                NO_ERROR
+            }
+            SERVICE_CONTROL_INTERROGATE => NO_ERROR,
+            _ => ERROR_CALL_NOT_IMPLEMENTED,
+        }
+    }
+
+    unsafe extern "system" fn service_main(_argc: u32, _argv: *mut windows_sys::core::PWSTR) {
+        let reporter: &'static Reporter = Box::leak(Box::new(Reporter {
+            handle: AtomicUsize::new(0),
+            state: AtomicU32::new(SERVICE_START_PENDING),
+            checkpoint: AtomicU32::new(0),
+            done: AtomicBool::new(false),
+            lock: Mutex::new(()),
+            stop: Mutex::new(None),
+        }));
+        let name = wide(SCM_SERVICE);
+        // SAFETY: a NUL-terminated name; the context is the leaked Reporter.
+        let handle = unsafe {
+            RegisterServiceCtrlHandlerExW(
+                name.as_ptr(),
+                Some(control),
+                (reporter as *const Reporter).cast_mut().cast(),
+            )
+        };
+        if handle.is_null() {
+            return;
+        }
+        reporter.handle.store(handle as usize, Ordering::SeqCst);
+        reporter.report(SERVICE_START_PENDING, SCM_STOP_WAIT_HINT_MS, 0);
+        // Recovery at start and the final checkpoint at stop can each take
+        // longer than one wait hint: renew it every half, as mongod's stop
+        // loop does, while the service is pending.
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(u64::from(SCM_STOP_WAIT_HINT_MS / 2)));
+            if reporter.done.load(Ordering::SeqCst) {
+                return;
+            }
+            let state = reporter.state.load(Ordering::SeqCst);
+            if matches!(state, SERVICE_START_PENDING | SERVICE_STOP_PENDING) {
+                reporter.report(state, SCM_STOP_WAIT_HINT_MS, 0);
+            }
+        });
+        let pending = PENDING.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let code = match pending {
+            Some(Pending { serve, home, args }) => match prepare(&home) {
+                Ok(()) => {
+                    let (tx, rx) = mpsc::channel();
+                    *reporter.stop.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx.clone());
+                    serve(
+                        &args,
+                        ServiceRun {
+                            stop: (tx, rx),
+                            ready: Box::new(move || reporter.report(SERVICE_RUNNING, 0, 0)),
+                        },
+                    )
+                }
+                Err(msg) => {
+                    eprintln!("secantusd-mdb service run: {msg}");
+                    1
+                }
+            },
+            None => 1,
+        };
+        EXIT.store(code, Ordering::SeqCst);
+        reporter.report(SERVICE_STOPPED, 0, code);
+    }
+}
+
+/// The SCM steps are never planned off Windows; these say so if they are.
+#[cfg(not(windows))]
+pub mod scm {
+    use super::State;
+
+    const WINDOWS_ONLY: &str = "the Service Control Manager is Windows-only";
+
+    pub fn require_admin() -> Result<(), String> {
+        Err(WINDOWS_ONLY.to_string())
+    }
+
+    pub fn query(_name: &str) -> Result<Option<State>, String> {
+        Err(WINDOWS_ONLY.to_string())
+    }
+
+    pub fn remove(_name: &str) -> Result<(), String> {
+        Err(WINDOWS_ONLY.to_string())
+    }
+
+    pub fn create(_name: &str, _command_line: &str) -> Result<(), String> {
+        Err(WINDOWS_ONLY.to_string())
+    }
+
+    pub fn start(_name: &str) -> Result<(), String> {
+        Err(WINDOWS_ONLY.to_string())
+    }
 }
 
 #[cfg(test)]
@@ -885,11 +1619,20 @@ mod tests {
     }
 
     fn mac() -> Layout {
-        Layout::new(Manager::Launchd, Path::new("/Users/ada"), None)
+        Layout::new(Manager::Launchd, Path::new("/Users/ada"), None, None)
     }
 
     fn linux() -> Layout {
-        Layout::new(Manager::Systemd, Path::new("/home/ada"), None)
+        Layout::new(Manager::Systemd, Path::new("/home/ada"), None, None)
+    }
+
+    fn windows() -> Layout {
+        Layout::new(
+            Manager::Scm,
+            Path::new(r"C:\Users\ada"),
+            None,
+            Some(Path::new(r"C:\Program Files")),
+        )
     }
 
     #[test]
@@ -903,22 +1646,98 @@ mod tests {
         assert_eq!(l.data, Path::new("/Users/ada/.secantus/data"));
         assert_eq!(l.log, Path::new("/Users/ada/.secantus/secantusd-mdb.log"));
         assert_eq!(
-            l.service_file,
-            Path::new("/Users/ada/Library/LaunchAgents/com.secantusdb.secantusd-mdb.plist")
+            l.service_file.as_deref(),
+            Some(Path::new(
+                "/Users/ada/Library/LaunchAgents/com.secantusdb.secantusd-mdb.plist"
+            ))
         );
         assert_eq!(
-            linux().service_file,
-            Path::new("/home/ada/.config/systemd/user/secantusd-mdb.service")
+            linux().service_file.as_deref(),
+            Some(Path::new(
+                "/home/ada/.config/systemd/user/secantusd-mdb.service"
+            ))
         );
         let xdg = Layout::new(
             Manager::Systemd,
             Path::new("/home/ada"),
             Some(Path::new("/cfg")),
+            None,
         );
         assert_eq!(
-            xdg.service_file,
-            Path::new("/cfg/systemd/user/secantusd-mdb.service")
+            xdg.service_file.as_deref(),
+            Some(Path::new("/cfg/systemd/user/secantusd-mdb.service"))
         );
+        // Windows: the binary where only administrators write, the rest
+        // under the user's ~/.secantus, and no service file.
+        let w = windows();
+        assert_eq!(
+            w.binary,
+            Path::new(r"C:\Program Files\SecantusDB\bin\secantusd-mdb.exe")
+        );
+        assert_eq!(w.data, Path::new(r"C:\Users\ada\.secantus\data"));
+        assert_eq!(
+            w.log,
+            Path::new(r"C:\Users\ada\.secantus\secantusd-mdb.log")
+        );
+        assert_eq!(w.service_file, None);
+    }
+
+    #[test]
+    fn windows_arguments_read_back_as_written() {
+        assert_eq!(windows_arg("plain"), "plain");
+        assert_eq!(windows_arg(""), "\"\"");
+        assert_eq!(windows_arg(r"C:\a b\"), r#""C:\a b\\""#);
+        assert_eq!(windows_arg(r#"say "hi""#), r#""say \"hi\"""#);
+        assert_eq!(windows_arg(r#"a\"b"#), r#""a\\\"b""#);
+        // A backslash not before a quote, or at the end, stays single.
+        assert_eq!(windows_arg(r"C:\dir\x y"), r#""C:\dir\x y""#);
+    }
+
+    #[test]
+    fn the_windows_service_runs_service_run_with_the_quoted_binary() {
+        let w = windows();
+        let args = service_args(&words(&["--port", "27999"]), Path::new(r"C:\work"), &w);
+        assert_eq!(
+            scm_command_line(&w, &args),
+            r#""C:\Program Files\SecantusDB\bin\secantusd-mdb.exe" service run --home C:\Users\ada --port 27999 --storage-path C:\Users\ada\.secantus\data"#
+        );
+        let steps = install_steps(
+            Manager::Scm,
+            &w,
+            Path::new(r"C:\dl\secantusd-mdb.exe"),
+            &args,
+            "",
+        );
+        // An installed service is stopped and removed before its binary is
+        // replaced, then the new one is registered and started.
+        let order: Vec<usize> = [
+            |s: &Step| matches!(s, Step::ScmRemove(_)),
+            |s: &Step| matches!(s, Step::CopyBinary { .. }),
+            |s: &Step| matches!(s, Step::ScmCreate { .. }),
+            |s: &Step| matches!(s, Step::ScmStart(_)),
+        ]
+        .iter()
+        .map(|f| steps.iter().position(f).expect("step present"))
+        .collect();
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+        assert!(steps.contains(&Step::MakeDir(w.data.clone())));
+        assert!(!steps
+            .iter()
+            .any(|s| matches!(s, Step::Write { .. } | Step::Run { .. })));
+        let un = uninstall_steps(Manager::Scm, &w, "");
+        assert_eq!(
+            un,
+            [
+                Step::ScmRemove(SCM_SERVICE.to_string()),
+                Step::Remove(w.binary.clone())
+            ]
+        );
+        let shown = Step::ScmCreate {
+            name: SCM_SERVICE.to_string(),
+            command_line: "x".to_string(),
+        }
+        .to_string();
+        assert!(shown.contains("start: automatic; account: LocalSystem; on failure: no restart; preshutdown timeout: 600000 ms"), "{shown}");
     }
 
     #[test]
@@ -948,25 +1767,32 @@ mod tests {
     }
 
     #[test]
+    // The expected paths are joined as the code joins them, so these run on
+    // every host: a Windows host joins `/Users/ada` and `.secantus` with `\`.
     fn service_args_default_the_store_and_make_paths_absolute() {
         let l = mac();
         let cwd = Path::new("/work");
+        let shown = |p: PathBuf| p.to_string_lossy().into_owned();
         assert_eq!(
             service_args(&words(&["--port", "27018"]), cwd, &l),
-            words(&[
-                "--port",
-                "27018",
-                "--storage-path",
-                "/Users/ada/.secantus/data"
-            ])
+            ["--port", "27018", "--storage-path", &shown(l.data.clone())]
         );
         assert_eq!(
             service_args(&words(&["--dbpath", "db", "--config=conf/s.toml"]), cwd, &l),
-            words(&["--dbpath", "/work/db", "--config=/work/conf/s.toml"])
+            [
+                "--dbpath".to_string(),
+                shown(cwd.join("db")),
+                format!("--config={}", shown(cwd.join("conf/s.toml")))
+            ]
         );
+        let abs = if cfg!(windows) {
+            r"C:\abs\db"
+        } else {
+            "/abs/db"
+        };
         assert_eq!(
-            service_args(&words(&["--storage-path=/abs/db"]), cwd, &l),
-            words(&["--storage-path=/abs/db"])
+            service_args(&words(&[&format!("--storage-path={abs}")]), cwd, &l),
+            [format!("--storage-path={abs}")]
         );
     }
 
@@ -975,16 +1801,17 @@ mod tests {
         let l = mac();
         let p = launchd_plist(&l, &words(&["--port", "27018", "--storage-path", "/a&b"]));
         assert!(p.contains("<string>com.secantusdb.secantusd-mdb</string>"));
-        assert!(p.contains(
-            "<string>/Users/ada/.secantus/bin/secantusd-mdb</string>\n        <string>--port</string>\n        <string>27018</string>"
-        ));
+        assert!(p.contains(&format!(
+            "<string>{}</string>\n        <string>--port</string>\n        <string>27018</string>",
+            l.binary.display()
+        )));
         assert!(p.contains("<string>/a&amp;b</string>"));
         assert!(p.contains("<key>KeepAlive</key>\n    <false/>"));
         assert!(p.contains("<key>RunAtLoad</key>\n    <true/>"));
         assert!(p.contains("<key>ExitTimeOut</key>\n    <integer>60</integer>"));
         assert_eq!(p.matches("<integer>64000</integer>").count(), 2);
         assert_eq!(
-            p.matches("<string>/Users/ada/.secantus/secantusd-mdb.log</string>")
+            p.matches(&format!("<string>{}</string>", l.log.display()))
                 .count(),
             2
         );
@@ -992,15 +1819,18 @@ mod tests {
 
     #[test]
     fn the_unit_quotes_what_systemd_would_split() {
-        let l = Layout::new(Manager::Systemd, Path::new("/home/a da"), None);
+        let l = Layout::new(Manager::Systemd, Path::new("/home/a da"), None, None);
         let u = systemd_unit(
             &l,
             &words(&["--port", "27018", "--storage-path", "/x/100%"]),
         );
-        assert!(u.contains(
-            "ExecStart=\"/home/a da/.secantus/bin/secantusd-mdb\" --port 27018 --storage-path /x/100%%\n"
-        ));
-        assert!(u.contains("StandardOutput=append:/home/a da/.secantus/secantusd-mdb.log\n"));
+        // The binary's path has a space, so it is quoted.
+        let binary = systemd_word(&l.binary.to_string_lossy());
+        assert!(binary.starts_with('"'), "{binary}");
+        assert!(u.contains(&format!(
+            "ExecStart={binary} --port 27018 --storage-path /x/100%%\n"
+        )));
+        assert!(u.contains(&format!("StandardOutput=append:{}\n", l.log.display())));
         assert!(u.contains("LimitNOFILE=64000\n"));
         assert!(u.contains("TimeoutStopSec=90\n"));
         assert!(u.contains("WantedBy=default.target\n"));
@@ -1035,8 +1865,11 @@ mod tests {
         assert_eq!(
             runs,
             [
-                "launchctl bootout gui/501/com.secantusdb.secantusd-mdb",
-                "launchctl bootstrap gui/501 /Users/ada/Library/LaunchAgents/com.secantusdb.secantusd-mdb.plist",
+                "launchctl bootout gui/501/com.secantusdb.secantusd-mdb".to_string(),
+                format!(
+                    "launchctl bootstrap gui/501 {}",
+                    l.service_file.as_ref().unwrap().display()
+                ),
             ]
         );
         // The old job is gone before the new one is bootstrapped: a bootstrap
@@ -1065,7 +1898,7 @@ mod tests {
 
         let lx = linux();
         let un = uninstall_steps(Manager::Systemd, &lx, "1000");
-        assert!(un.contains(&Step::Remove(lx.service_file.clone())));
+        assert!(un.contains(&Step::Remove(lx.service_file.clone().unwrap())));
         assert!(un.contains(&Step::Remove(lx.binary.clone())));
         assert!(!un
             .iter()

@@ -8,7 +8,8 @@ Phase 2, Phase 3 and Phase 0's `crt-static` default are done on
 host stats and Phase 6 are done (their sections say so); the MSVC
 `ENOTSUP` and the clocks are settled on `win-enotsup` (see "Done on
 `win-enotsup`"), and Phase 4's compressors on `win-zlib` (see "Done on
-`win-zlib`"); the rest is open. **The weekly Windows lane is green**
+`win-zlib`"), and Phase 7 on `win-service` (see "Done on
+`win-service`"); the rest is open. **The weekly Windows lane is green**
 since 2026-12-14 (run 49227818105): every pytest step reported its summary
 (9 + 5 skipped, 8 + 1 skipped, 79, 1262 + 5 skipped, 15), the skips being
 the PG half for want of a `secantusd-pg.exe` and RM-730's service tests.
@@ -113,9 +114,9 @@ having them is probably correct. Confirm against mongod on Windows.
 
 ### F6. Already in the backlog
 
-- **RM-730**: `secantusd-mdb service install` refuses on Windows; a Windows
-  service needs the Service Control Manager. Three skipped smoke tests
-  (`test_rust_binary_smoke.py:420/458/470`) wait on it.
+- **RM-730**: closed on `win-service` (Phase 7): `service install` makes a
+  Service Control Manager service, and the three smoke tests that were
+  skipped on Windows run there.
 - **R7 tail** (§7.1): release binaries build `no_pgo` on MSVC; PGO needs an
   instrumented MSVC build plus an `llvm-profdata` merge.
 - **RM-137**: Windows is excluded from the WiredTiger build cache, which is
@@ -265,10 +266,10 @@ that down beside `accepted.rs` as a decision.
 ### Phase 7 -- Windows service (RM-730)
 
 `secantusd-mdb service install|uninstall|start|stop` through the Service
-Control Manager: the `windows-service` crate, with the binary answering
-SCM start / stop through the same graceful path `CTRL_BREAK` takes. It runs
-under a per-user account the way the launchd / systemd user units do (to
-confirm with Joe). Un-skip the three smoke tests.
+Control Manager, with the binary answering SCM start / stop through the
+same graceful path `CTRL_BREAK` takes. **Done on `win-service`**; the
+account question was settled by measurement and Joe (see "Done on
+`win-service`").
 
 ### Phase 8 -- release and packaging (decisions for Joe)
 
@@ -298,7 +299,10 @@ confirm with Joe). Un-skip the three smoke tests.
    `publish-pypi.yml`, carrying `secantusd-mdb.exe`, the in-process
    extension and, once it ships for Windows, `secantusd-pg.exe`.
 3. **The Windows service runs per-user for now** (Phase 7), matching the
-   launchd LaunchAgent and the systemd user unit.
+   launchd LaunchAgent and the systemd user unit. **Superseded 2026-12-14**
+   (Joe): an SCM service like `mongod --install`, LocalSystem, needing an
+   elevated prompt -- a standard user cannot register any SCM service (see
+   "Done on `win-service`").
 4. This box gets the MSVC Build Tools (VS 2022, C++ workload), so Windows
    is built and tested locally rather than by weekly dispatch (Phase 0.1).
    The PR compile gate (Phase 0.2) is still open.
@@ -451,3 +455,50 @@ confirm with Joe). Un-skip the three smoke tests.
 - **Still open for Phase 4:** a store written on Linux opened on Windows and
   the reverse (a store fixture carried between runners), and the wire
   compression check against Windows mongod.
+
+## Done on `win-service` (2026-12-14)
+
+- **Phase 7, the Windows service (RM-730).** Measured first, in a standard
+  (non-elevated) session on this box: the SCM refuses every registration
+  -- mongod 8.2.11's own `--install` logs `Error connecting to the Service
+  Control Manager` / `Access is denied. (5)`, as does `sc.exe create` --
+  and an SCM service under the user's own account needs their password.
+  What a standard user can register is a Task Scheduler task with a logon
+  trigger for themselves (`Register-ScheduledTask -AtLogOn -User`; the
+  `schtasks /sc onlogon` form and an S4U task are refused), whose own End
+  is `TerminateProcess`. Asked with those numbers, **Joe chose the SCM
+  service, like `mongod --install`** over the per-user logon task.
+- **Built:** `service install | uninstall | status` on Windows register,
+  remove and report an SCM service `secantusd-mdb`, configured as mongod
+  r8.2.11's `ntservice.cpp` configures its own (read from the source): own
+  process, `SERVICE_AUTO_START`, `SERVICE_ERROR_NORMAL`, no account (so
+  LocalSystem), no failure actions (mongod's are compiled out, as ours are
+  absent on the other platforms), `PreshutdownTimeout` 600000 ms. The
+  service runs `secantusd-mdb service run --home <home> [options]`, which
+  points stdout / stderr at `~/.secantus/secantusd-mdb.log`, sets `HOME`
+  and the working directory as the launchd / systemd services have them,
+  and answers STOP and PRESHUTDOWN as mongod's handler does (STOP_PENDING,
+  30 s wait hint renewed every 15 s, then the server's own close; RUNNING
+  once it listens). Uninstall stops it and waits, as `mongod --remove`
+  does, and keeps the data. Two departures from mongod, both deliberate:
+  the binary is copied to `%ProgramFiles%\SecantusDB\bin` (a LocalSystem
+  service running a file in the user's profile hands SYSTEM to anything
+  the user runs), and no `ctrlc` handler is installed as a service (it
+  answers every console event, LOGOFF of any user included; mongod removes
+  its Ctrl handler too). Written on `windows-sys` directly, so the stored
+  command line is exactly the one `--dry-run` prints.
+- **Checked here** (not elevated): the dry run, `status` (not installed,
+  exit 3), `service run` started by hand (refused, 1063), and `install`
+  refused with mongod's message, creating nothing. The four
+  `secantus-server` service unit tests that failed on Windows now pass (their
+  expectations are built with the same path joins), with three new ones
+  for the SCM layout, quoting and step order. **Checked on CI only:** the
+  real cycle -- install, `sc.exe qc` and the registry agree with mongod's
+  configuration, pymongo round-trip, uninstall through STOP leaving
+  `mongod.lock` empty -- in `test_windows_service_serves_and_stops_cleanly`,
+  which runs where `SECANTUS_TEST_WINDOWS_SERVICE=1` (the Windows lane's
+  elevated runner).
+- **Not done, filed as RM-10021:** mongod's own service flags
+  (`--install`, `--serviceName`, `--serviceUser` / `--servicePassword`, ...)
+  are refused; only the one LocalSystem service exists. PRESHUTDOWN at a real system
+  shutdown is not exercised by any test.

@@ -17,6 +17,7 @@ import os
 import pathlib
 import re
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -417,7 +418,16 @@ def _service_file(home: pathlib.Path) -> pathlib.Path:
     return home / ".config" / "systemd" / "user" / "secantusd-mdb.service"
 
 
-@pytest.mark.skipif(_WINDOWS, reason="no service manager support on Windows yet")
+def _service_binary(home: pathlib.Path) -> pathlib.Path:
+    """Where ``service install`` copies the binary: ``~/.secantus/bin``, or on
+    Windows ``%ProgramFiles%\\SecantusDB\\bin``, which only administrators can
+    write -- the service runs it as LocalSystem."""
+    if _WINDOWS:
+        program_files = pathlib.Path(os.environ.get("PROGRAMFILES", r"C:\Program Files"))
+        return program_files / "SecantusDB" / "bin" / "secantusd-mdb.exe"
+    return home / ".secantus" / "bin" / "secantusd-mdb"
+
+
 def test_service_install_dry_run_shows_the_service_and_writes_nothing(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -426,13 +436,28 @@ def test_service_install_dry_run_shows_the_service_and_writes_nothing(
     res = _service(home, "install", "--dry-run", "--port", "27999")
     assert res.returncode == 0, res.stderr
     out = res.stdout
-    service_file = _service_file(home)
-    binary = home / ".secantus" / "bin" / "secantusd-mdb"
+    binary = _service_binary(home)
     data = home / ".secantus" / "data"
     log = home / ".secantus" / "secantusd-mdb.log"
-    assert f"write {service_file}:" in out
     assert f"cp {_BIN.resolve()} {binary}" in out
     assert f"mkdir -p {data}" in out
+    if _WINDOWS:
+        # A Service Control Manager service, as `mongod --install` makes one:
+        # an installed one is removed first, then the quoted binary runs
+        # `service run` with the user's home, the options and the store.
+        assert "sc.exe stop secantusd-mdb, wait until it has stopped" in out
+        tail = subprocess.list2cmdline(
+            ["service", "run", "--home", str(home), "--port", "27999", "--storage-path", str(data)]
+        )
+        assert f'  command line: "{binary}" {tail}\n' in out
+        assert (
+            "start: automatic; account: LocalSystem; on failure: no restart; "
+            "preshutdown timeout: 600000 ms"
+        ) in out
+        assert out.rstrip().endswith("sc.exe start secantusd-mdb")
+        assert list(home.iterdir()) == []
+        return
+    assert f"write {_service_file(home)}:" in out
     if sys.platform == "darwin":
         # The server runs as the copied binary with the given options and the
         # default store; mongod's open-file limit; no restart after an exit.
@@ -455,23 +480,113 @@ def test_service_install_dry_run_shows_the_service_and_writes_nothing(
     assert list(home.iterdir()) == []
 
 
-@pytest.mark.skipif(_WINDOWS, reason="no service manager support on Windows yet")
 def test_service_uninstall_dry_run_keeps_the_data(tmp_path: pathlib.Path) -> None:
     home = tmp_path / "home"
     home.mkdir()
     res = _service(home, "uninstall", "--dry-run")
     assert res.returncode == 0, res.stderr
-    assert f"rm -f {_service_file(home)}" in res.stdout
-    assert f"rm -f {home / '.secantus' / 'bin' / 'secantusd-mdb'}" in res.stdout
+    if _WINDOWS:
+        assert "sc.exe delete secantusd-mdb" in res.stdout
+    else:
+        assert f"rm -f {_service_file(home)}" in res.stdout
+    assert f"rm -f {_service_binary(home)}" in res.stdout
     assert str(home / ".secantus" / "data") not in res.stdout
     assert str(home / ".secantus" / "secantusd-mdb.log") not in res.stdout
 
 
-@pytest.mark.skipif(_WINDOWS, reason="no service manager support on Windows yet")
 def test_service_status_when_not_installed_exits_3(tmp_path: pathlib.Path) -> None:
+    if _WINDOWS and _windows_service_installed():
+        pytest.fail("a secantusd-mdb Windows service is installed on this machine")
     res = _service(tmp_path, "status")
     assert res.returncode == 3, res.stderr
     assert "not installed" in res.stdout
+
+
+def _windows_service_installed() -> bool:
+    return subprocess.run(["sc.exe", "query", "secantusd-mdb"], capture_output=True).returncode == 0
+
+
+def _sc_qc() -> str:
+    res = subprocess.run(
+        ["sc.exe", "qc", "secantusd-mdb", "4096"], capture_output=True, text=True, timeout=60
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    return res.stdout
+
+
+# Installing a real service needs an elevated prompt and replaces any
+# `secantusd-mdb` service the machine has, under LocalSystem with a binary in
+# Program Files: it runs only where SECANTUS_TEST_WINDOWS_SERVICE=1 says the
+# machine is disposable -- CI's Windows lane, whose runner is elevated. What
+# is not run elsewhere is this one cycle; the steps it executes are shown, and
+# checked, by the dry-run tests above on every platform.
+@pytest.mark.skipif(not _WINDOWS, reason="the Windows Service Control Manager")
+@pytest.mark.skipif(
+    os.environ.get("SECANTUS_TEST_WINDOWS_SERVICE") != "1",
+    reason="installs a real LocalSystem service: CI's Windows lane sets "
+    "SECANTUS_TEST_WINDOWS_SERVICE=1",
+)
+def test_windows_service_serves_and_stops_cleanly(tmp_path: pathlib.Path) -> None:
+    """RM-730: ``service install`` registers a Service Control Manager service
+    as ``mongod --install`` does (auto start, LocalSystem, no failure
+    actions, mongod's 10-minute preshutdown timeout), it serves pymongo, and
+    ``service uninstall`` stops it through the SCM's STOP -- a clean close,
+    which empties ``mongod.lock`` as mongod's does -- and removes it, keeping
+    the data and the log."""
+    import winreg
+
+    assert not _windows_service_installed(), "a secantusd-mdb service is already installed"
+    home = tmp_path / "home"
+    home.mkdir()
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    data = home / ".secantus" / "data"
+    log = home / ".secantus" / "secantusd-mdb.log"
+    try:
+        res = _service(home, "install", "--port", str(port))
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert f"running as a Windows service, listening on 127.0.0.1:{port}" in res.stdout
+
+        qc = _sc_qc()
+        assert re.search(r"START_TYPE\s+: 2\s+AUTO_START", qc), qc
+        assert re.search(r"SERVICE_START_NAME\s+: LocalSystem", qc), qc
+        assert f'"{_service_binary(home)}" service run --home ' in qc, qc
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services\secantusd-mdb"
+        ) as key:
+            assert winreg.QueryValueEx(key, "PreshutdownTimeout")[0] == 600000
+            with pytest.raises(FileNotFoundError):
+                winreg.QueryValueEx(key, "FailureActions")
+
+        status = _service(home, "status")
+        assert status.returncode == 0, status.stdout + status.stderr
+        assert re.search(r"running \(Service Control Manager, pid \d+\)", status.stdout)
+        assert f"listening on: 127.0.0.1:{port}" in status.stdout
+
+        client: pymongo.MongoClient = pymongo.MongoClient(
+            host="127.0.0.1", port=port, serverSelectionTimeoutMS=10_000
+        )
+        try:
+            client.svc.things.insert_one({"_id": 1, "kept": True})
+            assert client.svc.things.find_one({"_id": 1}) == {"_id": 1, "kept": True}
+        finally:
+            client.close()
+        lock = data / "mongod.lock"
+        assert lock.stat().st_size > 0, "an open store holds its pid in mongod.lock"
+
+        res = _service(home, "uninstall")
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert "secantusd-mdb service removed." in res.stdout
+        assert not _windows_service_installed()
+        # A clean close empties the lock file; a kill leaves the pid in it.
+        assert lock.exists() and lock.stat().st_size == 0, log.read_text(errors="replace")
+        assert not _service_binary(home).exists()
+        assert (data / "WiredTiger").exists() and log.exists()
+        assert f"secantusd-mdb listening on 127.0.0.1:{port}" in log.read_text(errors="replace")
+    finally:
+        if _windows_service_installed():
+            _service(home, "uninstall")
 
 
 def test_service_bad_action_exits_2(tmp_path: pathlib.Path) -> None:
