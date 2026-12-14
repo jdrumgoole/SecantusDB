@@ -1015,6 +1015,19 @@ fn rewrite_metadata(stages: &mut Vec<Bson>) -> Result<(), CommandError> {
         // A prepared pipeline's own `$unset` of the hidden fields ends them.
         let ends = ENDS.contains(&name.as_str())
             || stage.as_document().and_then(|d| d.get("$unset")) == Some(&hidden());
+        // A `$match` reads no score, with one set before it or not: its
+        // `$expr` is checked against the metadata a query can supply, which
+        // has none (40218; measured 8.2.11, also in a `$facet`, a `$lookup`
+        // and a `$unionWith`). `$addFields` and the rest read the score a
+        // fusion set.
+        if name == "$match" {
+            if mentions(&stage, "score") {
+                return Err(unavailable("score"));
+            }
+            if mentions(&stage, "scoreDetails") {
+                return Err(unavailable("scoreDetails"));
+            }
+        }
         if mentions(&stage, "score") && !live {
             return Err(unavailable("score"));
         }

@@ -534,6 +534,17 @@ fn writes(written: Vec<String>) -> Reshape {
     }
 }
 
+/// Whether `path` reads one of the hidden fields that stand for a fusion's
+/// score metadata (`secantus_core::hybrid::SCORE`).
+fn reads_score(path: &str) -> bool {
+    [
+        secantus_core::hybrid::SCORE,
+        secantus_core::hybrid::SCORE_DETAILS,
+    ]
+    .iter()
+    .any(|hidden| path.strip_prefix('$') == Some(hidden))
+}
+
 fn reshapes(stage: &Bson) -> Option<Reshape> {
     let d = stage.as_document().filter(|d| d.len() == 1)?;
     if let Some(unwind) = d.get("$unwind") {
@@ -563,7 +574,9 @@ fn reshapes(stage: &Bson) -> Option<Reshape> {
         // 1}`, `{q: "$x.a"}` and `{q: {r: "$b"}}` move nothing).
         let mut renamed = Vec::new();
         for (k, v) in spec {
-            if !k.contains('.') && matches!(v, Bson::String(_)) {
+            // The hidden field that stands for the score is read as
+            // `{$meta: "score"}` was written, which names no field.
+            if !k.contains('.') && matches!(v, Bson::String(s) if !reads_score(s)) {
                 key_renames(k, v, &mut renamed);
             }
         }
@@ -624,7 +637,9 @@ fn projects(stage: &Bson) -> Option<Reshape> {
         match (flag(v), v) {
             (Some(true), _) => kept.push(k.clone()),
             (Some(false), _) => {}
-            (None, Bson::String(path)) if path.starts_with('$') && !path.starts_with("$$") => {
+            (None, Bson::String(path))
+                if path.starts_with('$') && !path.starts_with("$$") && !reads_score(path) =>
+            {
                 renamed.push((k.clone(), path[1..].to_string()));
             }
             // A computed field is the stage's own.
