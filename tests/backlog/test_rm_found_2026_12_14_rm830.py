@@ -156,29 +156,88 @@ def test_a_score_fusions_group_and_sort_report_their_memory_as_mongod_does(
     assert want and _stats(rust_mongo, [SCORE_FUSION]) == want
 
 
-@pytest.mark.backlog("RM-10008")
+@pytest.mark.backlog_fixed("RM-10008")
 def test_a_sort_behind_a_rank_fusion_counts_the_storage_the_fusion_left(
     rust_mongo: Any, mongod: Any
 ) -> None:
     """mongod 8.2.11: `[<fusion>, {$sort: {y: 1, _id: 1}}, {$limit: 3}]`
-    sorts 1854 bytes (the fusion's closing `$replaceRoot` takes the `docs` a
-    `$first` held, its storage and metadata); this server counts the BSON, 567."""
+    sorts 1854 bytes: the fusion's closing `$replaceRoot` takes the `docs` a
+    `$first` held, which is that document's own storage (its metadata, and
+    the cache the `$group`'s read of `docs._id` filled, which a stage that
+    writes to it clones). This server counted the BSON alone, 567, then 1470
+    with the storage but not the cache it cloned."""
     pipeline = [FUSIONS["plain"][0], {"$sort": {"y": 1, "_id": 1}}, {"$limit": 3}]
     want = _stats(mongod, pipeline)
     assert want and _stats(rust_mongo, pipeline) == want
 
 
-@pytest.mark.backlog("RM-10009")
+@pytest.mark.backlog_fixed("RM-10009")
+@pytest.mark.parametrize("fusion", ["plain", "details", "three"])
 def test_a_match_behind_a_rank_fusion_moves_in_front_of_its_closing_stages(
-    rust_mongo: Any, mongod: Any
+    rust_mongo: Any, mongod: Any, fusion: str
 ) -> None:
     """mongod 8.2.11 moves a `$match` on `y` behind a `$rankFusion` ahead of
     the fusion's score stages (rewritten to `docs.y`, past the `$sort`), so
     its `$sort` counts the four documents that match, 5564 bytes, not six;
-    this server runs the `$match` last and sorts all six, 8346."""
-    pipeline = [FUSIONS["plain"][0], {"$match": {"y": {"$gt": 1}}}]
+    this server ran the `$match` last and sorted all six, 8346. A `$match`
+    behind a user's `$sort` moves too, and the stages are listed as mongod
+    lists them."""
+    pipeline = [FUSIONS[fusion][0], {"$match": {"y": {"$gt": 1}}}]
     want = _stats(mongod, pipeline)
     assert want and _stats(rust_mongo, pipeline) == want
+    behind_a_sort = [FUSIONS[fusion][0], {"$sort": {"y": 1}}, {"$match": {"y": {"$gt": 1}}}]
+    want = _stats(mongod, behind_a_sort)
+    assert want and _stats(rust_mongo, behind_a_sort) == want
+    for verbosity in ("queryPlanner", "executionStats"):
+        want = _listing(mongod, pipeline, verbosity)
+        assert want and _listing(rust_mongo, pipeline, verbosity) == want
+
+
+@pytest.mark.backlog_fixed("RM-10009")
+def test_a_match_behind_a_score_fusion_moves_in_front_of_its_closing_stages(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """The same for a `$scoreFusion`: mongod 8.2.11 moves the `$match` as far
+    as the `$replaceRoot` that merges the documents into the group's output,
+    past the exclusion `$project`, `$setMetadata` and `$sort` behind it."""
+    pipeline = [SCORE_FUSION, {"$match": {"y": {"$gt": 1}}}]
+    want = _stats(mongod, pipeline)
+    assert want and _stats(rust_mongo, pipeline) == want
+    # With `scoreDetails` the stages list alike; their sort's size is RM-10011's.
+    for fusion, verbosity in ((SCORE_FUSION, "executionStats"), (SCORE_DETAILS, "queryPlanner")):
+        pipeline = [fusion, {"$match": {"y": {"$gt": 1}}}]
+        want = _listing(mongod, pipeline, verbosity)
+        assert want and _listing(rust_mongo, pipeline, verbosity) == want
+
+
+def _listing(client: Any, pipeline: list, verbosity: str) -> list:
+    """The stages `explain` lists, each as its name, spec and `nReturned`
+    (the `$cursor`'s plan left out), those of a `$unionWith` in line."""
+    client.drop_database("rm830l")
+    db = client.rm830l
+    db.d.insert_many(
+        [{"_id": i, "x": i, "y": (i * 7) % 5, "s": f"str{i % 4}"} for i in range(1, 7)]
+    )
+    reply = db.command(
+        "explain", {"aggregate": "d", "pipeline": pipeline, "cursor": {}}, verbosity=verbosity
+    )
+    out: list = []
+
+    def walk(stages: list) -> None:
+        for stage in stages:
+            name = next(iter(stage))
+            if name == "$cursor":
+                out.append((name, stage.get("nReturned")))
+                continue
+            if name == "$unionWith":
+                out.append((name, stage.get("nReturned")))
+                walk(stage[name]["pipeline"])
+                continue
+            spec = {k: v for k, v in stage.items() if k != "executionTimeMillisEstimate"}
+            out.append((name, str(spec)))
+
+    walk(reply["stages"])
+    return out
 
 
 def _union_names(client: Any) -> list:
@@ -211,14 +270,14 @@ def _union_names(client: Any) -> list:
     return names
 
 
-@pytest.mark.backlog("RM-10010")
+@pytest.mark.backlog_fixed("RM-10010")
 def test_a_union_with_a_rank_fusion_lists_the_stages_it_desugars_into(
     rust_mongo: Any, mongod: Any
 ) -> None:
     """mongod 8.2.11 lists (under `executionStats`) a `$rankFusion` inside a
     `$unionWith`'s pipeline as the stages it desugars into, the `$unionWith`
-    of its second input too, behind a `$cursor`; this server lists that inner
-    pipeline as the user wrote it (`$match`, `$sort`, `$limit`)."""
+    of its second input too, behind a `$cursor`; this server listed that
+    inner pipeline as the user wrote it (`$match`, `$sort`, `$limit`)."""
     want = _union_names(mongod)
     assert want and _union_names(rust_mongo) == want
 

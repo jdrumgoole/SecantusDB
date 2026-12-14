@@ -21,6 +21,7 @@ pub(super) fn explain_unions(
     ctx: &mut CommandContext,
 ) -> Document {
     let mut fusions = fusion_inputs(inner).into_iter();
+    let mut written = written_fusion_unions(inner).into_iter();
     let Ok(stages) = reply.get_array_mut("stages") else {
         return reply;
     };
@@ -45,6 +46,21 @@ pub(super) fn explain_unions(
         // fusion into, listed (RM-200), which are not a pipeline the
         // parser takes.
         let fusion = fusions.next().flatten();
+        // A `$unionWith` the user wrote with a fusion in its pipeline: mongod
+        // explains that pipeline as an aggregate of its own, the fusion and
+        // the `$unionWith`s of its inputs included (RM-10010).
+        if matches!(fusion, Some((_, _, ref run)) if !is_fusion_input(run)) {
+            let Some(user) = written.next() else { continue };
+            match explained(&coll, &user, verbosity, ctx) {
+                Some(sub) => {
+                    let mut out = doc! { "coll": coll };
+                    out.insert("pipeline", sub);
+                    listed.insert("$unionWith", out);
+                }
+                None => continue,
+            }
+            continue;
+        }
         let sub = match fusion {
             Some((prefix, listed_len, runnable)) => {
                 let Some(mut sub) = explained(&coll, &prefix, verbosity, ctx) else {
@@ -72,6 +88,31 @@ pub(super) fn explain_unions(
         listed.insert("$unionWith", out);
     }
     reply
+}
+
+/// Whether the pipeline a `$unionWith` runs is a fusion input's: it ends on
+/// the stage that closes one input, which no user's pipeline holds.
+fn is_fusion_input(runnable: &[Document]) -> bool {
+    runnable
+        .last()
+        .is_some_and(|s| s.contains_key("$_secantusFusePrep"))
+}
+
+/// The pipelines of the `$unionWith`s the user wrote with a fusion in
+/// them, in order.
+fn written_fusion_unions(inner: &Document) -> Vec<Vec<Bson>> {
+    let Ok(pipeline) = inner.get_array("pipeline") else {
+        return Vec::new();
+    };
+    pipeline
+        .iter()
+        .filter_map(Bson::as_document)
+        .filter_map(|d| d.get_document("$unionWith").ok())
+        .filter(|spec| spec.contains_key("coll"))
+        .filter_map(|spec| spec.get_array("pipeline").ok())
+        .filter(|sub| crate::hybrid::mentions_hybrid(sub))
+        .cloned()
+        .collect()
 }
 
 /// For each top-level `$unionWith` over a collection, in order: when it is
