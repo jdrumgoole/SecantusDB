@@ -257,7 +257,7 @@ def _shapes(client: Any) -> dict:
     return {name: _top(client, p, _FOREIGN, local=local) for name, p in pipelines.items()}
 
 
-@pytest.mark.backlog("RM-827")
+@pytest.mark.backlog_fixed("RM-827")
 def test_a_lookup_among_other_pushed_stages_is_explained_as_sbe(
     rust_mongo: Any,
     mongod_rs: Any,  # noqa: F811
