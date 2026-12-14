@@ -1595,8 +1595,6 @@ pub fn is_window_sort(spec: &Bson) -> bool {
         .is_some_and(|spec| WINDOW_SORTS.with(|w| w.borrow().iter().any(|s| s == spec)))
 }
 
-/// The stages that take one document and give back at most one, which run
-/// on each `$setWindowFields` output as it is made.
 /// Whether stage `name`'s effect on a document's storage is modelled
 /// (`stored_stage`).
 fn is_modelled(name: &str, spec: &Bson) -> bool {
@@ -1637,6 +1635,8 @@ fn builds_new_root(name: &str, spec: &Bson) -> bool {
     }
 }
 
+/// The stages that take one document and give back at most one, which run
+/// on each `$setWindowFields` output as it is made.
 const PER_DOCUMENT: &[&str] = &[
     "$project",
     "$addFields",
