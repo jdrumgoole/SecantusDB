@@ -7,7 +7,8 @@ Phase 2, Phase 3 and Phase 0's `crt-static` default are done on
 `win-crash-lock-retry` (see "Done on `win-crash-lock-retry`"); Phase 5's
 host stats and Phase 6 are done (their sections say so); the MSVC
 `ENOTSUP` and the clocks are settled on `win-enotsup` (see "Done on
-`win-enotsup`"); the rest is open. **The weekly Windows lane is green**
+`win-enotsup`"), and Phase 4's compressors on `win-zlib` (see "Done on
+`win-zlib`"); the rest is open. **The weekly Windows lane is green**
 since 2026-12-14 (run 49227818105): every pytest step reported its summary
 (9 + 5 skipped, 8 + 1 skipped, 79, 1262 + 5 skipped, 15), the skips being
 the PG half for want of a `secantusd-pg.exe` and RM-730's service tests.
@@ -413,10 +414,8 @@ confirm with Joe). Un-skip the three smoke tests.
   tells the two apart.
 - **Phase 4, compressors, measured:** mongod 8.2.11 on Windows makes
   snappy, zlib, zstd and none tables and refuses lz4; this server differs
-  only on zlib, which it refuses (`22: Invalid argument`). Filed as
-  **RM-10013** with a Windows-only gap test
-  (`tests/backlog/test_rm_windows_zlib.py`). That is the remaining work of
-  Phase 4 step 2: zlib only, not lz4.
+  only on zlib, which it refused (`22: Invalid argument`). Filed as
+  **RM-10013**, and closed on `win-zlib` (below).
 - **The Windows lane's pytest steps had no per-test deadline:** the binary
   smoke, storage / Rust-server smoke and concurrency steps ran without
   `pytest-timeout` ("Unknown config option: timeout"), so a hung test would
@@ -427,3 +426,28 @@ confirm with Joe). Un-skip the three smoke tests.
   (`std::os::unix`, `ExitStatus::signal`), so `cargo clippy
   --all-targets` / `cargo test` for that crate fail there. No lane builds
   them on Windows.
+
+## Done on `win-zlib` (2026-12-14)
+
+- **Phase 4, compressors (RM-10013):** WiredTiger's zlib extension is built
+  in on every platform, Windows included, against mongod's own zlib 1.3.2
+  (mongo r8.2.11 `src/third_party/zlib`, vendored as `vendor/zlib`; Joe's
+  decision of 2026-12-14, the option that links mongod's copy everywhere
+  rather than on Windows alone). All four builds take it: the cargo builds
+  (`secantus-compressors`), the wheel (`CMakeLists.txt`'s
+  `secantus_zlib`), `rust_tasks.py`'s WiredTiger and the crate packaging.
+  `libz-sys` and the system zlib are gone. On this box, the debug binary
+  and the fast-mode wheel's `secantusd-mdb.exe` each pass
+  `test_rm_windows_zlib.py` (a zlib collection and index made as mongod
+  makes them, and handed to mongod and back), the whole of
+  `test_rm_index_config_string.py` and `test_rm_storage_model.py`. The
+  pre-zlib binary fails all three zlib tests on their assertions. Both
+  files run in the Windows hand-off step. lz4 stays off on Windows: mongod
+  refuses it there too.
+- **Found, filed: RM-10014.** mongod's `--wiredTigerCollectionBlockCompressor`
+  is refused at start-up ("unknown argument"); the server's own
+  `--block-compressor` takes `lz4|zlib|none`, not mongod's
+  `none|snappy|zlib|zstd`. Not Windows-specific.
+- **Still open for Phase 4:** a store written on Linux opened on Windows and
+  the reverse (a store fixture carried between runners), and the wire
+  compression check against Windows mongod.
