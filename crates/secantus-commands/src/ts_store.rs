@@ -512,14 +512,29 @@ pub(crate) fn meta_sorted_buckets(
 pub(crate) fn meta_sort_counted(
     storage: &dyn Storage,
     ask: &crate::explain::order::Ask,
+    after_sort: bool,
 ) -> Result<Option<(i64, i64)>, crate::storage::StorageError> {
     let Some((buckets, filter, sort)) = meta_sorted_buckets(storage, ask) else {
         return Ok(None);
     };
+    // A filter on measurements keeps the sort above the unpacking, and a
+    // `$limit` behind it limits measurements, not buckets: the plan reads
+    // every bucket (measured 8.2.11, 2026-12-14: 300 of 300 for `[$match
+    // {v}, $sort {m}, $limit 7, $group]`). Where that `$match` stood behind
+    // the `$sort`, mongod pushes the sort into the cursor over the buckets'
+    // default index and runs the `$match` over the unpacked rows, in buffers
+    // of rows (16 of 300 buckets for the same with a `$group`, 32 without,
+    // 48 for a `$limit` of 70): not modelled, so no count rather than a
+    // wrong one.
+    let measured = sort.is_empty();
+    if measured && after_sort {
+        return Ok(None);
+    }
     let over = crate::explain::order::Ask {
         coll: &buckets,
         filter: &filter,
         sort: (!sort.is_empty()).then_some(&sort),
+        limit: if measured { 0 } else { ask.limit },
         asked: Default::default(),
         ..*ask
     };

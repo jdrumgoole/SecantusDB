@@ -4,7 +4,7 @@
 //! `scripts/wt_sys_refresh.py`) with CMake into a static library, the same
 //! configuration as the wheel's ExternalProject in the top-level
 //! `CMakeLists.txt`: static, PIC, Release, `WT_STANDALONE_BUILD=OFF` (as
-//! mongod builds it), snappy, zstd, zlib and lz4 built in, Python / SWIG /
+//! mongod builds it), snappy, zstd, zlib and (off Windows) lz4 built in, Python / SWIG /
 //! cppsuite off. Needs CMake and a C compiler, and nothing else.
 //!
 //! `SECANTUS_WT_INCLUDE` + `SECANTUS_WT_LIB` link an existing build instead.
@@ -89,21 +89,19 @@ fn main() {
         .define("HAVE_BUILTIN_EXTENSION_ZSTD", "ON")
         .define("HAVE_LIBZSTD", Path::new(&zstd_inc).join("zstd.h"))
         .define("HAVE_LIBZSTD_INCLUDES", &zstd_inc);
+    // zlib, builtin on every platform from mongo's copy, as mongod builds it
+    // (Windows included: RM-10013). Headers only here, as for snappy and
+    // zstd; secantus-compressors links the code.
+    let zlib_inc = env::var("DEP_SECANTUS_COMPRESSORS_ZLIB_INCLUDE")
+        .expect("secantus-compressors publishes zlib's include directory");
+    cfg.define("ENABLE_ZLIB", "OFF")
+        .define("HAVE_BUILTIN_EXTENSION_ZLIB", "ON")
+        .define("HAVE_LIBZ", Path::new(&zlib_inc).join("zlib.h"))
+        .define("HAVE_LIBZ_INCLUDES", &zlib_inc);
     if target_os != "windows" {
-        // Windows builds WiredTiger without zlib and lz4, as the wheel does.
-        // Elsewhere the builtin extensions only need the HEADERS at configure
-        // time; the symbols come from libz-sys and compile_lz4 at the link.
+        // lz4 everywhere but Windows, where mongod 8.2.11 refuses it as well.
+        // The symbols come from compile_lz4 at the link.
         let lz4_inc = manifest.join("lz4");
-        cfg.define("ENABLE_ZLIB", "OFF")
-            .define("HAVE_BUILTIN_EXTENSION_ZLIB", "ON");
-        // A zlib libz-sys built from source exports its headers; a system zlib
-        // does not, and WiredTiger's own probe finds the system one. The
-        // library path is recorded, never linked: the static archive links
-        // nothing itself.
-        if let Ok(z_inc) = env::var("DEP_Z_INCLUDE") {
-            cfg.define("HAVE_LIBZ", Path::new(&z_inc).join("zlib.h"))
-                .define("HAVE_LIBZ_INCLUDES", &z_inc);
-        }
         cfg.define("ENABLE_LZ4", "OFF")
             .define("HAVE_BUILTIN_EXTENSION_LZ4", "ON")
             .define("HAVE_LIBLZ4", lz4_inc.join("lz4.h"))

@@ -179,23 +179,22 @@ if(EXISTS ${WT_BINARY_DIR}/CMakeCache.txt)
     endif()
 endif()
 
-# zlib block-compression is linked into WiredTiger only where libz is available
-# (macOS SDK + manylinux/musllinux). Windows has no default libz, so WT builds
-# there without the compressor (the storage layer omits the block_compressor
-# clause on Windows too — see secantus-storage BOOTSTRAP).
-# lz4 is the block compressor today's stores use and zlib the one older ones
-# do; `block_compressor` is recorded per table at create time, so both stay
-# linked.
+# lz4 is builtin where a system liblz4 is (not Windows, where mongod 8.2.11
+# refuses lz4 as well); only stores of an older format, which the format
+# number refuses, used it.
 #
-# snappy and zstd are mongod's: its catalog, collections and journal are
-# snappy-compressed, its time-series buckets zstd-compressed, and SecantusDB's
-# stores move to that layout (tasks/mongod-storage-model-plan.md). They are
-# mongo r8.2.11's own copies (vendor/snappy, vendor/zstandard), compiled here
-# as static libraries with the source lists of mongo's BUILD.bazel files, and
+# snappy, zstd and zlib are mongod's: its catalog, collections and journal are
+# snappy-compressed, its time-series buckets zstd-compressed, and it offers
+# zlib on every platform, and SecantusDB's stores move to that layout
+# (tasks/mongod-storage-model-plan.md; RM-10013 for zlib, which until
+# 2026-12-14 was the system's and absent on Windows). They are mongo r8.2.11's
+# own copies (vendor/snappy, vendor/zstandard, vendor/zlib), compiled here as
+# static libraries with the source lists of mongo's BUILD.bazel files, and
 # builtin on EVERY platform, Windows included. WiredTiger's SWIG module links
 # them, and with them the C++ runtime snappy needs.
 set(SNAPPY_DIR ${CMAKE_CURRENT_SOURCE_DIR}/vendor/snappy)
 set(ZSTD_LIB_DIR ${CMAKE_CURRENT_SOURCE_DIR}/vendor/zstandard/zstd/lib)
+set(ZLIB_DIR ${CMAKE_CURRENT_SOURCE_DIR}/vendor/zlib)
 if(WIN32)
     set(_snappy_platform build_windows)
 elseif(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
@@ -240,6 +239,29 @@ endif()
 add_library(secantus_zstd STATIC ${_zstd_sources})
 target_include_directories(secantus_zstd PRIVATE ${ZSTD_LIB_DIR})
 set_target_properties(secantus_zstd PROPERTIES POSITION_INDEPENDENT_CODE ON)
+# mongo's `z` srcs and, off Windows, its copts (vendor/zlib/BUILD.bazel); it
+# defines nothing. The copts are not cosmetic: gzlib.c calls lseek with no
+# <unistd.h>, which GCC 14 and clang 16 make an error unless
+# -Wno-implicit-function-declaration demotes it.
+add_library(secantus_zlib STATIC
+    ${ZLIB_DIR}/adler32.c ${ZLIB_DIR}/compress.c ${ZLIB_DIR}/crc32.c
+    ${ZLIB_DIR}/deflate.c ${ZLIB_DIR}/gzclose.c ${ZLIB_DIR}/gzlib.c
+    ${ZLIB_DIR}/gzread.c ${ZLIB_DIR}/gzwrite.c ${ZLIB_DIR}/infback.c
+    ${ZLIB_DIR}/inffast.c ${ZLIB_DIR}/inflate.c ${ZLIB_DIR}/inftrees.c
+    ${ZLIB_DIR}/trees.c ${ZLIB_DIR}/uncompr.c ${ZLIB_DIR}/zutil.c)
+target_include_directories(secantus_zlib PRIVATE ${ZLIB_DIR})
+set_target_properties(secantus_zlib PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(NOT WIN32)
+    include(CheckCCompilerFlag)
+    foreach(_zflag -Wno-deprecated-non-prototype -Wno-unused-variable
+            -Wno-implicit-function-declaration -Wno-implicit-fallthrough)
+        string(MAKE_C_IDENTIFIER "HAVE_C_FLAG${_zflag}" _zvar)
+        check_c_compiler_flag(${_zflag} ${_zvar})
+        if(${_zvar})
+            target_compile_options(secantus_zlib PRIVATE ${_zflag})
+        endif()
+    endforeach()
+endif()
 
 if(WIN32)
     set(_wt_cxx_runtime "")
@@ -256,16 +278,17 @@ set(WT_COMPRESSOR_ARG
     -DENABLE_ZSTD=OFF -DHAVE_BUILTIN_EXTENSION_ZSTD=ON
     -DHAVE_LIBZSTD=$<TARGET_FILE:secantus_zstd>
     -DHAVE_LIBZSTD_INCLUDES=${ZSTD_LIB_DIR}
+    -DENABLE_ZLIB=OFF -DHAVE_BUILTIN_EXTENSION_ZLIB=ON
+    -DHAVE_LIBZ=$<TARGET_FILE:secantus_zlib>
+    -DHAVE_LIBZ_INCLUDES=${ZLIB_DIR}
     # As a standard library, so it lands AFTER the objects and static
     # libraries on the link line: a linker flag lands before them, and GNU ld
     # then drops it unused (`undefined symbol ... __si_class_type_info`).
     "-DCMAKE_C_STANDARD_LIBRARIES=${_wt_cxx_runtime}")
 if(WIN32)
-    set(WT_ZLIB_ARG "")
+    set(WT_LZ4_ARG "")
 else()
-    set(WT_ZLIB_ARG
-        -DENABLE_ZLIB=OFF -DHAVE_BUILTIN_EXTENSION_ZLIB=ON
-        -DENABLE_LZ4=OFF -DHAVE_BUILTIN_EXTENSION_LZ4=ON)
+    set(WT_LZ4_ARG -DENABLE_LZ4=OFF -DHAVE_BUILTIN_EXTENSION_LZ4=ON)
 endif()
 
 ExternalProject_Add(wiredtiger_ext
@@ -280,7 +303,7 @@ ExternalProject_Add(wiredtiger_ext
         -DWT_SHA=${WT_SRC_SHA}
         -DWT_PATCHES=${WT_PATCH_SHA}
         -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/copy_wt_source.cmake
-    DEPENDS           secantus_snappy secantus_zstd
+    DEPENDS           secantus_snappy secantus_zstd secantus_zlib
     BINARY_DIR        ${WT_BINARY_DIR}
     INSTALL_DIR       ${WT_INSTALL_DIR}
     # ExternalProject inherits the parent generator unless CMAKE_GENERATOR is
@@ -311,14 +334,10 @@ ExternalProject_Add(wiredtiger_ext
         -DWITH_PIC=ON
         -DENABLE_SHARED=OFF
         -DENABLE_PYTHON=ON
-        # zlib block compression, statically linked INTO libwiredtiger as a
-        # builtin extension (HAVE_BUILTIN_EXTENSION_ZLIB) so no runtime
-        # `extensions=` load is needed and `block_compressor=zlib` on a table
-        # create just works. Gated to non-Windows via ${WT_ZLIB_ARG} (below the
-        # ExternalProject) — libz ships on macOS and in the manylinux/musllinux
-        # images (self-contained), but not by default on Windows. Cuts the
-        # per-doc disk-write volume that bounds steady-state write throughput;
-        # mongod defaults to snappy, a follow-up can bundle that for the CPU win.
+        # lz4 block compression, statically linked INTO libwiredtiger as a
+        # builtin extension (HAVE_BUILTIN_EXTENSION_LZ4) so no runtime
+        # `extensions=` load is needed. Gated to non-Windows via ${WT_LZ4_ARG}
+        # (above the ExternalProject).
         # (builtin-only — WT rejects ENABLE_<lib> + HAVE_BUILTIN_EXTENSION_<lib>
         # together; the builtin flag both finds the library and statically links
         # it. The paired `-DENABLE_<lib>=OFF` is deliberate belt-and-braces:
@@ -328,8 +347,8 @@ ExternalProject_Add(wiredtiger_ext
         # its CMake cache and the next configure dies on the conflict. Passing
         # it explicitly makes a stale cache harmless; fresh CI containers never
         # saw it, a developer's incremental tree does.)
-        ${WT_ZLIB_ARG}
-        # mongod's build: WT_STANDALONE_BUILD=OFF, snappy and zstd builtin.
+        ${WT_LZ4_ARG}
+        # mongod's build: WT_STANDALONE_BUILD=OFF, snappy, zstd and zlib builtin.
         ${WT_COMPRESSOR_ARG}
         # Belt-and-braces with BUILD_COMMAND below; ENABLE_CPPSUITE=OFF
         # also short-circuits the configure-time SWIG/Catch2 lookups.

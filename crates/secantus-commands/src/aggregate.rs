@@ -1185,11 +1185,25 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         keep_input && sort.is_some(),
                     )?;
                     if let Some(counted) = counted {
-                        crate::opdebug::note_examined(
-                            counted.keys_examined,
-                            counted.docs_examined,
-                            counted.summary,
-                        );
+                        // A `$sort` on the time field alone and a `$limit`
+                        // behind it make `$_internalBoundedSort`, which
+                        // reads the buckets up to its bound (96 of 300,
+                        // measured 8.2.11, 2026-12-14, beside a `$match` on
+                        // measurements): not modelled here, so no count
+                        // rather than a read of every bucket.
+                        let bounded = limit > 0
+                            && sort.is_some_and(|by| {
+                                crate::ts_store::layout_of(storage, &ctx.db_name, c).is_some_and(
+                                    |l| by.len() == 1 && by.keys().all(|k| *k == l.time),
+                                )
+                            });
+                        if !bounded {
+                            crate::opdebug::note_examined(
+                                counted.keys_examined,
+                                counted.docs_examined,
+                                counted.summary,
+                            );
+                        }
                         sort_input = counted.sort_input;
                         return Ok(counted.docs);
                     }
@@ -1209,6 +1223,13 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                             limit,
                             asked: Default::default(),
                         },
+                        // (Where the user's pipeline began with the
+                        // `$sort`; the optimizer's hoist has moved its
+                        // `$match` ahead.)
+                        moved.is_some()
+                            || read_pipeline
+                                .first()
+                                .is_some_and(|s| stage_name(s) == "$sort"),
                     )? {
                         crate::opdebug::note_examined(keys, docs, None);
                     }

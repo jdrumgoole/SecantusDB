@@ -1309,12 +1309,12 @@ jobs:
         # it had never run, and the one-format promise (a store moves between
         # platforms and to mongod) is only as good as the platforms it is
         # checked on (tasks/plan-windows-mdb.md, Phase 4).
-        # The config-string refusal (RM-796) quotes the C runtime's ENOTSUP,
-        # 129 under MSVC; Windows sent Linux's 95 until it ran here. Only that
-        # test of the file runs: its neighbour makes a zlib table, which
-        # mongod on Windows makes and this build cannot yet (zlib is not built
-        # into WiredTiger on Windows; plan Phase 4). The whole file joins when
-        # it is.
+        # test_rm_index_config_string.py (RM-796) makes tables from index
+        # config strings as mongod does; its refusal quotes the C runtime's
+        # ENOTSUP, 129 under MSVC, where Windows sent Linux's 95 until it ran
+        # here. test_rm_windows_zlib.py (RM-10013) makes zlib tables and hands
+        # them to mongod and back: zlib was missing from WiredTiger on Windows
+        # until mongod's own copy (vendor/zlib) went into every build.
         if: runner.os == 'Windows'
         shell: bash
         run: |
@@ -1330,7 +1330,7 @@ jobs:
             # of an open item is not a Windows failure.
             SECANTUSDB_BIN="$bin" python -m pytest -n 4 tests/backlog/test_rm_storage_model.py \
               tests/backlog/test_rm_host_stats_windows.py tests/backlog/test_rm_1091_960.py \
-              "tests/backlog/test_rm_index_config_string.py::test_a_table_that_cannot_be_made_fails_the_build_as_mongod_fails_it" \
+              tests/backlog/test_rm_index_config_string.py tests/backlog/test_rm_windows_zlib.py \
               -m backlog_fixed -o addopts= -p no:cacheprovider -q -rs --timeout 600
           '
 

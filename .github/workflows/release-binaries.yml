@@ -160,9 +160,10 @@ jobs:
         if: matrix.os == 'linux'
         uses: ./.github/actions/apt-install
         with:
-          # zlib1g-dev is here for its libz.a, and liblz4-dev for its liblz4.a:
-          # the standalone binary links both compressors STATICALLY (see the
-          # env step below) so the archive needs nothing but libc at runtime.
+          # liblz4-dev is here for its liblz4.a: the standalone binary links
+          # lz4 STATICALLY (see the env step below) so the archive needs
+          # nothing but libc at runtime. zlib is mongo's copy, compiled in by
+          # secantus-compressors (RM-10013); zlib1g-dev is no longer linked.
           packages: swig clang libclang-dev llvm-dev ninja-build liblz4-dev zlib1g-dev
 
       - name: Install toolchain (macOS)
@@ -245,10 +246,11 @@ jobs:
 
       - name: Link the compressors statically (Linux)
         if: matrix.os == 'linux'
-        # WiredTiger builds zlib and lz4 as BUILTIN extensions, so
-        # libwiredtiger_static references both. Left as shared objects the
-        # published archive needs liblz4.so.1 and libz.so.1 on the host, which
-        # a slim container image may not have.
+        # WiredTiger builds lz4 as a BUILTIN extension, so
+        # libwiredtiger_static references it. Left a shared object the
+        # published archive needs liblz4.so.1 on the host, which a slim
+        # container image may not have. (zlib, snappy and zstd are mongo's
+        # copies, compiled in by secantus-compressors.)
         #
         # THIS STEP'S POSITION IS LOAD-BEARING. It has to sit AFTER the
         # storage-engine wheel build and BEFORE the binary build, because
@@ -267,22 +269,19 @@ jobs:
           set -euo pipefail
           libdir="/usr/lib/$(cc -print-multiarch)"
           missing=""
-          for a in libz.a liblz4.a; do
+          for a in liblz4.a; do
             [ -f "$libdir/$a" ] || missing="$missing $a"
           done
           if [ -n "$missing" ]; then
             echo "::error::static archives missing from $libdir:$missing"
-            echo "Install zlib1g-dev / liblz4-dev, or drop"
+            echo "Install liblz4-dev, or drop"
             echo "SECANTUS_WT_STATIC_COMPRESSORS and let the compressors stay shared."
             exit 1
           fi
           echo "static compressors found in $libdir:"
-          ls -l "$libdir/libz.a" "$libdir/liblz4.a"
+          ls -l "$libdir/liblz4.a"
           {
             echo "SECANTUS_WT_STATIC_COMPRESSORS=1"
-            # zlib comes from libz-sys; this makes it build and link zlib
-            # statically (with gcc) instead of linking the system's libz.so.
-            echo "LIBZ_SYS_STATIC=1"
             echo "SECANTUS_WT_EXTRA_LIBDIR=$libdir"
           } >> "$GITHUB_ENV"
 

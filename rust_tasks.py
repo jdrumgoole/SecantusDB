@@ -485,15 +485,16 @@ def _wt_compressor_args() -> list[str]:
 
     ``WT_STANDALONE_BUILD=OFF`` as mongod builds it: ON (WiredTiger's own
     default) stamps every file btree version 2.1, which mongod refuses
-    (``tasks/mongod-storage-model-plan.md``, phase 0a). snappy and zstd are
-    builtin extensions on every platform, compiled against mongo's own copies
-    in ``vendor/``; only their headers matter here, since this builds the
-    static library alone and ``secantus-compressors`` links the code. zlib and
-    lz4 as before: builtin off Windows (CI installs liblz4-dev), which mirrors
-    CMakeLists.txt's ``WT_ZLIB_ARG``.
+    (``tasks/mongod-storage-model-plan.md``, phase 0a). snappy, zstd and zlib
+    are builtin extensions on every platform, compiled against mongo's own
+    copies in ``vendor/`` (zlib: RM-10013); only their headers matter here,
+    since this builds the static library alone and ``secantus-compressors``
+    links the code. lz4 is builtin off Windows (CI installs liblz4-dev), which
+    mirrors CMakeLists.txt's ``WT_LZ4_ARG``.
     """
     snappy = _REPO / "vendor" / "snappy" / "dist"
     zstd = _REPO / "vendor" / "zstandard" / "zstd" / "lib"
+    zlib = _REPO / "vendor" / "zlib"
     args = [
         "-DWT_STANDALONE_BUILD=OFF",
         "-DENABLE_SNAPPY=OFF",
@@ -504,11 +505,13 @@ def _wt_compressor_args() -> list[str]:
         "-DHAVE_BUILTIN_EXTENSION_ZSTD=ON",
         f"-DHAVE_LIBZSTD={zstd / 'zstd.h'}",
         f"-DHAVE_LIBZSTD_INCLUDES={zstd}",
+        "-DENABLE_ZLIB=OFF",
+        "-DHAVE_BUILTIN_EXTENSION_ZLIB=ON",
+        f"-DHAVE_LIBZ={zlib / 'zlib.h'}",
+        f"-DHAVE_LIBZ_INCLUDES={zlib}",
     ]
     if os.name != "nt":
         args += [
-            "-DENABLE_ZLIB=OFF",
-            "-DHAVE_BUILTIN_EXTENSION_ZLIB=ON",
             "-DENABLE_LZ4=OFF",
             "-DHAVE_BUILTIN_EXTENSION_LZ4=ON",
         ]
