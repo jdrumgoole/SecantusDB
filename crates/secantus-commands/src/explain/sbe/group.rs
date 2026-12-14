@@ -26,6 +26,7 @@
 
 use super::expr::{BinOp, Expr, Slot, NULLISH_MASK};
 use super::filter::Filter;
+use super::gen_expression::{finalize, operator_of, Cmp, Gen, Node, Val};
 use super::stage::{Agg, AggFn, IndexKeys, Stage};
 use super::Plan;
 use bson::{doc, Bson, Document};
@@ -58,31 +59,10 @@ pub(super) enum Arg {
         branches: Vec<(Test, Bson)>,
         default: Option<Bson>,
     },
-    /// `{$add: [<field or number>, ...]}` as a `$bucket`'s `groupBy` is
-    /// compared with its boundaries (RM-071): `ExpressionAdd`'s program,
-    /// whose operands here are top-level fields and numeric constants.
-    Add(Vec<AddOperand>),
-    /// `{$multiply: [<field or number>, ...]}` likewise: `ExpressionMultiply`'s
-    /// program (measured 8.2.11, 2026-12-14).
-    Mul(Vec<AddOperand>),
-}
-
-/// An operand of an [`Arg::Add`].
-#[derive(Clone, Debug, PartialEq)]
-pub(super) enum AddOperand {
-    Field(String),
-    Const(Bson),
-}
-
-/// A comparison operator of a `$switch` case.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Cmp {
-    Eq,
-    Ne,
-    Gt,
-    Gte,
-    Lt,
-    Lte,
+    /// An expression of arithmetic or `$cond` over top-level fields and
+    /// numbers (RM-071): lowered by `gen_expression.rs`, as the `$bucket`'s
+    /// `groupBy` is compared with its boundaries, or as an `_id`.
+    Expr(Node),
 }
 
 /// A case of a [`Arg::Switch`]: a comparison of a field (or path) with a
@@ -122,8 +102,11 @@ fn test_of(v: &Bson) -> Option<Test> {
     let [operand, constant] = args.as_slice() else {
         return None;
     };
-    let operand = match add_of(operand).or_else(|| arg_of(operand))? {
-        a @ (Arg::Field(_) | Arg::Path(_) | Arg::Add(_) | Arg::Mul(_)) => a,
+    let operand = match operator_of(operand)
+        .map(Arg::Expr)
+        .or_else(|| arg_of(operand))?
+    {
+        a @ (Arg::Field(_) | Arg::Path(_) | Arg::Expr(_)) => a,
         _ => return None,
     };
     match arg_of(constant)? {
@@ -138,39 +121,6 @@ fn result_of(v: &Bson) -> Option<Bson> {
         Arg::Const(c) => Some(c),
         _ => None,
     }
-}
-
-/// `{$add: [<field>, <number>, ...]}`: at least one top-level field, the
-/// rest fields or numbers, under 100 operands (`ExpressionAdd` builds a
-/// linear program below that: `kArgumentCountForBinaryTree`).
-fn add_of(v: &Bson) -> Option<Arg> {
-    let d = v.as_document().filter(|d| d.len() == 1)?;
-    let (name, ops) = d.iter().next()?;
-    let multiply = name == "$multiply";
-    if !multiply && name != "$add" {
-        return None;
-    }
-    let ops = ops.as_array()?;
-    if ops.is_empty() || ops.len() >= 100 {
-        return None;
-    }
-    let mut out = Vec::new();
-    for op in ops {
-        out.push(match arg_of(op)? {
-            Arg::Field(f) => AddOperand::Field(f),
-            Arg::Const(c @ (Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_))) => {
-                AddOperand::Const(c)
-            }
-            _ => return None,
-        });
-    }
-    out.iter()
-        .any(|o| matches!(o, AddOperand::Field(_)))
-        .then_some(if multiply {
-            Arg::Mul(out)
-        } else {
-            Arg::Add(out)
-        })
 }
 
 /// `{$switch: {branches: [{case, then}, ...], default}}` or
@@ -231,13 +181,13 @@ fn operands(a: &Arg) -> Vec<&Arg> {
 
 /// An `_id` part: [`arg_of`], or a `$mod` of a field by a number.
 fn id_arg_of(v: &Bson) -> Option<Arg> {
-    if let Some(add) = add_of(v) {
-        return Some(add);
-    }
     if let Bson::Document(d) = v {
         if let Some(sw) = switch_of(d) {
             return Some(sw);
         }
+    }
+    if let Some(node) = operator_of(v) {
+        return Some(Arg::Expr(node));
     }
     if let Bson::Document(d) = v {
         if let (1, Some(Bson::Array(a))) = (d.len(), d.get("$mod")) {
@@ -1065,13 +1015,11 @@ pub(super) fn build(group: &Document, uuid: &str, last: bool, front: &Front) -> 
         .iter()
         .flat_map(|a| match a {
             Arg::Field(f) | Arg::Mod(f, _) => vec![f.clone()],
-            Arg::Add(ops) | Arg::Mul(ops) => ops
-                .iter()
-                .filter_map(|o| match o {
-                    AddOperand::Field(f) => Some(f.clone()),
-                    AddOperand::Const(_) => None,
-                })
-                .collect(),
+            Arg::Expr(node) => {
+                let mut f = Vec::new();
+                node.fields(&mut f);
+                f
+            }
             Arg::Path(p) => vec![p[0].clone()],
             Arg::Obj(children) => children.iter().map(|(_, f)| f.clone()).collect(),
             _ => vec![],
@@ -1123,9 +1071,7 @@ pub(super) fn build(group: &Document, uuid: &str, last: bool, front: &Front) -> 
     let leaf = |a: &Arg| -> Option<Expr> {
         Some(match a {
             Arg::Switch { .. } => return None,
-            // Under a comparison, `compile_test` binds it.
-            Arg::Add(ops) => compile_add(ops, &field_expr)?,
-            Arg::Mul(ops) => compile_mul(ops, &field_expr)?,
+            Arg::Expr(_) => return None,
             Arg::Root => Expr::Slot(record),
             Arg::Field(f) => Expr::Slot(field_slot(f)?),
             Arg::Path(_) => Expr::Slot(path_slot?),
@@ -1311,251 +1257,87 @@ fn can_be_nothing(e: &Expr) -> bool {
 }
 
 /// The frame ids the builder takes for an argument while it walks it:
-/// one for each `ExpressionCompare`, and one for each `ExpressionAdd`
-/// it compares.
+/// one for each `ExpressionCompare`, and what the expression of an
+/// operand takes (`Node::frames`).
 fn builder_frames(a: &Arg) -> u32 {
     fn of_test(t: &Test) -> u32 {
         match t {
             Test::Compare(_, operand, _) => {
-                1 + u32::from(matches!(**operand, Arg::Add(_) | Arg::Mul(_)))
+                1 + match &**operand {
+                    Arg::Expr(n) => n.frames(),
+                    _ => 0,
+                }
             }
             Test::And(tests) => tests.iter().map(of_test).sum(),
         }
     }
     match a {
         Arg::Switch { branches, .. } => branches.iter().map(|(t, _)| of_test(t)).sum(),
-        Arg::Add(_) | Arg::Mul(_) => 1,
+        Arg::Expr(n) => n.frames(),
         _ => 0,
     }
 }
 
 /// `generateExpression` for an argument: a switch as the conditional chain
-/// mongod's `ExpressionSwitch` visitor builds, anything else by `leaf`.
-/// `lowered` is the next frame id of a `let` that stays in the program.
+/// mongod's `ExpressionSwitch` visitor builds, an expression by
+/// `gen_expression.rs`, anything else by `leaf`. `lowered` is the next
+/// frame id of a `let` that stays in the program.
 fn compile(
     a: &Arg,
     leaf: &dyn Fn(&Arg) -> Option<Expr>,
     field: &dyn Fn(&str) -> Option<Expr>,
     lowered: &std::cell::Cell<u32>,
 ) -> Option<Expr> {
-    let Arg::Switch { branches, default } = a else {
-        return leaf(a);
+    let gen = Gen::new(field);
+    let program = match a {
+        Arg::Expr(node) => gen.node(node)?.expr,
+        Arg::Switch { branches, default } => {
+            // The last `else`: the default, or the failure of a `$switch`
+            // with none.
+            let mut chain = match default {
+                Some(d) => Expr::Const(Some(d.clone())),
+                None => Expr::func(
+                    "fail",
+                    vec![
+                        Expr::Const(Some(Bson::Int32(7158303))),
+                        Expr::Const(Some(Bson::String(
+                            "$switch could not find a matching branch for an input, and no default was specified."
+                                .into(),
+                        ))),
+                    ],
+                ),
+            };
+            let mut tests = Vec::with_capacity(branches.len());
+            for (test, _) in branches {
+                tests.push(compile_test(test, leaf, &gen)?);
+            }
+            for ((_, then), test) in branches.iter().zip(tests).rev() {
+                chain = Expr::if_(test, Expr::Const(Some(then.clone())), chain);
+            }
+            chain
+        }
+        other => return leaf(other),
     };
-    // The last `else`: the default, or the failure of a `$switch` with none.
-    let mut chain = match default {
-        Some(d) => Expr::Const(Some(d.clone())),
-        None => Expr::func(
-            "fail",
-            vec![
-                Expr::Const(Some(Bson::Int32(7158303))),
-                Expr::Const(Some(Bson::String(
-                    "$switch could not find a matching branch for an input, and no default was specified."
-                        .into(),
-                ))),
-            ],
-        ),
-    };
-    // The frames are numbered in the program's text, which reads the
-    // first case first.
-    let mut tests = Vec::with_capacity(branches.len());
-    for (test, _) in branches {
-        tests.push(compile_test(test, leaf, field, lowered)?);
-    }
-    for ((_, then), test) in branches.iter().zip(tests).rev() {
-        chain = Expr::if_(test, Expr::Const(Some(then.clone())), chain);
-    }
-    Some(chain)
+    let (program, next) = finalize(program, lowered.get());
+    lowered.set(next);
+    Some(program)
 }
 
-/// `ExpressionAdd` (`gen_expression.cpp`, `visitFast`) over `ops`, as the
-/// optimizer leaves it: the operands that are slots or constants stand
-/// where their variables were, a constant's null check and type check
-/// folded away.
-fn compile_add(ops: &[AddOperand], field: &dyn Fn(&str) -> Option<Expr>) -> Option<Expr> {
-    let message = |m: &str| Expr::Const(Some(Bson::String(m.into())));
-    let int = |n: i32| Expr::Const(Some(Bson::Int32(n)));
-    let mut nulls: Vec<Expr> = Vec::new();
-    let mut counted: Vec<Expr> = Vec::new();
-    let mut sum: Vec<Expr> = Vec::new();
-    for op in ops {
-        match op {
-            AddOperand::Field(f) => {
-                let x = field(f)?;
-                nulls.push(Expr::fill_empty(
-                    Expr::TypeMatch(Box::new(x.clone()), NULLISH_MASK),
-                    Expr::Const(Some(Bson::Boolean(true))),
-                ));
-                counted.push(Expr::if_(
-                    Expr::func("isNumber", vec![x.clone()]),
-                    int(0),
-                    Expr::if_(
-                        Expr::func("isDate", vec![x.clone()]),
-                        int(1),
-                        Expr::func(
-                            "fail",
-                            vec![
-                                int(7157723),
-                                message("only numbers and dates are allowed in an $add expression"),
-                            ],
-                        ),
-                    ),
-                ));
-                sum.push(x);
-            }
-            AddOperand::Const(c) => {
-                counted.push(int(0));
-                sum.push(Expr::Const(Some(c.clone())));
-            }
-        }
-    }
-    let fold = |op: BinOp, mut parts: Vec<Expr>| {
-        let first = parts.remove(0);
-        parts
-            .into_iter()
-            .fold(first, |acc, p| Expr::bin(op, acc, p))
-    };
-    let any_null = {
-        // `makeBooleanOpTree` of the operands' null checks.
-        fn tree(mut leaves: Vec<Expr>) -> Expr {
-            if leaves.len() == 1 {
-                return leaves.remove(0);
-            }
-            let right = leaves.split_off(leaves.len() / 2);
-            Expr::bin(BinOp::LogicOr, tree(leaves), tree(right))
-        }
-        tree(nulls)
-    };
-    Some(Expr::if_(
-        any_null,
-        Expr::null(),
-        Expr::if_(
-            Expr::bin(BinOp::Gt, fold(BinOp::Add, counted), int(1)),
-            Expr::func(
-                "fail",
-                vec![
-                    int(7157722),
-                    message("only one date allowed in an $add expression"),
-                ],
-            ),
-            fold(BinOp::Add, sum),
-        ),
-    ))
-}
-
-/// `ExpressionMultiply` over `ops`, as the optimizer leaves it: null when a
-/// field is null or missing, else the product once every field is a number
-/// (the checks balanced trees, the product folded left in argument order,
-/// constants in place).
-fn compile_mul(ops: &[AddOperand], field: &dyn Fn(&str) -> Option<Expr>) -> Option<Expr> {
-    let mut nulls: Vec<Expr> = Vec::new();
-    let mut numbers: Vec<Expr> = Vec::new();
-    let mut values: Vec<Expr> = Vec::new();
-    for op in ops {
-        match op {
-            AddOperand::Field(f) => {
-                let x = field(f)?;
-                nulls.push(Expr::fill_empty(
-                    Expr::TypeMatch(Box::new(x.clone()), NULLISH_MASK),
-                    Expr::Const(Some(Bson::Boolean(true))),
-                ));
-                numbers.push(Expr::func("isNumber", vec![x.clone()]));
-                values.push(x);
-            }
-            AddOperand::Const(c) => values.push(Expr::Const(Some(c.clone()))),
-        }
-    }
-    fn tree(mut leaves: Vec<Expr>, op: BinOp) -> Expr {
-        if leaves.len() == 1 {
-            return leaves.remove(0);
-        }
-        let right = leaves.split_off(leaves.len() / 2);
-        Expr::bin(op, tree(leaves, op), tree(right, op))
-    }
-    let product = values
-        .into_iter()
-        .reduce(|l, r| Expr::bin(BinOp::Mul, l, r))?;
-    Some(Expr::if_(
-        tree(nulls, BinOp::LogicOr),
-        Expr::null(),
-        Expr::if_(
-            tree(numbers, BinOp::LogicAnd),
-            product,
-            Expr::func(
-                "fail",
-                vec![
-                    Expr::Const(Some(Bson::Int32(7157721))),
-                    Expr::Const(Some(Bson::String(
-                        "only numbers are allowed in an $multiply expression".into(),
-                    ))),
-                ],
-            ),
-        ),
-    ))
-}
-
-/// A case: `ExpressionCompare` is the three-way comparison against the
-/// constant read as `op 0`, falling back (when the field is missing, so
-/// the comparison is Nothing) to whether it exists and is not undefined
-/// against `true`; `$eq` falls back to that test alone. `$and` is `&&`
-/// nested to the right. An operand that is not a slot (a `$add`) is bound
-/// by a `let` of its own, whose frame the optimizer numbers.
-fn compile_test(
-    t: &Test,
-    leaf: &dyn Fn(&Arg) -> Option<Expr>,
-    field: &dyn Fn(&str) -> Option<Expr>,
-    lowered: &std::cell::Cell<u32>,
-) -> Option<Expr> {
+/// A case: `ExpressionCompare` of a field, a path or an expression with
+/// the constant (`Gen::compare`). `$and` is `&&` nested to the right.
+fn compile_test(t: &Test, leaf: &dyn Fn(&Arg) -> Option<Expr>, gen: &Gen) -> Option<Expr> {
     match t {
         Test::Compare(cmp, operand, constant) => {
-            let bound = match &**operand {
-                Arg::Add(ops) => {
-                    let frame = lowered.get();
-                    lowered.set(frame + 1);
-                    Some((frame, compile_add(ops, field)?))
-                }
-                Arg::Mul(ops) => {
-                    let frame = lowered.get();
-                    lowered.set(frame + 1);
-                    Some((frame, compile_mul(ops, field)?))
-                }
-                _ => None,
+            let x = match &**operand {
+                Arg::Expr(node) => gen.node(node)?,
+                other => Val::slot(leaf(other)?),
             };
-            let x = match &bound {
-                Some((frame, _)) => Expr::local(*frame, false),
-                None => leaf(operand)?,
-            };
-            let op = match cmp {
-                Cmp::Eq => BinOp::Eq,
-                Cmp::Ne => BinOp::Neq,
-                Cmp::Gt => BinOp::Gt,
-                Cmp::Gte => BinOp::Gte,
-                Cmp::Lt => BinOp::Lt,
-                Cmp::Lte => BinOp::Lte,
-            };
-            let compared = Expr::bin(
-                op,
-                Expr::bin(BinOp::Cmp3w, x.clone(), Expr::Const(Some(constant.clone()))),
-                Expr::Const(Some(Bson::Int32(0))),
-            );
-            let present = Expr::bin(
-                BinOp::LogicAnd,
-                Expr::func("exists", vec![x.clone()]),
-                Expr::TypeMatch(Box::new(x), UNDEFINED_NOT_MASK),
-            );
-            let fallback = match cmp {
-                Cmp::Eq => present,
-                _ => Expr::bin(op, present, Expr::Const(Some(Bson::Boolean(true)))),
-            };
-            let body = Expr::fill_empty(compared, fallback);
-            Some(match bound {
-                Some((frame, add)) => Expr::let_(frame, add, body),
-                None => body,
-            })
+            Some(gen.compare(*cmp, x, constant))
         }
         Test::And(tests) => {
             let mut compiled = Vec::with_capacity(tests.len());
             for t in tests {
-                compiled.push(compile_test(t, leaf, field, lowered)?);
+                compiled.push(compile_test(t, leaf, gen)?);
             }
             let mut parts = compiled.into_iter().rev();
             let mut chain = parts.next()?;
@@ -1566,10 +1348,6 @@ fn compile_test(
         }
     }
 }
-
-/// `typeMatch`'s mask for every type but undefined (`~getBSONTypeMask(
-/// Undefined)`, printed -65).
-const UNDEFINED_NOT_MASK: u32 = !(1 << 6);
 
 /// The group's accumulators, keys and output object over `root`, each
 /// argument generated by `gen`; the stage and the slot of its result.

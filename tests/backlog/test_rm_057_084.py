@@ -585,24 +585,68 @@ def test_explain_of_a_bucket_over_an_expression_in_sbe(
     )
 
 
-@pytest.mark.backlog("RM-071")
+@pytest.mark.backlog_fixed("RM-071")
+@pytest.mark.parametrize("verbosity", ["queryPlanner", "executionStats"])
 @pytest.mark.parametrize(
     "group_by",
-    [{"$subtract": ["$b", 1]}, {"$abs": "$b"}, {"$cond": [{"$gt": ["$b", 3]}, 1, 2]}],
-    ids=["$subtract", "$abs", "$cond"],
+    [
+        {"$subtract": ["$b", 1]},
+        {"$subtract": [1, "$b"]},
+        {"$subtract": ["$a", "$b"]},
+        {"$abs": "$b"},
+        {"$abs": {"$subtract": ["$a", "$b"]}},
+        {"$cond": [{"$gt": ["$b", 3]}, 1, 2]},
+        {"$cond": [{"$gt": ["$b", 3]}, "$a", "$b"]},
+        {"$cond": {"if": {"$lt": ["$b", 3]}, "then": 1, "else": 2}},
+        {"$cond": ["$c", 1, 5]},
+        {"$abs": {"$cond": [{"$gt": ["$b", 3]}, 1, 2]}},
+        {"$abs": {"$cond": [{"$gt": ["$b", 3]}, "$a", "$b"]}},
+        {"$abs": {"$abs": {"$abs": "$b"}}},
+        {"$subtract": [{"$abs": "$a"}, {"$abs": "$b"}]},
+        {"$subtract": [{"$subtract": ["$a", "$b"]}, 1]},
+        {"$add": [{"$abs": "$b"}, 1]},
+        {"$multiply": [{"$cond": [{"$gt": ["$b", 3]}, 1, 2]}, "$a"]},
+        {"$cond": [{"$gt": [{"$abs": "$b"}, 3]}, 1, 2]},
+        {"$cond": [{"$eq": ["$b", 3]}, {"$abs": "$a"}, 7]},
+    ],
+    ids=[
+        "$subtract",
+        "1-b",
+        "a-b",
+        "$abs",
+        "abs(a-b)",
+        "$cond",
+        "cond-fields",
+        "cond-object",
+        "cond-truthy",
+        "abs(cond)",
+        "abs(cond-fields)",
+        "abs3",
+        "abs-abs",
+        "sub-sub",
+        "abs+1",
+        "cond*a",
+        "cond-abs-test",
+        "cond-abs-result",
+    ],
 )
 def test_explain_of_a_bucket_over_another_expression_in_sbe(
-    rust_mongo: Any, mongod: Any, group_by: dict
+    rust_mongo: Any, mongod: Any, group_by: dict, verbosity: str
 ) -> None:
-    """mongod 8.2.11 compiles any expression `gen_expression.cpp` has a
-    visitor for under a `$bucket`'s `$switch` and explains the aggregate as
-    SBE (`explainVersion` "2"); the `$add` and the `$multiply` of fields and
-    numbers are built here, any other is explained classic."""
+    """mongod 8.2.11 compiles each expression class `sbe_stage_builder_
+    expression.cpp` has a visitor for under a `$bucket`'s `$switch` and
+    explains the aggregate as SBE (`explainVersion` "2"): `$subtract`,
+    `$abs` and `$cond` beside `$add` and `$multiply`, each operand that is
+    not a slot or a constant bound to a local, checks left off where the
+    operand's type decides them, and the locals that survive the optimizer
+    numbered from the builder's last frame id. Fixed 2026-12-14."""
     pipeline = [{"$bucket": {"groupBy": group_by, "boundaries": [0, 3, 8], "default": "o"}}]
-    ours = _sbe_bucket(rust_mongo, pipeline, "queryPlanner")
-    theirs = _sbe_bucket(mongod, pipeline, "queryPlanner")
-    assert ours["explainVersion"] == theirs["explainVersion"]
-    assert ours == theirs
+    # A string in arithmetic is an error on both servers, and an
+    # expression runs when the plan does.
+    strings = verbosity != "executionStats"
+    assert _sbe_bucket(rust_mongo, pipeline, verbosity, strings) == _sbe_bucket(
+        mongod, pipeline, verbosity, strings
+    )
 
 
 def _sbe_group_over_index(
@@ -680,6 +724,16 @@ _OVER_INDEX = [
     ([_gt(b={"$gt": 3}), {"$sortByCount": "$a"}], _BA),
     ([_gt(a={"$gt": 3, "$lt": 9}), {"$group": {"_id": "$a", "n": {"$sum": 1}}}], _A),
     ([_gt(a={"$ne": 3}), {"$group": {"_id": "$a"}}], _A),
+    # A group with no accumulator is a DISTINCT_SCAN only when the bounds on
+    # the index fields before its key are one point each (RM-071).
+    ([_gt(b={"$in": [1, 3]}), {"$group": {"_id": "$a"}}], _BA),
+    ([_gt(b={"$in": [3]}), {"$group": {"_id": "$a"}}], _BA),
+    ([_gt(b={"$gt": 1}), {"$group": {"_id": "$a"}}], [[("b", -1), ("a", -1)]]),
+    ([_gt(b={"$gt": 1}), {"$group": {"_id": "$a"}}], _BA),
+    ([_gt(b={"$in": [1, 3]}), {"$group": {"_id": "$a"}}], [[("b", -1), ("a", -1)]]),
+    ([_gt(b={"$in": [1, 3]}), {"$group": {"_id": "$a", "f": {"$first": "$a"}}}], _BA),
+    ([_gt(c=1, b={"$gt": 1}), {"$group": {"_id": "$a"}}], [[("c", 1), ("b", 1), ("a", 1)]]),
+    ([_gt(c=1, b=2), {"$group": {"_id": "$a"}}], [[("c", 1), ("b", 1), ("a", 1)]]),
 ]
 
 
@@ -696,7 +750,10 @@ def test_explain_of_a_group_over_an_index_in_sbe(
     the group reads, the `PROJECTION_COVERED` of its dependency projection
     over the `IXSCAN`, whose `ixseek` reads those key fields (a compound
     index read after a range on its first field, a `$bucket` over its own
-    indexed field). Fixed 2026-12-14."""
+    indexed field); a group with no accumulator is read through a
+    DISTINCT_SCAN only when the bounds before its key are one point each,
+    and over the points of an `$in` or a range on a descending index mongod
+    reads the `IXSCAN` and groups it in SBE. Fixed 2026-12-14."""
     assert _sbe_group_over_index(rust_mongo, pipeline, index, verbosity) == _sbe_group_over_index(
         mongod, pipeline, index, verbosity
     )

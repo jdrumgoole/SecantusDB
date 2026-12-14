@@ -1569,6 +1569,174 @@ pub(super) fn build_sorted_covered(
     })
 }
 
+/// A blocking sort the index gives over the points of an `$in` (RM-543):
+/// mongod's `SORT_MERGE` of an `IXSCAN` per point, which SBE builds as an
+/// `smerge` of `ixseek`s.
+pub(crate) struct Merge {
+    /// The seeks of the scans, one point each, in the order the plan
+    /// merges them.
+    pub seeks: Vec<super::group::Seek>,
+    /// The sort's field and whether it is descending.
+    pub sort: (String, bool),
+    pub skip: i64,
+    pub limit: i64,
+}
+
+/// The plan for a `find` over [`Merge`]: its scans' `ixseek`s read the key
+/// fields the projection keeps and the sort's, the `smerge` hands over
+/// each one's values and its sort key, and a `PROJECTION_DEFAULT` of the
+/// kept fields (`makeBsonObj`) sits over it, under the skip's and limit's
+/// stages as a covered projection's are. Measured 8.2.11, 2026-12-14: the
+/// scans' slots in turn (record id, then the key fields' in key order),
+/// the merge's outputs, the skip's constant, the projection's result, the
+/// limit's constant.
+pub(super) fn build_merged(uuid: &str, merge: &Merge, spec: &Document) -> Option<Plan> {
+    let first = merge.seeks.first()?;
+    if merge
+        .seeks
+        .iter()
+        .any(|s| s.fetched || s.keys.multikey || s.intervals.len() != 1 || s.generic.is_some())
+    {
+        return None;
+    }
+    let p = projection(spec)?;
+    if !p.inclusion || p.nested() || p.fields.iter().any(|f| f.name == "_id") {
+        return None;
+    }
+    let names: Vec<&str> = first.keys.fields.iter().map(|(n, _)| n.as_str()).collect();
+    let at_of = |name: &str| names.iter().position(|n| *n == name);
+    let sort_at = at_of(&merge.sort.0)?;
+    let mut kept_at = Vec::new();
+    for f in &p.fields {
+        kept_at.push((at_of(&f.name)?, f.name.clone()));
+    }
+    kept_at.sort();
+    let mut needed: Vec<usize> = kept_at.iter().map(|(a, _)| *a).collect();
+    if !needed.contains(&sort_at) {
+        needed.push(sort_at);
+        needed.sort_unstable();
+    }
+    let mut slots = Slots(0);
+    let mut inputs = Vec::new();
+    let mut children = Vec::new();
+    let mut slots_of: Vec<Vec<(usize, Slot)>> = Vec::new();
+    for (i, seek) in merge.seeks.iter().enumerate() {
+        let record_id = slots.next();
+        let columns: Vec<(usize, Slot)> = needed.iter().map(|at| (*at, slots.next())).collect();
+        let column = |at: usize| columns.iter().find(|(a, _)| *a == at).map(|(_, s)| *s);
+        let mut vals: Vec<Slot> = kept_at.iter().filter_map(|(at, _)| column(*at)).collect();
+        let key = column(sort_at)?;
+        vals.push(key);
+        let (low, high) = seek.intervals.first()?.clone();
+        let node = i as u32 + 1;
+        inputs.push(super::stage::MergeInput {
+            keys: vec![key],
+            vals,
+            input: Stage::IxSeek {
+                node,
+                record_id,
+                low,
+                high,
+                keys: seek.keys.clone(),
+                index: seek.index.clone(),
+                uuid: uuid.to_string(),
+                fetch: None,
+                columns: columns.clone(),
+            },
+        });
+        let mut scan = doc! { "stage": "IXSCAN", "planNodeId": node as i32 };
+        scan.extend(seek.described.clone());
+        children.push(Bson::Document(scan));
+        slots_of.push(columns);
+    }
+    let width = kept_at.len() + 1;
+    let outputs: Vec<Slot> = (0..width).map(|_| slots.next()).collect();
+    let mut node = merge.seeks.len() as u32 + 1;
+    let mut env = Vec::new();
+    let mut root = Stage::SMerge {
+        node,
+        desc: vec![merge.sort.1],
+        outputs: outputs.clone(),
+        inputs,
+    };
+    let mut query_plan = doc! {
+        "stage": "SORT_MERGE",
+        "planNodeId": node as i32,
+        "sortPattern": { merge.sort.0.clone(): if merge.sort.1 { -1_i32 } else { 1_i32 } },
+        "inputStages": children,
+    };
+    if merge.skip > 0 {
+        node += 1;
+        let skip = slots.next();
+        env.push((skip, merge.skip.to_string()));
+        root = Stage::LimitSkip {
+            node,
+            limit: None,
+            skip: Some((skip, merge.skip)),
+            input: Box::new(root),
+        };
+        query_plan = doc! {
+            "stage": "SKIP",
+            "planNodeId": node as i32,
+            "skipAmount": super::number(merge.skip),
+            "inputStage": query_plan,
+        };
+    }
+    node += 1;
+    let result = slots.next();
+    let fields: Vec<SpecField> = kept_at
+        .iter()
+        .map(|(_, name)| SpecField {
+            name: name.clone(),
+            sub: None,
+        })
+        .collect();
+    let mut args = vec![
+        Expr::AddSpec {
+            added: fields.iter().map(|f| f.name.clone()).collect(),
+            fields,
+        },
+        Expr::Const(Some(Bson::Null)),
+    ];
+    args.extend(outputs[..kept_at.len()].iter().map(|s| Expr::Slot(*s)));
+    root = Stage::Project {
+        node,
+        binds: vec![(result, Expr::func("makeBsonObj", args))],
+        input: Box::new(root),
+    };
+    query_plan = doc! {
+        "stage": "PROJECTION_DEFAULT",
+        "planNodeId": node as i32,
+        "transformBy": p.transform_by,
+        "inputStage": query_plan,
+    };
+    if merge.limit > 0 {
+        node += 1;
+        let limit = slots.next();
+        env.push((limit, merge.limit.to_string()));
+        root = Stage::LimitSkip {
+            node,
+            limit: Some((limit, merge.limit)),
+            skip: None,
+            input: Box::new(root),
+        };
+        query_plan = doc! {
+            "stage": "LIMIT",
+            "planNodeId": node as i32,
+            "limitAmount": super::number(merge.limit),
+            "inputStage": query_plan,
+        };
+    }
+    Some(Plan {
+        root,
+        result,
+        env,
+        query_plan,
+        eof: false,
+        collation: None,
+    })
+}
+
 /// The first component of a dotted path.
 fn path_root(path: &str) -> &str {
     path.split('.').next().unwrap_or(path)

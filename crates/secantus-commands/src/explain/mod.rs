@@ -2011,6 +2011,18 @@ fn distinct_group_with(
         {
             return None;
         }
+        // A `$group` wants each key once: the scan skips to the next value
+        // of the field, which only a scan whose bounds on the fields before
+        // it are one point each (an equality, `$in` of one value) can do;
+        // over a range or the points of an `$in` the same value comes again
+        // under the next prefix, so mongod reads the index as any query
+        // and groups in SBE (measured 8.2.11, 2026-12-14).
+        if !ix.bounds[..width - 1]
+            .iter()
+            .all(|b| matches!(b.as_slice(), [i] if i.is_point()))
+        {
+            return None;
+        }
         let fetching = scan_fetches || !holds(&ix.index);
         ix.backward = sorted_by(&ix.index).unwrap_or(false) != last;
         let scan = Node::DistinctScan(ix.clone(), width, fetching);
@@ -3547,7 +3559,14 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 }
             });
             let is_sort_covered = sort_covered.is_some();
-            let sort_scan = sort_scan || sort_seek.is_some() || is_sort_covered;
+            // A blocking sort the index gives over the points of an `$in`,
+            // under a projection: an `smerge` of an `ixseek` per point.
+            let merged = sorted
+                .as_ref()
+                .filter(|_| own_read && s.projection.is_some())
+                .and_then(|keys| merge_of(&plan, keys, s.skip, s.limit));
+            let is_merged = merged.is_some();
+            let sort_scan = sort_scan || sort_seek.is_some() || is_sort_covered || is_merged;
             // One whose projection the index covers fetches nothing.
             let covered = own_read.then(|| find_covered_seek(&plan)).flatten();
             let is_covered = covered.is_some();
@@ -3558,12 +3577,11 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             });
             let simple =
                 (s.sort.as_ref().is_none_or(Document::is_empty) || sort_scan || seek.is_some())
-                    && s.hint.is_none()
                     && collation.is_none()
                     && s.min_max.is_none()
                     && !s.return_key
                     && !s.show_record_id;
-            let scan = scan || seek.is_some();
+            let scan = scan || seek.is_some() || is_merged;
             let parsed = parsed::parsed_query(&s.filter);
             // What the index left is parsed already: parsing it again would
             // reorder its clauses (measured 8.2.11, 2026-11-30).
@@ -3576,7 +3594,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 Some(f) => sbe::Filter::parse_find(&parsed, f),
                 None => None,
             };
-            let filtered = s.filter.is_empty() || left.is_none() || filter.is_some();
+            let filtered = s.filter.is_empty() || left.is_none() || filter.is_some() || is_merged;
             let on = sbe::Front {
                 range: None,
                 parsed,
@@ -3589,6 +3607,9 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             // An `aggregate`'s projection is not built here.
             let projected = s.projection.as_ref().is_some_and(|p| !p.is_empty());
             let built = |()| match added.as_slice() {
+                [] if is_merged => {
+                    sbe::merged_plan(&uuid, merged.as_ref()?, s.projection.as_ref()?)
+                }
                 [] if is_sort_covered => {
                     sbe::sorted_covered_plan(&uuid, &on, sorted.as_ref()?, s.projection.as_ref()?)
                 }
@@ -4223,6 +4244,47 @@ fn covered_ix_seek(ix: &node::IxScan) -> Option<sbe::Seek> {
     };
     seek.fetched = false;
     Some(seek)
+}
+
+/// A `SORT_MERGE` of one `IXSCAN` per point of an `$in` under a default
+/// projection, its skip and limit over it, which a sort on one field the
+/// index gives is: mongod's SBE builds it as an `smerge` of `ixseek`s.
+fn merge_of(plan: &Node, keys: &[(String, bool)], skip: i64, limit: i64) -> Option<sbe::Merge> {
+    let [(field, desc)] = keys else {
+        return None;
+    };
+    let mut node = plan;
+    if let Node::Limit(_, input) = node {
+        node = input;
+    }
+    let Node::Projection {
+        name: "PROJECTION_DEFAULT",
+        input,
+        ..
+    } = node
+    else {
+        return None;
+    };
+    node = input;
+    if let Node::Skip(_, input) = node {
+        node = input;
+    }
+    let Node::SortMerge { inputs, .. } = node else {
+        return None;
+    };
+    let seeks: Option<Vec<sbe::Seek>> = inputs
+        .iter()
+        .map(|input| match input {
+            Node::IxScan(ix) => covered_ix_seek(ix),
+            _ => None,
+        })
+        .collect();
+    Some(sbe::Merge {
+        seeks: seeks?,
+        sort: (field.clone(), *desc),
+        skip,
+        limit,
+    })
 }
 
 /// The seek keys of the intervals of `ix`, in the index's order: one for

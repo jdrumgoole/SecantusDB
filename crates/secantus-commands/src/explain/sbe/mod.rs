@@ -35,6 +35,7 @@ mod corr;
 mod expr;
 mod filter;
 mod find;
+mod gen_expression;
 mod group;
 mod index_join;
 mod lookup;
@@ -44,6 +45,7 @@ mod stage;
 use bson::{doc, Bson, Document};
 use expr::Slot;
 pub(crate) use filter::Filter;
+pub(crate) use find::Merge;
 pub(crate) use group::{Front, Seek};
 pub(crate) use index_join::{seekable_keys, ForeignIndex};
 pub(crate) use lookup::Join;
@@ -109,6 +111,13 @@ pub(crate) fn sorted_covered_plan(
     projection: &Document,
 ) -> Option<Plan> {
     find::build_sorted_covered(uuid, front, keys, projection)
+}
+
+/// The plan for a `find` whose blocking sort the index gives over the
+/// points of an `$in` (RM-543): an `smerge` of an `ixseek` per point.
+/// `None` when it is outside what is built here.
+pub(crate) fn merged_plan(uuid: &str, merge: &find::Merge, projection: &Document) -> Option<Plan> {
+    find::build_merged(uuid, merge, projection)
 }
 
 /// Whether `group` reads each document whole (`$$ROOT`).
@@ -480,7 +489,7 @@ fn stats_doc(
             out.insert("outerStage", inputs[0].clone());
             out.insert("innerStage", inputs[1].clone());
         }
-        (Stage::Union { .. } | Stage::HashLookup { .. }, _) => {
+        (Stage::Union { .. } | Stage::HashLookup { .. } | Stage::SMerge { .. }, _) => {
             out.insert(
                 "inputStages",
                 Bson::Array(inputs.into_iter().map(Bson::Document).collect()),
