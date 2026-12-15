@@ -437,6 +437,9 @@ fn pull_paging(stages: &mut [Bson]) -> bool {
     moved
 }
 
+/// A `$skip` amount no collection reaches.
+const EVERY_DOCUMENT: i64 = i64::MAX / 4;
+
 /// The leading stages of a pipeline the query planner absorbs, folded into
 /// `shape`; the stages it leaves are kept in `shape.rest`.
 pub(crate) fn absorb(shape: &mut Shape, pipeline: &[Document]) {
@@ -496,8 +499,23 @@ pub(crate) fn absorb(shape: &mut Shape, pipeline: &[Document]) {
             }
             ("$skip", n) if shape.projection.is_none() => {
                 let Some(n) = as_i64(n) else { break };
+                // A `$skip` that takes every document the `$limit` ahead of
+                // it lets through leaves the query nothing to return
+                // (mongod's plan is `LIMIT` 0 over `SKIP` of the smaller of
+                // the two, which answers end-of-input without reading). A
+                // limit of 0 here would mean no limit, so the query skips
+                // more documents than a collection holds instead, which
+                // returns what mongod's does and counts the checks it does
+                // (measured 8.2.11, 2026-12-15, RM-1101); its `explain` and
+                // the documents it examines are not mongod's yet.
+                if limit.is_some_and(|l| n >= l) {
+                    shape.skip = EVERY_DOCUMENT;
+                    limit = None;
+                    taken = i + 1;
+                    continue;
+                }
                 shape.skip += n;
-                limit = limit.map(|l| (l - n).max(0));
+                limit = limit.map(|l| l - n);
             }
             ("$limit", n) if shape.projection.is_none() => {
                 let Some(n) = as_i64(n) else { break };

@@ -5991,8 +5991,7 @@ pub(crate) fn append_statistics(out: &mut Document, stats: Vec<(String, i64)>) {
 /// `inprog` entry carrying this connection's driver `clientMetadata` (captured
 /// from the handshake `client` doc), which is what the drivers' handshake-
 /// metadata tests read back. A client filter (e.g. `command.currentOp` /
-/// `$ownOps`) is accepted but not applied — the single self-op already matches
-/// the introspection queries the drivers issue.
+/// `$ownOps`) lists the caller's operations only.
 pub fn current_op(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let client_metadata = ctx
         .conn_auth
@@ -6009,9 +6008,13 @@ pub fn current_op(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 None => "secantus".to_string(),
             };
             let all = doc.get("$all").is_some_and(crate::util::truthy);
+            // `$ownOps` lists the caller's operations only.
+            let own = doc.get("$ownOps").is_some_and(crate::util::truthy);
+            let caller = crate::session::authenticated(ctx);
             let mut rows: Vec<Document> = registry
                 .snapshot()
                 .iter()
+                .filter(|op| !own || op.coauthorized_with(&caller))
                 .filter(|op| all || op.active())
                 .map(|op| op.describe(&host, ctx.storage().ok(), ctx.cursors.as_deref()))
                 .collect();
