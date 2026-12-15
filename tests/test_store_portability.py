@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import os
 import platform
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -175,6 +176,17 @@ _FOREIGN = _foreign() or [
 ]
 
 
+def _mongod_said(store: Path) -> str:
+    """mongod's reasons from its log beside `store`: its warning, error and
+    fatal lines (CI keeps no store, so the failure has to carry them)."""
+    logs = sorted(store.parent.glob("mongod-*.log"))
+    if not logs:
+        return "(mongod wrote no log)"
+    lines = logs[-1].read_text(errors="replace").splitlines()
+    said = [line for line in lines if re.search(r'"s":"(W|E|F)"', line)]
+    return "\n".join((said or lines)[-25:])
+
+
 def _copy(src: Path, dst: Path) -> Path:
     shutil.copytree(src, dst)
     return dst
@@ -242,7 +254,7 @@ def test_a_store_from_another_platform_opens_under_mongod(
     else:
         proc, client = _mongod_on(store, None, "rs0")
     try:
-        assert client is not None, "mongod refused the store (see its log beside the store)"
+        assert client is not None, f"mongod refused the store:\n{_mongod_said(store)}"
         with _mongod_answers(store):
             if kind == "clean":
                 _until_primary(client)
