@@ -8,10 +8,18 @@ execution ticket, and takes them again. Each test runs the same thing on
 both servers and compares the answers, with the period set out of reach so
 that only the iterations yield.
 
-Left out, and in `tasks/backlog-rust-mongodb.md` under RM-355: the pipelines
-mongod runs in SBE, whose executor also works once per row it returns and a
-last time at its end (a `$group` of three groups over `n` documents pings
-`n + 5` times, a `count_documents` `n + 3`).
+A pipeline mongod runs in its slot-based engine (SBE) pings the tracker from
+its stages, not from the executor (`plan_executor_sbe.cpp` pings none):
+`PlanStage::checkForInterruptAndYield` at the top of each `getNext` of a
+`ScanStage`, an index scan, a sort's output and a `HashAggStage`. A `$group`
+of three groups over `n` documents pings `n + 1` (the scan, once for each
+document and for its end) plus `3 + 1` (the groups and the end): `n + 5`. The
+`_SBE_*` tests below compare what each such shape yields at one iteration,
+where `numYields` is the pings; a shape this server does not model prints no
+`numYields`, which the second list pins.
+
+Left out, and in `tasks/backlog-rust-mongodb.md` under RM-355: a cursor that
+stays open over such a pipeline, whose pings fall in its `getMore`s.
 """
 
 from __future__ import annotations
@@ -127,6 +135,15 @@ _SHAPES: list[tuple[str, Callable[[Any], Any], bool]] = [
     ("count", lambda db: db.command("count", "c", query={"y": 1}), False),
     ("distinct", lambda db: db.c.distinct("y"), False),
     ("aggregate_match", lambda db: list(db.c.aggregate([{"$match": {"y": 1}}])), False),
+    ("find_id", lambda db: list(db.c.find({"_id": 1})), False),
+    ("update_id", lambda db: db.c.update_one({"_id": 1}, {"$set": {"z": 1}}), False),
+    ("delete_id", lambda db: db.c.delete_one({"_id": 1}), False),
+    (
+        "find_one_and_update_id",
+        lambda db: db.c.find_one_and_update({"_id": 1}, {"$set": {"z": 1}}),
+        False,
+    ),
+    ("aggregate_id", lambda db: list(db.c.aggregate([{"$match": {"_id": 1}}])), False),
 ]
 
 
@@ -210,3 +227,249 @@ def test_batches_below_the_iterations_never_yield(servers: dict[str, Any]) -> No
         list(db.c.find({}, batch_size=60))
 
     same(_lines(servers["rust"], False, op), _lines(servers["mongod"], True, op))
+
+
+def test_an_id_equality_never_yields(servers: dict[str, Any]) -> None:
+    """mongod's express executor has no yield policy: an `_id` equality
+    pings nothing, so it yields 0 times at one iteration, over any number of
+    documents and whether or not one matches."""
+    _set(servers, 1)
+    shapes = {
+        "find": lambda db: list(db.c.find({"_id": 1})),
+        "update": lambda db: db.c.update_one({"_id": 1}, {"$set": {"z": 1}}),
+        "delete": lambda db: db.c.delete_one({"_id": 1}),
+        "aggregate": lambda db: list(db.c.aggregate([{"$match": {"_id": 1}}])),
+        "aggregate_group": lambda db: list(
+            db.c.aggregate([{"$match": {"_id": 2}}, {"$group": {"_id": "$y"}}])
+        ),
+    }
+    for name, op in shapes.items():
+        for n in (0, 1, 3):
+            got = {
+                "rust": _yields(servers["rust"], False, n, op, False),
+                "mongod": _yields(servers["mongod"], True, n, op, False),
+            }
+            same(
+                {"shape": name, "n": n, "got": got["rust"]},
+                {"shape": name, "n": n, "got": got["mongod"]},
+            )
+
+
+_GROUP = {"$group": {"_id": "$y", "c": {"$sum": 1}}}
+
+#: `(name, pipeline, index)`: pipelines mongod runs in SBE whose pings this
+#: server counts as its stages do, so that `numYields` is the same at one
+#: iteration, where it is the pings. Each reads its documents through a scan
+#: (a call for each document and one for the end), an index scan (each key,
+#: and each fetch under it a call: a `LimitSkipStage` of one over the
+#: `ScanStage` that seeks), and a sort (each document out, and the end),
+#: under a `HashAggStage` (each group out, and the end).
+_SBE_SHAPES: list[tuple[str, list[dict], bool]] = [
+    ("group", [_GROUP], False),
+    ("group_one", [{"$group": {"_id": None, "n": {"$sum": 1}}}], False),
+    ("count", [{"$group": {"_id": 1, "n": {"$sum": 1}}}], False),
+    ("count_stage", [{"$match": {"y": {"$gte": 0}}}, {"$count": "n"}], False),
+    ("match", [{"$match": {"y": 1}}, _GROUP], False),
+    ("match_nothing", [{"$match": {"x": 999}}, {"$group": {"_id": None, "n": {"$sum": 1}}}], False),
+    ("sort", [{"$sort": {"y": 1}}, {"$group": {"_id": "$y"}}], False),
+    ("sort_limit", [{"$sort": {"y": 1}}, {"$limit": 3}, _GROUP], False),
+    ("sort_index", [{"$sort": {"x": -1}}, {"$group": {"_id": "$y", "f": {"$first": "$x"}}}], True),
+    ("sort_limit_index", [{"$sort": {"x": 1}}, {"$limit": 4}, {"$group": {"_id": "$y"}}], True),
+    ("skip", [{"$skip": 2}, _GROUP], False),
+    # The scan stops at the limit, calling no more: no call for its end.
+    ("limit", [{"$limit": 3}, _GROUP], False),
+    ("project", [{"$project": {"y": 1}}, _GROUP], False),
+    ("sort_by_count", [{"$sortByCount": "$y"}], False),
+    ("bucket", [{"$bucket": {"groupBy": "$x", "boundaries": [0, 5, 100]}}], False),
+    ("group_group", [_GROUP, {"$group": {"_id": None, "t": {"$sum": "$c"}}}], False),
+    ("group_project", [_GROUP, {"$project": {"c": 1}}], False),
+    ("group_sort", [_GROUP, {"$sort": {"_id": 1}}], False),
+    ("group_skip", [_GROUP, {"$skip": 1}], False),
+    ("group_unwind", [{"$group": {"_id": "$y", "a": {"$push": "$x"}}}, {"$unwind": "$a"}], False),
+    ("group_limit", [_GROUP, {"$limit": 2}], False),
+    ("index_range", [{"$match": {"x": {"$gt": 2, "$lt": 9}}}, _GROUP], True),
+    ("index_filter", [{"$match": {"x": {"$gte": 2}, "y": 1}}, _GROUP], True),
+    ("index_project", [{"$match": {"x": {"$lt": 7}}}, {"$project": {"y": 1}}, _GROUP], True),
+    ("index_covered", [{"$match": {"x": {"$gte": 0}}}, {"$group": {"_id": "$x"}}], True),
+    (
+        "index_count",
+        [{"$match": {"x": {"$gte": 2}}}, {"$group": {"_id": 1, "n": {"$sum": 1}}}],
+        True,
+    ),
+    (
+        "index_point_count",
+        [{"$match": {"x": 3}}, {"$group": {"_id": None, "n": {"$sum": 1}}}],
+        True,
+    ),
+    ("index_sort", [{"$match": {"x": {"$gte": 0}}}, {"$sort": {"y": 1}}, _GROUP], True),
+    ("two_groups_index", [{"$match": {"x": {"$lt": 8}}}, _GROUP, {"$group": {"_id": None}}], True),
+]
+
+#: Shapes mongod runs in SBE that this server does not model: a plan whose
+#: pings are not known prints no `numYields` (on the line or the profile
+#: entry) rather than a wrong figure. `(name, pipeline, index)`.
+_SBE_UNMODELLED: list[tuple[str, list[dict], bool]] = [
+    # An index scan of several intervals.
+    ("index_in", [{"$match": {"x": {"$in": [1, 3, 5, 7]}}}, _GROUP], True),
+    # A `$lookup` pushed down.
+    (
+        "lookup",
+        [{"$lookup": {"from": "c", "localField": "y", "foreignField": "y", "as": "j"}}],
+        False,
+    ),
+    (
+        "group_lookup",
+        [
+            {"$group": {"_id": "$y"}},
+            {"$lookup": {"from": "c", "localField": "_id", "foreignField": "y", "as": "j"}},
+        ],
+        False,
+    ),
+]
+
+
+#: Shapes whose pings are mongod's but whose execution admissions are not,
+#: with no yield at all (measured 2026-12-15, `tasks/backlog-rust-mongodb.md`
+#: under RM-355): `numYields` alone is compared.
+_ADMISSIONS_DIFFER = {"group_unwind", "index_covered"}
+
+
+def _pipeline(pipeline: list[dict], **kw: Any) -> Callable[[Any], Any]:
+    def op(db: Any) -> None:
+        list(db.c.aggregate(pipeline, **kw))
+
+    return op
+
+
+@pytest.mark.parametrize(
+    ("name", "pipeline", "index"), _SBE_SHAPES, ids=[s[0] for s in _SBE_SHAPES]
+)
+def test_a_slot_based_pipeline_pings_from_its_stages(
+    servers: dict[str, Any], name: str, pipeline: list[dict], index: bool
+) -> None:
+    """At one iteration `numYields` is the pings: mongod's are the stages',
+    not the executor's, and this server's are the same."""
+    _set(servers, 1)
+    for n in (0, 1, 3, 10):
+        got = {
+            "rust": _yields(servers["rust"], False, n, _pipeline(pipeline), index),
+            "mongod": _yields(servers["mongod"], True, n, _pipeline(pipeline), index),
+        }
+        if name in _ADMISSIONS_DIFFER:
+            got = {k: [v[0][:2], v[-1]] for k, v in got.items()}
+        same({"n": n, "answer": got["rust"]}, {"n": n, "answer": got["mongod"]})
+
+
+@pytest.mark.parametrize("iterations", [2, 3, 10])
+def test_the_pings_of_a_slot_based_pipeline_yield_every_iterations(
+    servers: dict[str, Any], iterations: int
+) -> None:
+    """The tracker starts again at each yield, so the yields are the pings
+    over the iterations, the scan's and the groups' alike."""
+    _set(servers, iterations)
+    for n in (0, 5, 30, 100):
+        op = _pipeline([_GROUP])
+        got = {
+            "rust": _yields(servers["rust"], False, n, op, False),
+            "mongod": _yields(servers["mongod"], True, n, op, False),
+        }
+        same({"n": n, "answer": got["rust"]}, {"n": n, "answer": got["mongod"]})
+
+
+@pytest.mark.parametrize(
+    ("name", "pipeline", "index"), _SBE_UNMODELLED, ids=[s[0] for s in _SBE_UNMODELLED]
+)
+def test_a_slot_based_pipeline_this_server_cannot_count_prints_no_yields(
+    servers: dict[str, Any], name: str, pipeline: list[dict], index: bool
+) -> None:
+    """mongod prints its count; this server, which does not model the
+    pipeline's pings, prints none (the line's and the entry's), not a figure
+    that is wrong."""
+    _set(servers, 1)
+    for n in (3, 10):
+        mongod = _yields(servers["mongod"], True, n, _pipeline(pipeline), index)
+        rust = _yields(servers["rust"], False, n, _pipeline(pipeline), index)
+        assert mongod[0][1] is not None, mongod
+        assert rust[0][1] is None, rust
+        assert rust[-1] is None, rust
+
+
+def test_a_cursor_left_open_over_a_slot_based_pipeline_prints_no_yields(
+    servers: dict[str, Any],
+) -> None:
+    """The pings of a batch that did not take the whole result fall in the
+    `getMore`s, which this server does not model: the opening command and
+    each `getMore` print none; mongod prints each one's pings."""
+    _set(servers, 1)
+    op = _pipeline([{"$group": {"_id": "$x"}}], batchSize=2)
+    mongod = _yields(servers["mongod"], True, 10, op, False)
+    rust = _yields(servers["rust"], False, 10, op, False)
+    assert len(rust) == len(mongod) and len(mongod) > 3
+    assert all(r[1] is None for r in rust[:-1] if isinstance(r, tuple)), rust
+    assert all(m[1] is not None for m in mongod[:-1] if isinstance(m, tuple)), mongod
+
+
+def test_yields_print_with_no_iterations_set_whatever_the_pipeline(
+    servers: dict[str, Any],
+) -> None:
+    """Only a count of pings goes unmodelled: by default `numYields` is
+    time's, and printed for every pipeline."""
+    _set(servers, -1)
+    for pipeline in (
+        [_GROUP],
+        [{"$lookup": {"from": "c", "localField": "y", "foreignField": "y", "as": "j"}}],
+    ):
+        for c, is_mongod in ((servers["rust"], False), (servers["mongod"], True)):
+            lines = _yields(c, is_mongod, 5, _pipeline(pipeline), False)
+            assert lines[0][1] == 0, lines
+            assert lines[-1] == 0, lines
+
+
+@pytest.mark.parametrize("iterations", [3, 10])
+@pytest.mark.parametrize(
+    ("name", "pipeline"),
+    [
+        ("addfields", [{"$addFields": {"q": 1}}]),
+        ("match_addfields", [{"$match": {"y": 1}}, {"$addFields": {"q": 1}}]),
+    ],
+)
+def test_a_yield_inside_the_cursor_stage_takes_a_second_admission(
+    servers: dict[str, Any], iterations: int, name: str, pipeline: list[dict]
+) -> None:
+    """The cursor stage takes the global IS and an execution ticket for each
+    buffer it loads, and a yield of the plan it reads returns that ticket and
+    takes another: one admission more for each yield, in the command that
+    loads the buffer and in each `getMore` that loads another. Batches of
+    five over 40 and 100 documents load buffers of 32, then 64, so that the
+    first command, a `getMore` in the middle and the last each yield."""
+    _set(servers, iterations)
+    for n in (40, 100):
+        op = _pipeline(pipeline, batchSize=5)
+        got = {
+            "rust": _yields(servers["rust"], False, n, op, False),
+            "mongod": _yields(servers["mongod"], True, n, op, False),
+        }
+        same({"n": n, "answer": got["rust"]}, {"n": n, "answer": got["mongod"]})
+
+
+def test_groups_read_through_a_cursor_stage_load_in_buffers(servers: dict[str, Any]) -> None:
+    """Behind the pushed stages a cursor stage loads buffers of 32 results,
+    and mongod's tracker starts again at each load: at more than one
+    iteration 32 or more results are not counted (no `numYields`), fewer are
+    one load, whose pings are counted; at one iteration every ping yields
+    and the restarts change nothing. With no stage behind them there is no cursor stage and the
+    groups ping as the batch pulls them, whatever their number."""
+    for iterations in (1, 3):
+        _set(servers, iterations)
+        for n in (5, 31, 100):
+            for tail in ([], [{"$addFields": {"q": 1}}]):
+                op = _pipeline([{"$group": {"_id": "$x", "c": {"$sum": 1}}}, *tail])
+                rust = _yields(servers["rust"], False, n, op, False)
+                mongod = _yields(servers["mongod"], True, n, op, False)
+                if tail and n >= 32 and iterations > 1:
+                    assert rust[0][1] is None and mongod[0][1] is not None, (n, rust, mongod)
+                else:
+                    same(
+                        {"i": iterations, "n": n, "tail": bool(tail), "answer": rust},
+                        {"i": iterations, "n": n, "tail": bool(tail), "answer": mongod},
+                    )

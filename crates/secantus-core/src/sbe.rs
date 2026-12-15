@@ -25,10 +25,24 @@
 use crate::fallback::Fallback;
 use crate::vars::Vars;
 use bson::{Bson, Document};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 thread_local! {
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static RAN: RefCell<Vec<(String, usize)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A stage that ran in SBE passed `out` documents on (the pipeline runner
+/// notes each one as it runs), for the command layer's count of the yield
+/// policy's pings (RM-355): a slot-based stage pings it once for each
+/// document it returns and once more at its end.
+pub fn note_ran(name: &str, out: usize) {
+    RAN.with(|r| r.borrow_mut().push((name.to_string(), out)));
+}
+
+/// The stages [`note_ran`] kept, in the order they ran.
+pub fn take_ran() -> Vec<(String, usize)> {
+    RAN.with(|r| std::mem::take(&mut *r.borrow_mut()))
 }
 
 /// Whether the stage evaluating now runs in SBE.

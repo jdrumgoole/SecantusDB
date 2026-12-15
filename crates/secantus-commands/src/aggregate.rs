@@ -754,6 +754,8 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let mut read_pipeline: Vec<Bson> = Vec::new();
     // Whether the leading `$sort` blocks, for the pipeline run below.
     let mut leading_guard: Option<secantus_core::aggregate::LeadingSort> = None;
+    // The pipeline's front runs in mongod's slot-based engine (RM-355).
+    let mut sbe_front = false;
     // The pipeline's last stage reads what mongod's slot-based engine
     // ran through its cursor stage: a `$sort` after a `$group`, or the
     // `$sort` or `$project` of a `$bucket`, `$sortByCount` or `$count`
@@ -953,6 +955,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                                         .map_err(|f| parse_error(None, &f))?;
                                 }
                                 sbe_read = true;
+                                sbe_front = true;
                                 let end = n - (hoisted.len() - rest.len());
                                 (filter, mark_sbe(rest, end))
                             }
@@ -1139,7 +1142,12 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         collation: collation.as_ref(),
                         vars: &vars,
                         limit,
-                        asked: Default::default(),
+                        // A count of keys is SBE's `ixseek`, which pings
+                        // the yield policy as its stages do (RM-355).
+                        asked: crate::near::Asked {
+                            sbe: sbe_read,
+                            ..Default::default()
+                        },
                     };
                     if counts_keys {
                         if let Some((counted, summary)) = crate::explain::order::count_scanned(
@@ -1618,6 +1626,12 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let total = result.len();
     let (first_batch, mut cursor_id) =
         split_docs_into_cursor_checked(result, batch_size, &ns, cursors, false, Some(&prefix))?;
+    if sbe_front {
+        settle_sbe_yields(&working_pipeline, first_batch.len(), cursor_id, batch_size)?;
+        if cursor_id != 0 {
+            cursors.update_counts(cursor_id, |c| c.yields_unmodelled = true);
+        }
+    }
     // A query-layer sort is reported once for each buffer the cursor stage
     // loaded from it for this batch (RM-326): in the operation's own counts,
     // never in what `explain` says of its stages. A cursor left open loads
@@ -2044,6 +2058,90 @@ pub(crate) fn express_get_more_check(doc: &Document, ctx: &CommandContext) {
 
 /// `aggregate` run for its first batch inside another command: a streamed
 /// batch, which the reply would carry beside it, put back in the reply.
+/// The yield policy's pings of a pipeline whose front mongod runs in its
+/// slot-based engine, past those the read made (RM-355; `plan_executor_
+/// sbe.cpp`'s executor pings none of its own, the stages do:
+/// `checkForInterruptAndYield` at the top of a `ScanStage`'s, an index
+/// scan's, a sort's and a `HashAggStage`'s `getNext`). A hash aggregation
+/// is called once for each group it returns and once more for its end, by
+/// whatever reads it: the next `$group` pushed down, or the cursor stage.
+///
+/// Counted when the first batch took the whole result and nothing behind
+/// the pushed stages stops pulling early (a `$limit`), so each stage was
+/// pulled to its end. Anything else, a stage this does not model, or a read
+/// that did not ping as the slot-based engine does, leaves the operation's
+/// `numYields` unknown: its line prints none.
+fn settle_sbe_yields(
+    pipeline: &[Bson],
+    returned: usize,
+    cursor_id: i64,
+    batch_size: i64,
+) -> Result<(), CommandError> {
+    use secantus_core::deadline;
+    let ran = secantus_core::sbe::take_ran();
+    if deadline::yield_iterations() < 0 {
+        return Ok(());
+    }
+    let wanted = if batch_size < 0 {
+        DEFAULT_BATCH_SIZE as usize
+    } else {
+        batch_size as usize
+    };
+    let drained = cursor_id == 0 && returned < wanted;
+    // Stages behind the pushed ones read them through the cursor stage,
+    // which loads its buffers of 32 documents, then twice as many, until
+    // one is not filled (`DocumentSourceCursor::pullDataFromExecutor`):
+    // fewer than 32 results are all read, and the end found, whatever the
+    // stages behind them take (a `$limit` among them, measured 8.2.11). The
+    // plan executor's tracker starts again at each load (`restoreState`),
+    // which this does not model: so, at more than one iteration (at one,
+    // every ping yields, restarted or not), no count from 32.
+    let behind = pipeline
+        .iter()
+        .rev()
+        .take_while(|s| stage_name(s) != secantus_core::sbe::ENGINE_STAGE)
+        .count();
+    let results = ran.last().map_or(usize::MAX, |(_, out)| *out);
+    let loads_again =
+        behind > 0 && results >= CURSOR_STAGE_FIRST_BUFFER && deadline::yield_iterations() > 1;
+    // The stages between the engine's markers, which the run noted if it
+    // ran them: a `$lookup` among them is run apart and noted by no one.
+    let mut inside = false;
+    let mut modelled = true;
+    for s in pipeline {
+        let name = stage_name(s);
+        if name == secantus_core::sbe::ENGINE_STAGE {
+            inside = s
+                .as_document()
+                .and_then(|d| d.get(name))
+                .is_some_and(|v| *v == Bson::Boolean(true));
+        } else if inside
+            && !matches!(
+                name,
+                "$group" | "$count" | "$sortByCount" | "$bucket" | "$project" | "$unset"
+            )
+        {
+            modelled = false;
+        }
+    }
+    let mut pings = modelled.then_some(0usize);
+    for (name, out) in &ran {
+        pings = match (name.as_str(), pings) {
+            ("$group" | "$count" | "$sortByCount" | "$bucket", Some(n)) => Some(n + out + 1),
+            // The find layer's own, which pings nowhere.
+            ("$project" | "$unset", n) => n,
+            _ => None,
+        };
+    }
+    match pings {
+        Some(n) if drained && !loads_again && deadline::is_sbe_front_pinged() => {
+            deadline::work_units(n as i64)?;
+        }
+        _ => deadline::yields_unmodelled(),
+    }
+    Ok(())
+}
+
 pub(crate) fn aggregate_inline(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let mut reply = aggregate(doc, ctx)?;
     if let Some(pending) = ctx.pending_batch.take() {

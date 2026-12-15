@@ -281,6 +281,11 @@ impl Drop for OnClose {
 /// bytes to `metrics.query.sort` again.
 #[derive(Debug, Clone, Default)]
 pub struct CursorCounts {
+    /// A pipeline mongod's slot-based engine runs, whose first batch took
+    /// less than the whole result: the pings that make `numYields` fall in
+    /// its `getMore`s as the stages are pulled, which are not modelled
+    /// (RM-355), so every command on it reports none.
+    pub yields_unmodelled: bool,
     /// The command that opened a cursor whose documents were all read for
     /// its first batch (a pipeline that blocks): its `getMore`s name it as
     /// a streaming cursor's do.
@@ -901,6 +906,16 @@ impl CursorRegistry {
         if let Some(e) = inner.cursors.get_mut(&cursor_id) {
             e.locks_internally = true;
         }
+    }
+
+    /// Whether the yields of the commands on `cursor_id` are not modelled
+    /// ([`CursorCounts::yields_unmodelled`]).
+    pub fn yields_unmodelled(&self, cursor_id: i64) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .cursors
+            .get(&cursor_id)
+            .is_some_and(|e| e.counts.yields_unmodelled)
     }
 
     /// Whether a `getMore` of `cursor_id` takes no lock of its own, its

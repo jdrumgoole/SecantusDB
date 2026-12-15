@@ -3719,6 +3719,9 @@ pub(crate) fn count_scanned(
         return Ok(None);
     };
     stream.count_as_sbe();
+    if ask.asked.sbe {
+        stream.pings_as_sbe();
+    }
     let all = stream.read_all(storage)?;
     // An empty BSON document: its length, 5, and its terminator.
     let empty = vec![5_u8, 0, 0, 0, 0];
@@ -3780,6 +3783,9 @@ pub(crate) fn find_counted(
     else {
         return Ok(None);
     };
+    if ask.asked.sbe {
+        stream.pings_as_sbe();
+    }
     if let Some(trial) = trial {
         let _active = secantus_core::collation::activate(ask.collation);
         stream.buffer_trial(

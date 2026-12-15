@@ -109,7 +109,12 @@ pub fn apply_pipeline(
             .collect()
     };
     let mut i = 0;
+    // The stage that ran in SBE before this iteration.
+    let mut ran_in_sbe: Option<&str> = None;
     while i < pipeline.len() {
+        if let Some(name) = ran_in_sbe.take() {
+            crate::sbe::note_ran(name, docs.len());
+        }
         note_read(&mut cursor_read, i, &docs);
         keeper.reach(i, docs.len());
         let Bson::Document(s) = &pipeline[i] else {
@@ -119,6 +124,9 @@ pub fn apply_pipeline(
             return Err(Fallback::Defer); // Python raises; defer so it raises there
         }
         let (name, spec) = s.iter().next().unwrap();
+        if crate::sbe::active() && name != crate::sbe::ENGINE_STAGE {
+            ran_in_sbe = Some(name.as_str());
+        }
         // A later stage that reads the sort key keeps mongod 8.2.11 from
         // pruning the documents a `$replaceRoot` / `$replaceWith` reads, so
         // its 40228 names the WHOLE input document (RM-623).
@@ -702,6 +710,9 @@ pub fn apply_pipeline(
             stores = Some(group::output_stores(spec, &docs));
         }
         i += 1;
+    }
+    if let Some(name) = ran_in_sbe.take() {
+        crate::sbe::note_ran(name, docs.len());
     }
     note_read(&mut cursor_read, pipeline.len(), &docs);
     keeper.reach(pipeline.len(), docs.len());
