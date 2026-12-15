@@ -447,7 +447,19 @@ pub(super) fn scan(
         return fetch_scan(front, seek, uuid, fields, slots);
     }
     if let Some(seek) = &front.seek {
-        if front.filter.is_some() || skip > 0 || limited {
+        let paged = skip > 0 || limited;
+        // A paged scan of a group that reads no field is a bare `IXSCAN`
+        // under its `SKIP` and `LIMIT`, one interval, one key per entry
+        // (RM-10022; several intervals, a generic scan and a multikey
+        // index are not measured paged).
+        if front.filter.is_some()
+            || (paged
+                && (seek.intervals.len() != 1
+                    || seek.generic.is_some()
+                    || seek.keys.multikey
+                    || seek.keys.backward
+                    || !fields.is_empty()))
+        {
             return None;
         }
         // Fields an index scan with no fetch gives: the group's
@@ -456,11 +468,14 @@ pub(super) fn scan(
         if !fields.is_empty() {
             return covered_scan(seek, uuid, fields, slots);
         }
+        // A skip with a limit directly over it takes its constant first.
+        let merged_skip = (skip > 0 && limited).then(|| slots.next());
         let several = interval_slots(seek, slots);
         let record_id = slots.next();
         // A `COUNT_SCAN` reads one interval; several points stay an
-        // `IXSCAN` (RM-862).
-        let stage = if several.is_some() {
+        // `IXSCAN` (RM-862), and so does a paged scan, which no
+        // `COUNT_SCAN` serves (RM-10022).
+        let stage = if several.is_some() || paged {
             "IXSCAN"
         } else {
             "COUNT_SCAN"
@@ -469,6 +484,39 @@ pub(super) fn scan(
         query_plan.extend(seek.described.clone());
         let mut env = Vec::new();
         let root = index_seeks(seek, uuid, several, record_id, None, vec![], &mut env);
+        let (root, query_plan) = if paged {
+            let mut query_plan = query_plan;
+            if skip > 0 {
+                query_plan = doc! {
+                    "stage": "SKIP",
+                    "planNodeId": 2,
+                    "skipAmount": super::number(skip),
+                    "inputStage": query_plan,
+                };
+            }
+            if limited {
+                query_plan = doc! {
+                    "stage": "LIMIT",
+                    "planNodeId": front.nodes() as i32,
+                    "limitAmount": super::number(limit),
+                    "inputStage": query_plan,
+                };
+            }
+            let skip_at = (skip > 0).then(|| (merged_skip.unwrap_or_else(|| slots.next()), skip));
+            let limit_at = limited.then(|| (slots.next(), limit));
+            env.extend(skip_at.map(|(s, n)| (s, n.to_string())));
+            env.extend(limit_at.map(|(s, n)| (s, n.to_string())));
+            env.sort();
+            let root = Stage::LimitSkip {
+                node: front.nodes(),
+                limit: limit_at,
+                skip: skip_at,
+                input: Box::new(root),
+            };
+            (root, query_plan)
+        } else {
+            (root, query_plan)
+        };
         // A multikey index returns a document once for each of its keys
         // between the ends, counted once (measured 8.2.11, RM-1018).
         let root = if seek.keys.multikey {
@@ -954,7 +1002,10 @@ fn projected_scan(
     fields: BTreeSet<String>,
     slots: &mut Slots,
 ) -> Option<Scanned> {
-    if front.seek.is_some() || fields.contains("_id") {
+    // Over a fetch of an index scan (RM-10022) the skip is planned under
+    // the `FETCH`, and the projection is not a stage of the slot plan
+    // either; a covered scan has no fetch to project over.
+    if fields.contains("_id") || front.seek.as_ref().is_some_and(|s| !s.fetched) {
         return None;
     }
     let under = Front {
@@ -964,7 +1015,7 @@ fn projected_scan(
         skip: front.skip,
         limit: 0,
         spent: false,
-        seek: None,
+        seek: front.seek.clone(),
     };
     let mut transform = Document::new();
     for f in &fields {
@@ -998,7 +1049,16 @@ fn projected_scan(
     Some(scanned)
 }
 
-pub(super) fn build(group: &Document, uuid: &str, last: bool, front: &Front) -> Option<Plan> {
+/// The plan for `group` over `front`; `sort`: the query sorts on those keys
+/// (fields, `true`: descending) and pages the result (RM-10022), a blocking
+/// `SORT` the group reads from.
+pub(super) fn build(
+    group: &Document,
+    uuid: &str,
+    last: bool,
+    front: &Front,
+    sort: Option<&[(String, bool)]>,
+) -> Option<Plan> {
     let (id, accs) = parse(group)?;
     let mut args: Vec<&Arg> = match &id {
         Id::One(a) => vec![a],
@@ -1046,9 +1106,46 @@ pub(super) fn build(group: &Document, uuid: &str, last: bool, front: &Front) -> 
     // The query's nodes: the scan, then a SKIP, the dependency projection
     // pushdown puts under the group when it needs a finite set of fields,
     // and a LIMIT. The projection of top-level fields builds no SBE stage.
-    let node: u32 = front.nodes() + 1 + u32::from(projected);
-
     let mut slots = Slots(0);
+    let (node, scanned) = match sort {
+        Some(keys) => {
+            // A sort whose limit or skip pages it keeps no projection of
+            // the group's fields (measured 8.2.11, 2026-12-15); the
+            // unpaged one has one under the sort, not built here.
+            if whole_document
+                || !paths.is_empty()
+                || fields.contains("_id")
+                || !(front.skip > 0 || front.limited())
+                || front.seek.is_some()
+                || front.range.is_some()
+            {
+                return None;
+            }
+            let (under, scan_fields) =
+                super::find::sorted_for(uuid, front, keys, None, false, &mut slots, Some(&fields))?;
+            let node = under.node + 1 + u32::from(projected);
+            (
+                node,
+                Scanned {
+                    root: under.plan.root,
+                    record: 0,
+                    fields: scan_fields,
+                    env: under.plan.env,
+                    query_plan: under.plan.query_plan,
+                    collator: None,
+                },
+            )
+        }
+        None => {
+            let node: u32 = front.nodes() + 1 + u32::from(projected);
+            let scanned = if projected && front.limited() {
+                projected_scan(front, uuid, fields, &mut slots)?
+            } else {
+                scan(front, uuid, fields, &mut slots)?
+            };
+            (node, scanned)
+        }
+    };
     let Scanned {
         mut root,
         record,
@@ -1056,11 +1153,7 @@ pub(super) fn build(group: &Document, uuid: &str, last: bool, front: &Front) -> 
         env,
         query_plan,
         ..
-    } = if projected && front.limited() {
-        projected_scan(front, uuid, fields, &mut slots)?
-    } else {
-        scan(front, uuid, fields, &mut slots)?
-    };
+    } = scanned;
     let field_slot = |f: &str| scan_fields.iter().find(|(n, _)| n == f).map(|(_, s)| *s);
 
     // The dotted path: `traverseP` over its top-level field, one lambda per
@@ -1675,7 +1768,7 @@ mod tests {
             seek: None,
             range: None,
         };
-        let plan = build(&group, "u", false, &front).expect("built");
+        let plan = build(&group, "u", false, &front, None).expect("built");
         let wp = plan.winning_plan(false);
         wp.get_document("slotBasedPlan")
             .unwrap()

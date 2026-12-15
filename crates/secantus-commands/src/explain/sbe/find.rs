@@ -1005,6 +1005,22 @@ pub(super) fn sorted(
     collated: bool,
     slots: &mut Slots,
 ) -> Option<Under> {
+    sorted_for(uuid, front, keys, spec, collated, slots, None).map(|(under, _)| under)
+}
+
+/// [`sorted`] under a `$group` that reads `group`'s fields (RM-10022): no
+/// projection, the scan reads the keys' fields and the group's in name
+/// order, and the sort carries the group's fields' slots, which come back
+/// with the plan.
+pub(super) fn sorted_for(
+    uuid: &str,
+    front: &Front,
+    keys: &[(String, bool)],
+    spec: Option<&Document>,
+    collated: bool,
+    slots: &mut Slots,
+    group: Option<&BTreeSet<String>>,
+) -> Option<(Under, Vec<(String, Slot)>)> {
     let p = match spec.filter(|p| !p.is_empty()) {
         Some(spec) => Some(projection(spec)?),
         None => None,
@@ -1052,6 +1068,12 @@ pub(super) fn sorted(
     }
     if let Some(field) = p.as_ref().and_then(Projection::single) {
         read.insert(field.name.clone());
+    }
+    if let Some(reads) = group {
+        if p.is_some() || reads.iter().any(|f| f.contains('.')) {
+            return None;
+        }
+        read.extend(reads.iter().cloned());
     }
     let Scanned {
         root,
@@ -1197,7 +1219,8 @@ pub(super) fn sorted(
         env.push((s, front.skip.to_string()));
         (s, front.skip)
     });
-    let limit = (front.limit > 0).then(|| {
+    // A spent limit is a limit of 0, which the sort's top-k still counts.
+    let limit = front.limited().then(|| {
         let s = slots.next();
         env.push((s, front.limit.to_string()));
         (s, front.limit)
@@ -1218,10 +1241,17 @@ pub(super) fn sorted(
         }
         (limit, _) => (limit, None),
     };
+    let outputs: Vec<Slot> = match group {
+        Some(reads) => reads
+            .iter()
+            .map(|f| fields.iter().find(|(n, _)| n == f).map(|(_, s)| *s))
+            .collect::<Option<_>>()?,
+        None => vec![carried],
+    };
     let root = Stage::Sort {
         node,
         keys: sort_keys,
-        outputs: vec![carried],
+        outputs,
         limit,
         limit_expr,
         input: Box::new(project),
@@ -1265,20 +1295,23 @@ pub(super) fn sorted(
     };
     let top = top + u32::from(after.is_some());
     // `let_frame` is the second frame after those taken so far.
-    let paged = front.skip > 0 && front.limit > 0;
-    Some(Under {
-        plan: Plan {
-            root,
-            result,
-            env,
-            query_plan,
-            eof: false,
-            collation: None,
+    let paged = front.skip > 0 && front.limited();
+    Some((
+        Under {
+            plan: Plan {
+                root,
+                result,
+                env,
+                query_plan,
+                eof: false,
+                collation: None,
+            },
+            node: top,
+            frames: let_frame - 2 + if paged { 2 } else { 0 },
+            collator,
         },
-        node: top,
-        frames: let_frame - 2 + if paged { 2 } else { 0 },
-        collator,
-    })
+        fields,
+    ))
 }
 
 /// The plan for the `find` whose query is `front`, an index scan that

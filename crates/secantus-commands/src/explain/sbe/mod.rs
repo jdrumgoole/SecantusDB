@@ -71,8 +71,14 @@ pub(crate) struct Plan {
 /// of the collection whose UUID is `uuid`; `last`: nothing classic follows,
 /// so the result is a BSON object (`newBsonObj`) rather than an SBE one
 /// (`newObj`). `None` when the group is outside what is built here.
-pub(crate) fn group_plan(group: &Document, uuid: &str, last: bool, front: &Front) -> Option<Plan> {
-    group::build(group, uuid, last, front)
+pub(crate) fn group_plan(
+    group: &Document,
+    uuid: &str,
+    last: bool,
+    front: &Front,
+    sort: Option<&[(String, bool)]>,
+) -> Option<Plan> {
+    group::build(group, uuid, last, front, sort)
 }
 
 /// The plan for a `find` whose query is `front` and whose projection is

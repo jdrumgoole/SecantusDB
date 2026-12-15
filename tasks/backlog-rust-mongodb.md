@@ -3390,20 +3390,20 @@ Each was measured by running the same writes on mongod 8.2.11 and on
 
 ## Found with RM-1101 (2026-12-15)
 
-- [ ] **A `$group` or `$count` over a paged index scan or a `$sort` is not
-      planned by the slot-based engine, so the spent `$limit` / `$skip`
-      pair in front of it explains as the classic plan alone.** The
-      `$skip` that takes every document a `$limit` ahead of it passes
-      explains as mongod's `LIMIT` 0 over `SKIP` 5 in front of a `$group`,
-      `$count` and `$lookup` over a collection scan since 2026-12-15
-      (`sbe::Front::spent`, RM-10022). What is left is not about the spent
-      limit: `[{$match: {y: 3}}, {$limit: 5}, {$skip: 2}, {$group: ...}]`
-      (an `IXSCAN` under a `FETCH` the `$match` takes, and `$count` over
-      the bare `IXSCAN`, mongod: `GROUP` over `LIMIT` over `SKIP`, 0
-      documents examined, the keys read) and `[{$sort: {x: 1}}, {$limit:
-      5}, {$skip: 2}, {$group: ...}]` (`GROUP` over `SKIP` over `SORT`)
-      print the classic plan with no `GROUP`, for a limit and a skip as
-      for the spent pair; `$count` there also examines the 3 documents
-      mongod's slot plan never fetches. Probed 8.2.11, 2026-12-15.
-      Verify: tests/backlog/test_rm_limit_then_skip_plan.py::test_a_paged_group_over_an_index_or_a_sort_is_planned_by_the_slot_based_engine
+- [ ] **A `$group` or `$count` over some paged index scans, a sort an index
+      serves, or a sort with no limit is not planned by the slot-based
+      engine.** A group over a paged index scan (a `FETCH` of an `IXSCAN`
+      with no filter of its own, or a bare `IXSCAN` for a `$count`) and
+      over a `$sort` with a `$limit` or `$skip` on a collection scan prints
+      mongod's slot plan since 2026-12-15 (`sbe::group::build`,
+      `paged_group_seek`). Four shapes still print the classic plan with no
+      `GROUP`: a `$count` over an index scan of several intervals (`$in`),
+      a group that reads each document whole (`$$ROOT`) over a paged index
+      scan, a `$sort` an index serves or a blocking sort over an index scan,
+      and a `$sort` with no `$limit` / `$skip` (mongod's group has a
+      `PROJECTION_SIMPLE` under the `SORT`), with or without a skip. Probed
+      8.2.11, 2026-12-15. The paged sort with both a skip and a limit is
+      checked on Linux x86_64 only (arm64 mongod numbers the limit's slot
+      before the skip's).
+      Verify: tests/backlog/test_rm_limit_then_skip_plan.py::test_a_group_over_the_other_shapes_of_a_paged_scan_or_a_sort
       Backlog-ID: RM-10022

@@ -364,7 +364,7 @@ pub(super) fn build(
             {
                 return None;
             }
-            let plan = super::group::build(g, uuid, false, front)?;
+            let plan = super::group::build(g, uuid, false, front, None)?;
             let node = u32::try_from(plan.query_plan.get_i32("planNodeId").ok()?).ok()?;
             slots = Slots(plan.result);
             Under {
