@@ -10,6 +10,8 @@ import pytest
 
 def _stages(plan: dict) -> list:
     out = []
+    # A plan the slot-based engine runs wraps the classic one.
+    plan = plan.get("queryPlan", plan)
     while plan:
         out.append((plan["stage"], plan.get("limitAmount", plan.get("skipAmount"))))
         plan = plan.get("inputStage")
