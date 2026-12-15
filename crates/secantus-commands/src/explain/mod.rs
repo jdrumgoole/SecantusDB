@@ -3277,8 +3277,11 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             let on = sbe::Front {
                 parsed,
                 filter,
-                skip: s.read_skip(),
+                // mongod's `LIMIT` 0 over a `SKIP`: the group's plan prints
+                // the spent limit (RM-10022).
+                skip: s.skip,
                 limit: s.limit,
+                spent: s.spent,
                 seek,
                 range: range.map(|(r, _)| r),
             };
@@ -3636,6 +3639,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 filter,
                 skip: s.read_skip(),
                 limit: s.limit,
+                spent: false,
                 seek,
             };
             let uuid = crate::admin::collection_uuid_text(storage, &db, &s.coll);
@@ -4792,6 +4796,7 @@ pub(crate) fn lookup_interrupt_calls(
         filter: None,
         skip: 0,
         limit: 0,
+        spent: false,
         seek: None,
         range: None,
     };

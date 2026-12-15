@@ -3390,25 +3390,20 @@ Each was measured by running the same writes on mongod 8.2.11 and on
 
 ## Found with RM-1101 (2026-12-15)
 
-- [ ] **A `$skip` that takes every document a `$limit` ahead of it passes
-      explains as a `SKIP` of 2305843009213693951 in front of a stage
-      mongod's slot-based engine takes.** mongod 8.2.11 folds `[{$limit: 5},
-      {$skip: 9}, {$group: {_id: "$x"}}]` (and a `$count`, a `$lookup`, a
-      `$group` behind a `$match` on an index) into `GROUP` over `LIMIT` 0
-      over `SKIP` 5 over the scan, which examines the 5 documents the limit
-      lets through (the slot-based engine reads them; the classic plan of
-      the same two stages alone examines none); this server prints a `SKIP`
-      of 2305843009213693951 and examines all 40. The classic plans (a
-      `$limit` and a `$skip` alone, behind a `$match` or a `$sort`, before a
-      `$project`, `$addFields`, `$unwind`, `$facet`) agree since 2026-12-15
-      (`Shape::spent`, `plan::Query::spent`), and the documents and interrupt
-      checks of a read of the pipeline were never wrong
-      (`pipeline_canonical` still gives it a skip past every document, which
-      its executors take for the empty limit). What is left is
-      `sbe::Front`, which `read_skip` still hands that skip: its plan strings
-      (`skip` and `limit` slots, `sbe/group.rs`, `sbe/find.rs`) take a limit
-      of 0 for none, so a faithful print wants the front to carry the spent
-      limit and mongod's SBE read of 5 documents modelled, probed against
-      `explain` of each of the stages above.
-      Verify: tests/backlog/test_rm_limit_then_skip_plan.py::test_a_skip_past_a_limit_in_front_of_a_group_explains_as_a_limit_of_0_over_a_skip
+- [ ] **A `$group` or `$count` over a paged index scan or a `$sort` is not
+      planned by the slot-based engine, so the spent `$limit` / `$skip`
+      pair in front of it explains as the classic plan alone.** The
+      `$skip` that takes every document a `$limit` ahead of it passes
+      explains as mongod's `LIMIT` 0 over `SKIP` 5 in front of a `$group`,
+      `$count` and `$lookup` over a collection scan since 2026-12-15
+      (`sbe::Front::spent`, RM-10022). What is left is not about the spent
+      limit: `[{$match: {y: 3}}, {$limit: 5}, {$skip: 2}, {$group: ...}]`
+      (an `IXSCAN` under a `FETCH` the `$match` takes, and `$count` over
+      the bare `IXSCAN`, mongod: `GROUP` over `LIMIT` over `SKIP`, 0
+      documents examined, the keys read) and `[{$sort: {x: 1}}, {$limit:
+      5}, {$skip: 2}, {$group: ...}]` (`GROUP` over `SKIP` over `SORT`)
+      print the classic plan with no `GROUP`, for a limit and a skip as
+      for the spent pair; `$count` there also examines the 3 documents
+      mongod's slot plan never fetches. Probed 8.2.11, 2026-12-15.
+      Verify: tests/backlog/test_rm_limit_then_skip_plan.py::test_a_paged_group_over_an_index_or_a_sort_is_planned_by_the_slot_based_engine
       Backlog-ID: RM-10022
