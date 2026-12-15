@@ -48,6 +48,7 @@ pub(crate) fn scan_values(
         projection: None,
         skip: 0,
         limit: 0,
+        spent: false,
         hint,
         collation: ask.collation,
         min_max: false,

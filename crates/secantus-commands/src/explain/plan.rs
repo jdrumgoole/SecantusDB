@@ -325,6 +325,10 @@ pub(crate) struct Query<'a> {
     pub projection: Option<&'a Document>,
     pub skip: i64,
     pub limit: i64,
+    /// The limit is 0, as a pipeline's `$limit` behind which a `$skip` took
+    /// every document leaves it ([`super::shape::Shape::spent`]): `limit: 0`
+    /// alone is no limit.
+    pub spent: bool,
     pub hint: Hint,
     pub collation: Option<&'a Collation>,
     pub min_max: bool,
@@ -3593,6 +3597,7 @@ fn hinted_scan_exists(
         projection: None,
         skip: 0,
         limit: 0,
+        spent: false,
         hint: Hint::Index(name.to_string()),
         collation: None,
         min_max: false,
@@ -6125,7 +6130,10 @@ fn wrap(a: Access, q: &Query) -> Node {
             }
             _ => false,
         };
-    let absorbed = (q.limit > 0).then_some(q.limit + q.skip);
+    // A spent limit is a limit of 0: a sort keeps the documents the skip
+    // takes, and nothing past them (measured 8.2.11, RM-10022: `SKIP` 5 over
+    // `SORT` of 5).
+    let absorbed = (q.limit > 0 || q.spent).then_some(q.limit + q.skip);
     let keeps_metadata = keeps_metadata(q, q_projection);
     let sort_node = |input: Node, on_keys: bool| Node::Sort {
         pattern: blocking.cloned().unwrap_or_default(),
@@ -6236,7 +6244,7 @@ fn wrap(a: Access, q: &Query) -> Node {
         }
         node = Node::ReturnKey(Box::new(node));
     }
-    if q.limit > 0 && (blocking.is_none() || absorbed.is_none()) {
+    if (q.limit > 0 || q.spent) && (blocking.is_none() || absorbed.is_none()) {
         node = Node::Limit(q.limit, Box::new(node));
     }
     if a.subplan {

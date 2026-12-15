@@ -214,7 +214,7 @@ fn with_canonical(ns: &str, s: &Shape, print: impl Fn(&CanonicalQuery) -> String
         sort: s.sort.as_ref(),
         projection: s.projection.as_ref(),
         skip: Some(s.skip),
-        limit: Some(s.limit),
+        limit: Some(if s.spent { 0 } else { s.limit }),
         collation: if s.pipeline {
             named.or(Some(&simple))
         } else {
@@ -335,6 +335,7 @@ pub(crate) fn plans_table_scan(
         projection: None,
         skip: 0,
         limit: 0,
+        spent: false,
         hint: hint.clone(),
         collation,
         min_max: false,
@@ -429,6 +430,7 @@ pub(crate) fn bucket_access(
         projection: None,
         skip: 0,
         limit: 0,
+        spent: false,
         hint: hint.clone(),
         collation,
         min_max: false,
@@ -878,12 +880,21 @@ pub(crate) fn pipeline_canonical(coll: &str, pipeline: &[Bson]) -> PipelineQuery
         };
     };
     shape::absorb(&mut s, &stages);
+    // What reads the pipeline takes a limit of 0 for none, so a spent limit
+    // is a skip past every document there is: the same documents, none, and
+    // the same interrupt checks as mongod's `LIMIT` 0 over `SKIP` (RM-1101);
+    // only `explain` prints the plan (RM-10022).
+    let (skip, limit) = if s.spent {
+        (shape::EVERY_DOCUMENT, 0)
+    } else {
+        (s.skip, s.limit)
+    };
     PipelineQuery {
         filter: s.filter,
         sort: s.sort,
         projection: s.projection,
-        skip: s.skip,
-        limit: s.limit,
+        skip,
+        limit,
         rest: s.rest.into_iter().map(Bson::Document).collect(),
         projection_stage: s.projection_stage.map(Bson::Document),
     }
@@ -1281,6 +1292,7 @@ fn plan_for(
         projection: s.projection.as_ref(),
         skip: s.skip,
         limit: s.limit,
+        spent: s.spent,
         hint,
         collation,
         min_max: s.min_max.is_some(),
@@ -1745,6 +1757,7 @@ pub(crate) fn distinct_group_read(
             projection: None,
             skip: 0,
             limit: 0,
+            spent: false,
             hint: plan::Hint::None,
             collation,
             min_max: false,
@@ -1825,6 +1838,7 @@ fn hinted_distinct(
         projection: None,
         skip: 0,
         limit: 0,
+        spent: false,
         hint,
         collation,
         min_max: false,
@@ -2967,8 +2981,12 @@ fn pulled_counts(
     } else {
         // A `$sortByCount` or `$bucket` ends in a `$sort`, which takes the
         // `$limit` and reads everything the group made: the group hands
-        // over all of it (measured 8.2.11).
-        if shape::runnable_desugar(&rest[from - 1]).is_none() {
+        // over all of it (measured 8.2.11). So does a `$rankFusion` or
+        // `$scoreFusion`, whose closing `$sort` takes the `$limit` and has
+        // the stages before it count every document (RM-10031);
+        // `fold_sort_limits` keeps only what the limit lets through from
+        // the `$sort` on.
+        if !shape::ends_in_sort(&rest[from - 1]) {
             counts[from - 1] = counts[from - 1].min(demand);
         }
         None
@@ -3017,10 +3035,12 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 // everything (measured 8.2.11, RM-516: 131400 bytes for the
                 // top 200 of 300 documents, not 197100).
                 // The sort a `$rankFusion` / `$scoreFusion` ends on is one.
+                let mut sort_limit = None;
                 if r.pipeline[taken + i].contains_key("$sort")
                     || r.pipeline[taken + i].contains_key("$_secantusFuse")
                 {
                     if let Some(k) = secantus_core::aggregate::limit_for_pushdown(&after) {
+                        sort_limit = Some(prefix.len());
                         prefix.push(doc! { "$limit": i64::try_from(k).unwrap_or(i64::MAX) });
                     }
                 }
@@ -3039,7 +3059,22 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 // A stage after it that reads the sort key has the query
                 // attach one to each document (RM-893).
                 let _keyed = secantus_core::aggregate::sort_key_read_after(&after);
-                let (n, report) = count_and_spills(ctx, &source, &prefix, &s.options);
+                let (mut n, report) = count_and_spills(ctx, &source, &prefix, &s.options);
+                // The stages of a `$rankFusion` or `$scoreFusion` before its
+                // `$sort` read and hand on every document, though the
+                // `$sort` keeps only what the `$limit` behind it lets
+                // through (measured 8.2.11, RM-10031): the count of the
+                // stages is the run's without the limit, and
+                // `fold_sort_limits` keeps the `$sort` and what follows it
+                // to what the limit passes.
+                if let (Some(at), true) = (
+                    sort_limit,
+                    r.pipeline[taken + i].contains_key("$_secantusFuse"),
+                ) {
+                    let mut whole = prefix.clone();
+                    whole.remove(at);
+                    n = count_through(ctx, &source, &whole, &s.options);
+                }
                 // A `$sortByCount` or `$bucket` is a `$group` and a `$sort`
                 // to mongod, and its stage reports what they did: the run
                 // is of the stages as mongod runs them.
@@ -3242,7 +3277,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             let on = sbe::Front {
                 parsed,
                 filter,
-                skip: s.skip,
+                skip: s.read_skip(),
                 limit: s.limit,
                 seek,
                 range: range.map(|(r, _)| r),
@@ -3599,7 +3634,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 range: None,
                 parsed,
                 filter,
-                skip: s.skip,
+                skip: s.read_skip(),
                 limit: s.limit,
                 seek,
             };
