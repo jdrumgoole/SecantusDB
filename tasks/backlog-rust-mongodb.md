@@ -3065,17 +3065,6 @@ table at create time, so older stores have zlib tables
   sweepable) and decide whether each wants its own default.
   Backlog-ID: RM-129
   Verify: none -- compressor performance measurement
-- [ ] **mongod's `--wiredTigerCollectionBlockCompressor` is refused.**
-  mongod 8.2.11 takes `none | snappy | zlib | zstd` (snappy by default) and
-  makes each new collection's table with it; `secantusd-mdb` stops at
-  start-up with "unknown argument" and offers its own `--block-compressor
-  lz4|zlib|none` instead, which takes neither of mongod's two others (snappy,
-  zstd) and names one (lz4) mongod refuses. Measured 2026-12-14 against
-  mongod 8.2.11 (Windows 11). Its index and journal siblings
-  (`--wiredTigerIndexPrefixCompression`, `--wiredTigerJournalCompressor`)
-  are worth checking with it.
-  Backlog-ID: RM-10014
-  Verify: tests/backlog/test_rm_collection_block_compressor.py::test_the_collection_block_compressor_option
 
 ## WiredTiger write volume against mongod: no like-for-like measurement yet (2026-08-21)
 

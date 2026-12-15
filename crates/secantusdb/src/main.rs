@@ -159,6 +159,21 @@ fn serve(argv: &[String], hooks: Hooks) -> u8 {
             return 2;
         }
     };
+    // A value mongod parses but refuses when it initialises: its message,
+    // and its exit code 1 (RM-10014).
+    if let Some(msg) = &parsed.startup_error {
+        eprintln!("secantusd-mdb: {msg}");
+        return 1;
+    }
+    // mongod's journal compressor and index prefix compression, through the
+    // storage layer's create-time hooks (RM-10014), written before the
+    // server starts a thread, as `--block-compressor`'s is in `run`.
+    if let Some(name) = &parsed.journal_compressor {
+        std::env::set_var("SECANTUS_JOURNAL_COMPRESSOR", name);
+    }
+    if let Some(on) = parsed.index_prefix_compression {
+        std::env::set_var("SECANTUS_INDEX_PREFIX_COMPRESSION", on.to_string());
+    }
 
     // What `getCmdLineOpts` reports: the command line as the process was
     // started, and the options it gave (RM-425).
@@ -261,11 +276,9 @@ fn run(cli: CliArgs, hooks: Hooks) -> Result<(), Failure> {
     // thread may read it. An explicit SECANTUS_DATA_TABLE_EXTRA is kept and
     // the compressor appended after it.
     if let Some(compressor) = &cli.block_compressor {
-        let clause = if compressor == "none" {
-            "block_compressor=".to_string()
-        } else {
-            format!("block_compressor={compressor}")
-        };
+        // `none` verbatim, as mongod writes it into the table's creation
+        // string; WiredTiger reads it as no compressor (RM-10014).
+        let clause = format!("block_compressor={compressor}");
         let merged = match std::env::var("SECANTUS_DATA_TABLE_EXTRA") {
             Ok(prior) if !prior.is_empty() => format!("{prior},{clause}"),
             _ => clause,
