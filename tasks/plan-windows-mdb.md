@@ -9,7 +9,8 @@ host stats and Phase 6 are done (their sections say so); the MSVC
 `ENOTSUP` and the clocks are settled on `win-enotsup` (see "Done on
 `win-enotsup`"), and Phase 4's compressors on `win-zlib` (see "Done on
 `win-zlib`"), and Phase 7 on `win-service` (see "Done on
-`win-service`"); the rest is open. **The weekly Windows lane is green**
+`win-service`"), and the rest of Phase 4 on `win-portable-store` (see "Done
+on `win-portable-store`"); the rest is open. **The weekly Windows lane is green**
 since 2026-12-14 (run 49227818105): every pytest step reported its summary
 (9 + 5 skipped, 8 + 1 skipped, 79, 1262 + 5 skipped, 15), the skips being
 the PG half for want of a `secantusd-pg.exe` and RM-730's service tests.
@@ -205,7 +206,10 @@ Exit: the skips are gone, and the files run in the Windows lane.
    on Windows.
 
 Exit: a store moves Linux <-> Windows <-> mongod in each direction, proved by
-a test.
+a test. **Done on `win-portable-store`**: `tests/test_store_portability.py`
+and the `store-portability` job (Linux, Windows and macOS, each opening the
+other two's stores), and the wire-compression check (see "Done on
+`win-portable-store`").
 
 ### Phase 5 -- serverStatus / dbStats / hostInfo on Windows (F4, rest)
 
@@ -377,9 +381,9 @@ account question was settled by measurement and Joe (see "Done on
   `install_replaces_and_uninstall_keeps_the_data` -- because the launchd /
   systemd paths are joined with `\` (`/Users/ada\.secantus\data`). No CI lane
   runs that crate's tests on Windows.
-- **Found, not fixed:** `tests/test_crash_stall_watchdog.py::test_stall_fails_fast_with_stacks`
-  fails on Windows (the stall report has no "worker thread stacks:"), with
-  main's conftest as with this branch's. No Windows lane runs the file.
+- **Found, fixed on `win-portable-store`:** `tests/test_crash_stall_watchdog.py::test_stall_fails_fast_with_stacks`
+  failed on Windows (the stall report had no "worker thread stacks:"), with
+  main's conftest as with this branch's. No Windows lane ran the file.
 - **Phase 4, measured:** F4's compression row is stale. Since 2026-11-19
   every table is snappy (zstd for spill) on every platform, Windows
   included, and both are built there. Only lz4 / zlib are missing on
@@ -425,8 +429,8 @@ account question was settled by measurement and Joe (see "Done on
   `pytest-timeout` ("Unknown config option: timeout"), so a hung test would
   have run to the job's timeout unnamed. All three now carry it, on every
   OS in the matrix.
-- **Found, not fixed:** `secantus-storage`'s integration tests
-  `drop_chunk`, `rename_chunk` and `size_storer` do not compile on Windows
+- **Found, fixed on `win-portable-store`:** `secantus-storage`'s integration tests
+  `drop_chunk`, `rename_chunk` and `size_storer` did not compile on Windows
   (`std::os::unix`, `ExitStatus::signal`), so `cargo clippy
   --all-targets` / `cargo test` for that crate fail there. No lane builds
   them on Windows.
@@ -502,3 +506,76 @@ account question was settled by measurement and Joe (see "Done on
   (`--install`, `--serviceName`, `--serviceUser` / `--servicePassword`, ...)
   are refused; only the one LocalSystem service exists. PRESHUTDOWN at a real system
   shutdown is not exercised by any test.
+
+## Done on `win-portable-store` (2026-12-15)
+
+- **Phase 4, a store between platforms.** `tests/test_store_portability.py`
+  works in two halves, run on different machines. The first writes two
+  stores with a manifest of what the server served. One is phase 0b's
+  scenario (every collection and index kind, plus a change stream's resume
+  token), closed cleanly. The other is a `--standalone` store with 200
+  journaled writes, then killed. The second half opens each store written on
+  another platform, on a copy. It uses this platform's `secantusd-mdb`, and
+  mongod 8.2.11 where the runner has one (Linux and Windows; macOS has none
+  in CI). Every document and index walk must read as the writer served it,
+  `validate({full: true})` must be clean, the change stream must resume from
+  the writer's token, and every acknowledged write must be there once.
+  - In CI, `storage-engine` writes the stores on all three platforms in the
+    runs that have all three (cron, dispatch) and uploads them with its
+    wheel. The new `store-portability` job then opens the other two
+    platforms' stores on each platform. `SECANTUS_PORTABLE_EXPECT` names the
+    platforms that must have written stores, so a store that never arrived
+    fails rather than going unchecked.
+  - Checked locally: Windows wrote the stores, then read them back under a
+    borrowed label, with both `secantusd-mdb` and mongod.exe 8.2.11. A local
+    Linux check was not possible: the newest Linux release (beta.199,
+    2026-11-20) refuses the scenario's hashed index, which RM-732 fixed since.
+    The cross-platform proof is the dispatch run named in the PR.
+- **Phase 4, wire compression, measured** (Windows 11 build 26300,
+  2026-12-15). mongod 8.2.11 negotiates a first `hello`'s offer in the
+  client's order:
+  - `[snappy, zstd, zlib, noop]` gives `[snappy, zstd, zlib]`;
+  - `[noop]` gives no `compression` field;
+  - `[lz4, zlib]` gives `[zlib]`;
+  - a zlib-compressed `ping` is answered zlib-compressed.
+
+  `secantusd-mdb` answered the same on every offer.
+  `tests/test_wire_compression_vs_mongod.py` holds the negotiation and a
+  round trip under each of snappy, zstd and zlib to the mongod beside it, in
+  the Windows hand-off step. It fails without pymongo's compressor extras,
+  which shows the test is not vacuous.
+- **Found and fixed: RM-10032, RM-10033, RM-10034.** The portability check
+  validates every collection a store lists. It found that `validate`
+  refused `local.oplog.rs` as NamespaceNotFound on every platform. Two
+  neighbouring answers were also wrong: `{background: true}` on an
+  unreplicated namespace, and `{metadata: true}`'s reply shape. All three
+  now match mongod 8.2.11 (`tests/backlog/test_rm_validate_unreplicated.py`).
+- **Fixed from "Found":**
+  - **The stall report on Windows** now includes each worker's thread
+    stacks. A named event replaces SIGUSR1. The controller finds its workers
+    from their dump files, because behind a venv launcher a worker's parent
+    is not the controller, and passes its own pid to them through
+    `SECANTUS_STALL_CONTROLLER_PID`. A worker whose GIL a wedged C call holds
+    does not answer on Windows, and the report shows its empty file.
+  - **The `secantus-storage` kill tests** share a helper that uses
+    `TerminateProcess` on Windows. `tuple_headers`'
+    `a_killed_unlogged_store_recovers_its_headers`, which was `cfg(unix)`, now
+    runs there too. All four files pass here. No CI lane builds that crate's
+    tests on Windows.
+  - **The `procstats` unit tests** were `cfg(unix)` though Windows has had
+    the functions since RM-10004. They now run, and pass, on Windows, which
+    also clears clippy's Windows-only unused import.
+- **Graceful stops:** `test_rm_storage_model.py`'s `_secantus_open` (whether
+  a store opens or is refused) stops its server with `CTRL_BREAK_EVENT`. That
+  finishes the harnesses the Windows lane runs. The other `terminate()` calls
+  are in files that run only on Linux and macOS, where `terminate()` is
+  SIGTERM, a graceful stop.
+- **For Phase 8 (the Windows wheel), found in the PyPI launcher**
+  (`packaging/pypi/secantusdb/_server.py`):
+  - `binary_path` looks for `bin/secantusd-mdb` with no `.exe`;
+  - `stop()` calls `terminate()`, which on Windows kills the child-process
+    server;
+  - no release builds the `secantusdb-ext` archive for Windows.
+- **Not mine to work:** that `secantusd-pg` replays the oplog when opening a
+  store `secantusd-mdb` closed cleanly is PostgreSQL-server behaviour. It is
+  left for a PG session (see "Found while doing Phase 1").
