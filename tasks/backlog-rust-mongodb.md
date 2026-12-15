@@ -57,14 +57,17 @@ These work end-to-end but cut corners.
   `docs/indexes.md` "Per-index collation".
   Backlog-ID: RM-003
   Verify: none -- storage-internal COLLSCAN (performance); results, order and explain executionStats under numericOrdering already match mongod
-- [ ] **`secantusd-mdb service install` has no Windows support.** On macOS
-  it writes a launchd LaunchAgent and on Linux a systemd user unit; on
-  Windows it refuses ("supports launchd (macOS) and systemd (Linux)"). A
-  Windows service needs the Service Control Manager: the binary answering
-  its start / stop control requests (the `windows-service` crate) or a
-  wrapper, registered with `sc.exe create`.
-  Backlog-ID: RM-730
-  Verify: none -- needs the Windows Service Control Manager, and no backlog lane runs on Windows
+- [ ] **mongod's Windows service options are refused.** mongod 8.2.11 on
+  Windows takes `--install`, `--remove`, `--reinstall`, `--serviceName`,
+  `--serviceDisplayName`, `--serviceDescription`, `--serviceUser` and
+  `--servicePassword` (`mongod --help`, "Windows Service Control Manager
+  options"); `secantusd-mdb --install` answers `unknown argument:
+  --install` (exit 2). `secantusd-mdb service install` makes the one
+  LocalSystem service mongod's `--install` makes, but a script written for
+  mongod's flags fails, and there is no named account (`--serviceUser`)
+  and no second instance (`--serviceName`).
+  Backlog-ID: RM-10021
+  Verify: none -- comparing needs mongod --install, which on CI's elevated Windows runner registers a real LocalSystem service; the only safe probe (a standard prompt) measures the refusal, not the options
 
 ## 3. Deferred work (skipped from a slice, ready to come back)
 
@@ -2600,7 +2603,13 @@ What is left, all on the RUST MongoDB server:
       with `maxFunctionMemoryUsageBytes` 80 for the scaled field, and a
       group, a sort of 7254); a faithful port needs mongod's
       `window_function_min_max_scaler` (r8.2.11), whose source is not in this
-      repository. Found 2026-12-14 working RM-10007.
+      repository. Found 2026-12-14 working RM-10007. Worked 2026-12-14
+      (rmchecks41) and left open: the `minMaxScaler` half waits on the
+      window function itself (RM-10020: `$setWindowFields` does not know
+      `$minMaxScaler` at all, and mongod's memory for it is measured on
+      macOS only, with Linux's libstdc++ sizes unmeasured); the 108-byte
+      half is a sizing of what a merged document's `Value`s share and wants
+      mongod's `$mergeObjects` / `$addFields` storage rules, not a fit.
       Verify: tests/backlog/test_rm_found_2026_12_14_rm830.py::test_a_score_fusion_with_details_counts_the_sort_it_closes_with
       Backlog-ID: RM-10011
 - [ ] **A `$rankFusion` inside a `$facet` reports the memory of its
@@ -2619,9 +2628,41 @@ What is left, all on the RUST MongoDB server:
       `secantus_core::hybrid` stays: a `$rankFusion` input that starts on
       `$geoNear` has no `$sort` and ranks by position (`rank_prep` with no
       `by`), and `$scoreFusion`'s `minMaxScaler` runs there (RM-10011).
-      Found 2026-12-14 working RM-830.
+      Found 2026-12-14 working RM-830. Worked 2026-12-14 (rmchecks41) and
+      left open; what the probe found for the first difference: `explain`
+      counts a facet's stages by running each prefix of its pipeline
+      (`sub_stages::facet`), and in those runs the window's `$sort` is the
+      window-sort that attaches each key as storage metadata
+      (`aggregate.rs`, the `is_window_sort` branch) but the rank behind a
+      `$replaceRoot` is handed no key (`kept_keys` is set only when the
+      stage before the window is the `$sort`), so it holds `[]` (the 40
+      bytes). The real run of the facet carries the key as a hidden field
+      and agrees. The other two need the facet's `$unionWith` explained as
+      the top level's (`explain_unions`) and a SORT_KEY_GENERATOR stage in
+      the planner's output.
       Verify: tests/backlog/test_rm_found_2026_12_14_rm830.py::test_a_rank_fusion_inside_a_facet_reports_the_memory_of_its_desugared_stages
       Backlog-ID: RM-10012
+
+- [ ] **`$setWindowFields` refuses `$minMaxScaler`, a window function in
+      mongod 8.2.** `{$setWindowFields: {sortBy: {x: 1}, output: {v:
+      {$minMaxScaler: {input: "$x"}, window: {...}}}}}` scales each value by
+      the least and greatest in its window ((x - min) / (max - min), or the
+      `min` of `{min, max}` when the window holds one distinct value; `min`
+      and `max` default to 0 and 1; a non-numeric `input` is refused). This
+      server answers "Unrecognized window function, $minMaxScaler" (code 9),
+      though its `$score` / `$scoreFusion` desugaring lists the function.
+      The memory mongod reports for it (explain `executionStats`, 8.2.11
+      macOS arm64, libc++): a window with no lower end 80 whatever the
+      documents; a removable one 152 plus 32 for each value held, the
+      leaving one among them while the entering one is added (a `[-1, 1]`
+      window over 25 documents 280, over one 184), so against `$max` 40
+      more removable and 40 less unbounded. Linux (libstdc++) numbers are
+      unmeasured and `memlimit::Layout` names a size per platform, so the
+      function is not built beyond its answers until they are. It is what
+      RM-10011's `normalization: "minMaxScaler"` needs. Found 2026-12-14
+      working RM-10011.
+      Verify: tests/backlog/test_rm_found_2026_12_14_rm10011.py::test_a_window_function_min_max_scaler_scales_a_window
+      Backlog-ID: RM-10020
 
 ### 7.074 Change streams, command by command -- 2026-10-11
 

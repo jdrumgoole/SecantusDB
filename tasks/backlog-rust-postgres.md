@@ -3793,6 +3793,15 @@ a regression test.
       just past 30 s (one at 30.5 s, sampled idle after it). Alone a start
       took 2.8 s minutes later, and the same step rerun alone passed
       (955 s), with no code change between.
+      **First sighting on CI's Linux runner** (2026-12-15, a dispatch of
+      `test.yml` on the MongoDB-only branch `win-service`, run 49425368439,
+      `pg-oracle (differential)`, ubuntu x86_64): two servers of
+      `test_rust_pgserver_differential.py`, one reader with the readiness
+      line 31.3 s after launch and one with no line at 35.0 s (both pids
+      still running), 2 errors beside 1,203 passes in 823 s. The branch
+      changed nothing `secantusd-pg` links (its lockfile has no
+      `secantus-server`), so it is this item, not that change: a slow start
+      is not an M1-only effect.
       Found while working RP-1158.
       Verify: none -- a start's duration under load; no gap test reproduces it on demand
       Backlog-ID: RP-1334
