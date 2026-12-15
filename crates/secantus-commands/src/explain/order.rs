@@ -3639,6 +3639,7 @@ pub(crate) fn write_selection(
         // of its candidates was.
         // mongod reads none of them, so a filter that fails on one ends the
         // candidates there and is no error of the write's (RM-937).
+        stream.without_pings();
         match stream.next_batch(storage, WRITE_CANDIDATES - 1, usize::MAX) {
             Ok(more) => {
                 rids.extend(more.rids.iter().cloned());

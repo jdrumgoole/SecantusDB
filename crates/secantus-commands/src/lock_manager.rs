@@ -2721,7 +2721,7 @@ impl Guard {
                 if release && !secantus_core::deadline::storage_lock_held() {
                     lm.yield_locks(owner, &chain)
                 } else {
-                    lm.count_retake(&chain)
+                    lm.count_retake(Some(owner), &chain)
                 }
             },
         )))
@@ -2738,7 +2738,7 @@ pub fn read_yields(
     let lm = lm?.clone();
     let chain = vec![(Resource::Global, Mode::Is)];
     Some(secantus_core::deadline::yield_with(std::rc::Rc::new(
-        move || lm.count_retake(&chain),
+        move || lm.count_retake(None, &chain),
     )))
 }
 
@@ -2746,14 +2746,16 @@ impl LockManager {
     /// A write's yield (`PlanYieldPolicy::performYield`): the statement lets
     /// its locks go, and its execution ticket with the global lock, so a
     /// request waiting on them is admitted, then takes them again, each
-    /// grant counted and checked for interrupt (RM-843, RM-360). The flow
-    /// control ticket is a write's, taken once: the re-take takes none.
+    /// grant counted and checked for interrupt (RM-843, RM-360). The write's
+    /// flow control ticket is let go with its global lock and taken with it
+    /// again: a statement that yielded ten times took eleven (measured on
+    /// mongod 8.2.11, 2026-12-15, `internalQueryExecYieldIterations`: 100,
+    /// a 1,000-document `update_many`).
     fn yield_locks(
         &self,
         owner: Owner,
         chain: &[(Resource, Mode)],
     ) -> Result<(), MaxTimeMsExpired> {
-        let flow = flow_control_tickets();
         self.release_holds(owner, chain);
         let mut taken = Ok(());
         for (resource, mode) in chain {
@@ -2762,7 +2764,6 @@ impl LockManager {
                 break;
             }
         }
-        FLOW_CONTROL.with(|n| n.set(flow));
         if taken.is_err() {
             // What the failed re-take got is let go with the statement.
             self.release(owner);
@@ -2771,8 +2772,21 @@ impl LockManager {
     }
 
     /// Count a re-take of `chain` as a yield's (see [`Guard::yields`]).
-    fn count_retake(&self, chain: &[(Resource, Mode)]) -> Result<(), MaxTimeMsExpired> {
+    /// mongod's yield returns the operation's execution ticket with its
+    /// global lock and takes one again, a second admission for each yield
+    /// (RM-355): `owner`'s, when it holds one here.
+    fn count_retake(
+        &self,
+        owner: Option<Owner>,
+        chain: &[(Resource, Mode)],
+    ) -> Result<(), MaxTimeMsExpired> {
         for (resource, mode) in chain {
+            if let (Resource::Global, Some(owner)) = (resource, owner) {
+                if self.has_ticket(owner) {
+                    self.drop_ticket(owner);
+                    self.take_ticket(owner, *mode)?;
+                }
+            }
             self.count(resource, *mode, None);
             note_taken(resource, *mode);
             secantus_core::deadline::check_for_interrupt()?;
