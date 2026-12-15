@@ -11,7 +11,8 @@
 //! mongod's external sorter sorts what it holds with `std::sort` too
 //! (`NoLimitSorter::sort`), so the order of documents whose sort keys
 //! compare equal is the library's there as well (RM-402). The macOS build
-//! links libc++, whose `std::sort` is [`libcxx::sort`] (RM-526).
+//! links libc++, whose `std::sort` is [`libcxx::sort`] (RM-526), and the
+//! Windows build MSVC's, whose `std::sort` is [`msvc::sort`] (RM-10036).
 //!
 //! `less(a, b)` is the comparator the C++ code passes: a strict weak order.
 //!
@@ -20,6 +21,7 @@
 //! comparison reads it from there, so the two orders are the same.
 
 pub(crate) mod libcxx;
+pub(crate) mod msvc;
 
 /// `std::__push_heap`: the value at `hole` rises past each parent less
 /// than it, no higher than `top`.
@@ -182,6 +184,11 @@ const THRESHOLD: usize = 16;
 /// mongod is the reference (Joe, 2026-11-07).
 pub(crate) const LIBCXX: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
 
+/// Whether the mongod build this server stands in for is Windows', whose
+/// C++ library is Microsoft's (MSVC STL). Its heap algorithms are
+/// libstdc++'s; its `std::sort` is its own ([`msvc::sort`], RM-10036).
+pub(crate) const MSVC: bool = cfg!(target_env = "msvc");
+
 fn median_to_first<T, F: Fn(&T, &T) -> bool>(
     v: &mut [T],
     result: usize,
@@ -289,6 +296,32 @@ fn insertion_sort<T: Clone, F: Fn(&T, &T) -> bool>(
         } else {
             linear_insert(v, i, less);
         }
+    }
+}
+
+/// `std::sort` as the build's C++ library runs it: libc++'s on the macOS
+/// arm64 build ([`libcxx::sort`], RM-526), MSVC STL's on the Windows build
+/// ([`msvc::sort`], RM-10036), libstdc++'s ([`sort`]) everywhere else.
+pub fn build_sort<T: Clone, F: Fn(&T, &T) -> bool>(v: &mut [T], less: &F) {
+    if LIBCXX {
+        libcxx::sort(v, less);
+    } else if MSVC {
+        msvc::sort(v, less);
+    } else {
+        sort(v, less);
+    }
+}
+
+/// `std::sort` as the Windows build's MSVC STL runs it there
+/// ([`msvc::sort`], RM-10036), libstdc++'s ([`sort`]) everywhere else.
+/// For the call sites the macOS build's libc++ has not been measured at
+/// (SBE's `$topN` / `$bottomN` / `$maxN` / `$minN`, whose heap steps are
+/// libstdc++'s too).
+pub fn sort_unless_libcxx<T: Clone, F: Fn(&T, &T) -> bool>(v: &mut [T], less: &F) {
+    if MSVC {
+        msvc::sort(v, less);
+    } else {
+        sort(v, less);
     }
 }
 

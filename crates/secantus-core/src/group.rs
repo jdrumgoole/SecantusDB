@@ -1479,7 +1479,7 @@ pub(crate) fn sbe_top_bottom_n(
             crate::stl::push_heap(&mut heap, &heap_less);
         }
     }
-    crate::stl::sort(&mut heap, &|a: &Keyed, b: &Keyed| {
+    crate::stl::sort_unless_libcxx(&mut heap, &|a: &Keyed, b: &Keyed| {
         pattern_cmp(&a.0, &b.0, dirs) == Ordering::Less
     });
     heap
@@ -1633,7 +1633,7 @@ pub(crate) fn sbe_min_max_n(vals: Vec<Bson>, n: usize, largest: bool) -> Vec<Bso
             crate::stl::push_heap(&mut heap, &better);
         }
     }
-    crate::stl::sort(&mut heap, &better);
+    crate::stl::sort_unless_libcxx(&mut heap, &better);
     heap
 }
 

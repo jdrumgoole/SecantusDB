@@ -435,7 +435,8 @@ fn read_sbe_record(
 /// libstdc++'s introsort ([`crate::stl::sort`]) on the Linux build (RM-402:
 /// the runs of up to 21 documents over seven keys a sort after `$project`
 /// spills store mongod 8.2.12's 122253 bytes only in that order), libc++'s
-/// ([`crate::stl::libcxx::sort`]) on the macOS build (RM-526).
+/// ([`crate::stl::libcxx::sort`]) on the macOS build (RM-526), MSVC's
+/// ([`crate::stl::msvc::sort`]) on the Windows build (RM-10036).
 fn sort_held(held: &mut Vec<Held>, cmp: &dyn Fn(&[Bson], &[Bson]) -> Ordering) {
     let order = std_sort_order(held.len(), &|a, b| cmp(&held[a].0, &held[b].0));
     let mut taken: Vec<Option<Held>> = std::mem::take(held).into_iter().map(Some).collect();
@@ -450,8 +451,9 @@ fn sort_held(held: &mut Vec<Held>, cmp: &dyn Fn(&[Bson], &[Bson]) -> Ordering) {
 /// in the order they came: `cmp(a, b)` compares the items at positions `a`
 /// and `b` by their sort keys alone. Items whose keys compare equal come
 /// where the build's C++ library puts them: libstdc++'s introsort
-/// ([`crate::stl::sort`]) on the Linux build, mongod's exemplar, and
-/// libc++'s ([`crate::stl::libcxx::sort`]) on the macOS build (RM-526).
+/// ([`crate::stl::sort`]) on the Linux build, mongod's exemplar,
+/// libc++'s ([`crate::stl::libcxx::sort`]) on the macOS build (RM-526) and
+/// MSVC's ([`crate::stl::msvc::sort`]) on the Windows build (RM-10036).
 ///
 /// Every sort mongod runs through its sorter without a limit -- a
 /// `$sort`, and a `find`'s `SORT` stage (RM-312) -- leaves ties this way.
@@ -461,6 +463,8 @@ pub fn std_sort_order(n: usize, cmp: &dyn Fn(usize, usize) -> Ordering) -> Vec<u
     let less = |a: &usize, b: &usize| cmp(*a, *b) == Ordering::Less;
     if crate::stl::LIBCXX {
         crate::stl::libcxx::sort(&mut order, &less);
+    } else if crate::stl::MSVC {
+        crate::stl::msvc::sort(&mut order, &less);
     } else {
         crate::stl::sort(&mut order, &less);
     }
@@ -1575,6 +1579,13 @@ mod tests {
                 0, 5, 25, 15, 20, 35, 30, 10, 3, 8, 13, 18, 23, 38, 33, 28, 1, 6, 11, 16, 21, 36,
                 31, 26, 39, 24, 29, 19, 34, 14, 9, 4, 22, 27, 17, 7, 2, 32, 37, 12,
             ]
+        } else if crate::stl::MSVC {
+            // MSVC's `std::sort` over the same 40 keys, by key alone (MSVC
+            // 14.44.35207, 2026-12-15; RM-10036).
+            vec![
+                0, 35, 15, 10, 20, 5, 25, 30, 3, 8, 13, 18, 28, 33, 23, 38, 1, 6, 11, 16, 21, 26,
+                31, 36, 4, 9, 14, 19, 24, 29, 34, 39, 2, 7, 12, 17, 27, 22, 32, 37,
+            ]
         } else {
             // libstdc++'s `std::sort` over the same 40 keys, by key alone
             // (g++ 15.2, 2026-11-10).
@@ -1588,7 +1599,7 @@ mod tests {
 
     /// RM-312: a `find`'s `SORT` of 200 documents in runs of 20 equal keys
     /// leaves the equal ones as the build's `std::sort` does (libc++'s on
-    /// macOS, RM-526). The first run under libstdc++ is the gap test's (`tests/backlog/
+    /// macOS, RM-526; MSVC's on Windows, RM-10036). The first run under libstdc++ is the gap test's (`tests/backlog/
     /// test_rm_found_2026_10_25.py`), which Linux mongod answers live.
     #[test]
     fn std_sort_order_is_the_builds_std_sort() {
@@ -1601,6 +1612,12 @@ mod tests {
             vec![
                 25, 105, 95, 115, 5, 195, 85, 125, 75, 135, 65, 145, 55, 155, 15, 185, 45, 165, 35,
                 175,
+            ]
+        } else if crate::stl::MSVC {
+            // MSVC's `std::sort` (MSVC 14.44.35207, 2026-12-15; RM-10036).
+            vec![
+                25, 85, 175, 55, 5, 115, 95, 75, 125, 65, 45, 145, 105, 155, 15, 165, 195, 185, 35,
+                135,
             ]
         } else {
             vec![

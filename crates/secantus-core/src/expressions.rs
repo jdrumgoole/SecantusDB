@@ -7593,11 +7593,15 @@ fn parse_float_string(value: &str) -> Result<f64, Fallback> {
     // a string with a non-zero digit, is `strtod`'s ERANGE too -- `"1e-400"`,
     // `"4.9e-324"` and `"2.2250738585072011e-308"` are 241, the smallest
     // normal `"2.2250738585072014e-308"` parses (measured 8.2.11, 2026-10-22).
+    // Microsoft's C runtime, which the Windows build's `strtod` is, reports
+    // only the underflow to zero: mongod 8.2.11 for Windows converts `"4.9e-324"`
+    // to `5e-324` and `"2.2250738585072011e-308"` to its subnormal, and
+    // refuses `"1e-400"` (RM-10040).
     let mantissa = value.split(['e', 'E']).next().unwrap_or("");
     let underflowed = if parsed == 0.0 {
         mantissa.bytes().any(|b| (b'1'..=b'9').contains(&b))
     } else {
-        parsed.abs() < f64::MIN_POSITIVE
+        !cfg!(target_env = "msvc") && parsed.abs() < f64::MIN_POSITIVE
     };
     if underflowed {
         return Err(number_parse_error(value, "Out of range"));
@@ -9670,7 +9674,11 @@ fn sort_array_field_value(elem: &Bson, field: &str) -> Bson {
 
 /// `$sortArray`: `{input, sortBy}` (checked by `sort_array_parse`). `sortBy` is
 /// a direction (sort whole elements) or a `{field: direction, ...}` document;
-/// the sort is BSON order (`order::cmp`) and stable.
+/// the order is BSON order (`order::cmp`). mongod sorts the array with
+/// `std::sort` and its `PatternValueCmp`, which is not stable: elements whose
+/// keys tie come where the build's C++ library leaves them
+/// ([`crate::stl::build_sort`]; measured on mongod 8.2.11 for Windows, whose
+/// order over 40 and 100 tied elements is MSVC's, RM-10036).
 fn op_sort_array(arg: &Bson, ctx: &Ctx) -> R {
     let spec = arg.as_document().ok_or(Fallback::Defer)?;
     let (Some(input), Some(sort_by)) = (spec.get("input"), spec.get("sortBy")) else {
@@ -9696,32 +9704,29 @@ fn op_sort_array(arg: &Bson, ctx: &Ctx) -> R {
     }
     match sort_by {
         Bson::Document(fields) => {
-            // Sort by the last field first, stably, so earlier fields decide.
-            let field_list: Vec<(&String, &Bson)> = fields.iter().collect();
-            for (field, direction) in field_list.iter().rev() {
-                let desc = sort_array_direction(direction) == Some(-1);
-                out.sort_by(|a, b| {
+            // `PatternValueCmp`: the first field whose values differ decides.
+            let pattern: Vec<(&String, bool)> = fields
+                .iter()
+                .map(|(f, d)| (f, sort_array_direction(d) == Some(-1)))
+                .collect();
+            crate::stl::build_sort(&mut out, &|a: &Bson, b: &Bson| {
+                for (field, desc) in &pattern {
                     let o = crate::order::cmp(
                         &sort_array_field_value(a, field),
                         &sort_array_field_value(b, field),
                     );
-                    if desc {
-                        o.reverse()
-                    } else {
-                        o
+                    if o != std::cmp::Ordering::Equal {
+                        return (if *desc { o.reverse() } else { o }) == std::cmp::Ordering::Less;
                     }
-                });
-            }
+                }
+                false
+            });
         }
         direction => {
             let desc = sort_array_direction(direction) == Some(-1);
-            // `cmp(b, a)` for descending keeps equal elements in their order.
-            out.sort_by(|a, b| {
-                if desc {
-                    crate::order::cmp(b, a)
-                } else {
-                    crate::order::cmp(a, b)
-                }
+            crate::stl::build_sort(&mut out, &|a: &Bson, b: &Bson| {
+                let o = crate::order::cmp(a, b);
+                (if desc { o.reverse() } else { o }) == std::cmp::Ordering::Less
             });
         }
     }

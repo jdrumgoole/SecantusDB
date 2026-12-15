@@ -1,15 +1,16 @@
-"""`explain`'s memory figures on Windows (RM-10036, found 2026-12-15 working RM-10030).
+"""`explain`'s memory figures on Windows (RM-10036, found 2026-12-15 working
+RM-10030).
 
 mongod's memory accounting reads C++ object sizes, and its Windows build
-(MSVC) answers differently from its Linux one. `[{$score: {score: "$x"}},
-{$_internalSetWindowFields: {sortBy: {x: -1}, output: {z: {$sum: "$x"}}}}]`
-over the six documents of `_stats`: `maxTotalMemoryUsageBytes` 3442 on mongod
-8.2.11 for Windows (Windows 11 build 26300), 3466 on mongod 8.2.11 for Linux
-x86_64 (the RM-10030 item's measurement); this server 3458 on Windows (8
-less than it gives on Linux). Thirty-five memory-figure tests in
-`tests/backlog/` and `tests/mongod_live/` fail on Windows for this reason,
-the same 35 before and after the RM-10030 fix. CI compares with Linux
-mongod only, so this gap is checked on Windows alone.
+(MSVC) answers otherwise than its Linux one; this server's figures are the
+same on every platform (Linux's). Measured on mongod 8.2.11 for Windows
+(Windows 11 build 26300): a `$sum` window function holds 208 bytes where
+Linux's holds 176, and a document carrying a `$score` counts 8 bytes less.
+`[{$score: {score: "$x"}}, {$_internalSetWindowFields: {sortBy: {x: -1},
+output: {z: {$sum: "$x"}}}}]` over the six documents of `_stats`:
+`maxTotalMemoryUsageBytes` 3442 on mongod for Windows, 3458 here (+32 for
+the function, -8 a document). CI compares with Linux mongod only, so this
+gap is checked on Windows alone.
 """
 
 from __future__ import annotations
