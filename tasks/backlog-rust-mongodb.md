@@ -2631,7 +2631,8 @@ What is left, all on the RUST MongoDB server:
       RM-10007. The `normalization: "minMaxScaler"` half closed 2026-12-15
       with the window function (RM-10020): a `$scoreFusion` so normalized now
       runs as the stages mongod desugars it into, and its results, listing
-      and memory figures agree (what is left of that surface is RM-10030).
+      and memory figures agree (and since RM-10030, 2026-12-15, a window behind
+      a `$score` that reads the score agrees too).
       Verify: tests/backlog/test_rm_found_2026_12_14_rm830.py::test_a_score_fusion_with_details_counts_the_sort_it_closes_with
       Backlog-ID: RM-10011
 - [ ] **A `$rankFusion` inside a `$facet` reports the memory of its
@@ -2664,22 +2665,21 @@ What is left, all on the RUST MongoDB server:
       the planner's output.
       Verify: tests/backlog/test_rm_found_2026_12_14_rm830.py::test_a_rank_fusion_inside_a_facet_reports_the_memory_of_its_desugared_stages
       Backlog-ID: RM-10012
-- [ ] **A `$score` with `normalization: "minMaxScaler"` holds 128 bytes a
-      document more in its window than mongod, and so does any window behind
-      a `$score` and an `$addFields` of `{$meta: "score"}`.** mongod 8.2.11:
-      `[{$score: {score: "$x", normalization: "minMaxScaler"}}]` over six
-      documents holds 6410 bytes in its `$_internalSetWindowFields`
-      (`maxTotalMemoryUsageBytes`, 26455 over 25); this server 7178 (29655).
-      The function's own 80 and every other figure agree, and the same window
-      inside a `$scoreFusion` agrees to the byte, as does a window right
-      behind a `$score` (3466). A `$score`, an `$addFields` of
-      `{m: {$meta: "score"}}` and a `$sum` window is 3466 on mongod and 4234
-      here: 128 a document either way. Not traced: this server carries the
-      score as a hidden field of the document (`hide_metadata`) where mongod
-      keeps it in the document's metadata, which is where to look first.
-      Found 2026-12-15 working RM-10020.
-      Verify: tests/backlog/test_rm_found_2026_12_14_rm10011.py::test_a_score_normalized_by_min_max_scaler_counts_the_window_it_runs
-      Backlog-ID: RM-10030
+- [ ] **On Windows, `explain`'s memory figures differ from mongod's Windows
+      build.** mongod's memory accounting reads C++ object sizes, and its
+      Windows build (MSVC) answers otherwise than its Linux one: a window
+      behind a `$score` (`$_internalSetWindowFields` with a `$sum`, six
+      documents) holds 3442 bytes on mongod 8.2.11 for Windows and 3466 on
+      Linux x86_64. This server gives 3458 on Windows, 8 less than it gives
+      on Linux. 35 memory-figure tests in `tests/backlog/` and
+      `tests/mongod_live/` fail on Windows against the local mongod, the same
+      35 before and after RM-10030 (measured 2026-12-15, Windows 11 build
+      26300). CI compares with Linux mongod alone, so this is checked on
+      Windows only. Needs mongod's Windows sizes (`sizeof(DocumentStorage)`,
+      `Value`, the window's own structures under MSVC) measured and
+      followed per platform, and this server's own 8 bytes traced.
+      Verify: tests/backlog/test_rm_windows_memory_figures.py::test_a_window_behind_a_score_counts_its_memory_as_mongod_does_on_windows
+      Backlog-ID: RM-10036
 
 ### 7.074 Change streams, command by command -- 2026-10-11
 
