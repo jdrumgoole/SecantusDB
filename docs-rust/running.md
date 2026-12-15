@@ -24,7 +24,7 @@ Both `--flag value` and `--flag=value` spellings work.
 | `--port N` | TCP port (`0` = OS-assigned) | `27017` |
 | `--storage-path PATH` | WiredTiger home directory (created if absent); also `--dbpath`, mongod's spelling | `./secantus-data` |
 | `--log-level LEVEL` | `DEBUG` / `INFO` / `WARNING` / `ERROR` | `INFO` |
-| `--cache-size SIZE` | WiredTiger cache, unit-suffixed (`256M`, `1G`, `8G`) | `4G` |
+| `--cache-size SIZE` | WiredTiger cache, unit-suffixed (`256M`, `1G`, `8G`) | mongod's: half of the memory after the first 1 GB, at least 256 MB (`4G` where the memory cannot be read) |
 | `--session-max N` | Max concurrent WiredTiger sessions (≈ client connections) | `1000` |
 | `--sync-on-commit` | fsync every commit, and acknowledge every write as a journaled one (large throughput cost) | off |
 | `--oplog-nonlogged` | Create oplog tables `log=(enabled=false)` — checkpoint-durable only; a crash can lose the oplog tail. Only with `--data-logged`: on the default unlogged data tables the data is recovered from the oplog, so the server refuses it there (a crash would lose every write since the last checkpoint) | off, or `SECANTUS_OPLOG_NONLOGGED` |

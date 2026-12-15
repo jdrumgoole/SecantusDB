@@ -107,6 +107,60 @@ pub struct ResolvedConfig {
     pub unix_socket: Option<crate::UnixSocketOptions>,
 }
 
+/// The memory the machine, or the container's limit, gives this process.
+#[cfg(unix)]
+fn memory_bytes() -> Option<u64> {
+    // SAFETY: `sysconf` takes no pointers.
+    let (pages, size) = unsafe {
+        (
+            libc::sysconf(libc::_SC_PHYS_PAGES),
+            libc::sysconf(libc::_SC_PAGESIZE),
+        )
+    };
+    let physical = u64::try_from(pages)
+        .ok()?
+        .checked_mul(u64::try_from(size).ok()?)?;
+    // A container's limit, as mongod's `ProcessInfo` reads it (cgroup v2,
+    // then v1): the smaller of it and the machine's memory.
+    let limit = [
+        "/sys/fs/cgroup/memory.max",
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+    ]
+    .iter()
+    .find_map(|path| {
+        std::fs::read_to_string(path)
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()
+    });
+    Some(limit.map_or(physical, |l| l.min(physical)))
+}
+
+#[cfg(not(unix))]
+fn memory_bytes() -> Option<u64> {
+    None
+}
+
+/// mongod 8.2's default WiredTiger cache (`WiredTigerUtil::getCacheSizeMB`
+/// with no `--wiredTigerCacheSizeGB`): half of the memory left after the
+/// first gigabyte, and at least 256 MB. WiredTiger's eviction threads begin
+/// writing dirty pages out at 5% of the cache, and a read of a page they are
+/// writing waits for the disk. With a 4G cache that is 205 MB, which the
+/// 9,000 documents and keys of RM-688's batch test held dirty: with the disk
+/// busy, a batch's seek in its index stood for 0.4 to 3.6 s (measured
+/// 2026-12-15; mongod's own cache is 15 GB on that machine). Without a way
+/// to read the memory it is the 4G it was before.
+pub fn mongod_default_cache_size() -> String {
+    match memory_bytes() {
+        Some(bytes) => {
+            let mb = bytes / (1024 * 1024);
+            format!("{}M", (mb.saturating_sub(1024) / 2).max(256))
+        }
+        None => "4G".to_string(),
+    }
+}
+
 impl Default for ResolvedConfig {
     fn default() -> Self {
         ResolvedConfig {
@@ -123,7 +177,7 @@ impl Default for ResolvedConfig {
             oplog_size_mb: None,
             oplog_archive_dir: None,
             noop_heartbeat_seconds: 0.0,
-            cache_size: "4G".to_string(),
+            cache_size: mongod_default_cache_size(),
             log_file_max: "128MB".to_string(),
             session_max: 1000,
             ttl_sweep_seconds: 60.0,
@@ -619,7 +673,7 @@ mod tests {
         assert_eq!(c.oplog_size_mb, None);
         assert_eq!(c.oplog_archive_dir, None);
         assert_eq!(c.noop_heartbeat_seconds, 0.0);
-        assert_eq!(c.cache_size, "4G");
+        assert_eq!(c.cache_size, mongod_default_cache_size());
         assert_eq!(c.session_max, 1000);
         assert_eq!(c.ttl_sweep_seconds, 60.0);
         assert!(!c.sync_on_commit);

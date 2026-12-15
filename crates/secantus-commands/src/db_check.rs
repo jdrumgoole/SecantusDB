@@ -66,6 +66,98 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct DbCheckRuns {
     state: Mutex<RunsState>,
     changed: Condvar,
+    health_log: HealthLogWriter,
+}
+
+/// mongod's `HealthLog`: records go onto a buffer, and a thread of its own
+/// ("healthlog writer") inserts them into `local.system.healthlog` in the
+/// order they came. A run never waits for the insert: on the node where a
+/// disk is busy, an insert that took a tenth of a second moved every later
+/// batch's counts, which are wall-clock ones.
+#[derive(Default)]
+struct HealthLogWriter {
+    shared: Arc<HealthLogShared>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+#[derive(Default)]
+struct HealthLogShared {
+    state: Mutex<HealthLogState>,
+    wake: Condvar,
+}
+
+#[derive(Default)]
+struct HealthLogState {
+    stopping: bool,
+    queue: VecDeque<(Arc<dyn Storage>, Document)>,
+}
+
+impl HealthLogWriter {
+    /// Buffer `record` for the writer. After shutdown, or when the thread
+    /// cannot start, it is written here and now.
+    fn log(&self, storage: &Arc<dyn Storage>, record: Document) -> Result<(), CommandError> {
+        {
+            let mut thread = lock(&self.thread);
+            let mut state = lock(&self.shared.state);
+            if !state.stopping {
+                if thread.is_none() {
+                    let shared = self.shared.clone();
+                    match std::thread::Builder::new()
+                        .name("healthlog writer".to_string())
+                        .spawn(move || HealthLogWriter::run(&shared))
+                    {
+                        Ok(handle) => *thread = Some(handle),
+                        Err(e) => eprintln!("secantus: no health log writer thread: {e}"),
+                    }
+                }
+                if thread.is_some() {
+                    state.queue.push_back((storage.clone(), record));
+                    drop(state);
+                    self.shared.wake.notify_one();
+                    return Ok(());
+                }
+            }
+        }
+        insert_healthlog(storage.as_ref(), record)
+    }
+
+    fn run(shared: &HealthLogShared) {
+        loop {
+            let (storage, record) = {
+                let mut state = lock(&shared.state);
+                loop {
+                    if let Some(next) = state.queue.pop_front() {
+                        break next;
+                    }
+                    // What is buffered is written before the thread ends.
+                    if state.stopping {
+                        return;
+                    }
+                    state = shared.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            if let Err(e) = insert_healthlog(storage.as_ref(), record) {
+                eprintln!("secantus: dbCheck could not write its health log: {e:?}");
+            }
+        }
+    }
+
+    /// Write what is buffered and end the thread.
+    fn shutdown(&self) {
+        lock(&self.shared.state).stopping = true;
+        self.shared.wake.notify_all();
+        if let Some(thread) = lock(&self.thread).take() {
+            if thread.join().is_err() {
+                eprintln!("secantus: the health log writer panicked");
+            }
+        }
+    }
+}
+
+impl Drop for HealthLogWriter {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 #[derive(Default)]
@@ -135,6 +227,8 @@ impl DbCheckRuns {
                 eprintln!("secantus: a dbCheck thread panicked");
             }
         }
+        // The runs are over, so nothing more is buffered.
+        self.health_log.shutdown();
     }
 
     /// Start `run` on a thread of its own.
@@ -152,7 +246,7 @@ impl DbCheckRuns {
                 lock_manager::begin_operation();
                 let _admission = run.op.check_admission().map(lock_manager::admission_scope);
                 if let Err(e) = run.go(&runs) {
-                    run.failed(&e);
+                    run.failed(&runs, &e);
                 }
             })
             .map_err(|e| error(1, format!("could not start the dbCheck thread: {e}")))?;
@@ -539,8 +633,8 @@ pub fn db_check(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 Ok(id) => Work::Collection(id, target, Box::new(options)),
                 // mongod still answers ok, and says so in the health log.
                 Err(queue) => {
-                    write_healthlog(
-                        storage.as_ref(),
+                    runs.health_log.log(
+                        &storage,
                         doc! {
                             "_id": ObjectId::new(),
                             "timestamp": bson::DateTime::now(),
@@ -778,7 +872,6 @@ impl Run {
         // mongod's run reads with no plan executor: it checks for an
         // interrupt where it says so, never for the clock.
         let _own = secantus_core::deadline::own_checks_only();
-        let storage = self.storage.as_ref();
         match &self.work {
             Work::Collection(id, target, options) => {
                 let _place = Place(runs, *id);
@@ -806,7 +899,7 @@ impl Run {
                         "uuid": target.uuid(),
                     }
                 };
-                healthlog(storage, "dbCheckStart", Some((target, options)))?;
+                healthlog(runs, &self.storage, "dbCheckStart", Some((target, options)))?;
                 let started = self.write(runs, "admin.$cmd", marker("start"))?;
                 let extra_keys = options.param("validateMode") == EXTRA_KEYS;
                 let checked = if started.is_none() {
@@ -818,7 +911,7 @@ impl Run {
                 };
                 // The check ends with its stop records however it went.
                 let checked = checked.or_else(|e| {
-                    self.failed(&e);
+                    self.failed(runs, &e);
                     Ok::<_, CommandError>(true)
                 });
                 // Killed as it waited to write its stop entry, it has none.
@@ -832,14 +925,14 @@ impl Run {
                     } else {
                         checker.killed("collection", UNEXPECTED)?;
                     }
-                    return healthlog(storage, "dbCheckStop", Some((target, options)));
+                    return healthlog(runs, &self.storage, "dbCheckStop", Some((target, options)));
                 }
-                healthlog(storage, "dbCheckStop", Some((target, options)))
+                healthlog(runs, &self.storage, "dbCheckStop", Some((target, options)))
             }
             Work::Database(targets) => {
                 let options = Options::whole_database();
                 let marker = |kind: &str| doc! {"dbCheck": "admin.$cmd", "type": kind};
-                healthlog(storage, "dbCheckStart", None)?;
+                healthlog(runs, &self.storage, "dbCheckStart", None)?;
                 self.write(runs, "admin.$cmd", marker("start"))?;
                 let mut killed = false;
                 for target in targets {
@@ -867,14 +960,14 @@ impl Run {
                         return Ok(());
                     }
                 }
-                healthlog(storage, "dbCheckStop", None)
+                healthlog(runs, &self.storage, "dbCheckStop", None)
             }
         }
     }
 
     /// A run that could not finish says so in the health log, and on
     /// stderr when even that cannot be written.
-    fn failed(&self, e: &CommandError) {
+    fn failed(&self, runs: &DbCheckRuns, e: &CommandError) {
         let mut record = doc! {"_id": ObjectId::new()};
         if let Work::Collection(_, target, _) = &self.work {
             record.insert("namespace", target.ns.clone());
@@ -887,7 +980,7 @@ impl Run {
         record.insert("operation", "dbCheckBatch");
         record.insert("data", doc! {"success": false, "error": format!("{e:?}")});
         eprintln!("secantus: dbCheck failed: {e:?}");
-        if let Err(log) = write_healthlog(self.storage.as_ref(), record) {
+        if let Err(log) = runs.health_log.log(&self.storage, record) {
             eprintln!("secantus: dbCheck could not write its health log: {log:?}");
         }
     }
@@ -1014,8 +1107,8 @@ impl Checker<'_> {
         if let Some(params) = &self.options.params {
             data.insert("dbCheckParameters", params.clone());
         }
-        write_healthlog(
-            self.storage(),
+        self.runs.health_log.log(
+            &self.run.storage,
             doc! {
                 "_id": ObjectId::new(),
                 "namespace": self.target.ns.clone(),
@@ -1138,8 +1231,8 @@ impl Checker<'_> {
         if let Some(params) = &self.options.params {
             data.insert("dbCheckParameters", params.clone());
         }
-        write_healthlog(
-            self.storage(),
+        self.runs.health_log.log(
+            &self.run.storage,
             doc! {
                 "_id": ObjectId::new(),
                 "namespace": ns.clone(),
@@ -1556,7 +1649,8 @@ fn sorted_rows(
 
 /// A start or stop record in `local.system.healthlog`.
 fn healthlog(
-    storage: &dyn Storage,
+    runs: &DbCheckRuns,
+    storage: &Arc<dyn Storage>,
     operation: &str,
     collection: Option<(&Target, &Options)>,
 ) -> Result<(), CommandError> {
@@ -1576,10 +1670,10 @@ fn healthlog(
             doc! {"dbCheckParameters": options.params.clone().unwrap_or_default()},
         );
     }
-    write_healthlog(storage, record)
+    runs.health_log.log(storage, record)
 }
 
-fn write_healthlog(storage: &dyn crate::Storage, record: Document) -> Result<(), CommandError> {
+fn insert_healthlog(storage: &dyn crate::Storage, record: Document) -> Result<(), CommandError> {
     if !storage
         .collection_exists("local", HEALTHLOG)
         .map_err(crate::util::command_error)?
