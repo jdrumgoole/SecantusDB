@@ -2965,20 +2965,6 @@ PostgreSQL server's store keeps the budget.
 ### 7.1 Rust server performance and security review (2026-06-16)
 
 **Deferred / not yet ported:**
-- [~] **R7 tail — Windows lane added; PGO on MSVC still open**
-  The `x86_64-pc-windows-msvc` lane in the `secantusdb-v*` release-binaries
-  matrix builds `no_pgo`. PGO on MSVC needs an instrumented MSVC build plus an
-  `llvm-profdata` merge. Two Windows-specific details worth remembering:
-    * `+crt-static` — WT's `wiredtiger.lib` uses the static CRT while Rust's
-      MSVC target defaults to the dynamic one. That mismatch is what
-      `LNK4098: defaultlib 'LIBCMT' conflicts` was reporting, and it means two C
-      runtimes with two heaps in one process — a real corruption risk for a
-      database, not a cosmetic warning.
-    * The binary smoke test can't use SIGTERM on Windows (`send_signal` maps it
-      to `TerminateProcess`: immediate kill, exit 1, no handler). It sends
-      `CTRL_BREAK_EVENT` to a `CREATE_NEW_PROCESS_GROUP` child instead, which
-      the `ctrlc` crate's console handler turns into the same graceful path
-      SIGTERM takes on Unix.
 - [ ] **Go gauge: CI runs ~1/5 of the local set** — CI weekly artifacts have
   always reported ~450 tests (e.g. 401/453 on 2026-06-08, 447/900 on
   2026-06-12) while local `invoke validate-go` runs ~4700 (the numbers the
