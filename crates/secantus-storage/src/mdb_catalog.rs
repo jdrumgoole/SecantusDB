@@ -124,9 +124,13 @@ pub fn index_table_cfg(
     // after each. The `_id_` index made with the collection has no slot of
     // its own (measured 8.2.11, read off WiredTiger's own parse errors).
     let own = own.map(|o| format!("{o},,")).unwrap_or_default();
+    // mongod's `--wiredTigerIndexPrefixCompression` (on by default):
+    // `secantusd-mdb` passes it as `SECANTUS_INDEX_PREFIX_COMPRESSION`
+    // (RM-10014).
+    let prefix = std::env::var("SECANTUS_INDEX_PREFIX_COMPRESSION").map_or(true, |v| v != "false");
     format!(
         "type=file,internal_page_max=16k,leaf_page_max=16k,checksum=on,\
-         prefix_compression=true,,{defaults},,{own}key_format=u,value_format=u,\
+         prefix_compression={prefix},,{defaults},,{own}key_format=u,value_format=u,\
          app_metadata=(formatVersion={format_version}){tail}"
     )
 }

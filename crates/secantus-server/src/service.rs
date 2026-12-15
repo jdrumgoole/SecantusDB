@@ -1097,6 +1097,334 @@ fn status(manager: Manager, layout: &Layout) -> Result<u8, String> {
 /// removing the service, and running as it (`service run`). Modelled on
 /// mongod's `ntservice.cpp` (r8.2.11); the differences are named where they
 /// are made.
+/// mongod's own Windows service options (`mongod --help`, "Windows Service
+/// Control Manager options"; RM-10021): `--install`, `--reinstall`,
+/// `--remove`, the `--service` the installed service runs with, and the
+/// service's name, display name, description and account.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MongodService {
+    pub install: bool,
+    pub reinstall: bool,
+    pub remove: bool,
+    pub service: bool,
+    pub name: Option<String>,
+    pub display_name: Option<String>,
+    pub description: Option<String>,
+    pub user: Option<String>,
+    pub password: Option<String>,
+}
+
+/// What a [`MongodService`] asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MongodServiceVerb {
+    Install,
+    Reinstall,
+    Remove,
+    /// `--service`: run as the service the SCM started.
+    Run,
+}
+
+impl MongodService {
+    /// The one thing mongod 8.2.11 does when several are given
+    /// (`configureService`, ntservice.cpp): `--reinstall` over `--install`,
+    /// either over `--remove`, and `--service` only alone.
+    pub fn verb(&self) -> Option<MongodServiceVerb> {
+        if self.reinstall {
+            Some(MongodServiceVerb::Reinstall)
+        } else if self.install {
+            Some(MongodServiceVerb::Install)
+        } else if self.remove {
+            Some(MongodServiceVerb::Remove)
+        } else if self.service {
+            Some(MongodServiceVerb::Run)
+        } else {
+            None
+        }
+    }
+}
+
+/// The server's words an installed service runs with, as mongod's
+/// `constructServiceArgv` makes them: `argv` without `--install`,
+/// `--reinstall`, `--service` and the five service options with their
+/// values (both `--name value` and `--name=value`), then `--service`. The
+/// password is not stored in the command line; the SCM keeps it.
+pub fn mongod_service_argv(argv: &[String]) -> Vec<String> {
+    const SWITCHES: [&str; 3] = ["install", "reinstall", "service"];
+    const VALUED: [&str; 5] = [
+        "serviceName",
+        "serviceUser",
+        "servicePassword",
+        "serviceDescription",
+        "serviceDisplayName",
+    ];
+    let mut out = Vec::with_capacity(argv.len() + 1);
+    let mut i = 0;
+    while i < argv.len() {
+        let word = &argv[i];
+        let bare = word.strip_prefix("--").or_else(|| word.strip_prefix('-'));
+        if let Some(name) = bare {
+            if SWITCHES.contains(&name) {
+                i += 1;
+                continue;
+            }
+            if VALUED.contains(&name) {
+                i += 2;
+                continue;
+            }
+            if name
+                .split_once('=')
+                .is_some_and(|(n, _)| VALUED.contains(&n))
+            {
+                i += 1;
+                continue;
+            }
+        }
+        out.push(word.clone());
+        i += 1;
+    }
+    out.push("--service".to_string());
+    out
+}
+
+/// The command line a service is registered with: `exe`, always quoted,
+/// then `words`.
+pub fn command_line(exe: &Path, words: &[String]) -> String {
+    let mut line = format!("\"{}\"", exe.display());
+    for word in words {
+        line.push(' ');
+        line.push_str(&windows_arg(word));
+    }
+    line
+}
+
+/// mongod's `--install` / `--reinstall` / `--remove`: register, replace or
+/// remove the service, then exit, as mongod 8.2.11 does on Windows. `argv`
+/// is the server's command line (without the program); `log_given` whether
+/// it names a log file (`--logpath`); `dbpath` the store it names, if any,
+/// and `default_store` the one it serves when it names none. Returns the
+/// exit code: mongod's 2 for a missing log file, 1 for a relative store and
+/// 20 (`ntServiceError`) when the Service Control Manager refuses.
+pub fn mongod_service(
+    svc: &MongodService,
+    argv: &[String],
+    log_given: bool,
+    dbpath: Option<&str>,
+    default_store: &Path,
+) -> u8 {
+    let Some(verb) = svc.verb() else { return 0 };
+    if matches!(
+        verb,
+        MongodServiceVerb::Install | MongodServiceVerb::Reinstall
+    ) {
+        let flag = if verb == MongodServiceVerb::Install {
+            "--install"
+        } else {
+            "--reinstall"
+        };
+        // mongod's order: the store is checked as it initialises, before
+        // its log is set up; the log file when it acts on the service.
+        if relative_store(svc, dbpath) {
+            eprintln!("secantusd-mdb: dbPath requires an absolute file path with Windows services");
+            return 1;
+        }
+        if !log_given {
+            eprintln!("secantusd-mdb: {flag} has to be used with a log file for server output");
+            return 2;
+        }
+    }
+    let name = svc.name.as_deref().unwrap_or(SCM_SERVICE);
+    let done = (|| -> Result<(), String> {
+        match verb {
+            MongodServiceVerb::Remove => {
+                println!("Trying to remove Windows service {name}");
+                scm::connect_for_mongod()?;
+                scm::remove_installed(name)?;
+                println!("Service {name} removed");
+            }
+            MongodServiceVerb::Install | MongodServiceVerb::Reinstall => {
+                if verb == MongodServiceVerb::Reinstall {
+                    println!("Trying to remove Windows service {name}");
+                    scm::connect_for_mongod()?;
+                    scm::remove_installed(name)?;
+                    println!("Service {name} removed");
+                }
+                println!("Trying to install Windows service {name}");
+                scm::connect_for_mongod()?;
+                let exe = std::env::current_exe()
+                    .map(plain_path)
+                    .map_err(|e| format!("finding this binary: {e}"))?;
+                let mut words = mongod_service_argv(argv);
+                if dbpath.is_none() {
+                    // mongod's default store is absolute (`\data\db` on the
+                    // current drive); this server's is relative, and a
+                    // service runs in System32: name it where it was meant.
+                    let at = words.len() - 1;
+                    words.insert(at, default_store.to_string_lossy().into_owned());
+                    words.insert(at, "--dbpath".to_string());
+                }
+                let line = command_line(&exe, &words);
+                let display = svc.display_name.as_deref().unwrap_or(SCM_DISPLAY);
+                let description = svc.description.as_deref().unwrap_or(SCM_DESCRIPTION);
+                scm::create_named(name, display, description, &line)?;
+                println!("Service {name} ({display}) installed with command line {line}");
+                if let Some(user) = &svc.user {
+                    // mongod: a user with no domain is a local account.
+                    let user = if user.contains('\\') {
+                        user.clone()
+                    } else {
+                        format!(".\\{user}")
+                    };
+                    println!("Setting service login credentials for user {user}");
+                    if let Err(e) =
+                        scm::set_account(name, &user, svc.password.as_deref().unwrap_or(""))
+                    {
+                        // mongod logs this and keeps the service (23305).
+                        eprintln!(
+                            "secantusd-mdb: Setting service login failed, service has \
+                             LocalSystem permissions: {e}"
+                        );
+                    }
+                }
+                println!("Service can be started from the command line with 'net start {name}'");
+            }
+            MongodServiceVerb::Run => {}
+        }
+        Ok(())
+    })();
+    match done {
+        Ok(()) => 0,
+        Err(msg) => {
+            eprintln!("secantusd-mdb: {msg}");
+            20
+        }
+    }
+}
+
+/// An `--install` or `--reinstall` naming a relative store, which mongod
+/// refuses as it initialises, before it sets up its log.
+pub fn relative_store(svc: &MongodService, dbpath: Option<&str>) -> bool {
+    matches!(
+        svc.verb(),
+        Some(MongodServiceVerb::Install | MongodServiceVerb::Reinstall)
+    ) && dbpath.is_some_and(|d| !Path::new(d).is_absolute())
+}
+
+/// The `--logpath` file, once [`log_to_file`] has moved the output there.
+static LOG_FILE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// mongod's `--logpath`: from here on the server's output goes to `path`.
+/// Without `append` (`--logappend`) an existing file is first renamed
+/// `<path>.<UTC time>`, as mongod renames it ("Renamed existing log file").
+/// `logRotate` then rotates it ([`rotate_log`]).
+pub fn log_to_file(path: &Path, append: bool) -> Result<(), String> {
+    let mut held = LOG_FILE.lock().unwrap_or_else(|p| p.into_inner());
+    if !append && path.exists() {
+        let aside = rename_aside(path)?;
+        // On the console, before the output moves, as mongod says it.
+        println!(
+            "Renamed existing log file {} to {}",
+            path.display(),
+            aside.display()
+        );
+    }
+    send_output_to(path)?;
+    *held = Some(path.to_path_buf());
+    secantus_commands::cluster_admin::LOG_ROTATOR.get_or_init(|| rotate_log);
+    Ok(())
+}
+
+/// `logRotate` with a `--logpath` file, as mongod's default
+/// (`systemLog.logRotate: rename`): the file is renamed `<path>.<UTC time>`
+/// and a new one takes the output. A name already taken -- a second
+/// rotation within the second -- is an error and the output stays where it
+/// was, as mongod's rotation fails then.
+pub fn rotate_log() -> Result<(), String> {
+    let held = LOG_FILE.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(path) = held.as_ref() else {
+        return Ok(());
+    };
+    rename_aside(path)?;
+    send_output_to(path)
+}
+
+/// Rename `path` to `<path>.<UTC time>`, never over a file already there.
+fn rename_aside(path: &Path) -> Result<PathBuf, String> {
+    let aside = PathBuf::from(format!("{}.{}", path.display(), utc_stamp()));
+    if aside.exists() {
+        return Err(format!(
+            "renaming {} to {}: the target already exists",
+            path.display(),
+            aside.display()
+        ));
+    }
+    std::fs::rename(path, &aside)
+        .map_err(|e| format!("renaming {} to {}: {e}", path.display(), aside.display()))?;
+    Ok(aside)
+}
+
+/// Point standard output and error at `path`, appending.
+fn send_output_to(path: &Path) -> Result<(), String> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| format!("opening log file {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::IntoRawFd;
+        let fd = file.into_raw_fd();
+        // SAFETY: `fd` is ours; dup2 replaces descriptors 1 and 2 atomically
+        // (closing what they named), and the original is closed after.
+        unsafe {
+            libc::dup2(fd, 1);
+            libc::dup2(fd, 2);
+            libc::close(fd);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::IntoRawHandle;
+        use windows_sys::Win32::System::Console::{
+            SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+        };
+        let handle = file.into_raw_handle();
+        // SAFETY: a file handle owned from here to process exit. The one it
+        // replaces is left open: a writer may hold it between reading the
+        // standard handle and writing, and closing it there could send
+        // that line to whatever reused the handle. One handle per rotation.
+        unsafe {
+            SetStdHandle(STD_OUTPUT_HANDLE, handle as _);
+            SetStdHandle(STD_ERROR_HANDLE, handle as _);
+        }
+    }
+    Ok(())
+}
+
+/// Now, UTC, as mongod names a renamed log: `2026-12-15T08-55-49`.
+fn utc_stamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}-{:02}-{:02}",
+        rem / 3600,
+        rem / 60 % 60,
+        rem % 60
+    )
+}
+
 #[cfg(windows)]
 pub mod scm {
     use super::{Layout, Manager, SCM_STOP_WAIT_HINT_MS};
@@ -1287,10 +1615,21 @@ pub mod scm {
     /// automatic start, normal error control, LocalSystem (no account named),
     /// no failure actions, mongod's preshutdown timeout.
     pub fn create(name: &str, command_line: &str) -> Result<(), String> {
+        create_named(name, SCM_DISPLAY, SCM_DESCRIPTION, command_line)
+    }
+
+    /// [`create`] with the display name and description given, as mongod's
+    /// `--serviceDisplayName` and `--serviceDescription` give them.
+    pub fn create_named(
+        name: &str,
+        display: &str,
+        description: &str,
+        command_line: &str,
+    ) -> Result<(), String> {
         let what = format!("creating Windows service {name}");
         let m = manager(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)
             .map_err(|e| refused(&what, e))?;
-        let (n, d, c) = (wide(name), wide(SCM_DISPLAY), wide(command_line));
+        let (n, d, c) = (wide(name), wide(display), wide(command_line));
         // SAFETY: NUL-terminated strings that outlive the call; null load
         // order group, tag, dependencies, account (LocalSystem) and password.
         let h = unsafe {
@@ -1314,7 +1653,7 @@ pub mod scm {
             return Err(refused(&what, io::Error::last_os_error()));
         }
         let h = Handle(h);
-        let mut desc = wide(SCM_DESCRIPTION);
+        let mut desc = wide(description);
         let description = SERVICE_DESCRIPTIONW {
             lpDescription: desc.as_mut_ptr(),
         };
@@ -1340,6 +1679,56 @@ pub mod scm {
                     io::Error::last_os_error()
                 ));
             }
+        }
+        Ok(())
+    }
+
+    /// Connect to the Service Control Manager as mongod's `--install` and
+    /// `--remove` do, with all access: a standard user is refused here,
+    /// "Access is denied. (5)", before anything else is tried.
+    pub fn connect_for_mongod() -> Result<(), String> {
+        manager(SC_MANAGER_ALL_ACCESS)
+            .map(drop)
+            .map_err(|e| format!("Error connecting to the Service Control Manager: {e}"))
+    }
+
+    /// [`remove`], but a service that is not there is an error, as it is to
+    /// mongod's `--remove` and `--reinstall`.
+    pub fn remove_installed(name: &str) -> Result<(), String> {
+        if query(name)?.is_none() {
+            return Err(format!("Could not find a service named {name} to remove"));
+        }
+        remove(name)
+    }
+
+    /// Run the service as `user` with `password`, as mongod's
+    /// `--serviceUser` / `--servicePassword` do (`ChangeServiceConfig`).
+    pub fn set_account(name: &str, user: &str, password: &str) -> Result<(), String> {
+        let what = format!("setting the account of Windows service {name}");
+        let m = manager(SC_MANAGER_CONNECT).map_err(|e| refused(&what, e))?;
+        let h = open(&m, name, SERVICE_CHANGE_CONFIG)
+            .map_err(|e| refused(&what, e))?
+            .ok_or_else(|| format!("{what}: it is not installed"))?;
+        let (u, p) = (wide(user), wide(password));
+        // SAFETY: a live handle opened with SERVICE_CHANGE_CONFIG and
+        // NUL-terminated strings; null leaves everything else unchanged.
+        let ok = unsafe {
+            ChangeServiceConfigW(
+                h.0,
+                SERVICE_NO_CHANGE,
+                SERVICE_NO_CHANGE,
+                SERVICE_NO_CHANGE,
+                null(),
+                null(),
+                null_mut(),
+                null(),
+                u.as_ptr(),
+                p.as_ptr(),
+                null(),
+            )
+        };
+        if ok == 0 {
+            return Err(format!("{what}: {}", io::Error::last_os_error()));
         }
         Ok(())
     }
@@ -1374,7 +1763,9 @@ pub mod scm {
 
     struct Pending {
         serve: Serve,
-        home: PathBuf,
+        /// `service run`'s home; none for mongod's `--service`, whose
+        /// output goes where its `--logpath` says.
+        home: Option<PathBuf>,
         args: Vec<String>,
     }
 
@@ -1445,7 +1836,25 @@ pub mod scm {
             [flag, home, rest @ ..] if flag == "--home" => (PathBuf::from(home), rest.to_vec()),
             _ => return Err("expected --home <dir> and the server's options".to_string()),
         };
-        *PENDING.lock().unwrap_or_else(|p| p.into_inner()) = Some(Pending { serve, home, args });
+        dispatch(Pending {
+            serve,
+            home: Some(home),
+            args,
+        })
+    }
+
+    /// Run as a service `--install` registered: the server's own command
+    /// line, `--service` in it, as mongod's service runs.
+    pub fn run_mongod_service(args: &[String], serve: Serve) -> Result<u8, String> {
+        dispatch(Pending {
+            serve,
+            home: None,
+            args: args.to_vec(),
+        })
+    }
+
+    fn dispatch(pending: Pending) -> Result<u8, String> {
+        *PENDING.lock().unwrap_or_else(|p| p.into_inner()) = Some(pending);
         let mut name = wide(SCM_SERVICE);
         let table = [
             SERVICE_TABLE_ENTRYW {
@@ -1558,7 +1967,7 @@ pub mod scm {
         });
         let pending = PENDING.lock().unwrap_or_else(|p| p.into_inner()).take();
         let code = match pending {
-            Some(Pending { serve, home, args }) => match prepare(&home) {
+            Some(Pending { serve, home, args }) => match home.as_ref().map_or(Ok(()), prepare) {
                 Ok(()) => {
                     let (tx, rx) = mpsc::channel();
                     *reporter.stop.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx.clone());
@@ -1602,6 +2011,22 @@ pub mod scm {
     }
 
     pub fn create(_name: &str, _command_line: &str) -> Result<(), String> {
+        Err(WINDOWS_ONLY.to_string())
+    }
+
+    pub fn create_named(_: &str, _: &str, _: &str, _: &str) -> Result<(), String> {
+        Err(WINDOWS_ONLY.to_string())
+    }
+
+    pub fn connect_for_mongod() -> Result<(), String> {
+        Err(WINDOWS_ONLY.to_string())
+    }
+
+    pub fn remove_installed(_name: &str) -> Result<(), String> {
+        Err(WINDOWS_ONLY.to_string())
+    }
+
+    pub fn set_account(_: &str, _: &str, _: &str) -> Result<(), String> {
         Err(WINDOWS_ONLY.to_string())
     }
 
@@ -1750,6 +2175,68 @@ mod tests {
         }
         .to_string();
         assert!(shown.contains("start: automatic; account: LocalSystem; on failure: no restart; preshutdown timeout: 600000 ms"), "{shown}");
+    }
+
+    /// mongod 8.2.11's `constructServiceArgv`: the service-only words go,
+    /// in both spellings, and `--service` closes the line (RM-10021).
+    #[test]
+    fn the_mongod_service_argv_drops_the_service_options() {
+        let argv = words(&[
+            "--install",
+            "--serviceName",
+            "db1",
+            "--serviceDisplayName=DB One",
+            "--logpath",
+            r"C:\logs\db1.log",
+            "--serviceUser",
+            "svc",
+            "--servicePassword=secret",
+            "--port",
+            "27031",
+            "--serviceDescription",
+            "the db",
+            "--reinstall",
+            "-service",
+        ]);
+        assert_eq!(
+            mongod_service_argv(&argv),
+            words(&[
+                "--logpath",
+                r"C:\logs\db1.log",
+                "--port",
+                "27031",
+                "--service"
+            ])
+        );
+        assert_eq!(
+            command_line(
+                Path::new(r"C:\Program Files\x.exe"),
+                &words(&["--dbpath", r"C:\a b"])
+            ),
+            r#""C:\Program Files\x.exe" --dbpath "C:\a b""#
+        );
+    }
+
+    #[test]
+    fn mongods_service_verbs_in_mongods_order() {
+        let mut s = MongodService::default();
+        assert_eq!(s.verb(), None);
+        s.service = true;
+        assert_eq!(s.verb(), Some(MongodServiceVerb::Run));
+        s.remove = true;
+        assert_eq!(s.verb(), Some(MongodServiceVerb::Remove));
+        s.install = true;
+        assert_eq!(s.verb(), Some(MongodServiceVerb::Install));
+        s.reinstall = true;
+        assert_eq!(s.verb(), Some(MongodServiceVerb::Reinstall));
+    }
+
+    #[test]
+    fn a_log_stamp_is_mongods_shape() {
+        let stamp = utc_stamp();
+        assert_eq!(stamp.len(), "2026-12-15T08-55-49".len(), "{stamp}");
+        assert_eq!(&stamp[10..11], "T");
+        assert!(!stamp.contains(':'), "{stamp}");
     }
 
     #[test]
