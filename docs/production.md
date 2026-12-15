@@ -114,6 +114,25 @@ unless `--storage-path` names another), `secantusd.toml` and the log
 user's profile. `sc.exe stop secantusd-mdb` stops the service with the same
 clean close as a Ctrl-C.
 
+mongod's own service flags work too, for scripts written for `mongod
+--install`. The service runs the binary where it is, with the options
+given (minus the service ones), and is not started until `net start`.
+As with mongod, `--install` needs a log file and an absolute store:
+
+```powershell
+# In an elevated prompt:
+secantusd-mdb --install --serviceName secantus2 --port 27018 `
+  --dbpath C:\data\secantus2 --logpath C:\data\secantus2.log
+net start secantus2
+secantusd-mdb --remove --serviceName secantus2
+```
+
+`--serviceDisplayName`, `--serviceDescription`, `--serviceUser` and
+`--servicePassword` (a name with no domain is a local account) and
+`--reinstall` are taken as mongod takes them. The service name defaults to
+`secantusd-mdb`, the one `service install` registers, not mongod's
+`MongoDB`.
+
 ### Configuration file
 
 [Configuration](configuration.md) is the canonical reference for the

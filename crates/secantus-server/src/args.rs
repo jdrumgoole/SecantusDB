@@ -50,6 +50,14 @@ pub struct ParsedRun {
     /// table is made with prefix compression (on by default). Command line
     /// only.
     pub index_prefix_compression: Option<bool>,
+    /// mongod's `--logpath`: the file the server's output goes to.
+    pub log_path: Option<String>,
+    /// mongod's `--logappend`: add to an existing log file rather than
+    /// renaming it aside.
+    pub log_append: bool,
+    /// mongod's Windows service options (RM-10021), when any is given.
+    /// Windows only, as mongod's are.
+    pub windows_service: Option<crate::service::MongodService>,
 }
 
 /// Put `value` at the dotted configuration path `path` in `doc`, creating
@@ -354,6 +362,9 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
     let mut startup_error: Option<String> = None;
     let mut journal_compressor: Option<String> = None;
     let mut index_prefix_compression: Option<bool> = None;
+    let mut log_path: Option<String> = None;
+    let mut log_append = false;
+    let mut svc = crate::service::MongodService::default();
 
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -598,6 +609,44 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
                 }
                 o.set_parameters.get_or_insert_with(Vec::new).push(v);
             }
+            "--logpath" => {
+                let v = take_value(flag)?;
+                set_option(&mut cmd_line, &["systemLog", "destination"], "file".into());
+                set_option(&mut cmd_line, &["systemLog", "path"], v.clone().into());
+                log_path = Some(v);
+            }
+            "--logappend" => {
+                set_option(&mut cmd_line, &["systemLog", "logAppend"], true.into());
+                log_append = true;
+            }
+            // mongod's Windows service options exist on Windows alone; on
+            // another platform mongod does not know them, nor does this.
+            "--install" if cfg!(windows) => svc.install = true,
+            "--reinstall" if cfg!(windows) => svc.reinstall = true,
+            "--remove" if cfg!(windows) => svc.remove = true,
+            "--service" if cfg!(windows) => svc.service = true,
+            "--serviceName"
+            | "--serviceDisplayName"
+            | "--serviceDescription"
+            | "--serviceUser"
+            | "--servicePassword"
+                if cfg!(windows) =>
+            {
+                let v = take_value(flag)?;
+                let (slot, key) = match flag {
+                    "--serviceName" => (&mut svc.name, "serviceName"),
+                    "--serviceDisplayName" => (&mut svc.display_name, "displayName"),
+                    "--serviceDescription" => (&mut svc.description, "description"),
+                    "--serviceUser" => (&mut svc.user, "serviceUser"),
+                    _ => (&mut svc.password, "servicePassword"),
+                };
+                set_option(
+                    &mut cmd_line,
+                    &["processManagement", "windowsService", key],
+                    v.clone().into(),
+                );
+                *slot = Some(v);
+            }
             "--tls-cert-file" => tls_cert_file = Some(take_value("--tls-cert-file")?),
             "--tls-key-file" => tls_key_file = Some(take_value("--tls-key-file")?),
             "--tls-ca-file" => tls_ca_file = Some(take_value("--tls-ca-file")?),
@@ -620,6 +669,11 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
                     | "--data-nonlogged"
                     | "--data-logged"
                     | "--tls-require-client-cert"
+                    | "--logappend"
+                    | "--install"
+                    | "--reinstall"
+                    | "--remove"
+                    | "--service"
                     | "--help"
                     | "--version"
             )
@@ -667,6 +721,9 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
         startup_error,
         journal_compressor,
         index_prefix_compression,
+        log_path,
+        log_append,
+        windows_service: (svc != crate::service::MongodService::default()).then_some(svc),
     })))
 }
 
@@ -743,6 +800,27 @@ OPTIONS:
     --wiredTigerIndexPrefixCompression BOOL
                                  Prefix compression for new indexes' tables
                                  (default true), as mongod's.
+    --logpath FILE               Write the server's output to FILE, as
+                                 mongod's; an existing FILE is renamed aside
+                                 with the time unless --logappend is given.
+    --logappend                  Add to an existing --logpath file.
+
+Windows service options (Windows only), as mongod's:
+    --install                    Register this binary as a Service Control
+                                 Manager service that runs the server with
+                                 the other options given, and exit. Needs
+                                 --logpath, an absolute --dbpath (when one is
+                                 given) and an elevated prompt.
+    --remove                     Stop and remove the service.
+    --reinstall                  --remove, then --install.
+    --serviceName NAME           The service's name (default secantusd-mdb).
+    --serviceDisplayName NAME    Its display name.
+    --serviceDescription TEXT    Its description.
+    --serviceUser USER           The account it runs as (default
+                                 LocalSystem); a name with no domain is a
+                                 local account.
+    --servicePassword PASSWORD   That account's password.
+    (`secantusd-mdb service install` is the other way to make one.)
     --write-tickets N            The write ticket pool's size, fixed:
                                  --setParameter
                                  storageEngineConcurrentWriteTransactions=N.
@@ -1044,6 +1122,41 @@ mod tests {
             "lz4 is linked everywhere but Windows"
         );
         assert!(parse(&["--block-compressor", "brotli"]).is_err());
+    }
+
+    /// mongod's `--logpath` / `--logappend` (everywhere) and its Windows
+    /// service options (Windows only), under mongod's option paths.
+    #[test]
+    fn logpath_and_the_windows_service_options() {
+        let pr = match parse(&["--logpath", "L", "--logappend"]).unwrap() {
+            Parsed::Run(pr) => pr,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(pr.log_path.as_deref(), Some("L"));
+        assert!(pr.log_append);
+        assert_eq!(
+            pr.cmd_line,
+            bson::doc! {"systemLog": {"destination": "file", "logAppend": true, "path": "L"}}
+        );
+        assert!(parse(&["--logappend=1"]).is_err());
+        let svc = parse(&["--install", "--serviceName", "db1", "--servicePassword=p"]);
+        if cfg!(windows) {
+            let pr = match svc.unwrap() {
+                Parsed::Run(pr) => pr,
+                other => panic!("{other:?}"),
+            };
+            let svc = pr.windows_service.expect("the service options");
+            assert!(svc.install);
+            assert_eq!(svc.name.as_deref(), Some("db1"));
+            assert_eq!(svc.password.as_deref(), Some("p"));
+            assert_eq!(
+                pr.cmd_line,
+                bson::doc! {"processManagement": {"windowsService": {
+                "serviceName": "db1", "servicePassword": "p"}}}
+            );
+        } else {
+            assert_eq!(svc.unwrap_err(), "unknown argument: --install");
+        }
     }
 
     /// mongod's `--wiredTigerCollectionBlockCompressor` (RM-10014): its four

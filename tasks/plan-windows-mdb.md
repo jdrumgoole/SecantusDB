@@ -14,10 +14,11 @@ on `win-portable-store`"), and Phase 8 and Phase 0.2's gate on
 `win-wheel-pgo` (see "Done on `win-wheel-pgo`"). Joe settled the last
 two questions on 2026-12-15 (Decisions 5 and 6): the compile gate runs on
 PRs, and the full Windows lane stays weekly. **Every phase of this plan is
-done.** What it filed and left open is in the backlog: RM-10014 (mongod's
-`--wiredTigerCollectionBlockCompressor`), RM-10021 (mongod's Windows
-service flags), RM-137 (the WiredTiger build cost) and RP-2116 (the
-Windows collation comparator). **The weekly Windows lane is green**
+done**, and so are two items it filed, on `win-mongod-flags` (see "Done on
+`win-mongod-flags`"): RM-10014 (mongod's
+`--wiredTigerCollectionBlockCompressor`) and RM-10021 (mongod's Windows
+service flags). What it filed and left open is in the backlog: RM-137 (the
+WiredTiger build cost) and RP-2116 (the Windows collation comparator). **The weekly Windows lane is green**
 since 2026-12-14 (run 49227818105): every pytest step reported its summary
 (9 + 5 skipped, 8 + 1 skipped, 79, 1262 + 5 skipped, 15), the skips being
 the PG half for want of a `secantusd-pg.exe` and RM-730's service tests.
@@ -473,10 +474,11 @@ account question was settled by measurement and Joe (see "Done on
   pre-zlib binary fails all three zlib tests on their assertions. Both
   files run in the Windows hand-off step. lz4 stays off on Windows: mongod
   refuses it there too.
-- **Found, filed: RM-10014.** mongod's `--wiredTigerCollectionBlockCompressor`
-  is refused at start-up ("unknown argument"); the server's own
-  `--block-compressor` takes `lz4|zlib|none`, not mongod's
-  `none|snappy|zlib|zstd`. Not Windows-specific.
+- **Found, filed: RM-10014** (closed on `win-mongod-flags`).
+  mongod's `--wiredTigerCollectionBlockCompressor` was refused at start-up
+  ("unknown argument"); the server's own `--block-compressor` took
+  `lz4|zlib|none`, not mongod's `none|snappy|zlib|zstd`. Not
+  Windows-specific.
 - **Still open for Phase 4:** a store written on Linux opened on Windows and
   the reverse (a store fixture carried between runners), and the wire
   compression check against Windows mongod.
@@ -523,10 +525,43 @@ account question was settled by measurement and Joe (see "Done on
   `mongod.lock` empty -- in `test_windows_service_serves_and_stops_cleanly`,
   which runs where `SECANTUS_TEST_WINDOWS_SERVICE=1` (the Windows lane's
   elevated runner).
-- **Not done, filed as RM-10021:** mongod's own service flags
-  (`--install`, `--serviceName`, `--serviceUser` / `--servicePassword`, ...)
-  are refused; only the one LocalSystem service exists. PRESHUTDOWN at a real system
+- **Filed as RM-10021, closed on `win-mongod-flags`:** mongod's own
+  service flags (`--install`, `--serviceName`, `--serviceUser` /
+  `--servicePassword`, ...) were refused. PRESHUTDOWN at a real system
   shutdown is not exercised by any test.
+
+## Done on `win-mongod-flags` (2026-12-15)
+
+The two mongod options the plan's work found refused.
+
+- **RM-10014, mongod's WiredTiger compression options.**
+  `--wiredTigerCollectionBlockCompressor`, `--wiredTigerJournalCompressor`
+  and `--wiredTigerIndexPrefixCompression` are taken as mongod 8.2.11 takes
+  them, refused as it refuses them (exit 1 with its message for a bad
+  compressor, exit 2 for a bad boolean), and reported by `getCmdLineOpts`
+  under mongod's paths. `--block-compressor` takes snappy and zstd too,
+  refuses lz4 on Windows (as WiredTiger there has none), and writes `none`
+  into the creation string as mongod does. Checked against mongod in
+  `tests/backlog/test_rm_collection_block_compressor.py` (12 cases).
+- **RM-10021, mongod's Windows service flags.** `--install`, `--reinstall`,
+  `--remove`, `--serviceName`, `--serviceDisplayName`,
+  `--serviceDescription`, `--serviceUser` and `--servicePassword`, as
+  mongod's `ntservice.cpp` (r8.2.11) implements them: the service runs this
+  binary with the command line given, minus the service options, plus
+  `--service`; it is not started; `--install` needs a log file (exit 2) and
+  an absolute store (exit 1, checked first); a refusal from the Service
+  Control Manager is exit 20. `--logpath` and `--logappend` came with them,
+  since mongod's `--install` needs a log file: an existing log is renamed
+  aside with the UTC time unless `--logappend` is given. Two choices are
+  this server's: the default service name is `secantusd-mdb`, the one
+  `service install` registers, rather than mongod's `MongoDB`, so a
+  machine can hold both and `service status` sees either; and with no
+  `--dbpath`, `--install` writes the absolute default store into the
+  command line, as mongod's default (`\data\db`) is already absolute.
+  Compared with mongod in a standard prompt in
+  `tests/backlog/test_rm_windows_service_options.py` (5 cases);
+  **the install cycle runs on CI only**, on the elevated runner, in
+  `tests/test_rust_binary_smoke.py::test_mongods_install_flags_make_a_service`.
 
 ## Done on `win-portable-store` (2026-12-15)
 

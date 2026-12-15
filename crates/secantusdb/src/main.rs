@@ -120,6 +120,18 @@ fn main() -> ExitCode {
             }
         };
     }
+    // `--service`: how the SCM starts a service mongod's `--install`
+    // registered (RM-10021). The server's own options follow, as mongod's.
+    #[cfg(windows)]
+    if argv.iter().any(|a| a == "--service") {
+        return match secantus_server::service::scm::run_mongod_service(&argv, serve_as_service) {
+            Ok(code) => ExitCode::from(code),
+            Err(msg) => {
+                eprintln!("secantusd-mdb --service: {msg}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     // `service install|uninstall|status`: run this binary as a background
     // service under launchd / systemd / the Windows Service Control Manager
     // (secantus_server::service).
@@ -200,6 +212,39 @@ fn serve(argv: &[String], hooks: Hooks) -> u8 {
             return 2;
         }
     };
+
+    // mongod's `--logpath`: the output goes to the file from here on. As
+    // mongod sets up its log before it acts on a service option, an
+    // install's own lines go there too; a relative store is refused first.
+    let refused_store = parsed.windows_service.as_ref().is_some_and(|svc| {
+        secantus_server::service::relative_store(svc, parsed.overrides.storage_path.as_deref())
+    });
+    if let Some(path) = parsed.log_path.as_ref().filter(|_| !refused_store) {
+        if let Err(msg) =
+            secantus_server::service::log_to_file(std::path::Path::new(path), parsed.log_append)
+        {
+            eprintln!("secantusd-mdb: {msg}");
+            return 1;
+        }
+    }
+    // mongod's `--install` / `--reinstall` / `--remove` (RM-10021): act on
+    // the service and exit, as mongod does. `--service` runs on as the
+    // server.
+    if let Some(svc) = &parsed.windows_service {
+        use secantus_server::service::MongodServiceVerb;
+        if svc.verb().is_some_and(|v| v != MongodServiceVerb::Run) {
+            let default_store = std::env::current_dir()
+                .map(|d| d.join(&cli.storage_path))
+                .unwrap_or_else(|_| std::path::PathBuf::from(&cli.storage_path));
+            return secantus_server::service::mongod_service(
+                svc,
+                argv,
+                parsed.log_path.is_some(),
+                parsed.overrides.storage_path.as_deref(),
+                &default_store,
+            );
+        }
+    }
 
     // Initialise logging to the resolved level BEFORE opening storage, so any
     // startup log records honour --log-level. `env_logger`'s default filter is
