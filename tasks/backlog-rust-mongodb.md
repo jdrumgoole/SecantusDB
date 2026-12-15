@@ -2619,8 +2619,7 @@ What is left, all on the RUST MongoDB server:
       RM-10007. The `normalization: "minMaxScaler"` half closed 2026-12-15
       with the window function (RM-10020): a `$scoreFusion` so normalized now
       runs as the stages mongod desugars it into, and its results, listing
-      and memory figures agree (what is left of that surface is RM-10030 and
-      RM-10031).
+      and memory figures agree (what is left of that surface is RM-10030).
       Verify: tests/backlog/test_rm_found_2026_12_14_rm830.py::test_a_score_fusion_with_details_counts_the_sort_it_closes_with
       Backlog-ID: RM-10011
 - [ ] **A `$rankFusion` inside a `$facet` reports the memory of its
@@ -2669,15 +2668,6 @@ What is left, all on the RUST MongoDB server:
       Found 2026-12-15 working RM-10020.
       Verify: tests/backlog/test_rm_found_2026_12_14_rm10011.py::test_a_score_normalized_by_min_max_scaler_counts_the_window_it_runs
       Backlog-ID: RM-10030
-- [ ] **A `$limit` behind a `$scoreFusion` lists the stages before its closing
-      `$sort` with the `nReturned` of the three it keeps, not the six they
-      pass.** mongod 8.2.11 (`executionStats`, six documents,
-      `normalization: "none"` or `"minMaxScaler"`): the `$group`, the
-      `$project`s, the `$replaceRoot` and the `$setMetadata` before the
-      `$sort` all list `nReturned: 6`; this server lists 3. The figures of
-      memory agree. Found 2026-12-15 working RM-10020.
-      Verify: tests/backlog/test_rm_found_2026_12_14_rm10011.py::test_a_limit_behind_a_score_fusion_leaves_the_stages_before_it_their_counts
-      Backlog-ID: RM-10031
 
 ### 7.074 Change streams, command by command -- 2026-10-11
 
@@ -3433,23 +3423,25 @@ Each was measured by running the same writes on mongod 8.2.11 and on
 
 ## Found with RM-1101 (2026-12-15)
 
-- [ ] **An aggregate whose `$skip` takes every document a `$limit` ahead of
-      it passes runs a plan that is not mongod's.** mongod 8.2.11's optimizer
-      folds `[{$limit: 5}, {$skip: 7}]` into `LIMIT` 0 over `SKIP` 5 over the
-      scan (a skip of the smaller of the two, and a limit of the difference,
-      which a `LimitStage` of 0 answers as end-of-input without reading), so
-      it returns nothing and `executionStats` examines no document. This
-      server returned the 33 documents behind the skip until 2026-12-15,
-      because `shape::absorb` kept a limit of 0 in a field that reads 0 as no
-      limit; it now returns nothing by skipping every document
-      (`EVERY_DOCUMENT`), which gives the same documents and the same
-      interrupt checks (`test_a_pipeline_lookup_whose_skip_takes_what_a_limit_
-      passes_counts_its_checks`) but explains as a `SKIP` of 2305843009213693951
-      and examines every document. A faithful plan carries the empty limit
-      through the query shape and its executors (`Shape::limit`, the
-      aggregate front, the stream's `Some(0)`), and prints mongod's
-      `skipAmount` (the smaller of the two, with a `$sort` ahead:
-      `SKIP` 5 over `SORT`). Compare `explain` of `[{$limit: 5}, {$skip: n}]`
-      with a `$match`, a `$sort` and a transform before and after.
-      Verify: tests/backlog/test_rm_limit_then_skip_plan.py::test_a_skip_past_a_limit_explains_as_a_limit_of_0_over_a_skip
+- [ ] **A `$skip` that takes every document a `$limit` ahead of it passes
+      explains as a `SKIP` of 2305843009213693951 in front of a stage
+      mongod's slot-based engine takes.** mongod 8.2.11 folds `[{$limit: 5},
+      {$skip: 9}, {$group: {_id: "$x"}}]` (and a `$count`, a `$lookup`, a
+      `$group` behind a `$match` on an index) into `GROUP` over `LIMIT` 0
+      over `SKIP` 5 over the scan, which examines the 5 documents the limit
+      lets through (the slot-based engine reads them; the classic plan of
+      the same two stages alone examines none); this server prints a `SKIP`
+      of 2305843009213693951 and examines all 40. The classic plans (a
+      `$limit` and a `$skip` alone, behind a `$match` or a `$sort`, before a
+      `$project`, `$addFields`, `$unwind`, `$facet`) agree since 2026-12-15
+      (`Shape::spent`, `plan::Query::spent`), and the documents and interrupt
+      checks of a read of the pipeline were never wrong
+      (`pipeline_canonical` still gives it a skip past every document, which
+      its executors take for the empty limit). What is left is
+      `sbe::Front`, which `read_skip` still hands that skip: its plan strings
+      (`skip` and `limit` slots, `sbe/group.rs`, `sbe/find.rs`) take a limit
+      of 0 for none, so a faithful print wants the front to carry the spent
+      limit and mongod's SBE read of 5 documents modelled, probed against
+      `explain` of each of the stages above.
+      Verify: tests/backlog/test_rm_limit_then_skip_plan.py::test_a_skip_past_a_limit_in_front_of_a_group_explains_as_a_limit_of_0_over_a_skip
       Backlog-ID: RM-10022
