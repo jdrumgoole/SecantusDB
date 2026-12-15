@@ -48,6 +48,10 @@ WINDOWS_ALLOWED = {
     "shell32.dll",
     "ole32.dll",
     "oleaut32.dll",
+    # Process memory statistics (GetProcessMemoryInfo, for serverStatus's
+    # `mem`). In System32 since NT 4; since Windows 7 a stub forwarding to
+    # kernel32's K32GetProcessMemoryInfo.
+    "psapi.dll",
 }
 WINDOWS_ALLOWED_PREFIXES = ("api-ms-win-", "ext-ms-win-")
 

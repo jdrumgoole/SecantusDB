@@ -30,5 +30,9 @@ release has it.
   `secantusd-mdb.exe`, and the `secantusd-mdb` console script runs the
   server as a child on Windows rather than through `os.execv`, which there
   returns the console to the shell while the server still writes to it.
+- The Windows release binary imports `psapi.dll` since `serverStatus`'s
+  `mem` learned Windows (`GetProcessMemoryInfo`), and the release's
+  dependency check refused it: the next release would have shipped no
+  Windows binary. It is an OS DLL on every Windows, and is now allowed.
 - `publish-pypi.yml`'s PyPI environment URL named an output the build job
   never set, so it linked to the project page with no version.

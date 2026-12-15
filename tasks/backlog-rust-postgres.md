@@ -3802,6 +3802,17 @@ a regression test.
       changed nothing `secantusd-pg` links (its lockfile has no
       `secantus-server`), so it is this item, not that change: a slow start
       is not an M1-only effect.
+      **Second CI sighting** (2026-12-15, PR #3767 on the MongoDB-only
+      branch `win-portable-store`, run 49461075854, `pg-oracle (server)`,
+      ubuntu x86_64, `-n auto`): three servers of
+      `test_rust_pgserver_slice.py` (`test_identity_columns_follow_postgres_
+      overriding_rules`, `test_bound_parameter_round_trips_in_both_formats
+      [numeric--12345.6789-binary]`, `test_one_sided_range_and_groups_
+      frames_match_postgres`): two readers with no line at 35.0 s and 35.8
+      s, one with the readiness line 32.3 s after launch, all three pids
+      still running; 3 failures beside 965 passes in 613 s. The branch
+      changes the MongoDB `validate` command and storage TESTS only, nothing
+      `secantusd-pg` links.
       Found while working RP-1158.
       Verify: none -- a start's duration under load; no gap test reproduces it on demand
       Backlog-ID: RP-1334
