@@ -1670,15 +1670,17 @@ mod tests {
         // Windows: the binary where only administrators write, the rest
         // under the user's ~/.secantus, and no service file.
         let w = windows();
+        let program_files = Path::new(r"C:\Program Files");
+        let home = Path::new(r"C:\Users\ada");
         assert_eq!(
             w.binary,
-            Path::new(r"C:\Program Files\SecantusDB\bin\secantusd-mdb.exe")
+            program_files
+                .join("SecantusDB")
+                .join("bin")
+                .join("secantusd-mdb.exe")
         );
-        assert_eq!(w.data, Path::new(r"C:\Users\ada\.secantus\data"));
-        assert_eq!(
-            w.log,
-            Path::new(r"C:\Users\ada\.secantus\secantusd-mdb.log")
-        );
+        assert_eq!(w.data, home.join(".secantus").join("data"));
+        assert_eq!(w.log, home.join(".secantus").join("secantusd-mdb.log"));
         assert_eq!(w.service_file, None);
     }
 
@@ -1697,6 +1699,16 @@ mod tests {
     fn the_windows_service_runs_service_run_with_the_quoted_binary() {
         let w = windows();
         let args = service_args(&words(&["--port", "27999"]), Path::new(r"C:\work"), &w);
+        assert_eq!(
+            scm_command_line(&w, &args),
+            format!(
+                r#""{}" service run --home C:\Users\ada --port 27999 --storage-path {}"#,
+                w.binary.display(),
+                w.data.display()
+            )
+        );
+        // As a Windows host joins them, the line the SCM stores.
+        #[cfg(windows)]
         assert_eq!(
             scm_command_line(&w, &args),
             r#""C:\Program Files\SecantusDB\bin\secantusd-mdb.exe" service run --home C:\Users\ada --port 27999 --storage-path C:\Users\ada\.secantus\data"#
