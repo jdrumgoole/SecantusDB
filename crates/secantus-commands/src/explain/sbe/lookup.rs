@@ -328,6 +328,7 @@ pub(super) fn build(
                 filter: Some(f.under_collation()),
                 skip: front.skip,
                 limit: front.limit,
+                spent: front.spent,
                 seek: front.seek.clone(),
             };
             &collated
@@ -355,7 +356,7 @@ pub(super) fn build(
         (None, Some(g)) => {
             if front.filter.is_some()
                 || front.skip > 0
-                || front.limit > 0
+                || front.limited()
                 || front.seek.is_some()
                 || collation.is_some()
                 || projection.is_some()

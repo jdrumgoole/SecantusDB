@@ -348,6 +348,9 @@ pub(crate) struct Front {
     pub filter: Option<Filter>,
     pub skip: i64,
     pub limit: i64,
+    /// A `$skip` took every document the `$limit` ahead of it passed: the
+    /// query has a limit, of 0 (`limit` is 0 for none otherwise).
+    pub spent: bool,
     /// The query is a `COUNT_SCAN` of an index rather than a collection
     /// scan (RM-072): a group that reads no field over an index scan whose
     /// documents need no fetch.
@@ -396,11 +399,16 @@ pub(crate) struct Seek {
 }
 
 impl Front {
+    /// The query has a limit: a spent one is a limit of 0.
+    pub(super) fn limited(&self) -> bool {
+        self.limit > 0 || self.spent
+    }
+
     /// How many query solution nodes the query makes: the scan, then a
     /// SKIP and a LIMIT when it has them.
     pub(super) fn nodes(&self) -> u32 {
         let fetched = self.seek.as_ref().is_some_and(|s| s.fetched);
-        1 + u32::from(fetched) + u32::from(self.skip > 0) + u32::from(self.limit > 0)
+        1 + u32::from(fetched) + u32::from(self.skip > 0) + u32::from(self.limited())
     }
 }
 
@@ -434,11 +442,12 @@ pub(super) fn scan(
     slots: &mut Slots,
 ) -> Option<Scanned> {
     let (skip, limit) = (front.skip.max(0), front.limit.max(0));
+    let limited = front.limited();
     if let Some(seek) = front.seek.as_ref().filter(|s| s.fetched) {
         return fetch_scan(front, seek, uuid, fields, slots);
     }
     if let Some(seek) = &front.seek {
-        if front.filter.is_some() || skip > 0 || limit > 0 {
+        if front.filter.is_some() || skip > 0 || limited {
             return None;
         }
         // Fields an index scan with no fetch gives: the group's
@@ -486,11 +495,11 @@ pub(super) fn scan(
     // (measured, mongod 8.2.11, a lone `$skip` too); a skip and a limit
     // together were not measured.
     let bounded = match &front.range {
-        Some(r) if skip == 0 || limit == 0 => Some((slots.next(), slots.next(), r)),
+        Some(r) if skip == 0 || !limited => Some((slots.next(), slots.next(), r)),
         Some(_) => return None,
         None => None,
     };
-    let merged_skip = (skip > 0 && limit > 0).then(|| slots.next());
+    let merged_skip = (skip > 0 && limited).then(|| slots.next());
     let record = slots.next();
     let record_id = slots.next();
     let mut names: Vec<String> = fields.into_iter().collect();
@@ -553,7 +562,7 @@ pub(super) fn scan(
             "inputStage": query_plan,
         };
     }
-    if limit > 0 {
+    if limited {
         query_plan = doc! {
             "stage": "LIMIT",
             "planNodeId": front_nodes as i32,
@@ -561,9 +570,9 @@ pub(super) fn scan(
             "inputStage": query_plan,
         };
     }
-    if skip > 0 || limit > 0 {
+    if skip > 0 || limited {
         let skip_slot = (skip > 0).then(|| merged_skip.unwrap_or_else(|| slots.next()));
-        let limit_slot = (limit > 0).then(|| slots.next());
+        let limit_slot = limited.then(|| slots.next());
         let skip_at = skip_slot.map(|s| (s, skip));
         let limit_at = limit_slot.map(|s| (s, limit));
         env.extend(skip_at.map(|(s, n)| (s, n.to_string())));
@@ -783,11 +792,12 @@ fn fetch_scan(
     // directly over it takes the first slot, and a limit or a lone skip the
     // last (measured 8.2.11, 2026-11-29).
     let (skip, limit) = (front.skip.max(0), front.limit.max(0));
-    if (skip > 0 || limit > 0) && seek.skip_under.is_none() {
+    let limited = front.limited();
+    if (skip > 0 || limited) && seek.skip_under.is_none() {
         return None;
     }
     let under = seek.skip_under == Some(true) && skip > 0;
-    let merged = !under && skip > 0 && limit > 0;
+    let merged = !under && skip > 0 && limited;
     if merged && seek.intervals.len() > 1 {
         // Not measured.
         return None;
@@ -876,7 +886,7 @@ fn fetch_scan(
         None => nlj,
     };
     let over_skip = (skip > 0 && !under).then(|| merged_skip.unwrap_or_else(|| slots.next()));
-    let over_limit = (limit > 0).then(|| slots.next());
+    let over_limit = limited.then(|| slots.next());
     let skip_at = over_skip.map(|s| (s, skip));
     let limit_at = over_limit.map(|s| (s, limit));
     env.extend(skip_at.map(|(s, n)| (s, n.to_string())));
@@ -913,7 +923,7 @@ fn fetch_scan(
             "inputStage": query_plan,
         };
     }
-    if limit > 0 {
+    if limited {
         query_plan = doc! {
             "stage": "LIMIT",
             "planNodeId": front.nodes() as i32,
@@ -953,6 +963,7 @@ fn projected_scan(
         filter: front.filter.clone(),
         skip: front.skip,
         limit: 0,
+        spent: false,
         seek: None,
     };
     let mut transform = Document::new();
@@ -1029,7 +1040,7 @@ pub(super) fn build(group: &Document, uuid: &str, last: bool, front: &Front) -> 
     let projected = !fields.is_empty() && !whole_document;
     // Under paging, a dotted path's projection is a `PROJECTION_DEFAULT`
     // that builds a `makeBsonObj` stage, not built here.
-    if projected && (front.skip > 0 || front.limit > 0) && !paths.is_empty() {
+    if projected && (front.skip > 0 || front.limited()) && !paths.is_empty() {
         return None;
     }
     // The query's nodes: the scan, then a SKIP, the dependency projection
@@ -1045,7 +1056,7 @@ pub(super) fn build(group: &Document, uuid: &str, last: bool, front: &Front) -> 
         env,
         query_plan,
         ..
-    } = if projected && front.limit > 0 {
+    } = if projected && front.limited() {
         projected_scan(front, uuid, fields, &mut slots)?
     } else {
         scan(front, uuid, fields, &mut slots)?
@@ -1660,6 +1671,7 @@ mod tests {
             filter: None,
             skip: 0,
             limit: 0,
+            spent: false,
             seek: None,
             range: None,
         };
