@@ -3223,6 +3223,10 @@ Reproduce any of this with `do-client --slow-ms 5` (see `bench/DO_CLUSTER.md`
   Windows. LOCAL builds do not get the interpreter pin (it lives in the
   workflow), so a developer on a non-pinned Python pays the full ~38s WT
   rebuild per `uv sync`; the workaround is to export the same variable.
+  **Decided (Joe, 2026-12-15): the Windows lane stays weekly** (it took 36
+  min on 2026-12-14). `windows-compile.yml` checks the MongoDB server's
+  crates on Windows per PR instead (`tasks/plan-windows-mdb.md`, Decisions
+  5 and 6). What is open here is the build cost alone.
   Backlog-ID: RM-137
   Verify: none -- CI/local WiredTiger build cost
 

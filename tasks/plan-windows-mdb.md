@@ -11,9 +11,13 @@ host stats and Phase 6 are done (their sections say so); the MSVC
 `win-zlib`"), and Phase 7 on `win-service` (see "Done on
 `win-service`"), and the rest of Phase 4 on `win-portable-store` (see "Done
 on `win-portable-store`"), and Phase 8 and Phase 0.2's gate on
-`win-wheel-pgo` (see "Done on `win-wheel-pgo`"). What is left is two
-decisions for Joe: whether the compile gate runs on every PR (Phase 0.2),
-and whether the full Windows lane rejoins push CI (RM-137). **The weekly Windows lane is green**
+`win-wheel-pgo` (see "Done on `win-wheel-pgo`"). Joe settled the last
+two questions on 2026-12-15 (Decisions 5 and 6): the compile gate runs on
+PRs, and the full Windows lane stays weekly. **Every phase of this plan is
+done.** What it filed and left open is in the backlog: RM-10014 (mongod's
+`--wiredTigerCollectionBlockCompressor`), RM-10021 (mongod's Windows
+service flags), RM-137 (the WiredTiger build cost) and RP-2116 (the
+Windows collation comparator). **The weekly Windows lane is green**
 since 2026-12-14 (run 49227818105): every pytest step reported its summary
 (9 + 5 skipped, 8 + 1 skipped, 79, 1262 + 5 skipped, 15), the skips being
 the PG half for want of a `secantusd-pg.exe` and RM-730's service tests.
@@ -154,7 +158,8 @@ The root cause of three red weeks is that Windows is checked weekly.
    a fraction of that. (Decision for Joe: worth the PR minutes?)
    **Built on `win-wheel-pgo`** as `.github/workflows/windows-compile.yml`
    (`cargo check`, not a build; see "Done on `win-wheel-pgo`" for what it
-   covers and what it costs). Whether it runs on every PR is Joe's decision.
+   covers and what it costs). It runs on every PR that touches what it
+   checks (Joe, 2026-12-15; Decision 5).
 
 ### Phase 1 -- unbreak the build (F1)
 
@@ -286,8 +291,8 @@ account question was settled by measurement and Joe (see "Done on
 - **PGO on MSVC** (R7 tail): instrumented MSVC build plus an `llvm-profdata`
   merge in `release-binaries.yml`. **Done on `win-wheel-pgo`.**
 - **WiredTiger build cache on Windows** (RM-137). This is what would let
-  Windows rejoin push CI for the full lane. **Still open, and Joe's
-  decision** (see "Done on `win-wheel-pgo`" for the measured cost).
+  Windows rejoin push CI for the full lane. **Decided (Joe, 2026-12-15;
+  Decision 6): the lane stays weekly**, with the compile gate on PRs.
 - **A Windows PyPI wheel** (`cp310-abi3-win_amd64`) so `MongoServer()` runs
   in-process on Windows. It needs Phase 1 (or a decision about `PgServer`)
   and adds a matrix cell to `publish-pypi.yml`. **Done on `win-wheel-pgo`.**
@@ -317,8 +322,15 @@ account question was settled by measurement and Joe (see "Done on
    "Done on `win-service`").
 4. This box gets the MSVC Build Tools (VS 2022, C++ workload), so Windows
    is built and tested locally rather than by weekly dispatch (Phase 0.1).
-   The PR compile gate (Phase 0.2) is built on `win-wheel-pgo`; whether it
-   runs on every PR is Joe's decision.
+   The PR compile gate (Phase 0.2) is built on `win-wheel-pgo` (Decision 5).
+5. **The Windows compile gate runs on PRs** (Joe, 2026-12-15): on every PR
+   that touches `crates/**`, the WiredTiger submodule, `cmake/**` or
+   `rust_tasks.py`, and on the push to main that warms its caches. Its
+   first, cold run took 20 min beside a ~35 min Tests run.
+6. **The full Windows lane stays weekly** (Joe, 2026-12-15; RM-137). It took
+   36 min on 2026-12-14, not the 55-66 min of 2026-11-11, but with the
+   compile gate catching build breaks per PR, the weekly cron and dispatch
+   cover the rest.
 
 ## Found while doing Phase 1 (2026-12-11)
 
@@ -677,8 +689,8 @@ account question was settled by measurement and Joe (see "Done on
   (run 49227818105), not 55-66 min. The `storage-engine` job still builds
   the wheel with no WiredTiger build cache on any platform. Its cargo cache
   covers the Rust half, and the WiredTiger C build is about 100 s of it.
-  Whether the lane rejoins push CI is Joe's call; he took it out on
-  2026-11-11.
+  Joe took it out of push CI on 2026-11-11, and decided on 2026-12-15 that
+  it stays weekly (Decision 6).
 - **RM-013 closed.** `test_stop_ends_a_running_command` and
   `test_job_log_tail_captures_child_output` never failed here:
   - 25 runs of both files under `-n 8`;
