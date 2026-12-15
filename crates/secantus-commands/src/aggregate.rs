@@ -3800,6 +3800,7 @@ pub(crate) fn run_segmented(
                         .unwrap_or(default)
                 };
                 crate::ops::current_op_rows(
+                    option("allUsers", false),
                     option("idleConnections", false),
                     option("idleCursors", false),
                     option("idleSessions", true),

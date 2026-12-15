@@ -1864,14 +1864,21 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       row has `numInterruptChecks` (live, the count its slow-query line
       prints; mongod's own count of a slow `$expr` filter ran ~20x higher)
       and `queryShapeHash`; since 2026-12-13 a running `getMore`'s `cursor`
-      block has the cursor's dates, counts and `originatingCommand`. Open:
+      block has the cursor's dates, counts and `originatingCommand`; since
+      2026-12-15 a row has `effectiveUsers` (the users its client
+      authenticated, after `currentOpTime`) and `$currentOp` without
+      `allUsers`, and `currentOp` with `$ownOps`, list the caller's
+      operations only, as mongod's `isCoauthorizedWith` decides
+      (`test_current_op_lists_the_operations_of_the_callers_users`; the
+      idle cursor and idle session rows are not filtered yet). Open:
       - `delinquencyInfo` is absent from a command's row;
-      - `allUsers` is not applied (every user's operations are listed);
+      - `currentOp` lists no mongod internal threads (a fresh mongod lists 8
+        of them, and 35 with `$all`; this server lists none);
       - an `idleSession` row's `readTimestamp` is listed only for a
         transaction at `local` (mongod's Timestamp(0, 0)); a `majority` or
         `snapshot` one's read timestamp is not kept, so it is absent.
       Backlog-ID: RM-216
-      Verify: none -- what is left is each a field mongod's row has: `delinquencyInfo`, `allUsers` (no test names a user's row that would differ) and a majority or snapshot transaction's read timestamp, which this server does not keep
+      Verify: none -- what is left is each a field or row mongod has: `delinquencyInfo`, the internal threads' rows, the users filter of idle cursor and idle session rows, and a majority or snapshot transaction's read timestamp, which this server does not keep
 - [ ] **A queued `dbCheck` run counts no interrupt check; `applyOps` does not import a collection.**
       Since 2026-11-30 `dbCheck` parses its options, bounds its batches,
       queues its background runs, throttles its checks, reads an
