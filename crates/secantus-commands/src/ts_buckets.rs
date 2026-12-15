@@ -874,7 +874,7 @@ impl BucketScan {
 }
 
 /// Whether the measurement `m` passes every one of `filters`.
-fn row_passes(m: &Document, filters: &[Document]) -> Result<bool, CommandError> {
+pub(crate) fn row_passes(m: &Document, filters: &[Document]) -> Result<bool, CommandError> {
     for filter in filters {
         let ok = secantus_core::query::matches(m, filter, &secantus_core::vars::Vars::new(), None)
             .map_err(|f| match f {

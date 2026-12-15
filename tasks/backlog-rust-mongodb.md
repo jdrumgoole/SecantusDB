@@ -1197,7 +1197,10 @@ These are explicit non-goals. Don't add them without a reason.
       Since 2026-12-13 too: a time-series `$sort` on the time field alone
       (`$_internalBoundedSort`, ported from `BoundedSorter`: one pull below
       the tightest `control.min` bound, a descending sort with its span
-      `$match`), a time-series statement inside a transaction (the buckets'
+      `$match`; since 2026-12-15 behind a `$match` on measurements the
+      optimizer moves ahead of it, the rows its `eventFilter` drops never
+      reaching the sorter: 96 of 300 buckets, all 300 for a late match),
+      a time-series statement inside a transaction (the buckets'
       collection lock is a grant and a check of its own the first time the
       transaction reads it), and a `$unionWith` of one with a `$match`
       behind a stage of its pipeline, the copies the optimizer left at the
@@ -1508,9 +1511,7 @@ These are explicit non-goals. Don't add them without a reason.
         a field a `$set` wrote). Still not read as mongod reads it
         (measured 2026-12-14), and printing NO count, never a wrong one
         (`test_a_time_series_read_it_does_not_model_prints_no_count_rather_
-        than_a_wrong_one`): a `$sort` on `t` beside a `$match` on
-        measurements (mongod moves the `$match` ahead and runs
-        `$_internalBoundedSort`, 96 of 300 buckets), and a `$sort` on `m`
+        than_a_wrong_one`): a `$sort` on `m`
         ahead of a `$match` with no `$limit` or `$group` (300 keys through
         the index; 32 for a `$limit` with no `$group`), or beside a `$match`
         that names the meta field too (16). Which buckets the first rows come from is
