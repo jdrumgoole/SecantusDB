@@ -8,6 +8,8 @@ from typing import Any
 
 import pytest
 
+from tests.backlog.conftest import only_on
+
 
 def _stages(plan: dict) -> list:
     out = []
@@ -110,22 +112,99 @@ def test_a_skip_past_a_limit_in_front_of_a_group_explains_as_a_limit_of_0_over_a
     assert _slots(rust_mongo, pipeline) == _slots(mongod, pipeline)
 
 
-@pytest.mark.backlog("RM-10022")
+@pytest.mark.backlog_fixed("RM-10022")
 @pytest.mark.parametrize(
     "pipeline",
     [
         [{"$match": {"y": 3}}, {"$limit": 2}, {"$skip": 9}, {"$group": {"_id": "$x"}}],
         [{"$match": {"y": 3}}, {"$limit": 2}, {"$skip": 9}, {"$count": "n"}],
-        [{"$sort": {"x": 1}}, {"$limit": 5}, {"$skip": 9}, {"$group": {"_id": "$x"}}],
+        [{"$match": {"y": 3}}, {"$limit": 5}, {"$skip": 2}, {"$group": {"_id": "$x"}}],
+        [{"$match": {"y": 3}}, {"$limit": 5}, {"$skip": 2}, {"$count": "n"}],
+        [{"$match": {"y": 3}}, {"$limit": 5}, {"$group": {"_id": "$x"}}],
+        [{"$match": {"y": 3}}, {"$limit": 5}, {"$count": "n"}],
+        [{"$match": {"y": 3}}, {"$skip": 2}, {"$group": {"_id": "$x"}}],
+        [{"$match": {"y": 3}}, {"$skip": 2}, {"$count": "n"}],
+        [
+            {"$match": {"y": 3}},
+            {"$limit": 5},
+            {"$skip": 2},
+            {"$group": {"_id": "$x", "s": {"$sum": "$y"}}},
+        ],
+        [
+            {"$match": {"y": 3}},
+            {"$limit": 5},
+            {"$skip": 2},
+            {"$group": {"_id": None, "n": {"$sum": 1}}},
+        ],
+        [{"$match": {"y": {"$gt": 3}}}, {"$limit": 5}, {"$skip": 2}, {"$group": {"_id": "$x"}}],
     ],
 )
-def test_a_paged_group_over_an_index_or_a_sort_is_planned_by_the_slot_based_engine(
+def test_a_paged_group_over_an_index_scan_is_planned_by_the_slot_based_engine(
     rust_mongo: Any, mongod: Any, pipeline: list
 ) -> None:
-    """The stages left once the spent limit prints: the slot-based plan of a
-    group (or count) over a paged index scan or a blocking sort, which this
-    server does not build for a limit and a skip either (`$limit: 5`,
-    `$skip: 2` in front of the same stages: the classic plan alone, no
-    `GROUP`, and a count's `docsExamined` where mongod's is 0)."""
+    """A `$group` (or `$count`) over a paged index scan is `GROUP` over the
+    `LIMIT` and `SKIP` of an `IXSCAN`: under a `FETCH` and the group's
+    dependency projection when it reads a field, bare (no `FETCH`, the keys
+    alone) when it reads none, whose `$count` examined the documents this
+    server fetched (mongod 8.2.11, 2026-12-15)."""
+    assert _plan(rust_mongo, pipeline) == _plan(mongod, pipeline)
+    assert _slots(rust_mongo, pipeline) == _slots(mongod, pipeline)
+
+
+@pytest.mark.backlog_fixed("RM-10022")
+@pytest.mark.parametrize(
+    "pipeline",
+    [
+        [{"$sort": {"x": 1}}, {"$limit": 5}, {"$skip": 9}, {"$group": {"_id": "$x"}}],
+        [{"$sort": {"x": 1}}, {"$limit": 5}, {"$skip": 9}, {"$count": "n"}],
+        [{"$sort": {"x": 1}}, {"$limit": 5}, {"$skip": 2}, {"$group": {"_id": "$y"}}],
+        [{"$sort": {"x": 1}}, {"$limit": 5}, {"$skip": 2}, {"$count": "n"}],
+        [
+            {"$sort": {"x": 1}},
+            {"$limit": 5},
+            {"$skip": 2},
+            {"$group": {"_id": "$x", "s": {"$sum": "$y"}}},
+        ],
+        [{"$sort": {"x": 1}}, {"$limit": 5}, {"$group": {"_id": "$x"}}],
+        [{"$sort": {"x": 1}}, {"$limit": 5}, {"$count": "n"}],
+        [{"$sort": {"x": -1}}, {"$limit": 5}, {"$group": {"_id": "$y"}}],
+        [{"$sort": {"x": 1}}, {"$limit": 5}, {"$group": {"_id": "$y", "s": {"$sum": "$x"}}}],
+    ],
+)
+def test_a_paged_group_over_a_sort_is_planned_by_the_slot_based_engine(
+    rust_mongo: Any, mongod: Any, pipeline: list
+) -> None:
+    """A `$group` (or `$count`) over a `$sort` with a limit is `GROUP` over
+    the `SKIP` over the `SORT` whose top-k is the limit and skip together,
+    the scan reading the sort's fields and the group's, and the sort
+    carrying the group's (mongod 8.2.11, 2026-12-15)."""
+    if any("$skip" in st for st in pipeline) and any("$limit" in st for st in pipeline):
+        only_on(
+            "x86_64",
+            why="mongod numbers the skip's slot before the limit's on x86_64 (Linux 8.2.12), "
+            "the limit's first on arm64 (Linux and macOS 8.2.11); Linux x86_64 is the exemplar",
+        )
+    assert _plan(rust_mongo, pipeline) == _plan(mongod, pipeline)
+    assert _slots(rust_mongo, pipeline) == _slots(mongod, pipeline)
+
+
+@pytest.mark.backlog("RM-10022")
+@pytest.mark.parametrize(
+    "pipeline",
+    [
+        [{"$match": {"y": {"$in": [1, 3]}}}, {"$limit": 5}, {"$skip": 2}, {"$count": "n"}],
+        [{"$match": {"y": 3}}, {"$limit": 5}, {"$skip": 2}, {"$group": {"_id": "$$ROOT"}}],
+        [{"$sort": {"y": 1}}, {"$limit": 5}, {"$group": {"_id": "$x", "s": {"$sum": "$y"}}}],
+        [{"$sort": {"x": 1}}, {"$skip": 2}, {"$group": {"_id": "$x"}}],
+        [{"$sort": {"x": 1}}, {"$group": {"_id": "$x"}}],
+    ],
+)
+def test_a_group_over_the_other_shapes_of_a_paged_scan_or_a_sort(
+    rust_mongo: Any, mongod: Any, pipeline: list
+) -> None:
+    """What is left of RM-10022: a count over an index scan of several
+    intervals, a group that reads each document whole, a blocking sort the
+    index serves, and a sort with no limit, whose group has a projection
+    under the sort (mongod 8.2.11, 2026-12-15)."""
     assert _plan(rust_mongo, pipeline) == _plan(mongod, pipeline)
     assert _slots(rust_mongo, pipeline) == _slots(mongod, pipeline)

@@ -3256,6 +3256,15 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                             .then(|| group_fetch_seek(&plan).or_else(|| group_covered_seek(&plan)))
                             .flatten()
                     })
+            } else if tried.len() <= 1 && s.sort.as_ref().is_none_or(Document::is_empty) {
+                // A paged scan: the group's fields decide whether it fetches
+                // (RM-10022).
+                front
+                    .group
+                    .as_ref()
+                    .filter(|g| !sbe::group_reads_document(g))
+                    .and_then(sbe::group_reads)
+                    .and_then(|reads| paged_group_seek(&plan, reads.is_empty()))
             } else {
                 None
             };
@@ -3274,6 +3283,12 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             };
             fetched = seek.as_ref().is_some_and(|sk| sk.fetched);
             let left_empty = matches!(&range, Some((_, None)));
+            // A blocking sort the group reads from (RM-10022).
+            let sort_keys = if front.group_first || !front.lookups.is_empty() {
+                None
+            } else {
+                sorted_scan(s, &plan)
+            };
             let on = sbe::Front {
                 parsed,
                 filter,
@@ -3336,9 +3351,10 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                     .group
                     .as_ref()
                     .filter(|_| {
-                        ((forward_scan || on.range.is_some()) && filtered) || on.seek.is_some()
+                        ((forward_scan || on.range.is_some() || sort_keys.is_some()) && filtered)
+                            || on.seek.is_some()
                     })
-                    .and_then(|g| sbe::group_plan(g, &uuid, last, &on))
+                    .and_then(|g| sbe::group_plan(g, &uuid, last, &on, sort_keys.as_deref()))
             } else if sought || ((forward_scan || sorted_scan(s, &plan).is_some()) && filtered) {
                 let sort = sorted_scan(s, &plan);
                 // A `$project` in front, not the fields later stages read.
@@ -4198,6 +4214,55 @@ fn group_covered_seek(plan: &Node) -> Option<sbe::Seek> {
     covered_ix_seek(ix)
 }
 
+/// The index scan of a paged `$group` (RM-10022): a `FETCH` with no filter
+/// of its own over the `IXSCAN`, under the skip, the limit and, when the
+/// group reads fields, the dependency projection; with no field read the
+/// `FETCH` goes, and the `IXSCAN` is bare under its `SKIP` and `LIMIT`.
+fn paged_group_seek(plan: &Node, no_field: bool) -> Option<sbe::Seek> {
+    let mut node = plan;
+    if let Node::Limit(_, input) = node {
+        node = input;
+    }
+    if no_field {
+        // The `FETCH` the classic plan has goes (the group reads nothing
+        // of the documents), whichever side of the skip it is on.
+        if let Node::Skip(_, input) = node {
+            node = input;
+        }
+        if let Node::Fetch {
+            filter: None,
+            input,
+        } = node
+        {
+            node = input;
+        }
+        if let Node::Skip(_, input) = node {
+            node = input;
+        }
+        let Node::IxScan(ix) = node else {
+            return None;
+        };
+        if !key_seekable(ix) {
+            return None;
+        }
+        let mut described = Node::IxScan(ix.clone()).to_doc(None);
+        described.remove("stage");
+        return index_seek(ix, described, None, false);
+    }
+    if let Node::Projection {
+        name: "PROJECTION_SIMPLE",
+        input,
+        ..
+    } = node
+    {
+        node = input;
+    }
+    if !matches!(node, Node::Fetch { filter: None, .. }) {
+        return None;
+    }
+    find_fetch_seek(node)
+}
+
 /// The `FETCH` over an `IXSCAN` mongod 8.2.11 builds for a `find` under
 /// `queryFramework: "sbe"` (RM-543), with or without a filter of its own:
 /// the `nlj` of [`fetch_seek`]; also over a compound or multikey index,
@@ -4622,7 +4687,9 @@ fn sbe_front(
     let plain = ((group.is_some()
         && pushed == 1
         && collation.is_none()
-        && s.sort.is_none()
+        // A sort the query pages is built (RM-10022); one that is not
+        // paged has a projection under it, which is not.
+        && (s.sort.is_none() || s.skip > 0 || s.limit > 0 || s.spent)
         && s.projection_stage.is_none())
         || !lookups.is_empty())
         && s.hint.is_none();
