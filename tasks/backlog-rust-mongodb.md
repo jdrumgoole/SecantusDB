@@ -1875,7 +1875,7 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       Verify: none -- unmeasured: a probe must find mongod's plan text for
       each remaining shape before a test can assert it
       Backlog-ID: RM-827
-- [ ] **`currentOp` ignores `allUsers`, and a running command's row lacks some of mongod's fields.** Since
+- [ ] **`currentOp` lists no internal threads, a transaction's `snapshot` read timestamp, or a running `find`'s yields.** Since
       2026-10-20 a registry of running operations stands behind
       `currentOp`, `$currentOp` (with `idleCursors`) and `killOp`, and since
       2026-12-06 its rows carry mongod 8.2.11's `currentOpTime`, `lsid`,
@@ -1893,16 +1893,53 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       authenticated, after `currentOpTime`) and `$currentOp` without
       `allUsers`, and `currentOp` with `$ownOps`, list the caller's
       operations only, as mongod's `isCoauthorizedWith` decides
-      (`test_current_op_lists_the_operations_of_the_callers_users`; the
-      idle cursor and idle session rows are not filtered yet). Open:
-      - `delinquencyInfo` is absent from a command's row;
-      - `currentOp` lists no mongod internal threads (a fresh mongod lists 8
-        of them, and 35 with `$all`; this server lists none);
-      - an `idleSession` row's `readTimestamp` is listed only for a
-        transaction at `local` (mongod's Timestamp(0, 0)); a `majority` or
-        `snapshot` one's read timestamp is not kept, so it is absent.
+      (`test_current_op_lists_the_operations_of_the_callers_users`). Since
+      2026-12-15 too, with `--auth` on, an idle cursor is listed to the
+      user who opened it and an idle session to the user its `uid` digests
+      (`CursorManager::getIdleCursors`, `makeSessionFilterForAuthenticatedUsers`;
+      `test_idle_cursors_and_sessions_are_listed_to_their_own_users`); a
+      running row's `numYields` is the yields made so far and it has
+      `delinquencyInfo` once an execution ticket was held past
+      `delinquentAcquisitionIntervalMillis`, right after `numYields`, as
+      `CurOp::reportState` prints it
+      (`test_a_running_writes_row_counts_its_yields_and_delinquency`); and a
+      `majority` transaction's `readTimestamp` is `Timestamp(0, 0)` as
+      `local`'s (`_setReadSnapshot` reads both at `kNoTimestamp`;
+      `test_a_majority_transactions_read_timestamp_is_zero`). Open:
+      - a running `find` over a slow filter counts its yields after the
+        filter work, not as it goes: measured 2026-12-15 with
+        `internalQueryExecYieldIterations: 1` and five 0.4 s documents, mongod's
+        row went `numYields` 1, 2, 3, 4, 4, 5 with `delinquencyInfo` from
+        the second sample (`totalDelinquentAcquisitions` 1 to 4), this
+        server's stayed `numYields: 0` with no `delinquencyInfo` until the
+        command ended (an `update` of the same documents counts live, one
+        yield behind mongod's: its first yield is before the first
+        document there);
+      - a running `update`'s row has `planSummary` on mongod 8.2.11 and no
+        `numInterruptChecks` (measured 2026-12-15, a four-document
+        collection scan); this server's has the count and no plan;
+      - `currentOp` lists no mongod internal threads. DECLINED, measured
+        2026-12-15 on a one-member set (macOS arm64): `$currentOp: {}` lists
+        four besides the connections, `NoopWriter`, `OplogApplier-0`,
+        `Checkpointer` and `JournalFlusher`, each with a full row whose
+        counters are the thread's own live work (the flusher's
+        `numInterruptChecks` 1992 and 332 execution admissions on a
+        near-idle set); with `allUsers`, `idleConnections`, `idleSessions`
+        and `idleCursors` it lists 46 rows, 36 of them bare four-field rows
+        named for mongod's threads (`ReplCoord-1`, `SyncSourceFeedback`,
+        `QueryAnalysisWriter-1`, `OCSPManagerHTTP-0`, `ftdc`, `TTLMonitor`,
+        ...). This server's threads are not those, and their counters would
+        be a stand-in, so none is listed;
+      - an `idleSession` row's `readTimestamp` of a `snapshot` transaction
+        is absent. DECLINED: mongod lists the all-durable timestamp it
+        opened the snapshot at (`kAllDurableSnapshot`, measured
+        `Timestamp(1797371021, 3)`, the oplog's last entry in `hello.lastWrite`), or the
+        `atClusterTime` it was given; this server begins a transaction's
+        WiredTiger snapshot at its first statement with no read timestamp,
+        and a clock read beside it would not name the snapshot's contents
+        exactly (a write committing between the two).
       Backlog-ID: RM-216
-      Verify: none -- what is left is each a field or row mongod has: `delinquencyInfo`, the internal threads' rows, the users filter of idle cursor and idle session rows, and a majority or snapshot transaction's read timestamp, which this server does not keep
+      Verify: none -- what is left is a running `find`'s yields, which no row-shape test separates from the executor's yield model, a running `update`'s `planSummary`, two measured declines (the internal threads' rows, a `snapshot` transaction's read timestamp)
 - [ ] **A queued `dbCheck` run counts no interrupt check; `applyOps` does not import a collection.**
       Since 2026-11-30 `dbCheck` parses its options, bounds its batches,
       queues its background runs, throttles its checks, reads an

@@ -6021,7 +6021,9 @@ pub fn current_op(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             // mongod 8.2.11 lists a session whose transaction is idle with or
             // without `$all`.
             if let Some(transactions) = &ctx.transactions {
-                rows.extend(transactions.idle_session_rows(&host));
+                // With auth on, `$ownOps` lists only the caller's sessions.
+                let owned_by = crate::ops::session_filter(own && ctx.require_auth, &caller);
+                rows.extend(transactions.idle_session_rows(&host, owned_by));
             }
             rows
         }

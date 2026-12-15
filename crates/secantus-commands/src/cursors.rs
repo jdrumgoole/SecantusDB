@@ -694,6 +694,8 @@ pub struct CursorSnapshot {
     pub await_data: bool,
     pub no_cursor_timeout: bool,
     pub listing: CursorListing,
+    /// The users that opened it, as `(db, user)`.
+    pub users: Vec<(String, String)>,
 }
 
 struct Inner {
@@ -1415,6 +1417,7 @@ impl CursorRegistry {
             await_data: e.await_data,
             no_cursor_timeout: e.no_cursor_timeout,
             listing: e.listing.clone(),
+            users: e.users.clone(),
         })
     }
 
@@ -1434,6 +1437,7 @@ impl CursorRegistry {
                 await_data: e.await_data,
                 no_cursor_timeout: e.no_cursor_timeout,
                 listing: e.listing.clone(),
+                users: e.users.clone(),
             })
             .collect();
         out.sort_by_key(|s| s.cursor_id);

@@ -71,6 +71,9 @@ pub struct RunningOp {
     /// The interrupt checks of the thread running it, which its row
     /// reports as `numInterruptChecks` (RM-216).
     checks: Option<Arc<AtomicI64>>,
+    /// The yields of the thread running it, which its row's `numYields`
+    /// lists as they happen.
+    yields: Option<Arc<AtomicI64>>,
 }
 
 /// What a command's row reports of its locks: the lock manager its
@@ -156,8 +159,7 @@ impl RunningOp {
     /// have authenticated no one, or they share a user. What `$currentOp`
     /// without `allUsers` and `currentOp` with `$ownOps` list.
     pub fn coauthorized_with(&self, caller: &[(String, String)]) -> bool {
-        (self.users.is_empty() && caller.is_empty())
-            || self.users.iter().any(|u| caller.contains(u))
+        coauthorized(&self.users, caller)
     }
 
     pub fn active(&self) -> bool {
@@ -446,9 +448,22 @@ impl RunningOp {
             block.insert("operationUsingCursorId", Bson::Int64(self.opid));
             out.insert("cursor", block);
         }
-        // It reads on one snapshot, letting go of nothing until it ends: it
-        // never yields.
-        out.insert("numYields", 0_i32);
+        // The yields it has made so far; a thread with none counted lists
+        // none made.
+        let yields = self
+            .yields
+            .as_ref()
+            .map_or(0, |y| y.load(Ordering::Relaxed));
+        out.insert("numYields", yields as i32);
+        // The execution tickets it held past their pool's delinquency
+        // interval, listed once it has held one (`CurOp::reportState`).
+        if let Some(delinquency) = self
+            .admission
+            .as_ref()
+            .and_then(|(_, execution)| crate::admission::line_delinquency(execution))
+        {
+            out.insert("delinquencyInfo", delinquency);
+        }
         if let Some(checks) = &self.checks {
             out.insert("numInterruptChecks", checks.load(Ordering::Relaxed));
         }
@@ -632,6 +647,7 @@ impl OpRegistry {
             db: String::new(),
             locker: Mutex::default(),
             checks: None,
+            yields: None,
         });
         self.ops
             .lock()
@@ -682,6 +698,7 @@ impl OpRegistry {
             db: String::new(),
             locker: Mutex::default(),
             checks: None,
+            yields: None,
         });
         self.ops
             .lock()
@@ -728,6 +745,26 @@ impl OpRegistry {
     }
 }
 
+/// Whether two clients' users are co-authorized, as mongod's
+/// `AuthorizationSession::isCoauthorizedWith` has it: both have
+/// authenticated no one, or they share a user.
+fn coauthorized(users: &[(String, String)], caller: &[(String, String)]) -> bool {
+    (users.is_empty() && caller.is_empty()) || users.iter().any(|u| caller.contains(u))
+}
+
+/// `makeSessionFilterForAuthenticatedUsers`: the sessions of the caller's
+/// one user, by the digest their `uid` carries, and with no user a pattern
+/// that matches no session. `None` when every session is listed.
+pub(crate) fn session_filter(
+    own_only: bool,
+    caller: &[(String, String)],
+) -> Option<Option<Vec<u8>>> {
+    own_only.then(|| match caller {
+        [user] => Some(crate::session::user_digest(std::slice::from_ref(user))),
+        _ => None,
+    })
+}
+
 /// What the registered operation on this thread needs beside its context.
 struct Current {
     registry: Arc<OpRegistry>,
@@ -735,6 +772,9 @@ struct Current {
     cursors: Option<Arc<crate::cursors::CursorRegistry>>,
     transactions: Option<Arc<crate::transactions::TransactionRegistry>>,
     host: String,
+    /// Whether `--auth` is on: only then are idle cursors and sessions
+    /// filtered by their owner.
+    auth_enabled: bool,
 }
 
 thread_local! {
@@ -837,6 +877,7 @@ pub fn begin(registry: &Arc<OpRegistry>, doc: &Document, ctx: &crate::CommandCon
             ..OpLocks::default()
         }),
         checks: Some(secantus_core::deadline::interrupt_check_counter()),
+        yields: Some(secantus_core::deadline::yield_counter()),
     });
     let killed = running.killed.clone();
     registry
@@ -855,6 +896,7 @@ pub fn begin(registry: &Arc<OpRegistry>, doc: &Document, ctx: &crate::CommandCon
             cursors: ctx.cursors.clone(),
             transactions: ctx.transactions.clone(),
             host,
+            auth_enabled: ctx.require_auth,
         })
     });
     let interrupt = secantus_core::deadline::watch_interrupt(killed);
@@ -983,10 +1025,19 @@ pub fn current_op_rows(
             .filter(|op| idle_connections || op.active())
             .map(|op| op.describe(&cur.host, storage, cur.cursors.as_deref()))
             .collect();
+        // With auth on and not every user's operations asked for, an idle
+        // cursor is listed to the user who opened it, and an idle session to
+        // the user whose digest its `uid` is (mongod's
+        // `CursorManager::getIdleCursors` and
+        // `_reportCurrentOpsForIdleSessions`).
+        let own_only = cur.auth_enabled && !all_users;
         if idle_cursors {
             if let Some(cursors) = &cur.cursors {
                 for snap in cursors.snapshot() {
                     if ops.iter().any(|op| op.cursor_id() == Some(snap.cursor_id)) {
+                        continue;
+                    }
+                    if own_only && !coauthorized(&snap.users, &cur.op.users) {
                         continue;
                     }
                     rows.push(idle_cursor_row(&cur.host, &snap, storage));
@@ -995,7 +1046,8 @@ pub fn current_op_rows(
         }
         if idle_sessions {
             if let Some(transactions) = &cur.transactions {
-                rows.extend(transactions.idle_session_rows(&cur.host));
+                let owned_by = session_filter(own_only, &cur.op.users);
+                rows.extend(transactions.idle_session_rows(&cur.host, owned_by));
             }
         }
         Some(rows)

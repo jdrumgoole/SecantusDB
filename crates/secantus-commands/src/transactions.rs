@@ -1091,7 +1091,13 @@ impl TransactionRegistry {
     /// The `idleSession` rows `currentOp` lists, in mongod 8.2.11's field
     /// order: one per session whose transaction is open and running no
     /// statement, with the locks it holds between statements (RM-216).
-    pub fn idle_session_rows(&self, host: &str) -> Vec<Document> {
+    /// `owned_by`, when given, keeps only the sessions of that user: the
+    /// digest their `uid` carries (`None` inside it matches none).
+    pub fn idle_session_rows(
+        &self,
+        host: &str,
+        owned_by: Option<Option<Vec<u8>>>,
+    ) -> Vec<Document> {
         type Open = (Vec<u8>, Option<Vec<u8>>, Arc<Mutex<Transaction>>);
         let sessions: Vec<Open> = self
             .inner
@@ -1110,6 +1116,11 @@ impl TransactionRegistry {
         let no_user = crate::session::user_digest(&[]);
         let mut rows = Vec::new();
         for (lsid, owner, txn) in sessions {
+            if let Some(wanted) = &owned_by {
+                if wanted.as_deref() != Some(owner.as_deref().unwrap_or(&no_user)) {
+                    continue;
+                }
+            }
             // A transaction running a statement holds its own lock: that
             // statement's row is an `op`.
             let Ok(t) = txn.try_lock() else { continue };
@@ -1155,10 +1166,11 @@ impl TransactionRegistry {
                 .read_concern
                 .clone()
                 .unwrap_or_else(|| doc! { "level": "local", "provenance": "implicitDefault" });
-            // A transaction reading at `local` reads no timestamp (mongod
-            // 8.2.11 lists Timestamp(0, 0)); a `majority` or `snapshot` one's
-            // read timestamp is not kept here (RM-216).
-            let local = read_concern.get_str("level") == Ok("local");
+            // A transaction reading at `local` or `majority` reads at no
+            // timestamp, the latest snapshot (`_setReadSnapshot`'s
+            // `kNoTimestamp`; mongod 8.2.11 lists Timestamp(0, 0)). A
+            // `snapshot` one's read timestamp is not kept here (RM-216).
+            let local = matches!(read_concern.get_str("level"), Ok("local" | "majority"));
             let active = t.active_micros.min(open_micros);
             let mut transaction = doc! {
                 "parameters": {

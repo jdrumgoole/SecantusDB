@@ -266,3 +266,149 @@ def test_current_op_lists_the_operations_of_the_callers_users(tmp_path: Any) -> 
         "the row's users": [bob],
         "after currentOpTime": ["effectiveUsers"],
     }
+
+
+@pytest.mark.backlog_fixed("RM-216")
+def test_idle_cursors_and_sessions_are_listed_to_their_own_users(tmp_path: Any) -> None:
+    """mongod 8.2.11 (auth enabled, a one-member set, measured 2026-12-15):
+    `bob@p5b` holds an idle cursor and a session idle in a transaction.
+    `$currentOp` without `allUsers` lists them to `bob` alone, and `root`
+    sees them with `allUsers: true`; `currentOp` lists the idle session to
+    `root` (it sees every operation) and, with `$ownOps`, to `bob` alone.
+    This server listed both rows to every caller."""
+    from tests.backlog.test_rm_057_084 import _login, auth_rust
+
+    name = "c" + uuid.uuid4().hex[:8]
+
+    def stage(client: Any, **spec: Any) -> list:
+        rows = client.admin.aggregate(
+            [
+                {"$currentOp": {"idleCursors": True, **spec}},
+                {"$match": {"type": {"$in": ["idleCursor", "idleSession"]}}},
+            ]
+        )
+        return sorted(r["type"] for r in rows if r["type"] == "idleSession" or name in r["ns"])
+
+    def command(client: Any, **spec: Any) -> list:
+        rows = client.admin.command({"currentOp": 1, **spec})["inprog"]
+        return sorted(r["type"] for r in rows if r["type"] == "idleSession")
+
+    with auth_rust(tmp_path) as (host, port):
+        root = _login(host, port, "root", "admin")
+        bob = _login(host, port, "bob", "p5b")
+        alice = _login(host, port, "alice", "admin")
+        bob.p5b[name].insert_many([{"_id": i} for i in range(5)])
+        cursor = bob.p5b[name].find().batch_size(2)
+        next(cursor)
+        session = bob.start_session()
+        session.start_transaction()
+        bob.p5b[name].insert_one({"_id": 100}, session=session)
+        try:
+            both = ["idleCursor", "idleSession"]
+            assert {
+                "root, the default": stage(root),
+                "root, allUsers": stage(root, allUsers=True),
+                "bob, the default": stage(bob),
+                "alice, the default": stage(alice),
+                "root's command": command(root),
+                "root, $ownOps": command(root, **{"$ownOps": True}),
+                "bob, $ownOps": command(bob, **{"$ownOps": True}),
+            } == {
+                "root, the default": [],
+                "root, allUsers": both,
+                "bob, the default": both,
+                "alice, the default": [],
+                "root's command": ["idleSession"],
+                "root, $ownOps": [],
+                "bob, $ownOps": ["idleSession"],
+            }
+        finally:
+            session.abort_transaction()
+            cursor.close()
+
+
+def _transaction_read_timestamp(client: Any, level: str) -> Any:
+    from pymongo.read_concern import ReadConcern
+
+    db = client["rm216t"]
+    db.drop_collection("c")
+    db.create_collection("c")
+    with client.start_session() as session:
+        session.start_transaction(read_concern=ReadConcern(level))
+        db.c.insert_one({"a": 1}, session=session)
+        try:
+            (row,) = client.admin.aggregate(
+                [{"$currentOp": {}}, {"$match": {"type": "idleSession"}}]
+            )
+        finally:
+            session.abort_transaction()
+    return row["transaction"]["readTimestamp"]
+
+
+@pytest.mark.backlog_fixed("RM-216")
+def test_a_majority_transactions_read_timestamp_is_zero(rust_mongo: Any, mongod_rs: Any) -> None:
+    """mongod 8.2.11 (measured 2026-12-15, source `_setReadSnapshot`): a
+    transaction at `local` or `majority` reads the latest snapshot
+    (`kNoTimestamp`), so its idle session lists `Timestamp(0, 0)`; only a
+    `snapshot` one has a time. This server listed none for `majority`."""
+    import bson
+
+    zero = bson.Timestamp(0, 0)
+    for level in ("local", "majority"):
+        assert _transaction_read_timestamp(mongod_rs, level) == zero
+        assert _transaction_read_timestamp(rust_mongo, level) == zero
+
+
+def _row_while_slow_update(client: Any) -> dict:
+    slow = Slow(client)
+    slow.seed(4, per_doc=0.4)
+    client.admin.command("setParameter", 1, internalQueryExecYieldIterations=1)
+    update = {"update": "c", "updates": [{"q": SLOW, "u": {"$inc": {"n": 1}}, "multi": True}]}
+    thread = threading.Thread(target=lambda: slow.run(update))
+    thread.start()
+    try:
+        time.sleep(1.0)
+        rows = slow.run(
+            {
+                "aggregate": 1,
+                "pipeline": [{"$currentOp": {}}, {"$match": {"ns": "live_interrupts.c"}}],
+                "cursor": {},
+            },
+            db="admin",
+        )["cursor"]["firstBatch"]
+    finally:
+        thread.join()
+        client.admin.command("setParameter", 1, internalQueryExecYieldIterations=128)
+    assert len(rows) == 1, rows
+    return rows[0]
+
+
+@pytest.mark.backlog_fixed("RM-216")
+def test_a_running_writes_row_counts_its_yields_and_delinquency(tmp_path: Any) -> None:
+    """mongod 8.2.11 (measured 2026-12-15): while an `update` yields at each
+    document, each yield returns its execution ticket, held past
+    `delinquentAcquisitionIntervalMillis` (50 ms here), so its row has
+    `numYields` and a `delinquencyInfo` of three counts, listed right after
+    `numYields`. This server's row said `numYields: 0` always and had no
+    `delinquencyInfo`. Only the shape is compared."""
+    import contextlib
+
+    from tests.backlog.conftest import _replica_set, rust_mongo_server
+
+    interval = "delinquentAcquisitionIntervalMillis=50"
+    with (
+        contextlib.contextmanager(_replica_set)(interval) as mongod_client,
+        rust_mongo_server(tmp_path / "rs", "--setParameter", interval) as rust_client,
+    ):
+        rows = [_row_while_slow_update(c) for c in (mongod_client, rust_client)]
+    for row in rows:
+        assert row["numYields"] >= 1, row["numYields"]
+        names = list(row)
+        assert names.index("numYields") + 1 == names.index("delinquencyInfo")
+        info = row["delinquencyInfo"]
+        assert list(info) == [
+            "totalDelinquentAcquisitions",
+            "totalAcquisitionDelinquencyMillis",
+            "maxAcquisitionDelinquencyMillis",
+        ]
+        assert info["totalDelinquentAcquisitions"] >= 1
