@@ -377,8 +377,9 @@ account question was settled by measurement and Joe (see "Done on
   for want of a `secantusd-pg.exe`), plus a 50-kill MongoDB loop here (see
   the PR). `tests/server_process.py` gives them a graceful stop and the
   bounded held-lock retry on restart. The harness-wide graceful stop (the
-  "Test harnesses stop servers with `terminate()`" item above) is still open
-  for the other harnesses (`rust_mongo_server`, the smoke tests' own copies).
+  "Test harnesses stop servers with `terminate()`" item above) was still open
+  then for the other harnesses (`rust_mongo_server`, the smoke tests' own
+  copies); done since, in the next bullet.
   The Windows step is `Crash durability of secantusd-mdb (Windows)` in
   `test.yml`'s storage-engine job.
 - **Graceful stops in the backlog harness:** `rust_mongo_server`
@@ -418,9 +419,9 @@ account question was settled by measurement and Joe (see "Done on
   mongod's `validate` warning "actively in use"), then **70 passed**. It
   now runs on Windows in CI (`Store hand-off with mongod 8.2.11 (Windows)`,
   with mongod.exe 8.2.11 from MongoDB's archive, checksum-pinned and
-  cached). Still open for Phase 4: a store written on Linux opened on
-  Windows and the reverse (it needs a store fixture carried between
-  runners), and the wire-compression check.
+  cached). Still open for Phase 4 then, done since on `win-portable-store`
+  (see "Done on `win-portable-store`"): a store written on Linux opened on
+  Windows and the reverse, and the wire-compression check.
 
 ## Done on `win-enotsup` (2026-12-14)
 
@@ -479,8 +480,8 @@ account question was settled by measurement and Joe (see "Done on
   ("unknown argument"); the server's own `--block-compressor` took
   `lz4|zlib|none`, not mongod's `none|snappy|zlib|zstd`. Not
   Windows-specific.
-- **Still open for Phase 4:** a store written on Linux opened on Windows and
-  the reverse (a store fixture carried between runners), and the wire
+- **Still open for Phase 4 then, done since on `win-portable-store`:** a
+  store written on Linux opened on Windows and the reverse, and the wire
   compression check against Windows mongod.
 
 ## Done on `win-service` (2026-12-14)
