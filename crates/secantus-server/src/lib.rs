@@ -570,9 +570,10 @@ pub fn bind(
             address.port(),
         )
         .map_err(|e| io::Error::other(format!("recording the replica-set configuration: {e:?}")))?;
-        election_writes =
-            secantus_commands::serverinfo::record_election(storage.as_ref(), replset_writes == 2)
-                .map_err(|e| io::Error::other(format!("recording the member's vote: {e:?}")))?;
+        // `step_up` wrote the member's vote to `local.replset.election`:
+        // twice as the set is initiated, once at each later start, which
+        // is how mongod's `top` counts them (RM-1082).
+        election_writes = if replset_writes == 2 { 2 } else { 1 };
         // As it becomes primary the member generates its signing keys, as
         // mongod's key manager does (RM-1082).
         key_work = secantus_commands::signing_keys::start_key_manager(
