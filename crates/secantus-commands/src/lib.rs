@@ -2816,6 +2816,16 @@ fn run_handler(handler: Handler, doc: &Document, ctx: &mut CommandContext) -> Do
     }
     // A `getMore` of a pipeline whose cursor stage takes its own locks as
     // it fills its buffer takes none of its own (RM-360).
+    // The yields of a `getMore` of a cursor whose pings are not modelled
+    // are not known (RM-355).
+    if command_name(doc) == "getMore"
+        && doc
+            .get("getMore")
+            .and_then(util::as_i64)
+            .is_some_and(|id| ctx.cursors().is_ok_and(|c| c.yields_unmodelled(id)))
+    {
+        deadline::yields_unmodelled();
+    }
     let locks_internally = !ctx.txn_locks
         && command_name(doc) == "getMore"
         && doc

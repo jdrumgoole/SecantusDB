@@ -6101,6 +6101,16 @@ impl StreamCursor for AggStream {
     ) -> Result<StreamedBatch, CommandError> {
         let _active = secantus_core::collation::activate(self.collation.as_ref());
         let _notablescan = crate::notablescan::aggregate_on(self.notablescan.clone());
+        // The pings of a plan the slot-based engine runs are not counted on
+        // this path (RM-355).
+        if self.sbe
+            || self
+                .stages
+                .iter()
+                .any(|s| stage_name(s) == secantus_core::sbe::ENGINE_STAGE)
+        {
+            secantus_core::deadline::yields_unmodelled();
+        }
         // A `getMore` of the slot-based engine's plan over a time-series
         // collection takes the locks of the view and of the buckets again
         // (measured 8.2.11, 2026-12-13: 5 checks for each, against the

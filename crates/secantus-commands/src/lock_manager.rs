@@ -2774,17 +2774,28 @@ impl LockManager {
     /// Count a re-take of `chain` as a yield's (see [`Guard::yields`]).
     /// mongod's yield returns the operation's execution ticket with its
     /// global lock and takes one again, a second admission for each yield
-    /// (RM-355): `owner`'s, when it holds one here.
+    /// (RM-355): `owner`'s, when it holds one here, and otherwise the one a
+    /// cursor stage's buffer load holds while the plan it reads yields (the
+    /// statement's own was let go, or it has none: a `getMore`).
     fn count_retake(
         &self,
         owner: Option<Owner>,
         chain: &[(Resource, Mode)],
     ) -> Result<(), MaxTimeMsExpired> {
         for (resource, mode) in chain {
-            if let (Resource::Global, Some(owner)) = (resource, owner) {
-                if self.has_ticket(owner) {
-                    self.drop_ticket(owner);
-                    self.take_ticket(owner, *mode)?;
+            if matches!(resource, Resource::Global) {
+                // A plan that yields inside the cursor stage's buffer load
+                // holds the global IS and a ticket the statement as a whole
+                // does not: the yield returns that ticket and takes another
+                // all the same (RM-355).
+                let who = owner.unwrap_or_else(|| self.statement_owner());
+                let held = self.has_ticket(who);
+                if held {
+                    self.drop_ticket(who);
+                }
+                self.take_ticket(who, *mode)?;
+                if !held {
+                    self.drop_ticket(who);
                 }
             }
             self.count(resource, *mode, None);

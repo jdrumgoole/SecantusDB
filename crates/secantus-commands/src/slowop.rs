@@ -566,7 +566,10 @@ pub fn read_attributes(request: &Document, reply: &Document, ctx: &CommandContex
     if let Some(micros) = crate::opdebug::oplog_slot_micros(ctx.op_counts.as_ref()) {
         out.insert("totalOplogSlotDurationMicros", micros);
     }
-    out.insert("numYields", secantus_core::deadline::yields());
+    // Unknown, where the pings that make it are not modelled (RM-355).
+    if let Some(yields) = secantus_core::deadline::reported_yields() {
+        out.insert("numYields", yields);
+    }
     out.insert("reslen", response_length(reply, ctx));
     // A statement of a multi-document transaction runs on the transaction's
     // stashed locker, so mongod's line prints `locks: {}` (its profile entry
