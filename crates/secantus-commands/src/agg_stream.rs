@@ -2868,8 +2868,46 @@ fn time_series_read_in(
     }
     let time = fields.as_ref().map(|f| f.time.clone()).unwrap_or_default();
     let meta = fields.as_ref().and_then(|f| f.meta.clone());
-    if let Some(bounded) = bounded_sort_read(storage, ask, &time)? {
+    if let Some(bounded) = bounded_sort_read(storage, ask, &time, &[])? {
         return Ok(Some((bounded, Vec::new())));
+    }
+    // A `$match` on measurements that mongod's optimizer moved ahead of the
+    // `$sort` on the time field: the sort stays the bounded sort over the
+    // buckets the match's own predicate on their `control` lets through, and
+    // the match is the unpacking stage's `eventFilter`, ahead of the sorter
+    // (96 of 300 buckets for `[$sort {t: 1}, $match {v}, $limit 7, $group]`,
+    // measured 8.2.11, 2026-12-14).
+    {
+        let hoisted = crate::explain::hoist::hoist_runnable(ask.pipeline);
+        let lead = hoisted
+            .iter()
+            .take_while(|s| stage_name(s) == "$match")
+            .count();
+        let named = |s: &Bson| {
+            let mut paths = Vec::new();
+            s.as_document()
+                .and_then(|d| d.get_document("$match").ok())
+                .is_some_and(|m| {
+                    !m.contains_key("$expr")
+                        && filter_paths(m, &mut paths)
+                        && paths
+                            .iter()
+                            .all(|p| Some(root(p)) != meta.as_deref() && root(p) != time)
+                })
+        };
+        if lead > 0 && lead < hoisted.len() && hoisted[..lead].iter().all(named) {
+            if let Some(bounded) = bounded_sort_read(
+                storage,
+                &Ask {
+                    pipeline: &hoisted[lead..],
+                    ..*ask
+                },
+                &time,
+                &hoisted[..lead],
+            )? {
+                return Ok(Some((bounded, Vec::new())));
+            }
+        }
     }
     // A `$sort` on the time field alone with a `$limit` right behind it,
     // after a `$match` the optimizer moved ahead of it, is the bounded sort
@@ -3538,6 +3576,7 @@ fn bounded_sort_read(
     storage: &dyn Storage,
     ask: &Ask,
     time: &str,
+    lead: &[Bson],
 ) -> Result<Option<AggStream>, CommandError> {
     let Some(stage) = ask.pipeline.first() else {
         return Ok(None);
@@ -3594,8 +3633,14 @@ fn bounded_sort_read(
     }) {
         return Ok(None);
     }
+    // The `$match`es ahead of the sort: the buckets' predicate, and the rows'.
+    let filter = crate::explain::pipeline_canonical(ask.coll, lead).filter;
+    let rows: Vec<Document> = lead
+        .iter()
+        .filter_map(|s| s.as_document()?.get_document("$match").ok().cloned())
+        .collect();
     let Some(mut scan) =
-        crate::ts_buckets::BucketScan::of(storage, ask.db, ask.coll, ask.ns, &Document::new())?
+        crate::ts_buckets::BucketScan::of(storage, ask.db, ask.coll, ask.ns, &filter)?
     else {
         return Ok(None);
     };
@@ -3635,6 +3680,7 @@ fn bounded_sort_read(
         done: false,
         added: 0,
     });
+    cursor.bounded_rows = rows;
     if after.is_empty() {
         return Ok(Some(cursor));
     }
@@ -4401,6 +4447,8 @@ struct AggStream {
     /// The pipeline is one `$sort` on the time field, which mongod runs as
     /// `$_internalBoundedSort` over the buckets in order.
     bounded: Option<BoundedSort>,
+    /// The `$match`es the unpacking stage runs ahead of the bounded sort.
+    bounded_rows: Vec<Document>,
     /// Each document's bucket's `control.min` time, for the buffer just read.
     fresh_bound: Vec<i64>,
     /// What the bounded sort has been given and not yet taken in: the
@@ -4566,6 +4614,7 @@ impl AggStream {
             fresh_extra: Vec::new(),
             chunk_extra: Vec::new(),
             bounded: None,
+            bounded_rows: Vec::new(),
             fresh_bound: Vec::new(),
             sort_in: VecDeque::new(),
             sort_in_extra: VecDeque::new(),
@@ -5916,6 +5965,11 @@ impl AggStream {
             let bucket_min = self.sort_in_bound.pop_front().unwrap_or(0);
             let doc = secantus_core::bsondoc::from_bytes(&blob[..])
                 .map_err(|e| CommandError::new(8, "UnknownError", e.to_string()))?;
+            if !self.bounded_rows.is_empty()
+                && !crate::ts_buckets::row_passes(&doc, &self.bounded_rows)?
+            {
+                continue;
+            }
             let at = match doc.get(&sorter.time) {
                 Some(Bson::DateTime(t)) => t.timestamp_millis(),
                 _ => 0,

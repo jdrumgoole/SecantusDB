@@ -4945,19 +4945,54 @@ def test_a_time_series_read_it_does_not_model_prints_no_count_rather_than_a_wron
         assert "docsExamined" not in ours or ours in answers["mongod"], answers
 
 
+@pytest.mark.backlog_fixed("RM-363")
+@pytest.mark.parametrize(
+    "pipeline",
+    [
+        [{"$sort": {"t": 1}}, _LT, {"$limit": 7}, _TOTAL],
+        [{"$sort": {"t": 1}}, {"$match": {"v": {"$lt": 300}}}, {"$limit": 7}, _TOTAL],
+        [{"$sort": {"t": 1}}, {"$match": {"v": {"$gte": 300}}}, {"$limit": 7}, _TOTAL],
+        [{"$sort": {"t": 1}}, _LT, {"$limit": 7}],
+        [{"$sort": {"t": 1}}, _LT, {"$limit": 50}, _TOTAL],
+        [{"$sort": {"t": 1}}, _LT, _TOTAL],
+        [{"$sort": {"t": 1}}, _LT, {"$limit": 7}, {"$set": {"z": 1}}, _TOTAL],
+        [{"$sort": {"t": 1}}, {"$match": {"v": {"$mod": [2, 0]}}}, {"$limit": 7}, _TOTAL],
+        [{"$sort": {"t": -1}}, _LT, {"$limit": 7}, _TOTAL],
+    ],
+    ids=str,
+)
+def test_a_time_series_group_after_a_match_on_measurements_and_a_limit_beside_a_sort_on_time(
+    rust_mongo: Any, mongod_rs: Any, pipeline: list
+) -> None:
+    """The rows read (RM-363) after a `$sort` on `t` ahead of the `$match`:
+    mongod 8.2.11 moves the `$match` ahead of the sort and reads the buckets
+    through `$_internalBoundedSort`, the match the unpacking stage's own
+    `eventFilter` ahead of the sorter: 96 of 300 buckets for a `$limit` of 7
+    or 50, all 300 when the rows that match come late (`v >= 300`), with no
+    `$limit`, or reading backward (measured 2026-12-15). This server printed
+    no count."""
+    got = _both(rust_mongo, mongod_rs, lambda d: list(d.ts.aggregate(pipeline)), _many_series)
+    answers = {s: [_counts(a) for _, a in lines] for s, (lines, _) in got.items()}
+    assert any("docsExamined" in a for a in answers["mongod"])
+    assert answers["rust"] == answers["mongod"]
+
+
 @pytest.mark.backlog("RM-363")
 @pytest.mark.parametrize(
     "pipeline",
-    [[{"$sort": {"t": 1}}, _LT, {"$limit": 7}, _TOTAL]],
+    [
+        [{"$sort": {"m": 1}}, _LT, {"$limit": 7}],
+        [{"$sort": {"m": 1}}, _LT, _TOTAL],
+    ],
     ids=str,
 )
 def test_a_time_series_group_after_a_match_on_measurements_and_a_limit_beside_stages_still_open(
     rust_mongo: Any, mongod_rs: Any, pipeline: list
 ) -> None:
-    """The rows read (RM-363) after a `$sort` on `t` ahead of the `$match`:
-    mongod 8.2.11 moves the `$match` ahead of the sort and reads the buckets
-    through `$_internalBoundedSort`, 96 of 300 (measured 2026-12-14). This
-    server prints no count."""
+    """The rows read (RM-363) after a `$sort` on `m` ahead of a `$match` on
+    measurements with no `$group` after a `$limit` (32 of 300 buckets) or
+    no `$limit` (an index scan of every bucket, 300; measured 2026-12-14).
+    This server prints no count."""
     got = _both(rust_mongo, mongod_rs, lambda d: list(d.ts.aggregate(pipeline)), _many_series)
     answers = {s: [_counts(a) for _, a in lines] for s, (lines, _) in got.items()}
     assert any("docsExamined" in a for a in answers["mongod"])
