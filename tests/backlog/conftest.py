@@ -396,8 +396,15 @@ def _replica_set(*parameters: str, extra_args: tuple[str, ...] = ()) -> Iterator
         extra_args=(
             "--replSet",
             "backlog",
-            "--setParameter",
-            f"delinquentAcquisitionIntervalMillis={NO_DELINQUENCY_MILLIS}",
+            *(
+                ()
+                # mongod refuses a parameter given twice.
+                if any(p.startswith("delinquentAcquisitionIntervalMillis=") for p in parameters)
+                else (
+                    "--setParameter",
+                    f"delinquentAcquisitionIntervalMillis={NO_DELINQUENCY_MILLIS}",
+                )
+            ),
             *(arg for p in parameters for arg in ("--setParameter", p)),
             *extra_args,
         )

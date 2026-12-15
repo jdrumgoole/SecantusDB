@@ -90,8 +90,11 @@ thread_local! {
     /// Whether the running operation reads with no plan executor, so that
     /// no clock makes it check or yield (see [`own_checks_only`]).
     static OWN_CHECKS_ONLY: Cell<bool> = const { Cell::new(false) };
-    /// The running operation's yields (see [`check`]).
-    static YIELDS: Cell<i64> = const { Cell::new(0) };
+    /// The running operation's yields (see [`check`]). Shared, like
+    /// [`CHECKS`], so that `currentOp` can read a running operation's
+    /// `numYields` from another thread.
+    static YIELDS: std::sync::Arc<std::sync::atomic::AtomicI64> =
+        std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
     /// What a yield does besides its check, while a statement may yield
     /// (see [`yield_with`]).
     static YIELD_HOOK: std::cell::RefCell<Option<Relock>> =
@@ -194,7 +197,7 @@ fn interval_has_elapsed(period: i64, iterations: i32, ping: bool) -> bool {
 /// its yield clock starts now.
 pub fn begin_operation() {
     CHECKS.with(|c| c.store(0, std::sync::atomic::Ordering::Relaxed));
-    YIELDS.with(|c| c.set(0));
+    YIELDS.with(|c| c.store(0, std::sync::atomic::Ordering::Relaxed));
     YIELD_MARK.with(|m| m.set(Some(Instant::now())));
     YIELD_PINGS.with(|p| p.set(0));
     INTERRUPT_TICKS.with(|t| t.set(0));
@@ -342,7 +345,14 @@ pub fn storage_lock_held() -> bool {
 
 /// The running operation's yields so far (its line's `numYields`).
 pub fn yields() -> i64 {
-    YIELDS.with(Cell::get)
+    YIELDS.with(|y| y.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// This thread's yield counter, which [`begin_operation`] resets and every
+/// yield adds to: `currentOp` reads a running operation's `numYields`
+/// through it (RM-216).
+pub fn yield_counter() -> std::sync::Arc<std::sync::atomic::AtomicI64> {
+    YIELDS.with(std::sync::Arc::clone)
 }
 
 /// The running operation reached a check mongod makes that this server
@@ -740,7 +750,7 @@ fn relock() -> Result<bool, MaxTimeMsExpired> {
     check_for_interrupt()?;
     let relock = YIELD_HOOK.with(|h| h.borrow().clone());
     if let Some(relock) = relock {
-        YIELDS.with(|y| y.set(y.get() + 1));
+        YIELDS.with(|y| y.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         relock()?;
         return Ok(true);
     }
