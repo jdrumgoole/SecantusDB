@@ -897,6 +897,7 @@ fn listed(test_commands: bool) -> Vec<(&'static str, bool, Bson)> {
         // mongod's yield period, which this server's plan executors keep
         // (RM-360).
         ("internalQueryExecYieldPeriodMS", true, Bson::Int32(10)),
+        ("internalQueryExecYieldIterations", true, Bson::Int32(-1)),
         ("internalQueryMaxPushBytes", true, Bson::Int32(104_857_600)),
         (
             "internalQueryMaxSetUnionBytes",
