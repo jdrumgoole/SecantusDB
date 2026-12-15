@@ -2182,9 +2182,17 @@ def _fresh_client_write(command: str) -> Any:
 def _history_answers(rust_mongo: Any, mongod_rs: Any, command: str, op: Any) -> dict:
     answers = {}
     for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
+
+        def parked(d: Any, client: Any = client) -> None:
+            # mongod lists a delete under `<db>.$cmd`, the others under `<db>.c`.
+            ns = {"$in": [f"{d.name}.c", f"{d.name}.$cmd"]}
+            _parked_flusher_op(
+                client, op, d, command=command, match={"ns": ns, f"command.{command}": "c"}
+            )
+
         with no_timed_yields(client):
             lines, _ = logged(
-                client, is_mongod, seed, op, keep=frozenset({command, "find"}), also_ns=_TXNS
+                client, is_mongod, seed, parked, keep=frozenset({command, "find"}), also_ns=_TXNS
             )
         line = _line(lines, command)
         nested = [a for _, a in lines if a.get("ns") == "config.transactions"]
@@ -2227,7 +2235,7 @@ def _history_answers(rust_mongo: Any, mongod_rs: Any, command: str, op: Any) -> 
 @pytest.mark.backlog_fixed("RM-355")
 @pytest.mark.parametrize("command", ["insert", "update", "delete", "findAndModify"])
 def test_the_first_retryable_write_of_a_session_reads_its_history(
-    rust_mongo: Any, mongod_rs: Any, command: str
+    rust_mongo_test_commands: Any, mongod_rs_test_commands: Any, command: str
 ) -> None:
     """mongod 8.2.11 reads a session's history the first time its session
     catalog holds a retryable write for the session
@@ -2240,8 +2248,18 @@ def test_the_first_retryable_write_of_a_session_reads_its_history(
     admission and eight more interrupt checks than a later write of the
     session (measured 2026-12-10). The trigger is a session the catalog has
     not seen: a new client's. This server did the read and counted none of
-    it."""
-    answers = _history_answers(rust_mongo, mongod_rs, command, _fresh_client_write(command))
+    it.
+
+    The journal flusher is held until the write is parked in its majority
+    wait (`_parked_flusher_op`): left running, it let mongod finish the wait
+    before the write entered it, 25 checks and not 27 (an insert, CI run
+    49468422526, 2026-12-15)."""
+    answers = _history_answers(
+        rust_mongo_test_commands,
+        mongod_rs_test_commands,
+        command,
+        _fresh_client_write(command),
+    )
     answers["rust"]["nested"].pop("command")
     answers["mongod"]["nested"].pop("command")
     assert answers["rust"] == answers["mongod"]

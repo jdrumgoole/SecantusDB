@@ -1534,7 +1534,12 @@ jobs:
         run: |
           printf 'TMP=%s\nTEMP=%s\nTMPDIR=%s\n' \
             "$RUNNER_TEMP" "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
-          echo "/d/mongod-8.2.11" >> "$GITHUB_PATH"
+          # The Windows form: GITHUB_PATH goes to every process verbatim, and
+          # a `/d/...` entry is one only Git Bash reads. Python's
+          # shutil.which skipped it and found the image's own mongod 7.0,
+          # which refused every 8.2 store by its featureCompatibilityVersion
+          # (2026-12-15).
+          echo 'D:\mongod-8.2.11' >> "$GITHUB_PATH"
 
       - name: Install uv
         uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78  # v7.6.0
@@ -1581,6 +1586,13 @@ jobs:
             --with pytest-timeout --with "$whl" bash -c '
             set -e
             bin=$(python -c "import shutil,sys; p=shutil.which(\"secantusd-mdb\"); print(p) if p else sys.exit(1)")
+            # The mongod the tests will run (tests/mongod_reference.py finds
+            # it as this does) must be 8.2, not whatever else is on PATH.
+            ref=$(python -c "import shutil; print(shutil.which(\"mongod\") or \"\")")
+            if [ -n "$ref" ]; then
+              "$ref" --version | head -1 | tee /dev/stderr | grep -q "v8\.2\." \
+                || { echo "the tests would run $ref, not mongod 8.2" >&2; exit 1; }
+            fi
             SECANTUSDB_BIN="$bin" SECANTUS_PORTABLE_STORES="$PWD/xfer/portable-stores" \
               SECANTUS_PORTABLE_EXPECT=linux-x86_64,windows-amd64,macos-arm64 \
               python -m pytest tests/test_store_portability.py \
