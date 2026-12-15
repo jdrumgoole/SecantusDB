@@ -310,15 +310,31 @@ def test_top_lists_the_servers_own_reads(rust_mongo: Any, mongod_rs: Any) -> Non
     assert run(rust_mongo) is True
 
 
-@pytest.mark.backlog("RM-1082")
+@pytest.mark.backlog_fixed("RM-1082")
 def test_top_lists_the_servers_startup_reads(rust_mongo: Any, mongod_rs: Any) -> None:
     """mongod 8.2.11's `top` lists the collections its replication and
     sessions machinery reads from startup, with nothing asked of them by a
     client: `admin.system.keys` among them, which its key manager reads
-    (measured 2026-12-06). This server keeps no signing keys and lists none."""
+    and writes (measured 2026-12-06). This server kept no signing keys and
+    listed none; the key manager is ported now
+    (`tests/mongod_live/test_signing_keys.py`)."""
 
     def run(client: Any) -> bool:
         return "admin.system.keys" in client.admin.command("top")["totals"]
+
+    assert run(mongod_rs)
+    assert run(rust_mongo)
+
+
+@pytest.mark.backlog("RM-1082")
+def test_top_lists_the_sessions_machinerys_collection(rust_mongo: Any, mongod_rs: Any) -> None:
+    """mongod 8.2.11's `top` lists `config.system.sessions`, which its
+    logical session cache creates the index of and reads as it starts (one
+    read and one command on a fresh set, two of each at a restart; measured
+    2026-12-15). This server counts neither and lists none."""
+
+    def run(client: Any) -> bool:
+        return "config.system.sessions" in client.admin.command("top")["totals"]
 
     assert run(mongod_rs)
     assert run(rust_mongo)
