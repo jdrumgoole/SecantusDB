@@ -10,6 +10,15 @@ release has it.
 
 #### Added
 
+- The Windows release binary is built with profile-guided optimisation, as
+  the Linux and macOS ones are: an instrumented MSVC build runs the PGO
+  workload and its profile is merged with the toolchain's own
+  `llvm-profdata`. Measured locally, CRUD and aggregation run 2-15% faster
+  than the plain build.
+- `windows-compile.yml`: a Windows compile check (`cargo check`, no link)
+  of the crates the MongoDB server and the in-process extension are built
+  from. A POSIX-only API anywhere in them now fails the PR that adds it,
+  rather than the weekly Windows run.
 - `release-binaries.yml` builds `_secantus_server.pyd` on Windows (static
   CRT, as the binary), load-checks it on Python 3.10 and 3.13, checks its
   imports (only `python3.dll` beyond the OS DLLs the binary may import) and
@@ -36,3 +45,6 @@ release has it.
   Windows binary. It is an OS DLL on every Windows, and is now allowed.
 - `publish-pypi.yml`'s PyPI environment URL named an output the build job
   never set, so it linked to the project page with no version.
+- RM-013 is closed: the `detached_run` / ops-board race seen only on
+  Windows did not recur in 65 runs of each test there, 40 of them in two
+  concurrent 16-worker runs, since its 2026-10-08 fix.

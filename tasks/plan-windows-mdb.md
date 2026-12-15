@@ -10,7 +10,10 @@ host stats and Phase 6 are done (their sections say so); the MSVC
 `win-enotsup`"), and Phase 4's compressors on `win-zlib` (see "Done on
 `win-zlib`"), and Phase 7 on `win-service` (see "Done on
 `win-service`"), and the rest of Phase 4 on `win-portable-store` (see "Done
-on `win-portable-store`"); the rest is open. **The weekly Windows lane is green**
+on `win-portable-store`"), and Phase 8 and Phase 0.2's gate on
+`win-wheel-pgo` (see "Done on `win-wheel-pgo`"). What is left is two
+decisions for Joe: whether the compile gate runs on every PR (Phase 0.2),
+and whether the full Windows lane rejoins push CI (RM-137). **The weekly Windows lane is green**
 since 2026-12-14 (run 49227818105): every pytest step reported its summary
 (9 + 5 skipped, 8 + 1 skipped, 79, 1262 + 5 skipped, 15), the skips being
 the PG half for want of a `secantusd-pg.exe` and RM-730's service tests.
@@ -118,15 +121,15 @@ having them is probably correct. Confirm against mongod on Windows.
 - **RM-730**: closed on `win-service` (Phase 7): `service install` makes a
   Service Control Manager service, and the three smoke tests that were
   skipped on Windows run there.
-- **R7 tail** (§7.1): release binaries build `no_pgo` on MSVC; PGO needs an
-  instrumented MSVC build plus an `llvm-profdata` merge.
+- **R7 tail** (§7.1): done on `win-wheel-pgo`. The Windows release binary
+  is built with PGO, as on Linux and macOS (Phase 8).
 - **RM-137**: Windows is excluded from the WiredTiger build cache, which is
   why the lane takes 55-66 min and why it left PR / push CI.
-- **RM-013**: `scripts/detached_run.py` / `test_opsboard.py` race seen only on
-  Windows (tooling).
-- **Not shipped**: the PyPI wheels are Linux x86_64 + macOS arm64 only; there
-  is no Windows wheel, so `pip install SecantusDB` has no in-process
-  `MongoServer` on Windows.
+- **RM-013**: closed on `win-wheel-pgo`. The 2026-10-08 fix held through
+  65 runs of each test on Windows, 40 of them under load (Phase 8).
+- **Not shipped**: the PyPI wheels were Linux x86_64 + macOS arm64 only.
+  Done on `win-wheel-pgo`: a `win_amd64` pair, with the in-process
+  `MongoServer` (Phase 8).
 
 ## The plan
 
@@ -149,6 +152,9 @@ The root cause of three red weeks is that Windows is checked weekly.
    the PR that adds it. Measure its time on a dispatch before wiring it in.
    The 55-66 min figure is the PGO + LTO wheel; a dev-profile check should be
    a fraction of that. (Decision for Joe: worth the PR minutes?)
+   **Built on `win-wheel-pgo`** as `.github/workflows/windows-compile.yml`
+   (`cargo check`, not a build; see "Done on `win-wheel-pgo`" for what it
+   covers and what it costs). Whether it runs on every PR is Joe's decision.
 
 ### Phase 1 -- unbreak the build (F1)
 
@@ -278,13 +284,15 @@ account question was settled by measurement and Joe (see "Done on
 ### Phase 8 -- release and packaging (decisions for Joe)
 
 - **PGO on MSVC** (R7 tail): instrumented MSVC build plus an `llvm-profdata`
-  merge in `release-binaries.yml`.
+  merge in `release-binaries.yml`. **Done on `win-wheel-pgo`.**
 - **WiredTiger build cache on Windows** (RM-137). This is what would let
-  Windows rejoin push CI for the full lane.
+  Windows rejoin push CI for the full lane. **Still open, and Joe's
+  decision** (see "Done on `win-wheel-pgo`" for the measured cost).
 - **A Windows PyPI wheel** (`cp310-abi3-win_amd64`) so `MongoServer()` runs
   in-process on Windows. It needs Phase 1 (or a decision about `PgServer`)
-  and adds a matrix cell to `publish-pypi.yml`.
-- RM-013 (the `detached_run` race): tooling, whenever convenient.
+  and adds a matrix cell to `publish-pypi.yml`. **Done on `win-wheel-pgo`.**
+- RM-013 (the `detached_run` race): tooling, whenever convenient. **Closed
+  on `win-wheel-pgo`.**
 
 ## Decisions (Joe, 2026-12-10)
 
@@ -309,7 +317,8 @@ account question was settled by measurement and Joe (see "Done on
    "Done on `win-service`").
 4. This box gets the MSVC Build Tools (VS 2022, C++ workload), so Windows
    is built and tested locally rather than by weekly dispatch (Phase 0.1).
-   The PR compile gate (Phase 0.2) is still open.
+   The PR compile gate (Phase 0.2) is built on `win-wheel-pgo`; whether it
+   runs on every PR is Joe's decision.
 
 ## Found while doing Phase 1 (2026-12-11)
 
@@ -579,3 +588,97 @@ account question was settled by measurement and Joe (see "Done on
 - **Not mine to work:** that `secantusd-pg` replays the oplog when opening a
   store `secantusd-mdb` closed cleanly is PostgreSQL-server behaviour. It is
   left for a PG session (see "Found while doing Phase 1").
+- **The cross-platform proof** (dispatch 49477245319, PR #3767): Windows
+  opened the Linux and macOS stores under `secantusd-mdb` and mongod 8.2.11
+  (9 passed), and Linux opened the others under mongod 8.2.12 (9 passed).
+  macOS opened them under `secantusd-mdb` (5 passed); its four mongod cases
+  skip, because the runner has no mongod. The first dispatch failed all four
+  mongod cases on Windows. The job wrote `/d/mongod-8.2.11` to `GITHUB_PATH`,
+  an entry only Git Bash reads. Python's `shutil.which` skipped it and
+  found the runner image's own mongod **7.0**, which refused every 8.2 store
+  by its featureCompatibilityVersion. The job now writes `D:\mongod-8.2.11`
+  and checks that the mongod the tests will find is 8.2. A refusal's
+  assertion now carries mongod's own log lines, which is how this was read.
+- **Fixed in passing:** RM-355's
+  `test_the_first_retryable_write_of_a_session_reads_its_history[insert]`
+  failed on the PR. mongod counted 25 interrupt checks, not 27: the journal
+  flusher finished the majority wait before the write entered it. The test
+  now holds the flusher until each write is parked in that wait, as its
+  sibling test already did. It matches mongod's delete under `<db>.$cmd`,
+  where mongod lists it.
+
+## Done on `win-wheel-pgo` (2026-12-15)
+
+- **Phase 8, PGO on MSVC.** `release-binaries.yml`'s Windows cell runs the
+  same three stages as the other platforms:
+  1. An instrumented build, with `+crt-static` kept beside
+     `-Cprofile-generate`.
+  2. `bench.pgo_workload` against it. The server stops through the
+     `shutdown` command, so the profile is written on a clean exit.
+  3. A merge with the toolchain's own `llvm-profdata.exe`, from
+     `llvm-tools-preview`. The local LLVM 18 cannot read rustc 1.99's LLVM
+     23 profiles.
+
+  Measured on this box (15 interleaved rounds, medians, plain against PGO):
+
+  | workload | plain ms | PGO ms | PGO / plain |
+  | --- | --- | --- | --- |
+  | insert_many (10k docs) | 95.4 | 84.7 | 0.89 |
+  | find indexed eq (20 x 500 docs) | 43.3 | 42.3 | 0.98 |
+  | find indexed range | 17.9 | 16.6 | 0.93 |
+  | aggregate `$group` + `$sort` | 14.0 | 12.2 | 0.87 |
+  | update_many (`$inc` on 5k docs) | 81.5 | 69.5 | 0.85 |
+  | delete_many (5k docs by range) | 121.9 | 103.4 | 0.85 |
+
+  On the runner the profile is 19.5 MB raw and 1.8 MB merged. Release dry
+  run 49468477031 was green on all three platforms.
+- **Found and fixed: the next release would have shipped no Windows
+  binary.** The dependency check refused `psapi.dll`, which the binary has
+  imported since `serverStatus.mem` (RM-10004) used `GetProcessMemoryInfo`.
+  It is now allowed: it has been in System32 since NT 4, and since Windows 7
+  it is a stub that forwards to kernel32. Dry run 49462589251 failed on it.
+- **Phase 8, the Windows wheel.**
+  - The release builds the in-process extension on Windows too, as
+    `_secantus_server.pyd`. It is load-checked on 3.10 and 3.13, and its
+    imports are checked, with `python3.dll` allowed for a `.pyd` alone.
+  - `publish-pypi.yml` builds the `win_amd64` pair (`cp310-abi3` and the
+    `py3-none` fallback) when the release has the Windows extension, then
+    smokes it on a Windows runner before publishing.
+  - The wheel carries `secantusd-mdb.exe` and no `secantusd-pg`, which no
+    release builds for Windows yet. `PostgresServer()` raises a
+    `FileNotFoundError` that names it.
+  - A new `source_ref` input lets a dry run build a branch.
+- **Fixed in the launcher for Windows** (`packaging/pypi/secantusdb/`):
+  - `binary_path` finds `.exe`.
+  - A child-process server is started in its own process group and stopped
+    with `CTRL_BREAK_EVENT`, a graceful stop: `terminate()` had killed it,
+    leaving `mongod.lock` behind. `tests/test_pypi_child_server.py` fails
+    against the old launcher ("not a clean shutdown") and passes now.
+  - The console scripts run the binary as a child, since Windows has no
+    `execv` that keeps the process.
+- **Phase 0.2, the compile gate** (`.github/workflows/windows-compile.yml`).
+  - It runs `cargo check` over the WT-free workspace and the WT-linked
+    crates the MongoDB server ships (`secantus-storage`, the adapter,
+    `secantusdb`, all targets), and over `secantus-server-py` with default
+    features. WiredTiger is built lean by `invoke rust-wt-build` and cached.
+  - Cold on this box (6 jobs, under load): workspace 176 s,
+    `secantus-storage` 145 s, adapter 149 s, `secantusdb` 292 s, extension
+    128 s.
+  - It caught a real break on its first run: on main, `secantus-storage`'s
+    `drop_chunk.rs` used `std::os::unix::process::ExitStatusExt` (fixed by
+    #3767's `self_kill` helper).
+- **RM-137, measured.** The weekly Windows lane took 36 min on 2026-12-14
+  (run 49227818105), not 55-66 min. The `storage-engine` job still builds
+  the wheel with no WiredTiger build cache on any platform. Its cargo cache
+  covers the Rust half, and the WiredTiger C build is about 100 s of it.
+  Whether the lane rejoins push CI is Joe's call; he took it out on
+  2026-11-11.
+- **RM-013 closed.** `test_stop_ends_a_running_command` and
+  `test_job_log_tail_captures_child_output` never failed here:
+  - 25 runs of both files under `-n 8`;
+  - then both files repeated 20 times in each of two concurrent 16-worker
+    runs: 1,280 passes, each of the two tests 40 times.
+
+  The 2026-10-08 fix (writes by rename, a damaged exit file read as -1) is
+  what changed since the race was seen. A recurrence would carry `status`'s
+  stderr in its message.
