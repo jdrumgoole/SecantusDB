@@ -62,6 +62,12 @@ pub const REMOVED: usize = usize::MAX;
 /// What an empty BSON object takes.
 const EMPTY_BSON: usize = 5;
 
+/// Whether a top-level field is one of the hidden fields the server carries
+/// a document's metadata in (`__secantus_meta_score`, `..._sortKey`, ...).
+fn is_metadata(name: &str) -> bool {
+    name.starts_with("__secantus_meta_")
+}
+
 fn align(n: usize) -> usize {
     n.div_ceil(8) * 8
 }
@@ -279,7 +285,10 @@ impl Stored {
     /// storage holds (`findField`): from the BSON into the cache the first
     /// time. A field the document does not have is not cached.
     pub fn read_field(&mut self, doc: &Document, name: &str) {
-        if self.cached(name).is_some() {
+        // A hidden field stands for the document's metadata (a score, a
+        // sort key, a record id), which mongod reads from the
+        // `MetadataHolder`, never into the cache (RM-10030).
+        if self.cached(name).is_some() || is_metadata(name) {
             return;
         }
         if let Some(v) = doc.get(name) {
@@ -1205,6 +1214,21 @@ mod tests {
         let s = Stored::read(memlimit::bson_len(&d));
         assert_eq!(s.approximate(), memlimit::document_size(&d));
         assert_eq!(s.for_sorter(), 1036 + 96);
+    }
+
+    #[test]
+    fn a_read_of_metadata_caches_no_field() {
+        // `{$meta: "score"}` reads the hidden field the score is carried in;
+        // mongod reads its `MetadataHolder`, and the cache stays as it was
+        // (RM-10030).
+        let d = doc! { "_id": 1, "x": 2.5, "__secantus_meta_score": 0.5 };
+        let mut s = Stored::read(memlimit::bson_len(&d));
+        let before = s.approximate();
+        s.read_field(&d, "__secantus_meta_score");
+        assert_eq!(s.approximate(), before);
+        assert!(s.cached("__secantus_meta_score").is_none());
+        s.read_field(&d, "x");
+        assert!(s.approximate() > before);
     }
 
     #[test]

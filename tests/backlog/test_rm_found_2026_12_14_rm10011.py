@@ -196,17 +196,18 @@ def test_a_score_fusion_normalized_by_min_max_scaler_runs_as_the_stages_it_desug
     assert ours[0] == "ok" and ours == _ids(mongod.rm10020f, pipeline)
 
 
-@pytest.mark.backlog("RM-10030")
+@pytest.mark.backlog_fixed("RM-10030")
 def test_a_score_normalized_by_min_max_scaler_counts_the_window_it_runs(
     rust_mongo: Any, mongod: Any
 ) -> None:
     """mongod 8.2.11: `[{$score: {score: "$x", normalization: "minMaxScaler"}}]`
     over six documents holds 6410 bytes in its window
-    (`maxTotalMemoryUsageBytes`; 26455 over 25); this server holds 7178 (and
-    29655): 128 bytes a document more. The same window inside a
-    `$scoreFusion` agrees; so does a window right behind a `$score`, while one
-    behind a `$score` and an `$addFields` of `{$meta: "score"}` is 128 a
-    document more here as well (3466 against 4234)."""
+    (`maxTotalMemoryUsageBytes`; 26455 over 25); this server held 7178 (and
+    29655): 128 bytes a document more. So did a window behind a `$score` and
+    an `$addFields` of `{$meta: "score"}` (3466 against 4234): a read of the
+    score was cached as a read of the hidden field that carries it, which
+    grew the document's cache past 128 bytes, where mongod reads metadata
+    and caches nothing."""
     from tests.backlog.test_rm_found_2026_12_14_rm830 import _stats
 
     window = {"$_internalSetWindowFields": {"sortBy": {"x": -1}, "output": {"z": {"$sum": "$x"}}}}
