@@ -2667,19 +2667,38 @@ What is left, all on the RUST MongoDB server:
       Backlog-ID: RM-10012
 - [ ] **On Windows, `explain`'s memory figures differ from mongod's Windows
       build.** mongod's memory accounting reads C++ object sizes, and its
-      Windows build (MSVC) answers otherwise than its Linux one: a window
-      behind a `$score` (`$_internalSetWindowFields` with a `$sum`, six
-      documents) holds 3442 bytes on mongod 8.2.11 for Windows and 3466 on
-      Linux x86_64. This server gives 3458 on Windows, 8 less than it gives
-      on Linux. 35 memory-figure tests in `tests/backlog/` and
-      `tests/mongod_live/` fail on Windows against the local mongod, the same
-      35 before and after RM-10030 (measured 2026-12-15, Windows 11 build
-      26300). CI compares with Linux mongod alone, so this is checked on
-      Windows only. Needs mongod's Windows sizes (`sizeof(DocumentStorage)`,
-      `Value`, the window's own structures under MSVC) measured and
-      followed per platform, and this server's own 8 bytes traced.
+      Windows build (MSVC) answers otherwise than its Linux one, where this
+      server's figures are the same on every platform (`memlimit::Layout`
+      has a libstdc++ and a libc++ table and no MSVC one). Measured on
+      mongod 8.2.11 for Windows (Windows 11 build 26300, 2026-12-15), over
+      one to 25 documents: a `$sum` window function holds 208 bytes where
+      this server (Linux's) holds 176, 32 more whatever the window holds
+      (`$first` agrees); a document carrying a `$score` counts 8 bytes less
+      (a `$sort` behind a `$score`: 540 against 548 for one document, 13500
+      against 13700 for 25; 16 a document behind a `minMaxScaler`
+      normalization). Documents with no metadata, `$group`'s accumulators
+      and a window with no `$sum` agree. 35 memory-figure tests in
+      `tests/backlog/` and `tests/mongod_live/` fail on Windows against the
+      local mongod for these reasons. Needs an MSVC `Layout` measured
+      function by function, as RM-403 measured libc++'s, and the score
+      metadata's MSVC size. CI compares with Linux mongod alone, so this is
+      checked on Windows only. (The 2026-12-15 first draft of this item read
+      8 bytes of code drift as a difference in this server's own figures.)
       Verify: tests/backlog/test_rm_windows_memory_figures.py::test_a_window_behind_a_score_counts_its_memory_as_mongod_does_on_windows
       Backlog-ID: RM-10036
+- [ ] **On Windows, `$bucketAuto` fills a bucket in another order than
+      mongod.** mongod 8.2.11 for Windows pushes a bucket's documents in
+      input order: `{groupBy: "$k", buckets: 2, output: {ids: {$push:
+      "$_id"}}}` over 20 documents `{_id: i, k: (7 i) % 3}` gives the first
+      bucket `_id`s 0, 1, 3, 4, 6, 7, ..., its keys 0 and 1 interleaved,
+      which no sort by key leaves. This server sorts the documents by key,
+      stably (the Python server's `keyed.sort_by`, `group::bucket_auto_stage`)
+      and pushes 0, 3, 6, ..., 1, 4, .... Not a C++ library difference.
+      Linux mongod is unmeasured here: if it answers as Windows does, the gap
+      is on every platform and the gap test's `only_on` should go. Found
+      2026-12-15 working RM-10036.
+      Verify: tests/backlog/test_rm_tie_order_by_build.py::test_bucket_auto_fills_a_bucket_as_mongod_for_windows_does
+      Backlog-ID: RM-10039
 
 ### 7.074 Change streams, command by command -- 2026-10-11
 
