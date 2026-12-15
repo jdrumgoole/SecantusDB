@@ -3,6 +3,9 @@
 //! other reader of the store -- the MongoDB server, mongod -- sees the
 //! record alone. Against real WiredTiger.
 
+#[path = "support/self_kill.rs"]
+mod self_kill;
+
 use bson::{doc, Bson, Document};
 use secantus_storage::{Storage, StorageOptions};
 use std::path::{Path, PathBuf};
@@ -270,7 +273,6 @@ fn a_read_sees_a_record_with_its_own_header() {
 /// SIGKILL every row has its whole header again -- one only updated since
 /// the checkpoint, whose entry holds the fields that changed, among them --
 /// whichever server's open replays it.
-#[cfg(unix)]
 #[test]
 fn a_killed_unlogged_store_recovers_its_headers() {
     const CHILD: &str = "SECANTUS_HEADERS_KILL_CHILD";
@@ -290,12 +292,7 @@ fn a_killed_unlogged_store_recovers_its_headers() {
         st.insert_one("pg", "t", &enc(&row(5, 5, 702, 5))).unwrap();
         st.flush_journal().unwrap();
         // SIGKILL: no destructor, no close, no flush.
-        let _ = std::process::Command::new("kill")
-            .args(["-9", &std::process::id().to_string()])
-            .status();
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-        }
+        self_kill::kill_self();
     }
     for sql_replays in [true, false] {
         let home = temp_home();
@@ -308,10 +305,7 @@ fn a_killed_unlogged_store_recovers_its_headers() {
             .env(CHILD, home.to_str().unwrap())
             .status()
             .unwrap();
-        {
-            use std::os::unix::process::ExitStatusExt;
-            assert_eq!(status.signal(), Some(9), "not killed: {status:?}");
-        }
+        assert!(self_kill::was_killed(&status), "not killed: {status:?}");
         drop(open_unlogged(&home, sql_replays));
         let st = open_unlogged(&home, true);
         assert_eq!(

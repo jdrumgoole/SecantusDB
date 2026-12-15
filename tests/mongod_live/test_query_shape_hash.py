@@ -373,6 +373,24 @@ STAGES: list[list] = [
             "$setWindowFields": {
                 "sortBy": {"x": 1},
                 "output": {
+                    "a": {"$minMaxScaler": {"input": "$x"}},
+                    "b": {
+                        "$minMaxScaler": {"input": {"$add": ["$x", 1]}, "min": -5, "max": 2.5},
+                        "window": {"documents": [-1, "current"]},
+                    },
+                    "c": {
+                        "$minMaxScaler": {"input": "$y"},
+                        "window": {"range": [-2, "unbounded"]},
+                    },
+                },
+            }
+        }
+    ],
+    [
+        {
+            "$setWindowFields": {
+                "sortBy": {"x": 1},
+                "output": {
                     "n": {"$documentNumber": {}},
                     "p": {"$shift": {"output": "$x", "by": 1}},
                     "e": {"$expMovingAvg": {"input": "$x", "alpha": 0.5}},

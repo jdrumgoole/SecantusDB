@@ -503,6 +503,7 @@ fn planned(storage: &dyn crate::storage::Storage, db: &str, s: &Shape) -> Option
         projection: s.projection.as_ref(),
         skip: s.skip,
         limit: s.limit,
+        spent: s.spent,
         hint,
         collation: collation.as_ref(),
         min_max: s.min_max.is_some(),

@@ -2585,31 +2585,24 @@ What is left, all on the RUST MongoDB server:
       Backlog-ID: RM-071
       Verify: none -- the expression compiler (`sbe/gen_expression.rs`, 2026-12-14) lowers `$add`, `$multiply`, `$subtract`, `$abs`, comparisons and `$cond` as mongod's visitor does (`test_explain_of_a_bucket_over_another_expression_in_sbe`, fixed); the operators it does not lower are the open remainder and unprobed one by one
 - [ ] **A `$scoreFusion` with `scoreDetails: true` counts 108 bytes a
-      document less in its closing `$sort` than mongod, and `normalization:
-      "minMaxScaler"` is not desugared.** mongod 8.2.11 sorts 27536 bytes for
-      six documents; this server 26888 (648, and 432 for the four a `$match`
-      behind it leaves: 108 a document either way; the `$group`'s accumulator
-      and output sizes agree). The difference sits in the
-      `calculatedScoreDetails` the closing `$addFields` builds (an array of
-      `$mergeObjects` over objects built from the input's scores and
+      document less in its closing `$sort` than mongod.** mongod 8.2.11 sorts
+      27536 bytes for six documents; this server 26888 (648, and 432 for the
+      four a `$match` behind it leaves: 108 a document either way; the
+      `$group`'s accumulator and output sizes agree). The difference sits in
+      the `calculatedScoreDetails` the closing `$addFields` builds (an array
+      of `$mergeObjects` over objects built from the input's scores and
       `scoreDetails`): what each merged document's `Value`s hold, which
       `docstore::produced_over` reads as BSON where mongod shares the
       storage they came from. Not isolated to a figure: a plain `$addFields`
       of the same expression followed by a `$sort` on its field differs by
       far more (10038 against 6780), so that probe measures another count
-      (the sort's own key) and is no model of this one. `minMaxScaler` runs
-      in `secantus-core`'s own stages, since the window engine has no
-      `$minMaxScaler`, so its figures differ too (mongod: a window per input
-      with `maxFunctionMemoryUsageBytes` 80 for the scaled field, and a
-      group, a sort of 7254); a faithful port needs mongod's
-      `window_function_min_max_scaler` (r8.2.11), whose source is not in this
-      repository. Found 2026-12-14 working RM-10007. Worked 2026-12-14
-      (rmchecks41) and left open: the `minMaxScaler` half waits on the
-      window function itself (RM-10020: `$setWindowFields` does not know
-      `$minMaxScaler` at all, and mongod's memory for it is measured on
-      macOS only, with Linux's libstdc++ sizes unmeasured); the 108-byte
-      half is a sizing of what a merged document's `Value`s share and wants
-      mongod's `$mergeObjects` / `$addFields` storage rules, not a fit.
+      (the sort's own key) and is no model of this one. A sizing of what a
+      merged document's `Value`s share, wanting mongod's `$mergeObjects` /
+      `$addFields` storage rules, not a fit. Found 2026-12-14 working
+      RM-10007. The `normalization: "minMaxScaler"` half closed 2026-12-15
+      with the window function (RM-10020): a `$scoreFusion` so normalized now
+      runs as the stages mongod desugars it into, and its results, listing
+      and memory figures agree (what is left of that surface is RM-10030).
       Verify: tests/backlog/test_rm_found_2026_12_14_rm830.py::test_a_score_fusion_with_details_counts_the_sort_it_closes_with
       Backlog-ID: RM-10011
 - [ ] **A `$rankFusion` inside a `$facet` reports the memory of its
@@ -2642,27 +2635,22 @@ What is left, all on the RUST MongoDB server:
       the planner's output.
       Verify: tests/backlog/test_rm_found_2026_12_14_rm830.py::test_a_rank_fusion_inside_a_facet_reports_the_memory_of_its_desugared_stages
       Backlog-ID: RM-10012
-
-- [ ] **`$setWindowFields` refuses `$minMaxScaler`, a window function in
-      mongod 8.2.** `{$setWindowFields: {sortBy: {x: 1}, output: {v:
-      {$minMaxScaler: {input: "$x"}, window: {...}}}}}` scales each value by
-      the least and greatest in its window ((x - min) / (max - min), or the
-      `min` of `{min, max}` when the window holds one distinct value; `min`
-      and `max` default to 0 and 1; a non-numeric `input` is refused). This
-      server answers "Unrecognized window function, $minMaxScaler" (code 9),
-      though its `$score` / `$scoreFusion` desugaring lists the function.
-      The memory mongod reports for it (explain `executionStats`, 8.2.11
-      macOS arm64, libc++): a window with no lower end 80 whatever the
-      documents; a removable one 152 plus 32 for each value held, the
-      leaving one among them while the entering one is added (a `[-1, 1]`
-      window over 25 documents 280, over one 184), so against `$max` 40
-      more removable and 40 less unbounded. Linux (libstdc++) numbers are
-      unmeasured and `memlimit::Layout` names a size per platform, so the
-      function is not built beyond its answers until they are. It is what
-      RM-10011's `normalization: "minMaxScaler"` needs. Found 2026-12-14
-      working RM-10011.
-      Verify: tests/backlog/test_rm_found_2026_12_14_rm10011.py::test_a_window_function_min_max_scaler_scales_a_window
-      Backlog-ID: RM-10020
+- [ ] **A `$score` with `normalization: "minMaxScaler"` holds 128 bytes a
+      document more in its window than mongod, and so does any window behind
+      a `$score` and an `$addFields` of `{$meta: "score"}`.** mongod 8.2.11:
+      `[{$score: {score: "$x", normalization: "minMaxScaler"}}]` over six
+      documents holds 6410 bytes in its `$_internalSetWindowFields`
+      (`maxTotalMemoryUsageBytes`, 26455 over 25); this server 7178 (29655).
+      The function's own 80 and every other figure agree, and the same window
+      inside a `$scoreFusion` agrees to the byte, as does a window right
+      behind a `$score` (3466). A `$score`, an `$addFields` of
+      `{m: {$meta: "score"}}` and a `$sum` window is 3466 on mongod and 4234
+      here: 128 a document either way. Not traced: this server carries the
+      score as a hidden field of the document (`hide_metadata`) where mongod
+      keeps it in the document's metadata, which is where to look first.
+      Found 2026-12-15 working RM-10020.
+      Verify: tests/backlog/test_rm_found_2026_12_14_rm10011.py::test_a_score_normalized_by_min_max_scaler_counts_the_window_it_runs
+      Backlog-ID: RM-10030
 
 ### 7.074 Change streams, command by command -- 2026-10-11
 
@@ -3418,23 +3406,25 @@ Each was measured by running the same writes on mongod 8.2.11 and on
 
 ## Found with RM-1101 (2026-12-15)
 
-- [ ] **An aggregate whose `$skip` takes every document a `$limit` ahead of
-      it passes runs a plan that is not mongod's.** mongod 8.2.11's optimizer
-      folds `[{$limit: 5}, {$skip: 7}]` into `LIMIT` 0 over `SKIP` 5 over the
-      scan (a skip of the smaller of the two, and a limit of the difference,
-      which a `LimitStage` of 0 answers as end-of-input without reading), so
-      it returns nothing and `executionStats` examines no document. This
-      server returned the 33 documents behind the skip until 2026-12-15,
-      because `shape::absorb` kept a limit of 0 in a field that reads 0 as no
-      limit; it now returns nothing by skipping every document
-      (`EVERY_DOCUMENT`), which gives the same documents and the same
-      interrupt checks (`test_a_pipeline_lookup_whose_skip_takes_what_a_limit_
-      passes_counts_its_checks`) but explains as a `SKIP` of 2305843009213693951
-      and examines every document. A faithful plan carries the empty limit
-      through the query shape and its executors (`Shape::limit`, the
-      aggregate front, the stream's `Some(0)`), and prints mongod's
-      `skipAmount` (the smaller of the two, with a `$sort` ahead:
-      `SKIP` 5 over `SORT`). Compare `explain` of `[{$limit: 5}, {$skip: n}]`
-      with a `$match`, a `$sort` and a transform before and after.
-      Verify: tests/backlog/test_rm_limit_then_skip_plan.py::test_a_skip_past_a_limit_explains_as_a_limit_of_0_over_a_skip
+- [ ] **A `$skip` that takes every document a `$limit` ahead of it passes
+      explains as a `SKIP` of 2305843009213693951 in front of a stage
+      mongod's slot-based engine takes.** mongod 8.2.11 folds `[{$limit: 5},
+      {$skip: 9}, {$group: {_id: "$x"}}]` (and a `$count`, a `$lookup`, a
+      `$group` behind a `$match` on an index) into `GROUP` over `LIMIT` 0
+      over `SKIP` 5 over the scan, which examines the 5 documents the limit
+      lets through (the slot-based engine reads them; the classic plan of
+      the same two stages alone examines none); this server prints a `SKIP`
+      of 2305843009213693951 and examines all 40. The classic plans (a
+      `$limit` and a `$skip` alone, behind a `$match` or a `$sort`, before a
+      `$project`, `$addFields`, `$unwind`, `$facet`) agree since 2026-12-15
+      (`Shape::spent`, `plan::Query::spent`), and the documents and interrupt
+      checks of a read of the pipeline were never wrong
+      (`pipeline_canonical` still gives it a skip past every document, which
+      its executors take for the empty limit). What is left is
+      `sbe::Front`, which `read_skip` still hands that skip: its plan strings
+      (`skip` and `limit` slots, `sbe/group.rs`, `sbe/find.rs`) take a limit
+      of 0 for none, so a faithful print wants the front to carry the spent
+      limit and mongod's SBE read of 5 documents modelled, probed against
+      `explain` of each of the stages above.
+      Verify: tests/backlog/test_rm_limit_then_skip_plan.py::test_a_skip_past_a_limit_in_front_of_a_group_explains_as_a_limit_of_0_over_a_skip
       Backlog-ID: RM-10022
