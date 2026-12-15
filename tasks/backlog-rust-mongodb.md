@@ -558,6 +558,14 @@ These are explicit non-goals. Don't add them without a reason.
       - where this server's ticket points differ from mongod's: a yield here
         keeps its locks, so it keeps its ticket and takes no second
         admission (mongod returns both and takes them again, RM-1101).
+        Measured 2026-12-15 (mongod 8.2.11, `internalQueryExecYieldIterations`
+        100 and the period off, a 1,000-document `update_many`, `delete_many`
+        or `find`): 10 yields and 12 execution admissions, a write's locks
+        and flow control ticket taken 11 times; this server has no
+        `internalQueryExecYieldIterations` (its yields are by time alone, so
+        a test of the second admission is racy on a slow build) and keeps one
+        ticket through its yields. A deterministic gap test needs that
+        parameter, counted in mongod's work units (`ElapsedTracker`), first.
         Since 2026-11-17 an `update` or `delete` statement takes its round
         as it runs and lets it go before its line reads its statistics, as
         mongod's does; a retryable one still holds every round to the end
@@ -2162,13 +2170,22 @@ Still different:
       So are the writes of `local.system.replset` as the server starts
       (`writeLock` alone: two at the initiation, one at each later start;
       `tests/backlog/test_rm_040_split.py::test_top_counts_the_replset_configs_startup_write`).
-      Left: the other startup and replication reads and writes --
-      `admin.system.keys` needs the key manager and its signing keys, which
-      this server does not keep (mongod reads it once at a restart and again
-      every few seconds; at an initiation it inserts two keys) -- the
-      sessions machinery's, `$cmd.aggregate` and the buckets. (Left from
-      RM-962.)
-      Verify: tests/backlog/test_rm_040_split.py::test_top_lists_the_servers_startup_reads
+      So are `admin.system.keys` (the key manager, ported from r8.2.11:
+      two keys inserted at an initiation, three reads at a restart; a fresh
+      store counts the two inserts and the two reads every measured run
+      made, as the reads of `config.external_validation_keys` there (five
+      or six on mongod) depend on how long the initiation took; the
+      restart's three are counted;
+      `tests/mongod_live/test_signing_keys.py`) and the writes of
+      `local.replset.election`, the member's vote (two at the initiation,
+      one at each start). Left: the other startup and replication reads and
+      writes -- `config.system.sessions` (one read and one command on a
+      fresh set, two of each at a restart), `config.settings` (two reads),
+      `config.queryAnalyzers`, `config.user_writes_critical_sections`, the
+      sampler's `commands`, and the oplog's and `config.transactions`'
+      counts at startup beyond the FTDC reads -- plus `$cmd.aggregate` and
+      the buckets. (Left from RM-962.)
+      Verify: tests/backlog/test_rm_040_split.py::test_top_lists_the_sessions_machinerys_collection
       Backlog-ID: RM-1082
 - **Scope decision — `hostInfo`'s `mountInfo` leaves out mongod's
   uninitialised entry** (Joe, 2026-11-30; was part of RM-926). When a

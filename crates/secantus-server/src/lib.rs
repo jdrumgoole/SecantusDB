@@ -554,6 +554,8 @@ pub fn bind(
     // A set member keeps its configuration in `local.system.replset`, as
     // mongod does, so its `replicaSetId` outlives the process.
     let mut replset_writes = 0;
+    let mut election_writes = 0;
+    let mut key_work = secantus_commands::signing_keys::KeyWork::default();
     if let Some(set_name) = &config.replica_set_name {
         let step = Instant::now();
         // Each start of a set member after its initiation is an election,
@@ -568,6 +570,16 @@ pub fn bind(
             address.port(),
         )
         .map_err(|e| io::Error::other(format!("recording the replica-set configuration: {e:?}")))?;
+        election_writes =
+            secantus_commands::serverinfo::record_election(storage.as_ref(), replset_writes == 2)
+                .map_err(|e| io::Error::other(format!("recording the member's vote: {e:?}")))?;
+        // As it becomes primary the member generates its signing keys, as
+        // mongod's key manager does (RM-1082).
+        key_work = secantus_commands::signing_keys::start_key_manager(
+            storage.as_ref(),
+            replset_writes == 2,
+        )
+        .map_err(|e| io::Error::other(format!("generating the signing keys: {e:?}")))?;
         times.start_up_repl_coord += step.elapsed();
     }
 
@@ -792,6 +804,27 @@ pub fn bind(
         shared
             .top_stats
             .record_internal_write("local.system.replset", 0);
+    }
+    for _ in 0..election_writes {
+        shared
+            .top_stats
+            .record_internal_write("local.replset.election", 0);
+    }
+    // ... and the reads and inserts of its key manager (RM-1082).
+    for _ in 0..key_work.key_reads {
+        shared
+            .top_stats
+            .record_internal_query("admin.system.keys", 0);
+    }
+    for _ in 0..key_work.external_reads {
+        shared
+            .top_stats
+            .record_internal_query("config.external_validation_keys", 0);
+    }
+    for _ in 0..key_work.inserts {
+        shared
+            .top_stats
+            .record_internal_insert("admin.system.keys", 0);
     }
 
     // Counted before it starts, so a `stop` straight after this cannot

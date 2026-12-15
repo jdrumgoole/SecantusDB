@@ -536,6 +536,38 @@ impl TopStats {
         }
     }
 
+    /// One read the server makes for itself as a query, which mongod 8.2.11
+    /// counts in `top` under `readLock`, `queries` and `total`, and not in
+    /// the namespace's `latencyStats`: its key manager's reads of
+    /// `admin.system.keys` and `config.external_validation_keys` (RM-1082).
+    pub fn record_internal_query(&self, namespace: &str, micros: i64) {
+        let Ok(mut map) = self.inner.lock() else {
+            return;
+        };
+        let usage = map.entry(namespace.to_string()).or_default();
+        for key in ["total", "readLock", "queries"] {
+            let slot = usage.sections.entry(key).or_default();
+            slot.micros += micros.max(0);
+            slot.count += 1;
+        }
+    }
+
+    /// One insert the server makes for itself, which mongod 8.2.11 counts in
+    /// `top` under `writeLock`, `insert` and `total`, and not in the
+    /// namespace's `latencyStats`: its key manager's inserts into
+    /// `admin.system.keys` (RM-1082).
+    pub fn record_internal_insert(&self, namespace: &str, micros: i64) {
+        let Ok(mut map) = self.inner.lock() else {
+            return;
+        };
+        let usage = map.entry(namespace.to_string()).or_default();
+        for key in ["total", "writeLock", "insert"] {
+            let slot = usage.sections.entry(key).or_default();
+            slot.micros += micros.max(0);
+            slot.count += 1;
+        }
+    }
+
     /// Drop a namespace's counters. Probed on mongod 8.3.4: dropping a
     /// collection resets its `top` entry rather than accumulating across it.
     pub fn forget(&self, namespace: &str) {

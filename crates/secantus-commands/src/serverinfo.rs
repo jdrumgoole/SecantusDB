@@ -330,6 +330,52 @@ pub fn record_replset_config(
     Ok(1)
 }
 
+/// Keep the member's last vote where mongod keeps it, the one document in
+/// `local.replset.election` (`{_id, term, candidateIndex}`): written when
+/// the set is initiated and again at every start, whose election raises its
+/// term. Returns the writes made, as `top` counts them (measured on mongod
+/// 8.2.11, 2026-12-15: two at the initiation, one at each later start;
+/// RM-1082).
+pub fn record_election(
+    storage: &dyn crate::storage::Storage,
+    fresh: bool,
+) -> Result<u32, crate::storage::StorageError> {
+    let stored = storage
+        .find("local", "replset.election", &doc! {}, None, None)?
+        .into_iter()
+        .next()
+        .and_then(|bytes| secantus_core::bsondoc::from_bytes(&bytes).ok());
+    let term = storage.current_term() as i32;
+    match stored {
+        Some(old) => {
+            let id = old
+                .get("_id")
+                .cloned()
+                .unwrap_or_else(|| Bson::ObjectId(bson::oid::ObjectId::new()));
+            let vote = doc! {"_id": id.clone(), "term": term, "candidateIndex": 0_i32};
+            storage.update_matching(
+                "local",
+                "replset.election",
+                &doc! {"_id": id},
+                &vote,
+                false,
+                false,
+            )?;
+        }
+        None => {
+            let vote = doc! {
+                "_id": bson::oid::ObjectId::new(),
+                "term": term,
+                "candidateIndex": 0_i32,
+            };
+            let bytes = crate::bsondoc::to_vec(&vote)
+                .map_err(|e| crate::storage::StorageError::Internal(e.to_string()))?;
+            storage.insert("local", "replset.election", vec![bytes], true)?;
+        }
+    }
+    Ok(if fresh { 2 } else { 1 })
+}
+
 /// The size mongod gives the capped `local.startup_log` (10 MB).
 const STARTUP_LOG_SIZE: i64 = 10 * 1024 * 1024;
 
