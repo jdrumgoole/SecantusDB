@@ -1,0 +1,41 @@
+name: mongod-windows
+description: >
+  Put mongod.exe 8.2.11 (MongoDB's own Windows build, checksum-pinned) in
+  D:/mongod-8.2.11, restored from the Actions cache when an earlier run has
+  fetched it. Windows runners only. Add `/d/mongod-8.2.11` to PATH (Git Bash)
+  to use it.
+
+# The reference mongod for the Windows steps that compare against it: the
+# store hand-offs and host stats in test.yml's storage-engine job, and the
+# store-portability job. The archive is 820 MB, almost all of it debug
+# symbols; only mongod.exe (78 MB) is kept.
+
+runs:
+  using: composite
+  steps:
+    - name: Restore mongod 8.2.11
+      id: cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+      with:
+        path: D:/mongod-8.2.11
+        key: mongod-windows-x86_64-8.2.11
+
+    - name: Download mongod 8.2.11
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        z=mongodb-windows-x86_64-8.2.11.zip
+        curl -fsSL --retry 3 --retry-all-errors -o "$RUNNER_TEMP/$z" "https://fastdl.mongodb.org/windows/$z"
+        # The published checksum, pinned: a changed archive fails here.
+        echo "c6e6d24ff05a8100095e1c590be59c19619c9ec2b8347da01324ed34df1a02b9  $RUNNER_TEMP/$z" | sha256sum -c -
+        # Python's zipfile, not unzip: Git Bash does not promise one.
+        python - "$RUNNER_TEMP/$z" <<'PY'
+        import pathlib, sys, zipfile
+        out = pathlib.Path("D:/mongod-8.2.11")
+        out.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(sys.argv[1]) as z:
+            (name,) = [n for n in z.namelist() if n.endswith("/bin/mongod.exe")]
+            (out / "mongod.exe").write_bytes(z.read(name))
+        PY
+        rm "$RUNNER_TEMP/$z"

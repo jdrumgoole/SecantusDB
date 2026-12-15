@@ -193,7 +193,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn the_process_has_a_resident_size() {
         let m = mem().expect("mem");
         assert!(m.get_i32("resident").unwrap() > 0, "{m}");
@@ -202,7 +202,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn extra_info_says_its_fields_vary() {
         let e = extra_info().expect("extra_info");
         assert_eq!(e.get_str("note").unwrap(), "fields vary by platform");
@@ -210,7 +210,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn fs_space_reads_the_filesystem() {
         let dir = std::env::temp_dir();
         let (used, total) = fs_space(dir.to_str().unwrap()).expect("statvfs");

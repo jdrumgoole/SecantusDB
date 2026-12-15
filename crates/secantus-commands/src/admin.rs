@@ -6147,7 +6147,70 @@ pub fn validate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
              standalone mode",
         ));
     }
+    // mongod refuses it on a namespace it does not replicate -- anything in
+    // `local`, there or not, and `system.profile` -- before it looks for the
+    // collection (measured 8.2.11, RM-10033).
+    if background && (ctx.db_name == "local" || coll == "system.profile") {
+        return Err(CommandError::new(
+            115,
+            "CommandNotSupported",
+            "Running the validate command with { background: true } is not supported on \
+             unreplicated collections",
+        ));
+    }
+    // A metadata validation checks the catalog only: mongod reads no record
+    // and no index entry (RM-10034).
+    let metadata = on("metadata");
     let storage = ctx.storage()?;
+    // The oplog has no catalog entry here (the storage serves it as a capped
+    // view of its own table), yet it is listed, and mongod validates it as a
+    // collection with no index; under `full` it says it skipped WiredTiger's
+    // verification of the table, as it does for any oplog (8.2.11,
+    // RM-10032).
+    if ctx.db_name == "local"
+        && coll == "oplog.rs"
+        && crate::stats_admin::has_stats(storage, "local", "oplog.rs")
+    {
+        let warnings: Vec<Bson> = if on("full") {
+            vec![Bson::String(
+                "Skipping verification of the WiredTiger table for the oplog.".to_string(),
+            )]
+        } else {
+            Vec::new()
+        };
+        let mut reply = doc! {
+            "valid": true,
+            "repaired": false,
+            "repairMode": "None",
+            "ns": "local.oplog.rs",
+            "uuid": Bson::Binary(bson::Binary {
+                subtype: bson::spec::BinarySubtype::Uuid,
+                bytes: crate::serverinfo::oplog_uuid(storage),
+            }),
+            "warnings": warnings,
+            "errors": Bson::Array(vec![]),
+            "extraIndexEntries": Bson::Array(vec![]),
+            "missingIndexEntries": Bson::Array(vec![]),
+        };
+        if !metadata {
+            let records = storage
+                .count_matching("local", "oplog.rs", &Document::new())
+                .map_err(command_error)? as i64;
+            reply.extend(doc! {
+                "nInvalidDocuments": 0_i32,
+                "nNonCompliantDocuments": 0_i32,
+                "nrecords": int_bson(records),
+            });
+        }
+        reply.extend(doc! {
+            "corruptRecords": Bson::Array(vec![]),
+            "nIndexes": 0_i32,
+            "keysPerIndex": Document::new(),
+            "indexDetails": Document::new(),
+            "ok": 1.0,
+        });
+        return Ok(reply);
+    }
     // A background validation reads the collection as the last checkpoint
     // holds it (`Storage::check_collection_at_checkpoint`): one created
     // since does not exist to it, and one written since is checked as it
@@ -6231,6 +6294,7 @@ pub fn validate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     };
     let layout = crate::ts_buckets::Layout::of(&options);
     let nrecords = match (&layout, &checkpointed) {
+        _ if metadata => 0,
         // The stored buckets, read live, background or not
         // (`tasks/backlog-rust-mongodb.md`, RM-033).
         (Some(_), _) => {
@@ -6245,6 +6309,7 @@ pub fn validate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // the entries its documents should have. A store that cannot check
     // itself (a test double) reports what it is told.
     let check = match &checkpointed {
+        _ if metadata => None,
         Some(found) => Some(found.clone()),
         None => storage
             .check_collection(&ctx.db_name, &coll)
@@ -6334,11 +6399,14 @@ pub fn validate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         // time-series collection's are shown as they lie on its buckets.
         let found = checked.get(name);
         let keys = match (found, &layout) {
+            _ if metadata => 0,
             (Some(ix), None) => count(ix, "keys"),
             _ => nrecords,
         };
         let sound = found.is_none_or(|ix| count(ix, "missing") == 0 && count(ix, "extra") == 0);
         keys_per_index.insert(name, int_bson(keys));
+        // mongod shows no spec when it read only the catalog.
+        let spec = if metadata { Document::new() } else { spec };
         index_details.insert(name, doc! { "valid": sound, "spec": spec });
         n_indexes += 1;
     }
@@ -6390,9 +6458,15 @@ pub fn validate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         "errors": errors,
         "extraIndexEntries": Bson::Array(vec![]),
         "missingIndexEntries": Bson::Array(vec![]),
-        "nInvalidDocuments": int_bson(undecodable),
-        "nNonCompliantDocuments": 0_i32,
-        "nrecords": int_bson(nrecords),
+    });
+    if !metadata {
+        reply.extend(doc! {
+            "nInvalidDocuments": int_bson(undecodable),
+            "nNonCompliantDocuments": 0_i32,
+            "nrecords": int_bson(nrecords),
+        });
+    }
+    reply.extend(doc! {
         "corruptRecords": check
             .as_ref()
             .and_then(|c| c.get_array("corrupt").ok())

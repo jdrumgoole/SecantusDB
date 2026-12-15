@@ -5,6 +5,9 @@
 //! what `count`, `collStats` and `dbStats` read before the size storer.
 //! Against real WiredTiger.
 
+#[path = "support/self_kill.rs"]
+mod self_kill;
+
 use bson::{doc, Bson, Document};
 use secantus_storage::{CollectionSizes, Storage, StorageOptions};
 use std::path::PathBuf;
@@ -630,12 +633,7 @@ fn a_killed_process_is_recounted_at_open() {
         .unwrap();
         st.checkpoint_now().unwrap();
         // SIGKILL: no destructor, no close, no flush.
-        let _ = std::process::Command::new("kill")
-            .args(["-9", &std::process::id().to_string()])
-            .status();
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-        }
+        self_kill::kill_self();
     }
     let home = temp_home();
     {
@@ -653,14 +651,10 @@ fn a_killed_process_is_recounted_at_open() {
         .env(CHILD, home.to_str().unwrap())
         .status()
         .unwrap();
-    {
-        use std::os::unix::process::ExitStatusExt;
-        assert_eq!(
-            status.signal(),
-            Some(9),
-            "the child was not killed: {status:?}"
-        );
-    }
+    assert!(
+        self_kill::was_killed(&status),
+        "the child was not killed: {status:?}"
+    );
     let st = durable(&home);
     assert_eq!(st.size_recounts(), 1, "the kill was not noticed");
     let sizes = kept(&st, "app", "c");

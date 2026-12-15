@@ -6,6 +6,9 @@
 //! must preserve: insertion order, indexes + unique claims, drop_target, and
 //! a kill right after the commit.
 
+#[path = "support/self_kill.rs"]
+mod self_kill;
+
 use bson::{doc, Document};
 use secantus_storage::Storage;
 use std::path::PathBuf;
@@ -200,12 +203,7 @@ fn a_kill_after_a_rename_commits_leaves_no_registry_row() {
         assert!(ok, "{err:?}");
         st.flush_journal().unwrap();
         // SIGKILL: no destructor, no close, no reaper.
-        let _ = std::process::Command::new("kill")
-            .args(["-9", &std::process::id().to_string()])
-            .status();
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-        }
+        self_kill::kill_self();
     }
     let home = temp_home();
     let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -217,14 +215,10 @@ fn a_kill_after_a_rename_commits_leaves_no_registry_row() {
         .env(CHILD, home.to_str().unwrap())
         .status()
         .unwrap();
-    {
-        use std::os::unix::process::ExitStatusExt;
-        assert_eq!(
-            status.signal(),
-            Some(9),
-            "the child was not killed: {status:?}"
-        );
-    }
+    assert!(
+        self_kill::was_killed(&status),
+        "the child was not killed: {status:?}"
+    );
     let st = open(&home);
     let names = st.list_collections("app").unwrap();
     assert!(!names.contains(&"src".to_string()), "{names:?}");

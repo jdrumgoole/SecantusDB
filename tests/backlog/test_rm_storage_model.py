@@ -1995,6 +1995,7 @@ def _secantus_open(store: Path) -> tuple[str, str]:
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        **SPAWN_KWARGS,
     )
     watch_server(proc, str(store))
     assert proc.stdout is not None
@@ -2003,11 +2004,13 @@ def _secantus_open(store: Path) -> tuple[str, str]:
         for line in proc.stdout:
             lines.append(line)
             if _RS_BANNER.search(line):
+                drain_output(proc)
                 return ("served", line)
         return ("refused", "".join(lines))
     finally:
-        proc.terminate()
-        proc.wait(timeout=30)
+        # A clean stop on every platform (`terminate()` is TerminateProcess
+        # on Windows); one that will not stop is killed and reported.
+        stop_server(proc)
 
 
 #: The index kinds this server does not key as mongod does (refused by name
