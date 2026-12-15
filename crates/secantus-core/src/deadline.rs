@@ -104,6 +104,12 @@ thread_local! {
     /// Whether the running operation's pipeline counted its checks as
     /// mongod's does (see [`pipeline_counted`]).
     static PIPELINE_COUNTED: Cell<bool> = const { Cell::new(false) };
+    /// Whether the running operation's yields are not mongod's (see
+    /// [`yields_unmodelled`]).
+    static YIELDS_UNMODELLED: Cell<bool> = const { Cell::new(false) };
+    /// Whether the running operation's read pinged the yield policy as
+    /// mongod's slot-based engine does (see [`sbe_front_pinged`]).
+    static SBE_FRONT_PINGED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// What a statement does at a yield besides its check (see [`yield_with`]).
@@ -195,6 +201,8 @@ pub fn begin_operation() {
     EXPRESSION_TICK.with(|t| t.set(EXPRESSION_CHECK_PERIOD));
     UNMATCHED.with(|u| u.set(false));
     PIPELINE_COUNTED.with(|u| u.set(false));
+    YIELDS_UNMODELLED.with(|u| u.set(false));
+    SBE_FRONT_PINGED.with(|u| u.set(false));
 }
 
 /// The statement has its locks and builds its plan executor: the yield
@@ -360,6 +368,34 @@ pub fn pipeline_counted() {
 /// Whether [`pipeline_counted`] was called since the operation began.
 pub fn is_pipeline_counted() -> bool {
     PIPELINE_COUNTED.with(Cell::get)
+}
+
+/// The running operation ran a plan whose yield-policy pings are not
+/// modelled (a slot-based engine's stage this server cannot count, or a
+/// cursor whose pings fall in `getMore`s): its `numYields` is not known, so
+/// its line and profile entry print none rather than a wrong figure while
+/// `internalQueryExecYieldIterations` makes them the pings (RM-355).
+pub fn yields_unmodelled() {
+    YIELDS_UNMODELLED.with(|u| u.set(true));
+}
+
+/// The yields the running operation reports: `None` when
+/// [`yields_unmodelled`] was called and `internalQueryExecYieldIterations`
+/// is set, which is what makes a count of pings the yields.
+pub fn reported_yields() -> Option<i64> {
+    let unknown = YIELDS_UNMODELLED.with(Cell::get) && yield_iterations() >= 0;
+    (!unknown).then(yields)
+}
+
+/// The read of the running operation pinged the yield policy as mongod's
+/// slot-based engine does (see `explain::stream::Stream::ping_works`).
+pub fn sbe_front_pinged() {
+    SBE_FRONT_PINGED.with(|u| u.set(true));
+}
+
+/// Whether [`sbe_front_pinged`] was called since the operation began.
+pub fn is_sbe_front_pinged() -> bool {
+    SBE_FRONT_PINGED.with(Cell::get)
 }
 
 /// mongod's `exec::agg::Stage::getNext`, `n` times over: each call ticks

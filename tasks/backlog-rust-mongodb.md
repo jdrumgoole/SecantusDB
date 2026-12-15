@@ -540,15 +540,44 @@ These are explicit non-goals. Don't add them without a reason.
         or a sort, and a classic `$match`-only pipeline, yield and admit as
         mongod's do (a 1,000-document `update_many`, `delete_many` or `find`
         at 100 iterations: 10 yields, 12 execution admissions, locks and
-        flow control tickets taken 11 times). Still open: a pipeline mongod
-        runs in SBE pings its executor once more for each row it returns
-        and once at its end (measured 2026-12-15 with 1 iteration, which
-        makes `numYields` the pings: a `$group` of three groups over `n`
-        documents `n + 5`, a `count_documents` `n + 3`, a one-group `$group`
-        `n + 3`, an SBE `$sort` `2n + 2`), which this server's aggregate
-        yields do not add, and a yield inside a pipeline's cursor stage
-        (`read_yields`) takes no second admission, as the cursor stage
-        takes its global IS for the buffer and lets it go.
+        flow control tickets taken 11 times). A pipeline mongod runs in SBE
+        pings as its stages do, not its executor
+        (`PlanStage::checkForInterruptAndYield` at the top of a `ScanStage`'s,
+        an index scan's, a sort's output and a `HashAggStage`'s `getNext`,
+        read from mongod r8.2.11's `plan_executor_sbe.cpp` and the stages),
+        and this server's `$group` (and `$count`, `$sortByCount`,
+        `$bucket`) over a scan, an index scan and its fetches (one
+        `limit 1` scan call each), a sort or a `$limit` pings the same
+        (`stream::sbe_works`, `aggregate::settle_sbe_yields`;
+        `test_a_slot_based_pipeline_pings_from_its_stages`, 1 iteration, where
+        `numYields` is the pings). A shape it does not model prints no
+        `numYields` on the line or the profile entry, never a wrong one
+        (`deadline::yields_unmodelled`): an index scan of several
+        intervals, a pushed `$lookup`, stages behind the groups
+        when there are 32 or more of them and the iterations are more than one, and every command on a cursor the first batch
+        did not drain, whose pings fall in its `getMore`s (a pipeline whose
+        stages all ran in SBE has no cursor stage and pings once for each row
+        a batch pulls, and the end; one with stages after it loads buffers
+        of 32, then twice as many). An `_id` equality pings nothing, as
+        mongod's express executor has no yield policy. A plan's yield
+        inside a cursor stage's buffer load takes a second admission
+        (`count_retake`;
+        `test_a_yield_inside_the_cursor_stage_takes_a_second_admission`).
+        Still open, measured 2026-12-15 on mongod 8.2.11:
+        - the yield tracker starts again at each buffer a cursor stage
+          loads (`restoreState`), which this server does not: `[{$addFields}]`
+          over 100 documents at 10 iterations yields 9 on mongod (loads of
+          32, 64 and 5 pings: 3 + 6 + 0), 10 here, and 3 iterations 32
+          against 33;
+        - a `findAndModify` yield takes one admission, as an `update`'s
+          does: two yields move a 4-admission command to 6 on mongod, to 8
+          here;
+        - `[{$group}, {$unwind}]` and a covered `[{$match}, {$group: {_id:
+          "$x"}}]` over an index take 3 execution admissions on mongod
+          with no yield, 2 here;
+        - a pipeline's `getMore` pings of SBE, and a `find` run in SBE
+          under `queryFramework`, which print no `numYields` or the
+          executor's.
         Since 2026-11-17 an `update` or `delete` statement takes its round
         as it runs and lets it go before its line reads its statistics, as
         mongod's does; a retryable one still holds every round to the end
@@ -685,7 +714,7 @@ These are explicit non-goals. Don't add them without a reason.
         needs that failpoint (or a build slow enough to observe) first.
       **Decided (Joe, 2026-11-08): build mongod's execution admission control in full, the faithful option: the ingress controller, then the read and write ticket pools with `throughputProbing` (replacing `admission.rs`'s opt-in write tickets), then the per-command admission counts, so the concurrency cap is on by default as on mongod. Several PRs, in that order.** The ingress controller landed 2026-11-08, the ticket pools 2026-11-09, and the per-command admission counts on the line 2026-11-09; what is left is above.
       Backlog-ID: RM-355
-      Verify: none -- what is left (the SBE pipelines' pings, the JournalFlusher's grants, the index build's two rows) needs a failpoint or a server-wide count that is racy; no deterministic gap test can show it
+      Verify: none -- what is left (the SBE cursors' `getMore` pings, the cursor stage's tracker restarts, the JournalFlusher's grants, the index build's two rows) needs a failpoint or a server-wide count that is racy; no deterministic gap test can show it
 - [ ] **mongod's `validate` sometimes warns on `config.image_collection`'s
       `_id_` after this server served a mongod-written store.** In
       `test_secantus_serves_the_phase_0b_store_mongod_wrote` (RM-723's

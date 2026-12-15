@@ -613,7 +613,11 @@ fn outcome(
                 if id == 0 {
                     entry.insert("cursorExhausted", true);
                 }
-                entry.insert("numYield", int32(secantus_core::deadline::yields()));
+                // Unknown, where the pings that make it are not modelled
+                // (RM-355).
+                if let Some(yields) = secantus_core::deadline::reported_yields() {
+                    entry.insert("numYield", int32(yields));
+                }
                 entry.insert("nreturned", int32(returned()));
                 if spilled.sort_spills > 0 {
                     entry.insert("sortSpills", spilled.sort_spills);

@@ -2547,6 +2547,100 @@ pub(crate) struct Stream {
     /// Reads past this point are not the plan executor's (a write's
     /// candidates, read for the store and not counted): no pings.
     pings_off: bool,
+    /// The read is a pipeline's front that mongod runs in its slot-based
+    /// engine, whose stages ping the yield policy where they are called
+    /// rather than at a plan's root ([`Stream::pings_as_sbe`]).
+    sbe_pings: bool,
+}
+
+/// The calls a slot-based plan made to the yield policy (`PlanStage::
+/// checkForInterruptAndYield`, which `ScanStage`, `IndexScanStageBase`, a
+/// sort's output and a hash aggregation make at the top of each `getNext`),
+/// read off the stages the classic plan ran, as they are in the slot-based
+/// engine (RM-355, `plan_executor_sbe.cpp`'s executor pings none of its own):
+///
+/// - a collection scan: one for each document it reads, and one more for the
+///   call that finds its end;
+/// - an index scan: one for each key it returns and one for its end, and each
+///   fetch under it a `ScanStage` seeking one record, which the loop join
+///   gives a `LimitSkipStage` of one: one call for each key;
+/// - a sort: one for each document it returns and one at its end, after its
+///   input's whole (the sort drains it when it opens);
+/// - a limit calls its input no more once it has returned its limit
+///   (`LimitSkipStage::getNext`), so finds no end of it then.
+///
+/// `eof`: the root has found its end; `started`: the root has been worked.
+/// `None` for a plan of other stages.
+fn sbe_works(node: &Node, stats: &Stats, eof: bool, started: bool) -> Option<i64> {
+    match node {
+        Node::CollScan {
+            oplog: None,
+            range: None,
+            ..
+        } => Some(stats.docs + i64::from(eof)),
+        Node::IxScan(scan) => ix_scan_works(scan, stats).map(|n| n + i64::from(eof)),
+        Node::Fetch { input, .. } => {
+            let Node::IxScan(scan) = input.as_ref() else {
+                return None;
+            };
+            let child = stats.children.first()?;
+            let returned = ix_scan_works(scan, child)?;
+            Some(2 * returned + i64::from(eof))
+        }
+        // The count scan SBE's `ixseek` makes of it reads keys alike.
+        Node::CountScan(scan) => ix_scan_works(scan, stats).map(|n| n + i64::from(eof)),
+        Node::Projection { input, .. } | Node::Skip(_, input) => {
+            sbe_works(input, stats.children.first()?, eof, started)
+        }
+        // A limit that was reached is at its end without calling its input
+        // again: the input is not found at its end by it.
+        Node::Limit(limit, input) => sbe_works(
+            input,
+            stats.children.first()?,
+            eof && stats.n_returned < *limit,
+            started,
+        ),
+        Node::Sort { input, .. } => {
+            let below = sbe_works(input, stats.children.first()?, started, started)?;
+            Some(below + stats.n_returned + i64::from(eof))
+        }
+        _ => None,
+    }
+}
+
+/// The keys a plain index scan returns, which each cost one call. An index
+/// scan with a filter on its keys, a multikey index or one that is not plain
+/// is not modelled.
+fn ix_scan_works(scan: &IxScan, stats: &Stats) -> Option<i64> {
+    let plain = scan.index.plain
+        && scan.filter.is_none()
+        && scan.index.multikey_paths.iter().all(Vec::is_empty)
+        && one_interval(&scan.bounds);
+    plain.then_some(stats.n_returned)
+}
+
+/// The bounds are one interval of keys, as one seek reads them (SBE's
+/// `generateSingleIntervalIndexScan`): points on the leading fields, a range
+/// on the next, the whole of what is left. Several intervals take another
+/// shape of plan, which pings elsewhere.
+fn one_interval(bounds: &[Vec<super::bounds::Interval>]) -> bool {
+    let mut ranged = false;
+    for field in bounds {
+        let [interval] = field.as_slice() else {
+            return false;
+        };
+        if ranged {
+            if !interval.is_all() {
+                return false;
+            }
+        } else if !interval.is_point() {
+            ranged = true;
+            if interval.is_all() {
+                continue;
+            }
+        }
+    }
+    true
 }
 
 /// mongod's CACHED_PLAN over the plan its plan cache held (RM-458): it
@@ -2761,6 +2855,7 @@ impl Stream {
             plan: Some(plan.clone()),
             pinged: 0,
             pings_off: false,
+            sbe_pings: false,
         }))
     }
 
@@ -2815,6 +2910,7 @@ impl Stream {
             plan: None,
             pinged: 0,
             pings_off: false,
+            sbe_pings: false,
         }
     }
 
@@ -2868,6 +2964,7 @@ impl Stream {
             plan: Some(input.clone()),
             pinged: 0,
             pings_off: false,
+            sbe_pings: false,
         }))
     }
 
@@ -3084,6 +3181,13 @@ impl Stream {
     /// (see [`Stream::ping_works`]).
     pub(crate) fn without_pings(&mut self) {
         self.pings_off = true;
+    }
+
+    /// The read is the front of a pipeline mongod runs in SBE: its pings
+    /// are those of SBE's stages ([`sbe_works`]), and a plan whose stages
+    /// this does not model makes the operation's `numYields` unknown.
+    pub(crate) fn pings_as_sbe(&mut self) {
+        self.sbe_pings = true;
     }
 
     /// The next of a write's documents, read as mongod's write stage pulls
@@ -3312,10 +3416,29 @@ impl Stream {
         let Some(plan) = &self.plan else {
             return Ok(());
         };
+        // mongod's express executor has no yield policy to ping: it reads
+        // its one document and is done (measured 8.2.11 with 1 iteration, an
+        // `_id` equality over any number of documents yields 0).
+        if matches!(plan, Node::Express { .. } | Node::IdHack(_)) {
+            return Ok(());
+        }
         let Some(report) = self.report_with(plan, Yields::default()) else {
             return Ok(());
         };
-        let works = report.works;
+        let works = if self.sbe_pings {
+            match sbe_works(plan, &report.stats, report.eof, report.works > 0) {
+                Some(works) => {
+                    secantus_core::deadline::sbe_front_pinged();
+                    works
+                }
+                None => {
+                    secantus_core::deadline::yields_unmodelled();
+                    return Ok(());
+                }
+            }
+        } else {
+            report.works
+        };
         let new = works - self.pinged;
         self.pinged = works;
         // A `getMore` starts the executor's tracker again (measured on
@@ -4391,5 +4514,118 @@ mod capped_position_tests {
             }
         }
         assert_eq!(read, CHUNK + 300);
+    }
+}
+
+#[cfg(test)]
+mod sbe_pings_tests {
+    use super::super::node::OplogScan;
+    use super::*;
+
+    fn scan() -> Node {
+        Node::CollScan {
+            filter: None,
+            backward: false,
+            oplog: None,
+            range: None,
+        }
+    }
+
+    fn read(docs: i64, n_returned: i64) -> Stats {
+        Stats {
+            docs,
+            n_returned,
+            ..Default::default()
+        }
+    }
+
+    fn above(n_returned: i64, child: Stats) -> Stats {
+        Stats {
+            n_returned,
+            children: vec![child],
+            ..Default::default()
+        }
+    }
+
+    /// `ScanStage::getNext` pings once for each document it reads and once
+    /// for the call that finds its end (r8.2.11 `scan.cpp`).
+    #[test]
+    fn a_scan_pings_for_each_document_and_its_end() {
+        assert_eq!(sbe_works(&scan(), &read(3, 3), false, true), Some(3));
+        assert_eq!(sbe_works(&scan(), &read(3, 3), true, true), Some(4));
+        assert_eq!(sbe_works(&scan(), &read(0, 0), true, true), Some(1));
+    }
+
+    /// The sort drains its input when it opens, so finds its end, and pings
+    /// once for each document it returns and once at its own end.
+    #[test]
+    fn a_sort_pings_its_input_whole_and_each_document_out() {
+        let sort = Node::Sort {
+            pattern: doc! { "y": 1 },
+            limit: None,
+            on_keys: false,
+            keeps_metadata: false,
+            input: Box::new(scan()),
+        };
+        let stats = above(3, read(3, 3));
+        // Worked, with one document returned: the input was read to its end.
+        assert_eq!(
+            sbe_works(&sort, &above(1, read(3, 3)), false, true),
+            Some(3 + 1 + 1)
+        );
+        assert_eq!(sbe_works(&sort, &stats, true, true), Some(4 + 3 + 1));
+    }
+
+    /// `LimitSkipStage::getNext` returns its end without calling its input
+    /// once it has returned its limit: the scan below finds no end.
+    #[test]
+    fn a_limit_that_was_reached_finds_no_end_of_its_input() {
+        let limit = Node::Limit(3, Box::new(scan()));
+        assert_eq!(
+            sbe_works(&limit, &above(3, read(3, 3)), true, true),
+            Some(3)
+        );
+        assert_eq!(
+            sbe_works(&limit, &above(2, read(2, 2)), true, true),
+            Some(3)
+        );
+    }
+
+    /// Plans of stages this does not model have no count.
+    #[test]
+    fn a_plan_it_does_not_model_has_no_count() {
+        let or = Node::Or(vec![scan()]);
+        assert_eq!(sbe_works(&or, &read(0, 0), true, true), None);
+        let oplog = Node::CollScan {
+            filter: None,
+            backward: false,
+            oplog: Some(OplogScan::default()),
+            range: None,
+        };
+        assert_eq!(sbe_works(&oplog, &read(0, 0), true, true), None);
+    }
+
+    #[test]
+    fn bounds_of_one_interval_are_read_by_one_seek() {
+        use super::super::bounds::Interval;
+        let point = || vec![Interval::point(Bson::Int32(1))];
+        let range = || {
+            vec![Interval {
+                lo: Bson::Int32(1),
+                lo_incl: true,
+                hi: Bson::Int32(9),
+                hi_incl: false,
+            }]
+        };
+        let all = || vec![Interval::all()];
+        assert!(one_interval(&[range()]));
+        assert!(one_interval(&[point(), range(), all()]));
+        assert!(one_interval(&[point(), point(), all()]));
+        assert!(!one_interval(&[range(), range()]));
+        assert!(!one_interval(&[range(), point()]));
+        assert!(!one_interval(&[vec![
+            Interval::point(Bson::Int32(1)),
+            Interval::point(Bson::Int32(3))
+        ]]));
     }
 }
