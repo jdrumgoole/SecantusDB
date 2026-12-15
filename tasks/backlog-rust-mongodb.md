@@ -3431,3 +3431,20 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       before the skip's).
       Verify: tests/backlog/test_rm_limit_then_skip_plan.py::test_a_group_over_the_other_shapes_of_a_paged_scan_or_a_sort
       Backlog-ID: RM-10022
+
+- [ ] **`test_interrupt_checks.py::test_a_pipeline_line_counts_mongods_interrupt_checks`
+      for `$addFields`, `$group`, `$limit`, `$match` (batches of 20) fails
+      intermittently because mongod's `$group` hash order moves.** CI run
+      49586848366, job 152693043630 (PR #3780, a change that does not reach
+      this pipeline: it has no query front): ours was `getMore` checks 3, 4,
+      4, 3, 4, 2 and none of mongod's 30 draws matched it. The draws
+      disagree with each other, including in how many `getMore`s they log
+      (six or seven) and which batch each drop of the later `$match` lands
+      in, so the answer depends on the order mongod's hash table hands the
+      groups on. The test draws mongod up to 30 times and wants ours to be
+      one of them; a pipeline whose order moves needs a fixed order to
+      compare, or a comparison that holds for every order mongod can give.
+      The same pipeline drew the second order in snapshot PR #3246.
+      Verify: none -- a test-harness sensitivity to mongod's own run-to-run `$group` order; no gap test can pin one answer, and the fix is to the comparison in the test
+      Backlog-ID: RM-10035
+
