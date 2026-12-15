@@ -23,8 +23,19 @@ name: Windows compile gate
 # WiredTiger itself is built (lean, no SWIG) by `invoke rust-wt-build`, and
 # cached on the inputs that build reads.
 
+# The push to main is what warms the caches: a PR restores the caches its
+# base branch saved, never another PR's, and the cargo cache is saved on main
+# alone. Without it every PR ran cold (20 min on its first run, 2026-12-15).
 on:
   pull_request:
+    paths:
+      - "crates/**"
+      - "vendor/wiredtiger"
+      - "cmake/**"
+      - "rust_tasks.py"
+      - ".github/workflows/windows-compile.yml"
+  push:
+    branches: [main]
     paths:
       - "crates/**"
       - "vendor/wiredtiger"
@@ -38,7 +49,9 @@ permissions:
 
 concurrency:
   group: windows-compile-${{ github.ref }}
-  cancel-in-progress: true
+  # Not on main: merges a few minutes apart would cancel each other before
+  # any of them saved the cache.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:

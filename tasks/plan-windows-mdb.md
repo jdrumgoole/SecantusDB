@@ -664,7 +664,13 @@ account question was settled by measurement and Joe (see "Done on
   - Cold on this box (6 jobs, under load): workspace 176 s,
     `secantus-storage` 145 s, adapter 149 s, `secantusdb` 292 s, extension
     128 s.
-  - It caught a real break on its first run: on main, `secantus-storage`'s
+  - On CI, its first run (PR #3770, run 49486349851) took 20 min cold:
+    WiredTiger 1m54s, then the five checks 3m58s, 2m39s, 2m07s, 6m08s and
+    2m22s. The PR's Tests workflow takes about 35 min, so the gate, in
+    parallel, adds no wall time, and the repository is public, so it costs
+    no paid minutes. A push to main touching the same paths runs it too, to
+    save the caches PRs restore: a PR cannot use another PR's.
+  - Run locally on main before #3767, it caught a real break: `secantus-storage`'s
     `drop_chunk.rs` used `std::os::unix::process::ExitStatusExt` (fixed by
     #3767's `self_kill` helper).
 - **RM-137, measured.** The weekly Windows lane took 36 min on 2026-12-14
