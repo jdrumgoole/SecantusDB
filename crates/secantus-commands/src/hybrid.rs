@@ -692,9 +692,7 @@ pub(crate) fn expand(pipeline: Vec<Bson>) -> Vec<Bson> {
                     out.push(Bson::Document(as_run(s, true)));
                 }
             }
-            ("$_secantusScore", Bson::Document(spec))
-                if spec.get_str("normalization") != Ok("minMaxScaler") =>
-            {
+            ("$_secantusScore", Bson::Document(spec)) => {
                 let mut stages = crate::explain::hybrid::score(spec);
                 // What runs is the expression as the user wrote it, not
                 // the constant-folded one `explain` lists.
@@ -707,10 +705,7 @@ pub(crate) fn expand(pipeline: Vec<Bson>) -> Vec<Bson> {
                     out.push(Bson::Document(hide_metadata(as_run(s, true))));
                 }
             }
-            ("$_secantusFusePrep", Bson::Document(prep))
-                if prep.get_str("kind") == Ok("score")
-                    && prep.get_str("normalization") != Ok("minMaxScaler") =>
-            {
+            ("$_secantusFusePrep", Bson::Document(prep)) if prep.get_str("kind") == Ok("score") => {
                 // The score is in the documents' metadata as far as the
                 // wrapping `$replaceRoot`, which carries it past (and takes
                 // it out of the `$$ROOT` it wraps).
@@ -718,10 +713,7 @@ pub(crate) fn expand(pipeline: Vec<Bson>) -> Vec<Bson> {
                     out.push(Bson::Document(hide_metadata(as_run(s, true))));
                 }
             }
-            ("$_secantusFuse", Bson::Document(fuse))
-                if fuse.get_str("kind") == Ok("score")
-                    && fuse.get_str("normalization") != Ok("minMaxScaler") =>
-            {
+            ("$_secantusFuse", Bson::Document(fuse)) if fuse.get_str("kind") == Ok("score") => {
                 // The `$group` ahead of these dropped the metadata: only
                 // what `$setMetadata` sets after it is carried.
                 for s in crate::explain::hybrid::score_fuse(fuse) {

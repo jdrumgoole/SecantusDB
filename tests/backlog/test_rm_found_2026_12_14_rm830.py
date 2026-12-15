@@ -296,8 +296,8 @@ def test_a_score_fusion_with_details_counts_the_sort_it_closes_with(
 ) -> None:
     """mongod 8.2.11: a `$scoreFusion` with `scoreDetails: true` sorts 27536
     bytes (its `$group` and output sizes agree with this server's); this
-    server counts 26888. `normalization: "minMaxScaler"` is not desugared
-    here at all, and its memory figures differ."""
+    server counts 26888. (The `minMaxScaler` half closed with the window
+    function, RM-10020.)"""
     want = _stats(mongod, [SCORE_DETAILS])
     assert want and _stats(rust_mongo, [SCORE_DETAILS]) == want
 

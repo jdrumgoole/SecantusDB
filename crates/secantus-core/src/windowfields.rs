@@ -75,6 +75,9 @@ struct OutField<'a> {
     op: &'a str,
     arg: &'a Bson,
     window: Option<&'a Document>,
+    /// `$minMaxScaler`'s output domain, `(sMin, sMax)`, as the parser left
+    /// them.
+    scaler: Option<(Bson, Bson)>,
 }
 
 /// `$setWindowFields` over `docs`, every output document collected.
@@ -212,9 +215,49 @@ fn window_fields_each(
         .ok_or(Fallback::Defer)?;
 
     // Compile the output fields: each is `{<$accumulator>: arg, window?: {...}}`.
+    // Each output's window, parsed as mongod's `WindowBounds::parse` does
+    // (the functions that take no window are refused on their own). A
+    // refusal is held until the loop reaches its output, after the
+    // refusals the function's own parser makes first.
+    let windows: Vec<Option<R<Document>>> = output
+        .values()
+        .map(|fs| {
+            let fs = fs.as_document()?;
+            let Bson::Document(w) = fs.get("window")? else {
+                return None;
+            };
+            let op = fs.keys().find(|k| k.starts_with('$'))?;
+            if RANK_FUNCS.contains(&op.as_str())
+                || PREFIX_OPS.contains(&op.as_str())
+                || op == "$shift"
+            {
+                return None;
+            }
+            Some(parse_window_bounds(w, sort_by, vars))
+        })
+        .collect();
     let mut compiled: Vec<OutField> = Vec::new();
-    for (field, field_spec) in output {
+    for (index, (field, field_spec)) in output.iter().enumerate() {
         let fs = field_spec.as_document().ok_or(Fallback::Defer)?;
+        // mongod hands the whole spec to the parser of the first function
+        // it finds, and `$minMaxScaler`'s is strict (an IDL struct), so a
+        // second function after it is an unknown field there, not a
+        // second function.
+        if fs
+            .keys()
+            .find(|k| k.starts_with('$'))
+            .is_some_and(|k| k == MIN_MAX_SCALER)
+        {
+            let (arg, window, domain) = min_max_scaler_spec(fs, windows[index].as_ref(), vars)?;
+            compiled.push(OutField {
+                field,
+                op: MIN_MAX_SCALER,
+                arg,
+                window,
+                scaler: Some(domain),
+            });
+            continue;
+        }
         let window = match fs.get("window") {
             None => None,
             Some(Bson::Document(w)) => Some(w),
@@ -334,11 +377,17 @@ fn window_fields_each(
         } else {
             group::new_acc(op)?; // an accumulator this server cannot run yet → defer
         }
+        let window = match windows[index].as_ref() {
+            Some(Ok(parsed)) => Some(parsed),
+            Some(Err(refusal)) => return Err(refusal.clone()),
+            None => window,
+        };
         compiled.push(OutField {
             field,
             op,
             arg,
             window,
+            scaler: None,
         });
     }
 
@@ -574,6 +623,32 @@ fn window_fields_each(
                 }
             }
         }
+        // A window with a time `unit` offsets a DATE: any other sortBy value
+        // is refused, naming its type (measured 8.2.11, 2026-12-15).
+        if range_dates.is_none()
+            && compiled.iter().any(|c| {
+                c.window
+                    .is_some_and(|w| w.contains_key("range") && w.contains_key("unit"))
+            })
+        {
+            if let Some(sb) = sort_by.filter(|sb| sb.len() == 1) {
+                let (field, _) = sb.iter().next().unwrap();
+                if let Some(bad) = slots
+                    .iter()
+                    .map(|&i| field_value(&docs[i], field))
+                    .find(|v| !matches!(v, Bson::DateTime(_)))
+                {
+                    return Err(Fallback::mongo(
+                        5429513,
+                        format!(
+                            "Invalid range: Expected the sortBy field to be a Date, but it was {}",
+                            crate::query::bson_type_name(&bad)
+                        ),
+                    )
+                    .exec());
+                }
+            }
+        }
         // mongod's partition cache over this partition: held to its budget,
         // spilled or refused (RM-211).
         let sort_field = sort_by
@@ -633,6 +708,8 @@ fn window_fields_each(
         // value: a window that does not move (the whole partition, say) is
         // computed once, not once per document.
         let mut last_window: Vec<Option<(i64, i64, Bson)>> = vec![None; compiled.len()];
+        let mut scalers: Vec<ScalerState> =
+            compiled.iter().map(|_| ScalerState::default()).collect();
         for (pos, &orig_i) in slots.iter().enumerate() {
             if let Some(reads) = reads.as_deref_mut() {
                 // mongod's iterator reads what each function's window asks
@@ -664,6 +741,20 @@ fn window_fields_each(
                     prefix_vecs[ci].as_ref().unwrap()[pos].clone()
                 } else if let Some(v) = &std_dev_vecs[ci] {
                     v[pos].clone()
+                } else if c.op == MIN_MAX_SCALER {
+                    let range = c.window.is_some_and(|w| w.contains_key("range"));
+                    let bounds = if range {
+                        range_window_bounds(
+                            pos,
+                            n,
+                            c.window.unwrap(),
+                            range_vals.as_deref(),
+                            range_dates.as_deref(),
+                        )?
+                    } else {
+                        window_bounds(pos, n, c.window)?
+                    };
+                    scalers[ci].answer(c, pos, bounds, &slots, &docs, range, vars)?
                 } else if c.op == "$shift" {
                     shift_value(
                         c.arg.as_document().ok_or(Fallback::Defer)?,
@@ -1004,6 +1095,15 @@ fn function_input(c: &OutField, doc: &Document, sort_field: Option<&str>, vars: 
         let x = sort_field.map_or(Bson::Null, |f| field_value(doc, f));
         return Bson::Array(vec![x, input]);
     }
+    if c.op == MIN_MAX_SCALER {
+        return c
+            .arg
+            .as_document()
+            .and_then(|d| d.get("input"))
+            .map_or(Bson::Null, |e| {
+                expressions::evaluate(doc, e, vars).unwrap_or(Bson::Null)
+            });
+    }
     if c.op == "$count" {
         return Bson::Int32(1);
     }
@@ -1039,10 +1139,13 @@ impl FunctionMemory {
             _ => {}
         }
         let integral = c.op == "$integral";
-        if (integral || COVARIANCE_OPS.contains(&c.op)) && !window_removes(c.window) {
+        let scaler = c.op == MIN_MAX_SCALER;
+        if (integral || scaler || COVARIANCE_OPS.contains(&c.op)) && !window_removes(c.window) {
             return Ok(FunctionMemory::Accumulated {
                 base: if integral {
                     crate::memlimit::LAYOUT.integral
+                } else if scaler {
+                    2 * MIN_AND_MAX
                 } else {
                     COVARIANCE
                 },
@@ -1066,6 +1169,7 @@ impl FunctionMemory {
                     "$push" => crate::memlimit::LAYOUT.removable_push,
                     "$stdDevPop" | "$stdDevSamp" => crate::memlimit::LAYOUT.removable_std_dev,
                     "$min" | "$max" => crate::memlimit::LAYOUT.removable_min_max,
+                    MIN_MAX_SCALER => crate::memlimit::LAYOUT.removable_min_max + MIN_AND_MAX,
                     _ => crate::memlimit::LAYOUT.removable,
                 },
                 sizes: Vec::new(),
@@ -1135,7 +1239,7 @@ impl FunctionMemory {
                     // `$min` / `$max` keep every value that is not nullish in
                     // their multiset, beside the executor's queue of all
                     // (`WindowFunctionMinMaxCommon::add`; RM-404).
-                    let min_max = matches!(c.op, "$min" | "$max")
+                    let min_max = matches!(c.op, "$min" | "$max" | MIN_MAX_SCALER)
                         && !matches!(v, Bson::Null | Bson::Undefined);
                     // `$integral` keeps each point in its own deque beside the
                     // executor's queue; a covariance keeps none, only the
@@ -3082,6 +3186,564 @@ fn range_window_bounds(
     Ok((low, high))
 }
 
+// ------------------------------------------------------------- WindowBounds --
+
+/// A `BSONElement` of an array as mongod's message prints it.
+fn bounds_text(v: &Bson) -> String {
+    match v {
+        Bson::String(s) => format!("\"{s}\""),
+        Bson::Int32(i) => i.to_string(),
+        Bson::Int64(i) => i.to_string(),
+        Bson::Double(d) => d.to_string(),
+        Bson::Array(a) if a.is_empty() => "[]".to_string(),
+        Bson::Array(a) => format!(
+            "[ {} ]",
+            a.iter().map(bounds_text).collect::<Vec<_>>().join(", ")
+        ),
+        other => other.to_string(),
+    }
+}
+
+/// `Value::integral()` of a window bound: a number with no fraction that
+/// fits a long.
+fn integral_bound(v: &Bson) -> Option<i64> {
+    match v {
+        Bson::Int32(i) => Some(i64::from(*i)),
+        Bson::Int64(i) => Some(*i),
+        Bson::Double(d) if d.fract() == 0.0 && d.abs() < 9.2e18 => Some(*d as i64),
+        Bson::Decimal128(_) => as_number(v)
+            .filter(|d| d.fract() == 0.0 && d.abs() < 9.2e18)
+            .map(|d| d as i64),
+        _ => None,
+    }
+}
+
+/// mongod's `WindowBounds::parse` (`window_bounds.cpp`, r8.2.11): the
+/// refusals it makes of a `window`, and the window with each numeric bound
+/// evaluated to the constant it is -- an integer for a `documents` bound,
+/// as `coerceToInt` leaves it -- so the rest of the stage reads plain
+/// numbers. The refusals about the sort (a range window needs one ascending
+/// field) are the stage's, made once the whole spec is read.
+fn parse_window_bounds(w: &Document, sort_by: Option<&Document>, vars: &Vars) -> R<Document> {
+    let refuse = |message: String| Fallback::mongo(9, message).bare();
+    let (documents, range, unit) = (w.get("documents"), w.get("range"), w.get("unit"));
+    if documents.is_some() && range.is_some() {
+        return Err(refuse(
+            "Window bounds can specify either 'documents' or 'unit', not both.".into(),
+        ));
+    }
+    if range.is_none() && unit.is_some() {
+        return Err(refuse(
+            "Window bounds can only specify 'unit' with range-based bounds.".into(),
+        ));
+    }
+    let Some((kind, bounds)) = documents
+        .map(|d| ("documents", d))
+        .or(range.map(|r| ("range", r)))
+    else {
+        if !w.is_empty() {
+            return Err(refuse(
+                "'window' field can only contain 'documents' as the only argument or 'range' \
+                 with an optional 'unit' field"
+                    .into(),
+            ));
+        }
+        return Ok(w.clone());
+    };
+    let pair = match bounds {
+        Bson::Array(a) if a.len() == 2 => (&a[0], &a[1]),
+        other => {
+            return Err(refuse(format!(
+                "Window bounds must be a 2-element array: {kind}: {}",
+                bounds_text(other)
+            )))
+        }
+    };
+    // One bound: `"unbounded"` / `"current"` as written, or a constant that
+    // `number` accepts.
+    let bound = |b: &Bson, number: &dyn Fn(Bson) -> R<Bson>| -> R<Bson> {
+        match b {
+            Bson::String(s) if s == "unbounded" || s == "current" => Ok(b.clone()),
+            Bson::String(_) => Err(refuse(
+                "Window bounds must be 'unbounded', 'current', or a number.".into(),
+            )),
+            other => {
+                if !crate::aggregate::is_constant_expression(other, &[]) {
+                    return Err(refuse(
+                        "Window bounds expression must be a constant.".into(),
+                    ));
+                }
+                number(expressions::evaluate(&Document::new(), other, vars)?)
+            }
+        }
+    };
+    let (lower, upper);
+    let mut out = Document::new();
+    if kind == "documents" {
+        if w.len() != 1 {
+            return Err(refuse(
+                "'window' field that specifies documents cannot have other fields".into(),
+            ));
+        }
+        let int = |v: Bson| -> R<Bson> {
+            match integral_bound(&v) {
+                Some(i) => Ok(Bson::Int32(
+                    i.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                )),
+                None => Err(refuse(
+                    "Numeric document-based bounds must be an integer".into(),
+                )),
+            }
+        };
+        lower = bound(pair.0, &int)?;
+        upper = bound(pair.1, &int)?;
+    } else if let Some(unit) = unit {
+        if w.len() != 2 {
+            return Err(refuse(
+                "'window' field that specifies unit cannot have other fields besides 'range'"
+                    .into(),
+            ));
+        }
+        if !matches!(unit, Bson::String(_)) {
+            return Err(refuse("'unit' must be a string".into()));
+        }
+        let whole = |v: Bson| -> R<Bson> {
+            if integral_bound(&v).is_some() {
+                Ok(v)
+            } else {
+                Err(refuse(
+                    "With 'unit', range-based bounds must be an integer".into(),
+                ))
+            }
+        };
+        lower = bound(pair.0, &whole)?;
+        upper = bound(pair.1, &whole)?;
+    } else {
+        if w.len() != 1 {
+            return Err(refuse(
+                "'window' field that specifies range cannot have other fields besides 'unit'"
+                    .into(),
+            ));
+        }
+        let number = |v: Bson| -> R<Bson> {
+            if is_numeric(&v) {
+                Ok(v)
+            } else {
+                Err(refuse(
+                    "Range-based bounds expression must be a number".into(),
+                ))
+            }
+        };
+        lower = bound(pair.0, &number)?;
+        upper = bound(pair.1, &number)?;
+    }
+    // The bounds run forward: `"current"` is 0, and two numbers are in order.
+    let zero = |b: &Bson| match b {
+        Bson::String(s) if s == "current" => Some(Bson::Int32(0)),
+        Bson::String(_) => None,
+        n => Some(n.clone()),
+    };
+    if let (Some(l), Some(u)) = (zero(&lower), zero(&upper)) {
+        if order::cmp(&l, &u) == Ordering::Greater {
+            return Err(Fallback::mongo(
+                5339900,
+                format!(
+                    "Lower bound must not exceed upper bound: [{}, {}]",
+                    bounds_text(&l),
+                    bounds_text(&u)
+                ),
+            )
+            .bare());
+        }
+    }
+    if kind == "documents" {
+        let unbounded = |b: &Bson| matches!(b, Bson::String(s) if s == "unbounded");
+        if !(unbounded(&lower) && unbounded(&upper)) && sort_by.is_none() {
+            return Err(Fallback::mongo(5339901, "Document-based bounds require a sortBy").bare());
+        }
+    }
+    out.insert(kind, vec![lower, upper]);
+    if let Some(unit) = unit {
+        out.insert("unit", unit.clone());
+    }
+    Ok(out)
+}
+
+// ----------------------------------------------------------- $minMaxScaler --
+
+/// The window function `$minMaxScaler` (mongod 8.2).
+const MIN_MAX_SCALER: &str = "$minMaxScaler";
+
+/// `sizeof(min_max_scaler::MinAndMax)` (`window_function_min_max_scaler_util.h`,
+/// r8.2.11): two `Value`s and a `bool`, padded to the `Value`'s 8-byte
+/// alignment -- nothing from the standard library, so every build's. A
+/// removable `$minMaxScaler` (`WindowFunctionMinMaxScaler`) is a
+/// `WindowFunctionMinMaxCommon`, the base `$min` and `$max` are, with one
+/// more of them (the output domain), and a left-unbounded one
+/// (`WindowFunctionExecMinMaxScaler[Range]NonRemovable`) holds two, the
+/// domain's and the window's: `getMemUsage()` is `sizeof(MinAndMax) * 2`
+/// whatever the window.
+const MIN_AND_MAX: usize = 2 * crate::memlimit::VALUE + 8;
+
+/// The refusals `$minMaxScaler`'s parser makes from the spec alone, and the
+/// parts of it: the function's own document, its `window`, and its output
+/// domain `(sMin, sMax)` (`ExpressionMinMaxScaler::parse`,
+/// `window_function_expression.cpp`, r8.2.11).
+///
+/// `MinMaxScalerSpec` is a strict IDL struct, parsed field by field in
+/// document order: a type mismatch or an unknown field is raised as it is
+/// met, a missing required field once the document is done (a `null` is no
+/// value for either). Then the window's bounds, which must include the
+/// current document, then the arguments.
+fn min_max_scaler_spec<'a>(
+    fs: &'a Document,
+    parsed: Option<&'a R<Document>>,
+    vars: &Vars,
+) -> R<(&'a Bson, Option<&'a Document>, (Bson, Bson))> {
+    let refuse = |code: i32, message: String| Err(Fallback::mongo(code, message).bare());
+    let mut function: Option<&'a Document> = None;
+    let mut window: Option<&'a Document> = None;
+    for (key, value) in fs {
+        match (key.as_str(), value) {
+            (MIN_MAX_SCALER | "window", Bson::Null) => {}
+            (MIN_MAX_SCALER, Bson::Document(d)) => {
+                min_max_scaler_idl(d)?;
+                function = Some(d);
+            }
+            ("window", Bson::Document(_)) => {
+                window = match parsed {
+                    Some(Ok(w)) => Some(w),
+                    Some(Err(refusal)) => return Err(refusal.clone()),
+                    None => return Err(Fallback::Defer),
+                }
+            }
+            (MIN_MAX_SCALER | "window", other) => {
+                return refuse(
+                    14,
+                    format!(
+                        "BSON field 'root.{key}' is the wrong type '{}', expected type 'object'",
+                        crate::query::bson_type_name(other)
+                    ),
+                )
+            }
+            _ => {
+                return refuse(
+                    40415,
+                    format!("BSON field 'root.{key}' is an unknown field."),
+                )
+            }
+        }
+    }
+    let Some(function) = function else {
+        return refuse(
+            40414,
+            "BSON field 'root.$minMaxScaler' is missing but a required field".to_string(),
+        );
+    };
+    if let Some(w) = window {
+        min_max_scaler_bounds(w)?;
+    }
+    let domain = min_max_scaler_domain(function, vars)?;
+    let arg = fs.get(MIN_MAX_SCALER).ok_or(Fallback::Defer)?;
+    Ok((arg, window, domain))
+}
+
+/// `MinMaxScalerFunctionSpec`: `input` (any, required), `min` and `max`
+/// (any, optional), nothing else.
+fn min_max_scaler_idl(d: &Document) -> R<()> {
+    let refuse = |code: i32, message: String| Err(Fallback::mongo(code, message).bare());
+    for key in d.keys() {
+        if !["input", "min", "max"].contains(&key.as_str()) {
+            return refuse(
+                40415,
+                format!("BSON field 'root.{MIN_MAX_SCALER}.{key}' is an unknown field."),
+            );
+        }
+    }
+    if !d.contains_key("input") {
+        return refuse(
+            40414,
+            format!("BSON field 'root.{MIN_MAX_SCALER}.input' is missing but a required field"),
+        );
+    }
+    Ok(())
+}
+
+/// A window's bounds must leave the current document in it: a lower bound
+/// of 0 or less and an upper one of 0 or more, where a bound is a number
+/// (`"current"` and `"unbounded"` always do). The message prints the bound
+/// as `std::to_string(double)` does, six decimals.
+fn min_max_scaler_bounds(w: &Document) -> R<()> {
+    let numeric = |b: &Bson, documents: bool| -> Option<f64> {
+        match b {
+            Bson::Int32(i) => Some(f64::from(*i)),
+            Bson::Int64(i) => Some(*i as f64),
+            // A `documents` bound is an integer; a whole double is taken as one.
+            Bson::Double(d) if !documents || d.fract() == 0.0 => Some(*d),
+            Bson::Decimal128(_) if !documents => as_number(b),
+            _ => None,
+        }
+    };
+    for kind in ["documents", "range"] {
+        let Some(Bson::Array(bounds)) = w.get(kind) else {
+            continue;
+        };
+        if bounds.len() != 2 {
+            continue;
+        }
+        let documents = kind == "documents";
+        if let Some(lower) = numeric(&bounds[0], documents).filter(|l| *l > 0.0) {
+            return Err(Fallback::mongo(
+                9,
+                format!(
+                    "Lower specified bound cannot be greater than 0 (the current doc), as \
+                     $minMaxScaler must ensure that the current document being processed is \
+                     always within the configured window. Lower specified bound = {lower:.6}"
+                ),
+            )
+            .bare());
+        }
+        if let Some(upper) = numeric(&bounds[1], documents).filter(|u| *u < 0.0) {
+            return Err(Fallback::mongo(
+                9,
+                format!(
+                    "Upper specified bound cannot be less than 0 (the current doc), as \
+                     $minMaxScaler must ensure that the current document being processed is \
+                     always within the configured window. Upper specified bound = {upper:.6}"
+                ),
+            )
+            .bare());
+        }
+    }
+    Ok(())
+}
+
+/// `min` and `max`: both or neither, each a constant expression that is a
+/// number, `max` the greater. The default domain is `[0, 1]` (ints).
+fn min_max_scaler_domain(function: &Document, vars: &Vars) -> R<(Bson, Bson)> {
+    let refuse = |message: String| Err(Fallback::mongo(9, message).bare());
+    let (min, max) = (function.get("min"), function.get("max"));
+    if min.is_some() != max.is_some() {
+        return refuse(
+            "Only one of 'min' and 'max' were specified as an argument to $minMaxScaler. \
+             Neither or both must be specified"
+                .to_string(),
+        );
+    }
+    let (Some(min), Some(max)) = (min, max) else {
+        return Ok((Bson::Int32(0), Bson::Int32(1)));
+    };
+    let constant = |name: &str, expr: &Bson| -> R<Bson> {
+        if !crate::aggregate::is_constant_expression(expr, &[]) {
+            return Err(Fallback::mongo(
+                9,
+                format!("'{name}' argument to $minMaxScaler must be a constant"),
+            )
+            .bare());
+        }
+        let value = expressions::evaluate(&Document::new(), expr, vars)?;
+        if !is_numeric(&value) {
+            return Err(Fallback::mongo(
+                9,
+                format!("'{name}' argument to $minMaxScaler must be a numeric type"),
+            )
+            .bare());
+        }
+        Ok(value)
+    };
+    let (min, max) = (constant("min", min)?, constant("max", max)?);
+    if order::cmp(&min, &max) != Ordering::Less {
+        return refuse(
+            "the 'max' must be strictly greater than 'min', as arguments to $minMaxScaler"
+                .to_string(),
+        );
+    }
+    Ok((min, max))
+}
+
+/// A value the way `Value::nullish()` sees it: null, `undefined` or missing.
+fn nullish(v: &Option<Bson>) -> bool {
+    matches!(v, None | Some(Bson::Null) | Some(Bson::Undefined))
+}
+
+fn scaler_type_name(v: &Option<Bson>) -> &'static str {
+    v.as_ref().map_or("missing", crate::query::bson_type_name)
+}
+
+/// One `$minMaxScaler` output's state along one partition: the inputs
+/// evaluated so far, and the window's minimum and maximum as mongod keeps
+/// them.
+///
+/// A window with no lower end (`WindowFunctionExecMinMaxScaler[Range]
+/// NonRemovable`) tracks the least and greatest it has seen
+/// (`MinAndMax::update`: a later equal value replaces neither, so the first
+/// of equal values is the one whose type the arithmetic sees) and refuses a
+/// value that is not a number as it enters (10487001 by documents, 10487004
+/// by range). One that drops documents (`WindowFunctionMinMaxScaler`, a
+/// `std::multiset` of every value that is not nullish) takes its least and
+/// greatest off the ends of that set -- of equal values the oldest is the
+/// least and the newest the greatest -- and refuses the current document's
+/// value if it is not a number (10487000), a window holding one that is not
+/// as the `MinAndMax` is made (9522903). The window's ends only move
+/// forward, so a monotonic queue of each stands for the set.
+#[derive(Default)]
+struct ScalerState {
+    values: Vec<Option<Bson>>,
+    /// How many of `values` the window has taken in.
+    entered: usize,
+    /// Left unbounded: the least and greatest so far.
+    seen: Option<(Bson, Bson)>,
+    /// Dropping: the indices of the candidates for least and greatest, and
+    /// of the values in the window that are not numbers.
+    least: std::collections::VecDeque<usize>,
+    greatest: std::collections::VecDeque<usize>,
+    foreign: std::collections::VecDeque<usize>,
+}
+
+impl ScalerState {
+    /// The output for the document at `pos`, its window `low..=high` of
+    /// `slots`.
+    #[allow(clippy::too_many_arguments)]
+    fn answer(
+        &mut self,
+        c: &OutField,
+        pos: usize,
+        (low, high): (i64, i64),
+        slots: &[usize],
+        docs: &[Document],
+        range: bool,
+        vars: &Vars,
+    ) -> R<Bson> {
+        let domain = c.scaler.as_ref().ok_or(Fallback::Defer)?;
+        let input = c
+            .arg
+            .as_document()
+            .and_then(|d| d.get("input"))
+            .ok_or(Fallback::Defer)?;
+        let (Ok(low), Ok(high)) = (usize::try_from(low), usize::try_from(high)) else {
+            return Err(Fallback::Defer);
+        };
+        if high < low || high >= slots.len() {
+            return Err(Fallback::Defer);
+        }
+        let removes = window_removes(c.window);
+        while self.values.len() <= high {
+            let doc = &docs[slots[self.values.len()]];
+            self.values
+                .push(expressions::evaluate_field(doc, input, vars)?.into_value());
+        }
+        while self.entered <= high {
+            let i = self.entered;
+            self.entered += 1;
+            let v = &self.values[i];
+            if !removes {
+                let Some(n) = v.as_ref().filter(|v| is_numeric(v)) else {
+                    return Err(Fallback::mongo(
+                        if range { 10487004 } else { 10487001 },
+                        format!(
+                            "'input' argument to $minMaxScaler must evaluate to a numeric type, \
+                             got: {}",
+                            scaler_type_name(v)
+                        ),
+                    )
+                    .exec());
+                };
+                self.seen = Some(match self.seen.take() {
+                    None => (n.clone(), n.clone()),
+                    Some((least, greatest)) => (
+                        if order::cmp(&least, n) == Ordering::Greater {
+                            n.clone()
+                        } else {
+                            least
+                        },
+                        if order::cmp(&greatest, n) == Ordering::Less {
+                            n.clone()
+                        } else {
+                            greatest
+                        },
+                    ),
+                });
+                continue;
+            }
+            if nullish(v) {
+                continue;
+            }
+            let Some(n) = v.as_ref().filter(|v| is_numeric(v)) else {
+                self.foreign.push_back(i);
+                continue;
+            };
+            while self.least.back().is_some_and(|&b| {
+                self.values[b]
+                    .as_ref()
+                    .is_some_and(|b| order::cmp(b, n) == Ordering::Greater)
+            }) {
+                self.least.pop_back();
+            }
+            self.least.push_back(i);
+            while self.greatest.back().is_some_and(|&b| {
+                self.values[b]
+                    .as_ref()
+                    .is_some_and(|b| order::cmp(b, n) != Ordering::Greater)
+            }) {
+                self.greatest.pop_back();
+            }
+            self.greatest.push_back(i);
+        }
+        let current = &self.values[pos];
+        let Some(current) = current.as_ref().filter(|v| is_numeric(v)) else {
+            return Err(Fallback::mongo(
+                if removes { 10487000 } else { 10487003 },
+                format!(
+                    "'input' argument to $minMaxScaler must evaluate to a numeric type, got: {}",
+                    scaler_type_name(current)
+                ),
+            )
+            .exec());
+        };
+        let (least, greatest) = if removes {
+            for queue in [&mut self.least, &mut self.greatest, &mut self.foreign] {
+                while queue.front().is_some_and(|&i| i < low) {
+                    queue.pop_front();
+                }
+            }
+            if !self.foreign.is_empty() {
+                return Err(Fallback::mongo(
+                    9522903,
+                    "min_max_scaler::MinAndMax must be provided with numeric Value types upon \
+                     construction",
+                )
+                .exec());
+            }
+            let at = |queue: &std::collections::VecDeque<usize>| {
+                queue
+                    .front()
+                    .and_then(|&i| self.values[i].clone())
+                    .ok_or(Fallback::Defer)
+            };
+            (at(&self.least)?, at(&self.greatest)?)
+        } else {
+            self.seen.clone().ok_or(Fallback::Defer)?
+        };
+        // The current document is always in its window, so it lies between
+        // the window's ends; when they are equal there is no range to scale
+        // into, and the answer is the domain's least (`computeResult`).
+        if order::cmp(&least, &greatest) == Ordering::Equal {
+            return Ok(domain.0.clone());
+        }
+        let unscaled = value_arith(
+            "$divide",
+            &value_arith("$subtract", current, &least)?,
+            &value_arith("$subtract", &greatest, &least)?,
+        )?;
+        let span = value_arith("$subtract", &domain.1, &domain.0)?;
+        value_arith(
+            "$add",
+            &value_arith("$multiply", &unscaled, &span)?,
+            &domain.0,
+        )
+    }
+}
+
 #[cfg(test)]
 mod budget_tests {
     use super::*;
@@ -3761,5 +4423,189 @@ mod range_current_tests {
                 (vec![5], 5, 5, 1),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod min_max_scaler_tests {
+    use super::*;
+    use crate::memlimit;
+    use bson::{bson, doc};
+
+    fn scale(values: &[Bson], function: Document) -> R<Vec<Bson>> {
+        let docs: Vec<Document> = values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| doc! {"_id": i as i32, "n": i as i32, "y": v.clone()})
+            .collect();
+        let spec = bson!({"sortBy": {"n": 1}, "output": {"t": function}});
+        set_window_fields_stage(&spec, docs, &Vars::new()).map(|out| {
+            out.iter()
+                .map(|d| d.get("t").cloned().unwrap_or(Bson::Null))
+                .collect()
+        })
+    }
+
+    fn scaler(extra: Document) -> Document {
+        let mut d = doc! {"$minMaxScaler": {"input": "$y"}};
+        d.extend(extra);
+        d
+    }
+
+    fn refused(values: &[Bson], function: Document) -> (i32, String) {
+        match scale(values, function) {
+            Err(Fallback::Mongo { code, message, .. }) => (code, message),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    fn ints(v: &[i32]) -> Vec<Bson> {
+        v.iter().map(|i| Bson::Int32(*i)).collect()
+    }
+
+    #[test]
+    fn it_scales_a_window_by_its_least_and_greatest() {
+        // Left unbounded and whole: ints scale to doubles; a window of one
+        // value is the domain's least, with its type.
+        let whole = scale(&ints(&[1, 2, 3]), scaler(doc! {})).unwrap();
+        assert_eq!(
+            whole,
+            [Bson::Double(0.0), Bson::Double(0.5), Bson::Double(1.0)]
+        );
+        let growing = scale(
+            &ints(&[1, 2, 3]),
+            scaler(doc! {"window": {"documents": ["unbounded", "current"]}}),
+        )
+        .unwrap();
+        assert_eq!(
+            growing,
+            [Bson::Int32(0), Bson::Double(1.0), Bson::Double(1.0)]
+        );
+        let removable = scale(
+            &ints(&[1, 2, 4, 8]),
+            scaler(doc! {"window": {"documents": [-1, 1]}}),
+        )
+        .unwrap();
+        assert_eq!(
+            removable,
+            [
+                Bson::Double(0.0),
+                Bson::Double(1.0 / 3.0),
+                Bson::Double(2.0 / 6.0),
+                Bson::Double(1.0)
+            ]
+        );
+        let domain = scale(
+            &ints(&[1, 2, 3]),
+            doc! {"$minMaxScaler": {"input": "$y", "min": {"$add": [1, 1]}, "max": 10}},
+        )
+        .unwrap();
+        assert_eq!(
+            domain,
+            [Bson::Double(2.0), Bson::Double(6.0), Bson::Double(10.0)]
+        );
+        let one = scale(
+            &ints(&[5]),
+            doc! {"$minMaxScaler": {"input": "$y", "min": 3, "max": 7}},
+        )
+        .unwrap();
+        assert_eq!(one, [Bson::Int32(3)]);
+    }
+
+    #[test]
+    fn it_refuses_what_mongods_parser_refuses() {
+        let spec = |f: Document| refused(&ints(&[1]), f);
+        let unknown = spec(doc! {"$minMaxScaler": {"input": "$y", "hello": 1}});
+        assert_eq!(
+            unknown,
+            (
+                40415,
+                "BSON field 'root.$minMaxScaler.hello' is an unknown field.".into()
+            )
+        );
+        assert_eq!(spec(doc! {"$minMaxScaler": {}}).0, 40414);
+        assert_eq!(spec(doc! {"$minMaxScaler": 5}).0, 14);
+        assert_eq!(
+            spec(doc! {"$minMaxScaler": {"input": "$y"}, "$sum": "$y"}).0,
+            40415
+        );
+        for (min, max, message) in [
+            (
+                bson!("a"),
+                bson!(10),
+                "'min' argument to $minMaxScaler must be a numeric type",
+            ),
+            (
+                bson!({"$add": [1, "$y"]}),
+                bson!(10),
+                "'min' argument to $minMaxScaler must be a constant",
+            ),
+            (
+                bson!(10),
+                bson!(10),
+                "the 'max' must be strictly greater than 'min', as arguments to $minMaxScaler",
+            ),
+        ] {
+            let got = spec(doc! {"$minMaxScaler": {"input": "$y", "min": min, "max": max}});
+            assert_eq!((got.0, got.1.as_str()), (9, message));
+        }
+        let lower = spec(scaler(doc! {"window": {"documents": [1, "unbounded"]}}));
+        assert!(
+            lower.1.ends_with("Lower specified bound = 1.000000"),
+            "{lower:?}"
+        );
+        let upper = spec(scaler(doc! {"window": {"range": [-1.5, -0.5]}}));
+        assert!(
+            upper.1.ends_with("Upper specified bound = -0.500000"),
+            "{upper:?}"
+        );
+    }
+
+    #[test]
+    fn it_refuses_a_value_that_is_not_a_number() {
+        let strings = [Bson::Int32(1), Bson::String("a".into())];
+        let by = |w: Bson| scaler(doc! {"window": w.as_document().unwrap().clone()});
+        // Left unbounded: as the value enters its window.
+        assert_eq!(refused(&strings, scaler(doc! {})).0, 10487001);
+        let range = by(bson!({"range": ["unbounded", "current"]}));
+        assert_eq!(refused(&strings, range).0, 10487004);
+        // Removable: the current document's, or a neighbour that is neither
+        // a number nor nullish, as the least and greatest are made.
+        let neighbour = by(bson!({"documents": [0, 1]}));
+        assert_eq!(refused(&strings, neighbour.clone()).0, 9522903);
+        assert_eq!(
+            refused(&[Bson::Int32(1), Bson::Null], neighbour).0,
+            10487000
+        );
+        let nullish = [Bson::Int32(1), Bson::Null, Bson::Int32(3)];
+        let ok = by(bson!({"documents": [0, 0]}));
+        assert_eq!(refused(&nullish, ok).0, 10487000);
+    }
+
+    /// `maxFunctionMemoryUsageBytes` (macOS 8.2.11; Linux 8.2.12 compared by
+    /// `tests/mongod_live/test_min_max_scaler.py`): `sizeof(MinAndMax) * 2`
+    /// with no lower end, and `$max`'s function with one more `MinAndMax`
+    /// plus 32 for each value held in a window that drops documents, one
+    /// more while it slides.
+    #[test]
+    fn it_counts_what_mongods_executors_hold() {
+        let layout = memlimit::LAYOUT;
+        let held = |window: Document, n: i32| {
+            let docs: Vec<Document> = (0..n).map(|i| doc! {"_id": i, "n": i}).collect();
+            let output = bson!({"$minMaxScaler": {"input": "$n"}, "window": window});
+            let spec = bson!({"sortBy": {"n": 1}, "output": {"t": output}});
+            let (_, report) = memlimit::captured(|| {
+                set_window_fields_each(&spec, docs, &Vars::new(), None, None, None, &mut |_| Ok(()))
+            });
+            report.windows[0].max_function_memory[0].1
+        };
+        for n in [1, 5, 25] {
+            assert_eq!(held(doc! {"documents": ["unbounded", "current"]}, n), 80);
+            assert_eq!(held(doc! {"range": ["unbounded", 4]}, n), 80);
+        }
+        let base = (layout.removable_min_max + 40) as i64;
+        assert_eq!(held(doc! {"documents": [-1, 1]}, 1), base + 32);
+        assert_eq!(held(doc! {"documents": [-1, 1]}, 25), base + 4 * 32);
+        assert_eq!(held(doc! {"documents": [-5, 5]}, 25), base + 12 * 32);
     }
 }
