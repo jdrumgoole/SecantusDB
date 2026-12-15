@@ -156,7 +156,8 @@ impl RunningOp {
     /// have authenticated no one, or they share a user. What `$currentOp`
     /// without `allUsers` and `currentOp` with `$ownOps` list.
     pub fn coauthorized_with(&self, caller: &[(String, String)]) -> bool {
-        (self.users.is_empty() && caller.is_empty()) || self.users.iter().any(|u| caller.contains(u))
+        (self.users.is_empty() && caller.is_empty())
+            || self.users.iter().any(|u| caller.contains(u))
     }
 
     pub fn active(&self) -> bool {
