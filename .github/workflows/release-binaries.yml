@@ -43,8 +43,9 @@
 # emits `wiredtiger.lib`, and `secantus-wt/build.rs` searches for that name too,
 # so `storage-engine (windows-latest)` has been linking the static lib and
 # building `secantusd-mdb.exe` on every push. The note outlived its cause. Two
-# things this target does differently: no PGO yet, and `+crt-static` to match
-# WT's static CRT (see the matrix entry).
+# things this target does differently: its PGO run stops the server with the
+# shutdown command rather than a signal, and `+crt-static` matches WT's static
+# CRT (see the matrix entry).
 
 name: Release secantusdb binary
 
@@ -99,7 +100,7 @@ jobs:
             # Two-stage PGO as the other targets (its own branch in the build
             # step: the server is stopped by its shutdown command, not a
             # signal). Shipped `no_pgo` until tasks/plan-windows-mdb.md Phase
-            # 8; `no_pgo: true` here still takes the plain build.
+            # 8; setting `no_pgo: true` here again would take the plain build.
             # `+crt-static` is load-bearing, not a tweak. WiredTiger's
             # `wiredtiger.lib` is built against the STATIC CRT, while Rust's
             # MSVC target defaults to the dynamic one — mixing them is what
@@ -755,8 +756,8 @@ jobs:
 #       active macOS target; Intel runner pool is scarce).
 #   (x86_64-pc-windows-msvc is ENABLED above — it was listed here as blocked on a
 #    missing MSVC static lib, which turned out to be a filename difference:
-#    `wiredtiger.lib`, not `libwiredtiger.a`. Remaining Windows follow-on: PGO,
-#    which needs an MSVC-compatible instrumented build + llvm-profdata merge.)
+#    `wiredtiger.lib`, not `libwiredtiger.a`. It has had two-stage PGO since
+#    tasks/plan-windows-mdb.md Phase 8.)
 #
 # Optimisation (deferred for correctness): cache build/*/wt-build keyed on the
 # vendored WiredTiger submodule SHA so most runs skip the ~minutes-long WT build.
