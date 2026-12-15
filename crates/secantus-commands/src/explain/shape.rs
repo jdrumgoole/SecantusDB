@@ -35,6 +35,10 @@ pub(crate) struct Shape {
     pub projection: Option<Document>,
     pub skip: i64,
     pub limit: i64,
+    /// A `$skip` took every document the `$limit` ahead of it let through:
+    /// the query's limit is 0, which is not `limit == 0`, no limit
+    /// (mongod's `LIMIT` 0 over a `SKIP` of the smaller of the two).
+    pub spent: bool,
     pub hint: Option<Bson>,
     /// The document that names the collation, for `effective_collation`.
     pub options: Document,
@@ -76,6 +80,16 @@ pub(crate) struct DistinctGroupKey {
 }
 
 impl Shape {
+    /// The skip a read of the query takes, which does not know a limit of 0:
+    /// past every document when the limit is spent.
+    pub(crate) fn read_skip(&self) -> i64 {
+        if self.spent {
+            EVERY_DOCUMENT
+        } else {
+            self.skip
+        }
+    }
+
     fn new(coll: &str, kind: Kind, inner: &Document) -> Shape {
         let mut options = Document::new();
         if let Some(c) = inner.get("collation") {
@@ -93,6 +107,7 @@ impl Shape {
             projection: None,
             skip: 0,
             limit: 0,
+            spent: false,
             hint: crate::argtypes::given_hint(inner).cloned(),
             options,
             min_max: None,
@@ -437,8 +452,10 @@ fn pull_paging(stages: &mut [Bson]) -> bool {
     moved
 }
 
-/// A `$skip` amount no collection reaches.
-const EVERY_DOCUMENT: i64 = i64::MAX / 4;
+/// A `$skip` amount no collection reaches: how a read of the pipeline (not
+/// its `explain`) takes the query of a spent limit ([`Shape::spent`]), which
+/// its executors, taking a limit of 0 for none, would otherwise not.
+pub(crate) const EVERY_DOCUMENT: i64 = i64::MAX / 4;
 
 /// The leading stages of a pipeline the query planner absorbs, folded into
 /// `shape`; the stages it leaves are kept in `shape.rest`.
@@ -483,7 +500,7 @@ pub(crate) fn absorb(shape: &mut Shape, pipeline: &[Document]) {
         let Some((name, arg)) = stage.iter().next() else {
             break;
         };
-        let paged = shape.skip > 0 || limit.is_some();
+        let paged = shape.skip > 0 || limit.is_some() || shape.spent;
         match (name.as_str(), arg) {
             // A `$match` moved ahead of a `$replaceRoot` is the query's as
             // any other (measured 8.2.11, RM-536).
@@ -499,18 +516,24 @@ pub(crate) fn absorb(shape: &mut Shape, pipeline: &[Document]) {
             }
             ("$skip", n) if shape.projection.is_none() => {
                 let Some(n) = as_i64(n) else { break };
+                // A `$skip` behind a limit the query has spent adds no more
+                // to its skip (mongod 8.2.11: `[$limit: 5, $skip: 2, $skip:
+                // 4]` is `LIMIT` 0 over `SKIP` 5).
+                if shape.spent {
+                    taken = i + 1;
+                    continue;
+                }
                 // A `$skip` that takes every document the `$limit` ahead of
-                // it lets through leaves the query nothing to return
-                // (mongod's plan is `LIMIT` 0 over `SKIP` of the smaller of
-                // the two, which answers end-of-input without reading). A
-                // limit of 0 here would mean no limit, so the query skips
-                // more documents than a collection holds instead, which
-                // returns what mongod's does and counts the checks it does
-                // (measured 8.2.11, 2026-12-15, RM-1101); its `explain` and
-                // the documents it examines are not mongod's yet.
-                if limit.is_some_and(|l| n >= l) {
-                    shape.skip = EVERY_DOCUMENT;
+                // it lets through leaves the query nothing to return: mongod
+                // takes `SKIP` of the smaller of the two and a limit of 0,
+                // which answers end-of-input without reading a document
+                // (measured 8.2.11, 2026-12-15, RM-1101, RM-10022; `SORT`
+                // over a sort ahead, whose limit is the skip). A limit of 0
+                // is no limit to the fields below, so it is `spent`.
+                if let Some(l) = limit.filter(|l| n >= *l) {
+                    shape.skip += l;
                     limit = None;
+                    shape.spent = true;
                     taken = i + 1;
                     continue;
                 }
@@ -519,6 +542,10 @@ pub(crate) fn absorb(shape: &mut Shape, pipeline: &[Document]) {
             }
             ("$limit", n) if shape.projection.is_none() => {
                 let Some(n) = as_i64(n) else { break };
+                if shape.spent {
+                    taken = i + 1;
+                    continue;
+                }
                 limit = Some(limit.map_or(n, |l| l.min(n)));
             }
             // A projection, as mongod prints it, ends what the query takes:
@@ -1609,6 +1636,15 @@ pub(crate) fn runnable_desugar(stage: &Document) -> Option<Vec<Document>> {
     Some(vec![doc! { "$group": group }, doc! { "$sort": sort }])
 }
 
+/// Whether a stage is, as mongod runs it, stages that end in a `$sort`: a
+/// `$sortByCount` or `$bucket` (a `$group` and a `$sort`), or a
+/// `$rankFusion` / `$scoreFusion`, whose end sorts by the fused score. A
+/// `$limit` behind it is taken by that `$sort`, which reads every document
+/// the stages before it made.
+pub(crate) fn ends_in_sort(stage: &Document) -> bool {
+    runnable_desugar(stage).is_some() || stage.contains_key("$_secantusFuse")
+}
+
 /// Whether a stage reads something other than the collection's documents,
 /// so that no query is planned in front of it.
 pub(crate) fn own_source(stage: &Document) -> bool {
@@ -1768,6 +1804,31 @@ mod tests {
         let mut shape = find("c", &doc! { "find": "c" }).expect("a find shape");
         absorb(&mut shape, &pipeline);
         shape
+    }
+
+    /// A `$skip` that takes every document a `$limit` ahead of it passes
+    /// leaves the query a limit of 0 over a skip of the smaller of the two
+    /// (measured 8.2.11, RM-10022), and a `$skip` or `$limit` behind that
+    /// changes neither.
+    #[test]
+    fn a_skip_past_a_limit_is_a_spent_limit() {
+        let s = absorbed(vec![doc! { "$limit": 5 }, doc! { "$skip": 7 }]);
+        assert_eq!((s.skip, s.limit, s.spent), (5, 0, true));
+        let s = absorbed(vec![
+            doc! { "$skip": 2 },
+            doc! { "$limit": 5 },
+            doc! { "$skip": 5 },
+        ]);
+        assert_eq!((s.skip, s.limit, s.spent), (7, 0, true));
+        let s = absorbed(vec![
+            doc! { "$limit": 5 },
+            doc! { "$skip": 2 },
+            doc! { "$skip": 4 },
+            doc! { "$limit": 1 },
+        ]);
+        assert_eq!((s.skip, s.limit, s.spent), (5, 0, true));
+        let s = absorbed(vec![doc! { "$limit": 5 }, doc! { "$skip": 3 }]);
+        assert_eq!((s.skip, s.limit, s.spent), (3, 2, false));
     }
 
     /// mongod 8.2.11 reads `[$project, $limit, $match]` as `[$limit,

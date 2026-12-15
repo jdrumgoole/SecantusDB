@@ -220,18 +220,42 @@ def test_a_score_normalized_by_min_max_scaler_counts_the_window_it_runs(
             assert want and _stats(rust_mongo, pipeline, n) == want
 
 
-@pytest.mark.backlog("RM-10031")
+@pytest.mark.backlog_fixed("RM-10031")
 @pytest.mark.parametrize("normalization", ["none", "minMaxScaler"])
 def test_a_limit_behind_a_score_fusion_leaves_the_stages_before_it_their_counts(
     rust_mongo: Any, mongod: Any, normalization: str
 ) -> None:
     """mongod 8.2.11 lists every stage of a `$scoreFusion` followed by a
     `$limit` with `nReturned` 6 (its closing `$sort` takes all six in, and
-    keeps three); this server lists the stages before the `$sort` with 3."""
+    keeps three); this server listed the stages before the `$sort` with 3.
+    The same holds for a `$rankFusion` (`test_a_limit_behind_a_rank_fusion_...`)."""
     from tests.backlog.test_rm_found_2026_12_14_rm830 import _listing
 
     fusion = _fusion_with_min_max_scaler()
     fusion["$scoreFusion"]["input"]["normalization"] = normalization
+    pipeline = [fusion, {"$limit": 3}]
+    want = _listing(mongod, pipeline, "executionStats")
+    assert want and _listing(rust_mongo, pipeline, "executionStats") == want
+
+
+@pytest.mark.backlog_fixed("RM-10031")
+def test_a_limit_behind_a_rank_fusion_leaves_the_stages_before_it_their_counts(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    """A `$rankFusion` ends on a `$sort` that takes the `$limit` behind it as
+    a `$scoreFusion` does: the stages before it list `nReturned` 6."""
+    from tests.backlog.test_rm_found_2026_12_14_rm830 import _listing
+
+    fusion = {
+        "$rankFusion": {
+            "input": {
+                "pipelines": {
+                    "a": [{"$sort": {"x": 1}}],
+                    "b": [{"$match": {"x": {"$lt": 5}}}, {"$sort": {"y": 1}}],
+                }
+            }
+        }
+    }
     pipeline = [fusion, {"$limit": 3}]
     want = _listing(mongod, pipeline, "executionStats")
     assert want and _listing(rust_mongo, pipeline, "executionStats") == want
