@@ -78,10 +78,51 @@ fn reset_stop_signals() {
 #[cfg(not(unix))]
 fn reset_stop_signals() {}
 
+/// How the server is run: by hand (a console Ctrl event or a signal stops
+/// it), or as the Windows service, whose control handler owns the stop
+/// channel and is told when the server is listening.
+#[derive(Default)]
+struct Hooks {
+    /// The service's stop channel; `None` installs the `ctrlc` handler.
+    stop: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    /// Called once the server is listening.
+    ready: Option<Box<dyn FnOnce() + Send>>,
+}
+
+/// The Windows service's body: the server with the SCM's stop channel. No
+/// `ctrlc` handler is installed: a service gets the console's LOGOFF event
+/// when any user logs off, and `ctrlc` answers every console event, so it
+/// would stop the database; mongod removes its Ctrl handler as a service.
+#[cfg(windows)]
+fn serve_as_service(args: &[String], run: secantus_server::service::scm::ServiceRun) -> u8 {
+    serve(
+        args,
+        Hooks {
+            stop: Some(run.stop),
+            ready: Some(run.ready),
+        },
+    )
+}
+
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    // `service install|uninstall|status`: run this binary as a per-user
-    // background service under launchd / systemd (secantus_server::service).
+    // `service run`: how the Windows Service Control Manager starts the
+    // service `service install` registered.
+    #[cfg(windows)]
+    if argv.first().map(String::as_str) == Some("service")
+        && argv.get(1).map(String::as_str) == Some("run")
+    {
+        return match secantus_server::service::scm::run_service(&argv[2..], serve_as_service) {
+            Ok(code) => ExitCode::from(code),
+            Err(msg) => {
+                eprintln!("secantusd-mdb service run: {msg}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    // `service install|uninstall|status`: run this binary as a background
+    // service under launchd / systemd / the Windows Service Control Manager
+    // (secantus_server::service).
     if argv.first().map(String::as_str) == Some("service") {
         return match secantus_server::service::run(&argv[1..]) {
             Ok(code) => ExitCode::from(code),
@@ -100,17 +141,22 @@ fn main() -> ExitCode {
             }
         };
     }
-    let parsed = match parse_args(&argv) {
+    ExitCode::from(serve(&argv, Hooks::default()))
+}
+
+/// Run the server with these options; the process's exit code.
+fn serve(argv: &[String], hooks: Hooks) -> u8 {
+    let parsed = match parse_args(argv) {
         Ok(Parsed::Run(pr)) => pr,
         Ok(Parsed::Help(text)) | Ok(Parsed::Version(text)) => {
             print!("{text}");
-            return ExitCode::SUCCESS;
+            return 0;
         }
         Err(msg) => {
             eprintln!("secantusd-mdb: {msg}");
             eprintln!("Try 'secantusd-mdb --help' for usage.");
             // argparse's exit code for bad arguments, matching the Python CLI.
-            return ExitCode::from(2);
+            return 2;
         }
     };
 
@@ -129,14 +175,14 @@ fn main() -> ExitCode {
         Ok(pair) => pair,
         Err(msg) => {
             eprintln!("secantusd-mdb: {msg}");
-            return ExitCode::from(2);
+            return 2;
         }
     };
     let cli = match CliArgs::from_resolved(&cfg) {
         Ok(cli) => cli,
         Err(msg) => {
             eprintln!("secantusd-mdb: {msg}");
-            return ExitCode::from(2);
+            return 2;
         }
     };
 
@@ -150,21 +196,21 @@ fn main() -> ExitCode {
 
     if parsed.repair {
         return match run_repair(&cli) {
-            Ok(()) => ExitCode::SUCCESS,
+            Ok(()) => 0,
             Err(msg) => {
                 eprintln!("secantusd-mdb: {msg}");
                 // mongod's exit code for a repair that could not finish
                 // (`EXIT_UNCAUGHT`, measured 8.2.11 on a missing --dbpath).
-                ExitCode::from(100)
+                100
             }
         };
     }
 
-    match run(cli) {
-        Ok(()) => ExitCode::SUCCESS,
+    match run(cli, hooks) {
+        Ok(()) => 0,
         Err(Failure { message, code }) => {
             eprintln!("secantusd-mdb: {message}");
-            ExitCode::from(code)
+            code
         }
     }
 }
@@ -200,7 +246,7 @@ fn init_logger(level: &str) {
         .init();
 }
 
-fn run(cli: CliArgs) -> Result<(), Failure> {
+fn run(cli: CliArgs, hooks: Hooks) -> Result<(), Failure> {
     // mongod checks this, and exits 1, before it opens its store (8.2.11,
     // measured 2026-12-01).
     #[cfg(unix)]
@@ -234,13 +280,20 @@ fn run(cli: CliArgs) -> Result<(), Failure> {
     // close-checkpoint -- the window `secantusd-pg` had until batch 57. A stop
     // requested during startup is honoured once the server is up.
     reset_stop_signals();
-    let (tx, rx) = mpsc::channel::<()>();
+    let (tx, rx) = match hooks.stop {
+        Some(channel) => channel,
+        None => {
+            let (tx, rx) = mpsc::channel::<()>();
+            let handler_tx = tx.clone();
+            ctrlc::set_handler(move || {
+                let _ = handler_tx.send(());
+            })
+            .map_err(|e| format!("failed to install signal handler: {e}"))?;
+            (tx, rx)
+        }
+    };
     // The `shutdown` command stops the server the way a signal does (RM-724).
-    let command_tx = tx.clone();
-    ctrlc::set_handler(move || {
-        let _ = tx.send(());
-    })
-    .map_err(|e| format!("failed to install signal handler: {e}"))?;
+    let command_tx = tx;
 
     // WiredTiger requires the home directory to exist; create it so any path
     // "just works" (matching the embedded handle).
@@ -349,6 +402,9 @@ fn run(cli: CliArgs) -> Result<(), Failure> {
     println!("secantusd-mdb listening on {}", running.address());
     use std::io::Write as _;
     let _ = std::io::stdout().flush();
+    if let Some(ready) = hooks.ready {
+        ready();
+    }
 
     // Block until SIGINT (Ctrl-C) or SIGTERM -- the handler was installed at
     // the top of `run`, before startup -- then stop cleanly so WiredTiger

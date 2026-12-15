@@ -57,14 +57,17 @@ These work end-to-end but cut corners.
   `docs/indexes.md` "Per-index collation".
   Backlog-ID: RM-003
   Verify: none -- storage-internal COLLSCAN (performance); results, order and explain executionStats under numericOrdering already match mongod
-- [ ] **`secantusd-mdb service install` has no Windows support.** On macOS
-  it writes a launchd LaunchAgent and on Linux a systemd user unit; on
-  Windows it refuses ("supports launchd (macOS) and systemd (Linux)"). A
-  Windows service needs the Service Control Manager: the binary answering
-  its start / stop control requests (the `windows-service` crate) or a
-  wrapper, registered with `sc.exe create`.
-  Backlog-ID: RM-730
-  Verify: none -- needs the Windows Service Control Manager, and no backlog lane runs on Windows
+- [ ] **mongod's Windows service options are refused.** mongod 8.2.11 on
+  Windows takes `--install`, `--remove`, `--reinstall`, `--serviceName`,
+  `--serviceDisplayName`, `--serviceDescription`, `--serviceUser` and
+  `--servicePassword` (`mongod --help`, "Windows Service Control Manager
+  options"); `secantusd-mdb --install` answers `unknown argument:
+  --install` (exit 2). `secantusd-mdb service install` makes the one
+  LocalSystem service mongod's `--install` makes, but a script written for
+  mongod's flags fails, and there is no named account (`--serviceUser`)
+  and no second instance (`--serviceName`).
+  Backlog-ID: RM-10021
+  Verify: none -- comparing needs mongod --install, which on CI's elevated Windows runner registers a real LocalSystem service; the only safe probe (a standard prompt) measures the refusal, not the options
 
 ## 3. Deferred work (skipped from a slice, ready to come back)
 

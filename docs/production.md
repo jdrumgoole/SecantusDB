@@ -92,6 +92,28 @@ Notice the absence of CLI flags on `ExecStart`. Configuration lives
 in `/etc/secantus/secantusd.toml` instead so ops can edit a file
 rather than re-deploy the unit.
 
+### Windows service
+
+On Windows, `secantusd-mdb service install` registers a Service Control
+Manager service the way `mongod --install` does: it starts at boot, runs
+as LocalSystem, is not restarted after it exits, and gets mongod's
+10-minute preshutdown window at system shutdown. It needs an elevated
+prompt, as `mongod --install` does:
+
+```powershell
+# In an elevated prompt (Run as administrator):
+secantusd-mdb service install --port 27017
+secantusd-mdb service status
+secantusd-mdb service uninstall   # stops it cleanly; keeps the data and log
+```
+
+The binary is copied to `%ProgramFiles%\SecantusDB\bin`, where only
+administrators can replace it. The store (`%USERPROFILE%\.secantus\data`
+unless `--storage-path` names another), `secantusd.toml` and the log
+(`%USERPROFILE%\.secantus\secantusd-mdb.log`) stay under the installing
+user's profile. `sc.exe stop secantusd-mdb` stops the service with the same
+clean close as a Ctrl-C.
+
 ### Configuration file
 
 [Configuration](configuration.md) is the canonical reference for the
