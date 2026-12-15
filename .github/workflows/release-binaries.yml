@@ -14,10 +14,12 @@
 #     links it via `SECANTUS_WT_INCLUDE` / `SECANTUS_WT_LIB`. Reusing that path
 #     (rather than a bespoke WT build) keeps the cmake/*.py patches in force.
 #
-# THE IN-PROCESS EXTENSION: on Linux and macOS the job also builds
+# THE IN-PROCESS EXTENSION: on every target the job also builds
 #   `_secantus_server` (crates/secantus-server-py), the PyO3 extension that runs
 #   the same server inside a Python process, from the same commit and the same
-#   WiredTiger, and attaches it as `secantusdb-ext-<version>-<target>.tar.gz`.
+#   WiredTiger, and attaches it as `secantusdb-ext-<version>-<target>.tar.gz`
+#   (`_secantus_server.abi3.so`; on Windows `_secantus_server.pyd`, since
+#   CPython there has no `.abi3` suffix).
 #   publish-pypi.yml packs it into the `cp310-abi3` wheel, where it is the
 #   default `MongoServer()` (tasks/plan-python-embedded.md). MongoDB only
 #   (`--no-default-features` drops the PostgreSQL half), and no PGO yet: LTO
@@ -59,6 +61,10 @@ on:
         description: "Build, check and keep the archives on the run only: attach nothing to the Release"
         type: boolean
         default: false
+      source_ref:
+        description: "Dry runs only: build this branch or commit instead of the tag (its crates must carry the tag's version)"
+        required: false
+        default: ""
 
 permissions:
   contents: write # create / upload assets to the GitHub Release
@@ -90,12 +96,10 @@ jobs:
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
             os: windows
-            # Ships correct first, optimised second: no PGO on this target yet.
-            # PGO is only a hint, so an un-profiled binary is functionally
-            # identical — just slower on the write/aggregate paths. The other
-            # two targets each needed runner-specific profiling quirks before
-            # their two-stage build worked; doing that for MSVC is a follow-on.
-            no_pgo: true
+            # Two-stage PGO as the other targets (its own branch in the build
+            # step: the server is stopped by its shutdown command, not a
+            # signal). Shipped `no_pgo` until tasks/plan-windows-mdb.md Phase
+            # 8; `no_pgo: true` here still takes the plain build.
             # `+crt-static` is load-bearing, not a tweak. WiredTiger's
             # `wiredtiger.lib` is built against the STATIC CRT, while Rust's
             # MSVC target defaults to the dynamic one — mixing them is what
@@ -113,7 +117,9 @@ jobs:
           # The vendored WiredTiger lives in a submodule — without it the wheel
           # build (and thus the static lib) can't be produced.
           submodules: recursive
-          ref: ${{ github.event.inputs.tag || github.ref }}
+          # A dry run may build a branch (`source_ref`), to try a change to this
+          # workflow, or to what it builds, before a tag exists for it.
+          ref: ${{ github.event.inputs.source_ref || github.event.inputs.tag || github.ref }}
       - name: Move the host time zone off UTC
         # Every hosted runner is UTC, which hides any code that wrongly uses
         # the host's local time. See .github/actions/non-utc-host for why
@@ -136,7 +142,14 @@ jobs:
         # enum, not user input, so it stays inline. (security review §I19)
         env:
           INPUT_TAG: ${{ github.event.inputs.tag }}
+          INPUT_SOURCE_REF: ${{ github.event.inputs.source_ref }}
+          INPUT_DRY_RUN: ${{ github.event.inputs.dry_run }}
         run: |
+          # A build of anything but the tag is never attached to its Release.
+          if [ -n "${INPUT_SOURCE_REF}" ] && [ "${INPUT_DRY_RUN}" != "true" ]; then
+            echo "::error::source_ref builds a branch: it is for dry runs only"
+            exit 1
+          fi
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             tag="${INPUT_TAG}"
           else
@@ -395,6 +408,65 @@ jobs:
             echo "=== macOS PGO stage 3: optimized build (profile-use, mimalloc restored) ==="
             RUSTFLAGS="-Cprofile-use=$merged -Cllvm-args=-pgo-warn-missing-function" \
               cargo build --release --locked --target "$target" --manifest-path "$manifest"
+          elif [ "${{ matrix.os }}" = "windows" ]; then
+            # Windows (MSVC): two-stage on-target PGO, measured on a Windows 11
+            # box before it went in (tasks/plan-windows-mdb.md, Phase 8). The
+            # differences from Linux:
+            #  1. rustc takes Windows paths: the profile paths go through
+            #     `cygpath -m`.
+            #  2. `kill` from Git Bash is TerminateProcess for a native process,
+            #     which runs no exit code and writes no profile. The server is
+            #     stopped by its `shutdown` command instead, the clean path, and
+            #     writes its profile itself as on macOS (`pgo-instrument`).
+            #  3. MATRIX_RUSTFLAGS (`+crt-static`) goes on every stage: a stage
+            #     without it links two C runtimes against WiredTiger's static one.
+            # As elsewhere the instrumented stage uses the system allocator.
+            raw=$(cygpath -m "$profraw")
+            echo "=== Windows PGO stage 1: instrumented build (system allocator + self-written profile) ==="
+            RUSTFLAGS="$MATRIX_RUSTFLAGS -Cprofile-generate=$raw" \
+              cargo build --release --locked --no-default-features --features bin,pgo-instrument --target "$target" --manifest-path "$manifest"
+
+            echo "=== Windows PGO stage 2: run + drive workload; stop with the shutdown command ==="
+            datadir=$(mktemp -d)
+            SECANTUS_PGO_OUT="$raw/pgo-windows.profraw" LLVM_PROFILE_FILE="$raw/pgo-%p-%m.profraw" \
+              "$bin" --port 0 --storage-path "$datadir" > pgo-server.log 2>&1 &
+            srvpid=$!
+            addr=""
+            for _ in $(seq 1 120); do
+              addr=$(grep -oE 'listening on [0-9.]+:[0-9]+' pgo-server.log | head -1 | awk '{print $3}') || true
+              [ -n "$addr" ] && break
+              sleep 0.5
+            done
+            if [ -z "$addr" ]; then
+              echo "::error::instrumented binary never printed a listening address"; cat pgo-server.log; exit 1
+            fi
+            uv run --no-project --with pymongo python -m bench.pgo_workload --uri "mongodb://$addr"
+            uv run --no-project --with pymongo python -c '
+          import sys, pymongo
+          client = pymongo.MongoClient(sys.argv[1], directConnection=True)
+          try:
+              client.admin.command("shutdown")
+          except pymongo.errors.AutoReconnect:
+              pass  # the server closes the connection as it goes down
+          ' "mongodb://$addr"
+            if ! wait "$srvpid"; then
+              echo "::error::instrumented binary did not shut down cleanly"; cat pgo-server.log; exit 1
+            fi
+
+            echo "=== Windows PGO: merge profile ==="
+            ls -la "$profraw"
+            n=$(find "$profraw" -name '*.profraw' | wc -l | tr -d ' ')
+            if [ "$n" -eq 0 ]; then
+              echo "::error::no .profraw written"; cat pgo-server.log; exit 1
+            fi
+            profdata_tool="$(cygpath -u "$(rustc --print sysroot)")/lib/rustlib/$target/bin/llvm-profdata.exe"
+            merged="$raw/merged.profdata"
+            "$profdata_tool" merge --sparse -o "$merged" "$profraw"/*.profraw
+            echo "profile size: $(du -h "$profraw/merged.profdata" | cut -f1)"
+
+            echo "=== Windows PGO stage 3: optimized build (profile-use, mimalloc restored) ==="
+            RUSTFLAGS="$MATRIX_RUSTFLAGS -Cprofile-use=$merged -Cllvm-args=-pgo-warn-missing-function" \
+              cargo build --release --locked --target "$target" --manifest-path "$manifest"
           else
             # Linux: two-stage on-target PGO. The instrumented stage builds with
             # the system allocator (--no-default-features drops mimalloc) — a
@@ -474,26 +546,46 @@ jobs:
         # `--no-default-features`: MongoDB only. The PostgreSQL half would
         # carry this commit's PostgreSQL server, not the released one the
         # wheel's secantusd-pg comes from (plan, decision 1).
-        if: matrix.os != 'windows'
+        #
+        # Windows (tasks/plan-windows-mdb.md, Phase 8): cargo names the
+        # cdylib `_secantus_server.dll`; it ships as `_secantus_server.pyd`.
+        # It links the static CRT as the binary does (MATRIX_RUSTFLAGS), and
+        # the stable ABI's python3.lib from the interpreter PYO3_PYTHON names.
         shell: bash
+        env:
+          MATRIX_RUSTFLAGS: ${{ matrix.rustflags }}
         run: |
           set -euo pipefail
           wt=$(ls -d "$PWD"/build/*/wt-build 2>/dev/null | head -1)
           export SECANTUS_WT_INCLUDE="$wt/include" SECANTUS_WT_LIB="$wt"
           target=${{ matrix.target }}
-          cargo build --release --locked --no-default-features --target "$target" \
-            --manifest-path crates/secantus-server-py/Cargo.toml
-          if [ "${{ matrix.os }}" = "macos" ]; then
-            built="crates/secantus-server-py/target/$target/release/lib_secantus_server.dylib"
-          else
-            built="crates/secantus-server-py/target/$target/release/lib_secantus_server.so"
+          if [ "${{ matrix.os }}" = "windows" ]; then
+            PYO3_PYTHON=$(uv python find 3.12)
+            export PYO3_PYTHON
           fi
+          RUSTFLAGS="$MATRIX_RUSTFLAGS" \
+            cargo build --release --locked --no-default-features --target "$target" \
+            --manifest-path crates/secantus-server-py/Cargo.toml
           mkdir -p ext-out
-          ext="ext-out/_secantus_server.abi3.so"
+          case "${{ matrix.os }}" in
+            macos)
+              built="crates/secantus-server-py/target/$target/release/lib_secantus_server.dylib"
+              ext="ext-out/_secantus_server.abi3.so" ;;
+            windows)
+              built="crates/secantus-server-py/target/$target/release/_secantus_server.dll"
+              ext="ext-out/_secantus_server.pyd" ;;
+            *)
+              built="crates/secantus-server-py/target/$target/release/lib_secantus_server.so"
+              ext="ext-out/_secantus_server.abi3.so" ;;
+          esac
           cp "$built" "$ext"
           # Local symbols only: the module's exported PyInit__secantus_server
-          # must survive, so neither platform gets a full strip.
-          if [ "${{ matrix.os }}" = "macos" ]; then strip -x "$ext"; else strip --strip-unneeded "$ext"; fi
+          # must survive, so neither platform gets a full strip. An MSVC
+          # build keeps its symbols in a .pdb, which does not ship.
+          case "${{ matrix.os }}" in
+            macos) strip -x "$ext" ;;
+            linux) strip --strip-unneeded "$ext" ;;
+          esac
           ls -l "$ext"
           echo "EXT=$ext" >> "$GITHUB_ENV"
 
@@ -504,7 +596,6 @@ jobs:
         # (`secantusdb._secantus_server`, inside a package), on the oldest
         # Python its cp310-abi3 tag claims and a current one, each in a clean
         # interpreter, and serve one document.
-        if: matrix.os != 'windows'
         shell: bash
         run: |
           set -euo pipefail
@@ -535,9 +626,11 @@ jobs:
           done
 
       - name: Check the extension's dynamic dependencies
-        if: matrix.os != 'windows'
         shell: bash
-        run: python3 .github/scripts/check_binary_deps.py "${{ matrix.os }}" "$EXT"
+        run: |
+          # The Windows runner has `python`, not always `python3`.
+          py=python3; command -v "$py" >/dev/null 2>&1 || py=python
+          "$py" .github/scripts/check_binary_deps.py "${{ matrix.os }}" "$EXT"
 
       - name: Package the archive + checksum
         shell: bash
@@ -578,7 +671,7 @@ jobs:
           if [ -n "${EXT:-}" ]; then
             ext_stem="secantusdb-ext-${VERSION}-${{ matrix.target }}"
             mkdir -p "$ext_stem"
-            cp "$EXT" "$ext_stem/_secantus_server.abi3.so"
+            cp "$EXT" "$ext_stem/$(basename "$EXT")"
             cp "$stem"/LICENSE* "$ext_stem/"
             tar -czf "$ext_stem.tar.gz" "$ext_stem"
             sha "$ext_stem.tar.gz" > "$ext_stem.tar.gz.sha256"

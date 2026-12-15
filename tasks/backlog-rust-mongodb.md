@@ -304,21 +304,6 @@ These are explicit non-goals. Don't add them without a reason.
       Verify: none -- .NET gauge teardown stall (tooling)
 
 
-- [ ] **OPEN — `test_stop_ends_a_running_command` on Windows: the fix is not
-      yet observed under the original race, and `test_opsboard.py`'s half was
-      never touched.** Cause found 2026-10-08: a supervisor killed by `stop`
-      could be killed while writing its child's exit code, leaving an empty
-      exit file that made every later `status` raise. `scripts/detached_run.py`
-      now writes files by rename, reads a damaged exit file as rc=-1, and has
-      `stop` record the end itself. The Windows race is rare; if
-      `tests/test_detached_run.py::test_stop_ends_a_running_command` fails
-      again, its message now carries `status`'s stderr. The companion failure,
-      `tests/test_opsboard.py::test_job_log_tail_captures_child_output`
-      (seen together under `-n auto` on Windows, passes serially), has not
-      recurred and was not diagnosed.
-      Backlog-ID: RM-013
-      Verify: none -- Windows-only test-harness race
-
 - [ ] **OPEN — the published writer-scaling chart can only be measured on
       SHARED CPU, and a DigitalOcean tier ticket is in flight (2026-09-28).**
       `invoke do-perf` needs >= 8 vCPU (the sweep runs eight writer processes
@@ -3238,6 +3223,10 @@ Reproduce any of this with `do-client --slow-ms 5` (see `bench/DO_CLUSTER.md`
   Windows. LOCAL builds do not get the interpreter pin (it lives in the
   workflow), so a developer on a non-pinned Python pays the full ~38s WT
   rebuild per `uv sync`; the workaround is to export the same variable.
+  **Decided (Joe, 2026-12-15): the Windows lane stays weekly** (it took 36
+  min on 2026-12-14). `windows-compile.yml` checks the MongoDB server's
+  crates on Windows per PR instead (`tasks/plan-windows-mdb.md`, Decisions
+  5 and 6). What is open here is the build cost alone.
   Backlog-ID: RM-137
   Verify: none -- CI/local WiredTiger build cost
 

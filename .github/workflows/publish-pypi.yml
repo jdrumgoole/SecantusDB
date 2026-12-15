@@ -1,7 +1,8 @@
 name: Publish to PyPI
 
 # The SecantusDB PyPI wheels: both Rust servers, prebuilt, for Linux x86_64 and
-# macOS arm64. Nothing is compiled here. The wheels repackage the archives the
+# macOS arm64, and the MongoDB server for Windows x86_64 (no secantusd-pg
+# release has a Windows build yet). Nothing is compiled here. The wheels repackage the archives the
 # two binary-release workflows already built, smoke-tested and attached to
 # their GitHub Releases (packaging/pypi/build_wheels.py):
 #
@@ -54,7 +55,8 @@ jobs:
        startsWith(github.event.workflow_run.head_branch, 'secantusdb-v'))
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.resolve.outputs.version }}
+      version: ${{ steps.wheel.outputs.version }}
+      windows: ${{ steps.download.outputs.windows }}
     steps:
       - name: Resolve the two releases
         id: resolve
@@ -89,6 +91,7 @@ jobs:
           persist-credentials: false
 
       - name: Download the release archives
+        id: download
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -101,13 +104,36 @@ jobs:
             gh release download "${{ steps.resolve.outputs.pg_tag }}" -R "$GITHUB_REPOSITORY" -D assets \
               -p "secantusd-pg-*-$target.tar.gz" -p "secantusd-pg-*-$target.tar.gz.sha256"
           done
+          # Windows: releases since the Windows extension was built
+          # (tasks/plan-windows-mdb.md, Phase 8) carry `secantusdb-ext` for
+          # it; an older one has no Windows wheel to give, which the
+          # `smoke windows` job then reports as skipped, by name. No
+          # secantusd-pg release has a Windows archive yet: the wheel goes
+          # without one, and takes it the day a release has it.
+          win=x86_64-pc-windows-msvc
+          windows=false
+          if gh release view "${{ steps.resolve.outputs.tag }}" -R "$GITHUB_REPOSITORY" --json assets \
+               --jq '.assets[].name' | grep -qx "secantusdb-ext-.*-$win.tar.gz"; then
+            windows=true
+            gh release download "${{ steps.resolve.outputs.tag }}" -R "$GITHUB_REPOSITORY" -D assets \
+              -p "secantusdb-*-$win.tar.gz" -p "secantusdb-*-$win.tar.gz.sha256"
+            gh release download "${{ steps.resolve.outputs.pg_tag }}" -R "$GITHUB_REPOSITORY" -D assets \
+              -p "secantusd-pg-*-$win.tar.gz" -p "secantusd-pg-*-$win.tar.gz.sha256" || true
+          else
+            echo "::notice::${{ steps.resolve.outputs.tag }} has no Windows extension archive: no Windows wheel"
+          fi
+          echo "windows=$windows" >> "$GITHUB_OUTPUT"
           ls -l assets
 
       - name: Build the wheels
         id: wheel
         run: |
           set -euo pipefail
-          python3 packaging/pypi/build_wheels.py --assets assets --out dist \
+          targets=(--target x86_64-unknown-linux-gnu --target aarch64-apple-darwin)
+          if [ "${{ steps.download.outputs.windows }}" = "true" ]; then
+            targets+=(--target x86_64-pc-windows-msvc)
+          fi
+          python3 packaging/pypi/build_wheels.py --assets assets --out dist "${targets[@]}" \
             --mongodb-version "${{ steps.resolve.outputs.mongodb_version }}" \
             --postgres-version "${{ steps.resolve.outputs.postgres_version }}"
           echo "version=$(python3 -c 'import sys; sys.path.insert(0, "packaging/pypi"); import build_wheels; print(build_wheels.pep440(sys.argv[1]))' "${{ steps.resolve.outputs.mongodb_version }}")" >> "$GITHUB_OUTPUT"
@@ -161,12 +187,57 @@ jobs:
           uv pip install --python venv-ft/bin/python --no-index --find-links dist SecantusDB
           cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/venv-ft/bin/python" -I "$GITHUB_WORKSPACE/packaging/pypi/smoke_test.py" --fallback
 
+  # The Windows wheels, when the release has them (build's `windows` output).
+  # A job of its own rather than a matrix cell, so a release without them shows
+  # this job as skipped instead of a smoke cell that passed having tested
+  # nothing. The same two runs as above: the venv layout (Scripts\python.exe)
+  # and the shell are what differ.
+  smoke-windows:
+    needs: build
+    if: needs.build.outputs.windows == 'true'
+    name: smoke win_amd64
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          sparse-checkout: packaging/pypi
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
+        with:
+          name: pypi-wheels
+          path: dist
+      - name: Install uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78  # v7.6.0
+      - name: CPython 3.12 picks the abi3 wheel; both modes
+        run: |
+          set -euo pipefail
+          uv venv --python 3.12 venv
+          uv pip install --python venv/Scripts/python.exe pymongo
+          uv pip install --python venv/Scripts/python.exe --no-index --find-links dist SecantusDB
+          cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/venv/Scripts/python.exe" -I "$GITHUB_WORKSPACE/packaging/pypi/smoke_test.py"
+      - name: Free-threaded CPython 3.13t picks the fallback wheel and says why
+        run: |
+          set -euo pipefail
+          uv venv --python 3.13t venv-ft
+          uv pip install --python venv-ft/Scripts/python.exe --no-index --find-links dist SecantusDB
+          cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/venv-ft/Scripts/python.exe" -I "$GITHUB_WORKSPACE/packaging/pypi/smoke_test.py" --fallback
+
   # PyPI trusted publisher: bound on the PyPI side to this repository, this
   # workflow file (publish-pypi.yml) and the `pypi` environment. Renaming any
   # of the three needs the binding redone on pypi.org.
   publish:
-    needs: [build, smoke]
-    if: github.event_name == 'workflow_run' || github.event.inputs.publish == 'true'
+    needs: [build, smoke, smoke-windows]
+    # smoke-windows is skipped, not failed, for a release with no Windows
+    # wheels; anything but success or that skip stops the upload.
+    if: >-
+      !cancelled() &&
+      needs.build.result == 'success' && needs.smoke.result == 'success' &&
+      (needs.smoke-windows.result == 'success' ||
+       (needs.smoke-windows.result == 'skipped' && needs.build.outputs.windows != 'true')) &&
+      (github.event_name == 'workflow_run' || github.event.inputs.publish == 'true')
     runs-on: ubuntu-latest
     environment:
       name: pypi

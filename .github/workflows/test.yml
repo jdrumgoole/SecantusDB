@@ -1243,7 +1243,10 @@ jobs:
               || { echo "secantusd-mdb not on PATH after install" >&2; exit 1; }
             echo "secantusd-mdb -> $bin"
             "$bin" --version
+            # test_pypi_child_server.py: the PyPI launcher stops a
+            # child-process server cleanly (Ctrl+Break on Windows).
             SECANTUSDB_BIN="$bin" python -m pytest tests/test_rust_binary_smoke.py \
+              tests/test_pypi_child_server.py \
               -o addopts= -p no:cacheprovider -q
           '
 
