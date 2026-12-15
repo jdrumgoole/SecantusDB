@@ -695,6 +695,17 @@ The two mongod options the plan's work found refused.
     release builds for Windows yet. `PostgresServer()` raises a
     `FileNotFoundError` that names it.
   - A new `source_ref` input lets a dry run build a branch.
+  - **The Windows half of `publish-pypi.yml` was run by hand on
+    2026-12-15**, before any release reaches it: `build_wheels.py` built the
+    `win_amd64` pair from release dry run 49468477031's archives (version
+    `0.5.3b199`), and the `smoke win_amd64` job's two steps ran on Windows
+    11 in fresh venvs outside the checkout. On CPython 3.12 the abi3 wheel
+    served in-process and as a child process, stopped cleanly and reopened,
+    held two in-process servers and the lock, and named the missing
+    `secantusd-pg`. On free-threaded 3.13t the `py3-none` wheel refused the
+    in-process server by name and served as a child process. The job itself
+    first runs on Actions with the next `secantusdb-v*` release; nothing was
+    published.
 - **Fixed in the launcher for Windows** (`packaging/pypi/secantusdb/`):
   - `binary_path` finds `.exe`.
   - A child-process server is started in its own process group and stopped
@@ -716,7 +727,11 @@ The two mongod options the plan's work found refused.
     2m22s. The PR's Tests workflow takes about 35 min, so the gate, in
     parallel, adds no wall time, and the repository is public, so it costs
     no paid minutes. A push to main touching the same paths runs it too, to
-    save the caches PRs restore: a PR cannot use another PR's.
+    save the caches PRs restore: a PR cannot use another PR's. Its first
+    main run (49497562777) took 13.5 min. A PR that restored those caches
+    (#3775, run 49505944350: WiredTiger and cargo both restored) took 15
+    min, most of it the check of what the change touched, which there
+    was `secantus-server` and everything above it.
   - Run locally on main before #3767, it caught a real break: `secantus-storage`'s
     `drop_chunk.rs` used `std::os::unix::process::ExitStatusExt` (fixed by
     #3767's `self_kill` helper).

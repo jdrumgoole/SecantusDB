@@ -23,6 +23,7 @@ import pymongo
 from tests.backlog.conftest import RS_BINARY, mongo_answer
 from tests.mongod_live.conftest import same
 from tests.mongod_reference import MONGOD
+from tests.server_pipes import watch_server
 
 
 def _port() -> int:
@@ -58,6 +59,8 @@ def _run(binary: str, where: Path, *extra: str) -> tuple[Any, list[str]]:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
         )
+        # Stopped if this test process dies first (RM-897).
+        watch_server(proc, None)
         client: pymongo.MongoClient = pymongo.MongoClient(
             port=port, directConnection=True, serverSelectionTimeoutMS=30_000
         )
