@@ -1258,11 +1258,15 @@ jobs:
         # Linux runs them in the `mdb-binary` job, macOS in the step below;
         # keep the three lists in step. test_server_process_cleanup.py is
         # Windows-only (the Job Object that reaps a dead run's servers).
+        # test_crash_stall_watchdog.py checks the suite's stall report, whose
+        # worker stack dump has a Windows path of its own (a named event, not
+        # SIGUSR1); it needs pytest-xdist for its nested sessions.
         if: runner.os == 'Windows'
         shell: bash
         run: |
           whl=$(ls dist-storage/*.whl)
-          uv run --no-project --with pymongo --with pytest --with pytest-timeout --with "$whl" bash -c '
+          uv run --no-project --with pymongo --with pytest --with pytest-timeout \
+            --with pytest-xdist --with "$whl" bash -c '
             set -e
             bin=$(python -c "import shutil,sys; p=shutil.which(\"secantusd-mdb\"); print(p) if p else sys.exit(1)")
             SECANTUSDB_BIN="$bin" python -m pytest \
@@ -1270,38 +1274,14 @@ jobs:
               tests/test_rust_crash_kill_loop.py \
               tests/test_rust_oplog_matches_mongod.py \
               tests/test_server_process_cleanup.py \
+              tests/test_crash_stall_watchdog.py \
               -o addopts= -p no:cacheprovider -q -rs
           '
 
-      - name: Restore mongod 8.2.11 (Windows)
-        # The reference for the hand-off step below. The archive is 820 MB,
-        # almost all of it debug symbols; only mongod.exe (78 MB) is kept.
+      - name: Put mongod 8.2.11 in D:/mongod-8.2.11 (Windows)
+        # The reference for the hand-off step below.
         if: runner.os == 'Windows'
-        id: mongod-win
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
-        with:
-          path: D:/mongod-8.2.11
-          key: mongod-windows-x86_64-8.2.11
-
-      - name: Download mongod 8.2.11 (Windows)
-        if: runner.os == 'Windows' && steps.mongod-win.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          z=mongodb-windows-x86_64-8.2.11.zip
-          curl -fsSL --retry 3 --retry-all-errors -o "$RUNNER_TEMP/$z" "https://fastdl.mongodb.org/windows/$z"
-          # The published checksum, pinned: a changed archive fails here.
-          echo "c6e6d24ff05a8100095e1c590be59c19619c9ec2b8347da01324ed34df1a02b9  $RUNNER_TEMP/$z" | sha256sum -c -
-          # Python's zipfile, not unzip: Git Bash does not promise one.
-          python - "$RUNNER_TEMP/$z" <<'PY'
-          import pathlib, sys, zipfile
-          out = pathlib.Path("D:/mongod-8.2.11")
-          out.mkdir(parents=True, exist_ok=True)
-          with zipfile.ZipFile(sys.argv[1]) as z:
-              (name,) = [n for n in z.namelist() if n.endswith("/bin/mongod.exe")]
-              (out / "mongod.exe").write_bytes(z.read(name))
-          PY
-          rm "$RUNNER_TEMP/$z"
+        uses: ./.github/actions/mongod-windows
 
       - name: Store hand-off and host stats against mongod 8.2.11 (Windows)
         # tests/backlog/test_rm_host_stats_windows.py (RM-10004) holds
@@ -1322,13 +1302,19 @@ jobs:
         # here. test_rm_windows_zlib.py (RM-10013) makes zlib tables and hands
         # them to mongod and back: zlib was missing from WiredTiger on Windows
         # until mongod's own copy (vendor/zlib) went into every build.
+        # test_wire_compression_vs_mongod.py holds hello's compression
+        # negotiation and a round trip under snappy, zstd and zlib to the
+        # mongod beside it (Phase 4; pymongo's snappy and zstd extras do the
+        # compressing). test_rm_validate_unreplicated.py (RM-10032..10034)
+        # validates the oplog, which the store-portability job's validation
+        # of every listed collection found refused.
         if: runner.os == 'Windows'
         shell: bash
         run: |
           export PATH="/d/mongod-8.2.11:$PATH"
           mongod --version | head -1
           whl=$(ls dist-storage/*.whl)
-          uv run --no-project --with pymongo --with "psycopg[binary]" --with pytest \
+          uv run --no-project --with "pymongo[snappy,zstd]" --with "psycopg[binary]" --with pytest \
             --with pytest-xdist --with pytest-timeout --with "$whl" bash -c '
             set -e
             bin=$(python -c "import shutil,sys; p=shutil.which(\"secantusd-mdb\"); print(p) if p else sys.exit(1)")
@@ -1338,8 +1324,43 @@ jobs:
             SECANTUSDB_BIN="$bin" python -m pytest -n 4 tests/backlog/test_rm_storage_model.py \
               tests/backlog/test_rm_host_stats_windows.py tests/backlog/test_rm_1091_960.py \
               tests/backlog/test_rm_index_config_string.py tests/backlog/test_rm_windows_zlib.py \
+              tests/backlog/test_rm_validate_unreplicated.py \
               -m backlog_fixed -o addopts= -p no:cacheprovider -q -rs --timeout 600
+            SECANTUSDB_BIN="$bin" python -m pytest tests/test_wire_compression_vs_mongod.py \
+              -o addopts= -p no:cacheprovider -q -rs --timeout 600
           '
+
+      - name: Write stores for the other platforms (store portability)
+        # The first half of tests/test_store_portability.py: a store of every
+        # collection and index kind stopped cleanly, and a killed one with
+        # journaled writes, each with a manifest of what this platform's
+        # secantusd-mdb served. The store-portability job opens them on the
+        # other two platforms (tasks/plan-windows-mdb.md, Phase 4). Only in
+        # the runs where this matrix has all three platforms.
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.gate_base == '')
+        shell: bash
+        run: |
+          whl=$(ls dist-storage/*.whl)
+          uv run --no-project --with pymongo --with "psycopg[binary]" --with pytest \
+            --with pytest-timeout --with "$whl" bash -c '
+            set -e
+            bin=$(python -c "import shutil,sys; p=shutil.which(\"secantusd-mdb\"); print(p) if p else sys.exit(1)")
+            SECANTUSDB_BIN="$bin" SECANTUS_PORTABLE_STORE_OUT="$PWD/portable-stores" python -m pytest \
+              tests/test_store_portability.py::test_write_stores_for_other_platforms \
+              -o addopts= -p no:cacheprovider -q -rs --timeout 600
+          '
+          ls portable-stores
+
+      - name: Upload the stores and the wheel for the store-portability job
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.gate_base == '')
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: portable-stores-${{ runner.os }}
+          path: |
+            portable-stores/
+            dist-storage/*.whl
+          retention-days: 3
+          if-no-files-found: error
 
       - name: Storage + Rust-server smoke tests
         # test_rust_storage_smoke.py drives the storage engine; test_rust_server
@@ -1469,6 +1490,114 @@ jobs:
             exit 1
           fi
           echo "disk watchdog: free space never fell under the threshold"
+
+  store-portability:
+    # The second half of tests/test_store_portability.py
+    # (tasks/plan-windows-mdb.md, Phase 4): each platform's secantusd-mdb,
+    # and mongod 8.2.11 where the platform has one here (Linux and Windows),
+    # opens the stores the storage-engine job's secantusd-mdb wrote on the
+    # OTHER two platforms. Only in the runs where that job has all three
+    # platforms (the weekly cron, a dispatch). `!cancelled()`, not success:
+    # a platform whose stores never arrived fails
+    # test_the_expected_platforms_wrote_stores here rather than leaving the
+    # other two unchecked.
+    needs: storage-engine
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.gate_base == '')) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-15]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Register the MongoDB 8.2 apt repository (Linux)
+        # As the mdb-binary job's step of the same name.
+        if: runner.os == 'Linux'
+        run: |
+          curl -fsSL --retry 3 --retry-all-errors --max-time 60 \
+            https://www.mongodb.org/static/pgp/server-8.0.asc \
+            | sudo gpg --dearmor -o /usr/share/keyrings/mongodb-server.gpg
+          echo "deb [signed-by=/usr/share/keyrings/mongodb-server.gpg] https://repo.mongodb.org/apt/ubuntu noble/mongodb-org/8.2 multiverse" | sudo tee /etc/apt/sources.list.d/mongodb-org-8.2.list
+      - name: Install mongod 8.2 (Linux)
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/apt-install
+        with:
+          packages: mongodb-org-server
+      - name: Put mongod 8.2.11 in D:/mongod-8.2.11 (Windows)
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/mongod-windows
+      - name: Put the test temp dir on the big drive (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          printf 'TMP=%s\nTEMP=%s\nTMPDIR=%s\n' \
+            "$RUNNER_TEMP" "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          # The Windows form: GITHUB_PATH goes to every process verbatim, and
+          # a `/d/...` entry is one only Git Bash reads. Python's
+          # shutil.which skipped it and found the image's own mongod 7.0,
+          # which refused every 8.2 store by its featureCompatibilityVersion
+          # (2026-12-15).
+          echo 'D:\mongod-8.2.11' >> "$GITHUB_PATH"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78  # v7.6.0
+        with:
+          enable-cache: true
+          prune-cache: false
+          cache-suffix: py3.12
+          cache-dependency-glob: uv.lock
+      - name: Set up Python 3.12
+        if: runner.os != 'Windows'
+        uses: ./.github/actions/uv-python
+        with:
+          version: "3.12"
+      - name: Set up Python 3.12 (Windows tool cache)
+        if: runner.os == 'Windows'
+        id: setup-python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: Point uv at the tool-cached interpreter (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Add-Content -Path $env:GITHUB_ENV -Value "UV_PYTHON=${{ steps.setup-python.outputs.python-path }}"
+
+      - name: Download every platform's stores and wheel
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
+        with:
+          pattern: portable-stores-*
+          path: xfer
+          merge-multiple: true
+
+      - name: Open the other platforms' stores
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) pat='*linux*' ;;
+            Windows) pat='*win*' ;;
+            macOS) pat='*macosx*' ;;
+          esac
+          whl=$(ls xfer/dist-storage/$pat.whl)
+          echo "wheel: $whl"; ls xfer/portable-stores
+          command -v mongod && mongod --version | head -1 || echo "no mongod on this platform"
+          uv run --no-project --with pymongo --with "psycopg[binary]" --with pytest \
+            --with pytest-timeout --with "$whl" bash -c '
+            set -e
+            bin=$(python -c "import shutil,sys; p=shutil.which(\"secantusd-mdb\"); print(p) if p else sys.exit(1)")
+            # The mongod the tests will run (tests/mongod_reference.py finds
+            # it as this does) must be 8.2, not whatever else is on PATH.
+            ref=$(python -c "import shutil; print(shutil.which(\"mongod\") or \"\")")
+            if [ -n "$ref" ]; then
+              "$ref" --version | head -1 | tee /dev/stderr | grep -q "v8\.2\." \
+                || { echo "the tests would run $ref, not mongod 8.2" >&2; exit 1; }
+            fi
+            SECANTUSDB_BIN="$bin" SECANTUS_PORTABLE_STORES="$PWD/xfer/portable-stores" \
+              SECANTUS_PORTABLE_EXPECT=linux-x86_64,windows-amd64,macos-arm64 \
+              python -m pytest tests/test_store_portability.py \
+              -o addopts= -p no:cacheprovider -q -rs --timeout 600
+          '
 
   mdb-binary:
     # The standalone `secantusd-mdb` (debug) against a live mongod 8.2: the

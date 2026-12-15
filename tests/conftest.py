@@ -25,6 +25,7 @@ import sys
 import threading
 import time
 import types
+import typing
 
 import pytest
 
@@ -942,8 +943,26 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
 # test runs, so a registered stderr handle would write into the capture buffer.
 # faulthandler's handler runs in C, so it answers even a worker whose GIL is
 # held by a wedged thread.
+#
+# Windows has no SIGUSR1 and no ``ps``. There a worker waits on a named event
+# (``_stall_event_name``) in a daemon thread and dumps its stacks when the
+# controller sets it. That thread needs the GIL, so a worker whose GIL is held
+# by a wedged C call does not answer there, which the report says as it does
+# for an unanswered SIGUSR1 (an empty file); a worker sleeping, waiting on a
+# socket or a lock -- the usual stall -- does. The controller finds its
+# workers from their dump files, not from a process table: on Windows a venv's
+# ``python.exe`` is a launcher whose child is the real worker, so a worker's
+# parent is not the controller, and the controller's pid reaches the workers
+# through ``SECANTUS_STALL_CONTROLLER_PID``, which the controller sets before
+# xdist starts them.
 _STALL_WORKER_SIGNAL = getattr(signal, "SIGUSR1", None)
+_STALL_CONTROLLER_ENV = "SECANTUS_STALL_CONTROLLER_PID"
 _worker_dump_file = None  # held open for the process lifetime, like _crash_dump_file
+
+
+def _stall_event_name(worker_pid: int) -> str:
+    """The named Win32 event a Windows worker dumps its stacks on."""
+    return f"Local\\secantus-stall-dump-{worker_pid}"
 
 
 def _worker_dump_path(controller_pid: int, worker: str) -> str:
@@ -958,27 +977,88 @@ def _arm_worker_stack_dump(config: pytest.Config) -> None:
     """In an xdist worker, make SIGUSR1 dump every thread's stack to a file."""
     global _worker_dump_file
     workerinput = getattr(config, "workerinput", None)
-    if workerinput is None or _STALL_WORKER_SIGNAL is None:
+    if workerinput is None or (_STALL_WORKER_SIGNAL is None and sys.platform != "win32"):
         return
+    controller = int(os.environ.get(_STALL_CONTROLLER_ENV) or os.getppid())
     try:
-        path = _worker_dump_path(os.getppid(), str(workerinput.get("workerid", "gw?")))
+        path = _worker_dump_path(controller, str(workerinput.get("workerid", "gw?")))
         os.makedirs(os.path.dirname(path), exist_ok=True)
         _worker_dump_file = open(path, "w", buffering=1)  # noqa: SIM115 - process lifetime
-        faulthandler.register(
-            _STALL_WORKER_SIGNAL, file=_worker_dump_file, all_threads=True, chain=False
-        )
+        if _STALL_WORKER_SIGNAL is not None:
+            faulthandler.register(
+                _STALL_WORKER_SIGNAL, file=_worker_dump_file, all_threads=True, chain=False
+            )
+        else:
+            _arm_windows_stack_dump(_worker_dump_file)
     except OSError as exc:
         sys.stderr.write(f"could not arm the worker stall dump: {exc}\n")
 
 
+def _arm_windows_stack_dump(dump_file: typing.TextIO) -> None:
+    """Windows: dump every thread's stack to ``dump_file`` each time the
+    controller sets this worker's named event (see the block comment above)."""
+    import ctypes
+    import threading
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateEventW.restype = ctypes.c_void_p
+    kernel32.CreateEventW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_wchar_p,
+    ]
+    kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+    # Auto-reset: each SetEvent wakes the wait once.
+    event = kernel32.CreateEventW(None, 0, 0, _stall_event_name(os.getpid()))
+    if not event:
+        raise OSError(ctypes.get_last_error(), "CreateEventW failed")
+
+    def wait() -> None:
+        while kernel32.WaitForSingleObject(event, 0xFFFFFFFF) == 0:  # WAIT_OBJECT_0
+            faulthandler.dump_traceback(file=dump_file, all_threads=True)
+            dump_file.flush()
+
+    threading.Thread(target=wait, name="secantus-stall-dump", daemon=True).start()
+
+
+def _signal_windows_worker(pid: int) -> None:
+    """Set worker ``pid``'s stall-dump event (Windows)."""
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenEventW.restype = ctypes.c_void_p
+    kernel32.OpenEventW.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]
+    kernel32.SetEvent.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    event = kernel32.OpenEventW(0x0002, 0, _stall_event_name(pid))  # EVENT_MODIFY_STATE
+    if not event:
+        raise OSError(ctypes.get_last_error(), f"no stall-dump event for worker {pid}")
+    try:
+        if not kernel32.SetEvent(event):
+            raise OSError(ctypes.get_last_error(), f"SetEvent failed for worker {pid}")
+    finally:
+        kernel32.CloseHandle(event)
+
+
 def _process_table() -> dict[int, tuple[int, str]]:
-    """``{pid: (ppid, command)}`` for every process; empty where ``ps`` fails."""
+    """``{pid: (ppid, command)}`` for every process; empty where ``ps`` (on
+    Windows, PowerShell's ``Get-CimInstance Win32_Process``) fails."""
     import subprocess
 
+    if sys.platform == "win32":
+        cmd = [
+            "powershell",
+            "-NoProfile",
+            "-Command",
+            "Get-CimInstance Win32_Process | ForEach-Object "
+            '{ "$($_.ProcessId) $($_.ParentProcessId) $($_.CommandLine)" }',
+        ]
+    else:
+        cmd = ["ps", "-axo", "pid=,ppid=,command="]
     try:
-        out = subprocess.run(
-            ["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True, timeout=10
-        ).stdout
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=30).stdout
     except (OSError, subprocess.SubprocessError):
         return {}
     table: dict[int, tuple[int, str]] = {}
@@ -1013,8 +1093,29 @@ def _dump_worker_stacks(out) -> None:
 
     table = _process_table()
     me = os.getpid()
-    workers = sorted(p for p, (pp, _) in table.items() if pp == me)
-    out.write(f"=== xdist workers (children of controller {me}): {workers or 'none found'} ===\n")
+    dump_dir = os.path.dirname(_worker_dump_path(me, "x"))
+    if sys.platform == "win32":
+        # Each worker names its pid in its dump file (`<worker>-<pid>.txt`).
+        try:
+            armed = os.listdir(dump_dir)
+        except OSError:
+            armed = []
+        workers = sorted(
+            int(n.rsplit("-", 1)[1].removesuffix(".txt"))
+            for n in armed
+            if n.rsplit("-", 1)[-1].removesuffix(".txt").isdigit()
+        )
+        out.write(f"=== xdist workers (armed by controller {me}): {workers or 'none found'} ===\n")
+        for pid in workers:
+            try:
+                _signal_windows_worker(pid)
+            except OSError as exc:
+                out.write(f"could not signal worker {pid}: {exc}\n")
+        time.sleep(2.0)  # let each worker's dump thread finish writing
+    else:
+        workers = sorted(p for p, (pp, _) in table.items() if pp == me)
+        listed = workers or "none found"
+        out.write(f"=== xdist workers (children of controller {me}): {listed} ===\n")
     if _STALL_WORKER_SIGNAL is not None:
         for pid in workers:
             try:
@@ -1022,7 +1123,6 @@ def _dump_worker_stacks(out) -> None:
             except OSError as exc:
                 out.write(f"could not signal worker {pid}: {exc}\n")
         time.sleep(2.0)  # let each worker's C-level handler finish writing
-    dump_dir = os.path.dirname(_worker_dump_path(me, "x"))
     try:
         names = sorted(os.listdir(dump_dir))
     except OSError:
@@ -1098,6 +1198,9 @@ def _arm_stall_watchdog(config: pytest.Config) -> None:
     if _stall_watch_armed or hasattr(config, "workerinput"):
         return
     _stall_watch_armed = True
+    # Before xdist starts the workers, which inherit it: where their stack
+    # dumps go (see `_arm_worker_stack_dump`).
+    os.environ[_STALL_CONTROLLER_ENV] = str(os.getpid())
 
     pc_override = os.environ.get("SECANTUS_POST_CRASH_SECONDS")
     if pc_override:
