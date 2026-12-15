@@ -85,8 +85,29 @@ def _oversized_transaction(client: Any) -> dict:
 def test_an_oversized_transaction_is_a_write_error(small_rust: Any, small_mongod: Any) -> None:
     """mongod reports the refusal as the failing insert's `writeError` 388,
     unlabelled, and the transaction is gone (a commit is NoSuchTransaction).
-    We answered `InternalError` (1) with a Rust debug dump of the error."""
-    mongod = _oversized_transaction(small_mongod)
+    We answered `InternalError` (1) with a Rust debug dump of the error.
+
+    Run with the threshold at 0, so that every cache-pressure rollback is
+    the too-large one. At the default 0.75 which of the two answers a
+    rollback gets is a race, on mongod 8.2.11 as on this server: the share
+    of the cache's dirty leaf bytes the transaction holds when WiredTiger
+    rolls it back. Under CPU load (12 spinning processes and 6 runs at once,
+    2026-12-15) mongod answered the retryable WriteConflict (112) in 6 of
+    about 2,100 runs, from a store with 0.1 to 0.6 MB dirty before it, and
+    this server in 2 of about the same, one of them measured: 19.9 MB of
+    transaction in 27.5 MB of dirty leaf bytes (0.725), 7.5 MB of it
+    other pages the earlier runs left to be evicted. The default's
+    arithmetic is pinned by the storage crate's own tests and the
+    threshold's by the tests below; this one compares the answer's shape."""
+
+    def too_large(client: Any) -> dict:
+        client.admin.command({"setParameter": 1, THRESHOLD: 0})
+        try:
+            return _oversized_transaction(client)
+        finally:
+            client.admin.command({"setParameter": 1, THRESHOLD: 0.75})
+
+    mongod = too_large(small_mongod)
     assert mongod == {
         "kind": "writeError",
         "code": 388,
@@ -95,7 +116,7 @@ def test_an_oversized_transaction_is_a_write_error(small_rust: Any, small_mongod
         "labels": None,
         "commit": (251, ["TransientTransactionError"]),
     }
-    assert _oversized_transaction(small_rust) == mongod
+    assert too_large(small_rust) == mongod
 
 
 def _parameter(client: Any) -> list:
