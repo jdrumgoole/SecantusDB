@@ -706,31 +706,6 @@ fn pipeline_lookup<'a>(
     // for one or drop some, with nothing blocking.
     let mut prefix = None;
     let mut suffix_limited = false;
-    // A `$skip` that takes every document a `$limit` ahead of it lets
-    // through leaves nothing for the cache's stages to pass, and mongod
-    // folds the two into the query in a way no count here follows
-    // (measured 8.2.11, 2026-12-14: `[$addFields, {$limit: 5}, {$skip:
-    // 7}]` counts 41 over 12 local documents, where the pull chain gives
-    // 59): not modelled.
-    let mut standing: Option<u64> = None;
-    for stage in optimized.iter().filter(|_| joins.is_none() && !once) {
-        match stage_name(stage) {
-            "$limit" => {
-                let n = stage_count(stage)? as u64;
-                standing = Some(standing.map_or(n, |r| r.min(n)));
-            }
-            "$skip" => {
-                let n = stage_count(stage)? as u64;
-                if let Some(r) = standing {
-                    if n >= r {
-                        return None;
-                    }
-                    standing = Some(r - n);
-                }
-            }
-            _ => {}
-        }
-    }
     if joins.is_none() && !once && !first_correlated {
         let at = optimized.iter().position(uses)?;
         // A `$sort` behind only `$match`es is the query layer's, read by

@@ -3699,8 +3699,8 @@ def test_a_pipeline_lookup_whose_cache_has_stages_that_drop_or_stop_counts_its_c
     `$project` lets a `$skip` behind it move ahead too (the hoist goes on
     until nothing moves), which this server stopped short of and counted 9
     where mongod counts 8. A `$skip` that takes every document a `$limit`
-    ahead of it passes is declined: mongod folds the pair into the query in
-    a way whose counts no pull model here gives. This server printed none."""
+    ahead of it passes returns nothing, as mongod's plan does
+    (`test_a_pipeline_lookup_whose_skip_takes_what_a_limit_passes_counts_its_checks`)."""
     n, sub = _LOOKUP_CACHE_OPEN[label]
     pipeline = [{"$lookup": {"from": "f", "let": _PREFIX_LET, "pipeline": sub, "as": "j"}}]
     setup = _seed_foreign(n, 40)
@@ -3724,18 +3724,20 @@ _LOOKUP_SKIP_PAST = {
 }
 
 
-@pytest.mark.backlog("RM-1101")
+@pytest.mark.backlog_fixed("RM-1101")
 @pytest.mark.parametrize("label", list(_LOOKUP_SKIP_PAST))
 def test_a_pipeline_lookup_whose_skip_takes_what_a_limit_passes_counts_its_checks(
     rust_mongo: Any, mongod_rs: Any, label: str
 ) -> None:
     """A `$skip` that takes every document a `$limit` ahead of it passes
     (mongod 8.2.11, 2026-12-14, over 40 foreign documents and 3 or 12 local
-    ones: 14, 41, 8 and 41). mongod folds the pair into the query, and the
-    pull chain that gives the counts of the shapes beside it
-    (`test_a_pipeline_lookup_whose_cache_has_stages_that_drop_or_stop_counts_its_checks`)
-    gives 18, 59, 16 and 59 here: wrong counts that this server printed
-    until 2026-12-14 and now declines (it prints none)."""
+    ones: 14, 41, 8 and 41). mongod's optimizer turns the pair into a plan
+    that is a `LIMIT` of 0 over a `SKIP`, which answers end-of-input without
+    reading, so the sub-pipeline's source is empty. This server folded the
+    pair into its query with a limit of 0, which it reads as no limit: the
+    documents behind the skip came back (`tests/mongod_live/
+    test_limit_then_skip_results.py`), and the pull chain over them counted
+    18, 59, 16 and 59. The query now skips every document in that case."""
     n, sub = _LOOKUP_SKIP_PAST[label]
     pipeline = [{"$lookup": {"from": "f", "let": _PREFIX_LET, "pipeline": sub, "as": "j"}}]
     setup = _seed_foreign(n, 40)
