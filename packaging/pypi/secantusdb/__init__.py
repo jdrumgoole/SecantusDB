@@ -18,7 +18,9 @@ The PostgreSQL server is beta, and runs as a child process::
     with PostgresServer() as server:
         conn = psycopg.connect(server.dsn)
 
-Both binaries are on PATH as ``secantusd-mdb`` and ``secantusd-pg``.
+Both binaries are on PATH as ``secantusd-mdb`` and ``secantusd-pg`` (on
+Windows, ``secantusd-mdb`` only: no PostgreSQL server release has a Windows
+build yet).
 """
 
 from secantusdb._server import (

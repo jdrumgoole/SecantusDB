@@ -48,6 +48,10 @@ WINDOWS_ALLOWED = {
     "shell32.dll",
     "ole32.dll",
     "oleaut32.dll",
+    # Process memory statistics (GetProcessMemoryInfo, for serverStatus's
+    # `mem`). In System32 since NT 4; since Windows 7 a stub forwarding to
+    # kernel32's K32GetProcessMemoryInfo.
+    "psapi.dll",
 }
 WINDOWS_ALLOWED_PREFIXES = ("api-ms-win-", "ext-ms-win-")
 
@@ -153,11 +157,17 @@ def main() -> int:
         bad = [d for d in deps if not LINUX_ALLOWED.match(d)]
     elif platform == "windows":
         deps = windows_deps(target)
+        allowed = set(WINDOWS_ALLOWED)
+        # A Python extension (`.pyd`) built for the stable ABI imports
+        # python3.dll, which every CPython 3 on Windows ships beside
+        # python.exe: the machine that loads it is running Python. Allowed
+        # for an extension only; a standalone binary must not need it.
+        if target.suffix.lower() == ".pyd":
+            allowed.add("python3.dll")
         bad = [
             d
             for d in deps
-            if d.lower() not in WINDOWS_ALLOWED
-            and not d.lower().startswith(WINDOWS_ALLOWED_PREFIXES)
+            if d.lower() not in allowed and not d.lower().startswith(WINDOWS_ALLOWED_PREFIXES)
         ]
     else:
         raise SystemExit(f"unknown platform {platform!r}")

@@ -4,7 +4,8 @@ The wheels compile nothing. They repackage what the two release workflows
 already built, smoke-tested and attached to their GitHub Releases:
 ``secantusd-mdb`` and the in-process extension ``_secantus_server`` from a
 ``secantusdb-v*`` release, and ``secantusd-pg`` from a ``secantusd-pg-v*``
-release. Two wheels per platform:
+release (Linux and macOS; on Windows only when that release has a Windows
+archive, which none has yet). Two wheels per platform:
 
 * ``cp310-abi3-<platform>``: both binaries and the extension, installed as
   ``secantusdb/_secantus_server.abi3.so``, so ``MongoServer()`` runs in
@@ -15,7 +16,8 @@ release. Two wheels per platform:
 
 The platform tag is read from the native files themselves: the newest glibc
 symbol version they need (Linux), or the minimum macOS version in their
-Mach-O header.
+Mach-O header. Windows has one tag per architecture (``win_amd64``); its files
+are checked to be PE images.
 
 The wheel's version is the MongoDB server's, converted to PEP 440
 (``0.5.3-beta.196`` -> ``0.5.3b196``).
@@ -44,7 +46,18 @@ PACKAGE = HERE / "secantusdb"
 TARGETS = {
     "x86_64-unknown-linux-gnu": ("linux", "x86_64"),
     "aarch64-apple-darwin": ("macos", "arm64"),
+    "x86_64-pc-windows-msvc": ("windows", "amd64"),
 }
+
+
+def _windows(target: str) -> bool:
+    return TARGETS[target][0] == "windows"
+
+
+def exe(target: str) -> str:
+    """The suffix of an executable on ``target``."""
+    return ".exe" if _windows(target) else ""
+
 
 _SEMVER_PRE = re.compile(r"^(\d+\.\d+\.\d+)(?:-(alpha|beta|rc)\.(\d+))?$")
 _PEP440_PRE = {"alpha": "a", "beta": "b", "rc": "rc"}
@@ -98,6 +111,11 @@ def macos_floor(binary: bytes) -> tuple[int, int]:
 
 def platform_tag(target: str, binaries: list[bytes]) -> str:
     os_name, arch = TARGETS[target]
+    if os_name == "windows":
+        for binary in binaries:
+            if binary[:2] != b"MZ":
+                raise ValueError("not a Windows PE image")
+        return f"win_{arch}"
     if os_name == "linux":
         major, minor = max(glibc_floor(b) for b in binaries)
         return f"manylinux_{major}_{minor}_{arch}"
@@ -108,8 +126,15 @@ def platform_tag(target: str, binaries: list[bytes]) -> str:
 
 # The extension's file name inside its release archive and in the wheel. PyO3
 # names the init function after the last name component, so it imports as
-# `secantusdb._secantus_server` with no rename.
+# `secantusdb._secantus_server` with no rename. Windows has no `.abi3` suffix
+# (CPython there loads `.pyd`, and `.cpXY-win_amd64.pyd`), so the stable-ABI
+# extension is a bare `.pyd`.
 EXTENSION = "_secantus_server.abi3.so"
+WINDOWS_EXTENSION = "_secantus_server.pyd"
+
+
+def extension_name(target: str) -> str:
+    return WINDOWS_EXTENSION if _windows(target) else EXTENSION
 
 
 def read_archive(path: Path, binary_name: str, legacy_name: str | None = None) -> bytes:
@@ -185,16 +210,23 @@ def build_wheels(
     """The platform's two wheels: with the extension, then the fallback."""
     # Archives before 0.5.3-beta.197 named the MongoDB binary `secantusd-rs`;
     # the wheel installs it as `secantusd-mdb` either way.
+    suffix = exe(target)
     mdb = read_archive(
         assets / f"secantusdb-{mongodb_version}-{target}.tar.gz",
-        "secantusd-mdb",
-        legacy_name="secantusd-rs",
+        f"secantusd-mdb{suffix}",
+        legacy_name=f"secantusd-rs{suffix}",
     )
-    pg = read_archive(assets / f"secantusd-pg-{postgres_version}-{target}.tar.gz", "secantusd-pg")
+    binaries = {f"secantusd-mdb{suffix}": mdb}
+    # Required on Linux and macOS. No secantusd-pg release has a Windows
+    # archive yet, so a Windows wheel carries one only once a release does.
+    pg_archive = assets / f"secantusd-pg-{postgres_version}-{target}.tar.gz"
+    if not _windows(target) or pg_archive.exists():
+        binaries[f"secantusd-pg{suffix}"] = read_archive(pg_archive, f"secantusd-pg{suffix}")
     # Required: the launcher runs in process by default, so a release with
     # no extension archive has no wheel to give CPython.
-    ext = read_archive(assets / f"secantusdb-ext-{mongodb_version}-{target}.tar.gz", EXTENSION)
-    binaries = {"secantusd-mdb": mdb, "secantusd-pg": pg}
+    ext = read_archive(
+        assets / f"secantusdb-ext-{mongodb_version}-{target}.tar.gz", extension_name(target)
+    )
     return [
         _build_wheel(target, out, mongodb_version, postgres_version, binaries, extension=ext),
         _build_wheel(target, out, mongodb_version, postgres_version, binaries, extension=None),
@@ -220,7 +252,7 @@ def _build_wheel(
         if src.is_file() and src.suffix in (".py", ".typed"):
             files.append((f"secantusdb/{src.name}", src.read_bytes(), False))
     if extension is not None:
-        files.append((f"secantusdb/{EXTENSION}", extension, True))
+        files.append((f"secantusdb/{extension_name(target)}", extension, True))
     for name, data in binaries.items():
         files.append((f"secantusdb/bin/{name}", data, True))
     # The licences come from the checkout the workflow runs from: archives
@@ -243,10 +275,12 @@ def _build_wheel(
         f"Tag: {tag}\n"
     )
     files.append((f"{dist_info}/WHEEL", wheel_file.encode(), False))
-    entry_points = (
-        "[console_scripts]\n"
-        "secantusd-mdb = secantusdb._cli:mongodb\n"
-        "secantusd-pg = secantusdb._cli:postgres\n"
+    # A console script for each server the wheel carries.
+    scripts = {"secantusd-mdb": "mongodb", "secantusd-pg": "postgres"}
+    entry_points = "[console_scripts]\n" + "".join(
+        f"{name} = secantusdb._cli:{scripts[name]}\n"
+        for name in scripts
+        if f"{name}{exe(target)}" in binaries
     )
     files.append((f"{dist_info}/entry_points.txt", entry_points.encode(), False))
 

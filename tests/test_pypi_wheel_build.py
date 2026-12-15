@@ -101,6 +101,16 @@ def test_platform_tags() -> None:
     assert build_wheels.platform_tag(linux, [_elf("2.17"), _elf("2.28")]) == "manylinux_2_28_x86_64"
     # pip matches macOS 11+ wheels only with a 0 minor.
     assert build_wheels.platform_tag(mac, [_macho(14, 2), _macho(11, 0)]) == "macosx_14_0_arm64"
+    assert build_wheels.platform_tag(WINDOWS, [_pe(), _pe()]) == "win_amd64"
+    with pytest.raises(ValueError, match="PE"):
+        build_wheels.platform_tag(WINDOWS, [_pe(), _elf("2.17")])
+
+
+WINDOWS = "x86_64-pc-windows-msvc"
+
+
+def _pe() -> bytes:
+    return b"MZ" + b"\x00" * 62 + b"PE\x00\x00"
 
 
 def _archive(assets: Path, stem: str, name: str, payload: bytes, *, sha: str | None = None) -> None:
@@ -260,7 +270,7 @@ def _fake_binary(bin_dir: Path, name: str, body: str) -> None:
     path.chmod(0o755)
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="the wheel ships no Windows binaries")
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in binaries are #! scripts")
 def test_launcher_reads_the_bound_port_and_cleans_up(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -287,7 +297,7 @@ def test_launcher_reads_the_bound_port_and_cleans_up(
     assert not storage.exists()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="the wheel ships no Windows binaries")
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in binaries are #! scripts")
 def test_launcher_reports_a_server_that_exits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -304,6 +314,71 @@ def test_launcher_reports_a_server_that_exits(
 def test_binary_path_refuses_an_unknown_name() -> None:
     with pytest.raises(ValueError):
         launcher.binary_path("mongod")
+
+
+@pytest.mark.parametrize("windows", [False, True])
+def test_binary_path_names_the_platforms_executable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, windows: bool
+) -> None:
+    name = "secantusd-mdb.exe" if windows else "secantusd-mdb"
+    (tmp_path / name).write_bytes(b"")
+    monkeypatch.setattr(launcher, "_BIN_DIR", tmp_path)
+    monkeypatch.setattr(launcher, "_WINDOWS", windows)
+    assert launcher.binary_path("secantusd-mdb") == tmp_path / name
+    # The PostgreSQL server is not in this bin directory: named in the error.
+    with pytest.raises(FileNotFoundError, match="secantusd-pg"):
+        launcher.binary_path("secantusd-pg")
+
+
+@pytest.fixture
+def windows_assets(tmp_path: Path) -> Path:
+    """A Windows release: the binary and the extension, and no secantusd-pg
+    (no secantusd-pg release has a Windows archive yet)."""
+    d = tmp_path / "win-assets"
+    d.mkdir()
+    _archive(d, f"secantusdb-0.5.3-beta.7-{WINDOWS}", "secantusd-mdb.exe", _pe())
+    _archive(d, f"secantusdb-ext-0.5.3-beta.7-{WINDOWS}", "_secantus_server.pyd", _pe())
+    return d
+
+
+def test_the_windows_wheels(windows_assets: Path, tmp_path: Path) -> None:
+    """`win_amd64`: the `.exe` and the extension as a bare `.pyd` (CPython on
+    Windows has no `.abi3` suffix), no secantusd-pg and no console script for
+    it."""
+    abi3, fallback = build_wheels.build_wheels(
+        WINDOWS, windows_assets, tmp_path / "dist", "0.5.3-beta.7", "0.1.0-beta.2"
+    )
+    assert abi3.name == "secantusdb-0.5.3b7-cp310-abi3-win_amd64.whl"
+    assert fallback.name == "secantusdb-0.5.3b7-py3-none-win_amd64.whl"
+    dist_info = "secantusdb-0.5.3b7.dist-info"
+    for wheel, extension in ((abi3, True), (fallback, False)):
+        with zipfile.ZipFile(wheel) as zf:
+            names = set(zf.namelist())
+            assert "secantusdb/bin/secantusd-mdb.exe" in names
+            assert not any("secantusd-pg" in n for n in names)
+            assert ("secantusdb/_secantus_server.pyd" in names) is extension
+            assert not any(n.endswith(".so") for n in names)
+            entry_points = zf.read(f"{dist_info}/entry_points.txt").decode()
+            assert entry_points == "[console_scripts]\nsecantusd-mdb = secantusdb._cli:mongodb\n"
+
+
+def test_a_windows_secantusd_pg_goes_in_once_a_release_has_one(
+    windows_assets: Path, tmp_path: Path
+) -> None:
+    _archive(windows_assets, f"secantusd-pg-0.1.0-beta.2-{WINDOWS}", "secantusd-pg.exe", _pe())
+    abi3, _ = build_wheels.build_wheels(
+        WINDOWS, windows_assets, tmp_path / "dist", "0.5.3-beta.7", "0.1.0-beta.2"
+    )
+    with zipfile.ZipFile(abi3) as zf:
+        assert "secantusdb/bin/secantusd-pg.exe" in zf.namelist()
+        entry_points = zf.read("secantusdb-0.5.3b7.dist-info/entry_points.txt").decode()
+        assert "secantusd-pg = secantusdb._cli:postgres" in entry_points
+
+
+def test_linux_still_requires_secantusd_pg(assets: Path, tmp_path: Path) -> None:
+    (assets / f"secantusd-pg-0.1.0-beta.2-{TARGET}.tar.gz").unlink()
+    with pytest.raises(FileNotFoundError):
+        _build_both(assets, tmp_path / "dist")
 
 
 # --- the in-process mode, against a stand-in for the extension -------------

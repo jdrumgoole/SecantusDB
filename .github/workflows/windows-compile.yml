@@ -1,0 +1,140 @@
+name: Windows compile gate
+
+# A Windows signal per change (tasks/plan-windows-mdb.md, Phase 0.2). The full
+# Windows lane (test.yml's storage-engine cell) runs weekly: it builds the
+# PGO + LTO wheel and was the whole run's critical path, so it left the PR in
+# October and the push to main in November. Three red weeks followed, each a
+# POSIX-only API somewhere in the extension's dependency tree that nothing
+# compiled on Windows until the cron did (F1, 2026-12-02).
+#
+# This job only COMPILES, with `cargo check`: no linking, no PGO, no LTO, no
+# tests run. It catches the class of break that cost those weeks (a
+# `std::os::unix` import, an unguarded libc call, a `#[cfg(unix)]` item used
+# unguarded) on the PR that adds it. What it does not catch: a link error, a
+# test that fails on Windows, a Windows-only wrong answer -- the weekly lane
+# and the release build still own those.
+#
+# What it checks:
+#   - the WT-free workspace (`crates/`), every target, tests included;
+#   - the WiredTiger-linked crates the MongoDB server ships, every target:
+#     secantus-storage, secantus-storage-adapter, secantusdb;
+#   - the in-process extension, secantus-server-py, with its default
+#     features, so the PostgreSQL half it embeds is compiled too.
+# WiredTiger itself is built (lean, no SWIG) by `invoke rust-wt-build`, and
+# cached on the inputs that build reads.
+
+# The push to main is what warms the caches: a PR restores the caches its
+# base branch saved, never another PR's, and the cargo cache is saved on main
+# alone. Without it every PR ran cold (20 min on its first run, 2026-12-15).
+on:
+  pull_request:
+    paths:
+      - "crates/**"
+      - "vendor/wiredtiger"
+      - "cmake/**"
+      - "rust_tasks.py"
+      - ".github/workflows/windows-compile.yml"
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "vendor/wiredtiger"
+      - "cmake/**"
+      - "rust_tasks.py"
+      - ".github/workflows/windows-compile.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-compile-${{ github.ref }}
+  # Not on main: merges a few minutes apart would cancel each other before
+  # any of them saved the cache.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: cargo check (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TARGET_DIR: D:\cargo-target
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Checkout the WiredTiger submodule
+        shell: bash
+        run: >-
+          git submodule update --init --depth 1 vendor/wiredtiger ||
+          git submodule update --init vendor/wiredtiger
+
+      - name: Disable Defender real-time scanning
+        # It inspects every object file the build writes, on a VM that builds
+        # only this checkout. Best-effort.
+        shell: pwsh
+        run: |
+          try { Set-MpPreference -DisableRealtimeMonitoring $true }
+          catch { Write-Warning "could not disable Defender real-time scanning: $_" }
+
+      - name: Install toolchain
+        run: choco install -y ninja llvm
+      - name: Point bindgen at libclang
+        run: echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable
+      - name: Install uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78  # v7.6.0
+
+      - name: Key the WiredTiger build
+        id: wtkey
+        shell: bash
+        # Everything `invoke rust-wt-build` reads: the submodule, the patchers
+        # and their list (rust_tasks.py), and the runner image's compiler.
+        run: |
+          echo "wt=$(git rev-parse HEAD:vendor/wiredtiger)" >> "$GITHUB_OUTPUT"
+          echo "cfg=$(cat rust_tasks.py cmake/*.py | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo "img=${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+      - name: Restore the WiredTiger build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: build/rust-wt/wt-build
+          # NO restore-keys: exact key or cold build.
+          key: rustwt-${{ runner.os }}-${{ steps.wtkey.outputs.img }}-wt${{ steps.wtkey.outputs.wt }}-cfg${{ steps.wtkey.outputs.cfg }}
+
+      - name: Build WiredTiger (lean, no SWIG)
+        run: uv run --no-project --with invoke invoke rust-wt-build
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        with:
+          # One target dir for every workspace below.
+          workspaces: ". -> D:\\cargo-target"
+          # PR caches are readable by that PR alone; main's are read by all.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: cargo check
+        shell: bash
+        run: |
+          set -euo pipefail
+          wt="$PWD/build/rust-wt/wt-build"
+          export SECANTUS_WT_INCLUDE="$wt/include" SECANTUS_WT_LIB="$wt"
+          PYO3_PYTHON=$(uv python find 3.12)
+          export PYO3_PYTHON
+          start=$SECONDS
+          step() {
+            echo "::group::$*"
+            local t=$SECONDS
+            cargo check --locked "$@"
+            echo "::endgroup::"
+            echo "$* -- $((SECONDS - t))s"
+          }
+          step --manifest-path crates/Cargo.toml --workspace --all-targets
+          step --manifest-path crates/secantus-storage/Cargo.toml --all-targets
+          step --manifest-path crates/secantus-storage-adapter/Cargo.toml --all-targets
+          step --manifest-path crates/secantusdb/Cargo.toml --all-targets
+          step --manifest-path crates/secantus-server-py/Cargo.toml
+          echo "all checks: $((SECONDS - start))s"
