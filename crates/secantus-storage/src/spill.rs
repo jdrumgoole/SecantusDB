@@ -32,6 +32,34 @@ use crate::{Result, StorageError};
 /// The directory mongod keeps the spill engine in, under its dbpath.
 pub const SPILL_DIR: &[&str] = &["_tmp", "spilldb"];
 
+/// Remove a spill database whose creation a kill interrupted.
+///
+/// WiredTiger makes `WiredTiger.turtle` last, by renaming `WiredTiger.turtle.set`
+/// into place. A home with a `.set` and no turtle is taken for a rename a power
+/// failure cut short, and the `.set` is renamed into place; one the kill caught
+/// half-written then fails the open with `WiredTiger version reached EOF` and
+/// WiredTiger panics (`WT_TRY_SALVAGE`, the process aborts). The spill engine
+/// opens right after the server starts listening, so a `SIGKILL` a moment
+/// after the port answers can land in that window (RM-690's killed-server test,
+/// seen 2026-12-15 in about 1 start in 30 under load).
+///
+/// Nothing in the spill engine outlives the server: mongod 8.2.11 empties
+/// `<dbpath>/_tmp`, `spilldb` included, at startup (measured 2026-12-15: a
+/// planted torn `.set`, a stray file in `spilldb` and one in `_tmp` all gone
+/// after the start). A home with no turtle is therefore removed, and the open
+/// creates it afresh.
+fn discard_interrupted_create(home: &Path) -> Result<()> {
+    if !home.join("WiredTiger.turtle").exists() && home.exists() {
+        std::fs::remove_dir_all(home).map_err(|e| {
+            StorageError::Internal(format!(
+                "could not remove the spill engine's unfinished directory {}: {e}",
+                home.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
 /// A spill table's configuration: mongod's record store over a record-id
 /// key, zstd-compressed (`spillWiredTigerBlockCompressor`).
 const TABLE_CFG: &str =
@@ -232,6 +260,7 @@ impl SpillEngine {
         conn: &mut Option<Arc<Connection>>,
         config: &str,
     ) -> Result<(Arc<Connection>, i64)> {
+        discard_interrupted_create(&self.home)?;
         std::fs::create_dir_all(&self.home).map_err(|e| {
             StorageError::Internal(format!(
                 "could not create the spill engine's directory {}: {e}",
@@ -639,6 +668,25 @@ mod tests {
         }
         assert_eq!(tables, 1);
     }
+    /// A spill database a kill caught half-created (a torn
+    /// `WiredTiger.turtle.set`, no turtle) is made afresh, not renamed into
+    /// place by WiredTiger, which panics on it.
+    #[test]
+    fn opening_recreates_a_database_whose_creation_was_interrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SpillEngine::new(dir.path(), 100);
+        std::fs::create_dir_all(engine.home()).unwrap();
+        std::fs::write(
+            engine.home().join("WiredTiger.turtle.set"),
+            b"WiredTiger version string\nWiredT",
+        )
+        .unwrap();
+        std::fs::write(engine.home().join("WiredTiger.wt"), b"partial").unwrap();
+        assert_eq!(engine.open().unwrap().unwrap().dropped_idents, 0);
+        assert!(engine.home().join("WiredTiger.turtle").exists());
+        assert!(!engine.home().join("WiredTiger.turtle.set").exists());
+    }
+
     /// RM-305: the open counts what it dropped, for `Dropping spill
     /// idents`' `numIdents`.
     #[test]

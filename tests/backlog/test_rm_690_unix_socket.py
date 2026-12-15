@@ -38,6 +38,24 @@ SELECTION_MS = 30_000
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="no Unix socket on Windows")
 
 
+#: What each store held when its server last stopped, to put beside a
+#: restart's failure: a store a kill left half-written is the finding.
+_AT_STOP: dict[Path, str] = {}
+
+
+def _held(store: Path) -> str:
+    names = sorted(p for p in store.iterdir() if p.name.startswith("WiredTiger"))
+    held = ", ".join(f"{p.name}={p.stat().st_size}@{p.stat().st_mtime_ns}" for p in names)
+    return f"{time.time_ns()}: {held}"
+
+
+def _read(path: Path) -> str:
+    try:
+        return path.read_text(errors="replace")
+    except OSError as e:
+        return f"unreadable: {e}"
+
+
 class Server:
     """One server of ours: its process, port, socket path and store."""
 
@@ -59,12 +77,23 @@ class Server:
     def wait(self) -> None:
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
-            assert self.proc.poll() is None, (self.home / "log").read_text()[-2000:]
+            self._alive()
             with contextlib.suppress(OSError):
                 socket.create_connection(("127.0.0.1", self.port), timeout=1).close()
+                # Whatever answered on the port is this server only if it is
+                # still running: a port another process took answers too.
+                self._alive()
                 return
             time.sleep(0.1)
         raise AssertionError("the server never listened")
+
+    def _alive(self) -> None:
+        assert self.proc.poll() is None, (
+            f"exit {self.proc.returncode}; full log of {self.home}:\n"
+            + (self.home / "log").read_text(errors="replace")
+            + f"\nwhen the last server on this store stopped: {_AT_STOP.get(self.store)}"
+            + f"\nturtle: {_read(self.store / 'WiredTiger.turtle')!r}"
+        )
 
     def client(self) -> Any:
         """A client that stays on the socket. This server says it is a
@@ -87,6 +116,7 @@ class Server:
             self.proc.send_signal(sig)
             self.proc.wait(timeout=30)
         self.log.close()
+        _AT_STOP[self.store] = _held(self.store)
 
 
 @contextlib.contextmanager
@@ -123,8 +153,9 @@ def _both(run: Callable[[str], Any], want: Any) -> None:
     try:
         got = run("rust")
     except AssertionError as e:
-        got = f"did not start: {str(e)[:200]}"
-    assert got == want
+        got = f"did not start: {e}"
+    # The message, whole: pytest cuts a long `==` diff short.
+    assert got == want, f"{got}\nwanted {want}"
 
 
 @pytest.mark.backlog_fixed("RM-690")
