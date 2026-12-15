@@ -529,17 +529,26 @@ These are explicit non-goals. Don't add them without a reason.
       port of mongod's `RateLimiter`), and a `$currentOp` row its
       operation's `queues` and `currentQueue`
       (`tests/mongod_live/test_ingress_admission.py`). Open:
-      - where this server's ticket points differ from mongod's: a yield here
-        keeps its locks, so it keeps its ticket and takes no second
-        admission (mongod returns both and takes them again, RM-1101).
-        Measured 2026-12-15 (mongod 8.2.11, `internalQueryExecYieldIterations`
-        100 and the period off, a 1,000-document `update_many`, `delete_many`
-        or `find`): 10 yields and 12 execution admissions, a write's locks
-        and flow control ticket taken 11 times; this server has no
-        `internalQueryExecYieldIterations` (its yields are by time alone, so
-        a test of the second admission is racy on a slow build) and keeps one
-        ticket through its yields. A deterministic gap test needs that
-        parameter, counted in mongod's work units (`ElapsedTracker`), first.
+      - where this server's ticket points differ from mongod's. A plan
+        executor's yield returns the operation's locks, flow control ticket
+        and execution ticket and takes them again, a second admission for
+        each, and this server counts its executors' `work()` calls as
+        mongod's `ElapsedTracker` does (`internalQueryExecYieldIterations`
+        and the period, 2026-12-15, RM-355;
+        `tests/mongod_live/test_yield_iterations.py`): a `find`, `update`,
+        `delete`, `distinct` or `findAndModify` over a scan, an index scan
+        or a sort, and a classic `$match`-only pipeline, yield and admit as
+        mongod's do (a 1,000-document `update_many`, `delete_many` or `find`
+        at 100 iterations: 10 yields, 12 execution admissions, locks and
+        flow control tickets taken 11 times). Still open: a pipeline mongod
+        runs in SBE pings its executor once more for each row it returns
+        and once at its end (measured 2026-12-15 with 1 iteration, which
+        makes `numYields` the pings: a `$group` of three groups over `n`
+        documents `n + 5`, a `count_documents` `n + 3`, a one-group `$group`
+        `n + 3`, an SBE `$sort` `2n + 2`), which this server's aggregate
+        yields do not add, and a yield inside a pipeline's cursor stage
+        (`read_yields`) takes no second admission, as the cursor stage
+        takes its global IS for the buffer and lets it go.
         Since 2026-11-17 an `update` or `delete` statement takes its round
         as it runs and lets it go before its line reads its statistics, as
         mongod's does; a retryable one still holds every round to the end
@@ -676,7 +685,7 @@ These are explicit non-goals. Don't add them without a reason.
         needs that failpoint (or a build slow enough to observe) first.
       **Decided (Joe, 2026-11-08): build mongod's execution admission control in full, the faithful option: the ingress controller, then the read and write ticket pools with `throughputProbing` (replacing `admission.rs`'s opt-in write tickets), then the per-command admission counts, so the concurrency cap is on by default as on mongod. Several PRs, in that order.** The ingress controller landed 2026-11-08, the ticket pools 2026-11-09, and the per-command admission counts on the line 2026-11-09; what is left is above.
       Backlog-ID: RM-355
-      Verify: none -- what is left (a yield's second admission, the JournalFlusher's grants, the index build's two rows) needs a failpoint or a server-wide count that is racy; no deterministic gap test can show it
+      Verify: none -- what is left (the SBE pipelines' pings, the JournalFlusher's grants, the index build's two rows) needs a failpoint or a server-wide count that is racy; no deterministic gap test can show it
 - [ ] **mongod's `validate` sometimes warns on `config.image_collection`'s
       `_id_` after this server served a mongod-written store.** In
       `test_secantus_serves_the_phase_0b_store_mongod_wrote` (RM-723's

@@ -382,6 +382,10 @@ const SETTABLE: &[(&str, ParamKind)] = &[
     // How long a plan executor runs between yields, each its interrupt
     // check (`secantus_core::deadline::check`, RM-360).
     (YIELD_PERIOD_MS, ParamKind::Int32AtLeast(0)),
+    // How many `work()` calls of a plan executor pass between its yields
+    // (`ElapsedTracker`'s hits between marks, RM-355); any int, a negative
+    // one leaves the period alone to decide.
+    (YIELD_ITERATIONS, ParamKind::Int32AtLeast(i32::MIN)),
     // An index build's sorters keep at most this much in memory before
     // spilling to `<dbpath>/_tmp` (RM-187), read by every build.
     (
@@ -560,6 +564,9 @@ impl ServerParams {
         };
         if let (YIELD_PERIOD_MS, Bson::Int32(ms)) = (name, &value) {
             secantus_core::deadline::set_yield_period_ms(i64::from(*ms));
+        }
+        if let (YIELD_ITERATIONS, Bson::Int32(n)) = (name, &value) {
+            secantus_core::deadline::set_yield_iterations(*n);
         }
         self.set(name, value);
     }
@@ -804,6 +811,9 @@ const SBE_GROUP_BUDGET: &str =
 
 /// How long a plan executor runs between yields, also set at startup.
 const YIELD_PERIOD_MS: &str = "internalQueryExecYieldPeriodMS";
+/// How many work units of a plan executor pass between its yields, also set
+/// at startup.
+const YIELD_ITERATIONS: &str = "internalQueryExecYieldIterations";
 
 /// A whole number given to `--setParameter`, as mongod's `NumberParser`
 /// reads one with no base named: `0x` is hexadecimal and a leading `0`
@@ -907,6 +917,7 @@ pub fn parse_startup_parameter(
     if name == crate::ftdc::PERIOD_PARAMETER
         || name == crate::ftdc_file::CAPTURE_FREQUENCY
         || name == YIELD_PERIOD_MS
+        || name == YIELD_ITERATIONS
     {
         // An int of at least its runtime minimum (mongod 8.2.11, 2026-11-30;
         // the yield period 2026-12-01).
@@ -1416,6 +1427,9 @@ pub fn set_parameter(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
                 }
                 (YIELD_PERIOD_MS, Bson::Int32(ms)) => {
                     secantus_core::deadline::set_yield_period_ms(i64::from(*ms));
+                }
+                (YIELD_ITERATIONS, Bson::Int32(n)) => {
+                    secantus_core::deadline::set_yield_iterations(*n);
                 }
                 ("internalQueryStatsRateLimit", Bson::Int32(n)) => {
                     if let Some(s) = store.as_ref() {

@@ -2539,6 +2539,14 @@ pub(crate) struct Stream {
     /// The plan is the plan cache's, run under mongod's CACHED_PLAN
     /// ([`Stream::buffer_trial`]).
     cached: Option<CachedRun>,
+    /// The plan the read runs, whose root's works are the executor's
+    /// `work()` calls, and how many of them were pinged to the yield
+    /// policy ([`Stream::ping_works`], `internalQueryExecYieldIterations`).
+    plan: Option<Node>,
+    pinged: i64,
+    /// Reads past this point are not the plan executor's (a write's
+    /// candidates, read for the store and not counted): no pings.
+    pings_off: bool,
 }
 
 /// mongod's CACHED_PLAN over the plan its plan cache held (RM-458): it
@@ -2681,6 +2689,7 @@ impl Stream {
                 below.skip = skip;
                 below.skip_given = skip;
                 below.limit = limit;
+                below.plan = Some(plan.clone());
                 return Ok(Some(below));
             }
         }
@@ -2749,6 +2758,9 @@ impl Stream {
             ran_out: false,
             drains: false,
             cached: None,
+            plan: Some(plan.clone()),
+            pinged: 0,
+            pings_off: false,
         }))
     }
 
@@ -2800,6 +2812,9 @@ impl Stream {
             ran_out: false,
             drains: false,
             cached: None,
+            plan: None,
+            pinged: 0,
+            pings_off: false,
         }
     }
 
@@ -2850,6 +2865,9 @@ impl Stream {
             ran_out: false,
             drains: false,
             cached: None,
+            plan: Some(input.clone()),
+            pinged: 0,
+            pings_off: false,
         }))
     }
 
@@ -3060,6 +3078,12 @@ impl Stream {
     /// (measured 8.2.11: UPDATE and LIMIT each `works: 1`, RM-474).
     pub(crate) fn for_write(&mut self) {
         self.write = true;
+    }
+
+    /// The reads from here on are not the plan executor's `work()` calls
+    /// (see [`Stream::ping_works`]).
+    pub(crate) fn without_pings(&mut self) {
+        self.pings_off = true;
     }
 
     /// The next of a write's documents, read as mongod's write stage pulls
@@ -3276,6 +3300,31 @@ impl Stream {
         (keys, docs)
     }
 
+    /// The executor's `work()` calls since the last batch, each preceded
+    /// by mongod's `shouldYieldOrInterrupt`: one ping of its yield policy,
+    /// which yields once `internalQueryExecYieldIterations` of them have
+    /// passed. The works are the root stage's, counted as its statistics
+    /// count them (RM-355).
+    fn ping_works(&mut self) -> Result<(), StorageError> {
+        if secantus_core::deadline::yield_iterations() < 0 || self.pings_off {
+            return Ok(());
+        }
+        let Some(plan) = &self.plan else {
+            return Ok(());
+        };
+        let Some(report) = self.report_with(plan, Yields::default()) else {
+            return Ok(());
+        };
+        let works = report.works;
+        let new = works - self.pinged;
+        self.pinged = works;
+        // A `getMore` starts the executor's tracker again (measured on
+        // mongod 8.2.11, 2026-12-15: batches of 60 over 250 documents, with
+        // 100 iterations, never yield): the pings are an operation's.
+        secantus_core::deadline::work_units(new).map_err(|_| out_of_time())?;
+        Ok(())
+    }
+
     fn batch(
         &mut self,
         storage: &dyn Storage,
@@ -3286,6 +3335,7 @@ impl Stream {
     ) -> Result<Batch, StorageError> {
         (self.keys, self.docs) = std::mem::take(&mut self.carried);
         let result = self.fill(storage, want, max_bytes, reaching, weigh);
+        let result = result.and_then(|out| self.ping_works().map(|()| out));
         // The batch is over: every stage yields, keeping only its position;
         // what was read ahead is read again by the next batch, and counted
         // there.

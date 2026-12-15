@@ -84,6 +84,9 @@ thread_local! {
         std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
     /// When the running operation last yielded, or began (see [`check`]).
     static YIELD_MARK: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// The yield tracker's pings since the operation last yielded, or
+    /// began (see [`interval_has_elapsed`]).
+    static YIELD_PINGS: Cell<i32> = const { Cell::new(0) };
     /// Whether the running operation reads with no plan executor, so that
     /// no clock makes it check or yield (see [`own_checks_only`]).
     static OWN_CHECKS_ONLY: Cell<bool> = const { Cell::new(false) };
@@ -108,9 +111,15 @@ pub type Relock = std::rc::Rc<dyn Fn() -> Result<(), MaxTimeMsExpired>>;
 
 /// mongod's `internalQueryExecYieldPeriodMS`: a plan executor yields --
 /// and checks for interrupt -- once this long has passed since it last
-/// yielded (`PlanYieldPolicy`, 8.2; `internalQueryExecYieldIterations` is
-/// -1 there, so time is the only trigger).
+/// yielded (`PlanYieldPolicy`'s `ElapsedTracker`, 8.2).
 static YIELD_PERIOD_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(10);
+
+/// mongod's `internalQueryExecYieldIterations` (an int, no validator, -1 by
+/// default): a plan executor also yields once it has asked
+/// `shouldYieldOrInterrupt` this many times, one for each `work()` call of
+/// its plan (`ElapsedTracker::intervalHasElapsed`). Negative, only the
+/// period decides.
+static YIELD_ITERATIONS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
 /// mongod's `ExpressionContext::InterruptChecker::kInterruptCheckPeriod`.
 const EXPRESSION_CHECK_PERIOD: u32 = 128;
@@ -125,12 +134,63 @@ pub fn set_yield_period_ms(ms: i64) -> i64 {
     YIELD_PERIOD_MS.swap(ms, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The yield iterations (`internalQueryExecYieldIterations`), -1 by default.
+pub fn yield_iterations() -> i32 {
+    YIELD_ITERATIONS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Set the yield iterations, as `setParameter` does; returns the old one.
+pub fn set_yield_iterations(n: i32) -> i32 {
+    YIELD_ITERATIONS.swap(n, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whole milliseconds from `last` to `now`, as `ElapsedTracker` reads its
+/// clock (`Date_t`, in milliseconds); none when `last` is still to come.
+fn elapsed_ms(last: Instant, now: Instant) -> u64 {
+    now.saturating_duration_since(last).as_millis() as u64
+}
+
+/// mongod's `ElapsedTracker::intervalHasElapsed`: true once
+/// `internalQueryExecYieldIterations` pings have been made or more than
+/// `internalQueryExecYieldPeriodMS` milliseconds have passed since the last
+/// true (or since the tracker was reset), and then starts both again.
+/// `ping`: the call is one of the plan executor's `work()` calls (see
+/// [`work_units`]) and counts; a poll of the clock ([`check`]) does not.
+fn interval_has_elapsed(period: i64, iterations: i32, ping: bool) -> bool {
+    if ping && iterations >= 0 {
+        let pings = YIELD_PINGS.with(|p| {
+            let n = p.get().saturating_add(1);
+            p.set(n);
+            n
+        });
+        if pings >= iterations {
+            YIELD_PINGS.with(|p| p.set(0));
+            YIELD_MARK.with(|m| m.set(Some(Instant::now())));
+            return true;
+        }
+    }
+    let now = Instant::now();
+    YIELD_MARK.with(|m| match m.get() {
+        Some(last) if i128::from(elapsed_ms(last, now)) > i128::from(period) => {
+            m.set(Some(now));
+            YIELD_PINGS.with(|p| p.set(0));
+            true
+        }
+        Some(_) => false,
+        None => {
+            m.set(Some(now));
+            false
+        }
+    })
+}
+
 /// An operation begins on this thread: no interrupt checks, no yields, and
 /// its yield clock starts now.
 pub fn begin_operation() {
     CHECKS.with(|c| c.store(0, std::sync::atomic::Ordering::Relaxed));
     YIELDS.with(|c| c.set(0));
     YIELD_MARK.with(|m| m.set(Some(Instant::now())));
+    YIELD_PINGS.with(|p| p.set(0));
     INTERRUPT_TICKS.with(|t| t.set(0));
     EXPRESSION_TICK.with(|t| t.set(EXPRESSION_CHECK_PERIOD));
     UNMATCHED.with(|u| u.set(false));
@@ -145,6 +205,7 @@ pub fn begin_operation() {
 /// documents; measured 8.2.11, 2026-12-01, RM-609).
 pub fn start_yield_clock() {
     YIELD_MARK.with(|m| m.set(Some(Instant::now())));
+    YIELD_PINGS.with(|p| p.set(0));
 }
 
 /// mongod's `OperationContext::checkForInterruptNoAssert`: counts one
@@ -596,22 +657,35 @@ pub fn yield_point() -> Result<bool, MaxTimeMsExpired> {
     if period < 0 || OWN_CHECKS_ONLY.with(Cell::get) {
         return Ok(false);
     }
-    let now = Instant::now();
-    let due = YIELD_MARK.with(|m| match m.get() {
-        Some(last) if now.duration_since(last) >= Duration::from_millis(period as u64) => {
-            m.set(Some(now));
-            true
-        }
-        Some(_) => false,
-        None => {
-            m.set(Some(now));
-            false
-        }
-    });
-    if !due {
+    if !interval_has_elapsed(period, yield_iterations(), false) {
         return Ok(false);
     }
     relock()
+}
+
+/// A plan executor made `n` calls of `work()`: mongod asks its
+/// `PlanYieldPolicy::shouldYieldOrInterrupt` before each, which is one ping
+/// of the `ElapsedTracker`, and the executor yields -- checks for interrupt,
+/// and takes the statement's locks again -- each time it says so
+/// (`internalQueryExecYieldIterations`). Only what a plan's stages counted
+/// as works is a ping; the polls of [`check`] are not. With no iterations
+/// set the period decides, and [`check`] has polled it already. True when
+/// the statement yielded.
+pub fn work_units(n: i64) -> Result<bool, MaxTimeMsExpired> {
+    work_units_with(n, yield_iterations(), yield_period_ms())
+}
+
+fn work_units_with(n: i64, iterations: i32, period: i64) -> Result<bool, MaxTimeMsExpired> {
+    if iterations < 0 || period < 0 || OWN_CHECKS_ONLY.with(Cell::get) {
+        return Ok(false);
+    }
+    let mut yielded = false;
+    for _ in 0..n {
+        if interval_has_elapsed(period, iterations, true) {
+            yielded |= relock()?;
+        }
+    }
+    Ok(yielded)
 }
 
 /// A yield a plan asks for whatever the clock says (`NEED_YIELD`): a
@@ -620,6 +694,7 @@ pub fn yield_point() -> Result<bool, MaxTimeMsExpired> {
 /// operation checks for interrupt and takes its locks again.
 pub fn yield_now() -> Result<bool, MaxTimeMsExpired> {
     YIELD_MARK.with(|m| m.set(Some(Instant::now())));
+    YIELD_PINGS.with(|p| p.set(0));
     relock()
 }
 
@@ -661,6 +736,54 @@ mod tests {
         assert!(left <= 10.0, "{left}");
         let _g = arm_since(since, Some(40));
         assert!(expired());
+    }
+
+    /// mongod's `ElapsedTracker`: the iterations yield on the call that
+    /// makes them, the pings start again at each yield, a clock poll is no
+    /// ping, and a negative setting leaves the period alone to decide. The
+    /// settings are given, not the process's, which other tests read.
+    #[test]
+    fn work_units_yield_every_iterations_pings() {
+        use std::rc::Rc;
+        const DAY: i64 = 86_400_000;
+        begin_operation();
+        let relocks = Rc::new(Cell::new(0));
+        let seen = relocks.clone();
+        let _hook = yield_with(Rc::new(move || {
+            seen.set(seen.get() + 1);
+            Ok(())
+        }));
+        // No iterations: pings are nothing, and the period is a day.
+        assert_eq!(work_units_with(1000, -1, DAY), Ok(false));
+        assert_eq!(yields(), 0);
+        // 100 iterations: 1,001 works yield ten times, polls of the clock
+        // between them adding no ping.
+        begin_operation();
+        YIELD_MARK.with(|m| m.set(Some(Instant::now() + Duration::from_secs(3600))));
+        for _ in 0..POLL_EVERY * 2 {
+            check().unwrap();
+        }
+        assert_eq!(work_units_with(99, 100, DAY), Ok(false));
+        assert_eq!(work_units_with(1, 100, DAY), Ok(true), "the hundredth ping");
+        assert_eq!(work_units_with(901, 100, DAY), Ok(true));
+        assert_eq!(yields(), 10);
+        assert_eq!(relocks.get(), 10);
+        // Zero iterations: every ping yields.
+        begin_operation();
+        work_units_with(3, 0, DAY).unwrap();
+        assert_eq!(yields(), 3);
+        // The clock yields too, with the pings out of reach: more than the
+        // period since the last yield, in whole milliseconds.
+        begin_operation();
+        YIELD_MARK.with(|m| m.set(Some(Instant::now() - Duration::from_millis(30))));
+        assert_eq!(work_units_with(1, i32::MAX, 10), Ok(true));
+        assert_eq!(work_units_with(1, i32::MAX, 10), Ok(false));
+        // A kill ends the operation at the yield's check.
+        begin_operation();
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let _kill = watch_interrupt(flag);
+        assert_eq!(work_units_with(1, 2, DAY), Ok(false));
+        assert_eq!(work_units_with(1, 2, DAY), Err(MaxTimeMsExpired));
     }
 
     /// Nothing armed must cost nothing and never fire — the fast path every
