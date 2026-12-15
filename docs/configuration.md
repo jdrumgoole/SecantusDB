@@ -232,6 +232,17 @@ overrides. The mapping:
 | `[tls] ca_file` | `--tls-ca-file` |
 | `[tls] require_client_cert` | `--tls-require-client-cert` |
 
+Some of mongod's own flags are taken as mongod takes them, with no TOML
+key, and `getCmdLineOpts` reports them under mongod's paths:
+
+| mongod flag | what it does |
+|---|---|
+| `--logpath FILE`, `--logappend` | the server's output goes to `FILE`; an existing one is renamed `FILE.<UTC time>` unless `--logappend` is given, and `logRotate` renames it the same way |
+| `--wiredTigerCollectionBlockCompressor` | `none`, `snappy` (the default), `zlib` or `zstd` for new collections |
+| `--wiredTigerJournalCompressor` | the same four for the journal |
+| `--wiredTigerIndexPrefixCompression` | prefix compression for new indexes (default `true`) |
+| `--install`, `--remove`, `--reinstall`, `--serviceName`, ... | Windows only: a Service Control Manager service ([Production](production.md#windows-service)) |
+
 `[storage] ttl_sweep_seconds` is file-only — it's mostly relevant
 for tests that need deterministic TTL timing, which already drive
 expiry through `prune_ttl(now=...)` directly.

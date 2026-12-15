@@ -14,10 +14,11 @@ on `win-portable-store`"), and Phase 8 and Phase 0.2's gate on
 `win-wheel-pgo` (see "Done on `win-wheel-pgo`"). Joe settled the last
 two questions on 2026-12-15 (Decisions 5 and 6): the compile gate runs on
 PRs, and the full Windows lane stays weekly. **Every phase of this plan is
-done.** What it filed and left open is in the backlog: RM-10014 (mongod's
-`--wiredTigerCollectionBlockCompressor`), RM-10021 (mongod's Windows
-service flags), RM-137 (the WiredTiger build cost) and RP-2116 (the
-Windows collation comparator). **The weekly Windows lane is green**
+done**, and so are two items it filed, on `win-mongod-flags` (see "Done on
+`win-mongod-flags`"): RM-10014 (mongod's
+`--wiredTigerCollectionBlockCompressor`) and RM-10021 (mongod's Windows
+service flags). What it filed and left open is in the backlog: RM-137 (the
+WiredTiger build cost) and RP-2116 (the Windows collation comparator). **The weekly Windows lane is green**
 since 2026-12-14 (run 49227818105): every pytest step reported its summary
 (9 + 5 skipped, 8 + 1 skipped, 79, 1262 + 5 skipped, 15), the skips being
 the PG half for want of a `secantusd-pg.exe` and RM-730's service tests.
@@ -376,8 +377,9 @@ account question was settled by measurement and Joe (see "Done on
   for want of a `secantusd-pg.exe`), plus a 50-kill MongoDB loop here (see
   the PR). `tests/server_process.py` gives them a graceful stop and the
   bounded held-lock retry on restart. The harness-wide graceful stop (the
-  "Test harnesses stop servers with `terminate()`" item above) is still open
-  for the other harnesses (`rust_mongo_server`, the smoke tests' own copies).
+  "Test harnesses stop servers with `terminate()`" item above) was still open
+  then for the other harnesses (`rust_mongo_server`, the smoke tests' own
+  copies); done since, in the next bullet.
   The Windows step is `Crash durability of secantusd-mdb (Windows)` in
   `test.yml`'s storage-engine job.
 - **Graceful stops in the backlog harness:** `rust_mongo_server`
@@ -417,9 +419,9 @@ account question was settled by measurement and Joe (see "Done on
   mongod's `validate` warning "actively in use"), then **70 passed**. It
   now runs on Windows in CI (`Store hand-off with mongod 8.2.11 (Windows)`,
   with mongod.exe 8.2.11 from MongoDB's archive, checksum-pinned and
-  cached). Still open for Phase 4: a store written on Linux opened on
-  Windows and the reverse (it needs a store fixture carried between
-  runners), and the wire-compression check.
+  cached). Still open for Phase 4 then, done since on `win-portable-store`
+  (see "Done on `win-portable-store`"): a store written on Linux opened on
+  Windows and the reverse, and the wire-compression check.
 
 ## Done on `win-enotsup` (2026-12-14)
 
@@ -473,12 +475,13 @@ account question was settled by measurement and Joe (see "Done on
   pre-zlib binary fails all three zlib tests on their assertions. Both
   files run in the Windows hand-off step. lz4 stays off on Windows: mongod
   refuses it there too.
-- **Found, filed: RM-10014.** mongod's `--wiredTigerCollectionBlockCompressor`
-  is refused at start-up ("unknown argument"); the server's own
-  `--block-compressor` takes `lz4|zlib|none`, not mongod's
-  `none|snappy|zlib|zstd`. Not Windows-specific.
-- **Still open for Phase 4:** a store written on Linux opened on Windows and
-  the reverse (a store fixture carried between runners), and the wire
+- **Found, filed: RM-10014** (closed on `win-mongod-flags`).
+  mongod's `--wiredTigerCollectionBlockCompressor` was refused at start-up
+  ("unknown argument"); the server's own `--block-compressor` took
+  `lz4|zlib|none`, not mongod's `none|snappy|zlib|zstd`. Not
+  Windows-specific.
+- **Still open for Phase 4 then, done since on `win-portable-store`:** a
+  store written on Linux opened on Windows and the reverse, and the wire
   compression check against Windows mongod.
 
 ## Done on `win-service` (2026-12-14)
@@ -523,10 +526,43 @@ account question was settled by measurement and Joe (see "Done on
   `mongod.lock` empty -- in `test_windows_service_serves_and_stops_cleanly`,
   which runs where `SECANTUS_TEST_WINDOWS_SERVICE=1` (the Windows lane's
   elevated runner).
-- **Not done, filed as RM-10021:** mongod's own service flags
-  (`--install`, `--serviceName`, `--serviceUser` / `--servicePassword`, ...)
-  are refused; only the one LocalSystem service exists. PRESHUTDOWN at a real system
+- **Filed as RM-10021, closed on `win-mongod-flags`:** mongod's own
+  service flags (`--install`, `--serviceName`, `--serviceUser` /
+  `--servicePassword`, ...) were refused. PRESHUTDOWN at a real system
   shutdown is not exercised by any test.
+
+## Done on `win-mongod-flags` (2026-12-15)
+
+The two mongod options the plan's work found refused.
+
+- **RM-10014, mongod's WiredTiger compression options.**
+  `--wiredTigerCollectionBlockCompressor`, `--wiredTigerJournalCompressor`
+  and `--wiredTigerIndexPrefixCompression` are taken as mongod 8.2.11 takes
+  them, refused as it refuses them (exit 1 with its message for a bad
+  compressor, exit 2 for a bad boolean), and reported by `getCmdLineOpts`
+  under mongod's paths. `--block-compressor` takes snappy and zstd too,
+  refuses lz4 on Windows (as WiredTiger there has none), and writes `none`
+  into the creation string as mongod does. Checked against mongod in
+  `tests/backlog/test_rm_collection_block_compressor.py` (12 cases).
+- **RM-10021, mongod's Windows service flags.** `--install`, `--reinstall`,
+  `--remove`, `--serviceName`, `--serviceDisplayName`,
+  `--serviceDescription`, `--serviceUser` and `--servicePassword`, as
+  mongod's `ntservice.cpp` (r8.2.11) implements them: the service runs this
+  binary with the command line given, minus the service options, plus
+  `--service`; it is not started; `--install` needs a log file (exit 2) and
+  an absolute store (exit 1, checked first); a refusal from the Service
+  Control Manager is exit 20. `--logpath` and `--logappend` came with them,
+  since mongod's `--install` needs a log file: an existing log is renamed
+  aside with the UTC time unless `--logappend` is given. Two choices are
+  this server's: the default service name is `secantusd-mdb`, the one
+  `service install` registers, rather than mongod's `MongoDB`, so a
+  machine can hold both and `service status` sees either; and with no
+  `--dbpath`, `--install` writes the absolute default store into the
+  command line, as mongod's default (`\data\db`) is already absolute.
+  Compared with mongod in a standard prompt in
+  `tests/backlog/test_rm_windows_service_options.py` (5 cases);
+  **the install cycle runs on CI only**, on the elevated runner, in
+  `tests/test_rust_binary_smoke.py::test_mongods_install_flags_make_a_service`.
 
 ## Done on `win-portable-store` (2026-12-15)
 
@@ -660,6 +696,17 @@ account question was settled by measurement and Joe (see "Done on
     release builds for Windows yet. `PostgresServer()` raises a
     `FileNotFoundError` that names it.
   - A new `source_ref` input lets a dry run build a branch.
+  - **The Windows half of `publish-pypi.yml` was run by hand on
+    2026-12-15**, before any release reaches it: `build_wheels.py` built the
+    `win_amd64` pair from release dry run 49468477031's archives (version
+    `0.5.3b199`), and the `smoke win_amd64` job's two steps ran on Windows
+    11 in fresh venvs outside the checkout. On CPython 3.12 the abi3 wheel
+    served in-process and as a child process, stopped cleanly and reopened,
+    held two in-process servers and the lock, and named the missing
+    `secantusd-pg`. On free-threaded 3.13t the `py3-none` wheel refused the
+    in-process server by name and served as a child process. The job itself
+    first runs on Actions with the next `secantusdb-v*` release; nothing was
+    published.
 - **Fixed in the launcher for Windows** (`packaging/pypi/secantusdb/`):
   - `binary_path` finds `.exe`.
   - A child-process server is started in its own process group and stopped
@@ -681,7 +728,11 @@ account question was settled by measurement and Joe (see "Done on
     2m22s. The PR's Tests workflow takes about 35 min, so the gate, in
     parallel, adds no wall time, and the repository is public, so it costs
     no paid minutes. A push to main touching the same paths runs it too, to
-    save the caches PRs restore: a PR cannot use another PR's.
+    save the caches PRs restore: a PR cannot use another PR's. Its first
+    main run (49497562777) took 13.5 min. A PR that restored those caches
+    (#3775, run 49505944350: WiredTiger and cargo both restored) took 15
+    min, most of it the check of what the change touched, which there
+    was `secantus-server` and everything above it.
   - Run locally on main before #3767, it caught a real break: `secantus-storage`'s
     `drop_chunk.rs` used `std::os::unix::process::ExitStatusExt` (fixed by
     #3767's `self_kill` helper).

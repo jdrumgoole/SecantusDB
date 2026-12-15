@@ -189,7 +189,7 @@ pub fn mongod_log_config(config: &str) -> String {
             .split(',')
             .any(|kv| kv.trim_start().starts_with("compressor="))
         {
-            extra.push_str("compressor=snappy,");
+            extra.push_str(&format!("compressor={},", journal_compressor()));
         }
         if body.is_empty() {
             extra.pop();
@@ -201,9 +201,23 @@ pub fn mongod_log_config(config: &str) -> String {
         if !out.is_empty() {
             out.push(',');
         }
-        out.push_str("log=(enabled=true,path=journal,compressor=snappy)");
+        out.push_str(&format!(
+            "log=(enabled=true,path=journal,compressor={})",
+            journal_compressor()
+        ));
     }
     out
+}
+
+/// The journal's compressor: snappy, mongod's default, or what
+/// `SECANTUS_JOURNAL_COMPRESSOR` names (`secantusd-mdb
+/// --wiredTigerJournalCompressor`, which takes mongod's four: none, snappy,
+/// zlib, zstd; RM-10014).
+fn journal_compressor() -> String {
+    std::env::var("SECANTUS_JOURNAL_COMPRESSOR")
+        .ok()
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "snappy".to_string())
 }
 
 /// The refusal of a store mongod wrote, naming what in it this server

@@ -501,17 +501,31 @@ fn unknown_key(table: &str, key: &str, label: &str) -> String {
     format!("{label}: unknown key [{table}].{key:?}")
 }
 
-/// A block compressor the bundled WiredTiger has built in: lz4 (the
-/// default) or zlib (1.9x less disk on incompressible content, measured
-/// 2026-08-22), or none. The Windows build links no compressor, so only `none`
-/// is usable there.
+/// The collection compressors mongod 8.2.11 takes
+/// (`--wiredTigerCollectionBlockCompressor`,
+/// `storage.wiredTiger.collectionConfig.blockCompressor`), all built into
+/// the bundled WiredTiger on every platform, as mongod's are.
+pub const MONGOD_BLOCK_COMPRESSORS: [&str; 4] = ["none", "snappy", "zlib", "zstd"];
+
+/// mongod 8.2.11's refusal of any other value, word for word.
+pub const MONGOD_COMPRESSOR_REFUSAL: &str =
+    "Compression option must be one of: 'none', 'snappy', 'zlib', or 'zstd'";
+
+/// A block compressor the bundled WiredTiger has built in: mongod's four
+/// (snappy, the default, zlib, zstd and none) and, off Windows, lz4, which
+/// mongod does not offer (`--block-compressor`, `[storage] block_compressor`).
 pub fn block_compressor(name: &str) -> Result<String, String> {
-    match name {
-        "lz4" | "zlib" | "none" => Ok(name.to_string()),
-        other => Err(format!(
-            "block_compressor must be one of lz4, zlib, none; got {other:?}"
-        )),
+    if MONGOD_BLOCK_COMPRESSORS.contains(&name) || (name == "lz4" && !cfg!(windows)) {
+        return Ok(name.to_string());
     }
+    let offered = if cfg!(windows) {
+        "none, snappy, zlib, zstd"
+    } else {
+        "lz4, none, snappy, zlib, zstd"
+    };
+    Err(format!(
+        "block_compressor must be one of {offered}; got {name:?}"
+    ))
 }
 
 fn as_string(v: &toml::Value, table: &str, key: &str, label: &str) -> Result<String, String> {

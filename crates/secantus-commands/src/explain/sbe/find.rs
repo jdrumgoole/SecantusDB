@@ -732,6 +732,7 @@ pub(super) fn unsorted(
         filter: front.filter.clone(),
         skip: front.skip,
         limit: 0,
+        spent: false,
         seek: front.seek.clone(),
     };
     let Scanned {
@@ -1032,6 +1033,7 @@ pub(super) fn sorted(
         filter: front.filter.clone(),
         skip: 0,
         limit: 0,
+        spent: false,
         seek: front.seek.clone(),
     };
     let mut read: BTreeSet<String> = keys.iter().map(|(f, _)| path_root(f).to_string()).collect();
@@ -1936,6 +1938,7 @@ mod tests {
             parsed,
             skip,
             limit,
+            spent: false,
             seek: None,
         }
     }
@@ -2228,6 +2231,7 @@ mod tests {
             parsed,
             skip,
             limit,
+            spent: false,
             seek: None,
         }
     }
