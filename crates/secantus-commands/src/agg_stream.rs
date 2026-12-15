@@ -569,11 +569,12 @@ struct PipelineLookup<'a> {
     /// (`DocumentSourceSequentialDocumentCache::doOptimizeAt`, RM-1101), of
     /// that many stages in all.
     prefix: Option<(usize, usize)>,
-    /// The count of a `$limit` behind the first correlated stage, with
-    /// stages between that pass one document for each: the cache is
-    /// frozen only when its source runs dry, which a `$limit` that has its
-    /// count before then never makes it do (see `run_sub_pipeline`).
-    suffix_limit: Option<usize>,
+    /// A `$limit` stands behind the first correlated stage, among stages
+    /// that map, match or skip: the cache is frozen only when its source
+    /// runs dry, which a `$limit` that has its count before then never makes
+    /// it do, so whether it freezes depends on how many documents the stages
+    /// ahead of it pass on (see `run_sub_pipeline`).
+    suffix_limited: bool,
 }
 
 /// The collection a `$lookup`'s `from` reads and the stages of the views
@@ -673,21 +674,6 @@ fn pipeline_lookup<'a>(
     if !front.iter().all(runs) || !counts_blocking(tail) {
         return None;
     }
-    // The optimizer drops a `$replaceRoot` / `$replaceWith` of `$$ROOT` that
-    // opens the pipeline, but mongod places the sequential document cache
-    // before it does, so the cache's prefix still holds the stage: not
-    // modelled (measured 8.2.11, 2026-12-14: `[{$replaceWith: "$$ROOT"},
-    // {$addFields: {z: "$$v"}}]` over 30 local documents counts 28, as any
-    // one stage ahead of the cache does).
-    if user.first().is_some_and(|s| {
-        s.as_document().is_some_and(|d| {
-            d.get("$replaceWith").is_some_and(is_root_path)
-                || d.get_document("$replaceRoot")
-                    .is_ok_and(|r| r.get("newRoot").is_some_and(is_root_path))
-        })
-    }) {
-        return None;
-    }
     let let_spec = spec.get_document("let").ok();
     let uses = |s: &Bson| crate::aggregate::uses_variable(s, let_spec);
     let once = joins.is_none() && !pipeline.iter().any(uses);
@@ -697,7 +683,15 @@ fn pipeline_lookup<'a>(
     // the first stage is that one (measured 8.2.11, 2026-12-11: `[{$match:
     // {y: 1}}, {$match: {$expr: ...$$v}}]` counts as the one `$match`, no
     // cache serving its first).
-    let optimized = crate::explain::hoist::hoist_runnable(&pipeline);
+    let optimized = optimized_stages(&pipeline);
+    // A `$replaceRoot` / `$replaceWith` of `$$ROOT` that is not the first
+    // stage is one the optimizer drops after the cache was placed behind it,
+    // which `optimized_stages` restores only at the front.
+    if user.first().is_some_and(is_identity_replace)
+        && !pipeline.first().is_some_and(is_identity_replace)
+    {
+        return None;
+    }
     let matches_in_a_row = optimized
         .iter()
         .take_while(|s| stage_name(s) == "$match")
@@ -711,7 +705,32 @@ fn pipeline_lookup<'a>(
     // `let` variable reaches; modelled for stages that pass documents one
     // for one or drop some, with nothing blocking.
     let mut prefix = None;
-    let mut suffix_limit = None;
+    let mut suffix_limited = false;
+    // A `$skip` that takes every document a `$limit` ahead of it lets
+    // through leaves nothing for the cache's stages to pass, and mongod
+    // folds the two into the query in a way no count here follows
+    // (measured 8.2.11, 2026-12-14: `[$addFields, {$limit: 5}, {$skip:
+    // 7}]` counts 41 over 12 local documents, where the pull chain gives
+    // 59): not modelled.
+    let mut standing: Option<u64> = None;
+    for stage in optimized.iter().filter(|_| joins.is_none() && !once) {
+        match stage_name(stage) {
+            "$limit" => {
+                let n = stage_count(stage)? as u64;
+                standing = Some(standing.map_or(n, |r| r.min(n)));
+            }
+            "$skip" => {
+                let n = stage_count(stage)? as u64;
+                if let Some(r) = standing {
+                    if n >= r {
+                        return None;
+                    }
+                    standing = Some(r - n);
+                }
+            }
+            _ => {}
+        }
+    }
     if joins.is_none() && !once && !first_correlated {
         let at = optimized.iter().position(uses)?;
         // A `$sort` behind only `$match`es is the query layer's, read by
@@ -743,27 +762,25 @@ fn pipeline_lookup<'a>(
         // a `$limit` that has its count answers EOF without asking its source
         // again, so the cache never freezes and every document runs the whole
         // sub-pipeline again (measured 8.2.11, 2026-12-13: 101 over 30 local
-        // documents where a serving cache counts 13). Whether it has its count
-        // before the end of the source depends on how many documents the
-        // stages ahead of the cache pass on, which is known here only for
-        // stages that pass one for each over a collection.
-        let limits: Vec<usize> = optimized[at..]
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| stage_name(s) == "$limit")
-            .map(|(i, _)| i)
-            .collect();
-        if !limits.is_empty() {
-            let [only] = limits[..] else { return None };
-            let count = stage_count(&optimized[at + only])?;
-            let one_for_one = |s: &Bson| maps_one_to_one(s);
+        // documents where a serving cache counts 13). Whether it has its
+        // count before the end of the source depends on how many documents
+        // the stages ahead of the cache pass on, which `run_sub_pipeline`
+        // finds by pulling them as the chain behind the cache does.
+        if optimized[at..].iter().any(|s| stage_name(s) == "$limit") {
+            let chain = |s: &Bson| {
+                maps_one_to_one(s) || matches!(stage_name(s), "$match" | "$skip" | "$limit")
+            };
             if !view.is_empty()
-                || !optimized[..at].iter().all(one_for_one)
-                || !optimized[at..at + only].iter().all(one_for_one)
+                || blocks_ahead != 0
+                || !optimized[at..].iter().all(chain)
+                || !optimized[at..]
+                    .iter()
+                    .filter(|s| matches!(stage_name(s), "$skip" | "$limit"))
+                    .all(|s| stage_count(s).is_some())
             {
                 return None;
             }
-            suffix_limit = Some(count);
+            suffix_limited = true;
         }
         prefix = Some((at, optimized.len()));
     }
@@ -774,7 +791,7 @@ fn pipeline_lookup<'a>(
         view,
         time_series: false,
         prefix,
-        suffix_limit,
+        suffix_limited,
     })
 }
 
@@ -821,7 +838,7 @@ fn time_series_lookup<'a>(
         view: Vec::new(),
         time_series: true,
         prefix: None,
-        suffix_limit: None,
+        suffix_limited: false,
     })
 }
 
@@ -834,6 +851,168 @@ const LOOKUP_KEYS: &[&str] = &[
     "let",
     "pipeline",
 ];
+
+/// The stages of a `$lookup`'s sub-pipeline behind its sequential document
+/// cache, pulled as mongod's pull chain pulls them: each `getNext` of a stage
+/// ticks the checker once and asks its source for what it needs, a `$skip`
+/// for its count of documents on its first call and a `$limit` that has its
+/// count for none. Whether the cache is asked for the end of the stages
+/// ahead of it, which freezes it, follows from how many documents they pass
+/// on (`DocumentSourceSequentialDocumentCache::doGetNext`, RM-1101).
+struct CacheChain {
+    links: Vec<Link>,
+    /// The `getNext` calls made on the cache and the stages behind it.
+    ticks: u64,
+    /// The cache was asked for a document and its source had none: it froze.
+    end_seen: bool,
+}
+
+enum Link {
+    /// A stage that passes one document for each it takes.
+    Map,
+    Match,
+    Skip {
+        n: u64,
+        done: u64,
+    },
+    Limit {
+        n: u64,
+        passed: u64,
+    },
+}
+
+type PullDoc<'a> = dyn FnMut(&mut Vec<Vec<u8>>) -> Result<Option<Document>, CommandError> + 'a;
+type Apply<'a> = dyn FnMut(&Bson, Document) -> Result<Option<Document>, CommandError> + 'a;
+
+impl CacheChain {
+    /// The chain of `stages` behind the cache; `None` for a stage it does
+    /// not model.
+    fn of(stages: &[Bson]) -> Option<Self> {
+        let links = stages
+            .iter()
+            .map(|s| match stage_name(s) {
+                "$match" => Some(Link::Match),
+                "$skip" => stage_count(s).map(|n| Link::Skip {
+                    n: n as u64,
+                    done: 0,
+                }),
+                "$limit" => stage_count(s).map(|n| Link::Limit {
+                    n: n as u64,
+                    passed: 0,
+                }),
+                _ if maps_one_to_one(s) => Some(Link::Map),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(CacheChain {
+            links,
+            ticks: 0,
+            end_seen: false,
+        })
+    }
+
+    /// Ask the last stage for documents until it answers the end.
+    fn run(
+        &mut self,
+        stages: &[Bson],
+        read: &mut Vec<Vec<u8>>,
+        pull: &mut PullDoc<'_>,
+        apply: &mut Apply<'_>,
+    ) -> Result<(), CommandError> {
+        let top = self.links.len();
+        while self.next(top, stages, read, pull, apply)?.is_some() {}
+        Ok(())
+    }
+
+    /// One `getNext` of the stage at `at`: 0 is the cache, `at` the stage
+    /// `at - 1` of `stages` behind it.
+    fn next(
+        &mut self,
+        at: usize,
+        stages: &[Bson],
+        read: &mut Vec<Vec<u8>>,
+        pull: &mut PullDoc<'_>,
+        apply: &mut Apply<'_>,
+    ) -> Result<Option<Document>, CommandError> {
+        self.ticks += 1;
+        if at == 0 {
+            let got = pull(read)?;
+            if got.is_none() {
+                self.end_seen = true;
+            }
+            return Ok(got);
+        }
+        let i = at - 1;
+        match self.links[i] {
+            Link::Map => match self.next(i, stages, read, pull, apply)? {
+                Some(d) => apply(&stages[i], d),
+                None => Ok(None),
+            },
+            Link::Match => loop {
+                match self.next(i, stages, read, pull, apply)? {
+                    Some(d) => {
+                        if let Some(m) = apply(&stages[i], d)? {
+                            return Ok(Some(m));
+                        }
+                    }
+                    None => return Ok(None),
+                }
+            },
+            Link::Skip { n, done } => {
+                let mut done = done;
+                while done < n {
+                    let got = self.next(i, stages, read, pull, apply)?;
+                    if got.is_none() {
+                        self.links[i] = Link::Skip { n, done };
+                        return Ok(None);
+                    }
+                    done += 1;
+                }
+                self.links[i] = Link::Skip { n, done };
+                self.next(i, stages, read, pull, apply)
+            }
+            Link::Limit { n, passed } => {
+                if passed >= n {
+                    return Ok(None);
+                }
+                let got = self.next(i, stages, read, pull, apply)?;
+                if got.is_some() {
+                    self.links[i] = Link::Limit {
+                        n,
+                        passed: passed + 1,
+                    };
+                }
+                Ok(got)
+            }
+        }
+    }
+}
+
+/// A `$replaceRoot` / `$replaceWith` of the whole document.
+fn is_identity_replace(stage: &Bson) -> bool {
+    stage.as_document().is_some_and(|d| {
+        d.get("$replaceWith").is_some_and(is_root_path)
+            || d.get_document("$replaceRoot")
+                .is_ok_and(|r| r.get("newRoot").is_some_and(is_root_path))
+    })
+}
+
+/// The stages of a sub-pipeline as mongod's optimizer leaves them where the
+/// sequential document cache is placed: a `$replaceRoot` / `$replaceWith` of
+/// `$$ROOT` that opens the pipeline is dropped only after the cache was
+/// placed behind it, so the cache's prefix still holds the stage (measured
+/// 8.2.11, 2026-12-14: `[{$replaceWith: "$$ROOT"}, {$addFields: {z:
+/// "$$v"}}]` over 30 local documents counts 28, as any one stage ahead of
+/// the cache does).
+fn optimized_stages(pipeline: &[Bson]) -> Vec<Bson> {
+    let mut out = crate::explain::hoist::hoist_runnable(pipeline);
+    if let Some(first) = pipeline.first().filter(|s| is_identity_replace(s)) {
+        if out.len() < pipeline.len() && out.first() != Some(first) {
+            out.insert(0, first.clone());
+        }
+    }
+    out
+}
 
 /// Whether `v` is the whole document, `$$ROOT` or `$$CURRENT`.
 fn is_root_path(v: &Bson) -> bool {
@@ -4203,6 +4382,11 @@ struct AggStream {
     /// stages ahead of the first correlated one (see
     /// [`PipelineLookup::prefix`]).
     prefix_docs: Vec<Option<Vec<Vec<u8>>>>,
+    /// Whether the first document's run of a `$lookup` whose cache has a
+    /// `$limit` behind it left the cache building (`Some(true)`, every
+    /// document then runs the whole sub-pipeline) or froze it; a later
+    /// document that differs is not modelled.
+    cache_building: Vec<Option<bool>>,
     /// The `$lookup`s that take the `$unwind` after them in (mongod's
     /// `DocumentSourceLookUp::doOptimizeAt`): one stage, whose `getNext`
     /// answers for both.
@@ -4393,6 +4577,7 @@ impl AggStream {
             foreign_locked: false,
             cached: vec![None; stages_len],
             prefix_docs: vec![None; stages_len],
+            cache_building: vec![None; stages_len],
             absorbs: (0..stages_len)
                 .map(|i| absorbs_unwind(&stages_copy, i))
                 .collect(),
@@ -4424,6 +4609,7 @@ impl AggStream {
         self.sub_ticks.push(secantus_core::deadline::FRESH_TICKS);
         self.cached.push(None);
         self.prefix_docs.push(None);
+        self.cache_building.push(None);
         if let Some(closing) = closing {
             self.counts.push(None);
             self.stages.push(closing);
@@ -4431,6 +4617,7 @@ impl AggStream {
             self.sub_ticks.push(secantus_core::deadline::FRESH_TICKS);
             self.cached.push(None);
             self.prefix_docs.push(None);
+            self.cache_building.push(None);
         }
         self.absorbs = (0..self.stages.len())
             .map(|i| absorbs_unwind(&self.stages, i))
@@ -4455,6 +4642,7 @@ impl AggStream {
             self.sub_ticks.push(secantus_core::deadline::FRESH_TICKS);
             self.cached.push(None);
             self.prefix_docs.push(None);
+            self.cache_building.push(None);
         }
         self.multiplies = self.stages.iter().any(|s| stage_name(s) == "$unwind");
         self.absorbs = (0..self.stages.len())
@@ -4531,7 +4719,7 @@ impl AggStream {
         }
         // The optimizer has moved each `$match` ahead of the `$lookup` it
         // does not read, and the stages after a `$unionWith` ahead of it.
-        let pipeline = crate::explain::hoist::hoist_runnable(&pipeline);
+        let pipeline = optimized_stages(&pipeline);
         // The stages behind the sequential document cache, run over what it
         // kept of the ones ahead of it.
         let prefix = match sub.prefix {
@@ -4547,40 +4735,29 @@ impl AggStream {
         // limit answers end-of-input without asking its source again, so
         // `DocumentSourceSequentialDocumentCache::doGetNext` never sees the
         // end that freezes it, and each document runs every stage again
-        // (measured 8.2.11, 2026-12-13). The stages ahead of the cache read
-        // only as many documents as the limit takes, and the cache and the
-        // stages behind it are asked for each one of them.
-        let mut unfrozen: Option<(usize, usize)> = None;
-        if let (Some(at_cache), Some(limit)) = (prefix, sub.suffix_limit) {
-            let held = storage
-                .count_matching(&self.db, &sub.from, &Document::new())
-                .unwrap_or(0);
-            if held >= limit {
-                // The stages behind the limit pass one document for each
-                // (`pipeline_lookup` has not looked at them).
-                let at_limit = pipeline.iter().rposition(|s| stage_name(s) == "$limit");
-                match at_limit {
-                    Some(l) if pipeline[l + 1..].iter().all(maps_one_to_one) => {
-                        unfrozen = Some((at_cache, limit));
-                    }
-                    _ => {
-                        self.counted = false;
-                        return Ok(());
-                    }
-                }
+        // (measured 8.2.11, 2026-12-13). The stages behind the cache are
+        // pulled as mongod's chain pulls them, one call for each tick, and
+        // the stages ahead of it are asked for as many documents as the chain
+        // takes from the cache, no more (`CacheChain`).
+        let mut chain: Option<CacheChain> = None;
+        if let (Some(at_cache), true) = (prefix, sub.suffix_limited) {
+            if self.prefix_docs[at].is_none() {
+                let Some(c) = CacheChain::of(&pipeline[at_cache..]) else {
+                    self.counted = false;
+                    return Ok(());
+                };
+                chain = Some(c);
             }
         }
-        let prefix = if unfrozen.is_some() { None } else { prefix };
         if let (Some(at_cache), Some(docs)) = (prefix, self.prefix_docs[at].clone()) {
             return self.run_cached_suffix(storage, at, &pipeline[at_cache..], docs, &vars);
         }
         // The stages the first document runs: the whole pipeline, or those
         // ahead of the cache, with a `$sort` among them blocking as it does
         // anywhere.
-        let (read_stages, blocking) = match (prefix, unfrozen) {
-            (_, Some((at_cache, _))) => split_blocking(&pipeline[..at_cache]),
-            (Some(at_cache), None) => split_blocking(&pipeline[..at_cache]),
-            (None, None) => split_blocking(&pipeline[..]),
+        let (read_stages, blocking) = match prefix {
+            Some(at_cache) => split_blocking(&pipeline[..at_cache]),
+            None => split_blocking(&pipeline[..]),
         };
         let ask = Ask {
             db: &self.db,
@@ -4692,39 +4869,78 @@ impl AggStream {
         let outer = secantus_core::deadline::ticks_to_check();
         let mut results = 0;
         let mut read: Vec<Vec<u8>> = Vec::new();
-        let drained = loop {
-            // The stages ahead of an unfrozen cache are asked for as many
-            // documents as the limit takes, and no more: the cursor stage
-            // loads a buffer for each 32, 64, ... of them.
-            let want = unfrozen.map_or(0, |(_, limit)| {
-                limit.saturating_sub(results as usize).max(1)
-            });
-            match inner.next_batch(storage, want, MAX_GETMORE_BATCH_BYTES) {
-                Ok(b) => {
-                    results += b.docs.len() as u64;
-                    if blocked || prefix.is_some() {
-                        read.extend(b.docs);
+        let mut building = false;
+        let mut chain_ticks = 0;
+        let drained = if let (Some(mut chain), Some(at_cache)) = (chain, prefix) {
+            let stages = &pipeline[at_cache..];
+            let mut pull = |read: &mut Vec<Vec<u8>>| -> Result<Option<Document>, CommandError> {
+                loop {
+                    let b = inner.next_batch(storage, 1, MAX_GETMORE_BATCH_BYTES)?;
+                    if let Some(blob) = b.docs.into_iter().next() {
+                        read.push(blob.clone());
+                        return Ok(crate::util::decode_docs(vec![blob])?.into_iter().next());
                     }
-                    if b.exhausted || unfrozen.is_some_and(|(_, limit)| results as usize >= limit) {
-                        break Ok(());
+                    if b.exhausted {
+                        return Ok(None);
                     }
                 }
-                Err(e) => break Err(e),
+            };
+            let mut apply =
+                |stage: &Bson, doc: Document| -> Result<Option<Document>, CommandError> {
+                    let saved = secantus_core::deadline::ticks_to_check();
+                    let out = crate::aggregate::run_segmented(
+                        vec![doc],
+                        std::slice::from_ref(stage),
+                        &self.db,
+                        Some(&sub.from),
+                        &vars,
+                        storage,
+                        self.collation.as_ref(),
+                        &self.command,
+                        None,
+                    );
+                    secantus_core::deadline::resume_ticks(saved);
+                    Ok(out?.into_iter().next())
+                };
+            let driven = chain.run(stages, &mut read, &mut pull, &mut apply);
+            building = !chain.end_seen;
+            chain_ticks = chain.ticks;
+            results = read.len() as u64;
+            driven
+        } else {
+            loop {
+                match inner.next_batch(storage, 0, MAX_GETMORE_BATCH_BYTES) {
+                    Ok(b) => {
+                        results += b.docs.len() as u64;
+                        if blocked || prefix.is_some() {
+                            read.extend(b.docs);
+                        }
+                        if b.exhausted {
+                            break Ok(());
+                        }
+                    }
+                    Err(e) => break Err(e),
+                }
             }
         };
         self.sub_ticks[at] = inner.ticks;
-        // The cache stage and each stage behind it are asked for each
-        // document the limit takes, and the limit, last in the pipeline, is
-        // asked once more and answers the end.
-        let drained = match (drained, unfrozen) {
-            (Ok(()), Some((at_cache, limit))) => {
+        // A document that finds the cache in the other state than the first
+        // one did is not modelled.
+        if drained.is_ok() && sub.suffix_limited && prefix.is_some() {
+            if self.cache_building[at].is_some_and(|was| was != building) {
+                secantus_core::deadline::resume_ticks(outer);
+                self.counted = false;
+                return Ok(());
+            }
+            self.cache_building[at] = Some(building);
+        }
+        // The cache stage and each stage behind it are asked for the
+        // documents the chain takes, and the end of the stages behind is
+        // asked of the last one.
+        let drained = match (drained, building) {
+            (Ok(()), true) => {
                 secantus_core::deadline::resume_ticks(self.sub_ticks[at]);
-                // The end is asked of the last stage, and each stage down to
-                // the limit answers it.
-                let at_limit = pipeline.iter().rposition(|s| stage_name(s) == "$limit");
-                let ends = at_limit.map_or(1, |l| pipeline.len() - l) as u64;
-                let calls = (pipeline.len() - at_cache + 1) as u64 * limit as u64 + ends;
-                let ticked = secantus_core::deadline::tick_stages(calls);
+                let ticked = secantus_core::deadline::tick_stages(chain_ticks);
                 self.sub_ticks[at] = secantus_core::deadline::ticks_to_check();
                 ticked.map_err(Into::into)
             }
@@ -4764,7 +4980,7 @@ impl AggStream {
         self.cached[at] = sub.once.then_some(results);
         // The cache keeps what the stages ahead of it passed on, and the
         // stages behind it run over that, as for every later document.
-        if let (Some(at_cache), Ok(())) = (prefix, &drained) {
+        if let (Some(at_cache), Ok(()), false) = (prefix, &drained, building) {
             secantus_core::deadline::resume_ticks(outer);
             self.prefix_docs[at] = Some(read.clone());
             return self.run_cached_suffix(storage, at, &pipeline[at_cache..], read, &vars);
