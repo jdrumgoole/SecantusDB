@@ -113,6 +113,7 @@ pub mod roles;
 mod rwconcern;
 pub mod serverinfo;
 mod session;
+pub mod signing_keys;
 pub mod slowop;
 mod stats_admin;
 pub mod status;
