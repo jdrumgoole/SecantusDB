@@ -530,6 +530,10 @@ pub fn bind(
     // refresh, a `logicalSessionRefreshMillis` after it steps up (mongod
     // 8.2.11, measured 2026-10-28: a standalone lists it within seconds, a
     // one-member set at 299 s under the default 300,000).
+    let standalone = config.replica_set_name.is_none();
+    let sessions_before =
+        secantus_commands::logical_sessions::sessions_state(storage.as_ref(), &server_params)
+            .map_err(|e| io::Error::other(format!("reading config.system.sessions: {e:?}")))?;
     if config.replica_set_name.is_none() {
         secantus_commands::cluster_admin::record_sessions_collection_ttl(
             storage.as_ref(),
@@ -811,6 +815,13 @@ pub fn bind(
             .top_stats
             .record_internal_write("local.replset.election", 0);
     }
+    // ... and the logical session cache's two jobs, which run as it starts
+    // (RM-1082).
+    secantus_commands::logical_sessions::count_startup(
+        &shared.top_stats,
+        sessions_before,
+        standalone,
+    );
     // ... and the reads and inserts of its key manager (RM-1082).
     for _ in 0..key_work.key_reads {
         shared
@@ -1119,6 +1130,7 @@ impl Housekeeping {
             &shared.server_params,
             Some(&shared.cursors),
             Some(&shared.transactions),
+            Some(&shared.top_stats),
             &mut sessions_refreshed,
         ) {
             shared.logs.log(

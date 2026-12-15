@@ -2487,7 +2487,12 @@ fn refresh_sessions(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
 fn refresh_logical_session_cache_now(_doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     ctx.storage()?;
     if let (Some(storage), Some(params)) = (ctx.storage.clone(), ctx.server_params.clone()) {
-        logical_sessions::refresh(storage.as_ref(), &params, ctx.cursors.as_deref())
+        logical_sessions::refresh(
+            storage.as_ref(),
+            &params,
+            ctx.cursors.as_deref(),
+            ctx.top_stats.as_deref(),
+        )
             .map_err(crate::util::command_error)?;
     }
     Ok(doc! { "ok": 1.0 })
@@ -2498,7 +2503,12 @@ fn refresh_logical_session_cache_now(_doc: &Document, ctx: &mut CommandContext) 
 fn reap_logical_session_cache_now(_doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     ctx.storage()?;
     if let (Some(storage), Some(params)) = (ctx.storage.clone(), ctx.server_params.clone()) {
-        logical_sessions::reap(storage.as_ref(), &params, ctx.transactions.as_deref())
+        logical_sessions::reap(
+            storage.as_ref(),
+            &params,
+            ctx.transactions.as_deref(),
+            ctx.top_stats.as_deref(),
+        )
             .map_err(crate::util::command_error)?;
     }
     Ok(doc! { "ok": 1.0 })

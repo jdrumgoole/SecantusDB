@@ -568,6 +568,21 @@ impl TopStats {
         }
     }
 
+    /// One operation the server runs for itself, counted under `keys` (and
+    /// `total`) as mongod 8.2.11 counts it, and not in the namespace's
+    /// `latencyStats`: the logical session cache's `listIndexes`,
+    /// `createIndexes`, bulk updates and removes of `config.system.sessions`
+    /// (RM-1082).
+    pub fn record_internal(&self, namespace: &str, keys: &[&'static str]) {
+        let Ok(mut map) = self.inner.lock() else {
+            return;
+        };
+        let usage = map.entry(namespace.to_string()).or_default();
+        for key in std::iter::once(&"total").chain(keys) {
+            usage.sections.entry(key).or_default().count += 1;
+        }
+    }
+
     /// Drop a namespace's counters. Probed on mongod 8.3.4: dropping a
     /// collection resets its `top` entry rather than accumulating across it.
     pub fn forget(&self, namespace: &str) {

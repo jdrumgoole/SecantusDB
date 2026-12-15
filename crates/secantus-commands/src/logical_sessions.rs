@@ -33,6 +33,7 @@ use bson::{doc, Bson, Document};
 use crate::cursors::CursorRegistry;
 use crate::params::ServerParams;
 use crate::storage::{Storage, StorageError};
+use crate::topstats::TopStats;
 use crate::transactions::TransactionRegistry;
 
 /// mongod's defaults (8.2.11).
@@ -157,20 +158,22 @@ pub fn refresh(
     storage: &dyn Storage,
     params: &ServerParams,
     cursors: Option<&CursorRegistry>,
+    top: Option<&TopStats>,
 ) -> Result<(), StorageError> {
     let started = bson::DateTime::now();
     let clock = std::time::Instant::now();
     let cache = params.logical_sessions();
     // mongod sets the collection up again when it is missing.
+    let before = sessions_state(storage, params)?;
+    count_setup(top, before);
     crate::cluster_admin::record_sessions_collection_ttl(storage, session_timeout_seconds(params))?;
     let ending = std::mem::take(&mut cache.locked().ending);
     let mut active = params.take_sessions();
-    // A session with an open cursor is in use, and is refreshed too.
-    if let Some(cursors) = cursors {
-        for (id, uid) in cursors.sessions() {
-            active.entry(id).or_insert((started, uid));
-        }
-    }
+    // A session with only an open cursor is not refreshed: mongod writes the
+    // `lastUse` of the sessions its commands used since the last refresh,
+    // and of those running an operation, and looks the cursors' sessions up
+    // (measured 8.2.11, 2026-12-15: its record's `lastUse` stood still
+    // across a refresh).
     for id in ending.keys() {
         active.remove(id);
     }
@@ -186,9 +189,11 @@ pub fn refresh(
             true,
         )?;
         refreshed += 1;
+        count(top, &["writeLock", "update"]);
     }
     for (id, uid) in &ending {
         storage.delete_matching(CONFIG, SESSIONS, &doc! {"_id": record_id(id, uid)}, 1)?;
+        count(top, &["writeLock", "remove"]);
     }
     // The cursors of a session that ended, or whose record has expired, are
     // closed.
@@ -201,7 +206,7 @@ pub fn refresh(
                 .iter()
                 .map(|(id, uid)| Bson::Document(record_id(id, uid)))
                 .collect();
-            let present = present_records(storage, ids)?;
+            let present = present_records(storage, ids, top)?;
             for (id, _) in open {
                 if !present.contains(&id) {
                     gone.insert(id);
@@ -226,9 +231,11 @@ pub fn refresh(
 fn present_records(
     storage: &dyn Storage,
     ids: Vec<Bson>,
+    top: Option<&TopStats>,
 ) -> Result<HashSet<Vec<u8>>, StorageError> {
     let mut present = HashSet::new();
     for chunk in ids.chunks(1000) {
+        count(top, &["readLock", "queries"]);
         let filter = doc! {"_id": {"$in": chunk.to_vec()}};
         for bytes in storage.find(CONFIG, SESSIONS, &filter, None, None)? {
             let record = crate::bsondoc::from_bytes(&bytes)
@@ -247,6 +254,7 @@ pub fn reap(
     storage: &dyn Storage,
     params: &ServerParams,
     transactions: Option<&TransactionRegistry>,
+    top: Option<&TopStats>,
 ) -> Result<(), StorageError> {
     let started = bson::DateTime::now();
     let clock = std::time::Instant::now();
@@ -260,6 +268,9 @@ pub fn reap(
             .saturating_sub(lifetime.saturating_mul(60_000)),
     );
     let mut candidates: Vec<Document> = Vec::new();
+    // The reaper checks the sessions collection first, and goes no further
+    // when it is not set up.
+    count_reap_check(top, sessions_state(storage, params)?);
     if storage.collection_exists(CONFIG, TRANSACTIONS)? {
         let filter = doc! {"lastWriteDate": {"$lt": cutoff}};
         for bytes in storage.find(CONFIG, TRANSACTIONS, &filter, None, None)? {
@@ -276,6 +287,7 @@ pub fn reap(
         present_records(
             storage,
             candidates.iter().cloned().map(Bson::Document).collect(),
+            top,
         )?
     };
     // A session is expired when it has no record, whether or not it was
@@ -315,6 +327,7 @@ pub fn run_if_due(
     params: &ServerParams,
     cursors: Option<&CursorRegistry>,
     transactions: Option<&TransactionRegistry>,
+    top: Option<&TopStats>,
     last: &mut std::time::Instant,
 ) -> Result<(), StorageError> {
     if params.flag("disableLogicalSessionCacheRefresh", false) {
@@ -327,6 +340,103 @@ pub fn run_if_due(
         return Ok(());
     }
     *last = std::time::Instant::now();
-    refresh(storage, params, cursors)?;
-    reap(storage, params, transactions)
+    refresh(storage, params, cursors, top)?;
+    reap(storage, params, transactions, top)
+}
+
+/// What the sessions collection holds, as mongod's `checkSessionsCollectionExists`
+/// finds it with a `listIndexes`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SessionsState {
+    /// No collection.
+    Missing,
+    /// A collection with no `lsidTTLIndex`.
+    NoTtlIndex,
+    /// An `lsidTTLIndex` expiring at another time than the server's timeout.
+    WrongTimeout,
+    /// The collection mongod sets up.
+    Ready,
+}
+
+pub fn sessions_state(
+    storage: &dyn Storage,
+    params: &ServerParams,
+) -> Result<SessionsState, StorageError> {
+    if !storage.collection_exists(CONFIG, SESSIONS)? {
+        return Ok(SessionsState::Missing);
+    }
+    let indexes = storage.list_indexes(CONFIG, SESSIONS)?;
+    Ok(
+        match indexes.iter().find(|ix| ix.get_str("name") == Ok("lsidTTLIndex")) {
+            None => SessionsState::NoTtlIndex,
+            Some(ix) => {
+                let current = ix.get("expireAfterSeconds").and_then(crate::util::as_i64);
+                if current == Some(session_timeout_seconds(params)) {
+                    SessionsState::Ready
+                } else {
+                    SessionsState::WrongTimeout
+                }
+            }
+        },
+    )
+}
+
+/// One operation of the cache's own on `config.system.sessions`, which
+/// mongod's `top` counts (RM-1082).
+fn count(top: Option<&TopStats>, keys: &[&'static str]) {
+    if let Some(top) = top {
+        top.record_internal("config.system.sessions", keys);
+    }
+}
+
+/// The `listIndexes` of `config.system.sessions` that both jobs begin with.
+fn count_list_indexes(top: Option<&TopStats>) {
+    count(top, &["readLock", "commands"]);
+}
+
+/// A refresh sets the collection up first: a `listIndexes`, and a
+/// `createIndexes` when the collection or its TTL index is not there. (A TTL
+/// index of another timeout is changed by a `collMod`, which is not counted:
+/// not measured.)
+fn count_setup(top: Option<&TopStats>, state: SessionsState) {
+    count_list_indexes(top);
+    if matches!(state, SessionsState::Missing | SessionsState::NoTtlIndex) {
+        count(top, &["commands"]);
+    }
+}
+
+/// The reaper's look at the collection, and at `config.transactions` when
+/// the collection is as it should be.
+fn count_reap_check(top: Option<&TopStats>, state: SessionsState) {
+    count_list_indexes(top);
+    if state == SessionsState::Ready {
+        if let Some(top) = top {
+            top.record_internal("config.transactions", &["readLock", "queries"]);
+        }
+    }
+}
+
+/// What the cache's two jobs count as the server starts: both run at once.
+///
+/// A replica-set member's refresh finds the set not yet configured and does
+/// nothing, and its reaper looks at `config.system.sessions` with a
+/// `listIndexes`. That is all every start made (eight starts with the
+/// collection missing; six with it there): in about half of the starts with
+/// the collection there the set's configuration is loaded before the jobs run,
+/// and both go further (a second `listIndexes`, an update of a session
+/// record, a read of `config.transactions`), a race this server does not
+/// model.
+///
+/// A standalone's refresh sets the collection up, and its reaper runs beside
+/// it, finding the collection missing on a new store (measured 8.2.11, eight
+/// starts of each, 2026-12-15; the refresh also writes a session's record in
+/// some runs, which is not counted here).
+pub fn count_startup(top: &TopStats, before: SessionsState, standalone: bool) {
+    let top = Some(top);
+    if standalone {
+        count_setup(top, before);
+        count_reap_check(top, before);
+    } else {
+        count_list_indexes(top);
+    }
 }
