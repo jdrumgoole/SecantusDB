@@ -3658,10 +3658,26 @@ _LOOKUP_CACHE_OPEN = {
         12,
         [{"$sort": {"x": 1}}, {"$project": {"z": "$$v", "x": 1}}, {"$limit": 4}, {"$skip": 2}],
     ),
+    # The cache freezes only when the stages ahead of it pass fewer
+    # documents than the limit behind takes: 27 of the 40 pass the match.
+    "a limit one short of what the match ahead passes": (
+        12,
+        [{"$match": {"y": {"$lt": 2}}}, _AZ, {"$limit": 26}],
+    ),
+    "a limit of what the match ahead passes": (
+        12,
+        [{"$match": {"y": {"$lt": 2}}}, _AZ, {"$limit": 27}],
+    ),
+    "a limit one past what the match ahead passes": (
+        12,
+        [{"$match": {"y": {"$lt": 2}}}, _AZ, {"$limit": 28}],
+    ),
+    "a limit behind a correlated match": (30, [_AZ, _PREFIX_EQ, {"$limit": 2}]),
+    "a limit and a skip behind a map": (12, [_AZ, {"$limit": 5}, {"$skip": 2}]),
 }
 
 
-@pytest.mark.backlog("RM-1101")
+@pytest.mark.backlog_fixed("RM-1101")
 @pytest.mark.parametrize("label", list(_LOOKUP_CACHE_OPEN))
 def test_a_pipeline_lookup_whose_cache_has_stages_that_drop_or_stop_counts_its_checks(
     rust_mongo: Any, mongod_rs: Any, label: str
@@ -3670,14 +3686,57 @@ def test_a_pipeline_lookup_whose_cache_has_stages_that_drop_or_stop_counts_its_c
     pass on fewer documents than they take (a `$skip`, a `$match`, a `$limit`)
     or whose `$limit` and `$skip` side by side the optimizer folds (mongod
     8.2.11, 2026-12-14, over 40 foreign documents and 12 or 30 local ones: 42,
-    19, 16, 42, 65, 28 and 8). The unfrozen-cache model asks for as many
-    documents as the stages ahead of the cache pass on one for each, so
-    these decline (this server printed none), and a `$replaceWith` of
-    `$$ROOT` that opens the pipeline, which the optimizer drops after the
-    cache is placed behind it, counted as no cache serves (144 where mongod
-    counts 28; declined since 2026-12-14); a `$limit` then a `$skip` behind a
-    `$sort` counts 9 where mongod counts 8."""
+    19, 16, 42, 65, 28 and 8). Closed 2026-12-14: whether the cache freezes
+    follows from how many documents the stages ahead of it pass to the stages
+    behind it, which pull as mongod's chain pulls them (`CacheChain`: a
+    `getNext` and a tick for each, a `$skip` taking its count on its first
+    call and a `$limit` that has its count asking no more), so a `$limit`
+    that has its count before the source runs dry leaves the cache building
+    and every document runs the whole sub-pipeline again, where one that does
+    not freezes it. A `$replaceWith` of `$$ROOT` that opens the pipeline
+    stays among the stages ahead of the cache (the optimizer drops it only
+    after placing the cache). A `$limit` a `$sort` takes ahead of a
+    `$project` lets a `$skip` behind it move ahead too (the hoist goes on
+    until nothing moves), which this server stopped short of and counted 9
+    where mongod counts 8. A `$skip` that takes every document a `$limit`
+    ahead of it passes is declined: mongod folds the pair into the query in
+    a way whose counts no pull model here gives. This server printed none."""
     n, sub = _LOOKUP_CACHE_OPEN[label]
+    pipeline = [{"$lookup": {"from": "f", "let": _PREFIX_LET, "pipeline": sub, "as": "j"}}]
+    setup = _seed_foreign(n, 40)
+    both = ("aggregate", "getMore")
+    theirs = _checks(mongod_rs, True, pipeline, setup, both)
+    assert theirs and all(c is not None for c in theirs), theirs
+    assert _checks(rust_mongo, False, pipeline, setup, both) == theirs
+
+
+_LOOKUP_SKIP_PAST = {
+    "a limit then a skip of it, behind a map": (3, [_AZ, {"$limit": 5}, {"$skip": 5}]),
+    "a limit then a skip past it, behind a map": (12, [_AZ, {"$limit": 5}, {"$skip": 7}]),
+    "a limit then a skip past it, ahead of the cache": (
+        12,
+        [{"$limit": 5}, {"$skip": 5}, _AZ],
+    ),
+    "a limit, a correlated match and a skip past it": (
+        12,
+        [_AZ, {"$limit": 5}, _PREFIX_EQ, {"$skip": 6}],
+    ),
+}
+
+
+@pytest.mark.backlog("RM-1101")
+@pytest.mark.parametrize("label", list(_LOOKUP_SKIP_PAST))
+def test_a_pipeline_lookup_whose_skip_takes_what_a_limit_passes_counts_its_checks(
+    rust_mongo: Any, mongod_rs: Any, label: str
+) -> None:
+    """A `$skip` that takes every document a `$limit` ahead of it passes
+    (mongod 8.2.11, 2026-12-14, over 40 foreign documents and 3 or 12 local
+    ones: 14, 41, 8 and 41). mongod folds the pair into the query, and the
+    pull chain that gives the counts of the shapes beside it
+    (`test_a_pipeline_lookup_whose_cache_has_stages_that_drop_or_stop_counts_its_checks`)
+    gives 18, 59, 16 and 59 here: wrong counts that this server printed
+    until 2026-12-14 and now declines (it prints none)."""
+    n, sub = _LOOKUP_SKIP_PAST[label]
     pipeline = [{"$lookup": {"from": "f", "let": _PREFIX_LET, "pipeline": sub, "as": "j"}}]
     setup = _seed_foreign(n, 40)
     both = ("aggregate", "getMore")

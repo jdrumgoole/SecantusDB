@@ -1780,6 +1780,21 @@ fn hoist(pipeline: &[Bson]) -> Vec<Bson> {
     join_matches(&mut out);
     limits_pass_unwinds(&mut out);
     sorts_take_limits(&mut out);
+    // A `$limit` a `$sort` took ahead of the stages that transform each
+    // document leaves a `$skip` behind them in the leading run, which moves
+    // ahead as well: the optimizer goes on until nothing moves (measured
+    // 8.2.11, RM-1101: `[$sort, $project, {$limit: 4}, {$skip: 2}]` lists
+    // what `[$sort, {$limit: 4}, $project, {$skip: 2}]` does).
+    let mut at = 1;
+    while at < out.len() {
+        if out[..at].iter().all(leading) && is_skip(&out[at]) && transforms_one_by_one(&out[at - 1])
+        {
+            out.swap(at - 1, at);
+            at = (at - 1).max(1);
+        } else {
+            at += 1;
+        }
+    }
     // A `$limit` between exclusions the query takes moves into it, and they
     // merge (a `$skip` moved above). Only exclusions may stand behind what
     // the query takes: a `$match` left there keeps the `$limit` (measured
