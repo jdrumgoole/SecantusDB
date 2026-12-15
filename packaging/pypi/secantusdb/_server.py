@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,7 @@ from types import TracebackType
 from typing import Any
 
 _BIN_DIR = Path(__file__).resolve().parent / "bin"
+_WINDOWS = sys.platform == "win32"
 
 # Both binaries print one line naming the address they bound, e.g.
 # "secantusd-mdb listening on 127.0.0.1:53211". Port 0 asks for an ephemeral
@@ -62,7 +64,7 @@ def binary_path(name: str) -> Path:
     """The path of a bundled binary: ``"secantusd-mdb"`` or ``"secantusd-pg"``."""
     if name not in ("secantusd-mdb", "secantusd-pg"):
         raise ValueError(f"unknown SecantusDB binary {name!r}")
-    path = _BIN_DIR / name
+    path = _BIN_DIR / (name + (".exe" if _WINDOWS else ""))
     if not path.is_file():
         raise FileNotFoundError(
             f"{path} is missing: this SecantusDB install has no {name} binary for {sys.platform}"
@@ -111,6 +113,9 @@ class _Server:
             stderr=subprocess.STDOUT,
             text=True,
             errors="replace",
+            # Its own process group on Windows, so `stop()` can send it the
+            # Ctrl+Break that asks it to shut down, and not to this process.
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if _WINDOWS else 0,
         )
         # Drain the pipe for the server's whole life, not just until the
         # banner: a pipe nobody reads fills at 64 KiB and the server blocks.
@@ -144,7 +149,14 @@ class _Server:
     def stop(self) -> None:
         proc, self._proc = self._proc, None
         if proc is not None and proc.poll() is None:
-            proc.terminate()
+            # Ask it to shut down, as a user would: SIGTERM, and on Windows
+            # Ctrl+Break, which the binaries take as SIGTERM. `terminate()` there
+            # is TerminateProcess, a kill: the store would open next time
+            # through crash recovery.
+            if _WINDOWS:
+                proc.send_signal(signal.CTRL_BREAK_EVENT)
+            else:
+                proc.terminate()
             try:
                 proc.wait(timeout=30)
             except subprocess.TimeoutExpired:

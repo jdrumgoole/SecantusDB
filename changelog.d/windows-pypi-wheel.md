@@ -1,0 +1,34 @@
+### `pip install SecantusDB` on Windows
+
+The release now builds the in-process extension for Windows too, and the
+PyPI wheels follow: a `cp310-abi3-win_amd64` wheel with `MongoServer()`
+running in process, and a `py3-none-win_amd64` fallback for free-threaded
+CPython. The Windows wheels carry the MongoDB server only: no
+`secantusd-pg` release has a Windows build yet, so there `PostgresServer`
+says it has no `secantusd-pg` binary, and the wheel takes one the day a
+release has it.
+
+#### Added
+
+- `release-binaries.yml` builds `_secantus_server.pyd` on Windows (static
+  CRT, as the binary), load-checks it on Python 3.10 and 3.13, checks its
+  imports (only `python3.dll` beyond the OS DLLs the binary may import) and
+  attaches it as `secantusdb-ext-<version>-x86_64-pc-windows-msvc.tar.gz`.
+- `release-binaries.yml` dry runs can build a branch (`source_ref`), so a
+  change to the release build can be tried before a tag exists for it.
+- `publish-pypi.yml` builds the Windows wheels when the release has the
+  Windows extension, and smoke-tests them on `windows-latest` in a job of
+  its own (`smoke win_amd64`), skipped by name for a release without them.
+
+#### Fixed
+
+- The launcher's child-process `MongoServer(embedded=False).stop()` killed
+  the server on Windows (`Popen.terminate()` is `TerminateProcess` there),
+  so every stop left the store to crash recovery. It now sends Ctrl+Break to
+  the child's own process group, which the server takes as a shutdown
+  request (`tests/test_pypi_child_server.py`). The launcher also finds
+  `secantusd-mdb.exe`, and the `secantusd-mdb` console script runs the
+  server as a child on Windows rather than through `os.execv`, which there
+  returns the console to the shell while the server still writes to it.
+- `publish-pypi.yml`'s PyPI environment URL named an output the build job
+  never set, so it linked to the project page with no version.
