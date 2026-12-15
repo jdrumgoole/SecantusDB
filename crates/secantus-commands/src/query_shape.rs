@@ -2255,6 +2255,27 @@ fn window_function(op: &str, arg: &Bson) -> Option<Document> {
             };
             doc! { op: { key: n, "input": sub_expr(d.get("input")?)? } }
         }
+        "$minMaxScaler" => {
+            // `min` and `max` are serialized as the constants they parsed to
+            // (`ExpressionMinMaxScaler::serialize`), 0 and 1 when absent.
+            let d = arg.as_document()?;
+            let constant = |key: &str, default: i32| -> Option<Bson> {
+                match d.get(key) {
+                    None => Some(Bson::Int32(default)),
+                    Some(v) => secantus_core::expressions::evaluate(
+                        &Document::new(),
+                        v,
+                        &secantus_core::vars::Vars::new(),
+                    )
+                    .ok(),
+                }
+            };
+            doc! { op: {
+                "input": sub_expr(d.get("input")?)?,
+                "min": constant("min", 0)?,
+                "max": constant("max", 1)?,
+            } }
+        }
         "$derivative" | "$integral" => {
             let d = arg.as_document()?;
             let mut out = doc! { "input": sub_expr(d.get("input")?)? };
