@@ -39,6 +39,25 @@ pub struct ParsedRun {
     /// D}}`), keys in order (mongod builds it from an ordered map). Only the
     /// flags with a mongod option appear (RM-425).
     pub cmd_line: bson::Document,
+    /// A value mongod takes as an argument but refuses when it initialises,
+    /// with exit code 1 rather than an argument error's 2: mongod's message
+    /// for it (`--wiredTigerCollectionBlockCompressor lz4`, RM-10014).
+    pub startup_error: Option<String>,
+    /// mongod's `--wiredTigerJournalCompressor`: the compressor of the
+    /// journal's log records (snappy by default). Command line only.
+    pub journal_compressor: Option<String>,
+    /// mongod's `--wiredTigerIndexPrefixCompression`: whether a new index's
+    /// table is made with prefix compression (on by default). Command line
+    /// only.
+    pub index_prefix_compression: Option<bool>,
+    /// mongod's `--logpath`: the file the server's output goes to.
+    pub log_path: Option<String>,
+    /// mongod's `--logappend`: add to an existing log file rather than
+    /// renaming it aside.
+    pub log_append: bool,
+    /// mongod's Windows service options (RM-10021), when any is given.
+    /// Windows only, as mongod's are.
+    pub windows_service: Option<crate::service::MongodService>,
 }
 
 /// Put `value` at the dotted configuration path `path` in `doc`, creating
@@ -340,6 +359,12 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
     let mut no_unix_socket = false;
     let mut unix_socket = crate::UnixSocketOptions::default();
     let mut cmd_line = bson::Document::new();
+    let mut startup_error: Option<String> = None;
+    let mut journal_compressor: Option<String> = None;
+    let mut index_prefix_compression: Option<bool> = None;
+    let mut log_path: Option<String> = None;
+    let mut log_append = false;
+    let mut svc = crate::service::MongodService::default();
 
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -460,6 +485,68 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
                 let raw = take_value("--block-compressor")?;
                 o.block_compressor = Some(crate::config::block_compressor(&raw)?);
             }
+            // mongod's own spelling (RM-10014): the compressor a new
+            // collection's table is made with. mongod 8.2.11 takes any value
+            // as an argument and refuses all but its four at initialisation:
+            // "Compression option must be one of: ...", exit 1.
+            "--wiredTigerCollectionBlockCompressor" => {
+                let raw = take_value(flag)?;
+                if crate::config::MONGOD_BLOCK_COMPRESSORS.contains(&raw.as_str()) {
+                    o.block_compressor = Some(raw.clone());
+                } else {
+                    startup_error.get_or_insert_with(|| {
+                        crate::config::MONGOD_COMPRESSOR_REFUSAL.to_string()
+                    });
+                }
+                set_option(
+                    &mut cmd_line,
+                    &[
+                        "storage",
+                        "wiredTiger",
+                        "collectionConfig",
+                        "blockCompressor",
+                    ],
+                    raw.into(),
+                );
+            }
+            // The journal's compressor, refused as the collection's is.
+            "--wiredTigerJournalCompressor" => {
+                let raw = take_value(flag)?;
+                if crate::config::MONGOD_BLOCK_COMPRESSORS.contains(&raw.as_str()) {
+                    journal_compressor = Some(raw.clone());
+                } else {
+                    startup_error.get_or_insert_with(|| {
+                        crate::config::MONGOD_COMPRESSOR_REFUSAL.to_string()
+                    });
+                }
+                set_option(
+                    &mut cmd_line,
+                    &["storage", "wiredTiger", "engineConfig", "journalCompressor"],
+                    raw.into(),
+                );
+            }
+            // A boolean in boost's spellings, refused as a command-line
+            // error (mongod 8.2.11's exit code 2, and its message).
+            "--wiredTigerIndexPrefixCompression" => {
+                let raw = take_value(flag)?;
+                let on = match raw.as_str() {
+                    "on" | "yes" | "1" | "true" => true,
+                    "off" | "no" | "0" | "false" => false,
+                    _ => {
+                        return Err(format!(
+                            "Error parsing command line: the argument ('{raw}') for option \
+                             '--wiredTigerIndexPrefixCompression' is invalid. Valid choices \
+                             are 'on|off', 'yes|no', '1|0' and 'true|false'"
+                        ))
+                    }
+                };
+                index_prefix_compression = Some(on);
+                set_option(
+                    &mut cmd_line,
+                    &["storage", "wiredTiger", "indexConfig", "prefixCompression"],
+                    on.into(),
+                );
+            }
             "--noop-heartbeat-seconds" => {
                 let raw = take_value("--noop-heartbeat-seconds")?;
                 o.noop_heartbeat_seconds = Some(raw.parse::<f64>().map_err(|_| {
@@ -522,6 +609,44 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
                 }
                 o.set_parameters.get_or_insert_with(Vec::new).push(v);
             }
+            "--logpath" => {
+                let v = take_value(flag)?;
+                set_option(&mut cmd_line, &["systemLog", "destination"], "file".into());
+                set_option(&mut cmd_line, &["systemLog", "path"], v.clone().into());
+                log_path = Some(v);
+            }
+            "--logappend" => {
+                set_option(&mut cmd_line, &["systemLog", "logAppend"], true.into());
+                log_append = true;
+            }
+            // mongod's Windows service options exist on Windows alone; on
+            // another platform mongod does not know them, nor does this.
+            "--install" if cfg!(windows) => svc.install = true,
+            "--reinstall" if cfg!(windows) => svc.reinstall = true,
+            "--remove" if cfg!(windows) => svc.remove = true,
+            "--service" if cfg!(windows) => svc.service = true,
+            "--serviceName"
+            | "--serviceDisplayName"
+            | "--serviceDescription"
+            | "--serviceUser"
+            | "--servicePassword"
+                if cfg!(windows) =>
+            {
+                let v = take_value(flag)?;
+                let (slot, key) = match flag {
+                    "--serviceName" => (&mut svc.name, "serviceName"),
+                    "--serviceDisplayName" => (&mut svc.display_name, "displayName"),
+                    "--serviceDescription" => (&mut svc.description, "description"),
+                    "--serviceUser" => (&mut svc.user, "serviceUser"),
+                    _ => (&mut svc.password, "servicePassword"),
+                };
+                set_option(
+                    &mut cmd_line,
+                    &["processManagement", "windowsService", key],
+                    v.clone().into(),
+                );
+                *slot = Some(v);
+            }
             "--tls-cert-file" => tls_cert_file = Some(take_value("--tls-cert-file")?),
             "--tls-key-file" => tls_key_file = Some(take_value("--tls-key-file")?),
             "--tls-ca-file" => tls_ca_file = Some(take_value("--tls-ca-file")?),
@@ -544,6 +669,11 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
                     | "--data-nonlogged"
                     | "--data-logged"
                     | "--tls-require-client-cert"
+                    | "--logappend"
+                    | "--install"
+                    | "--reinstall"
+                    | "--remove"
+                    | "--service"
                     | "--help"
                     | "--version"
             )
@@ -588,6 +718,12 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
         overrides: o,
         repair,
         cmd_line: sort_options(cmd_line),
+        startup_error,
+        journal_compressor,
+        index_prefix_compression,
+        log_path,
+        log_append,
+        windows_service: (svc != crate::service::MongodService::default()).then_some(svc),
     })))
 }
 
@@ -652,10 +788,39 @@ OPTIONS:
     --session-max N              WiredTiger session_max — concurrent WT session
                                  cap (default: 1000)
     --block-compressor NAME      Compressor for newly created data tables:
-                                 lz4 (default), zlib (about 1.9x less disk on
-                                 incompressible data, more CPU) or none. An
-                                 existing store keeps the one it was created
-                                 with.
+                                 snappy (default, as mongod's), zlib, zstd,
+                                 none, or (not on Windows) lz4. An existing
+                                 table keeps the one it was created with.
+    --wiredTigerCollectionBlockCompressor NAME
+                                 mongod's spelling of --block-compressor:
+                                 none, snappy, zlib or zstd.
+    --wiredTigerJournalCompressor NAME
+                                 The journal's compressor, as mongod's:
+                                 none, snappy (default), zlib or zstd.
+    --wiredTigerIndexPrefixCompression BOOL
+                                 Prefix compression for new indexes' tables
+                                 (default true), as mongod's.
+    --logpath FILE               Write the server's output to FILE, as
+                                 mongod's; an existing FILE is renamed aside
+                                 with the time unless --logappend is given.
+    --logappend                  Add to an existing --logpath file.
+
+Windows service options (Windows only), as mongod's:
+    --install                    Register this binary as a Service Control
+                                 Manager service that runs the server with
+                                 the other options given, and exit. Needs
+                                 --logpath, an absolute --dbpath (when one is
+                                 given) and an elevated prompt.
+    --remove                     Stop and remove the service.
+    --reinstall                  --remove, then --install.
+    --serviceName NAME           The service's name (default secantusd-mdb).
+    --serviceDisplayName NAME    Its display name.
+    --serviceDescription TEXT    Its description.
+    --serviceUser USER           The account it runs as (default
+                                 LocalSystem); a name with no domain is a
+                                 local account.
+    --servicePassword PASSWORD   That account's password.
+    (`secantusd-mdb service install` is the other way to make one.)
     --write-tickets N            The write ticket pool's size, fixed:
                                  --setParameter
                                  storageEngineConcurrentWriteTransactions=N.
@@ -945,7 +1110,83 @@ mod tests {
         let a = run(&["--block-compressor", "zlib"]);
         assert_eq!(a.block_compressor.as_deref(), Some("zlib"));
         assert_eq!(run(&[]).block_compressor, None);
-        assert!(parse(&["--block-compressor", "zstd"]).is_err());
+        assert_eq!(
+            run(&["--block-compressor", "zstd"])
+                .block_compressor
+                .as_deref(),
+            Some("zstd")
+        );
+        assert_eq!(
+            parse(&["--block-compressor", "lz4"]).is_ok(),
+            !cfg!(windows),
+            "lz4 is linked everywhere but Windows"
+        );
+        assert!(parse(&["--block-compressor", "brotli"]).is_err());
+    }
+
+    /// mongod's `--logpath` / `--logappend` (everywhere) and its Windows
+    /// service options (Windows only), under mongod's option paths.
+    #[test]
+    fn logpath_and_the_windows_service_options() {
+        let pr = match parse(&["--logpath", "L", "--logappend"]).unwrap() {
+            Parsed::Run(pr) => pr,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(pr.log_path.as_deref(), Some("L"));
+        assert!(pr.log_append);
+        assert_eq!(
+            pr.cmd_line,
+            bson::doc! {"systemLog": {"destination": "file", "logAppend": true, "path": "L"}}
+        );
+        assert!(parse(&["--logappend=1"]).is_err());
+        let svc = parse(&["--install", "--serviceName", "db1", "--servicePassword=p"]);
+        if cfg!(windows) {
+            let pr = match svc.unwrap() {
+                Parsed::Run(pr) => pr,
+                other => panic!("{other:?}"),
+            };
+            let svc = pr.windows_service.expect("the service options");
+            assert!(svc.install);
+            assert_eq!(svc.name.as_deref(), Some("db1"));
+            assert_eq!(svc.password.as_deref(), Some("p"));
+            assert_eq!(
+                pr.cmd_line,
+                bson::doc! {"processManagement": {"windowsService": {
+                "serviceName": "db1", "servicePassword": "p"}}}
+            );
+        } else {
+            assert_eq!(svc.unwrap_err(), "unknown argument: --install");
+        }
+    }
+
+    /// mongod's `--wiredTigerCollectionBlockCompressor` (RM-10014): its four
+    /// values set the compressor; any other parses and is refused at
+    /// initialisation with mongod 8.2.11's message.
+    #[test]
+    fn mongods_collection_block_compressor_flag() {
+        for name in ["none", "snappy", "zlib", "zstd"] {
+            let pr = match parse(&["--wiredTigerCollectionBlockCompressor", name]).unwrap() {
+                Parsed::Run(pr) => pr,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(pr.overrides.block_compressor.as_deref(), Some(name));
+            assert_eq!(pr.startup_error, None);
+            assert_eq!(
+                pr.cmd_line,
+                bson::doc! {"storage": {"wiredTiger": {"collectionConfig": {"blockCompressor": name}}}}
+            );
+        }
+        for name in ["lz4", "bogus", ""] {
+            let pr =
+                match parse(&[&format!("--wiredTigerCollectionBlockCompressor={name}")]).unwrap() {
+                    Parsed::Run(pr) => pr,
+                    other => panic!("{other:?}"),
+                };
+            assert_eq!(
+                pr.startup_error.as_deref(),
+                Some("Compression option must be one of: 'none', 'snappy', 'zlib', or 'zstd'")
+            );
+        }
     }
 
     #[test]

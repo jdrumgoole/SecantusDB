@@ -506,10 +506,8 @@ def _windows_service_installed() -> bool:
     return subprocess.run(["sc.exe", "query", "secantusd-mdb"], capture_output=True).returncode == 0
 
 
-def _sc_qc() -> str:
-    res = subprocess.run(
-        ["sc.exe", "qc", "secantusd-mdb", "4096"], capture_output=True, text=True, timeout=60
-    )
+def _sc_qc(name: str = "secantusd-mdb") -> str:
+    res = subprocess.run(["sc.exe", "qc", name, "4096"], capture_output=True, text=True, timeout=60)
     assert res.returncode == 0, res.stdout + res.stderr
     return res.stdout
 
@@ -587,6 +585,112 @@ def test_windows_service_serves_and_stops_cleanly(tmp_path: pathlib.Path) -> Non
     finally:
         if _windows_service_installed():
             _service(home, "uninstall")
+
+
+@pytest.mark.skipif(not _WINDOWS, reason="the Windows Service Control Manager")
+@pytest.mark.skipif(
+    os.environ.get("SECANTUS_TEST_WINDOWS_SERVICE") != "1",
+    reason="installs a real LocalSystem service: CI's Windows lane sets "
+    "SECANTUS_TEST_WINDOWS_SERVICE=1",
+)
+def test_mongods_install_flags_make_a_service(tmp_path: pathlib.Path) -> None:
+    """RM-10021: mongod's own ``--install`` flags register the service mongod
+    8.2.11 registers -- under the ``--serviceName`` given, auto start,
+    LocalSystem, the server's own command line with ``--service`` and without
+    the service options, not started -- ``net start`` serves pymongo from it,
+    and ``--remove`` stops it cleanly and removes it. The refusals before the
+    Service Control Manager is reached are compared with mongod's in
+    ``tests/backlog/test_rm_windows_service_options.py``."""
+    assert _BIN is not None
+    name = f"secantus-smoke-{os.getpid()}"
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    data = tmp_path / "data"
+    data.mkdir()
+    log = tmp_path / "server.log"
+
+    def installed() -> bool:
+        return subprocess.run(["sc.exe", "query", name], capture_output=True).returncode == 0
+
+    try:
+        res = subprocess.run(
+            [
+                str(_BIN),
+                "--install",
+                "--serviceName",
+                name,
+                "--serviceDisplayName",
+                "SecantusDB smoke",
+                "--serviceDescription",
+                "RM-10021 smoke",
+                "--port",
+                str(port),
+                "--dbpath",
+                str(data),
+                "--logpath",
+                str(log),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        # As mongod's, the install's own lines go to the log file.
+        said = log.read_text(errors="replace")
+        assert res.returncode == 0, res.stdout + res.stderr + said
+        assert f"Service {name} (SecantusDB smoke) installed" in said, said
+        assert f"net start {name}" in said, said
+
+        qc = _sc_qc(name)
+        assert re.search(r"START_TYPE\s+: 2\s+AUTO_START", qc), qc
+        assert re.search(r"SERVICE_START_NAME\s+: LocalSystem", qc), qc
+        assert re.search(r"DISPLAY_NAME\s+: SecantusDB smoke", qc), qc
+        line = re.search(r"BINARY_PATH_NAME\s+: (.*)", qc)
+        assert line, qc
+        # This binary, quoted, then the server's own words and `--service`.
+        exe, _, rest = line.group(1).strip().partition('" ')
+        assert os.path.samefile(exe.lstrip('"'), _BIN), qc
+        assert rest.startswith(f"--port {port} --dbpath "), qc
+        assert rest.endswith(" --service"), qc
+        for gone in ("--install", "--serviceName", "--serviceDisplayName", "--serviceDescription"):
+            assert gone not in rest, qc
+        desc = subprocess.run(
+            ["sc.exe", "qdescription", name], capture_output=True, text=True, timeout=60
+        )
+        assert "RM-10021 smoke" in desc.stdout, desc.stdout
+        state = subprocess.run(["sc.exe", "query", name], capture_output=True, text=True)
+        assert re.search(r"STATE\s+: 1\s+STOPPED", state.stdout), "install must not start it"
+
+        started = subprocess.run(
+            ["net", "start", name], capture_output=True, text=True, timeout=300
+        )
+        assert started.returncode == 0, started.stdout + started.stderr
+        client: pymongo.MongoClient = pymongo.MongoClient(
+            host="127.0.0.1", port=port, serverSelectionTimeoutMS=10_000
+        )
+        try:
+            client.svc.things.insert_one({"_id": 1, "kept": True})
+            assert client.svc.things.find_one({"_id": 1}) == {"_id": 1, "kept": True}
+        finally:
+            client.close()
+        lock = data / "mongod.lock"
+        assert lock.stat().st_size > 0, "an open store holds its pid in mongod.lock"
+
+        res = subprocess.run(
+            [str(_BIN), "--remove", "--serviceName", name],
+            capture_output=True,
+            text=True,
+            timeout=900,
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert f"Service {name} removed" in res.stdout, res.stdout
+        assert not installed()
+        # A clean close empties the lock file; a kill leaves the pid in it.
+        assert lock.exists() and lock.stat().st_size == 0, log.read_text(errors="replace")
+        assert f"listening on 127.0.0.1:{port}" in log.read_text(errors="replace")
+    finally:
+        if installed():
+            subprocess.run([str(_BIN), "--remove", "--serviceName", name], timeout=900)
 
 
 def test_service_bad_action_exits_2(tmp_path: pathlib.Path) -> None:

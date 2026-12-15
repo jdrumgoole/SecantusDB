@@ -1227,7 +1227,9 @@ jobs:
         # On Windows the runner is elevated and disposable, so the smoke also
         # installs the binary as a real Service Control Manager service,
         # serves through it and uninstalls it
-        # (`test_windows_service_serves_and_stops_cleanly`, RM-730).
+        # (`test_windows_service_serves_and_stops_cleanly`, RM-730), and
+        # again through mongod's own --install / --remove flags
+        # (`test_mongods_install_flags_make_a_service`, RM-10021).
         shell: bash
         env:
           SECANTUS_TEST_WINDOWS_SERVICE: ${{ runner.os == 'Windows' && '1' || '' }}
@@ -1311,6 +1313,9 @@ jobs:
         # compressing). test_rm_validate_unreplicated.py (RM-10032..10034)
         # validates the oplog, which the store-portability job's validation
         # of every listed collection found refused.
+        # test_rm_windows_service_options.py (RM-10021) holds mongod's
+        # refusals of its --install / --remove flags before the Service
+        # Control Manager is reached; the cycle itself is the smoke step's.
         if: runner.os == 'Windows'
         shell: bash
         run: |
@@ -1328,6 +1333,7 @@ jobs:
               tests/backlog/test_rm_host_stats_windows.py tests/backlog/test_rm_1091_960.py \
               tests/backlog/test_rm_index_config_string.py tests/backlog/test_rm_windows_zlib.py \
               tests/backlog/test_rm_validate_unreplicated.py \
+              tests/backlog/test_rm_windows_service_options.py \
               -m backlog_fixed -o addopts= -p no:cacheprovider -q -rs --timeout 600
             SECANTUSDB_BIN="$bin" python -m pytest tests/test_wire_compression_vs_mongod.py \
               -o addopts= -p no:cacheprovider -q -rs --timeout 600

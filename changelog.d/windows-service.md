@@ -27,9 +27,3 @@ installing user's `~/.secantus`.
 - Four `secantus-server` service unit tests that failed on a Windows host
   (their expected paths were written with `/`) now build their expectations
   the way the code joins paths.
-
-#### Known gaps
-
-- mongod's own Windows service flags (`--install`, `--serviceName`,
-  `--serviceUser`, ...) are still refused as unknown arguments; filed as
-  RM-10021.

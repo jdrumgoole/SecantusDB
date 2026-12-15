@@ -40,11 +40,18 @@ fn safe_bool(path: &str, field: &str, value: &Bson) -> Result<Option<bool>, Comm
     }
 }
 
-/// `logRotate`: this server writes its log to the stream it was started
-/// with and has no file to rotate, which is also what a mongod started
-/// without `--logpath` has; both answer `ok`. The value names what to
-/// rotate: a bool or number is the server log, and `"server"` is too; any
-/// other name is one mongod has no log for.
+/// How the server rotates its `--logpath` file: set by the server when it
+/// moves its output to one. Unset, there is no file to rotate.
+pub static LOG_ROTATOR: std::sync::OnceLock<fn() -> Result<(), String>> =
+    std::sync::OnceLock::new();
+
+/// `logRotate`: with a `--logpath` file the server renames it aside and
+/// opens a new one, as mongod does, failing as mongod fails (37,
+/// `FileRenameFailed`) when the renamed name is taken. Without one it writes
+/// to the stream it was started with and has nothing to rotate, which is
+/// also what a mongod started without `--logpath` has; both answer `ok`.
+/// The value names what to rotate: a bool or number is the server log, and
+/// `"server"` is too; any other name is one mongod has no log for.
 pub fn log_rotate(doc: &Document, _ctx: &mut CommandContext) -> HandlerResult {
     for (key, _) in doc {
         match key.as_str() {
@@ -72,6 +79,16 @@ pub fn log_rotate(doc: &Document, _ctx: &mut CommandContext) -> HandlerResult {
             )))
         }
         None => {}
+    }
+    if let Some(rotate) = LOG_ROTATOR.get() {
+        if let Err(msg) = rotate() {
+            log::warn!("logRotate: {msg}");
+            return Err(CommandError::new(
+                37,
+                "FileRenameFailed",
+                "Log rotation failed due to one or more errors",
+            ));
+        }
     }
     Ok(doc! {"ok": 1.0})
 }
