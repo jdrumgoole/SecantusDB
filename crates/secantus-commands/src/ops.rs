@@ -52,6 +52,9 @@ pub struct RunningOp {
     /// user who owns it (`uid`), which the kill-session commands match
     /// (RM-313).
     session: Option<(Vec<u8>, Vec<u8>)>,
+    /// The users its client had authenticated, as `(db, user)`: its row's
+    /// `effectiveUsers`, and whom `$currentOp` lists it for.
+    users: Vec<(String, String)>,
     /// An index build's own operation (mongod's
     /// `IndexBuildsCoordinatorMongod-N`): its `desc`, and what `killOp`
     /// does to it -- asks the build to abort (RM-187).
@@ -148,6 +151,15 @@ impl RunningOp {
     /// Whether mongod counts the operation active: a `dbCheck` run is not
     /// while it waits for its turn or the throttle, when only
     /// `idleConnections` (`currentOp`'s `$all`) lists it.
+    /// Whether the operation's client and `caller` are co-authorized, as
+    /// mongod's `AuthorizationSession::isCoauthorizedWith` has it: both
+    /// have authenticated no one, or they share a user. What `$currentOp`
+    /// without `allUsers` and `currentOp` with `$ownOps` list.
+    pub fn coauthorized_with(&self, caller: &[(String, String)]) -> bool {
+        (self.users.is_empty() && caller.is_empty())
+            || self.users.iter().any(|u| caller.contains(u))
+    }
+
     pub fn active(&self) -> bool {
         self.check_state().is_none_or(|state| !state.waiting)
     }
@@ -381,6 +393,14 @@ impl RunningOp {
         }
         out.insert("active", true);
         out.insert("currentOpTime", current_op_time());
+        if !self.users.is_empty() {
+            let users: Vec<Bson> = self
+                .users
+                .iter()
+                .map(|(db, user)| Bson::Document(doc! { "user": user.clone(), "db": db.clone() }))
+                .collect();
+            out.insert("effectiveUsers", users);
+        }
         out.insert("isFromUserConnection", true);
         out.insert("threaded", true);
         out.insert("opid", Bson::Int64(self.opid));
@@ -597,6 +617,7 @@ impl OpRegistry {
             // command's session interrupts the command, which aborts the
             // build with it (as `killOp` of the command does).
             session: None,
+            users: Vec::new(),
             // The build's thread keeps no admissions of its own here.
             admission: None,
             build: Some(BuildOp {
@@ -645,6 +666,7 @@ impl OpRegistry {
             }),
             killed: Arc::new(AtomicBool::new(false)),
             session: None,
+            users: Vec::new(),
             admission: None,
             build: None,
             check: Some(CheckOp {
@@ -802,6 +824,7 @@ pub fn begin(registry: &Arc<OpRegistry>, doc: &Document, ctx: &crate::CommandCon
         }),
         killed: Arc::new(AtomicBool::new(false)),
         session,
+        users: crate::session::authenticated(ctx),
         build: None,
         check: None,
         admission: Some((
@@ -944,6 +967,7 @@ pub fn current_killed() -> bool {
 /// `idleSessions: false`, every session idle in a transaction. `None` when no
 /// registry is in place (an off-server context).
 pub fn current_op_rows(
+    all_users: bool,
     idle_connections: bool,
     idle_cursors: bool,
     idle_sessions: bool,
@@ -955,6 +979,7 @@ pub fn current_op_rows(
         let ops = cur.registry.snapshot();
         let mut rows: Vec<Document> = ops
             .iter()
+            .filter(|op| all_users || op.coauthorized_with(&cur.op.users))
             .filter(|op| idle_connections || op.active())
             .map(|op| op.describe(&cur.host, storage, cur.cursors.as_deref()))
             .collect();

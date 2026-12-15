@@ -1356,14 +1356,19 @@ These are explicit non-goals. Don't add them without a reason.
       the cache (28); a `$limit` a `$sort` takes ahead of a `$project` lets
       the `$skip` behind it move ahead too (the hoist goes on until nothing
       moves; it counted 9 where mongod counts 8).
-      Still open, with a gap test of its own (`test_a_pipeline_lookup_whose_
-      skip_takes_what_a_limit_passes_counts_its_checks`, 4 shapes, mongod
-      8.2.11 2026-12-14): a `$skip` that takes every document a `$limit`
-      ahead of it passes (`[$addFields, {$limit: 5}, {$skip: 5}]` counts 14
-      over 3 local documents, 41 over 12). mongod folds the pair into the
-      query; the pull chain gives 18 and 59, so this server declines the
-      shape (it printed those wrong counts before 2026-12-14). The rest of
-      the `$lookup` shapes above counts.
+      Closed 2026-12-15 (`test_a_pipeline_lookup_whose_skip_takes_what_a_limit_
+      passes_counts_its_checks`, 4 shapes, and sweeps of about 90 more over
+      3, 12 and 40 foreign documents): a `$skip` that takes every document a
+      `$limit` ahead of it passes (`[$addFields, {$limit: 5}, {$skip: 5}]`
+      counts 14 over 3 local documents, 41 over 12). mongod's optimizer turns
+      the pair into a plan that is a `LIMIT` of 0 over a `SKIP`, which
+      answers end-of-input without reading. This server folded the pair into
+      its query with a limit of 0, which it reads as no limit, and so
+      returned the documents behind the skip (`[{$limit: 5}, {$skip: 7}]`
+      gave 33 of 40 documents where mongod gives none:
+      `tests/mongod_live/test_limit_then_skip_results.py`); the counts of the
+      `$lookup` were that wrong answer's. The query now skips every document
+      in that case. The rest of the `$lookup` shapes above counts.
       A
       foreign collection with a sparse, partial, hashed, compound or
       wildcard index, or a join under a collation, counts as mongod's
@@ -1381,7 +1386,7 @@ These are explicit non-goals. Don't add them without a reason.
       checker, with the plan cache's entry shared by queries of one shape
       (`test_a_lookup_whose_sub_pipeline_blocks_counts_its_interrupt_checks`,
       `test_a_lookup_followed_by_a_lookup_or_an_unwind_counts_its_interrupt_checks`).
-      Verify: tests/backlog/test_rm_1101_aggregate_checks.py::test_a_pipeline_lookup_whose_skip_takes_what_a_limit_passes_counts_its_checks
+      Verify: none -- what is left is the shapes the paragraphs above name as declined (time-series reads that print no count: a plan the trial runs several candidates for, a blocking stage behind an index scan of the buckets, a union's unguarded stage beside a `$match`, a `$match` of dropped fields beside an `$or` that names `$exists`); each is a probe away from a gap test, which this item gets when one is filed
       Backlog-ID: RM-1101
 - [ ] **A `createIndexes` that fails, and the other DDL, print no
       `numInterruptChecks`.** mongod 8.2.11 counts `create` 13 and `drop` 17
@@ -1862,14 +1867,21 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       row has `numInterruptChecks` (live, the count its slow-query line
       prints; mongod's own count of a slow `$expr` filter ran ~20x higher)
       and `queryShapeHash`; since 2026-12-13 a running `getMore`'s `cursor`
-      block has the cursor's dates, counts and `originatingCommand`. Open:
+      block has the cursor's dates, counts and `originatingCommand`; since
+      2026-12-15 a row has `effectiveUsers` (the users its client
+      authenticated, after `currentOpTime`) and `$currentOp` without
+      `allUsers`, and `currentOp` with `$ownOps`, list the caller's
+      operations only, as mongod's `isCoauthorizedWith` decides
+      (`test_current_op_lists_the_operations_of_the_callers_users`; the
+      idle cursor and idle session rows are not filtered yet). Open:
       - `delinquencyInfo` is absent from a command's row;
-      - `allUsers` is not applied (every user's operations are listed);
+      - `currentOp` lists no mongod internal threads (a fresh mongod lists 8
+        of them, and 35 with `$all`; this server lists none);
       - an `idleSession` row's `readTimestamp` is listed only for a
         transaction at `local` (mongod's Timestamp(0, 0)); a `majority` or
         `snapshot` one's read timestamp is not kept, so it is absent.
       Backlog-ID: RM-216
-      Verify: none -- what is left is each a field mongod's row has: `delinquencyInfo`, `allUsers` (no test names a user's row that would differ) and a majority or snapshot transaction's read timestamp, which this server does not keep
+      Verify: none -- what is left is each a field or row mongod has: `delinquencyInfo`, the internal threads' rows, the users filter of idle cursor and idle session rows, and a majority or snapshot transaction's read timestamp, which this server does not keep
 - [ ] **A queued `dbCheck` run counts no interrupt check; `applyOps` does not import a collection.**
       Since 2026-11-30 `dbCheck` parses its options, bounds its batches,
       queues its background runs, throttles its checks, reads an
@@ -3401,3 +3413,26 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       say so in each PR.
       Verify: none -- the open parts are structure (a lock and snapshot held across a single-document write's scan) no measured shape shows as different yet; a probe that does is its gap test
       Backlog-ID: RM-843
+
+## Found with RM-1101 (2026-12-15)
+
+- [ ] **An aggregate whose `$skip` takes every document a `$limit` ahead of
+      it passes runs a plan that is not mongod's.** mongod 8.2.11's optimizer
+      folds `[{$limit: 5}, {$skip: 7}]` into `LIMIT` 0 over `SKIP` 5 over the
+      scan (a skip of the smaller of the two, and a limit of the difference,
+      which a `LimitStage` of 0 answers as end-of-input without reading), so
+      it returns nothing and `executionStats` examines no document. This
+      server returned the 33 documents behind the skip until 2026-12-15,
+      because `shape::absorb` kept a limit of 0 in a field that reads 0 as no
+      limit; it now returns nothing by skipping every document
+      (`EVERY_DOCUMENT`), which gives the same documents and the same
+      interrupt checks (`test_a_pipeline_lookup_whose_skip_takes_what_a_limit_
+      passes_counts_its_checks`) but explains as a `SKIP` of 2305843009213693951
+      and examines every document. A faithful plan carries the empty limit
+      through the query shape and its executors (`Shape::limit`, the
+      aggregate front, the stream's `Some(0)`), and prints mongod's
+      `skipAmount` (the smaller of the two, with a `$sort` ahead:
+      `SKIP` 5 over `SORT`). Compare `explain` of `[{$limit: 5}, {$skip: n}]`
+      with a `$match`, a `$sort` and a transform before and after.
+      Verify: tests/backlog/test_rm_limit_then_skip_plan.py::test_a_skip_past_a_limit_explains_as_a_limit_of_0_over_a_skip
+      Backlog-ID: RM-10022

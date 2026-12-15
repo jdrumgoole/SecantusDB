@@ -197,3 +197,72 @@ def test_a_running_get_mores_cursor_block_has_mongods_fields(rust_mongo: Any, mo
     using it, listed after the plan and with no `queryShapeHash`. Only the
     names, and their order, are compared."""
     assert _get_more_cursor(rust_mongo) == _get_more_cursor(mongod)
+
+
+def _whose_rows(tmp_path: Any) -> dict:
+    """`bob@p5b` waits on a tailable cursor's `getMore`; what `root@admin`
+    and `bob` see of it."""
+    import pymongo
+
+    from tests.backlog.test_rm_057_084 import _login, auth_rust
+
+    name = "c" + uuid.uuid4().hex[:8]
+    with auth_rust(tmp_path) as (host, port):
+        root = _login(host, port, "root", "admin")
+        bob = _login(host, port, "bob", "p5b")
+        bob.p5b.create_collection(name, capped=True, size=10000)
+        bob.p5b[name].insert_one({"a": 1})
+        cursor = bob.p5b[name].find({}, cursor_type=pymongo.CursorType.TAILABLE_AWAIT)
+        cursor.max_await_time_ms(3000)
+
+        def wait() -> None:
+            list(cursor)
+            list(cursor)
+
+        thread = threading.Thread(target=wait)
+        thread.start()
+        time.sleep(0.8)
+        try:
+
+            def stage(client: Any, **spec: Any) -> list:
+                rows = client.admin.aggregate([{"$currentOp": spec}])
+                return [r for r in rows if r.get("ns") == f"p5b.{name}"]
+
+            def command(client: Any, **spec: Any) -> list:
+                rows = client.admin.command({"currentOp": 1, **spec})["inprog"]
+                return [r for r in rows if r.get("ns") == f"p5b.{name}"]
+
+            everyones = stage(root, allUsers=True)
+            keys = list(everyones[0]) if everyones else []
+            return {
+                "root, the default": len(stage(root)),
+                "root, allUsers": len(everyones),
+                "bob, the default": len(stage(bob)),
+                "root's command": [r.get("effectiveUsers") for r in command(root)],
+                "root, $ownOps": len(command(root, **{"$ownOps": True})),
+                "bob, $ownOps": len(command(bob, **{"$ownOps": True})),
+                "the row's users": [r.get("effectiveUsers") for r in everyones],
+                "after currentOpTime": keys[keys.index("currentOpTime") + 1 :][:1] if keys else [],
+            }
+        finally:
+            thread.join()
+
+
+@pytest.mark.backlog_fixed("RM-216")
+def test_current_op_lists_the_operations_of_the_callers_users(tmp_path: Any) -> None:
+    """mongod 8.2.11 (auth enabled, measured 2026-12-15): a row has
+    `effectiveUsers`, the users its client authenticated, right after
+    `currentOpTime`; `$currentOp` lists only the caller's operations unless
+    `allUsers` is true, and `currentOp` with `$ownOps` likewise. Without
+    authentication no row has the field and every operation is listed."""
+    bob = [{"user": "bob", "db": "p5b"}]
+    assert _whose_rows(tmp_path) == {
+        "root, the default": 0,
+        "root, allUsers": 1,
+        "bob, the default": 1,
+        "root's command": [bob],
+        "root, $ownOps": 0,
+        "bob, $ownOps": 1,
+        "the row's users": [bob],
+        "after currentOpTime": ["effectiveUsers"],
+    }
