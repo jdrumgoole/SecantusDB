@@ -38,6 +38,15 @@ def servers(rust_mongo: Any, mongod_rs: Any) -> Iterator[dict[str, Any]]:
         name: c.admin.command("setParameter", 1, **{_PERIOD: _NEVER})["was"]
         for name, c in both.items()
     }
+    # A server's first retryable write reads its session's history, which
+    # mongod counts as one admission more or fewer from run to run (8 or 9
+    # on a command line that is 6 once the session is known, measured
+    # 2026-12-15 under load): the lines compared are the operations', so
+    # each server has run one of each write before they are.
+    for c in both.values():
+        c.yieldwarm.c.update_one({}, {"$set": {"z": 1}}, upsert=True)
+        c.yieldwarm.c.delete_one({})
+        c.drop_database("yieldwarm")
     yield both
     for name, c in both.items():
         c.admin.command("setParameter", 1, **{_PARAMETER: -1, _PERIOD: was[name]})
