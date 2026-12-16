@@ -11714,6 +11714,12 @@ impl Storage {
     /// has its table (RP-1135).
     pub fn collection_table_name(&self, db: &str, coll: &str) -> Result<Option<String>> {
         let session = self.op_session()?;
+        // The oplog is no registry collection: its table is the one its
+        // `_mdb_catalog` row names.
+        if self.is_oplog_rs(db, coll) {
+            return Ok(mdb_catalog::entry_of_ns(&session, OPLOG_NS)?
+                .and_then(|entry| entry.get_str("ident").ok().map(mdb_catalog::table_uri)));
+        }
         collection_table(&session, db, coll)
     }
 

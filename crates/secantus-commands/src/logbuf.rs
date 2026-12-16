@@ -117,7 +117,9 @@ impl LogEntry {
 }
 
 /// A document as mongod's log writes it: relaxed Extended JSON, except that
-/// a UUID is `{"$uuid": "..."}`.
+/// a UUID is `{"$uuid": "..."}` and a double with no fraction is written
+/// without one (`"priority":1` for a member's double 1.0, 8.2.11 measured
+/// 2026-12-16; relaxed Extended JSON would write `1.0`).
 pub fn log_json(doc: &Document) -> String {
     fn uuids(v: &Bson) -> Bson {
         match v {
@@ -139,6 +141,7 @@ pub fn log_json(doc: &Document) -> String {
                 Bson::Document(d.iter().map(|(k, v)| (k.clone(), uuids(v))).collect())
             }
             Bson::Array(a) => Bson::Array(a.iter().map(uuids).collect()),
+            Bson::Double(f) if f.fract() == 0.0 && f.abs() < 1e15 => Bson::Int64(*f as i64),
             other => other.clone(),
         }
     }
