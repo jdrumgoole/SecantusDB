@@ -326,18 +326,121 @@ def test_top_lists_the_servers_startup_reads(rust_mongo: Any, mongod_rs: Any) ->
     assert run(rust_mongo)
 
 
-@pytest.mark.backlog("RM-1082")
+_SESSION_KEYS = ("total", "readLock", "writeLock", "queries", "insert", "update", "remove")
+
+
+def _sessions_counts(client: Any, ns: str = "config.system.sessions") -> dict[str, int]:
+    record = client.admin.command("top")["totals"].get(ns, {})
+    keys = (*_SESSION_KEYS, "commands")
+    return {k: record.get(k, {}).get("count", 0) for k in keys}
+
+
+@pytest.mark.backlog_fixed("RM-1082")
 def test_top_lists_the_sessions_machinerys_collection(rust_mongo: Any, mongod_rs: Any) -> None:
     """mongod 8.2.11's `top` lists `config.system.sessions`, which its
-    logical session cache creates the index of and reads as it starts (one
-    read and one command on a fresh set, two of each at a restart; measured
-    2026-12-15). This server counts neither and lists none."""
+    logical session cache's reaper looks at as it starts: a `listIndexes`
+    (`readLock` and `commands`, once; measured eight starts in a row,
+    2026-12-15), the refresh finding the set not yet configured. This server
+    counted neither and listed none."""
 
-    def run(client: Any) -> bool:
-        return "config.system.sessions" in client.admin.command("top")["totals"]
+    def run(client: Any) -> dict[str, int]:
+        return _sessions_counts(client)
 
-    assert run(mongod_rs)
-    assert run(rust_mongo)
+    want = run(mongod_rs)
+    assert (want["total"], want["readLock"], want["commands"]) == (1, 1, 1)
+    assert run(rust_mongo) == want
+
+
+def _delta(client: Any, work: Any) -> dict[str, Any]:
+    before = {ns: _sessions_counts(client, ns) for ns in ("config.system.sessions",)}
+    txn_before = _sessions_counts(client, "config.transactions")["queries"]
+    work()
+    after = _sessions_counts(client, "config.system.sessions")
+    out = {k: after[k] - before["config.system.sessions"][k] for k in after}
+    out = {k: v for k, v in out.items() if v}
+    txn = _sessions_counts(client, "config.transactions")["queries"] - txn_before
+    if txn:
+        out["transactions.queries"] = txn
+    return out
+
+
+@pytest.mark.backlog_fixed("RM-1082")
+def test_top_counts_the_session_caches_jobs(
+    rust_mongo_test_commands: Any, mongod_rs_test_commands: Any
+) -> None:
+    """The cache's jobs, run by `refreshLogicalSessionCacheNow` and
+    `reapLogicalSessionCacheNow`, count in `top` as mongod 8.2.11 counts
+    them (measured 2026-12-15): the reaper a `listIndexes` of the sessions
+    collection, and a read of `config.transactions` once the collection is
+    set up; the refresh the same `listIndexes`, a `createIndexes` while the
+    collection is missing, an update for each session used since the last
+    refresh and a remove for each one ended. A cursor's session is looked up
+    (a query) and not refreshed."""
+
+    def run(client: Any) -> list:
+        out = []
+        refresh = lambda: client.admin.command("refreshLogicalSessionCacheNow")  # noqa: E731
+        reap = lambda: client.admin.command("reapLogicalSessionCacheNow")  # noqa: E731
+        db = client.rm1082s
+        client.drop_database("rm1082s")
+        out.append(("reap, missing", _delta(client, reap)))
+        out.append(("refresh, missing", _delta(client, refresh)))
+        out.append(("refresh, set up", _delta(client, refresh)))
+        out.append(("reap, set up", _delta(client, reap)))
+        used = []
+        out.append(("a session's write", _delta(client, lambda: used.append(_write(db)))))
+        out.append(("refresh, used", _delta(client, refresh)))
+        out.append(("refresh, nothing new", _delta(client, refresh)))
+        end = lambda: client.admin.command("endSessions", [used[0].session_id])  # noqa: E731
+        _delta(client, end)
+        out.append(("refresh, ended", _delta(client, refresh)))
+        cursor = []
+        out.append(("a cursor", _delta(client, lambda: cursor.append(_cursor(db)))))
+        out.append(("refresh, cursor", _delta(client, refresh)))
+        out.append(("refresh, cursor idle", _delta(client, refresh)))
+        cursor[0][0].close()
+        return out
+
+    want = run(mongod_rs_test_commands)
+    assert want[0][1] == {"total": 1, "readLock": 1, "commands": 1}
+    assert run(rust_mongo_test_commands) == want
+
+
+def _write(db: Any) -> Any:
+    session = db.client.start_session()
+    db.x.insert_one({"a": 1}, session=session)
+    return session
+
+
+def _cursor(db: Any) -> Any:
+    session = db.client.start_session()
+    db.x.insert_many([{"a": i} for i in range(5)], session=session)
+    found = db.x.find(batch_size=2, session=session)
+    next(found)
+    return found, session
+
+
+@pytest.mark.backlog("RM-1082")
+def test_top_lists_the_other_startup_namespaces(rust_mongo: Any, mongod_rs: Any) -> None:
+    """mongod 8.2.11's `top` lists these `config` collections of a new set
+    from its startup (measured 2026-12-15): the settings (two reads), the
+    query analyzer's configuration and its sampler's three, and the
+    critical sections of user writes. This server lists none."""
+    names = (
+        "config.analyzeShardKeySplitPoints",
+        "config.queryAnalyzers",
+        "config.sampledQueries",
+        "config.sampledQueriesDiff",
+        "config.settings",
+        "config.user_writes_critical_sections",
+    )
+
+    def run(client: Any) -> list[str]:
+        totals = client.admin.command("top")["totals"]
+        return [ns for ns in names if ns in totals]
+
+    assert run(mongod_rs) == list(names)
+    assert run(rust_mongo) == list(names)
 
 
 @pytest.mark.backlog_fixed("RM-1082")
