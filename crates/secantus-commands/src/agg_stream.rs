@@ -2564,6 +2564,60 @@ fn group_beside(
     (sort_ok && (!(limited && measured) || rows_ok || sorted_first)).then_some(at)
 }
 
+/// The `$match`es a read through the sort on the meta field runs as the
+/// slot-based engine's `[$_internalUnpackBucket, $match.., $project]` under
+/// a cursor stage whose buffers hold rows (32, then twice as many), with a
+/// `$limit` and the stages that follow it run classic over them (`[$sort
+/// {m}, $match {v}, $limit 7, $project {v}]` reads 16 of 300 buckets, a
+/// buffer of 32 rows of the 2 each passes, 48 for a `$limit` of 70, 112 for
+/// a first batch of 101; measured 8.2.11, 2026-12-16). `laid` is what stands
+/// behind the sort, as the optimizer lays it out. `None` for any other shape,
+/// which is not read by rows: a `$set` ahead of the first `$limit` or
+/// `$project` leaves the slot-based engine (32 buckets, classic), as does an
+/// exclusion `$project`.
+fn rows_through_project(laid: &[Bson], meta: Option<&str>) -> Option<Vec<Document>> {
+    let matches = laid.iter().take_while(|s| stage_name(s) == "$match").count();
+    let tail = &laid[matches..];
+    let mut filters = Vec::new();
+    for stage in &laid[..matches] {
+        let m = stage.as_document()?.get_document("$match").ok()?;
+        if m.contains_key("$expr") || !filter_paths(m, &mut Vec::new()) {
+            return None;
+        }
+        filters.push(m.clone());
+    }
+    if matches == 0 || laid[..matches].iter().all(|s| matches_meta_only(s, meta)) {
+        return None;
+    }
+    if !tail
+        .first()
+        .is_some_and(|s| matches!(stage_name(s), "$limit" | "$project"))
+        || !tail.iter().any(|s| stage_name(s) == "$limit")
+    {
+        return None;
+    }
+    let mut projects = 0;
+    for stage in tail {
+        match stage_name(stage) {
+            "$limit" | "$skip" | "$set" | "$addFields" | "$unset" => {}
+            "$project" => {
+                let spec = stage.as_document()?.get("$project")?;
+                if !includes_only(spec) || spec.as_document()?.keys().any(|k| k.contains('.')) {
+                    return None;
+                }
+                projects += 1;
+            }
+            _ => return None,
+        }
+        // (What reads or writes the meta field has parts pushed below the
+        // unpacking: not modelled.)
+        if names_field(stage, meta) {
+            return None;
+        }
+    }
+    (projects == 1).then_some(filters)
+}
+
 /// Whether `ask`'s time-series collection has an index besides `_id_` and
 /// its default one.
 fn has_own_index(
@@ -3044,7 +3098,11 @@ fn time_series_read_in(
             .iter()
             .any(|s| matches!(stage_name(s), "$sort" | "$group" | "$count"))
         && (no_match || !only_projects)
-        && (no_match || !ask.pipeline.iter().any(|s| stage_name(s) == "$project"));
+        && (no_match
+            || !ask
+                .pipeline
+                .iter()
+                .any(|s| project(s) || computes(s)));
     // A `$sort` behind the `$match`es, with only stages that read no fewer
     // buckets ahead of it, blocks: it pulls every measurement of the cursor
     // stage's read on its first call, and the read through the default index
@@ -3075,8 +3133,16 @@ fn time_series_read_in(
     // cursor asks (51 keys for a first batch of 101 rows of 2 a bucket, 249
     // for the rest; measured 8.2.11, 2026-12-16).
     let slot_rows = by_meta && per_bucket && !ask.in_union;
+    // A `$match` on measurements, a `$limit` and an inclusion `$project`
+    // behind the sort: the slot-based engine's rows, in buffers.
+    let project_rows = if by_meta && beside.is_none() && !ask.in_union && !per_bucket {
+        rows_through_project(&laid_out, meta.as_deref())
+    } else {
+        None
+    };
     if by_meta
         && beside.is_none()
+        && project_rows.is_none()
         && !classic_rows
         && !blocked_by_sort
         && !measurement_group
@@ -3118,7 +3184,7 @@ fn time_series_read_in(
     hoisted.extend(ask.pipeline[user_len..].iter().cloned());
     let sbe =
         crate::explain::sbe_pushdown(storage, ask.db, ask.coll, &hoisted, None, None).is_some();
-    if !meta_group && sbe {
+    if !meta_group && sbe && project_rows.is_none() {
         return Ok(None);
     }
     let read_error = |e| crate::util::read_error_on_namespace(e, "aggregate", ask.ns);
@@ -3364,6 +3430,14 @@ fn time_series_read_in(
     // (The stages as mongod's optimizer lays them out, where it merges two
     // `$limit`s into the smaller and two `$match`es into one.)
     let order = &laid_out;
+    // The rows the `$match`es pass fill the cursor stage's buffers, which
+    // the stages behind (a `$limit` among them) pull as the batch asks.
+    if let Some(filters) = project_rows.clone() {
+        if !one_index_sbe || ask.collation.is_some() || ask.hint.is_some() {
+            return Ok(None);
+        }
+        scan.count_rows(filters);
+    }
     let split = beside.and_then(|at| {
         let last = order[..at]
             .iter()
@@ -3492,7 +3566,7 @@ fn time_series_read_in(
             .iter()
             .filter(|s| stage_name(s) != "$match")
             .any(|s| names_field(s, meta.as_deref()));
-    if projected && !only_projects && !counted {
+    if projected && !only_projects && !counted && project_rows.is_none() {
         return Ok(None);
     }
     // A `$group` (or a `$count`, which is one and a `$project`) the

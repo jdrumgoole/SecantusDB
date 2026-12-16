@@ -293,9 +293,34 @@ fn plan_info_with(
     // any other runs on what was unpacked, whatever index its fields have
     // (RM-938). The cache key's hashes are still the whole shape's.
     let mut read = s.clone();
+    let mut pushed_sort = false;
     if let (Some(layout), Some(sort)) = (&buckets, &s.sort) {
         if !super::ts_engine::sorts_buckets(sort, &s.filter, layout.meta.as_deref()) {
-            read.sort = None;
+            // A `$sort` on the meta field that opens an `aggregate` is
+            // pushed below the unpacking before a `$match` on measurements
+            // behind it can move ahead, so the planner sees it over the
+            // buckets with the conjuncts on the meta field alone
+            // (`[$sort {m}, $match {v}]` is `IXSCAN { meta: 1, ... }`;
+            // measured 8.2.11, 2026-12-16).
+            let meta = layout.meta.as_deref();
+            let opens = name == "aggregate"
+                && stages
+                    .first()
+                    .is_some_and(|st| st.get_document("$sort").is_ok())
+                && sort.keys().all(|k| Some(crate::agg_stream::root(k)) == meta);
+            if opens {
+                pushed_sort = true;
+                let mut kept = Document::new();
+                for (k, v) in &s.filter {
+                    let one = doc! { k.clone(): v.clone() };
+                    if !super::ts_engine::filters_measurements(&one, meta) {
+                        kept.insert(k.clone(), v.clone());
+                    }
+                }
+                read.filter = kept;
+            } else {
+                read.sort = None;
+            }
         }
     }
     if read.plan_tailable(storage, db).is_err() {
@@ -304,8 +329,11 @@ fn plan_info_with(
     // A filter on measurements is planned over the buckets, as the read
     // itself plans it (`explain::bucket_access`): mongod's planner sees the
     // bucket-level filter, not the measurement one (RM-985).
+    // (Not behind a sort pushed below the unpacking, whose plan is the
+    // default index's: the measurement filter bounds nothing there.)
     let over_buckets = buckets
         .as_ref()
+        .filter(|_| !pushed_sort)
         .and_then(|layout| bucket_leaves(storage, db, &s, layout));
     let Some(mut node) = planned(storage, db, &read) else {
         return out;
