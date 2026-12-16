@@ -290,16 +290,34 @@ SCORE_DETAILS = {
 }
 
 
-@pytest.mark.backlog("RM-10011")
+@pytest.mark.backlog_fixed("RM-10011")
 def test_a_score_fusion_with_details_counts_the_sort_it_closes_with(
     rust_mongo: Any, mongod: Any
 ) -> None:
     """mongod 8.2.11: a `$scoreFusion` with `scoreDetails: true` sorts 27536
-    bytes (its `$group` and output sizes agree with this server's); this
-    server counts 26888. (The `minMaxScaler` half closed with the window
-    function, RM-10020.)"""
+    bytes for six documents; this server counted 26888, 108 a document less.
+    The `combination` object the details hold is an `ExpressionObject` of
+    constants that the optimizer folds into a `$const` over a document its
+    `evaluate` built field by field (the 237 bytes of `{method: "average"}`,
+    not the 129 of a `Value` over its BSON), and one with a custom expression
+    holds more (340 bytes, 146 a document beyond the 194 of its BSON)."""
     want = _stats(mongod, [SCORE_DETAILS])
     assert want and _stats(rust_mongo, [SCORE_DETAILS]) == want
+    custom = _fusion_with_combination(
+        {"method": "expression", "expression": {"$sum": ["$$a", "$$b"]}}
+    )
+    want = _stats(mongod, [custom])
+    assert want and _stats(rust_mongo, [custom]) == want
+
+
+def _fusion_with_combination(combination: dict) -> dict:
+    return {
+        "$scoreFusion": {
+            "input": SCORE_FUSION["$scoreFusion"]["input"],
+            "combination": combination,
+            "scoreDetails": True,
+        }
+    }
 
 
 def _facet_stats(client: Any) -> list:
@@ -320,12 +338,32 @@ def _facet_stats(client: Any) -> list:
     )
 
 
-@pytest.mark.backlog("RM-10012")
+@pytest.mark.backlog_fixed("RM-10012")
 def test_a_rank_fusion_inside_a_facet_reports_the_memory_of_its_desugared_stages(
     rust_mongo: Any, mongod: Any
 ) -> None:
-    """A `$rankFusion` inside a `$facet` runs here in the bespoke fusion code
-    of `secantus-core`, not the stages mongod desugars it into, so its group,
-    sort and window figures differ."""
+    """A `$rankFusion` inside a `$facet` ran in the bespoke fusion code of
+    `secantus-core`, not the stages mongod desugars it into. On mongod 8.2.11
+    the first input's window counts 2190 (its rank holds the sort key as the
+    value, not an array), the `$unionWith` of the second input lists its own
+    stages with theirs (a window of 2550), and the query computes the sort
+    key (`SORT_KEY_GENERATOR` over the `COLLSCAN`)."""
     want = _facet_stats(mongod)
     assert want and _facet_stats(rust_mongo) == want
+    want = _facet_listing(mongod)
+    assert want and _facet_listing(rust_mongo) == want
+
+
+def _facet_listing(client: Any) -> str:
+    """The whole explain of the facet, less its timings."""
+    client.drop_database("rm830h")
+    db = client.rm830h
+    db.d.insert_many(
+        [{"_id": i, "x": i, "y": (i * 7) % 5, "s": f"str{i % 4}"} for i in range(1, 7)]
+    )
+    reply = db.command(
+        "explain",
+        {"aggregate": "d", "pipeline": [{"$facet": {"f": [FUSIONS["plain"][0]]}}], "cursor": {}},
+        verbosity="executionStats",
+    )
+    return re.sub(r"'executionTimeMillis(Estimate)?': \d+", "", str(reply["stages"]))

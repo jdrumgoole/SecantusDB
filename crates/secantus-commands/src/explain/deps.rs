@@ -382,6 +382,15 @@ pub(crate) fn reads_sort_key(rest: &[Bson]) -> bool {
                 });
             }
             "$rankFusion" => return true,
+            // A `$rankFusion` a `$facet`'s pipeline holds is listed here
+            // as the stages it expands into, its rank window among them.
+            "$_secantusFusePrep"
+                if arg
+                    .as_document()
+                    .is_some_and(|p| p.get_str("kind") == Ok("rank")) =>
+            {
+                return true
+            }
             _ => {}
         }
         if reads_key(arg) {

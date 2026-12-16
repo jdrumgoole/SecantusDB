@@ -2669,58 +2669,6 @@ What is left, all on the RUST MongoDB server:
       sized as classic `Value`s over its bytes (`docstore.rs`'s `Backed`).
       Backlog-ID: RM-071
       Verify: none -- the expression compiler (`sbe/gen_expression.rs`, 2026-12-14) lowers `$add`, `$multiply`, `$subtract`, `$abs`, comparisons and `$cond` as mongod's visitor does (`test_explain_of_a_bucket_over_another_expression_in_sbe`, fixed); the operators it does not lower are the open remainder and unprobed one by one
-- [ ] **A `$scoreFusion` with `scoreDetails: true` counts 108 bytes a
-      document less in its closing `$sort` than mongod.** mongod 8.2.11 sorts
-      27536 bytes for six documents; this server 26888 (648, and 432 for the
-      four a `$match` behind it leaves: 108 a document either way; the
-      `$group`'s accumulator and output sizes agree). The difference sits in
-      the `calculatedScoreDetails` the closing `$addFields` builds (an array
-      of `$mergeObjects` over objects built from the input's scores and
-      `scoreDetails`): what each merged document's `Value`s hold, which
-      `docstore::produced_over` reads as BSON where mongod shares the
-      storage they came from. Not isolated to a figure: a plain `$addFields`
-      of the same expression followed by a `$sort` on its field differs by
-      far more (10038 against 6780), so that probe measures another count
-      (the sort's own key) and is no model of this one. A sizing of what a
-      merged document's `Value`s share, wanting mongod's `$mergeObjects` /
-      `$addFields` storage rules, not a fit. Found 2026-12-14 working
-      RM-10007. The `normalization: "minMaxScaler"` half closed 2026-12-15
-      with the window function (RM-10020): a `$scoreFusion` so normalized now
-      runs as the stages mongod desugars it into, and its results, listing
-      and memory figures agree (and since RM-10030, 2026-12-15, a window behind
-      a `$score` that reads the score agrees too).
-      Verify: tests/backlog/test_rm_found_2026_12_14_rm830.py::test_a_score_fusion_with_details_counts_the_sort_it_closes_with
-      Backlog-ID: RM-10011
-- [ ] **A `$rankFusion` inside a `$facet` reports the memory of its
-      desugared stages only in part.** Since 2026-12-14 the facet's
-      sub-pipelines go through `hybrid::expand` (and the `$sort` a rank reads
-      its key from is the one that writes it, `outputSortKeyMetadata`), so
-      the stages' own figures agree with mongod 8.2.11's: the first `$sort`
-      2538, the group's `docs` 3210 and output 4296, the closing `$sort`
-      8322. What differs: the first input's window counts 2230 against 2190
-      (`$rank` holds 384 against 344: a sort key of one value held as an
-      array, 40 bytes, where mongod holds the value); the facet lists no
-      stats for the `$unionWith` of the second input (`explain_unions` is
-      top level only: mongod lists its `$cursor`, window and `$addFields`);
-      and the facet's `$cursor` plans a COLLSCAN where mongod lists
-      SORT_KEY_GENERATOR over it. The bespoke fusion code of
-      `secantus_core::hybrid` stays: a `$rankFusion` input that starts on
-      `$geoNear` has no `$sort` and ranks by position (`rank_prep` with no
-      `by`), and `$scoreFusion`'s `minMaxScaler` runs there (RM-10011).
-      Found 2026-12-14 working RM-830. Worked 2026-12-14 (rmchecks41) and
-      left open; what the probe found for the first difference: `explain`
-      counts a facet's stages by running each prefix of its pipeline
-      (`sub_stages::facet`), and in those runs the window's `$sort` is the
-      window-sort that attaches each key as storage metadata
-      (`aggregate.rs`, the `is_window_sort` branch) but the rank behind a
-      `$replaceRoot` is handed no key (`kept_keys` is set only when the
-      stage before the window is the `$sort`), so it holds `[]` (the 40
-      bytes). The real run of the facet carries the key as a hidden field
-      and agrees. The other two need the facet's `$unionWith` explained as
-      the top level's (`explain_unions`) and a SORT_KEY_GENERATOR stage in
-      the planner's output.
-      Verify: tests/backlog/test_rm_found_2026_12_14_rm830.py::test_a_rank_fusion_inside_a_facet_reports_the_memory_of_its_desugared_stages
-      Backlog-ID: RM-10012
 - [ ] **On Windows, `explain`'s memory figures differ from mongod's Windows
       build.** mongod's memory accounting reads C++ object sizes, and its
       Windows build (MSVC) answers otherwise than its Linux one, where this
