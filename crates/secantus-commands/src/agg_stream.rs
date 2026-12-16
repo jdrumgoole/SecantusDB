@@ -3133,9 +3133,7 @@ fn time_series_read_in(
             .iter()
             .any(|s| matches!(stage_name(s), "$sort" | "$group" | "$count"))
         && (no_match || classic_engine || !only_projects)
-        && (no_match
-            || classic_engine
-            || !ask.pipeline.iter().any(|s| project(s) || computes(s)));
+        && (no_match || classic_engine || !ask.pipeline.iter().any(|s| project(s) || computes(s)));
     // A `$sort` behind the `$match`es, with only stages that read no fewer
     // buckets ahead of it, blocks: it pulls every measurement of the cursor
     // stage's read on its first call, and the read through the default index
