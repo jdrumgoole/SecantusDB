@@ -9905,7 +9905,11 @@ fn sort_after_sbe_group(
 /// pipeline of `coll`, except that a leading `$sort` on a time-series
 /// collection's meta field stays where a later `$sort` overrides it: mongod's
 /// `$_internalUnpackBucket` pushes it below the unpacking before the two
-/// `$sort`s meet, so the buckets are read in the default index's order
+/// `$sort`s meet (`DocumentSourceInternalUnpackBucket::doOptimizeAt`,
+/// "Before any other rewrites for the current stage, consider reordering
+/// with $sort", r8.2.11: it reorders a `$sort` on the metadata that follows
+/// the stage while no `_eventFilter` has been absorbed), so the buckets are
+/// read in the default index's order
 /// (300 keys and 300 buckets of 300 for `[$sort {m}, $match {v}, $sort {v}]`,
 /// whatever the second sort names; measured 8.2.11, 2026-12-16).
 fn drop_overridden_sorts_of(
