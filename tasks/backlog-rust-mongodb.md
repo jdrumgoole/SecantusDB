@@ -1451,11 +1451,26 @@ These are explicit non-goals. Don't add them without a reason.
       drain and of the commit makes no check (3 of 4, 7 of 8) is not told
       apart by the counts, and the vote's 7 checks are not its own
       (`voteCommitIndexBuild` run in process); a build that fails at any
-      other point than a duplicate key at the commit or a parallel-arrays
-      failure in a replica-set member's scan (which counts 23 + k over k
-      good documents first, as this server's does since 2026-12-16; a
-      standalone's is not measured); a failure in the scan of another kind,
-      the drains or an abort asked for prints no build line here; a standalone's duplicate key at the
+      other point than a duplicate key at the commit or a failure in a
+      replica-set member's scan (any document the scan cannot make keys of:
+      parallel arrays, a hashed index over an array, a 2dsphere or 2d index
+      over coordinates out of bounds; 23 + k over k good documents first
+      and the command's 20 under `w: 1`, as this server's do since
+      2026-12-16, measured for each); a standalone's scan failure
+      (mongod 8.2.11, 2026-12-16: a build line of 12 + k checks over RSTL,
+      global and database `w` 2 and collection `w` 1 and `W` 1, with the
+      command's 18, where this server writes no build line and the command
+      none; the decomposition is the replica set's (set up 5, scan start
+      4, one for the failing document) and two checks more, where the
+      replica set's leave three, one of them not the standalone's: with no
+      source for either, a count that adds them would be fitted, so none is
+      written); the drains' failure and an abort asked for (`dropIndexes`,
+      `drop`, 2026-12-16: mongod's build line for a build hung at
+      `hangAfterStartingIndexBuild` counts the time it spun, 770,770,291
+      and 761,267,053 in two runs, and its command's 20, 127 for the
+      `dropIndexes` and `drop`; a count not worth comparing, and this
+      server's aborts the hung build, which mongod's `pauseWhileSet` does
+      not) print no build line here; a standalone's duplicate key at the
       commit counts 18 on the command, 52 on the build thread, as its
       successes do, 17 and 52, where this server's are 16 and 54); a build this
       server runs outside `run_index_build` (a collection created by the same
@@ -1609,9 +1624,9 @@ These are explicit non-goals. Don't add them without a reason.
   on `listener` for each address, the Unix socket first. mongod writes
   about fifty more there that this server does not: the spill engine's
   shutdown
-  lines (10158003, 10158006, 10158007), and between 9529903 and 10682200
-  the oplog visibility thread's 12035900 on a new set (it comes on
-  `ReplCoord-0`; a restart writes it, since 2026-12-07) and FTDC lines; nor the
+  lines (10158003, 10158006, 10158007), and FTDC lines (the oplog
+  visibility thread's 12035900 on a new set is written since 2026-12-16,
+  as a restart's is since 2026-12-07); nor the
   other lines mongod writes on `ReplCoord-0` as a new set is initiated: since
   2026-12-09 it writes 6015317 (`ConfigInitiating` before the FCV lines,
   `ConfigSteady` after), 21357 and 21251, and since 2026-12-16 the config in
@@ -1619,12 +1634,26 @@ These are explicit non-goals. Don't add them without a reason.
   the election to `PRIMARY` (`diagnostics::initiate_election_lines`, on
   `ReplCoord-0`; mongod's `ReplCoord-N` are the workers of a thread pool
   (r8.2.11 `makeThreadPool`), so which one runs a step is a race, `-1` in
-  some runs, and the tests accept any), but not the oplog markers' lines, the stable checkpoint's, the
-  `local.replset.initialSyncId` creation between `RECOVERING` and the
-  fetcher thread, the kill-op lines of the step up (21343, 21344, 21340,
-  with `totalOpsRunning`), or what `OplogApplier-0` writes after the
-  election (the term-raising reconfig, the step up's collections and
-  21331; gap test `test_a_new_set_writes_the_oplog_appliers_step_up_lines`)
+  some runs, and the tests accept any), and since 2026-12-16 the oplog's creation, its visibility thread and
+  markers (12035900, 10621000, 7393203, 22382, 10621110),
+  `local.system.replset`'s, `admin.system.version`'s and
+  `local.replset.initialSyncId`'s creation (20320, 20345), the first
+  stable checkpoint (5872101, 5872100, 22310) and the lines after it
+  (9036000, 7080100, 6608200, 10296101), the kill thread's start and stop
+  (21343, 21344) and what `OplogApplier-0` writes after the election (the
+  term-raising reconfig, the step up's collections and their oplog entries
+  and 21331). Not written: the kill thread's `State transition ops
+  metrics` (21340): its `totalOpsRunning` counts the operations running on
+  every client when the step up stops it, 4 in each of five initiations
+  of a mongod 8.2.11 set (3 at a restart: the initiating command and three
+  threads of mongod's own), and this server keeps no operation for those
+  threads; `Skip closing connection` (22991, one for each open connection
+  in the order mongod's session manager holds them: 3, 1, 2 for
+  connections 1, 2 and 3), and the engine's own `WiredTiger message`s
+  (22430) between those lines (gap test
+  `test_a_new_sets_kill_op_thread_counts_the_operations_running`);
+  a restart's step up writes none of these (the one measured, 2026-12-16,
+  counted 3 operations running and raised the config's term to 3)
   (measured 2026-10-24,
   2026-11-07, 2026-11-10, 2026-11-13, 2026-11-16 and 2026-11-30). Two limits on the
   22430 lines: they are held by the connection and written together once
@@ -1637,8 +1666,8 @@ These are explicit non-goals. Don't add them without a reason.
   this server reports itself, does not write it (measured 2026-11-29).
   Found with RM-302.
   Backlog-ID: RM-305
-  Verify: tests/backlog/test_rm_305_initiate_lines.py::test_a_new_set_writes_the_oplog_appliers_step_up_lines
-  (The restart's 12035900 is pinned by tests/backlog/test_rm_001_028.py::test_a_restart_says_the_oplog_visibility_thread_starts, and 6015317, 21357 and 21251 by test_initiating_a_set_writes_mongods_repl_coord_lines, both fixed; the gap test above covers 21392, 21393 and 21358; the shutdown lines have none yet.)
+  Verify: tests/backlog/test_rm_305_initiate_lines.py::test_a_new_sets_kill_op_thread_counts_the_operations_running
+  (The restart's 12035900 is pinned by tests/backlog/test_rm_001_028.py::test_a_restart_says_the_oplog_visibility_thread_starts, and 6015317, 21357 and 21251 by test_initiating_a_set_writes_mongods_repl_coord_lines, both fixed; the gap test above covers 21392, 21393 and 21358; the shutdown lines have none yet; the step up's, the markers' and checkpoint's and the kill thread's start and stop are pinned by the other tests of that file, fixed.)
 ### 7.091 mongod's slot-based engine (SBE) -- 2026-10-23
 
 mongod 8.2 runs the front of a pipeline in its slot-based engine when it can

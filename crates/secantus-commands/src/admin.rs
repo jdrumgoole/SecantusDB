@@ -3097,6 +3097,7 @@ fn run_index_build(
     use crate::storage::IndexBuildAbort;
     let db = ctx.db_name.as_str();
     secantus_core::deadline::begin_build_checks();
+    crate::index_build_locker::set_failure_counted(false);
     // mongod's build thread has a locker of its own: the locks it takes,
     // and the checks, tickets and yields that follow from them, are its
     // line's, not the command's (r8.2.11, RM-1104).
@@ -3186,9 +3187,13 @@ fn run_index_build(
     // Whether the build had reached its commit, where a unique index finds
     // the keys two documents share.
     let committing = std::cell::Cell::new(false);
+    // Whether it was still in its scan, where a document it cannot make keys
+    // of stops it.
+    let scanning = std::cell::Cell::new(true);
     let built = storage
         .run_index_build(&uuid, memory)
         .map(|()| {
+            scanning.set(false);
             // The scan's end (`hangAfterIndexBuildDumpsInsertsFromBulk`
             // reads 20 + 2n: its own check and one for each document and
             // key), the yields it made on the way, and the first drain of
@@ -3318,23 +3323,8 @@ fn run_index_build(
             }
             Failure::Storage(StorageError::WriteError { code, errmsg, .. }) => {
                 let errmsg = errmsg.strip_prefix(INDEX_TABLE_FAILED).unwrap_or(errmsg);
-                if *code == 171 && !committing.get() && ctx.replica_set_name.is_some() {
-                    // A scan that meets parallel arrays fails on its build
-                    // thread with that thread's locks as they stand, and
-                    // the abort runs on a client of its own (`self-abort`,
-                    // `_cleanUpTwoPhaseAfterNonShutdownFailure`), so the
-                    // line holds the setup's and the scan start's grants
-                    // and the scan's checks: the scan's own, one for each
-                    // document before the bad one (counted by the scan),
-                    // and 3 more (its first, the bad document's and the
-                    // failure's), then the last as the build unregisters.
-                    // mongod 8.2.11 counts 23 + k over k good documents
-                    // first (k = 0, 1 and 3, 2026-12-16). A standalone's
-                    // line, and the other scan failures', are not
-                    // measured and write none.
-                    locker.check_scan_failure();
-                    locker.unregister();
-                    *line = Some(locker.line());
+                if scanning.get() && ctx.replica_set_name.is_some() {
+                    scan_failure(&mut locker, line);
                 }
                 let name = crate::util::error_code_name(*code);
                 let cause = IndexBuildAbort::new(*code, &name, errmsg.to_string());
@@ -3347,6 +3337,9 @@ fn run_index_build(
                 (cause, reply)
             }
             Failure::Storage(other) => {
+                if scanning.get() && ctx.replica_set_name.is_some() {
+                    scan_failure(&mut locker, line);
+                }
                 let e = command_error(other.clone());
                 let cause = IndexBuildAbort::new(e.code, &e.code_name, e.errmsg.clone());
                 (cause, e.into_reply())
@@ -3366,6 +3359,27 @@ fn run_index_build(
             .map_err(command_error)?;
     }
     Ok(Some(reply))
+}
+
+/// A scan that stops at a document it cannot make keys of (parallel arrays
+/// in a compound index, an array under a hashed one, geometry out of
+/// bounds) fails on its build thread with that thread's locks as they
+/// stand, and the abort runs on a client of its own
+/// (`_cleanUpTwoPhaseAfterNonShutdownFailure`), so the line holds the
+/// setup's and the scan start's grants and the scan's checks: one for each
+/// document before the bad one (counted by the scan), 3 more (the scan's
+/// first, the bad document's and the failure's), then the last as the build
+/// unregisters. mongod 8.2.11 counts 23 + k over k good documents first for
+/// each of those (2026-12-16). A standalone's line is not measured and
+/// writes none.
+fn scan_failure(
+    locker: &mut crate::index_build_locker::BuildLocker,
+    line: &mut Option<crate::index_build_locker::BuildLine>,
+) {
+    locker.check_scan_failure();
+    locker.unregister();
+    *line = Some(locker.line());
+    crate::index_build_locker::set_failure_counted(true);
 }
 
 /// How a build failed: in the storage, or in the command around it (a lock

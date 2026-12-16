@@ -3227,6 +3227,75 @@ def test_a_scan_that_meets_parallel_arrays_late_counts_a_check_per_good_document
     assert answers["rust"] == answers["mongod"]
 
 
+def _point(i: int, bad: bool) -> dict[str, Any]:
+    return {"_id": i, "g": {"type": "Point", "coordinates": [500, 500] if bad else [1, 1]}}
+
+
+_SCAN_FAILURES: dict[str, tuple[list[dict[str, Any]], list[tuple[str, Any]]]] = {
+    "a 2dsphere index over bounds it cannot hold, first": (
+        [_point(i, True) for i in range(3)],
+        [("g", "2dsphere")],
+    ),
+    "a 2dsphere index over bounds it cannot hold, after a good document": (
+        [_point(0, False), _point(1, True), _point(2, True)],
+        [("g", "2dsphere")],
+    ),
+    "a 2dsphere index over bounds it cannot hold, after three": (
+        [_point(i, False) for i in range(3)] + [_point(3, True)],
+        [("g", "2dsphere")],
+    ),
+    "a 2d index over a point out of bounds": (
+        [{"_id": i, "p": [500, 500]} for i in range(3)],
+        [("p", "2d")],
+    ),
+    "a hashed index over an array": (
+        [{"_id": 0, "a": 1}, {"_id": 1, "a": 2}, {"_id": 2, "a": [1, 2]}],
+        [("a", "hashed")],
+    ),
+}
+
+
+@pytest.mark.backlog_fixed("RM-1104")
+@pytest.mark.parametrize("shape", list(_SCAN_FAILURES))
+def test_a_scan_that_cannot_make_keys_counts_its_interrupt_checks(
+    rust_mongo_test_commands: Any, mongod_rs_test_commands: Any, shape: str
+) -> None:
+    """A scan that meets a document it cannot make keys of, whatever the
+    index (parallel arrays in a compound one, an array under a hashed one,
+    coordinates out of bounds under a geo one), fails the build on its own
+    thread: mongod 8.2.11 writes that thread's line (23 checks plus one for
+    each good document scanned first, 2026-12-16) and the command's counts
+    20 under `w: 1`. This server wrote the build's line for parallel arrays
+    alone, and the command's for none."""
+    docs, key = _SCAN_FAILURES[shape]
+    answers = {}
+    for server, client, is_mongod in (
+        ("rust", rust_mongo_test_commands, False),
+        ("mongod", mongod_rs_test_commands, True),
+    ):
+        with no_timed_yields(client):
+            lines, _ = logged(
+                client,
+                is_mongod,
+                lambda d: d.c.insert_many(docs),
+                lambda d, client=client: _held_flusher_op(
+                    client,
+                    lambda d: d.c.with_options(write_concern=WriteConcern(w=1)).create_index(key),
+                    d,
+                    votes=False,
+                ),
+                keep=frozenset({"createIndexes"}),
+            )
+        answers[server] = sorted(
+            (bool(a.get("isFromUserConnection")), a.get("numInterruptChecks"), a.get("errName"))
+            for _, a in lines
+            if next(iter(a.get("command", {})), "") == "createIndexes"
+        )
+    assert [c for user, c, _ in answers["mongod"] if not user][0] >= 23
+    assert [c for user, c, _ in answers["mongod"] if user] == [20]
+    assert answers["rust"] == answers["mongod"]
+
+
 # ------------------------------------------------------------- RM-361 --
 
 

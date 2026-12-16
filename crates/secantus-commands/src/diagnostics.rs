@@ -478,16 +478,15 @@ pub fn initiate_oplog_lines(members: i32, oplog_bytes: i64) -> [crate::logbuf::L
 /// stored config, whose `term` is rewritten to the 0 it has at this point;
 /// `last_ts` is the initiate entry's timestamp, the oplog's one entry.
 ///
-/// Not written, still open under RM-305: the oplog markers' and checkpoint
-/// lines, the `local.replset.initialSyncId` creation between `RECOVERING`
-/// and the fetcher thread, the step-down-to-primary kill-op lines (their
-/// `totalOpsRunning` is the count of running operations) and everything
-/// the `OplogApplier-0` thread writes after the election: the term-raising
-/// reconfig and the stepup's collections.
+/// `initial_sync_id` are the lines of the creation of
+/// `local.replset.initialSyncId`, which come between `RECOVERING` and the
+/// fetcher thread ([`created_table_lines`]). What the step up then writes is
+/// [`step_up_lines`]'s.
 pub fn initiate_election_lines(
     config: &Document,
     host_port: &str,
     last_ts: bson::Timestamp,
+    initial_sync_id: Vec<crate::logbuf::LogEntry>,
 ) -> Vec<crate::logbuf::LogEntry> {
     use crate::logbuf::LogEntry;
     let mut at_term_0 = config.clone();
@@ -528,6 +527,14 @@ pub fn initiate_election_lines(
             "isInitialSyncFlagSet": false,
         }),
         transition(rc, "RECOVERING", "STARTUP2"),
+    ]
+    .into_iter()
+    .chain(initial_sync_id.into_iter().map(|mut e| {
+        // Made ahead of the lines around them: stamped where they fall.
+        e.ts = bson::DateTime::now();
+        e
+    }))
+    .chain([
         plain("REPL", 21299, rc, "Starting replication fetcher thread"),
         plain("REPL", 8569800, rc, "Starting replication writer thread"),
         plain("REPL", 21300, rc, "Starting replication applier thread"),
@@ -616,7 +623,257 @@ pub fn initiate_election_lines(
             "Oplog applier buffer has been drained",
         )
         .attr(doc! {"term": 1_i64}),
-    ]
+        // Written twice, from two places in `OplogBatcher` (measured on
+        // every one of five initiations, 2026-12-16).
+        LogEntry::new(
+            "I",
+            "REPL",
+            21239,
+            "ReplBatcher",
+            "Oplog applier buffer has been drained",
+        )
+        .attr(doc! {"term": 1_i64}),
+    ])
+    .collect()
+}
+
+/// One oplog entry the step up wrote: a collection's creation or one index
+/// it created (`createIndexes`).
+pub struct StepUpEntry {
+    /// The entry's `ts`.
+    pub ts: bson::Timestamp,
+    /// The entry's term (`t`).
+    pub term: i64,
+    /// The entry's `o`.
+    pub object: Document,
+}
+
+/// A collection the step up to primary creates, with the oplog entries that
+/// created it and the idents of its tables.
+pub struct StepUpCollection {
+    /// `config.transactions`.
+    pub ns: String,
+    /// The collection's UUID, in its canonical text.
+    pub uuid: String,
+    /// The ident of the collection's table, `collection-<uuid>`.
+    pub ident: String,
+    /// The entry that created it.
+    pub create: StepUpEntry,
+    /// Each index it was created with, `_id_` first: its name, its
+    /// table's ident, and its `createIndexes` entry (none for `_id_`, which
+    /// the `create` entry carries).
+    pub indexes: Vec<(String, String, Option<StepUpEntry>)>,
+}
+
+/// What mongod 8.2.11's `OplogApplier-0` thread writes once the member has
+/// been elected (measured 2026-12-16, RM-305): the reconfig that raises the
+/// config's term to the election's (4508103, 6015313, 6015317 twice, 6475000,
+/// 21353, 51814, 6015315, 21392, 21393, 9626616), then the step up itself
+/// (6015310, 6015309, 20657, 8025900, 21331, 6015306) with, for each
+/// collection it creates, `createCollection` (20320), the oplog entry
+/// written for it (7360103, and 7360101 for an index) and `Index build: done
+/// building` (20345) for each index, and the `RstlKillOpThread`'s start and
+/// stop (21343, 21344).
+///
+/// The kill thread's `State transition ops metrics` (21340) is not written:
+/// its `totalOpsRunning` counts the operations running on every client at
+/// that moment, and the 4 mongod counted at each of five initiations (3 at a
+/// restart) are its own threads' and the command's, which this server does
+/// not keep as operations.
+///
+/// `collections` are the step up's, in the order mongod creates them
+/// (`config.transactions`, `config.image_collection`, then, after the
+/// index builds' step-up check starts, `config.system.indexBuilds` and
+/// `config.system.preimages`). The line the `IndexBuildsCoordinator-StepUp`
+/// thread writes (7508300) comes beside the last of them: which of the two
+/// threads writes first is a race, and the order here is the one mongod
+/// wrote in each of four runs.
+pub fn step_up_lines(
+    config: &Document,
+    host_port: &str,
+    term: i64,
+    collections: &[StepUpCollection],
+) -> Vec<crate::logbuf::LogEntry> {
+    use crate::logbuf::LogEntry;
+    let mut at_term = config.clone();
+    at_term.insert("term", term);
+    let applier = "OplogApplier-0";
+    let state = |new: &str, old: &str| {
+        LogEntry::new(
+            "I",
+            "REPL",
+            6015317,
+            applier,
+            "Setting new configuration state",
+        )
+        .attr(doc! {"newState": new, "oldState": old})
+    };
+    let plain = |component: &'static str, id: i32, ctx: &str, msg: &str| {
+        LogEntry::new("I", component, id, ctx, msg)
+    };
+    let uuid_attr = |uuid: &str| -> bson::Bson {
+        match bson::Uuid::parse_str(uuid) {
+            Ok(u) => bson::Bson::Document(doc! {"uuid": u}),
+            Err(_) => bson::Bson::Null,
+        }
+    };
+    let opt_time = |e: &StepUpEntry| doc! {"ts": bson::Bson::Timestamp(e.ts), "t": e.term};
+    let mut out = vec![
+        plain(
+            "REPL",
+            21343,
+            "RstlKillOpThread",
+            "Starting to kill user operations",
+        ),
+        plain(
+            "REPL",
+            21344,
+            "RstlKillOpThread",
+            "Stopped killing user operations",
+        ),
+        plain(
+            "REPL",
+            4508103,
+            applier,
+            "Increment the config term via reconfig",
+        ),
+        plain(
+            "REPL",
+            6015313,
+            applier,
+            "Replication config state is Steady, starting reconfig",
+        ),
+        state("ConfigReconfiguring", "ConfigSteady"),
+        LogEntry::new(
+            "I",
+            "REPL",
+            6475000,
+            applier,
+            "Was able to quickly find new index in config. Skipping full checks.",
+        )
+        .attr(doc! {"index": 0_i32, "force": false}),
+        LogEntry::new(
+            "I",
+            "REPL",
+            21353,
+            applier,
+            "replSetReconfig config object parses ok",
+        )
+        .attr(
+            doc! {"numMembers": config.get_array("members").map(|m| m.len() as i32).unwrap_or(1)},
+        ),
+        plain("REPL", 51814, applier, "Persisting new config to disk"),
+        plain("REPL", 6015315, applier, "Persisted new config to disk"),
+        state("ConfigSteady", "ConfigReconfiguring"),
+        LogEntry::new("I", "REPL", 21392, applier, "New replica set config in use")
+            .attr(doc! {"config": at_term}),
+        LogEntry::new("I", "REPL", 21393, applier, "Found self in config")
+            .attr(doc! {"hostAndPort": host_port}),
+        LogEntry::new("I", "REPL", 9626616, applier, "ReplSetReconfig succeeded")
+            .attr(doc! {"totalTimeMillis": 0_i64, "updateMemberStateTimeMillis": 0_i64}),
+        plain(
+            "REPL",
+            6015310,
+            applier,
+            "Starting to transition to primary.",
+        ),
+    ];
+    for (i, c) in collections.iter().enumerate() {
+        // The step up's own marker and the index builds' check come after
+        // the second collection; the check's thread is the third's racer.
+        if i == 2 {
+            out.push(plain(
+                "REPL",
+                6015309,
+                applier,
+                "Logging transition to primary to oplog on stepup",
+            ));
+            out.push(plain(
+                "STORAGE",
+                20657,
+                applier,
+                "IndexBuildsCoordinator::onStepUp - this node is stepping up to primary",
+            ));
+        }
+        let mut options = c.create.object.clone();
+        options.remove("create");
+        options.remove("idIndex");
+        out.push(
+            LogEntry::new("I", "STORAGE", 20320, applier, "createCollection").attr(doc! {
+                "namespace": &c.ns,
+                "uuidDisposition": "generated",
+                "uuid": uuid_attr(&c.uuid),
+                "options": options,
+            }),
+        );
+        if i == 3 {
+            out.push(plain(
+                "STORAGE",
+                7508300,
+                "IndexBuildsCoordinator-StepUp",
+                "Finished performing asynchronous step-up checks on index builds",
+            ));
+        }
+        let cmd_ns = format!("{}.$cmd", c.ns.split('.').next().unwrap_or("config"));
+        let wrote = |id: i32, what: &str, e: &StepUpEntry| {
+            LogEntry::new(
+                "I",
+                "REPL",
+                id,
+                applier,
+                format!("Wrote oplog entry for {what}"),
+            )
+            .attr(doc! {
+                "namespace": &cmd_ns,
+                "uuid": uuid_attr(&c.uuid),
+                "opTime": opt_time(e),
+                "object": e.object.clone(),
+            })
+        };
+        out.push(wrote(7360103, "create", &c.create));
+        for (name, ident, entry) in &c.indexes {
+            let at = entry.as_ref().unwrap_or(&c.create);
+            if let Some(e) = entry {
+                out.push(wrote(7360101, "createIndexes", e));
+            }
+            out.push(
+                LogEntry::new("I", "INDEX", 20345, applier, "Index build: done building").attr(
+                    doc! {
+                        "buildUUID": bson::Bson::Null,
+                        "collectionUUID": uuid_attr(&c.uuid),
+                        "namespace": &c.ns,
+                        "index": name,
+                        "ident": ident,
+                        "collectionIdent": &c.ident,
+                        "commitTimestamp": bson::Bson::Timestamp(at.ts),
+                    },
+                ),
+            );
+        }
+    }
+    out.push(plain(
+        "-",
+        8025900,
+        applier,
+        "ReplicaSetAwareServiceRegistry::onStepUpComplete stepping up all services",
+    ));
+    out.push(
+        LogEntry::new(
+            "I",
+            "REPL",
+            21331,
+            applier,
+            "Transition to primary complete; database writes are now permitted",
+        )
+        .attr(doc! {"term": term}),
+    );
+    out.push(plain(
+        "REPL",
+        6015306,
+        applier,
+        "Applier already left draining state, exiting.",
+    ));
+    out
 }
 
 /// `Clearing temp directory` (5071100), which mongod 8.2.11 writes on
@@ -1885,4 +2142,157 @@ mod tests {
             0
         );
     }
+}
+
+/// A table the member created as it was initiated: its namespace, UUID and
+/// the idents of its collection and `_id_` index tables.
+pub struct CreatedTable {
+    /// `local.system.replset`.
+    pub ns: String,
+    /// The collection's UUID, in its canonical text.
+    pub uuid: String,
+    /// The ident of the collection's table.
+    pub ident: String,
+    /// The ident of its `_id_` index's table: the oplog has none.
+    pub id_index_ident: Option<String>,
+}
+
+fn uuid_attr(uuid: &str) -> Bson {
+    match bson::Uuid::parse_str(uuid) {
+        Ok(u) => Bson::Document(doc! {"uuid": u}),
+        Err(_) => Bson::Null,
+    }
+}
+
+/// `createCollection` (20320) and the `_id_` index's `Index build: done
+/// building` (20345) of a collection whose creation mongod 8.2.11 logs on
+/// `ctx` as the set is initiated (measured 2026-12-16: `admin.system.version`
+/// with its UUID `provided`, `local.system.replset`,
+/// `local.replset.initialSyncId`). `options` are the options it was
+/// created with; none of them has a commit timestamp (`null`).
+pub fn created_table_lines(
+    ctx: &str,
+    t: &CreatedTable,
+    provided: bool,
+    options: Document,
+) -> Vec<crate::logbuf::LogEntry> {
+    use crate::logbuf::LogEntry;
+    let mut out = vec![
+        LogEntry::new("I", "STORAGE", 20320, ctx, "createCollection").attr(doc! {
+            "namespace": &t.ns,
+            "uuidDisposition": if provided { "provided" } else { "generated" },
+            "uuid": uuid_attr(&t.uuid),
+            "options": options,
+        }),
+    ];
+    if let Some(index) = &t.id_index_ident {
+        out.push(
+            LogEntry::new("I", "INDEX", 20345, ctx, "Index build: done building").attr(doc! {
+                "buildUUID": Bson::Null,
+                "collectionUUID": uuid_attr(&t.uuid),
+                "namespace": &t.ns,
+                "index": "_id_",
+                "ident": index,
+                "collectionIdent": &t.ident,
+                "commitTimestamp": Bson::Null,
+            }),
+        );
+    }
+    out
+}
+
+/// What mongod 8.2.11 writes on `ReplCoord-0` between `Creating replication
+/// oplog` and `ConfigSteady` as a new set is initiated (measured
+/// 2026-12-16, RM-305): the oplog's creation, its visibility thread
+/// (12035900) and the markers it is divided into (10621000, 7393203,
+/// 22382, 10621110: an empty collection has none, so each figure is 0),
+/// `local.system.replset`'s creation, and then the first stable checkpoint
+/// (5872101, 5872100, 22310) at the initiate entry's timestamp, the initial
+/// consistent data (9036000), the pre-images remover (7080100), the cluster
+/// parameters (6608200) and the end of the write block (10296101).
+///
+/// Not written: the engine's own `WiredTiger message`s (22430) between them,
+/// which carry its thread's id and the checkpoint's statistics (mongod's
+/// WiredTiger writes five here and four on the checkpointer thread; the
+/// vendored engine's text differs), and `Skip closing connection` (22991),
+/// one for each open connection in the order mongod's session manager holds
+/// them (3, 1, 2 for connections 1, 2 and 3).
+pub fn initiate_storage_lines(
+    oplog: &CreatedTable,
+    oplog_bytes: i64,
+    system_replset: &CreatedTable,
+    last_ts: bson::Timestamp,
+    last_wall: bson::DateTime,
+) -> Vec<crate::logbuf::LogEntry> {
+    use crate::logbuf::LogEntry;
+    let rc = "ReplCoord-0";
+    let ts = |t: u32| {
+        bson::Bson::Timestamp(bson::Timestamp {
+            time: t,
+            increment: 0,
+        })
+    };
+    let create = created_table_lines(
+        rc,
+        oplog,
+        false,
+        doc! {"capped": true, "size": oplog_bytes, "autoIndexId": false},
+    );
+    let replset = created_table_lines(rc, system_replset, false, doc! {});
+    let plain =
+        |component: &'static str, id: i32, msg: &str| LogEntry::new("I", component, id, rc, msg);
+    let mut lines = create;
+    lines.push(oplog_visibility_thread_line(rc));
+    lines.extend([
+        plain("STORAGE", 10621000, "Creating oplog markers")
+            .attr(doc! {"sampling asynchronously": false}),
+        plain(
+            "STORAGE",
+            7393203,
+            "The size storer reports that the collection contains",
+        )
+        .attr(doc! {"numRecords": 0_i64, "dataSize": 0_i64}),
+        plain("STORAGE", 22382, "Record store oplog processing finished").attr(doc! {
+            "markersCount": 0_i64,
+            "markerCreationMethod": "emptyCollection",
+            "durationMillis": 0_i64,
+        }),
+        plain("STORAGE", 10621110, "Initial set of markers created.")
+            .attr(doc! {"Oplog size (in bytes)": 0_i64}),
+    ]);
+    lines.extend(replset);
+    lines.extend([
+        plain(
+            "REPL",
+            5872101,
+            "Taking a stable checkpoint for replSetInitiate",
+        ),
+        plain("REPL", 5872100, "Updating commit point for initiate").attr(doc! {
+            "_lastCommittedOpTimeAndWallTime": format!(
+                "{{ ts: Timestamp({}, {}), t: -1 }}, {}",
+                last_ts.time,
+                last_ts.increment,
+                secantus_core::logtime::log_timestamp(last_wall.timestamp_millis())
+            ),
+        }),
+        plain("STORAGE", 22310, "Triggering the first stable checkpoint").attr(doc! {
+            "initialDataTimestamp": Bson::Timestamp(last_ts),
+            "prevStableTimestamp": ts(0),
+            "currStableTimestamp": Bson::Timestamp(last_ts),
+        }),
+        plain("REPL", 9036000, "Initial consistent data is now available")
+            .attr(doc! {"isDataMajorityCommitted": true, "isRollback": false}),
+        plain(
+            "QUERY",
+            7080100,
+            "Starting Change Stream Expired Pre-images Remover thread",
+        ),
+        plain(
+            "CONTROL",
+            6608200,
+            "Initializing cluster server parameters from disk",
+        ),
+        plain("SHARDING", 10296101, "Unblocking user writes").attr(doc! {"reason": "Unspecified"}),
+    ]);
+    lines
 }

@@ -869,12 +869,42 @@ pub fn bind(
             "ConfigUninitialized",
             "ConfigInitiating",
         ));
+        let table = |db: &str, coll: &str| table_created(shared.storage.as_ref(), db, coll);
+        if let Some(t) = table("admin", "system.version") {
+            let options = bson::doc! {"uuid": bson::Binary {
+                subtype: bson::spec::BinarySubtype::Uuid,
+                bytes: bson::uuid::Uuid::parse_str(&t.uuid).map(|u| u.bytes().to_vec()).unwrap_or_default(),
+            }};
+            for line in d::created_table_lines("ReplCoord-0", &t, true, options) {
+                shared.logs.log(line);
+            }
+        }
         for line in d::initial_fcv_lines("ReplCoord-0", &stored_fcv) {
             shared.logs.log(line);
         }
         if let Some(bytes) = shared.storage.oplog_max_bytes() {
             for line in d::initiate_oplog_lines(1, bytes) {
                 shared.logs.log(line);
+            }
+        }
+        // The initiate entry: the oplog's first, whose timestamp and wall
+        // time the checkpoint lines carry.
+        let initiate_entry = shared
+            .storage
+            .find("local", "oplog.rs", &bson::doc! {}, None, None)
+            .ok()
+            .and_then(|rows| rows.into_iter().next())
+            .and_then(|raw| secantus_commands::bsondoc::from_bytes(&raw).ok());
+        if let (Some(entry), Some(bytes), Some(oplog), Some(replset)) = (
+            &initiate_entry,
+            shared.storage.oplog_max_bytes(),
+            table("local", "oplog.rs"),
+            table("local", "system.replset"),
+        ) {
+            if let (Ok(ts), Ok(wall)) = (entry.get_timestamp("ts"), entry.get_datetime("wall")) {
+                for line in d::initiate_storage_lines(&oplog, bytes, &replset, ts, *wall) {
+                    shared.logs.log(line);
+                }
             }
         }
         shared
@@ -895,7 +925,14 @@ pub fn bind(
         });
         if let (Some(ts), Some(config)) = (initiate_ts, config) {
             let host_port = format!("{}:{}", shared.advertised_host, shared.address.port());
-            for line in d::initiate_election_lines(&config, &host_port, ts) {
+            let initial_sync_id = table("local", "replset.initialSyncId")
+                .map(|t| d::created_table_lines("ReplCoord-0", &t, false, bson::doc! {}))
+                .unwrap_or_default();
+            for line in d::initiate_election_lines(&config, &host_port, ts, initial_sync_id) {
+                shared.logs.log(line);
+            }
+            let collections = step_up_collections(shared.storage.as_ref());
+            for line in d::step_up_lines(&config, &host_port, 1, &collections) {
                 shared.logs.log(line);
             }
         }
@@ -905,6 +942,113 @@ pub fn bind(
         shared,
         accept: Some(accept),
     })
+}
+
+/// A table the store holds, as the initiation's log lines name it: its
+/// UUID and the idents of its collection and `_id_` index tables. `None`
+/// when the store lacks any of them, so no line is written with a made-up
+/// one.
+fn table_created(
+    storage: &dyn secantus_commands::storage::Storage,
+    db: &str,
+    coll: &str,
+) -> Option<secantus_commands::diagnostics::CreatedTable> {
+    let ident = |t: String| t.strip_prefix("table:").map(str::to_string).unwrap_or(t);
+    let uuid = <[u8; 16]>::try_from(storage.collection_uuid(db, coll).ok()?.as_slice()).ok()?;
+    Some(secantus_commands::diagnostics::CreatedTable {
+        ns: format!("{db}.{coll}"),
+        uuid: bson::uuid::Uuid::from_bytes(uuid).to_string(),
+        ident: ident(storage.collection_ident(db, coll)?),
+        // The oplog has no `_id_` index; any other collection without one is
+        // not a table to describe.
+        id_index_ident: match storage.index_ident(db, coll, "_id_") {
+            Some(i) => Some(ident(i)),
+            None if (db, coll) == ("local", "oplog.rs") => None,
+            None => return None,
+        },
+    })
+}
+
+/// The collections mongod's step up to primary creates, with the oplog
+/// entries that created them in this store and the idents of their tables
+/// (RM-305), in the order mongod creates them. One a store lacks is left out
+/// rather than printed with a made-up figure.
+fn step_up_collections(
+    storage: &dyn secantus_commands::storage::Storage,
+) -> Vec<secantus_commands::diagnostics::StepUpCollection> {
+    use secantus_commands::diagnostics as d;
+    let oplog: Vec<bson::Document> = storage
+        .find(
+            "local",
+            "oplog.rs",
+            &bson::doc! {"ns": "config.$cmd"},
+            None,
+            None,
+        )
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|raw| secantus_commands::bsondoc::from_bytes(raw).ok())
+        .collect();
+    let entry = |e: &bson::Document| -> Option<d::StepUpEntry> {
+        Some(d::StepUpEntry {
+            ts: e.get_timestamp("ts").ok()?,
+            term: e.get_i64("t").ok()?,
+            object: e.get_document("o").ok()?.clone(),
+        })
+    };
+    let ident = |t: String| t.strip_prefix("table:").map(str::to_string).unwrap_or(t);
+    let mut out = Vec::new();
+    for name in [
+        "transactions",
+        "image_collection",
+        "system.indexBuilds",
+        "system.preimages",
+    ] {
+        let created = oplog.iter().find(|e| {
+            e.get_document("o")
+                .is_ok_and(|o| o.get_str("create") == Ok(name))
+        });
+        let Some(created) = created else { continue };
+        let Some(create) = entry(created) else {
+            continue;
+        };
+        let Ok(uuid) = storage.collection_uuid("config", name) else {
+            continue;
+        };
+        let Ok(uuid) = <[u8; 16]>::try_from(uuid.as_slice()) else {
+            continue;
+        };
+        let Some(coll_ident) = storage.collection_ident("config", name) else {
+            continue;
+        };
+        let mut indexes = Vec::new();
+        // A clustered collection has no `_id_` table of its own.
+        if create.object.get_bool("clusteredIndex") != Ok(true) {
+            if let Some(i) = storage.index_ident("config", name, "_id_") {
+                indexes.push(("_id_".to_string(), ident(i), None));
+            }
+        }
+        for e in &oplog {
+            let Ok(o) = e.get_document("o") else { continue };
+            if o.get_str("createIndexes") != Ok(name) {
+                continue;
+            }
+            let (Ok(index), Some(en)) = (o.get_str("name"), entry(e)) else {
+                continue;
+            };
+            if let Some(i) = storage.index_ident("config", name, index) {
+                indexes.push((index.to_string(), ident(i), Some(en)));
+            }
+        }
+        out.push(d::StepUpCollection {
+            ns: format!("config.{name}"),
+            uuid: bson::uuid::Uuid::from_bytes(uuid).to_string(),
+            ident: ident(coll_ident),
+            create,
+            indexes,
+        });
+    }
+    out
 }
 
 /// mongod's FTDC collector: a sample on every period boundary until the
