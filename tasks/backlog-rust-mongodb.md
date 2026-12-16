@@ -1624,6 +1624,15 @@ These are explicit non-goals. Don't add them without a reason.
       Measured 2026-11-30.
       Backlog-ID: RM-363
       Verify: none -- the skip and limit shape is closed (2026-12-16); what is left is a `$text` read, out of scope with text search
+- [ ] **A time-series `$sort` on a measurement behind a meta `$sort` and a
+      `$match` logs `COLLSCAN`, not mongod's `IXSCAN`.** On
+      `[$sort {m}, $match {v: {$lt: 600}}, $sort {v}, $skip 2, $limit 7,
+      $group]` mongod 8.2.11 logs `planSummary: IXSCAN { meta: 1,
+      control.min.t: 1, control.max.t: 1 }` and this server `COLLSCAN`.
+      Found 2026-12-16 while closing the time-series skip/limit shape; it
+      predates that change.
+      Verify: tests/backlog/test_rm_355_364.py::test_a_time_series_sort_on_a_measurement_behind_a_meta_sort_and_match_names_the_index_plan
+      Backlog-ID: RM-10044
 - [ ] **WiredTiger 11's interruptible cache wait is not on the line.**
       mongod 8.2.11's WiredTiger splits a cache wait into the share spent
       in interruptible eviction (`timeWaitingMicros.cacheInterruptibleMicros`)

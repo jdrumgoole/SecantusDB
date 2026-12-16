@@ -6409,3 +6409,19 @@ def test_a_time_series_group_behind_a_set_after_a_sort_match_and_limit_names_mon
     for ours, theirs in zip(answers["rust"], answers["mongod"], strict=True):
         assert ours["engine"] == theirs["engine"], answers
         assert "docsExamined" not in ours or ours == theirs, answers
+
+
+@pytest.mark.backlog("RM-10044")
+def test_a_time_series_sort_on_a_measurement_behind_a_meta_sort_and_match_names_the_index_plan(
+    rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """Gap: `[$sort {m}, $match {v}, $sort {v}, $skip 2, $limit 7, $group]`
+    over a time series logs `planSummary: IXSCAN ...` on mongod 8.2.11
+    (measured 2026-12-16); this server logs `COLLSCAN`."""
+    pipeline = [{"$sort": {"m": 1}}, _LT, {"$sort": {"v": 1}}, {"$skip": 2}, {"$limit": 7}, _TOTAL]
+    got = _both(rust_mongo, mongod_rs, lambda d: list(d.ts.aggregate(pipeline)), _many_series)
+    plans = {
+        s: [a.get("planSummary") for _, a in lines if a.get("planSummary")]
+        for s, (lines, _) in got.items()
+    }
+    assert plans["rust"] == plans["mongod"], plans
