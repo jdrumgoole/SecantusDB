@@ -575,18 +575,39 @@ These are explicit non-goals. Don't add them without a reason.
         `{$group}`, `{$count}`) is read at once here, so from 32 results at
         more than one iteration it prints no `numYields` (mongod 9 where one
         continuous tracker gives 10); its admissions stay one too many then.
+        Closed 2026-12-16 (`tests/mongod_live/test_yield_iterations.py`): a
+        retryable `findAndModify`'s image write, which counted one interrupt
+        check fewer here than on mongod at one iteration (177 and 176 for 30
+        documents; `new: true`, `sort`, delete and `_id` likewise): the image
+        is kept by `writeToImageCollection`, an update plan of its own whose
+        yield policy is `INTERRUPT_ONLY` and whose update stage answers EOF on
+        its first `work()` (r8.2.11, `oplog.cpp`, `UpdateStage::doWork`): one
+        ping of a fresh `ElapsedTracker`, which the iterations 0 and 1 hit and
+        a check for interrupt answers (`deadline::interrupt_only_pings`;
+        `test_a_retryable_find_and_modifys_image_write_pings_its_own_tracker`);
+        and a slot-based pipeline's cursor left open over a `$group`,
+        `$sortByCount` or `$bucket` (with a `$project` after it, a `$match`
+        before it, a second `$group`, or an index scan): each `getMore`
+        pings once for each group its batch holds and once for the end it
+        finds, over a tracker that goes on from the batch before (ten groups
+        in batches of two at three iterations yield 4, 1, 0, 1, 1, 0), a
+        blocking last stage or stages behind the pushed ones that load the
+        cursor stage's first buffer taking all of them in the command, with
+        no more in the `getMore`s; the interrupt checks print with them, and
+        no longer where the yields are not modelled
+        (`test_a_cursor_left_open_over_a_slot_based_pipeline_pings_in_each_get_more`).
         Still open, measured 2026-12-15 and 2026-12-16 on mongod 8.2.11:
-        - a `findAndModify` that matches and writes counts exactly one
-          interrupt check more on mongod than here at one iteration
-          (30 documents: 177 and 176; `new: true`, `sort`, delete and a
-          first-only update likewise, 32 and 31 for one document), whatever
-          the yield count; `update`, `delete`, `find` and a `findAndModify`
-          that matches nothing or upserts match. The source of the one
-          check is not found (`PlanExecutor::executeWrite` is one
-          `getNext`);
-        - a pipeline's `getMore` pings of SBE, and a `find` run in SBE
-          under `queryFramework`, which print no `numYields` or the
-          executor's.
+        - an upsert on an `_id` equality, which yields at one iteration
+          where an `_id` update does not: `find_one_and_update({_id: 26}, ...,
+          upsert=True)` over an existing document is 22 checks and one yield
+          on mongod and 17 and none here, an insert 27 and one yield against
+          22 and none (the express path's no-yield rule is not the upsert's);
+        - a pipeline whose stages behind the pushed ones load more than one
+          buffer of 32 groups at a cursor left open, a `$sort` or `$lookup`
+          shape the first command does not model, and a `find` under a query
+          setting's `queryFramework: "sbe"` with a `limit` over small
+          batches, where mongod's last `getMore` pings once more and leaves
+          the cursor open (a `killCursors` follows);
         Since 2026-11-17 an `update` or `delete` statement takes its round
         as it runs and lets it go before its line reads its statistics, as
         mongod's does; a retryable one still holds every round to the end
@@ -1540,11 +1561,28 @@ These are explicit non-goals. Don't add them without a reason.
         no `$limit` (300)). Still not read as mongod reads it
         (measured 2026-12-16), and printing NO count, never a wrong one
         (`test_a_time_series_read_it_does_not_model_prints_no_count_rather_
-        than_a_wrong_one`), among them a `$set` (or `$unset`) ahead of a
-        `$limit` beside a `$match` on measurements, which mongod reads in the
-        classic engine's buffers of 32 buckets (7 here: this server now
-        names the engine `classic` and prints no count there; `test_a_time_
-        series_set_ahead_of_a_limit_is_read_in_the_classic_engines_buffers`).
+        than_a_wrong_one`), among them a `$group` behind a `$limit` that
+        stands behind a `$set` beside a `$match` on measurements (32 of 300
+        buckets on mongod, the classic buffers of the `$limit`, which this
+        server's stream counts as every bucket, so it declines; gap test
+        `test_a_time_series_group_behind_a_limit_after_a_set_counts_the_
+        classic_buffers`), and the same `$skip` between them, which mongod
+        swaps into a `$limit` of the sum behind the `$set` and runs in the
+        slot-based engine (16 of 300).
+        (Closed 2026-12-16: a `$set` or `$unset` or `$addFields` ahead of a
+        `$limit` beside a `$match` on measurements, behind a `$sort` on `m`
+        either way, with an inclusion or exclusion `$project` behind it or
+        ahead of the `$limit`: mongod reads the classic buffers of 32, 64, ...
+        buckets (32 of 300 for a `$limit` of 7, 96 for 100, every bucket when
+        the limit is never reached), as with no `$project`; two `$match`es
+        ahead of the `$set` likewise
+        (`test_a_time_series_set_ahead_of_a_limit_counts_the_classic_buffers`).)
+        Found 2026-12-16: `[$sort {m: -1}, $match {v >= 100}, $match {v < 300,
+        m > 5}, $addFields, $limit 1]` reads the first buffer of 32 buckets on
+        mongod (its descending read meets a match at the bucket for `m` 299)
+        and 96 here, which is what the ascending read counts, on both servers
+        (`test_a_time_series_two_matches_behind_a_descending_meta_sort_count_
+        the_first_buffer`). The same pipeline with one `$match` is 32 on both.
         (Closed 2026-12-16: a `$match` that is an `$or` of the meta field and
         measurements behind a `$sort` on `m`, either direction, which reads
         the default index from its end for `-1`, and a `$set` ahead of the
@@ -1576,7 +1614,7 @@ These are explicit non-goals. Don't add them without a reason.
       (A `$text` read is out of scope with text search, §4.)
       Measured 2026-11-30.
       Backlog-ID: RM-363
-      Verify: tests/backlog/test_rm_355_364.py::test_a_time_series_set_ahead_of_a_limit_counts_the_classic_buffers
+      Verify: tests/backlog/test_rm_355_364.py::test_a_time_series_group_behind_a_limit_after_a_set_counts_the_classic_buffers, tests/backlog/test_rm_355_364.py::test_a_time_series_two_matches_behind_a_descending_meta_sort_count_the_first_buffer
 - [ ] **WiredTiger 11's interruptible cache wait is not on the line.**
       mongod 8.2.11's WiredTiger splits a cache wait into the share spent
       in interruptible eviction (`timeWaitingMicros.cacheInterruptibleMicros`)

@@ -3127,7 +3127,13 @@ fn time_series_read_in(
         && ask
             .pipeline
             .iter()
-            .all(|s| fits(s) || ((no_match || classic_engine) && stage_name(s) == "$project"))
+            .all(|s| {
+                fits(s)
+                    || ((no_match || classic_engine) && stage_name(s) == "$project")
+            })
+        // (A `$group` or `$count` behind the `$limit` is a read of 32 buckets
+        // on mongod too, which the stream below counts as every bucket:
+        // declined, not counted.)
         && !ask
             .pipeline
             .iter()

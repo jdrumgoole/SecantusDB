@@ -2304,9 +2304,8 @@ fn settle_sbe_yields(
             // A blocking last stage (`$sortByCount`, `$bucket`: the sort
             // behind the groups) takes every group for the first batch,
             // and its `getMore`s ping nothing.
-            let blocks = last_hash.is_some_and(|at| {
-                matches!(ran[at].0.as_str(), "$sortByCount" | "$bucket")
-            });
+            let blocks = last_hash
+                .is_some_and(|at| matches!(ran[at].0.as_str(), "$sortByCount" | "$bucket"));
             if blocks {
                 deadline::work_units(n as i64)?;
             } else {
