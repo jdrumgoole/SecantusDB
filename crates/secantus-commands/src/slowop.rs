@@ -877,7 +877,12 @@ pub fn with_interrupt_checks(
             _ => false,
         }
     };
-    if counted && !secantus_core::deadline::is_unmatched() {
+    // The checks of a yield the pings of which are not modelled are not
+    // counted either (RM-355): no figure rather than a wrong one.
+    if counted
+        && !secantus_core::deadline::is_unmatched()
+        && secantus_core::deadline::reported_yields().is_some()
+    {
         attr.insert(
             "numInterruptChecks",
             secantus_core::deadline::interrupt_checks(),

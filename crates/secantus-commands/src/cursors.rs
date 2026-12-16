@@ -286,6 +286,18 @@ pub struct CursorCounts {
     /// its `getMore`s as the stages are pulled, which are not modelled
     /// (RM-355), so every command on it reports none.
     pub yields_unmodelled: bool,
+    /// A pipeline mongod's slot-based engine runs whose pings this server
+    /// models for a cursor left open: the pings its yield tracker had
+    /// counted when the last operation ended, which the next `getMore`
+    /// counts on from (`ElapsedTracker::_pings`, RM-355).
+    pub sbe_pings: Option<i32>,
+    /// The command that opened that cursor counted its interrupt checks as
+    /// mongod does, so its `getMore`s print theirs.
+    pub sbe_counted: bool,
+    /// That cursor's last stage is a blocking one (`$sortByCount`,
+    /// `$bucket`: a group and the sort behind it) which pulled every group
+    /// for the first batch, so its `getMore`s ping nothing.
+    pub sbe_quiet: bool,
     /// The command that opened a cursor whose documents were all read for
     /// its first batch (a pipeline that blocks): its `getMore`s name it as
     /// a streaming cursor's do.
@@ -1991,6 +2003,21 @@ fn report_counts(
 ) -> Result<(), CommandError> {
     secantus_core::memlimit::add_report(&counts.reported);
     let found_end = exhausted && batch_size.is_none_or(|n| (returned as i64) < n);
+    // A slot-based plan's `getMore` pings once for each result its last
+    // stage hands over and once for the end it finds, and its tracker goes
+    // on from the batch before (RM-355).
+    if let Some(pings) = counts.sbe_pings {
+        secantus_core::deadline::set_yield_pings(pings);
+        if !counts.sbe_quiet {
+            secantus_core::deadline::work_units((returned + usize::from(found_end)) as i64)
+                .map_err(|_| CommandError::max_time_expired())?;
+        }
+        let left = secantus_core::deadline::yield_pings();
+        cursors.update_counts(cursor_id, |c| c.sbe_pings = Some(left));
+        if counts.sbe_counted {
+            secantus_core::deadline::pipeline_counted();
+        }
+    }
     // A `$group` and its `$project` outside a transaction: the stages pull
     // through the cursor stage, which loads a buffer, a global lock, as they
     // reach the end of the last one; a `getMore` that loads any restores its
