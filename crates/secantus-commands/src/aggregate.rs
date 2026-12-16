@@ -2165,6 +2165,11 @@ pub(crate) fn express_get_more_check(doc: &Document, ctx: &CommandContext) {
     }
 }
 
+/// What [`settle_sbe_yields`] leaves: the groups the engine's last stage hands
+/// the cursor stage behind it, and for a cursor left open the tracker's pings
+/// and whether its `getMore`s ping nothing.
+type SbeSettled = (Option<usize>, Option<(i32, bool)>);
+
 /// `aggregate` run for its first batch inside another command: a streamed
 /// batch, which the reply would carry beside it, put back in the reply.
 /// The yield policy's pings of a pipeline whose front mongod runs in its
@@ -2185,7 +2190,7 @@ fn settle_sbe_yields(
     returned: usize,
     cursor_id: i64,
     batch_size: i64,
-) -> Result<(Option<usize>, Option<(i32, bool)>), CommandError> {
+) -> Result<SbeSettled, CommandError> {
     use secantus_core::deadline;
     let ran = secantus_core::sbe::take_ran();
     // The groups the engine's last stage hands the cursor stage behind it,
