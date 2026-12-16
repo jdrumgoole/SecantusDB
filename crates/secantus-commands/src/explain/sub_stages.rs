@@ -109,6 +109,14 @@ fn facet(
         counted(&mut tee, taken);
         let mut pipeline = vec![Bson::Document(tee)];
         pipeline.extend(listed_runs(ctx, target, &head, &stages, options, db));
+        // A fusion input's `$unionWith` is explained as an aggregate of its
+        // own, as at the top level (RM-10012).
+        super::union::explain_facet_unions(
+            &mut pipeline,
+            &stages,
+            super::Verbosity::ExecutionStats,
+            ctx,
+        );
         shape::fold_sort_limits(&mut pipeline);
         filled.insert(field.clone(), pipeline);
     }

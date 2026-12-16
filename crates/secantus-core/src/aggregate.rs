@@ -317,6 +317,17 @@ pub fn apply_pipeline(
             // Behind a `$sort` that set the keys, the rank holds the key it
             // set, which the documents do not carry as a field.
             let kept_keys: Option<Vec<Option<Bson>>> = match (resorted, cache.is_some()) {
+                // The key a window's `$sort` attached, carried through the
+                // stages behind it (a `$replaceRoot` copies the metadata).
+                (false, true)
+                    if !keyed
+                        && kept.as_ref().is_some_and(|st| {
+                            st.len() == docs.len() && st.iter().all(|s| s.sort_key().is_some())
+                        }) =>
+                {
+                    kept.as_ref()
+                        .map(|st| st.iter().map(|s| s.sort_key().cloned()).collect())
+                }
                 (true, true) => {
                     let fields = pipeline[i - 1]
                         .as_document()
@@ -417,12 +428,7 @@ pub fn apply_pipeline(
                 let fields = sort_fields(spec)?;
                 let st = stores.get_or_insert_with(|| read_stores(&docs));
                 for (s, d) in st.iter_mut().zip(&docs) {
-                    let mut key = sort_key_values(d, &fields)?;
-                    let key = match key.len() {
-                        1 => key.pop().expect("one part"),
-                        _ => Bson::Array(key),
-                    };
-                    s.set_metadata(memlimit::SORT_KEY_METADATA + memlimit::classic_size(&key));
+                    s.set_sort_key(sort_key_values(d, &fields)?);
                 }
             }
             let sizes: Option<Vec<usize>> = stores
@@ -1346,7 +1352,14 @@ fn stored_stage(
                                     "score" => crate::hybrid::SCORE,
                                     _ => crate::hybrid::SCORE_DETAILS,
                                 };
-                                o.get(hidden).map(|v| s.produced_size_reading(expr, v))
+                                // mongod parses a nested object of constants
+                                // (`Expression::parseObject`) and the optimizer
+                                // folds it into a `$const`, a document the
+                                // object's `evaluate` built field by field: not
+                                // the `Value` over BSON a `$const` the user wrote
+                                // is (RM-10011).
+                                o.get(hidden)
+                                    .map(|v| s.produced_size_reading(&unfolded_constants(expr), v))
                             })
                             .sum()
                     });
@@ -1389,6 +1402,24 @@ fn stored_stage(
         out.extend(one);
     }
     Ok((out, kept, each))
+}
+
+/// `expr` as `Expression::parseObject` leaves it before the optimizer folds
+/// each nested object whose fields are constants into a `$const`: the
+/// object itself. The `$setMetadata` stages a hybrid search stage desugars
+/// into carry only constants of that kind, written in their folded form.
+fn unfolded_constants(expr: &Bson) -> Bson {
+    match expr {
+        Bson::Document(d) if d.len() == 1 && matches!(d.get("$const"), Some(Bson::Document(_))) => {
+            d.get("$const").cloned().unwrap_or(Bson::Null)
+        }
+        Bson::Document(d) => Bson::Document(
+            d.iter()
+                .map(|(k, v)| (k.clone(), unfolded_constants(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 /// The fields an expression a `$setMetadata` evaluates reads from `doc`,
@@ -1495,7 +1526,7 @@ fn replaced_storage(
         }
         return st;
     }
-    let metadata = s.metadata();
+    let metadata = (s.metadata(), s.sort_key().cloned());
     let found = match root {
         Some(Bson::String(p)) if p == "$$ROOT" || p == "$$CURRENT" => return s,
         Some(Bson::String(p)) if p.starts_with('$') && !p.starts_with("$$") => {
@@ -1510,7 +1541,8 @@ fn replaced_storage(
     // root (`copyMetaDataFrom`): the sort key the query attached is held by
     // the new root as well as by the document it wraps.
     let mut st = found.unwrap_or_else(|| docstore::Stored::read(memlimit::bson_len(out)));
-    st.set_metadata(metadata);
+    st.set_metadata(metadata.0);
+    st.restore_sort_key(metadata.1);
     // `copyMetaDataFrom` writes to the new root, which a storage the input
     // still holds is cloned for.
     if matches!(root, Some(Bson::String(p)) if p != "$$ROOT" && p != "$$CURRENT") {

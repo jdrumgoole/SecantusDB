@@ -176,8 +176,8 @@ def test_a_score_fusion_normalized_by_min_max_scaler_runs_as_the_stages_it_desug
     and a `$sort`; this server ran it in code of its own and reported none
     of them. With the window function in the engine it runs the same stages:
     the documents, their order, the stages `explain` lists and every memory
-    figure agree (a `scoreDetails: true` fusion still counts its closing
-    `$sort` 108 bytes a document short, RM-10011's other half)."""
+    figure agree (a `scoreDetails: true` fusion counted its closing `$sort`
+    108 bytes a document short until RM-10011 closed)."""
     from tests.backlog.test_rm_found_2026_12_14_rm830 import _listing, _stats
 
     pipeline = MIN_MAX_FUSIONS[name]

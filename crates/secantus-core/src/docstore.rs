@@ -180,6 +180,13 @@ impl Held {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SharedValue(Held);
 
+/// A sort key held as a document's metadata: an array of the sort fields'
+/// values.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SortKey(pub Bson);
+
+impl Eq for SortKey {}
+
 /// One document's storage.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stored {
@@ -201,6 +208,10 @@ pub struct Stored {
     fields: Vec<(String, Held)>,
     /// The metadata's size, when it carries any.
     metadata: usize,
+    /// The sort key a `$sort` that writes it attached, which a rank behind
+    /// it reads as the document's metadata (`ExpressionInternalRawSortKey`),
+    /// when the stages since followed it ([`Stored::set_sort_key`]).
+    sort_key: Option<SortKey>,
     /// Whether a stage wrote to it (`_modified`): a document still as it
     /// was read is "trivially convertible" back to its BSON.
     modified: bool,
@@ -223,6 +234,7 @@ impl Stored {
             buckets: 1,
             fields: Vec::new(),
             metadata: 0,
+            sort_key: None,
             modified: false,
             value_only: false,
         }
@@ -629,6 +641,35 @@ impl Stored {
     /// The document carries `bytes` of metadata from now on.
     pub fn set_metadata(&mut self, bytes: usize) {
         self.metadata = bytes;
+    }
+
+    /// The sort key the document carries as metadata, as the array of the
+    /// sort fields' values.
+    pub fn sort_key(&self) -> Option<&Bson> {
+        self.sort_key.as_ref().map(|k| &k.0)
+    }
+
+    /// The document carries `key` (the array of the sort fields' values) as
+    /// its sort key metadata from now on, of the size mongod counts for it.
+    pub fn set_sort_key(&mut self, key: Vec<Bson>) {
+        let value = match key.as_slice() {
+            [one] => one.clone(),
+            _ => Bson::Array(key.clone()),
+        };
+        self.metadata = memlimit::SORT_KEY_METADATA + memlimit::classic_size(&value);
+        self.sort_key = Some(SortKey(Bson::Array(key)));
+    }
+
+    /// The sort key `key` the metadata this storage was given held.
+    pub fn restore_sort_key(&mut self, key: Option<Bson>) {
+        self.sort_key = key.map(SortKey);
+    }
+
+    /// The metadata of `from` carried over to this storage
+    /// (`copyMetaDataFrom`).
+    pub fn copy_metadata_from(&mut self, from: &Stored) {
+        self.metadata = from.metadata;
+        self.sort_key = from.sort_key.clone();
     }
 
     /// `DocumentStorage::currentApproximateSize`.
@@ -1041,7 +1082,7 @@ impl Inclusion {
             }
             st
         };
-        built.set_metadata(s.metadata);
+        built.copy_metadata_from(s);
         built
     }
 

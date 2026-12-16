@@ -20,11 +20,42 @@ pub(super) fn explain_unions(
     verbosity: Verbosity,
     ctx: &mut CommandContext,
 ) -> Document {
-    let mut fusions = fusion_inputs(inner).into_iter();
-    let mut written = written_fusion_unions(inner).into_iter();
+    let fusions = fusion_inputs(inner);
+    let written = written_fusion_unions(inner);
     let Ok(stages) = reply.get_array_mut("stages") else {
         return reply;
     };
+    explain_union_stages(stages, fusions, written, verbosity, ctx);
+    reply
+}
+
+/// The `$unionWith`s of a `$facet`'s pipeline over a collection explained
+/// as a top-level one is (RM-10012): `stages` is the pipeline as listed,
+/// `prepared` the stages it was listed from, a fusion's input pipelines
+/// already expanded into the `$unionWith`s they run in.
+pub(super) fn explain_facet_unions(
+    stages: &mut [Bson],
+    prepared: &[Document],
+    verbosity: Verbosity,
+    ctx: &mut CommandContext,
+) {
+    let prepared: Vec<Bson> = prepared.iter().cloned().map(Bson::Document).collect();
+    let fusions = fusion_inputs_of(&prepared);
+    if fusions.iter().all(Option::is_none) {
+        return;
+    }
+    explain_union_stages(stages, fusions, Vec::new(), verbosity, ctx);
+}
+
+fn explain_union_stages(
+    stages: &mut [Bson],
+    fusions: Vec<Option<FusionInput>>,
+    written: Vec<Vec<Bson>>,
+    verbosity: Verbosity,
+    ctx: &mut CommandContext,
+) {
+    let mut fusions = fusions.into_iter();
+    let mut written = written.into_iter();
     for stage in stages.iter_mut() {
         let Some(listed) = stage.as_document_mut() else {
             continue;
@@ -87,7 +118,6 @@ pub(super) fn explain_unions(
         out.insert("pipeline", sub);
         listed.insert("$unionWith", out);
     }
-    reply
 }
 
 /// Whether the pipeline a `$unionWith` runs is a fusion input's: it ends on
@@ -133,6 +163,11 @@ fn fusion_inputs(inner: &Document) -> Vec<Option<FusionInput>> {
     let Ok(prepared) = crate::hybrid::prepare_for_explain(pipeline.clone(), Some(coll)) else {
         return Vec::new();
     };
+    fusion_inputs_of(&prepared)
+}
+
+/// [`fusion_inputs`] of a pipeline already prepared.
+fn fusion_inputs_of(prepared: &[Bson]) -> Vec<Option<FusionInput>> {
     prepared
         .iter()
         .filter_map(Bson::as_document)
