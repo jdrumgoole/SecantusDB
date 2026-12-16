@@ -4977,12 +4977,59 @@ def test_a_time_series_group_after_a_match_on_measurements_and_a_limit_beside_a_
     assert answers["rust"] == answers["mongod"]
 
 
-@pytest.mark.backlog("RM-363")
+@pytest.mark.backlog_fixed("RM-363")
 @pytest.mark.parametrize(
     "pipeline",
     [
         [{"$sort": {"m": 1}}, _LT, {"$limit": 7}],
+        [{"$sort": {"m": 1}}, _LT, {"$limit": 1}],
+        [{"$sort": {"m": 1}}, _LT, {"$limit": 33}],
+        [{"$sort": {"m": 1}}, _LT, {"$limit": 100}],
+        [{"$sort": {"m": 1}}, _LT, {"$limit": 300}],
+        [{"$sort": {"m": 1}}, _LT],
+        [{"$sort": {"m": 1}}, {"$match": {"v": {"$gte": 600}}}, {"$limit": 7}],
+        [{"$sort": {"m": 1}}, {"$match": {"v": {"$gte": 10000}}}, {"$limit": 7}],
+        [{"$sort": {"m": 1}}, {"$match": {"v": {"$gte": 10000}}}],
+        [{"$sort": {"m": 1}}, _LT, {"$set": {"z": 1}}, {"$limit": 7}],
+        [{"$sort": {"m": 1}}, _LT, {"$skip": 3}, {"$limit": 7}],
+        [{"$sort": {"m": 1}}, _LT, {"$match": {"v": {"$gt": 100}}}, {"$limit": 7}],
         [{"$sort": {"m": 1}}, _LT, _TOTAL],
+        [{"$sort": {"m": 1}}, _LT, {"$group": {"_id": "$v"}}],
+        [{"$sort": {"m": 1}}, _LT, {"$set": {"z": 1}}, _TOTAL],
+        [{"$sort": {"m": -1}}, _LT, {"$limit": 7}],
+        [{"$sort": {"m": -1}}, _LT],
+        [{"$sort": {"m": -1}}, _LT, {"$limit": 7}, _TOTAL],
+        [{"$sort": {"m": -1}}, _LT, _TOTAL],
+    ],
+    ids=str,
+)
+def test_a_time_series_read_beside_a_sort_on_meta_and_a_match_counts_its_buckets(
+    rust_mongo: Any, mongod_rs: Any, pipeline: list
+) -> None:
+    """The buckets read (RM-363) after a `$sort` on the meta field ahead of a
+    `$match` on measurements. mongod 8.2.11 pushes the sort into the cursor
+    over the buckets, through the default index in order or backward, and the
+    `$match` is the unpacking stage's own filter: with no `$group` the classic
+    cursor stage fills buffers of 32, 64, 128 buckets and the stages behind it
+    pull what they need (32 of 300 for a `$limit` of 7, 96 for 100, 300 for the
+    whole result, a first batch of 101 documents 96), and a `$group` with no
+    `$limit` reads every bucket (300; measured 2026-12-16). This server
+    counted none."""
+    got = _both(rust_mongo, mongod_rs, lambda d: list(d.ts.aggregate(pipeline)), _many_series)
+    answers = {s: [_counts(a) for _, a in lines] for s, (lines, _) in got.items()}
+    assert any("docsExamined" in a for a in answers["mongod"])
+    assert answers["rust"] == answers["mongod"]
+
+
+@pytest.mark.backlog("RM-363")
+@pytest.mark.parametrize(
+    "pipeline",
+    [
+        [{"$sort": {"m": 1}}, _LT, {"$project": {"v": 1}}],
+        [{"$sort": {"m": 1}}, _LT, {"$limit": 7}, {"$project": {"v": 1}}],
+        [{"$sort": {"m": 1}}, {"$match": {"v": {"$lt": 600}, "m": {"$lt": 50}}}, {"$limit": 7}],
+        [{"$sort": {"m": 1}}, _LT, {"$sort": {"v": 1}}],
+        [{"$sort": {"m": 1}}, _LT, {"$sort": {"t": 1}}],
     ],
     ids=str,
 )
@@ -4990,9 +5037,12 @@ def test_a_time_series_group_after_a_match_on_measurements_and_a_limit_beside_st
     rust_mongo: Any, mongod_rs: Any, pipeline: list
 ) -> None:
     """The rows read (RM-363) after a `$sort` on `m` ahead of a `$match` on
-    measurements with no `$group` after a `$limit` (32 of 300 buckets) or
-    no `$limit` (an index scan of every bucket, 300; measured 2026-12-14).
-    This server prints no count."""
+    measurements, beside a stage the plan reads another way (measured
+    2026-12-16): an inclusion `$project` (51 of 300 buckets and 249 more, a
+    `$limit` of 7 reads 16), a `$match` that names the meta field too (32),
+    and a second `$sort` after the `$match`, which scans the index whole (300
+    keys and documents; this server prints 300 documents and no keys, or 224
+    and 76 for a sort on `t`). This server prints no count, or a wrong one."""
     got = _both(rust_mongo, mongod_rs, lambda d: list(d.ts.aggregate(pipeline)), _many_series)
     answers = {s: [_counts(a) for _, a in lines] for s, (lines, _) in got.items()}
     assert any("docsExamined" in a for a in answers["mongod"])

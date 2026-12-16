@@ -524,8 +524,8 @@ pub(crate) fn meta_sort_counted(
     // the `$sort`, mongod pushes the sort into the cursor over the buckets'
     // default index and runs the `$match` over the unpacked rows, in buffers
     // of rows (16 of 300 buckets for the same with a `$group`, 32 without,
-    // 48 for a `$limit` of 70): not modelled, so no count rather than a
-    // wrong one.
+    // 48 for a `$limit` of 70): `agg_stream::time_series_read_in` counts
+    // that read, so this find-shaped read is left uncounted.
     let measured = sort.is_empty();
     if measured && after_sort {
         return Ok(None);

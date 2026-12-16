@@ -2741,16 +2741,18 @@ fn time_series_read(
     storage: &dyn Storage,
     ask: &Ask,
 ) -> Result<Option<(AggStream, Vec<String>)>, CommandError> {
-    time_series_read_in(storage, ask, false)
+    time_series_read_in(storage, ask, false, false)
 }
 
 /// [`time_series_read`]; `by_meta` when `ask.pipeline` is what stood behind a
 /// leading `$sort` on the meta field, ascending, which the read through the
-/// default index over the buckets gives (their order).
+/// default index over the buckets gives (their order), or descending
+/// (`backward`: the same index read from its end).
 fn time_series_read_in(
     storage: &dyn Storage,
     ask: &Ask,
     by_meta: bool,
+    backward: bool,
 ) -> Result<Option<(AggStream, Vec<String>)>, CommandError> {
     // mongod's optimizer drops a `$replaceRoot` of the document itself
     // (`isNoop`) before it lays the stages out.
@@ -2831,12 +2833,14 @@ fn time_series_read_in(
             // for the stages behind the sort.
             let sort_first = ask.pipeline.first().and_then(|s| {
                 let by = s.as_document()?.get_document("$sort").ok()?;
-                (!by_meta
-                    && by.len() == 1
-                    && meta.is_some_and(|m| {
-                        matches!(by.get(m), Some(Bson::Int32(1) | Bson::Int64(1)))
-                    }))
-                .then_some(())
+                if by_meta || by.len() != 1 {
+                    return None;
+                }
+                match by.get(meta?)? {
+                    Bson::Int32(1) | Bson::Int64(1) => Some(false),
+                    Bson::Int32(-1) | Bson::Int64(-1) => Some(true),
+                    _ => None,
+                }
             });
             let behind = &ask.pipeline[1..];
             let measured = behind
@@ -2853,7 +2857,9 @@ fn time_series_read_in(
                         })
                 })
                 && behind.first().is_some_and(|s| stage_name(s) == "$match");
-            if sort_first.is_some() && measured && ask.hint.is_none() && ask.collation.is_none() {
+            if let Some(backward) = sort_first.filter(|_| {
+                measured && ask.hint.is_none() && ask.collation.is_none()
+            }) {
                 return time_series_read_in(
                     storage,
                     &Ask {
@@ -2861,6 +2867,7 @@ fn time_series_read_in(
                         ..*ask
                     },
                     true,
+                    backward,
                 );
             }
             return Ok(None);
@@ -2986,7 +2993,21 @@ fn time_series_read_in(
     };
     // Behind the sort on the meta field only the rows read by buffers of
     // measurements are modelled (`group_beside`).
-    if by_meta && beside.is_none() {
+    // With no blocking stage behind the `$match`es at all the cursor stage
+    // reads the buckets in classic buffers of 32, 64, 128, ... buckets and
+    // the unpacking stage filters their rows, so the stages behind it pull
+    // as many as they need (`[$sort {m}, $match {v}, $limit 7]` reads 32 of
+    // 300 buckets, the whole result 300; measured 8.2.11, 2026-12-16).
+    let classic_rows = by_meta
+        && beside.is_none()
+        && !per_bucket
+        && !only_projects
+        && ask.pipeline.iter().all(fits)
+        && !ask
+            .pipeline
+            .iter()
+            .any(|s| matches!(stage_name(s), "$sort" | "$group" | "$count" | "$project"));
+    if by_meta && beside.is_none() && !classic_rows && !measurement_group {
         return Ok(None);
     }
     let meta_group = alone || beside.is_some();
@@ -3174,7 +3195,7 @@ fn time_series_read_in(
     // `m: 1` under `m_1_t_1`), and a `$natural` one reads every bucket and
     // no key, whatever index the filter could use (RM-363).
     let natural_hint = natural.is_some();
-    scan.read_backward(natural == Some(-1));
+    scan.read_backward(natural == Some(-1) || (by_meta && backward));
     let scan = if natural_hint {
         scan
     } else if by_meta {
@@ -3384,7 +3405,7 @@ fn time_series_read_in(
         .iter()
         .position(|s| matches!(stage_name(s), "$group" | "$count"));
     if let Some(g) = group_at.filter(|&g| {
-        plain_sbe_scan
+        (plain_sbe_scan || (by_meta && one_index_sbe))
             && !per_bucket
             && !only_projects
             && ask.collation.is_none()
