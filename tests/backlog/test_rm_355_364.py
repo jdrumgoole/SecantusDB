@@ -3162,7 +3162,7 @@ def test_a_failed_index_build_counts_its_interrupt_checks(
     assert answers["rust"] == answers["mongod"]
 
 
-@pytest.mark.backlog("RM-1104")
+@pytest.mark.backlog_fixed("RM-1104")
 def test_a_build_that_meets_parallel_arrays_counts_its_interrupt_checks(
     rust_mongo_test_commands: Any, mongod_rs_test_commands: Any
 ) -> None:
@@ -3192,6 +3192,38 @@ def test_a_build_that_meets_parallel_arrays_counts_its_interrupt_checks(
         built = [a for _, a in lines if not a.get("isFromUserConnection")]
         answers[server] = built[-1].get("numInterruptChecks") if built else None
     assert answers["mongod"] == 23
+    assert answers["rust"] == answers["mongod"]
+
+
+@pytest.mark.backlog_fixed("RM-1104")
+def test_a_scan_that_meets_parallel_arrays_late_counts_a_check_per_good_document(
+    rust_mongo_test_commands: Any, mongod_rs_test_commands: Any
+) -> None:
+    """The same build over a good document and then bad ones: mongod 8.2.11
+    counts 23 + k checks over k good documents scanned first (23, 24 and 26
+    for k = 0, 1 and 3, measured 2026-12-16), as the scan's keys are checked
+    only by the bulk load a failed scan never reaches."""
+    answers = {}
+    for server, client, is_mongod in (
+        ("rust", rust_mongo_test_commands, False),
+        ("mongod", mongod_rs_test_commands, True),
+    ):
+        with no_timed_yields(client):
+            lines, _ = logged(
+                client,
+                is_mongod,
+                lambda d: d.c.insert_many(
+                    [{"_id": 0, "a": 1, "b": 2}]
+                    + [{"_id": i, "a": [1, 2], "b": [3, 4]} for i in range(1, 4)]
+                ),
+                lambda d, client=client: _held_flusher_op(
+                    client, lambda d: d.c.create_index([("a", 1), ("b", 1)]), d, votes=False
+                ),
+                keep=frozenset({"createIndexes"}),
+            )
+        built = [a for _, a in lines if not a.get("isFromUserConnection")]
+        answers[server] = built[-1].get("numInterruptChecks") if built else None
+    assert answers["mongod"] == 24
     assert answers["rust"] == answers["mongod"]
 
 

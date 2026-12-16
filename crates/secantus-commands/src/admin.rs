@@ -3318,6 +3318,24 @@ fn run_index_build(
             }
             Failure::Storage(StorageError::WriteError { code, errmsg, .. }) => {
                 let errmsg = errmsg.strip_prefix(INDEX_TABLE_FAILED).unwrap_or(errmsg);
+                if *code == 171 && !committing.get() && ctx.replica_set_name.is_some() {
+                    // A scan that meets parallel arrays fails on its build
+                    // thread with that thread's locks as they stand, and
+                    // the abort runs on a client of its own (`self-abort`,
+                    // `_cleanUpTwoPhaseAfterNonShutdownFailure`), so the
+                    // line holds the setup's and the scan start's grants
+                    // and the scan's checks: the scan's own, one for each
+                    // document before the bad one (counted by the scan),
+                    // and 3 more (its first, the bad document's and the
+                    // failure's), then the last as the build unregisters.
+                    // mongod 8.2.11 counts 23 + k over k good documents
+                    // first (k = 0, 1 and 3, 2026-12-16). A standalone's
+                    // line, and the other scan failures', are not
+                    // measured and write none.
+                    locker.check_scan_failure();
+                    locker.unregister();
+                    *line = Some(locker.line());
+                }
                 let name = crate::util::error_code_name(*code);
                 let cause = IndexBuildAbort::new(*code, &name, errmsg.to_string());
                 let reply = doc! {

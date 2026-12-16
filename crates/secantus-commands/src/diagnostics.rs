@@ -464,6 +464,161 @@ pub fn initiate_oplog_lines(members: i32, oplog_bytes: i64) -> [crate::logbuf::L
     ]
 }
 
+/// What mongod 8.2.11 writes after `ConfigSteady` as a new one-member set
+/// takes the config, moves through `STARTUP2`, `RECOVERING` and `SECONDARY`,
+/// and elects itself (measured 2026-12-16, RM-305): the implicit default
+/// write concern (7063400), the config in use at term 0 (21392) and
+/// `Found self in config` (21393), the state transitions (21358), the
+/// replication threads (21306, 4280512, 21299, 8569800, 21300, 21301,
+/// 8543100, 21224), the election (4615652, 21438, 21444, 21827, 6015300,
+/// 8423402, 21450) and the step up to `PRIMARY` (21358, 21106, 21359,
+/// 6015304, 21363, 21107, 8938402, 21239; mongod's step up is on `ReplCoord-0`
+/// in one measurement and `ReplCoord-1` in another, and this writes
+/// `ReplCoord-0`). `config` is the
+/// stored config, whose `term` is rewritten to the 0 it has at this point;
+/// `last_ts` is the initiate entry's timestamp, the oplog's one entry.
+///
+/// Not written, still open under RM-305: the oplog markers' and checkpoint
+/// lines, the `local.replset.initialSyncId` creation between `RECOVERING`
+/// and the fetcher thread, the step-down-to-primary kill-op lines (their
+/// `totalOpsRunning` is the count of running operations) and everything
+/// the `OplogApplier-0` thread writes after the election: the term-raising
+/// reconfig and the stepup's collections.
+pub fn initiate_election_lines(
+    config: &Document,
+    host_port: &str,
+    last_ts: bson::Timestamp,
+) -> Vec<crate::logbuf::LogEntry> {
+    use crate::logbuf::LogEntry;
+    let mut at_term_0 = config.clone();
+    at_term_0.insert("term", 0_i32);
+    let ts = |t: bson::Timestamp| bson::Bson::Timestamp(t);
+    let transition = |ctx: &str, new: &str, old: &str| {
+        LogEntry::new("I", "REPL", 21358, ctx, "Replica set state transition")
+            .attr(doc! {"newState": new, "oldState": old})
+    };
+    let plain = |component: &'static str, id: i32, ctx: &str, msg: &str| {
+        LogEntry::new("I", component, id, ctx, msg)
+    };
+    let rc = "ReplCoord-0";
+    vec![
+        LogEntry::new(
+            "I",
+            "SHARDING",
+            7063400,
+            rc,
+            "Updating implicit default writeConcern majority",
+        )
+        .attr(doc! {"newImplicitDefaultWCMajority": true}),
+        LogEntry::new("I", "REPL", 21392, rc, "New replica set config in use")
+            .attr(doc! {"config": at_term_0}),
+        LogEntry::new("I", "REPL", 21393, rc, "Found self in config")
+            .attr(doc! {"hostAndPort": host_port}),
+        transition(rc, "STARTUP2", "STARTUP"),
+        plain("REPL", 21306, rc, "Starting replication storage threads"),
+        LogEntry::new(
+            "I",
+            "REPL",
+            4280512,
+            rc,
+            "No initial sync required. Attempting to begin steady replication",
+        )
+        .attr(doc! {
+            "lastOpTime": {"ts": ts(last_ts), "t": -1_i64},
+            "isInitialSyncFlagSet": false,
+        }),
+        transition(rc, "RECOVERING", "STARTUP2"),
+        plain("REPL", 21299, rc, "Starting replication fetcher thread"),
+        plain("REPL", 8569800, rc, "Starting replication writer thread"),
+        plain("REPL", 21300, rc, "Starting replication applier thread"),
+        plain("REPL", 21301, rc, "Starting replication reporter thread"),
+        transition(rc, "SECONDARY", "RECOVERING"),
+        plain("REPL", 8543100, "OplogWriter-0", "Starting oplog write"),
+        plain(
+            "REPL",
+            21224,
+            "OplogApplier-0",
+            "Starting oplog application",
+        ),
+        LogEntry::new(
+            "I",
+            "ELECTION",
+            4615652,
+            rc,
+            "Starting an election, since we've seen no PRIMARY in election timeout period",
+        )
+        .attr(doc! {"electionTimeoutPeriodMillis": 10_000_i32}),
+        LogEntry::new(
+            "I",
+            "ELECTION",
+            21438,
+            rc,
+            "Conducting a dry run election to see if we could be elected",
+        )
+        .attr(doc! {"currentTerm": 0_i64}),
+        LogEntry::new(
+            "I",
+            "ELECTION",
+            21444,
+            rc,
+            "Dry election run succeeded, running for election",
+        )
+        .attr(doc! {"newTerm": 1_i64}),
+        LogEntry::new("I", "REPL", 21827, rc, "Updating term")
+            .attr(doc! {"oldTerm": 0_i64, "newTerm": 1_i64}),
+        LogEntry::new(
+            "I",
+            "ELECTION",
+            6015300,
+            rc,
+            "Storing last vote document in local storage for my election",
+        )
+        .attr(doc! {"lastVote": {"term": 1_i64, "candidateIndex": 0_i32}}),
+        plain(
+            "REPL",
+            8423402,
+            "BackgroundSync",
+            "Failed to select a sync source on the first attempt. Starting second attempt",
+        ),
+        LogEntry::new(
+            "I",
+            "ELECTION",
+            21450,
+            rc,
+            "Election succeeded, assuming primary role",
+        )
+        .attr(doc! {"term": 1_i64}),
+        transition(rc, "PRIMARY", "SECONDARY"),
+        LogEntry::new("I", "REPL", 21106, rc, "Resetting sync source to empty")
+            .attr(doc! {"previousSyncSource": ":27017"}),
+        plain("REPL", 21359, rc, "Entering primary catch-up mode"),
+        plain(
+            "REPL",
+            6015304,
+            rc,
+            "Skipping primary catchup since we are the only node in the replica set.",
+        ),
+        plain("REPL", 21363, rc, "Exited primary catch-up mode"),
+        plain("REPL", 21107, rc, "Stopping replication producer"),
+        LogEntry::new(
+            "I",
+            "REPL",
+            8938402,
+            "OplogWriter-0",
+            "Oplog writer buffer has been drained",
+        )
+        .attr(doc! {"term": 1_i64}),
+        LogEntry::new(
+            "I",
+            "REPL",
+            21239,
+            "ReplBatcher",
+            "Oplog applier buffer has been drained",
+        )
+        .attr(doc! {"term": 1_i64}),
+    ]
+}
+
 /// `Clearing temp directory` (5071100), which mongod 8.2.11 writes on
 /// `initandlisten` just before `Dropping spill idents`, with no attributes,
 /// as it empties `<dbpath>/_tmp` (measured 2026-11-29, standalone and

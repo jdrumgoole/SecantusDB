@@ -880,6 +880,25 @@ pub fn bind(
         shared
             .logs
             .log(d::config_state_line("ConfigInitiating", "ConfigSteady"));
+        // The member takes its config and elects itself (RM-305). The lines
+        // carry the initiate entry's timestamp: with no such entry, or no
+        // stored config, none are written, rather than lines with a made-up one.
+        let initiate_ts = shared
+            .storage
+            .find("local", "oplog.rs", &bson::doc! {}, None, None)
+            .ok()
+            .and_then(|rows| rows.into_iter().next())
+            .and_then(|raw| secantus_commands::bsondoc::from_bytes(&raw).ok())
+            .and_then(|e| e.get_timestamp("ts").ok());
+        let config = shared.config.replica_set_name.clone().and_then(|n| {
+            secantus_commands::serverinfo::stored_replset_config(shared.storage.as_ref(), &n)
+        });
+        if let (Some(ts), Some(config)) = (initiate_ts, config) {
+            let host_port = format!("{}:{}", shared.advertised_host, shared.address.port());
+            for line in d::initiate_election_lines(&config, &host_port, ts) {
+                shared.logs.log(line);
+            }
+        }
     }
 
     Ok(RunningServer {
