@@ -5229,7 +5229,7 @@ def test_a_time_series_sort_on_meta_beside_a_limit_and_a_project_reads_its_rows_
     assert answers["rust"] == answers["mongod"]
 
 
-@pytest.mark.backlog("RM-363")
+@pytest.mark.backlog_fixed("RM-363")
 @pytest.mark.parametrize(
     "pipeline",
     [
@@ -5250,6 +5250,33 @@ def test_a_time_series_sort_on_meta_beside_a_limit_and_a_project_reads_its_rows_
             {"$limit": 7},
             _TOTAL,
         ],
+        [
+            {"$sort": {"m": -1}},
+            {"$match": {"$or": [{"v": {"$lt": 600}}, {"m": {"$lt": 50}}]}},
+            {"$limit": 70},
+        ],
+        [
+            {"$sort": {"m": -1}},
+            {"$match": {"$or": [{"v": {"$lt": 600}}, {"m": {"$gte": 250}}]}},
+            {"$limit": 7},
+            _PROJ_V,
+        ],
+        [
+            {"$sort": {"m": 1}},
+            {"$match": {"$or": [{"v": {"$gte": 10000}}, {"m": {"$lt": 50}}]}},
+            {"$limit": 7},
+        ],
+        [
+            {"$sort": {"m": -1}},
+            {"$match": {"$or": [{"v": {"$gte": 10000}}, {"m": {"$lt": 50}}]}},
+            {"$limit": 7},
+            _TOTAL,
+        ],
+        [
+            {"$sort": {"m": 1}},
+            {"$match": {"$or": [{"v": {"$lt": 600}}, {"v": {"$gt": 800}}]}},
+            {"$limit": 70},
+        ],
     ],
     ids=str,
 )
@@ -5260,8 +5287,10 @@ def test_a_time_series_sort_on_meta_beside_an_or_of_meta_and_measurements_counts
     a `$sort` on `m` (measured 8.2.11, 2026-12-16: 32 of 300 buckets in the
     classic engine for a `$limit` of 7, 11 in the slot-based engine, which
     the `$project` or `$group` behind the `$limit` makes of it: the 33 rows
-    of the first 11 buckets, whose `m < 50` passes all three). This server
-    prints no count."""
+    of the first 11 buckets, whose `m < 50` passes all three). A descending
+    sort reads the default index from its end, where the rows the `$or`
+    passes are other ones (16 buckets for the same `$limit`). This server
+    printed no count."""
     got = _both(rust_mongo, mongod_rs, lambda d: list(d.ts.aggregate(pipeline)), _many_series)
     answers = {s: [_counts(a) for _, a in lines] for s, (lines, _) in got.items()}
     assert any("docsExamined" in a for a in answers["mongod"])
@@ -6049,3 +6078,69 @@ def test_a_transactions_create_indexes_counts_its_interrupt_checks(
         ]
     assert answers["rust"] == answers["mongod"]
     assert all(checks is not None for _, checks, _ in answers["mongod"])
+
+
+_SET = {"$set": {"z": 1}}
+
+
+@pytest.mark.backlog_fixed("RM-363")
+@pytest.mark.parametrize(
+    "pipeline",
+    [
+        [{"$sort": {"m": 1}}, _LT, _SET, {"$limit": 7}, _PROJ_V],
+        [{"$sort": {"m": 1}}, _LT, _SET, _PROJ_V, {"$limit": 7}],
+        [{"$sort": {"m": 1}}, _LT, _SET, {"$limit": 7}, {"$project": {"z": 1}}],
+        [{"$sort": {"m": 1}}, _LT, {"$unset": "v"}, {"$limit": 7}, _PROJ_V],
+        [{"$sort": {"m": 1}}, _LT, _SET, {"$limit": 7}, _TOTAL],
+        [{"$sort": {"m": 1}}, _LT, {"$addFields": {"q": "$v"}}, {"$limit": 7}, _PROJ_V],
+        [{"$sort": {"m": -1}}, _LT, _SET, {"$limit": 7}, _PROJ_V],
+        [{"$sort": {"m": 1}}, _LT, _PROJ_V, _SET, {"$limit": 7}],
+        [{"$sort": {"m": 1}}, _LT, {"$limit": 7}, _PROJ_V, _SET],
+        [{"$sort": {"m": 1}}, _SET, {"$limit": 7}],
+        [{"$sort": {"m": -1}}, _SET, {"$limit": 7}],
+        [{"$sort": {"m": 1}}, _SET, {"$limit": 7}, _PROJ_V],
+        [{"$sort": {"m": 1}}, _SET, {"$skip": 3}, {"$limit": 7}],
+        [{"$sort": {"m": 1}}, {"$skip": 3}, {"$limit": 7}],
+        [{"$sort": {"m": 1}}, {"$unset": "v"}, {"$limit": 7}, _PROJ_V],
+        [{"$sort": {"m": 1}}, _SET, {"$limit": 7}, {"$unwind": "$v"}],
+        [{"$sort": {"m": 1}}, {"$limit": 7}, _SET, {"$limit": 3}],
+        [{"$unset": "v"}, {"$limit": 7}, _PROJ_V],
+        [_PROJ_V, {"$limit": 7}, _PROJ_V],
+    ],
+    ids=str,
+)
+def test_a_time_series_set_ahead_of_a_limit_is_read_in_the_classic_engines_buffers(
+    rust_mongo: Any, mongod_rs: Any, pipeline: list
+) -> None:
+    """A stage SBE does not push (`$set`, `$unset`, `$addFields`) between a
+    `$sort` on the meta field and its `$limit` keeps the `$limit` from the
+    buckets' cursor, and the engine classic: a buffer of 32 buckets, where a
+    `$limit` right behind the sort reads 7 (measured 8.2.11, 2026-12-16). An
+    inclusion `$project` behind a `$limit` that follows an `$unset` does the
+    same. This server read 7, or called a read with a `$match` on
+    measurements `sbe`; it now names the engine and prints no count where it
+    does not model the buffers."""
+    got = _both(rust_mongo, mongod_rs, lambda d: list(d.ts.aggregate(pipeline)), _many_series)
+    answers = {
+        s: [{**_counts(a), "engine": a.get("queryFramework")} for _, a in lines]
+        for s, (lines, _) in got.items()
+    }
+    assert any("docsExamined" in a for a in answers["mongod"])
+    # A read beside a `$match` on measurements is mongod's classic buffers
+    # over rows this server does not model: no count, never a wrong one.
+    for ours, theirs in zip(answers["rust"], answers["mongod"], strict=True):
+        assert ours["engine"] == theirs["engine"], answers
+        assert "docsExamined" not in ours or ours == theirs, answers
+
+
+@pytest.mark.backlog("RM-363")
+def test_a_time_series_set_ahead_of_a_limit_counts_the_classic_buffers(
+    rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """Gap: mongod reads 32 of 300 buckets for `[$sort {m}, $match {v},
+    $set, $limit 7, $project]` (measured 8.2.11, 2026-12-16); this server
+    prints no count."""
+    pipeline = [{"$sort": {"m": 1}}, _LT, _SET, {"$limit": 7}, _PROJ_V]
+    got = _both(rust_mongo, mongod_rs, lambda d: list(d.ts.aggregate(pipeline)), _many_series)
+    answers = {s: [_counts(a) for _, a in lines] for s, (lines, _) in got.items()}
+    assert answers["rust"] == answers["mongod"]

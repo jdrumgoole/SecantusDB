@@ -262,6 +262,30 @@ pub(crate) fn runs_in_sbe(hoisted: &[Bson], fields: &Fields, meta_indexed: bool)
             && !scans_distinct(next, fields, meta_indexed)
             && compiles(&[(*next).clone()]);
     }
+    // Behind a `$sort` on the meta field, which the buckets' index gives, a
+    // stage SBE does not push (`$set`, `$unset`, `$addFields`...) right
+    // after the sort, or after the `$limit` that follows it, leaves the
+    // whole read to the classic engine (measured 8.2.11, 2026-12-16:
+    // `[$sort {m}, $match {v}, $set, $limit 7, $project {v: 1}]` reads 32
+    // buckets classic, where `[$sort, $match, $project, $set, $limit 7]` and
+    // `[$sort, $match, $limit 7, $project, $set]` are SBE's).
+    if let [first, behind @ ..] = rest {
+        let next = match behind {
+            [limit, after, ..] if stage_name(limit) == "$limit" => Some(*after),
+            [stage, ..] => Some(*stage),
+            [] => None,
+        };
+        if stage_name(first) == "$sort"
+            && next.is_some_and(|s| {
+                matches!(
+                    stage_name(s),
+                    "$set" | "$addFields" | "$unset" | "$replaceRoot" | "$replaceWith"
+                )
+            })
+        {
+            return false;
+        }
+    }
     match rest.first().map(|s| (stage_name(s), *s)) {
         Some(("$project", stage)) => compiles(&[stage.clone(), any_group()]),
         Some((
