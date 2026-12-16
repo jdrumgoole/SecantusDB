@@ -4925,6 +4925,12 @@ def test_a_time_series_group_after_a_match_on_measurements_and_a_limit_beside_st
             {"$limit": 7},
             _TOTAL,
         ],
+        [{"$sort": {"m": 1}}, _LT, {"$limit": 7}, {"$project": {"v": 1}}],
+        [
+            {"$sort": {"m": 1}},
+            {"$match": {"$or": [{"v": {"$lt": 600}}, {"m": {"$lt": 50}}]}},
+            {"$limit": 7},
+        ],
     ],
     ids=str,
 )
@@ -5021,24 +5027,119 @@ def test_a_time_series_read_beside_a_sort_on_meta_and_a_match_counts_its_buckets
     assert answers["rust"] == answers["mongod"]
 
 
-@pytest.mark.backlog("RM-363")
+@pytest.mark.backlog_fixed("RM-363")
 @pytest.mark.parametrize(
     "pipeline",
     [
+        [{"$sort": {"m": 1}}, {"$project": {"v": 1}}],
+        [{"$sort": {"m": -1}}, {"$project": {"v": 1}}],
+        [{"$sort": {"m": 1}}, {"$project": {"m": 1}}],
+        [{"$sort": {"m": 1}}, {"$project": {"m": 1, "v": 1}}],
+        [{"$sort": {"m": 1}}, {"$project": {"v": 0}}],
+        [{"$sort": {"m": 1}}, {"$project": {"z": {"$add": ["$v", 1]}}}],
+        [{"$sort": {"m": 1}}, {"$project": {"v": 1}}, {"$set": {"z": 1}}],
+        [{"$sort": {"m": 1}}, {"$set": {"z": 1}}, {"$project": {"v": 1}}],
+        [{"$sort": {"m": 1}}, {"$project": {"v": 1}}, {"$skip": 5}],
+        [{"$sort": {"m": 1}}, {"$project": {"v": 1}}, {"$limit": 7}],
+        [{"$sort": {"m": 1}}, {"$project": {"v": 1}}, {"$limit": 100}],
+        [{"$sort": {"m": 1}}, {"$project": {"v": 1}}, _TOTAL],
         [{"$sort": {"m": 1}}, _LT, {"$project": {"v": 1}}],
-        [{"$sort": {"m": 1}}, _LT, {"$limit": 7}, {"$project": {"v": 1}}],
-        [{"$sort": {"m": 1}}, {"$match": {"v": {"$lt": 600}, "m": {"$lt": 50}}}, {"$limit": 7}],
+        [{"$sort": {"m": 1}}, {"$project": {"v": 1}}, _LT],
     ],
+    ids=str,
+)
+def test_a_time_series_sort_on_meta_beside_an_inclusion_project_counts_its_buckets(
+    rust_mongo: Any, mongod_rs: Any, pipeline: list
+) -> None:
+    """An inclusion `$project` behind a `$sort` on the meta field (RM-363):
+    mongod 8.2.11 absorbs it into the unpacking stage
+    (`DocumentSourceInternalUnpackBucket::doOptimizeAt`), so with no `$match`
+    the cursor stage reads its buffers as `[$sort {m}]` alone does (96 keys
+    and buckets for a first batch of 101, 204 more for the rest), and beside
+    a `$match` on measurements (moved ahead of the `$project` when it reads
+    only what the `$project` keeps) the slot-based engine unpacks a bucket
+    at a time (51 for 101 rows of 2 a bucket, 249 for the rest; measured
+    2026-12-16). This server read the sort whole (300, 332 beside a `$set`)
+    or declined the `$match` and printed 0 for the rest."""
+    got = _both(rust_mongo, mongod_rs, lambda d: list(d.ts.aggregate(pipeline)), _many_series)
+    answers = {s: [_counts(a) for _, a in lines] for s, (lines, _) in got.items()}
+    assert any("keysExamined" in a for a in answers["mongod"])
+    assert answers["rust"] == answers["mongod"]
+
+
+@pytest.mark.backlog_fixed("RM-363")
+@pytest.mark.parametrize(
+    "pipeline",
+    [
+        [{"$sort": {"m": 1}}, {"$match": {"v": {"$lt": 600}, "m": {"$lt": 50}}}, {"$limit": 7}],
+        [{"$sort": {"m": 1}}, {"$match": {"v": {"$lt": 600}, "m": {"$lt": 50}}}],
+        [{"$sort": {"m": 1}}, {"$match": {"v": {"$lt": 600}, "m": {"$lt": 150}}}],
+        [{"$sort": {"m": -1}}, {"$match": {"v": {"$lt": 600}, "m": {"$lt": 150}}}],
+        [{"$sort": {"m": 1}}, {"$match": {"v": {"$lt": 600}, "m": {"$lt": 150}}}, {"$limit": 7}],
+        [{"$sort": {"m": 1}}, {"$match": {"v": {"$lt": 600}, "m": {"$lt": 150}}}, {"$limit": 70}],
+        [{"$sort": {"m": 1}}, {"$match": {"v": {"$lt": 600}, "m": {"$gte": 100}}}, {"$limit": 7}],
+        [{"$sort": {"m": 1}}, {"$match": {"v": {"$gte": 10000}, "m": {"$lt": 50}}}, {"$limit": 7}],
+        [{"$sort": {"m": 1}}, {"$match": {"v": {"$lt": 600}, "m": {"$lt": 50}}}, {"$count": "n"}],
+        [{"$sort": {"m": 1}}, {"$match": {"v": {"$lt": 600}, "m": {"$lt": 50}}}, _TOTAL],
+        [
+            {"$sort": {"m": 1}},
+            {"$match": {"v": {"$lt": 600}, "m": {"$lt": 50}}},
+            {"$project": {"v": 1}},
+        ],
+        [
+            {"$sort": {"m": 1}},
+            {"$match": {"v": {"$lt": 600}, "m": {"$lt": 150}}},
+            {"$project": {"v": 1}},
+        ],
+        [
+            {"$sort": {"m": 1}},
+            {"$match": {"v": {"$lt": 600}, "m": {"$lt": 50}}},
+            {"$sort": {"v": 1}},
+        ],
+        [
+            {"$sort": {"m": 1}},
+            {"$match": {"v": {"$lt": 600}}},
+            {"$match": {"m": {"$lt": 50}}},
+            {"$limit": 7},
+        ],
+        [{"$sort": {"m": 1}}, {"$match": {"m": {"$lt": 50}}}],
+        [{"$sort": {"m": 1}}, {"$match": {"m": {"$lt": 150}}}],
+    ],
+    ids=str,
+)
+def test_a_time_series_sort_on_meta_beside_a_match_that_names_the_meta_field_counts_its_buckets(
+    rust_mongo: Any, mongod_rs: Any, pipeline: list
+) -> None:
+    """A `$match` that names the meta field and measurements too, behind a
+    `$sort` on the meta field (RM-363): mongod 8.2.11 pushes the part on `m`
+    into the cursor over the buckets, which reads the default index within
+    those bounds (50 keys for `m < 50`, 96 then 54 for `m < 150`), and the
+    part on measurements is the unpacking stage's filter, so the classic
+    buffers of 32, 64, ... buckets end at the bounds (32 for a `$limit` of
+    7; measured 2026-12-16). This server printed no count for the first
+    batch and 0 for a `getMore`, and once the read was modelled, 300 for
+    bounds it did not give the index."""
+    got = _both(rust_mongo, mongod_rs, lambda d: list(d.ts.aggregate(pipeline)), _many_series)
+    answers = {s: [_counts(a) for _, a in lines] for s, (lines, _) in got.items()}
+    assert any("keysExamined" in a for a in answers["mongod"])
+    assert answers["rust"] == answers["mongod"]
+
+
+@pytest.mark.backlog("RM-363")
+@pytest.mark.parametrize(
+    "pipeline",
+    [[{"$sort": {"m": 1}}, _LT, {"$limit": 7}, {"$project": {"v": 1}}]],
     ids=str,
 )
 def test_a_time_series_group_after_a_match_on_measurements_and_a_limit_beside_stages_still_open(
     rust_mongo: Any, mongod_rs: Any, pipeline: list
 ) -> None:
     """The rows read (RM-363) after a `$sort` on `m` ahead of a `$match` on
-    measurements, beside a stage the plan reads another way (measured
-    2026-12-16): an inclusion `$project` (51 of 300 buckets and 249 more, a
-    `$limit` of 7 reads 16) and a `$match` that names the meta field too
-    (32). This server prints no count, or a wrong one."""
+    measurements and a `$limit`, beside an inclusion `$project` behind them
+    (measured 2026-12-16): the slot-based engine fills the cursor stage's
+    buffer of 32 rows, 16 of 300 buckets. This server prints no count (the
+    declined read is pinned in `test_a_time_series_read_it_does_not_model_
+    prints_no_count_rather_than_a_wrong_one`)."""
     got = _both(rust_mongo, mongod_rs, lambda d: list(d.ts.aggregate(pipeline)), _many_series)
     answers = {s: [_counts(a) for _, a in lines] for s, (lines, _) in got.items()}
     assert any("docsExamined" in a for a in answers["mongod"])

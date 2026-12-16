@@ -2842,7 +2842,10 @@ fn time_series_read_in(
                     _ => None,
                 }
             });
-            let behind = &ask.pipeline[1..];
+            // (The stages as mongod's optimizer lays them out: a `$match` goes
+            // ahead of an inclusion `$project` that keeps what it reads.)
+            let laid = crate::explain::hoist::hoist_runnable(&ask.pipeline[1..]);
+            let behind = &laid[..];
             let measured = behind
                 .iter()
                 .take_while(|s| stage_name(s) == "$match")
@@ -2850,11 +2853,7 @@ fn time_series_read_in(
                     let mut paths = Vec::new();
                     s.as_document()
                         .and_then(|d| d.get_document("$match").ok())
-                        .is_some_and(|m| {
-                            !m.contains_key("$expr")
-                                && filter_paths(m, &mut paths)
-                                && paths.iter().all(|p| Some(root(p)) != meta)
-                        })
+                        .is_some_and(|m| !m.contains_key("$expr") && filter_paths(m, &mut paths))
                 })
                 && behind.first().is_some_and(|s| stage_name(s) == "$match");
             // Nothing but stages that set fields behind the pushed sort (or
@@ -2864,7 +2863,12 @@ fn time_series_read_in(
             let measured = measured
                 || behind
                     .iter()
-                    .all(|s| matches!(stage_name(s), "$set" | "$addFields" | "$unset" | "$skip"))
+                    .all(|s| {
+                        matches!(
+                            stage_name(s),
+                            "$set" | "$addFields" | "$unset" | "$skip" | "$project"
+                        )
+                    })
                 // A `$sort` right behind the pushed one blocks the read whole too.
                 || behind.first().is_some_and(|s| {
                     s.as_document()
@@ -3022,15 +3026,25 @@ fn time_series_read_in(
     // the unpacking stage filters their rows, so the stages behind it pull
     // as many as they need (`[$sort {m}, $match {v}, $limit 7]` reads 32 of
     // 300 buckets, the whole result 300; measured 8.2.11, 2026-12-16).
+    // An inclusion `$project` with no `$match` beside it is absorbed into the
+    // unpacking stage (`DocumentSourceInternalUnpackBucket::doOptimizeAt`,
+    // r8.2.11) and reads the same buffers (96 keys for a first batch of 101,
+    // 204 for the rest; measured 8.2.11, 2026-12-16). Beside a `$match` it is
+    // the slot-based engine's, which reads a bucket at a time: not modelled.
+    let no_match = !ask.pipeline.iter().any(|s| stage_name(s) == "$match");
     let classic_rows = by_meta
         && beside.is_none()
         && !per_bucket
-        && !only_projects
-        && ask.pipeline.iter().all(fits)
+        && ask
+            .pipeline
+            .iter()
+            .all(|s| fits(s) || (no_match && stage_name(s) == "$project"))
         && !ask
             .pipeline
             .iter()
-            .any(|s| matches!(stage_name(s), "$sort" | "$group" | "$count" | "$project"));
+            .any(|s| matches!(stage_name(s), "$sort" | "$group" | "$count"))
+        && (no_match || !only_projects)
+        && (no_match || !ask.pipeline.iter().any(|s| stage_name(s) == "$project"));
     // A `$sort` behind the `$match`es, with only stages that read no fewer
     // buckets ahead of it, blocks: it pulls every measurement of the cursor
     // stage's read on its first call, and the read through the default index
@@ -3056,7 +3070,18 @@ fn time_series_read_in(
                     .iter()
                     .all(|s| matches!(stage_name(s), "$match" | "$set" | "$addFields"))
             });
-    if by_meta && beside.is_none() && !classic_rows && !blocked_by_sort && !measurement_group {
+    // A `$match` on measurements and an inclusion `$project` behind the sort
+    // are the slot-based engine's, which unpacks a bucket at a time as the
+    // cursor asks (51 keys for a first batch of 101 rows of 2 a bucket, 249
+    // for the rest; measured 8.2.11, 2026-12-16).
+    let slot_rows = by_meta && per_bucket && !ask.in_union;
+    if by_meta
+        && beside.is_none()
+        && !classic_rows
+        && !blocked_by_sort
+        && !measurement_group
+        && !slot_rows
+    {
         return Ok(None);
     }
     let meta_group = alone || beside.is_some();
@@ -3248,12 +3273,37 @@ fn time_series_read_in(
     let scan = if natural_hint {
         scan
     } else if by_meta {
-        // The sort's order is the default index's: a scan of it whole.
+        // The sort's order is the default index's: a scan of it whole, or
+        // within the bounds a filter on the meta field gives it (50 keys for
+        // `m < 50`; measured 8.2.11, 2026-12-16).
         match default_index.as_deref() {
-            Some(name) if !planned_own && hinted.is_none() => match through(name, None, scan)? {
-                Some(scan) => scan,
-                None => return Ok(None),
-            },
+            Some(name) if !planned_own && hinted.is_none() => {
+                let bounds = if scan.filters_meta() {
+                    let planned = crate::explain::bucket_access(
+                        storage,
+                        ask.db,
+                        &crate::ts_store::buckets_ns(ask.coll),
+                        scan.bucket_filter(),
+                        &[name.to_string()],
+                        None,
+                        ask.collation,
+                    )?;
+                    match planned.access {
+                        crate::explain::BucketAccess::Index(n, bounds)
+                            if n == name && !planned.contested =>
+                        {
+                            bounds
+                        }
+                        _ => return Ok(None),
+                    }
+                } else {
+                    None
+                };
+                match through(name, bounds, scan)? {
+                    Some(scan) => scan,
+                    None => return Ok(None),
+                }
+            }
             _ => return Ok(None),
         }
     } else if planned_own || planned_default || hinted.is_some() {

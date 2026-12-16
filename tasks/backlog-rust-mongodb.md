@@ -1515,11 +1515,17 @@ These are explicit non-goals. Don't add them without a reason.
         no `$limit` (300)). Still not read as mongod reads it
         (measured 2026-12-16), and printing NO count, never a wrong one
         (`test_a_time_series_read_it_does_not_model_prints_no_count_rather_
-        than_a_wrong_one`), except the last two: a `$sort` on `m` ahead of a
-        `$match` and an inclusion `$project` (51 of 300 buckets for the
-        first batch of 101, 249 more; 16 under a `$limit` of 7), or beside a
-        `$match` that names the meta field too (32 under a `$limit` of 7)
-        (`..._beside_stages_still_open`). (Closed 2026-12-16: a second
+        than_a_wrong_one`), among them a `$sort` on `m` ahead of a `$match`
+        on measurements, a `$limit` and an inclusion `$project` (16 of 300
+        buckets, the slot-based engine's buffer of 32 rows;
+        `..._beside_stages_still_open`), which also prints `hasSortStage`
+        where mongod prints none, and a `$match` that is an `$or` of the meta field and measurements behind
+        the sort. (Closed 2026-12-16: a `$sort` on `m` ahead of an inclusion
+        `$project` (96 then 204 as a bare sort, 51 then 249 beside a `$match`
+        on measurements, which the optimizer moves ahead of the `$project`)
+        and ahead of a `$match` that names the meta field too (the default
+        index within the bounds on `m`: 50 keys for `m < 50`, 32 under a
+        `$limit` of 7).) (Closed 2026-12-16: a second
         `$sort` after the `$match`, which reads the index whole, 300 keys and
         300 documents -- the leading `$sort` on the meta field is no longer
         erased as a plain collection's is, and no bounded sort is read
