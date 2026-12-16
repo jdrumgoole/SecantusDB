@@ -188,23 +188,62 @@ def test_a_paged_group_over_a_sort_is_planned_by_the_slot_based_engine(
     assert _slots(rust_mongo, pipeline) == _slots(mongod, pipeline)
 
 
-@pytest.mark.backlog("RM-10022")
+@pytest.mark.backlog_fixed("RM-10022")
 @pytest.mark.parametrize(
     "pipeline",
     [
         [{"$match": {"y": {"$in": [1, 3]}}}, {"$limit": 5}, {"$skip": 2}, {"$count": "n"}],
+        [{"$match": {"y": {"$in": [1, 3]}}}, {"$limit": 5}, {"$count": "n"}],
+        [{"$match": {"y": {"$in": [1, 3, 5]}}}, {"$skip": 5}, {"$count": "n"}],
         [{"$match": {"y": 3}}, {"$limit": 5}, {"$skip": 2}, {"$group": {"_id": "$$ROOT"}}],
+        [{"$match": {"y": 3}}, {"$limit": 5}, {"$group": {"_id": "$y", "d": {"$push": "$$ROOT"}}}],
+        [{"$match": {"y": 3}}, {"$skip": 2}, {"$group": {"_id": "$$ROOT"}}],
+        [{"$match": {"y": 3}}, {"$limit": 5}, {"$skip": 2}, {"$group": {"_id": "$y"}}],
         [{"$sort": {"y": 1}}, {"$limit": 5}, {"$group": {"_id": "$x", "s": {"$sum": "$y"}}}],
+        [{"$sort": {"y": 1}}, {"$skip": 3}, {"$group": {"_id": "$y"}}],
+        [{"$sort": {"y": 1}}, {"$skip": 3}, {"$count": "n"}],
+        [{"$sort": {"y": 1}}, {"$group": {"_id": "$x", "s": {"$sum": "$y"}}}],
+        [{"$match": {"y": 2}}, {"$sort": {"x": 1}}, {"$group": {"_id": "$x"}}],
+        [{"$match": {"y": 2}}, {"$sort": {"x": 1}}, {"$limit": 3}, {"$group": {"_id": "$x"}}],
+        [{"$match": {"y": 2}}, {"$sort": {"x": 1}}, {"$skip": 3}, {"$count": "n"}],
         [{"$sort": {"x": 1}}, {"$skip": 2}, {"$group": {"_id": "$x"}}],
         [{"$sort": {"x": 1}}, {"$group": {"_id": "$x"}}],
+        [{"$sort": {"x": -1}}, {"$group": {"_id": "$y"}}],
+        [{"$sort": {"x": 1, "y": 1}}, {"$group": {"_id": "$y"}}],
+        [{"$sort": {"x": 1}}, {"$count": "n"}],
+        [{"$sort": {"x": 1}}, {"$skip": 2}, {"$count": "n"}],
     ],
 )
 def test_a_group_over_the_other_shapes_of_a_paged_scan_or_a_sort(
     rust_mongo: Any, mongod: Any, pipeline: list
 ) -> None:
-    """What is left of RM-10022: a count over an index scan of several
-    intervals, a group that reads each document whole, a blocking sort the
-    index serves, and a sort with no limit, whose group has a projection
-    under the sort (mongod 8.2.11, 2026-12-15)."""
+    """A count over an index scan of several intervals, a group that reads
+    each document whole over a paged scan, a covered paged scan, a sort the
+    index serves, a blocking sort over an index scan and a sort with no
+    limit, whose group has a projection under the sort when it keeps the
+    sort's keys (mongod 8.2.11, 2026-12-16)."""
+    assert _plan(rust_mongo, pipeline) == _plan(mongod, pipeline)
+    assert _slots(rust_mongo, pipeline) == _slots(mongod, pipeline)
+
+
+@pytest.mark.backlog("RM-10022")
+@pytest.mark.parametrize(
+    "pipeline",
+    [
+        [{"$sort": {"y": -1}}, {"$count": "n"}],
+        [{"$sort": {"y": -1}}, {"$limit": 5}, {"$count": "n"}],
+        [{"$sort": {"y": -1}}, {"$skip": 5}, {"$count": "n"}],
+        [{"$sort": {"x": 1}}, {"$group": {"_id": "$$ROOT"}}],
+        [{"$sort": {"x": 1}}, {"$limit": 3}, {"$group": {"_id": "$$ROOT"}}],
+        [{"$match": {"y": 2}}, {"$sort": {"x": 1}}, {"$limit": 3}, {"$group": {"_id": "$$ROOT"}}],
+    ],
+)
+def test_a_count_over_a_backward_index_or_a_whole_document_group_over_a_sort(
+    rust_mongo: Any, mongod: Any, pipeline: list
+) -> None:
+    """What is left of RM-10022 (mongod 8.2.11, 2026-12-16): a `$count` over
+    an index read backward has no `FETCH` (a `COUNT_SCAN` unpaged, a bare
+    `IXSCAN` under its skip and limit paged), and a group that reads each
+    document whole over a sort carries the record through it."""
     assert _plan(rust_mongo, pipeline) == _plan(mongod, pipeline)
     assert _slots(rust_mongo, pipeline) == _slots(mongod, pipeline)

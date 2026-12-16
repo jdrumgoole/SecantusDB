@@ -3430,22 +3430,22 @@ Each was measured by running the same writes on mongod 8.2.11 and on
 
 ## Found with RM-1101 (2026-12-15)
 
-- [ ] **A `$group` or `$count` over some paged index scans, a sort an index
-      serves, or a sort with no limit is not planned by the slot-based
-      engine.** A group over a paged index scan (a `FETCH` of an `IXSCAN`
-      with no filter of its own, or a bare `IXSCAN` for a `$count`) and
-      over a `$sort` with a `$limit` or `$skip` on a collection scan prints
-      mongod's slot plan since 2026-12-15 (`sbe::group::build`,
-      `paged_group_seek`). Four shapes still print the classic plan with no
-      `GROUP`: a `$count` over an index scan of several intervals (`$in`),
-      a group that reads each document whole (`$$ROOT`) over a paged index
-      scan, a `$sort` an index serves or a blocking sort over an index scan,
-      and a `$sort` with no `$limit` / `$skip` (mongod's group has a
-      `PROJECTION_SIMPLE` under the `SORT`), with or without a skip. Probed
-      8.2.11, 2026-12-15. The paged sort with both a skip and a limit is
-      checked on Linux x86_64 only (arm64 mongod numbers the limit's slot
-      before the skip's).
-      Verify: tests/backlog/test_rm_limit_then_skip_plan.py::test_a_group_over_the_other_shapes_of_a_paged_scan_or_a_sort
+- [ ] **A `$count` over an index read backward, and a `$group` that reads each
+      document whole over a `$sort`, are not planned by the slot-based
+      engine.** The rest of RM-10022 is built (2026-12-16: a `$count` over
+      several intervals, a whole-document group over a paged scan, a paged
+      covered group, a sort the index serves, a blocking sort over an index
+      scan, and a sort with no limit, `sbe::group` / `sbe::find::sorted_for`).
+      Left, probed 8.2.11 on macOS arm64: a `$count` over an index read
+      backward (`{$sort: {y: -1}}`) is a bare `COUNT_SCAN` unpaged (0 documents
+      examined) and a bare `IXSCAN` under its skip and limit paged, while
+      this server's classic plan keeps a `FETCH` (40 and 5 examined) -- the
+      classic plan itself is wrong, before any slot plan -- and a group over
+      `$$ROOT` after a `$sort` (unpaged or paged) carries the record slot
+      through the sort (`sort [s4] [asc] [s1]`), which `sorted_for` does not
+      build. The paged sort with both a skip and a limit is checked on Linux
+      x86_64 only (arm64 mongod numbers the limit's slot before the skip's).
+      Verify: tests/backlog/test_rm_limit_then_skip_plan.py::test_a_count_over_a_backward_index_or_a_whole_document_group_over_a_sort
       Backlog-ID: RM-10022
 
 - [ ] **`test_interrupt_checks.py::test_a_pipeline_line_counts_mongods_interrupt_checks`
