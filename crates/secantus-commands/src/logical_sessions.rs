@@ -320,30 +320,6 @@ pub fn reap(
     Ok(())
 }
 
-/// Run both jobs when they are due: the server calls this from its
-/// periodic loop, every second or so. `last` is when they last ran.
-pub fn run_if_due(
-    storage: &dyn Storage,
-    params: &ServerParams,
-    cursors: Option<&CursorRegistry>,
-    transactions: Option<&TransactionRegistry>,
-    top: Option<&TopStats>,
-    last: &mut std::time::Instant,
-) -> Result<(), StorageError> {
-    if params.flag("disableLogicalSessionCacheRefresh", false) {
-        return Ok(());
-    }
-    let every = params
-        .number("logicalSessionRefreshMillis", DEFAULT_REFRESH_MILLIS)
-        .max(1);
-    if last.elapsed() < std::time::Duration::from_millis(every as u64) {
-        return Ok(());
-    }
-    *last = std::time::Instant::now();
-    refresh(storage, params, cursors, top)?;
-    reap(storage, params, transactions, top)
-}
-
 /// What the sessions collection holds, as mongod's `checkSessionsCollectionExists`
 /// finds it with a `listIndexes`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
