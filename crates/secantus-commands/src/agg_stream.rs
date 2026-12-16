@@ -5779,6 +5779,15 @@ impl AggStream {
                             Some(read) => read,
                             None => source.next_buffer(storage, n, BUFFER_BYTES),
                         };
+                        // The load ends in `releaseAllAcquiredResources`: a
+                        // save, a detach and a reattach, which starts the
+                        // plan executor's yield tracker again
+                        // (`PlanExecutorImpl::reattachToOperationContext`
+                        // calls `resetTimer`, r8.2.11), so the pings a load
+                        // left short of the iterations are not carried to
+                        // the next (`[$addFields]` over 100 documents at 10
+                        // iterations: 3 + 6 + 0 yields, not 10; RM-355).
+                        secantus_core::deadline::start_yield_clock();
                         // A query-layer sort read through the cursor stage
                         // is reported once for each buffer the stage loads
                         // (RM-326): the first load ran it and counted it.
