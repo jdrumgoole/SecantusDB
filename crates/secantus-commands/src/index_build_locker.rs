@@ -63,6 +63,24 @@ enum Unchecked {
     Collection,
 }
 
+thread_local! {
+    /// Whether the build this thread last ran failed in a way whose
+    /// command line counts its interrupt checks as mongod's does.
+    static FAILURE_COUNTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Note whether the build this thread runs next, if it fails, is one whose
+/// command line counts its checks (a scan that met a document it cannot make
+/// keys of: 20 under `w: 1`, as for a duplicate key at the commit).
+pub(crate) fn set_failure_counted(counted: bool) {
+    FAILURE_COUNTED.with(|c| c.set(counted));
+}
+
+/// See [`set_failure_counted`].
+pub(crate) fn failure_counted() -> bool {
+    FAILURE_COUNTED.with(|c| c.get())
+}
+
 impl BuildLocker {
     pub(crate) fn new(standalone: bool) -> Self {
         BuildLocker {

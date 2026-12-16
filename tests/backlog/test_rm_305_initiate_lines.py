@@ -153,7 +153,7 @@ def test_a_new_set_writes_the_oplog_marker_and_checkpoint_lines(
         assert cp["prevStableTimestamp"] == {"$timestamp": {"t": 0, "i": 0}}
         point = [e for e in _lines(client, "ReplCoord-0") if e["id"] == 5872100][0]["attr"]
         text = point["_lastCommittedOpTimeAndWallTime"]
-        assert text.startswith("{ ts: Timestamp(%d, %d), t: -1 }, 20" % (ts["t"], ts["i"]))
+        assert text.startswith(f"{{ ts: Timestamp({ts['t']}, {ts['i']}), t: -1 }}, 20")
     ids_after_recovering = [e["id"] for e in _lines(rust_mongo, "ReplCoord-0")]
     assert ids_after_recovering.index(4280512) < ids_after_recovering.index(
         20320, ids_after_recovering.index(4280512)

@@ -844,13 +844,15 @@ pub fn with_interrupt_checks(
             },
             "listIndexes" | "listCollections" | "collStats" | "ping" | "buildInfo" => true,
             // A `createIndexes` that succeeded, or failed with a duplicate
-            // key at its build's commit (the command's own wait threw, one
-            // check more: 27 over twelve documents, RM-1104), over an
+            // key at its build's commit or a document its scan could not
+            // make keys of (the command's own wait threw, one check more:
+            // 27 over twelve documents, 20 under `w: 1`, RM-1104), over an
             // ordinary collection: the checks of one that failed otherwise,
             // of a time-series collection and of a transaction are not where
             // mongod's are.
             "createIndexes" => {
-                matches!(attr.get_str("errName"), Err(_) | Ok("DuplicateKey"))
+                (matches!(attr.get_str("errName"), Err(_) | Ok("DuplicateKey"))
+                    || crate::index_build_locker::failure_counted())
                     && target_collection(name, request).is_some_and(|c| {
                         crate::opdebug::collection_type(ctx, &ctx.db_name, c) == "normal"
                     })
