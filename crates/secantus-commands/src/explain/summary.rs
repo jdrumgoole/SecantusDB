@@ -307,7 +307,9 @@ fn plan_info_with(
                 && stages
                     .first()
                     .is_some_and(|st| st.get_document("$sort").is_ok())
-                && sort.keys().all(|k| Some(crate::agg_stream::root(k)) == meta);
+                && sort
+                    .keys()
+                    .all(|k| Some(crate::agg_stream::root(k)) == meta);
             if opens {
                 pushed_sort = true;
                 let mut kept = Document::new();

@@ -2265,7 +2265,9 @@ pub(crate) fn pushed_meta_sort_in_memory(storage: &dyn Storage, ask: &Ask) -> bo
             let Some(layout) = crate::ts_store::layout_of(storage, ask.db, ask.coll) else {
                 return true;
             };
-            let Some(on_buckets) = ask.sort.and_then(|s| crate::ts_store::meta_sort(&layout, s))
+            let Some(on_buckets) = ask
+                .sort
+                .and_then(|s| crate::ts_store::meta_sort(&layout, s))
             else {
                 return true;
             };

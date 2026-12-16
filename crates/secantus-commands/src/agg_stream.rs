@@ -2576,7 +2576,10 @@ fn group_beside(
 /// `$project` leaves the slot-based engine (32 buckets, classic), as does an
 /// exclusion `$project`.
 fn rows_through_project(laid: &[Bson], meta: Option<&str>) -> Option<Vec<Document>> {
-    let matches = laid.iter().take_while(|s| stage_name(s) == "$match").count();
+    let matches = laid
+        .iter()
+        .take_while(|s| stage_name(s) == "$match")
+        .count();
     let tail = &laid[matches..];
     let mut filters = Vec::new();
     for stage in &laid[..matches] {
@@ -3098,11 +3101,7 @@ fn time_series_read_in(
             .iter()
             .any(|s| matches!(stage_name(s), "$sort" | "$group" | "$count"))
         && (no_match || !only_projects)
-        && (no_match
-            || !ask
-                .pipeline
-                .iter()
-                .any(|s| project(s) || computes(s)));
+        && (no_match || !ask.pipeline.iter().any(|s| project(s) || computes(s)));
     // A `$sort` behind the `$match`es, with only stages that read no fewer
     // buckets ahead of it, blocks: it pulls every measurement of the cursor
     // stage's read on its first call, and the read through the default index
