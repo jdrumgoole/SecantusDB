@@ -4,14 +4,21 @@ is initiated (`replSetInitiate`), which this server did not write until 2026-12-
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 import pytest
 
 
 def _repl_ids(client: Any) -> set[int]:
+    """The ids written on a `ReplCoord-N` thread. They are the replication
+    coordinator's thread pool's workers (r8.2.11,
+    `replication_coordinator_external_state_impl.cpp` `makeThreadPool`, a
+    `ThreadPool` named by prefix `ReplCoord-`), and which worker takes a task
+    is a race: the step up was on `ReplCoord-1` in one run and
+    `ReplCoord-0` in the next."""
     lines = [json.loads(e) for e in client.admin.command("getLog", "global")["log"]]
-    return {e["id"] for e in lines if e["ctx"] == "ReplCoord-0"}
+    return {e["id"] for e in lines if re.fullmatch(r"ReplCoord-\d+", e["ctx"])}
 
 
 @pytest.mark.backlog_fixed("RM-305")

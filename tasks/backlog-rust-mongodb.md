@@ -1596,8 +1596,9 @@ These are explicit non-goals. Don't add them without a reason.
   `ConfigSteady` after), 21357 and 21251, and since 2026-12-16 the config in
   use (21392), 21393, the state transitions (21358) through `SECONDARY` and
   the election to `PRIMARY` (`diagnostics::initiate_election_lines`, on
-  `ReplCoord-0`, where mongod runs the step up on `ReplCoord-1` in some
-  runs), but not the oplog markers' lines, the stable checkpoint's, the
+  `ReplCoord-0`; mongod's `ReplCoord-N` are the workers of a thread pool
+  (r8.2.11 `makeThreadPool`), so which one runs a step is a race, `-1` in
+  some runs, and the tests accept any), but not the oplog markers' lines, the stable checkpoint's, the
   `local.replset.initialSyncId` creation between `RECOVERING` and the
   fetcher thread, the kill-op lines of the step up (21343, 21344, 21340,
   with `totalOpsRunning`), or what `OplogApplier-0` writes after the
