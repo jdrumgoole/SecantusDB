@@ -2474,7 +2474,7 @@ fn stage_of(
 }
 
 /// The statement ran out of time at a batched delete's yield point.
-fn out_of_time() -> StorageError {
+pub(crate) fn out_of_time() -> StorageError {
     use secantus_core::deadline::MaxTimeMsExpired as E;
     StorageError::WriteError {
         code: E::CODE,
