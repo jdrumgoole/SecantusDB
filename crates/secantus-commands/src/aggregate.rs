@@ -452,7 +452,12 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     argtypes::normalise_pipeline_sorts(&mut pipeline);
     // Every `$sort` has parsed: one a later `$sort` overrides goes, as
     // mongod's optimizer erases it (RM-524).
-    crate::explain::hoist::drop_overridden_sorts_everywhere(&mut pipeline);
+    match (ctx.storage(), coll.as_deref()) {
+        (Ok(storage), Some(c)) => {
+            drop_overridden_sorts_of(storage, &ctx.db_name, c, &mut pipeline);
+        }
+        _ => crate::explain::hoist::drop_overridden_sorts_everywhere(&mut pipeline),
+    }
     // A time-series `$group` on the meta field that only counts sums each
     // bucket's `control.count` on mongod (RM-719).
     if let (Ok(storage), Some(c)) = (ctx.storage(), coll.as_deref()) {
@@ -800,7 +805,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             };
             // A view's last `$sort` is overridden by the caller's first, as
             // any other (RM-524).
-            crate::explain::hoist::drop_overridden_sorts_everywhere(&mut pipeline);
+            drop_overridden_sorts_of(storage, &ctx.db_name, &base_coll, &mut pipeline);
             let c = base_coll.as_str();
             // A view's own stages go in front of the caller's, so a
             // `$indexStats` through a view with a pipeline is no longer the
@@ -9894,4 +9899,39 @@ fn sort_after_sbe_group(
         && name(&hoisted[pushed]) == "$sort"
         && !crate::agg_meta::reads_sort_key(&hoisted[pushed])
         && !crate::agg_stream::mentions_meta(&hoisted[pushed])
+}
+
+/// [`crate::explain::hoist::drop_overridden_sorts_everywhere`] over a
+/// pipeline of `coll`, except that a leading `$sort` on a time-series
+/// collection's meta field stays where a later `$sort` overrides it: mongod's
+/// `$_internalUnpackBucket` pushes it below the unpacking before the two
+/// `$sort`s meet, so the buckets are read in the default index's order
+/// (300 keys and 300 buckets of 300 for `[$sort {m}, $match {v}, $sort {v}]`,
+/// whatever the second sort names; measured 8.2.11, 2026-12-16).
+fn drop_overridden_sorts_of(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    coll: &str,
+    pipeline: &mut Vec<Bson>,
+) {
+    // (A second `$sort` on the meta field is pushed down as well, and the two
+    // coalesce: the later one is the bucket sort, the first goes.)
+    let pushed = crate::ts_store::layout_of(storage, db, coll).is_some_and(|layout| {
+        let by_meta = |at: usize| {
+            pipeline
+                .get(at)
+                .and_then(Bson::as_document)
+                .filter(|d| d.len() == 1)
+                .and_then(|d| d.get_document("$sort").ok())
+                .is_some_and(|by| crate::ts_store::meta_sort(&layout, by).is_some())
+        };
+        by_meta(0) && !by_meta(1)
+    });
+    if pushed && pipeline.len() > 1 {
+        let mut rest = pipeline.split_off(1);
+        crate::explain::hoist::drop_overridden_sorts_everywhere(&mut rest);
+        pipeline.append(&mut rest);
+    } else {
+        crate::explain::hoist::drop_overridden_sorts_everywhere(pipeline);
+    }
 }

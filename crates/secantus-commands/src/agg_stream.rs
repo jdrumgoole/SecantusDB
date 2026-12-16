@@ -2857,6 +2857,20 @@ fn time_series_read_in(
                         })
                 })
                 && behind.first().is_some_and(|s| stage_name(s) == "$match");
+            // Nothing but stages that set fields behind the pushed sort (or
+            // nothing at all) reads the cursor stage's buffers of 32, 64, ...
+            // buckets as the batches ask (96 of 300 for a first batch of
+            // 101, 204 more for the rest; measured 8.2.11, 2026-12-16).
+            let measured = measured
+                || behind
+                    .iter()
+                    .all(|s| matches!(stage_name(s), "$set" | "$addFields" | "$unset" | "$skip"))
+                // A `$sort` right behind the pushed one blocks the read whole too.
+                || behind.first().is_some_and(|s| {
+                    s.as_document()
+                        .and_then(|d| d.get_document("$sort").ok())
+                        .is_some_and(|by| crate::ts_store::meta_sort(&layout, by).is_none())
+                });
             if let Some(backward) =
                 sort_first.filter(|_| measured && ask.hint.is_none() && ask.collation.is_none())
             {
@@ -2875,7 +2889,13 @@ fn time_series_read_in(
     }
     let time = fields.as_ref().map(|f| f.time.clone()).unwrap_or_default();
     let meta = fields.as_ref().and_then(|f| f.meta.clone());
-    if let Some(bounded) = bounded_sort_read(storage, ask, &time, &[])? {
+    // (No bounded sort behind the sort pushed into the cursor over the buckets.)
+    let bounded = if by_meta {
+        None
+    } else {
+        bounded_sort_read(storage, ask, &time, &[])?
+    };
+    if let Some(bounded) = bounded {
         return Ok(Some((bounded, Vec::new())));
     }
     // A `$match` on measurements that mongod's optimizer moved ahead of the
@@ -2902,7 +2922,11 @@ fn time_series_read_in(
                             .all(|p| Some(root(p)) != meta.as_deref() && root(p) != time)
                 })
         };
-        if lead > 0 && lead < hoisted.len() && hoisted[..lead].iter().all(named) {
+        // (Behind the sort on the meta field the cursor over the buckets is
+        // the default index's, whose order the sort on time is no bounded
+        // sort of: `[$sort {m}, $match {v}, $sort {t}]` reads 300 keys and
+        // 300 buckets of 300, measured 8.2.11, 2026-12-16.)
+        if !by_meta && lead > 0 && lead < hoisted.len() && hoisted[..lead].iter().all(named) {
             if let Some(bounded) = bounded_sort_read(
                 storage,
                 &Ask {
@@ -3007,7 +3031,32 @@ fn time_series_read_in(
             .pipeline
             .iter()
             .any(|s| matches!(stage_name(s), "$sort" | "$group" | "$count" | "$project"));
-    if by_meta && beside.is_none() && !classic_rows && !measurement_group {
+    // A `$sort` behind the `$match`es, with only stages that read no fewer
+    // buckets ahead of it, blocks: it pulls every measurement of the cursor
+    // stage's read on its first call, and the read through the default index
+    // is whole whatever stands behind it (300 keys and 300 buckets of 300
+    // for `[$sort {m}, $match {v}, $sort {v}]`, `{t}`, `{m, v}`, either
+    // direction, a `$limit` behind it or a `$match` that passes nothing;
+    // measured 8.2.11, 2026-12-16).
+    let blocked_by_sort = by_meta
+        && beside.is_none()
+        && !per_bucket
+        && !only_projects
+        && ask.pipeline.iter().all(fits)
+        && !ask
+            .pipeline
+            .iter()
+            .any(|s| matches!(stage_name(s), "$group" | "$count" | "$project"))
+        && ask
+            .pipeline
+            .iter()
+            .position(|s| stage_name(s) == "$sort")
+            .is_some_and(|at| {
+                ask.pipeline[..at]
+                    .iter()
+                    .all(|s| matches!(stage_name(s), "$match" | "$set" | "$addFields"))
+            });
+    if by_meta && beside.is_none() && !classic_rows && !blocked_by_sort && !measurement_group {
         return Ok(None);
     }
     let meta_group = alone || beside.is_some();
@@ -6248,6 +6297,13 @@ impl StreamCursor for AggStream {
                 if self.source_done {
                     // The next `$unionWith`, opened as the cursor reaches it.
                     let Some(at) = self.unions.pop_front() else {
+                        // A blocking `$sort` that was handed nothing ran
+                        // too: the line says `hasSortStage` (`[$sort {m},
+                        // $match {v: {$gte: 10000}}, $sort {v}]`, measured
+                        // 8.2.11, 2026-12-16).
+                        if self.whole && self.stages.iter().any(|s| stage_name(s) == "$sort") {
+                            secantus_core::memlimit::note_sort_stage();
+                        }
                         eof = true;
                         break;
                     };

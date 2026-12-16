@@ -1518,11 +1518,14 @@ These are explicit non-goals. Don't add them without a reason.
         than_a_wrong_one`), except the last two: a `$sort` on `m` ahead of a
         `$match` and an inclusion `$project` (51 of 300 buckets for the
         first batch of 101, 249 more; 16 under a `$limit` of 7), or beside a
-        `$match` that names the meta field too (32 under a `$limit` of 7);
-        and a second `$sort` after the `$match` (`[$sort {m}, $match {v},
-        $sort {v}]`: 300 keys and 300 documents, a scan of the index whole)
-        which this server counts WRONG, 300 documents and no keys, or 224
-        and 76 for a `$sort` on `t` (`..._beside_stages_still_open`). Which buckets the first rows come from is
+        `$match` that names the meta field too (32 under a `$limit` of 7)
+        (`..._beside_stages_still_open`). (Closed 2026-12-16: a second
+        `$sort` after the `$match`, which reads the index whole, 300 keys and
+        300 documents -- the leading `$sort` on the meta field is no longer
+        erased as a plain collection's is, and no bounded sort is read
+        behind it -- and a bare `$sort {m}`, in buffers of 32 and 64 buckets,
+        96 for a first batch of 101, with a `$set`, `$unset` or `$skip` behind
+        it.) Which buckets the first rows come from is
         mongod's insert order, a hash table's: the buckets of `v` 0 and 1
         are among the first 11 or not, so `{v: {$gte: 2}}` reads 11
         buckets on most runs and 12 on some, and a `$match` that drops rows
