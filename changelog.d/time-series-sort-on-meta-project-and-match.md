@@ -23,3 +23,9 @@ show what its plan examines for both.
   (`tests/backlog/test_rm_355_364.py::test_a_time_series_sort_on_meta_beside_an_inclusion_project_counts_its_buckets`,
   `test_a_time_series_sort_on_meta_beside_a_match_that_names_the_meta_field_counts_its_buckets`);
   RM-363 stays open for the shape above.
+- The two queued-`dbCheck` tests of RM-688 read `local.system.healthlog` the
+  moment the run's row left `currentOp`; `mongod` writes a health log record
+  through a `DeferredWriter` thread pool of one (`HealthLog::log`, r8.2.11),
+  so the record lands a moment later there too. They now wait for it (they
+  failed in 4 of 8 runs beside CPU load, and the second only as a cascade of
+  the first's early exit on the shared server).
