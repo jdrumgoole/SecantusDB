@@ -5028,8 +5028,6 @@ def test_a_time_series_read_beside_a_sort_on_meta_and_a_match_counts_its_buckets
         [{"$sort": {"m": 1}}, _LT, {"$project": {"v": 1}}],
         [{"$sort": {"m": 1}}, _LT, {"$limit": 7}, {"$project": {"v": 1}}],
         [{"$sort": {"m": 1}}, {"$match": {"v": {"$lt": 600}, "m": {"$lt": 50}}}, {"$limit": 7}],
-        [{"$sort": {"m": 1}}, _LT, {"$sort": {"v": 1}}],
-        [{"$sort": {"m": 1}}, _LT, {"$sort": {"t": 1}}],
     ],
     ids=str,
 )
@@ -5039,13 +5037,76 @@ def test_a_time_series_group_after_a_match_on_measurements_and_a_limit_beside_st
     """The rows read (RM-363) after a `$sort` on `m` ahead of a `$match` on
     measurements, beside a stage the plan reads another way (measured
     2026-12-16): an inclusion `$project` (51 of 300 buckets and 249 more, a
-    `$limit` of 7 reads 16), a `$match` that names the meta field too (32),
-    and a second `$sort` after the `$match`, which scans the index whole (300
-    keys and documents; this server prints 300 documents and no keys, or 224
-    and 76 for a sort on `t`). This server prints no count, or a wrong one."""
+    `$limit` of 7 reads 16) and a `$match` that names the meta field too
+    (32). This server prints no count, or a wrong one."""
     got = _both(rust_mongo, mongod_rs, lambda d: list(d.ts.aggregate(pipeline)), _many_series)
     answers = {s: [_counts(a) for _, a in lines] for s, (lines, _) in got.items()}
     assert any("docsExamined" in a for a in answers["mongod"])
+    assert answers["rust"] == answers["mongod"]
+
+
+@pytest.mark.backlog_fixed("RM-363")
+@pytest.mark.parametrize(
+    "pipeline",
+    [
+        [{"$sort": {"m": 1}}, _LT, {"$sort": {"v": 1}}],
+        [{"$sort": {"m": 1}}, _LT, {"$sort": {"t": 1}}],
+        [{"$sort": {"m": -1}}, _LT, {"$sort": {"t": -1}}],
+        [{"$sort": {"m": 1}}, _LT, {"$sort": {"v": -1}}],
+        [{"$sort": {"m": 1}}, _LT, {"$sort": {"m": 1, "v": 1}}],
+        [{"$sort": {"m": 1}}, _LT, {"$sort": {"v": 1}}, {"$limit": 7}],
+        [{"$sort": {"m": 1}}, _LT, {"$sort": {"v": 1}}, {"$skip": 3}],
+        [{"$sort": {"m": 1}}, _LT, {"$set": {"z": 1}}, {"$sort": {"v": 1}}],
+        [{"$sort": {"m": 1}}, {"$match": {"v": {"$gte": 10000}}}, {"$sort": {"v": 1}}],
+        [{"$sort": {"m": 1}}, {"$sort": {"v": 1}}],
+        [{"$sort": {"m": 1}}, {"$sort": {"t": 1}}],
+        [{"$sort": {"m": 1}}, _LT, {"$limit": 7}, {"$sort": {"v": 1}}],
+    ],
+    ids=str,
+)
+def test_a_time_series_second_sort_behind_a_sort_on_meta_reads_the_index_whole(
+    rust_mongo: Any, mongod_rs: Any, pipeline: list
+) -> None:
+    """A `$sort` on `m` that opens a time-series pipeline is pushed below the
+    unpacking before a later `$sort` can override it, so the cursor reads the
+    default index in order and the second `$sort` blocks on it: mongod 8.2.11
+    examines 300 keys and 300 documents of 300 buckets whatever the second
+    `$sort` names, its direction, a `$limit` or a `$match` that passes
+    nothing behind it, and prints `hasSortStage` even when nothing reached it
+    (measured 2026-12-16). This server erased the first `$sort` as it does on
+    a plain collection and printed 300 documents and no keys, or 224 and 76
+    for a `$sort` on `t`, which it read as a bounded sort."""
+    got = _both(rust_mongo, mongod_rs, lambda d: list(d.ts.aggregate(pipeline)), _many_series)
+    answers = {s: [_counts(a) for _, a in lines] for s, (lines, _) in got.items()}
+    assert any("keysExamined" in a for a in answers["mongod"])
+    assert answers["rust"] == answers["mongod"]
+
+
+@pytest.mark.backlog_fixed("RM-363")
+@pytest.mark.parametrize(
+    "pipeline",
+    [
+        [{"$sort": {"m": 1}}],
+        [{"$sort": {"m": -1}}],
+        [{"$sort": {"m": 1}}, {"$set": {"z": 1}}],
+        [{"$sort": {"m": 1}}, {"$unset": "v"}],
+        [{"$sort": {"m": 1}}, {"$skip": 3}],
+        [{"$sort": {"m": 1}}, {"$sort": {"m": -1}}],
+        [{"$sort": {"m": 1}}, {"$limit": 7}],
+    ],
+    ids=str,
+)
+def test_a_time_series_sort_on_meta_alone_reads_the_buckets_a_buffer_at_a_time(
+    rust_mongo: Any, mongod_rs: Any, pipeline: list
+) -> None:
+    """A time-series `$sort` on `m` with nothing blocking behind it is a read
+    of the default index through the cursor stage's buffers of 32, 64, ...
+    buckets: mongod 8.2.11 examines 96 keys and buckets for a first batch of
+    101 documents and 204 more for the rest (measured 2026-12-16). This
+    server read all 300 for the first batch and none for the next."""
+    got = _both(rust_mongo, mongod_rs, lambda d: list(d.ts.aggregate(pipeline)), _many_series)
+    answers = {s: [_counts(a) for _, a in lines] for s, (lines, _) in got.items()}
+    assert any("keysExamined" in a for a in answers["mongod"])
     assert answers["rust"] == answers["mongod"]
 
 
