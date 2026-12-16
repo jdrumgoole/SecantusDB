@@ -583,6 +583,34 @@ impl TopStats {
         }
     }
 
+    /// What mongod 8.2.11's `top` counts of the `config` collections its
+    /// replica-set machinery reads as a member steps up (measured 2026-12-15
+    /// and 2026-12-16, macOS arm64, 3 new sets and 2 restarts, the same each
+    /// time; a standalone counts none of them): the settings (two reads), the
+    /// query analyzer's configuration and the user writes' critical
+    /// sections (one read each), all `queries`. A NEW set's query sampler
+    /// also runs one `commands` each on `config.sampledQueries`,
+    /// `config.sampledQueriesDiff` and `config.analyzeShardKeySplitPoints`,
+    /// and lists `config.system.preimages` with nothing counted but `total`;
+    /// a restart counts neither (RM-1082).
+    pub fn count_replset_startup_namespaces(&self, initiated: bool) {
+        for _ in 0..2 {
+            self.record_internal_query("config.settings", 0);
+        }
+        self.record_internal_query("config.queryAnalyzers", 0);
+        self.record_internal_query("config.user_writes_critical_sections", 0);
+        if initiated {
+            for ns in [
+                "config.sampledQueries",
+                "config.sampledQueriesDiff",
+                "config.analyzeShardKeySplitPoints",
+            ] {
+                self.record_internal(ns, &["commands"]);
+            }
+            self.record_internal("config.system.preimages", &[]);
+        }
+    }
+
     /// Drop a namespace's counters. Probed on mongod 8.3.4: dropping a
     /// collection resets its `top` entry rather than accumulating across it.
     pub fn forget(&self, namespace: &str) {
@@ -801,6 +829,30 @@ mod tests {
         let ns = t.snapshot_ns("local.system.replset").unwrap();
         assert_eq!((ns["total"].count, ns["writeLock"].count), (1, 1));
         assert_eq!(ns.len(), 2);
+    }
+
+    #[test]
+    fn a_sets_startup_counts_the_config_reads_mongod_does() {
+        let t = TopStats::new();
+        t.count_replset_startup_namespaces(true);
+        let settings = t.snapshot_ns("config.settings").unwrap();
+        assert_eq!(
+            (
+                settings["total"].count,
+                settings["readLock"].count,
+                settings["queries"].count
+            ),
+            (2, 2, 2)
+        );
+        let sampled = t.snapshot_ns("config.sampledQueries").unwrap();
+        assert_eq!((sampled["total"].count, sampled["commands"].count), (1, 1));
+        assert_eq!(t.snapshot_ns("config.system.preimages").unwrap().len(), 1);
+        // A restart counts neither the sampler nor the pre-images.
+        let t = TopStats::new();
+        t.count_replset_startup_namespaces(false);
+        assert!(t.snapshot_ns("config.sampledQueries").is_none());
+        assert!(t.snapshot_ns("config.system.preimages").is_none());
+        assert!(t.snapshot_ns("config.queryAnalyzers").is_some());
     }
 
     #[test]

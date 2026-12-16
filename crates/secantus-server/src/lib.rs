@@ -821,6 +821,13 @@ pub fn bind(
         sessions_before,
         standalone,
     );
+    // ... the `config` collections its replication machinery reads as it
+    // steps up (RM-1082).
+    if !standalone {
+        shared
+            .top_stats
+            .count_replset_startup_namespaces(replset_writes == 2);
+    }
     // ... and the reads and inserts of its key manager (RM-1082).
     for _ in 0..key_work.key_reads {
         shared
