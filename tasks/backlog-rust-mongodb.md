@@ -1851,15 +1851,18 @@ about forty such points; these are the ones measured.
       whole through one field's bounded read, a compound index's included
       (since 2026-11-18), and one field's `$in` / `$eq` of plain scalars
       (since 2026-11-18), a page at a time, writing each page first. The
-      router's other index reads (`try_index_id_keys`: an equality prefix
-      of a compound index, a plain equality `{a: 5}`, an `$in` holding a
-      null, document, array or regex, `$and`, `$or`, `$elemMatch`, geo)
-      are still read whole before the first page, and a budget spent
-      there writes nothing. The work is to stream a clustered collection's
-      plan as an ordinary one's (its natural order is `_id`'s, which the
-      stream does not yet read), or to page each of those reads into the
-      write as `bounded_span_pages` does; none of those shapes is probed
-      against mongod yet.
+      router's other index reads (`try_index_id_keys`: an `$in` holding a
+      null, document, array or regex, `$elemMatch`, geo) may still be read
+      whole before the first page, and a budget spent there writes
+      nothing. Checked 2026-12-16 against mongod 8.2.11 (100,000 clustered
+      documents, `maxTimeMS: 8`): a plain equality, an equality prefix of a
+      compound index, an `$and` and an `$or` each write part-way on both
+      servers, update and delete, and are pinned by
+      `test_a_write_of_many_through_an_equality_and_or_or_out_of_time_keeps_what_it_wrote`.
+      The work is to probe the shapes named above and, for any that writes
+      nothing, to stream a clustered collection's plan as an ordinary one's
+      (its natural order is `_id`'s, which the stream does not yet read), or
+      to page the read into the write as `bounded_span_pages` does.
       A `backlog_fixed` RM-390 test regressed in an RM gate (2026-11-23,
       unrecorded as to which) and again on 2026-12-12 (`..._whatever_its_plan[delete]`:
       this server wrote nothing, elapsed 275 ms of a 30 ms budget, load 6.8,
@@ -3092,6 +3095,8 @@ dropped, `hashed` was not built either (it is, since RM-732), and
   `rdoc_plugin.rb` -- and passed with `BUNDLE_PATH` pointed elsewhere.)
   Backlog-ID: RM-115
   Verify: none -- local gpg lock, environment
+  Checked 2026-12-16 (RM-115): `~/.gnupg/public-keys.d/.#lk0x000000092e408040.Joes-MacBook-Pro-2.local.17273` (1 Oct) is still there; it is Joe's
+  home directory, not the repo's, so it was left alone.
 
 - [ ] **NOT REPRODUCED -- left open as a watch item. `test_tmp_retention_guard.py::test_default_tmp_retention_policy_is_allowed`
   timed out ONCE (2026-09-30).** It passed in every full-suite run of the
@@ -3104,6 +3109,7 @@ dropped, `hashed` was not built either (it is, since RM-732), and
   `-n auto` next to a heavy suite and sample the nested process if it sticks.
   Backlog-ID: RM-116
   Verify: none -- unreproduced test-suite timeout watch item
+  Checked 2026-12-16 (RM-116): the file passed 5 of 5 serially at 2-3 s each on the 12-core Mac; the hang needs the loaded `-n auto` run and is still unseen.
 
 ### 7.00 Rust MongoDB server batch — 2026-09-30, measured against mongod 8.2.11
 
@@ -3176,6 +3182,8 @@ PostgreSQL server's store keeps the budget.
   Diagnose before trusting week-over-week go comparisons.
   Backlog-ID: RM-118
   Verify: none -- Go gauge CI test-count discrepancy
+  Checked 2026-12-16 (RM-118): the weekly run of 2026-12-14 (49226875344, `go-rust-server`) reports 659 tests (`internal/integration` 617,
+  `unified` 42) and finished cleanly, with no timeout or panic in its log: the gap to the local ~4,700 is in what `go test -json` reports on the runner, not a hang. Still undiagnosed; needs the runner's package list beside a local one.
 
 ### 7.4 Verified rust-only gauge tail (2026-06-25)
 
@@ -3323,10 +3331,6 @@ found no throughput difference between 2GB / 512MB / 128MB / 32MB.
   looked into.
   Backlog-ID: RM-132
   Verify: none -- writer-scaling throughput on droplets
-- [ ] Re-check whether the full-document oplog entry can be trimmed, now that
-  the WAL cost of it is visible (2x logical data).
-  Backlog-ID: RM-133
-  Verify: none -- oplog entry size design re-check
 
 **Methodology note**: a bytes-on-disk measurement is only meaningful with
 `--payload random`. `do-client`'s default payload is a repeated character,
@@ -3619,5 +3623,7 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       compare, or a comparison that holds for every order mongod can give.
       The same pipeline drew the second order in snapshot PR #3246.
       Verify: none -- a test-harness sensitivity to mongod's own run-to-run `$group` order; no gap test can pin one answer, and the fix is to the comparison in the test
+      Checked 2026-12-16 (RM-10035): not fixable by a comparison alone -- ours is one fixed order and mongod's hash order moves, so a comparison that
+      held for every order mongod gives would need mongod's hash seed; a fixed-order pipeline would stop testing the `$group`-then-`$match` batching. Left open.
       Backlog-ID: RM-10035
 

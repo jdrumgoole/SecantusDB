@@ -98,3 +98,26 @@ def test_the_replica_set_state_documents(rust_mongo: Any, mongod_rs: Any) -> Non
         ("local", "system.rollback.id"),
     ):
         same(shape(rust_mongo, db, coll), shape(mongod_rs, db, coll))
+
+
+def test_an_update_writes_a_delta_not_the_whole_document(rust_mongo: Any, mongod_rs: Any) -> None:
+    """RM-133: an update's oplog entry carries a `$v: 2` diff, not the full
+    document, and a replacement carries the document: the same entries, and
+    the same encoded sizes, as mongod 8.2.11 writes (measured 2026-12-16)."""
+    import bson
+
+    def entries(client: Any) -> list:
+        d = client["rm133"]
+        d.drop_collection("x")
+        d.x.insert_one({"_id": 1, "a": "x" * 2000, "b": 1})
+        d.x.update_one({"_id": 1}, {"$set": {"b": 2}})
+        d.x.update_one({"_id": 1}, {"$inc": {"b": 2}, "$push": {"arr": 1}})
+        d.x.replace_one({"_id": 1}, {"a": "y" * 2000})
+        d.x.delete_one({"_id": 1})
+        out = []
+        for e in client.local["oplog.rs"].find({"ns": "rm133.x"}).sort("$natural", 1):
+            body = e["o"] if e["op"] == "u" and "diff" in e["o"] else None
+            out.append((e["op"], body, len(bson.encode(e["o"]))))
+        return out
+
+    assert entries(rust_mongo) == entries(mongod_rs)
