@@ -136,7 +136,9 @@ def test_a_new_set_writes_the_oplog_marker_and_checkpoint_lines(
                 e["attr"]["namespace"],
                 e["attr"]["uuidDisposition"],
                 json.dumps(
-                    {k: v for k, v in e["attr"]["options"].items() if k != "uuid"}, sort_keys=True
+                    # The oplog's size is a share of the host's memory and disk.
+                    {k: v for k, v in e["attr"]["options"].items() if k not in ("uuid", "size")},
+                    sort_keys=True,
                 ),
             )
             for e in _lines(client, "ReplCoord-0")
