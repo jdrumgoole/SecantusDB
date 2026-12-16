@@ -952,8 +952,8 @@ impl BucketScan {
                 None => (IndexFrom::Edge, None),
             };
             // A descending sort on the meta field reads the index from its
-            // end (a scan within bounds is read as before: RM-363).
-            let backward = self.backward && pos.bounds.is_none() && self.indexes.len() == 1;
+            // end, within the bounds a filter gives it or none.
+            let backward = self.backward && self.indexes.len() == 1;
             let entries = storage
                 .index_entries_from(&self.db, &ns, &pos.name, from, after, CHUNK, backward)
                 .map_err(err)?

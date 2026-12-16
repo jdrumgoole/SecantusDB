@@ -695,3 +695,61 @@ def test_a_group_read_through_the_cursor_stage_takes_an_admission_for_each_buffe
             "mongod": _yields(servers["mongod"], True, n, _pipeline(pipeline), index),
         }
         same({"n": n, "answer": got["rust"]}, {"n": n, "answer": got["mongod"]})
+
+
+@pytest.mark.parametrize("iterations", [0, 1, 2, 3])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "fam_existing",
+        "fam_insert",
+        "fam_new_existing",
+        "fam_new_insert",
+        "update_existing",
+        "update_insert",
+        "fam_projection",
+        "fam_delete_projection",
+        "fam_in_one",
+        "update_in_one",
+    ],
+)
+def test_an_id_upsert_pings_the_yield_policy_the_express_path_has_not(
+    servers: dict[str, Any], iterations: int, name: str
+) -> None:
+    """An `_id` equality with `upsert: true` is no express write: mongod
+    plans it as `UPDATE` over `IDHACK`, whose executor has a yield policy,
+    so one iteration yields once, over a document that is there or an insert
+    (22 checks and one yield, 27 and one, against 17 and none for a plain
+    `_id` update; measured 2026-12-15 and 2026-12-16, RM-355)."""
+    _set(servers, iterations)
+    ops: dict[str, Callable[[Any], Any]] = {
+        "fam_existing": lambda db: db.c.find_one_and_update(
+            {"_id": 26}, {"$set": {"z": 1}}, upsert=True
+        ),
+        "fam_insert": lambda db: db.c.find_one_and_update(
+            {"_id": 99}, {"$set": {"z": 1}}, upsert=True
+        ),
+        "fam_new_existing": lambda db: db.c.find_one_and_update(
+            {"_id": 26}, {"$set": {"z": 1}}, upsert=True, return_document=True
+        ),
+        "fam_new_insert": lambda db: db.c.find_one_and_update(
+            {"_id": 99}, {"$set": {"z": 1}}, upsert=True, return_document=True
+        ),
+        "update_existing": lambda db: db.c.update_one({"_id": 26}, {"$set": {"z": 1}}, upsert=True),
+        "update_insert": lambda db: db.c.update_one({"_id": 99}, {"$set": {"z": 1}}, upsert=True),
+        "fam_projection": lambda db: db.c.find_one_and_update(
+            {"_id": 26}, {"$set": {"z": 1}}, projection={"x": 1}
+        ),
+        "fam_delete_projection": lambda db: db.c.find_one_and_delete(
+            {"_id": 26}, projection={"x": 1}
+        ),
+        "fam_in_one": lambda db: db.c.find_one_and_update(
+            {"_id": {"$in": [26]}}, {"$set": {"z": 1}}
+        ),
+        "update_in_one": lambda db: db.c.update_one({"_id": {"$in": [26]}}, {"$set": {"z": 1}}),
+    }
+    got = {
+        "rust": _checks(servers["rust"], False, 30, ops[name]),
+        "mongod": _checks(servers["mongod"], True, 30, ops[name]),
+    }
+    same(got["rust"], got["mongod"])

@@ -2935,7 +2935,8 @@ fn time_series_read_in(
             let measured = measured
                 || behind
                     .iter()
-                    .all(|s| {
+                    .enumerate()
+                    .all(|(i, s)| {
                         matches!(
                             stage_name(s),
                             "$set"
@@ -2946,6 +2947,10 @@ fn time_series_read_in(
                                 | "$limit"
                                 | "$unwind"
                         )
+                            // A `$group` or `$count` behind a `$limit` takes
+                            // no more than the `$limit` passes.
+                            || (matches!(stage_name(s), "$group" | "$count")
+                                && behind[..i].iter().any(|b| stage_name(b) == "$limit"))
                     })
                 // A `$sort` right behind the pushed one blocks the read whole too.
                 || behind.first().is_some_and(|s| {
@@ -3129,15 +3134,23 @@ fn time_series_read_in(
             .iter()
             .all(|s| {
                 fits(s)
+                    || matches!(stage_name(s), "$group" | "$count")
                     || ((no_match || classic_engine) && stage_name(s) == "$project")
             })
-        // (A `$group` or `$count` behind the `$limit` is a read of 32 buckets
-        // on mongod too, which the stream below counts as every bucket:
-        // declined, not counted.)
-        && !ask
+        // (A `$group` or `$count` behind a `$limit` pulls no more than the
+        // limit passes: the read of the classic buffers it ends, 32 of 300
+        // buckets for a `$limit` of 7, measured 8.2.11, 2026-12-16.)
+        && !ask.pipeline.iter().any(|s| stage_name(s) == "$sort")
+        && ask
             .pipeline
             .iter()
-            .any(|s| matches!(stage_name(s), "$sort" | "$group" | "$count"))
+            .position(|s| matches!(stage_name(s), "$group" | "$count"))
+            .is_none_or(|g| {
+                ask.pipeline[..g].iter().any(|s| stage_name(s) == "$limit")
+                    && !ask.pipeline[g + 1..]
+                        .iter()
+                        .any(|s| matches!(stage_name(s), "$group" | "$count"))
+            })
         && (no_match || classic_engine || !only_projects)
         && (no_match || classic_engine || !ask.pipeline.iter().any(|s| project(s) || computes(s)));
     // A `$sort` behind the `$match`es, with only stages that read no fewer
@@ -3197,7 +3210,23 @@ fn time_series_read_in(
             .pipeline
             .iter()
             .all(|s| fits(s) || stage_name(s) == "$project");
-    if !(per_bucket || only_projects || projected || meta_group || ask.pipeline.iter().all(fits))
+    // (A `$group` or `$count` behind the `$limit` of classic rows: the stages
+    // ahead of it are the classic engine's, as `classic_engine` found.)
+    // (Not behind a `$skip` beside a `$match`: the optimizer swaps it into a
+    // `$limit` of the sum, and mongod runs the stages up to the `$group` in the
+    // slot-based engine, 16 of 300 buckets, not modelled.)
+    let classic_group = classic_rows
+        && ask
+            .pipeline
+            .iter()
+            .any(|s| matches!(stage_name(s), "$group" | "$count"))
+        && !ask.pipeline.iter().any(|s| stage_name(s) == "$skip");
+    if !(per_bucket
+        || only_projects
+        || projected
+        || meta_group
+        || classic_group
+        || ask.pipeline.iter().all(fits))
         || ask.pipeline.iter().any(mentions_meta)
     {
         return Ok(None);
@@ -3221,7 +3250,7 @@ fn time_series_read_in(
     hoisted.extend(ask.pipeline[user_len..].iter().cloned());
     let sbe =
         crate::explain::sbe_pushdown(storage, ask.db, ask.coll, &hoisted, None, None).is_some();
-    if !meta_group && sbe && project_rows.is_none() {
+    if !meta_group && !classic_group && sbe && project_rows.is_none() {
         return Ok(None);
     }
     let read_error = |e| crate::util::read_error_on_namespace(e, "aggregate", ask.ns);
@@ -3489,6 +3518,19 @@ fn time_series_read_in(
             .iter()
             .rposition(|s| stage_name(s) == "$limit")?;
         (!order[..last].iter().any(|s| stage_name(s) == "$sort")).then_some(last + 1)
+    });
+    // A `$group` or `$count` behind the classic rows' `$limit`: the stages up
+    // to the `$limit` are a cursor of their own, read in the classic buffers
+    // until it is filled, and the blocking stage takes what it passed.
+    let split = split.or_else(|| {
+        if !classic_group {
+            return None;
+        }
+        let g = order
+            .iter()
+            .position(|s| matches!(stage_name(s), "$group" | "$count"))?;
+        let l = order[..g].iter().rposition(|s| stage_name(s) == "$limit")?;
+        Some(l + 1)
     });
     // After a `$match` on measurements the `$limit` is not pushed below the
     // unpacking: the slot-based plan of the buckets and the `$match` fills

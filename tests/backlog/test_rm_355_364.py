@@ -6238,36 +6238,110 @@ def test_a_time_series_set_ahead_of_a_limit_counts_the_classic_buffers(
     assert answers["rust"] == answers["mongod"]
 
 
-@pytest.mark.backlog("RM-363")
+@pytest.mark.backlog_fixed("RM-363")
+@pytest.mark.parametrize(
+    "pipeline",
+    [
+        [{"$sort": {"m": 1}}, _LT, _SET, {"$limit": 7}, _TOTAL],
+        [{"$sort": {"m": -1}}, _LT, _SET, {"$limit": 7}, _TOTAL],
+        [{"$sort": {"m": 1}}, _LT, _SET, {"$limit": 100}, _TOTAL],
+        [{"$sort": {"m": 1}}, _LT, _SET, {"$limit": 7}, {"$count": "n"}],
+        # No `$match`: the buffer of 32 buckets, not the 7 the `$limit` names.
+        [{"$sort": {"m": 1}}, _SET, {"$limit": 7}, _TOTAL],
+        [{"$sort": {"m": -1}}, _SET, {"$limit": 7}, _TOTAL],
+        [{"$sort": {"m": 1}}, _LT, _SET, {"$limit": 50}, {"$limit": 7}, _TOTAL],
+        [{"$sort": {"m": 1}}, _LT, _SET, {"$limit": 7}, {"$set": {"w": 1}}, _TOTAL],
+        [{"$sort": {"m": 1}}, _LT, {"$unset": "z"}, {"$limit": 7}, _TOTAL],
+        [{"$sort": {"m": 1}}, _LT, _SET, {"$limit": 7}, _PROJ_V, _TOTAL],
+        [
+            {"$sort": {"m": 1}},
+            _LT,
+            _SET,
+            {"$limit": 7},
+            {"$group": {"_id": "$m", "n": {"$sum": 1}}},
+        ],
+        # The limit is never reached: every bucket.
+        [{"$sort": {"m": 1}}, {"$match": {"v": {"$gte": 880}}}, _SET, {"$limit": 7}, _TOTAL],
+    ],
+    ids=str,
+)
 def test_a_time_series_group_behind_a_limit_after_a_set_counts_the_classic_buffers(
-    rust_mongo: Any, mongod_rs: Any
+    rust_mongo: Any, mongod_rs: Any, pipeline: list
 ) -> None:
-    """Gap: a `$group` behind the `$limit` pulls no more than the limit
-    passes, so mongod reads 32 of 300 buckets for `[$sort {m}, $match {v},
-    $set, $limit 7, $group]` (measured 8.2.11, 2026-12-16); this server
-    prints no count."""
-    pipeline = [{"$sort": {"m": 1}}, _LT, _SET, {"$limit": 7}, _TOTAL]
+    """A `$group` behind the `$limit` pulls no more than the limit passes, so
+    mongod reads 32 of 300 buckets for `[$sort {m}, $match {v}, $set,
+    $limit 7, $group]` (measured 8.2.11, 2026-12-16), the classic buffers of
+    32, 64, ... buckets, 96 for a `$limit` of 100. This server printed no
+    count (and 7 where no `$match` stood ahead of the `$set`)."""
     got = _both(rust_mongo, mongod_rs, lambda d: list(d.ts.aggregate(pipeline)), _many_series)
     answers = {s: [_counts(a) for _, a in lines] for s, (lines, _) in got.items()}
+    assert "docsExamined" in answers["mongod"][0]
+    assert answers["rust"] == answers["mongod"]
+
+
+_BY_M = {"$sort": {"m": -1}}
+_ADD_Q = {"$addFields": {"q": "$v"}}
+
+
+@pytest.mark.backlog_fixed("RM-363")
+@pytest.mark.parametrize(
+    "pipeline",
+    [
+        [
+            _BY_M,
+            {"$match": {"v": {"$gte": 100}}},
+            {"$match": {"v": {"$lt": 300}, "m": {"$gt": 5}}},
+            _ADD_Q,
+            {"$limit": 1},
+        ],
+        [
+            _BY_M,
+            {"$match": {"v": {"$gte": 100}}},
+            {"$match": {"v": {"$lt": 300}, "m": {"$gt": 5}}},
+            _ADD_Q,
+            {"$limit": 70},
+        ],
+        [
+            _BY_M,
+            {"$match": {"v": {"$gte": 100}}},
+            {"$match": {"v": {"$lt": 200}, "m": {"$gt": 5}}},
+            _ADD_Q,
+            {"$limit": 1},
+        ],
+        [_BY_M, {"$match": {"v": {"$gte": 100}}}, {"$match": {"v": {"$lt": 300}, "m": {"$gt": 5}}}],
+        [_BY_M, {"$match": {"m": {"$lt": 50}}}, {"$limit": 7}],
+        [_BY_M, {"$match": {"m": {"$lt": 50}}}],
+        [_BY_M, {"$match": {"m": {"$in": [3, 7, 200]}}}, {"$limit": 2}],
+        [_BY_M, {"$match": {"v": {"$gte": 100}, "m": {"$lt": 50}}}, _SET, {"$limit": 7}],
+    ],
+    ids=str,
+)
+def test_a_time_series_read_behind_a_descending_meta_sort_within_bounds_counts_from_their_end(
+    rust_mongo: Any, mongod_rs: Any, pipeline: list
+) -> None:
+    """`[$sort {m: -1}, $match {v >= 100}, $match {v < 300, m > 5},
+    $addFields, $limit 1]` reads the first buffer of 32 of 300 buckets on
+    mongod 8.2.11 (measured 2026-12-16: the descending read meets a match at
+    its first bucket, `m` 299), and the same with the ascending sort 96 (a
+    match at the bucket for `m` 100). A scan of the default index within the
+    bounds a filter on `m` gives it is read from the end of its bounds when
+    the sort is descending: this server read it from their start and counted
+    96 for both."""
+    got = _both(rust_mongo, mongod_rs, lambda d: list(d.ts.aggregate(pipeline)), _many_series)
+    answers = {s: [_counts(a) for _, a in lines] for s, (lines, _) in got.items()}
+    assert "docsExamined" in answers["mongod"][0]
     assert answers["rust"] == answers["mongod"]
 
 
 @pytest.mark.backlog("RM-363")
-def test_a_time_series_two_matches_behind_a_descending_meta_sort_count_the_first_buffer(
+def test_a_time_series_group_behind_a_skip_and_a_limit_after_a_set_counts_the_slot_based_rows(
     rust_mongo: Any, mongod_rs: Any
 ) -> None:
-    """Gap: `[$sort {m: -1}, $match {v >= 100}, $match {v < 300, m > 5},
-    $addFields, $limit 1]` reads the first buffer of 32 of 300 buckets on
-    mongod 8.2.11 (measured 2026-12-16: the descending read meets a match at
-    its first bucket, `m` 299), and the same with the ascending sort 96
-    (a match at the bucket for `m` 100); this server counts 96 for both."""
-    pipeline = [
-        {"$sort": {"m": -1}},
-        {"$match": {"v": {"$gte": 100}}},
-        {"$match": {"v": {"$lt": 300}, "m": {"$gt": 5}}},
-        {"$addFields": {"q": "$v"}},
-        {"$limit": 1},
-    ]
+    """Gap: mongod swaps the `$skip` of `[$sort {m}, $match {v}, $set, $skip
+    2, $limit 7, $group]` into a `$limit` of 9 behind the `$set` and runs the
+    stages up to the `$group` in the slot-based engine, 16 of 300 buckets
+    (measured 8.2.11, 2026-12-16); this server prints no count."""
+    pipeline = [{"$sort": {"m": 1}}, _LT, _SET, {"$skip": 2}, {"$limit": 7}, _TOTAL]
     got = _both(rust_mongo, mongod_rs, lambda d: list(d.ts.aggregate(pipeline)), _many_series)
     answers = {s: [_counts(a) for _, a in lines] for s, (lines, _) in got.items()}
     assert answers["rust"] == answers["mongod"]

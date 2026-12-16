@@ -3561,6 +3561,14 @@ pub(crate) fn write_selection(
         },
     };
     if let Some(value) = point {
+        // The classic `UPDATE` / `DELETE` over `IDHACK` has a yield policy,
+        // where the express write has none: one `work()` of its executor is
+        // one ping of its tracker, which yields at one iteration or none
+        // (an `_id` upsert over a document or an insert, measured 8.2.11,
+        // 2026-12-16, RM-355).
+        if matches!(read, Node::IdHack(_)) {
+            secantus_core::deadline::work_units(1).map_err(|_| super::stream::out_of_time())?;
+        }
         let found = if storage.collection_exists(ask.db, ask.coll)? {
             storage.find(ask.db, ask.coll, &doc! { "_id": value }, None, None)?
         } else {
