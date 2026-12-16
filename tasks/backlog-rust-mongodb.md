@@ -2234,16 +2234,34 @@ Still different:
       made, as the reads of `config.external_validation_keys` there (five
       or six on mongod) depend on how long the initiation took; the
       restart's three are counted;
-      `tests/mongod_live/test_signing_keys.py`) and the writes of
+      `tests/mongod_live/test_signing_keys.py`), the writes of
       `local.replset.election`, the member's vote (two at the initiation,
-      one at each start). Left: the other startup and replication reads and
-      writes -- `config.system.sessions` (one read and one command on a
-      fresh set, two of each at a restart), `config.settings` (two reads),
-      `config.queryAnalyzers`, `config.user_writes_critical_sections`, the
-      sampler's `commands`, and the oplog's and `config.transactions`'
-      counts at startup beyond the FTDC reads -- plus `$cmd.aggregate` and
-      the buckets. (Left from RM-962.)
-      Verify: tests/backlog/test_rm_040_split.py::test_top_lists_the_sessions_machinerys_collection
+      one at each start), and `config.system.sessions`: the logical session
+      cache's two jobs, which run once as the process starts, and each
+      `refreshLogicalSessionCacheNow`, `reapLogicalSessionCacheNow` and
+      periodic run (a `listIndexes`, a `createIndexes` while the collection
+      is missing, an update per session used and a remove per session
+      ended, a query for open cursors' sessions, the reaper's read of
+      `config.transactions`; `tests/backlog/test_rm_040_split.py::test_top_counts_the_session_caches_jobs`,
+      `tests/mongod_live/test_top_sessions_startup.py`). A cursor's session
+      is no longer refreshed with the sessions its commands used, as
+      mongod's is not. Left, with what was measured (2026-12-15, mongod
+      8.2.11 on macOS arm64): `config.settings` (two reads),
+      `config.queryAnalyzers` and `config.user_writes_critical_sections`
+      (one read each), the sampler's `config.sampledQueries`,
+      `config.sampledQueriesDiff` and `config.analyzeShardKeySplitPoints`
+      (one `commands` each), `config.system.preimages` (listed, no counts);
+      the startup reads of `config.transactions` (one `queries` on a new
+      set, two at a restart, beside the reaper's) and of the oplog beyond
+      the FTDC reads; the session cache at a member's RESTART, where about
+      half of mongod's starts load the set's configuration before the jobs
+      run and count a second `listIndexes`, an update of a session record
+      and the reaper's read (a race this server counts the invariant of: one
+      `listIndexes`), and a standalone's first start, which also counts an
+      update in some runs; a `collMod` of a sessions TTL index of another
+      timeout, and the reaper's deletes of expired rows (30 minutes old),
+      uncounted; plus `$cmd.aggregate` and the buckets. (Left from RM-962.)
+      Verify: tests/backlog/test_rm_040_split.py::test_top_lists_the_other_startup_namespaces
       Backlog-ID: RM-1082
 - **Scope decision — `hostInfo`'s `mountInfo` leaves out mongod's
   uninitialised entry** (Joe, 2026-11-30; was part of RM-926). When a
