@@ -3127,7 +3127,7 @@ fn time_series_read_in(
         && ask
             .pipeline
             .iter()
-            .all(|s| fits(s) || (no_match && stage_name(s) == "$project"))
+            .all(|s| fits(s) || ((no_match || classic_engine) && stage_name(s) == "$project"))
         && !ask
             .pipeline
             .iter()

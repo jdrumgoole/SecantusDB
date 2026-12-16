@@ -193,6 +193,22 @@ fn interval_has_elapsed(period: i64, iterations: i32, ping: bool) -> bool {
     })
 }
 
+/// The pings the running operation's `ElapsedTracker` has counted since it
+/// last said yes (`_pings`), which a slot-based plan's tracker keeps between
+/// the operations of one cursor ([`set_yield_pings`], RM-355).
+pub fn yield_pings() -> i32 {
+    YIELD_PINGS.with(Cell::get)
+}
+
+/// Put back the pings a cursor's tracker had counted when its last operation
+/// ended: the executor of a slot-based plan is saved and restored around a
+/// `getMore`, with its `PlanYieldPolicy` and the tracker in it, which
+/// counts on where it stopped (measured r8.2.11: batches of two over ten
+/// groups at three iterations yield 4, 1, 0, 1, 1 and 0 times).
+pub fn set_yield_pings(n: i32) {
+    YIELD_PINGS.with(|p| p.set(n));
+}
+
 /// An operation begins on this thread: no interrupt checks, no yields, and
 /// its yield clock starts now.
 pub fn begin_operation() {

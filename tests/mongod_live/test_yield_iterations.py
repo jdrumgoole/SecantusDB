@@ -494,16 +494,88 @@ def test_a_slot_based_pipeline_this_server_cannot_count_prints_no_yields(
         assert rust[-1] is None, rust
 
 
-def test_a_cursor_left_open_over_a_slot_based_pipeline_prints_no_yields(
+def _open_lines(
+    client: Any, is_mongod: bool, n: int, op: Callable[[Any], Any], index: bool, checks: bool
+) -> list:
+    """Each operation's line: `(command or getMore, numYields,
+    numInterruptChecks, nreturned)`, and the profile entries' yields."""
+    lines, entries = logged(
+        client, is_mongod, lambda db: _seed(db, n, index), op, prefix="yieldopen"
+    )
+    return [
+        (
+            "getMore" if "getMore" in (a.get("command") or {}) else "command",
+            a.get("numYields"),
+            a.get("numInterruptChecks") if checks else None,
+            a.get("nreturned"),
+        )
+        for _, a in lines
+    ] + [e.get("numYield") for e in entries]
+
+
+#: `(name, pipeline, batchSize, index)`: pipelines mongod runs in SBE whose
+#: cursor the first batch leaves open, so that its pings fall in the
+#: `getMore`s: each pulls the groups its batch holds and, when it finds the
+#: end, one ping more, over a tracker that goes on from the batch before.
+_OPEN_SBE_SHAPES: list[tuple[str, list[dict], int, bool]] = [
+    ("bucket", [{"$bucket": {"groupBy": "$x", "boundaries": [0, 4, 100]}}], 1, False),
+    ("group_x", [{"$group": {"_id": "$x"}}], 2, False),
+    ("group_y_one", [_GROUP], 1, False),
+    ("group_x_three", [{"$group": {"_id": "$x"}}], 3, False),
+    ("group_x_wide", [{"$group": {"_id": "$x"}}], 7, False),
+    ("group_x_exact", [{"$group": {"_id": "$x"}}], 10, False),
+    ("match", [{"$match": {"x": {"$gte": 3}}}, {"$group": {"_id": "$x"}}], 2, False),
+    ("project", [{"$group": {"_id": "$x"}}, {"$project": {"_id": 1}}], 3, False),
+    ("two_groups", [{"$group": {"_id": "$x"}}, {"$group": {"_id": "$_id"}}], 4, False),
+    ("sort_by_count", [{"$sortByCount": "$x"}], 3, False),
+    # mongod runs it in the classic engine, whose lines this server does not
+    # print checks for: the yields are compared.
+    ("index_range", [{"$match": {"x": {"$gt": 2}}}, {"$group": {"_id": "$x"}}], 2, True),
+    ("batch_zero", [{"$group": {"_id": "$x"}}], 0, False),
+]
+
+
+@pytest.mark.parametrize("iterations", [-1, 0, 1, 2, 3, 4, 7, 10, 30])
+@pytest.mark.parametrize(
+    ("name", "pipeline", "batch", "index"),
+    _OPEN_SBE_SHAPES,
+    ids=[s[0] for s in _OPEN_SBE_SHAPES],
+)
+def test_a_cursor_left_open_over_a_slot_based_pipeline_pings_in_each_get_more(
     servers: dict[str, Any],
+    iterations: int,
+    name: str,
+    pipeline: list[dict],
+    batch: int,
+    index: bool,
 ) -> None:
     """The pings of a batch that did not take the whole result fall in the
-    `getMore`s, which this server does not model: the opening command and
-    each `getMore` print none; mongod prints each one's pings."""
+    `getMore`s: each pulls the groups its batch holds and one ping more for
+    the end it finds, and the tracker goes on from the batch before (ten
+    groups in batches of two at three iterations yield 4, 1, 0, 1, 1 and 0
+    times; measured 8.2.11, 2026-12-16). Each line's yields and interrupt
+    checks are mongod's."""
+    _set(servers, iterations)
+    op = _pipeline(pipeline, batchSize=batch)
+    got = {
+        "rust": _open_lines(servers["rust"], False, 10, op, index, name != "index_range"),
+        "mongod": _open_lines(servers["mongod"], True, 10, op, index, name != "index_range"),
+    }
+    assert len(got["mongod"]) > 3, got
+    same(got["rust"], got["mongod"])
+
+
+def test_a_cursor_left_open_over_a_pipeline_this_server_cannot_count_prints_no_yields(
+    servers: dict[str, Any],
+) -> None:
+    """A pipeline whose pings are not modelled prints none on the command
+    and on each `getMore`, as it does when its first batch takes the whole
+    result; mongod prints each one's."""
     _set(servers, 1)
-    op = _pipeline([{"$group": {"_id": "$x"}}], batchSize=2)
-    mongod = _yields(servers["mongod"], True, 10, op, False)
-    rust = _yields(servers["rust"], False, 10, op, False)
+    pipeline = [{"$lookup": {"from": "c", "localField": "y", "foreignField": "y", "as": "j"}}]
+    op = _pipeline(pipeline, batchSize=2)
+    mongod = _yields(servers["mongod"], True, 6, op, False)
+    rust = _yields(servers["rust"], False, 6, op, False)
     assert len(rust) == len(mongod) and len(mongod) > 3
     assert all(r[1] is None for r in rust[:-1] if isinstance(r, tuple)), rust
     assert all(m[1] is not None for m in mongod[:-1] if isinstance(m, tuple)), mongod

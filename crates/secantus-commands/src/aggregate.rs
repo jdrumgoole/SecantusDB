@@ -1666,10 +1666,17 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         split_docs_into_cursor_checked(result, batch_size, &ns, cursors, false, Some(&prefix))?;
     let mut sbe_groups = None;
     if sbe_front {
-        sbe_groups =
+        let carried;
+        (sbe_groups, carried) =
             settle_sbe_yields(&working_pipeline, first_batch.len(), cursor_id, batch_size)?;
         if cursor_id != 0 {
-            cursors.update_counts(cursor_id, |c| c.yields_unmodelled = true);
+            cursors.update_counts(cursor_id, |c| match carried {
+                Some((pings, quiet)) => {
+                    c.sbe_pings = Some(pings);
+                    c.sbe_quiet = quiet;
+                }
+                None => c.yields_unmodelled = true,
+            });
         }
     }
     // A query-layer sort is reported once for each buffer the cursor stage
@@ -2068,8 +2075,10 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     if cursor_id != 0 {
         let has_sort_stage = secantus_core::memlimit::report().has_sort_stage;
         let plan_summary = crate::explain::summary::plan_summary(doc, ctx);
+        let counted_checks = secantus_core::deadline::is_pipeline_counted();
         ctx.cursors()?.update_counts(cursor_id, |c| {
             c.origin = Some(doc.clone());
+            c.sbe_counted = c.sbe_pings.is_some() && counted_checks;
             c.plan_summary = plan_summary;
             c.has_sort_stage = has_sort_stage;
             c.loads = loads;
@@ -2176,7 +2185,7 @@ fn settle_sbe_yields(
     returned: usize,
     cursor_id: i64,
     batch_size: i64,
-) -> Result<Option<usize>, CommandError> {
+) -> Result<(Option<usize>, Option<(i32, bool)>), CommandError> {
     use secantus_core::deadline;
     let ran = secantus_core::sbe::take_ran();
     // The groups the engine's last stage hands the cursor stage behind it,
@@ -2196,8 +2205,10 @@ fn settle_sbe_yields(
             )
         })
         .map(|(_, out)| *out);
+    // With no iterations set the period decides and nothing is counted: a
+    // cursor left open prints its `numYields` as a read does, the clock's.
     if deadline::yield_iterations() < 0 {
-        return Ok(groups);
+        return Ok((groups, Some((0, false))));
     }
     let wanted = if batch_size < 0 {
         DEFAULT_BATCH_SIZE as usize
@@ -2241,22 +2252,71 @@ fn settle_sbe_yields(
             modelled = false;
         }
     }
+    // The pings of the stages that ran, each called once for each group it
+    // returns and once for its end by whatever reads it; the last of them
+    // only as far as the batch read it, and its end only if the batch found
+    // it (a cursor left open has not).
+    let last_hash = ran.iter().rposition(|(name, _)| {
+        matches!(
+            name.as_str(),
+            "$group" | "$count" | "$sortByCount" | "$bucket"
+        )
+    });
     let mut pings = modelled.then_some(0usize);
-    for (name, out) in &ran {
+    let mut until_last = 0usize;
+    for (at, (name, out)) in ran.iter().enumerate() {
         pings = match (name.as_str(), pings) {
-            ("$group" | "$count" | "$sortByCount" | "$bucket", Some(n)) => Some(n + out + 1),
+            ("$group" | "$count" | "$sortByCount" | "$bucket", Some(n)) => {
+                if Some(at) != last_hash {
+                    until_last = n + out + 1;
+                }
+                Some(n + out + 1)
+            }
             // The find layer's own, which pings nowhere.
             ("$project" | "$unset", n) => n,
             _ => None,
         };
     }
+    let open = cursor_id != 0;
+    let mut carried = None;
     match pings {
         Some(n) if drained && !loads_again && deadline::is_sbe_front_pinged() => {
             deadline::work_units(n as i64)?;
         }
+        // A cursor left open: the batch's own groups, and its tracker kept
+        // for the `getMore`s that pull the rest (nothing behind the pushed
+        // stages loads buffers there yet).
+        // Stages behind the pushed ones (a `$project` after the groups)
+        // pull them through the cursor stage, whose first buffer of 32
+        // takes every group there is and the end: all the pings fall in the
+        // command and its `getMore`s ping nothing (measured 8.2.11,
+        // 2026-12-16: 22 yields for ten groups of ten documents, then 0).
+        Some(n)
+            if open
+                && behind > 0
+                && results < CURSOR_STAGE_FIRST_BUFFER
+                && deadline::is_sbe_front_pinged() =>
+        {
+            deadline::work_units(n as i64)?;
+            carried = Some((deadline::yield_pings(), true));
+        }
+        Some(n) if open && behind == 0 && deadline::is_sbe_front_pinged() => {
+            // A blocking last stage (`$sortByCount`, `$bucket`: the sort
+            // behind the groups) takes every group for the first batch,
+            // and its `getMore`s ping nothing.
+            let blocks = last_hash.is_some_and(|at| {
+                matches!(ran[at].0.as_str(), "$sortByCount" | "$bucket")
+            });
+            if blocks {
+                deadline::work_units(n as i64)?;
+            } else {
+                deadline::work_units((until_last + returned) as i64)?;
+            }
+            carried = Some((deadline::yield_pings(), blocks));
+        }
         _ => deadline::yields_unmodelled(),
     }
-    Ok(groups)
+    Ok((groups, carried))
 }
 
 pub(crate) fn aggregate_inline(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
