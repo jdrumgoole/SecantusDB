@@ -264,17 +264,15 @@ pub(crate) fn runs_in_sbe(hoisted: &[Bson], fields: &Fields, meta_indexed: bool)
     }
     // Behind a `$sort` on the meta field, which the buckets' index gives, a
     // stage SBE does not push (`$set`, `$unset`, `$addFields`...) right
-    // after the sort, or after the `$limit` that follows it, leaves the
-    // whole read to the classic engine (measured 8.2.11, 2026-12-16:
-    // `[$sort {m}, $match {v}, $set, $limit 7, $project {v: 1}]` reads 32
-    // buckets classic, where `[$sort, $match, $project, $set, $limit 7]` and
-    // `[$sort, $match, $limit 7, $project, $set]` are SBE's).
+    // after the sort leaves the whole read to the classic engine (measured
+    // 8.2.11, 2026-12-16: `[$sort {m}, $match {v}, $set, $limit 7, $project
+    // {v: 1}]` reads 32 buckets classic, where `[$sort, $match, $project,
+    // $set, $limit 7]` and `[$sort, $match, $limit 7, $project, $set]` are
+    // SBE's). One behind the `$limit` is no such stage: the fields the
+    // stages after it read are known (checked above) or they are not, and
+    // `[$sort, $match, $limit 7, $set, $group]` is SBE's (RM-10043).
     if let [first, behind @ ..] = rest {
-        let next = match behind {
-            [limit, after, ..] if stage_name(limit) == "$limit" => Some(*after),
-            [stage, ..] => Some(*stage),
-            [] => None,
-        };
+        let next = behind.first().copied();
         if stage_name(first) == "$sort"
             && next.is_some_and(|s| {
                 matches!(

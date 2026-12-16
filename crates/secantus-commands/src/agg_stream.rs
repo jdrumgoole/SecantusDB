@@ -2420,6 +2420,45 @@ fn skips_behind_limits(mut stages: Vec<Bson>) -> Vec<Bson> {
             i = (i + 2).min(stages.len());
         }
     }
+    // Where stages that give one document for each they take stand between
+    // a `$skip` and a `$limit` and a `$group` or `$count` follows, the
+    // slot-based engine reads the `$limit` of the sum ahead of the `$skip`
+    // (`[$skip 2, $set, $limit 7, $group]` reads as `[$limit 9, $skip 2,
+    // $set, $group]`, 16 of 300 buckets; measured 8.2.11, 2026-12-16).
+    let one_for_one = |s: &Bson| {
+        matches!(
+            stage_name(s),
+            "$set" | "$addFields" | "$unset" | "$project" | "$replaceWith" | "$replaceRoot"
+        )
+    };
+    let mut i = 0;
+    while i < stages.len() {
+        if stage_name(&stages[i]) == "$limit" {
+            let mut j = i;
+            while j > 0 && one_for_one(&stages[j - 1]) {
+                j -= 1;
+            }
+            if j > 0
+                && j < i
+                && stage_name(&stages[j - 1]) == "$skip"
+                && stages[i + 1..]
+                    .iter()
+                    .any(|s| matches!(stage_name(s), "$group" | "$count"))
+            {
+                if let (Some(skip), Some(limit)) =
+                    (stage_count(&stages[j - 1]), stage_count(&stages[i]))
+                {
+                    if let Ok(taken) = i64::try_from(skip.saturating_add(limit)) {
+                        let skipped = stages[j - 1].clone();
+                        stages.remove(i);
+                        stages[j - 1] = Bson::Document(doc! { "$limit": taken });
+                        stages.insert(j, skipped);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
     stages
 }
 
@@ -2556,16 +2595,28 @@ fn group_beside(
     // ... when only `$limit`s stand between them, and after the last one a
     // `$set` or a `$sort` (the cursor stage's rows go on through them).
     let last_limit = head.iter().rposition(|s| stage_name(s) == "$limit");
-    let rows_ok = last_limit.is_some_and(|l| {
-        head[..l].iter().all(|s| stage_name(s) == "$limit")
-            && head[l + 1..].iter().all(|s| {
+    let rows_ok = last_limit.is_some_and(|_| {
+        stage_name(&head[0]) == "$limit"
+            && head[1..].iter().all(|s| {
                 // (A `$sort` on the time field ahead of a `$group` leaves
                 // the slot-based engine, and the buckets are read as
                 // for the `$sort` alone, 32 of 300, measured
                 // 2026-12-14: `time_series_read` reads that way.)
+                // (A `$limit` after a `$set` is no new bound on the rows
+                // read, nor is an `$unset` or an `$unwind`: 16 of 300 for
+                // `[$sort {m}, $match {v}, $limit 7, $unset, $group]` and
+                // for `[..., $limit 7, $set, $limit 3, $group]`, measured
+                // 8.2.11, 2026-12-16.)
                 matches!(
                     stage_name(s),
-                    "$set" | "$addFields" | "$skip" | "$sort" | "$match"
+                    "$set"
+                        | "$addFields"
+                        | "$unset"
+                        | "$unwind"
+                        | "$limit"
+                        | "$skip"
+                        | "$sort"
+                        | "$match"
                 )
             })
     });

@@ -2551,6 +2551,19 @@ pub(crate) struct Stream {
     /// engine, whose stages ping the yield policy where they are called
     /// rather than at a plan's root ([`Stream::pings_as_sbe`]).
     sbe_pings: bool,
+    /// The read is a `find` cursor mongod runs in SBE (a query setting's
+    /// `queryFramework: "sbe"`, RM-355): its executor's tracker goes on
+    /// between its batches ([`Stream::ping_works`]), and its `LIMIT` is at
+    /// its end only for the call that finds it so, not for the result that
+    /// reaches it, so a batch the limit fills exactly leaves the cursor
+    /// open.
+    sbe_find: bool,
+    /// The pings the SBE executor's tracker has counted since it last said
+    /// yes, kept between batches.
+    tracker: i32,
+    /// The last batch ended on the result that reached the limit, with the
+    /// cursor still open for the call that finds it at its end.
+    limit_open: bool,
 }
 
 /// The calls a slot-based plan made to the yield policy (`PlanStage::
@@ -2856,6 +2869,9 @@ impl Stream {
             pinged: 0,
             pings_off: false,
             sbe_pings: false,
+            sbe_find: false,
+            tracker: 0,
+            limit_open: false,
         }))
     }
 
@@ -2911,6 +2927,9 @@ impl Stream {
             pinged: 0,
             pings_off: false,
             sbe_pings: false,
+            sbe_find: false,
+            tracker: 0,
+            limit_open: false,
         }
     }
 
@@ -2965,6 +2984,9 @@ impl Stream {
             pinged: 0,
             pings_off: false,
             sbe_pings: false,
+            sbe_find: false,
+            tracker: 0,
+            limit_open: false,
         }))
     }
 
@@ -3188,6 +3210,13 @@ impl Stream {
     /// this does not model makes the operation's `numYields` unknown.
     pub(crate) fn pings_as_sbe(&mut self) {
         self.sbe_pings = true;
+    }
+
+    /// The read is a `find` cursor mongod runs in SBE: [`Self::pings_as_sbe`],
+    /// and the cursor's own semantics ([`Stream::sbe_find`]).
+    pub(crate) fn finds_as_sbe(&mut self) {
+        self.sbe_pings = true;
+        self.sbe_find = true;
     }
 
     /// The next of a write's documents, read as mongod's write stage pulls
@@ -3444,7 +3473,18 @@ impl Stream {
         // A `getMore` starts the executor's tracker again (measured on
         // mongod 8.2.11, 2026-12-15: batches of 60 over 250 documents, with
         // 100 iterations, never yield): the pings are an operation's.
-        secantus_core::deadline::work_units(new).map_err(|_| out_of_time())?;
+        if self.sbe_find {
+            // The executor of a slot-based cursor is saved and restored
+            // around a `getMore` with its tracker, which counts on where it
+            // stopped (measured 8.2.11, 2026-12-16: batches of two at three
+            // iterations yield 0, 1, 0).
+            secantus_core::deadline::set_yield_pings(self.tracker);
+        }
+        let pinged = secantus_core::deadline::work_units(new).map_err(|_| out_of_time());
+        if self.sbe_find {
+            self.tracker = secantus_core::deadline::yield_pings();
+        }
+        pinged?;
         Ok(())
     }
 
@@ -3457,6 +3497,9 @@ impl Stream {
         weigh: Option<Weigh>,
     ) -> Result<Batch, StorageError> {
         (self.keys, self.docs) = std::mem::take(&mut self.carried);
+        // A cursor the limit filled exactly: this call finds the limit at
+        // its end, and the cursor is done.
+        self.limit_open = false;
         let result = self.fill(storage, want, max_bytes, reaching, weigh);
         let result = result.and_then(|out| self.ping_works().map(|()| out));
         // The batch is over: every stage yields, keeping only its position;
@@ -3466,7 +3509,10 @@ impl Stream {
             self.keys = keys;
         }
         let out = result?;
-        let exhausted = self.done && self.stashed.is_empty() && !(self.drains && self.ran_out);
+        let exhausted = self.done
+            && self.stashed.is_empty()
+            && !(self.drains && self.ran_out)
+            && !self.limit_open;
         let mut batch = Batch {
             docs: Vec::with_capacity(out.len()),
             rids: Vec::with_capacity(out.len()),
@@ -3606,6 +3652,10 @@ impl Stream {
                         // does a write's, whose stage is done after the
                         // work that returned its document (RM-474). A
                         // CACHED_PLAN over the LIMIT finds that itself.
+                        // (SBE's `LIMIT` is at its end only for the call
+                        // that finds it so: a batch it fills exactly leaves
+                        // the cursor open, and the work is nobody's.)
+                        self.limit_open = self.sbe_find && want > 0 && out.len() >= want;
                         let eof_work = self.first && !self.write;
                         match &mut self.cached {
                             Some(c) => c.eof_work |= eof_work,

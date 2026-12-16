@@ -356,6 +356,15 @@ pub struct GroupLoads {
     pub pulled: usize,
     /// The executor met its end.
     pub ended: bool,
+    /// Each load takes the global lock again (not so in a transaction).
+    pub grants: bool,
+    /// Each load pings the yield policy once for each document it takes
+    /// from the slot-based engine's last stage and once for the end it finds
+    /// when its buffer is not filled, over the cursor's tracker, which goes
+    /// on between loads and operations (measured 8.2.11, 2026-12-16: ten
+    /// groups of ten documents, then 133, 0, 0, 64, 0, 0, 0, 0, 0, 5 yields
+    /// at one iteration over 100 groups in batches of ten).
+    pub pings: bool,
 }
 
 impl GroupLoads {
@@ -366,6 +375,8 @@ impl GroupLoads {
             asked: first_buffer,
             pulled: 0,
             ended: false,
+            grants: true,
+            pings: false,
         }
     }
 
@@ -375,12 +386,20 @@ impl GroupLoads {
         self.pulled += pulls;
         let mut loads = 0;
         while self.loaded < self.pulled && !self.ended {
-            crate::lock_manager::let_statement_ticket_go();
-            crate::lock_manager::global_read()?;
+            if self.grants {
+                crate::lock_manager::let_statement_ticket_go();
+                crate::lock_manager::global_read()?;
+            }
+            let taken = self.total.saturating_sub(self.loaded).min(self.asked);
+            let found_end = taken < self.asked;
             self.loaded += self.asked;
             self.asked *= 2;
             self.ended = self.loaded > self.total;
             loads += 1;
+            if self.pings {
+                secantus_core::deadline::work_units((taken + usize::from(found_end)) as i64)
+                    .map_err(|_| CommandError::max_time_expired())?;
+            }
         }
         Ok(loads)
     }
@@ -2012,8 +2031,8 @@ fn report_counts(
             secantus_core::deadline::work_units((returned + usize::from(found_end)) as i64)
                 .map_err(|_| CommandError::max_time_expired())?;
         }
-        let left = secantus_core::deadline::yield_pings();
-        cursors.update_counts(cursor_id, |c| c.sbe_pings = Some(left));
+        // (The tracker is kept below, once the buffers the batch loaded
+        // have pinged over it.)
         if counts.sbe_counted {
             secantus_core::deadline::pipeline_counted();
         }
@@ -2058,6 +2077,10 @@ fn report_counts(
         });
     } else if let Some(loads) = group_loads.as_mut() {
         loads.pull(returned + usize::from(found_end))?;
+    }
+    if counts.sbe_pings.is_some() {
+        let left = secantus_core::deadline::yield_pings();
+        cursors.update_counts(cursor_id, |c| c.sbe_pings = Some(left));
     }
     if let Some(loads) = group_loads {
         cursors.update_counts(cursor_id, |c| c.group_loads = Some(loads));

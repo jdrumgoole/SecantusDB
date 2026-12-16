@@ -767,7 +767,21 @@ pub(crate) fn time_series_in_sbe(
                 .is_ok_and(|key| key.keys().next() == fields.meta.as_ref())
         })
     });
-    ts_engine::runs_in_sbe(hoisted, &fields, meta_indexed)
+    // A `$skip` of 0 is erased by the optimizer, and the stages around it
+    // are as if it were not written (measured 8.2.11, 2026-12-16: `[$set,
+    // $skip 0, $limit 7, $group]` is classic as `[$set, $limit 7, $group]`).
+    let stages: Vec<Bson> = hoisted
+        .iter()
+        .filter(|s| {
+            s.as_document()
+                .filter(|d| d.len() == 1)
+                .and_then(|d| d.get("$skip"))
+                .and_then(crate::util::as_i64)
+                != Some(0)
+        })
+        .cloned()
+        .collect();
+    ts_engine::runs_in_sbe(&stages, &fields, meta_indexed)
 }
 
 /// Whether the read uses the collection's own collation.
