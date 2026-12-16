@@ -734,6 +734,35 @@ fn work_units_with(n: i64, iterations: i32, period: i64) -> Result<bool, MaxTime
     Ok(yielded)
 }
 
+/// A plan executor whose yield policy is `INTERRUPT_ONLY` made `n` calls of
+/// `work()`, over a tracker of its own: each call asks
+/// `shouldYieldOrInterrupt`, one ping of a fresh `ElapsedTracker`, and when
+/// the iterations (`internalQueryExecYieldIterations`) say so the executor
+/// checks for interrupt and nothing more (`PlanYieldPolicy::
+/// yieldOrInterrupt`, r8.2.11: an interrupt-only policy returns
+/// `checkForInterruptNoAssert`, with no yield and no locks let go). It is
+/// the policy of the plan `writeToImageCollection` runs to keep a retryable
+/// `findAndModify`'s image (`oplog.cpp`, `request.setYieldPolicy`): its
+/// update stage answers EOF on its first `work()`, so one ping, which the
+/// iterations 0 and 1 hit (a negative setting leaves the period, and a
+/// fresh tracker has none elapsed). The statement's own tracker is not
+/// touched.
+pub fn interrupt_only_pings(n: i64) -> Result<(), MaxTimeMsExpired> {
+    let iterations = yield_iterations();
+    if iterations < 0 || OWN_CHECKS_ONLY.with(Cell::get) {
+        return Ok(());
+    }
+    let mut pings = 0i64;
+    for _ in 0..n {
+        pings += 1;
+        if pings >= i64::from(iterations) {
+            pings = 0;
+            check_for_interrupt()?;
+        }
+    }
+    Ok(())
+}
+
 /// A yield a plan asks for whatever the clock says (`NEED_YIELD`): a
 /// forward scan of the oplog's, as it waits for the writes in flight. As at
 /// [`yield_point`], whose next yield is a period from this one, the

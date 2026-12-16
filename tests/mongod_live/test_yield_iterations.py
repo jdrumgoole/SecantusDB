@@ -241,6 +241,47 @@ def test_a_find_and_modify_yield_takes_one_admission_as_an_updates_does(
     assert got["mongod"][0][2]["admissions"] == 3 + got["mongod"][0][1]
 
 
+def _checks(client: Any, is_mongod: bool, n: int, op: Callable[[Any], Any]) -> list:
+    lines, _ = logged(client, is_mongod, lambda db: _seed(db, n, False), op, prefix="yieldchecks")
+    return [(a.get("type"), a.get("numInterruptChecks"), a.get("numYields")) for _, a in lines]
+
+
+@pytest.mark.parametrize("iterations", [0, 1, 2, 3])
+@pytest.mark.parametrize(
+    "name",
+    ["update", "update_new", "delete", "update_id", "update_sorted"],
+)
+def test_a_retryable_find_and_modifys_image_write_pings_its_own_tracker(
+    servers: dict[str, Any], iterations: int, name: str
+) -> None:
+    """A retryable `findAndModify` keeps its image with `writeToImageCollection`,
+    an update plan of its own whose yield policy is `INTERRUPT_ONLY` and whose
+    update stage answers EOF on its first `work()` (r8.2.11, `oplog.cpp`,
+    `UpdateStage::doWork`): one ping of a fresh `ElapsedTracker`, which the
+    iterations 0 and 1 hit and a check for interrupt answers, and nothing
+    else. mongod counted one interrupt check more than this server did at
+    one iteration, 177 and 176 for a match among 30 documents, at any yield
+    count (measured 2026-12-15 and 2026-12-16), and the same at two or more
+    iterations (RM-355)."""
+    _set(servers, iterations)
+    ops: dict[str, Callable[[Any], Any]] = {
+        "update": lambda db: db.c.find_one_and_update({"x": 29}, {"$set": {"z": 1}}),
+        "update_new": lambda db: db.c.find_one_and_update(
+            {"x": 29}, {"$set": {"z": 1}}, return_document=True
+        ),
+        "delete": lambda db: db.c.find_one_and_delete({"x": 29}),
+        "update_id": lambda db: db.c.find_one_and_update({"_id": 29}, {"$set": {"z": 1}}),
+        "update_sorted": lambda db: db.c.find_one_and_update(
+            {"x": {"$gte": 20}}, {"$set": {"z": 1}}, sort=[("x", -1)]
+        ),
+    }
+    got = {
+        "rust": _checks(servers["rust"], False, 30, ops[name]),
+        "mongod": _checks(servers["mongod"], True, 30, ops[name]),
+    }
+    same(got["rust"], got["mongod"])
+
+
 @pytest.mark.parametrize("iterations", [3, 10])
 @pytest.mark.parametrize("n", [31, 33, 64, 96, 100, 150, 200])
 def test_the_yield_tracker_starts_again_at_each_cursor_stage_load(

@@ -2222,6 +2222,10 @@ fn keep_retry_image(
     // takes the image collection under the command's locks (RM-357).
     held.image_round()
         .map_err(|_| CommandError::max_time_expired())?;
+    // The write is an update plan of its own, interrupt-only, with one
+    // `work()` call (`writeToImageCollection`): one ping of its tracker.
+    secantus_core::deadline::interrupt_only_pings(1)
+        .map_err(|_| CommandError::max_time_expired())?;
     let _unreplicated = storage.unreplicated();
     storage
         .update_matching(
