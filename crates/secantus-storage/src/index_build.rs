@@ -1201,6 +1201,7 @@ impl Storage {
             .collect();
         let mut after: Option<RecordId> = None;
         let mut scanned = 0usize;
+        let mut key_checks = 0i64;
         loop {
             self.check_build(b)?;
             let batch = {
@@ -1249,8 +1250,10 @@ impl Storage {
                     }
                     let entries = self.packed_entry_keys(&d, &ix.desc, rid)?;
                     // One interrupt check for each key an index's bulk
-                    // load inserts (mongod 8.2.11, RM-1104).
-                    deadline::count_build_checks(entries.len() as i64);
+                    // load inserts (mongod 8.2.11, RM-1104). The bulk load
+                    // runs after the scan, so a scan that stops has made
+                    // none: they are counted once it has ended.
+                    key_checks += entries.len() as i64;
                     for entry in entries {
                         sorters[i].push(encode_entry(&entry))?;
                     }
@@ -1267,6 +1270,7 @@ impl Storage {
                 }
             }
         }
+        deadline::count_build_checks(key_checks);
         b.phase.store(2, Ordering::Release);
         for (i, sorter) in sorters.into_iter().enumerate() {
             let ix = &b.indexes[i];

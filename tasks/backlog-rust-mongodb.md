@@ -1444,10 +1444,11 @@ These are explicit non-goals. Don't add them without a reason.
       drain and of the commit makes no check (3 of 4, 7 of 8) is not told
       apart by the counts, and the vote's 7 checks are not its own
       (`voteCommitIndexBuild` run in process); a build that fails at any
-      other point than a duplicate key at the commit (a parallel-arrays
-      failure at the first document counts 23 on mongod's build thread, with
-      locks of its own; a failure in the scan, the drains or an abort asked
-      for prints no build line here; a standalone's duplicate key at the
+      other point than a duplicate key at the commit or a parallel-arrays
+      failure in a replica-set member's scan (which counts 23 + k over k
+      good documents first, as this server's does since 2026-12-16; a
+      standalone's is not measured); a failure in the scan of another kind,
+      the drains or an abort asked for prints no build line here; a standalone's duplicate key at the
       commit counts 18 on the command, 52 on the build thread, as its
       successes do, 17 and 52, where this server's are 16 and 54); a build this
       server runs outside `run_index_build` (a collection created by the same
@@ -1476,7 +1477,7 @@ These are explicit non-goals. Don't add them without a reason.
       23 for a hashed index met with an array, so the cause is the failure
       path, not parallel arrays. Not built: a build line with those three
       checks fitted would be a constant, not the mechanism.
-      Verify: tests/backlog/test_rm_355_364.py::test_a_build_that_meets_parallel_arrays_counts_its_interrupt_checks
+      Verify: none -- what is left is the constants above and the other failure points; the parallel-arrays gap test is a regression test now
       Backlog-ID: RM-1104
 - [ ] **Operations this server runs another way than mongod's plan say
       less.** Since RM-023 a read or a write's read that a stream runs as
@@ -1592,9 +1593,17 @@ These are explicit non-goals. Don't add them without a reason.
   `ReplCoord-0`; a restart writes it, since 2026-12-07) and FTDC lines; nor the
   other lines mongod writes on `ReplCoord-0` as a new set is initiated: since
   2026-12-09 it writes 6015317 (`ConfigInitiating` before the FCV lines,
-  `ConfigSteady` after), 21357 and 21251, but not the oplog markers' lines,
-  the stable checkpoint's, 21392, 21393, the 21358 state transitions and on
-  to its election (measured 2026-10-24,
+  `ConfigSteady` after), 21357 and 21251, and since 2026-12-16 the config in
+  use (21392), 21393, the state transitions (21358) through `SECONDARY` and
+  the election to `PRIMARY` (`diagnostics::initiate_election_lines`, on
+  `ReplCoord-0`, where mongod runs the step up on `ReplCoord-1` in some
+  runs), but not the oplog markers' lines, the stable checkpoint's, the
+  `local.replset.initialSyncId` creation between `RECOVERING` and the
+  fetcher thread, the kill-op lines of the step up (21343, 21344, 21340,
+  with `totalOpsRunning`), or what `OplogApplier-0` writes after the
+  election (the term-raising reconfig, the step up's collections and
+  21331; gap test `test_a_new_set_writes_the_oplog_appliers_step_up_lines`)
+  (measured 2026-10-24,
   2026-11-07, 2026-11-10, 2026-11-13, 2026-11-16 and 2026-11-30). Two limits on the
   22430 lines: they are held by the connection and written together once
   the open returns, not as WiredTiger writes them, and a message written
@@ -1606,7 +1615,7 @@ These are explicit non-goals. Don't add them without a reason.
   this server reports itself, does not write it (measured 2026-11-29).
   Found with RM-302.
   Backlog-ID: RM-305
-  Verify: tests/backlog/test_rm_305_initiate_lines.py::test_initiating_a_set_writes_mongods_state_transition_lines
+  Verify: tests/backlog/test_rm_305_initiate_lines.py::test_a_new_set_writes_the_oplog_appliers_step_up_lines
   (The restart's 12035900 is pinned by tests/backlog/test_rm_001_028.py::test_a_restart_says_the_oplog_visibility_thread_starts, and 6015317, 21357 and 21251 by test_initiating_a_set_writes_mongods_repl_coord_lines, both fixed; the gap test above covers 21392, 21393 and 21358; the shutdown lines have none yet.)
 ### 7.091 mongod's slot-based engine (SBE) -- 2026-10-23
 

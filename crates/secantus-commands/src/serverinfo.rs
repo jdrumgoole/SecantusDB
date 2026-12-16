@@ -199,7 +199,7 @@ pub(crate) fn replset_config(
 }
 
 /// The configuration stored in `local.system.replset` for `set_name`.
-pub(crate) fn stored_replset_config(
+pub fn stored_replset_config(
     storage: &dyn crate::storage::Storage,
     set_name: &str,
 ) -> Option<Document> {

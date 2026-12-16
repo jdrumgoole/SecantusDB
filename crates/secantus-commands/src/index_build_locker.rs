@@ -201,6 +201,13 @@ impl BuildLocker {
         self.admissions += 1;
     }
 
+    /// A scan that stops at a document it cannot index (parallel arrays):
+    /// the scan's first check, the document's own and the failure's, 3 in
+    /// all beside the one each earlier document made.
+    pub(crate) fn check_scan_failure(&mut self) {
+        self.check(3);
+    }
+
     /// The build thread's line, with the checks counted so far.
     pub(crate) fn line(&self) -> BuildLine {
         BuildLine {
