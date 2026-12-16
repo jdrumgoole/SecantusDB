@@ -74,10 +74,13 @@ binaries. Since 2026-11-16 (Joe) the `SecantusDB` project on PyPI is back,
 with different contents: `publish-pypi.yml` repackages the released
 `secantusd-mdb`, the in-process extension `_secantus_server` built beside it,
 and the newest released `secantusd-pg` into two wheels per platform (Linux
-x86_64, macOS arm64), versioned as the MongoDB server (`0.5.3-beta.196` ->
-`0.5.3b196`), with the `secantusdb` launcher (`packaging/pypi/`). It runs
-after every `secantusdb-v*` release; nothing is compiled in it. The wheel
-carries **no Python server**, and no other PyPI project exists.
+x86_64, macOS arm64, and from the first `secantusdb-v*` release after
+2026-12-15 Windows x86_64 (`win_amd64`), which carries no `secantusd-pg`
+because no release builds one for Windows), versioned as the MongoDB server
+(`0.5.3-beta.196` -> `0.5.3b196`), with the `secantusdb` launcher
+(`packaging/pypi/`). It runs after every `secantusdb-v*` release; nothing is
+compiled in it. The wheel carries **no Python server**, and no other PyPI
+project exists.
 **`MongoServer()` runs the MongoDB server in-process by default** (Joe,
 2026-11-19, `tasks/plan-python-embedded.md`): the `cp310-abi3` wheel installs
 the extension as `secantusdb._secantus_server`; `MongoServer(embedded=False)`

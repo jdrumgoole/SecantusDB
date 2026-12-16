@@ -2,28 +2,38 @@
 
 Written 2026-12-10 from the weekly CI logs and a read of the tree at
 `20ab47c18`. Scope: `secantusd-mdb` and the in-process `_secantus_server`
-extension on `x86_64-pc-windows-msvc`. Phase 1 is done on `rp-windows-locale` (see Decisions);
-Phase 2, Phase 3 and Phase 0's `crt-static` default are done on
-`win-crash-lock-retry` (see "Done on `win-crash-lock-retry`"); Phase 5's
-host stats and Phase 6 are done (their sections say so); the MSVC
-`ENOTSUP` and the clocks are settled on `win-enotsup` (see "Done on
-`win-enotsup`"), and Phase 4's compressors on `win-zlib` (see "Done on
-`win-zlib`"), and Phase 7 on `win-service` (see "Done on
-`win-service`"), and the rest of Phase 4 on `win-portable-store` (see "Done
-on `win-portable-store`"), and Phase 8 and Phase 0.2's gate on
-`win-wheel-pgo` (see "Done on `win-wheel-pgo`"). Joe settled the last
-two questions on 2026-12-15 (Decisions 5 and 6): the compile gate runs on
-PRs, and the full Windows lane stays weekly. **Every phase of this plan is
-done**, and so are two items it filed, on `win-mongod-flags` (see "Done on
-`win-mongod-flags`"): RM-10014 (mongod's
-`--wiredTigerCollectionBlockCompressor`) and RM-10021 (mongod's Windows
-service flags). What it filed and left open is in the backlog: RM-137 (the
-WiredTiger build cost) and RP-2116 (the Windows collation comparator). **The weekly Windows lane is green**
-since 2026-12-14 (run 49227818105): every pytest step reported its summary
-(9 + 5 skipped, 8 + 1 skipped, 79, 1262 + 5 skipped, 15), the skips being
-the PG half for want of a `secantusd-pg.exe` and RM-730's service tests.
+extension on `x86_64-pc-windows-msvc`.
 
-## Where things stand (measured, not inferred)
+**Status (2026-12-16): every phase is done, and this plan is a record.** Open
+work lives in the backlog (see "Still open", at the end), not here. **The
+weekly Windows lane is green** since 2026-12-14 (run 49227818105): every
+pytest step reported its summary (9 + 5 skipped, 8 + 1 skipped, 79, 1262 + 5
+skipped, 15), the skips being the PG half for want of a `secantusd-pg.exe`
+and RM-730's service tests.
+
+| phase | what | done on |
+| --- | --- | --- |
+| 0.1 | build and test Windows on this box; `crt-static` by default | `win-crash-lock-retry` |
+| 0.2 | the per-PR Windows compile gate (Decision 5) | `win-wheel-pgo` |
+| 1 | the extension builds on Windows (libc collations) | `rp-windows-locale` |
+| 2 | the weekly lane green (the post-kill lock retry) | `win-crash-lock-retry` |
+| 3 | crash durability checked on Windows | `win-crash-lock-retry` |
+| 4 | compressors; a store between Linux, Windows, macOS and mongod; wire compression | `win-zlib`, `win-portable-store` |
+| 5 | `serverStatus` / `dbStats` / `hostInfo`; the MSVC `ENOTSUP`; the clocks | `win-serverstatus-hostinfo`, `win-enotsup` |
+| 6 | accepting connections without a 5 ms poll | `win-accept-wait` |
+| 7 | the Windows service (RM-730) | `win-service` |
+| 8 | PGO on MSVC; the Windows PyPI wheel; RM-013 | `win-wheel-pgo` |
+| -- | items it filed: RM-10014 (mongod's compressor options), RM-10021 (mongod's service flags) | `win-mongod-flags` |
+
+Joe settled the last two questions on 2026-12-15 (Decisions 5 and 6): the
+compile gate runs on PRs, and the full Windows lane stays weekly.
+
+## Where things stood on 2026-12-10 (measured, not inferred)
+
+The starting point, kept as written. Some of it was corrected by measurement
+later: F4's `fs_space` and compression rows (see Phase 5 and "Done on
+`win-crash-lock-retry`"), and F6's 55-66 min lane, which took 36 min on
+2026-12-14.
 
 Windows runs only on the weekly cron (and on dispatch / release), since
 2026-11-11. Its one MongoDB lane, `storage-engine (windows-latest)` in
@@ -179,7 +189,9 @@ one-server-per-session rule it belongs to a PG session.
   `--no-default-features`, which drops `PgServer` on Windows. It only hides
   the break from the MongoDB lane.
 
-Exit: `storage-engine (windows-latest)` builds on a dispatch.
+Exit: `storage-engine (windows-latest)` builds on a dispatch. **Done on
+`rp-windows-locale`**, the faithful way (Decision 1); the comparator that
+no Windows sort key matches stays open as RP-2116.
 
 ### Phase 2 -- go green (F2)
 
@@ -202,7 +214,9 @@ Windows is a durability bug and the headline (fsync / `FlushFileBuffers`,
 lock release, journal replay). Run the kill loop long on this box.
 `oplog_matches_mongod` needs mongod 8.2.11, which is on PATH here.
 
-Exit: the skips are gone, and the files run in the Windows lane.
+Exit: the skips are gone, and the files run in the Windows lane. **Done on
+`win-crash-lock-retry`**: 6 passed here plus a 50-kill MongoDB loop, and the
+step `Crash durability of secantusd-mdb (Windows)` runs them weekly.
 
 ### Phase 4 -- the on-disk format on Windows (F4: compression)
 
@@ -233,9 +247,10 @@ runs in the Windows hand-off step. The MSVC `ENOTSUP` and the clocks
 are settled on `win-enotsup` (below). Was open from this phase: the MSVC
 `ENOTSUP` (129, not 95) and the monotonic clocks.
 
-Probe mongod 8.2.11 on this box, then implement against its answer:
-`GetProcessMemoryInfo` (`mem`), `extra_info` (`page_faults`, ...),
-`GetDiskFreeSpaceExW` (`fsUsedSize` / `fsTotalSize`), the `hostInfo` Windows
+As first planned (all done, as above): probe mongod 8.2.11 on this box,
+then implement against its answer: `GetProcessMemoryInfo` (`mem`),
+`extra_info` (`page_faults`, ...), `GetDiskFreeSpaceExW` (`fsUsedSize` /
+`fsTotalSize`), the `hostInfo` Windows
 shape, the MSVC `ENOTSUP`, and the monotonic clocks. Each gets a
 `tests/mongod_live/` comparison that runs where a Windows mongod exists. One
 batch; it is all in `secantus-commands`.
@@ -273,11 +288,12 @@ discards nothing and reports depth 0, as macOS does; so does this server,
 whose `accepted.rs` is Linux-only. The parameter answers alike on both
 (probed on this box).
 
-Replace the 5ms sleep with a real wait: `WSAPoll` on the listeners plus a
-waker (a loopback socket pair, or `WSAEventSelect` + an event). Measure
-connect latency before and after on this box. Probe whether Windows mongod
-has the pessimistic connectivity check / backlog depth; if it doesn't, write
-that down beside `accepted.rs` as a decision.
+As first planned (all done, as above): replace the 5ms sleep with a real
+wait: `WSAPoll` on the listeners plus a waker (a loopback socket pair, or
+`WSAEventSelect` + an event). Measure connect latency before and after on
+this box. Probe whether Windows mongod has the pessimistic connectivity
+check / backlog depth; if it doesn't, write that down beside `accepted.rs`
+as a decision.
 
 ### Phase 7 -- Windows service (RM-730)
 
@@ -327,7 +343,15 @@ account question was settled by measurement and Joe (see "Done on
 5. **The Windows compile gate runs on PRs** (Joe, 2026-12-15): on every PR
    that touches `crates/**`, the WiredTiger submodule, `cmake/**` or
    `rust_tasks.py`, and on the push to main that warms its caches. Its
-   first, cold run took 20 min beside a ~35 min Tests run.
+   first, cold run took 20 min beside a ~35 min Tests run. (2026-12-16:
+   the vendored compressors `vendor/snappy`, `vendor/zstandard` and
+   `vendor/zlib`, which every build compiles, and `.cargo/config.toml`
+   joined the paths; the compressors' trees joined the WiredTiger cache
+   key.) What the gate does not catch, by design: it runs `cargo check`, so
+   nothing links and no test runs. A link-time break (the C-runtime clash
+   LNK4098, the `psapi.dll` the release's dependency check refused) still
+   shows first in the weekly lane or a release dry run, and a crate test
+   that fails on Windows shows nowhere (filed, see "Still open").
 6. **The full Windows lane stays weekly** (Joe, 2026-12-15; RM-137). It took
    36 min on 2026-12-14, not the 55-66 min of 2026-11-11, but with the
    compile gate catching build breaks per PR, the weekly cron and dispatch
@@ -341,23 +365,34 @@ account question was settled by measurement and Joe (see "Done on
   process. CI and the release builds set the flag; a local `cargo build`
   does not. Put it in a `.cargo/config.toml`
   `[target.x86_64-pc-windows-msvc] rustflags` so every build is right by
-  default (Phase 0).
+  default (Phase 0). **Done on `win-crash-lock-retry`.**
 - **Building on this box** also needs `python scripts/wt_sys_refresh.py`
   (stages WiredTiger for `secantus-wiredtiger-sys`), `cmake` + `ninja`
   (`uv tool install`), `LIBCLANG_PATH=C:/Users/joe/tools/llvm/bin`, and
   the MongoDB binary built from `crates/secantusdb` (package
-  `secantus-mdb`). `tests/backlog/conftest.py`'s `RS_BINARY` has no `.exe`
-  suffix, so set `SECANTUSDB_BIN`.
+  `secantus-mdb`). `tests/backlog/conftest.py`'s `RS_BINARY` had no `.exe`
+  suffix; it has since (`server_process.executable`), so `SECANTUSDB_BIN`
+  is no longer needed.
 - **Test harnesses stop servers with `terminate()`**, which on Windows is
   `TerminateProcess`, a hard kill: every "clean" hand-off in a test is a
   crash there (`rust_mongo_server`). This is the F2 / F3 family; a graceful
   stop (`CTRL_BREAK_EVENT`, or the `shutdown` command) belongs in the
-  harness.
+  harness. **Done** for every harness the Windows lane runs
+  (`win-crash-lock-retry`, `win-portable-store`).
 - **`secantusd-pg` replays the oplog when it opens a store `secantusd-mdb`
   shut down cleanly** (`recover_from_oplog ... applied 1`), where
   `secantusd-mdb` reopening the same store replays nothing. Not
-  Windows-specific; unexplained. Check on Linux and file it (shared
-  storage).
+  Windows-specific; unexplained. **Not a bug: the stop was a kill**
+  (2026-12-16, main at `c422d03c8`, debug builds on this box). The
+  harness's `terminate()` was then `TerminateProcess` on Windows (the
+  bullet above), so the store had not been closed cleanly, and replaying
+  the oplog's tail was crash recovery doing its job. Measured with three
+  copies of a store `secantusd-mdb` really closed cleanly (the
+  `CTRL_BREAK_EVENT` stop): mongod 8.2.11 logs `No oplog entries to apply
+  for recovery. Start point is at the top of the oplog` (id 21549),
+  `secantusd-mdb` replays nothing, and so does `secantusd-pg`. When
+  `secantusd-mdb` is killed after 10 inserts and an index build,
+  `secantusd-pg` replays them (`applied 18, already-present/skipped 1`).
 
 ## Done on `win-crash-lock-retry` (2026-12-11)
 
@@ -635,7 +670,9 @@ The two mongod options the plan's work found refused.
   - no release builds the `secantusdb-ext` archive for Windows.
 - **Not mine to work:** that `secantusd-pg` replays the oplog when opening a
   store `secantusd-mdb` closed cleanly is PostgreSQL-server behaviour. It is
-  left for a PG session (see "Found while doing Phase 1").
+  left for a PG session (see "Found while doing Phase 1"). (2026-12-16: it
+  was a killed store, not a clean one, and there is nothing to work; see
+  there.)
 - **The cross-platform proof** (dispatch 49477245319, PR #3767): Windows
   opened the Linux and macOS stores under `secantusd-mdb` and mongod 8.2.11
   (9 passed), and Linux opened the others under mongod 8.2.12 (9 passed).
@@ -751,3 +788,26 @@ The two mongod options the plan's work found refused.
   The 2026-10-08 fix (writes by rename, a damaged exit file read as -1) is
   what changed since the race was seen. A recurrence would carry `status`'s
   stderr in its message.
+
+## Still open (2026-12-16)
+
+Everything this plan found and did not finish, and where it is recorded.
+None of it is worked from here.
+
+| item | what | where |
+| --- | --- | --- |
+| RM-137 | the WiredTiger build cost that keeps the full Windows lane weekly (Decision 6) | `backlog-rust-mongodb.md`, "CI build cost" |
+| RP-2116 | ordering under a libc collation on Windows: no sort key matches `CompareStringEx(SORT_STRINGSORT)` (Decision 1) | `backlog-rust-postgres.md` |
+| RM-10036 | `explain`'s memory figures differ from those of mongod for Windows | `backlog-rust-mongodb.md`, §7.075 |
+| RM-10039 | `$bucketAuto` fills a bucket in another order than mongod for Windows | `backlog-rust-mongodb.md`, §7.075 |
+| RM-10041 | no CI lane runs a Rust crate's own tests on Windows | `backlog-rust-mongodb.md`, "Windows coverage left open" |
+| RM-10042 | the service's answer to PRESHUTDOWN is untested | `backlog-rust-mongodb.md`, "Windows coverage left open" |
+
+Closed without an item: the `secantusd-pg` oplog replay from "Found while
+doing Phase 1" was a killed store, not a clean one (measured 2026-12-16,
+there).
+
+And one check no test here can make before it happens: the first
+`secantusdb-v*` release after 2026-12-15 is the first time `publish-pypi.yml`
+builds and smokes the `win_amd64` wheels on Actions (it was run by hand,
+from dry-run archives, on this box). Watch that run.

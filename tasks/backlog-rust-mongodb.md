@@ -3292,6 +3292,40 @@ Reproduce any of this with `do-client --slow-ms 5` (see `bench/DO_CLUSTER.md`
   Backlog-ID: RM-137
   Verify: none -- CI/local WiredTiger build cost
 
+## Windows coverage left open by `tasks/plan-windows-mdb.md` (2026-12-16)
+
+- [ ] **No CI lane runs a Rust crate's own tests on Windows.** `cargo test`
+  runs only in `test.yml`'s `rust` and `rust-storage` jobs, both
+  `ubuntu-latest`. On Windows, `windows-compile.yml` runs `cargo check
+  --all-targets` (the tests compile, nothing runs) and the weekly
+  `storage-engine` cell runs the pytest suites against the binary and the
+  wheel. So a crate test that fails on Windows is found by hand on a Windows
+  machine or not at all: the plan found four `secantus-server` service unit
+  tests failing there on main (paths joined with `\`, fixed on
+  `win-service`), and `secantus-storage`'s kill tests did not even compile
+  there (fixed on `win-portable-store`). What would close it: a `cargo test`
+  step for the WiredTiger-linked crates (`secantus-storage`, the adapter,
+  `secantusdb`, `secantus-server`) in the weekly Windows cell, which already
+  builds WiredTiger and needs no new runner. Not in the per-PR gate without
+  asking Joe: it would undo Decision 5's cost (the gate checks; it does not
+  link or run).
+  Verify: none -- a CI coverage gap, not a wrong answer
+  Backlog-ID: RM-10041
+
+- [ ] **The Windows service's answer to PRESHUTDOWN is untested.** `service
+  install` registers the service with mongod's `PreshutdownTimeout` (600000
+  ms), and the handler answers STOP and PRESHUTDOWN alike (STOP_PENDING, a
+  30 s wait hint renewed every 15 s, then the server's own close), as
+  mongod r8.2.11's `ntservice.cpp` does. CI's elevated cycle
+  (`test_windows_service_serves_and_stops_cleanly`) sends STOP only; nothing
+  delivers PRESHUTDOWN, which the SCM sends only when the machine shuts
+  down. A shutdown that cut the close short would leave `mongod.lock` held
+  and a store recovering from its journal at boot -- the path a database
+  must get right. Checking it means shutting a Windows host down with the
+  service running and reading the log and `mongod.lock` after the boot.
+  Verify: none -- needs a real shutdown of a Windows host
+  Backlog-ID: RM-10042
+
 ## Warning-class RUSTSEC advisories (surfaced by cargo-audit, not gated) (2026-07-20)
 
 The `cargo-audit` CI gate (`.github/workflows/cargo-audit.yml`) fails only on
