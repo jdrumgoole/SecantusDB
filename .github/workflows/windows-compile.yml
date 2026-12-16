@@ -10,9 +10,11 @@ name: Windows compile gate
 # This job only COMPILES, with `cargo check`: no linking, no PGO, no LTO, no
 # tests run. It catches the class of break that cost those weeks (a
 # `std::os::unix` import, an unguarded libc call, a `#[cfg(unix)]` item used
-# unguarded) on the PR that adds it. What it does not catch: a link error, a
-# test that fails on Windows, a Windows-only wrong answer -- the weekly lane
-# and the release build still own those.
+# unguarded) on the PR that adds it. What it does not catch: a link error
+# (the C-runtime clash LNK4098, a DLL the release's dependency check refuses),
+# a test that fails on Windows, a Windows-only wrong answer -- the weekly lane
+# and the release build still own those. A Rust crate's own tests are the
+# exception: no lane runs `cargo test` on Windows at all (RM-10041).
 #
 # What it checks:
 #   - the WT-free workspace (`crates/`), every target, tests included;
@@ -26,21 +28,34 @@ name: Windows compile gate
 # The push to main is what warms the caches: a PR restores the caches its
 # base branch saved, never another PR's, and the cargo cache is saved on main
 # alone. Without it every PR ran cold (20 min on its first run, 2026-12-15).
+#
+# The paths are everything the checks compile from: the crates, WiredTiger
+# and its patchers, the vendored compressors `secantus-compressors` builds
+# (and whose headers WiredTiger's extensions compile against), and the cargo
+# config that sets the MSVC flags.
 on:
   pull_request:
     paths:
       - "crates/**"
       - "vendor/wiredtiger"
+      - "vendor/snappy/**"
+      - "vendor/zstandard/**"
+      - "vendor/zlib/**"
       - "cmake/**"
       - "rust_tasks.py"
+      - ".cargo/config.toml"
       - ".github/workflows/windows-compile.yml"
   push:
     branches: [main]
     paths:
       - "crates/**"
       - "vendor/wiredtiger"
+      - "vendor/snappy/**"
+      - "vendor/zstandard/**"
+      - "vendor/zlib/**"
       - "cmake/**"
       - "rust_tasks.py"
+      - ".cargo/config.toml"
       - ".github/workflows/windows-compile.yml"
   workflow_dispatch:
 
@@ -93,10 +108,12 @@ jobs:
         id: wtkey
         shell: bash
         # Everything `invoke rust-wt-build` reads: the submodule, the patchers
-        # and their list (rust_tasks.py), and the runner image's compiler.
+        # and their list (rust_tasks.py), the compressor headers its builtin
+        # extensions compile against (vendor/snappy, zstandard, zlib: their
+        # git tree ids), and the runner image's compiler.
         run: |
           echo "wt=$(git rev-parse HEAD:vendor/wiredtiger)" >> "$GITHUB_OUTPUT"
-          echo "cfg=$(cat rust_tasks.py cmake/*.py | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo "cfg=$({ cat rust_tasks.py cmake/*.py; git rev-parse HEAD:vendor/snappy HEAD:vendor/zstandard HEAD:vendor/zlib; } | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
           echo "img=${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
       - name: Restore the WiredTiger build
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
