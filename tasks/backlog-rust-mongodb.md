@@ -1508,13 +1508,21 @@ These are explicit non-goals. Don't add them without a reason.
         the `$limit` (the optimizer swaps `[$skip s, $limit n]` into
         `[$limit s+n, $skip s]`), a `$sort` on `t` behind the `$limit`
         ahead of a `$group`, and a `$match` behind the `$limit` that reads
-        a field a `$set` wrote). Still not read as mongod reads it
-        (measured 2026-12-14), and printing NO count, never a wrong one
+        a field a `$set` wrote; since 2026-12-16 a `$sort` on `m`, either
+        way, ahead of a `$match` with no `$group` (the classic cursor
+        stage's buffers of 32, 64, 128 buckets: 32 of 300 under a `$limit`
+        of 7, 96 for 100, the whole result 300) and ahead of a `$group` with
+        no `$limit` (300)). Still not read as mongod reads it
+        (measured 2026-12-16), and printing NO count, never a wrong one
         (`test_a_time_series_read_it_does_not_model_prints_no_count_rather_
-        than_a_wrong_one`): a `$sort` on `m`
-        ahead of a `$match` with no `$limit` or `$group` (300 keys through
-        the index; 32 for a `$limit` with no `$group`), or beside a `$match`
-        that names the meta field too (16). Which buckets the first rows come from is
+        than_a_wrong_one`), except the last two: a `$sort` on `m` ahead of a
+        `$match` and an inclusion `$project` (51 of 300 buckets for the
+        first batch of 101, 249 more; 16 under a `$limit` of 7), or beside a
+        `$match` that names the meta field too (32 under a `$limit` of 7);
+        and a second `$sort` after the `$match` (`[$sort {m}, $match {v},
+        $sort {v}]`: 300 keys and 300 documents, a scan of the index whole)
+        which this server counts WRONG, 300 documents and no keys, or 224
+        and 76 for a `$sort` on `t` (`..._beside_stages_still_open`). Which buckets the first rows come from is
         mongod's insert order, a hash table's: the buckets of `v` 0 and 1
         are among the first 11 or not, so `{v: {$gte: 2}}` reads 11
         buckets on most runs and 12 on some, and a `$match` that drops rows
