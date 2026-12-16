@@ -5233,9 +5233,23 @@ def test_a_time_series_sort_on_meta_beside_a_limit_and_a_project_reads_its_rows_
 @pytest.mark.parametrize(
     "pipeline",
     [
-        [{"$sort": {"m": 1}}, {"$match": {"$or": [{"v": {"$lt": 600}}, {"m": {"$lt": 50}}]}}, {"$limit": 7}],
-        [{"$sort": {"m": 1}}, {"$match": {"$or": [{"v": {"$lt": 600}}, {"m": {"$lt": 50}}]}}, {"$limit": 7}, _PROJ_V],
-        [{"$sort": {"m": 1}}, {"$match": {"$or": [{"v": {"$lt": 600}}, {"m": {"$lt": 50}}]}}, {"$limit": 7}, _TOTAL],
+        [
+            {"$sort": {"m": 1}},
+            {"$match": {"$or": [{"v": {"$lt": 600}}, {"m": {"$lt": 50}}]}},
+            {"$limit": 7},
+        ],
+        [
+            {"$sort": {"m": 1}},
+            {"$match": {"$or": [{"v": {"$lt": 600}}, {"m": {"$lt": 50}}]}},
+            {"$limit": 7},
+            _PROJ_V,
+        ],
+        [
+            {"$sort": {"m": 1}},
+            {"$match": {"$or": [{"v": {"$lt": 600}}, {"m": {"$lt": 50}}]}},
+            {"$limit": 7},
+            _TOTAL,
+        ],
     ],
     ids=str,
 )
