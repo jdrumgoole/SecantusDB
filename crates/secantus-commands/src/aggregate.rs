@@ -1664,8 +1664,10 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let total = result.len();
     let (first_batch, mut cursor_id) =
         split_docs_into_cursor_checked(result, batch_size, &ns, cursors, false, Some(&prefix))?;
+    let mut sbe_groups = None;
     if sbe_front {
-        settle_sbe_yields(&working_pipeline, first_batch.len(), cursor_id, batch_size)?;
+        sbe_groups =
+            settle_sbe_yields(&working_pipeline, first_batch.len(), cursor_id, batch_size)?;
         if cursor_id != 0 {
             cursors.update_counts(cursor_id, |c| c.yields_unmodelled = true);
         }
@@ -1714,6 +1716,11 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // cursor stage and the `$sort` is pulled once for each document and once
     // more for the end, as the cursor stage is (measured 2026-11-18:
     // `[{$addFields}, {$sort}]` over 300 documents ticks 703 times).
+    let other_loader = sorted_after_sbe.is_some()
+        || projected_after_sbe.is_some()
+        || faceted.is_some()
+        || unioned.is_some()
+        || sampled_at_random.is_some();
     let mut ticks_left = None;
     let mut tail: Option<crate::cursors::TickTail> = None;
     if let Some(AfterCursorStage {
@@ -2001,6 +2008,61 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         )?;
         secantus_core::deadline::pipeline_counted();
     }
+    // Classic stages behind a `$group` (or its kin) the slot-based engine
+    // ran read the groups through the cursor stage: its buffers of 32 documents, then
+    // twice as many, each a global lock and an execution admission, whatever
+    // the stages are, so long as the first batch took everything (RM-355,
+    // measured 8.2.11, 2026-12-16: `[{$group}, {$unwind}]` over 5, 40 and 100
+    // groups 3, 4 and 5 admissions). The stages that count their interrupt
+    // checks took theirs above; these print none.
+    if cursor_id == 0
+        && !doc.contains_key("autocommit")
+        && !crate::explain::order::is_uncounted()
+        && !other_loader
+    {
+        let tail: Vec<&Bson> = {
+            let mut t: Vec<&Bson> = working_pipeline
+                .iter()
+                .rev()
+                .take_while(|s| stage_name(s) != secantus_core::sbe::ENGINE_STAGE)
+                .collect();
+            t.reverse();
+            t
+        };
+        let one_for_one = |s: &Bson| {
+            matches!(
+                stage_name(s),
+                "$project" | "$unset" | "$addFields" | "$set" | "$replaceRoot" | "$replaceWith"
+            ) && !crate::agg_stream::mentions_meta(s)
+        };
+        let reading =
+            |s: &Bson| one_for_one(s) || matches!(stage_name(s), "$unwind" | "$match" | "$redact");
+        let small_limit = |s: &Bson| {
+            stage_name(s) == "$limit"
+                && s.as_document()
+                    .and_then(|d| d.values().next())
+                    .and_then(crate::util::as_i64)
+                    .is_some_and(|n| (0..CURSOR_STAGE_FIRST_BUFFER as i64).contains(&n))
+        };
+        let groups = if let Some(n) = sbe_groups {
+            if tail.iter().all(|s| reading(s)) {
+                Some(n + 1)
+            } else if tail.iter().all(|s| reading(s) || small_limit(s))
+                && tail.iter().any(|s| small_limit(s))
+            {
+                Some(1)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(pulls) = groups {
+            let mut loads =
+                crate::cursors::GroupLoads::new(pulls.saturating_sub(1), CURSOR_STAGE_FIRST_BUFFER);
+            loads.pull(pulls)?;
+        }
+    }
     // Every document was read for the first batch: the cursor's `getMore`s
     // name the command that opened it and repeat its plan (RM-400).
     if cursor_id != 0 {
@@ -2114,11 +2176,28 @@ fn settle_sbe_yields(
     returned: usize,
     cursor_id: i64,
     batch_size: i64,
-) -> Result<(), CommandError> {
+) -> Result<Option<usize>, CommandError> {
     use secantus_core::deadline;
     let ran = secantus_core::sbe::take_ran();
+    // The groups the engine's last stage hands the cursor stage behind it,
+    // whose buffers the caller loads (RM-355).
+    let after_engine = pipeline
+        .iter()
+        .rev()
+        .take_while(|s| stage_name(s) != secantus_core::sbe::ENGINE_STAGE)
+        .count();
+    let groups = ran
+        .last()
+        .filter(|_| after_engine > 0)
+        .filter(|(name, _)| {
+            matches!(
+                name.as_str(),
+                "$group" | "$count" | "$sortByCount" | "$bucket"
+            )
+        })
+        .map(|(_, out)| *out);
     if deadline::yield_iterations() < 0 {
-        return Ok(());
+        return Ok(groups);
     }
     let wanted = if batch_size < 0 {
         DEFAULT_BATCH_SIZE as usize
@@ -2177,7 +2256,7 @@ fn settle_sbe_yields(
         }
         _ => deadline::yields_unmodelled(),
     }
-    Ok(())
+    Ok(groups)
 }
 
 pub(crate) fn aggregate_inline(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {

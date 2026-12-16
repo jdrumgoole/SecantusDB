@@ -576,12 +576,14 @@ These are explicit non-goals. Don't add them without a reason.
         more than one iteration it prints no `numYields` (mongod 9 where one
         continuous tracker gives 10); its admissions stay one too many then.
         Still open, measured 2026-12-15 and 2026-12-16 on mongod 8.2.11:
-        - a `findAndModify` of 30 documents at one iteration counts 177
-          interrupt checks on mongod and 176 here (every other iteration
-          count matches);
-        - `[{$group}, {$unwind}]` and a covered `[{$match}, {$group: {_id:
-          "$x"}}]` over an index take 3 execution admissions on mongod
-          with no yield, 2 here;
+        - a `findAndModify` that matches and writes counts exactly one
+          interrupt check more on mongod than here at one iteration
+          (30 documents: 177 and 176; `new: true`, `sort`, delete and a
+          first-only update likewise, 32 and 31 for one document), whatever
+          the yield count; `update`, `delete`, `find` and a `findAndModify`
+          that matches nothing or upserts match. The source of the one
+          check is not found (`PlanExecutor::executeWrite` is one
+          `getNext`);
         - a pipeline's `getMore` pings of SBE, and a `find` run in SBE
           under `queryFramework`, which print no `numYields` or the
           executor's.
@@ -1538,14 +1540,16 @@ These are explicit non-goals. Don't add them without a reason.
         no `$limit` (300)). Still not read as mongod reads it
         (measured 2026-12-16), and printing NO count, never a wrong one
         (`test_a_time_series_read_it_does_not_model_prints_no_count_rather_
-        than_a_wrong_one`), among them a `$match` that is an `$or` of the meta
-        field and measurements behind the sort (measured 2026-12-16: 32 of 300
-        buckets in the classic engine for a `$limit` of 7, 11 in the
-        slot-based engine with a `$project` or `$group` behind the `$limit`;
-        `test_a_time_series_sort_on_meta_beside_an_or_of_meta_and_measurements_
-        counts_its_rows`), and a `$set` ahead of the `$limit` with an inclusion
-        `$project` after it, which mongod runs classic (32 buckets) where this
-        server's `queryFramework` says `sbe`. (Closed 2026-12-16: a `$sort` on
+        than_a_wrong_one`), among them a `$set` (or `$unset`) ahead of a
+        `$limit` beside a `$match` on measurements, which mongod reads in the
+        classic engine's buffers of 32 buckets (7 here: this server now
+        names the engine `classic` and prints no count there; `test_a_time_
+        series_set_ahead_of_a_limit_is_read_in_the_classic_engines_buffers`).
+        (Closed 2026-12-16: a `$match` that is an `$or` of the meta field and
+        measurements behind a `$sort` on `m`, either direction, which reads
+        the default index from its end for `-1`, and a `$set` ahead of the
+        `$limit` with an inclusion `$project` after it, `classic` as mongod
+        runs it; and a `$sort` on
         `m` ahead of a `$match` on measurements, a `$limit` and an inclusion
         `$project`, read by the slot-based engine's buffers of 32, 64, ... rows
         (16 of 300 buckets for a `$limit` of 7, 48 for 70, 112 for a first batch
@@ -1572,7 +1576,7 @@ These are explicit non-goals. Don't add them without a reason.
       (A `$text` read is out of scope with text search, §4.)
       Measured 2026-11-30.
       Backlog-ID: RM-363
-      Verify: tests/backlog/test_rm_355_364.py::test_a_time_series_sort_on_meta_beside_an_or_of_meta_and_measurements_counts_its_rows
+      Verify: tests/backlog/test_rm_355_364.py::test_a_time_series_set_ahead_of_a_limit_counts_the_classic_buffers
 - [ ] **WiredTiger 11's interruptible cache wait is not on the line.**
       mongod 8.2.11's WiredTiger splits a cache wait into the share spent
       in interruptible eviction (`timeWaitingMicros.cacheInterruptibleMicros`)

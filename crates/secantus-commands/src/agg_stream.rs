@@ -2371,6 +2371,21 @@ fn bucket_limit(pipeline: &[Bson], meta: Option<&str>) -> Option<usize> {
                 let n = usize::try_from(crate::util::as_i64(spec)?).ok()?;
                 limit = Some(limit.map_or(n, |l| l.min(n)));
             }
+            // An inclusion `$project` behind the `$limit` is the unpacking's
+            // own, and keeps the `$limit` above a stage that drops fields:
+            // `[$unset v, $limit 7, $project {v: 1}]` reads a buffer of 32
+            // buckets, `[$limit 7, $unset v, $project {v: 1}]` seven
+            // (measured 8.2.11, 2026-12-16).
+            "$project"
+                if limit.is_some()
+                    && includes_only(spec)
+                    && pipeline
+                        .iter()
+                        .take_while(|s| stage_name(s) != "$limit")
+                        .any(|s| stage_name(s) == "$unset") =>
+            {
+                return None
+            }
             _ if limit.is_some() => break,
             "$match" if matches_meta_only(stage, meta) => {}
             "$unset" => {}
@@ -2923,7 +2938,13 @@ fn time_series_read_in(
                     .all(|s| {
                         matches!(
                             stage_name(s),
-                            "$set" | "$addFields" | "$unset" | "$skip" | "$project"
+                            "$set"
+                                | "$addFields"
+                                | "$unset"
+                                | "$skip"
+                                | "$project"
+                                | "$limit"
+                                | "$unwind"
                         )
                     })
                 // A `$sort` right behind the pushed one blocks the read whole too.
@@ -3089,6 +3110,17 @@ fn time_series_read_in(
     // 204 for the rest; measured 8.2.11, 2026-12-16). Beside a `$match` it is
     // the slot-based engine's, which reads a bucket at a time: not modelled.
     let no_match = !ask.pipeline.iter().any(|s| stage_name(s) == "$match");
+    // The engine mongod runs it in: classic behind a stage SBE does not push
+    // (`$set`, `$unset`...), whatever a `$match` and a `$project` beside it
+    // would make of it.
+    let classic_engine = by_meta
+        && fields.as_ref().is_some_and(|f| {
+            let mut whole = vec![Bson::Document(doc! { "$sort": {
+                f.meta.clone().unwrap_or_default(): if backward { -1 } else { 1 }
+            } })];
+            whole.extend(crate::explain::hoist::hoist_runnable(ask.pipeline));
+            !crate::explain::time_series_in_sbe(storage, ask.db, ask.coll, &whole, false)
+        });
     let classic_rows = by_meta
         && beside.is_none()
         && !per_bucket
@@ -3100,8 +3132,8 @@ fn time_series_read_in(
             .pipeline
             .iter()
             .any(|s| matches!(stage_name(s), "$sort" | "$group" | "$count"))
-        && (no_match || !only_projects)
-        && (no_match || !ask.pipeline.iter().any(|s| project(s) || computes(s)));
+        && (no_match || classic_engine || !only_projects)
+        && (no_match || classic_engine || !ask.pipeline.iter().any(|s| project(s) || computes(s)));
     // A `$sort` behind the `$match`es, with only stages that read no fewer
     // buckets ahead of it, blocks: it pulls every measurement of the cursor
     // stage's read on its first call, and the read through the default index
@@ -3358,6 +3390,15 @@ fn time_series_read_in(
                             if n == name && !planned.contested =>
                         {
                             bounds
+                        }
+                        // An `$or` with a branch no index bounds is a filter
+                        // on the whole index, read in the sort's order
+                        // (measured 8.2.11, 2026-12-16: 32 keys of 300 for
+                        // `[$sort {m}, $match {$or: [{v}, {m}]}, $limit 7]`).
+                        crate::explain::BucketAccess::Scan
+                            if scan.bucket_filter().contains_key("$or") =>
+                        {
+                            None
                         }
                         _ => return Ok(None),
                     }
@@ -4407,6 +4448,7 @@ fn distinct_group(
         cursor.unions.clear();
         cursor.whole = true;
     }
+    cursor.loads_only = true;
     Ok(Some((cursor, vec![index])))
 }
 
@@ -4523,6 +4565,10 @@ struct AggStream {
     /// classic engine: each cursor-stage refill takes the global lock, as
     /// mongod's does, and a `getMore` takes none of its own (RM-360).
     modelled: bool,
+    /// Its cursor stage loads buffers, each a global lock, though its
+    /// interrupt checks are not counted (RM-355): a `$group` answered from a
+    /// DISTINCT_SCAN.
+    loads_only: bool,
     /// The collection is there, so mongod's pipeline has a cursor stage
     /// whose buffers take the global lock and whose `getNext`s tick; over a
     /// collection that is not there it has none (measured 8.2.11
@@ -4771,6 +4817,7 @@ impl AggStream {
             geo_near: None,
             modelled: false,
             cursor_stage: true,
+            loads_only: false,
             nothing_there: false,
             counted: false,
             in_plan: 0,
@@ -5769,7 +5816,7 @@ impl AggStream {
                         // for each refill (`DocumentSourceCursor::loadBatch`):
                         // the global IS, its ticket, and the check the
                         // lock's grant makes (RM-360).
-                        if self.modelled && self.cursor_stage {
+                        if (self.modelled || self.loads_only) && self.cursor_stage {
                             crate::lock_manager::let_statement_ticket_go();
                             crate::lock_manager::global_read()?;
                         }
