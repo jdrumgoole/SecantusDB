@@ -749,3 +749,51 @@ def test_an_id_upsert_pings_the_yield_policy_the_express_path_has_not(
         "mongod": _checks(servers["mongod"], True, 30, ops[name]),
     }
     same(got["rust"], got["mongod"])
+
+
+_GROUP_X = {"$group": {"_id": "$x", "c": {"$sum": 1}}}
+
+#: `(name, pipeline)`: classic stages that pull, drop or stop behind a `$group`
+#: of more than one buffer of 32 groups.
+_READING_TAILS: list[tuple[str, list[dict]]] = [
+    ("addfields", [{"$group": {"_id": "$x"}}, {"$addFields": {"q": 1}}]),
+    ("unwind", [*_KEYED, {"$unwind": "$a"}]),
+    ("match", [_GROUP_X, {"$match": {"c": {"$gt": 0}}}]),
+    ("match_some", [_GROUP_X, {"$match": {"_id": {"$lt": 2}}}]),
+    ("redact", [{"$group": {"_id": "$x"}}, {"$redact": "$$KEEP"}]),
+    ("limit", [{"$group": {"_id": "$x"}}, {"$limit": 50}]),
+    ("limit_few", [{"$group": {"_id": "$x"}}, {"$limit": 5}]),
+    ("limit_more", [{"$group": {"_id": "$x"}}, {"$limit": 500}]),
+    ("skip", [{"$group": {"_id": "$x"}}, {"$skip": 40}]),
+    ("unwind_limit", [*_KEYED, {"$unwind": "$a"}, {"$limit": 70}]),
+    ("match_limit", [_GROUP_X, {"$match": {"c": {"$gt": 0}}}, {"$limit": 70}]),
+    ("unwind_addfields", [*_KEYED, {"$unwind": "$a"}, {"$addFields": {"q": 1}}]),
+]
+
+
+@pytest.mark.parametrize("iterations", [1, 3])
+@pytest.mark.parametrize("batch", [0, 10, 7, 1000])
+@pytest.mark.parametrize(("name", "pipeline"), _READING_TAILS, ids=[s[0] for s in _READING_TAILS])
+def test_a_cursor_over_more_than_one_buffer_of_groups_and_a_reading_tail_counts_its_pings(
+    servers: dict[str, Any], iterations: int, batch: int, name: str, pipeline: list[dict]
+) -> None:
+    """A `$unwind`, `$match`, `$redact`, `$skip` or `$limit` behind a `$group`
+    of 100 groups loads the cursor stage's buffers of 32, 64, ... groups as
+    it pulls: each load pings the slot-based group once for each group it
+    takes and once for the end, over one tracker that goes on between loads
+    and operations (measured 8.2.11, 2026-12-16: 133, 0, 0, 64, ... yields
+    in batches of ten at one iteration). A load a `$limit` never asks for
+    pings nothing. (Interrupt checks are compared from a first batch of one:
+    a `batchSize: 0` command's own, 5 on mongod, are not modelled for any
+    stage behind a `$group`.)"""
+    _set(servers, iterations)
+    op = _pipeline(pipeline, batchSize=batch)
+    got = {
+        "rust": _open_lines(servers["rust"], False, 100, op, False, batch != 0),
+        "mongod": _open_lines(servers["mongod"], True, 100, op, False, batch != 0),
+    }
+    assert any(y is not None for y in got["mongod"]), got
+    same(
+        {"i": iterations, "b": batch, "answer": got["rust"]},
+        {"i": iterations, "b": batch, "answer": got["mongod"]},
+    )

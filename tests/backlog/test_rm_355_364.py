@@ -6411,17 +6411,30 @@ def test_a_time_series_group_behind_a_set_after_a_sort_match_and_limit_names_mon
         assert "docsExamined" not in ours or ours == theirs, answers
 
 
-@pytest.mark.backlog("RM-10044")
+@pytest.mark.backlog_fixed("RM-10044")
+@pytest.mark.parametrize(
+    "pipeline",
+    [
+        [{"$sort": {"m": 1}}, _LT, {"$sort": {"v": 1}}, {"$skip": 2}, {"$limit": 7}, _TOTAL],
+        [{"$sort": {"m": 1}}, _LT, {"$sort": {"v": 1}}, _TOTAL],
+        [{"$sort": {"m": -1}}, _LT, {"$sort": {"v": -1}}, {"$limit": 7}, _TOTAL],
+        [{"$sort": {"m": 1}}, {"$sort": {"v": 1}}, {"$limit": 7}, _TOTAL],
+        [{"$sort": {"m": 1}}, {"$match": {"m": {"$lt": 50}}}, _LT, {"$sort": {"v": 1}}, _TOTAL],
+    ],
+    ids=str,
+)
 def test_a_time_series_sort_on_a_measurement_behind_a_meta_sort_and_match_names_the_index_plan(
-    rust_mongo: Any, mongod_rs: Any
+    rust_mongo: Any, mongod_rs: Any, pipeline: list
 ) -> None:
-    """Gap: `[$sort {m}, $match {v}, $sort {v}, $skip 2, $limit 7, $group]`
+    """`[$sort {m}, $match {v}, $sort {v}, $skip 2, $limit 7, $group]`
     over a time series logs `planSummary: IXSCAN ...` on mongod 8.2.11
-    (measured 2026-12-16); this server logs `COLLSCAN`."""
-    pipeline = [{"$sort": {"m": 1}}, _LT, {"$sort": {"v": 1}}, {"$skip": 2}, {"$limit": 7}, _TOTAL]
+    (measured 2026-12-16): the leading sort on the meta field is pushed
+    below the unpacking, and a sort on a measurement behind it replaces the
+    query's sort but not that plan. This server logged `COLLSCAN`."""
     got = _both(rust_mongo, mongod_rs, lambda d: list(d.ts.aggregate(pipeline)), _many_series)
     plans = {
         s: [a.get("planSummary") for _, a in lines if a.get("planSummary")]
         for s, (lines, _) in got.items()
     }
+    assert any("IXSCAN" in p for p in plans["mongod"]), plans
     assert plans["rust"] == plans["mongod"], plans
