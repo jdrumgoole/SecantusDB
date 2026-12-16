@@ -1665,9 +1665,10 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let (first_batch, mut cursor_id) =
         split_docs_into_cursor_checked(result, batch_size, &ns, cursors, false, Some(&prefix))?;
     let mut sbe_groups = None;
+    let mut loads_pinged = false;
     if sbe_front {
         let carried;
-        (sbe_groups, carried) =
+        (sbe_groups, carried, loads_pinged) =
             settle_sbe_yields(&working_pipeline, first_batch.len(), cursor_id, batch_size)?;
         if cursor_id != 0 {
             cursors.update_counts(cursor_id, |c| match carried {
@@ -1888,9 +1889,20 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         // Outside a transaction each buffer the stages need takes the global
         // lock (the first batch of a cursor that stays open loads only as
         // many as it pulls, and its `getMore`s load on).
-        if !in_txn {
+        // The buffers' pings go over the tracker the batch's own left, and
+        // are kept for the `getMore`s (a plain tail: nothing that stops the
+        // pulls early, which this does not model).
+        let pinging = loads_pinged && !stops && cursor_id != 0;
+        if !in_txn || pinging {
             let mut loads = crate::cursors::GroupLoads::new(groups, CURSOR_STAGE_FIRST_BUFFER);
+            loads.grants = !in_txn;
+            loads.pings = pinging;
             loads.pull(pulls)?;
+            if pinging {
+                let left = secantus_core::deadline::yield_pings();
+                cursors.update_counts(cursor_id, |c| c.sbe_pings = Some(left));
+                loads_pinged = false;
+            }
             if cursor_id != 0 {
                 group_loads = Some(loads);
             }
@@ -1901,6 +1913,11 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             ticks_left = Some(secantus_core::deadline::ticks_to_check());
             group_streams = Some(stages.len() + 1);
         }
+    }
+    // Buffers that had pings to make and were not loaded here: not counted.
+    if loads_pinged && cursor_id != 0 {
+        secantus_core::deadline::yields_unmodelled();
+        cursors.update_counts(cursor_id, |c| c.yields_unmodelled = true);
     }
     // A `$facet` pulls every document through its tee buffer, which loads
     // them from the cursor stage (taking the global lock for each buffer of
@@ -2166,9 +2183,11 @@ pub(crate) fn express_get_more_check(doc: &Document, ctx: &CommandContext) {
 }
 
 /// What [`settle_sbe_yields`] leaves: the groups the engine's last stage hands
-/// the cursor stage behind it, and for a cursor left open the tracker's pings
-/// and whether its `getMore`s ping nothing.
-type SbeSettled = (Option<usize>, Option<(i32, bool)>);
+/// the cursor stage behind it, for a cursor left open the tracker's pings and
+/// whether its `getMore`s ping nothing, and whether the buffers the cursor
+/// stage loads from the groups still have their pings to make (the caller's
+/// loads do, over the tracker kept).
+type SbeSettled = (Option<usize>, Option<(i32, bool)>, bool);
 
 /// `aggregate` run for its first batch inside another command: a streamed
 /// batch, which the reply would carry beside it, put back in the reply.
@@ -2213,7 +2232,7 @@ fn settle_sbe_yields(
     // With no iterations set the period decides and nothing is counted: a
     // cursor left open prints its `numYields` as a read does, the clock's.
     if deadline::yield_iterations() < 0 {
-        return Ok((groups, Some((0, false))));
+        return Ok((groups, Some((0, false)), false));
     }
     let wanted = if batch_size < 0 {
         DEFAULT_BATCH_SIZE as usize
@@ -2235,8 +2254,37 @@ fn settle_sbe_yields(
         .take_while(|s| stage_name(s) != secantus_core::sbe::ENGINE_STAGE)
         .count();
     let results = ran.last().map_or(usize::MAX, |(_, out)| *out);
-    let loads_again =
-        behind > 0 && results >= CURSOR_STAGE_FIRST_BUFFER && deadline::yield_iterations() > 1;
+    // The stages behind take every group, and nothing that stops the pulls
+    // early (a `$limit`, a `$skip`, a `$sort`): each buffer the cursor stage
+    // loads is pulled to its end.
+    let tail: Vec<&Bson> = pipeline
+        .iter()
+        .rev()
+        .take_while(|s| stage_name(s) != secantus_core::sbe::ENGINE_STAGE)
+        .collect();
+    let plain_tail = tail.iter().all(|s| {
+        matches!(
+            stage_name(s),
+            "$project" | "$unset" | "$addFields" | "$set" | "$replaceRoot" | "$replaceWith"
+        )
+    });
+    let reading_tail = plain_tail
+        || tail.iter().all(|s| {
+            matches!(stage_name(s), "$unwind" | "$match" | "$redact") || {
+                matches!(
+                    stage_name(s),
+                    "$project" | "$unset" | "$addFields" | "$set" | "$replaceRoot" | "$replaceWith"
+                )
+            }
+        });
+    // Behind the pushed stages the cursor stage's buffers of 32 groups, then
+    // twice as many, are loaded as the stages pull: every load's pings go
+    // over the one tracker, which counts on between loads and operations
+    // (measured 8.2.11, 2026-12-16: 2g + 2 pings yield as many times
+    // whatever the buffers, and 133, 0, 0, 64, 0, 0, 0, 0, 0, 5 over 100
+    // groups in batches of ten at one iteration). A tail that stops pulling
+    // early is not modelled.
+    let loads_again = behind > 0 && results >= CURSOR_STAGE_FIRST_BUFFER && !reading_tail;
     // The stages between the engine's markers, which the run noted if it
     // ran them: a `$lookup` among them is run apart and noted by no one.
     let mut inside = false;
@@ -2269,11 +2317,15 @@ fn settle_sbe_yields(
     });
     let mut pings = modelled.then_some(0usize);
     let mut until_last = 0usize;
+    // The pings made before the last stage's own groups.
+    let mut before_last = None;
     for (at, (name, out)) in ran.iter().enumerate() {
         pings = match (name.as_str(), pings) {
             ("$group" | "$count" | "$sortByCount" | "$bucket", Some(n)) => {
                 if Some(at) != last_hash {
                     until_last = n + out + 1;
+                } else {
+                    before_last = Some(n);
                 }
                 Some(n + out + 1)
             }
@@ -2284,6 +2336,7 @@ fn settle_sbe_yields(
     }
     let open = cursor_id != 0;
     let mut carried = None;
+    let mut loads_pinged = false;
     match pings {
         Some(n) if drained && !loads_again && deadline::is_sbe_front_pinged() => {
             deadline::work_units(n as i64)?;
@@ -2305,6 +2358,22 @@ fn settle_sbe_yields(
             deadline::work_units(n as i64)?;
             carried = Some((deadline::yield_pings(), true));
         }
+        // More groups than the first buffer holds, the stages behind them
+        // plain: the pings before the last stage's groups fall in the
+        // command, and the groups' own as each buffer loads (the caller's,
+        // over the tracker this keeps).
+        Some(_)
+            if open
+                && behind > 0
+                && results >= CURSOR_STAGE_FIRST_BUFFER
+                && plain_tail
+                && before_last.is_some()
+                && deadline::is_sbe_front_pinged() =>
+        {
+            deadline::work_units(before_last.unwrap_or(0) as i64)?;
+            carried = Some((deadline::yield_pings(), true));
+            loads_pinged = true;
+        }
         Some(n) if open && behind == 0 && deadline::is_sbe_front_pinged() => {
             // A blocking last stage (`$sortByCount`, `$bucket`: the sort
             // behind the groups) takes every group for the first batch,
@@ -2320,7 +2389,7 @@ fn settle_sbe_yields(
         }
         _ => deadline::yields_unmodelled(),
     }
-    Ok((groups, carried))
+    Ok((groups, carried, loads_pinged))
 }
 
 pub(crate) fn aggregate_inline(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {

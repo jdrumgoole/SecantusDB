@@ -2045,6 +2045,12 @@ fn stream_find(
             None => return Ok(None),
         },
     };
+    // Under a query setting's `queryFramework: "sbe"` the cursor is SBE's:
+    // its pings are the slot-based stages' and its tracker goes on between
+    // its batches.
+    if asked.sbe {
+        stream.finds_as_sbe();
+    }
     // A plan mongod chose by trial: what the winner returned in it is
     // buffered when the command runs, and the read goes on from there.
     if let Some(trial) = trial {

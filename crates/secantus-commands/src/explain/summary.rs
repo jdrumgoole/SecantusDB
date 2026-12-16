@@ -265,6 +265,33 @@ fn plan_info_with(
         "aggregate" => {
             let pipeline: Vec<Bson> = stages.iter().cloned().map(Bson::Document).collect();
             let hoisted = super::hoist::hoist_matches(&pipeline);
+            // A `$sort` on the meta field that opens a time-series pipeline
+            // goes into the cursor over the buckets and absorbs no `$limit`
+            // behind a `$set` (`[$sort {m}, $match {v}, $set, $limit 7,
+            // $group]` is classic and `[..., $limit 7, $set, $group]` is
+            // SBE's; measured 8.2.11, 2026-12-16): the engine is told from
+            // the stages as the sort leaves them, as the read of the buckets
+            // tells it (RM-1130).
+            let hoisted = storage
+                .get_collection_options(db, &s.coll)
+                .ok()
+                .and_then(|o| crate::timeseries::Fields::of(&o))
+                .and_then(|f| {
+                    let meta = f.meta?;
+                    let sort = pipeline
+                        .first()?
+                        .as_document()?
+                        .get_document("$sort")
+                        .ok()?;
+                    sort.keys()
+                        .all(|k| crate::agg_stream::root(k) == meta)
+                        .then(|| {
+                            let mut stages = vec![pipeline[0].clone()];
+                            stages.extend(super::hoist::hoist_matches(&pipeline[1..]));
+                            stages
+                        })
+                })
+                .unwrap_or(hoisted);
             let collation = crate::util::effective_collation(storage, db, &s.coll, request)
                 .ok()
                 .flatten();

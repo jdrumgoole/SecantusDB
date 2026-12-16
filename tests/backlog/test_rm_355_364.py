@@ -6333,15 +6333,79 @@ def test_a_time_series_read_behind_a_descending_meta_sort_within_bounds_counts_f
     assert answers["rust"] == answers["mongod"]
 
 
-@pytest.mark.backlog("RM-363")
+@pytest.mark.backlog_fixed("RM-363")
+@pytest.mark.parametrize(
+    "pipeline",
+    [
+        [{"$sort": {"m": 1}}, _LT, _SET, {"$skip": 2}, {"$limit": 7}, _TOTAL],
+        [{"$sort": {"m": 1}}, _LT, _SET, {"$skip": 2}, {"$limit": 7}, {"$count": "n"}],
+        [{"$sort": {"m": -1}}, _LT, _SET, {"$skip": 2}, {"$limit": 7}, _TOTAL],
+        [{"$sort": {"m": 1}}, _LT, _SET, {"$skip": 30}, {"$limit": 70}, _TOTAL],
+        [{"$sort": {"m": 1}}, _LT, {"$unset": "z"}, {"$skip": 2}, {"$limit": 7}, _TOTAL],
+        [{"$sort": {"m": 1}}, _LT, _SET, {"$skip": 2}, {"$limit": 7}, _PROJ_V, _TOTAL],
+        [{"$sort": {"m": 1}}, _LT, {"$skip": 2}, _SET, {"$limit": 7}, _TOTAL],
+        [{"$sort": {"m": 1}}, _LT, _SET, {"$set": {"y": 1}}, {"$skip": 2}, {"$limit": 7}, _TOTAL],
+        [{"$sort": {"m": 1}}, _LT, _SET, {"$skip": 2}, {"$limit": 7}, {"$limit": 50}, _TOTAL],
+        # No `$skip` (or one of 0, which the optimizer erases), no swap: the
+        # classic buffers and engine.
+        [{"$sort": {"m": 1}}, _LT, _SET, {"$limit": 9}, {"$skip": 2}, _TOTAL],
+        [{"$sort": {"m": 1}}, _LT, _SET, {"$skip": 0}, {"$limit": 7}, _TOTAL],
+        # A `$match` between them is in the way of the swap.
+        [{"$sort": {"m": 1}}, _LT, _SET, {"$match": {"z": 1}}, {"$skip": 2}, {"$limit": 7}, _TOTAL],
+    ],
+    ids=str,
+)
 def test_a_time_series_group_behind_a_skip_and_a_limit_after_a_set_counts_the_slot_based_rows(
-    rust_mongo: Any, mongod_rs: Any
+    rust_mongo: Any, mongod_rs: Any, pipeline: list
 ) -> None:
-    """Gap: mongod swaps the `$skip` of `[$sort {m}, $match {v}, $set, $skip
-    2, $limit 7, $group]` into a `$limit` of 9 behind the `$set` and runs the
-    stages up to the `$group` in the slot-based engine, 16 of 300 buckets
-    (measured 8.2.11, 2026-12-16); this server prints no count."""
-    pipeline = [{"$sort": {"m": 1}}, _LT, _SET, {"$skip": 2}, {"$limit": 7}, _TOTAL]
+    """mongod reads the `$skip` and `$limit` of `[$sort {m}, $match {v}, $set,
+    $skip 2, $limit 7, $group]` as a `$limit` of 9 ahead of the `$set` and
+    runs the stages up to the `$group` in the slot-based engine, 16 of 300
+    buckets (measured 8.2.11, 2026-12-16); this server printed no count. A
+    `$limit` written behind the `$set` is read in the classic engine's
+    buffers, 32, and names that engine."""
     got = _both(rust_mongo, mongod_rs, lambda d: list(d.ts.aggregate(pipeline)), _many_series)
-    answers = {s: [_counts(a) for _, a in lines] for s, (lines, _) in got.items()}
-    assert answers["rust"] == answers["mongod"]
+    answers = {
+        s: [{**_counts(a), "engine": a.get("queryFramework")} for _, a in lines]
+        for s, (lines, _) in got.items()
+    }
+    for ours, theirs in zip(answers["rust"], answers["mongod"], strict=True):
+        assert ours["engine"] == theirs["engine"], answers
+        assert "docsExamined" not in ours or ours == theirs, answers
+    # What this server models it counts: the plain `$set` shapes.
+    if pipeline[2] == _SET and pipeline[3] == {"$skip": 2} and len(pipeline) == 6:
+        assert answers["rust"] == answers["mongod"], answers
+
+
+@pytest.mark.backlog_fixed("RM-10043")
+@pytest.mark.parametrize(
+    "pipeline",
+    [
+        [{"$sort": {"m": 1}}, _LT, {"$limit": 7}, _SET, _TOTAL],
+        [{"$sort": {"m": 1}}, _LT, {"$limit": 7}, _SET, {"$count": "n"}],
+        [{"$sort": {"m": -1}}, _LT, {"$limit": 7}, _SET, _TOTAL],
+        [{"$sort": {"m": 1}}, _LT, {"$limit": 7}, {"$unset": "v"}, _TOTAL],
+        [{"$sort": {"m": 1}}, _LT, {"$limit": 7}, _SET, {"$limit": 3}, _TOTAL],
+        [{"$sort": {"m": 1}}, _LT, {"$limit": 100}, _SET, {"$limit": 7}, _TOTAL],
+        [{"$sort": {"m": 1}}, _LT, {"$limit": 7}, _SET, {"$group": {"_id": "$m"}}],
+        [{"$sort": {"m": 1}}, _LT, {"$limit": 7}, _SET, {"$unwind": "$v"}, _TOTAL],
+        [{"$sort": {"m": 1}}, _LT, {"$limit": 7}, _SET, _PROJ_V],
+        # A `$set` ahead of the `$limit` leaves the slot-based engine.
+        [{"$sort": {"m": 1}}, _LT, _SET, {"$limit": 7}, _TOTAL],
+    ],
+    ids=str,
+)
+def test_a_time_series_group_behind_a_set_after_a_sort_match_and_limit_names_mongods_engine(
+    rust_mongo: Any, mongod_rs: Any, pipeline: list
+) -> None:
+    """Gap: `[$sort {m}, $match {v}, $limit 7, $set, $group]` runs in the
+    engine mongod 8.2.11 names `sbe` (measured 2026-12-16); this server
+    printed `classic`."""
+    got = _both(rust_mongo, mongod_rs, lambda d: list(d.ts.aggregate(pipeline)), _many_series)
+    answers = {
+        s: [{**_counts(a), "engine": a.get("queryFramework")} for _, a in lines]
+        for s, (lines, _) in got.items()
+    }
+    for ours, theirs in zip(answers["rust"], answers["mongod"], strict=True):
+        assert ours["engine"] == theirs["engine"], answers
+        assert "docsExamined" not in ours or ours == theirs, answers

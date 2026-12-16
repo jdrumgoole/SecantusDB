@@ -626,11 +626,10 @@ def test_a_yield_inside_the_cursor_stage_takes_a_second_admission(
 
 def test_groups_read_through_a_cursor_stage_load_in_buffers(servers: dict[str, Any]) -> None:
     """Behind the pushed stages a cursor stage loads buffers of 32 results,
-    and mongod's tracker starts again at each load: at more than one
-    iteration 32 or more results are not counted (no `numYields`), fewer are
-    one load, whose pings are counted; at one iteration every ping yields
-    and the restarts change nothing. With no stage behind them there is no cursor stage and the
-    groups ping as the batch pulls them, whatever their number."""
+    and one tracker counts the pings of every load (measured 8.2.11,
+    2026-12-16: 2g + 2 pings, so as many yields whatever the buffers). With
+    no stage behind them there is no cursor stage and the groups ping as the
+    batch pulls them, whatever their number."""
     for iterations in (1, 3):
         _set(servers, iterations)
         for n in (5, 31, 100):
@@ -638,13 +637,10 @@ def test_groups_read_through_a_cursor_stage_load_in_buffers(servers: dict[str, A
                 op = _pipeline([{"$group": {"_id": "$x", "c": {"$sum": 1}}}, *tail])
                 rust = _yields(servers["rust"], False, n, op, False)
                 mongod = _yields(servers["mongod"], True, n, op, False)
-                if tail and n >= 32 and iterations > 1:
-                    assert rust[0][1] is None and mongod[0][1] is not None, (n, rust, mongod)
-                else:
-                    same(
-                        {"i": iterations, "n": n, "tail": bool(tail), "answer": rust},
-                        {"i": iterations, "n": n, "tail": bool(tail), "answer": mongod},
-                    )
+                same(
+                    {"i": iterations, "n": n, "tail": bool(tail), "answer": rust},
+                    {"i": iterations, "n": n, "tail": bool(tail), "answer": mongod},
+                )
 
 
 _KEYED = [{"$group": {"_id": "$x", "a": {"$push": "$y"}}}]
