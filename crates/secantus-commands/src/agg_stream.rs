@@ -4407,6 +4407,7 @@ fn distinct_group(
         cursor.unions.clear();
         cursor.whole = true;
     }
+    cursor.loads_only = true;
     Ok(Some((cursor, vec![index])))
 }
 
@@ -4523,6 +4524,10 @@ struct AggStream {
     /// classic engine: each cursor-stage refill takes the global lock, as
     /// mongod's does, and a `getMore` takes none of its own (RM-360).
     modelled: bool,
+    /// Its cursor stage loads buffers, each a global lock, though its
+    /// interrupt checks are not counted (RM-355): a `$group` answered from a
+    /// DISTINCT_SCAN.
+    loads_only: bool,
     /// The collection is there, so mongod's pipeline has a cursor stage
     /// whose buffers take the global lock and whose `getNext`s tick; over a
     /// collection that is not there it has none (measured 8.2.11
@@ -4771,6 +4776,7 @@ impl AggStream {
             geo_near: None,
             modelled: false,
             cursor_stage: true,
+            loads_only: false,
             nothing_there: false,
             counted: false,
             in_plan: 0,
@@ -5769,7 +5775,7 @@ impl AggStream {
                         // for each refill (`DocumentSourceCursor::loadBatch`):
                         // the global IS, its ticket, and the check the
                         // lock's grant makes (RM-360).
-                        if self.modelled && self.cursor_stage {
+                        if (self.modelled || self.loads_only) && self.cursor_stage {
                             crate::lock_manager::let_statement_ticket_go();
                             crate::lock_manager::global_read()?;
                         }

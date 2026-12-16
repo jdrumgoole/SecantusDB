@@ -395,12 +395,6 @@ _SBE_UNMODELLED: list[tuple[str, list[dict], bool]] = [
 ]
 
 
-#: Shapes whose pings are mongod's but whose execution admissions are not,
-#: with no yield at all (measured 2026-12-15, `tasks/backlog-rust-mongodb.md`
-#: under RM-355): `numYields` alone is compared.
-_ADMISSIONS_DIFFER = {"group_unwind", "index_covered"}
-
-
 def _pipeline(pipeline: list[dict], **kw: Any) -> Callable[[Any], Any]:
     def op(db: Any) -> None:
         list(db.c.aggregate(pipeline, **kw))
@@ -422,8 +416,6 @@ def test_a_slot_based_pipeline_pings_from_its_stages(
             "rust": _yields(servers["rust"], False, n, _pipeline(pipeline), index),
             "mongod": _yields(servers["mongod"], True, n, _pipeline(pipeline), index),
         }
-        if name in _ADMISSIONS_DIFFER:
-            got = {k: [v[0][:2], v[-1]] for k, v in got.items()}
         same({"n": n, "answer": got["rust"]}, {"n": n, "answer": got["mongod"]})
 
 
@@ -540,3 +532,53 @@ def test_groups_read_through_a_cursor_stage_load_in_buffers(servers: dict[str, A
                         {"i": iterations, "n": n, "tail": bool(tail), "answer": rust},
                         {"i": iterations, "n": n, "tail": bool(tail), "answer": mongod},
                     )
+
+
+_KEYED = [{"$group": {"_id": "$x", "a": {"$push": "$y"}}}]
+
+#: `(name, pipeline, index)`: a cursor stage between a group and the client.
+_GROUP_LOADS: list[tuple[str, list[dict], bool]] = [
+    ("group_unwind", [*_KEYED, {"$unwind": "$a"}], False),
+    ("group_match", [_GROUP, {"$match": {"c": {"$gt": 0}}}], False),
+    ("group_match_nothing", [_GROUP, {"$match": {"c": {"$gt": 99}}}], False),
+    ("group_redact", [{"$group": {"_id": "$x"}}, {"$redact": "$$KEEP"}], False),
+    ("group_unwind_limit", [*_KEYED, {"$unwind": "$a"}, {"$limit": 2}], False),
+    ("group_match_limit", [_GROUP, {"$match": {"c": {"$gt": 0}}}, {"$limit": 3}], False),
+    ("group_unwind_addfields", [*_KEYED, {"$unwind": "$a"}, {"$addFields": {"q": 1}}], False),
+    ("group_addfields_unwind", [*_KEYED, {"$addFields": {"q": 1}}, {"$unwind": "$a"}], False),
+    ("covered_group", [{"$match": {"x": {"$gte": 0}}}, {"$group": {"_id": "$x"}}], True),
+    ("covered_group_lt", [{"$match": {"x": {"$lt": 4}}}, {"$group": {"_id": "$x"}}], True),
+    (
+        "covered_group_addfields",
+        [{"$match": {"x": {"$gte": 0}}}, {"$group": {"_id": "$x"}}, {"$addFields": {"q": 1}}],
+        True,
+    ),
+    (
+        "covered_group_first",
+        [{"$match": {"x": {"$gte": 0}}}, {"$group": {"_id": "$x", "f": {"$first": "$x"}}}],
+        True,
+    ),
+    ("covered_group_sorted", [{"$sort": {"x": 1}}, {"$group": {"_id": "$x"}}], True),
+    ("covered_group_unfiltered", [{"$group": {"_id": "$x"}}], True),
+]
+
+
+@pytest.mark.parametrize(
+    ("name", "pipeline", "index"), _GROUP_LOADS, ids=[s[0] for s in _GROUP_LOADS]
+)
+def test_a_group_read_through_the_cursor_stage_takes_an_admission_for_each_buffer(
+    servers: dict[str, Any], name: str, pipeline: list[dict], index: bool
+) -> None:
+    """A classic stage behind a slot-based `$group`, and a `$group` answered
+    from a DISTINCT_SCAN (a classic read), read the groups through the cursor
+    stage: one global lock and one execution admission for each buffer of 32
+    groups, then twice as many (measured 8.2.11, 2026-12-16: 3, 4 and 5
+    admissions over 5, 40 and 100 groups, where this server took 2). Its
+    interrupt checks are not compared: this server prints none for these."""
+    _set(servers, -1)
+    for n in (0, 5, 40, 100):
+        got = {
+            "rust": _yields(servers["rust"], False, n, _pipeline(pipeline), index),
+            "mongod": _yields(servers["mongod"], True, n, _pipeline(pipeline), index),
+        }
+        same({"n": n, "answer": got["rust"]}, {"n": n, "answer": got["mongod"]})
