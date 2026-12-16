@@ -332,14 +332,19 @@ _RATE_LIMITER = (
 )
 
 
-def _hello_on_a_new_connection(address: tuple[str, int]) -> bool:
-    """Open a connection and send it `hello`: whether it was answered."""
+def _hello_on_a_new_connection(
+    address: tuple[str, int], together: threading.Barrier | None = None
+) -> bool:
+    """Open a connection and send it `hello`: whether it was answered. With
+    `together`, the connect waits until every thread of the barrier is ready."""
     import socket
     import struct
 
     import bson
 
     body = bson.encode({"hello": 1, "$db": "admin"})
+    if together is not None:
+        together.wait(10)
     with socket.create_connection(address, timeout=10) as s:
         s.sendall(
             struct.pack("<iiii", 21 + len(body), 1, 0, 2013) + struct.pack("<I", 0) + b"\x00" + body
@@ -371,10 +376,20 @@ def test_the_connection_rate_limiter_is_reported(servers: dict) -> None:
         )
         try:
             threads, answered = [], []
+            # The three connect together, to the IP literal on both servers.
+            # `client.address` is the member's name from its `hello`:
+            # `localhost` on `secantusd-mdb` (a bare `replSetInitiate`, as
+            # mongod 8.2.11 names it, measured 2026-12-16) against the
+            # `127.0.0.1` this harness initiates mongod with. A name makes
+            # each connect try `::1` first, so the three arrive apart and the
+            # limiter's one token is spent between them, not by them
+            # together (the intermittent failure).
+            at = ("127.0.0.1", client.address[1])
+            together = threading.Barrier(3)
             for _ in range(3):
                 t = threading.Thread(
-                    target=lambda out=answered, at=client.address: out.append(
-                        _hello_on_a_new_connection(at)
+                    target=lambda out=answered, at=at, together=together: out.append(
+                        _hello_on_a_new_connection(at, together)
                     )
                 )
                 threads.append(t)

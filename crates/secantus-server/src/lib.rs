@@ -25,7 +25,6 @@ mod transport;
 
 pub use config::{ConfigOverrides, ResolvedConfig};
 
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener};
@@ -55,8 +54,8 @@ const READ_POLL: Duration = Duration::from_millis(250);
 
 /// How often the FTDC collector wakes to look at its parameters.
 const FTDC_POLL: Duration = Duration::from_millis(20);
-/// The longest the accept loop waits in its listeners before it runs its
-/// housekeeping. A connection wakes it at once (RM-960), as does `stop`.
+/// The longest the accept loop waits in its listeners before it looks at
+/// the stop flag again. A connection wakes it at once (RM-960), as does `stop`.
 const ACCEPT_WAIT: Duration = Duration::from_millis(250);
 /// Default for [`ServerConfig::message_read_timeout`]: an in-progress message
 /// must fully arrive within 10 minutes of its first byte. Generous enough that
@@ -850,6 +849,7 @@ pub fn bind(
 
     let step = Instant::now();
     let accept_shared = shared.clone();
+    start_periodic_jobs(&shared);
     let accept = thread::spawn(move || accept_loop(listeners, accept_shared));
     times.start_up_transport_layer = step.elapsed();
     // mongod ends its start with a summary of each step's time (RM-305).
@@ -1259,67 +1259,134 @@ fn bind_listeners(addr: &str) -> io::Result<(Vec<TcpListener>, Vec<String>)> {
     Ok((listeners, skipped))
 }
 
-/// The periodic work the listener's thread does between accepts, and while
-/// a failpoint holds one.
-struct Housekeeping {
-    reaped: Cell<std::time::Instant>,
-    sessions_refreshed: Cell<std::time::Instant>,
+/// How often a periodic job wakes to look at the stop flag and its period.
+const JOB_POLL: Duration = Duration::from_millis(20);
+
+/// mongod's `PeriodicRunner` job: `run` every `period` until the server
+/// stops, on a thread of its own, so the accept loop only accepts. The
+/// period is read after each run, as `PeriodicJobAnchor::setPeriod` moves it.
+fn spawn_periodic_job(
+    shared: &Arc<Shared>,
+    name: &str,
+    period: impl Fn(&Shared) -> Duration + Send + 'static,
+    run: impl Fn(&Shared) + Send + 'static,
+) {
+    // Counted before it starts, so a `stop` straight after cannot miss it:
+    // the job holds the storage until it exits.
+    let guard = ConnGuard::new(shared.active.clone());
+    let shared = shared.clone();
+    let spawned = thread::Builder::new()
+        .name(name.to_string())
+        .spawn(move || {
+            let mut next = Instant::now() + period(&shared);
+            while !shared.stop.load(Ordering::SeqCst) {
+                let now = Instant::now();
+                if now < next {
+                    thread::sleep((next - now).min(JOB_POLL));
+                    continue;
+                }
+                run(&shared);
+                next = Instant::now() + period(&shared);
+            }
+            drop(shared);
+            drop(guard);
+        });
+    if let Err(e) = spawned {
+        eprintln!("cannot start the {name} job: {e}");
+    }
 }
 
-impl Housekeeping {
-    fn new() -> Self {
-        let now = std::time::Instant::now();
-        Self {
-            reaped: Cell::new(now),
-            sessions_refreshed: Cell::new(now),
-        }
+/// mongod's periodic jobs, each on its own thread as `PeriodicRunner` runs
+/// them: `abortExpiredTransactions` (every `transactionLifetimeLimitSeconds`
+/// / 2, between 1 and 60 seconds), and the logical session cache's
+/// `LogicalSessionCacheRefresh` and `LogicalSessionCacheReap`, both every
+/// `logicalSessionRefreshMillis` and neither started under
+/// `disableLogicalSessionCacheRefresh`. A failure is logged, as mongod logs
+/// it, and the next run tries again.
+fn start_periodic_jobs(shared: &Arc<Shared>) {
+    // A transaction nobody ends is aborted when its lifetime runs out,
+    // whether or not another request ever touches the registry: a writer
+    // blocked on one of its documents is waiting for exactly that.
+    spawn_periodic_job(
+        shared,
+        "abortExpiredTransactions",
+        |shared| {
+            let half = Duration::from_secs_f64(shared.transactions.lifetime_seconds() / 2.0);
+            half.clamp(Duration::from_secs(1), Duration::from_secs(60))
+        },
+        |shared| shared.transactions.reap(),
+    );
+    let refresh_period = |shared: &Shared| {
+        let every = shared
+            .server_params
+            .number(
+                "logicalSessionRefreshMillis",
+                secantus_commands::logical_sessions::DEFAULT_REFRESH_MILLIS,
+            )
+            .max(1);
+        Duration::from_millis(every as u64)
+    };
+    if shared
+        .server_params
+        .flag("disableLogicalSessionCacheRefresh", false)
+    {
+        return;
     }
-
-    fn run_if_due(&self, shared: &Shared) {
-        // A transaction nobody ends is aborted when its lifetime runs out,
-        // whether or not another request ever touches the registry: a writer
-        // blocked on one of its documents is waiting for exactly that.
-        if self.reaped.get().elapsed() < Duration::from_secs(1) {
-            return;
-        }
-        self.reaped.set(std::time::Instant::now());
-        shared.transactions.reap();
-        // mongod's logical session cache refreshes and reaps every
-        // `logicalSessionRefreshMillis`. A failure is logged, as
-        // mongod logs a failed refresh, and the next run tries again.
-        let mut sessions_refreshed = self.sessions_refreshed.get();
-        if let Err(e) = secantus_commands::logical_sessions::run_if_due(
-            shared.storage.as_ref(),
-            &shared.server_params,
-            Some(&shared.cursors),
-            Some(&shared.transactions),
-            Some(&shared.top_stats),
-            &mut sessions_refreshed,
-        ) {
-            shared.logs.log(
-                LogEntry::new(
-                    "W",
-                    "CONTROL",
-                    20710,
-                    "LogicalSessionCacheRefresh",
-                    "Failed to refresh session cache, will try again at the next refresh interval",
-                )
-                .attr(doc! {"error": format!("{e:?}")}),
-            );
-        }
-        self.sessions_refreshed.set(sessions_refreshed);
-    }
+    spawn_periodic_job(
+        shared,
+        "LogicalSessionCacheRefresh",
+        refresh_period,
+        |shared| {
+            if let Err(e) = secantus_commands::logical_sessions::refresh(
+                shared.storage.as_ref(),
+                &shared.server_params,
+                Some(&shared.cursors),
+                Some(&shared.top_stats),
+            ) {
+                shared.logs.log(
+                    LogEntry::new(
+                        "W",
+                        "CONTROL",
+                        20710,
+                        "LogicalSessionCacheRefresh",
+                        "Failed to refresh session cache, will try again at the next refresh interval",
+                    )
+                    .attr(doc! {"error": format!("{e:?}")}),
+                );
+            }
+        },
+    );
+    spawn_periodic_job(
+        shared,
+        "LogicalSessionCacheReap",
+        refresh_period,
+        |shared| {
+            if let Err(e) = secantus_commands::logical_sessions::reap(
+                shared.storage.as_ref(),
+                &shared.server_params,
+                Some(&shared.transactions),
+                Some(&shared.top_stats),
+            ) {
+                shared.logs.log(
+                    LogEntry::new(
+                        "W",
+                        "CONTROL",
+                        20711,
+                        "LogicalSessionCacheReap",
+                        "Failed to reap transaction table",
+                    )
+                    .attr(doc! {"error": format!("{e:?}")}),
+                );
+            }
+        },
+    );
 }
 
 fn accept_loop(listeners: Vec<Listener>, shared: Arc<Shared>) {
     use secantus_commands::failpoints::{HANG_BEFORE_ACCEPT, HANG_DURING_ACCEPT};
-    let housekeeping = Housekeeping::new();
     let pause = |name: &str| {
         if let Some(failpoints) = &shared.failpoints {
-            failpoints.pause_while_set(name, || {
-                housekeeping.run_if_due(&shared);
-                shared.stop.load(Ordering::SeqCst)
-            });
+            failpoints.pause_while_set(name, || shared.stop.load(Ordering::SeqCst));
         }
     };
     // Whether each listener's accept has started and has no connection yet.
@@ -1327,7 +1394,6 @@ fn accept_loop(listeners: Vec<Listener>, shared: Arc<Shared>) {
     #[cfg(target_os = "linux")]
     let first_tcp = listeners.iter().position(|l| l.tcp().is_some());
     while !shared.stop.load(Ordering::SeqCst) {
-        housekeeping.run_if_due(&shared);
         // Every listener is polled in turn; the loop sleeps only when none
         // had a connection waiting.
         let mut idle = true;
@@ -1414,7 +1480,7 @@ fn accept_loop(listeners: Vec<Listener>, shared: Arc<Shared>) {
         }
         // mongod waits in its listeners' accept and takes a connection the
         // moment it arrives; this waits on their descriptors the same way,
-        // waking for the next housekeeping run and for `stop`.
+        // waking for `stop`.
         if idle {
             transport::wait_for_connection(&listeners, &shared.accept_wake, ACCEPT_WAIT);
         }
