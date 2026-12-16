@@ -25,7 +25,8 @@ by 125 to 200 ms.
 #### Fixed
 
 - `--cache-size` defaults to mongod's: half of the memory after the first 1 GB,
-  at least 256 MB (4 GB where the memory cannot be read, as before).
+  at least 256 MB (4 GB where the memory cannot be read, as before). Closes
+  RM-136, which Joe decided on 2026-11-16.
 - A `dbCheck` run buffers its health log records for a writer thread, which
   inserts them in order and writes what is left before the server stops, as
   mongod's does. A record is in `local.system.healthlog` a moment after the run

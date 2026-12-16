@@ -3268,13 +3268,6 @@ above was of a fixed limit; the tail under probing is not yet measured.
 
 ### Where to go next
 
-- [ ] **Cache defaulting** — the daemon caps at 4G; the sweep shows the tail is
-  governed by cache headroom versus write rate, so the default deserves
-  revisiting (and documenting) rather than being a fixed number.
-  **Decided (Joe, 2026-11-16): adopt mongod's rule -- the larger of 50% of (RAM - 1 GB) and 256 MB -- and document it.**
-  Backlog-ID: RM-136
-  Verify: none -- cache-size default decision
-
 Reproduce any of this with `do-client --slow-ms 5` (see `bench/DO_CLUSTER.md`
 "Diagnosing a tail"). Relates to `tasks/wt-concurrency-plan.md`.
 
