@@ -1414,7 +1414,17 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     };
                     leading_guard = Some(
                         secantus_core::aggregate::leading_sort(
-                            crate::explain::order::sorts_in_memory(storage, &first_read),
+                            if read_pipeline
+                                .first()
+                                .is_some_and(|s| stage_name(s) == "$sort")
+                            {
+                                crate::explain::order::pushed_meta_sort_in_memory(
+                                    storage,
+                                    &first_read,
+                                )
+                            } else {
+                                crate::explain::order::sorts_in_memory(storage, &first_read)
+                            },
                             sbe_read,
                         )
                         .with_input(input),
@@ -1453,8 +1463,31 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 // Reduce the leading $skip/$limit/$match prefix over raw BSON so
                 // only the survivors that reach the first heavier stage are
                 // decoded (tasks/rust-perf-findings.md).
+                let read_whole = bytes.len();
                 let (reduced, remaining) =
                     reduce_raw_prefix(bytes, &rest, &vars, collation.as_ref());
+                // Stages behind the plan read it through a cursor stage,
+                // which loads buffers of 32 results, then twice as many, and
+                // starts the plan executor's yield tracker again at the end
+                // of each (`releaseAllAcquiredResources`, r8.2.11): this read
+                // took the whole result at once, so with more than one
+                // iteration its pings are not split into loads, and its
+                // `numYields` is not known past the first buffer (RM-355).
+                if !remaining.is_empty()
+                    && !sbe_read
+                    && read_whole >= CURSOR_STAGE_FIRST_BUFFER
+                    && secantus_core::deadline::yield_iterations() > 1
+                    && !crate::explain::query_layer_takes_whole(
+                        storage,
+                        &ctx.db_name,
+                        c,
+                        &read_pipeline,
+                        hint,
+                        collation.as_ref(),
+                    )
+                {
+                    secantus_core::deadline::yields_unmodelled();
+                }
                 // `{$meta: "recordId"}` / `{$meta: "indexKey"}` where mongod
                 // answers them: read from fields the documents are given here.
                 let mut remaining = remaining;

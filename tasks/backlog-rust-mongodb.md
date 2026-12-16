@@ -563,15 +563,22 @@ These are explicit non-goals. Don't add them without a reason.
         inside a cursor stage's buffer load takes a second admission
         (`count_retake`;
         `test_a_yield_inside_the_cursor_stage_takes_a_second_admission`).
-        Still open, measured 2026-12-15 on mongod 8.2.11:
-        - the yield tracker starts again at each buffer a cursor stage
-          loads (`restoreState`), which this server does not: `[{$addFields}]`
-          over 100 documents at 10 iterations yields 9 on mongod (loads of
-          32, 64 and 5 pings: 3 + 6 + 0), 10 here, and 3 iterations 32
-          against 33;
-        - a `findAndModify` yield takes one admission, as an `update`'s
-          does: two yields move a 4-admission command to 6 on mongod, to 8
-          here;
+        Closed 2026-12-16 (`tests/mongod_live/test_yield_iterations.py`): the
+        plan executor's tracker starts again at the end of each cursor-stage
+        buffer load (`releaseAllAcquiredResources` detaches and reattaches the
+        executor, and `reattachToOperationContext` calls `resetTimer`, r8.2.11:
+        `[{$addFields}]` over 100 documents at 10 iterations is 9 yields, 3 + 6
+        + 0), and a `findAndModify` yield returns and takes its plan's locks
+        and ticket as an `update`'s does (one admission, not two; the
+        retryable write's session rows are put back uncounted). A whole read
+        behind a cursor stage that blocks (`[{$addFields}, {$sort}]`,
+        `{$group}`, `{$count}`) is read at once here, so from 32 results at
+        more than one iteration it prints no `numYields` (mongod 9 where one
+        continuous tracker gives 10); its admissions stay one too many then.
+        Still open, measured 2026-12-15 and 2026-12-16 on mongod 8.2.11:
+        - a `findAndModify` of 30 documents at one iteration counts 177
+          interrupt checks on mongod and 176 here (every other iteration
+          count matches);
         - `[{$group}, {$unwind}]` and a covered `[{$match}, {$group: {_id:
           "$x"}}]` over an index take 3 execution admissions on mongod
           with no yield, 2 here;
@@ -1531,12 +1538,20 @@ These are explicit non-goals. Don't add them without a reason.
         no `$limit` (300)). Still not read as mongod reads it
         (measured 2026-12-16), and printing NO count, never a wrong one
         (`test_a_time_series_read_it_does_not_model_prints_no_count_rather_
-        than_a_wrong_one`), among them a `$sort` on `m` ahead of a `$match`
-        on measurements, a `$limit` and an inclusion `$project` (16 of 300
-        buckets, the slot-based engine's buffer of 32 rows;
-        `..._beside_stages_still_open`), which also prints `hasSortStage`
-        where mongod prints none, and a `$match` that is an `$or` of the meta field and measurements behind
-        the sort. (Closed 2026-12-16: a `$sort` on `m` ahead of an inclusion
+        than_a_wrong_one`), among them a `$match` that is an `$or` of the meta
+        field and measurements behind the sort (measured 2026-12-16: 32 of 300
+        buckets in the classic engine for a `$limit` of 7, 11 in the
+        slot-based engine with a `$project` or `$group` behind the `$limit`;
+        `test_a_time_series_sort_on_meta_beside_an_or_of_meta_and_measurements_
+        counts_its_rows`), and a `$set` ahead of the `$limit` with an inclusion
+        `$project` after it, which mongod runs classic (32 buckets) where this
+        server's `queryFramework` says `sbe`. (Closed 2026-12-16: a `$sort` on
+        `m` ahead of a `$match` on measurements, a `$limit` and an inclusion
+        `$project`, read by the slot-based engine's buffers of 32, 64, ... rows
+        (16 of 300 buckets for a `$limit` of 7, 48 for 70, 112 for a first batch
+        of 101), and an exclusion `$project` in the classic buffers of 32
+        buckets, with no `hasSortStage` and mongod's `planSummary`
+        (`..._reads_its_rows_in_buffers`).) (Closed 2026-12-16: a `$sort` on `m` ahead of an inclusion
         `$project` (96 then 204 as a bare sort, 51 then 249 beside a `$match`
         on measurements, which the optimizer moves ahead of the `$project`)
         and ahead of a `$match` that names the meta field too (the default
@@ -1557,7 +1572,7 @@ These are explicit non-goals. Don't add them without a reason.
       (A `$text` read is out of scope with text search, §4.)
       Measured 2026-11-30.
       Backlog-ID: RM-363
-      Verify: tests/backlog/test_rm_355_364.py::test_a_time_series_group_after_a_match_on_measurements_and_a_limit_beside_stages_still_open
+      Verify: tests/backlog/test_rm_355_364.py::test_a_time_series_sort_on_meta_beside_an_or_of_meta_and_measurements_counts_its_rows
 - [ ] **WiredTiger 11's interruptible cache wait is not on the line.**
       mongod 8.2.11's WiredTiger splits a cache wait into the share spent
       in interruptible eviction (`timeWaitingMicros.cacheInterruptibleMicros`)

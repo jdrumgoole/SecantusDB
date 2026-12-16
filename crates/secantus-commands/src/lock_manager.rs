@@ -2429,6 +2429,7 @@ pub fn write_rounds(db: &str, coll: &str, n: usize) -> Option<Guard> {
         previous_owner: STATEMENT_OWNER.with(std::cell::Cell::get),
         previous_round: None,
         previous_running: RUNNING.with(|r| r.borrow().clone()),
+        yield_chain: round.clone(),
         chain: round,
         releases_at_yield: false,
     })
@@ -2577,6 +2578,11 @@ pub struct Guard {
     /// A yield lets the statement's locks go and takes them again, as
     /// mongod's plan executor does for a write (`update` and `delete`).
     releases_at_yield: bool,
+    /// The locks a yield returns: the statement's own chain, where the
+    /// rounds of its session's rows (`config.transactions`, the retryable
+    /// images) are taken for the write and not yet held at a yield of the
+    /// read.
+    yield_chain: Vec<(Resource, Mode)>,
 }
 
 /// The round an `update` or `delete` statement holds while it runs, taken
@@ -2674,6 +2680,10 @@ impl Guard {
         FIRST_STATEMENT_BASE.with(|b| {
             *b.borrow_mut() = per_statement.then(|| OP_LOCKS.with(|l| l.borrow().clone()))
         });
+        let modifies = matches!(
+            doc.keys().next().map(|k| k.to_ascii_lowercase()).as_deref(),
+            Some("findandmodify")
+        ) && !doc.contains_key("autocommit");
         let owner = lm.statement_owner();
         match acquire_chain(lm, owner, &chain) {
             Ok(()) => {
@@ -2694,8 +2704,38 @@ impl Guard {
                     previous_owner: STATEMENT_OWNER.with(|o| o.replace(Some(owner))),
                     previous_round: Some(previous_round),
                     previous_running: RUNNING.with(|r| r.replace(Some((lm.clone(), owner)))),
+                    // A `findAndModify`'s plan executor yields as an
+                    // `update`'s and a `delete`'s does: the locks go, and
+                    // with the global lock the ticket, and one admission
+                    // takes them again (two yields move a command of 4
+                    // admissions to 6; measured 8.2.11, 2026-12-16, RM-355).
+                    releases_at_yield: per_statement || modifies,
+                    yield_chain: if modifies {
+                        // The first grant of each lock of the plan's own:
+                        // the transition lock, the global lock, the database
+                        // and the collection (a retryable one's rows come
+                        // after).
+                        let own = statement_chain(doc, db);
+                        let mut seen: Vec<&Resource> = Vec::new();
+                        chain
+                            .iter()
+                            .filter(|(r, _)| {
+                                let plan = matches!(
+                                    r,
+                                    Resource::ReplicationStateTransition | Resource::Global
+                                ) || own.iter().any(|(o, _)| o == r);
+                                let fresh = plan && !seen.contains(&r);
+                                if fresh {
+                                    seen.push(r);
+                                }
+                                fresh
+                            })
+                            .cloned()
+                            .collect()
+                    } else {
+                        chain.clone()
+                    },
                     chain,
-                    releases_at_yield: per_statement,
                 }))
             }
             Err(_) => Some(Err(refused())),
@@ -2714,14 +2754,14 @@ impl Guard {
             return None;
         }
         let lm = self.lm.clone();
-        let chain = self.chain.clone();
+        let (chain, yielded) = (self.chain.clone(), self.yield_chain.clone());
         let (owner, release) = (self.owner, self.releases_at_yield);
         Some(secantus_core::deadline::yield_with(std::rc::Rc::new(
             move || {
                 if release && !secantus_core::deadline::storage_lock_held() {
-                    lm.yield_locks(owner, &chain)
+                    lm.yield_locks(owner, &chain, &yielded)
                 } else {
-                    lm.count_retake(Some(owner), &chain)
+                    lm.count_retake(Some(owner), &yielded)
                 }
             },
         )))
@@ -2751,18 +2791,40 @@ impl LockManager {
     /// again: a statement that yielded ten times took eleven (measured on
     /// mongod 8.2.11, 2026-12-15, `internalQueryExecYieldIterations`: 100,
     /// a 1,000-document `update_many`).
+    ///
+    /// `chain` is all the statement holds and `yielded` the locks of its
+    /// plan, which are the ones mongod's yield takes again and counts: a
+    /// retryable `findAndModify` holds its session's rows from its start
+    /// here, where mongod takes them for its write, after the yields, so
+    /// those are put back uncounted (RM-355).
     fn yield_locks(
         &self,
         owner: Owner,
         chain: &[(Resource, Mode)],
+        yielded: &[(Resource, Mode)],
     ) -> Result<(), MaxTimeMsExpired> {
         self.release_holds(owner, chain);
         let mut taken = Ok(());
-        for (resource, mode) in chain {
+        for (resource, mode) in yielded {
             taken = self.acquire(owner, resource, *mode);
             if taken.is_err() {
                 break;
             }
+        }
+        if taken.is_ok() && chain.len() > yielded.len() {
+            let mut rest: Vec<(Resource, Mode)> = chain.to_vec();
+            for held in yielded {
+                if let Some(i) = rest.iter().position(|r| r == held) {
+                    rest.remove(i);
+                }
+            }
+            let _quiet = Uncounted::new();
+            taken = secantus_core::deadline::without_counting(|| {
+                for (resource, mode) in &rest {
+                    self.acquire(owner, resource, *mode)?;
+                }
+                Ok(())
+            });
         }
         if taken.is_err() {
             // What the failed re-take got is let go with the statement.
