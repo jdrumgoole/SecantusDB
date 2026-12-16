@@ -502,7 +502,16 @@ def test_kill_op_ends_a_queued_db_check(rust_mongo: Any) -> None:
     assert (queued["command"], "secs_running" in queued) == ({}, False)
     client.admin.command({"killOp": 1, "op": queued["opid"]})
     _wait("still listed", lambda: len(_rows(client, **everything)) == 1, 5)
-    ours = [r for r in health.find().skip(skip) if r.get("namespace") == f"{DB}.other"]
+
+    def of_other() -> list:
+        return [r for r in health.find().skip(skip) if r.get("namespace") == f"{DB}.other"]
+
+    # mongod hands a health log record to a `DeferredWriter`, a thread pool of
+    # one (`HealthLog::log`, r8.2.11), so the record is written a moment
+    # after the run's row has gone from `currentOp`, on mongod as here (and
+    # a loaded machine stretches that moment): wait for it.
+    _wait("no failure record", lambda: bool(of_other()))
+    ours = of_other()
     assert [(r["severity"], r["scope"], r["operation"], r["msg"]) for r in ours] == [
         ("error", "cluster", "dbCheckBatch", "dbCheck failed")
     ]
@@ -510,7 +519,8 @@ def test_kill_op_ends_a_queued_db_check(rust_mongo: Any) -> None:
     client[DB].command({"dbCheck": "other"})
     client[DB].big.drop()
     _wait("the queue is stuck", lambda: not _rows(client, **everything))
-    ours = [r for r in health.find().skip(skip) if r.get("namespace") == f"{DB}.other"]
+    _wait("no stop record", lambda: len(of_other()) >= 3)
+    ours = of_other()
     assert [r["operation"] for r in ours[1:]] == ["dbCheckStart", "dbCheckStop"]
     _seed(client)
 
