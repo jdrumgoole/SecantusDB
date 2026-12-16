@@ -1092,6 +1092,28 @@ pub(super) fn sorted_for(
         sources.push(fields.iter().find(|(n, _)| n == path_root(field))?.1);
     }
     let mut node = under.nodes() + 1;
+    // A group's dependency projection under an unpaged sort that keeps the
+    // sort's keys: a node of the plan, no stage of the slot plan (the scan
+    // reads those fields), as a paged sort has none (measured 8.2.11,
+    // 2026-12-16).
+    let query_plan = match group {
+        Some(reads) if projects_under_sort(front, keys, reads) => {
+            let mut transform = Document::new();
+            for f in reads {
+                transform.insert(f.clone(), true);
+            }
+            transform.insert("_id", false);
+            let plan = doc! {
+                "stage": "PROJECTION_SIMPLE",
+                "planNodeId": node as i32,
+                "transformBy": transform,
+                "inputStage": query_plan,
+            };
+            node += 1;
+            plan
+        }
+        _ => query_plan,
+    };
     // The projection under the sort: its object is what the sort carries.
     let (root, carried, query_plan) = match before {
         Some(p) => {
@@ -1312,6 +1334,19 @@ pub(super) fn sorted_for(
         },
         fields,
     ))
+}
+
+/// Whether the dependency projection of a group's fields is under its
+/// sort (a `PROJECTION_SIMPLE` of the plan, no stage of the slot plan):
+/// the sort is unpaged and the fields keep its keys. Otherwise the
+/// projection is over the sort, which carries only the fields the group
+/// reads (measured 8.2.11, 2026-12-16).
+pub(super) fn projects_under_sort(
+    front: &Front,
+    keys: &[(String, bool)],
+    reads: &BTreeSet<String>,
+) -> bool {
+    !front.limited() && !reads.is_empty() && keys.iter().all(|(k, _)| reads.contains(path_root(k)))
 }
 
 /// The plan for the `find` whose query is `front`, an index scan that

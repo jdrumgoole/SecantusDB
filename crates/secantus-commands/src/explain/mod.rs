@@ -3238,8 +3238,31 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             // whether or not other plans were tried (RM-695).
             // Under a `$lookup` the query is fetched as a `find`'s is, its
             // paging with it (RM-827).
+            // A blocking sort over a `FETCH` of an index scan the group reads
+            // from (RM-10022): the fetch is a `find`'s.
+            let group_sort_seek = front
+                .group
+                .as_ref()
+                .filter(|_| tried.len() <= 1 && front.lookups.is_empty() && !front.group_first)
+                .and_then(|_| {
+                    s.sort
+                        .as_ref()
+                        .filter(|d| !d.is_empty())
+                        .and_then(sort_keys)?;
+                    match plan.without_paging() {
+                        Node::Sort {
+                            on_keys: false,
+                            keeps_metadata: false,
+                            input,
+                            ..
+                        } => find_fetch_seek(input),
+                        _ => None,
+                    }
+                });
             let seek = if front.group_first {
                 None
+            } else if group_sort_seek.is_some() {
+                group_sort_seek.clone()
             } else if !front.lookups.is_empty() {
                 // So is one an index sorts; a blocking sort is no `FETCH`.
                 find_fetch_seek(&plan)
@@ -3256,15 +3279,29 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                             .then(|| group_fetch_seek(&plan).or_else(|| group_covered_seek(&plan)))
                             .flatten()
                     })
-            } else if tried.len() <= 1 && s.sort.as_ref().is_none_or(Document::is_empty) {
-                // A paged scan: the group's fields decide whether it fetches
+            } else if tried.len() <= 1
+                && (s.sort.as_ref().is_none_or(Document::is_empty)
+                    || !matches!(plan.without_paging(), Node::Sort { .. }))
+            {
+                // A paged scan, or one in the order of the sort the index
+                // serves: the group's fields decide whether it fetches
                 // (RM-10022).
-                front
-                    .group
-                    .as_ref()
-                    .filter(|g| !sbe::group_reads_document(g))
-                    .and_then(sbe::group_reads)
-                    .and_then(|reads| paged_group_seek(&plan, reads.is_empty()))
+                front.group.as_ref().and_then(|g| {
+                    if sbe::group_reads_document(g) {
+                        // Each document whole: the `FETCH` is the one a
+                        // `find` has, with no projection over it.
+                        let mut node = &plan;
+                        if let Node::Limit(_, input) = node {
+                            node = input;
+                        }
+                        matches!(node, Node::Fetch { filter: None, .. })
+                            .then(|| find_fetch_seek(node))
+                            .flatten()
+                    } else {
+                        let reads = sbe::group_reads(g)?;
+                        paged_group_seek(&plan, reads.is_empty())
+                    }
+                })
             } else {
                 None
             };
@@ -3287,7 +3324,11 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             let sort_keys = if front.group_first || !front.lookups.is_empty() {
                 None
             } else {
-                sorted_scan(s, &plan)
+                sorted_scan(s, &plan).or_else(|| {
+                    group_sort_seek
+                        .as_ref()
+                        .and_then(|_| s.sort.as_ref().and_then(sort_keys))
+                })
             };
             let on = sbe::Front {
                 parsed,
@@ -4249,6 +4290,22 @@ fn paged_group_seek(plan: &Node, no_field: bool) -> Option<sbe::Seek> {
         described.remove("stage");
         return index_seek(ix, described, None, false);
     }
+    // Fields the keys hold: a covered scan, its skip under the projection.
+    if let Node::Projection {
+        name: "PROJECTION_COVERED",
+        input,
+        ..
+    } = node
+    {
+        node = input;
+        if let Node::Skip(_, input) = node {
+            node = input;
+        }
+        let Node::IxScan(ix) = node else {
+            return None;
+        };
+        return covered_ix_seek(ix);
+    }
     if let Node::Projection {
         name: "PROJECTION_SIMPLE",
         input,
@@ -4684,15 +4741,10 @@ fn sbe_front(
     // A `$lookup` is built under a collation (RM-839); a `$group` is not.
     // A `$lookup` sorts under it as a `find` does (RM-827).
     // It is built over a `$project` too (RM-827).
-    let plain = ((group.is_some()
-        && pushed == 1
-        && collation.is_none()
-        // A sort the query pages is built (RM-10022); one that is not
-        // paged has a projection under it, which is not.
-        && (s.sort.is_none() || s.skip > 0 || s.limit > 0 || s.spent)
-        && s.projection_stage.is_none())
-        || !lookups.is_empty())
-        && s.hint.is_none();
+    let plain =
+        ((group.is_some() && pushed == 1 && collation.is_none() && s.projection_stage.is_none())
+            || !lookups.is_empty())
+            && s.hint.is_none();
     (plain || !exists).then_some(SbeFront {
         pushed,
         group,
