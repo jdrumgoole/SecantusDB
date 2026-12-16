@@ -420,12 +420,12 @@ def _cursor(db: Any) -> Any:
     return found, session
 
 
-@pytest.mark.backlog("RM-1082")
+@pytest.mark.backlog_fixed("RM-1082")
 def test_top_lists_the_other_startup_namespaces(rust_mongo: Any, mongod_rs: Any) -> None:
     """mongod 8.2.11's `top` lists these `config` collections of a new set
     from its startup (measured 2026-12-15): the settings (two reads), the
     query analyzer's configuration and its sampler's three, and the
-    critical sections of user writes. This server lists none."""
+    critical sections of user writes. This server listed none."""
     names = (
         "config.analyzeShardKeySplitPoints",
         "config.queryAnalyzers",
@@ -441,6 +441,17 @@ def test_top_lists_the_other_startup_namespaces(rust_mongo: Any, mongod_rs: Any)
 
     assert run(mongod_rs) == list(names)
     assert run(rust_mongo) == list(names)
+
+    def counts(client: Any) -> dict[str, dict[str, int]]:
+        totals = client.admin.command("top")["totals"]
+        return {
+            ns: {k: v["count"] for k, v in totals[ns].items() if k != "note" and v["count"]}
+            for ns in (*names, "config.system.preimages")
+        }
+
+    # ... and counts them as mongod does (measured 2026-12-16, three new
+    # sets, the same each time).
+    assert counts(rust_mongo) == counts(mongod_rs)
 
 
 @pytest.mark.backlog_fixed("RM-1082")

@@ -1697,7 +1697,11 @@ These are explicit non-goals. Don't add them without a reason.
   in the order mongod's session manager holds them: 3, 1, 2 for
   connections 1, 2 and 3), and the engine's own `WiredTiger message`s
   (22430) between those lines (gap test
-  `test_a_new_sets_kill_op_thread_counts_the_operations_running`);
+  `test_a_new_sets_kill_op_thread_counts_the_operations_running`; re-measured
+  2026-12-16: an idle 8.2.11 set lists 46 clients in `currentOp` `$all`, about
+  ten of which hold an operation context, and 4 is the number of them live at
+  the step up, a count that follows the start order of mongod's threads, so a
+  constant would be a stand-in: declined);
   a restart's step up writes none of these (the one measured, 2026-12-16,
   counted 3 operations running and raised the config's term to 3)
   (measured 2026-10-24,
@@ -2354,15 +2358,21 @@ Still different:
       `config.transactions`; `tests/backlog/test_rm_040_split.py::test_top_counts_the_session_caches_jobs`,
       `tests/mongod_live/test_top_sessions_startup.py`). A cursor's session
       is no longer refreshed with the sessions its commands used, as
-      mongod's is not. Left, with what was measured (2026-12-15, mongod
-      8.2.11 on macOS arm64): `config.settings` (two reads),
+      mongod's is not. So are the `config` collections a set's replication
+      machinery reads as a member steps up (`config.settings` twice,
       `config.queryAnalyzers` and `config.user_writes_critical_sections`
-      (one read each), the sampler's `config.sampledQueries`,
-      `config.sampledQueriesDiff` and `config.analyzeShardKeySplitPoints`
-      (one `commands` each), `config.system.preimages` (listed, no counts);
-      the startup reads of `config.transactions` (one `queries` on a new
-      set, two at a restart, beside the reaper's) and of the oplog beyond
-      the FTDC reads; the session cache at a member's RESTART, where about
+      once, each a `queries`; a NEW set's sampler adds one `commands` each to
+      `config.sampledQueries`, `config.sampledQueriesDiff` and
+      `config.analyzeShardKeySplitPoints`, and `config.system.preimages` is
+      listed with `total` alone; a restart counts the first three only, a
+      standalone none; measured 2026-12-16, mongod 8.2.11 on macOS arm64,
+      three new sets, two restarts;
+      `tests/backlog/test_rm_040_split.py::test_top_lists_the_other_startup_namespaces`).
+      Left: the startup reads of `config.transactions` (one `queries` on a
+      new set, two at a restart, beside the reaper's) and of the oplog
+      beyond the FTDC reads, whose counts move with the FTDC collector's
+      timing (a test of them is a timing test: this server's differed by
+      one or two from mongod's in one run); the session cache at a member's RESTART, where about
       half of mongod's starts load the set's configuration before the jobs
       run and count a second `listIndexes`, an update of a session record
       and the reaper's read (a race this server counts the invariant of: one
@@ -2370,7 +2380,7 @@ Still different:
       update in some runs; a `collMod` of a sessions TTL index of another
       timeout, and the reaper's deletes of expired rows (30 minutes old),
       uncounted; plus `$cmd.aggregate` and the buckets. (Left from RM-962.)
-      Verify: tests/backlog/test_rm_040_split.py::test_top_lists_the_other_startup_namespaces
+      Verify: none -- the remainder is timing-dependent counts (FTDC reads, the session cache's restart race), which no deterministic test can pin
       Backlog-ID: RM-1082
 - **Scope decision — `hostInfo`'s `mountInfo` leaves out mongod's
   uninitialised entry** (Joe, 2026-11-30; was part of RM-926). When a
