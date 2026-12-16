@@ -3454,3 +3454,16 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       Verify: none -- a test-harness sensitivity to mongod's own run-to-run `$group` order; no gap test can pin one answer, and the fix is to the comparison in the test
       Backlog-ID: RM-10035
 
+- [ ] **`test_top_sessions_startup.py::test_a_member_counts_the_reapers_look`
+      fails when mongod's own restart counts `commands` 3 against `readLock`
+      2.** CI run 49732196036, job 153200688398 (`mdb-binary (live)` of PR
+      #3792, a change that does not reach `top`): the assertion that
+      mongod's restart has `commands == readLock` (`later["sessions"]`)
+      failed on mongod's side (`3 == 2`), before ours was compared. The
+      test's docstring says about half of mongod's restarts load the set's
+      configuration first and count more; the comparison holds for the
+      draws it measured and not for every one mongod gives. Passed in the
+      same change's local run on macOS.
+      Verify: none -- a test-harness sensitivity to mongod's own run-to-run start counts; no gap test can pin one answer, and the fix is to the comparison in the test
+      Backlog-ID: RM-10061
+
