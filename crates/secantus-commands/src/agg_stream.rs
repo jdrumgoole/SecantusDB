@@ -2857,9 +2857,9 @@ fn time_series_read_in(
                         })
                 })
                 && behind.first().is_some_and(|s| stage_name(s) == "$match");
-            if let Some(backward) = sort_first.filter(|_| {
-                measured && ask.hint.is_none() && ask.collation.is_none()
-            }) {
+            if let Some(backward) =
+                sort_first.filter(|_| measured && ask.hint.is_none() && ask.collation.is_none())
+            {
                 return time_series_read_in(
                     storage,
                     &Ask {
