@@ -388,7 +388,7 @@ def test_the_connection_rate_limiter_is_reported(servers: dict) -> None:
             together = threading.Barrier(3)
             for _ in range(3):
                 t = threading.Thread(
-                    target=lambda out=answered: out.append(
+                    target=lambda out=answered, at=at, together=together: out.append(
                         _hello_on_a_new_connection(at, together)
                     )
                 )
