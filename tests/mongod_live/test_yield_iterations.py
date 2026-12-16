@@ -218,6 +218,73 @@ def test_a_yield_takes_its_locks_and_tickets_again(
     same(_lines(servers["rust"], False, op), _lines(servers["mongod"], True, op))
 
 
+@pytest.mark.parametrize("iterations", [1, 3, 10, 15, 30])
+def test_a_find_and_modify_yield_takes_one_admission_as_an_updates_does(
+    servers: dict[str, Any], iterations: int
+) -> None:
+    """A `findAndModify` that scans 30 documents for its match yields as an
+    `update`'s plan does: its locks and its execution ticket go, and one
+    admission takes them again, so two yields move a command of 3 admissions
+    to 5 (measured on mongod 8.2.11, 2026-12-16). This server took two
+    admissions for each (RM-355), and re-took the retryable write's session
+    rows with the plan's locks."""
+    _set(servers, iterations)
+
+    def op(db: Any) -> None:
+        db.c.find_one_and_update({"x": 29}, {"$set": {"z": 1}})
+
+    got = {
+        "rust": _yields(servers["rust"], False, 30, op, False),
+        "mongod": _yields(servers["mongod"], True, 30, op, False),
+    }
+    same(got["rust"], got["mongod"])
+    assert got["mongod"][0][2]["admissions"] == 3 + got["mongod"][0][1]
+
+
+@pytest.mark.parametrize("iterations", [3, 10])
+@pytest.mark.parametrize("n", [31, 33, 64, 96, 100, 150, 200])
+def test_the_yield_tracker_starts_again_at_each_cursor_stage_load(
+    servers: dict[str, Any], iterations: int, n: int
+) -> None:
+    """`[{$addFields}]` over 100 documents at 10 iterations yields 9 times on
+    mongod 8.2.11, not 10: the cursor stage loads buffers of 32, 64 and 5
+    results (3 + 6 + 0 yields), and each load ends in
+    `releaseAllAcquiredResources`, a detach and a reattach, which starts the
+    executor's `ElapsedTracker` again (`resetTimer`), so the pings a load
+    leaves short of the iterations are lost (measured 2026-12-16). At 3
+    iterations 32 yields, not 33. Without the restart this server counted the
+    pings of the whole read."""
+    _set(servers, iterations)
+    op = _pipeline([{"$addFields": {"q": 1}}])
+    got = {
+        "rust": _yields(servers["rust"], False, n, op, False),
+        "mongod": _yields(servers["mongod"], True, n, op, False),
+    }
+    same({"n": n, "answer": got["rust"]}, {"n": n, "answer": got["mongod"]})
+
+
+def test_a_whole_read_behind_a_cursor_stage_prints_no_yields_past_one_buffer(
+    servers: dict[str, Any],
+) -> None:
+    """A pipeline whose stage behind the plan blocks (`$sort`, `$group`,
+    `$count`) pulls the whole result through the cursor stage's buffers, and
+    mongod's tracker starts again at each: this server read it at once, so
+    from 32 results on, with more than one iteration, it prints no
+    `numYields` rather than the count of one continuous tracker (10 where
+    mongod's is 9). One buffer is counted."""
+    _set(servers, 10)
+    for tail in ({"$sort": {"y": 1}}, {"$group": {"_id": "$y"}}, {"$count": "n"}):
+        op = _pipeline([{"$addFields": {"q": 1}}, tail])
+        for n in (20, 100):
+            mongod = _yields(servers["mongod"], True, n, op, False)
+            rust = _yields(servers["rust"], False, n, op, False)
+            assert mongod[0][1] is not None, mongod
+            if n < 32:
+                assert rust[0][1] == mongod[0][1], (tail, n, rust, mongod)
+            else:
+                assert rust[0][1] is None and rust[-1] is None, (tail, n, rust)
+
+
 def test_batches_below_the_iterations_never_yield(servers: dict[str, Any]) -> None:
     """Each `getMore` starts the executor's tracker again: batches of sixty
     over 250 documents, 250 works in all, yield on neither server."""
