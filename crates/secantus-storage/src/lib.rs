@@ -11714,13 +11714,16 @@ impl Storage {
     /// has its table (RP-1135).
     pub fn collection_table_name(&self, db: &str, coll: &str) -> Result<Option<String>> {
         let session = self.op_session()?;
-        // The oplog is no registry collection: its table is the one its
-        // `_mdb_catalog` row names.
-        if self.is_oplog_rs(db, coll) {
-            return Ok(mdb_catalog::entry_of_ns(&session, OPLOG_NS)?
-                .and_then(|entry| entry.get_str("ident").ok().map(mdb_catalog::table_uri)));
-        }
         collection_table(&session, db, coll)
+    }
+
+    /// The table the oplog is kept in, which its `_mdb_catalog` row names:
+    /// `local.oplog.rs` is no registry collection, so
+    /// [`Self::collection_table_name`] has none for it.
+    pub fn oplog_table_name(&self) -> Result<Option<String>> {
+        let session = self.op_session()?;
+        Ok(mdb_catalog::entry_of_ns(&session, OPLOG_NS)?
+            .and_then(|entry| entry.get_str("ident").ok().map(mdb_catalog::table_uri)))
     }
 
     /// Index `name`'s entries as the table holds them: each key (the KeyString

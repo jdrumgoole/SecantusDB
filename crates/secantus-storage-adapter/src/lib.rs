@@ -2006,7 +2006,7 @@ impl CmdStorage for StorageAdapter {
 
     fn collection_ident(&self, db: &str, coll: &str) -> Option<String> {
         if (db, coll) == ("local", "oplog.rs") {
-            return self.inner.collection_table_name(db, coll).ok()?;
+            return self.inner.oplog_table_name().ok()?;
         }
         Some(match self.stored_as(db, coll)? {
             Stored::Catalog => secantus_storage::CATALOG_TABLE.to_string(),
