@@ -14,3 +14,6 @@ A `$count` or `$group` after a `$sort` the index serves backward explains as `mo
   classic plan; it prints mongod's slot plan, which carries the record slot
   through the sort (`sort [s4] [asc] [s1]`).
 - Fixes RM-10022 (`tests/backlog/test_rm_limit_then_skip_plan.py::test_a_count_over_a_backward_index_or_a_whole_document_group_over_a_sort`).
+- `tests/mongod_live/test_top_sessions_startup.py::test_a_member_counts_the_reapers_look`
+  assumed every `mongod` restart counts as many commands as locks; one that loads the
+  set's configuration first counts one more (CI failed twice, 3 against 2).
