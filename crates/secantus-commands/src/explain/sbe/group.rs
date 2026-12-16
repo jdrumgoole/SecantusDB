@@ -450,12 +450,11 @@ pub(super) fn scan(
         let paged = skip > 0 || limited;
         // A paged scan of a group that reads no field is a bare `IXSCAN`
         // under its `SKIP` and `LIMIT`, one key per entry (RM-10022; a
-        // generic scan, a multikey index and a backward scan are not built paged).
+        // generic scan and a multikey index are not built paged).
         if front.filter.is_some()
             || (paged
                 && (seek.generic.is_some()
                     || seek.keys.multikey
-                    || seek.keys.backward
                     // Fields are read from the keys (a covered scan) with
                     // a skip alone, its limit over the projection.
                     || (!fields.is_empty() && limited)))
@@ -1141,7 +1140,11 @@ pub(super) fn build(
             // A sort whose limit or skip pages it keeps no projection of
             // the group's fields (measured 8.2.11, 2026-12-15); the
             // unpaged one has one under the sort, a node and no stage.
-            if whole_document
+            // A group that reads each document whole and nothing else
+            // takes the record through the sort (`sort [s4] [asc] [s1]`),
+            // which reads the sort's keys alone (measured 8.2.11,
+            // 2026-12-16).
+            if (whole_document && !fields.is_empty())
                 || !paths.is_empty()
                 || fields.contains("_id")
                 || front.seek.as_ref().is_some_and(|s| !s.fetched)
@@ -1149,8 +1152,15 @@ pub(super) fn build(
             {
                 return None;
             }
-            let (under, scan_fields) =
-                super::find::sorted_for(uuid, front, keys, None, false, &mut slots, Some(&fields))?;
+            let (under, scan_fields) = super::find::sorted_for(
+                uuid,
+                front,
+                keys,
+                None,
+                false,
+                &mut slots,
+                (!whole_document).then_some(&fields),
+            )?;
             // The unpaged sort's projection is a node of the sort's plan.
             let kept = super::find::projects_under_sort(front, keys, &fields);
             let node = under.node + 1 + u32::from(projected && !kept);
@@ -1158,7 +1168,9 @@ pub(super) fn build(
                 node,
                 Scanned {
                     root: under.plan.root,
-                    record: 0,
+                    // The slot the sort carries: the record, when the group
+                    // reads it whole.
+                    record: if whole_document { under.plan.result } else { 0 },
                     fields: scan_fields,
                     env: under.plan.env,
                     query_plan: under.plan.query_plan,
