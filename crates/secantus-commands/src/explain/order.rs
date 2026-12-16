@@ -2251,6 +2251,38 @@ pub(crate) fn sorts_in_memory(storage: &dyn Storage, ask: &Ask) -> bool {
         && untried_plan(storage, ask).is_none_or(|plan| has_sort(&plan))
 }
 
+/// [`sorts_in_memory`] for a time-series read whose leading `$sort` on the
+/// meta field mongod pushed below the unpacking although a `$match` on
+/// measurements follows it (`DocumentSourceInternalUnpackBucket::
+/// doOptimizeAt`: the sort goes into the cursor over the buckets before the
+/// `$match` can move ahead of it): the plan over the buckets is the sort's
+/// alone, through the default index where there is one, and sorts nothing
+/// (`[$sort {m}, $match {v}, $limit 7, $project {v}]`: no `hasSortStage`,
+/// measured 8.2.11, 2026-12-16).
+pub(crate) fn pushed_meta_sort_in_memory(storage: &dyn Storage, ask: &Ask) -> bool {
+    if let Some((buckets, _, sort)) = crate::ts_store::meta_sorted_buckets(storage, ask) {
+        if sort.is_empty() {
+            let Some(layout) = crate::ts_store::layout_of(storage, ask.db, ask.coll) else {
+                return true;
+            };
+            let Some(on_buckets) = ask.sort.and_then(|s| crate::ts_store::meta_sort(&layout, s))
+            else {
+                return true;
+            };
+            let none = Document::new();
+            let over = Ask {
+                coll: &buckets,
+                filter: &none,
+                sort: Some(&on_buckets),
+                asked: Default::default(),
+                ..*ask
+            };
+            return untried_plan(storage, &over).is_none_or(|plan| has_sort(&plan));
+        }
+    }
+    sorts_in_memory(storage, ask)
+}
+
 /// The names of the indexes the plan for `ask` reads. A cursor left open
 /// over that plan is killed when one of them is dropped, as mongod's is.
 pub(crate) fn plan_indexes(storage: &dyn Storage, ask: &Ask) -> Vec<String> {

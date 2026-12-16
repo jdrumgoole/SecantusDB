@@ -1414,7 +1414,17 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     };
                     leading_guard = Some(
                         secantus_core::aggregate::leading_sort(
-                            crate::explain::order::sorts_in_memory(storage, &first_read),
+                            if read_pipeline
+                                .first()
+                                .is_some_and(|s| stage_name(s) == "$sort")
+                            {
+                                crate::explain::order::pushed_meta_sort_in_memory(
+                                    storage,
+                                    &first_read,
+                                )
+                            } else {
+                                crate::explain::order::sorts_in_memory(storage, &first_read)
+                            },
                             sbe_read,
                         )
                         .with_input(input),
