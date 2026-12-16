@@ -3940,11 +3940,21 @@ pub(crate) fn count_scan_of(plan: &Node) -> Option<Node> {
     count_seek(plan)?;
     match plan {
         Node::Fetch { input, .. } => match &**input {
-            Node::IxScan(ix) => Some(Node::CountScan(ix.clone())),
+            Node::IxScan(ix) => Some(Node::CountScan(forward(ix))),
             _ => None,
         },
         _ => None,
     }
+}
+
+/// `ix` read forward: a `COUNT_SCAN` has no direction, so a count over an
+/// index read backward for a sort the count drops is the forward one
+/// (`turnIxscanIntoCount` reads the bounds, not the direction; measured
+/// 8.2.11, 2026-12-16, RM-10022).
+fn forward(ix: &node::IxScan) -> node::IxScan {
+    let mut ix = ix.clone();
+    ix.backward = false;
+    ix
 }
 
 /// The bare `IXSCAN` of several points mongod 8.2.11 runs in place of
@@ -3974,6 +3984,7 @@ fn count_seek(plan: &Node) -> Option<sbe::Seek> {
     let Node::IxScan(ix) = &**input else {
         return None;
     };
+    let ix = &forward(ix);
     // A count plans with `IS_COUNT`, under which an equality to null over
     // an index that is not multikey is answered by its null keys: the
     // fetch that tells null from missing is not needed (measured 8.2.11:
@@ -4023,7 +4034,7 @@ fn points_seek(plan: &Node) -> Option<sbe::Seek> {
     let Node::IxScan(ix) = &**input else {
         return None;
     };
-    if !key_seekable(ix) {
+    if !keys_decide(ix) {
         return None;
     }
     let mut described = Node::IxScan(ix.clone()).to_doc(None);
@@ -4044,9 +4055,14 @@ fn seekable(ix: &node::IxScan) -> bool {
 /// index filter, compound, multikey (its record ids made unique) and
 /// dotted included (measured 8.2.11, RM-1018).
 fn key_seekable(ix: &node::IxScan) -> bool {
+    !ix.backward && keys_decide(ix)
+}
+
+/// [`key_seekable`] in either direction: a paged scan of a group that
+/// reads no field is a bare `IXSCAN` read backward as well (RM-10022).
+fn keys_decide(ix: &node::IxScan) -> bool {
     let index = &ix.index;
-    !(ix.backward
-        || ix.filter.is_some()
+    !(ix.filter.is_some()
         || ix.no_bounds
         || !index.plain
         || index.sparse
@@ -4283,7 +4299,7 @@ fn paged_group_seek(plan: &Node, no_field: bool) -> Option<sbe::Seek> {
         let Node::IxScan(ix) = node else {
             return None;
         };
-        if !key_seekable(ix) {
+        if !keys_decide(ix) {
             return None;
         }
         let mut described = Node::IxScan(ix.clone()).to_doc(None);

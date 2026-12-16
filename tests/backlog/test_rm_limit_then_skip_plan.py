@@ -226,24 +226,33 @@ def test_a_group_over_the_other_shapes_of_a_paged_scan_or_a_sort(
     assert _slots(rust_mongo, pipeline) == _slots(mongod, pipeline)
 
 
-@pytest.mark.backlog("RM-10022")
+@pytest.mark.backlog_fixed("RM-10022")
 @pytest.mark.parametrize(
     "pipeline",
     [
         [{"$sort": {"y": -1}}, {"$count": "n"}],
         [{"$sort": {"y": -1}}, {"$limit": 5}, {"$count": "n"}],
         [{"$sort": {"y": -1}}, {"$skip": 5}, {"$count": "n"}],
+        [{"$sort": {"y": -1}}, {"$skip": 2}, {"$limit": 5}, {"$count": "n"}],
+        [{"$match": {"y": {"$gt": 2}}}, {"$sort": {"y": -1}}, {"$count": "n"}],
+        [{"$match": {"y": {"$in": [1, 3]}}}, {"$sort": {"y": -1}}, {"$count": "n"}],
+        [{"$sort": {"y": -1}}, {"$group": {"_id": "$y"}}],
+        [{"$sort": {"y": -1}}, {"$limit": 5}, {"$group": {"_id": "$y"}}],
         [{"$sort": {"x": 1}}, {"$group": {"_id": "$$ROOT"}}],
+        [{"$sort": {"x": -1}}, {"$group": {"_id": "$$ROOT"}}],
+        [{"$sort": {"x": 1}}, {"$skip": 3}, {"$group": {"_id": "$$ROOT"}}],
+        [{"$sort": {"y": 1}}, {"$limit": 4}, {"$group": {"_id": "$$ROOT"}}],
         [{"$sort": {"x": 1}}, {"$limit": 3}, {"$group": {"_id": "$$ROOT"}}],
+        [{"$sort": {"x": 1}}, {"$group": {"_id": None, "d": {"$push": "$$ROOT"}}}],
         [{"$match": {"y": 2}}, {"$sort": {"x": 1}}, {"$limit": 3}, {"$group": {"_id": "$$ROOT"}}],
     ],
 )
 def test_a_count_over_a_backward_index_or_a_whole_document_group_over_a_sort(
     rust_mongo: Any, mongod: Any, pipeline: list
 ) -> None:
-    """What is left of RM-10022 (mongod 8.2.11, 2026-12-16): a `$count` over
-    an index read backward has no `FETCH` (a `COUNT_SCAN` unpaged, a bare
-    `IXSCAN` under its skip and limit paged), and a group that reads each
-    document whole over a sort carries the record through it."""
+    """A `$count` over an index read backward has no `FETCH` (a `COUNT_SCAN`
+    unpaged, a bare `IXSCAN` under its skip and limit paged), and a group
+    that reads each document whole carries the record through its sort
+    (mongod 8.2.11, 2026-12-16)."""
     assert _plan(rust_mongo, pipeline) == _plan(mongod, pipeline)
     assert _slots(rust_mongo, pipeline) == _slots(mongod, pipeline)
