@@ -367,7 +367,10 @@ pub fn sessions_state(
     }
     let indexes = storage.list_indexes(CONFIG, SESSIONS)?;
     Ok(
-        match indexes.iter().find(|ix| ix.get_str("name") == Ok("lsidTTLIndex")) {
+        match indexes
+            .iter()
+            .find(|ix| ix.get_str("name") == Ok("lsidTTLIndex"))
+        {
             None => SessionsState::NoTtlIndex,
             Some(ix) => {
                 let current = ix.get("expireAfterSeconds").and_then(crate::util::as_i64);

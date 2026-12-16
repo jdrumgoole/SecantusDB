@@ -2493,7 +2493,7 @@ fn refresh_logical_session_cache_now(_doc: &Document, ctx: &mut CommandContext) 
             ctx.cursors.as_deref(),
             ctx.top_stats.as_deref(),
         )
-            .map_err(crate::util::command_error)?;
+        .map_err(crate::util::command_error)?;
     }
     Ok(doc! { "ok": 1.0 })
 }
@@ -2509,7 +2509,7 @@ fn reap_logical_session_cache_now(_doc: &Document, ctx: &mut CommandContext) -> 
             ctx.transactions.as_deref(),
             ctx.top_stats.as_deref(),
         )
-            .map_err(crate::util::command_error)?;
+        .map_err(crate::util::command_error)?;
     }
     Ok(doc! { "ok": 1.0 })
 }
