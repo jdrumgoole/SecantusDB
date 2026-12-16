@@ -1033,7 +1033,7 @@ mod tests {
         assert!(!a.require_auth);
         assert!(a.tls.is_none());
         assert_eq!(a.log_level, "INFO");
-        assert_eq!(a.cache_size, "4G");
+        assert_eq!(a.cache_size, crate::config::mongod_default_cache_size());
         assert_eq!(a.session_max, 1000);
         assert!(!a.sync_on_commit);
         assert_eq!(a.noop_heartbeat_seconds, 0.0);
