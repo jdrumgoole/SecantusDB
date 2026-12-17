@@ -366,7 +366,9 @@ def concurrency_refresh(
     ``bench/results/concurrency.json``, then regenerates the
     marker-delimited chart + table blocks in
     ``website/themes/secantus/templates/performance.html`` and
-    ``docs/concurrency.md`` via ``bench.concurrency_chart``. The prose
+    ``docs/concurrency.md`` via ``bench.concurrency_chart``, after
+    ``bench.concurrency_audit`` has checked every run cell for more than 2.5x
+    spread (outside load arriving mid-run) and failed the task if any does. The prose
     around both charts is hand-maintained — review it against the
     printed headlines. Part of the per-release website refresh (see the
     secantusdb-website skill); default settings take ~25 min.
@@ -381,6 +383,12 @@ def concurrency_refresh(
             f" --json {results}",
             pty=PTY,
         )
+    # Spread audit (RM-017): a refresh poisoned by outside load mid-run must
+    # not reach the website or docs. Fails the task before any graph is drawn.
+    c.run(
+        f"uv run --no-sync python -m bench.concurrency_audit --results {results}",
+        pty=PTY,
+    )
     c.run(
         f"uv run --no-sync python -m bench.concurrency_chart --results {results}",
         pty=PTY,
