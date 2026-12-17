@@ -2068,6 +2068,7 @@ mod tests {
                 fetched: false,
                 skip_under: None,
                 generic: None,
+                collated: false,
                 intervals: vec![(low.clone(), high.clone())],
             });
             f
@@ -2129,6 +2130,7 @@ mod tests {
             fetched: false,
             skip_under: None,
             generic: None,
+            collated: false,
             intervals: vec![(low, high)],
         });
         let spec = doc! { "_id": 0, "y": 1, "x": 1 };

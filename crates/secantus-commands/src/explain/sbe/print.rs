@@ -1336,7 +1336,74 @@ fn spec_field(f: &super::expr::SpecField, open: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::g17;
+    use super::{constant, g17, list_value};
+    use bson::{doc, Bson};
+
+    /// What mongod 8.2.11 prints for a document or an array constant
+    /// (`ValuePrinter`, measured 2026-12-17, RM-1087): ten members and ten
+    /// levels at most, then `...`.
+    #[test]
+    fn containers_print_as_the_value_printer_writes_them() {
+        let text = |v: Bson| constant(&Some(v));
+        assert_eq!(text(Bson::Document(doc! { "c": 1 })), r#"{"c" : 1}"#);
+        assert_eq!(text(Bson::Array(vec![1.into(), 2.into()])), "[1, 2]");
+        assert_eq!(text(Bson::Document(doc! {})), "{}");
+        assert_eq!(text(Bson::Array(vec![])), "[]");
+        assert_eq!(
+            text(Bson::Document(doc! { "x": {}, "y": [] })),
+            r#"{"x" : {}, "y" : []}"#
+        );
+        assert_eq!(
+            text(Bson::Array(vec![
+                1.0.into(),
+                2.5.into(),
+                1e20.into(),
+                0.1.into(),
+                (-0.0).into(),
+            ])),
+            "[1L, 2.5L, 1e+20L, 0.10000000000000001L, -0L]"
+        );
+        assert_eq!(
+            text(Bson::Array(vec![true.into(), Bson::Null, false.into()])),
+            "[true, null, false]"
+        );
+        assert_eq!(
+            text(Bson::Array((1..=13).map(Bson::Int32).collect())),
+            "[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, ...]"
+        );
+        let mut deep = Bson::Int32(1);
+        for _ in 0..11 {
+            deep = Bson::Array(vec![deep]);
+        }
+        assert_eq!(text(deep), "[[[[[[[[[[...]]]]]]]]]]");
+    }
+
+    /// An `InList` member is `BSONElement::toString(false)`: names bare,
+    /// `, ` between members, a double with `.0` when whole.
+    #[test]
+    fn in_list_members_print_as_bson_elements() {
+        let text = |v: Bson| list_value(&v);
+        assert_eq!(
+            text(Bson::Document(doc! { "c": 2.0, "d": 1.5 })).as_deref(),
+            Some("{ c: 2.0, d: 1.5 }")
+        );
+        assert_eq!(
+            text(Bson::Document(
+                doc! { "c": true, "d": Bson::Null, "e": [1, 2, [3]], "f": {} }
+            ))
+            .as_deref(),
+            Some("{ c: true, d: null, e: [ 1, 2, [ 3 ] ], f: {} }")
+        );
+        assert_eq!(
+            text(Bson::Array(vec![1.into(), 2.5.into(), "x".into()])).as_deref(),
+            Some(r#"[ 1, 2.5, "x" ]"#)
+        );
+        assert_eq!(
+            text(Bson::Document(doc! { "c": 123_456_789.123 })).as_deref(),
+            Some("{ c: 123456789.123 }")
+        );
+        assert_eq!(text(Bson::Array(vec![])).as_deref(), Some("[]"));
+    }
 
     /// What mongod 8.2.11 prints for a double constant, less its `L`.
     #[test]

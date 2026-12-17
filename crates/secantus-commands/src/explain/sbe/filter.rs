@@ -634,7 +634,7 @@ impl Filter {
     /// it: mongod sorts it by the collator and keeps the first of equal
     /// members, a list left with one a `$eq` (measured 8.2.11: `["x", "X"]`
     /// under strength 2 is `{$eq: "x"}`), which this server's `parsedQuery`
-    /// does not do (tasks/backlog-rust-mongodb.md, RM-10066).
+    /// does not do (tasks/backlog-rust-mongodb.md, RM-10070).
     pub fn collatable(&self, collation: &Collation) -> bool {
         let _active = secantus_core::collation::activate(Some(collation));
         let strings = |v: &Bson| match v {
@@ -664,7 +664,7 @@ impl Filter {
                 sorted == *values
             }
             Test::In(values) => {
-                !(values.iter().any(is_container) && values.iter().any(|v| nested_string(v)))
+                !(values.iter().any(is_container) && values.iter().any(nested_string))
             }
             _ => true,
         })
