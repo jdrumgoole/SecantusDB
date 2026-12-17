@@ -107,8 +107,7 @@ def test_an_oversized_transaction_is_a_write_error(small_rust: Any, small_mongod
         finally:
             client.admin.command({"setParameter": 1, THRESHOLD: 0.75})
 
-    mongod = too_large(small_mongod)
-    assert mongod == {
+    refused = {
         "kind": "writeError",
         "code": 388,
         "too large": True,
@@ -116,7 +115,26 @@ def test_an_oversized_transaction_is_a_write_error(small_rust: Any, small_mongod
         "labels": None,
         "commit": (251, ["TransientTransactionError"]),
     }
-    assert too_large(small_rust) == mongod
+    # The same race moves WHERE mongod meets the rollback: inside the insert
+    # (a `writeError`, `handleError`'s answer for a transaction's failing
+    # write) or outside it, in the command's own reads, which nothing
+    # converts, so the command fails with 388 itself (seen once under a gate
+    # run's load, 2026-12-17; 0 in 14 runs under six spinning processes). The
+    # reference's measurement is made again, up to five times, when it is that
+    # one named answer; any other answer fails the test, and this server's
+    # must be the `writeError`, whatever mongod's run did.
+    outside = {
+        "kind": "command error",
+        "code": 388,
+        "codeName": "TransactionTooLargeForCache",
+        "labels": None,
+    }
+    for _ in range(5):
+        mongod = too_large(small_mongod)
+        if mongod != outside:
+            break
+    assert mongod == refused, mongod
+    assert too_large(small_rust) == refused
 
 
 def _parameter(client: Any) -> list:
