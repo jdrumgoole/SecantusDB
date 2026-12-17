@@ -511,6 +511,16 @@ one beside it.
   diag`, 2026-12-02): both tests 40 of 40 each, with
   `SECANTUS_PG_CANCEL_TRACE` set.
   Backlog-ID: RP-571
+  **Fifth, in RP-303's test (2026-12-17):** `tests/backlog/test_rp_named_parse_cancel.py::test_a_cancel_while_a_named_parse_records_its_statement_is_the_parses_57014`
+  failed in `pg-oracle (backlog)` on main run 50041784412 (job 154265743954,
+  `ae35e9f6`, a merge of two MongoDB-only PRs, #3815 and #3816, which reach
+  no PG path): the Parse answered 57014 (the cancel met it) but
+  `cancel honoured 0.50s after it was sent`, against a 0.5 s budget where
+  PostgreSQL 15.19 answers in about 0.015 s. The lane's xdist workers were
+  running 20 to 37 s tests beside it. It is the same family: a late 57014
+  on a loaded Linux runner, the abandoned-parse-thread CPU the entry above
+  describes. This test does not print the cancel trace on a miss, so none
+  was captured: on a recurrence, give it RP-002's trace-on-miss.
   Verify: none -- intermittent, Linux CI only, not reproduced on macOS; RP-002's two regression tests are the check, and print the cancel trace on a miss
 - [ ] **RUST pgserver: the planner's choices that decide row order are only
   partly modelled.** **Decided (Joe, 2026-10-16): build a cost model** --
@@ -8731,5 +8741,15 @@ differs.
       Backlog-ID: RP-2114
 
 - [ ] **OPEN — `test_pg_temp_types_live_in_the_temp_namespace_and_go_with_the_session` fails intermittently: a connection opened right after a session closes can still see its temp types.** CI on PR #3750 (job `pg-oracle (server)`, 2026-12-14 about 12:26 UTC; the rerun passed, job 151696075899 of run 49282989985) failed `tests/test_rust_pgserver_slice.py` at the last assertion (about line 17561): a fresh connection opened straight after the creating session's `with` block counted 3 `pg_type` rows for `c971`, `e971` and `_e971`, expected 0. Suspected cause, not yet proven: `drop_own_temp_types` (RP-971) runs as session-end cleanup after the client has gone, so the next connection can read before it commits. PostgreSQL clears the temp namespace in `RemoveTempRelations` from an `on_shmem_exit` callback in the exiting backend, also after the client disconnects, so PostgreSQL 15 can show the same window; the first step is to measure how wide it is on a private 15.19 cluster (connect, create the types, close, reconnect at once, in a loop) and decide whether the test (poll or wait for the backend to exit) or the server (finish the cleanup before the socket closes) is the one to move. Reproduce with the test in a loop under load. No gap test: the failure is a race, not a deterministic wrong answer, so no test fails on every run.
+  **Second sighting (2026-12-17):** main run 50041784412, job 154265743839 (`pg-oracle (server)`,
+  `ae35e9f6`, a merge of two MongoDB-only PRs): the same assertion, `(3,) == (0,)`.
+  Read from the code: the cleanup is `PgHandler::drop`, which runs when the
+  connection task ends, after the client has closed, and it drops tables,
+  then functions, then types, so the types are the LAST step and the widest
+  window. psycopg's `close` sends Terminate and does not wait, so the next
+  connection can read first; `test_pg_temp_function_is_session_private_and_dropped_at_disconnect`
+  has the same shape and a shorter window. The remedy the entry proposes
+  stands: measure PostgreSQL 15.19's window first, then move the test (poll)
+  or the server (finish the drop before the socket closes).
   Verify: none -- an intermittent race; the existing regression test tests/test_rust_pgserver_slice.py::test_pg_temp_types_live_in_the_temp_namespace_and_go_with_the_session is the evidence and fails only occasionally
   Backlog-ID: RP-2117
