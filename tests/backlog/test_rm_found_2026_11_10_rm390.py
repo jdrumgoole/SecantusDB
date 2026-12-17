@@ -46,6 +46,15 @@ SEEN: dict[str, Any] = {}
 ATTEMPTS = 6
 
 
+#: Plans over a field `b` of 3 and 4 by turns: their filter and index.
+_HALVES: dict[str, tuple[dict, list]] = {
+    "clustered-equality": ({"b": 3}, [("b", 1)]),
+    "clustered-equality-prefix": ({"b": 3}, [("b", 1), ("a", 1)]),
+    "clustered-and": ({"$and": [{"a": {"$gte": 0}}, {"b": {"$gte": 0}}]}, [("a", 1)]),
+    "clustered-or": ({"$or": [{"a": {"$lt": 50_000}}, {"a": {"$gte": 50_000}}]}, [("a", 1)]),
+}
+
+
 def _write_out_of_time(client: Any, plan: str, op: str, budget: int = 30) -> tuple:
     """`_write_out_of_time_once`, made again while it wrote nothing (up to
     `ATTEMPTS` times); the answer of the last run."""
@@ -74,9 +83,15 @@ def _write_out_of_time_once(client: Any, plan: str, op: str, budget: int = 30) -
         db.create_collection("c", clusteredIndex={"key": {"_id": 1}, "unique": True})
     for start in range(0, DOCS, 10_000):
         db.c.insert_many(
-            [{"_id": i, "a": i, "b": i % 7, "n": 0} for i in range(start, start + 10_000)]
+            [
+                {"_id": i, "a": i, "b": (3 + i % 2) if plan in _HALVES else i % 7, "n": 0}
+                for i in range(start, start + 10_000)
+            ]
         )
-    if plan == "clustered-in":
+    if plan in _HALVES:
+        query, index = _HALVES[plan]
+        db.c.create_index(index)
+    elif plan == "clustered-in":
         db.c.create_index("b")
         query = {"b": {"$in": list(range(7))}}
     elif plan == "clustered-compound":
@@ -189,3 +204,19 @@ def test_a_write_of_many_through_an_in_out_of_time_keeps_what_it_wrote(
     theirs = _write_out_of_time(mongod_rs, "clustered-in", op)
     assert theirs == (("err", 50), True), (theirs, SEEN)
     assert _write_out_of_time(rust_mongo, "clustered-in", op) == theirs, SEEN
+
+
+@pytest.mark.backlog_fixed("RM-390")
+@pytest.mark.parametrize("op", ["update", "delete"])
+@pytest.mark.parametrize("plan", list(_HALVES))
+def test_a_write_of_many_through_an_equality_and_or_or_out_of_time_keeps_what_it_wrote(
+    rust_mongo: Any, mongod_rs: Any, plan: str, op: str
+) -> None:
+    """The same write through an equality (plain, or the prefix of a
+    compound index), an `$and` and an `$or` over a clustered collection:
+    mongod 8.2.11 writes as its plan returns and stops part-way, and so does
+    this server (probed 2026-12-16; the backlog item had these as read
+    whole, and none of them was)."""
+    theirs = _write_out_of_time(mongod_rs, plan, op, 8)
+    assert theirs == (("err", 50), True), (theirs, SEEN)
+    assert _write_out_of_time(rust_mongo, plan, op, 8) == theirs, SEEN
