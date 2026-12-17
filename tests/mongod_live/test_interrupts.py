@@ -57,7 +57,12 @@ SLOW = {"$expr": SLOW_EXPR}
 
 
 def op_msg(address: tuple, command: dict) -> dict:
-    """One command as a raw OP_MSG on a connection of its own."""
+    """One command as a raw OP_MSG on a connection of its own.
+
+    This server advertises itself as `localhost`, which Windows tries at
+    `::1` first, for two seconds: longer than the commands timed here."""
+    host, port = address
+    address = ("127.0.0.1" if host == "localhost" else host, port)
     body = b"\x00" + bson.encode(command)
     msg = struct.pack("<iiii", 16 + 4 + len(body), 1, 0, 2013) + struct.pack("<I", 0) + body
     with socket.create_connection(address, timeout=120) as sock:
