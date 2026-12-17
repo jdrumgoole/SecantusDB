@@ -1099,6 +1099,28 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         plan_checked_unless_express(doc, ctx, checks_before_planning);
                         secantus_core::deadline::pipeline_counted();
                     }
+                    // Stages behind an SBE `$group` that pass a document on
+                    // for each they take, or drop or multiply them, plan the
+                    // same front: the command's own checks are the planner's
+                    // 5 (measured 8.2.11 2026-12-16).
+                    let projected_after_group = !sorted_after_sbe
+                        && c == asked
+                        && !crate::explain::order::is_uncounted()
+                        && !doc.contains_key("autocommit")
+                        && crate::ts_buckets::bucketed(storage, &ctx.db_name, c).is_none()
+                        && projected_after_sbe_group(
+                            storage,
+                            &ctx.db_name,
+                            c,
+                            &read_pipeline,
+                            hint,
+                            collation.as_ref(),
+                        )
+                        .is_some();
+                    if projected_after_group {
+                        plan_checked_unless_express(doc, ctx, checks_before_planning);
+                        secantus_core::deadline::pipeline_counted();
+                    }
                     let deferred = crate::agg_stream::Deferred {
                         command: doc.clone(),
                     };
@@ -1107,7 +1129,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         .map_err(|e| {
                             CommandError::new(1, "InternalError", format!("cursor registry: {e:?}"))
                         })?;
-                    if sorted_after_sbe {
+                    if sorted_after_sbe || projected_after_group {
                         cursors.set_locks_internally(id);
                     }
                     return Ok(doc! {
