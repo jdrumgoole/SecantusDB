@@ -13,6 +13,7 @@ of the array met second, then of the one met first.
 from __future__ import annotations
 
 import re
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -50,6 +51,38 @@ def _fresh(client: Any, name: str, docs: list[dict[str, Any]], *index: Any, **op
     if index:
         coll.create_index(list(index), **opts)
     return coll
+
+
+def _settled(client: Any) -> None:
+    """Wait until mongod has finished aborting a failed index build.
+
+    A two-phase build that fails on the primary does not clean itself up
+    (`_cleanUpTwoPhaseAfterNonShutdownFailure`, r8.2.11): its builder thread
+    signals the primary with `voteAbortIndexBuild`, which loops back and aborts
+    the build from ANOTHER thread, killing the builder
+    (`IndexBuildsCoordinatorMongod::_signalPrimaryForAbortAndWaitForExternalAbort`).
+    The builder's promise, which `createIndexes` replies from, is set with the
+    error as that kill lands, so the reply can reach the client while the abort
+    still holds the unfinished `a_1_b_1` in the catalog: `listIndexes` then names
+    it (CI run 49992170123, a Linux mongod 8.2.11; not seen on macOS in 300
+    builds). The state is compared once no build or abort is running.
+    """
+    running = [
+        {"$currentOp": {"allUsers": True, "idleConnections": False}},
+        {
+            "$match": {
+                "$or": [
+                    {"desc": {"$regex": "^IndexBuilds"}},
+                    {"command.voteAbortIndexBuild": {"$exists": True}},
+                    {"command.abortIndexBuild": {"$exists": True}},
+                ]
+            }
+        },
+    ]
+    deadline = time.monotonic() + 30
+    while list(client.admin.aggregate(running)):
+        assert time.monotonic() < deadline, "mongod's index build abort did not finish"
+        time.sleep(0.01)
 
 
 def _state(coll: Any) -> Any:
@@ -93,11 +126,14 @@ _BUILDS = [
 def test_a_build_over_parallel_arrays_fails_171(
     rust_mongo: Any, mongod_rs: Any, label: str, docs: Any, spec: Any, opts: Any
 ) -> None:
-    def build(client: Any) -> Any:
+    def build(client: Any, wait: bool) -> Any:
         coll = _fresh(client, "build", docs)
-        return _answer(lambda: coll.create_index(spec, **opts)), _state(coll)
+        answer = _answer(lambda: coll.create_index(spec, **opts))
+        if wait:
+            _settled(client)
+        return answer, _state(coll)
 
-    assert build(rust_mongo) == build(mongod_rs)
+    assert build(rust_mongo, False) == build(mongod_rs, True)
 
 
 def test_createindexes_with_a_bad_index_leaves_none_of_them(
@@ -105,14 +141,16 @@ def test_createindexes_with_a_bad_index_leaves_none_of_them(
 ) -> None:
     from pymongo import IndexModel
 
-    def build(client: Any) -> Any:
+    def build(client: Any, wait: bool) -> Any:
         coll = _fresh(client, "many", [_P])
         got = _answer(
             lambda: coll.create_indexes([IndexModel([("x", 1)]), IndexModel([("a", 1), ("b", 1)])])
         )
+        if wait:
+            _settled(client)
         return got, _state(coll)
 
-    assert build(rust_mongo) == build(mongod_rs)
+    assert build(rust_mongo, False) == build(mongod_rs, True)
 
 
 def _ops(coll: Any) -> list[tuple[str, Callable[[], Any]]]:
