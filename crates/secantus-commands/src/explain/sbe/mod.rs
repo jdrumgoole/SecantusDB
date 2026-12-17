@@ -302,9 +302,12 @@ impl Plan {
     /// stages of it that hold the policy (`ScanStage`, `HashAggStage`: the
     /// foreign scan, and the one group of each record's key set) check it at
     /// the top of each `getNext`, once for each row they return and once for
-    /// the end they are asked for. A plan with a stage whose calls are not
-    /// counted here (an indexed or nested loop join) is `None`.
-    pub(crate) fn hash_join_pings(&self, docs: &[Document]) -> Option<i64> {
+    /// the end they are asked for. An indexed or nested loop join pings for
+    /// each local row it is asked for (`demand` of them, all when `None`),
+    /// the calls its inner side made on those stages
+    /// ([`Counted::join_pings`]); a plan with a stage whose calls are not
+    /// counted at all is `None`.
+    pub(crate) fn hash_join_pings(&self, docs: &[Document], demand: Option<usize>) -> Option<i64> {
         if self.eof {
             return Some(0);
         }
@@ -312,7 +315,7 @@ impl Plan {
             .collation
             .as_ref()
             .map(|c| secantus_core::collation::activate(Some(c)));
-        let (_, counted) = self.root.run(docs, None);
+        let (_, counted) = self.root.run(docs, demand);
         let mut total = 0;
         hash_join_pings_under(&self.root, &counted, &mut total).then_some(total)
     }
@@ -447,10 +450,12 @@ impl Plan {
 }
 
 /// [`Plan::hash_join_pings`] for the stages along the outer side of `stage`;
-/// `false` for one whose pings are not counted. An indexed loop join pings
-/// as it pulls each local row (its ixseek, seeks and group), which measured
-/// 29 on mongod 8.2.11 where the plan's counts gave 33 (4 local rows, 6
-/// foreign, 3 matches each): not modelled.
+/// `false` for one whose pings are not counted. An indexed or nested loop
+/// join pings as it pulls each local row (its ixseek, seeks and group; its
+/// foreign scan and group), which [`Counted::join_pings`] sums for the rows
+/// it ran for (29 on mongod 8.2.11 for 4 local rows, 6 foreign, 3 matches
+/// each, where the plan's `opens` and `eof` counts give 33: they count the
+/// ends of runs a `limit 1` cut short).
 fn hash_join_pings_under(stage: &Stage, counted: &Counted, total: &mut i64) -> bool {
     match stage {
         Stage::HashLookup { outer, inner, .. } => {
@@ -458,6 +463,16 @@ fn hash_join_pings_under(stage: &Stage, counted: &Counted, total: &mut i64) -> b
                 return false;
             };
             *total += policy_pings(inner, below_inner, false);
+            hash_join_pings_under(outer, below_outer, total)
+        }
+        Stage::IndexJoin { outer, .. } => {
+            let [below_outer, _] = counted.children()[..] else {
+                return false;
+            };
+            let Some(pings) = counted.join_pings else {
+                return false;
+            };
+            *total += pings;
             hash_join_pings_under(outer, below_outer, total)
         }
         Stage::Scan { .. } | Stage::Project { .. } | Stage::Filter { .. } => stage

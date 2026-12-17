@@ -18,11 +18,20 @@ document and for its end) plus `3 + 1` (the groups and the end): `n + 5`. The
 where `numYields` is the pings; a shape this server does not model prints no
 `numYields`, which the second list pins.
 
-A `$lookup` mongod joins by hash is pinged the same way (`_JOIN_SHAPES`
-below); one it joins through an index prints none.
+A `$lookup` mongod joins in that engine is pinged the same way
+(`_JOIN_SHAPES` below): by hash, through an index (an `ixseek` for each
+interval and its end, a `seek` for each record, the group of each local
+row), by a nested loop (the foreign `scan` for each local row and its end,
+the group), or by the dynamic join that does either for a row. One mongod
+runs in the classic engine (a `$lookup` with a sub-pipeline, or one that
+absorbs an `$unwind`) runs a query of its own for each local row under the
+plan cache, whose trial period and replay ping as `MultiPlanStage` and
+`CachedPlanStage` do.
 
-Left out, and in `tasks/backlog-rust-mongodb.md` under RM-355: joins other
-than by hash, and a `$sort` behind 32 or more groups.
+Left out, and in `tasks/backlog-rust-mongodb.md` under RM-355: a `$sort`
+behind 32 or more groups, and a sub-pipeline's query left part-way between
+two batches or stopped short of its end by a limit at more than one
+iteration.
 """
 
 from __future__ import annotations
@@ -576,9 +585,12 @@ def test_a_cursor_left_open_over_a_pipeline_this_server_cannot_count_prints_no_y
     """A pipeline whose pings are not modelled prints none on the command
     and on each `getMore`, as it does when its first batch takes the whole
     result; mongod prints each one's."""
-    _set(servers, 1)
-    # An indexed loop join pings as it pulls each local row (RM-355).
-    pipeline = [{"$lookup": {"from": "c", "localField": "x", "foreignField": "x", "as": "j"}}]
+    _set(servers, 3)
+    # A sub-pipeline stopped by its own `$limit` at more than one iteration
+    # splits its trial's pings between two trackers (RM-355).
+    pipeline = [
+        {"$lookup": {"from": "c", "pipeline": [{"$match": {"y": 1}}, {"$limit": 1}], "as": "j"}}
+    ]
     op = _pipeline(pipeline, batchSize=2)
     mongod = _yields(servers["mongod"], True, 6, op, True)
     rust = _yields(servers["rust"], False, 6, op, True)
@@ -912,23 +924,233 @@ def test_a_cursor_left_open_over_a_hash_join_reads_the_foreign_side_with_its_fir
     same(got["rust"], got["mongod"])
 
 
+def _compare_joins(
+    servers: dict[str, Any],
+    pipeline: list[dict],
+    shapes: tuple[tuple[int, int], ...],
+    index: str | None = None,
+    **kw: Any,
+) -> None:
+    for local, foreign in shapes:
+        got = {
+            "rust": _joined_lines(servers["rust"], False, local, foreign, pipeline, index, **kw),
+            "mongod": _joined_lines(servers["mongod"], True, local, foreign, pipeline, index, **kw),
+        }
+        assert any(isinstance(m, tuple) and m[1] is not None for m in got["mongod"]), got
+        same(
+            {"local": local, "foreign": foreign, "answer": got["rust"]},
+            {"local": local, "foreign": foreign, "answer": got["mongod"]},
+        )
+
+
+@pytest.mark.parametrize("iterations", [1, 3])
 @pytest.mark.parametrize("index", ["y", "x"])
-@pytest.mark.parametrize("batch", [None, 2])
-def test_an_indexed_loop_join_prints_no_yields(
-    servers: dict[str, Any], index: str, batch: int | None
+@pytest.mark.parametrize("batch", [None, 0, 2])
+def test_an_indexed_loop_join_pings_the_yield_policy_as_its_stages_do(
+    servers: dict[str, Any], iterations: int, index: str, batch: int | None
 ) -> None:
     """An index that leads with the foreign field makes the join an indexed
-    loop join, which pings as it pulls each local row (29 for 4 local rows
-    and 6 foreign at one iteration, with the key `y`, where this server's
-    plan counts 33): not modelled, so it prints none."""
-    _set(servers, 1)
+    loop join, which pings for each local row it is asked for: its `ixseek`
+    once for each entry of an interval and for the interval's end, its `seek`
+    (under a `limit 1`) once for each record, and the `HashAggStage` that
+    groups the matches once, the `limit 1` over the union stopping it there
+    (r8.2.11, `buildIndexJoinLookupStage`). Over 4 local rows and 6 foreign
+    that is 24 pings beside the find layer's 5 (29, and 33 by the plan's
+    `opens` and `eof` counts, which count the ends of runs a limit cut)."""
+    _set(servers, iterations)
     kw = {} if batch is None else {"batchSize": batch}
     spec = [_lookup_spec(index, index)]
-    mongod = _joined_lines(servers["mongod"], True, 4, 6, spec, index, **kw)
-    rust = _joined_lines(servers["rust"], False, 4, 6, spec, index, **kw)
-    assert len(rust) == len(mongod), (rust, mongod)
-    assert all(m[1] is not None for m in mongod if isinstance(m, tuple)), mongod
-    assert all(r[1] is None for r in rust if isinstance(r, tuple)), rust
+    _compare_joins(servers, spec, ((4, 6), (3, 0), (12, 12)), index, **kw)
+
+
+@pytest.mark.parametrize("iterations", [1, 3])
+@pytest.mark.parametrize("batch", [None, 0, 2])
+@pytest.mark.parametrize(
+    "name", ["lookup", "match_lookup", "sort_limit_lookup", "limit_lookup", "two_lookups"]
+)
+def test_a_nested_loop_join_pings_the_yield_policy_as_its_stages_do(
+    servers: dict[str, Any], iterations: int, batch: int | None, name: str
+) -> None:
+    """With no disk allowed a collection with no index to seek is joined by a
+    nested loop: for each local row the foreign `scan` is pulled to its end by
+    the `HashAggStage` that groups the matches, which is asked once
+    (`buildNljLookupStage`), so `foreign + 2` pings for each row."""
+    _set(servers, iterations)
+    kw: dict[str, Any] = {"allowDiskUse": False}
+    if batch is not None:
+        kw["batchSize"] = batch
+    _compare_joins(servers, dict(_JOIN_SHAPES)[name], ((4, 6), (3, 0), (12, 12)), **kw)
+
+
+@pytest.mark.parametrize("iterations", [1, 3])
+@pytest.mark.parametrize("batch", [None, 2])
+def test_a_dynamic_indexed_loop_join_pings_for_each_branch_it_takes(
+    servers: dict[str, Any], iterations: int, batch: int | None
+) -> None:
+    """A collated index the query does not use makes the join dynamic: a row
+    whose keys are strings scans the foreign collection, another seeks the
+    index, each pinging as its own join does."""
+    _set(servers, iterations)
+
+    def mixed(db: Any, local: int, foreign: int) -> None:
+        db.c.insert_many(
+            [{"_id": i, "y": f"s{i % 3}" if i % 3 == 0 else i % 3} for i in range(local)]
+        )
+        db.d.insert_many(
+            [{"_id": i, "y": f"s{i % 3}" if i % 2 == 0 else i % 3} for i in range(foreign)]
+        )
+        db.d.create_index("y", collation={"locale": "en"})
+
+    kw: dict[str, Any] = {"allowDiskUse": False}
+    if batch is not None:
+        kw["batchSize"] = batch
+    for local, foreign in ((6, 6), (4, 3), (9, 8)):
+        answers = []
+        for client, is_mongod in ((servers["rust"], False), (servers["mongod"], True)):
+            lines, entries = logged(
+                client,
+                is_mongod,
+                lambda db, local=local, foreign=foreign: mixed(db, local, foreign),
+                lambda db: list(db.c.aggregate([_lookup_spec()], **kw)),
+                prefix="yielddyn",
+            )
+            answers.append(
+                [(a.get("numYields"), a.get("numInterruptChecks")) for _, a in lines]
+                + [e.get("numYield") for e in entries]
+            )
+        assert answers[1][0][0] is not None, answers
+        same(
+            {"l": local, "f": foreign, "answer": answers[0]},
+            {"l": local, "f": foreign, "answer": answers[1]},
+        )
+
+
+_CLASSIC_SHAPES: list[tuple[str, list[dict]]] = [
+    ("lookup_unwind", [_lookup_spec(), {"$unwind": "$j"}]),
+    (
+        "lookup_unwind_preserve",
+        [_lookup_spec(), {"$unwind": {"path": "$j", "preserveNullAndEmptyArrays": True}}],
+    ),
+    ("lookup_unwind_match", [_lookup_spec(), {"$unwind": "$j"}, {"$match": {"x": {"$gte": 1}}}]),
+    ("lookup_unwind_limit", [_lookup_spec(), {"$unwind": "$j"}, {"$limit": 3}]),
+    (
+        "sub_correlated",
+        [
+            {
+                "$lookup": {
+                    "from": "d",
+                    "let": {"v": "$y"},
+                    "pipeline": [{"$match": {"$expr": {"$eq": ["$y", "$$v"]}}}],
+                    "as": "j",
+                }
+            }
+        ],
+    ),
+    (
+        "sub_uncorrelated",
+        [{"$lookup": {"from": "d", "pipeline": [{"$match": {"y": 1}}], "as": "j"}}],
+    ),
+    ("sub_all", [{"$lookup": {"from": "d", "pipeline": [], "as": "j"}}]),
+    (
+        "sub_sort",
+        [
+            {
+                "$lookup": {
+                    "from": "d",
+                    "pipeline": [{"$match": {"y": 1}}, {"$sort": {"x": -1}}],
+                    "as": "j",
+                }
+            }
+        ],
+    ),
+    (
+        "sub_group",
+        [
+            {
+                "$lookup": {
+                    "from": "d",
+                    "pipeline": [{"$match": {"y": 1}}, {"$group": {"_id": None, "n": {"$sum": 1}}}],
+                    "as": "j",
+                }
+            }
+        ],
+    ),
+]
+
+
+@pytest.mark.parametrize("iterations", [1, 3, 10])
+@pytest.mark.parametrize(("name", "pipeline"), _CLASSIC_SHAPES, ids=[s[0] for s in _CLASSIC_SHAPES])
+def test_a_lookup_mongod_runs_in_the_classic_engine_pings_for_each_sub_pipeline_executor(
+    servers: dict[str, Any], iterations: int, name: str, pipeline: list[dict]
+) -> None:
+    """The query a `$lookup` runs for each local row is planned under the plan
+    cache (`setForcePlanCache`): its trial period works the plan to its end,
+    pinging before each work, and its executor then hands out the buffered
+    results and finds the plan at its end, pinging for each, over a tracker
+    that starts again once the plan is chosen (`MultiPlanStage::pickBestPlan`,
+    `CachedPlanStage::pickBestPlan`, r8.2.11): `works + results + 1` for each
+    executor, beside the local rows' own `rows + 1`."""
+    _set(servers, iterations)
+    _compare_joins(servers, pipeline, ((4, 6), (1, 1), (3, 0), (6, 6), (5, 3)))
+
+
+@pytest.mark.parametrize("iterations", [1, 3])
+@pytest.mark.parametrize("batch", [None, 2])
+def test_a_sub_pipeline_stopped_by_its_limit_pings_through_its_trial(
+    servers: dict[str, Any], iterations: int, batch: int | None
+) -> None:
+    """The trial of a sub-pipeline with a `$limit` stops at the limit's first
+    results, so the pings before the plan is chosen are fewer than its works:
+    counted at one iteration, where the split between the trackers does not
+    matter, and not past it."""
+    _set(servers, iterations)
+    spec = [
+        {"$lookup": {"from": "d", "pipeline": [{"$match": {"y": 1}}, {"$limit": 1}], "as": "j"}}
+    ]
+    kw = {} if batch is None else {"batchSize": batch}
+    for local, foreign in ((4, 6), (1, 1), (6, 6)):
+        mongod = _joined_lines(servers["mongod"], True, local, foreign, spec, **kw)
+        rust = _joined_lines(servers["rust"], False, local, foreign, spec, **kw)
+        if iterations > 1:
+            assert all(
+                r[1] in (None, m[1])
+                for r, m in zip(rust, mongod, strict=True)
+                if isinstance(r, tuple)
+            ), (rust, mongod)
+        else:
+            same(rust, mongod)
+
+
+_GROUPED_SHAPES: list[tuple[str, list[dict]]] = [
+    ("lookup_group", [_lookup_spec(), {"$group": {"_id": "$y", "n": {"$sum": 1}}}]),
+    (
+        "match_lookup_group",
+        [
+            {"$match": {"x": {"$gt": 1}}},
+            _lookup_spec(),
+            {"$group": {"_id": "$y", "n": {"$sum": 1}}},
+        ],
+    ),
+    (
+        "two_lookups_group",
+        [_lookup_spec(), _lookup_spec("y", "x"), {"$group": {"_id": "$x", "n": {"$sum": 1}}}],
+    ),
+]
+
+
+@pytest.mark.parametrize("iterations", [1, 3, 10])
+@pytest.mark.parametrize(("name", "pipeline"), _GROUPED_SHAPES, ids=[s[0] for s in _GROUPED_SHAPES])
+@pytest.mark.parametrize("join", ["hash", "index", "nested"])
+def test_a_lookup_under_a_group_pings_for_the_join_and_the_groups(
+    servers: dict[str, Any], iterations: int, name: str, pipeline: list[dict], join: str
+) -> None:
+    """The `$group` reads every row the join makes: the local rows' pings, the
+    join's, and the `HashAggStage`'s for each group and its end, added."""
+    _set(servers, iterations)
+    kw = {"allowDiskUse": False} if join == "nested" else {}
+    _compare_joins(
+        servers, pipeline, ((4, 6), (3, 0), (12, 12)), "y" if join == "index" else None, **kw
+    )
 
 
 _SORTED_GROUPS: list[tuple[str, list[dict]]] = [
@@ -980,16 +1202,37 @@ def test_a_sort_under_a_group_counts_its_pings_and_its_checks(
         same({"n": n, "answer": got["rust"]}, {"n": n, "answer": got["mongod"]})
 
 
-@pytest.mark.parametrize("iterations", [3, 10])
-def test_a_sort_behind_32_groups_prints_no_yields(servers: dict[str, Any], iterations: int) -> None:
-    """The `$sort` after the `$group` is the classic engine's, which reads the
-    groups through the cursor stage's buffers: past the first of 32 at more
-    than one iteration this server does not count the pings (a `$sort` behind
-    the groups is declined, with its checks), where mongod prints them."""
+@pytest.mark.parametrize("iterations", [1, 3, 10, 50])
+@pytest.mark.parametrize(
+    "pipeline",
+    [
+        [{"$group": {"_id": "$x", "c": {"$sum": 1}}}, {"$sort": {"c": 1, "_id": 1}}],
+        [
+            {"$group": {"_id": "$x", "c": {"$sum": 1}}},
+            {"$project": {"c": 1}},
+            {"$sort": {"_id": -1}},
+        ],
+        [{"$group": {"_id": "$x", "c": {"$sum": 1}}}, {"$sort": {"_id": 1}}, {"$limit": 5}],
+        [{"$group": {"_id": "$x", "c": {"$sum": 1}}}, {"$match": {"c": 1}}, {"$sort": {"_id": 1}}],
+    ],
+    ids=["sort", "project_sort", "sort_limit", "match_sort"],
+)
+def test_a_sort_behind_32_groups_pings_over_the_one_tracker(
+    servers: dict[str, Any], iterations: int, pipeline: list[dict]
+) -> None:
+    """The `$sort` after the `$group` is the classic engine's, which takes
+    every group through the cursor stage's buffers (32, then twice as many)
+    for the first batch: the plan's `2 * groups + 2` pings are all over one
+    tracker, whatever the buffers (measured 8.2.11 at 1, 3, 10 and 50
+    iterations over 20 to 150 groups). Its interrupt checks are not counted
+    too."""
     _set(servers, iterations)
-    pipeline = [{"$group": {"_id": "$x", "c": {"$sum": 1}}}, {"$sort": {"y": 1}}]
-    mongod = _group_lines(servers["mongod"], True, 40, pipeline)
-    rust = _group_lines(servers["rust"], False, 40, pipeline)
-    assert mongod[0][0] is not None, mongod
-    assert rust[0] == (None, None), rust
-    assert rust[-1] is None, rust
+
+    for n in (5, 20, 40, 70, 100, 150):
+        mongod = _group_lines(servers["mongod"], True, n, pipeline)
+        rust = _group_lines(servers["rust"], False, n, pipeline)
+        assert mongod[0][0] is not None, mongod
+        # A tail past a `$project`, `$match` or `$limit` prints no checks.
+        if rust[0][1] is None:
+            rust, mongod = [rust[0][0], rust[-1]], [mongod[0][0], mongod[-1]]
+        same({"n": n, "answer": rust}, {"n": n, "answer": mongod})

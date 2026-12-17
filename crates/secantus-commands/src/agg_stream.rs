@@ -2154,7 +2154,7 @@ fn build_read(
                 streamed: mixed,
                 grouped: false,
                 calls: Vec::new(),
-                foreign_pinged: false,
+                pinged: 0,
             });
     }
     // In a transaction the foreign collection is locked beside the local
@@ -4770,6 +4770,9 @@ struct AggStream {
     /// The sub-pipelines of the `$lookup`s that took an `$unwind` in, opened
     /// and read as far as the cursor has taken their results.
     live: Vec<(usize, AggStream)>,
+    /// A batch of this cursor ran what this server cannot count the pings of:
+    /// every later batch's yields are unknown too, as they are mongod's.
+    declined: bool,
     /// The calls the stages from the last blocking one make at the end,
     /// once each: the tail's own ticks, which a pull of the pipeline's end
     /// makes.
@@ -4861,9 +4864,10 @@ struct Joined {
     /// A `$group` the plan runs on top of the joins reads every row.
     grouped: bool,
     calls: Vec<i64>,
-    /// The pings of the plan's hash joins building their foreign sides were
-    /// made (RM-355): once, when the first row is pulled.
-    foreign_pinged: bool,
+    /// The pings of the plan's joins made so far (RM-355): a hash join's
+    /// foreign side, when the first row is pulled, and an indexed or nested
+    /// loop join's inner side for each row.
+    pinged: i64,
 }
 
 /// The `$lookup` that is the whole of `stages`, on `localField` /
@@ -4960,6 +4964,7 @@ impl AggStream {
                 .collect(),
             blocking: None,
             live: Vec::new(),
+            declined: false,
             tail_end: 0,
             unpacks: false,
             bucket_level: false,
@@ -5238,6 +5243,9 @@ impl AggStream {
         inner.modelled = true;
         inner.counted = true;
         inner.ticks = self.sub_ticks[at];
+        if let Feed::Plan(source) = &mut inner.feed {
+            source.as_trial_executor();
+        }
         // A `$lookup` that took the `$unwind` after it in asks its
         // sub-pipeline for one result for each document it unwinds.
         if lazy && !blocked && !sub.once {
@@ -5542,40 +5550,60 @@ impl AggStream {
         storage: &dyn Storage,
         rows: usize,
         over: bool,
+        asked_end: bool,
     ) -> Result<(), CommandError> {
         let Some(joined) = self.joined.as_mut() else {
             return Ok(());
         };
         joined.returned += rows;
+        let demand = (!over && !joined.grouped).then_some(if joined.streamed {
+            joined.pulled
+        } else {
+            joined.returned
+        });
         // The hash joins read their foreign sides when the first row is
-        // asked for, and each pings the yield policy as its stages do
-        // (RM-355). Any other join, or a `$group` on top of them, is not
-        // counted: the operation's `numYields` is unknown.
-        if !joined.foreign_pinged && (joined.returned > 0 || joined.pulled > 0 || over) {
-            let pings = if joined.grouped {
-                None
-            } else {
-                secantus_core::deadline::without_counting(|| {
-                    let _quiet = crate::topstats::uncounted();
-                    crate::explain::lookup_hash_pings(
-                        storage,
-                        &self.db,
-                        &self.coll,
-                        &joined.spec,
-                        joined.allow_disk_use,
-                        self.collation.as_ref(),
-                        joined.local.as_deref(),
-                    )
-                })
-            };
+        // asked for, and an indexed or nested loop join pings for each row
+        // it is asked for; each pings the yield policy as its stages do
+        // (RM-355). A join whose stages are not counted leaves the
+        // operation's `numYields` unknown.
+        if joined.returned > 0 || joined.pulled > 0 || over {
+            let pings = secantus_core::deadline::without_counting(|| {
+                let _quiet = crate::topstats::uncounted();
+                crate::explain::lookup_hash_pings(
+                    storage,
+                    &self.db,
+                    &self.coll,
+                    &joined.spec,
+                    joined.allow_disk_use,
+                    self.collation.as_ref(),
+                    demand,
+                    joined.local.as_deref(),
+                )
+            });
+            // A `$group` on top of the joins reads every row, which its
+            // first `getNext` does; its own `HashAggStage` is then asked
+            // for each group and for its end (RM-355).
+            let pings = pings.map(|p| {
+                if joined.grouped {
+                    p + joined.returned as i64 + i64::from(over && asked_end)
+                } else {
+                    p
+                }
+            });
             match pings {
-                Some(pings) => {
-                    joined.foreign_pinged = true;
-                    let pinged = secantus_core::deadline::work_units(pings);
-                    if let Feed::Plan(source) = &mut self.feed {
-                        source.sync_tracker();
+                Some(total) => {
+                    let new = total - joined.pinged;
+                    joined.pinged = joined.pinged.max(total);
+                    if new > 0 {
+                        if let Feed::Plan(source) = &self.feed {
+                            source.resume_tracker();
+                        }
+                        let pinged = secantus_core::deadline::work_units(new);
+                        if let Feed::Plan(source) = &mut self.feed {
+                            source.sync_tracker();
+                        }
+                        pinged?;
                     }
-                    pinged?;
                 }
                 None => secantus_core::deadline::yields_unmodelled(),
             }
@@ -5583,11 +5611,6 @@ impl AggStream {
         let Some(joined) = self.joined.as_mut() else {
             return Ok(());
         };
-        let demand = (!over && !joined.grouped).then_some(if joined.streamed {
-            joined.pulled
-        } else {
-            joined.returned
-        });
         let calls = secantus_core::deadline::without_counting(|| {
             let _quiet = crate::topstats::uncounted();
             crate::explain::lookup_interrupt_calls(
@@ -6760,6 +6783,15 @@ impl StreamCursor for AggStream {
                 self.close_sub_pipeline(storage, at)?;
             }
         }
+        // A sub-pipeline left open between batches has had its trial pinged
+        // and its results since only as far as they were taken: not counted
+        // here, so the yields are unknown.
+        if !self.live.is_empty() {
+            secantus_core::deadline::yields_unmodelled();
+        }
+        if self.declined {
+            secantus_core::deadline::yields_unmodelled();
+        }
         if self.joined.is_some() {
             let streamed = self.joined.as_ref().is_some_and(|j| j.streamed);
             let over = if streamed {
@@ -6771,8 +6803,12 @@ impl StreamCursor for AggStream {
                     && self.source_done
                     && self.unions.is_empty()
             };
-            self.check_joined(storage, out.len(), over)?;
+            // The `$group` on top of the joins finds its end only when it is
+            // asked for a group past its last.
+            let asked_end = want == 0 || out.len() < want;
+            self.check_joined(storage, out.len(), over, asked_end)?;
         }
+        self.declined |= secantus_core::deadline::is_yields_unmodelled();
         if self.counted {
             secantus_core::deadline::pipeline_counted();
             self.ticks = secantus_core::deadline::ticks_to_check();

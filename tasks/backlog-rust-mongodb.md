@@ -600,21 +600,34 @@ These are explicit non-goals. Don't add them without a reason.
         `_id` upsert, which pings the executor's yield policy once where the
         express write has none, is closed 2026-12-16,
         `test_an_id_upsert_pings_the_yield_policy_the_express_path_has_not`):
-        - a `$lookup` joined other than by hash (r8.2.11, 2026-12-17: ported
-          for the hash join, `Plan::hash_join_pings`, from `HashLookupStage::
-          open` reading its inner side whole, `ScanStage` and `HashAggStage`
-          the stages that ping, `CoScanStage` and `UnwindStage` holding no
-          yield policy: `3 * foreign + 1` on top of the local rows' pings;
-          `test_a_hash_join_pings_the_yield_policy_as_its_stages_do`). An
-          indexed loop join pings as it pulls each local row and measured
-          29 where this server's plan counts 33 (4 local rows, 6 foreign,
-          index on the foreign field `y`), so it prints none, as do a
-          nested loop join, a `$lookup` under a `$group`, and a
-          sub-pipeline `$lookup`.
-        - a pipeline whose stages behind the pushed ones load more than one
-          buffer of 32 groups at a cursor left open (a `$sort` behind 32 or
-          more groups at more than one iteration prints none, with its
-          checks).
+        - a `$lookup` sub-pipeline's query left part-way between two
+          batches (a `$limit` behind an absorbed `$unwind` stops pulling its
+          executor) prints no yields, and so does one stopped short of its
+          end by a `$limit` of its own at more than one iteration: the
+          trial period's works up to its `numResults`-th result, which the
+          tracker that restarts when the plan is chosen counts apart from
+          the pings after it, are not known to the stream
+          (`test_a_sub_pipeline_stopped_by_its_limit_pings_through_its_trial`);
+        - a `$sort` behind more than one buffer of 32 groups is closed
+          2026-12-17 (measured 8.2.11: `2g + 2` pings over one tracker at 1, 3,
+          10 and 50 iterations, whatever the buffers), as are a `$lookup`
+          joined through an index, by a nested loop or dynamically, under a
+          `$group`, with a sub-pipeline or absorbing an `$unwind`
+          (r8.2.11: the join stages that hold the yield policy are the scans,
+          index scans and `HashAggStage`; the classic engine's `$lookup`
+          runs a query for each local row whose multi-planner trial works,
+          then the executor's replay of the buffered results and of the end,
+          ping on trackers that restart when the plan is chosen). The
+          "HashLookupUnwind" of the 45-against-24 measurement was
+          not that stage: mongod 8.2.11 runs `$lookup` + `$unwind` in the
+          classic engine under `trySbeRestricted`
+          (`test_a_lookup_mongod_runs_in_the_classic_engine_pings_for_each_sub_pipeline_executor`,
+          `test_an_indexed_loop_join_pings_the_yield_policy_as_its_stages_do`,
+          `test_a_nested_loop_join_pings_the_yield_policy_as_its_stages_do`,
+          `test_a_lookup_under_a_group_pings_for_the_join_and_the_groups`).
+        - a `$sort` behind 32 or more groups prints its yields, and its
+          interrupt checks still print none
+          (`test_a_sort_behind_32_groups_pings_over_the_one_tracker`).
           (Closed 2026-12-16: a `$unwind`, `$match`, `$redact`, `$skip` or
           `$limit` behind the `$group` of more than one buffer of 32 groups,
           in a cursor left open or drained by its first batch: each buffer

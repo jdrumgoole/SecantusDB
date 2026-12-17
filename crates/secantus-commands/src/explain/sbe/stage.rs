@@ -414,6 +414,11 @@ pub(crate) struct Counted {
     pub dups_dropped: i64,
     /// An `ixscan_generic`'s `keyCheckSkipped` (RM-861).
     pub key_check_skipped: i64,
+    /// The `getNext` calls the stages of a `$lookup`'s indexed or nested
+    /// loop join's inner side made on the stages that hold the yield
+    /// policy, over every local row it ran for (RM-355); `None` for a join
+    /// whose calls are not counted.
+    pub join_pings: Option<i64>,
 }
 
 pub(super) type Row = HashMap<Slot, Value>;

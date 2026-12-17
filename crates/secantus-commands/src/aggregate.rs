@@ -293,6 +293,10 @@ pub(crate) fn parse(
 
 /// `aggregate` — run a pipeline and return a cursor over the results.
 pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
+    // The stages the engine ran for an earlier command on this thread, whose
+    // pipeline took none of them to count (a `$group` over a `$lookup` counts
+    // its own), are not this command's.
+    let _ = secantus_core::sbe::take_ran();
     let coll = parse(doc, &ctx.db_name, false)?;
     let pipeline: Vec<Bson> = match doc.get("pipeline") {
         Some(Bson::Array(a)) => a.clone(),
@@ -2402,7 +2406,57 @@ fn settle_sbe_yields(
     let open = cursor_id != 0;
     let mut carried = None;
     let mut loads_pinged = false;
+    // A `$sort` behind the groups (past stages that read them all) takes
+    // every group for the first batch, through the cursor stage's buffers as
+    // they come, over the one tracker: the plan's pings are all in the
+    // command, and the cursor's `getMore`s ping nothing (measured 8.2.11,
+    // 2026-12-17: `2g + 2` pings of 20 to 150 groups at 1, 3, 10 and 50
+    // iterations, whatever the buffers).
+    let sorts_all = behind > 0
+        && pipeline
+            .iter()
+            .any(|s| stage_name(s) == secantus_core::sbe::ENGINE_STAGE)
+        && {
+            let ordered: Vec<&str> = tail.iter().rev().map(|s| stage_name(s)).collect();
+            ordered
+                .iter()
+                .position(|n| *n == "$sort")
+                .is_some_and(|at| {
+                    ordered[at + 1..].iter().all(|n| {
+                        matches!(
+                            *n,
+                            "$project"
+                                | "$unset"
+                                | "$addFields"
+                                | "$set"
+                                | "$replaceRoot"
+                                | "$replaceWith"
+                                | "$limit"
+                                | "$skip"
+                        )
+                    }) && ordered[..at].iter().all(|n| {
+                        matches!(
+                            *n,
+                            "$project"
+                                | "$unset"
+                                | "$addFields"
+                                | "$set"
+                                | "$replaceRoot"
+                                | "$replaceWith"
+                                | "$match"
+                                | "$redact"
+                                | "$unwind"
+                        )
+                    })
+                })
+        };
     match pings {
+        Some(n) if sorts_all && deadline::is_sbe_front_pinged() => {
+            deadline::work_units(n as i64)?;
+            if open {
+                carried = Some((deadline::yield_pings(), true));
+            }
+        }
         Some(n) if drained && !loads_again && deadline::is_sbe_front_pinged() => {
             deadline::work_units(n as i64)?;
         }

@@ -4972,6 +4972,7 @@ pub(crate) fn lookup_hash_pings(
     spec: &[Document],
     allow_disk_use: bool,
     collation: Option<&Collation>,
+    demand: Option<usize>,
     rows: Option<&[Document]>,
 ) -> Option<i64> {
     let t = target_in(storage, db, coll).ok()?;
@@ -4993,7 +4994,7 @@ pub(crate) fn lookup_hash_pings(
     let plan = sbe::lookup_plan(
         &uuid, &on, &joins, true, collation, None, None, None, false, None,
     )?;
-    plan.hash_join_pings(rows.unwrap_or(local))
+    plan.hash_join_pings(rows.unwrap_or(local), demand)
 }
 
 /// The index an indexed loop join of a `$lookup` on `foreign` seeks, as

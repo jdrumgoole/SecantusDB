@@ -1115,6 +1115,26 @@ pub(super) fn run(stage: &Stage, docs: &[Document], demand: Option<usize>) -> (V
         inner_counts(inner, &t, shape, cut)
     };
     let l = t.rows;
+    // The yield policy is pinged by `getNext` of the stages that hold it
+    // (r8.2.11, `buildIndexJoinLookupStage`, `buildNljLookupStage`: the
+    // scans, index scans and `HashAggStage` are built with it, and the
+    // `nlj`, `limit`, `union`, `unwind`, `project`, `filter` and `coscan`
+    // stages are not). For each local row the inner side's `limit 1` stops
+    // the `HashAggStage` (`buildForeignMatchedArray`) at its first row, so
+    // it is asked once. Its input is read whole when it opens: an index
+    // join's `ixseek` is asked for each entry its interval holds and for
+    // the end of it, and the `seek` under a `limit 1` once for each record
+    // the entries lead to; a nested loop join's `scan` for each document
+    // and the end.
+    let join_pings = if f.scan {
+        Some(scanned + 2 * l)
+    } else if f.dynamic.is_some() {
+        // Each row takes the `branch` that seeks the index or the one that
+        // scans the collection, and the matches are grouped for either.
+        Some(scanned + 2 * (l - seeking) + t.keys + t.seeks + t.unique + seeking)
+    } else {
+        Some(t.keys + t.seeks + t.unique + l)
+    };
     (
         out,
         Counted {
@@ -1123,6 +1143,7 @@ pub(super) fn run(stage: &Stage, docs: &[Document], demand: Option<usize>) -> (V
             kids: vec![outer_counted, below],
             inner_opens: l,
             inner_closes: i64::from(l > 0),
+            join_pings,
             ..Counted::default()
         },
     )
