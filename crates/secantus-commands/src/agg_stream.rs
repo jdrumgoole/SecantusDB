@@ -1436,7 +1436,7 @@ pub(crate) fn open(ctx: &CommandContext, ask: &Ask) -> Result<Option<Opened>, Co
     // its planner's, as a `find` of no batch makes them (RM-360, measured
     // 8.2.11 2026-11-18).
     let batch = if ask.batch_size == 0 {
-        if cursor.counted {
+        if cursor.counted || cursor.joined.is_some() {
             secantus_core::deadline::pipeline_counted();
         }
         // An `_id` point query's express executor is built by its first
@@ -2092,6 +2092,19 @@ fn build_read(
     } else {
         FIRST_BUFFER
     };
+    // A `$lookup` the slot-based engine runs whole reads its rows from the
+    // find layer as that engine's stages do: the pings are those of its
+    // scan, sort and limit, which a cursor's tracker counts on through its
+    // `getMore`s (RM-355).
+    let joined_at = if sbe && !buffered {
+        lookup_at.filter(|at| mixed || hoisted.len() == at + plan_lookups)
+    } else {
+        None
+    }
+    .filter(|_| plan_lookups > 0);
+    if joined_at.is_some() {
+        source.finds_as_sbe();
+    }
     let mut cursor = AggStream::new(
         Feed::Plan(Box::new(source)),
         (!per_batch).then_some(first),
@@ -2120,9 +2133,7 @@ fn build_read(
     // A `$lookup` mongod runs whole in its slot-based engine counts the
     // calls of its plan's stages (RM-1101).
     if sbe && !buffered {
-        let joined = lookup_at.filter(|at| mixed || hoisted.len() == at + plan_lookups);
-        cursor.joined = joined
-            .filter(|_| plan_lookups > 0)
+        cursor.joined = joined_at
             .map(|at| {
                 hoisted[at..at + plan_lookups]
                     .iter()
@@ -2143,6 +2154,7 @@ fn build_read(
                 streamed: mixed,
                 grouped: false,
                 calls: Vec::new(),
+                foreign_pinged: false,
             });
     }
     // In a transaction the foreign collection is locked beside the local
@@ -4849,6 +4861,9 @@ struct Joined {
     /// A `$group` the plan runs on top of the joins reads every row.
     grouped: bool,
     calls: Vec<i64>,
+    /// The pings of the plan's hash joins building their foreign sides were
+    /// made (RM-355): once, when the first row is pulled.
+    foreign_pinged: bool,
 }
 
 /// The `$lookup` that is the whole of `stages`, on `localField` /
@@ -5532,6 +5547,42 @@ impl AggStream {
             return Ok(());
         };
         joined.returned += rows;
+        // The hash joins read their foreign sides when the first row is
+        // asked for, and each pings the yield policy as its stages do
+        // (RM-355). Any other join, or a `$group` on top of them, is not
+        // counted: the operation's `numYields` is unknown.
+        if !joined.foreign_pinged && (joined.returned > 0 || joined.pulled > 0 || over) {
+            let pings = if joined.grouped {
+                None
+            } else {
+                secantus_core::deadline::without_counting(|| {
+                    let _quiet = crate::topstats::uncounted();
+                    crate::explain::lookup_hash_pings(
+                        storage,
+                        &self.db,
+                        &self.coll,
+                        &joined.spec,
+                        joined.allow_disk_use,
+                        self.collation.as_ref(),
+                        joined.local.as_deref(),
+                    )
+                })
+            };
+            match pings {
+                Some(pings) => {
+                    joined.foreign_pinged = true;
+                    let pinged = secantus_core::deadline::work_units(pings);
+                    if let Feed::Plan(source) = &mut self.feed {
+                        source.sync_tracker();
+                    }
+                    pinged?;
+                }
+                None => secantus_core::deadline::yields_unmodelled(),
+            }
+        }
+        let Some(joined) = self.joined.as_mut() else {
+            return Ok(());
+        };
         let demand = (!over && !joined.grouped).then_some(if joined.streamed {
             joined.pulled
         } else {
@@ -6505,11 +6556,13 @@ impl StreamCursor for AggStream {
         let _notablescan = crate::notablescan::aggregate_on(self.notablescan.clone());
         // The pings of a plan the slot-based engine runs are not counted on
         // this path (RM-355).
-        if self.sbe
-            || self
-                .stages
-                .iter()
-                .any(|s| stage_name(s) == secantus_core::sbe::ENGINE_STAGE)
+        // A streamed `$lookup` counts its own in `check_joined`.
+        if self.joined.is_none()
+            && (self.sbe
+                || self
+                    .stages
+                    .iter()
+                    .any(|s| stage_name(s) == secantus_core::sbe::ENGINE_STAGE))
         {
             secantus_core::deadline::yields_unmodelled();
         }

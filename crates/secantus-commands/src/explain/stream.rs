@@ -3212,6 +3212,15 @@ impl Stream {
         self.sbe_pings = true;
     }
 
+    /// The yield policy was pinged for a stage that is not this read's (a
+    /// join's foreign side, read when its first row is asked for): the
+    /// tracker the cursor keeps goes on from there.
+    pub(crate) fn sync_tracker(&mut self) {
+        if self.sbe_find {
+            self.tracker = secantus_core::deadline::yield_pings();
+        }
+    }
+
     /// The read is a `find` cursor mongod runs in SBE: [`Self::pings_as_sbe`],
     /// and the cursor's own semantics ([`Stream::sbe_find`]).
     pub(crate) fn finds_as_sbe(&mut self) {

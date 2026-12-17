@@ -296,6 +296,27 @@ impl Plan {
         out
     }
 
+    /// The pings the plan's hash joins make of the query's yield policy
+    /// building their foreign sides (RM-355): each `HashLookupStage::open`
+    /// reads its whole inner side before the first outer row, and the
+    /// stages of it that hold the policy (`ScanStage`, `HashAggStage`: the
+    /// foreign scan, and the one group of each record's key set) check it at
+    /// the top of each `getNext`, once for each row they return and once for
+    /// the end they are asked for. A plan with a stage whose calls are not
+    /// counted here (an indexed or nested loop join) is `None`.
+    pub(crate) fn hash_join_pings(&self, docs: &[Document]) -> Option<i64> {
+        if self.eof {
+            return Some(0);
+        }
+        let _collated = self
+            .collation
+            .as_ref()
+            .map(|c| secantus_core::collation::activate(Some(c)));
+        let (_, counted) = self.root.run(docs, None);
+        let mut total = 0;
+        hash_join_pings_under(&self.root, &counted, &mut total).then_some(total)
+    }
+
     /// Run the plan over `docs` and report it as `executionStats`; returns
     /// the stats and what the plan produced.
     pub fn execution_stats(
@@ -423,6 +444,65 @@ impl Plan {
         }
         (out, produced)
     }
+}
+
+/// [`Plan::hash_join_pings`] for the stages along the outer side of `stage`;
+/// `false` for one whose pings are not counted. An indexed loop join pings
+/// as it pulls each local row (its ixseek, seeks and group), which measured
+/// 29 on mongod 8.2.11 where the plan's counts gave 33 (4 local rows, 6
+/// foreign, 3 matches each): not modelled.
+fn hash_join_pings_under(stage: &Stage, counted: &Counted, total: &mut i64) -> bool {
+    match stage {
+        Stage::HashLookup { outer, inner, .. } => {
+            let [below_outer, below_inner] = counted.children()[..] else {
+                return false;
+            };
+            *total += policy_pings(inner, below_inner, false);
+            hash_join_pings_under(outer, below_outer, total)
+        }
+        Stage::Scan { .. } | Stage::Project { .. } | Stage::Filter { .. } => stage
+            .inputs()
+            .into_iter()
+            .zip(counted.children())
+            .all(|(input, below)| hash_join_pings_under(input, below, total)),
+        _ => false,
+    }
+}
+
+/// The `getNext` calls the stages under `stage` that hold the yield policy
+/// took: one for each row they returned and one for each run that asked for
+/// its end (a stage run again for each row of the stage it is correlated
+/// with is pulled to its end every time, except under a `limit` that is
+/// reached first: `capped`).
+fn policy_pings(stage: &Stage, counted: &Counted, capped: bool) -> i64 {
+    let own = match stage {
+        Stage::Scan { .. }
+        | Stage::Seek { .. }
+        | Stage::IxSeek { .. }
+        | Stage::IxScanGeneric { .. }
+        | Stage::IxSeekBounds { .. }
+        | Stage::Sort { .. }
+        | Stage::Group { .. } => {
+            let runs = counted.opens.unwrap_or(1);
+            let ends = if capped {
+                (runs - counted.returned).max(0)
+            } else {
+                counted
+                    .opens
+                    .filter(|opens| *opens > 1)
+                    .unwrap_or(i64::from(counted.eof))
+            };
+            counted.returned + ends
+        }
+        _ => 0,
+    };
+    let capped = matches!(stage, Stage::LimitLit { .. });
+    own + stage
+        .inputs()
+        .into_iter()
+        .zip(counted.children())
+        .map(|(input, below)| policy_pings(input, below, capped))
+        .sum::<i64>()
 }
 
 /// [`Plan::interrupt_calls`] for `stage` and the stages under it.
