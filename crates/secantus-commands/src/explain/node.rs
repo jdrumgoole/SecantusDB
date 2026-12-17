@@ -1,6 +1,6 @@
 //! The plan tree `explain` reports, and how each stage is printed.
 
-use super::bounds::{render_bounds, render_key_pattern, Interval};
+use super::bounds::{render_bounds_under, render_key_pattern, Interval};
 use bson::{doc, Bson, Document};
 use secantus_core::collation::Collation;
 use std::sync::Arc;
@@ -186,7 +186,14 @@ impl IxScan {
             return out;
         }
         for ((field, dir), list) in self.index.fields().into_iter().zip(&self.bounds) {
-            out.insert(field, render_bounds(list, (dir < 0) != self.backward));
+            out.insert(
+                field,
+                render_bounds_under(
+                    list,
+                    (dir < 0) != self.backward,
+                    self.index.collation.as_ref(),
+                ),
+            );
         }
         out
     }

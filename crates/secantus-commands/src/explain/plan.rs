@@ -5473,6 +5473,9 @@ fn and_scans(
 }
 
 fn find_plan(q: &Query, catalog: &[Arc<IndexInfo>]) -> Node {
+    // A collated index's bounds are ordered by its collation's keys, which
+    // is the query's when the index serves a string (RM-1087).
+    let _active = secantus_core::collation::activate(q.collation);
     if never(q) {
         return Node::Eof("predicateEvalsToFalse");
     }
