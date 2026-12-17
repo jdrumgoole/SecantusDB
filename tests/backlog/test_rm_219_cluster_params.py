@@ -172,7 +172,13 @@ def test_default_max_time_ms_limits_reads_without_bypass(tmp_path: Any) -> None:
         alice = pymongo.MongoClient(
             host=host, port=port, directConnection=True, username="alice", password="pw"
         )
-        root.p219.big.insert_many([{"i": i, "s": f"{'x' * 50}{i}"} for i in range(3_000)])
+        # Enough documents that a read of them is far past 1 ms whatever the
+        # build: 3,000 stood here while each document compiled the regex
+        # again, and ended in under a millisecond once it compiled once.
+        for start in range(0, 100_000, 10_000):
+            root.p219.big.insert_many(
+                [{"i": i, "s": f"{'x' * 50}{i}"} for i in range(start, start + 10_000)]
+            )
         root.admin.command("setClusterParameter", {"defaultMaxTimeMS": {"readOperations": 1}})
         limited = _reads(alice.p219)
         bypassed = _reads(root.p219)

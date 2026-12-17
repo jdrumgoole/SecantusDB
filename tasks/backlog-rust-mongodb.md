@@ -1849,70 +1849,20 @@ Python behind the Rust server, a deferral answers 2 "aggregation pipeline
 uses a stage or operator not supported by the Rust server". The file has
 about forty such points; these are the ones measured.
 
-- [ ] **A write of many through some index reads of a clustered
-      collection reads every candidate before it writes one.** mongod
-      writes each document as its plan returns it, whatever the plan, so an
-      updateMany or deleteMany out of `maxTimeMS` part-way has written some
-      (mongod 8.2.11, 100,000 documents, `maxTimeMS: 30`). A plan this
-      server's write cannot stream -- a clustered or time-series
-      collection, a geo plan -- leaves the write to the store, which reads
-      a collection scan (since 2026-11-10), a one-field bounded index read
-      (since 2026-11-17), and a filter of operator clauses no index covers
-      whole through one field's bounded read, a compound index's included
-      (since 2026-11-18), and one field's `$in` / `$eq` of plain scalars
-      (since 2026-11-18), a page at a time, writing each page first. The
-      router's reads of an `$in` / `$eq` holding a null, document, array or
-      regex, of an `$elemMatch` and of a geo region are paged into the write
-      as `bounded_span_pages` pages a bounded read (2026-12-17). Checked
-      2026-12-16 against mongod 8.2.11 (100,000 clustered
-      documents, `maxTimeMS: 8`): a plain equality, an equality prefix of a
-      compound index, an `$and` and an `$or` each write part-way on both
-      servers, update and delete, and are pinned by
-      `test_a_write_of_many_through_an_equality_and_or_or_out_of_time_keeps_what_it_wrote`.
-      Probed 2026-12-17 the same way (100,000 clustered and 100,000
-      ordinary documents, `maxTimeMS: 8`): mongod writes part-way through
-      every shape. This server wrote nothing through an `$in` of arrays, an
-      `$elemMatch` or a geo region, update and delete, on both kinds of
-      collection. The cause was not the router: the planner read every
-      document of the collection for the multikey paths of the index
-      (`multikey_paths_of`), before the statement's first write, where
-      mongod reads the paths its catalog records. A row that records them
-      is now answered as it stands, and so is an index on one `2d` /
-      `2dsphere` field, which is flagged multikey whatever it holds and
-      whose coordinate pairs a scan took for paths mongod never records;
-      the `$in` / `$eq` of any value, an object-form `$elemMatch` and a
-      geo region are then read between the bounds mongod's plan puts on them
-      a page at a time. Pinned by
-      `test_a_write_of_many_through_the_remaining_shapes_out_of_time_keeps_what_it_wrote`
-      and, for the documents reached, by
-      `test_a_paged_write_through_the_remaining_shapes_touches_what_mongod_touches`.
-      **Open:** a deleteMany of an ORDINARY collection (one mongod batches
-      deletes of) in a replica set, whose plan this server's stream cannot
-      run -- a geo region, and an `$in` of regexes, which mongod's IXSCAN
-      filters on the key -- reads every match first
-      (`explain::order::delete_order`, for the order the batches go in) and
-      deletes none within the budget, where mongod deletes some (probed
-      2026-12-17, `maxTimeMS: 8`: 3,490 / 3,520 / 5,020 deleted). The
-      `$in` of regexes also compiles its regex again for every document
-      (`secantus_core::regexutil::compile` is not cached). A clustered
-      collection's delete and every update write part-way. The work is to
-      stream those plans (or to take the delete order from the store's own
-      paged candidates).
-      A `backlog_fixed` RM-390 test regressed in an RM gate (2026-11-23,
-      unrecorded as to which) and again on 2026-12-12 (`..._whatever_its_plan[delete]`:
-      this server wrote nothing, elapsed 275 ms of a 30 ms budget, load 6.8,
-      12 pytest workers). The cause is the process held off the CPU past the
-      budget before its first interrupt check, which mongod does under the
-      same hold (SIGSTOP / SIGCONT, 1 ms running of 101: 4 of 40 runs wrote
-      0, mongod 8.2.11, 2026-12-12); this server wrote 0 in none of 40 there
-      nor in 30 under sixteen busy loops. A run that wrote nothing is now
-      made again (up to six, the defect itself writes nothing every time)
-      and fails naming each run's elapsed time and load. Its first page of
-      about 450 to 1,000 documents is read before the first delete, where
-      mongod's first write is about a millisecond in: no divergence in the
-      answer, a wider window for a hold.
-      Backlog-ID: RM-390
-      Verify: tests/backlog/test_rm_found_2026_11_10_rm390.py::test_a_delete_of_many_through_a_plan_that_cannot_stream_out_of_time_keeps_what_it_wrote
+- [ ] **A `$geoWithin: {$centerSphere}` over a `2d` index selects five
+      fewer documents than mongod.** Found 2026-12-17 while proving RM-390's
+      delete order: over 450 random points (`b: [x, y]`, x in -20..80, y in
+      -10..100, `random.Random(7)`), `{b: {$geoWithin: {$centerSphere: [[30,
+      40], 0.6]}}}` through `create_index([("b", "2d")])` finds 213
+      documents on mongod 8.2.11 and 208 here; the same filter with no index
+      agrees. The five are documents the index's covering reaches and its
+      exact test then keeps on mongod (the first is `_id` 442). A
+      replica-set `deleteMany` through it is left on the read-ahead order
+      (`explain::order::paged_order_is_the_plans`) until the selection
+      agrees.
+      Backlog-ID: RM-10045
+      Verify: tests/backlog/test_rm_found_2026_12_17_center_sphere_2d.py::test_a_center_sphere_over_a_2d_index_selects_what_mongod_selects
+
 
 ### 7.086 The Rust MongoDB server, audited -- 2026-10-20
 

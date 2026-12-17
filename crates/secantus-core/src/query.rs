@@ -995,7 +995,7 @@ fn op_regex(values: &[Cand], pattern: &Bson, options: Option<&Bson>, descend: bo
             "Regular expression cannot contain an embedded null byte",
         ));
     }
-    let re = regexutil::compile(pattern, options).map_err(|_| invalid_regex(pattern))?;
+    let re = regexutil::compile_shared(pattern, options).map_err(|_| invalid_regex(pattern))?;
     // The regex this query denotes, for the stored-regex case below. `$regex`
     // with a separate `$options` participates too: `{$regex: "ab", $options:
     // "i"}` equals a stored `/ab/i` on mongod, while a bare `{$regex: "ab"}`

@@ -173,6 +173,31 @@ fn to_match_fancy(s: &str, caps: &fancy_regex::Captures<str>) -> RegexMatch {
 /// sibling `options` (a flag string). `i`/`m`/`s`/`x` map to the corresponding
 /// flags; any other flag char is ignored (Python's `_re_flags` `.get(c, 0)`).
 pub(crate) fn compile(pattern: &Bson, options: Option<&Bson>) -> Result<CompiledRegex, ()> {
+    let (pat, flags) = parts(pattern, options)?;
+    compile_parts(pat, flags)
+}
+
+/// The `i` / `m` / `s` / `x` flags a regex compiles under.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Flags {
+    ci: bool,
+    ml: bool,
+    dotall: bool,
+    ext: bool,
+}
+
+impl Flags {
+    fn bits(self) -> u8 {
+        u8::from(self.ci)
+            | u8::from(self.ml) << 1
+            | u8::from(self.dotall) << 2
+            | u8::from(self.ext) << 3
+    }
+}
+
+/// The pattern text and flags of `pattern` (a string or a BSON regex) under
+/// the optional sibling `options`.
+fn parts<'a>(pattern: &'a Bson, options: Option<&Bson>) -> Result<(&'a str, Flags), ()> {
     let (pat, embedded_flags): (&str, &str) = match pattern {
         Bson::String(s) => (s.as_str(), ""),
         Bson::RegularExpression(r) => (r.pattern.as_str(), r.options.as_str()),
@@ -186,16 +211,85 @@ pub(crate) fn compile(pattern: &Bson, options: Option<&Bson>) -> Result<Compiled
     if pat.len() > MAX_REGEX_PATTERN_LEN {
         return Err(());
     }
-    let (mut ci, mut ml, mut dotall, mut ext) = (false, false, false, false);
+    let mut flags = Flags {
+        ci: false,
+        ml: false,
+        dotall: false,
+        ext: false,
+    };
     for c in embedded_flags.chars().chain(opt_flags.chars()) {
         match c {
-            'i' => ci = true,
-            'm' => ml = true,
-            's' => dotall = true,
-            'x' => ext = true,
+            'i' => flags.ci = true,
+            'm' => flags.ml = true,
+            's' => flags.dotall = true,
+            'x' => flags.ext = true,
             _ => {}
         }
     }
+    Ok((pat, flags))
+}
+
+/// The longest pattern [`compile_shared`] keeps: a pattern of a query is
+/// short, and a long one is not worth holding.
+const SHARED_PATTERN_MAX: usize = 4096;
+
+/// How many compiled regexes a thread keeps.
+const SHARED_MAX: usize = 256;
+
+/// The regexes of one pattern, each with the bits of the flags it compiled
+/// under.
+type Kept = Vec<(u8, std::rc::Rc<CompiledRegex>)>;
+
+thread_local! {
+    /// The regexes this thread compiled lately, by pattern and flags
+    /// ([`compile_shared`]).
+    static SHARED: std::cell::RefCell<std::collections::HashMap<Box<str>, Kept>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// [`compile`], compiled once for as long as the same pattern and flags
+/// keep coming. mongod parses a filter once into a match expression whose
+/// `$regex` holds its compiled `pcre::Regex`, and every document is tested
+/// against that one; this matcher reads the filter's BSON afresh for each
+/// document, so the compiled regex is kept here, by pattern and flags,
+/// where the expression would hold it. The same text under the same flags
+/// always compiles to the same regex, so a kept one is exact.
+pub(crate) fn compile_shared(
+    pattern: &Bson,
+    options: Option<&Bson>,
+) -> Result<std::rc::Rc<CompiledRegex>, ()> {
+    let (pat, flags) = parts(pattern, options)?;
+    if pat.len() > SHARED_PATTERN_MAX {
+        return compile_parts(pat, flags).map(std::rc::Rc::new);
+    }
+    let bits = flags.bits();
+    let kept = SHARED.with(|c| {
+        c.borrow()
+            .get(pat)
+            .and_then(|v| v.iter().find(|(b, _)| *b == bits))
+            .map(|(_, re)| re.clone())
+    });
+    if let Some(re) = kept {
+        return Ok(re);
+    }
+    let re = std::rc::Rc::new(compile_parts(pat, flags)?);
+    SHARED.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() >= SHARED_MAX {
+            map.clear();
+        }
+        map.entry(pat.into()).or_default().push((bits, re.clone()));
+    });
+    Ok(re)
+}
+
+fn compile_parts(pat: &str, flags: Flags) -> Result<CompiledRegex, ()> {
+    let Flags {
+        ci,
+        ml,
+        dotall,
+        ext,
+    } = flags;
     // PCRE's end anchors assert "end, or before a final newline"; the linear
     // engine has no lookahead to say that, so a pattern using them goes to the
     // backtracking engine with the anchor spelled out.
@@ -815,5 +909,37 @@ mod length_and_literal_tests {
             compile(&Bson::String("a.b".into()), None).unwrap(),
             CompiledRegex::Literal(_)
         ));
+    }
+
+    /// A shared regex is the one the same pattern and flags compile to, and
+    /// only that one: a flag, an embedded flag or a sibling `$options`
+    /// names another.
+    #[test]
+    fn a_shared_regex_is_kept_by_pattern_and_flags() {
+        let plain = Bson::String("ab".into());
+        let flag = |f: &str| Some(Bson::String(f.into()));
+        let a = compile_shared(&plain, None).unwrap();
+        let b = compile_shared(&plain, None).unwrap();
+        assert!(std::rc::Rc::ptr_eq(&a, &b));
+        let ci = compile_shared(&plain, flag("i").as_ref()).unwrap();
+        assert!(!std::rc::Rc::ptr_eq(&a, &ci));
+        assert!(ci.is_match("AB") && !a.is_match("AB"));
+        let embedded = Bson::RegularExpression(bson::Regex {
+            pattern: "ab".into(),
+            options: "i".into(),
+        });
+        assert!(std::rc::Rc::ptr_eq(
+            &ci,
+            &compile_shared(&embedded, None).unwrap()
+        ));
+        // A pattern that does not compile is an error every time.
+        let bad = Bson::String("(".into());
+        assert!(compile_shared(&bad, None).is_err() && compile_shared(&bad, None).is_err());
+        // Past the cap the oldest are dropped, and a regex asked for again
+        // is compiled again, to the same answer.
+        for n in 0..(SHARED_MAX + 10) {
+            compile_shared(&Bson::String(format!("p{n}.")), None).unwrap();
+        }
+        assert!(compile_shared(&plain, None).unwrap().is_match("xaby"));
     }
 }

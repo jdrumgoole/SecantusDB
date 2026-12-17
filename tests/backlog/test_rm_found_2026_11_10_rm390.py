@@ -269,28 +269,9 @@ def test_a_write_of_many_through_an_equality_and_or_or_out_of_time_keeps_what_it
     assert _write_out_of_time(rust_mongo, plan, op, 8) == theirs, SEEN
 
 
-#: The deletes of an ordinary collection whose plan this server's stream
-#: cannot run (a geo region; an `$in` of regexes, which mongod's IXSCAN
-#: filters on the key): in a replica set the command reads every match
-#: first to learn the order mongod deletes them in (`delete_order`), so a
-#: budget spent there deletes nothing. Open (RM-390).
-_OPEN_SHAPES = [
-    ("normal-geo-2d", "delete"),
-    ("normal-geo-2dsphere", "delete"),
-    ("normal-in-regex", "delete"),
-]
-
-
 @pytest.mark.backlog_fixed("RM-390")
-@pytest.mark.parametrize(
-    "plan, op",
-    [
-        (plan, op)
-        for plan in _SHAPES
-        for op in ("update", "delete")
-        if (plan, op) not in _OPEN_SHAPES
-    ],
-)
+@pytest.mark.parametrize("op", ["update", "delete"])
+@pytest.mark.parametrize("plan", _SHAPES)
 def test_a_write_of_many_through_the_remaining_shapes_out_of_time_keeps_what_it_wrote(
     rust_mongo: Any, mongod_rs: Any, plan: str, op: str
 ) -> None:
@@ -307,19 +288,22 @@ def test_a_write_of_many_through_the_remaining_shapes_out_of_time_keeps_what_it_
     assert _write_out_of_time(rust_mongo, plan, op, 8) == theirs, SEEN
 
 
-@pytest.mark.backlog("RM-390")
-@pytest.mark.parametrize("plan, op", _OPEN_SHAPES)
+@pytest.mark.backlog_fixed("RM-390")
+@pytest.mark.parametrize("plan", ["normal-geo-2d", "normal-geo-2dsphere", "normal-in-regex"])
 def test_a_delete_of_many_through_a_plan_that_cannot_stream_out_of_time_keeps_what_it_wrote(
-    rust_mongo: Any, mongod_rs: Any, plan: str, op: str
+    rust_mongo: Any, mongod_rs: Any, plan: str
 ) -> None:
     """mongod 8.2.11 deletes each document its plan returns, so a deleteMany
     of 100,000 documents out of `maxTimeMS: 8` has deleted some (measured
     2026-12-17, a geo region and an `$in` of regexes over an ordinary
-    collection). This server, in a replica set, reads every match first
-    for the order mongod deletes them in, and deletes none."""
-    theirs = _write_out_of_time(mongod_rs, plan, op, 8)
+    collection). This server, in a replica set, read every match first for
+    the order mongod deletes them in, and deleted none; the store's paged
+    read of these plans is that order (`delete_order`), so it deletes as it
+    reads
+    (`tests/mongod_live/test_delete_order_through_geo_and_regex_plans.py`)."""
+    theirs = _write_out_of_time(mongod_rs, plan, "delete", 8)
     assert theirs == (("err", 50), True), (theirs, SEEN)
-    assert _write_out_of_time(rust_mongo, plan, op, 8) == theirs, SEEN
+    assert _write_out_of_time(rust_mongo, plan, "delete", 8) == theirs, SEEN
 
 
 _MISSING = object()

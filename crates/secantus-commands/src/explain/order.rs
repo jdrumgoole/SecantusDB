@@ -2906,7 +2906,7 @@ pub(crate) fn delete_order(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
     if ask.filter.is_empty() && ask.hint.is_none() {
         return Ok(None);
     }
-    if store_order_is_the_plans(storage, ask)? {
+    if store_order_is_the_plans(storage, ask)? || paged_order_is_the_plans(storage, ask)? {
         return Ok(None);
     }
     let Some(rows) = ordered_rows(storage, ask)? else {
@@ -2916,6 +2916,71 @@ pub(crate) fn delete_order(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
         return Ok(None);
     }
     Ok(Some(rows))
+}
+
+/// Whether the store's own paged read of a delete's documents is the plan's
+/// order, so none is read ahead to learn it (RM-390).
+///
+/// That holds for a lone `$geoWithin` over the one `2d` / `2dsphere` index
+/// of its field, and for a lone `$in` holding a regex over the one
+/// ascending single-field index of its field: mongod's IXSCAN reads the
+/// cells (or the `$in`'s intervals) in key order and the store reads the
+/// same index, spans in order, a page at a time
+/// (`Storage::bounded_span_pages`, `geo_and_elem_match_pages`). Reading
+/// every match first to place it deleted nothing within a `maxTimeMS` that
+/// mongod's streaming delete keeps part of; the removal order is the same
+/// (`tests/mongod_live/test_delete_order_through_geo_and_regex_plans.py`).
+/// A hint, a collation, a sort, a second index on the field or an index
+/// that is compound, sparse, partial or wildcard each leave the order to be
+/// worked out.
+fn paged_order_is_the_plans(storage: &dyn Storage, ask: &Ask) -> Result<bool, StorageError> {
+    if ask.sort.is_some_and(|s| !s.is_empty()) || ask.hint.is_some() || ask.collation.is_some() {
+        return Ok(false);
+    }
+    let [(field, Bson::Document(ops))] = ask.filter.iter().collect::<Vec<_>>()[..] else {
+        return Ok(false);
+    };
+    if field.starts_with('$') || field == "_id" || ops.len() != 1 {
+        return Ok(false);
+    }
+    let (op, arg) = ops.iter().next().expect("one operator");
+    let geo = match (op.as_str(), arg) {
+        ("$geoWithin", Bson::Document(region)) => {
+            // `$centerSphere` over a `2d` index does not select what mongod
+            // does yet: its order is left to the read below.
+            if region.contains_key("$centerSphere") {
+                return Ok(false);
+            }
+            true
+        }
+        ("$in", Bson::Array(values)) => {
+            if !values
+                .iter()
+                .any(|v| matches!(v, Bson::RegularExpression(_)))
+            {
+                return Ok(false);
+            }
+            false
+        }
+        _ => return Ok(false),
+    };
+    let catalog = ask_catalog(storage, ask)?;
+    let mut naming = catalog.iter().filter(|ix| ix.position(field).is_some());
+    let (Some(index), None) = (naming.next(), naming.next()) else {
+        return Ok(false);
+    };
+    Ok(index.key.len() == 1
+        && !index.sparse
+        && index.partial.is_none()
+        && index.collation.is_none()
+        && index.wildcard.is_none()
+        && index.clustered.is_none()
+        && if geo {
+            index.geo.is_some()
+        } else {
+            index.plain
+                && crate::util::as_i64(index.key.get(field).unwrap_or(&Bson::Null)) == Some(1)
+        })
 }
 
 /// Whether the store, left to pick, already takes the document mongod's

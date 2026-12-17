@@ -8408,7 +8408,7 @@ fn compile_regex(
     spec: &Document,
     ctx: &Ctx,
     op: &str,
-) -> Result<regexutil::CompiledRegex, Fallback> {
+) -> Result<std::rc::Rc<regexutil::CompiledRegex>, Fallback> {
     let pattern = match spec.get("regex") {
         Some(e) => eval(e, ctx)?,
         None => return Err(Fallback::Defer), // Python `_resolve_regex` raises
@@ -8418,7 +8418,7 @@ fn compile_regex(
         Some(e) => Some(eval(e, ctx)?).filter(|v| !is_null(v)),
         None => None,
     };
-    regexutil::compile(&pattern, options.as_ref()).map_err(|_| {
+    regexutil::compile_shared(&pattern, options.as_ref()).map_err(|_| {
         let pat = match &pattern {
             Bson::String(s) => Some(s.as_str()),
             Bson::RegularExpression(r) => Some(r.pattern.as_str()),
