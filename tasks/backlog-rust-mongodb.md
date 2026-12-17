@@ -626,10 +626,17 @@ These are explicit non-goals. Don't add them without a reason.
           the plan's end when the stage asks past the last result: a load
           that came back exactly full has not found it, so the stage loads
           once more, which takes the global lock again (a row of exactly 32
-          results). 1,300 shapes at 1, 2, 3, 10 and 100 iterations (limits
-          1 to 1,000, batches 1 to 101, `$sort`, `$skip` and `$project` in
-          the sub-pipeline, foreign sides of 3 to 500 documents) match
-          mongod 8.2.11
+          results). 360 shapes at each of 1, 2, 3, 10 and 100 iterations
+          (limits 1 to 1,000, batches 1 to 101, `$sort`, `$skip` and
+          `$project` in the sub-pipeline, foreign sides of 3 to 500
+          documents) match mongod 8.2.11 line for line, except one: at 3
+          iterations, while a `cargo test` ran beside it (load above 12), a
+          getMore of batches of 5 over 3 local rows of 300 foreign documents
+          counted 110 yields here and 111 on mongod; not reproduced in 270
+          reruns of that shape (80 of them with eight CPU burners), nor in
+          the whole 3-iteration set rerun alone, and neither server varied
+          run to run, so whichever side moved is unknown: a sighting, not a
+          closed item, if it shows again
           (`test_a_sub_pipeline_left_part_way_by_a_limit_counts_only_the_loads_it_asked_for`,
           `test_a_cursor_left_open_over_a_sub_pipeline_pings_as_each_part_is_asked_for`,
           `test_a_cursor_left_open_by_a_limit_in_a_sub_pipeline_counts_the_loads_it_asked_for`);
