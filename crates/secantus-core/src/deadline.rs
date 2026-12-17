@@ -405,6 +405,11 @@ pub fn yields_unmodelled() {
     YIELDS_UNMODELLED.with(|u| u.set(true));
 }
 
+/// Whether [`yields_unmodelled`] was called since the operation began.
+pub fn is_yields_unmodelled() -> bool {
+    YIELDS_UNMODELLED.with(Cell::get)
+}
+
 /// The yields the running operation reports: `None` when
 /// [`yields_unmodelled`] was called and `internalQueryExecYieldIterations`
 /// is set, which is what makes a count of pings the yields.

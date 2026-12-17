@@ -2564,6 +2564,12 @@ pub(crate) struct Stream {
     /// The last batch ended on the result that reached the limit, with the
     /// cursor still open for the call that finds it at its end.
     limit_open: bool,
+    /// The read is a `$lookup` sub-pipeline's query, whose executor is its
+    /// own (a tracker of its own) and runs the plan under the plan cache
+    /// (`setForcePlanCache`): the results the trial period buffers before the
+    /// executor's first `getNext` it ends, `numResults` of them at most
+    /// ([`Stream::as_trial_executor`]).
+    trial_results: Option<i64>,
 }
 
 /// The calls a slot-based plan made to the yield policy (`PlanStage::
@@ -2867,6 +2873,7 @@ impl Stream {
             cached: None,
             plan: Some(plan.clone()),
             pinged: 0,
+            trial_results: None,
             pings_off: false,
             sbe_pings: false,
             sbe_find: false,
@@ -2925,6 +2932,7 @@ impl Stream {
             cached: None,
             plan: None,
             pinged: 0,
+            trial_results: None,
             pings_off: false,
             sbe_pings: false,
             sbe_find: false,
@@ -2982,6 +2990,7 @@ impl Stream {
             cached: None,
             plan: Some(input.clone()),
             pinged: 0,
+            trial_results: None,
             pings_off: false,
             sbe_pings: false,
             sbe_find: false,
@@ -3205,11 +3214,36 @@ impl Stream {
         self.pings_off = true;
     }
 
+    /// The read is the query of a `$lookup` sub-pipeline, run by an executor
+    /// of its own under the plan cache: its plan is multi-planned (the first
+    /// runs of a shape) or run as the cached plan, either way in a trial
+    /// period that works the plan until it ends or has returned
+    /// `getTrialPeriodNumToReturn` results (101, or the query's limit), each
+    /// work after a ping of the executor's own tracker
+    /// (`MultiPlanStage::pickBestPlan`, `CachedPlanStage::pickBestPlan`,
+    /// r8.2.11). The results are buffered, and the executor's `work()` calls
+    /// that hand them out ping again, the one that finds the plan at its end
+    /// among them when the trial found it so
+    /// ([`Stream::ping_works`], RM-355).
+    pub(crate) fn as_trial_executor(&mut self) {
+        let numbered = 101;
+        self.trial_results = Some(self.limit.map_or(numbered, |l| l.min(numbered)));
+    }
+
     /// The read is the front of a pipeline mongod runs in SBE: its pings
     /// are those of SBE's stages ([`sbe_works`]), and a plan whose stages
     /// this does not model makes the operation's `numYields` unknown.
     pub(crate) fn pings_as_sbe(&mut self) {
         self.sbe_pings = true;
+    }
+
+    /// The pings the executor's tracker had counted when its last batch
+    /// ended are the ones the next ping goes on from ([`Self::sync_tracker`]
+    /// puts them back after).
+    pub(crate) fn resume_tracker(&self) {
+        if self.sbe_find {
+            secantus_core::deadline::set_yield_pings(self.tracker);
+        }
     }
 
     /// The yield policy was pinged for a stage that is not this read's (a
@@ -3463,6 +3497,52 @@ impl Stream {
         let Some(report) = self.report_with(plan, Yields::default()) else {
             return Ok(());
         };
+        if let Some(numbered) = self.trial_results {
+            // Not modelled: a skip, which the plan counts as works that
+            // return nothing, and the plan's own trial of more than the
+            // trial's works.
+            if self.skip_given > 0 {
+                secantus_core::deadline::yields_unmodelled();
+                return Ok(());
+            }
+            // The executor's pings, from the trial on, are counted once the
+            // plan has been read to its end: a read left part-way is not.
+            if !report.eof_work {
+                return Ok(());
+            }
+            let results = report.advanced;
+            let trial_ended = results < numbered;
+            // The trial's works are the plan's up to its end or its
+            // `numResults`-th result, and the policy's tracker starts again
+            // when the plan is chosen (`resetTimer`): the pings after the
+            // trial count from nothing. Where the trial stopped short of
+            // the end its works are not known here, which only matters to
+            // a tracker that says yes after more than one ping.
+            let iterations = secantus_core::deadline::yield_iterations();
+            if !trial_ended && iterations > 1 {
+                secantus_core::deadline::yields_unmodelled();
+                return Ok(());
+            }
+            let total = report.works + results.min(numbered) + i64::from(trial_ended);
+            self.pinged = total;
+            let parts = if trial_ended {
+                [report.works, results + 1]
+            } else {
+                [total, 0]
+            };
+            // Each tracker is the executor's own, a new one for each.
+            let outer = secantus_core::deadline::yield_pings();
+            let mut pinged = Ok(false);
+            for n in parts {
+                secantus_core::deadline::set_yield_pings(0);
+                pinged = secantus_core::deadline::work_units(n).map_err(|_| out_of_time());
+                if pinged.is_err() {
+                    break;
+                }
+            }
+            secantus_core::deadline::set_yield_pings(outer);
+            return pinged.map(|_| ());
+        }
         let works = if self.sbe_pings {
             match sbe_works(plan, &report.stats, report.eof, report.works > 0) {
                 Some(works) => {
