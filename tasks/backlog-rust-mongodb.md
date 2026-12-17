@@ -384,18 +384,6 @@ These are explicit non-goals. Don't add them without a reason.
   that missed one would break a driver over a message nobody reads. Revisit
   only with a driver-verified envelope list.
 
-- [ ] **`invoke concurrency-refresh` needs a genuinely quiet box AND a spread
-  audit before its output is trusted.** Two consecutive refresh runs
-  (2026-08-02) were silently poisoned by a parallel session's gauge load —
-  medians-of-3 didn't protect (whole interleaved passes degraded 10-30x,
-  mongod itself read 10.5k vs its healthy 104k). A load<3 gate at START is
-  insufficient; contention arriving mid-run wrecks all arms. Before accepting
-  a refresh: check every `runs_docs_per_sec` cell for >2.5x intra-cell spread
-  and re-run (or keep the previously committed clean numbers) when flagged.
-  Worth upstreaming the audit into the task itself.
-  Backlog-ID: RM-017
-  Verify: none -- benchmark refresh needs a quiet box
-
 - [ ] **Intermittent failure of the two `crash_watchdog_nested` tests under the
   full parallel suite (2026-08-29, `5372fdfa`).**
   The culprits are `tests/test_crash_stall_watchdog.py::
