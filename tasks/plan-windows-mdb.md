@@ -799,7 +799,6 @@ None of it is worked from here.
 | RM-137 | the WiredTiger build cost that keeps the full Windows lane weekly (Decision 6) | `backlog-rust-mongodb.md`, "CI build cost" |
 | RP-2116 | ordering under a libc collation on Windows: no sort key matches `CompareStringEx(SORT_STRINGSORT)` (Decision 1) | `backlog-rust-postgres.md` |
 | RM-10036 | `explain`'s memory figures differ from those of mongod for Windows | `backlog-rust-mongodb.md`, §7.075 |
-| RM-10039 | `$bucketAuto` fills a bucket in another order than mongod for Windows | `backlog-rust-mongodb.md`, §7.075 |
 | RM-10041 | no CI lane runs a Rust crate's own tests on Windows | `backlog-rust-mongodb.md`, "Windows coverage left open" |
 | RM-10042 | the service's answer to PRESHUTDOWN is untested | `backlog-rust-mongodb.md`, "Windows coverage left open" |
 

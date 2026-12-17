@@ -3105,6 +3105,198 @@ fn accumulate_into(
     finalize(id, paired)
 }
 
+/// One document `$bucketAuto` sorted: its `groupBy` value, the document, and
+/// its place in the stage's input (mongod's `_nDocPositions`).
+struct BucketDoc<'a> {
+    value: Bson,
+    doc: &'a Document,
+    at: usize,
+}
+
+/// An output of `$bucketAuto`. mongod 8.2.11 sorts the documents by key and
+/// feeds each bucket in that order, but answers the accumulators whose result
+/// IS an order by the documents' places in the stage's input (measured on
+/// its Windows and Linux builds, 2026-12-17, RM-10039). Arguments are still
+/// evaluated, and refused, document by document in key order.
+enum BucketAcc {
+    /// Takes the documents as the key sort left them.
+    Sorted(Acc),
+    /// `$push` / `$concatArrays`, with the place of each element's document.
+    Elements { acc: Acc, at: Vec<usize> },
+    /// `$first` / `$last`: the value of the lowest or highest place so far.
+    End {
+        last: bool,
+        best: Option<(usize, Option<Bson>)>,
+    },
+    /// `$firstN` / `$lastN`: the `n` lowest or highest places' values.
+    Ends {
+        last: bool,
+        n: usize,
+        kept: std::collections::BTreeMap<usize, Bson>,
+    },
+    /// `$mergeObjects`, with the place of the document that FIRST set each
+    /// field. A later one replaces the value only from a higher place than
+    /// that, and the place kept does not move: places 0, 2, 1 in key order
+    /// leave document 1's value, 2, 0, 1 leave document 2's.
+    Merged {
+        merged: Document,
+        set_at: HashMap<String, usize>,
+    },
+}
+
+impl BucketAcc {
+    fn new(op: &str) -> R<Self> {
+        Ok(match op {
+            "$push" | "$concatArrays" => BucketAcc::Elements {
+                acc: new_acc(op)?,
+                at: Vec::new(),
+            },
+            "$first" | "$last" => BucketAcc::End {
+                last: op == "$last",
+                best: None,
+            },
+            "$firstN" | "$lastN" => BucketAcc::Ends {
+                last: op == "$lastN",
+                n: 0,
+                kept: std::collections::BTreeMap::new(),
+            },
+            "$mergeObjects" => BucketAcc::Merged {
+                merged: Document::new(),
+                set_at: HashMap::new(),
+            },
+            _ => BucketAcc::Sorted(new_acc(op)?),
+        })
+    }
+
+    fn apply(&mut self, arg: &Bson, from: &BucketDoc, vars: &Vars) -> R<()> {
+        match self {
+            BucketAcc::Sorted(acc) => apply_acc(acc, arg, from.doc, vars)?,
+            BucketAcc::Elements { acc, at } => {
+                apply_acc(acc, arg, from.doc, vars)?;
+                if let Acc::Push(list) | Acc::ConcatArrays(list) = acc {
+                    at.resize(list.items.len(), from.at);
+                }
+            }
+            BucketAcc::End { last, best } => {
+                let v = eval_or_missing(arg, from.doc, vars)?;
+                let better =
+                    best.as_ref()
+                        .is_none_or(|(at, _)| if *last { from.at > *at } else { from.at < *at });
+                if better {
+                    *best = Some((from.at, v));
+                }
+            }
+            BucketAcc::Ends { last, n, kept } => {
+                let Bson::Document(d) = arg else {
+                    return Err(Fallback::Defer);
+                };
+                *n = group_n(d.get("n").ok_or(Fallback::Defer)?, vars)?;
+                let v = eval(d.get("input").ok_or(Fallback::Defer)?, from.doc, vars)?;
+                kept.insert(from.at, v);
+                if kept.len() > *n {
+                    if *last {
+                        kept.pop_first();
+                    } else {
+                        kept.pop_last();
+                    }
+                }
+            }
+            BucketAcc::Merged { merged, set_at } => {
+                match eval_or_missing(arg, from.doc, vars)? {
+                    None | Some(Bson::Null | Bson::Undefined) => {}
+                    Some(Bson::Document(d)) => {
+                        for (k, v) in d {
+                            match set_at.get(&k) {
+                                Some(&at) if from.at <= at => continue,
+                                Some(_) => {}
+                                None => {
+                                    set_at.insert(k.clone(), from.at);
+                                }
+                            }
+                            merged.insert(k, v);
+                        }
+                    }
+                    // The code is this accumulator's own: a `$group`'s
+                    // `$mergeObjects` answers 40400.
+                    Some(other) => {
+                        return Err(Fallback::mongo(
+                            8745900,
+                            format!(
+                                "$mergeObjects requires object inputs, but input {} is of type {}",
+                                crate::query::bson_value_repr(&other),
+                                crate::query::bson_type_name(&other)
+                            ),
+                        ))
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The accumulator [`finalize`] reads the answer from.
+    fn into_acc(self) -> Acc {
+        match self {
+            BucketAcc::Sorted(acc) => acc,
+            BucketAcc::Elements { mut acc, at } => {
+                if let Acc::Push(list) | Acc::ConcatArrays(list) = &mut acc {
+                    let mut placed: Vec<(usize, Bson)> = at
+                        .into_iter()
+                        .zip(std::mem::take(&mut list.items))
+                        .collect();
+                    // Stable: one document's elements keep their own order.
+                    placed.sort_by_key(|(at, _)| *at);
+                    list.items = placed.into_iter().map(|(_, v)| v).collect();
+                }
+                acc
+            }
+            BucketAcc::End { last, best } => {
+                let v = best.map(|(_, v)| v);
+                if last {
+                    Acc::Last(v)
+                } else {
+                    Acc::First(v)
+                }
+            }
+            BucketAcc::Ends { last, n, kept } => Acc::NElem {
+                kind: if last {
+                    NElemKind::Last
+                } else {
+                    NElemKind::First
+                },
+                n: Some(n),
+                vals: kept.into_values().collect(),
+                mem: 0,
+            },
+            BucketAcc::Merged { merged, .. } => Acc::MergeObjects(merged),
+        }
+    }
+}
+
+/// One `$bucketAuto` bucket: `bucket` is in key order.
+fn accumulate_bucket(
+    id: Bson,
+    output_spec: &Document,
+    bucket: &[BucketDoc],
+    vars: &Vars,
+) -> R<Document> {
+    let mut compiled: Vec<(&str, &Bson, BucketAcc)> = Vec::with_capacity(output_spec.len());
+    for (field, spec) in output_spec {
+        let c = parse_accumulator(field, spec)?;
+        compiled.push((c.field, c.arg, BucketAcc::new(c.op)?));
+    }
+    for from in bucket {
+        for (_field, arg, acc) in compiled.iter_mut() {
+            acc.apply(arg, from, vars)?;
+        }
+    }
+    let paired = compiled
+        .into_iter()
+        .map(|(field, _arg, acc)| (field, acc.into_acc()))
+        .collect();
+    finalize(id, paired)
+}
+
 /// Canonical type name for a `$bucket` boundary — the numeric BSON types collapse
 /// to one bracket (mongod requires all boundaries the same type).
 fn bucket_ctype(v: &Bson) -> &'static str {
@@ -3293,11 +3485,10 @@ pub fn bucket_stage(spec: &Bson, docs: &[Document], vars: &Vars) -> R<Vec<Docume
     Ok(out)
 }
 
-/// `$bucketAuto` — sort docs by the `groupBy` value (byte-sortable sort key, so
-/// cross-type order matches mongod / storage) and split them into at most
-/// `buckets` chunks of roughly equal count, then run the `output` accumulators
-/// (default `{count: {$sum: 1}}`) per chunk with `_id: {min, max}`. Mirrors
-/// `aggregate._stage_bucket_auto`. Documents that share a boundary value ARE
+/// `$bucketAuto` — sort docs by the `groupBy` value, as mongod's external
+/// sorter does, and split them into at most `buckets` chunks of roughly equal
+/// count, then run the `output` accumulators (default `{count: {$sum: 1}}`) per
+/// chunk ([`BucketAcc`]) with `_id: {min, max}`. Documents that share a boundary value ARE
 /// coalesced into one bucket -- mongod never splits equal values -- and the
 /// remainder goes to the EARLIER buckets.
 // mongod's preferred-number rounding series for $bucketAuto `granularity`,
@@ -3613,7 +3804,7 @@ fn is_numeric_zero(v: &Bson) -> bool {
 /// rounder. Mirrors `secantus.aggregate._bucket_auto_granular`; hex-exact vs
 /// mongod 7.0.12.
 fn bucket_auto_granular(
-    keyed: &[(Vec<u8>, Bson, &Document)],
+    keyed: &[BucketDoc],
     n_buckets: usize,
     granularity: &str,
     output_spec: &Document,
@@ -3621,9 +3812,9 @@ fn bucket_auto_granular(
 ) -> R<Vec<Document>> {
     let n = keyed.len();
     let mut values: Vec<Bson> = Vec::with_capacity(n);
-    for (_, v, _) in keyed {
-        granularity_coerce(v)?;
-        values.push(v.clone());
+    for k in keyed {
+        granularity_coerce(&k.value)?;
+        values.push(k.value.clone());
     }
     let is_pow2 = granularity == "POWERSOF2";
     let series: &[f64] = if is_pow2 {
@@ -3661,13 +3852,14 @@ fn bucket_auto_granular(
             None => rdn(&values[cur_i])?,
         };
         let mut cur_max = values[cur_i].clone();
-        let mut chunk: Vec<usize> = vec![cur_i];
+        // The bucket is `keyed[cur_i..end]`.
+        let mut end = cur_i + 1;
         let is_last = bucket_num == n_buckets;
         let mut i = 1i64;
         while idx < n && (i < approx || is_last) {
             cur_max = values[idx].clone();
-            chunk.push(idx);
             idx += 1;
+            end = idx;
             i += 1;
         }
         let mut next_i: Option<usize> = if idx < n {
@@ -3686,7 +3878,7 @@ fn bucket_auto_granular(
             if crate::order::cmp(&boundary, &values[ni]) == Ordering::Greater
                 || crate::order::cmp(&cur_max, &values[ni]) == Ordering::Equal
             {
-                chunk.push(ni);
+                end = ni + 1;
                 next_i = if idx < n {
                     let c = idx;
                     idx += 1;
@@ -3703,8 +3895,12 @@ fn bucket_auto_granular(
             _ => boundary,
         };
         let id = Bson::Document(bson::doc! { "min": cur_min, "max": bucket_max.clone() });
-        let chunk_docs: Vec<&Document> = chunk.iter().map(|&ci| keyed[ci].2).collect();
-        out.push(accumulate_into(id, output_spec, &chunk_docs, vars)?);
+        out.push(accumulate_bucket(
+            id,
+            output_spec,
+            &keyed[cur_i..end],
+            vars,
+        )?);
         previous_max = Some(bucket_max);
         carry = next_i;
         if carry.is_none() && idx >= n {
@@ -3838,9 +4034,6 @@ pub fn bucket_auto_stage(spec: &Bson, docs: &[Document], vars: &Vars) -> R<Vec<D
         _ => &default_output,
     };
 
-    // Evaluate groupBy per doc, then sort by the byte-sortable encoding (the same
-    // order Python's `_SortKey` gives). A value the encoder can't represent
-    // defers the whole stage to Python.
     let mut pairs: Vec<(Bson, &Document)> = Vec::with_capacity(docs.len());
     for d in docs {
         if granularity.is_some() {
@@ -3859,8 +4052,12 @@ pub fn bucket_auto_stage(spec: &Bson, docs: &[Document], vars: &Vars) -> R<Vec<D
     // mongod sorts the group keys with its external sorter, held to
     // `internalDocumentSourceBucketAutoMaxMemoryBytes` (RM-315): spilled, or
     // refused with 292. What it keeps of each document is what the stage
-    // reads.
-    {
+    // reads. Documents whose keys tie stay where that sorter leaves them: the
+    // C++ library's `std::sort`, or the merge of its spilled runs (RM-10039).
+    if !pairs.iter().all(|(v, _)| crate::order::is_sortable(v)) {
+        return Err(Fallback::Defer);
+    }
+    let order = {
         let mut fields = std::collections::BTreeSet::new();
         let bounded = collect_fields(group_by, &mut fields)
             && output_spec
@@ -3879,15 +4076,16 @@ pub fn bucket_auto_stage(spec: &Bson, docs: &[Document], vars: &Vars) -> R<Vec<D
             .map(|(v, d)| (vec![v.clone()], (*d).clone()))
             .collect();
         let cmp = |a: &[Bson], b: &[Bson]| crate::order::cmp(&a[0], &b[0]);
-        crate::sorter::blocking_sort(items, &cmp, &sizing, None)?;
-    }
-    let mut keyed: Vec<(Vec<u8>, Bson, &Document)> = Vec::with_capacity(pairs.len());
-    for (v, d) in pairs {
-        let k = crate::sortkey::encode_sort_value(&v, crate::collation::active().as_ref())
-            .map_err(|_| Fallback::Defer)?;
-        keyed.push((k, v, d));
-    }
-    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+        crate::sorter::blocking_sort_order(items, &cmp, &sizing)?
+    };
+    let keyed: Vec<BucketDoc> = order
+        .into_iter()
+        .map(|at| BucketDoc {
+            value: std::mem::replace(&mut pairs[at].0, Bson::Null),
+            doc: pairs[at].1,
+            at,
+        })
+        .collect();
     if keyed.is_empty() {
         return Ok(Vec::new());
     }
@@ -3914,14 +4112,13 @@ pub fn bucket_auto_stage(spec: &Bson, docs: &[Document], vars: &Vars) -> R<Vec<D
         if end == i {
             break;
         }
-        // Documents sharing a value NEVER straddle a bucket boundary. `keyed` is
-        // sorted by the byte-sortable encoding, so two entries are the SAME
-        // value exactly when those bytes match -- which is the point: `1.5` and
-        // `Decimal128("1.5")` encode identically and are equal to mongod, while
-        // Rust's `==` on the `Bson` would call them different. The doc comment
-        // above used to say equal values are NOT coalesced, "matching the Python
-        // server" -- and both servers were wrong.
-        while end < keyed.len() && keyed[end - 1].0 == keyed[end].0 {
+        // Documents sharing a value NEVER straddle a bucket boundary, and the
+        // comparison is the sort's own: `1.5` and `Decimal128("1.5")` are one
+        // value to mongod, where Rust's `==` on the `Bson` would call them
+        // different.
+        while end < keyed.len()
+            && crate::order::cmp(&keyed[end - 1].value, &keyed[end].value) == Ordering::Equal
+        {
             end += 1;
         }
         let chunk = &keyed[i..end];
@@ -3929,13 +4126,12 @@ pub fn bucket_auto_stage(spec: &Bson, docs: &[Document], vars: &Vars) -> R<Vec<D
         // EXTENDED chunk -- a bucket that grew to keep equal values together
         // would otherwise report the value it had just absorbed.
         let upper = if !is_last && end < keyed.len() {
-            keyed[end].1.clone()
+            keyed[end].value.clone()
         } else {
-            chunk[chunk.len() - 1].1.clone()
+            chunk[chunk.len() - 1].value.clone()
         };
-        let id = Bson::Document(bson::doc! { "min": chunk[0].1.clone(), "max": upper });
-        let chunk_docs: Vec<&Document> = chunk.iter().map(|(_, _, d)| *d).collect();
-        out.push(accumulate_into(id, output_spec, &chunk_docs, vars)?);
+        let id = Bson::Document(bson::doc! { "min": chunk[0].value.clone(), "max": upper });
+        out.push(accumulate_bucket(id, output_spec, chunk, vars)?);
         i += chunk.len();
     }
     Ok(out)
@@ -4126,6 +4322,69 @@ mod tests {
     }
     use super::*;
     use bson::doc;
+
+    /// Keys 3, 2, 1: the key sort reverses the documents, and the bucket
+    /// still answers by their places in the input (mongod 8.2.11, RM-10039).
+    #[test]
+    fn bucket_auto_answers_positional_accumulators_in_input_order() {
+        let docs: Vec<Document> = (0..3)
+            .map(|i| doc! { "_id": i, "k": 3 - i, "a": [i, 10 + i], "o": { "same": i } })
+            .collect();
+        let spec = Bson::Document(doc! {
+            "groupBy": "$k",
+            "buckets": 1,
+            "output": {
+                "push": { "$push": "$_id" },
+                "concat": { "$concatArrays": "$a" },
+                "first": { "$first": "$_id" },
+                "last": { "$last": "$_id" },
+                "firstN": { "$firstN": { "n": 2, "input": "$_id" } },
+                "lastN": { "$lastN": { "n": 2, "input": "$_id" } },
+                "merged": { "$mergeObjects": "$o" },
+            },
+        });
+        let got = bucket_auto_stage(&spec, &docs, &Vars::new()).expect("buckets");
+        assert_eq!(
+            got,
+            vec![doc! {
+                "_id": { "min": 1, "max": 3 },
+                "push": [0, 1, 2],
+                "concat": [0, 10, 1, 11, 2, 12],
+                "first": 0,
+                "last": 2,
+                "firstN": [0, 1],
+                "lastN": [1, 2],
+                "merged": { "same": 2 },
+            }]
+        );
+    }
+
+    /// The place `$mergeObjects` compares with is the one that FIRST set the
+    /// field: in key order 0, 2, 1 the last to come wins, being after 0.
+    #[test]
+    fn bucket_auto_merge_objects_compares_with_the_first_place() {
+        let merged = |keys: &[i32]| {
+            let docs: Vec<Document> = keys
+                .iter()
+                .enumerate()
+                .map(|(i, k)| doc! { "k": *k, "o": { "same": i as i32 } })
+                .collect();
+            let spec = Bson::Document(doc! {
+                "groupBy": "$k",
+                "buckets": 1,
+                "output": { "m": { "$mergeObjects": "$o" } },
+            });
+            let got = bucket_auto_stage(&spec, &docs, &Vars::new()).expect("buckets");
+            got[0]
+                .get_document("m")
+                .expect("m")
+                .get_i32("same")
+                .expect("same")
+        };
+        assert_eq!(merged(&[1, 3, 2]), 1);
+        assert_eq!(merged(&[2, 3, 1]), 2);
+        assert_eq!(merged(&[1, 0, 1, 0]), 2);
+    }
 
     fn g(spec: bson::Bson, docs: Vec<Document>) -> Vec<Document> {
         group_stage(&spec, &docs, &Vars::new()).expect("should not defer")

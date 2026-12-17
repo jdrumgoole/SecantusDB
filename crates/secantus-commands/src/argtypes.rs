@@ -1943,7 +1943,9 @@ pub fn expression_problem_in_pipeline(
         // anything is folded, which is why they carry the STAGE wrapper and not
         // the optimizer's. Mirrors `aggregate._expression_shape_problem`; the
         // Python server took the same fix.
-        let found = found.or_else(|| expression_shape_problem_in(spec, name));
+        let found = found
+            .or_else(|| output_shape_problem(name, spec))
+            .or_else(|| expression_shape_problem_in(spec, name));
         if let Some((code, msg)) = found {
             return Some((code, msg, wrapper));
         }
@@ -2056,6 +2058,11 @@ const REQUIRED_SPEC_KEY: &[(&str, &str, i32, &str)] = &[
     ("$lastN", "n", 5787906, "Missing value for 'n'"),
     ("$maxN", "n", 5787906, "Missing value for 'n'"),
     ("$minN", "n", 5787906, "Missing value for 'n'"),
+    // After each `n`, which mongod names first when both are missing.
+    ("$firstN", "input", 5787907, "Missing value for 'input'"),
+    ("$lastN", "input", 5787907, "Missing value for 'input'"),
+    ("$maxN", "input", 5787907, "Missing value for 'input'"),
+    ("$minN", "input", 5787907, "Missing value for 'input'"),
 ];
 
 const UNKNOWN_ARGUMENT: &[(&str, i32, bool, &[&str])] = &[
@@ -2159,6 +2166,43 @@ const OBJECT_SPEC_ACCUMULATORS: &[(&str, i32)] = &[
 /// name at all, so it never looks at the spec. The other six ARE expressions.
 const ACCUMULATOR_ONLY: &[&str] = &["$topN", "$bottomN"];
 
+/// The stages whose outputs are accumulators (window functions, for
+/// `$setWindowFields`), where [`ACCUMULATOR_ONLY`] names are known.
+const ACCUMULATOR_STAGES: &[&str] = &[
+    "$group",
+    "$bucket",
+    "$bucketAuto",
+    "$setWindowFields",
+    "$_internalSetWindowFields",
+];
+
+/// The first output of an [`ACCUMULATOR_STAGES`] stage whose accumulator's
+/// spec is not the object it must be. A window function has the
+/// accumulator's code for an array too, where the other stages answer 40237
+/// (measured 8.2.11, 2026-12-17, RM-10046).
+fn output_shape_problem(stage: &str, spec: &Bson) -> Option<(i32, String)> {
+    let spec = spec.as_document()?;
+    match stage {
+        "$group" => spec
+            .iter()
+            .filter(|(field, _)| *field != "_id")
+            .find_map(|(_, v)| accumulator_shape_problem(v)),
+        "$bucket" | "$bucketAuto" => spec
+            .get_document("output")
+            .ok()?
+            .values()
+            .find_map(accumulator_shape_problem),
+        "$setWindowFields" | "$_internalSetWindowFields" => spec
+            .get_document("output")
+            .ok()?
+            .values()
+            .filter_map(Bson::as_document)
+            .flatten()
+            .find_map(|(op, spec)| object_spec_problem(op, spec)),
+        _ => None,
+    }
+}
+
 /// The spec-shape error for a `$group` output field, in ACCUMULATOR position.
 ///
 /// An ARRAY spec is one message for all eight -- "The <op> accumulator is a
@@ -2218,14 +2262,21 @@ fn accumulator_shape_problem(value: &Bson) -> Option<(i32, String)> {
         return None;
     }
     let (op, spec) = d.iter().next()?;
+    let problem = object_spec_problem(op, spec)?;
+    if matches!(spec, Bson::Array(_)) {
+        return Some((40237, format!("The {op} accumulator is a unary operator")));
+    }
+    Some(problem)
+}
+
+/// The operator's own complaint about a spec that is not an object, in
+/// accumulator position ([`OBJECT_SPEC_ACCUMULATORS`]).
+fn object_spec_problem(op: &str, spec: &Bson) -> Option<(i32, String)> {
     let (_, code) = OBJECT_SPEC_ACCUMULATORS
         .iter()
         .find(|(name, _)| *name == op)?;
     if matches!(spec, Bson::Document(_)) {
         return None;
-    }
-    if matches!(spec, Bson::Array(_)) {
-        return Some((40237, format!("The {op} accumulator is a unary operator")));
     }
     Some((
         *code,
@@ -2302,14 +2353,26 @@ const DATE_SPEC_ARGUMENTS: &[(&str, &[&str], i32, &str)] = &[
 /// so the caller gives them the stage's wrapper. Several of them were answered
 /// `ok` here -- a spec with an unrecognised date argument simply ignored it.
 /// `stage` is the enclosing stage name, threaded through the whole walk: inside
-/// `$group` the accumulator-only operators are legal and the stage's own branch
-/// has already validated them, so the "Unrecognized expression" rule must not
-/// fire there. Passing it only at the top and losing it in the recursion
-/// rejected every valid `{$group: {x: {$topN: {...}}}}`.
+/// the [`ACCUMULATOR_STAGES`] the accumulator-only operators are legal, and the
+/// stage itself refuses one that is not an output's, so the "Unrecognized
+/// expression" rule must not fire there. Passing it only at the top and losing
+/// it in the recursion rejected every valid `{$group: {x: {$topN: {...}}}}`.
 pub(crate) fn expression_shape_problem_in(spec: &Bson, stage: &str) -> Option<(i32, String)> {
     match spec {
         Bson::Document(d) => {
             for (key, value) in d {
+                // Inside a `$facet`, `$lookup` or `$unionWith` the stage is the
+                // nested pipeline's own: `stage` stayed `$facet` there, and a
+                // valid `{$facet: {f: [{$group: {r: {$topN: {...}}}}]}}` was
+                // refused (RM-10046).
+                let stage = if ACCUMULATOR_STAGES.contains(&key.as_str()) {
+                    if let Some(found) = output_shape_problem(key, value) {
+                        return Some(found);
+                    }
+                    key.as_str()
+                } else {
+                    stage
+                };
                 if let Some((_, low, high)) = EXPRESSION_ARITY.iter().find(|(op, _, _)| *op == key)
                 {
                     let count = match value {
@@ -2521,13 +2584,8 @@ pub(crate) fn expression_shape_problem_in(spec: &Bson, stage: &str) -> Option<(i
                     }
                 }
                 // `$topN` / `$bottomN` are ACCUMULATOR-only: reached as an
-                // expression, mongod does not recognise the name at all. A
-                // `$setWindowFields` output runs them as window functions.
-                if ACCUMULATOR_ONLY.contains(&key.as_str())
-                    && !matches!(
-                        stage,
-                        "$group" | "$setWindowFields" | "$_internalSetWindowFields"
-                    )
+                // expression, mongod does not recognise the name at all.
+                if ACCUMULATOR_ONLY.contains(&key.as_str()) && !ACCUMULATOR_STAGES.contains(&stage)
                 {
                     return Some((168, format!("Unrecognized expression '{key}'")));
                 }
@@ -2544,13 +2602,12 @@ pub(crate) fn expression_shape_problem_in(spec: &Bson, stage: &str) -> Option<(i
                 }
                 // Required keys LAST: see `REQUIRED_SPEC_KEY`. Every
                 // unknown-key table above has already had its say.
-                if let Some((_, needed, code, message)) =
-                    REQUIRED_SPEC_KEY.iter().find(|(op, _, _, _)| *op == key)
-                {
-                    if let Bson::Document(spec) = value {
-                        if !spec.contains_key(needed) {
-                            return Some((*code, (*message).to_string()));
-                        }
+                if let Bson::Document(spec) = value {
+                    if let Some((_, _, code, message)) = REQUIRED_SPEC_KEY
+                        .iter()
+                        .find(|(op, needed, _, _)| *op == key && !spec.contains_key(needed))
+                    {
+                        return Some((*code, (*message).to_string()));
                     }
                 }
                 if key == "$dateFromParts" {
@@ -4803,6 +4860,32 @@ mod expression_shape_tests {
         }
     }
 
+    /// `$topN` / `$bottomN` in the `output` of a `$bucket` or `$bucketAuto`
+    /// are accumulators, as in a `$group` (8.2.11).
+    #[test]
+    fn bucket_outputs_take_the_accumulator_only_operators() {
+        for op in ACCUMULATOR_ONLY {
+            let mut acc = bson::Document::new();
+            acc.insert(
+                *op,
+                bson::doc! { "n": 2, "sortBy": { "x": 1 }, "output": "$x" },
+            );
+            let output = bson::bson!({ "output": { "r": acc } });
+            for stage in ["$group", "$bucket", "$bucketAuto"] {
+                assert_eq!(expression_shape_problem_in(&output, stage), None, "{stage}");
+                let mut nested = bson::Document::new();
+                nested.insert(stage, output.clone());
+                let facet = bson::bson!({ "f": [nested] });
+                assert_eq!(
+                    expression_shape_problem_in(&facet, "$facet"),
+                    None,
+                    "{stage}"
+                );
+            }
+            assert!(expression_shape_problem_in(&output, "$project").is_some());
+        }
+    }
+
     /// ACCUMULATOR position -- a `$group` output field -- where the same eight
     /// operators use DIFFERENT codes, and an array spec is one message for all
     /// of them. Measured 8.2.11, 2026-09-08.
@@ -4944,6 +5027,17 @@ mod parse_time_required_keys {
                 bson!({"$minN": {"input": [1]}}),
                 5787906,
                 "Missing value for 'n'",
+            ),
+            (bson!({"$minN": {}}), 5787906, "Missing value for 'n'"),
+            (
+                bson!({"$minN": {"n": 1}}),
+                5787907,
+                "Missing value for 'input'",
+            ),
+            (
+                bson!({"$firstN": {"n": 1}}),
+                5787907,
+                "Missing value for 'input'",
             ),
             (
                 bson!({"$dateFromParts": {"month": 1}}),
