@@ -74,6 +74,11 @@ _SHAPES: dict[str, tuple[Any, list, dict]] = {
         [("b", "2d")],
         {"b": {"$geoWithin": {"$polygon": [[0, 0], [60, 5], [55, 90], [5, 80]]}}},
     ),
+    "2d-centersphere": (
+        _points,
+        [("b", "2d")],
+        {"b": {"$geoWithin": {"$centerSphere": [[30, 40], 0.6]}}},
+    ),
     "2dsphere-centersphere": (
         _geometry,
         [("b", "2dsphere")],

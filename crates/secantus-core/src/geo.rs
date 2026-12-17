@@ -284,9 +284,18 @@ pub fn query_within_bbox(arg: &Document) -> Option<(f64, f64, f64, f64)> {
             let r = g.bounding_rect()?;
             Some((r.min().x, r.min().y, r.max().x, r.max().y))
         }
-        QGeom::Sphere { lng, lat, rad } => {
-            let d = rad.to_degrees();
-            Some((lng - d, lat - d, lng + d, lat + d))
+        // The box of `S2Cap::GetRectBound`, which `mongod` covers a `2d`
+        // index with for a `$centerSphere` (`R2BoxRegion::buildBounds`): the
+        // longitudes reach `asin(sin r / cos lat)` out, not `r`, so a cap
+        // away from the equator is wider than it is tall. A cap holding a
+        // pole, or wrapping the antimeridian, holds every longitude.
+        QGeom::Sphere { .. } => {
+            let (lng_lo, lat_lo, lng_hi, lat_hi) = crate::geoshape::sphere_within_bound(arg)?;
+            if lng_lo > lng_hi {
+                Some((-180.0, lat_lo, 180.0, lat_hi))
+            } else {
+                Some((lng_lo, lat_lo, lng_hi, lat_hi))
+            }
         }
         QGeom::Disk { cx, cy, r } => Some((cx - r, cy - r, cx + r, cy + r)),
     }
@@ -345,6 +354,27 @@ mod tests {
         let (lo, hi) = covering_2d(0.0, 0.0, 10.0, 10.0, 26, -180.0, 180.0);
         let cell = cell_2d(5.0, 5.0, 26, -180.0, 180.0);
         assert!(lo <= cell && cell <= hi);
+    }
+
+    #[test]
+    fn a_center_sphere_box_is_the_caps_rect_bound() {
+        // At 40 degrees north a cap of 0.6 radians reaches
+        // asin(sin 0.6 / cos 40deg) = 47.5 degrees of longitude out, past
+        // the 34.4 degrees it reaches in latitude.
+        let (x0, y0, x1, y1) =
+            query_within_bbox(&doc! {"$centerSphere": [[30.0, 40.0], 0.6]}).unwrap();
+        assert!(
+            (y0 - 5.62).abs() < 0.01 && (y1 - 74.38).abs() < 0.01,
+            "{y0} {y1}"
+        );
+        assert!(
+            (x0 - -17.5).abs() < 0.1 && (x1 - 77.5).abs() < 0.1,
+            "{x0} {x1}"
+        );
+        // A cap over a pole holds every longitude.
+        let (x0, _, x1, _) =
+            query_within_bbox(&doc! {"$centerSphere": [[0.0, 85.0], 0.3]}).unwrap();
+        assert_eq!((x0, x1), (-180.0, 180.0));
     }
 
     #[test]

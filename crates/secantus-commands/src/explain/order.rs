@@ -2945,14 +2945,7 @@ fn paged_order_is_the_plans(storage: &dyn Storage, ask: &Ask) -> Result<bool, St
     }
     let (op, arg) = ops.iter().next().expect("one operator");
     let geo = match (op.as_str(), arg) {
-        ("$geoWithin", Bson::Document(region)) => {
-            // `$centerSphere` over a `2d` index does not select what mongod
-            // does yet: its order is left to the read below.
-            if region.contains_key("$centerSphere") {
-                return Ok(false);
-            }
-            true
-        }
+        ("$geoWithin", Bson::Document(_)) => true,
         ("$in", Bson::Array(values)) => {
             if !values
                 .iter()
