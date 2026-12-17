@@ -2814,27 +2814,34 @@ What is left, all on the RUST MongoDB server:
       sized as classic `Value`s over its bytes (`docstore.rs`'s `Backed`).
       Backlog-ID: RM-071
       Verify: none -- the expression compiler (`sbe/gen_expression.rs`, 2026-12-14) lowers `$add`, `$multiply`, `$subtract`, `$abs`, comparisons and `$cond` as mongod's visitor does (`test_explain_of_a_bucket_over_another_expression_in_sbe`, fixed); the operators it does not lower are the open remainder and unprobed one by one
-- [ ] **On Windows, `explain`'s memory figures differ from mongod's Windows
-      build.** mongod's memory accounting reads C++ object sizes, and its
-      Windows build (MSVC) answers otherwise than its Linux one, where this
-      server's figures are the same on every platform (`memlimit::Layout`
-      has a libstdc++ and a libc++ table and no MSVC one). Measured on
-      mongod 8.2.11 for Windows (Windows 11 build 26300, 2026-12-15), over
-      one to 25 documents: a `$sum` window function holds 208 bytes where
-      this server (Linux's) holds 176, 32 more whatever the window holds
-      (`$first` agrees); a document carrying a `$score` counts 8 bytes less
-      (a `$sort` behind a `$score`: 540 against 548 for one document, 13500
-      against 13700 for 25; 16 a document behind a `minMaxScaler`
-      normalization). Documents with no metadata, `$group`'s accumulators
-      and a window with no `$sum` agree. 35 memory-figure tests in
-      `tests/backlog/` and `tests/mongod_live/` fail on Windows against the
-      local mongod for these reasons. Needs an MSVC `Layout` measured
-      function by function, as RM-403 measured libc++'s, and the score
-      metadata's MSVC size. CI compares with Linux mongod alone, so this is
-      checked on Windows only. (The 2026-12-15 first draft of this item read
-      8 bytes of code drift as a difference in this server's own figures.)
-      Verify: tests/backlog/test_rm_windows_memory_figures.py::test_a_window_behind_a_score_counts_its_memory_as_mongod_does_on_windows
-      Backlog-ID: RM-10036
+- [ ] **Most window functions over a sliding window count another function's
+      memory.** A window that drops documents runs a removable function of its
+      own size; this server has those of `$sum`, `$avg`, `$push`, `$min` /
+      `$max`, `$stdDev*`, `$integral` and the covariances, and sizes the rest
+      as a `$sum`. `maxFunctionMemoryUsageBytes` over `documents: [-1, 1]`
+      and twelve documents, mongod 8.2.11 for Linux (Windows) against this
+      server on Linux: `$addToSet` 256 (264) / 360, `$setUnion` 480 (488) /
+      872, `$concatArrays` 744 (736) / 872, `$firstN` and `$lastN` 240 (272)
+      / 1440, `$minN` and `$maxN` 264 (272) / 1440, `$top`, `$bottom` and
+      their N forms 2436 (2420) / 1552 or 1608, `$median` 208 (240) / 1576,
+      `$percentile` 240 (272) / 1728. The budget reads the same figure, so a
+      low `internalDocumentSourceSetWindowFieldsMaxMemoryBytes` refuses other
+      windows than mongod's. Also open: a `$stdDevPop` over one document is
+      136 (168), not 488 (584), and a `$median` up to the current document
+      440 (472), not 384 (392).
+      Found 2026-12-17 working RM-10036.
+      Verify: tests/backlog/test_rm_windows_memory_figures.py::test_a_sliding_window_counts_the_function_it_runs
+      Backlog-ID: RM-10050
+- [ ] **Some window stages cache other documents than mongod.**
+      `maxTotalMemoryUsageBytes` over twelve `{_id, k, n, x}` documents,
+      mongod 8.2.11 (Linux and Windows alike unless given): a `$linearFill`
+      573, here 2292 (it keeps the whole partition); a `$first` or `$last`
+      over `["unbounded", "current"]` 2292, here 382 (mongod keeps them all);
+      a `$documentNumber` 1292 (1276 on Windows), here 1372 (1356), 40 bytes
+      a document for the sort key.
+      Found 2026-12-17 working RM-10036.
+      Verify: tests/backlog/test_rm_windows_memory_figures.py::test_a_window_stage_counts_the_documents_it_caches
+      Backlog-ID: RM-10051
 - [ ] **A `$group`'s `$firstN` or `$lastN` with `n: 1` takes a literal array
       mongod refuses.** mongod 8.2.11 rewrites the accumulator to `$first` /
       `$last` as it optimizes the pipeline, and the rewritten one reads a

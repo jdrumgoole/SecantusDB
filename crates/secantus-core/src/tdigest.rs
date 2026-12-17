@@ -107,7 +107,7 @@ impl TDigest {
         }
         self.buffer.push(input);
         if self.buffer.len() > self.buffer_cap {
-            self.buffer_cap = (2 * self.buffer_cap).max(1);
+            self.buffer_cap = (crate::memlimit::LAYOUT.vector_growth)(self.buffer_cap);
         }
         if self.buffer.len() >= MAX_BUFFER {
             self.flush_buffer();

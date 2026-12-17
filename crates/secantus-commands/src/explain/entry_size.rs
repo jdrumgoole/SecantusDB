@@ -68,6 +68,8 @@ pub(crate) struct Layout {
     pub or_pushdown: u64,
     /// `std::string::capacity()` of a string of this length, built by copy.
     pub string_capacity: fn(usize) -> u64,
+    /// The capacity a full `std::vector` grows to.
+    pub vector_growth: fn(usize) -> usize,
 }
 
 /// libc++ on arm64: mongod's macOS build. Each `sizeof` is the type's
@@ -95,6 +97,7 @@ pub(crate) const LIBCXX_ARM64: Layout = Layout {
     or_stats: 32,
     or_pushdown: 112,
     string_capacity: libcxx_string_capacity,
+    vector_growth: secantus_core::memlimit::doubled,
 };
 
 /// libstdc++ on x86_64: mongod's Linux build. A type differs from
@@ -126,6 +129,35 @@ pub(crate) const LIBSTDCXX_X86_64: Layout = Layout {
     or_stats: 32,
     or_pushdown: 160,
     string_capacity: libstdcxx_string_capacity,
+    vector_growth: secantus_core::memlimit::doubled,
+};
+
+/// The MSVC STL on x86_64: mongod's Windows build. `std::string` is
+/// libstdc++'s 32 bytes, `std::set` 16 (48) and `std::deque` 40 (80), so an
+/// `IndexEntry` is 32 bytes smaller than [`LIBSTDCXX_X86_64`]'s and an
+/// `OrPushdown` 40 (measured on Windows mongod 8.2.11, 2026-12-17,
+/// RM-10036).
+pub(crate) const MSVC_X86_64: Layout = Layout {
+    entry: 88,
+    solution_cache_data: 40,
+    index_tree: 72,
+    index_entry: 336,
+    ranking_decision: 96,
+    stage_stats: 160,
+    multikey_components: 32,
+    index_scan_stats: 336,
+    distinct_scan_stats: 296,
+    fetch_stats: 24,
+    sort_stats: 104,
+    limit_stats: 16,
+    skip_stats: 16,
+    projection_stats: 24,
+    and_sorted_stats: 32,
+    merge_sort_stats: 40,
+    or_stats: 32,
+    or_pushdown: 120,
+    string_capacity: msvc_string_capacity,
+    vector_growth: secantus_core::memlimit::grown_by_half,
 };
 
 /// libstdc++'s `basic_string`: up to 15 characters fit in the object
@@ -134,6 +166,14 @@ pub(crate) const LIBSTDCXX_X86_64: Layout = Layout {
 /// the 15th adds 1 byte a copy, through 70).
 fn libstdcxx_string_capacity(len: usize) -> u64 {
     len.max(15) as u64
+}
+
+/// The MSVC STL's `basic_string`: up to 15 characters fit in the object
+/// itself; a longer string's capacity is the next one less than a multiple
+/// of 16 (measured on Windows mongod 8.2.11: index names of 16 to 31
+/// characters all add 16 bytes a copy, 32 to 47 32).
+fn msvc_string_capacity(len: usize) -> u64 {
+    len as u64 | 15
 }
 
 /// libc++'s `basic_string::__recommend`: up to 22 characters fit in the
@@ -164,6 +204,8 @@ pub(crate) const LAYOUT: Option<Layout> = if cfg!(all(target_os = "macos", targe
     Some(LIBCXX_ARM64)
 } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
     Some(LIBSTDCXX_X86_64)
+} else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+    Some(MSVC_X86_64)
 } else {
     None
 };
@@ -214,14 +256,13 @@ pub(crate) struct TreeNode {
     pub or_pushdowns: Vec<OrPushdown>,
 }
 
-/// The capacity `push_back` leaves a vector of `n` elements with: doubled
-/// from 1 (libc++ and libstdc++ alike).
-fn grown(n: usize) -> u64 {
-    if n == 0 {
-        0
-    } else {
-        n.next_power_of_two() as u64
+/// The capacity `push_back` leaves a vector of `n` elements with.
+fn grown(l: &Layout, n: usize) -> u64 {
+    let mut capacity = 0;
+    while capacity < n {
+        capacity = (l.vector_growth)(capacity);
     }
+    capacity as u64
 }
 
 /// `BSONObj::objsize()`; an absent object is the empty `BSONObj` (5).
@@ -248,7 +289,7 @@ fn index_entry(l: &Layout, ie: &IndexCopy) -> Option<u64> {
 
 /// `PlanCacheIndexTree::estimateObjectSizeInBytes`.
 fn index_tree(l: &Layout, node: &TreeNode) -> Option<u64> {
-    let mut size = grown(node.children.len()) * 8;
+    let mut size = grown(l, node.children.len()) * 8;
     for c in &node.children {
         size += index_tree(l, c)?;
     }
@@ -282,7 +323,7 @@ fn stage(l: &Layout, s: &Document) -> Option<u64> {
     for c in &children {
         size += stage(l, c)?;
     }
-    size += grown(children.len()) * 8;
+    size += grown(l, children.len()) * 8;
     size += objsize(s.get_document("filter").ok())?;
     let specific = match s.get_str("stage").ok()? {
         // `indexType`: empty for a btree index.
@@ -349,7 +390,7 @@ pub(crate) fn estimate(
     }
     // `candidatePlanStats`, `scores` and `candidateOrder` grow one by one;
     // no candidate failed, so `failedCandidates` holds nothing.
-    let decision = stats + grown(creation.len()) * 8 * 3 + l.ranking_decision;
+    let decision = stats + grown(l, creation.len()) * 8 * 3 + l.ranking_decision;
     Some(l.entry + l.solution_cache_data + index_tree(l, tree)? + created + decision)
 }
 
@@ -706,6 +747,19 @@ mod tests {
         assert_eq!(
             [3, 15, 16, 17, 22, 24, 40, 70].map(figure),
             [3096, 3096, 3099, 3102, 3117, 3123, 3171, 3261]
+        );
+    }
+
+    #[test]
+    fn an_msvc_string_rounds_its_capacity_up_to_sixteen() {
+        // mongod 8.2.11 for Windows (2026-12-17): four copies of an index
+        // name in one entry, 4730 bytes at 1 and 15 characters, 4794 from
+        // 16 to 31, 4858 from 32 to 47, 4922 at 48.
+        let cap = MSVC_X86_64.string_capacity;
+        let entry = |n| 4730 + 4 * (cap(n) - 15);
+        assert_eq!(
+            [1, 15, 16, 31, 32, 47, 48].map(entry),
+            [4730, 4730, 4794, 4794, 4858, 4858, 4922]
         );
     }
 

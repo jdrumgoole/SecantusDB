@@ -2540,31 +2540,28 @@ fn acc_memory(acc: &Acc) -> usize {
 }
 
 /// `sizeof(AccumulatorPercentile) + sizeof(TDigest)`, before its buffer.
-const PERCENTILE_BASE: usize = 256;
+const PERCENTILE_BASE: usize = memlimit::LAYOUT.percentile;
 
 /// What mongod's classic accumulator object counts for itself (its
 /// `sizeof`), read from 8.2.11's `explain` (`maxAccumulatorMemoryUsageBytes`
-/// over five documents, 2026-10-26) on the Linux x86-64 build; `$sum` and
-/// the N accumulators are the build's own ([`memlimit::LAYOUT`]). The values
+/// over five documents, 2026-10-26): the build's own ([`memlimit::LAYOUT`]). The values
 /// a `$push`, `$addToSet`, `$min`, `$max`, N accumulator or `$median` holds
 /// are counted on top.
 fn classic_base(acc: &Acc) -> usize {
     match acc {
         Acc::Sum(_) | Acc::Count(_) => memlimit::LAYOUT.sum,
-        Acc::Avg(_) => 152,
-        Acc::Min(_) | Acc::Max(_) => 104,
-        Acc::First(_) => 120,
-        Acc::Last(_) | Acc::MergeObjects(_) => 112,
+        Acc::Avg(_) => memlimit::LAYOUT.avg,
+        Acc::Min(_) | Acc::Max(_) => memlimit::LAYOUT.min_max,
+        Acc::First(_) => memlimit::LAYOUT.first,
+        Acc::Last(_) | Acc::MergeObjects(_) => memlimit::LAYOUT.last,
         Acc::Push(_) | Acc::ConcatArrays(_) => memlimit::PUSH_BASE,
         Acc::AddToSet(_) | Acc::SetUnion(_) => memlimit::ACCUMULATOR_BASE,
-        Acc::StdDev { .. } => 128,
+        Acc::StdDev { .. } => memlimit::LAYOUT.std_dev,
         Acc::NElem { kind, .. } => match kind {
             NElemKind::First | NElemKind::Last => memlimit::LAYOUT.first_last_n,
             NElemKind::Max | NElemKind::Min => memlimit::LAYOUT.min_max_n,
         },
         Acc::TopN { .. } => memlimit::LAYOUT.top_bottom_n,
-        // `AccumulatorPercentile` and its `TDigest`, whose members are the
-        // same size on both platforms (macOS 8.2.11: 256 over no value).
         Acc::Percentile { .. } => PERCENTILE_BASE,
         Acc::Script => 0,
     }
@@ -4772,7 +4769,7 @@ mod held_value_memory_tests {
     }
 
     #[test]
-    fn the_tdigest_buffer_doubles_and_keeps_its_capacity() {
+    fn the_tdigest_buffer_grows_as_the_builds_vector_does() {
         let mem = |n: usize| {
             let mut d = crate::tdigest::TDigest::new();
             for i in 0..n {
@@ -4781,18 +4778,26 @@ mod held_value_memory_tests {
             PERCENTILE_BASE + d.mem_bytes()
         };
         // macOS 8.2.11: 256 over no value, 264 over one, 288 over three, 320
-        // over five, 768 over forty.
+        // over five, 768 over forty. Windows 8.2.11: 288, 296, 312, 336,
+        // 624 (RM-10036).
         let sizes: Vec<usize> = [0, 1, 3, 5, 40].into_iter().map(mem).collect();
-        assert_eq!(sizes, vec![256, 264, 288, 320, 768]);
+        let measured = if crate::stl::MSVC {
+            [288, 296, 312, 336, 624]
+        } else {
+            [256, 264, 288, 320, 768]
+        };
+        assert_eq!(sizes, measured);
         // The flush at 6000 keeps the 8192 doubles the buffer grew to, and
-        // adds 16 bytes for each centroid it leaves (`memUsageBytes`).
+        // adds 16 bytes for each centroid it leaves (`memUsageBytes`); on
+        // Windows the buffer has grown to 8092 by then (RM-10036).
         let mut d = crate::tdigest::TDigest::new();
         for i in 0..6000 {
             d.incorporate(i as f64);
         }
         let centroids = d.serialize().len() / 2 - 2;
         assert!(centroids > 0 && centroids < 6000);
-        assert_eq!(d.mem_bytes(), 8192 * 8 + 16 * centroids);
+        let buffer = if crate::stl::MSVC { 8092 } else { 8192 };
+        assert_eq!(d.mem_bytes(), buffer * 8 + 16 * centroids);
     }
 
     #[test]

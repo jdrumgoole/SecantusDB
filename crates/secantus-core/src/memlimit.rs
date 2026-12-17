@@ -46,7 +46,8 @@ pub const DOCUMENT_OVERHEAD: usize = 104;
 /// fields `DocumentMetadataFields::getApproximateSize` counts. Measured on
 /// mongod 8.2.1 (macOS arm64) and 8.2.12 (Linux x86-64 and arm64), which
 /// agree: a document a `$rank` caches is its BSON + 104 + 255 + its key.
-pub const SORT_KEY_METADATA: usize = 255;
+/// Windows mongod 8.2.11 counts 247 (RM-10036).
+pub const SORT_KEY_METADATA: usize = LAYOUT.sort_key_metadata;
 
 /// `sizeof(Value)` in the classic engine.
 pub(crate) const VALUE: usize = 16;
@@ -65,9 +66,9 @@ pub(crate) const SBE_VALUE: usize = 9;
 pub(crate) const SBE_SMALL_STR: usize = 7;
 /// What a classic accumulator starts at (`sizeof(*this)`; measured for
 /// `$addToSet`, and used for the others, whose size the errors never show).
-pub const ACCUMULATOR_BASE: usize = 144;
+pub const ACCUMULATOR_BASE: usize = LAYOUT.add_to_set;
 /// `sizeof(AccumulatorPush)` (and `$concatArrays`'s), measured the same way.
-pub const PUSH_BASE: usize = 120;
+pub const PUSH_BASE: usize = LAYOUT.push;
 
 /// The function sizes a mongod build counts that follow from how it was
 /// built -- its standard library -- rather than from what the function
@@ -115,6 +116,45 @@ pub(crate) struct Layout {
     pub first_last_n: usize,
     pub min_max_n: usize,
     pub top_bottom_n: usize,
+    /// The classic accumulators whose size is Linux's and macOS's alike and
+    /// 32 bytes more in mongod's Windows build: `$avg`, `$min` / `$max`,
+    /// `$first`, `$last` (and `$mergeObjects`), `$push` (and
+    /// `$concatArrays`), `$addToSet` (and `$setUnion`), `$stdDevPop` /
+    /// `$stdDevSamp`, `$median` / `$percentile` with their `TDigest`, and
+    /// the window functions `$locf` and `$expMovingAvg`.
+    pub avg: usize,
+    pub min_max: usize,
+    pub first: usize,
+    pub last: usize,
+    pub push: usize,
+    pub add_to_set: usize,
+    pub std_dev: usize,
+    pub percentile: usize,
+    pub locf: usize,
+    pub exp_moving_avg: usize,
+    /// `AccumulatorCovariance`, and `WindowFunctionCovariance` (one whose
+    /// window drops documents): its state, a count and three running sums.
+    pub covariance: usize,
+    pub removable_covariance: usize,
+    /// [`SORT_KEY_METADATA`].
+    pub sort_key_metadata: usize,
+    /// `sizeof(RCCodeWScope)`: a `RefCountable`, the code's `std::string`
+    /// and the scope's `BSONObj`.
+    pub code_w_scope: usize,
+    /// The capacity a full `std::vector` grows to.
+    pub vector_growth: fn(usize) -> usize,
+}
+
+/// A full vector's next capacity in libstdc++ and libc++: twice as much.
+pub fn doubled(capacity: usize) -> usize {
+    (2 * capacity).max(1)
+}
+
+/// A full vector's next capacity in the MSVC STL: half as much again
+/// (mongod 8.2.11 for Windows: a `$median`'s buffer of 1 to 70 doubles has
+/// room for 1, 2, 3, 4, 6, 9, 13, 19, 28, 42, 63, 94).
+pub fn grown_by_half(capacity: usize) -> usize {
+    (capacity + capacity / 2).max(capacity + 1)
 }
 
 /// libstdc++: Linux mongod 8.2.12, x86-64 and arm64 alike (2026-11-08,
@@ -134,6 +174,21 @@ pub(crate) const LIBSTDCXX: Layout = Layout {
     first_last_n: 200,
     min_max_n: 168,
     top_bottom_n: 544,
+    avg: 152,
+    min_max: 104,
+    first: 120,
+    last: 112,
+    push: 120,
+    add_to_set: 144,
+    std_dev: 128,
+    percentile: 256,
+    locf: 128,
+    exp_moving_avg: 136,
+    covariance: 568,
+    removable_covariance: 472,
+    sort_key_metadata: 255,
+    code_w_scope: 64,
+    vector_growth: doubled,
 };
 
 /// libc++ on arm64: macOS mongod 8.2.1 and 8.2.11, which agree (2026-11-10,
@@ -159,12 +214,69 @@ pub(crate) const LIBCXX_ARM64: Layout = Layout {
     first_last_n: 168,
     min_max_n: 152,
     top_bottom_n: 472,
+    avg: 152,
+    min_max: 104,
+    first: 120,
+    last: 112,
+    push: 120,
+    add_to_set: 144,
+    std_dev: 128,
+    percentile: 256,
+    locf: 128,
+    exp_moving_avg: 136,
+    covariance: 568,
+    removable_covariance: 472,
+    sort_key_metadata: 255,
+    // Not measured: Linux's 64 less libc++'s smaller `std::string`.
+    code_w_scope: 56,
+    vector_growth: doubled,
+};
+
+/// The MSVC STL: mongod 8.2.11 for Windows x86-64 (Windows 11 build 26300,
+/// 2026-12-17, RM-10036), each from `maxAccumulatorMemoryUsageBytes` or
+/// `maxFunctionMemoryUsageBytes` over one document and twelve. An
+/// accumulator is 32 bytes larger than Linux's, less what its library types
+/// save: a `std::deque` is 40 bytes there (libstdc++ 80) and a
+/// `std::multiset` or `std::multimap` 24 (48). A document's metadata is 8
+/// bytes smaller.
+pub(crate) const MSVC_X86_64: Layout = Layout {
+    sum: 208,
+    removable: 360,
+    removable_avg: 368,
+    removable_push: 152,
+    removable_std_dev: 568,
+    removable_min_max: 136,
+    removable_integral: 328,
+    integral: 456,
+    rank: 376,
+    dense_rank: 368,
+    document_number: 368,
+    first_last_n: 192,
+    min_max_n: 176,
+    top_bottom_n: 520,
+    avg: 184,
+    min_max: 136,
+    first: 152,
+    last: 144,
+    push: 152,
+    add_to_set: 176,
+    std_dev: 160,
+    percentile: 288,
+    locf: 160,
+    exp_moving_avg: 168,
+    covariance: 728,
+    removable_covariance: 600,
+    sort_key_metadata: 247,
+    code_w_scope: 64,
+    vector_growth: grown_by_half,
 };
 
 /// The layout of the mongod build this server stands in for: macOS arm64's
-/// where it is built for one, Linux's everywhere else.
+/// where it is built for one, Windows' on Windows, Linux's everywhere else.
 pub(crate) const LAYOUT: Layout = if crate::stl::LIBCXX {
     LIBCXX_ARM64
+} else if crate::stl::MSVC {
+    MSVC_X86_64
 } else {
     LIBSTDCXX
 };
@@ -796,7 +908,9 @@ pub fn classic_size(v: &Bson) -> usize {
         Bson::Document(d) => VALUE + document_size(d),
         Bson::Array(a) => VALUE + RC_VECTOR + a.iter().map(classic_size).sum::<usize>(),
         Bson::Decimal128(_) => VALUE + RC_DECIMAL,
-        Bson::JavaScriptCodeWithScope(c) => VALUE + RC_STRING + c.code.len() + bson_len(&c.scope),
+        Bson::JavaScriptCodeWithScope(c) => {
+            VALUE + LAYOUT.code_w_scope + c.code.len() + bson_len(&c.scope)
+        }
         _ => VALUE,
     }
 }
@@ -986,12 +1100,42 @@ mod tests {
             1_000_031
         );
         // Classic `$addToSet` of 105 strings of 1,000,001-1,000,003 bytes
-        // reports 105,004,549 used, its own 144 bytes included.
+        // reports 105,004,549 used, its own 144 bytes included (macOS and
+        // Linux; 176 on Windows).
         let used: usize = ACCUMULATOR_BASE
             + (0..105)
                 .map(|i| classic_size(&Bson::String(format!("{}{i}", "x".repeat(1_000_000)))))
                 .sum::<usize>();
-        assert_eq!(used, 105_004_549);
+        assert_eq!(used, 105_004_549 - 144 + LAYOUT.add_to_set);
+    }
+
+    #[test]
+    fn a_vector_grows_as_its_library_grows_it() {
+        let capacities = |grow: fn(usize) -> usize| -> Vec<usize> {
+            std::iter::successors(Some(grow(0)), |&c| Some(grow(c)))
+                .take(12)
+                .collect()
+        };
+        assert_eq!(capacities(doubled)[..6], [1, 2, 4, 8, 16, 32]);
+        // mongod 8.2.11 for Windows, from a `$median` over 1 to 70 doubles.
+        assert_eq!(
+            capacities(grown_by_half),
+            [1, 2, 3, 4, 6, 9, 13, 19, 28, 42, 63, 94]
+        );
+    }
+
+    #[test]
+    fn code_with_scope_counts_its_holder() {
+        // mongod 8.2.11, Linux x86-64 and Windows: a `$first` of 20
+        // characters of code and `{a: 1}` holds 96 bytes beyond its own.
+        let code = Bson::JavaScriptCodeWithScope(bson::JavaScriptCodeWithScope {
+            code: "x".repeat(20),
+            scope: doc! { "a": 1 },
+        });
+        assert_eq!(classic_size(&code), VALUE + LAYOUT.code_w_scope + 20 + 12);
+        if !crate::stl::LIBCXX {
+            assert_eq!(classic_size(&code), VALUE + 96);
+        }
     }
 
     #[test]

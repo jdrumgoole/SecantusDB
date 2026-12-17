@@ -162,7 +162,8 @@ def _update_many_out_of_time(client: Any, clustered: bool = False) -> tuple:
         "clustered": clustered,
         "answer": answer,
         "updated": updated,
-        "loadavg": os.getloadavg(),
+        # Windows has no load average to record.
+        "loadavg": os.getloadavg() if hasattr(os, "getloadavg") else None,
     }
     return answer[:2], 0 < updated < 100_000
 

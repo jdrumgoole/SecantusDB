@@ -1,0 +1,9 @@
+### Memory figures on Windows are those of mongod's Windows build
+
+mongod's memory accounting reads the sizes of its own C++ objects, which depend on how it was built. The Rust MongoDB server already counted Linux mongod's sizes on Linux and macOS mongod's on macOS, but on Windows it counted Linux's. It now counts the sizes of mongod's Windows build there: a `$sum` accumulator of 208 bytes and not 176, 32 bytes more for nearly every other classic accumulator, 8 bytes less for each document's metadata, and a `$median`'s buffer that grows by half instead of doubling. These are the figures `explain` reports, and the ones the memory budgets are checked against, so a `$group` or a window spills or is refused where mongod's would be. `$planCacheStats` reports `estimatedSizeBytes` on Windows, where it had left the field out.
+
+#### Fixed
+
+- `secantus-core` (`memlimit`, `group`, `windowfields`, `tdigest`): a third `Layout`, mongod 8.2.11's for Windows x86-64, with the sizes that were the same on Linux and macOS moved into the table. `secantus-commands` (`explain/entry_size.rs`): the same for a plan cache entry. The figures on Linux and macOS do not change. Fixes RM-10036 (tests/backlog/test_rm_windows_memory_figures.py::test_a_window_behind_a_score_counts_its_memory_as_mongod_does_on_windows, test_each_classic_accumulator_counts_its_own_size, test_a_percentiles_buffer_grows_as_the_builds_vector_does, test_each_window_function_counts_its_own_size, test_a_plan_cache_entry_is_sized_as_the_platforms_build_sizes_it).
+- `secantus-core` (`memlimit`): a classic JavaScript value with a scope counts the 64 bytes of the object that holds it, not 24, on every platform. Fixes RM-10049, filed and fixed here (tests/backlog/test_rm_windows_memory_figures.py::test_code_with_a_scope_counts_its_holder).
+- Two MongoDB regression test files no longer stop at `os.getloadavg`, which Windows does not have.

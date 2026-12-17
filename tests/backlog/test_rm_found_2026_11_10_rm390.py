@@ -171,7 +171,8 @@ def _write_out_of_time_once(client: Any, plan: str, op: str, budget: int = 30) -
         "answer": answer,
         "written": written,
         "elapsed_ms": elapsed_ms,
-        "loadavg": os.getloadavg(),
+        # Windows has no load average to record.
+        "loadavg": os.getloadavg() if hasattr(os, "getloadavg") else None,
     }
     return answer[:2], 0 < written < DOCS
 
