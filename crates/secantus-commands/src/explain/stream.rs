@@ -2570,7 +2570,25 @@ pub(crate) struct Stream {
     /// executor's first `getNext` it ends, `numResults` of them at most
     /// ([`Stream::as_trial_executor`]).
     trial_results: Option<i64>,
+    /// The trial period's `numResults` is the query's own limit (it is at
+    /// most the 101 of `getTrialPeriodNumToReturn`), so a plan that returns
+    /// that many results is stopped by its limit, not by the trial.
+    trial_limited: bool,
+    /// The results this read has handed out, and the plan root's works when
+    /// it handed out the `numResults`-th: where the trial period ended when
+    /// it stopped short of the plan's end ([`Stream::ping_works`]).
+    produced: i64,
+    trial_marks: Vec<(i64, i64)>,
+    /// No `$limit` is pushed down into the query, so the cursor stage loads
+    /// its results in buffers of 32, then twice as many each time.
+    trial_loads: bool,
+    /// The results the cursor had taken when it let go of the executor
+    /// ([`Stream::abandoned_after_taking`]).
+    abandoned_at: Option<i64>,
 }
+
+/// The results the cursor stage of a sub-pipeline's query loads first.
+const FIRST_LOAD: i64 = 32;
 
 /// The calls a slot-based plan made to the yield policy (`PlanStage::
 /// checkForInterruptAndYield`, which `ScanStage`, `IndexScanStageBase`, a
@@ -2874,6 +2892,11 @@ impl Stream {
             plan: Some(plan.clone()),
             pinged: 0,
             trial_results: None,
+            trial_limited: false,
+            produced: 0,
+            trial_marks: Vec::new(),
+            trial_loads: false,
+            abandoned_at: None,
             pings_off: false,
             sbe_pings: false,
             sbe_find: false,
@@ -2933,6 +2956,11 @@ impl Stream {
             plan: None,
             pinged: 0,
             trial_results: None,
+            trial_limited: false,
+            produced: 0,
+            trial_marks: Vec::new(),
+            trial_loads: false,
+            abandoned_at: None,
             pings_off: false,
             sbe_pings: false,
             sbe_find: false,
@@ -2991,6 +3019,11 @@ impl Stream {
             plan: Some(input.clone()),
             pinged: 0,
             trial_results: None,
+            trial_limited: false,
+            produced: 0,
+            trial_marks: Vec::new(),
+            trial_loads: false,
+            abandoned_at: None,
             pings_off: false,
             sbe_pings: false,
             sbe_find: false,
@@ -3226,8 +3259,54 @@ impl Stream {
     /// among them when the trial found it so
     /// ([`Stream::ping_works`], RM-355).
     pub(crate) fn as_trial_executor(&mut self) {
+        self.trial_marks.clear();
         let numbered = 101;
         self.trial_results = Some(self.limit.map_or(numbered, |l| l.min(numbered)));
+        self.trial_limited = self.limit.is_some_and(|l| l <= numbered);
+        self.trial_loads = self.limit.is_none();
+    }
+
+    /// The cursor that took this executor's results is about to let go of it
+    /// part-way: mongod pings only the loads its cursor stage was asked to
+    /// fill, so what the read goes on to find is counted only when it lies
+    /// within the load of the last result taken ([`Stream::ping_works`]).
+    pub(crate) fn abandoned_after_taking(&mut self) {
+        self.abandoned_at = Some(self.produced);
+    }
+
+    /// Whether the plan's works are wanted as the `at`-th result is handed
+    /// out: the trial's last result, and the last of each load of the cursor
+    /// stage that follows it ([`Stream::ping_works`]).
+    fn is_trial_mark(&self, at: i64) -> bool {
+        let Some(numbered) = self.trial_results else {
+            return false;
+        };
+        at == numbered
+            || (self.trial_loads && at > numbered && {
+                let (mut end, mut size) = (0, FIRST_LOAD);
+                while end < at {
+                    end += size;
+                    size *= 2;
+                }
+                end == at
+            })
+    }
+
+    /// The next result past the ones handed out whose works are wanted.
+    fn next_trial_mark(&self) -> Option<i64> {
+        let numbered = self.trial_results?;
+        if self.produced < numbered {
+            return Some(numbered);
+        }
+        if !self.trial_loads {
+            return None;
+        }
+        let (mut end, mut size) = (0, FIRST_LOAD);
+        while end <= self.produced {
+            end += size;
+            size *= 2;
+        }
+        Some(end)
     }
 
     /// The read is the front of a pipeline mongod runs in SBE: its pings
@@ -3498,13 +3577,6 @@ impl Stream {
             return Ok(());
         };
         if let Some(numbered) = self.trial_results {
-            // Not modelled: a skip, which the plan counts as works that
-            // return nothing, and the plan's own trial of more than the
-            // trial's works.
-            if self.skip_given > 0 {
-                secantus_core::deadline::yields_unmodelled();
-                return Ok(());
-            }
             // The executor's pings, from the trial on, are counted once the
             // plan has been read to its end: a read left part-way is not.
             if !report.eof_work {
@@ -3512,24 +3584,94 @@ impl Stream {
             }
             let results = report.advanced;
             let trial_ended = results < numbered;
+            // A cursor that let go of the executor part-way asked for no load
+            // past the one holding the last result it took, which the pings
+            // of the rest of the read (made here, to the end) are not: where
+            // more than that load was read, the pings are not counted
+            // (measured 8.2.11: the yields agree, the interrupt checks of
+            // the line are one or two fewer than the cursor's ticks give).
+            if let Some(taken) = self.abandoned_at.filter(|_| self.trial_loads) {
+                let (mut end, mut size) = (0, FIRST_LOAD);
+                while end < taken.max(1) {
+                    end += size;
+                    size *= 2;
+                }
+                if results >= end {
+                    secantus_core::deadline::yields_unmodelled();
+                    return Ok(());
+                }
+            }
+            let limited = self.trial_limited && results == numbered;
+            let marked = |at: i64| {
+                self.trial_marks
+                    .iter()
+                    .find_map(|&(produced, works)| (produced == at).then_some(works))
+            };
             // The trial's works are the plan's up to its end or its
             // `numResults`-th result, and the policy's tracker starts again
             // when the plan is chosen (`resetTimer`): the pings after the
-            // trial count from nothing. Where the trial stopped short of
-            // the end its works are not known here, which only matters to
-            // a tracker that says yes after more than one ping.
+            // trial count from nothing. The works that reached that result
+            // were counted as it was handed out ([`Stream::trial_marks`]).
+            let reached = if limited {
+                // The plan's last work, the limit's end, is the executor's.
+                Some(report.works - 1)
+            } else {
+                marked(numbered)
+            };
             let iterations = secantus_core::deadline::yield_iterations();
-            if !trial_ended && iterations > 1 {
+            if iterations > 1 && !trial_ended && reached.is_none() {
                 secantus_core::deadline::yields_unmodelled();
                 return Ok(());
             }
             let total = report.works + results.min(numbered) + i64::from(trial_ended);
             self.pinged = total;
-            let parts = if trial_ended {
-                [report.works, results + 1]
+            let trial = if trial_ended {
+                report.works
             } else {
-                [total, 0]
+                reached.unwrap_or(total)
             };
+            // The executor's pings, a tracker for each load of its cursor
+            // stage (`DocumentSourceCursor::pullDataFromExecutor`: 32
+            // results, then twice as many, where no `$limit` was pushed
+            // down), counting a result of the trial's buffer as one ping and
+            // the plan's later works as they come.
+            let executor = total - trial;
+            let mut parts = vec![trial];
+            if self.trial_loads {
+                let (mut handed, mut size, mut load_end) = (0, FIRST_LOAD, 0);
+                let mut missing = false;
+                loop {
+                    load_end += size;
+                    size *= 2;
+                    if load_end > results {
+                        break;
+                    }
+                    let at = if load_end <= numbered {
+                        Some(load_end)
+                    } else {
+                        marked(load_end).map(|works| numbered + works - trial)
+                    };
+                    let Some(at) = at else {
+                        missing = true;
+                        break;
+                    };
+                    parts.push(at - handed);
+                    handed = at;
+                }
+                if missing {
+                    // The works at a load's end were not noted: only the
+                    // sum is known.
+                    if iterations > 1 {
+                        secantus_core::deadline::yields_unmodelled();
+                        return Ok(());
+                    }
+                    parts = vec![total];
+                } else {
+                    parts.push(executor - handed);
+                }
+            } else {
+                parts.push(executor);
+            }
             // Each tracker is the executor's own, a new one for each.
             let outer = secantus_core::deadline::yield_pings();
             let mut pinged = Ok(false);
@@ -3690,6 +3832,20 @@ impl Stream {
                     0 => CHUNK,
                     n => n + self.skip.max(0) as usize,
                 };
+                // A read in a trial executor stops at each result whose works
+                // are wanted, so that they are those that reached it.
+                let ask = match self.next_trial_mark() {
+                    Some(at) => {
+                        let to_mark =
+                            (at - self.produced).max(1) as usize + self.skip.max(0) as usize;
+                        if ask == 0 || ask > to_mark {
+                            to_mark
+                        } else {
+                            ask
+                        }
+                    }
+                    _ => ask,
+                };
                 // A buffer stops reading at the document that fills it.
                 let budget = (reaching && self.skip <= 0 && weighing.is_none())
                     .then(|| max_bytes.saturating_sub(bytes));
@@ -3730,6 +3886,14 @@ impl Stream {
                     .unwrap_or(found.doc.len());
                 bytes += weight + self.held_bytes();
                 out.push(found);
+                self.produced += 1;
+                if self.is_trial_mark(self.produced) {
+                    if let Some(plan) = &self.plan {
+                        if let Some(r) = self.report_with(plan, Yields::default()) {
+                            self.trial_marks.push((self.produced, r.works));
+                        }
+                    }
+                }
                 if let Some(l) = &mut self.limit {
                     *l -= 1;
                     if *l == 0 {

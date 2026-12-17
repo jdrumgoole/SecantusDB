@@ -5457,6 +5457,13 @@ impl AggStream {
     /// Read the open sub-pipeline of the `$lookup` at `at` to its end, as the
     /// cursor does when it moves on to the next document.
     fn close_sub_pipeline(&mut self, storage: &dyn Storage, at: usize) -> Result<(), CommandError> {
+        // What the cursor never asked for is not pinged: the executor ran
+        // only the loads its stage was asked to fill.
+        if let Some((_, inner)) = self.live.iter_mut().find(|(a, _)| *a == at) {
+            if let Feed::Plan(source) = &mut inner.feed {
+                source.abandoned_after_taking();
+            }
+        }
         while self.live.iter().any(|(a, _)| *a == at) {
             self.step_sub_pipeline(storage, at)?;
         }
