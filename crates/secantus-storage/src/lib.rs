@@ -2479,6 +2479,10 @@ fn index_can_bound(opd: &Document) -> bool {
 /// resolves to (the tuple `find_leading_field_index` returns).
 type LeadingFieldMatch = (String, i32, bool);
 
+/// A geo index read: its name, key shape and the inclusive cell intervals
+/// of its first key field the region covers.
+type GeoCells = (String, KeyShape, Vec<(Bson, Bson)>);
+
 /// The plan `find_matching` would use for a filter — what `explain_plan`
 /// reports. Mirrors `storage.explain_plan`'s `{kind, index_name, key_pattern,
 /// direction}` shape.
@@ -22911,6 +22915,15 @@ impl Storage {
         if let Some(pages) = self.residual_pages(session, db, coll, filter)? {
             return Ok(pages);
         }
+        let paged = match self.geo_and_elem_match_pages(session, db, coll, filter) {
+            // As `try_index_id_keys`: an index dropped mid-plan is read
+            // as the collection.
+            Err(StorageError::Wt(e)) if e.code == SNAPSHOT_UNAVAILABLE => None,
+            other => other?,
+        };
+        if let Some(pages) = paged {
+            return Ok(CandidatePages::Spans(pages));
+        }
         let routed = match self.try_index_id_keys(session, db, coll, filter)? {
             Some(r) => Some(r),
             None => self.try_residual_index_id_keys(session, db, coll, filter)?,
@@ -23020,26 +23033,18 @@ impl Storage {
         if field.starts_with('$') || field == "_id" {
             return Ok(None);
         }
-        // The shapes `try_index_id_keys` routes before it (geo,
-        // `$elemMatch`) keep their own reads, as does an `$in` / `$eq` of
-        // anything but plain scalars, which `lookup_id_keys_via_leading_field`
-        // reads otherwise. An `$in` / `$eq` of plain scalars is the same
-        // points read between bounds, paged (RM-390).
+        // Geo and the object form of `$elemMatch` are paged by
+        // [`Self::geo_and_elem_match_pages`]; `$near` keeps its own read.
+        // An `$in` / `$eq` of any values (a null, a document, an array, a
+        // regex among them) is read between the bounds mongod's plan puts
+        // on those points ([`scan_bounds`]), paged (RM-390).
         let Bson::Document(opdoc) = value else {
             return Ok(None);
         };
-        let plain = |v: &Bson| {
-            !matches!(
-                v,
-                Bson::Document(_) | Bson::Array(_) | Bson::RegularExpression(_) | Bson::Null
-            )
-        };
         let points_ok = opdoc.len() == 1
             && match opdoc.iter().next() {
-                Some((k, Bson::Array(vals))) if k == "$in" => {
-                    !vals.is_empty() && vals.iter().all(plain)
-                }
-                Some((k, v)) if k == "$eq" => plain(v),
+                Some((k, Bson::Array(vals))) if k == "$in" => !vals.is_empty(),
+                Some((k, _)) if k == "$eq" => true,
                 _ => false,
             };
         let routed_elsewhere: &[&str] = if points_ok {
@@ -23047,10 +23052,9 @@ impl Storage {
         } else {
             &ROUTED_ELSEWHERE
         };
-        const ROUTED_ELSEWHERE: [&str; 7] = [
+        const ROUTED_ELSEWHERE: [&str; 6] = [
             "$in",
             "$eq",
-            "$elemMatch",
             "$geoWithin",
             "$geoIntersects",
             "$near",
@@ -23065,9 +23069,24 @@ impl Storage {
         let Some(idx) = self.find_leading_field_index(session, db, coll, field, filter)? else {
             return Ok(None);
         };
+        self.span_pages_for_index(session, db, coll, &idx, value)
+    }
+
+    /// The paged read of index `idx` (its leading field the predicate's)
+    /// between the bounds `pred` puts on it, as
+    /// [`Self::bounded_id_keys`] reads them whole; `None` when the
+    /// predicate bounds nothing here.
+    fn span_pages_for_index(
+        &self,
+        session: &Session,
+        db: &str,
+        coll: &str,
+        idx: &LeadingFieldMatch,
+        pred: &Bson,
+    ) -> Result<Option<SpanPages>> {
         let (name, dir, is_compound) = (idx.0.as_str(), idx.1, idx.2);
         let multikey = self.flagged_multikey(session, db, coll, name)?;
-        let Some(bounds) = scan_bounds::for_predicate(value, multikey, dir == -1) else {
+        let Some(bounds) = scan_bounds::for_predicate(pred, multikey, dir == -1) else {
             return Ok(None);
         };
         if !wide_read_allowed(bounds.broad) {
@@ -23093,6 +23112,109 @@ impl Storage {
             last: None,
             seen: HashSet::new(),
         }))
+    }
+
+    /// The router's read for a lone `$geoWithin` over a `2d` or `2dsphere`
+    /// index, or an object-form `$elemMatch` through an index on one of its
+    /// fields, not yet read: the same cells or bounds
+    /// ([`Self::try_geo_2d_id_keys`], [`Self::try_geo_sphere_id_keys`],
+    /// [`Self::try_elem_match_id_keys`]), to be read a page at a time and
+    /// written as they are (RM-390). `None` for any other filter.
+    fn geo_and_elem_match_pages(
+        &self,
+        session: &Session,
+        db: &str,
+        coll: &str,
+        filter: &Document,
+    ) -> Result<Option<SpanPages>> {
+        if filter.len() != 1 {
+            return Ok(None);
+        }
+        let (field, value) = filter.iter().next().unwrap();
+        if field.starts_with('$') || field == "_id" {
+            return Ok(None);
+        }
+        let Some(opdoc) = value.as_document() else {
+            return Ok(None);
+        };
+        let pages = match opdoc.keys().next().map(String::as_str) {
+            Some("$geoWithin") if opdoc.len() == 1 => {
+                let cells = match self.geo_2d_cells(session, db, coll, field, opdoc)? {
+                    Some(c) => Some(c),
+                    None => self.geo_sphere_cells(session, db, coll, field, opdoc)?,
+                };
+                match cells {
+                    Some((name, shape, cells)) => {
+                        Some(Self::cell_span_pages(&name, &shape, &cells)?)
+                    }
+                    None => None,
+                }
+            }
+            Some("$elemMatch") if opdoc.len() == 1 => {
+                self.elem_match_span_pages(session, db, coll, field, opdoc)?
+            }
+            _ => None,
+        };
+        Ok(pages)
+    }
+
+    /// [`Self::try_elem_match_id_keys`]'s choice of index and predicate, as
+    /// a paged read.
+    fn elem_match_span_pages(
+        &self,
+        session: &Session,
+        db: &str,
+        coll: &str,
+        field: &str,
+        opdoc: &Document,
+    ) -> Result<Option<SpanPages>> {
+        let Ok(inner) = opdoc.get_document("$elemMatch") else {
+            return Ok(None);
+        };
+        if inner.is_empty() || inner.keys().all(|k| k.starts_with('$')) {
+            return Ok(None);
+        }
+        for (sub, pred) in inner {
+            if sub.starts_with('$') || predicate_may_match_missing(Some(pred)) {
+                continue;
+            }
+            let path = format!("{field}.{sub}");
+            let mut synthetic = Document::new();
+            synthetic.insert(path.clone(), pred.clone());
+            let Some(idx) = self.find_leading_field_index(session, db, coll, &path, &synthetic)?
+            else {
+                continue;
+            };
+            if let Some(pages) = self.span_pages_for_index(session, db, coll, &idx, pred)? {
+                return Ok(Some(pages));
+            }
+        }
+        Ok(None)
+    }
+
+    /// One read of `intervals` (inclusive cell bounds) of geo index `name`,
+    /// as spans a page at a time.
+    fn cell_span_pages(
+        name: &str,
+        shape: &KeyShape,
+        intervals: &[(Bson, Bson)],
+    ) -> Result<SpanPages> {
+        let mut spans = Vec::with_capacity(intervals.len());
+        for (lower, upper) in intervals {
+            spans.push(scan_bounds::Span {
+                lo: Some(shape.seek(std::slice::from_ref(lower), false)?),
+                hi: Some(shape.seek(std::slice::from_ref(upper), true)?),
+            });
+        }
+        note_routed(name);
+        Ok(SpanPages {
+            name: name.to_string(),
+            spans,
+            dir: 1,
+            at: 0,
+            last: None,
+            seen: HashSet::new(),
+        })
     }
 
     /// Up to `max` entries more of `pages`' index read, as the RecordIds
@@ -23892,18 +24014,46 @@ impl Storage {
         }
         // What the catalog records, which never shrinks, then what the
         // documents hold now (a store written before RM-055 records none).
-        let mut found: Vec<Vec<String>> = self
+        let row_opts = self
             .iter_indexes(session, db, coll)?
             .into_iter()
             .find(|(n, _, _)| n == name)
-            .map(|(_, _, opts)| stored_multikey_paths(&opts, key_spec))
+            .map(|(_, _, opts)| opts);
+        let mut found: Vec<Vec<String>> = row_opts
+            .as_ref()
+            .map(|opts| stored_multikey_paths(opts, key_spec))
             .unwrap_or_else(|| vec![Vec::new(); key_spec.len()]);
+        // mongod reads the paths its catalog keeps and never scans the
+        // collection for them: a row that records them (every write that
+        // makes an index multikey adds what its document holds,
+        // `maybe_mark_multikey`) is answered as it is. The scan below is
+        // only for a row that predates the record, and a scan before the
+        // first write of a statement under `maxTimeMS` writes nothing
+        // (RM-390: measured 8.2.11, an `$in` of arrays, an `$elemMatch` and
+        // a geo region over a multikey index, each written part-way).
+        // A geo index on its one field is always flagged multikey whatever
+        // its documents hold, and a pair of coordinates is an array a scan
+        // would take for a multikey path that mongod never records: what
+        // the row records (several locations in one document) is all of it.
+        let geo_alone = key_spec.len() == 1
+            && key_spec
+                .values()
+                .all(|kind| matches!(kind.as_str(), Some("2d" | "2dsphere")));
+        let recorded = geo_alone
+            || row_opts
+                .as_ref()
+                .is_some_and(|opts| opts.contains_key(MULTIKEY_PATHS));
         let wildcard = self
             .iter_indexes(session, db, coll)?
             .into_iter()
             .find(|(n, _, _)| n == name)
             .and_then(|(_, _, opts)| WildcardDesc::parse(key_spec, &opts));
-        for (_recordid, blob) in self.scan_docs(session, db, coll)? {
+        let docs = if recorded {
+            Vec::new()
+        } else {
+            self.scan_docs(session, db, coll)?
+        };
+        for (_recordid, blob) in docs {
             let d = decode_doc(&blob)?;
             if let Some(w) = &wildcard {
                 // A wildcard index's arrays are where its metadata keys are.
@@ -26923,12 +27073,32 @@ impl Storage {
             return Ok(None);
         }
         let (field, value) = filter.iter().next().unwrap();
-        let within = match value {
-            Bson::Document(d) => match d.get_document("$geoWithin") {
-                Ok(w) => w,
-                Err(_) => return Ok(None),
-            },
-            _ => return Ok(None),
+        let Bson::Document(d) = value else {
+            return Ok(None);
+        };
+        let Some((name, shape, cells)) = self.geo_2d_cells(session, db, coll, field, d)? else {
+            return Ok(None);
+        };
+        let mut out = Vec::new();
+        for (lo, hi) in &cells {
+            out.extend(self.range_scan_cells(session, db, coll, &name, &shape, lo, hi)?);
+        }
+        Ok(Some(out))
+    }
+
+    /// The cells [`Self::try_geo_2d_id_keys`] reads for `field`'s predicate
+    /// document `pred` (holding `$geoWithin`), as spans of the `2d` index.
+    fn geo_2d_cells(
+        &self,
+        session: &Session,
+        db: &str,
+        coll: &str,
+        field: &str,
+        pred: &Document,
+    ) -> Result<Option<GeoCells>> {
+        let within = match pred.get_document("$geoWithin") {
+            Ok(w) => w,
+            Err(_) => return Ok(None),
         };
         let (name, g, shape) = match self.geo_2d_for(session, db, coll, field)? {
             Some(x) => x,
@@ -26964,8 +27134,7 @@ impl Storage {
         };
         let lo = geo_part_value(&secantus_core::geoorder::KeyPart::Hash(lo.hash_min()));
         let hi = geo_part_value(&secantus_core::geoorder::KeyPart::Hash(hi.hash_max()));
-        let ids = self.range_scan_cells(session, db, coll, &name, &shape, &lo, &hi)?;
-        Ok(Some(ids))
+        Ok(Some((name, shape, vec![(lo, hi)])))
     }
 
     /// Find the `2dsphere` index covering `field`, as `(index_name, params)`.
@@ -27003,12 +27172,38 @@ impl Storage {
             return Ok(None);
         }
         let (field, value) = filter.iter().next().unwrap();
-        let within = match value {
-            Bson::Document(d) => match d.get_document("$geoWithin") {
-                Ok(w) => w,
-                Err(_) => return Ok(None),
-            },
-            _ => return Ok(None),
+        let Bson::Document(d) = value else {
+            return Ok(None);
+        };
+        let Some((name, shape, cells)) = self.geo_sphere_cells(session, db, coll, field, d)? else {
+            return Ok(None);
+        };
+        let mut out: Vec<RecordId> = Vec::new();
+        let mut seen: HashSet<RecordId> = HashSet::new();
+        for (lo, hi) in &cells {
+            for rid in self.range_scan_cells(session, db, coll, &name, &shape, lo, hi)? {
+                if seen.insert(rid.clone()) {
+                    out.push(rid);
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// The cells [`Self::try_geo_sphere_id_keys`] reads for `field`'s
+    /// predicate document `pred` (holding `$geoWithin`), as spans of the
+    /// `2dsphere` index.
+    fn geo_sphere_cells(
+        &self,
+        session: &Session,
+        db: &str,
+        coll: &str,
+        field: &str,
+        pred: &Document,
+    ) -> Result<Option<GeoCells>> {
+        let within = match pred.get_document("$geoWithin") {
+            Ok(w) => w,
+            Err(_) => return Ok(None),
         };
         let (name, gs, shape) = match self.geo_sphere_for(session, db, coll, field)? {
             Some(x) => x,
@@ -27027,24 +27222,11 @@ impl Storage {
         else {
             return Ok(None);
         };
-        let mut out: Vec<RecordId> = Vec::new();
-        let mut seen: HashSet<RecordId> = HashSet::new();
-        for (lo, hi) in intervals {
-            for rid in self.range_scan_cells(
-                session,
-                db,
-                coll,
-                &name,
-                &shape,
-                &Bson::Int64(lo),
-                &Bson::Int64(hi),
-            )? {
-                if seen.insert(rid.clone()) {
-                    out.push(rid);
-                }
-            }
-        }
-        Ok(Some(out))
+        let cells: Vec<(Bson, Bson)> = intervals
+            .into_iter()
+            .map(|(lo, hi)| (Bson::Int64(lo), Bson::Int64(hi)))
+            .collect();
+        Ok(Some((name, shape, cells)))
     }
 
     /// The best index whose leading field is `field`, as `(name, direction,

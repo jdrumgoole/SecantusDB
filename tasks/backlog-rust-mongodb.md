@@ -1853,18 +1853,43 @@ about forty such points; these are the ones measured.
       whole through one field's bounded read, a compound index's included
       (since 2026-11-18), and one field's `$in` / `$eq` of plain scalars
       (since 2026-11-18), a page at a time, writing each page first. The
-      router's other index reads (`try_index_id_keys`: an `$in` holding a
-      null, document, array or regex, `$elemMatch`, geo) may still be read
-      whole before the first page, and a budget spent there writes
-      nothing. Checked 2026-12-16 against mongod 8.2.11 (100,000 clustered
+      router's reads of an `$in` / `$eq` holding a null, document, array or
+      regex, of an `$elemMatch` and of a geo region are paged into the write
+      as `bounded_span_pages` pages a bounded read (2026-12-17). Checked
+      2026-12-16 against mongod 8.2.11 (100,000 clustered
       documents, `maxTimeMS: 8`): a plain equality, an equality prefix of a
       compound index, an `$and` and an `$or` each write part-way on both
       servers, update and delete, and are pinned by
       `test_a_write_of_many_through_an_equality_and_or_or_out_of_time_keeps_what_it_wrote`.
-      The work is to probe the shapes named above and, for any that writes
-      nothing, to stream a clustered collection's plan as an ordinary one's
-      (its natural order is `_id`'s, which the stream does not yet read), or
-      to page the read into the write as `bounded_span_pages` does.
+      Probed 2026-12-17 the same way (100,000 clustered and 100,000
+      ordinary documents, `maxTimeMS: 8`): mongod writes part-way through
+      every shape. This server wrote nothing through an `$in` of arrays, an
+      `$elemMatch` or a geo region, update and delete, on both kinds of
+      collection. The cause was not the router: the planner read every
+      document of the collection for the multikey paths of the index
+      (`multikey_paths_of`), before the statement's first write, where
+      mongod reads the paths its catalog records. A row that records them
+      is now answered as it stands, and so is an index on one `2d` /
+      `2dsphere` field, which is flagged multikey whatever it holds and
+      whose coordinate pairs a scan took for paths mongod never records;
+      the `$in` / `$eq` of any value, an object-form `$elemMatch` and a
+      geo region are then read between the bounds mongod's plan puts on them
+      a page at a time. Pinned by
+      `test_a_write_of_many_through_the_remaining_shapes_out_of_time_keeps_what_it_wrote`
+      and, for the documents reached, by
+      `test_a_paged_write_through_the_remaining_shapes_touches_what_mongod_touches`.
+      **Open:** a deleteMany of an ORDINARY collection (one mongod batches
+      deletes of) in a replica set, whose plan this server's stream cannot
+      run -- a geo region, and an `$in` of regexes, which mongod's IXSCAN
+      filters on the key -- reads every match first
+      (`explain::order::delete_order`, for the order the batches go in) and
+      deletes none within the budget, where mongod deletes some (probed
+      2026-12-17, `maxTimeMS: 8`: 3,490 / 3,520 / 5,020 deleted). The
+      `$in` of regexes also compiles its regex again for every document
+      (`secantus_core::regexutil::compile` is not cached). A clustered
+      collection's delete and every update write part-way. The work is to
+      stream those plans (or to take the delete order from the store's own
+      paged candidates).
       A `backlog_fixed` RM-390 test regressed in an RM gate (2026-11-23,
       unrecorded as to which) and again on 2026-12-12 (`..._whatever_its_plan[delete]`:
       this server wrote nothing, elapsed 275 ms of a 30 ms budget, load 6.8,
@@ -1879,10 +1904,7 @@ about forty such points; these are the ones measured.
       mongod's first write is about a millisecond in: no divergence in the
       answer, a wider window for a hold.
       Backlog-ID: RM-390
-      Verify: none -- the compound residual and `$in` reads this item's
-      gap tests measured are paged
-      (tests/backlog/test_rm_found_2026_11_10_rm390.py, now backlog_fixed); the remaining shapes have no gap test until one
-      is probed against mongod 8.2.
+      Verify: tests/backlog/test_rm_found_2026_11_10_rm390.py::test_a_delete_of_many_through_a_plan_that_cannot_stream_out_of_time_keeps_what_it_wrote
 
 ### 7.086 The Rust MongoDB server, audited -- 2026-10-20
 
@@ -3627,5 +3649,20 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       Verify: none -- a test-harness sensitivity to mongod's own run-to-run `$group` order; no gap test can pin one answer, and the fix is to the comparison in the test
       Checked 2026-12-16 (RM-10035): not fixable by a comparison alone -- ours is one fixed order and mongod's hash order moves, so a comparison that
       held for every order mongod gives would need mongod's hash seed; a fixed-order pipeline would stop testing the `$group`-then-`$match` batching. Left open.
+      Rechecked 2026-12-17 (RM-10035): 120 draws of mongod 8.2.11 on macOS
+      arm64 gave this server's six getMores (3, 4, 4, 3, 4, 2) 92 times,
+      4, 3, 4, 3, 4, 2 twenty times, and eight times seven getMores
+      (3, 4, 4, 3, 4, 3, 2); the `aggregate` line is 14 checks and the same
+      locks in all 120, and the checks over every line total 34 (112 runs)
+      or 37 (the eight seven-getMore ones). So on macOS ours is the modal
+      answer and the test passes at once; the CI failure was a Linux
+      mongod (8.2.12), whose hash order puts it among none of 30 draws, and
+      there is no Linux mongod on this machine to draw. What mongod's own
+      answer fixes (the `aggregate` line, the lock, the total over the
+      lines for a given number of getMores) is not what the test is for, and
+      a comparison of only that would pass a wrong batch boundary. Left
+      open until a Linux draw of the pipeline (a CI run that logs every
+      draw, then a decision whether ours may differ in the
+      order of the dropped groups) says what the exemplar's answers are.
       Backlog-ID: RM-10035
 
