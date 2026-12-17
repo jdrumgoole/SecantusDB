@@ -289,8 +289,8 @@ pub fn query_within_bbox(arg: &Document) -> Option<(f64, f64, f64, f64)> {
         // longitudes reach `asin(sin r / cos lat)` out, not `r`, so a cap
         // away from the equator is wider than it is tall. A cap holding a
         // pole, or wrapping the antimeridian, holds every longitude.
-        QGeom::Sphere { .. } => {
-            let (lng_lo, lat_lo, lng_hi, lat_hi) = crate::geoshape::sphere_within_bound(arg)?;
+        QGeom::Sphere { lng, lat, rad } => {
+            let (lng_lo, lat_lo, lng_hi, lat_hi) = crate::geoshape::cap_rect_bound((lng, lat), rad);
             if lng_lo > lng_hi {
                 Some((-180.0, lat_lo, 180.0, lat_hi))
             } else {
