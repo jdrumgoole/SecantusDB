@@ -937,6 +937,9 @@ struct IndexUse {
 }
 
 fn use_index(index: &Arc<IndexInfo>, leaves: &[Leaf], parts: &[Document], q: &Query) -> IndexUse {
+    // A collated index orders a string bound by its collation's keys, a
+    // plain one by code point (RM-1087).
+    let _active = super::bounds::index_collation(index.collation.as_ref());
     let collated = collation_differs(index, q.collation);
     let mut bounds = Vec::new();
     let mut covered = BTreeSet::new();
@@ -5473,9 +5476,6 @@ fn and_scans(
 }
 
 fn find_plan(q: &Query, catalog: &[Arc<IndexInfo>]) -> Node {
-    // A collated index's bounds are ordered by its collation's keys, which
-    // is the query's when the index serves a string (RM-1087).
-    let _active = secantus_core::collation::activate(q.collation);
     if never(q) {
         return Node::Eof("predicateEvalsToFalse");
     }

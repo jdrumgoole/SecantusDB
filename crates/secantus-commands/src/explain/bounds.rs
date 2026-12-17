@@ -55,9 +55,33 @@ pub(crate) fn sort_key(v: &Bson) -> Vec<u8> {
         key.push(0x80);
         return key;
     }
-    // Strings order by the active collation, the query's, when there is one.
-    let collation = secantus_core::collation::active();
+    // Strings order by the collation of the index being bounded, when it has
+    // one ([`index_collation`]); a scan's own order is by code point.
+    let collation = INDEX_COLLATION.with(|c| c.borrow().clone());
     encode_value(v, collation.as_ref()).unwrap_or_default()
+}
+
+thread_local! {
+    static INDEX_COLLATION: std::cell::RefCell<Option<secantus_core::collation::Collation>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Restores the collation [`index_collation`] replaced.
+#[must_use]
+pub(crate) struct IndexCollation(Option<secantus_core::collation::Collation>);
+
+impl Drop for IndexCollation {
+    fn drop(&mut self) {
+        INDEX_COLLATION.with(|c| *c.borrow_mut() = self.0.take());
+    }
+}
+
+/// Order the intervals built while the guard lives by `collation`, a
+/// collated index's (RM-1087); `None` orders by code point.
+pub(crate) fn index_collation(
+    collation: Option<&secantus_core::collation::Collation>,
+) -> IndexCollation {
+    IndexCollation(INDEX_COLLATION.with(|c| c.replace(collation.cloned())))
 }
 
 pub(crate) fn cmp(a: &Bson, b: &Bson) -> Ordering {
