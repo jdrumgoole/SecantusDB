@@ -2835,19 +2835,17 @@ What is left, all on the RUST MongoDB server:
       8 bytes of code drift as a difference in this server's own figures.)
       Verify: tests/backlog/test_rm_windows_memory_figures.py::test_a_window_behind_a_score_counts_its_memory_as_mongod_does_on_windows
       Backlog-ID: RM-10036
-- [ ] **On Windows, `$bucketAuto` fills a bucket in another order than
-      mongod.** mongod 8.2.11 for Windows pushes a bucket's documents in
-      input order: `{groupBy: "$k", buckets: 2, output: {ids: {$push:
-      "$_id"}}}` over 20 documents `{_id: i, k: (7 i) % 3}` gives the first
-      bucket `_id`s 0, 1, 3, 4, 6, 7, ..., its keys 0 and 1 interleaved,
-      which no sort by key leaves. This server sorts the documents by key,
-      stably (the Python server's `keyed.sort_by`, `group::bucket_auto_stage`)
-      and pushes 0, 3, 6, ..., 1, 4, .... Not a C++ library difference.
-      Linux mongod is unmeasured here: if it answers as Windows does, the gap
-      is on every platform and the gap test's `only_on` should go. Found
-      2026-12-15 working RM-10036.
-      Verify: tests/backlog/test_rm_tie_order_by_build.py::test_bucket_auto_fills_a_bucket_as_mongod_for_windows_does
-      Backlog-ID: RM-10039
+- [ ] **A `$group`'s `$firstN` or `$lastN` with `n: 1` takes a literal array
+      mongod refuses.** mongod 8.2.11 rewrites the accumulator to `$first` /
+      `$last` as it optimizes the pipeline, and the rewritten one reads a
+      literal array as an argument list: `{$group: {_id: null, r: {$firstN:
+      {n: 1, input: [3, 1]}}}}` is 40237, "Failed to optimize pipeline ::
+      caused by :: The $first accumulator is a unary operator". This server
+      answers `[[3, 1]]`, and likewise for an array of paths, `["$x"]`. `n: 2` and
+      `{$literal: [3, 1]}` answer on both.
+      Found 2026-12-17 working RM-10047.
+      Verify: tests/backlog/test_rm_tie_order_by_build.py::test_first_n_of_one_refuses_a_literal_array_in_a_group
+      Backlog-ID: RM-10048
 
 ### 7.074 Change streams, command by command -- 2026-10-11
 
