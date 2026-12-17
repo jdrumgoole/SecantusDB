@@ -22,7 +22,7 @@ def _matched(client: Any, indexed: bool) -> list:
     return sorted(d["_id"] for d in db.c.find(query))
 
 
-@pytest.mark.backlog("RM-10045")
+@pytest.mark.backlog_fixed("RM-10045")
 @pytest.mark.parametrize("indexed", [False, True])
 def test_a_center_sphere_over_a_2d_index_selects_what_mongod_selects(
     rust_mongo: Any, mongod_rs: Any, indexed: bool
