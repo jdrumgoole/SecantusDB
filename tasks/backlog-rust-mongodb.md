@@ -1971,9 +1971,25 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       Backlog-ID: RM-1087
 - [ ] **A `$lookup` beside some other pushed stages is explained as a classic
       stage.** mongod 8.2.11 runs a `$lookup` in SBE beside stages this
-      server still explains as a classic `$cursor` and `$lookup` (a `$sort` that reads the
-      `as`, or stands behind an `$addFields`, stays classic behind a
-      `$cursor` holding the `$lookup`'s SBE plan). Built since 2026-12-13:
+      server still explains as a classic `$cursor` and `$lookup`. Built since
+      2026-12-17 (`tests/mongod_live/test_lookup_beside_pushed_stages.py`):
+      a classic `$sort` behind the join on the `as` field or a path in it
+      (the first stage after the join, behind a query that sorts nothing;
+      the `$skip`, `$match`, `$addFields`, `$unset` and `$group` after it,
+      or a final `$project`, keep the join in SBE, its scan projected to the
+      fields they read), whose `totalDataSizeSortedBytesEstimate` counts the
+      join's documents as SBE built them (`docstore::sbe_built_over`, the
+      storage a `$lookup` hands on); a `$replaceRoot` or `$replaceWith`
+      after the join (the scan projected to the local field); a `$group`
+      then a `$sort` on the groups; an `ixscan_generic` of any length (its
+      bounds string cut to 160 characters and `"...`, `print.rs`'s
+      `shown_bounds`); a `PROJECTION_COVERED` in front
+      (`find::covered_under`), with no skip, limit or key filter; a blocking
+      `SORT` over a `FETCH` in front (descending, with a limit, a left-over
+      filter, several or dotted keys, a projection, an `$in`; its skip and
+      limit constants are in x86-64's order, so that case is checked on
+      Linux only); a `$group` of `$$ROOT` in front of the join.
+      Built since 2026-12-13:
       a `$group` in front of the one `$lookup` (the join reads the groups,
       `newObj`s), a `$group` on the `as` field of one join (the projection
       under the join is asked for the field it does not keep, so the plan's
@@ -1997,22 +2013,44 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       `$project` classic; behind a sort and a `$limit` in front it stays
       classic here), and a query a plain index on top-level fields serves
       (single-field, compound or multikey, its sort too, forward or
-      backward). Bounds past 1,000 point intervals, or with a range
-      before another bounded field, are an `ixscan_generic` in mongod and
-      stay classic here, as do a `PROJECTION_COVERED` in front (`$match` on
-      an indexed `a`, then `{a: 1, _id: 0}`: an `ixseek` with `[s2 = 0]`
-      under `makeBsonObj(MakeObjSpec([a = Add(0)], Closed, NewObj, 0),
-      null, s2)`), a `$project` of a path behind a `$sort` (a
-      `PROJECTION_DEFAULT` over the `SORT` in mongod; `shape.rs` leaves it
-      to the pipeline) and a blocking sort over a `FETCH`. Measured 2026-11-30,
+      backward). Measured 2026-11-30,
       for the rest: an exclusion before a `$group` that reads `$$ROOT` is
       taken too, a `GROUP` over its projection; a
       `$group` in front hands on a `newObj` (not `newBsonObj`); a `$group`
       after puts `newBsonObj` of the fields it reads, from scan field
       slots, under the join and reads its keys with `getField` over the
       joined object. Found 2026-11-26 working RM-683.
-      Verify: none -- unmeasured: a probe must find mongod's plan text for
-      each remaining shape before a test can assert it
+      Still classic here, each measured against mongod 8.2.11 on
+      2026-12-17 (the join's plan text for them is built; what is missing
+      is named):
+      - a `$sort` on the `as` field under a `$limit`: mongod's top-k sorter
+        counts its bytes after comparing the keys, which grows the cache of
+        each key document it keeps (128 bytes each, descending; an
+        ascending sort kept the empty arrays, which has none), so
+        `totalDataSizeSortedBytesEstimate` is not the sum at insertion;
+      - a `$sort` behind an `$addFields` or `$set`, or behind a `$sort` in
+        front, or a second `$sort`: the streaming stage between splits the
+        run, so the carried storage of the join's documents
+        (`run_segmented`) is lost and the sort's bytes come out of a plain
+        document (270 bytes against 958 for forty documents); a `$sort`
+        behind a `$sort` in front is 85 bytes a document short for a reason
+        not found;
+      - a `$project` of a path behind a `$sort` (a `PROJECTION_DEFAULT` over
+        the `SORT` in mongod; `shape.rs` leaves it to the pipeline);
+      - a covered projection in front with a skip, a limit or a stage
+        after the join (`$limit`, `$group`), and a `$group` after a blocking
+        sort over a `FETCH`, a `$group` of expressions in front of the join
+        (`{$sum: {$add: ...}}`), and a `$group` after a `$sort` after the
+        join: not built;
+      - the executionStats of a classic `$lookup` stage behind a stage that
+        is not pushed (`$unwind` absorbed into it, `$addFields` or `$sample`
+        before it): mongod reports `collectionScans`, `indexesUsed`,
+        `totalDocsExamined` (outer documents times foreign ones) and
+        `totalKeysExamined`, which this server's stage leaves out.
+      Verify: none -- the shapes left are listed above with what each
+      lacks: a gap test for one needs the model of mongod's sort memory
+      (the cache a key comparison grows) or of a storage carried across a
+      streaming stage first
       Backlog-ID: RM-827
 - [ ] **`currentOp` lists no internal threads, a transaction's `snapshot` read timestamp, or a running `find`'s yields.** Since
       2026-10-20 a registry of running operations stands behind

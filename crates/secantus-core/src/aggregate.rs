@@ -3062,9 +3062,9 @@ fn after_sbe_group(before: &[Bson]) -> bool {
     };
     match before {
         [.., group, last] => {
-            engine(last, false)
-                && stage_name_of(group) == "$group"
-                && before.iter().any(|st| engine(st, true))
+            // The marker that opened the section may be in a run before
+            // this one (a `$lookup` ahead of the `$group` splits them).
+            engine(last, false) && stage_name_of(group) == "$group"
         }
         _ => false,
     }

@@ -794,6 +794,29 @@ pub(super) fn unsorted(
     })
 }
 
+/// [`build_covered`] as a `$lookup` builds on it (RM-827): the join's
+/// outer side is the covered projection, whose node is the last of the
+/// plan's. Nothing but the index scan and its projection is measured under
+/// a join: no skip, limit, key filter or computed field.
+pub(super) fn covered_under(uuid: &str, front: &Front, spec: &Document) -> Option<Under> {
+    let seek = front.seek.as_ref()?;
+    if front.skip > 0
+        || front.limit > 0
+        || seek.fetch_filter.is_some()
+        || projection(spec).is_none()
+    {
+        return None;
+    }
+    let plan = build_covered(uuid, front, spec)?;
+    let node = u32::try_from(plan.query_plan.get_i32("planNodeId").ok()?).ok()?;
+    Some(Under {
+        plan,
+        node,
+        frames: 0,
+        collator: None,
+    })
+}
+
 /// The plan for the `find` whose query `front` an index scan answers and
 /// whose projection `spec` it covers (`PROJECTION_COVERED`): the `ixseek`
 /// reads each key field the projection keeps into a slot, none of the

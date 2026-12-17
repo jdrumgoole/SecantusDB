@@ -3284,7 +3284,21 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 group_sort_seek.clone()
             } else if !front.lookups.is_empty() {
                 // So is one an index sorts; a blocking sort is no `FETCH`.
+                // A projection the index covers is the join's outer side
+                // too (RM-827).
                 find_fetch_seek(&plan)
+                    .or_else(|| find_covered_seek(&plan))
+                    .or_else(|| match plan.without_paging() {
+                        // A blocking sort over a `FETCH` of an index scan:
+                        // the fetch is a `find`'s under the sort (RM-827).
+                        Node::Sort {
+                            on_keys: false,
+                            keeps_metadata: false,
+                            input,
+                            ..
+                        } => find_fetch_seek(input),
+                        _ => None,
+                    })
             } else if s.skip == 0 && s.limit == 0 {
                 // A group that reads each document whole is no count: its
                 // `FETCH` stays one (measured 8.2.11, 2026-12-14).
@@ -3416,7 +3430,25 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                     })
                     .and_then(|g| sbe::group_plan(g, &uuid, last, &on, sort_keys.as_deref()))
             } else if sought || ((forward_scan || sorted_scan(s, &plan).is_some()) && filtered) {
-                let sort = sorted_scan(s, &plan);
+                // A blocking sort over a `FETCH` the join reads from is
+                // built as a `find`'s is (RM-827).
+                let sort = sorted_scan(s, &plan).or_else(|| {
+                    matches!(
+                        plan.without_paging(),
+                        Node::Sort {
+                            on_keys: false,
+                            keeps_metadata: false,
+                            ..
+                        }
+                    )
+                    .then(|| {
+                        s.sort
+                            .as_ref()
+                            .filter(|d| !d.is_empty())
+                            .and_then(crate::explain::sort_keys)
+                    })
+                    .flatten()
+                });
                 // A `$project` in front, not the fields later stages read.
                 let projection = s
                     .projection
@@ -4739,11 +4771,33 @@ fn sbe_front(
             })
     };
     let after = &s.rest[pushed..];
+    // A `$sort` on a joined array that a `$limit` makes a top-k sort
+    // counts its bytes after the comparisons have grown the cache of each
+    // key document (measured 8.2.11: 128 bytes more for each document kept,
+    // descending), which is not modelled: it stays classic.
+    let sorts_joined_whole = after.iter().any(|st| {
+        st.get_document("$sort")
+            .is_ok_and(|keys| keys.keys().any(|k| joined.contains(&k.as_str())))
+    }) && after.iter().any(|st| st.contains_key("$limit"));
+    // The classic `$sort` counts the bytes of documents the slot-based
+    // `$lookup` just built (`totalDataSizeSortedBytesEstimate`): only as the
+    // first stage after it, behind a query that sorts nothing, is the count
+    // modelled (the documents of a streaming stage between, or of a query
+    // sort in front, are sized differently: measured 8.2.11, RM-827).
+    let sort_modelled = after
+        .iter()
+        .position(|st| st.contains_key("$sort"))
+        .is_none_or(|at| at == 0 && s.sort.is_none());
     let whole = deps::takes_exclusion(after) == Some(true)
+        && !sorts_joined_whole
+        && sort_modelled
         && after
             .iter()
             .all(|st| match st.keys().next().map(String::as_str) {
-                Some("$addFields" | "$set" | "$facet" | "$redact" | "$unionWith") => true,
+                Some(
+                    "$addFields" | "$set" | "$facet" | "$redact" | "$unionWith" | "$sort" | "$skip"
+                    | "$limit",
+                ) => true,
                 Some("$project" | "$unset") => shape::is_exclusion_stage(st),
                 Some("$match") => st.get_document("$match").is_ok_and(&reads_joined),
                 _ => false,
@@ -4754,7 +4808,18 @@ fn sbe_front(
     // stays classic behind the `$cursor` (measured 8.2.11, RM-827).
     let read_fields = s.projection_stage.is_none()
         && s.projection.as_ref().is_some_and(|p| !p.is_empty())
-        && matches!(after, [st] if st.contains_key("$project") && !shape::is_exclusion_stage(st));
+        && !sorts_joined_whole
+        && sort_modelled
+        && matches!(after, [.., st] if (st.contains_key("$project") && !shape::is_exclusion_stage(st))
+            || st.contains_key("$replaceRoot")
+            || st.contains_key("$replaceWith")
+            || (st.contains_key("$group") && after.len() > 1))
+        && after[..after.len() - 1].iter().all(|st| {
+            matches!(
+                st.keys().next().map(String::as_str),
+                Some("$sort" | "$skip" | "$limit")
+            )
+        });
     // A `$group` or `$count` behind them, the last stage: mongod puts a
     // projection of the fields it reads, and the local field, under the
     // join and the group over the joined object (measured 8.2.11, RM-827).
@@ -4762,7 +4827,9 @@ fn sbe_front(
         && !lookups.is_empty()
         && lookups.len() + 1 == pushed
         && matches!(after, [] | [_])
-        && after.iter().all(|st| st.contains_key("$limit"))
+        && after
+            .iter()
+            .all(|st| st.contains_key("$limit") || st.contains_key("$sort"))
         && s.projection_stage.is_none()
         && s.sort.is_none()
         && collation.is_none()
