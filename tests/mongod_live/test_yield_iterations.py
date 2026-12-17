@@ -1192,31 +1192,33 @@ def _correlated(extra: list[dict]) -> dict:
     }
 
 
-@pytest.mark.parametrize("iterations", [1, 2, 3])
+@pytest.mark.parametrize("iterations", [1, 2, 3, 10])
 @pytest.mark.parametrize("limit", [2, 40])
-def test_a_sub_pipeline_left_part_way_by_a_limit_counts_only_within_its_first_load(
+def test_a_sub_pipeline_left_part_way_by_a_limit_counts_only_the_loads_it_asked_for(
     servers: dict[str, Any], iterations: int, limit: int
 ) -> None:
     """An `$unwind` that the `$lookup` takes in, behind a `$limit`: the
     cursor takes the first results of the first row's sub-pipeline and asks
     for no more, so its executor has made only the loads its cursor stage was
-    asked for. Where the whole query lies within the first load (fewer than
-    32 results for a row) the line is mongod's; where it does not, the pings
-    of the loads the cursor never asked for are not known to this server,
-    which prints no yields (`numYields`, `numInterruptChecks`) rather than a
-    wrong figure (RM-355)."""
+    asked for (`DocumentSourceCursor::loadBatch` loads when its buffer is
+    spent), and no lock, interrupt check or pipeline tick belongs to a load
+    after the one holding the last result the cursor took. Each line's yields
+    and interrupt checks are mongod's, over foreign sides of one to four
+    loads (RM-355; this server read the rest of the query to learn the
+    plan's works and counted that read's locks and checks, one to three
+    checks over)."""
     _set(servers, iterations)
     spec = [_correlated([]), {"$unwind": "$j"}, {"$limit": limit}]
-    for local, foreign in ((3, 6), (4, 50), (2, 31), (2, 3), (3, 0)):
+    shapes = ((3, 6), (4, 50), (2, 31), (2, 3), (3, 0), (2, 96), (2, 105), (4, 300), (3, 400))
+    for local, foreign in shapes:
         mongod = _joined_lines(servers["mongod"], True, local, foreign, spec)
         rust = _joined_lines(servers["rust"], False, local, foreign, spec)
-        same(rust, mongod)
-    for local, foreign in ((2, 96), (2, 105), (4, 300)):
-        mongod = _joined_lines(servers["mongod"], True, local, foreign, spec)
-        rust = _joined_lines(servers["rust"], False, local, foreign, spec)
-        assert all(m[1] is not None for m in mongod if isinstance(m, tuple)), mongod
-        assert rust[0][:1] == mongod[0][:1] and rust[0][3] == mongod[0][3], (rust, mongod)
-        assert rust[0][1] is None and rust[0][2] is None, rust
+        if foreign >= 96:
+            assert all(m[1] is not None for m in mongod if isinstance(m, tuple)), mongod
+        same(
+            {"local": local, "foreign": foreign, "answer": rust},
+            {"local": local, "foreign": foreign, "answer": mongod},
+        )
 
 
 _GROUPED_SHAPES: list[tuple[str, list[dict]]] = [

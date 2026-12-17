@@ -3585,22 +3585,23 @@ impl Stream {
             let results = report.advanced;
             let trial_ended = results < numbered;
             // A cursor that let go of the executor part-way asked for no load
-            // past the one holding the last result it took, which the pings
-            // of the rest of the read (made here, to the end) are not: where
-            // more than that load was read, the pings are not counted
-            // (measured 8.2.11: the yields agree, the interrupt checks of
-            // the line are one or two fewer than the cursor's ticks give).
-            if let Some(taken) = self.abandoned_at.filter(|_| self.trial_loads) {
-                let (mut end, mut size) = (0, FIRST_LOAD);
-                while end < taken.max(1) {
-                    end += size;
-                    size *= 2;
-                }
-                if results >= end {
-                    secantus_core::deadline::yields_unmodelled();
-                    return Ok(());
-                }
-            }
+            // past the one holding the last result it took: the pings of
+            // the loads after it were never made (`DocumentSourceCursor::
+            // pullDataFromExecutor` pulls a load only when its buffer is
+            // spent), though the plan was read to its end here. The load
+            // that holds it was pulled whole, to its count, so it did not
+            // find the plan's end either.
+            let stops_at = self
+                .abandoned_at
+                .filter(|_| self.trial_loads)
+                .and_then(|taken| {
+                    let (mut end, mut size) = (0, FIRST_LOAD);
+                    while end < taken.max(1) {
+                        end += size;
+                        size *= 2;
+                    }
+                    (results >= end).then_some(end)
+                });
             let limited = self.trial_limited && results == numbered;
             let marked = |at: i64| {
                 self.trial_marks
@@ -3640,6 +3641,7 @@ impl Stream {
             if self.trial_loads {
                 let (mut handed, mut size, mut load_end) = (0, FIRST_LOAD, 0);
                 let mut missing = false;
+                let mut stopped = false;
                 loop {
                     load_end += size;
                     size *= 2;
@@ -3657,6 +3659,10 @@ impl Stream {
                     };
                     parts.push(at - handed);
                     handed = at;
+                    if stops_at == Some(load_end) {
+                        stopped = true;
+                        break;
+                    }
                 }
                 if missing {
                     // The works at a load's end were not noted: only the
@@ -3666,7 +3672,7 @@ impl Stream {
                         return Ok(());
                     }
                     parts = vec![total];
-                } else {
+                } else if !stopped {
                     parts.push(executor - handed);
                 }
             } else {
@@ -3677,7 +3683,10 @@ impl Stream {
             let mut pinged = Ok(false);
             for n in parts {
                 secantus_core::deadline::set_yield_pings(0);
-                pinged = secantus_core::deadline::work_units(n).map_err(|_| out_of_time());
+                pinged = secantus_core::deadline::counted_again(|| {
+                    secantus_core::deadline::work_units(n)
+                })
+                .map_err(|_| out_of_time());
                 if pinged.is_err() {
                     break;
                 }

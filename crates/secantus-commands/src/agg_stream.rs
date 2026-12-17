@@ -4733,6 +4733,10 @@ struct AggStream {
     /// share one expression context, so one checker, over every outer
     /// document (RM-1101).
     sub_ticks: Vec<u32>,
+    /// The cursor let go of this sub-pipeline's query part-way: the rest is
+    /// read to learn the plan's works, with none of the locks or checks of
+    /// loads mongod never made.
+    abandoned: bool,
     /// A sub-pipeline's plan and the results its trial stops at, for the
     /// works its plan cache entry holds (RM-1101).
     plan: Option<(crate::explain::Node, i64, bool)>,
@@ -4952,6 +4956,7 @@ impl AggStream {
             owed: vec![Pull::default(); stages_len],
             joined: None,
             sub_ticks: vec![secantus_core::deadline::FRESH_TICKS; stages_len],
+            abandoned: false,
             plan: None,
             express_lead: false,
             express_check_owed: false,
@@ -5462,12 +5467,15 @@ impl AggStream {
         if let Some((_, inner)) = self.live.iter_mut().find(|(a, _)| *a == at) {
             if let Feed::Plan(source) = &mut inner.feed {
                 source.abandoned_after_taking();
+                inner.abandoned = true;
             }
         }
-        while self.live.iter().any(|(a, _)| *a == at) {
-            self.step_sub_pipeline(storage, at)?;
-        }
-        Ok(())
+        secantus_core::deadline::drain_uncounted(|| {
+            while self.live.iter().any(|(a, _)| *a == at) {
+                self.step_sub_pipeline(storage, at)?;
+            }
+            Ok(())
+        })
     }
 
     /// The sub-pipeline of a `$lookup` over a time-series collection for
@@ -5996,7 +6004,10 @@ impl AggStream {
                         // for each refill (`DocumentSourceCursor::loadBatch`):
                         // the global IS, its ticket, and the check the
                         // lock's grant makes (RM-360).
-                        if (self.modelled || self.loads_only) && self.cursor_stage {
+                        if (self.modelled || self.loads_only)
+                            && self.cursor_stage
+                            && !self.abandoned
+                        {
                             crate::lock_manager::let_statement_ticket_go();
                             crate::lock_manager::global_read()?;
                         }
