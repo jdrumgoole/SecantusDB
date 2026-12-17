@@ -1067,17 +1067,17 @@ enum FunctionMemory {
 }
 
 /// `AccumulatorExpMovingAvg`'s size (RM-404).
-const EXP_MOVING_AVG: usize = 136;
+const EXP_MOVING_AVG: usize = crate::memlimit::LAYOUT.exp_moving_avg;
 /// `AccumulatorLocf`'s size, before the value it carries (RM-404).
-const LOCF: usize = 128;
+const LOCF: usize = crate::memlimit::LAYOUT.locf;
 /// `sizeof(WindowFunctionCovariance)`: the state, a count and three
-/// running sums (two `WindowFunctionAvg`s and a `WindowFunctionSum`), none
-/// of it from the standard library, so every build's (RM-509: 472, macOS
-/// 8.2.11, which r8.2.11's members reproduce).
-const REMOVABLE_COVARIANCE: usize = 472;
+/// running sums (two `WindowFunctionAvg`s and a `WindowFunctionSum`)
+/// (RM-509: 472, macOS 8.2.11, which r8.2.11's members reproduce; Windows
+/// 600, RM-10036).
+const REMOVABLE_COVARIANCE: usize = crate::memlimit::LAYOUT.removable_covariance;
 /// `sizeof(AccumulatorCovariance)`: the accumulator's 96 bytes around the
 /// window function (RM-509: 568, macOS 8.2.11).
-const COVARIANCE: usize = 568;
+const COVARIANCE: usize = crate::memlimit::LAYOUT.covariance;
 
 /// The value a window function is given for the document at `doc`, as
 /// mongod's executors build it: `$integral`'s point is `[sortBy value,
@@ -4139,8 +4139,14 @@ mod budget_tests {
     #[test]
     fn a_rank_caches_whole_documents_with_their_sort_key() {
         let (least, refusal) = least(window(bson!({"$rank": {}}), false));
-        assert_eq!(least, 1619);
-        assert!(refusal.contains("5643011") && refusal.contains("Current memory: 1619 bytes"));
+        // Two documents, each with its metadata (255 bytes; 247 on Windows).
+        let want = 1109 + 2 * memlimit::SORT_KEY_METADATA;
+        assert_eq!(least, want);
+        let used = format!("Current memory: {want} bytes");
+        assert!(
+            refusal.contains("5643011") && refusal.contains(&used),
+            "{refusal}"
+        );
     }
 
     #[test]

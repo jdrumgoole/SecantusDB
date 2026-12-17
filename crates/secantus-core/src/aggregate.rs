@@ -4172,6 +4172,12 @@ mod tests {
         assert_eq!(sorted, 2220);
     }
 
+    /// What this build's document metadata is smaller by than the 255 bytes
+    /// of the macOS and Linux figures below (8 on Windows, RM-10036).
+    fn metadata_saved() -> i64 {
+        255 - memlimit::SORT_KEY_METADATA as i64
+    }
+
     #[test]
     fn a_wrapped_root_holds_the_sort_key_the_query_attached() {
         // A `$rank` after the wrap reads the sort key, which mongod's query
@@ -4190,7 +4196,9 @@ mod tests {
                 .1
                 .sort_total_data_size
         };
-        assert_eq!(sorted(vec![wrap, rank]), 5712);
+        // Each document carries its metadata twice, 8 bytes smaller on
+        // Windows (RM-10036).
+        assert_eq!(sorted(vec![wrap, rank]), 5712 - 12 * metadata_saved());
     }
 
     #[test]
@@ -4213,8 +4221,15 @@ mod tests {
         // The figures are macOS mongod's, whose `$rank` holds 344 bytes; a
         // build for Linux counts its own layout's rank (376).
         let layout = (memlimit::LAYOUT.rank - 344) as i64;
-        assert_eq!(memory(vec![wrap.clone(), window.clone()]), 2352 + layout);
-        assert_eq!(memory(vec![wrap.clone(), wrap, window]), 3448 + layout);
+        let saved = metadata_saved();
+        assert_eq!(
+            memory(vec![wrap.clone(), window.clone()]),
+            2352 + layout - 4 * saved
+        );
+        assert_eq!(
+            memory(vec![wrap.clone(), wrap, window]),
+            3448 + layout - 6 * saved
+        );
     }
 
     #[test]
@@ -4273,6 +4288,7 @@ mod tests {
             memlimit::captured(|| run(docs.clone(), pipeline)).1.windows[0].max_total_memory
         };
         let layout = (memlimit::LAYOUT.rank - 344) as i64;
+        let layout = layout - metadata_saved();
         assert_eq!(memory(doc! {"$project": {"docs": "$$ROOT"}}), 1185 + layout);
         assert_eq!(memory(doc! {"$addFields": {"y": 1}}), 948 + layout);
     }
@@ -4291,7 +4307,10 @@ mod tests {
                 .1
                 .sort_total_data_size
         };
-        assert_eq!(sorted(doc! {"$addFields": {"docs": "$$ROOT"}}), 968);
+        assert_eq!(
+            sorted(doc! {"$addFields": {"docs": "$$ROOT"}}),
+            968 - 2 * metadata_saved()
+        );
     }
 
     #[test]
