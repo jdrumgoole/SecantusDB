@@ -18,8 +18,11 @@ document and for its end) plus `3 + 1` (the groups and the end): `n + 5`. The
 where `numYields` is the pings; a shape this server does not model prints no
 `numYields`, which the second list pins.
 
-Left out, and in `tasks/backlog-rust-mongodb.md` under RM-355: a cursor that
-stays open over such a pipeline, whose pings fall in its `getMore`s.
+A `$lookup` mongod joins by hash is pinged the same way (`_JOIN_SHAPES`
+below); one it joins through an index prints none.
+
+Left out, and in `tasks/backlog-rust-mongodb.md` under RM-355: joins other
+than by hash, and a `$sort` behind 32 or more groups.
 """
 
 from __future__ import annotations
@@ -411,6 +414,13 @@ _SBE_SHAPES: list[tuple[str, list[dict], bool]] = [
     ),
     ("index_sort", [{"$match": {"x": {"$gte": 0}}}, {"$sort": {"y": 1}}, _GROUP], True),
     ("two_groups_index", [{"$match": {"x": {"$lt": 8}}}, _GROUP, {"$group": {"_id": None}}], True),
+    # A `$lookup` of the collection itself: a hash join, whose foreign side
+    # is read when the first row is asked for.
+    (
+        "lookup",
+        [{"$lookup": {"from": "c", "localField": "y", "foreignField": "y", "as": "j"}}],
+        False,
+    ),
 ]
 
 #: Shapes mongod runs in SBE that this server does not model: a plan whose
@@ -419,12 +429,7 @@ _SBE_SHAPES: list[tuple[str, list[dict], bool]] = [
 _SBE_UNMODELLED: list[tuple[str, list[dict], bool]] = [
     # An index scan of several intervals.
     ("index_in", [{"$match": {"x": {"$in": [1, 3, 5, 7]}}}, _GROUP], True),
-    # A `$lookup` pushed down.
-    (
-        "lookup",
-        [{"$lookup": {"from": "c", "localField": "y", "foreignField": "y", "as": "j"}}],
-        False,
-    ),
+    # A `$lookup` pushed down under a `$group`.
     (
         "group_lookup",
         [
@@ -572,10 +577,11 @@ def test_a_cursor_left_open_over_a_pipeline_this_server_cannot_count_prints_no_y
     and on each `getMore`, as it does when its first batch takes the whole
     result; mongod prints each one's."""
     _set(servers, 1)
-    pipeline = [{"$lookup": {"from": "c", "localField": "y", "foreignField": "y", "as": "j"}}]
+    # An indexed loop join pings as it pulls each local row (RM-355).
+    pipeline = [{"$lookup": {"from": "c", "localField": "x", "foreignField": "x", "as": "j"}}]
     op = _pipeline(pipeline, batchSize=2)
-    mongod = _yields(servers["mongod"], True, 6, op, False)
-    rust = _yields(servers["rust"], False, 6, op, False)
+    mongod = _yields(servers["mongod"], True, 6, op, True)
+    rust = _yields(servers["rust"], False, 6, op, True)
     assert len(rust) == len(mongod) and len(mongod) > 3
     assert all(r[1] is None for r in rust[:-1] if isinstance(r, tuple)), rust
     assert all(m[1] is not None for m in mongod[:-1] if isinstance(m, tuple)), mongod
@@ -798,3 +804,192 @@ def test_a_cursor_over_more_than_one_buffer_of_groups_and_a_reading_tail_counts_
         {"i": iterations, "b": batch, "answer": got["rust"]},
         {"i": iterations, "b": batch, "answer": got["mongod"]},
     )
+
+
+def _lookup_spec(local: str = "y", foreign: str = "y", frm: str = "d") -> dict:
+    return {"$lookup": {"from": frm, "localField": local, "foreignField": foreign, "as": "j"}}
+
+
+def _joined_lines(
+    client: Any,
+    is_mongod: bool,
+    local: int,
+    foreign: int,
+    pipeline: list[dict],
+    index: str | None = None,
+    **kw: Any,
+) -> list:
+    """Each operation's `(command or getMore, numYields, numInterruptChecks,
+    nreturned)` for an `aggregate` over `c` of `local` documents that joins
+    `d` of `foreign` (indexed on `index`), and the profile entries' yields."""
+
+    def setup(db: Any) -> None:
+        for name, n in (("c", local), ("d", foreign)):
+            if n:
+                db[name].insert_many([{"_id": i, "x": i, "y": i % 3} for i in range(n)])
+            else:
+                db.create_collection(name)
+        if index:
+            db.d.create_index(index)
+
+    def op(db: Any) -> None:
+        list(db.c.aggregate(pipeline, **kw))
+
+    lines, entries = logged(client, is_mongod, setup, op, prefix="yieldjoin")
+    return [
+        (
+            "getMore" if "getMore" in (a.get("command") or {}) else "command",
+            a.get("numYields"),
+            a.get("numInterruptChecks"),
+            a.get("nreturned"),
+        )
+        for _, a in lines
+    ] + [e.get("numYield") for e in entries]
+
+
+#: `(name, pipeline)`: pipelines whose joins mongod runs by hash, whose
+#: foreign side `HashLookupStage::open` reads whole when the first row is
+#: asked for: `ScanStage::getNext` of the foreign collection pings once for
+#: each record and its end, and the `HashAggStage` of each record's key set
+#: once for its one group and once for its end, so the join's own pings are
+#: `3 * foreign + 1` (r8.2.11, `hash_lookup.cpp`, `gen_lookup.cpp`; the
+#: `coscan` and `unwind` stages of the key program hold no yield policy);
+#: those of the local rows are the find layer's, as for a `$group`.
+_JOIN_SHAPES: list[tuple[str, list[dict]]] = [
+    ("lookup", [_lookup_spec()]),
+    ("lookup_on_x", [_lookup_spec("x", "x")]),
+    ("match_lookup", [{"$match": {"x": {"$gte": 1}}}, _lookup_spec()]),
+    ("lookup_match", [_lookup_spec(), {"$match": {"x": {"$gte": 1}}}]),
+    ("sort_lookup", [{"$sort": {"y": 1}}, _lookup_spec()]),
+    ("sort_limit_lookup", [{"$sort": {"y": 1}}, {"$limit": 3}, _lookup_spec()]),
+    ("limit_lookup", [{"$limit": 2}, _lookup_spec()]),
+    ("skip_limit_lookup", [{"$skip": 1}, {"$limit": 2}, _lookup_spec()]),
+    ("two_lookups", [_lookup_spec(), _lookup_spec("y", "x")]),
+    ("missing_collection", [_lookup_spec(frm="nothere")]),
+]
+
+
+@pytest.mark.parametrize("iterations", [1, 2, 10])
+@pytest.mark.parametrize(("name", "pipeline"), _JOIN_SHAPES, ids=[s[0] for s in _JOIN_SHAPES])
+def test_a_hash_join_pings_the_yield_policy_as_its_stages_do(
+    servers: dict[str, Any], iterations: int, name: str, pipeline: list[dict]
+) -> None:
+    """The first batch takes the whole result: the join's foreign side and
+    the local rows' pings are mongod's, over every foreign size and local
+    size, the line's yields and interrupt checks and the profile entry's."""
+    _set(servers, iterations)
+    for local, foreign in ((4, 6), (0, 3), (5, 0), (12, 12)):
+        got = {
+            "rust": _joined_lines(servers["rust"], False, local, foreign, pipeline),
+            "mongod": _joined_lines(servers["mongod"], True, local, foreign, pipeline),
+        }
+        same(
+            {"local": local, "foreign": foreign, "answer": got["rust"]},
+            {"local": local, "foreign": foreign, "answer": got["mongod"]},
+        )
+
+
+@pytest.mark.parametrize("iterations", [1, 3])
+@pytest.mark.parametrize("batch", [0, 1, 2, 3, 5])
+@pytest.mark.parametrize(
+    "name",
+    ["lookup", "match_lookup", "sort_lookup", "limit_lookup", "two_lookups"],
+)
+def test_a_cursor_left_open_over_a_hash_join_reads_the_foreign_side_with_its_first_row(
+    servers: dict[str, Any], iterations: int, batch: int, name: str
+) -> None:
+    """A `batchSize: 0` command asks for no row and pings nothing (its
+    interrupt checks are its planner's); the first batch that does ask reads
+    the foreign side whole, and each row and the end pings on, over a
+    tracker that goes on from the batch before. Each line's yields and
+    checks are mongod's."""
+    pipeline = dict(_JOIN_SHAPES)[name]
+    _set(servers, iterations)
+    got = {
+        "rust": _joined_lines(servers["rust"], False, 5, 4, pipeline, batchSize=batch),
+        "mongod": _joined_lines(servers["mongod"], True, 5, 4, pipeline, batchSize=batch),
+    }
+    same(got["rust"], got["mongod"])
+
+
+@pytest.mark.parametrize("index", ["y", "x"])
+@pytest.mark.parametrize("batch", [None, 2])
+def test_an_indexed_loop_join_prints_no_yields(
+    servers: dict[str, Any], index: str, batch: int | None
+) -> None:
+    """An index that leads with the foreign field makes the join an indexed
+    loop join, which pings as it pulls each local row (29 for 4 local rows
+    and 6 foreign at one iteration, with the key `y`, where this server's
+    plan counts 33): not modelled, so it prints none."""
+    _set(servers, 1)
+    kw = {} if batch is None else {"batchSize": batch}
+    spec = [_lookup_spec(index, index)]
+    mongod = _joined_lines(servers["mongod"], True, 4, 6, spec, index, **kw)
+    rust = _joined_lines(servers["rust"], False, 4, 6, spec, index, **kw)
+    assert len(rust) == len(mongod), (rust, mongod)
+    assert all(m[1] is not None for m in mongod if isinstance(m, tuple)), mongod
+    assert all(r[1] is None for r in rust if isinstance(r, tuple)), rust
+
+
+_SORTED_GROUPS: list[tuple[str, list[dict]]] = [
+    ("sort_group", [{"$sort": {"y": 1}}, {"$group": {"_id": "$x", "c": {"$sum": 1}}}]),
+    ("sort_desc_group", [{"$sort": {"x": -1}}, {"$group": {"_id": "$x", "c": {"$sum": 1}}}]),
+    (
+        "sort_limit_group",
+        [{"$sort": {"y": 1}}, {"$limit": 50}, {"$group": {"_id": "$x", "c": {"$sum": 1}}}],
+    ),
+    (
+        "sort_group_project",
+        [{"$sort": {"y": 1}}, {"$group": {"_id": "$x", "c": {"$sum": 1}}}, {"$project": {"c": 1}}],
+    ),
+]
+
+
+def _group_lines(client: Any, is_mongod: bool, n: int, pipeline: list[dict]) -> list:
+    """`(numYields, numInterruptChecks)` of each operation's line, and the
+    profile entries' yields, of `pipeline` over `n` documents of `c`."""
+    lines, entries = logged(
+        client,
+        is_mongod,
+        lambda db: _seed(db, n, False),
+        lambda db: list(db.c.aggregate(pipeline)),
+        prefix="yieldsortgroup",
+    )
+    return [(a.get("numYields"), a.get("numInterruptChecks")) for _, a in lines] + [
+        e.get("numYield") for e in entries
+    ]
+
+
+@pytest.mark.parametrize("iterations", [1, 3, 10])
+@pytest.mark.parametrize(("name", "pipeline"), _SORTED_GROUPS, ids=[s[0] for s in _SORTED_GROUPS])
+def test_a_sort_under_a_group_counts_its_pings_and_its_checks(
+    servers: dict[str, Any], iterations: int, name: str, pipeline: list[dict]
+) -> None:
+    """The slot-based sort the find layer hands the `$group`, which its
+    `SortStage::getNext` pings for each row it returns and for its end
+    (r8.2.11, `sort_stage_sort_impl.cpp`), has no cursor stage over it: the
+    query layer runs the whole pipeline, so each yield and the planner count
+    their interrupt checks as a `find`'s do (a few groups, and past the
+    cursor stage's first buffer of 32)."""
+    _set(servers, iterations)
+    for n in (5, 40, 70):
+        got = {
+            "rust": _group_lines(servers["rust"], False, n, pipeline),
+            "mongod": _group_lines(servers["mongod"], True, n, pipeline),
+        }
+        same({"n": n, "answer": got["rust"]}, {"n": n, "answer": got["mongod"]})
+
+
+@pytest.mark.parametrize("iterations", [3, 10])
+def test_a_sort_behind_32_groups_prints_no_yields(servers: dict[str, Any], iterations: int) -> None:
+    """The `$sort` after the `$group` is the classic engine's, which reads the
+    groups through the cursor stage's buffers: past the first of 32 at more
+    than one iteration this server does not count the pings (a `$sort` behind
+    the groups is declined, with its checks), where mongod prints them."""
+    _set(servers, iterations)
+    pipeline = [{"$group": {"_id": "$x", "c": {"$sum": 1}}}, {"$sort": {"y": 1}}]
+    mongod = _group_lines(servers["mongod"], True, 40, pipeline)
+    rust = _group_lines(servers["rust"], False, 40, pipeline)
+    assert mongod[0][0] is not None, mongod
+    assert rust[0] == (None, None), rust
+    assert rust[-1] is None, rust

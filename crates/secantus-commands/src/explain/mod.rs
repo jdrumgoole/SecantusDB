@@ -872,7 +872,12 @@ pub(crate) fn query_layer_takes_whole(
     let grouped = hoisted.iter().all(|s| {
         s.as_document()
             .and_then(|d| d.keys().next())
-            .is_some_and(|k| k == "$match" || k == "$group")
+            .is_some_and(|k| {
+                matches!(
+                    k.as_str(),
+                    "$match" | "$group" | "$sort" | "$skip" | "$limit"
+                )
+            })
     });
     grouped && sbe_pushdown(storage, db, coll, &hoisted, hint, collation) == Some(hoisted.len())
 }
@@ -4954,6 +4959,41 @@ pub(crate) fn lookup_interrupt_calls(
     )?;
     // Behind a find layer, the rows it handed over are the plan's.
     Some(plan.interrupt_calls(rows.unwrap_or(local), demand))
+}
+
+/// [`lookup_interrupt_calls`] for the pings of the plan's joins
+/// ([`sbe::Plan::hash_join_pings`]): `None` for a spec this server has not
+/// built a plan for, or one with a join whose pings are not counted.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lookup_hash_pings(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    coll: &str,
+    spec: &[Document],
+    allow_disk_use: bool,
+    collation: Option<&Collation>,
+    rows: Option<&[Document]>,
+) -> Option<i64> {
+    let t = target_in(storage, db, coll).ok()?;
+    if !t.exists {
+        return None;
+    }
+    let local = t.docs(storage).ok()?;
+    let joins = lookup_joins(storage, db, spec, local, allow_disk_use, collation, None)?;
+    let uuid = crate::admin::collection_uuid_text(storage, db, coll);
+    let on = sbe::Front {
+        parsed: parsed::parsed_query(&Document::new()),
+        filter: None,
+        skip: 0,
+        limit: 0,
+        spent: false,
+        seek: None,
+        range: None,
+    };
+    let plan = sbe::lookup_plan(
+        &uuid, &on, &joins, true, collation, None, None, None, false, None,
+    )?;
+    plan.hash_join_pings(rows.unwrap_or(local))
 }
 
 /// The index an indexed loop join of a `$lookup` on `foreign` seeks, as

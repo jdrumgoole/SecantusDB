@@ -600,13 +600,21 @@ These are explicit non-goals. Don't add them without a reason.
         `_id` upsert, which pings the executor's yield policy once where the
         express write has none, is closed 2026-12-16,
         `test_an_id_upsert_pings_the_yield_policy_the_express_path_has_not`):
+        - a `$lookup` joined other than by hash (r8.2.11, 2026-12-17: ported
+          for the hash join, `Plan::hash_join_pings`, from `HashLookupStage::
+          open` reading its inner side whole, `ScanStage` and `HashAggStage`
+          the stages that ping, `CoScanStage` and `UnwindStage` holding no
+          yield policy: `3 * foreign + 1` on top of the local rows' pings;
+          `test_a_hash_join_pings_the_yield_policy_as_its_stages_do`). An
+          indexed loop join pings as it pulls each local row and measured
+          29 where this server's plan counts 33 (4 local rows, 6 foreign,
+          index on the foreign field `y`), so it prints none, as do a
+          nested loop join, a `$lookup` under a `$group`, and a
+          sub-pipeline `$lookup`.
         - a pipeline whose stages behind the pushed ones load more than one
-          buffer of 32 groups at a cursor left open and a `$sort` or
-          `$lookup` shape the first command does not model (not ported
-          2026-12-17: a plan with a `$sort` or `$lookup` under the `$group`
-          has the yield pings of its own SBE stages (`SortStage`, the join
-          stages), which are not yet read from r8.2.11's `sbe/stages`, and
-          a count fitted to measurements would be a stand-in).
+          buffer of 32 groups at a cursor left open (a `$sort` behind 32 or
+          more groups at more than one iteration prints none, with its
+          checks).
           (Closed 2026-12-16: a `$unwind`, `$match`, `$redact`, `$skip` or
           `$limit` behind the `$group` of more than one buffer of 32 groups,
           in a cursor left open or drained by its first batch: each buffer
