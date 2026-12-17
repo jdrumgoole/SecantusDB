@@ -3450,6 +3450,34 @@ Reproduce any of this with `do-client --slow-ms 5` (see `bench/DO_CLUSTER.md`
   Verify: none -- needs a real shutdown of a Windows host
   Backlog-ID: RM-10042
 
+- [ ] **23 MongoDB regression tests cannot pass on Windows.** Of the
+  `backlog_fixed` tests run there on 2026-12-17 against mongod 8.2.11 these
+  are left, each traced to its cause. Two are the server's, both in
+  `test_rm_219_diag_query_settings.py`: `getDiagnosticData` names its process
+  `mongod` where mongod for Windows gives the path it was started by, and
+  `diagnosticDataCollectionDirectoryPath` is `<dbpath>\diagnostic.data`
+  where mongod's is `<dbpath>/diagnostic.data`. The others are the tests':
+  - `Popen.terminate()` is a hard kill on Windows, so a test that means a
+    clean stop gets exit code 1, a recovery line before the banner, a cache
+    recovery has filled, or an oplog truncation recovery undoes
+    (`test_rm_192_compact.py` 2, `test_rm_219_write_block.py`,
+    `test_rm_029_056.py`, `test_rm_355_364.py`, `test_rm_737_archive_gap.py`).
+    Stopped with the `shutdown` command, the last two answer as they should:
+    `bytesRead` is there, and a restore across a gap is refused;
+  - `SIGSTOP`, `SIGCONT` and `SIGKILL` do not exist (5 tests), nor `SIGABRT`
+    as an exit status (`test_rm_1078_query_settings_abort.py`);
+  - `0.0.0.0` is not an address to connect to (5, `test_rm_001_028.py`);
+  - a shell script stands in for mongod (2,
+    `test_rm_837_reference_never_ready.py`);
+  - `mongod.lock` cannot be read while the server holds it
+    (`test_rm_001_028.py`), and WiredTiger's message has its time and thread
+    in another form than the test strips (`test_rm_found_rm732.py`).
+  What would close it: one helper that stops a server cleanly on each
+  platform, an `only_on` with its reason for the signal tests, and the two
+  strings.
+  Verify: none -- the tests named are `backlog_fixed` and pass on Linux; run them on Windows
+  Backlog-ID: RM-10052
+
 ## Warning-class RUSTSEC advisories (surfaced by cargo-audit, not gated) (2026-07-20)
 
 The `cargo-audit` CI gate (`.github/workflows/cargo-audit.yml`) fails only on

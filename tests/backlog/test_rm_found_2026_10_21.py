@@ -459,6 +459,8 @@ def _op_msg(host: str, port: int, command: dict) -> dict:
 
     import bson
 
+    # Windows spends two seconds on `::1` when asked for `localhost`.
+    host = "127.0.0.1" if host == "localhost" else host
     body = b"\x00" + bson.encode(command)
     msg = struct.pack("<iiii", 16 + 4 + len(body), 1, 0, 2013) + struct.pack("<I", 0) + body
     with socket.create_connection((host, port), timeout=120) as sock:
