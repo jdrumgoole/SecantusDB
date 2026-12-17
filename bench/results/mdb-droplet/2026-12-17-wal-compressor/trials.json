@@ -1,0 +1,1548 @@
+{
+ "meta": {
+  "server_version": "secantusd-mdb 0.5.3-beta.199\ntree: 64b8a032b93ea49246abc77aaf43b346a38ef005",
+  "client_version": "do-client 0.5.3-beta.199",
+  "cpu": "Intel(R) Xeon(R) Platinum 8168 CPU @ 2.70GHz\n16",
+  "loadavg_start": "17:37:56 up 26 min,  1 user,  load average: 0.26, 1.51, 2.83",
+  "disk_probe_cpu_then_fdatasync_per_s": [
+   "Intel(R) Xeon(R) Platinum 8168 CPU @ 2.70GHz",
+   "1835"
+  ],
+  "git_head": "8c5635d0266861a173c0161f25fa2dbd51d7c551",
+  "seconds": 60.0,
+  "passes": 3,
+  "loadavg_end": "18:38:25 up  1:27,  1 user,  load average: 1.73, 1.60, 1.55"
+ },
+ "rows": [
+  {
+   "pass": 0,
+   "cell": "insert8k-random-8w",
+   "arm": "none",
+   "writers": 8,
+   "ops_per_sec": 644.3,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    1.3,
+    1.7
+   ],
+   "server_load": "17:39:34 up 28 min,  2 users,  load average: 1.51, 1.52, 2.69",
+   "wal": {
+    "log bytes of payload data": 329460573,
+    "log bytes written": 331589504,
+    "log files manually zero-filled": 0,
+    "log flush operations": 39283,
+    "log force write operations": 39371,
+    "log force write operations skipped": 755,
+    "log records compressed": 0,
+    "log records not compressed": 0,
+    "log records too small to compress": 0,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 38590,
+    "log server thread write LSN walk skipped": 8,
+    "log sync operations": 38451,
+    "log sync time duration (usecs)": 58532465,
+    "log sync_dir operations": 2,
+    "log sync_dir time duration (usecs)": 2618,
+    "log write operations": 77239
+   },
+   "insert": {
+    "p50_ms": 12.224,
+    "p99_ms": 17.024,
+    "p99.9_ms": 45.312,
+    "max_ms": 256.79251800000003
+   },
+   "store_kb_end": 684652
+  },
+  {
+   "pass": 0,
+   "cell": "insert8k-random-8w",
+   "arm": "zlib",
+   "writers": 8,
+   "ops_per_sec": 657.2,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    1.3,
+    1.7
+   ],
+   "server_load": "17:41:15 up 29 min,  2 users,  load average: 1.71, 1.52, 2.56",
+   "wal": {
+    "log bytes of payload data": 259884128,
+    "log bytes written": 262446464,
+    "log files manually zero-filled": 0,
+    "log flush operations": 40058,
+    "log force write operations": 40155,
+    "log force write operations skipped": 895,
+    "log records compressed": 39435,
+    "log records not compressed": 0,
+    "log records too small to compress": 39201,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 39233,
+    "log server thread write LSN walk skipped": 7,
+    "log sync operations": 39060,
+    "log sync time duration (usecs)": 58349938,
+    "log sync_dir operations": 2,
+    "log sync_dir time duration (usecs)": 2523,
+    "log write operations": 78636
+   },
+   "insert": {
+    "p50_ms": 12.096,
+    "p99_ms": 15.552,
+    "p99.9_ms": 47.872,
+    "max_ms": 254.30600799999996
+   },
+   "store_kb_end": 806448
+  },
+  {
+   "pass": 0,
+   "cell": "insert8k-random-8w",
+   "arm": "snappy",
+   "writers": 8,
+   "ops_per_sec": 657.4000000000001,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    1.3,
+    1.6
+   ],
+   "server_load": "17:42:53 up 31 min,  2 users,  load average: 1.57, 1.46, 2.43",
+   "wal": {
+    "log bytes of payload data": 336126215,
+    "log bytes written": 338295424,
+    "log files manually zero-filled": 0,
+    "log flush operations": 40072,
+    "log force write operations": 40163,
+    "log force write operations skipped": 803,
+    "log records compressed": 1,
+    "log records not compressed": 39448,
+    "log records too small to compress": 39315,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 39331,
+    "log server thread write LSN walk skipped": 7,
+    "log sync operations": 39057,
+    "log sync time duration (usecs)": 58436885,
+    "log sync_dir operations": 2,
+    "log sync_dir time duration (usecs)": 2458,
+    "log write operations": 78764
+   },
+   "insert": {
+    "p50_ms": 12.096,
+    "p99_ms": 16.32,
+    "p99.9_ms": 44.288,
+    "max_ms": 257.033069
+   },
+   "store_kb_end": 686060
+  },
+  {
+   "pass": 0,
+   "cell": "insert8k-random-16w",
+   "arm": "none",
+   "writers": 16,
+   "ops_per_sec": 777.5,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    1.5,
+    2.1
+   ],
+   "server_load": "17:44:34 up 33 min,  2 users,  load average: 1.57, 1.45, 2.32",
+   "wal": {
+    "log bytes of payload data": 397371867,
+    "log bytes written": 399853440,
+    "log files manually zero-filled": 0,
+    "log flush operations": 47226,
+    "log force write operations": 47507,
+    "log force write operations skipped": 2648,
+    "log records compressed": 0,
+    "log records not compressed": 0,
+    "log records too small to compress": 0,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 44347,
+    "log server thread write LSN walk skipped": 7,
+    "log sync operations": 37563,
+    "log sync time duration (usecs)": 58248923,
+    "log sync_dir operations": 3,
+    "log sync_dir time duration (usecs)": 2549,
+    "log write operations": 90859
+   },
+   "insert": {
+    "p50_ms": 24.192,
+    "p99_ms": 35.072,
+    "p99.9_ms": 84.48,
+    "max_ms": 351.541629
+   },
+   "store_kb_end": 1032568
+  },
+  {
+   "pass": 0,
+   "cell": "insert8k-random-16w",
+   "arm": "zlib",
+   "writers": 16,
+   "ops_per_sec": 755.4000000000001,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    1.5,
+    2.1
+   ],
+   "server_load": "17:46:18 up 35 min,  2 users,  load average: 1.56, 1.43, 2.21",
+   "wal": {
+    "log bytes of payload data": 298664880,
+    "log bytes written": 301356416,
+    "log files manually zero-filled": 0,
+    "log flush operations": 45899,
+    "log force write operations": 46095,
+    "log force write operations skipped": 2878,
+    "log records compressed": 45326,
+    "log records not compressed": 0,
+    "log records too small to compress": 42733,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 43000,
+    "log server thread write LSN walk skipped": 7,
+    "log sync operations": 37699,
+    "log sync time duration (usecs)": 58127369,
+    "log sync_dir operations": 2,
+    "log sync_dir time duration (usecs)": 2650,
+    "log write operations": 88059
+   },
+   "insert": {
+    "p50_ms": 24.448,
+    "p99_ms": 31.872,
+    "p99.9_ms": 86.528,
+    "max_ms": 320.462586
+   },
+   "store_kb_end": 1066196
+  },
+  {
+   "pass": 0,
+   "cell": "insert8k-random-16w",
+   "arm": "snappy",
+   "writers": 16,
+   "ops_per_sec": 802.4,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    1.6,
+    2.1
+   ],
+   "server_load": "17:47:59 up 36 min,  2 users,  load average: 1.64, 1.43, 2.12",
+   "wal": {
+    "log bytes of payload data": 410055412,
+    "log bytes written": 412611584,
+    "log files manually zero-filled": 0,
+    "log flush operations": 48728,
+    "log force write operations": 49039,
+    "log force write operations skipped": 2858,
+    "log records compressed": 1,
+    "log records not compressed": 48150,
+    "log records too small to compress": 45542,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 45758,
+    "log server thread write LSN walk skipped": 7,
+    "log sync operations": 37999,
+    "log sync time duration (usecs)": 58196850,
+    "log sync_dir operations": 3,
+    "log sync_dir time duration (usecs)": 3871,
+    "log write operations": 93693
+   },
+   "insert": {
+    "p50_ms": 23.936,
+    "p99_ms": 34.56,
+    "p99.9_ms": 86.528,
+    "max_ms": 363.66357700000003
+   },
+   "store_kb_end": 1131788
+  },
+  {
+   "pass": 0,
+   "cell": "insert8k-repeat-16w",
+   "arm": "none",
+   "writers": 16,
+   "ops_per_sec": 802.3,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    1.3,
+    1.7
+   ],
+   "server_load": "17:49:41 up 38 min,  2 users,  load average: 1.50, 1.39, 2.03",
+   "wal": {
+    "log bytes of payload data": 410022519,
+    "log bytes written": 412576128,
+    "log files manually zero-filled": 0,
+    "log flush operations": 48720,
+    "log force write operations": 48990,
+    "log force write operations skipped": 2879,
+    "log records compressed": 0,
+    "log records not compressed": 0,
+    "log records too small to compress": 0,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 45662,
+    "log server thread write LSN walk skipped": 8,
+    "log sync operations": 38617,
+    "log sync time duration (usecs)": 58207799,
+    "log sync_dir operations": 4,
+    "log sync_dir time duration (usecs)": 5479,
+    "log write operations": 93599
+   },
+   "insert": {
+    "p50_ms": 23.936,
+    "p99_ms": 31.104,
+    "p99.9_ms": 46.848,
+    "max_ms": 73.402964
+   },
+   "store_kb_end": 457244
+  },
+  {
+   "pass": 0,
+   "cell": "insert8k-repeat-16w",
+   "arm": "zlib",
+   "writers": 16,
+   "ops_per_sec": 3465.0,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    5.3,
+    6.6
+   ],
+   "server_load": "17:51:22 up 40 min,  2 users,  load average: 2.14, 1.57, 2.02",
+   "wal": {
+    "log bytes of payload data": 66630493,
+    "log bytes written": 73217792,
+    "log files manually zero-filled": 0,
+    "log flush operations": 208563,
+    "log force write operations": 209454,
+    "log force write operations skipped": 44058,
+    "log records compressed": 207907,
+    "log records not compressed": 0,
+    "log records too small to compress": 156166,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 164142,
+    "log server thread write LSN walk skipped": 8,
+    "log sync operations": 66987,
+    "log sync time duration (usecs)": 54339987,
+    "log sync_dir operations": 0,
+    "log sync_dir time duration (usecs)": 0,
+    "log write operations": 364073
+   },
+   "insert": {
+    "p50_ms": 4.256,
+    "p99_ms": 12.992,
+    "p99.9_ms": 21.632,
+    "max_ms": 81.539968
+   },
+   "store_kb_end": 383504
+  },
+  {
+   "pass": 0,
+   "cell": "insert8k-repeat-16w",
+   "arm": "snappy",
+   "writers": 16,
+   "ops_per_sec": 2732.8,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    4.1,
+    5.5
+   ],
+   "server_load": "17:53:03 up 41 min,  2 users,  load average: 1.63, 1.50, 1.94",
+   "wal": {
+    "log bytes of payload data": 112624100,
+    "log bytes written": 121427840,
+    "log files manually zero-filled": 0,
+    "log flush operations": 164627,
+    "log force write operations": 165713,
+    "log force write operations skipped": 30512,
+    "log records compressed": 163978,
+    "log records not compressed": 0,
+    "log records too small to compress": 128689,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 133414,
+    "log server thread write LSN walk skipped": 7,
+    "log sync operations": 59060,
+    "log sync time duration (usecs)": 55574145,
+    "log sync_dir operations": 0,
+    "log sync_dir time duration (usecs)": 0,
+    "log write operations": 292667
+   },
+   "insert": {
+    "p50_ms": 5.536,
+    "p99_ms": 17.792,
+    "p99.9_ms": 28.032,
+    "max_ms": 67.082182
+   },
+   "store_kb_end": 335568
+  },
+  {
+   "pass": 0,
+   "cell": "mix1k-random-16w",
+   "arm": "none",
+   "writers": 16,
+   "ops_per_sec": 2685.7,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    3.3,
+    4.2
+   ],
+   "server_load": "17:54:42 up 43 min,  2 users,  load average: 2.27, 1.68, 1.96",
+   "wal": {
+    "log bytes of payload data": 130552398,
+    "log bytes written": 139107328,
+    "log files manually zero-filled": 0,
+    "log flush operations": 161807,
+    "log force write operations": 162723,
+    "log force write operations skipped": 38468,
+    "log records compressed": 0,
+    "log records not compressed": 0,
+    "log records too small to compress": 0,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 122522,
+    "log server thread write LSN walk skipped": 8,
+    "log sync operations": 64015,
+    "log sync time duration (usecs)": 55376605,
+    "log sync_dir operations": 1,
+    "log sync_dir time duration (usecs)": 1133,
+    "log write operations": 279785
+   },
+   "insert": {
+    "p50_ms": 5.472,
+    "p99_ms": 14.4,
+    "p99.9_ms": 22.656,
+    "max_ms": 62.86871300000001
+   },
+   "update": {
+    "p50_ms": 6.048,
+    "p99_ms": 14.4,
+    "p99.9_ms": 23.168,
+    "max_ms": 62.71682500000001
+   },
+   "store_kb_end": 480656
+  },
+  {
+   "pass": 0,
+   "cell": "mix1k-random-16w",
+   "arm": "zlib",
+   "writers": 16,
+   "ops_per_sec": 2779.8,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    3.5,
+    4.4
+   ],
+   "server_load": "17:56:22 up 45 min,  2 users,  load average: 1.81, 1.64, 1.91",
+   "wal": {
+    "log bytes of payload data": 117245217,
+    "log bytes written": 132753280,
+    "log files manually zero-filled": 0,
+    "log flush operations": 167455,
+    "log force write operations": 168193,
+    "log force write operations skipped": 42564,
+    "log records compressed": 83439,
+    "log records not compressed": 83363,
+    "log records too small to compress": 119431,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 124240,
+    "log server thread write LSN walk skipped": 7,
+    "log sync operations": 64481,
+    "log sync time duration (usecs)": 55107755,
+    "log sync_dir operations": 1,
+    "log sync_dir time duration (usecs)": 1239,
+    "log write operations": 286233
+   },
+   "insert": {
+    "p50_ms": 5.28,
+    "p99_ms": 13.376,
+    "p99.9_ms": 22.144,
+    "max_ms": 58.100449
+   },
+   "update": {
+    "p50_ms": 5.984,
+    "p99_ms": 13.888,
+    "p99.9_ms": 22.912,
+    "max_ms": 57.978635
+   },
+   "store_kb_end": 482236
+  },
+  {
+   "pass": 0,
+   "cell": "mix1k-random-16w",
+   "arm": "snappy",
+   "writers": 16,
+   "ops_per_sec": 2700.7,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    2.9,
+    4.4
+   ],
+   "server_load": "17:58:02 up 46 min,  2 users,  load average: 2.39, 1.82, 1.94",
+   "wal": {
+    "log bytes of payload data": 131147998,
+    "log bytes written": 139735040,
+    "log files manually zero-filled": 0,
+    "log flush operations": 162708,
+    "log force write operations": 163602,
+    "log force write operations skipped": 39257,
+    "log records compressed": 1,
+    "log records not compressed": 162052,
+    "log records too small to compress": 118783,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 122697,
+    "log server thread write LSN walk skipped": 8,
+    "log sync operations": 62925,
+    "log sync time duration (usecs)": 55300781,
+    "log sync_dir operations": 1,
+    "log sync_dir time duration (usecs)": 1242,
+    "log write operations": 280836
+   },
+   "insert": {
+    "p50_ms": 5.408,
+    "p99_ms": 14.656,
+    "p99.9_ms": 24.192,
+    "max_ms": 93.328175
+   },
+   "update": {
+    "p50_ms": 5.984,
+    "p99_ms": 14.656,
+    "p99.9_ms": 23.68,
+    "max_ms": 107.83744300000001
+   },
+   "store_kb_end": 485908
+  },
+  {
+   "pass": 1,
+   "cell": "insert8k-random-8w",
+   "arm": "zlib",
+   "writers": 8,
+   "ops_per_sec": 657.7,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    1.4,
+    1.7
+   ],
+   "server_load": "17:59:44 up 48 min,  2 users,  load average: 1.90, 1.76, 1.90",
+   "wal": {
+    "log bytes of payload data": 260224725,
+    "log bytes written": 262657920,
+    "log files manually zero-filled": 0,
+    "log flush operations": 40092,
+    "log force write operations": 40186,
+    "log force write operations skipped": 861,
+    "log records compressed": 39466,
+    "log records not compressed": 0,
+    "log records too small to compress": 39272,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 39297,
+    "log server thread write LSN walk skipped": 8,
+    "log sync operations": 39114,
+    "log sync time duration (usecs)": 58361441,
+    "log sync_dir operations": 2,
+    "log sync_dir time duration (usecs)": 2441,
+    "log write operations": 78738
+   },
+   "insert": {
+    "p50_ms": 12.096,
+    "p99_ms": 15.424,
+    "p99.9_ms": 42.24,
+    "max_ms": 265.891253
+   },
+   "store_kb_end": 785932
+  },
+  {
+   "pass": 1,
+   "cell": "insert8k-random-8w",
+   "arm": "snappy",
+   "writers": 8,
+   "ops_per_sec": 659.8,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    1.3,
+    1.7
+   ],
+   "server_load": "18:01:24 up 50 min,  2 users,  load average: 1.62, 1.64, 1.84",
+   "wal": {
+    "log bytes of payload data": 337337737,
+    "log bytes written": 339514752,
+    "log files manually zero-filled": 0,
+    "log flush operations": 40213,
+    "log force write operations": 40311,
+    "log force write operations skipped": 790,
+    "log records compressed": 1,
+    "log records not compressed": 39590,
+    "log records too small to compress": 39469,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 39473,
+    "log server thread write LSN walk skipped": 7,
+    "log sync operations": 39293,
+    "log sync time duration (usecs)": 58485300,
+    "log sync_dir operations": 2,
+    "log sync_dir time duration (usecs)": 2464,
+    "log write operations": 79060
+   },
+   "insert": {
+    "p50_ms": 11.968,
+    "p99_ms": 15.936,
+    "p99.9_ms": 42.24,
+    "max_ms": 243.906238
+   },
+   "store_kb_end": 696432
+  },
+  {
+   "pass": 1,
+   "cell": "insert8k-random-8w",
+   "arm": "none",
+   "writers": 8,
+   "ops_per_sec": 654.4000000000001,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    1.2,
+    1.8
+   ],
+   "server_load": "18:03:02 up 51 min,  2 users,  load average: 1.64, 1.60, 1.80",
+   "wal": {
+    "log bytes of payload data": 334589070,
+    "log bytes written": 336749440,
+    "log files manually zero-filled": 0,
+    "log flush operations": 39885,
+    "log force write operations": 39973,
+    "log force write operations skipped": 785,
+    "log records compressed": 0,
+    "log records not compressed": 0,
+    "log records too small to compress": 0,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 39164,
+    "log server thread write LSN walk skipped": 8,
+    "log sync operations": 38982,
+    "log sync time duration (usecs)": 58527638,
+    "log sync_dir operations": 3,
+    "log sync_dir time duration (usecs)": 3756,
+    "log write operations": 78419
+   },
+   "insert": {
+    "p50_ms": 12.096,
+    "p99_ms": 15.68,
+    "p99.9_ms": 47.872,
+    "max_ms": 259.73361
+   },
+   "store_kb_end": 847184
+  },
+  {
+   "pass": 1,
+   "cell": "insert8k-random-16w",
+   "arm": "zlib",
+   "writers": 16,
+   "ops_per_sec": 818.4,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    1.5,
+    2.3
+   ],
+   "server_load": "18:04:46 up 53 min,  2 users,  load average: 1.69, 1.55, 1.76",
+   "wal": {
+    "log bytes of payload data": 323439488,
+    "log bytes written": 326409088,
+    "log files manually zero-filled": 0,
+    "log flush operations": 49685,
+    "log force write operations": 49919,
+    "log force write operations skipped": 3709,
+    "log records compressed": 49108,
+    "log records not compressed": 0,
+    "log records too small to compress": 45576,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 45915,
+    "log server thread write LSN walk skipped": 8,
+    "log sync operations": 38452,
+    "log sync time duration (usecs)": 58021364,
+    "log sync_dir operations": 2,
+    "log sync_dir time duration (usecs)": 2452,
+    "log write operations": 94684
+   },
+   "insert": {
+    "p50_ms": 23.68,
+    "p99_ms": 31.872,
+    "p99.9_ms": 86.528,
+    "max_ms": 361.08590200000003
+   },
+   "store_kb_end": 1097032
+  },
+  {
+   "pass": 1,
+   "cell": "insert8k-random-16w",
+   "arm": "snappy",
+   "writers": 16,
+   "ops_per_sec": 793.3,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    1.5,
+    2.2
+   ],
+   "server_load": "18:06:27 up 55 min,  2 users,  load average: 1.39, 1.44, 1.69",
+   "wal": {
+    "log bytes of payload data": 405381124,
+    "log bytes written": 407909632,
+    "log files manually zero-filled": 0,
+    "log flush operations": 48176,
+    "log force write operations": 48477,
+    "log force write operations skipped": 2819,
+    "log records compressed": 1,
+    "log records not compressed": 47601,
+    "log records too small to compress": 45044,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 45211,
+    "log server thread write LSN walk skipped": 7,
+    "log sync operations": 38253,
+    "log sync time duration (usecs)": 58226980,
+    "log sync_dir operations": 3,
+    "log sync_dir time duration (usecs)": 4099,
+    "log write operations": 92646
+   },
+   "insert": {
+    "p50_ms": 23.936,
+    "p99_ms": 31.616,
+    "p99.9_ms": 86.528,
+    "max_ms": 346.37352500000003
+   },
+   "store_kb_end": 1089032
+  },
+  {
+   "pass": 1,
+   "cell": "insert8k-random-16w",
+   "arm": "none",
+   "writers": 16,
+   "ops_per_sec": 799.0,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    1.5,
+    2.2
+   ],
+   "server_load": "18:08:08 up 56 min,  2 users,  load average: 1.65, 1.47, 1.67",
+   "wal": {
+    "log bytes of payload data": 408372620,
+    "log bytes written": 410922240,
+    "log files manually zero-filled": 0,
+    "log flush operations": 48521,
+    "log force write operations": 48815,
+    "log force write operations skipped": 2701,
+    "log records compressed": 0,
+    "log records not compressed": 0,
+    "log records too small to compress": 0,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 45635,
+    "log server thread write LSN walk skipped": 7,
+    "log sync operations": 38651,
+    "log sync time duration (usecs)": 58221626,
+    "log sync_dir operations": 4,
+    "log sync_dir time duration (usecs)": 4841,
+    "log write operations": 93418
+   },
+   "insert": {
+    "p50_ms": 23.68,
+    "p99_ms": 31.36,
+    "p99.9_ms": 88.576,
+    "max_ms": 338.79569799999996
+   },
+   "store_kb_end": 1035336
+  },
+  {
+   "pass": 1,
+   "cell": "insert8k-repeat-16w",
+   "arm": "zlib",
+   "writers": 16,
+   "ops_per_sec": 3466.4,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    5.3,
+    6.7
+   ],
+   "server_load": "18:09:51 up 58 min,  2 users,  load average: 2.41, 1.76, 1.75",
+   "wal": {
+    "log bytes of payload data": 66629377,
+    "log bytes written": 73207808,
+    "log files manually zero-filled": 0,
+    "log flush operations": 208651,
+    "log force write operations": 209583,
+    "log force write operations skipped": 44488,
+    "log records compressed": 207993,
+    "log records not compressed": 0,
+    "log records too small to compress": 155915,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 163767,
+    "log server thread write LSN walk skipped": 7,
+    "log sync operations": 66892,
+    "log sync time duration (usecs)": 54507223,
+    "log sync_dir operations": 0,
+    "log sync_dir time duration (usecs)": 0,
+    "log write operations": 363908
+   },
+   "insert": {
+    "p50_ms": 4.256,
+    "p99_ms": 13.376,
+    "p99.9_ms": 21.632,
+    "max_ms": 135.978397
+   },
+   "store_kb_end": 383080
+  },
+  {
+   "pass": 1,
+   "cell": "insert8k-repeat-16w",
+   "arm": "snappy",
+   "writers": 16,
+   "ops_per_sec": 2731.6,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    4.0,
+    5.5
+   ],
+   "server_load": "18:11:31 up  1:00,  2 users,  load average: 1.97, 1.74, 1.74",
+   "wal": {
+    "log bytes of payload data": 112529368,
+    "log bytes written": 121315840,
+    "log files manually zero-filled": 0,
+    "log flush operations": 164549,
+    "log force write operations": 165603,
+    "log force write operations skipped": 30675,
+    "log records compressed": 163902,
+    "log records not compressed": 0,
+    "log records too small to compress": 128193,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 132911,
+    "log server thread write LSN walk skipped": 8,
+    "log sync operations": 58327,
+    "log sync time duration (usecs)": 55609124,
+    "log sync_dir operations": 0,
+    "log sync_dir time duration (usecs)": 0,
+    "log write operations": 292095
+   },
+   "insert": {
+    "p50_ms": 5.536,
+    "p99_ms": 17.792,
+    "p99.9_ms": 28.544,
+    "max_ms": 81.39614300000001
+   },
+   "store_kb_end": 338928
+  },
+  {
+   "pass": 1,
+   "cell": "insert8k-repeat-16w",
+   "arm": "none",
+   "writers": 16,
+   "ops_per_sec": 772.9000000000001,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    1.3,
+    1.7
+   ],
+   "server_load": "18:13:11 up  1:01,  2 users,  load average: 1.60, 1.62, 1.69",
+   "wal": {
+    "log bytes of payload data": 395044984,
+    "log bytes written": 397519744,
+    "log files manually zero-filled": 0,
+    "log flush operations": 46951,
+    "log force write operations": 47237,
+    "log force write operations skipped": 2505,
+    "log records compressed": 0,
+    "log records not compressed": 0,
+    "log records too small to compress": 0,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 44276,
+    "log server thread write LSN walk skipped": 7,
+    "log sync operations": 38391,
+    "log sync time duration (usecs)": 58202191,
+    "log sync_dir operations": 3,
+    "log sync_dir time duration (usecs)": 3887,
+    "log write operations": 90568
+   },
+   "insert": {
+    "p50_ms": 24.192,
+    "p99_ms": 31.36,
+    "p99.9_ms": 50.944,
+    "max_ms": 78.441753
+   },
+   "store_kb_end": 327980
+  },
+  {
+   "pass": 1,
+   "cell": "mix1k-random-16w",
+   "arm": "zlib",
+   "writers": 16,
+   "ops_per_sec": 2791.7,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    3.3,
+    4.6
+   ],
+   "server_load": "18:14:50 up  1:03,  2 users,  load average: 1.75, 1.60, 1.67",
+   "wal": {
+    "log bytes of payload data": 117656572,
+    "log bytes written": 133413888,
+    "log files manually zero-filled": 0,
+    "log flush operations": 168171,
+    "log force write operations": 168974,
+    "log force write operations skipped": 42716,
+    "log records compressed": 83881,
+    "log records not compressed": 83637,
+    "log records too small to compress": 120066,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 124803,
+    "log server thread write LSN walk skipped": 7,
+    "log sync operations": 64186,
+    "log sync time duration (usecs)": 55077395,
+    "log sync_dir operations": 1,
+    "log sync_dir time duration (usecs)": 1210,
+    "log write operations": 287584
+   },
+   "insert": {
+    "p50_ms": 5.216,
+    "p99_ms": 13.632,
+    "p99.9_ms": 22.144,
+    "max_ms": 91.473765
+   },
+   "update": {
+    "p50_ms": 5.92,
+    "p99_ms": 13.632,
+    "p99.9_ms": 20.864,
+    "max_ms": 92.84751
+   },
+   "store_kb_end": 482152
+  },
+  {
+   "pass": 1,
+   "cell": "mix1k-random-16w",
+   "arm": "snappy",
+   "writers": 16,
+   "ops_per_sec": 2708.7,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    3.2,
+    4.5
+   ],
+   "server_load": "18:16:29 up  1:05,  2 users,  load average: 1.58, 1.53, 1.64",
+   "wal": {
+    "log bytes of payload data": 131592649,
+    "log bytes written": 140203136,
+    "log files manually zero-filled": 0,
+    "log flush operations": 163185,
+    "log force write operations": 164110,
+    "log force write operations skipped": 39255,
+    "log records compressed": 1,
+    "log records not compressed": 162530,
+    "log records too small to compress": 119107,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 123340,
+    "log server thread write LSN walk skipped": 7,
+    "log sync operations": 64729,
+    "log sync time duration (usecs)": 55358895,
+    "log sync_dir operations": 1,
+    "log sync_dir time duration (usecs)": 1242,
+    "log write operations": 281638
+   },
+   "insert": {
+    "p50_ms": 5.408,
+    "p99_ms": 13.888,
+    "p99.9_ms": 24.192,
+    "max_ms": 78.930217
+   },
+   "update": {
+    "p50_ms": 6.048,
+    "p99_ms": 14.016,
+    "p99.9_ms": 21.888,
+    "max_ms": 78.906062
+   },
+   "store_kb_end": 481652
+  },
+  {
+   "pass": 1,
+   "cell": "mix1k-random-16w",
+   "arm": "none",
+   "writers": 16,
+   "ops_per_sec": 2720.6,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    3.3,
+    4.4
+   ],
+   "server_load": "18:18:09 up  1:06,  2 users,  load average: 2.10, 1.69, 1.68",
+   "wal": {
+    "log bytes of payload data": 132210934,
+    "log bytes written": 140839168,
+    "log files manually zero-filled": 0,
+    "log flush operations": 163900,
+    "log force write operations": 164798,
+    "log force write operations skipped": 40072,
+    "log records compressed": 0,
+    "log records not compressed": 0,
+    "log records too small to compress": 0,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 123009,
+    "log server thread write LSN walk skipped": 8,
+    "log sync operations": 65270,
+    "log sync time duration (usecs)": 55343923,
+    "log sync_dir operations": 1,
+    "log sync_dir time duration (usecs)": 1138,
+    "log write operations": 282233
+   },
+   "insert": {
+    "p50_ms": 5.344,
+    "p99_ms": 14.016,
+    "p99.9_ms": 22.656,
+    "max_ms": 56.299800999999995
+   },
+   "update": {
+    "p50_ms": 6.048,
+    "p99_ms": 14.4,
+    "p99.9_ms": 23.936,
+    "max_ms": 58.718881
+   },
+   "store_kb_end": 481316
+  },
+  {
+   "pass": 2,
+   "cell": "insert8k-random-8w",
+   "arm": "snappy",
+   "writers": 8,
+   "ops_per_sec": 655.1,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    1.2,
+    1.7
+   ],
+   "server_load": "18:19:49 up  1:08,  2 users,  load average: 1.61, 1.60, 1.64",
+   "wal": {
+    "log bytes of payload data": 334928644,
+    "log bytes written": 337091584,
+    "log files manually zero-filled": 0,
+    "log flush operations": 39930,
+    "log force write operations": 40018,
+    "log force write operations skipped": 763,
+    "log records compressed": 1,
+    "log records not compressed": 39307,
+    "log records too small to compress": 39216,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 39231,
+    "log server thread write LSN walk skipped": 8,
+    "log sync operations": 39090,
+    "log sync time duration (usecs)": 58460958,
+    "log sync_dir operations": 2,
+    "log sync_dir time duration (usecs)": 2465,
+    "log write operations": 78524
+   },
+   "insert": {
+    "p50_ms": 12.096,
+    "p99_ms": 15.936,
+    "p99.9_ms": 41.216,
+    "max_ms": 262.689498
+   },
+   "store_kb_end": 668196
+  },
+  {
+   "pass": 2,
+   "cell": "insert8k-random-8w",
+   "arm": "none",
+   "writers": 8,
+   "ops_per_sec": 658.7,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    1.3,
+    1.8
+   ],
+   "server_load": "18:21:28 up  1:10,  2 users,  load average: 1.53, 1.53, 1.61",
+   "wal": {
+    "log bytes of payload data": 336817980,
+    "log bytes written": 338990976,
+    "log files manually zero-filled": 0,
+    "log flush operations": 40149,
+    "log force write operations": 40242,
+    "log force write operations skipped": 829,
+    "log records compressed": 0,
+    "log records not compressed": 0,
+    "log records too small to compress": 0,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 39381,
+    "log server thread write LSN walk skipped": 8,
+    "log sync operations": 39229,
+    "log sync time duration (usecs)": 58478281,
+    "log sync_dir operations": 3,
+    "log sync_dir time duration (usecs)": 3641,
+    "log write operations": 78901
+   },
+   "insert": {
+    "p50_ms": 11.968,
+    "p99_ms": 15.808,
+    "p99.9_ms": 46.848,
+    "max_ms": 252.876016
+   },
+   "store_kb_end": 835444
+  },
+  {
+   "pass": 2,
+   "cell": "insert8k-random-8w",
+   "arm": "zlib",
+   "writers": 8,
+   "ops_per_sec": 665.4,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    1.4,
+    1.9
+   ],
+   "server_load": "18:23:09 up  1:11,  2 users,  load average: 1.56, 1.50, 1.59",
+   "wal": {
+    "log bytes of payload data": 263101767,
+    "log bytes written": 265697280,
+    "log files manually zero-filled": 0,
+    "log flush operations": 40549,
+    "log force write operations": 40653,
+    "log force write operations skipped": 935,
+    "log records compressed": 39924,
+    "log records not compressed": 0,
+    "log records too small to compress": 39659,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 39691,
+    "log server thread write LSN walk skipped": 7,
+    "log sync operations": 39436,
+    "log sync time duration (usecs)": 58294855,
+    "log sync_dir operations": 2,
+    "log sync_dir time duration (usecs)": 2812,
+    "log write operations": 79583
+   },
+   "insert": {
+    "p50_ms": 11.968,
+    "p99_ms": 15.936,
+    "p99.9_ms": 47.36,
+    "max_ms": 253.47464400000004
+   },
+   "store_kb_end": 828096
+  },
+  {
+   "pass": 2,
+   "cell": "insert8k-random-16w",
+   "arm": "snappy",
+   "writers": 16,
+   "ops_per_sec": 772.8,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    1.7,
+    2.1
+   ],
+   "server_load": "18:24:49 up  1:13,  2 users,  load average: 1.65, 1.48, 1.57",
+   "wal": {
+    "log bytes of payload data": 394924981,
+    "log bytes written": 397399168,
+    "log files manually zero-filled": 0,
+    "log flush operations": 46944,
+    "log force write operations": 47200,
+    "log force write operations skipped": 2510,
+    "log records compressed": 1,
+    "log records not compressed": 46370,
+    "log records too small to compress": 44175,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 44316,
+    "log server thread write LSN walk skipped": 8,
+    "log sync operations": 38063,
+    "log sync time duration (usecs)": 58209324,
+    "log sync_dir operations": 3,
+    "log sync_dir time duration (usecs)": 3714,
+    "log write operations": 90546
+   },
+   "insert": {
+    "p50_ms": 24.192,
+    "p99_ms": 31.872,
+    "p99.9_ms": 68.096,
+    "max_ms": 337.36859000000004
+   },
+   "store_kb_end": 1177208
+  },
+  {
+   "pass": 2,
+   "cell": "insert8k-random-16w",
+   "arm": "none",
+   "writers": 16,
+   "ops_per_sec": 764.2,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    1.7,
+    1.8
+   ],
+   "server_load": "18:26:30 up  1:15,  2 users,  load average: 1.63, 1.46, 1.55",
+   "wal": {
+    "log bytes of payload data": 390597151,
+    "log bytes written": 393042048,
+    "log files manually zero-filled": 0,
+    "log flush operations": 46429,
+    "log force write operations": 46691,
+    "log force write operations skipped": 2487,
+    "log records compressed": 0,
+    "log records not compressed": 0,
+    "log records too small to compress": 0,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 43773,
+    "log server thread write LSN walk skipped": 7,
+    "log sync operations": 37763,
+    "log sync time duration (usecs)": 58240870,
+    "log sync_dir operations": 3,
+    "log sync_dir time duration (usecs)": 3744,
+    "log write operations": 89450
+   },
+   "insert": {
+    "p50_ms": 24.192,
+    "p99_ms": 35.072,
+    "p99.9_ms": 81.408,
+    "max_ms": 366.828761
+   },
+   "store_kb_end": 1042748
+  },
+  {
+   "pass": 2,
+   "cell": "insert8k-random-16w",
+   "arm": "zlib",
+   "writers": 16,
+   "ops_per_sec": 770.1,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    1.7,
+    1.5
+   ],
+   "server_load": "18:28:14 up  1:16,  2 users,  load average: 1.61, 1.48, 1.54",
+   "wal": {
+    "log bytes of payload data": 304200205,
+    "log bytes written": 307150080,
+    "log files manually zero-filled": 0,
+    "log flush operations": 46782,
+    "log force write operations": 47020,
+    "log force write operations skipped": 3383,
+    "log records compressed": 46207,
+    "log records not compressed": 0,
+    "log records too small to compress": 43065,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 43358,
+    "log server thread write LSN walk skipped": 7,
+    "log sync operations": 37860,
+    "log sync time duration (usecs)": 58156116,
+    "log sync_dir operations": 2,
+    "log sync_dir time duration (usecs)": 2507,
+    "log write operations": 89272
+   },
+   "insert": {
+    "p50_ms": 23.936,
+    "p99_ms": 36.096,
+    "p99.9_ms": 90.624,
+    "max_ms": 359.422715
+   },
+   "store_kb_end": 1145568
+  },
+  {
+   "pass": 2,
+   "cell": "insert8k-repeat-16w",
+   "arm": "snappy",
+   "writers": 16,
+   "ops_per_sec": 2730.8999999999996,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    4.1,
+    4.0
+   ],
+   "server_load": "18:29:55 up  1:18,  2 users,  load average: 1.47, 1.43, 1.51",
+   "wal": {
+    "log bytes of payload data": 112436813,
+    "log bytes written": 121203840,
+    "log files manually zero-filled": 0,
+    "log flush operations": 164503,
+    "log force write operations": 165585,
+    "log force write operations skipped": 31163,
+    "log records compressed": 163858,
+    "log records not compressed": 0,
+    "log records too small to compress": 127539,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 132613,
+    "log server thread write LSN walk skipped": 8,
+    "log sync operations": 57156,
+    "log sync time duration (usecs)": 55693305,
+    "log sync_dir operations": 0,
+    "log sync_dir time duration (usecs)": 0,
+    "log write operations": 291397
+   },
+   "insert": {
+    "p50_ms": 5.472,
+    "p99_ms": 19.584,
+    "p99.9_ms": 31.872,
+    "max_ms": 69.72779
+   },
+   "store_kb_end": 332624
+  },
+  {
+   "pass": 2,
+   "cell": "insert8k-repeat-16w",
+   "arm": "none",
+   "writers": 16,
+   "ops_per_sec": 774.8,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    1.4,
+    1.2
+   ],
+   "server_load": "18:31:35 up  1:20,  2 users,  load average: 1.34, 1.35, 1.47",
+   "wal": {
+    "log bytes of payload data": 395972720,
+    "log bytes written": 398445184,
+    "log files manually zero-filled": 0,
+    "log flush operations": 47064,
+    "log force write operations": 47330,
+    "log force write operations skipped": 2733,
+    "log records compressed": 0,
+    "log records not compressed": 0,
+    "log records too small to compress": 0,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 44174,
+    "log server thread write LSN walk skipped": 8,
+    "log sync operations": 38691,
+    "log sync time duration (usecs)": 58219442,
+    "log sync_dir operations": 3,
+    "log sync_dir time duration (usecs)": 3877,
+    "log write operations": 90518
+   },
+   "insert": {
+    "p50_ms": 23.936,
+    "p99_ms": 32.384,
+    "p99.9_ms": 55.04,
+    "max_ms": 78.649736
+   },
+   "store_kb_end": 324532
+  },
+  {
+   "pass": 2,
+   "cell": "insert8k-repeat-16w",
+   "arm": "zlib",
+   "writers": 16,
+   "ops_per_sec": 3480.7,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    5.4,
+    5.5
+   ],
+   "server_load": "18:33:15 up  1:22,  2 users,  load average: 2.75, 1.73, 1.59",
+   "wal": {
+    "log bytes of payload data": 66996707,
+    "log bytes written": 73295616,
+    "log files manually zero-filled": 0,
+    "log flush operations": 209505,
+    "log force write operations": 210433,
+    "log force write operations skipped": 46498,
+    "log records compressed": 208849,
+    "log records not compressed": 0,
+    "log records too small to compress": 154889,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 162735,
+    "log server thread write LSN walk skipped": 8,
+    "log sync operations": 65574,
+    "log sync time duration (usecs)": 54551469,
+    "log sync_dir operations": 0,
+    "log sync_dir time duration (usecs)": 0,
+    "log write operations": 363738
+   },
+   "insert": {
+    "p50_ms": 4.192,
+    "p99_ms": 14.4,
+    "p99.9_ms": 22.912,
+    "max_ms": 120.611419
+   },
+   "store_kb_end": 391808
+  },
+  {
+   "pass": 2,
+   "cell": "mix1k-random-16w",
+   "arm": "snappy",
+   "writers": 16,
+   "ops_per_sec": 2719.6000000000004,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    3.3,
+    4.5
+   ],
+   "server_load": "18:34:55 up  1:23,  2 users,  load average: 1.87, 1.65, 1.57",
+   "wal": {
+    "log bytes of payload data": 131853397,
+    "log bytes written": 140486656,
+    "log files manually zero-filled": 0,
+    "log flush operations": 163835,
+    "log force write operations": 164703,
+    "log force write operations skipped": 39937,
+    "log records compressed": 1,
+    "log records not compressed": 163184,
+    "log records too small to compress": 119095,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 123091,
+    "log server thread write LSN walk skipped": 7,
+    "log sync operations": 64294,
+    "log sync time duration (usecs)": 55380743,
+    "log sync_dir operations": 1,
+    "log sync_dir time duration (usecs)": 1145,
+    "log write operations": 282280
+   },
+   "insert": {
+    "p50_ms": 5.408,
+    "p99_ms": 14.144,
+    "p99.9_ms": 22.4,
+    "max_ms": 59.814909
+   },
+   "update": {
+    "p50_ms": 5.984,
+    "p99_ms": 14.016,
+    "p99.9_ms": 21.888,
+    "max_ms": 92.55071099999999
+   },
+   "store_kb_end": 482032
+  },
+  {
+   "pass": 2,
+   "cell": "mix1k-random-16w",
+   "arm": "none",
+   "writers": 16,
+   "ops_per_sec": 2707.8999999999996,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    3.3,
+    4.0
+   ],
+   "server_load": "18:36:34 up  1:25,  2 users,  load average: 1.72, 1.63, 1.56",
+   "wal": {
+    "log bytes of payload data": 131391410,
+    "log bytes written": 139991168,
+    "log files manually zero-filled": 0,
+    "log flush operations": 163138,
+    "log force write operations": 164070,
+    "log force write operations skipped": 39798,
+    "log records compressed": 0,
+    "log records not compressed": 0,
+    "log records too small to compress": 0,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 122422,
+    "log server thread write LSN walk skipped": 8,
+    "log sync operations": 63527,
+    "log sync time duration (usecs)": 55332318,
+    "log sync_dir operations": 1,
+    "log sync_dir time duration (usecs)": 1353,
+    "log write operations": 281186
+   },
+   "insert": {
+    "p50_ms": 5.408,
+    "p99_ms": 14.272,
+    "p99.9_ms": 23.424,
+    "max_ms": 64.327711
+   },
+   "update": {
+    "p50_ms": 5.984,
+    "p99_ms": 14.272,
+    "p99.9_ms": 23.936,
+    "max_ms": 67.802195
+   },
+   "store_kb_end": 486640
+  },
+  {
+   "pass": 2,
+   "cell": "mix1k-random-16w",
+   "arm": "zlib",
+   "writers": 16,
+   "ops_per_sec": 2784.8,
+   "errors": 0,
+   "client_cpu_busy_pct": [
+    3.3,
+    4.5
+   ],
+   "server_load": "18:38:14 up  1:26,  2 users,  load average: 1.86, 1.62, 1.56",
+   "wal": {
+    "log bytes of payload data": 117272870,
+    "log bytes written": 132904960,
+    "log files manually zero-filled": 0,
+    "log flush operations": 167754,
+    "log force write operations": 168468,
+    "log force write operations skipped": 42576,
+    "log records compressed": 83458,
+    "log records not compressed": 83640,
+    "log records too small to compress": 119892,
+    "log release advances write LSN": 1,
+    "log scan operations": 0,
+    "log scan records requiring two reads": 0,
+    "log server thread advances write LSN": 124603,
+    "log server thread write LSN walk skipped": 7,
+    "log sync operations": 64197,
+    "log sync time duration (usecs)": 55227705,
+    "log sync_dir operations": 1,
+    "log sync_dir time duration (usecs)": 1183,
+    "log write operations": 286990
+   },
+   "insert": {
+    "p50_ms": 5.216,
+    "p99_ms": 14.144,
+    "p99.9_ms": 22.144,
+    "max_ms": 61.431257
+   },
+   "update": {
+    "p50_ms": 5.92,
+    "p99_ms": 14.528,
+    "p99.9_ms": 23.168,
+    "max_ms": 90.919888
+   },
+   "store_kb_end": 483572
+  }
+ ]
+}

@@ -1,0 +1,20 @@
+#!/bin/bash
+# provision -> deploy from source -> measure -> ALWAYS destroy
+export PATH=$HOME/.cargo/bin:$PATH CARGO_BUILD_JOBS=3
+set -a; . /Users/jdrumgoole/GIT/SecantusDB/.env; set +a
+export SECANTUS_BENCH_RESULTS=/Users/jdrumgoole/GIT/SecantusDB-rmchecks86/.scratch/do-results SECANTUS_BENCH_STATE=/Users/jdrumgoole/GIT/SecantusDB-rmchecks86/.scratch/do-state
+DC=/Users/jdrumgoole/GIT/SecantusDB-rmchecks86/crates/target/release/do-cluster
+cd /Users/jdrumgoole/GIT/SecantusDB-rmchecks86
+REF=$(git rev-parse HEAD)
+cleanup() { echo "== destroy"; $DC destroy; $DC status; touch /Users/jdrumgoole/GIT/SecantusDB-rmchecks86/.scratch/droplet.finished; }
+trap cleanup EXIT
+set -e
+up_ok=0
+for r in lon1 nyc1 sfo2 sgp1; do
+  if $DC up --region $r --server-size c-16 --client-size c-2; then up_ok=1; echo "region $r"; break; fi
+  $DC destroy || true
+done
+[ $up_ok = 1 ]
+$DC deploy --engine secantus --server-build source --server-ref $REF --agent-ref $REF
+$DC status
+python3 bench/wal_compressor.py --target droplet --seconds 60 --passes 3 --out /Users/jdrumgoole/GIT/SecantusDB-rmchecks86/.scratch/trials.json

@@ -3292,29 +3292,40 @@ unexplained.
   Backlog-ID: RM-130
   Verify: none -- write-volume measurement campaign
 
-## The WAL is uncompressed: 2x logical data, and 22% of the tail (2026-08-21)
+## The WAL compressor: snappy is mongod's default and ours; zlib is faster on a slow disk with a compressible log (2026-08-21, measured 2026-12-17)
 
-The Rust server's WiredTiger connection config sets
-`log=(enabled=true,file_max=...,prealloc=false)` and names no compressor, so
-the WAL is uncompressed (byte-identical WAL volume for random and repeated
-payloads, 2.04x logical data), while mongod defaults to
-`--wiredTigerJournalCompressor snappy`. Measured with `do-client --payload
-random`, 8 writers, 1G cache, 8 KiB docs, medians of two passes:
+`secantusd-mdb` has journalled with `compressor=snappy`, mongod's default,
+since the store moved to mongod's own layout (storage-model phase 1,
+2026-11-19), and `--wiredTigerJournalCompressor none|snappy|zlib|zstd` picks
+another (RM-10014). The 2026-08 text of this item (an uncompressed WAL, a
+`zlib` figure taken under the zlib block compressor) is no longer true.
 
-| WAL | ops/s | p50 ms | p99.9 ms |
+Measured 2026-12-17 (Joe's decision, 2026-11-16: benchmark first), 36 trials
+on a `c-16` droplet with two `c-2` load clients, `secantusd-mdb` 0.5.3-beta.199
+built from source at `8c5635d02` (tree `64b8a032`, fat LTO, no PGO), medians of
+three passes, details and every trial in
+`bench/results/mdb-droplet/2026-12-17-wal-compressor/`:
+
+| workload (acknowledged after the journal sync) | none | snappy | zlib |
 | --- | ---: | ---: | ---: |
-| uncompressed (today) | 36,285 | 0.19 | 8.45 |
-| `compressor=zlib` | 34,365 | 0.20 | **6.62** |
+| 8 KiB inserts, random payload, 8 writers, ops/s | 654 | 657 | 658 |
+| 8 KiB inserts, random payload, 16 writers, ops/s | 778 | 793 | 770 |
+| 8 KiB inserts, repeated payload, 16 writers, ops/s | 775 | 2,732 | 3,466 |
+| 1 KiB insert/update, random payload, 16 writers, ops/s | 2,708 | 2,709 | 2,785 |
 
-**-22% p99.9 for -5% throughput**, (it composed with `--oplog-async` then; that option is gone)
-since they attacked different parts of the write path. Those numbers were taken under
-the zlib block compressor; re-measure under the current lz4 default.
+The default stays snappy: it is mongod's, and the run found no workload where
+snappy loses to `none` or where zlib's lead holds on every payload. The run is
+a slow-sync result, not a CPU one: that droplet completed 1,835 `fdatasync`
+calls a second (the harness asks for 5,000 before it compares anything with
+mongod) and the server's 16 vCPUs were idle, so what it shows is the bytes each
+sync writes, not what a compressor costs in CPU.
 
-- [ ] **Configure a WAL compressor.** `zlib` is already linked into the
-  vendored WiredTiger (`HAVE_BUILTIN_EXTENSION_ZLIB`) and is what the data
-  tables use, so this is a connection-string change, not a build change.
-  mongod uses snappy; zlib measured well here.
-  **Decided (Joe, 2026-11-16): benchmark first -- write latency and throughput with the log uncompressed, zlib, and snappy (mongod's choice; add it to the WiredTiger build if needed) -- then choose on the numbers.**
+- [ ] **Re-measure the log compressor on a droplet whose disk completes 5,000 or
+  more `fdatasync` calls a second** (same driver, `bench/wal_compressor.py`;
+  droplets of one size differ, so probe first and re-create until one passes),
+  to learn whether zlib's 27% lead over snappy on a compressible log survives
+  a fast sync, and what zlib's CPU costs there. A default other than snappy
+  needs that result and Joe's decision, since mongod's is snappy.
   Backlog-ID: RM-131
   Verify: none -- WAL compressor config/perf decision
 
