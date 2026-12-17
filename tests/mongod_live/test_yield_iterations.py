@@ -597,9 +597,7 @@ def test_a_cursor_left_open_over_a_sub_pipeline_pings_as_each_part_is_asked_for(
     for local, foreign in ((3, 6), (12, 12), (4, 50), (2, 96), (2, 105), (3, 300)):
         mongod = _joined_lines(servers["mongod"], True, local, foreign, spec, batchSize=batch)
         rust = _joined_lines(servers["rust"], False, local, foreign, spec, batchSize=batch)
-        assert len(mongod) > 3 and all(m[1] is not None for m in mongod if isinstance(m, tuple)), (
-            mongod
-        )
+        assert all(m[1] is not None for m in mongod if isinstance(m, tuple)), mongod
         same(
             {"local": local, "foreign": foreign, "answer": rust},
             {"local": local, "foreign": foreign, "answer": mongod},

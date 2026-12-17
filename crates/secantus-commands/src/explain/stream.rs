@@ -3697,9 +3697,14 @@ impl Stream {
                 marked(numbered)
             };
             let iterations = secantus_core::deadline::yield_iterations();
-            if !ended && (!self.read_ahead || self.trial_limited || reached.is_none()) {
-                // A read left part-way whose trial was not read ahead: the
-                // works that reached its end are not known yet.
+            if !ended && !self.read_ahead {
+                // A read whose trial was not read ahead is counted once the
+                // plan has been read to its end: not yet.
+                return Ok(());
+            }
+            if !ended && (self.trial_limited || reached.is_none()) {
+                // The works that reached the end of the limit are not known
+                // until the plan is read to its end.
                 secantus_core::deadline::yields_unmodelled();
                 return Ok(());
             }
