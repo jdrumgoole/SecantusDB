@@ -5254,6 +5254,11 @@ impl AggStream {
         // A `$lookup` that took the `$unwind` after it in asks its
         // sub-pipeline for one result for each document it unwinds.
         if lazy && !blocked && !sub.once {
+            if let Feed::Plan(source) = &mut inner.feed {
+                source
+                    .read_ahead_trial(storage)
+                    .map_err(|e| crate::util::read_error_on_namespace(e, "aggregate", &self.ns))?;
+            }
             self.live.push((at, inner));
             return self.step_sub_pipeline(storage, at);
         }
@@ -6804,7 +6809,11 @@ impl StreamCursor for AggStream {
         // A sub-pipeline left open between batches has had its trial pinged
         // and its results since only as far as they were taken: not counted
         // here, so the yields are unknown.
-        if !self.live.is_empty() {
+        if self
+            .live
+            .iter()
+            .any(|(_, inner)| !matches!(&inner.feed, Feed::Plan(s) if s.pings_open_reads()))
+        {
             secantus_core::deadline::yields_unmodelled();
         }
         if self.declined {
@@ -6845,6 +6854,26 @@ impl StreamCursor for AggStream {
                 Some(_) => eof,
                 None => self.read.is_empty() && self.source_done && self.unions.is_empty(),
             };
+        // A cursor stage that hands out its last result has asked its
+        // executor for one more by the time it knows it is the last: a load
+        // that came back full did not find the plan's end until then.
+        if exhausted {
+            if let Feed::Plan(source) = &mut self.feed {
+                // That load takes the collection again like the others.
+                if source.is_trial_executor()
+                    && !source.end_is_found()
+                    && (self.modelled || self.loads_only)
+                    && self.cursor_stage
+                    && !self.abandoned
+                {
+                    crate::lock_manager::let_statement_ticket_go();
+                    crate::lock_manager::global_read()?;
+                }
+                source
+                    .end_asked()
+                    .map_err(|e| crate::util::read_error_on_namespace(e, "aggregate", &self.ns))?;
+            }
+        }
         Ok(StreamedBatch {
             docs: out,
             exhausted,

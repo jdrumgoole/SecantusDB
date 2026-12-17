@@ -579,32 +579,50 @@ def test_a_cursor_left_open_over_a_slot_based_pipeline_pings_in_each_get_more(
     same(got["rust"], got["mongod"])
 
 
-def test_a_cursor_left_open_over_a_pipeline_this_server_cannot_count_prints_no_yields(
-    servers: dict[str, Any],
+@pytest.mark.parametrize("iterations", [1, 3, 10])
+@pytest.mark.parametrize("batch", [1, 2, 5, 40, 101])
+def test_a_cursor_left_open_over_a_sub_pipeline_pings_as_each_part_is_asked_for(
+    servers: dict[str, Any], iterations: int, batch: int
 ) -> None:
-    """A pipeline whose pings are not modelled prints none on the command
-    and on each `getMore`, as it does when its first batch takes the whole
-    result; mongod prints each one's."""
-    _set(servers, 3)
-    # A sub-pipeline's query left part-way between two batches has had its
-    # trial pinged, and its loads only as far as the cursor took (RM-355).
-    pipeline = [
-        {
-            "$lookup": {
-                "from": "c",
-                "let": {"ly": "$y"},
-                "pipeline": [{"$match": {"$expr": {"$eq": ["$y", "$$ly"]}}}],
-                "as": "j",
-            }
-        },
-        {"$unwind": "$j"},
-    ]
-    op = _pipeline(pipeline, batchSize=3)
-    mongod = _yields(servers["mongod"], True, 12, op, True)
-    rust = _yields(servers["rust"], False, 12, op, True)
-    assert len(rust) == len(mongod) and len(mongod) > 3
-    assert all(r[1] is None for r in rust[:-1] if isinstance(r, tuple)), rust
-    assert all(m[1] is not None for m in mongod[:-1] if isinstance(m, tuple)), mongod
+    """A `$lookup` whose sub-pipeline an `$unwind` takes in, left open
+    between batches: the executor's trial runs when it is made, a load of the
+    cursor stage when its buffer is spent, and the plan's end when the stage
+    asks past the last result (a load that came back exactly full has not
+    found it, and asks again, with a global lock of its own). Each is pinged
+    in the batch that asks for it, over a tracker of its own, so each line's
+    yields and interrupt checks are mongod's, over foreign sides of 2 to
+    100 results a row (RM-355; this server declined every such line)."""
+    _set(servers, iterations)
+    spec = [_correlated([]), {"$unwind": "$j"}]
+    for local, foreign in ((3, 6), (12, 12), (4, 50), (2, 96), (2, 105), (3, 300)):
+        mongod = _joined_lines(servers["mongod"], True, local, foreign, spec, batchSize=batch)
+        rust = _joined_lines(servers["rust"], False, local, foreign, spec, batchSize=batch)
+        assert len(mongod) > 3 and all(m[1] is not None for m in mongod if isinstance(m, tuple)), (
+            mongod
+        )
+        same(
+            {"local": local, "foreign": foreign, "answer": rust},
+            {"local": local, "foreign": foreign, "answer": mongod},
+        )
+
+
+@pytest.mark.parametrize("iterations", [1, 3])
+@pytest.mark.parametrize(("limit", "batch"), [(200, 101), (70, 5), (150, 40), (1000, 7)])
+def test_a_cursor_left_open_by_a_limit_in_a_sub_pipeline_counts_the_loads_it_asked_for(
+    servers: dict[str, Any], iterations: int, limit: int, batch: int
+) -> None:
+    """The `$limit` stops the cursor part-way through a row's sub-pipeline,
+    in a later batch: the loads it asked for before were pinged then, and
+    none after (a row of 134 results asked for 16 of them has had one load)."""
+    _set(servers, iterations)
+    spec = [_correlated([]), {"$unwind": "$j"}, {"$limit": limit}]
+    for local, foreign in ((2, 99), (4, 300), (3, 400), (5, 500)):
+        mongod = _joined_lines(servers["mongod"], True, local, foreign, spec, batchSize=batch)
+        rust = _joined_lines(servers["rust"], False, local, foreign, spec, batchSize=batch)
+        same(
+            {"local": local, "foreign": foreign, "answer": rust},
+            {"local": local, "foreign": foreign, "answer": mongod},
+        )
 
 
 def test_yields_print_with_no_iterations_set_whatever_the_pipeline(

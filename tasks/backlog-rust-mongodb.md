@@ -602,32 +602,37 @@ These are explicit non-goals. Don't add them without a reason.
         `test_an_id_upsert_pings_the_yield_policy_the_express_path_has_not`):
         - a `$lookup` sub-pipeline's query left part-way between two
           batches (a `$limit` behind an absorbed `$unwind` stops pulling its
-          executor) prints no yields. Closed 2026-12-17 and kept out of this
-          item: a sub-pipeline stopped short of its end by a `$limit` of its
-          own (any iterations, `test_a_sub_pipeline_stopped_by_its_limit_pings_through_its_trial`),
-          one of more than 101 results, which ends its trial at the 101st
-          and hands the plan's later works to the executor, one of more than
-          31 results, whose cursor stage loads 32 results and then twice as
-          many with a tracker for each load where no `$limit` is pushed down
-          (`DocumentSourceCursor::pullDataFromExecutor`; the earlier count
-          was wrong for any foreign side over 31 at more than one iteration,
-          for example 33 against 34 yields at 3 iterations over 50 documents),
-          and one with a `$skip` (a `SKIP` stage's discarded works are the
-          plan's like any other), all at
-          `test_a_sub_pipeline_past_its_trial_or_first_load_pings_a_tracker_for_each`
-          and `test_a_sub_pipeline_with_a_skip_counts_the_works_the_skip_discards`.
-          Still declined, so the line prints no yields and no interrupt
-          checks, measured 2026-12-17 on mongod 8.2.11: a correlated
-          `$lookup` + `$unwind` + `$limit` whose first row's query returns 32
-          or more results (the cursor takes the first few, the executor has
-          made only the loads asked for: the yields match mongod's when
-          counted so, but the line's interrupt checks are one or two more
-          than mongod's, with a cause not found, so it is declined rather
-          than printed half right), and a cursor left open between
-          batches over such a query, whose trial and loads are pinged as each
-          is first asked for, not at the end
-          (`test_a_sub_pipeline_left_part_way_by_a_limit_counts_only_within_its_first_load`,
-          `test_a_cursor_left_open_over_a_pipeline_this_server_cannot_count_prints_no_yields`);
+          executor) is closed 2026-12-17 and kept out of this item, with the
+          sub-pipelines the line already counted: stopped short of its end
+          by a `$limit` of its own, of more than 101 results (its trial ends
+          at the 101st and the plan's later works are the executor's), of
+          more than 31 (the cursor stage loads 32 results, then twice as
+          many, a tracker for each load, `DocumentSourceCursor::
+          pullDataFromExecutor`), with a `$skip`, and (since the same day)
+          left open between batches or cut by a `$limit` part-way through
+          a row's query. The "interrupt checks one or two over" of the
+          earlier decline had a cause in this server's model, not in
+          mongod's source: the rest of a query the cursor never asked for was
+          read to learn the plan's works, and that read took the cursor
+          stage's global lock for each load it made and ticked the
+          sub-pipeline's checker for each result (`loadBatch` loads only
+          when the buffer is spent), so a row of 100 results counted two
+          loads' locks mongod never took and one of 134 a tick-checker
+          check as well; that read is now uncounted, the pings of the loads
+          the cursor asked for are kept. The trial runs when the executor is
+          made (`MultiPlanStage::pickBestPlan` buffers up to 101 results),
+          so a read ahead of the trial notes the works that reached the
+          last, each load is pinged when the stage has been handed it, and
+          the plan's end when the stage asks past the last result: a load
+          that came back exactly full has not found it, so the stage loads
+          once more, which takes the global lock again (a row of exactly 32
+          results). 1,300 shapes at 1, 2, 3, 10 and 100 iterations (limits
+          1 to 1,000, batches 1 to 101, `$sort`, `$skip` and `$project` in
+          the sub-pipeline, foreign sides of 3 to 500 documents) match
+          mongod 8.2.11
+          (`test_a_sub_pipeline_left_part_way_by_a_limit_counts_only_the_loads_it_asked_for`,
+          `test_a_cursor_left_open_over_a_sub_pipeline_pings_as_each_part_is_asked_for`,
+          `test_a_cursor_left_open_by_a_limit_in_a_sub_pipeline_counts_the_loads_it_asked_for`);
         - a `$sort` behind more than one buffer of 32 groups is closed
           2026-12-17 (measured 8.2.11: `2g + 2` pings over one tracker at 1, 3,
           10 and 50 iterations, whatever the buffers), as are a `$lookup`
