@@ -602,12 +602,32 @@ These are explicit non-goals. Don't add them without a reason.
         `test_an_id_upsert_pings_the_yield_policy_the_express_path_has_not`):
         - a `$lookup` sub-pipeline's query left part-way between two
           batches (a `$limit` behind an absorbed `$unwind` stops pulling its
-          executor) prints no yields, and so does one stopped short of its
-          end by a `$limit` of its own at more than one iteration: the
-          trial period's works up to its `numResults`-th result, which the
-          tracker that restarts when the plan is chosen counts apart from
-          the pings after it, are not known to the stream
-          (`test_a_sub_pipeline_stopped_by_its_limit_pings_through_its_trial`);
+          executor) prints no yields. Closed 2026-12-17 and kept out of this
+          item: a sub-pipeline stopped short of its end by a `$limit` of its
+          own (any iterations, `test_a_sub_pipeline_stopped_by_its_limit_pings_through_its_trial`),
+          one of more than 101 results, which ends its trial at the 101st
+          and hands the plan's later works to the executor, one of more than
+          31 results, whose cursor stage loads 32 results and then twice as
+          many with a tracker for each load where no `$limit` is pushed down
+          (`DocumentSourceCursor::pullDataFromExecutor`; the earlier count
+          was wrong for any foreign side over 31 at more than one iteration,
+          for example 33 against 34 yields at 3 iterations over 50 documents),
+          and one with a `$skip` (a `SKIP` stage's discarded works are the
+          plan's like any other), all at
+          `test_a_sub_pipeline_past_its_trial_or_first_load_pings_a_tracker_for_each`
+          and `test_a_sub_pipeline_with_a_skip_counts_the_works_the_skip_discards`.
+          Still declined, so the line prints no yields and no interrupt
+          checks, measured 2026-12-17 on mongod 8.2.11: a correlated
+          `$lookup` + `$unwind` + `$limit` whose first row's query returns 32
+          or more results (the cursor takes the first few, the executor has
+          made only the loads asked for: the yields match mongod's when
+          counted so, but the line's interrupt checks are one or two more
+          than mongod's, with a cause not found, so it is declined rather
+          than printed half right), and a cursor left open between
+          batches over such a query, whose trial and loads are pinged as each
+          is first asked for, not at the end
+          (`test_a_sub_pipeline_left_part_way_by_a_limit_counts_only_within_its_first_load`,
+          `test_a_cursor_left_open_over_a_pipeline_this_server_cannot_count_prints_no_yields`);
         - a `$sort` behind more than one buffer of 32 groups is closed
           2026-12-17 (measured 8.2.11: `2g + 2` pings over one tracker at 1, 3,
           10 and 50 iterations, whatever the buffers), as are a `$lookup`

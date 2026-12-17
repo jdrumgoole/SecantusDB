@@ -586,14 +586,22 @@ def test_a_cursor_left_open_over_a_pipeline_this_server_cannot_count_prints_no_y
     and on each `getMore`, as it does when its first batch takes the whole
     result; mongod prints each one's."""
     _set(servers, 3)
-    # A sub-pipeline stopped by its own `$limit` at more than one iteration
-    # splits its trial's pings between two trackers (RM-355).
+    # A sub-pipeline's query left part-way between two batches has had its
+    # trial pinged, and its loads only as far as the cursor took (RM-355).
     pipeline = [
-        {"$lookup": {"from": "c", "pipeline": [{"$match": {"y": 1}}, {"$limit": 1}], "as": "j"}}
+        {
+            "$lookup": {
+                "from": "c",
+                "let": {"ly": "$y"},
+                "pipeline": [{"$match": {"$expr": {"$eq": ["$y", "$$ly"]}}}],
+                "as": "j",
+            }
+        },
+        {"$unwind": "$j"},
     ]
-    op = _pipeline(pipeline, batchSize=2)
-    mongod = _yields(servers["mongod"], True, 6, op, True)
-    rust = _yields(servers["rust"], False, 6, op, True)
+    op = _pipeline(pipeline, batchSize=3)
+    mongod = _yields(servers["mongod"], True, 12, op, True)
+    rust = _yields(servers["rust"], False, 12, op, True)
     assert len(rust) == len(mongod) and len(mongod) > 3
     assert all(r[1] is None for r in rust[:-1] if isinstance(r, tuple)), rust
     assert all(m[1] is not None for m in mongod[:-1] if isinstance(m, tuple)), mongod
@@ -1094,31 +1102,121 @@ def test_a_lookup_mongod_runs_in_the_classic_engine_pings_for_each_sub_pipeline_
     _compare_joins(servers, pipeline, ((4, 6), (1, 1), (3, 0), (6, 6), (5, 3)))
 
 
-@pytest.mark.parametrize("iterations", [1, 3])
+@pytest.mark.parametrize("iterations", [1, 2, 3, 7])
 @pytest.mark.parametrize("batch", [None, 2])
 def test_a_sub_pipeline_stopped_by_its_limit_pings_through_its_trial(
     servers: dict[str, Any], iterations: int, batch: int | None
 ) -> None:
     """The trial of a sub-pipeline with a `$limit` stops at the limit's first
     results, so the pings before the plan is chosen are fewer than its works:
-    counted at one iteration, where the split between the trackers does not
-    matter, and not past it."""
+    the trial's works are the plan's up to the limit's last result, and its
+    executor's are the results it buffered and the limit's end (a tracker
+    for each), at any iterations (`MultiPlanStage::pickBestPlan`,
+    `CachedPlanStage::pickBestPlan`, r8.2.11; RM-355)."""
     _set(servers, iterations)
-    spec = [
-        {"$lookup": {"from": "d", "pipeline": [{"$match": {"y": 1}}, {"$limit": 1}], "as": "j"}}
-    ]
     kw = {} if batch is None else {"batchSize": batch}
-    for local, foreign in ((4, 6), (1, 1), (6, 6)):
-        mongod = _joined_lines(servers["mongod"], True, local, foreign, spec, **kw)
-        rust = _joined_lines(servers["rust"], False, local, foreign, spec, **kw)
-        if iterations > 1:
-            assert all(
-                r[1] in (None, m[1])
-                for r, m in zip(rust, mongod, strict=True)
-                if isinstance(r, tuple)
-            ), (rust, mongod)
-        else:
+    for limit, match in ((1, True), (2, True), (3, False), (50, False)):
+        stages: list[dict] = [{"$match": {"y": 1}}] if match else []
+        spec = [{"$lookup": {"from": "d", "pipeline": [*stages, {"$limit": limit}], "as": "j"}}]
+        for local, foreign in ((4, 6), (1, 1), (6, 6), (3, 120)):
+            mongod = _joined_lines(servers["mongod"], True, local, foreign, spec, **kw)
+            rust = _joined_lines(servers["rust"], False, local, foreign, spec, **kw)
             same(rust, mongod)
+
+
+_BIG_SUB_PIPELINES: list[tuple[str, list[dict]]] = [
+    ("all", []),
+    ("match_all", [{"$match": {"y": {"$gte": 0}}}]),
+    ("project", [{"$match": {"y": {"$gte": 0}}}, {"$project": {"x": 1}}]),
+    ("limit_past_trial", [{"$limit": 150}]),
+    ("match_limit_past_trial", [{"$match": {"y": {"$gte": 1}}}, {"$limit": 150}]),
+]
+
+
+@pytest.mark.parametrize("iterations", [1, 2, 3, 7])
+@pytest.mark.parametrize(
+    ("name", "stages"), _BIG_SUB_PIPELINES, ids=[s[0] for s in _BIG_SUB_PIPELINES]
+)
+def test_a_sub_pipeline_past_its_trial_or_first_load_pings_a_tracker_for_each(
+    servers: dict[str, Any], iterations: int, name: str, stages: list[dict]
+) -> None:
+    """A query that returns more than 31 results fills more than the first
+    load of its cursor stage (32 results, then twice as many, with no `$limit`
+    pushed down: `DocumentSourceCursor::pullDataFromExecutor`), each load over
+    a tracker of its own; one that returns 101 results ends its trial there,
+    the plan's later works the executor's. Over a foreign side of 50 to 600
+    documents."""
+    _set(servers, iterations)
+    spec = [{"$lookup": {"from": "d", "pipeline": stages, "as": "j"}}]
+    for local, foreign in ((1, 50), (3, 100), (2, 101), (3, 102), (2, 260), (1, 33), (1, 600)):
+        mongod = _joined_lines(servers["mongod"], True, local, foreign, spec)
+        rust = _joined_lines(servers["rust"], False, local, foreign, spec)
+        same(rust, mongod)
+
+
+_SKIPPED: list[tuple[str, list[dict]]] = [
+    ("skip", [{"$skip": 1}]),
+    ("match_skip", [{"$match": {"y": 1}}, {"$skip": 1}]),
+    ("skip_limit", [{"$skip": 2}, {"$limit": 1}]),
+    ("match_skip_limit", [{"$match": {"y": {"$gte": 1}}}, {"$skip": 1}, {"$limit": 2}]),
+    ("skip_past_the_end", [{"$skip": 200}]),
+    ("skip_into_a_second_load", [{"$skip": 5}]),
+    ("skip_and_a_big_limit", [{"$skip": 3}, {"$limit": 120}]),
+]
+
+
+@pytest.mark.parametrize("iterations", [1, 2, 3, 12])
+@pytest.mark.parametrize(("name", "stages"), _SKIPPED, ids=[s[0] for s in _SKIPPED])
+def test_a_sub_pipeline_with_a_skip_counts_the_works_the_skip_discards(
+    servers: dict[str, Any], iterations: int, name: str, stages: list[dict]
+) -> None:
+    """A `$skip` pushed into the query is a `SKIP` stage whose works that
+    return nothing are the plan's like any other: they are in the trial's
+    works and the executor's, whatever the iterations."""
+    _set(servers, iterations)
+    spec = [{"$lookup": {"from": "d", "pipeline": stages, "as": "j"}}]
+    for local, foreign in ((1, 6), (3, 6), (2, 50), (1, 0), (2, 260), (1, 106)):
+        mongod = _joined_lines(servers["mongod"], True, local, foreign, spec)
+        rust = _joined_lines(servers["rust"], False, local, foreign, spec)
+        same(rust, mongod)
+
+
+def _correlated(extra: list[dict]) -> dict:
+    return {
+        "$lookup": {
+            "from": "d",
+            "let": {"ly": "$y"},
+            "pipeline": [{"$match": {"$expr": {"$eq": ["$y", "$$ly"]}}}, *extra],
+            "as": "j",
+        }
+    }
+
+
+@pytest.mark.parametrize("iterations", [1, 2, 3])
+@pytest.mark.parametrize("limit", [2, 40])
+def test_a_sub_pipeline_left_part_way_by_a_limit_counts_only_within_its_first_load(
+    servers: dict[str, Any], iterations: int, limit: int
+) -> None:
+    """An `$unwind` that the `$lookup` takes in, behind a `$limit`: the
+    cursor takes the first results of the first row's sub-pipeline and asks
+    for no more, so its executor has made only the loads its cursor stage was
+    asked for. Where the whole query lies within the first load (fewer than
+    32 results for a row) the line is mongod's; where it does not, the pings
+    of the loads the cursor never asked for are not known to this server,
+    which prints no yields (`numYields`, `numInterruptChecks`) rather than a
+    wrong figure (RM-355)."""
+    _set(servers, iterations)
+    spec = [_correlated([]), {"$unwind": "$j"}, {"$limit": limit}]
+    for local, foreign in ((3, 6), (4, 50), (2, 31), (2, 3), (3, 0)):
+        mongod = _joined_lines(servers["mongod"], True, local, foreign, spec)
+        rust = _joined_lines(servers["rust"], False, local, foreign, spec)
+        same(rust, mongod)
+    for local, foreign in ((2, 96), (2, 105), (4, 300)):
+        mongod = _joined_lines(servers["mongod"], True, local, foreign, spec)
+        rust = _joined_lines(servers["rust"], False, local, foreign, spec)
+        assert all(m[1] is not None for m in mongod if isinstance(m, tuple)), mongod
+        assert rust[0][:1] == mongod[0][:1] and rust[0][3] == mongod[0][3], (rust, mongod)
+        assert rust[0][1] is None and rust[0][2] is None, rust
 
 
 _GROUPED_SHAPES: list[tuple[str, list[dict]]] = [
