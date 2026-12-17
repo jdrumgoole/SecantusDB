@@ -2585,6 +2585,14 @@ pub(crate) struct Stream {
     /// The results the cursor had taken when it let go of the executor
     /// ([`Stream::abandoned_after_taking`]).
     abandoned_at: Option<i64>,
+    /// The trial's results were read when the executor was made, and held
+    /// ([`Stream::read_ahead_trial`]).
+    read_ahead: bool,
+    /// How many of the trial and the loads were pinged by earlier batches.
+    parts_pinged: usize,
+    /// A read came back short of what it was asked for, or empty, with the
+    /// plan at its end.
+    end_found: bool,
 }
 
 /// The results the cursor stage of a sub-pipeline's query loads first.
@@ -2895,6 +2903,9 @@ impl Stream {
             trial_limited: false,
             produced: 0,
             trial_marks: Vec::new(),
+            read_ahead: false,
+            parts_pinged: 0,
+            end_found: false,
             trial_loads: false,
             abandoned_at: None,
             pings_off: false,
@@ -2959,6 +2970,9 @@ impl Stream {
             trial_limited: false,
             produced: 0,
             trial_marks: Vec::new(),
+            read_ahead: false,
+            parts_pinged: 0,
+            end_found: false,
             trial_loads: false,
             abandoned_at: None,
             pings_off: false,
@@ -3022,6 +3036,9 @@ impl Stream {
             trial_limited: false,
             produced: 0,
             trial_marks: Vec::new(),
+            read_ahead: false,
+            parts_pinged: 0,
+            end_found: false,
             trial_loads: false,
             abandoned_at: None,
             pings_off: false,
@@ -3264,6 +3281,64 @@ impl Stream {
         self.trial_results = Some(self.limit.map_or(numbered, |l| l.min(numbered)));
         self.trial_limited = self.limit.is_some_and(|l| l <= numbered);
         self.trial_loads = self.limit.is_none();
+    }
+
+    /// The executor's trial runs when it is made, before the cursor stage asks
+    /// for anything: the plan is worked until it has returned `numResults`
+    /// results (`getTrialPeriodNumToReturn`, or the query's limit) or is at
+    /// its end, and the results are buffered for the executor's own `work()`
+    /// calls to hand out (`MultiPlanStage::pickBestPlan`, r8.2.11). The
+    /// works that reached the last of them are noted here, which a read
+    /// handed out one result at a time does not know until it gets there.
+    pub(crate) fn read_ahead_trial(&mut self, storage: &dyn Storage) -> Result<(), StorageError> {
+        let Some(numbered) = self.trial_results else {
+            return Ok(());
+        };
+        if self.read_ahead || self.done || self.pings_off || !self.stashed.is_empty() {
+            return Ok(());
+        }
+        self.read_ahead = true;
+        (self.keys, self.docs) = std::mem::take(&mut self.carried);
+        let skip = self.skip.max(0) as usize;
+        let want = numbered as usize + skip;
+        let found = self.read(storage, want, None)?;
+        let reached = found.len() >= want;
+        self.stashed.extend(found);
+        self.carried = (self.keys, self.docs);
+        if reached {
+            if let Some(plan) = &self.plan {
+                if let Some(r) = self.report_with(plan, Yields::default()) {
+                    self.trial_marks.push((numbered, r.works));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The cursor stage asked the executor past its last result (its `work()`
+    /// answered `IS_EOF`): the plan's end is known to it, and the pings that
+    /// wait for that are made ([`Stream::ping_works`]).
+    pub(crate) fn end_asked(&mut self) -> Result<(), StorageError> {
+        if self.trial_results.is_none() || std::mem::replace(&mut self.end_found, true) {
+            return Ok(());
+        }
+        self.ping_works()
+    }
+
+    /// The read is a `$lookup` sub-pipeline's query ([`Stream::as_trial_executor`]).
+    pub(crate) fn is_trial_executor(&self) -> bool {
+        self.trial_results.is_some()
+    }
+
+    /// The cursor stage knows the plan is at its end ([`Stream::end_asked`]).
+    pub(crate) fn end_is_found(&self) -> bool {
+        self.end_found
+    }
+
+    /// Whether the pings of a read left part-way between two batches are
+    /// known as they are made ([`Stream::read_ahead_trial`]).
+    pub(crate) fn pings_open_reads(&self) -> bool {
+        self.read_ahead
     }
 
     /// The cursor that took this executor's results is about to let go of it
@@ -3577,36 +3652,39 @@ impl Stream {
             return Ok(());
         };
         if let Some(numbered) = self.trial_results {
-            // The executor's pings, from the trial on, are counted once the
-            // plan has been read to its end: a read left part-way is not.
-            if !report.eof_work {
-                return Ok(());
-            }
+            // The executor's pings, from the trial on, are counted as the
+            // read reaches them: the trial's once its results are buffered
+            // ([`Stream::read_ahead_trial`]), each load's once the cursor
+            // stage has been handed it, the plan's last once the read has
+            // found its end (RM-355).
+            let ended = report.eof_work;
+            // The cursor stage knows the plan is at its end once a load it
+            // asked for came back short, or empty: not when the trial read
+            // the plan out, before the stage asked for anything.
+            let end_found = ended && self.end_found;
             let results = report.advanced;
-            let trial_ended = results < numbered;
-            // A cursor that let go of the executor part-way asked for no load
-            // past the one holding the last result it took, which the pings
-            // of the rest of the read (made here, to the end) are not: where
-            // more than that load was read, the pings are not counted
-            // (measured 8.2.11: the yields agree, the interrupt checks of
-            // the line are one or two fewer than the cursor's ticks give).
-            if let Some(taken) = self.abandoned_at.filter(|_| self.trial_loads) {
-                let (mut end, mut size) = (0, FIRST_LOAD);
-                while end < taken.max(1) {
-                    end += size;
-                    size *= 2;
-                }
-                if results >= end {
-                    secantus_core::deadline::yields_unmodelled();
-                    return Ok(());
-                }
-            }
-            let limited = self.trial_limited && results == numbered;
+            let trial_ended = ended && results < numbered;
+            let limited = ended && self.trial_limited && results == numbered;
             let marked = |at: i64| {
                 self.trial_marks
                     .iter()
                     .find_map(|&(produced, works)| (produced == at).then_some(works))
             };
+            // A cursor that let go of the executor part-way asked for no load
+            // past the one holding the last result it took: the pings of
+            // the loads after it were never made (`DocumentSourceCursor::
+            // pullDataFromExecutor` pulls a load only when its buffer is
+            // spent), though the plan was read to its end here. The load
+            // that holds it was pulled whole, to its count, so it did not
+            // find the plan's end either.
+            let stops_at = self.abandoned_at.filter(|_| self.trial_loads).map(|taken| {
+                let (mut end, mut size) = (0, FIRST_LOAD);
+                while end < taken.max(1) {
+                    end += size;
+                    size *= 2;
+                }
+                end
+            });
             // The trial's works are the plan's up to its end or its
             // `numResults`-th result, and the policy's tracker starts again
             // when the plan is chosen (`resetTimer`): the pings after the
@@ -3619,12 +3697,25 @@ impl Stream {
                 marked(numbered)
             };
             let iterations = secantus_core::deadline::yield_iterations();
+            if !ended && !self.read_ahead {
+                // A read whose trial was not read ahead is counted once the
+                // plan has been read to its end: not yet.
+                return Ok(());
+            }
+            if !ended && (self.trial_limited || reached.is_none()) {
+                // The works that reached the end of the limit are not known
+                // until the plan is read to its end.
+                secantus_core::deadline::yields_unmodelled();
+                return Ok(());
+            }
             if iterations > 1 && !trial_ended && reached.is_none() {
                 secantus_core::deadline::yields_unmodelled();
                 return Ok(());
             }
             let total = report.works + results.min(numbered) + i64::from(trial_ended);
-            self.pinged = total;
+            if ended {
+                self.pinged = total;
+            }
             let trial = if trial_ended {
                 report.works
             } else {
@@ -3640,10 +3731,14 @@ impl Stream {
             if self.trial_loads {
                 let (mut handed, mut size, mut load_end) = (0, FIRST_LOAD, 0);
                 let mut missing = false;
+                let mut stopped = false;
+                // The results the cursor stage has been handed: the plan's
+                // own, once it is read to its end.
+                let have = if end_found { results } else { self.produced };
                 loop {
                     load_end += size;
                     size *= 2;
-                    if load_end > results {
+                    if load_end > have {
                         break;
                     }
                     let at = if load_end <= numbered {
@@ -3657,31 +3752,41 @@ impl Stream {
                     };
                     parts.push(at - handed);
                     handed = at;
+                    if stops_at == Some(load_end) {
+                        stopped = true;
+                        break;
+                    }
                 }
                 if missing {
                     // The works at a load's end were not noted: only the
                     // sum is known.
-                    if iterations > 1 {
+                    if iterations > 1 || !end_found {
                         secantus_core::deadline::yields_unmodelled();
                         return Ok(());
                     }
                     parts = vec![total];
-                } else {
+                } else if end_found && !stopped {
                     parts.push(executor - handed);
                 }
-            } else {
+            } else if end_found {
                 parts.push(executor);
             }
-            // Each tracker is the executor's own, a new one for each.
+            // Each tracker is the executor's own, a new one for each; those
+            // pinged by an earlier batch are not pinged again.
             let outer = secantus_core::deadline::yield_pings();
             let mut pinged = Ok(false);
-            for n in parts {
+            let done = self.parts_pinged.min(parts.len());
+            for &n in &parts[done..] {
                 secantus_core::deadline::set_yield_pings(0);
-                pinged = secantus_core::deadline::work_units(n).map_err(|_| out_of_time());
+                pinged = secantus_core::deadline::counted_again(|| {
+                    secantus_core::deadline::work_units(n)
+                })
+                .map_err(|_| out_of_time());
                 if pinged.is_err() {
                     break;
                 }
             }
+            self.parts_pinged = parts.len().max(done);
             secantus_core::deadline::set_yield_pings(outer);
             return pinged.map(|_| ());
         }
@@ -3732,6 +3837,11 @@ impl Stream {
         // its end, and the cursor is done.
         self.limit_open = false;
         let result = self.fill(storage, want, max_bytes, reaching, weigh);
+        if let Ok(out) = &result {
+            if self.done && self.stashed.is_empty() && (want == 0 || out.len() < want) {
+                self.end_found = true;
+            }
+        }
         let result = result.and_then(|out| self.ping_works().map(|()| out));
         // The batch is over: every stage yields, keeping only its position;
         // what was read ahead is read again by the next batch, and counted

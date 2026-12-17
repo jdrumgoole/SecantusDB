@@ -326,7 +326,35 @@ pub fn interrupt_checks() -> i64 {
 }
 
 fn bump_checks() {
+    if DRAINING.with(Cell::get) {
+        return;
+    }
     CHECKS.with(|c| c.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+}
+
+thread_local! {
+    /// The checks made are not counted: a read mongod never made, run here
+    /// to learn what the part it did make cost ([`drain_uncounted`]).
+    static DRAINING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run `f`, a read to the end of a plan whose cursor let go of it part-way:
+/// mongod ran only what the cursor asked for, so the checks the rest makes
+/// are not counted ([`counted_again`] marks what of it was mongod's).
+pub fn drain_uncounted<R>(f: impl FnOnce() -> R) -> R {
+    let was = DRAINING.with(|d| d.replace(true));
+    let out = f();
+    DRAINING.with(|d| d.set(was));
+    out
+}
+
+/// Run `f` with the checks it makes counted again, inside a
+/// [`drain_uncounted`] read.
+pub fn counted_again<R>(f: impl FnOnce() -> R) -> R {
+    let was = DRAINING.with(|d| d.replace(false));
+    let out = f();
+    DRAINING.with(|d| d.set(was));
+    out
 }
 
 /// This thread's interrupt-check counter, which [`begin_operation`] resets

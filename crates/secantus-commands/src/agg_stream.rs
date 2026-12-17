@@ -4733,6 +4733,10 @@ struct AggStream {
     /// share one expression context, so one checker, over every outer
     /// document (RM-1101).
     sub_ticks: Vec<u32>,
+    /// The cursor let go of this sub-pipeline's query part-way: the rest is
+    /// read to learn the plan's works, with none of the locks or checks of
+    /// loads mongod never made.
+    abandoned: bool,
     /// A sub-pipeline's plan and the results its trial stops at, for the
     /// works its plan cache entry holds (RM-1101).
     plan: Option<(crate::explain::Node, i64, bool)>,
@@ -4952,6 +4956,7 @@ impl AggStream {
             owed: vec![Pull::default(); stages_len],
             joined: None,
             sub_ticks: vec![secantus_core::deadline::FRESH_TICKS; stages_len],
+            abandoned: false,
             plan: None,
             express_lead: false,
             express_check_owed: false,
@@ -5249,6 +5254,11 @@ impl AggStream {
         // A `$lookup` that took the `$unwind` after it in asks its
         // sub-pipeline for one result for each document it unwinds.
         if lazy && !blocked && !sub.once {
+            if let Feed::Plan(source) = &mut inner.feed {
+                source
+                    .read_ahead_trial(storage)
+                    .map_err(|e| crate::util::read_error_on_namespace(e, "aggregate", &self.ns))?;
+            }
             self.live.push((at, inner));
             return self.step_sub_pipeline(storage, at);
         }
@@ -5462,12 +5472,15 @@ impl AggStream {
         if let Some((_, inner)) = self.live.iter_mut().find(|(a, _)| *a == at) {
             if let Feed::Plan(source) = &mut inner.feed {
                 source.abandoned_after_taking();
+                inner.abandoned = true;
             }
         }
-        while self.live.iter().any(|(a, _)| *a == at) {
-            self.step_sub_pipeline(storage, at)?;
-        }
-        Ok(())
+        secantus_core::deadline::drain_uncounted(|| {
+            while self.live.iter().any(|(a, _)| *a == at) {
+                self.step_sub_pipeline(storage, at)?;
+            }
+            Ok(())
+        })
     }
 
     /// The sub-pipeline of a `$lookup` over a time-series collection for
@@ -5996,7 +6009,10 @@ impl AggStream {
                         // for each refill (`DocumentSourceCursor::loadBatch`):
                         // the global IS, its ticket, and the check the
                         // lock's grant makes (RM-360).
-                        if (self.modelled || self.loads_only) && self.cursor_stage {
+                        if (self.modelled || self.loads_only)
+                            && self.cursor_stage
+                            && !self.abandoned
+                        {
                             crate::lock_manager::let_statement_ticket_go();
                             crate::lock_manager::global_read()?;
                         }
@@ -6793,7 +6809,11 @@ impl StreamCursor for AggStream {
         // A sub-pipeline left open between batches has had its trial pinged
         // and its results since only as far as they were taken: not counted
         // here, so the yields are unknown.
-        if !self.live.is_empty() {
+        if self
+            .live
+            .iter()
+            .any(|(_, inner)| !matches!(&inner.feed, Feed::Plan(s) if s.pings_open_reads()))
+        {
             secantus_core::deadline::yields_unmodelled();
         }
         if self.declined {
@@ -6834,6 +6854,26 @@ impl StreamCursor for AggStream {
                 Some(_) => eof,
                 None => self.read.is_empty() && self.source_done && self.unions.is_empty(),
             };
+        // A cursor stage that hands out its last result has asked its
+        // executor for one more by the time it knows it is the last: a load
+        // that came back full did not find the plan's end until then.
+        if exhausted {
+            if let Feed::Plan(source) = &mut self.feed {
+                // That load takes the collection again like the others.
+                if source.is_trial_executor()
+                    && !source.end_is_found()
+                    && (self.modelled || self.loads_only)
+                    && self.cursor_stage
+                    && !self.abandoned
+                {
+                    crate::lock_manager::let_statement_ticket_go();
+                    crate::lock_manager::global_read()?;
+                }
+                source
+                    .end_asked()
+                    .map_err(|e| crate::util::read_error_on_namespace(e, "aggregate", &self.ns))?;
+            }
+        }
         Ok(StreamedBatch {
             docs: out,
             exhausted,
