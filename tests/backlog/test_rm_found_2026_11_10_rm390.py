@@ -16,6 +16,7 @@ replica set); the Rust server is `secantusd-mdb` (`rust_mongo`).
 from __future__ import annotations
 
 import os
+import re
 import time
 from typing import Any
 
@@ -54,6 +55,43 @@ _HALVES: dict[str, tuple[dict, list]] = {
     "clustered-or": ({"$or": [{"a": {"$lt": 50_000}}, {"a": {"$gte": 50_000}}]}, [("a", 1)]),
 }
 
+_BOX = [[0, 0], [49.5, 100]]
+_POLYGON = [[[0, -1], [60, -1], [60, 85], [0, 85], [0, -1]]]
+
+#: The shapes RM-390 still had unprobed (2026-12-17), each over a clustered
+#: collection and an ordinary one: the field `b` each document holds, the
+#: index, and the filter. About half the documents match each filter.
+_FIELDS: dict[str, tuple[Any, list, dict]] = {
+    "in-null": (lambda i: 3 + i % 2, [("b", 1)], {"b": {"$in": [3, None]}}),
+    "in-document": (
+        lambda i: {"x": 3 + i % 2},
+        [("b", 1)],
+        {"b": {"$in": [{"x": 3}, {"x": 9}]}},
+    ),
+    "in-array": (lambda i: [3 + i % 2], [("b", 1)], {"b": {"$in": [[3], [9]]}}),
+    "in-regex": (
+        lambda i: f"s{3 + i % 2}",
+        [("b", 1)],
+        {"b": {"$in": [re.compile("^s3"), re.compile("^s9")]}},
+    ),
+    "elemmatch": (
+        lambda i: [{"x": 3 + i % 2}],
+        [("b.x", 1)],
+        {"b": {"$elemMatch": {"x": 3}}},
+    ),
+    "geo-2d": (
+        lambda i: [i % 100, i // 1000],
+        [("b", "2d")],
+        {"b": {"$geoWithin": {"$box": _BOX}}},
+    ),
+    "geo-2dsphere": (
+        lambda i: {"type": "Point", "coordinates": [i % 100 - 40, (i // 1000) % 80]},
+        [("b", "2dsphere")],
+        {"b": {"$geoWithin": {"$geometry": {"type": "Polygon", "coordinates": _POLYGON}}}},
+    ),
+}
+_SHAPES = [f"{kind}-{shape}" for kind in ("clustered", "normal") for shape in _FIELDS]
+
 
 def _write_out_of_time(client: Any, plan: str, op: str, budget: int = 30) -> tuple:
     """`_write_out_of_time_once`, made again while it wrote nothing (up to
@@ -81,14 +119,23 @@ def _write_out_of_time_once(client: Any, plan: str, op: str, budget: int = 30) -
     db.drop_collection("c")
     if plan.startswith("clustered"):
         db.create_collection("c", clusteredIndex={"key": {"_id": 1}, "unique": True})
+    shape = _FIELDS.get(plan.split("-", 1)[1]) if plan in _SHAPES else None
     for start in range(0, DOCS, 10_000):
         db.c.insert_many(
             [
-                {"_id": i, "a": i, "b": (3 + i % 2) if plan in _HALVES else i % 7, "n": 0}
+                {
+                    "_id": i,
+                    "a": i,
+                    "b": shape[0](i) if shape else (3 + i % 2) if plan in _HALVES else i % 7,
+                    "n": 0,
+                }
                 for i in range(start, start + 10_000)
             ]
         )
-    if plan in _HALVES:
+    if shape:
+        query = shape[2]
+        db.c.create_index(shape[1])
+    elif plan in _HALVES:
         query, index = _HALVES[plan]
         db.c.create_index(index)
     elif plan == "clustered-in":
@@ -220,3 +267,134 @@ def test_a_write_of_many_through_an_equality_and_or_or_out_of_time_keeps_what_it
     theirs = _write_out_of_time(mongod_rs, plan, op, 8)
     assert theirs == (("err", 50), True), (theirs, SEEN)
     assert _write_out_of_time(rust_mongo, plan, op, 8) == theirs, SEEN
+
+
+#: The deletes of an ordinary collection whose plan this server's stream
+#: cannot run (a geo region; an `$in` of regexes, which mongod's IXSCAN
+#: filters on the key): in a replica set the command reads every match
+#: first to learn the order mongod deletes them in (`delete_order`), so a
+#: budget spent there deletes nothing. Open (RM-390).
+_OPEN_SHAPES = [
+    ("normal-geo-2d", "delete"),
+    ("normal-geo-2dsphere", "delete"),
+    ("normal-in-regex", "delete"),
+]
+
+
+@pytest.mark.backlog_fixed("RM-390")
+@pytest.mark.parametrize(
+    "plan, op",
+    [
+        (plan, op)
+        for plan in _SHAPES
+        for op in ("update", "delete")
+        if (plan, op) not in _OPEN_SHAPES
+    ],
+)
+def test_a_write_of_many_through_the_remaining_shapes_out_of_time_keeps_what_it_wrote(
+    rust_mongo: Any, mongod_rs: Any, plan: str, op: str
+) -> None:
+    """The same write through an `$in` holding a null, a document, an array
+    or a regex, an `$elemMatch` and a geo filter, over a clustered and an
+    ordinary collection (the shapes RM-390 had not probed): mongod 8.2.11
+    writes as its plan returns and stops part-way, and so does this server
+    now. It did not for an `$in` of arrays, an `$elemMatch` or a geo region:
+    the planner read every document for the multikey paths of their index
+    before the statement's first write (mongod keeps them in its catalog);
+    a row that records them, or an index on one geo field, no longer is."""
+    theirs = _write_out_of_time(mongod_rs, plan, op, 8)
+    assert theirs == (("err", 50), True), (theirs, SEEN)
+    assert _write_out_of_time(rust_mongo, plan, op, 8) == theirs, SEEN
+
+
+@pytest.mark.backlog("RM-390")
+@pytest.mark.parametrize("plan, op", _OPEN_SHAPES)
+def test_a_delete_of_many_through_a_plan_that_cannot_stream_out_of_time_keeps_what_it_wrote(
+    rust_mongo: Any, mongod_rs: Any, plan: str, op: str
+) -> None:
+    """mongod 8.2.11 deletes each document its plan returns, so a deleteMany
+    of 100,000 documents out of `maxTimeMS: 8` has deleted some (measured
+    2026-12-17, a geo region and an `$in` of regexes over an ordinary
+    collection). This server, in a replica set, reads every match first
+    for the order mongod deletes them in, and deletes none."""
+    theirs = _write_out_of_time(mongod_rs, plan, op, 8)
+    assert theirs == (("err", 50), True), (theirs, SEEN)
+    assert _write_out_of_time(rust_mongo, plan, op, 8) == theirs, SEEN
+
+
+_MISSING = object()
+_MIXED_VALUES: list = [
+    _MISSING, None, 3, 4, [3], [], [None], [[3]], [[3], 4], {"x": 3}, {"x": [3]}, {},
+    "s3", "s9", ["s3", 5], [{"x": 3}, {"x": 4}], [{"x": None}], [{"y": 1}], [3, 4], 3.0,
+    re.compile("^s3"), [re.compile("^s3")],
+]  # fmt: skip
+_MIXED_POINTS: list = [
+    _MISSING, None, [1, 1], [10, 10], [49.5, 0], [60, 0], [-5, 5], [200, 4], [7, 99], {"x": 1},
+    {"type": "Point", "coordinates": [10, 10]}, {"type": "Point", "coordinates": [70, 10]},
+    {"type": "Point", "coordinates": [-10, 10]}, {"type": "Point", "coordinates": [59, 84]},
+    {"type": "LineString", "coordinates": [[1, 1], [2, 2]]},
+]  # fmt: skip
+_MIXED: dict[str, tuple[list, list, Any]] = {
+    "in-null": (_MIXED_VALUES, [("b", 1)], {"b": {"$in": [3, None]}}),
+    "in-null-only": (_MIXED_VALUES, [("b", 1)], {"b": {"$in": [None]}}),
+    "eq-null": (_MIXED_VALUES, [("b", 1)], {"b": {"$eq": None}}),
+    "in-document": (_MIXED_VALUES, [("b", 1)], {"b": {"$in": [{"x": 3}, {}]}}),
+    "in-array": (_MIXED_VALUES, [("b", 1)], {"b": {"$in": [[3], [], 4]}}),
+    "in-array-nested": (_MIXED_VALUES, [("b", 1)], {"b": {"$in": [[[3]], [None]]}}),
+    "eq-array": (_MIXED_VALUES, [("b", 1)], {"b": {"$eq": [3, 4]}}),
+    "in-regex": (_MIXED_VALUES, [("b", 1)], {"b": {"$in": [re.compile("^s3"), 4]}}),
+    "in-array-desc": (_MIXED_VALUES, [("b", -1)], {"b": {"$in": [[3], None, 4]}}),
+    "elemmatch": (_MIXED_VALUES, [("b.x", 1)], {"b": {"$elemMatch": {"x": 3}}}),
+    "elemmatch-range": (_MIXED_VALUES, [("b.x", 1)], {"b": {"$elemMatch": {"x": {"$gte": 3}}}}),
+    "elemmatch-value": (_MIXED_VALUES, [("b", 1)], {"b": {"$elemMatch": {"$gte": 3, "$lt": 4}}}),
+    "geo-2d": (_MIXED_POINTS, [("b", "2d")], {"b": {"$geoWithin": {"$box": _BOX}}}),
+    "geo-2dsphere": (
+        _MIXED_POINTS,
+        [("b", "2dsphere")],
+        {"b": {"$geoWithin": {"$geometry": {"type": "Polygon", "coordinates": _POLYGON}}}},
+    ),
+}
+
+
+def _mixed_ids(client: Any, clustered: bool, shape: str, op: str) -> Any:
+    """The `_id`s an updateMany (or deleteMany) of `shape` touched over a small
+    collection of mixed values, and what it answered."""
+    values, index, query = _MIXED[shape]
+    db = client["rm390_mixed"]
+    db.drop_collection("c")
+    if clustered:
+        db.create_collection("c", clusteredIndex={"key": {"_id": 1}, "unique": True})
+    db.c.insert_many(
+        [{"_id": i} if v is _MISSING else {"_id": i, "b": v} for i, v in enumerate(values)]
+    )
+    try:
+        db.c.create_index(index)
+    except Exception as e:  # an index mongod refuses on this data is part of the answer
+        return ("index", getattr(e, "code", None))
+    if op == "update":
+        res = db.command(
+            {"update": "c", "updates": [{"q": query, "u": {"$set": {"hit": 1}}, "multi": True}]}
+        )
+        answer = (res["n"], res["nModified"])
+        touched = sorted(d["_id"] for d in db.c.find({"hit": 1}))
+    else:
+        res = db.command({"delete": "c", "deletes": [{"q": query, "limit": 0}]})
+        answer = (res["n"],)
+        touched = sorted(set(range(len(values))) - {d["_id"] for d in db.c.find({})})
+    return answer, touched
+
+
+@pytest.mark.backlog_fixed("RM-390")
+@pytest.mark.parametrize("op", ["update", "delete"])
+@pytest.mark.parametrize("clustered", [True, False])
+@pytest.mark.parametrize("shape", list(_MIXED))
+def test_a_paged_write_through_the_remaining_shapes_touches_what_mongod_touches(
+    rust_mongo: Any, mongod_rs: Any, shape: str, clustered: bool, op: str
+) -> None:
+    """Paging these reads (an `$in` / `$eq` of a null, document, array or
+    regex, an `$elemMatch`, a geo region) into the write must reach every
+    document the whole read did: over mixed values, missing fields,
+    arrays and nested arrays, the write touches the documents mongod
+    8.2.11 does."""
+    theirs = _mixed_ids(mongod_rs, clustered, shape, op)
+    assert _mixed_ids(rust_mongo, clustered, shape, op) == theirs
