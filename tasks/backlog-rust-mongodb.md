@@ -601,11 +601,19 @@ These are explicit non-goals. Don't add them without a reason.
         express write has none, is closed 2026-12-16,
         `test_an_id_upsert_pings_the_yield_policy_the_express_path_has_not`):
         - a pipeline whose stages behind the pushed ones load more than one
-          buffer of 32 groups at a cursor left open and are not plain
-          one-for-one stages (a `$unwind`, `$match` or `$limit` behind the
-          `$group`: mongod yields 133, 0, 0, 64, ... for 100 groups in
-          batches of ten at one iteration, this server prints none), and a
-          `$sort` or `$lookup` shape the first command does not model.
+          buffer of 32 groups at a cursor left open and a `$sort` or
+          `$lookup` shape the first command does not model.
+          (Closed 2026-12-16: a `$unwind`, `$match`, `$redact`, `$skip` or
+          `$limit` behind the `$group` of more than one buffer of 32 groups,
+          in a cursor left open or drained by its first batch: each buffer
+          pings as the stages pull it (133, 0, 0, 64, ... yields for 100
+          groups in batches of ten at one iteration), and a buffer a
+          `$limit` never asks for pings nothing
+          (`test_a_cursor_over_more_than_one_buffer_of_groups_and_a_reading_tail_counts_its_pings`).
+          Still open there: a `batchSize: 0` command's own `numInterruptChecks`
+          (5 on mongod) is not printed for any stage behind a `$group`, and
+          its `getMore` counts one more check than mongod's (142 for 141 for
+          a `$limit`, 412 for 411 behind an `$addFields`; measured 2026-12-16).)
           (Closed 2026-12-16: a `find` under a query setting's
           `queryFramework: "sbe"` with a `limit`, whose tracker goes on
           between batches and whose limit leaves the cursor open when a
@@ -1624,15 +1632,6 @@ These are explicit non-goals. Don't add them without a reason.
       Measured 2026-11-30.
       Backlog-ID: RM-363
       Verify: none -- the skip and limit shape is closed (2026-12-16); what is left is a `$text` read, out of scope with text search
-- [ ] **A time-series `$sort` on a measurement behind a meta `$sort` and a
-      `$match` logs `COLLSCAN`, not mongod's `IXSCAN`.** On
-      `[$sort {m}, $match {v: {$lt: 600}}, $sort {v}, $skip 2, $limit 7,
-      $group]` mongod 8.2.11 logs `planSummary: IXSCAN { meta: 1,
-      control.min.t: 1, control.max.t: 1 }` and this server `COLLSCAN`.
-      Found 2026-12-16 while closing the time-series skip/limit shape; it
-      predates that change.
-      Verify: tests/backlog/test_rm_355_364.py::test_a_time_series_sort_on_a_measurement_behind_a_meta_sort_and_match_names_the_index_plan
-      Backlog-ID: RM-10044
 - [ ] **WiredTiger 11's interruptible cache wait is not on the line.**
       mongod 8.2.11's WiredTiger splits a cache wait into the share spent
       in interruptible eviction (`timeWaitingMicros.cacheInterruptibleMicros`)

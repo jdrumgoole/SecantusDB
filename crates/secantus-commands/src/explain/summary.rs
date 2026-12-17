@@ -330,14 +330,20 @@ fn plan_info_with(
             // (`[$sort {m}, $match {v}]` is `IXSCAN { meta: 1, ... }`;
             // measured 8.2.11, 2026-12-16).
             let meta = layout.meta.as_deref();
-            let opens = name == "aggregate"
-                && stages
-                    .first()
-                    .is_some_and(|st| st.get_document("$sort").is_ok())
-                && sort
-                    .keys()
-                    .all(|k| Some(crate::agg_stream::root(k)) == meta);
-            if opens {
+            // The leading `$sort`, not the query's last one: a `$sort` on a
+            // measurement behind it replaces the query's sort, and the
+            // pushed one is still what the planner reads (`[$sort {m},
+            // $match {v}, $sort {v}, ...]` is `IXSCAN { meta: 1, ... }`;
+            // measured 8.2.11, 2026-12-16, RM-10044).
+            let leading = (name == "aggregate")
+                .then(|| stages.first().and_then(|st| st.get_document("$sort").ok()))
+                .flatten()
+                .filter(|lead| {
+                    lead.keys()
+                        .all(|k| Some(crate::agg_stream::root(k)) == meta)
+                });
+            if let Some(lead) = leading {
+                read.sort = Some(lead.clone());
                 pushed_sort = true;
                 let mut kept = Document::new();
                 for (k, v) in &s.filter {

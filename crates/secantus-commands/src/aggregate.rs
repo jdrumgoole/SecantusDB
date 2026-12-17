@@ -768,7 +768,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let mut sorted_after_sbe: Option<AfterCursorStage> = None;
     // The number of stages after a `$group` mongod's slot-based engine
     // runs, when each passes on one document for each (RM-1101).
-    let mut projected_after_sbe: Option<(Vec<crate::cursors::TailStage>, usize)> = None;
+    let mut projected_after_sbe: Option<ProjectedAfterSbe> = None;
     // A leading `$sample` mongod reads through the record store's random
     // cursor: its size and the stages after it (RM-1101).
     let mut sampled_at_random: Option<(usize, usize)> = None;
@@ -1602,10 +1602,24 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         // many groups reach the first of them is how many the cursor stage
         // is pulled for (RM-1101).
         .or_else(|| {
-            let (stages, written) = projected_after_sbe.as_ref()?;
+            let (stages, written, many) = projected_after_sbe.as_ref()?;
             let stops = stages.iter().any(|t| *t != crate::cursors::TailStage::One);
             let start = working_pipeline.len().checked_sub(*written)?;
-            stops.then(|| secantus_core::passed::watch(start, Vec::new(), Vec::new()))
+            // A `$match`, `$redact` or `$unwind` among them passes on as many
+            // as it makes of each group, which sets how many the cursor stage
+            // is pulled for; only a stage that runs where it was planned is
+            // kept.
+            let places: Vec<usize> = many
+                .iter()
+                .filter(|(j, planned)| {
+                    working_pipeline
+                        .get(start + j)
+                        .is_some_and(|s| stage_name(s) == planned)
+                })
+                .map(|(j, _)| start + j)
+                .collect();
+            (stops && places.len() == many.len())
+                .then(|| secantus_core::passed::watch(start, places, Vec::new()))
         });
     let result = run_segmented(
         input,
@@ -1851,8 +1865,13 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let mut group_streams = None;
     let mut group_loads = None;
     let mut group_tail = None;
-    if let Some((stages, _)) =
-        projected_after_sbe.filter(|_| !crate::explain::order::is_uncounted())
+    if let Some((stages, _, _)) = projected_after_sbe
+        .filter(|_| !crate::explain::order::is_uncounted())
+        // What the stages that make several of a group, or none, passed on
+        // is kept by the run; without it their pulls are not known.
+        .filter(|(_, _, many)| {
+            many.is_empty() || passed.as_ref().is_some_and(|p| p.each.len() == many.len())
+        })
     {
         secantus_core::deadline::resume_ticks(secantus_core::deadline::FRESH_TICKS);
         // A `$skip` or `$limit` changes what the stages pull, and when:
@@ -1871,7 +1890,11 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             let mut t = crate::cursors::TickTail {
                 stages: stages.clone(),
                 left: groups,
-                each: Vec::new(),
+                each: passed
+                    .iter()
+                    .flat_map(|p| p.each.values())
+                    .map(|each| (each.clone(), 0))
+                    .collect(),
                 pulled: 0,
             };
             let (ticks, _) = t.batch(Some(wanted));
@@ -1892,15 +1915,17 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         // The buffers' pings go over the tracker the batch's own left, and
         // are kept for the `getMore`s (a plain tail: nothing that stops the
         // pulls early, which this does not model).
-        let pinging = loads_pinged && !stops && cursor_id != 0;
+        let pinging = loads_pinged;
         if !in_txn || pinging {
             let mut loads = crate::cursors::GroupLoads::new(groups, CURSOR_STAGE_FIRST_BUFFER);
             loads.grants = !in_txn;
             loads.pings = pinging;
             loads.pull(pulls)?;
             if pinging {
-                let left = secantus_core::deadline::yield_pings();
-                cursors.update_counts(cursor_id, |c| c.sbe_pings = Some(left));
+                if cursor_id != 0 {
+                    let left = secantus_core::deadline::yield_pings();
+                    cursors.update_counts(cursor_id, |c| c.sbe_pings = Some(left));
+                }
                 loads_pinged = false;
             }
             if cursor_id != 0 {
@@ -2277,6 +2302,20 @@ fn settle_sbe_yields(
                 )
             }
         });
+    // Stages that drop, make several of a group or stop (`$skip`, `$limit`)
+    // pull the cursor stage for as many groups as the run found, which the
+    // caller's loads take from the stages themselves
+    // (`projected_after_sbe_group`).
+    let counted_tail = reading_tail
+        || tail.iter().all(|s| {
+            matches!(stage_name(s), "$skip" | "$limit")
+                || matches!(stage_name(s), "$unwind" | "$match" | "$redact")
+                || matches!(
+                    stage_name(s),
+                    "$project" | "$unset" | "$addFields" | "$set" | "$replaceRoot" | "$replaceWith"
+                )
+        });
+    let limiting = tail.iter().any(|s| stage_name(s) == "$limit");
     // Behind the pushed stages the cursor stage's buffers of 32 groups, then
     // twice as many, are loaded as the stages pull: every load's pings go
     // over the one tracker, which counts on between loads and operations
@@ -2284,7 +2323,11 @@ fn settle_sbe_yields(
     // whatever the buffers, and 133, 0, 0, 64, 0, 0, 0, 0, 0, 5 over 100
     // groups in batches of ten at one iteration). A tail that stops pulling
     // early is not modelled.
-    let loads_again = behind > 0 && results >= CURSOR_STAGE_FIRST_BUFFER && !reading_tail;
+    let loads_again =
+        behind > 0 && results >= CURSOR_STAGE_FIRST_BUFFER && !(counted_tail && !limiting);
+    // A `$limit` among them may stop the pulls before the last buffer is
+    // loaded, and a buffer never loaded pings nothing.
+    let loads_some = loads_again && counted_tail;
     // The stages between the engine's markers, which the run noted if it
     // ran them: a `$lookup` among them is run apart and noted by no one.
     let mut inside = false;
@@ -2341,6 +2384,18 @@ fn settle_sbe_yields(
         Some(n) if drained && !loads_again && deadline::is_sbe_front_pinged() => {
             deadline::work_units(n as i64)?;
         }
+        // The whole result came in the first batch, and the stages behind
+        // the groups may not pull them all: the buffers they load ping as
+        // each loads.
+        Some(_)
+            if drained
+                && loads_some
+                && before_last.is_some()
+                && deadline::is_sbe_front_pinged() =>
+        {
+            deadline::work_units(before_last.unwrap_or(0) as i64)?;
+            loads_pinged = true;
+        }
         // A cursor left open: the batch's own groups, and its tracker kept
         // for the `getMore`s that pull the rest (nothing behind the pushed
         // stages loads buffers there yet).
@@ -2366,7 +2421,7 @@ fn settle_sbe_yields(
             if open
                 && behind > 0
                 && results >= CURSOR_STAGE_FIRST_BUFFER
-                && plain_tail
+                && counted_tail
                 && before_last.is_some()
                 && deadline::is_sbe_front_pinged() =>
         {
@@ -9523,7 +9578,7 @@ fn projected_after_sbe_group(
     pipeline: &[Bson],
     hint: Option<&Bson>,
     collation: Option<&secantus_core::collation::Collation>,
-) -> Option<(Vec<crate::cursors::TailStage>, usize)> {
+) -> Option<ProjectedAfterSbe> {
     use crate::cursors::TailStage;
     let hoisted = crate::explain::hoist::hoist_runnable(pipeline);
     let pushed = crate::explain::sbe_pushdown(storage, db, coll, &hoisted, hint, collation)?;
@@ -9543,9 +9598,27 @@ fn projected_after_sbe_group(
         return None;
     }
     let mut tail = Vec::new();
-    for s in after {
+    let mut many: Vec<(usize, String)> = Vec::new();
+    for (j, s) in after.iter().enumerate() {
         if one_for_one(s) {
             tail.push(TailStage::One);
+            continue;
+        }
+        // A `$match`, `$redact` or `$unwind` stays where it is written and
+        // passes on none, one or several for each group it takes.
+        if matches!(name(s).as_str(), "$match" | "$redact" | "$unwind")
+            && !crate::agg_stream::mentions_meta(s)
+        {
+            tail.push(TailStage::Many {
+                each: many.len(),
+                pending: 0,
+                keeps: s
+                    .as_document()
+                    .and_then(|d| d.get_document("$unwind").ok())
+                    .and_then(|u| u.get_bool("preserveNullAndEmptyArrays").ok())
+                    .unwrap_or(false),
+            });
+            many.push((j, name(s)));
             continue;
         }
         let n = match name(s).as_str() {
@@ -9568,8 +9641,14 @@ fn projected_after_sbe_group(
     }
     let written = tail.len();
     fold_skips_and_limits(&mut tail);
-    Some((tail, written))
+    Some((tail, written, many))
 }
+
+/// The stages after a `$group` mongod's slot-based engine ran, as
+/// [`projected_after_sbe_group`] reads them: the stages a pull goes through,
+/// how many were written, and the `$match`es, `$redact`s and `$unwind`s
+/// among those by their place and name.
+type ProjectedAfterSbe = (Vec<crate::cursors::TailStage>, usize, Vec<(usize, String)>);
 
 /// Whether mongod reads a `$sample` through the record store's random cursor
 /// (`PipelineD::createRandomCursorExecutor`): the collection holds more than
