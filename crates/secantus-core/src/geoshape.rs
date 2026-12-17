@@ -1933,6 +1933,12 @@ pub fn is_intersecting(doc: &Geom, query: &Geom) -> bool {
     sphere::intersects(doc, query)
 }
 
+/// The box around a cap of `radius` radians about `centre` (degrees), as
+/// `S2Cap::GetRectBound` gives it: `(lng lo, lat lo, lng hi, lat hi)`.
+pub fn cap_rect_bound(centre: P, radius: f64) -> (f64, f64, f64, f64) {
+    sphere::cap_bound(centre, radius)
+}
+
 /// A box of longitudes and latitudes holding every document a `2dsphere`
 /// `$geoWithin` can match, for its index lookup: `(lng lo, lat lo, lng hi,
 /// lat hi)`, wrapping through 180 when lo is above hi. `None` for a flat

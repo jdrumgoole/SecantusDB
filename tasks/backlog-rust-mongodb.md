@@ -1882,20 +1882,6 @@ Python behind the Rust server, a deferral answers 2 "aggregation pipeline
 uses a stage or operator not supported by the Rust server". The file has
 about forty such points; these are the ones measured.
 
-- [ ] **A `$geoWithin: {$centerSphere}` over a `2d` index selects five
-      fewer documents than mongod.** Found 2026-12-17 while proving RM-390's
-      delete order: over 450 random points (`b: [x, y]`, x in -20..80, y in
-      -10..100, `random.Random(7)`), `{b: {$geoWithin: {$centerSphere: [[30,
-      40], 0.6]}}}` through `create_index([("b", "2d")])` finds 213
-      documents on mongod 8.2.11 and 208 here; the same filter with no index
-      agrees. The five are documents the index's covering reaches and its
-      exact test then keeps on mongod (the first is `_id` 442). A
-      replica-set `deleteMany` through it is left on the read-ahead order
-      (`explain::order::paged_order_is_the_plans`) until the selection
-      agrees.
-      Backlog-ID: RM-10045
-      Verify: tests/backlog/test_rm_found_2026_12_17_center_sphere_2d.py::test_a_center_sphere_over_a_2d_index_selects_what_mongod_selects
-
 
 ### 7.086 The Rust MongoDB server, audited -- 2026-10-20
 
