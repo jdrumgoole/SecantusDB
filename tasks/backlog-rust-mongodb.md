@@ -602,7 +602,11 @@ These are explicit non-goals. Don't add them without a reason.
         `test_an_id_upsert_pings_the_yield_policy_the_express_path_has_not`):
         - a pipeline whose stages behind the pushed ones load more than one
           buffer of 32 groups at a cursor left open and a `$sort` or
-          `$lookup` shape the first command does not model.
+          `$lookup` shape the first command does not model (not ported
+          2026-12-17: a plan with a `$sort` or `$lookup` under the `$group`
+          has the yield pings of its own SBE stages (`SortStage`, the join
+          stages), which are not yet read from r8.2.11's `sbe/stages`, and
+          a count fitted to measurements would be a stand-in).
           (Closed 2026-12-16: a `$unwind`, `$match`, `$redact`, `$skip` or
           `$limit` behind the `$group` of more than one buffer of 32 groups,
           in a cursor left open or drained by its first batch: each buffer
@@ -610,10 +614,9 @@ These are explicit non-goals. Don't add them without a reason.
           groups in batches of ten at one iteration), and a buffer a
           `$limit` never asks for pings nothing
           (`test_a_cursor_over_more_than_one_buffer_of_groups_and_a_reading_tail_counts_its_pings`).
-          Still open there: a `batchSize: 0` command's own `numInterruptChecks`
-          (5 on mongod) is not printed for any stage behind a `$group`, and
-          its `getMore` counts one more check than mongod's (142 for 141 for
-          a `$limit`, 412 for 411 behind an `$addFields`; measured 2026-12-16).)
+          Closed 2026-12-17: a `batchSize: 0` command's own `numInterruptChecks`
+          (the planner's 5) behind such a `$group` and its `getMore`, which
+          takes no lock of its own and counted one check more than mongod's.)
           (Closed 2026-12-16: a `find` under a query setting's
           `queryFramework: "sbe"` with a `limit`, whose tracker goes on
           between batches and whose limit leaves the cursor open when a

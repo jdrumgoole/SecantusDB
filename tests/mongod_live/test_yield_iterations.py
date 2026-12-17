@@ -771,7 +771,7 @@ _READING_TAILS: list[tuple[str, list[dict]]] = [
 ]
 
 
-@pytest.mark.parametrize("iterations", [1, 3])
+@pytest.mark.parametrize("iterations", [-1, 1, 3])
 @pytest.mark.parametrize("batch", [0, 10, 7, 1000])
 @pytest.mark.parametrize(("name", "pipeline"), _READING_TAILS, ids=[s[0] for s in _READING_TAILS])
 def test_a_cursor_over_more_than_one_buffer_of_groups_and_a_reading_tail_counts_its_pings(
@@ -783,14 +783,15 @@ def test_a_cursor_over_more_than_one_buffer_of_groups_and_a_reading_tail_counts_
     takes and once for the end, over one tracker that goes on between loads
     and operations (measured 8.2.11, 2026-12-16: 133, 0, 0, 64, ... yields
     in batches of ten at one iteration). A load a `$limit` never asks for
-    pings nothing. (Interrupt checks are compared from a first batch of one:
-    a `batchSize: 0` command's own, 5 on mongod, are not modelled for any
-    stage behind a `$group`.)"""
+    pings nothing. A `batchSize: 0` command prints the planner's 5 interrupt
+    checks and its `getMore`, which takes no lock of its own, one fewer than
+    the whole run counts (measured 8.2.11, 2026-12-16 and 2026-12-17: 5 and 7
+    for `[{$group}, {$addFields}]` of 100 groups, 8 whole)."""
     _set(servers, iterations)
     op = _pipeline(pipeline, batchSize=batch)
     got = {
-        "rust": _open_lines(servers["rust"], False, 100, op, False, batch != 0),
-        "mongod": _open_lines(servers["mongod"], True, 100, op, False, batch != 0),
+        "rust": _open_lines(servers["rust"], False, 100, op, False, True),
+        "mongod": _open_lines(servers["mongod"], True, 100, op, False, True),
     }
     assert any(y is not None for y in got["mongod"]), got
     same(
