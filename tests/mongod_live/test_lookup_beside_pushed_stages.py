@@ -31,9 +31,10 @@ Declined (the join is still a classic stage, as before): a `$sort` on the
 joined array under a `$limit` (mongod's top-k sorter counts its bytes after
 comparing the keys, 128 bytes more for each key document kept), a `$sort`
 behind another classic stage or behind a `$sort` in front, a covered
-projection with a skip, a limit or a stage after the join, a `$group` after
-a blocking sort over a fetch, a `$group` of expressions in front. Measured on
-8.2.11, 2026-12-17.
+projection with a skip, a limit or a stage after the join, a blocking sort
+over a fetch paged by a skip and a limit, a `$group` after a blocking sort
+over a fetch, a `$group` of expressions in front. Measured on 8.2.11,
+2026-12-17.
 """
 
 from __future__ import annotations
@@ -45,7 +46,6 @@ from typing import Any
 import pytest
 from bson import json_util
 
-from tests.backlog.conftest import only_on
 from tests.mongod_live.conftest import same
 from tests.mongod_live.test_lookup_indexed_loop_join import _join, _normal
 
@@ -190,15 +190,6 @@ case(
     [{"$match": {"a": 3}}, {"$sort": {"a": 1}}, L()],
     idx_local=[[("a", 1)]],
 )
-case(
-    "sortfetch_skip_limit",
-    [{"$match": {"a": 3}}, {"$sort": {"k": 1}}, {"$skip": 1}, {"$limit": 3}, L()],
-    idx_local=[[("a", 1)]],
-)
-
-#: A platform's mongod puts a skip's and a limit's constants in the plan's
-#: environment in its own order; the build the Linux server follows is x86-64's.
-_X86_ONLY = {"sortfetch_skip_limit"}
 
 
 def explained(client: Any, name: str, verbosity: str) -> str:
@@ -231,8 +222,6 @@ def explained(client: Any, name: str, verbosity: str) -> str:
 def test_a_lookup_beside_pushed_stages_is_explained_as_mongod_does(
     rust_mongo: Any, mongod_rs_no_yield: Any, name: str, verbosity: str
 ) -> None:
-    if name in _X86_ONLY:
-        only_on("x86_64", why="skip and limit constants are in the order of x86-64's mongod")
     same(
         explained(rust_mongo, name, verbosity),
         explained(mongod_rs_no_yield, name, verbosity),

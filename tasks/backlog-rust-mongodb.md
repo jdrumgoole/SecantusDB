@@ -1986,9 +1986,7 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       `shown_bounds`); a `PROJECTION_COVERED` in front
       (`find::covered_under`), with no skip, limit or key filter; a blocking
       `SORT` over a `FETCH` in front (descending, with a limit, a left-over
-      filter, several or dotted keys, a projection, an `$in`; its skip and
-      limit constants are in x86-64's order, so that case is checked on
-      Linux only); a `$group` of `$$ROOT` in front of the join.
+      filter, several or dotted keys, a projection, an `$in`); a `$group` of `$$ROOT` in front of the join.
       Built since 2026-12-13:
       a `$group` in front of the one `$lookup` (the join reads the groups,
       `newObj`s), a `$group` on the `as` field of one join (the projection
@@ -2035,6 +2033,9 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
         document (270 bytes against 958 for forty documents); a `$sort`
         behind a `$sort` in front is 85 bytes a document short for a reason
         not found;
+      - a blocking `SORT` over a `FETCH` in front paged with both a skip
+        and a limit: mongod's slot order and one line's spacing differ
+        from this server's on arm64 and on Linux alike;
       - a `$project` of a path behind a `$sort` (a `PROJECTION_DEFAULT` over
         the `SORT` in mongod; `shape.rs` leaves it to the pipeline);
       - a covered projection in front with a skip, a limit or a stage

@@ -3431,23 +3431,29 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                     .and_then(|g| sbe::group_plan(g, &uuid, last, &on, sort_keys.as_deref()))
             } else if sought || ((forward_scan || sorted_scan(s, &plan).is_some()) && filtered) {
                 // A blocking sort over a `FETCH` the join reads from is
-                // built as a `find`'s is (RM-827).
+                // built as a `find`'s is (RM-827), unless it pages with both
+                // a skip and a limit: mongod's constants and spacing for that
+                // are not reproduced, so the join stays classic.
                 let sort = sorted_scan(s, &plan).or_else(|| {
-                    matches!(
-                        plan.without_paging(),
-                        Node::Sort {
-                            on_keys: false,
-                            keeps_metadata: false,
-                            ..
-                        }
-                    )
-                    .then(|| {
-                        s.sort
-                            .as_ref()
-                            .filter(|d| !d.is_empty())
-                            .and_then(crate::explain::sort_keys)
-                    })
-                    .flatten()
+                    (s.skip == 0 || s.limit == 0)
+                        .then(|| {
+                            matches!(
+                                plan.without_paging(),
+                                Node::Sort {
+                                    on_keys: false,
+                                    keeps_metadata: false,
+                                    ..
+                                }
+                            )
+                            .then(|| {
+                                s.sort
+                                    .as_ref()
+                                    .filter(|d| !d.is_empty())
+                                    .and_then(crate::explain::sort_keys)
+                            })
+                            .flatten()
+                        })
+                        .flatten()
                 });
                 // A `$project` in front, not the fields later stages read.
                 let projection = s
