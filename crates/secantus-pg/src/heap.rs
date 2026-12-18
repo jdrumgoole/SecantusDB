@@ -412,6 +412,30 @@ pub(crate) fn minimal_tuple_len(
     minimal_tuple_len_with(def, doc, fields, &[])
 }
 
+/// [`minimal_tuple_len`] of a row no table stored as one -- a join's,
+/// projected -- so with no check of whether a table would toast it: each
+/// datum is laid out whole. `None` for a field `def` does not have.
+pub(crate) fn minimal_tuple_len_projected(
+    def: &TableDef,
+    doc: &Document,
+    fields: &[String],
+) -> Option<usize> {
+    let values: Vec<(&secantus_pgcatalog::Column, Option<&Bson>)> = fields
+        .iter()
+        .map(|f| {
+            let c = def.columns.iter().find(|c| c.field() == *f)?;
+            Some((c, doc.get(f).filter(|v| !matches!(v, Bson::Null))))
+        })
+        .collect::<Option<_>>()?;
+    let bitmap = if values.iter().any(|(_, v)| v.is_none()) {
+        values.len().div_ceil(8)
+    } else {
+        0
+    };
+    let (off, _) = data_layout(&values);
+    Some(maxalign(15 + bitmap) + off)
+}
+
 /// [`minimal_tuple_len`] of `fields` followed by computed columns, each
 /// of a type and value of its own: a Sort's input, whose sort key an
 /// expression computes into a column of the scan's target list after the

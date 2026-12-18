@@ -1336,6 +1336,40 @@ impl PgHandler {
         if sel.order.is_empty() {
             runs = runs.with_run_bytes(self.kb_setting("work_mem", 4096).saturating_mul(1024));
         }
+        // An ORDER BY with no LIMIT is PostgreSQL's unbounded Sort over the
+        // join: its tuple is the select list, then each key it does not
+        // name (`prepare_sort_from_pathkeys`), and it spills and merges as
+        // tuplesort does with `work_mem` (RP-1227). One pass-by-value
+        // column on one key is a datum sort, which keeps no tuples.
+        let sort_fields: Option<(Vec<String>, bool)> = (!sel.order.is_empty() && limit.is_none())
+            .then(|| {
+                let mut fields: Vec<String> = sel.columns.iter().map(|(_, f)| f.clone()).collect();
+                for k in &sel.order {
+                    if !fields.contains(&k.field) {
+                        fields.push(k.field.clone());
+                    }
+                }
+                let datum = match fields.as_slice() {
+                    [f] => def
+                        .columns
+                        .iter()
+                        .find(|c| c.field() == *f)
+                        .is_some_and(|c| crate::heap::type_byval(&c.pg_type)),
+                    _ => false,
+                } && sel.order.len() == 1;
+                (fields, datum)
+            });
+        // The fields such a sort keeps of each row, as PostgreSQL's keeps
+        // only its tuple: those, a timestamp's hidden remainder beside it,
+        // and the row id a cursor reads.
+        let keep: Option<std::collections::HashSet<String>> = sort_fields.as_ref().map(|(f, _)| {
+            f.iter()
+                .flat_map(|f| [f.clone(), secantus_pgplan::companion_field(f)])
+                .collect()
+        });
+        if sort_fields.is_some() {
+            runs = runs.with_tuplesort(self.kb_setting("work_mem", 4096));
+        }
         let mut pushed = 0usize;
         let empty = secantus_core::vars::Vars::new();
         let in_sets = secantus_core::query::InSets::prepare(&sel.filter);
@@ -1357,12 +1391,26 @@ impl PgHandler {
                     }
                 }
                 // With no ORDER BY the runs are only a queue, bounded by the
-                // memory its rows take. With one, a run is counted encoded,
-                // as before, so ties stay where its one sort left them.
-                let bytes = if sel.order.is_empty() {
-                    document_mem_bytes(&d)
-                } else {
-                    bson::to_vec(&d).map_or(0, |b| b.len())
+                // memory its rows take. An unbounded sort counts each row's
+                // tuple as tuplesort does: the projected datums laid out
+                // whole, where a value the table toasts would be a pointer
+                // (not modelled). A bounded one past the top-k counts a run
+                // encoded.
+                let bytes = match &sort_fields {
+                    None if sel.order.is_empty() => document_mem_bytes(&d),
+                    None => bson::to_vec(&d).map_or(0, |b| b.len()),
+                    Some((_, true)) => 0,
+                    Some((fields, false)) => crate::join_analyze::TupleSortMem::tuple_space(
+                        crate::heap::minimal_tuple_len_projected(&def, &d, fields)
+                            .unwrap_or_else(|| bson::to_vec(&d).map_or(0, |b| b.len())),
+                    ),
+                };
+                let d = match &keep {
+                    Some(keep) => d
+                        .into_iter()
+                        .filter(|(k, _)| keep.contains(k) || k == "_id" || k.starts_with("_id."))
+                        .collect(),
+                    None => d,
                 };
                 runs.push(d, bytes)
                     .map_err(|e| Self::user_error("XX000", format!("could not sort: {e}")))?;
