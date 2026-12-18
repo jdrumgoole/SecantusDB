@@ -12451,8 +12451,11 @@ impl Storage {
                 // The replayed write commits at its entry's own timestamp.
                 REPLAY_TS.with(|c| c.set(if self.timestamped { ts } else { 0 }));
                 // One operation at a time: an `applyOps` entry (a batch, a
-                // transaction) holds several.
-                for op in oplog_entry::unwind(&entry) {
+                // transaction) holds several. Which rows' headers it writes
+                // is the entry's, not one op's (RP-2125).
+                let ops = oplog_entry::unwind(&entry);
+                let _scope = tuple_headers::EntryScope::begin(&ops);
+                for op in ops {
                     // The pre-image the write recorded: its document as it
                     // stands before the replay, as mongod's oplog application
                     // records one.

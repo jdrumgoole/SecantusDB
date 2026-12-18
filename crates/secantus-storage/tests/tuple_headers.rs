@@ -323,3 +323,52 @@ fn a_killed_unlogged_store_recovers_its_headers() {
         let _ = std::fs::remove_dir_all(&home);
     }
 }
+
+/// A row the MongoDB server updated just before it was killed comes back
+/// without the header it had lost (RP-2125). The replay rolled the store
+/// back, which restored the header, and applied the update to the row with
+/// that header merged in. An entry that does not write a row's header is
+/// not the PostgreSQL server's, which writes one with every row version, so
+/// the row is no longer the version its header describes.
+#[test]
+fn a_row_the_mongodb_server_updated_before_a_kill_has_no_header() {
+    const CHILD: &str = "SECANTUS_HEADERS_MDB_KILL_CHILD";
+    if let Ok(home) = std::env::var(CHILD) {
+        // The MongoDB server's store: rows are read and written without
+        // their headers.
+        let st = open_unlogged(Path::new(&home), false);
+        st.stable_checkpoint().unwrap();
+        set(&st, 1, doc! {"v": 11});
+        st.flush_journal().unwrap();
+        // SIGKILL: no destructor, no close, no flush.
+        self_kill::kill_self();
+    }
+    for sql_replays in [true, false] {
+        let home = temp_home();
+        let st = open_unlogged(&home, true);
+        for id in 1..=2 {
+            st.insert_one("pg", "t", &enc(&row(id, id, 700, id.into())))
+                .unwrap();
+        }
+        drop(st);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_row_the_mongodb_server_updated_before_a_kill_has_no_header",
+                "--test-threads=1",
+            ])
+            .env(CHILD, home.to_str().unwrap())
+            .status()
+            .unwrap();
+        assert!(self_kill::was_killed(&status), "not killed: {status:?}");
+        drop(open_unlogged(&home, sql_replays));
+        let st = open_unlogged(&home, true);
+        assert_eq!(
+            rows(&st, "t"),
+            vec![bare(1, 11), row(2, 2, 700, 2)],
+            "replayed by the SQL server: {sql_replays}"
+        );
+        drop(st);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
