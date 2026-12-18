@@ -558,7 +558,7 @@ fn planned(storage: &dyn crate::storage::Storage, db: &str, s: &Shape) -> Option
     let Ok(hint) = resolve_hint(s.hint.as_ref(), &catalog) else {
         return None;
     };
-    let canonical = parsed::parsed_query(&s.filter);
+    let canonical = parsed::parsed_query_under(&s.filter, collation.as_ref());
     let implies = |partial: &Document| storage.query_implies_partial(&s.filter, partial);
     let q = Query {
         canonical: &canonical,

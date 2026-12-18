@@ -78,8 +78,7 @@ fn operator(mut d: Document, style: Style) -> Document {
     // `$in` lists its values once each, in sort order: `[1, 1.0]` is one
     // value, and so an equality (measured 8.2.11, 2026-11-08).
     if let (true, Some(Bson::Array(items))) = (style.sorted_in, d.get_mut("$in")) {
-        items.sort_by(cmp);
-        items.dedup_by(|a, b| sort_key(a) == sort_key(b));
+        sort_in_list(items);
     }
     // `{$in: [x]}` is `{$eq: x}`, under a `$not` as at the top.
     if let (1, Some(Bson::Array(items)), false) = (d.len(), d.get("$in"), style.keep_one_in) {
@@ -247,6 +246,31 @@ fn drop_always_true(filter: Document, lone: bool) -> Document {
         n if n == children.len() => filter,
         _ => doc! { "$and": kept },
     }
+}
+
+/// An `$in` list sorted and with each value once: by BSON order, and under
+/// a collation by the collator, which keeps the first of the members it
+/// calls equal (`InListData::sortAndDedupElementsImpl`, r8.2.11: `["x",
+/// "X"]` at strength 2 is `["x"]`; RM-10070). The sort is stable, as
+/// `std::sort` is on the short lists a query holds.
+fn sort_in_list(items: &mut Vec<Bson>) {
+    if secantus_core::collation::is_active() {
+        items.sort_by(secantus_core::order::cmp);
+        items.dedup_by(|a, b| secantus_core::order::cmp(a, b).is_eq());
+    } else {
+        items.sort_by(cmp);
+        items.dedup_by(|a, b| sort_key(a) == sort_key(b));
+    }
+}
+
+/// [`parsed_query`] under the query's collation, which orders and
+/// de-duplicates the lists of an `$in` (RM-10070).
+pub(crate) fn parsed_query_under(
+    filter: &Document,
+    collation: Option<&secantus_core::collation::Collation>,
+) -> Document {
+    let _active = secantus_core::collation::activate(collation);
+    parsed(filter, true)
 }
 
 /// The match expression as mongod parses and normalises it.
@@ -601,8 +625,7 @@ fn group_equalities(branches: Vec<Document>, sorted_in: bool) -> Vec<Document> {
                 .get_document_mut(path)
                 .and_then(|p| p.get_array_mut("$in"))
             {
-                items.sort_by(cmp);
-                items.dedup_by(|a, b| sort_key(a) == sort_key(b));
+                sort_in_list(items);
             }
         }
     }

@@ -361,7 +361,7 @@ def _parsed_in(client: Any) -> dict:
     return {name: mongo_answer(lambda v=v: run(v)) for name, v in lists.items()}
 
 
-@pytest.mark.backlog("RM-10070")
+@pytest.mark.backlog_fixed("RM-10070")
 def test_a_collated_in_list_is_sorted_and_deduplicated_by_the_collator(
     rust_mongo: Any,
     mongod_rs: Any,  # noqa: F811
@@ -386,7 +386,7 @@ def _collated_in_fronts(client: Any) -> dict:
     return _lookup_shapes(client, {k: ([{"$match": m}], _EN, None) for k, m in fronts.items()})
 
 
-@pytest.mark.backlog("RM-10070")
+@pytest.mark.backlog_fixed("RM-10070")
 def test_a_lookup_behind_a_collated_in_list_of_strings_is_explained_as_sbe(
     rust_mongo: Any,
     mongod_rs: Any,  # noqa: F811
@@ -555,11 +555,21 @@ def _collated_index_sorts(client: Any) -> dict:
             {},
             ([("a", 1), ("s", 1)], _EN),
         ),
+        "a compound collated index, a sort and a limit": (
+            [{"$match": {"a": 1}}, {"$sort": {"s": 1}}, {"$limit": 2}],
+            {},
+            ([("a", 1), ("s", 1)], _EN),
+        ),
+        "an $expr of a string over a collated index": (
+            [{"$match": {"$expr": {"$gt": ["$s", "X1"]}}}],
+            _EN,
+            ([("s", 1)], _EN),
+        ),
     }
     return _lookup_shapes(client, shapes)
 
 
-@pytest.mark.backlog("RM-10073")
+@pytest.mark.backlog_fixed("RM-10073")
 def test_a_collated_index_serves_a_sort_on_numbers_for_a_query_with_no_collation(
     rust_mongo: Any,
     mongod_rs: Any,  # noqa: F811
@@ -587,7 +597,7 @@ def _expr_over_collated_index(client: Any) -> dict:
     }
 
 
-@pytest.mark.backlog("RM-10083")
+@pytest.mark.backlog_fixed("RM-10083")
 def test_an_expr_comparison_of_a_string_bounds_a_collated_index(
     rust_mongo: Any,
     mongod_rs: Any,  # noqa: F811
@@ -597,3 +607,41 @@ def test_an_expr_comparison_of_a_string_bounds_a_collated_index(
     giving the bounds (`(CollationKey(0x57140106), MaxKey]`), the `$expr`
     left as the `FETCH`'s filter; this server scans the collection."""
     assert _expr_over_collated_index(rust_mongo) == _expr_over_collated_index(mongod_rs)
+
+
+def _collated_index_finds(client: Any) -> dict:
+    """A `find`'s plan over a collated index, for a query with no collation
+    and under the index's: the sort the numbers' bounds keep, the fields the
+    string bounds take, and the projections the keys cover."""
+    index = ([("a", 1), ("s", 1)], _EN)
+    en = _EN["collation"]
+    asked = {
+        "a range sorted backward": ({"a": {"$gt": 1}}, {"a": -1}, None, None),
+        "a point sorted by the next key": ({"a": 1}, {"s": 1}, None, None),
+        "a point, its key and a sort": ({"a": 1}, {"a": 1, "s": 1}, None, None),
+        "a string range sorted by it": ({"s": {"$gt": "X1"}}, {"a": 1}, None, None),
+        "numbers covered": ({"a": {"$gt": 1}}, None, {"a": 1, "_id": 0}, None),
+        "a string covered, a point": ({"a": 1}, None, {"a": 1, "s": 1, "_id": 0}, None),
+        "a string covered, sorted": ({"a": 1}, {"s": 1}, {"s": 1, "_id": 0}, None),
+        "under the index's collation": ({"a": 1}, {"s": 1}, {"s": 1, "_id": 0}, en),
+        "the index's collation, a range": ({"a": {"$gt": 1}}, {"a": 1}, None, en),
+    }
+    out = {}
+    for name, (filt, sort, proj, coll) in asked.items():
+        cmd: dict = {"find": "c", "filter": filt}
+        for key, value in (("sort", sort), ("projection", proj), ("collation", coll)):
+            if value:
+                cmd[key] = value
+        out[name] = _find(client, cmd, index)
+    return out
+
+
+@pytest.mark.backlog_fixed("RM-10073")
+def test_a_collated_index_serves_the_sort_and_cover_of_its_number_bounds(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11: a collated index serves a sort, and provides a field
+    to a covered projection, only where the field's bounds hold no string,
+    document or array (`getFieldsWithStringBounds`)."""
+    assert _collated_index_finds(rust_mongo) == _collated_index_finds(mongod_rs)

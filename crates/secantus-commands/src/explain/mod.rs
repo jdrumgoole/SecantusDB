@@ -327,7 +327,7 @@ pub(crate) fn plans_table_scan(
     let Ok(hint) = resolve_hint(hint, &catalog) else {
         return Ok(None);
     };
-    let canonical = parsed::parsed_query(filter);
+    let canonical = parsed::parsed_query_under(filter, collation);
     let implies = |partial: &Document| storage.query_implies_partial(filter, partial);
     let q = Query {
         canonical: &canonical,
@@ -1593,7 +1593,7 @@ pub(crate) fn cache_hashes(
     collation: Option<&Collation>,
     pipeline: &[Document],
 ) -> Option<(String, String)> {
-    let canonical = parsed::parsed_query(&s.filter);
+    let canonical = parsed::parsed_query_under(&s.filter, collation);
     let key = cache_key_of(storage, db, s, &canonical, collation, pipeline)?;
     Some((cache_key::hex(key.shape_hash), cache_key::hex(key.key_hash)))
 }
@@ -1731,7 +1731,7 @@ pub(crate) fn distinct_group_read(
         return Ok(None);
     }
     let catalog = catalog(storage, db, coll, None)?;
-    let canonical = parsed::parsed_query(&s.filter);
+    let canonical = parsed::parsed_query_under(&s.filter, collation);
     let implied = |partial: &Document| storage.query_implies_partial(&s.filter, partial);
     let planned = distinct_group_with(&s, collation, &catalog, None, None, |asked| {
         hinted_distinct(asked, &canonical, collation, &catalog, &implied)
@@ -3148,7 +3148,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
     };
     let storage = ctx.storage()?;
     let collation = crate::util::effective_collation(storage, &db, &s.coll, &s.options)?;
-    let canonical = parsed::parsed_query(&s.filter);
+    let canonical = parsed::parsed_query_under(&s.filter, collation.as_ref());
     let mut t = target(ctx, &s.coll)?;
     // An index filter set for this shape leaves the planner its indexes.
     let (catalog, filtered) = crate::index_filters::apply(
@@ -3249,7 +3249,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             };
             let parsed = match &range {
                 Some((_, left)) => left.clone().unwrap_or_default(),
-                None => parsed::parsed_query(&s.filter),
+                None => parsed::parsed_query_under(&s.filter, collation.as_ref()),
             };
             // The one plan is an index scan whose documents need no fetch:
             // a group that reads no field counts its keys (RM-072).
@@ -3344,11 +3344,13 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 Some(sk) => sk
                     .fetch_filter
                     .as_ref()
-                    .and_then(|f| sbe::Filter::parse_find(f, f)),
+                    .and_then(|f| sbe::Filter::parse_find(f, f, collation.as_ref())),
                 None => match &range {
                     Some((_, None)) => None,
-                    Some((_, Some(left))) => sbe::Filter::parse_find(&parsed, left),
-                    None => sbe::Filter::parse_find(&parsed, &s.filter),
+                    Some((_, Some(left))) => {
+                        sbe::Filter::parse_find(&parsed, left, collation.as_ref())
+                    }
+                    None => sbe::Filter::parse_find(&parsed, &s.filter, collation.as_ref()),
                 },
             };
             fetched = seek.as_ref().is_some_and(|sk| sk.fetched);
@@ -3761,7 +3763,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                     && !s.return_key
                     && !s.show_record_id;
             let scan = scan || seek.is_some() || is_merged;
-            let parsed = parsed::parsed_query(&s.filter);
+            let parsed = parsed::parsed_query_under(&s.filter, collation.as_ref());
             // What the index left is parsed already: parsing it again would
             // reorder its clauses (measured 8.2.11, 2026-11-30).
             let left = match &seek {
@@ -3769,8 +3771,8 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 None => Some(s.filter.clone()),
             };
             let filter = match &left {
-                Some(f) if seek.is_some() => sbe::Filter::parse_find(f, f),
-                Some(f) => sbe::Filter::parse_find(&parsed, f),
+                Some(f) if seek.is_some() => sbe::Filter::parse_find(f, f, collation.as_ref()),
+                Some(f) => sbe::Filter::parse_find(&parsed, f, collation.as_ref()),
                 None => None,
             };
             let filtered = s.filter.is_empty() || left.is_none() || filter.is_some() || is_merged;

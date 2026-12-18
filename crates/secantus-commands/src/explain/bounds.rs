@@ -597,10 +597,11 @@ fn type_bounds(v: &Bson, ctx: Ctx) -> Option<(Vec<Interval>, Tight)> {
 /// missing field in or out are rechecked (measured 8.2.11, 2026-10-16). Not
 /// over a multikey field, where `$expr` does not look inside an array.
 fn internal_expr_bounds(op: &str, v: &Bson, ctx: Ctx) -> Option<(Vec<Interval>, Tight)> {
-    if ctx.multikey
-        || matches!(v, Bson::Array(_))
-        || (has_string(v) && (ctx.collated || !ctx.plain_strings))
-    {
+    // A string is bounded by the index's own keys: the plain index's under
+    // no collation, a collated index's under the query's collation when it
+    // is the index's (measured 8.2.11: `(CollationKey(0x57140106), MaxKey]`,
+    // RM-10083); another collation's cannot bound it.
+    if ctx.multikey || matches!(v, Bson::Array(_)) || (has_string(v) && ctx.collated) {
         return None;
     }
     let null = matches!(v, Bson::Null);
