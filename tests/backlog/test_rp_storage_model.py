@@ -238,6 +238,7 @@ def test_a_row_mongodb_wrote_before_a_crash_comes_back_without_its_header(
     import pymongo
 
     from tests.backlog.conftest import _RS_BANNER, RS_BINARY, SPAWN_KWARGS
+    from tests.server_pipes import watch_server
     from tests.test_rust_pgserver_slice import _Server
 
     home = tmp_path / "store"
@@ -254,6 +255,8 @@ def test_a_row_mongodb_wrote_before_a_crash_comes_back_without_its_header(
         text=True,
         **SPAWN_KWARGS,
     )
+    # Stopped, and its store removed, if this process goes first (RM-897).
+    watch_server(proc, home)
     try:
         assert proc.stdout is not None
         m = None
