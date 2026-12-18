@@ -1123,10 +1123,18 @@ pub(super) fn sorted_for(
     slots: &mut Slots,
     group: Option<&BTreeSet<String>>,
 ) -> Option<(Under, Vec<(String, Slot)>)> {
-    let p = match spec.filter(|p| !p.is_empty()) {
-        Some(spec) => Some(projection(spec)?),
-        None => None,
+    // A projection that computes fields sits over the sort, which orders by
+    // the documents' own fields (RM-10077).
+    let (p, cp) = match spec.filter(|p| !p.is_empty()) {
+        Some(spec) => match projection(spec) {
+            Some(p) => (Some(p), None),
+            None => (None, Some(computed(spec)?)),
+        },
+        None => (None, None),
     };
+    if cp.is_some() && (collated || group.is_some() || (front.skip > 0 && front.limited())) {
+        return None;
+    }
     if front.seek.as_ref().is_some_and(|s| s.skip_under.is_none())
         || keys.is_empty()
         || keys
@@ -1179,6 +1187,9 @@ pub(super) fn sorted_for(
             continue;
         }
         read.remove(*root);
+    }
+    if let Some(cp) = &cp {
+        read.extend(cp.reads());
     }
     if let Some(field) = p.as_ref().and_then(Projection::single) {
         read.insert(field.name.clone());
@@ -1456,12 +1467,31 @@ pub(super) fn sorted_for(
         }
         (limit, _) => (limit, None),
     };
-    let outputs: Vec<Slot> = match group {
-        Some(reads) => reads
+    let outputs: Vec<Slot> = match (group, &cp) {
+        (Some(reads), _) => reads
             .iter()
             .map(|f| fields.iter().find(|(n, _)| n == f).map(|(_, s)| *s))
             .collect::<Option<_>>()?,
-        None => vec![carried],
+        // What the computing projection reads after the sort: the record,
+        // or the one field it keeps, and each field it computes from, in
+        // slot order (measured 8.2.11, 2026-12-18).
+        (None, Some(cp)) => {
+            let mut out = BTreeSet::new();
+            match (cp.kept.len(), cp.single()) {
+                (_, Some(field)) => {
+                    out.insert(fields.iter().find(|(n, _)| *n == field.name)?.1);
+                }
+                (0, None) => {}
+                _ => {
+                    out.insert(record);
+                }
+            }
+            for name in cp.reads() {
+                out.insert(fields.iter().find(|(n, _)| *n == name)?.1);
+            }
+            out.into_iter().collect()
+        }
+        (None, None) => vec![carried],
     };
     let root = Stage::Sort {
         node,
@@ -1504,11 +1534,12 @@ pub(super) fn sorted_for(
         (root, sort)
     };
     let top = node + u32::from(skip.is_some());
-    let (root, result, query_plan) = match after {
-        Some(p) => p.stage(&fields, record, top + 1, slots, root, query_plan)?,
-        None => (root, carried, query_plan),
+    let (root, result, query_plan) = match (after, &cp) {
+        (Some(p), _) => p.stage(&fields, record, top + 1, slots, root, query_plan)?,
+        (None, Some(cp)) => cp.stage(&fields, record, top + 1, slots, root, query_plan)?,
+        (None, None) => (root, carried, query_plan),
     };
-    let top = top + u32::from(after.is_some());
+    let top = top + u32::from(after.is_some() || cp.is_some());
     // `let_frame` is the second frame after those taken so far.
     let paged = front.skip > 0 && front.limited();
     Some((
@@ -1870,9 +1901,12 @@ pub(super) fn build_sorted_below(
     if distinct.len() != keys.len() {
         return None;
     }
-    let p = match spec.filter(|p| !p.is_empty()) {
-        Some(spec) => Some(projection(spec)?),
-        None => None,
+    let (p, cp) = match spec.filter(|p| !p.is_empty()) {
+        Some(spec) => match projection(spec) {
+            Some(p) => (Some(p), None),
+            None => (None, Some(computed(spec)?)),
+        },
+        None => (None, None),
     };
     if p.as_ref().is_some_and(Projection::nested) {
         return None;
@@ -1923,6 +1957,11 @@ pub(super) fn build_sorted_below(
     let mut scan_fields = Vec::new();
     if let Some(field) = p.as_ref().and_then(Projection::single) {
         scan_fields.push((field.name.clone(), slots.next()));
+    }
+    if let Some(cp) = &cp {
+        for name in cp.reads() {
+            scan_fields.push((name, slots.next()));
+        }
     }
     let mut outputs: Vec<Slot> = vec![record_id, ident, key, snapshot];
     outputs.extend(columns.iter().map(|(_, s)| *s));
@@ -2014,6 +2053,19 @@ pub(super) fn build_sorted_below(
     let mut result = record;
     if let Some(p) = &p {
         let (r, out, plan) = p.stage(
+            &scan_fields,
+            record,
+            fetch_node + 1,
+            &mut slots,
+            root,
+            query_plan,
+        )?;
+        root = r;
+        result = out;
+        query_plan = plan;
+    }
+    if let Some(cp) = &cp {
+        let (r, out, plan) = cp.stage(
             &scan_fields,
             record,
             fetch_node + 1,
