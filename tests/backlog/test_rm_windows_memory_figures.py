@@ -142,8 +142,8 @@ def _window(db: Any, coll: str, output: dict) -> Any:
 @pytest.mark.backlog_fixed("RM-10036")
 def test_each_window_function_counts_its_own_size(rust_mongo: Any, mongod: Any) -> None:
     """A window that only grows, and one that drops documents, over one
-    document and twelve. The functions and windows left out are RM-10050's
-    and RM-10051's, wrong on every platform."""
+    document and twelve. The functions and windows left out were wrong on
+    every platform; RM-10050's and RM-10051's tests below cover them."""
     ours, theirs = _load(rust_mongo), _load(mongod)
     whole, sliding = ["unbounded", "unbounded"], [-1, 1]
     cases = {
@@ -218,7 +218,33 @@ def test_code_with_a_scope_counts_its_holder(rust_mongo: Any, mongod: Any) -> No
     assert sizes["ours"] == sizes["theirs"]
 
 
-@pytest.mark.backlog("RM-10050")
+def _load_more(db: Any) -> None:
+    """Beside `_load`'s: strings, which a `Value` keeps on the heap; values
+    of mixed types with nulls and a missing field; and a fill field with
+    gaps."""
+    db.s.insert_many(
+        [{"_id": i, "k": i % 2, "n": f"s{i:02d}" * 10, "x": float(i)} for i in range(9)]
+    )
+    mixed = [None, 1, "str", None, 2.5]
+    db.z.insert_many(
+        [
+            {"_id": i, "k": i % 2, "n": mixed[i % 5] if i % 7 else None, "x": None if i % 3 else i}
+            for i in range(14)
+        ]
+    )
+    db.z.insert_one({"_id": 99, "k": 0, "x": 4.0})
+    db.y.insert_many(
+        [
+            {"_id": i, "k": 0, "n": i, "x": float(i) if i in (0, 5, 6, 11) else None}
+            for i in range(12)
+        ]
+    )
+
+
+_SLIDING = ([-1, 1], [0, 0], [-2, 3], [-3, -1], [1, 2])
+
+
+@pytest.mark.backlog_fixed("RM-10050")
 @pytest.mark.parametrize(
     "op",
     [
@@ -230,9 +256,14 @@ def test_code_with_a_scope_counts_its_holder(rust_mongo: Any, mongod: Any) -> No
         "$minN",
         "$maxN",
         "$top",
+        "$bottom",
+        "$topN",
         "$bottomN",
         "$median",
         "$percentile",
+        "$sum",
+        "$stdDevPop",
+        "$stdDevSamp",
     ],
 )
 def test_a_sliding_window_counts_the_function_it_runs(
@@ -240,30 +271,77 @@ def test_a_sliding_window_counts_the_function_it_runs(
 ) -> None:
     """Over `documents: [-1, 1]`, twelve documents: mongod 8.2.11 for Linux
     counts `$addToSet` 256 bytes, `$firstN` 240, `$minN` 264, `$top` 2436 and
-    `$median` 208, where this server sizes each as a `$sum` (360 to 1728)."""
+    `$median` 208, where this server sized each as a `$sum` (360 to 1728).
+    Each is its own size and what it keeps of each value beside its
+    executor's queue, held for a moment with the value entering before the
+    one leaving goes. Strings are counted once by `$sum` (here twice), and a
+    `$stdDevPop` counts its two sums only from its second value (over one
+    document 136, here 488)."""
     ours, theirs = _load(rust_mongo), _load(mongod)
+    _load_more(ours)
+    _load_more(theirs)
     arg = ["$n"] if op in ("$setUnion", "$concatArrays") else _ACCUMULATORS[op]
-    output = {op: arg, "window": {"documents": [-1, 1]}}
-    assert _window(ours, "c", output) == _window(theirs, "c", output)
+    if op == "$percentile":
+        arg = {**arg, "p": [0.5, 0.9]}
+    for coll in ("c", "one", "s", "z"):
+        for window in _SLIDING:
+            output = {op: arg, "window": {"documents": window}}
+            assert _window(ours, coll, output) == _window(theirs, coll, output), (coll, window)
 
 
-@pytest.mark.backlog("RM-10051")
+@pytest.mark.backlog_fixed("RM-10050")
+@pytest.mark.parametrize("op", ["$median", "$percentile", "$addToSet"])
+def test_a_growing_window_counts_what_its_answers_left(
+    rust_mongo: Any, mongod: Any, op: str
+) -> None:
+    """A `$median` up to the current document of twelve: mongod 8.2.11 for
+    Linux 440 (Windows 472), here 384 (392). Each answer merges the digest's
+    buffer into its centroids, so the next value is counted with one double
+    buffered and the centroids merged, not with the buffer a `$group` grows."""
+    ours, theirs = _load(rust_mongo), _load(mongod)
+    _load_more(ours)
+    _load_more(theirs)
+    arg = _ACCUMULATORS[op]
+    for coll in ("c", "one", "z"):
+        for window in (["unbounded", "current"], ["unbounded", 2], ["unbounded", "unbounded"]):
+            output = {op: arg, "window": {"documents": window}}
+            assert _window(ours, coll, output) == _window(theirs, coll, output), (coll, window)
+
+
+@pytest.mark.backlog_fixed("RM-10051")
 @pytest.mark.parametrize(
     "output",
     [
         {"$linearFill": "$x"},
         {"$first": "$n", "window": {"documents": ["unbounded", "current"]}},
         {"$last": "$n", "window": {"documents": ["unbounded", "current"]}},
+        {"$first": "$n", "window": {"documents": ["unbounded", 2]}},
         {"$documentNumber": {}},
     ],
-    ids=["linearFill", "first", "last", "documentNumber"],
+    ids=["linearFill", "first", "last", "firstAhead", "documentNumber"],
 )
 def test_a_window_stage_counts_the_documents_it_caches(
     rust_mongo: Any, mongod: Any, output: dict
 ) -> None:
     """Over twelve documents mongod 8.2.11 (Linux and Windows) holds 573 bytes
     for a `$linearFill` and 2292 for a `$first` or `$last` up to the current
-    document; this server 2292 and 382. A `$documentNumber`'s cache is 40
-    bytes a document too large."""
+    document; this server held 2292 and 382. A `$documentNumber`'s cache was
+    40 bytes a document too large: it counted the empty sort key, not the
+    one its `$sort` gave."""
     ours, theirs = _load(rust_mongo), _load(mongod)
-    assert _window(ours, "c", output) == _window(theirs, "c", output)
+    _load_more(ours)
+    _load_more(theirs)
+    for coll in ("c", "y", "z", "one"):
+        for by in (None, "$k"):
+            spec = {
+                "sortBy": {"_id": 1} if coll in ("y", "z") else {"n": 1},
+                "output": {"r": output},
+            }
+            if by:
+                spec["partitionBy"] = by
+            pipeline = [{"$setWindowFields": spec}]
+            got = [
+                _stage(db, coll, pipeline, "$_internalSetWindowFields", _WINDOW_FIELDS)
+                for db in (ours, theirs)
+            ]
+            assert got[0] == got[1], (coll, by)

@@ -708,6 +708,10 @@ fn window_fields_each(
         // value: a window that does not move (the whole partition, say) is
         // computed once, not once per document.
         let mut last_window: Vec<Option<(i64, i64, Bson)>> = vec![None; compiled.len()];
+        let filled: Vec<Option<Vec<bool>>> = compiled
+            .iter()
+            .map(|c| filled_slots(c, &slots, &docs, vars))
+            .collect();
         let mut scalers: Vec<ScalerState> =
             compiled.iter().map(|_| ScalerState::default()).collect();
         for (pos, &orig_i) in slots.iter().enumerate() {
@@ -720,8 +724,15 @@ fn window_fields_each(
                 // window 33 for 31, a partition's total its partition and
                 // one more).
                 let mut asked = pos as i64 + 1;
-                for c in &compiled {
-                    let (_, hi) = reach(c, pos, n, range_vals.as_deref(), range_dates.as_deref())?;
+                for (c, filled) in compiled.iter().zip(&filled) {
+                    let (_, hi) = reach(
+                        c,
+                        pos,
+                        n,
+                        range_vals.as_deref(),
+                        range_dates.as_deref(),
+                        filled.as_deref(),
+                    )?;
                     asked = asked.max(hi);
                 }
                 let asked = usize::try_from(asked).unwrap_or(0).min(n);
@@ -900,6 +911,7 @@ fn reach(
     n: usize,
     range_vals: Option<&[f64]>,
     range_dates: Option<&[f64]>,
+    filled: Option<&[bool]>,
 ) -> R<(usize, i64)> {
     let last = (n - 1) as i64;
     let p = pos as i64;
@@ -907,8 +919,22 @@ fn reach(
     if RANK_FUNCS.contains(&c.op) || matches!(c.op, "$expMovingAvg" | "$locf") {
         return Ok((pos, p));
     }
+    // `$linearFill` expires by hand (`kManual`): a document with a value
+    // lets go of those before it, so the one it needs most is the last with
+    // a value; a document with none reads ahead to the next with one, or
+    // past the partition's end, but only once some document before it had
+    // one to fill from (`WindowFunctionExecLinearFill::getNext`, r8.2.11;
+    // RM-10051: twelve documents with values hold three).
     if c.op == "$linearFill" {
-        return Ok((pos, last));
+        let Some(filled) = filled else {
+            return Ok((pos, last));
+        };
+        let from = filled[..pos].iter().rposition(|f| *f).unwrap_or(0);
+        if filled[pos] || !filled[..pos].contains(&true) {
+            return Ok((from, p));
+        }
+        let next = filled[pos + 1..].iter().position(|f| *f);
+        return Ok((from, next.map_or(last + 1, |k| p + 1 + k as i64)));
     }
     if c.op == "$shift" {
         let by = c
@@ -990,17 +1016,47 @@ fn reach(
         };
         return Ok((keep, hi.max(p)));
     }
-    // `$derivative` reads its window's endpoints through a `kEndpoints`
-    // accessor, which lets go only of what lies left of the endpoint it
-    // found the time before -- with no lower end, nothing (measured 8.2.11,
-    // RM-618: ten documents hold ten, `[-3, 3]` eight, `[0, 0]` three).
-    if range
-        || c.op == "$derivative"
-        || (matches!(c.op, "$first" | "$last") && window_removes(Some(w)))
-    {
+    // `$derivative`, `$first` and `$last` read their window's endpoints
+    // through a `kEndpoints` accessor, which lets go only of what lies left
+    // of the endpoint it found the time before -- with no lower end,
+    // nothing (measured 8.2.11, RM-618: ten documents hold ten, `[-3, 3]`
+    // eight, `[0, 0]` three; RM-10051: a `$first` up to the current
+    // document of twelve holds all twelve).
+    if range || matches!(c.op, "$derivative" | "$first" | "$last") {
         return Ok((clamp((lo - 1).min(p)), hi.max(p)));
     }
-    Ok((pos, hi.max(p)))
+    // A window that drops documents reads its upper end and expires what
+    // lies left of it, so one that ends behind the document answered keeps
+    // the document it read last until the next advance has read another
+    // (RM-10051, 8.2.11 Linux and Windows: a `[-3, -1]` window over twelve
+    // documents holds three at once, `[-1, 1]` two).
+    let behind = match upper {
+        Some(Bson::Int32(k)) if *k < 0 => clamp(p + i64::from(*k)),
+        Some(Bson::Int64(k)) if *k < 0 => clamp(p + k),
+        _ => pos,
+    };
+    Ok((behind, hi.max(p)))
+}
+
+/// For a `$linearFill`, whether each document has a value to fill from:
+/// one that is not nullish.
+fn filled_slots(
+    c: &OutField,
+    slots: &[usize],
+    docs: &[Document],
+    vars: &Vars,
+) -> Option<Vec<bool>> {
+    (c.op == "$linearFill").then(|| {
+        slots
+            .iter()
+            .map(|&i| {
+                !matches!(
+                    expressions::evaluate(&docs[i], c.arg, vars),
+                    Ok(Bson::Null | Bson::Undefined) | Err(_)
+                )
+            })
+            .collect()
+    })
 }
 
 /// What one window function holds while `pos` is answered, as mongod's
@@ -1031,12 +1087,23 @@ enum FunctionMemory {
     Removable {
         base: usize,
         sizes: Vec<Option<usize>>,
-        /// The window it answered last, as `(from, upto)`.
+        /// The window it answered last, as `(from, upto)`; `None` before
+        /// its first answer and while its window was empty.
         last: Option<(usize, usize)>,
+        /// `$stdDevPop` / `$stdDevSamp`: their own size counts their two
+        /// sums only from their second value on.
+        std_dev: Option<StdDevCount>,
+        /// What the values in that window count.
+        values: usize,
     },
+    /// A function that only grows: the accumulator `$group` runs, counted
+    /// as `$group` counts it, measured when a value is added
+    /// (`WindowFunctionExecNonRemovableCommon` sets its tracker after
+    /// `updateWindow` only). `held` is that measure.
     Growing {
         acc: group::Acc,
         fed: usize,
+        held: usize,
     },
     /// `AccumulatorExpMovingAvg`: its own size alone, whatever it averages
     /// (136, measured macOS 8.2.1 over ints, decimals and missing values;
@@ -1064,6 +1131,88 @@ enum FunctionMemory {
         fed: usize,
         points: usize,
     },
+}
+
+/// What `WindowFunctionStdDev` has been given: it counts its two
+/// `AccumulatorSum`s from its second value on (`update` sets its tracker
+/// only past the first) and drops them when its window empties (`reset`;
+/// r8.2.11, RM-10050: over one document 136, not 472 and the value).
+#[derive(Clone, Copy)]
+struct StdDevCount {
+    count: i64,
+    summed: bool,
+}
+
+impl StdDevCount {
+    /// `WindowFunctionStdDev::update`: a value that is not a finite number
+    /// leaves the count as it was.
+    fn update(&mut self, v: &Bson, quantity: i64) {
+        let finite = match v {
+            Bson::Int32(_) | Bson::Int64(_) => true,
+            Bson::Double(d) => d.is_finite(),
+            Bson::Decimal128(_) => matches!(decimal::from_bson(v), Some(decimal::Dec::Fin { .. })),
+            _ => false,
+        };
+        if !finite {
+            return;
+        }
+        if self.count == 0 {
+            self.count = 1;
+        } else if self.count + quantity == 0 {
+            self.count = 0;
+            self.summed = false;
+        } else {
+            self.count += quantity;
+            self.summed = true;
+        }
+    }
+}
+
+/// `sizeof(WindowFunctionState)` ([`crate::memlimit::Layout`]).
+const STATE: usize = crate::memlimit::LAYOUT.window_function_state;
+/// `sizeof(std::vector<T>)` and of `boost::container::vector`, every build.
+const VECTOR: usize = 24;
+/// `sizeof(WindowFunctionStdDev)`: the state, two pointers to its sums, a
+/// count and a flag (Linux 120, Windows 152; RM-10050).
+const STD_DEV_ALONE: usize =
+    crate::memlimit::LAYOUT.removable_std_dev - 2 * crate::memlimit::LAYOUT.sum;
+
+/// How many percentiles a `$percentile` asks for.
+fn percentiles(arg: &Bson) -> usize {
+    arg.as_document()
+        .and_then(|d| d.get_array("p").ok())
+        .map_or(0, Vec::len)
+}
+
+/// What a removable function and its executor count for `v` in its window
+/// (RM-10050, r8.2.11): the executor's queue holds every value at its size
+/// (`WindowFunctionExecRemovable::addValue`), and the functions that keep
+/// values count them again, each as it keeps them -- `$min` / `$max` (and
+/// `$minN` / `$maxN`, `$minMaxScaler`) any that is not nullish, `$addToSet`,
+/// `$push`, `$firstN` / `$lastN` and `$integral` every one, `$setUnion`
+/// each element of its array, `$concatArrays` the array, `$median` /
+/// `$percentile` a double for each number. The others keep none; a value
+/// they hold on the heap counts twice (Linux x86-64 8.2.11, RM-404), a
+/// string not (8.2.11, Linux and Windows, RM-10050).
+fn removable_value_size(op: &str, v: &Bson, missing: bool) -> usize {
+    let size = crate::memlimit::classic_size(v);
+    let nullish = matches!(v, Bson::Null | Bson::Undefined);
+    size + match op {
+        // `WindowFunctionPush::add` skips a missing value; the queue keeps it.
+        "$push" if missing => 0,
+        "$addToSet" | "$push" | "$integral" | "$firstN" | "$lastN" => size,
+        "$min" | "$max" | "$minN" | "$maxN" | MIN_MAX_SCALER if !nullish => size,
+        "$setUnion" => match v {
+            Bson::Array(a) => a.iter().map(crate::memlimit::classic_size).sum(),
+            _ => 0,
+        },
+        "$concatArrays" if matches!(v, Bson::Array(_)) => size,
+        "$median" | "$percentile" if is_numeric(v) => std::mem::size_of::<f64>(),
+        "$covariancePop" | "$covarianceSamp" | "$min" | "$max" | "$minN" | "$maxN"
+        | MIN_MAX_SCALER | "$concatArrays" | "$median" | "$percentile" => 0,
+        _ if size > 16 && !matches!(v, Bson::String(_)) => size,
+        _ => 0,
+    }
 }
 
 /// `AccumulatorExpMovingAvg`'s size (RM-404).
@@ -1095,7 +1244,10 @@ fn function_input(c: &OutField, doc: &Document, sort_field: Option<&str>, vars: 
         let x = sort_field.map_or(Bson::Null, |f| field_value(doc, f));
         return Bson::Array(vec![x, input]);
     }
-    if c.op == MIN_MAX_SCALER {
+    if matches!(
+        c.op,
+        MIN_MAX_SCALER | "$firstN" | "$lastN" | "$minN" | "$maxN" | "$median" | "$percentile"
+    ) {
         return c
             .arg
             .as_document()
@@ -1167,18 +1319,36 @@ impl FunctionMemory {
                     "$covariancePop" | "$covarianceSamp" => REMOVABLE_COVARIANCE,
                     "$avg" => crate::memlimit::LAYOUT.removable_avg,
                     "$push" => crate::memlimit::LAYOUT.removable_push,
-                    "$stdDevPop" | "$stdDevSamp" => crate::memlimit::LAYOUT.removable_std_dev,
                     "$min" | "$max" => crate::memlimit::LAYOUT.removable_min_max,
                     MIN_MAX_SCALER => crate::memlimit::LAYOUT.removable_min_max + MIN_AND_MAX,
+                    // A multiset of values, as `$min`'s; `$minN` / `$maxN`
+                    // and `n` beside it (RM-10050).
+                    "$addToSet" | "$setUnion" => crate::memlimit::LAYOUT.removable_min_max,
+                    "$minN" | "$maxN" => crate::memlimit::LAYOUT.removable_min_max + 8,
+                    "$firstN" | "$lastN" => STATE + VECTOR + 8,
+                    "$concatArrays" => STATE + crate::memlimit::LAYOUT.deque + 8,
+                    "$median" => STATE + VECTOR + 8,
+                    // And its `ps`, a vector copied to their number.
+                    "$percentile" => STATE + 2 * VECTOR + 8 + 8 * percentiles(c.arg),
+                    "$top" | "$bottom" | "$topN" | "$bottomN" => {
+                        STATE + 2 * crate::memlimit::LAYOUT.top_bottom_n
+                    }
+                    "$stdDevPop" | "$stdDevSamp" => STD_DEV_ALONE,
                     _ => crate::memlimit::LAYOUT.removable,
                 },
                 sizes: Vec::new(),
                 last: None,
+                std_dev: matches!(c.op, "$stdDevPop" | "$stdDevSamp").then_some(StdDevCount {
+                    count: 0,
+                    summed: false,
+                }),
+                values: 0,
             });
         }
         Ok(FunctionMemory::Growing {
             acc: group::new_acc(c.op)?,
             fed: 0,
+            held: 0,
         })
     }
 
@@ -1226,7 +1396,13 @@ impl FunctionMemory {
                 };
                 (held, held)
             }
-            FunctionMemory::Removable { base, sizes, last } => {
+            FunctionMemory::Removable {
+                base,
+                sizes,
+                last,
+                std_dev,
+                values,
+            } => {
                 if sizes.is_empty() {
                     sizes.resize(slots.len(), None);
                 }
@@ -1234,63 +1410,90 @@ impl FunctionMemory {
                     if let Some(s) = sizes[i] {
                         return s;
                     }
-                    let v = function_input(c, &docs[slots[i]], sort_field, vars);
-                    let size = crate::memlimit::classic_size(&v);
-                    // `$min` / `$max` keep every value that is not nullish in
-                    // their multiset, beside the executor's queue of all
-                    // (`WindowFunctionMinMaxCommon::add`; RM-404).
-                    let min_max = matches!(c.op, "$min" | "$max" | MIN_MAX_SCALER)
-                        && !matches!(v, Bson::Null | Bson::Undefined);
-                    // `$integral` keeps each point in its own deque beside the
-                    // executor's queue; a covariance keeps none, only the
-                    // queue does (RM-509, measured macOS 8.2.11).
-                    let s = if COVARIANCE_OPS.contains(&c.op) {
-                        size
-                    } else if size > 16 || c.op == "$push" || c.op == "$integral" || min_max {
-                        2 * size
+                    let s = if matches!(c.op, "$top" | "$bottom" | "$topN" | "$bottomN") {
+                        group::window_top_bottom_sizes(c.arg, &docs[slots[i]], vars).unwrap_or(0)
                     } else {
-                        size
+                        let doc = &docs[slots[i]];
+                        let missing = c.op == "$push"
+                            && matches!(group::eval_or_missing(c.arg, doc, vars), Ok(None));
+                        removable_value_size(
+                            c.op,
+                            &function_input(c, doc, sort_field, vars),
+                            missing,
+                        )
                     };
                     sizes[i] = Some(s);
                     s
                 };
+                // The executor adds the values entering its window, then
+                // removes those leaving, so for a moment it holds both:
+                // mongod's tracker keeps that as its maximum, while its
+                // budget is checked once the update is done (measured 8.2.1
+                // and 8.2.11: a `[-5, 5]` `$sum` of ints peaks at 12 values).
                 let end = slots.len() - 1;
-                let mut held = *base;
-                for i in from..=upto.min(end) {
-                    held += value_size(i);
-                }
-                // The values leaving, still held while the entering ones
-                // went in: only when some entered.
-                let mut peak = held;
-                if let Some((was_from, was_upto)) = *last {
-                    if upto.min(end) > was_upto.min(end) {
-                        for i in was_from..=was_upto.min(end) {
-                            if i < from || i > upto {
-                                peak += value_size(i);
-                            }
-                        }
+                let now = (!empty && from <= end).then_some((from, upto.min(end)));
+                let inside =
+                    |w: Option<(usize, usize)>, i: usize| w.is_some_and(|(a, b)| a <= i && i <= b);
+                let was = *last;
+                let entering: Vec<usize> = now
+                    .map(|(a, b)| (a..=b).filter(|&i| !inside(was, i)).collect())
+                    .unwrap_or_default();
+                let leaving: Vec<usize> = was
+                    .map(|(a, b)| (a..=b).filter(|&i| !inside(now, i)).collect())
+                    .unwrap_or_default();
+                let own = |count: &mut Option<StdDevCount>, i: usize, quantity: i64| {
+                    if let Some(count) = count {
+                        count.update(
+                            &function_input(c, &docs[slots[i]], sort_field, vars),
+                            quantity,
+                        );
                     }
+                };
+                for &i in &entering {
+                    own(&mut *std_dev, i, 1);
+                    *values += value_size(i);
                 }
-                *last = Some((from, upto));
-                (held, peak)
+                let base = *base;
+                let size_of = |count: &Option<StdDevCount>| match count {
+                    Some(StdDevCount { summed: true, .. }) => {
+                        base + 2 * crate::memlimit::LAYOUT.sum
+                    }
+                    _ => base,
+                };
+                let peak = size_of(&*std_dev) + *values;
+                for &i in &leaving {
+                    own(&mut *std_dev, i, -1);
+                    *values -= value_size(i);
+                }
+                *last = now;
+                let held = size_of(&*std_dev) + *values;
+                (held, if entering.is_empty() { held } else { peak })
             }
-            FunctionMemory::Growing { acc, fed } => {
+            FunctionMemory::Growing { acc, fed, held } => {
                 // A window that has held no document yet (no lower end and
                 // an upper end before the partition's first) gives the
                 // accumulator nothing, and mongod counts it as 0 until it
                 // does (RM-619, measured macOS 8.2.11).
+                let before = (*fed, group::values_taken(acc));
                 if !empty {
                     while *fed <= upto && *fed < slots.len() {
                         group::apply_acc(acc, c.arg, &docs[slots[*fed]], vars)?;
                         *fed += 1;
                     }
                 }
-                let held = if *fed == 0 {
-                    0
-                } else {
-                    group::acc_memory_classic(acc)
+                let moved = match (before.1, group::values_taken(acc)) {
+                    (Some(was), Some(now)) => now > was,
+                    _ => *fed > before.0,
                 };
-                (held, held)
+                if moved {
+                    *held = group::acc_memory_classic(acc);
+                }
+                // The answer is the accumulator's value, and a `$median`'s
+                // merges what its digest buffered: the next value is
+                // counted with the merged centroids (RM-10050, 8.2.11: up
+                // to the current document of twelve, 256 + 8 + 11 x 16).
+                group::answered(acc);
+                (*held, *held)
             }
             FunctionMemory::ExpMovingAvg => (EXP_MOVING_AVG, EXP_MOVING_AVG),
             FunctionMemory::Locf { last, fed } => {
@@ -1759,6 +1962,10 @@ fn run_cache(
     // What each function holds before its first answer: a removable one its
     // own size (`WindowFunctionExecRemovable` sets it on construction and on
     // `reset`), the others nothing (r8.2.1; measured 8.2.11, RM-510).
+    let filled: Vec<Option<Vec<bool>>> = compiled
+        .iter()
+        .map(|c| filled_slots(c, slots, docs, vars))
+        .collect();
     let mut held_before: Vec<usize> = functions.iter().map(FunctionMemory::at_start).collect();
     let mut outside_before = token.bytes(false) + held_before.iter().sum::<usize>();
     for pos in 0..n {
@@ -1766,8 +1973,8 @@ fn run_cache(
         let mut reads = Vec::with_capacity(compiled.len());
         let mut empties = Vec::with_capacity(compiled.len());
         let mut reaches = Vec::with_capacity(compiled.len());
-        for c in compiled {
-            let hi = reach(c, pos, n, range_vals, range_dates)?.1;
+        for (c, filled) in compiled.iter().zip(&filled) {
+            let hi = reach(c, pos, n, range_vals, range_dates, filled.as_deref())?.1;
             reaches.push(hi);
             ahead = ahead.max(hi);
             // A function reads its window, not the iterator's look-ahead.
@@ -1849,8 +2056,9 @@ fn run_cache(
         if pos + 1 < n {
             read_to(&mut cache, pos + 1, spill, outside, &mut stats.total)?;
             let mut keep = pos + 1;
-            for c in compiled {
-                keep = keep.min(reach(c, pos + 1, n, range_vals, range_dates)?.0);
+            for (c, filled) in compiled.iter().zip(&filled) {
+                keep =
+                    keep.min(reach(c, pos + 1, n, range_vals, range_dates, filled.as_deref())?.0);
             }
             while cache.held.front().is_some_and(|(i, _)| *i < keep) {
                 let (_, s) = cache.held.pop_front().expect("a front");
