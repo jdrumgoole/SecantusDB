@@ -55,7 +55,33 @@ pub(crate) fn sort_key(v: &Bson) -> Vec<u8> {
         key.push(0x80);
         return key;
     }
-    encode_value(v, None).unwrap_or_default()
+    // Strings order by the collation of the index being bounded, when it has
+    // one ([`index_collation`]); a scan's own order is by code point.
+    let collation = INDEX_COLLATION.with(|c| c.borrow().clone());
+    encode_value(v, collation.as_ref()).unwrap_or_default()
+}
+
+thread_local! {
+    static INDEX_COLLATION: std::cell::RefCell<Option<secantus_core::collation::Collation>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Restores the collation [`index_collation`] replaced.
+#[must_use]
+pub(crate) struct IndexCollation(Option<secantus_core::collation::Collation>);
+
+impl Drop for IndexCollation {
+    fn drop(&mut self) {
+        INDEX_COLLATION.with(|c| *c.borrow_mut() = self.0.take());
+    }
+}
+
+/// Order the intervals built while the guard lives by `collation`, a
+/// collated index's (RM-1087); `None` orders by code point.
+pub(crate) fn index_collation(
+    collation: Option<&secantus_core::collation::Collation>,
+) -> IndexCollation {
+    IndexCollation(INDEX_COLLATION.with(|c| c.replace(collation.cloned())))
 }
 
 pub(crate) fn cmp(a: &Bson, b: &Bson) -> Ordering {
@@ -911,6 +937,47 @@ pub(crate) fn render_key_pattern(key: &Document) -> String {
 /// the scan meets this field's keys from high to low: a descending field
 /// scanned forward, or an ascending one scanned backward.
 pub(crate) fn render_bounds(list: &[Interval], reversed: bool) -> Vec<Bson> {
+    render_bounds_under(list, reversed, None)
+}
+
+/// A bound of a collated index: a string is its collation key,
+/// `CollationKey(0x57160106)` (lower case), and a string inside a document
+/// or an array is the key's bytes, as mongod prints the bounds it scans by.
+/// `start`: the bound is the low end of a range, where the empty string that
+/// starts the string bracket is the empty key, `CollationKey(0x)`, while an
+/// equality to the empty string is `CollationKey(0x01)` (measured 8.2.11,
+/// RM-1087).
+fn render_collated(
+    v: &Bson,
+    start: bool,
+    collation: Option<&secantus_core::collation::Collation>,
+) -> Vec<u8> {
+    let Some(c) = collation else {
+        return render_bytes(v);
+    };
+    match v {
+        Bson::String(s) => {
+            let key = if start && s.is_empty() {
+                Vec::new()
+            } else {
+                secantus_core::collation::sort_key(s, c)
+            };
+            let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+            format!("CollationKey(0x{hex})").into_bytes()
+        }
+        Bson::Document(_) | Bson::Array(_) => {
+            render_bytes(&secantus_core::collation::comparison_key(v, c))
+        }
+        _ => render_bytes(v),
+    }
+}
+
+/// [`render_bounds`] over an index with `collation`.
+pub(crate) fn render_bounds_under(
+    list: &[Interval],
+    reversed: bool,
+    collation: Option<&secantus_core::collation::Collation>,
+) -> Vec<Bson> {
     // Built as bytes: a bound on a string that is not UTF-8 shows its bytes,
     // as mongod's does (RM-222).
     let one = |i: &Interval| {
@@ -929,10 +996,15 @@ pub(crate) fn render_bounds(list: &[Interval], reversed: bool) -> Vec<Bson> {
                 if i.hi_incl { b']' } else { b')' },
             )
         };
+        // A range's low end; a point is its own.
+        // that is the string bracket's start, `$lt` / `$lte`'s, when the
+        // range ends inside the bracket, and not `$gte: ""`'s own bound.
+        let low =
+            |v: &Bson| std::ptr::eq(v, &i.lo) && matches!(&i.hi, Bson::String(_)) && !i.is_point();
         let mut s = vec![open];
-        s.extend(render_bytes(a));
+        s.extend(render_collated(a, low(a), collation));
         s.extend_from_slice(b", ");
-        s.extend(render_bytes(b));
+        s.extend(render_collated(b, low(b), collation));
         s.push(close);
         crate::bsondoc::string_from_bytes(s)
     };

@@ -121,13 +121,71 @@ fn constant(v: &Option<Bson>) -> String {
             let more = if was_cut { " ... " } else { "" };
             format!("/{pattern}{more}/{}", re.options)
         }
+        Some(v @ (Bson::Document(_) | Bson::Array(_))) => container(v, 1),
         Some(other) => other.to_string(),
     }
+}
+
+/// How many elements or fields, and how many levels, a printed container
+/// shows before `...` (`PrintOptions::kDefaultArrayObjectOrNestingMaxDepth`).
+const CONTAINER_DEPTH: usize = 10;
+
+/// A document or an array as `ValuePrinter::writeObjectToStream` and
+/// `writeArrayToStream` write it (r8.2.11, `value_printer.cpp`): `{"c" : 1}`
+/// and `[1, 2]`, ten elements and ten levels at most, then `...`. The
+/// depth is the printer's: a container element raises it for the rest of
+/// the loop, its siblings' included.
+fn container(v: &Bson, mut depth: usize) -> String {
+    let (open, close, items): (char, char, Vec<(Option<&str>, &Bson)>) = match v {
+        Bson::Array(a) => ('[', ']', a.iter().map(|e| (None, e)).collect()),
+        Bson::Document(d) => (
+            '{',
+            '}',
+            d.iter().map(|(k, e)| (Some(k.as_str()), e)).collect(),
+        ),
+        _ => unreachable!("a container is printed"),
+    };
+    let mut out = String::from(open);
+    let mut truncate = true;
+    let mut iter = 0;
+    if !items.is_empty() {
+        let mut at = 0;
+        while iter < CONTAINER_DEPTH && depth < CONTAINER_DEPTH {
+            let (name, e) = items[at];
+            if let Some(name) = name {
+                out.push_str(&format!("\"{name}\" : "));
+            }
+            if matches!(e, Bson::Document(_) | Bson::Array(_)) {
+                depth += 1;
+            }
+            out.push_str(&match e {
+                Bson::Document(_) | Bson::Array(_) => container(e, depth),
+                other => constant(&Some(other.clone())),
+            });
+            at += 1;
+            if at == items.len() {
+                truncate = false;
+                break;
+            }
+            out.push_str(", ");
+            iter += 1;
+        }
+        if truncate || depth > CONTAINER_DEPTH {
+            out.push_str("...");
+        }
+    }
+    out.push(close);
+    out
 }
 
 /// A double as a `std::stringstream` at `max_digits10` (17) precision
 /// writes it: C's `%.17g`.
 fn g17(d: f64) -> String {
+    gp(d, 17)
+}
+
+/// A double as C's `%.<prec>g` writes it.
+fn gp(d: f64, prec: usize) -> String {
     if d.is_nan() {
         return "nan".into();
     }
@@ -141,7 +199,7 @@ fn g17(d: f64) -> String {
             "0".into()
         };
     }
-    let sci = format!("{d:.16e}");
+    let sci = format!("{d:.*e}", prec - 1);
     let (mantissa, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
     let exp: i32 = exp.parse().unwrap_or(0);
     let trim = |t: &str| -> String {
@@ -151,11 +209,11 @@ fn g17(d: f64) -> String {
             t.to_string()
         }
     };
-    if !(-4..17).contains(&exp) {
+    if !(-4..prec as i32).contains(&exp) {
         let sign = if exp < 0 { '-' } else { '+' };
         format!("{}e{sign}{:02}", trim(mantissa), exp.abs())
     } else {
-        let decimals = (16 - exp).max(0) as usize;
+        let decimals = (prec as i32 - 1 - exp).max(0) as usize;
         trim(&format!("{d:.decimals$}"))
     }
 }
@@ -326,6 +384,9 @@ pub(super) fn in_list(values: &[Bson]) -> Option<String> {
 /// an int64 with no suffix, a double with a point or an exponent).
 pub(super) fn list_value(v: &Bson) -> Option<String> {
     Some(match v {
+        // A document or an array as `BSONElement::toString(false)` writes
+        // it (measured 8.2.11): `{ c: 2.0, d: [ 1, "x" ] }`.
+        Bson::Document(_) | Bson::Array(_) => nested_text(v)?,
         Bson::Null => "null".to_string(),
         Bson::Boolean(b) => b.to_string(),
         Bson::Int32(n) => n.to_string(),
@@ -359,6 +420,41 @@ pub(super) fn list_value(v: &Bson) -> Option<String> {
                 format!("\"{}...\"", s.get(..150)?)
             }
         }
+        _ => return None,
+    })
+}
+
+/// A value inside a document or an array of an `InList`, as
+/// `BSONObj::toString` writes it: names unquoted, `, ` between members,
+/// a double with `.0` when whole and at most sixteen digits.
+fn nested_text(v: &Bson) -> Option<String> {
+    Some(match v {
+        Bson::Document(d) if d.is_empty() => "{}".to_string(),
+        Bson::Document(d) => {
+            let mut parts = Vec::with_capacity(d.len());
+            for (k, e) in d {
+                if k.is_empty() || k.contains(['"', '\\']) || k.chars().any(char::is_control) {
+                    return None;
+                }
+                parts.push(format!("{k}: {}", nested_text(e)?));
+            }
+            format!("{{ {} }}", parts.join(", "))
+        }
+        Bson::Array(a) if a.is_empty() => "[]".to_string(),
+        Bson::Array(a) => {
+            let parts: Option<Vec<String>> = a.iter().map(nested_text).collect();
+            format!("[ {} ]", parts?.join(", "))
+        }
+        Bson::Double(d) if d.is_finite() => {
+            let text = gp(*d, 16);
+            if text.contains(['.', 'e']) {
+                text
+            } else {
+                format!("{text}.0")
+            }
+        }
+        Bson::Null | Bson::Boolean(_) | Bson::Int32(_) | Bson::Int64(_) => list_value(v)?,
+        Bson::String(s) if s.len() < 150 => list_value(v)?,
         _ => return None,
     })
 }
@@ -1252,7 +1348,8 @@ fn spec_field(f: &super::expr::SpecField, open: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{g17, shown_bounds};
+    use super::{constant, g17, list_value, shown_bounds};
+    use bson::{doc, Bson};
 
     /// mongod 8.2.11 prints an `ixscan_generic`'s bounds whole up to 160
     /// characters and cut to 160, then `"...`, past that (RM-827).
@@ -1267,6 +1364,72 @@ mod tests {
             shown_bounds(&"x".repeat(161)),
             format!("\"{}\"...", "x".repeat(160))
         );
+    }
+
+    /// What mongod 8.2.11 prints for a document or an array constant
+    /// (`ValuePrinter`, measured 2026-12-17, RM-1087): ten members and ten
+    /// levels at most, then `...`.
+    #[test]
+    fn containers_print_as_the_value_printer_writes_them() {
+        let text = |v: Bson| constant(&Some(v));
+        assert_eq!(text(Bson::Document(doc! { "c": 1 })), r#"{"c" : 1}"#);
+        assert_eq!(text(Bson::Array(vec![1.into(), 2.into()])), "[1, 2]");
+        assert_eq!(text(Bson::Document(doc! {})), "{}");
+        assert_eq!(text(Bson::Array(vec![])), "[]");
+        assert_eq!(
+            text(Bson::Document(doc! { "x": {}, "y": [] })),
+            r#"{"x" : {}, "y" : []}"#
+        );
+        assert_eq!(
+            text(Bson::Array(vec![
+                1.0.into(),
+                2.5.into(),
+                1e20.into(),
+                0.1.into(),
+                (-0.0).into(),
+            ])),
+            "[1L, 2.5L, 1e+20L, 0.10000000000000001L, -0L]"
+        );
+        assert_eq!(
+            text(Bson::Array(vec![true.into(), Bson::Null, false.into()])),
+            "[true, null, false]"
+        );
+        assert_eq!(
+            text(Bson::Array((1..=13).map(Bson::Int32).collect())),
+            "[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, ...]"
+        );
+        let mut deep = Bson::Int32(1);
+        for _ in 0..11 {
+            deep = Bson::Array(vec![deep]);
+        }
+        assert_eq!(text(deep), "[[[[[[[[[[...]]]]]]]]]]");
+    }
+
+    /// An `InList` member is `BSONElement::toString(false)`: names bare,
+    /// `, ` between members, a double with `.0` when whole.
+    #[test]
+    fn in_list_members_print_as_bson_elements() {
+        let text = |v: Bson| list_value(&v);
+        assert_eq!(
+            text(Bson::Document(doc! { "c": 2.0, "d": 1.5 })).as_deref(),
+            Some("{ c: 2.0, d: 1.5 }")
+        );
+        assert_eq!(
+            text(Bson::Document(
+                doc! { "c": true, "d": Bson::Null, "e": [1, 2, [3]], "f": {} }
+            ))
+            .as_deref(),
+            Some("{ c: true, d: null, e: [ 1, 2, [ 3 ] ], f: {} }")
+        );
+        assert_eq!(
+            text(Bson::Array(vec![1.into(), 2.5.into(), "x".into()])).as_deref(),
+            Some(r#"[ 1, 2.5, "x" ]"#)
+        );
+        assert_eq!(
+            text(Bson::Document(doc! { "c": 123_456_789.123 })).as_deref(),
+            Some("{ c: 123456789.123 }")
+        );
+        assert_eq!(text(Bson::Array(vec![])).as_deref(), Some("[]"));
     }
 
     /// What mongod 8.2.11 prints for a double constant, less its `L`.

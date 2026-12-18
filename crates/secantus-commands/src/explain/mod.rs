@@ -4131,13 +4131,20 @@ fn keys_decide(ix: &node::IxScan) -> bool {
 /// bounds of a plain index on top-level fields that is not sparse or
 /// partial and has no collation or index filter.
 fn fetchable(ix: &node::IxScan) -> bool {
+    fetchable_under(ix, false)
+}
+
+/// [`fetchable`], also an index with a collation when `collated`: a
+/// `find`'s or `$lookup`'s `ixseek` over it takes its seek keys from the
+/// collation's keys (RM-1087).
+fn fetchable_under(ix: &node::IxScan, collated: bool) -> bool {
     let index = &ix.index;
     !(ix.filter.is_some()
         || ix.no_bounds
         || !index.plain
         || index.sparse
         || index.partial.is_some()
-        || index.collation.is_some()
+        || (index.collation.is_some() && !collated)
         || index.fields().iter().any(|(f, _)| f.contains('.')))
 }
 
@@ -4265,6 +4272,7 @@ fn generic_seek(
         skip_under: None,
         intervals: vec![(start.clone(), start)],
         generic: Some((generic, checker)),
+        collated: false,
     })
 }
 
@@ -4413,7 +4421,7 @@ fn find_fetch_seek(plan: &Node) -> Option<sbe::Seek> {
         },
         _ => return None,
     };
-    if !fetchable(ix) {
+    if !fetchable_under(ix, true) {
         return None;
     }
     let mut described = Node::IxScan(ix.clone()).to_doc(None);
@@ -4596,7 +4604,7 @@ fn index_seek(
             };
             parts.push((value, descending));
         }
-        let mut key = crate::key_string::encode_key(&parts, None).ok()?;
+        let mut key = crate::key_string::encode_key(&parts, index.collation.as_ref()).ok()?;
         key.pop();
         key.push(if before { 1 } else { 254 });
         Some(key)
@@ -4651,6 +4659,7 @@ fn index_seek(
         skip_under: None,
         intervals,
         generic: None,
+        collated: false,
     })
 }
 
