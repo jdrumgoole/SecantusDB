@@ -7914,17 +7914,13 @@ impl PgHandler {
                 .map(|(n, _)| n)
                 .collect(),
         );
-        // The texts printed now, not when a statement asks, LAST: the
-        // printer reads this thread's published tables (a column of a user
-        // domain is relabelled only when `domain_base` finds the domain),
-        // and printed before them it read the tables this thread published
-        // for an earlier catalog, or another database, or none on a new
-        // connection's thread. A view over a domain made since then lost
-        // its `(t.dd)::integer` relabel, and the publication was recorded
-        // as current (RP-1231).
-        secantus_pgplan::set_view_defs(self.view_defs());
-        secantus_pgplan::set_view_defs_pretty(self.view_defs_as(1));
-        secantus_pgplan::set_view_defs_marked(self.view_defs_as(2));
+        // A view's `pg_get_viewdef` text is printed when a statement asks
+        // for it (`view_def_of`), as PostgreSQL deparses the rule at each
+        // call, not here for every view three ways (RP-2124). The printer
+        // reads this thread's published tables (a column of a user domain is
+        // relabelled only when `domain_base` finds the domain), and by the
+        // time a statement runs they are the ones published for its catalog
+        // (RP-1231).
         secantus_pgplan::set_index_defs(self.read_in_block(|| self.index_defs()));
         secantus_pgplan::set_trigger_defs(self.trigger_defs());
         secantus_pgplan::set_statistics_defs(self.statistics_defs());
@@ -21132,10 +21128,26 @@ impl PgHandler {
         self.view_defs_as(0)
     }
 
+    /// `oid`'s definition as `pg_get_viewdef` prints it in `mode` (see
+    /// [`Self::view_defs_as`]), printed now: only the view asked for, as
+    /// PostgreSQL deparses one view's rule per call (RP-2124).
+    fn view_def_of(&self, oid: i64, mode: u8) -> Option<String> {
+        self.view_defs_printed(mode, Some(oid))
+            .into_iter()
+            .next()
+            .map(|(_, _, text)| text)
+    }
+
     /// `view_defs`, plain (`mode` 0), pretty (1, `pg_get_viewdef(view,
     /// true)`) or pretty with its line wraps left open (2, for the
     /// wrap-column form).
     fn view_defs_as(&self, mode: u8) -> Vec<(i64, String, String)> {
+        self.view_defs_printed(mode, None)
+    }
+
+    /// [`Self::view_defs_as`], of the view whose oid is `only` when given:
+    /// the others are not printed.
+    fn view_defs_printed(&self, mode: u8, only: Option<i64>) -> Vec<(i64, String, String)> {
         let views = self.views().unwrap_or_default();
         let matviews = self
             .matviews()
@@ -21169,11 +21181,14 @@ impl PgHandler {
             .iter()
             .cloned()
             .chain(matviews)
-            .map(|(name, definition)| {
-                let aliases = written.get(&name).map(Vec::as_slice);
+            .filter_map(|(name, definition)| {
                 let oid = self
                     .relation_oid(&name)
                     .unwrap_or_else(|| self.view_relid(&name));
+                if only.is_some_and(|o| o != oid) {
+                    return None;
+                }
+                let aliases = written.get(&name).map(Vec::as_slice);
                 // As ruleutils prints the analysed query; the definition as
                 // written for a shape the printer does not reproduce.
                 let text = match mode {
@@ -21182,7 +21197,7 @@ impl PgHandler {
                     _ => secantus_pgplan::ruleutils::viewdef(&definition, aliases, &cat),
                 }
                 .unwrap_or_else(|| format!(" {definition};"));
-                (oid, name, text)
+                Some((oid, name, text))
             })
             .collect()
     }
@@ -40131,9 +40146,11 @@ impl PgHandler {
                 ));
             }
             if name == "pg_get_viewdef" {
-                return secantus_pgplan::viewdef_call(args, &|oid, style| {
-                    self.system_viewdef(oid, style, &printing)
-                });
+                return secantus_pgplan::viewdef_call(
+                    args,
+                    &|oid, style| self.system_viewdef(oid, style, &printing),
+                    &|oid, mode| self.view_def_of(oid, mode),
+                );
             }
             self.sequence_call(name, args).map_err(Self::to_plan_error)
         };

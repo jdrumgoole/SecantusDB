@@ -1208,13 +1208,13 @@ one beside it.
 ## Found running the PostgreSQL server on Windows (2026-12-18, batch 3)
 
 - [ ] **A new session's first statement, and every session's first
-      statement after any DDL, costs time in proportion to the views and
+      statement after any DDL, costs time in proportion to the tables and
       defaults in the database.** Measured 2026-12-18 (debug `secantusd-pg`,
       Windows 11), timing an INSERT into an unrelated one-row-key table:
       - a new session's first such INSERT: 4.8 ms with no other relations,
         32 ms with 600 `serial` tables; its second INSERT is 2.7 ms either
-        way. With 400 views it is 48 ms; with 400 plain `(a int)` tables
-        5.4 ms, and with 400 composite types 4.1 ms;
+        way. With 400 plain `(a int)` tables it is 5.4 ms, and with 400
+        composite types 4.1 ms;
       - in a long-lived session, the first statement after a DDL by anyone:
         4.9 ms with none, 41 ms with 600 `serial` tables, then 2 ms again;
       - a server running create/insert/drop cycles slowed from 7.7 s to
@@ -1225,17 +1225,25 @@ one beside it.
       The cause is `publish_user_types` (`secantus-pg/src/lib.rs`), which on
       each thread (one per connection), and again whenever
       `CATALOG_VERSION` moves (any DDL, any transaction-control
-      statement), rebuilds every planner table from the whole catalog: all
-      views with a `relation_oid` lookup each, view column defaults, table
-      oids, namespaces, functions. PostgreSQL's catalog caches (`catcache`,
-      `relcache`) are keyed and filled one entry at a time on first use,
-      and a DDL invalidates only the entries it changed (`sinval`), so a
-      statement's cost does not grow with the catalog. The faithful fix is
-      that model: keyed, lazily filled entries behind targeted
-      invalidation, in place of the per-version publication. It is a
-      redesign of a hot path; size it before starting. (An earlier guess
-      here, WiredTiger delete tombstones, was measured and is not it: with
-      no DDL the same INSERT stays at 4.7 ms.)
+      statement), rebuilds every planner table from the whole catalog.
+      Timed per statement (a scratch build timing each top-level statement
+      of the publication, 15 fresh sessions, medians): at 400 `serial`
+      tables the publication took 18.6 ms, 12.8 of them in the user
+      relations block (`defer_user_relations` and the relation sources
+      read before it) and 5.0 in `index_defs`; at 400 plain tables 7.0 ms,
+      4.8 in `index_defs`. Views were the largest share until 2026-12-18:
+      every view's `pg_get_viewdef` text was printed three ways for each
+      publication, 162 of 178 ms at 400 views; it is now printed when
+      `pg_get_viewdef` asks (210 ms to 21.5 ms for that session's first
+      INSERT). PostgreSQL's catalog caches (`catcache`, `relcache`) are
+      keyed and filled one entry at a time on first use, and a DDL
+      invalidates only the entries it changed (`sinval`), so a statement's
+      cost does not grow with the catalog. The faithful fix is that model:
+      keyed, lazily filled entries behind targeted invalidation, in place
+      of the per-version publication, next for the relations and the index
+      definitions. (An earlier guess here, WiredTiger delete tombstones,
+      was measured and is not it: with no DDL the same INSERT stays at
+      4.7 ms.)
       Verify: none -- a performance budget, not a wrong answer
       Backlog-ID: RP-2124
 
