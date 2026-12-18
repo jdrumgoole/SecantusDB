@@ -97,7 +97,7 @@ def test_the_corpus_and_its_record_are_the_same_statements() -> None:
     nothing, and the test below would still pass."""
     from tools.probes import pg_differential
 
-    recorded = json.loads((CORPORA / "builtin_coverage.expected.json").read_text())
+    recorded = json.loads((CORPORA / "builtin_coverage.expected.json").read_text(encoding="utf-8"))
     assert recorded["reference"].startswith("15."), recorded["reference"]
     corpus = pg_differential._read(str(CORPORA / "builtin_coverage.sql"))
     assert [check[0] for check in recorded["checks"]] == corpus
@@ -112,7 +112,7 @@ def test_builtin_functions_answer_as_postgresql_15_does(connection: psycopg.Conn
         outcome = pg_differential._run(cur, statement, False)
         assert outcome[0] == "ok" or statement.upper().startswith("DROP"), (statement, outcome)
 
-    recorded = json.loads((CORPORA / "builtin_coverage.expected.json").read_text())
+    recorded = json.loads((CORPORA / "builtin_coverage.expected.json").read_text(encoding="utf-8"))
     wrong: list[str] = []
     for sql, _label, kind, payload, oids in recorded["checks"]:
         got = pg_differential._run(cur, sql, True)

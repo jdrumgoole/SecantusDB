@@ -113,7 +113,7 @@ impl PgHandler {
         let f = |n: &str| def.field_of(n).expect("column");
         let bindir = std::env::current_exe()
             .ok()
-            .and_then(|p| p.parent().map(|d| d.display().to_string()))
+            .and_then(|p| p.parent().map(crate::alter_system::shown_path))
             .unwrap_or_default();
         let profile = if cfg!(debug_assertions) {
             "debug"

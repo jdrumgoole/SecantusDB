@@ -39,6 +39,28 @@ _CRASH_SIGNALS = frozenset(
     if hasattr(signal, name)
 )
 
+#: The exit codes a Windows process ends with when it crashes (NTSTATUS),
+#: as against the 1 `Popen.kill()`'s TerminateProcess gives. The C
+#: runtime's `abort()` -- a WiredTiger panic's end -- is a fail-fast there,
+#: STATUS_STACK_BUFFER_OVERRUN (measured 2026-12-18, Windows 11).
+_WINDOWS_CRASHES = {
+    0xC0000409: "STATUS_STACK_BUFFER_OVERRUN (abort)",
+    0xC0000005: "STATUS_ACCESS_VIOLATION",
+    0xC00000FD: "STATUS_STACK_OVERFLOW",
+    0xC000001D: "STATUS_ILLEGAL_INSTRUCTION",
+    0xC0000094: "STATUS_INTEGER_DIVIDE_BY_ZERO",
+    0x80000003: "STATUS_BREAKPOINT",
+}
+
+
+def crash_name(rc: int) -> str | None:
+    """How a process that exited with ``rc`` died, when it crashed: the
+    signal's name, or on Windows the crash's NTSTATUS name; ``None`` for
+    an ordinary exit or a test's own stop or kill."""
+    if sys.platform == "win32":
+        return _WINDOWS_CRASHES.get(rc & 0xFFFFFFFF)
+    return signal.Signals(-rc).name if -rc in _CRASH_SIGNALS else None
+
 
 def drain(proc: subprocess.Popen) -> None:
     """Read everything ``proc`` writes to its piped stdout and stderr from
@@ -62,21 +84,19 @@ def _keep_tail(pipe: object, tail: collections.deque[str]) -> None:
 
 
 def crash_report(proc: subprocess.Popen, what: str) -> str | None:
-    """When ``proc`` has already exited of a crash signal, a report naming
-    the signal with the last of its output (once :func:`drain` has read it
-    to EOF); ``None`` when it is running or exited otherwise."""
+    """When ``proc`` has already exited of a crash, a report naming how
+    (:func:`crash_name`) with the last of its output (once :func:`drain` has
+    read it to EOF); ``None`` when it is running or exited otherwise."""
     rc = proc.poll()
-    if rc is None or sys.platform == "win32" or -rc not in _CRASH_SIGNALS:
+    name = None if rc is None else crash_name(rc)
+    if name is None:
         return None
     # The readers end at EOF, which the exit has reached (unless a child of
     # the server still holds the pipe, hence the bound).
     for reader in getattr(proc, "secantus_readers", ()):
         reader.join(5)
     tail = "".join(getattr(proc, "secantus_tail", ())) or "(no output kept)\n"
-    return (
-        f"{what} (pid {proc.pid}) died of {signal.Signals(-rc).name} while in use; "
-        f"the last of its output:\n{tail}"
-    )
+    return f"{what} (pid {proc.pid}) died of {name} while in use; the last of its output:\n{tail}"
 
 
 def stacks(proc: subprocess.Popen) -> str:

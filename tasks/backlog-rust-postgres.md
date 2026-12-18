@@ -1194,8 +1194,50 @@ one beside it.
       The next step is the server's log from a failing Windows run: since
       batch 81 the gauge keeps it
       (`.validation/psycopg-raw-rust.server.log`, in the job's artifact).
+      It has not recurred since: the weekly Windows gauge passed on
+      2026-11-29 and 2026-12-13, and its two red runs between failed
+      building the wheel, before psycopg ran. Nor did it reproduce on
+      Windows 11 (2026-12-18): psycopg's `test_copy.py` and
+      `test_copy_async.py`, 224 tests a round, 25 rounds under 25
+      random orders against one debug `secantusd-pg` (5,600 tests, none
+      failed, no panic), and 500 rounds of the test's shape (two open
+      transactions, 20 random columns, COPY across) on a fresh store.
       Backlog-ID: RP-268
       Verify: none -- not reproduced outside one Windows CI run; no test fails on demand
+
+## Found running the PostgreSQL server on Windows (2026-12-18, batch 3)
+
+- [ ] **A new session's first statement, and every session's first
+      statement after any DDL, costs time in proportion to the views and
+      defaults in the database.** Measured 2026-12-18 (debug `secantusd-pg`,
+      Windows 11), timing an INSERT into an unrelated one-row-key table:
+      - a new session's first such INSERT: 4.8 ms with no other relations,
+        32 ms with 600 `serial` tables; its second INSERT is 2.7 ms either
+        way. With 400 views it is 48 ms; with 400 plain `(a int)` tables
+        5.4 ms, and with 400 composite types 4.1 ms;
+      - in a long-lived session, the first statement after a DDL by anyone:
+        4.9 ms with none, 41 ms with 600 `serial` tables, then 2 ms again;
+      - a server running create/insert/drop cycles slowed from 7.7 s to
+        12-18 s per 100 cycles, and psycopg's copy tests, looped on one
+        server, from 102 s a round to 138 s. A fresh server on the same
+        store is fast, because the cost is per session and per catalog
+        version, not per store.
+      The cause is `publish_user_types` (`secantus-pg/src/lib.rs`), which on
+      each thread (one per connection), and again whenever
+      `CATALOG_VERSION` moves (any DDL, any transaction-control
+      statement), rebuilds every planner table from the whole catalog: all
+      views with a `relation_oid` lookup each, view column defaults, table
+      oids, namespaces, functions. PostgreSQL's catalog caches (`catcache`,
+      `relcache`) are keyed and filled one entry at a time on first use,
+      and a DDL invalidates only the entries it changed (`sinval`), so a
+      statement's cost does not grow with the catalog. The faithful fix is
+      that model: keyed, lazily filled entries behind targeted
+      invalidation, in place of the per-version publication. It is a
+      redesign of a hot path; size it before starting. (An earlier guess
+      here, WiredTiger delete tombstones, was measured and is not it: with
+      no DDL the same INSERT stays at 4.7 ms.)
+      Verify: none -- a performance budget, not a wrong answer
+      Backlog-ID: RP-2124
 
 ## Found by a CI run (2026-11-01)
 

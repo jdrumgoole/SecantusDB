@@ -8,6 +8,40 @@ use crate::error::*;
 use crate::parse_result::ParseResult;
 use crate::protobuf;
 
+/// libpg_query keeps each thread's memory contexts in C thread-locals, made
+/// on the thread's first call, and frees them at thread exit through a
+/// pthread key destructor -- compiled only `#ifdef HAVE_PTHREAD`, so never on
+/// Windows. There every thread that called it kept them, about 23 KB, and
+/// secantusd-pg runs a thread per connection: a leak per connection that ran
+/// a statement (measured 2026-12-18, Windows 11). On Windows this guard,
+/// touched before every call into the library, does what that destructor
+/// does when the thread ends.
+#[cfg(windows)]
+struct ExitAtThreadEnd;
+
+#[cfg(windows)]
+impl Drop for ExitAtThreadEnd {
+    fn drop(&mut self) {
+        // SAFETY: runs once, at the end of the thread whose contexts these
+        // are, after its last call into the library; the guard was touched
+        // before a call, and every call makes the contexts first.
+        unsafe { pg_query_exit() };
+    }
+}
+
+#[cfg(windows)]
+thread_local! {
+    static EXIT_AT_THREAD_END: ExitAtThreadEnd = const { ExitAtThreadEnd };
+}
+
+/// Arrange for this thread's libpg_query memory to be freed when it ends
+/// (a no-op where libpg_query's own pthread destructor does it).
+#[inline]
+fn free_at_thread_end() {
+    #[cfg(windows)]
+    EXIT_AT_THREAD_END.with(|_| {});
+}
+
 /// Represents the resulting fingerprint containing both the raw integer form as well as the
 /// corresponding 16 character hex value.
 pub struct Fingerprint {
@@ -30,6 +64,7 @@ pub struct Fingerprint {
 /// ```
 pub fn parse(statement: &str) -> Result<ParseResult> {
     let input = CString::new(statement)?;
+    free_at_thread_end();
     let result = unsafe { pg_query_parse_protobuf(input.as_ptr()) };
     let parse_result = if !result.error.is_null() {
         let message = unsafe { CStr::from_ptr((*result.error).message) }
@@ -78,6 +113,7 @@ pub fn deparse(protobuf: &protobuf::ParseResult) -> Result<String> {
     let len = buffer.len();
     let data = buffer.as_ptr() as *const c_char as *mut c_char;
     let protobuf = PgQueryProtobuf { data, len };
+    free_at_thread_end();
     let result = unsafe { pg_query_deparse_protobuf(protobuf) };
 
     let deparse_result = if !result.error.is_null() {
@@ -108,6 +144,7 @@ pub fn deparse(protobuf: &protobuf::ParseResult) -> Result<String> {
 /// ```
 pub fn normalize(statement: &str) -> Result<String> {
     let input = CString::new(statement)?;
+    free_at_thread_end();
     let result = unsafe { pg_query_normalize(input.as_ptr()) };
     let normalized_query = if !result.error.is_null() {
         let message = unsafe { CStr::from_ptr((*result.error).message) }
@@ -135,6 +172,7 @@ pub fn normalize(statement: &str) -> Result<String> {
 /// ```
 pub fn fingerprint(statement: &str) -> Result<Fingerprint> {
     let input = CString::new(statement)?;
+    free_at_thread_end();
     let result = unsafe { pg_query_fingerprint(input.as_ptr()) };
     let fingerprint = if !result.error.is_null() {
         let message = unsafe { CStr::from_ptr((*result.error).message) }
@@ -213,6 +251,7 @@ fn unpack_sql_state(code: i32) -> String {
 /// [`parse_plpgsql`], keeping the compile error's SQLSTATE and position.
 pub fn parse_plpgsql_detailed(stmt: &str) -> std::result::Result<serde_json::Value, PlpgsqlError> {
     let input = CString::new(stmt).map_err(|e| PlpgsqlError::Other(e.into()))?;
+    free_at_thread_end();
     let result = unsafe { pg_query_parse_plpgsql(input.as_ptr()) };
     let structure = if !result.error.is_null() {
         let error = unsafe { &*result.error };
@@ -260,6 +299,7 @@ pub fn parse_plpgsql_detailed(stmt: &str) -> std::result::Result<serde_json::Val
 /// ```
 pub fn split_with_parser(query: &str) -> Result<Vec<&str>> {
     let input = CString::new(query)?;
+    free_at_thread_end();
     let result = unsafe { pg_query_split_with_parser(input.as_ptr()) };
     let split_result = if !result.error.is_null() {
         let message = unsafe { CStr::from_ptr((*result.error).message) }
@@ -307,6 +347,7 @@ pub fn split_with_parser(query: &str) -> Result<Vec<&str>> {
 /// ```
 pub fn scan(sql: &str) -> Result<protobuf::ScanResult> {
     let input = CString::new(sql)?;
+    free_at_thread_end();
     let result = unsafe { pg_query_scan(input.as_ptr()) };
     let scan_result = if !result.error.is_null() {
         let message = unsafe { CStr::from_ptr((*result.error).message) }
@@ -335,6 +376,7 @@ pub fn scan(sql: &str) -> Result<protobuf::ScanResult> {
 /// ```
 pub fn split_with_scanner(query: &str) -> Result<Vec<&str>> {
     let input = CString::new(query)?;
+    free_at_thread_end();
     let result = unsafe { pg_query_split_with_scanner(input.as_ptr()) };
     let split_result = if !result.error.is_null() {
         let message = unsafe { CStr::from_ptr((*result.error).message) }

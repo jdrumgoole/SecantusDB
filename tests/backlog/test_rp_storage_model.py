@@ -216,3 +216,73 @@ def test_filepath_of_a_relation_the_open_transaction_created(pg: Any) -> None:
             "select pg_relation_filepath('fp_tx') is not null,"
             " pg_relation_filepath('fp_tx_pkey') is not null",
         ) == ("ok", [(True, True)])
+
+
+@pytest.mark.backlog_fixed("RP-2125")
+def test_a_row_mongodb_wrote_before_a_crash_comes_back_without_its_header(
+    tmp_path: Path,
+) -> None:
+    """RP-1074's hand-off, with the MongoDB server killed rather than stopped.
+
+    A row `secantusd-mdb` writes is no longer the version its tuple header
+    describes, so SQL reads it with no `ctid` or `xmin`, and does after a
+    clean stop. After a crash the next open rolls the store back to its
+    stable timestamp, which restores the header, and then replays the oplog
+    entry. The replay applied the update to the row with that header merged
+    in, and the row came back as the version it no longer is:
+    `(1, 11, '(0,1)', '724')` (Windows 11, 2026-12-18, where the slice
+    test's `terminate()` was such a kill). An entry that writes no op on a
+    row's header is not the PostgreSQL server's, so the replay now applies
+    it to the record as stored."""
+    import subprocess
+
+    import pymongo
+
+    from tests.backlog.conftest import _RS_BANNER, RS_BINARY, SPAWN_KWARGS
+    from tests.server_pipes import watch_server
+    from tests.test_rust_pgserver_slice import _Server
+
+    home = tmp_path / "store"
+    with _Server(home) as server, server.connect() as conn:
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE handed (id int PRIMARY KEY, qty int)")
+        cur.execute("INSERT INTO handed VALUES (1, 10), (2, 20)")
+
+    assert RS_BINARY.exists(), f"{RS_BINARY} is not built (./inv rust-binary-build)"
+    proc = subprocess.Popen(
+        [str(RS_BINARY), "--port", "0", "--storage-path", str(home)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        **SPAWN_KWARGS,
+    )
+    # Stopped, and its store removed, if this process goes first (RM-897).
+    watch_server(proc, home)
+    try:
+        assert proc.stdout is not None
+        m = None
+        for _ in range(20):
+            line = proc.stdout.readline()
+            m = _RS_BANNER.search(line)
+            if m or not line:
+                break
+        assert m, "secantusd-mdb did not start"
+        client = pymongo.MongoClient(
+            host=m.group(1), port=int(m.group(2)), serverSelectionTimeoutMS=15_000
+        )
+        try:
+            handed = client["postgres"].get_collection(
+                "handed", write_concern=pymongo.WriteConcern(j=True)
+            )
+            handed.update_one({"_id": 1}, {"$set": {"qty": 11}})
+        finally:
+            client.close()
+    finally:
+        # A crash: no shutdown runs.
+        proc.kill()
+        proc.wait(timeout=30)
+
+    with _Server(home) as server, server.connect() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT id, qty, ctid::text, xmin::text FROM handed WHERE id = 1")
+        assert cur.fetchall() == [(1, 11, None, None)]

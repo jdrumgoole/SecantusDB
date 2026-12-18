@@ -1,1 +1,11 @@
+# The crates check out with LF on every platform, as the repository stores
+# them. Their builds embed text files with include_str! (the catalog dumps,
+# the text-search dictionaries, the descriptions), and the loaders split them
+# on "\n": in a Windows checkout under core.autocrlf every line ended "\r\n",
+# so `dumped()` found no catalog and the PostgreSQL server's built-in
+# operator, type and function facts were empty (2026-12-18). Multi-line
+# string literals in the Rust sources take the file's line endings too.
+crates/** text=auto eol=lf
+# Embedded by secantus-pgplan from outside the crates.
+tests/data/english_stems.txt text eol=lf
 crates/pgo/*.tar.gz binary
