@@ -1230,19 +1230,23 @@ one beside it.
       of the publication, 15 fresh sessions, medians): at 400 `serial`
       tables the publication took 18.6 ms, 12.8 of them in the user
       relations block (`defer_user_relations` and the relation sources
-      read before it) and 5.0 in `index_defs`; at 400 plain tables 7.0 ms,
-      4.8 in `index_defs`. Views were the largest share until 2026-12-18:
-      every view's `pg_get_viewdef` text was printed three ways for each
-      publication, 162 of 178 ms at 400 views; it is now printed when
+      read before it) and 5.0 in `index_defs`. Two shares are gone
+      (2026-12-18): every view's `pg_get_viewdef` text, printed three ways
+      for each publication (162 of 178 ms at 400 views), is printed when
       `pg_get_viewdef` asks (210 ms to 21.5 ms for that session's first
-      INSERT). PostgreSQL's catalog caches (`catcache`, `relcache`) are
-      keyed and filled one entry at a time on first use, and a DDL
-      invalidates only the entries it changed (`sinval`), so a statement's
-      cost does not grow with the catalog. The faithful fix is that model:
-      keyed, lazily filled entries behind targeted invalidation, in place
-      of the per-version publication, next for the relations and the index
-      definitions. (An earlier guess here, WiredTiger delete tombstones,
-      was measured and is not it: with no DDL the same INSERT stays at
+      INSERT); and `pg_get_indexdef`'s table is derived when a statement
+      first looks one up, through a weak reference to the connection's
+      handler (a fresh session's first INSERT at 400 `serial` tables,
+      46.5 ms to 32.0). What remains is the user relations block, and the
+      thread-local memos (`try_index_relations`, `views_shared`) that a
+      new session starts empty. PostgreSQL's catalog caches (`catcache`,
+      `relcache`) are keyed and filled one entry at a time on first use,
+      and a DDL invalidates only the entries it changed (`sinval`), so a
+      statement's cost does not grow with the catalog. The faithful fix is
+      that model: keyed, lazily filled entries behind targeted
+      invalidation, in place of the per-version publication, next for the
+      relations. (An earlier guess here, WiredTiger delete tombstones, was
+      measured and is not it: with no DDL the same INSERT stays at
       4.7 ms.)
       Verify: none -- a performance budget, not a wrong answer
       Backlog-ID: RP-2124
