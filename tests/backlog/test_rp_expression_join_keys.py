@@ -3,8 +3,9 @@
 PostgreSQL hashes or merges a join on any expression of one side's columns
 equal to an expression of the other's: the key is computed once for each
 row, then the rows are hashed or merged on it. This server's planner does
-not take an expression over two relations as a hash clause, and its merge
-join on expression keys compares every pair of rows.
+not take an expression over two relations as a hash clause (RP-2129). Its
+streamed join on expression keys compared every pair of rows until
+RP-2130.
 
 Measured on a private PostgreSQL 15.20 cluster (`initdb --locale=C`), whose
 tables are made as these tests make them.
@@ -44,11 +45,16 @@ def keyed(tmp_path_factory: pytest.TempPathFactory) -> Iterator[psycopg.Connecti
             "insert into s6 select g, 'v' from generate_series(1, 600) g",
             "create table t6 (a int, b text)",
             "insert into t6 select g, 'v' from generate_series(1, 600) g",
+            "create table n1 (a int, b text)",
+            "insert into n1 values (1, 'x'), (null, 'y'), (0, 'z'), (5, null), (7, 'x')",
+            "create table n0 (a int, b text)",
             "analyze e",
             "analyze g2",
             "analyze zs",
             "analyze s6",
             "analyze t6",
+            "analyze n1",
+            "analyze n0",
         ):
             c.execute(s)
         yield c
@@ -82,14 +88,15 @@ def test_an_expression_over_two_relations_is_a_hash_clause(keyed: Any) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-2130")
+@pytest.mark.backlog_fixed("RP-2130")
 def test_a_merge_join_on_expression_keys_merges(keyed: Any) -> None:
     """A Merge Join on `s6.a % 200 = t6.a % 200`, PostgreSQL 15.20's plan
     and this server's, sorts each side once on its key and merges them:
-    1,800 rows of 600 by 600 in milliseconds. This server evaluates the
+    1,800 rows of 600 by 600 in milliseconds. This server evaluated the
     condition for every pair of rows, quadratic in the sides (13.6 s for
-    500 by 500 in a debug build, 220 s for 2,000 by 2,000), so it does not
-    finish inside the 3 s this allows: ample for a merge in any build."""
+    500 by 500 in a debug build, 220 s for 2,000 by 2,000), and did not
+    finish inside the 3 s this allows. Each row's key is now computed once
+    (2,000 by 2,000 in 1.1 s in a debug build)."""
     keyed.execute("set statement_timeout = '3s'")
     try:
         started = time.monotonic()
@@ -103,3 +110,21 @@ def test_a_merge_join_on_expression_keys_merges(keyed: Any) -> None:
     finally:
         keyed.execute("reset statement_timeout")
     assert answer == [(1800,)], f"after {elapsed:.1f}s"
+
+
+@pytest.mark.backlog_fixed("RP-2130")
+def test_an_outer_join_keys_its_rows_over_an_empty_side(keyed: Any) -> None:
+    """A LEFT join on `10 / n1.a = n0.a` over an empty `n0` is 22012 on
+    PostgreSQL 15.20: its Hash Left Join computes each outer row's key to
+    emit it, and `n1` holds a 0. This server's nested loop compared no pair
+    and counted 5 rows. An inner join ends at the empty side on both."""
+    answers = []
+    for q in (
+        "select count(*) from n1 left join n0 on 10 / n1.a = n0.a",
+        "select count(*) from n1 join n0 on 10 / n1.a = n0.a",
+    ):
+        try:
+            answers.append(keyed.execute(q).fetchall())
+        except psycopg.Error as e:
+            answers.append((e.sqlstate, str(e).splitlines()[0]))
+    assert answers == [("22012", "division by zero"), [(0,)]]

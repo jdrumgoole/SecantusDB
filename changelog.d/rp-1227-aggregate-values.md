@@ -51,14 +51,3 @@ reproduce, so the item is closed:
 | 400,000 rows of a full, right or inner join on a column key | 5 to 31 MB |
 | a three-table chain whose lower join makes 400,000 rows | 9 to 11 MB |
 | a full or right merge join on expression keys | 5 to 6 MB |
-
-#### Found
-
-- **RP-2129:** a join on an expression over two relations
-  (`zs.a = (e.a + g2.a) % 1000`) is a Nested Loop's Join Filter. PostgreSQL
-  hashes on it. In a debug build the query took 212 s.
-- **RP-2130:** a merge join on expression keys compares every pair of rows:
-  2,000 by 2,000 rows take 220 s in a debug build, where a merge on column
-  keys takes 0.1 s. Its plan is PostgreSQL's.
-
-Gap tests: `tests/backlog/test_rp_expression_join_keys.py`.

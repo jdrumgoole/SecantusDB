@@ -917,7 +917,11 @@ impl PgHandler {
                     ),
                 }
             }
-            Prepared::Join { node, left, right } => {
+            Prepared::Join {
+                node,
+                left,
+                mut right,
+            } => {
                 let JoinNode::Join {
                     kind,
                     on,
@@ -925,10 +929,45 @@ impl PgHandler {
                     merged,
                     left_keys,
                     right_keys,
+                    expr_keys,
                     ..
                 } = node
                 else {
                     return Err(Self::err(&PlanError::Internal("a prepared join".into())));
+                };
+                // A join on one expression equality (`a.x % 200 = b.y %
+                // 200`) is keyed by each side's value of its expression,
+                // computed once for each row, as PostgreSQL's Sort or Hash
+                // computes it (`MJEvalOuterValues`, `ExecHashGetHashValue`):
+                // the held side's here, each streamed batch's as it comes.
+                // Without it the ON was evaluated for every pair (RP-2130).
+                // Over an empty held side an inner join reads no streamed
+                // key, as PostgreSQL's ends at an empty inner; a LEFT or
+                // FULL join still keys each streamed row it emits
+                // (`10 / n1.a` over an empty side is 22012 there).
+                let emits_left = matches!(
+                    kind,
+                    secantus_pgplan::joins::JoinKind::Left | secantus_pgplan::joins::JoinKind::Full
+                );
+                let key = match (&equi[..], &merged[..], &expr_keys[..]) {
+                    ([], [], [e])
+                        if (emits_left || !right.is_empty())
+                            && crate::expr_key_values(&mut right, &e.right) =>
+                    {
+                        Some(&e.left)
+                    }
+                    _ => None,
+                };
+                let expr_equi: Vec<(String, String)>;
+                let equi: &[(String, String)] = match key {
+                    Some(_) => {
+                        expr_equi = vec![(
+                            crate::EXPR_JOIN_KEY.to_string(),
+                            crate::EXPR_JOIN_KEY.to_string(),
+                        )];
+                        &expr_equi
+                    }
+                    None => equi,
                 };
                 let mut left = Some(*left);
                 self.join_rows_core(
@@ -938,9 +977,17 @@ impl PgHandler {
                     merged,
                     left_keys,
                     right_keys,
-                    &mut |inner_sink| match left.take() {
-                        Some(l) => self.feed_join(l, inner_sink),
-                        None => Ok(()),
+                    &mut |inner_sink| match (left.take(), key) {
+                        (Some(l), Some(expr)) => self.feed_join(l, &mut |mut docs| {
+                            for d in &mut docs {
+                                let v = secantus_pgplan::apply_row_expr(expr, d)
+                                    .map_err(|e| Self::err(&e))?;
+                                d.insert(crate::EXPR_JOIN_KEY, v);
+                            }
+                            inner_sink(docs)
+                        }),
+                        (Some(l), None) => self.feed_join(l, inner_sink),
+                        (None, _) => Ok(()),
                     },
                     right,
                     sink,

@@ -1717,17 +1717,6 @@ per query.
       (206 s). Found 2026-12-18 while measuring RP-1227.
       Verify: tests/backlog/test_rp_expression_join_keys.py::test_an_expression_over_two_relations_is_a_hash_clause
       Backlog-ID: RP-2129
-- [ ] **A merge join on expression keys compares every pair of rows.** A
-      Merge Join (inner, left or full) on `s6.a % 200 = t6.a % 200` has
-      PostgreSQL 15.20's plan, two Sorts on the key expressions under a
-      Merge Join, but runs as a comparison of every pair: 500 by 500 rows
-      take 13.6 s in a debug build and 2,000 by 2,000 take 220 s, where a
-      merge on column keys (`e.a = g2.a`, 2,000 by 2,000) takes 0.1 s.
-      PostgreSQL computes each side's key once for each row
-      (`MJEvalOuterValues`, `MJEvalInnerValues`) and merges in one pass.
-      Found 2026-12-18 while measuring RP-1227.
-      Verify: tests/backlog/test_rp_expression_join_keys.py::test_a_merge_join_on_expression_keys_merges
-      Backlog-ID: RP-2130
 - [ ] **A sort past `work_mem`, other than an unbounded ORDER BY over a
       streamed join, leaves tied rows where one in-memory quicksort puts
       them, not where PostgreSQL's external merge does.** PostgreSQL 15.20
