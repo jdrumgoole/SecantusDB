@@ -348,11 +348,11 @@ def test_array_agg_over_a_join_holds_only_its_values(own_pg: Any) -> None:
     _assert_bounded(before, rise, "collecting 194,950 integers")
 
 
-@pytest.mark.backlog("RP-1227")
+@pytest.mark.backlog_fixed("RP-1227")
 def test_a_money_sum_over_a_join_does_not_hold_its_rows(own_pg: Any) -> None:
-    """`sum(money)` is the aggregate left without a transition state
-    (`agg_state.rs`), so the join's rows are held for it (+119 MB,
-    2026-11-30)."""
+    """`sum(money)` was the aggregate left without a transition state
+    (`agg_state.rs`), so the join's rows were held for it (+119 MB,
+    2026-11-30). Its state is now its cents, as `cash_pl` adds them."""
     rows, before, rise = _rows_and_rise(
         own_pg, "select sum(e.a::money)::text from e join f on e.a > f.a"
     )
