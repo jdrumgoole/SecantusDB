@@ -50,7 +50,7 @@ fn eval(expr: &Bson, doc: &Document, vars: &Vars) -> R<Bson> {
 /// (incl. a present null) yields `Some(value)`. Mirrors
 /// `expressions.evaluate_or_missing`; `$push` / `$addToSet` skip missing values as
 /// mongod does.
-fn eval_or_missing(expr: &Bson, doc: &Document, vars: &Vars) -> R<Option<Bson>> {
+pub(crate) fn eval_or_missing(expr: &Bson, doc: &Document, vars: &Vars) -> R<Option<Bson>> {
     if let Bson::String(s) = expr {
         if let Some(path) = s.strip_prefix('$') {
             if !path.starts_with('$') {
@@ -1425,6 +1425,48 @@ fn topn_item_size(item: &Keyed, dirs: &[bool]) -> usize {
     memlimit::classic_size(&key) + memlimit::classic_size(&item.1) + 2 * memlimit::VALUE
 }
 
+/// What a `$top` / `$bottom` (N) whose window drops documents counts for
+/// `doc` (`WindowFunctionTopBottomN`, r8.2.11; RM-10050): the value its
+/// executor queues, the `{output, sortFields0, ...}` document `arg`'s
+/// parsed form builds (`ExpressionObject`; a missing field left out), and
+/// the item its
+/// removable `AccumulatorTopBottomN` keeps for it, sized as `$group`'s
+/// ([`topn_item_size`]) -- a removable one keeps every item, not `n`.
+/// `None` for a spec `$group` would not take.
+pub(crate) fn window_top_bottom_sizes(arg: &Bson, doc: &Document, vars: &Vars) -> Option<usize> {
+    let d = arg.as_document()?;
+    let Some(Bson::Document(sort_by)) = d.get("sortBy") else {
+        return None;
+    };
+    let output = eval_or_missing(d.get("output")?, doc, vars).ok()?;
+    let mut input = Document::new();
+    if let Some(v) = &output {
+        input.insert("output", v.clone());
+    }
+    for (i, field) in sort_by.keys().enumerate() {
+        if let Ok(Some(v)) = eval_or_missing(&Bson::String(format!("${field}")), doc, vars) {
+            input.insert(format!("sortFields{i}"), v);
+        }
+    }
+    let dirs: Vec<bool> = sort_by
+        .values()
+        .map(|v| as_int_like(v) == Some(-1))
+        .collect();
+    let sort_vals: Vec<Bson> = sort_by
+        .keys()
+        .map(|f| {
+            crate::paths::get_path(doc, f)
+                .cloned()
+                .unwrap_or(Bson::Null)
+        })
+        .collect();
+    let item = (sort_vals, output.unwrap_or(Bson::Null));
+    let built = memlimit::built_document_size_reserved(&input, 1 + sort_by.len(), |_, v| {
+        crate::docstore::held(v)
+    });
+    Some(memlimit::VALUE + built + topn_item_size(&item, &dirs))
+}
+
 /// One document into a classic `$top` / `$bottom` (N): mongod's map keeps
 /// at most `n` items, an item it drops releasing its memory (8.2.11's
 /// `SimpleMemoryUsageToken`), so `mem` is the kept items' estimate.
@@ -2536,6 +2578,30 @@ fn acc_memory(acc: &Acc) -> usize {
             memlimit::sbe_size(&Bson::Null) + memlimit::bson_len(d)
         }
         _ => 0,
+    }
+}
+
+/// The accumulator was asked for its value, as a window function asks
+/// after each document: a `$median` / `$percentile` merges its digest's
+/// buffer into its centroids (`TDigest::computePercentiles` flushes it),
+/// which keeps the buffer's capacity and grows the centroids that later
+/// values are counted with (RM-10050).
+pub(crate) fn answered(acc: &mut Acc) {
+    if let Acc::Percentile { digest, .. } = acc {
+        digest.flush();
+    }
+}
+
+/// How many values a `$median` / `$percentile` has taken: it sets its
+/// tracker only when it takes one (`AccumulatorPercentile::processInternal`
+/// returns early for one that is not a number), so a window that read
+/// another value since still counts it as it was before its last merge
+/// (RM-10050). `None` for the other accumulators, whose size follows what
+/// they hold.
+pub(crate) fn values_taken(acc: &Acc) -> Option<u64> {
+    match acc {
+        Acc::Percentile { digest, .. } => Some(digest.taken()),
+        _ => None,
     }
 }
 

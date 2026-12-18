@@ -2958,34 +2958,6 @@ What is left, all on the RUST MongoDB server:
       sized as classic `Value`s over its bytes (`docstore.rs`'s `Backed`).
       Backlog-ID: RM-071
       Verify: none -- the expression compiler (`sbe/gen_expression.rs`, 2026-12-14) lowers `$add`, `$multiply`, `$subtract`, `$abs`, comparisons and `$cond` as mongod's visitor does (`test_explain_of_a_bucket_over_another_expression_in_sbe`, fixed); the operators it does not lower are the open remainder and unprobed one by one
-- [ ] **Most window functions over a sliding window count another function's
-      memory.** A window that drops documents runs a removable function of its
-      own size; this server has those of `$sum`, `$avg`, `$push`, `$min` /
-      `$max`, `$stdDev*`, `$integral` and the covariances, and sizes the rest
-      as a `$sum`. `maxFunctionMemoryUsageBytes` over `documents: [-1, 1]`
-      and twelve documents, mongod 8.2.11 for Linux (Windows) against this
-      server on Linux: `$addToSet` 256 (264) / 360, `$setUnion` 480 (488) /
-      872, `$concatArrays` 744 (736) / 872, `$firstN` and `$lastN` 240 (272)
-      / 1440, `$minN` and `$maxN` 264 (272) / 1440, `$top`, `$bottom` and
-      their N forms 2436 (2420) / 1552 or 1608, `$median` 208 (240) / 1576,
-      `$percentile` 240 (272) / 1728. The budget reads the same figure, so a
-      low `internalDocumentSourceSetWindowFieldsMaxMemoryBytes` refuses other
-      windows than mongod's. Also open: a `$stdDevPop` over one document is
-      136 (168), not 488 (584), and a `$median` up to the current document
-      440 (472), not 384 (392).
-      Found 2026-12-17 working RM-10036.
-      Verify: tests/backlog/test_rm_windows_memory_figures.py::test_a_sliding_window_counts_the_function_it_runs
-      Backlog-ID: RM-10050
-- [ ] **Some window stages cache other documents than mongod.**
-      `maxTotalMemoryUsageBytes` over twelve `{_id, k, n, x}` documents,
-      mongod 8.2.11 (Linux and Windows alike unless given): a `$linearFill`
-      573, here 2292 (it keeps the whole partition); a `$first` or `$last`
-      over `["unbounded", "current"]` 2292, here 382 (mongod keeps them all);
-      a `$documentNumber` 1292 (1276 on Windows), here 1372 (1356), 40 bytes
-      a document for the sort key.
-      Found 2026-12-17 working RM-10036.
-      Verify: tests/backlog/test_rm_windows_memory_figures.py::test_a_window_stage_counts_the_documents_it_caches
-      Backlog-ID: RM-10051
 - [ ] **A `$group`'s `$firstN` or `$lastN` with `n: 1` takes a literal array
       mongod refuses.** mongod 8.2.11 rewrites the accumulator to `$first` /
       `$last` as it optimizes the pipeline, and the rewritten one reads a
@@ -3700,6 +3672,27 @@ touched:
   runs) before calling it environmental.
   Verify: none -- one failure on a Linux runner, not reproduced; rerun the test in a loop on Linux
   Backlog-ID: RM-1095
+
+## The yield-iteration counts differ by one now and then in CI (2026-12-18)
+
+- [ ] **`tests/mongod_live/test_yield_iterations.py` compares interrupt
+      checks that move between runs.** On PR #3826 (which changes neither
+      path), CI's `mdb-binary (live)` failed two of its tests on one run:
+      `test_a_retryable_find_and_modifys_image_write_pings_its_own_tracker[update-1]`,
+      this server 177 and mongod 176 over 30 documents, and
+      `test_a_sub_pipeline_left_part_way_by_a_limit_counts_only_the_loads_it_asked_for[2-10]`,
+      this server 4 and mongod 5. Locally (Windows, mongod 8.2.11) the PR's
+      binary passed all 710 tests of the file, and the binary before it
+      failed another one
+      (`test_a_cursor_over_more_than_one_buffer_of_groups_and_a_reading_tail_counts_its_pings[unwind_limit-1000-1]`).
+      The misses go both ways, which fits a yield taken by time: the tests
+      set `internalQueryExecYieldIterations` but leave
+      `internalQueryExecYieldPeriodMS` at its 10 ms default on both servers,
+      so a slow moment on a loaded runner adds a yield on either side. Not
+      verified: pin the period on both servers and see whether the counts
+      hold still, or find the count that moves.
+      Verify: none -- a count that changes between runs; reproduce by running the file repeatedly on a loaded machine
+      Backlog-ID: RM-10081
 
 ## The macOS `test` lane wedges for its whole 30-minute cap, rarely (2026-09-18)
 

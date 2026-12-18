@@ -75,6 +75,8 @@ pub(crate) struct TDigest {
     pos_inf: i64,
     min: f64,
     max: f64,
+    /// How many values it has been given.
+    taken: u64,
 }
 
 impl TDigest {
@@ -89,11 +91,18 @@ impl TDigest {
             min: f64::MAX,
             // `std::numeric_limits<double>::min()`: the smallest positive normal.
             max: f64::MIN_POSITIVE,
+            taken: 0,
         }
+    }
+
+    /// How many values [`TDigest::incorporate`] has been given.
+    pub(crate) fn taken(&self) -> u64 {
+        self.taken
     }
 
     /// `TDigest::incorporate(double)`.
     pub(crate) fn incorporate(&mut self, input: f64) {
+        self.taken += 1;
         if input.is_nan() {
             return;
         }
@@ -225,6 +234,11 @@ impl TDigest {
         }
         debug_assert_eq!(w, self.n, "a t-digest merge lost or duplicated inputs");
         self.centroids = temp;
+    }
+
+    /// Merge what the buffer holds, as `computePercentiles` does first.
+    pub(crate) fn flush(&mut self) {
+        self.flush_buffer();
     }
 
     fn flush_buffer(&mut self) {
