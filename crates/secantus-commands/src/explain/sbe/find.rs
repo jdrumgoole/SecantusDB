@@ -2759,7 +2759,7 @@ mod tests {
     fn find(raw: Document, parsed: Document, skip: i64, limit: i64) -> Front {
         Front {
             range: None,
-            filter: crate::explain::sbe::Filter::parse_find(&parsed, &raw),
+            filter: crate::explain::sbe::Filter::parse_find(&parsed, &raw, None),
             parsed,
             skip,
             limit,
@@ -2830,12 +2830,14 @@ mod tests {
         // each level as a dotted null test does (measured 2026-11-28).
         assert!(crate::explain::sbe::Filter::parse_find(
             &doc! { "x": { "$in": [null, 1] } },
-            &doc! { "x": { "$in": [null, 1] } }
+            &doc! { "x": { "$in": [null, 1] } },
+            None
         )
         .is_some());
         assert!(crate::explain::sbe::Filter::parse_find(
             &doc! { "x.y": { "$in": [null, 1] } },
-            &doc! { "x.y": { "$in": [null, 1] } }
+            &doc! { "x.y": { "$in": [null, 1] } },
+            None
         )
         .is_some());
     }

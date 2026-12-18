@@ -208,6 +208,10 @@ pub(crate) struct Filter {
     /// under one, RM-1087): `(v ==[sN] "X")`, the collator's slot the next
     /// free one when the first such comparison is built (measured 8.2.11).
     collated: bool,
+    /// Per leaf, the `parsedQuery`'s `$in` list it was built from (sorted,
+    /// and under a collation sorted and de-duplicated by the collator);
+    /// what a leaf lists under the query's collation (RM-10070).
+    parsed_lists: Vec<Option<Vec<Bson>>>,
 }
 
 /// One child of an `$and` / `$or` in the filter's tree.
@@ -663,7 +667,15 @@ impl Filter {
 
     /// The filter of a `find` whose command filter is `raw` and whose
     /// `parsedQuery` is `parsed`: an `$in` is built too.
-    pub fn parse_find(parsed: &Document, raw: &Document) -> Option<Filter> {
+    ///
+    /// `collation` is the query's: the lists are matched to the
+    /// `parsedQuery`'s by the collator, which sorts and de-duplicates them.
+    pub fn parse_find(
+        parsed: &Document,
+        raw: &Document,
+        collation: Option<&Collation>,
+    ) -> Option<Filter> {
+        let _active = collation.map(|c| secantus_core::collation::activate(Some(c)));
         Self::parse_with(parsed, Some(raw))
     }
 
@@ -674,6 +686,7 @@ impl Filter {
                 logic: Logic::And,
                 shape: vec![Shape::Leaf],
                 collated: false,
+                parsed_lists: vec![None],
             });
         }
         let top = group(parsed);
@@ -686,29 +699,27 @@ impl Filter {
             ),
             None => {
                 leaves.push(leaf(parsed, raw)?);
-                lists.push((false, None));
+                lists.push((false, parsed_in(parsed)));
                 (Logic::And, vec![Shape::Leaf])
             }
         };
         sort_lists(&mut leaves, &lists);
+        let parsed_lists = lists.into_iter().map(|(_, sorted)| sorted).collect();
         Some(Filter {
             leaves,
             logic,
             shape,
             collated: false,
+            parsed_lists,
         })
     }
 
     /// Whether the filter is measured under a collation: a comparison to a
     /// string, a document or an array takes the collator, and so does an
-    /// `$in` list; an `$elemMatch` over strings, and a list of documents or
-    /// arrays that holds one (whose sort order is the collator's), are not
-    /// measured. Nor is an `$in` list holding a string that the collator
-    /// would sort or de-duplicate otherwise than the `parsedQuery` holds
-    /// it: mongod sorts it by the collator and keeps the first of equal
-    /// members, a list left with one a `$eq` (measured 8.2.11: `["x", "X"]`
-    /// under strength 2 is `{$eq: "x"}`), which this server's `parsedQuery`
-    /// does not do (tasks/backlog-rust-mongodb.md, RM-10070).
+    /// `$in` list (sorted and de-duplicated by it, see [`under_collation`]);
+    /// an `$elemMatch` over strings is not measured.
+    ///
+    /// [`under_collation`]: Filter::under_collation
     pub fn collatable(&self, collation: &Collation) -> bool {
         let _active = secantus_core::collation::activate(Some(collation));
         let strings = |v: &Bson| match v {
@@ -731,15 +742,6 @@ impl Filter {
         }
         self.leaves.iter().all(|l| match &l.test {
             Test::ElemMatch(tests) => !tests.iter().any(|(_, c)| strings(c)),
-            Test::In(values) if values.iter().any(|v| matches!(v, Bson::String(_))) => {
-                let mut sorted = values.clone();
-                sorted.sort_by(secantus_core::order::cmp);
-                sorted.dedup_by(|b, a| secantus_core::order::cmp(a, b).is_eq());
-                sorted == *values
-            }
-            Test::In(values) => {
-                !(values.iter().any(is_container) && values.iter().any(nested_string))
-            }
             _ => true,
         })
     }
@@ -750,9 +752,27 @@ impl Filter {
     }
 
     /// The filter with its string comparisons under the query's collator.
+    ///
+    /// An `$in` list that holds a string, a document or an array is the
+    /// collator's: sorted by it, the first of the members it calls equal
+    /// kept (the `parsedQuery`'s list; mongod 8.2.11 `InListData`, RM-10070).
     pub fn under_collation(&self) -> Filter {
+        let mut leaves = self.leaves.clone();
+        for (leaf, parsed) in leaves.iter_mut().zip(&self.parsed_lists) {
+            if let (Test::In(values), Some(parsed)) = (&mut leaf.test, parsed) {
+                if values.iter().any(|v| {
+                    matches!(
+                        v,
+                        Bson::String(_) | Bson::Symbol(_) | Bson::Document(_) | Bson::Array(_)
+                    )
+                }) {
+                    *values = parsed.clone();
+                }
+            }
+        }
         Filter {
             collated: true,
+            leaves,
             ..self.clone()
         }
     }
@@ -1314,7 +1334,7 @@ mod tests {
     #[test]
     fn an_in_holding_null_folds_the_value() {
         let f = doc! { "a": { "$in": [null, 1] } };
-        let built = Filter::parse_find(&f, &f).unwrap();
+        let built = Filter::parse_find(&f, &f, None).unwrap();
         let slot = |n: &str| (n == "a").then_some(3);
         assert_eq!(
             expression(&built.program(Some(1), &slot, &mut || 4).unwrap()),
@@ -1323,7 +1343,7 @@ mod tests {
         );
         let flat = |s: &str| s.split_whitespace().collect::<String>();
         let dotted = doc! { "d.e": { "$in": [null, 1] } };
-        let built = Filter::parse_find(&dotted, &dotted).unwrap();
+        let built = Filter::parse_find(&dotted, &dotted, None).unwrap();
         let slot = |n: &str| (n == "d").then_some(3);
         assert_eq!(
             flat(&expression(
@@ -1432,7 +1452,7 @@ mod tests {
     fn a_nin_negates_the_in() {
         let parsed = doc! { "a": { "$not": { "$in": [1, 2] } } };
         let raw = doc! { "a": { "$nin": [1, 2] } };
-        let built = Filter::parse_find(&parsed, &raw).unwrap();
+        let built = Filter::parse_find(&parsed, &raw, None).unwrap();
         let slot = |n: &str| (n == "a").then_some(3);
         assert_eq!(
             expression(&built.program(Some(1), &slot, &mut || 4).unwrap()),
@@ -1440,7 +1460,7 @@ mod tests {
         );
         let parsed = doc! { "a.x": { "$not": { "$in": [null, 1] } } };
         let raw = doc! { "a.x": { "$nin": [null, 1] } };
-        assert!(Filter::parse_find(&parsed, &raw).is_none());
+        assert!(Filter::parse_find(&parsed, &raw, None).is_none());
     }
 
     /// A `$type` tests its types' mask, its last field read whole when an
@@ -1602,9 +1622,9 @@ mod tests {
     fn an_or_merged_into_an_in_is_built() {
         let parsed = doc! { "a": { "$in": [1, 3] } };
         let raw = doc! { "$or": [{ "a": 3 }, { "a": { "$eq": 1 } }] };
-        assert!(Filter::parse_find(&parsed, &raw).is_some());
+        assert!(Filter::parse_find(&parsed, &raw, None).is_some());
         let raw = doc! { "$or": [{ "a": 3 }, { "b": 1 }] };
-        assert!(Filter::parse_find(&parsed, &raw).is_none());
+        assert!(Filter::parse_find(&parsed, &raw, None).is_none());
     }
 
     /// An `$in` in a top-level `$or` reads its values from the command's
@@ -1613,7 +1633,7 @@ mod tests {
     fn an_or_holding_an_in_is_built() {
         let parsed = doc! { "$or": [{ "a": { "$in": [1, 2] } }, { "b": { "$eq": 1 } }] };
         let raw = doc! { "$or": [{ "a": { "$in": [2, 1] } }, { "b": 1 }] };
-        let f = Filter::parse_find(&parsed, &raw).expect("built");
+        let f = Filter::parse_find(&parsed, &raw, None).expect("built");
         assert_eq!(f.logic, super::Logic::Or);
     }
 

@@ -898,7 +898,7 @@ fn consult<'a>(
         return Ok(None);
     }
     let catalog = ask_catalog(storage, ask)?;
-    let canonical = parsed::parsed_query(ask.filter);
+    let canonical = parsed::parsed_query_under(ask.filter, ask.collation);
     let implied = |partial: &Document| storage.query_implies_partial(ask.filter, partial);
     let query = |trial| Query {
         canonical: &canonical,
@@ -1292,7 +1292,7 @@ pub(crate) fn through_cache(
         return Ok(());
     }
     let catalog = ask_catalog(storage, ask)?;
-    let canonical = parsed::parsed_query(ask.filter);
+    let canonical = parsed::parsed_query_under(ask.filter, ask.collation);
     let implied = |partial: &Document| storage.query_implies_partial(ask.filter, partial);
     let query = Query {
         canonical: &canonical,
@@ -1490,7 +1490,7 @@ fn planned_stream(
         return Ok(None);
     }
     let catalog = ask_catalog(storage, ask)?;
-    let canonical = parsed::parsed_query(ask.filter);
+    let canonical = parsed::parsed_query_under(ask.filter, ask.collation);
     let implied = |partial: &Document| storage.query_implies_partial(ask.filter, partial);
     let Ok(hint) = resolve_hint(ask.hint, &catalog) else {
         return Ok(None);
@@ -1859,7 +1859,7 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
     }
 
     let catalog = ask_catalog(storage, ask)?;
-    let canonical = parsed::parsed_query(ask.filter);
+    let canonical = parsed::parsed_query_under(ask.filter, ask.collation);
     let implied = |partial: &Document| storage.query_implies_partial(ask.filter, partial);
     let hint = match resolve_hint(ask.hint, &catalog) {
         Ok(h) => h,
@@ -2200,7 +2200,7 @@ fn untried_plan(storage: &dyn Storage, ask: &Ask) -> Option<Node> {
     if catalog.is_empty() {
         return None;
     }
-    let canonical = parsed::parsed_query(ask.filter);
+    let canonical = parsed::parsed_query_under(ask.filter, ask.collation);
     let implied = |partial: &Document| storage.query_implies_partial(ask.filter, partial);
     let hint = resolve_hint(ask.hint, &catalog).ok()?;
     let query = Query {
@@ -2540,7 +2540,7 @@ pub(crate) fn count_index_use(storage: &dyn Storage, ask: &Ask, uses: Uses) -> O
         storage.record_index_use(ask.db, ask.coll, &["_id_".to_string()]);
         return None;
     }
-    let canonical = parsed::parsed_query(ask.filter);
+    let canonical = parsed::parsed_query_under(ask.filter, ask.collation);
     let implied = |partial: &Document| storage.query_implies_partial(ask.filter, partial);
     let Ok(hint) = resolve_hint(ask.hint, &catalog) else {
         return None;
@@ -3142,7 +3142,7 @@ fn counted_tried(
             clustered: None,
         })];
     }
-    let canonical = parsed::parsed_query(ask.filter);
+    let canonical = parsed::parsed_query_under(ask.filter, ask.collation);
     let implied = |partial: &Document| storage.query_implies_partial(ask.filter, partial);
     let Ok(hint) = resolve_hint(ask.hint, &catalog) else {
         return Ok(None);

@@ -1360,11 +1360,38 @@ fn access_of_plan(node: &Node) -> Option<&Node> {
     }
 }
 
+/// Whether an interval can hold a string, a document or an array, which a
+/// collator keys: it reaches into `["", BinData)` (`buildStringBoundsOil`,
+/// r8.2.11).
+fn can_hold_collatable(i: &Interval) -> bool {
+    let bin = Bson::Binary(bson::Binary {
+        subtype: bson::spec::BinarySubtype::Generic,
+        bytes: Vec::new(),
+    });
+    let empty = Bson::String(String::new());
+    super::bounds::cmp(&i.lo, &bin).is_lt()
+        && match super::bounds::cmp(&i.hi, &empty) {
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Equal => i.hi_incl,
+            std::cmp::Ordering::Greater => true,
+        }
+}
+
 /// Whether a scan of `index` under `bounds` returns the sort order, and in
-/// which direction (`true` is backward).
-fn serves_sort(index: &IndexInfo, bounds: &[Vec<Interval>], sort: &Document) -> Option<bool> {
+/// which direction (`true` is backward). Where the index's collation is not
+/// the query's, a field whose bounds can hold a string, a document or an
+/// array provides no sort (`getFieldsWithStringBounds`, `computeSortsForScan`,
+/// r8.2.11), and the fields with numbers alone keep theirs (RM-10073).
+fn serves_sort(
+    index: &IndexInfo,
+    bounds: &[Vec<Interval>],
+    sort: &Document,
+    collation: Option<&Collation>,
+) -> Option<bool> {
     let fields = index.fields();
     let pinned = |pos: usize| matches!(bounds[pos].as_slice(), [one] if one.is_point());
+    let mismatched = collation_differs(index, collation);
+    let collatable = |pos: usize| mismatched && bounds[pos].iter().any(can_hold_collatable);
     let mut pos = 0;
     let mut backward: Option<bool> = None;
     for (name, dir) in sort {
@@ -1377,6 +1404,10 @@ fn serves_sort(index: &IndexInfo, bounds: &[Vec<Interval>], sort: &Document) -> 
             if !index.multikey_paths[at].is_empty() && !whole {
                 return None;
             }
+        }
+        // A field the collator keys is no sort, pinned or not.
+        if index.position(name).is_some_and(collatable) {
+            return None;
         }
         // Sorting on a field every result shares is no sort at all.
         if index.position(name).is_some_and(pinned) {
@@ -1712,8 +1743,13 @@ fn sort_by_tags(clause: &mut Document) {
 /// scans each point and merges: one scan per combination of points, in the
 /// order the scan meets them (a field read against its direction meets its
 /// points greatest first).
-fn explode(u: &IndexUse, sort: &Document, parts: &[Document]) -> Option<Node> {
-    let (combos, backward) = explode_bounds(&u.index, &u.bounds, sort, 200)?;
+fn explode(
+    u: &IndexUse,
+    sort: &Document,
+    parts: &[Document],
+    collation: Option<&Collation>,
+) -> Option<Node> {
+    let (combos, backward) = explode_bounds(&u.index, &u.bounds, sort, 200, collation)?;
     let inputs = combos
         .into_iter()
         .map(|bounds| {
@@ -1739,6 +1775,7 @@ fn explode_bounds(
     bounds: &[Vec<Interval>],
     sort: &Document,
     cap: usize,
+    collation: Option<&Collation>,
 ) -> Option<(Vec<Vec<Vec<Interval>>>, bool)> {
     let fields = index.fields();
     let mut probe = bounds.to_vec();
@@ -1762,7 +1799,7 @@ fn explode_bounds(
         count *= list.len();
         probe[pos] = vec![list[0].clone()];
         exploded.push(pos);
-        let Some(backward) = serves_sort(index, &probe, sort) else {
+        let Some(backward) = serves_sort(index, &probe, sort, collation) else {
             continue;
         };
         // `explodeForSort` wants the sort to be the key fields left after
@@ -1809,12 +1846,11 @@ fn explode_bounds(
 type Preference = (usize, bool, usize, bool, bool, usize);
 
 fn preference(u: &IndexUse, parts: &[Document], q: &Query) -> Preference {
-    let sorts = sort_of(q).is_some_and(|s| {
-        !collation_differs(&u.index, q.collation) && serves_sort(&u.index, &u.bounds, s).is_some()
-    });
+    let sorts = sort_of(q)
+        .is_some_and(|s| serves_sort(&u.index, &u.bounds, s, q.collation).is_some());
     let covers = q
         .projection
-        .is_some_and(|p| residual(u, parts).is_none() && covers(&u.index, p));
+        .is_some_and(|p| residual(u, parts).is_none() && covers(&u.index, &u.bounds, p));
     let points = u
         .bounds
         .iter()
@@ -1910,7 +1946,7 @@ fn access_of(chosen: IndexUse, parts: &[Document], q: &Query) -> Access {
         // (mongod 8.2.11: `IXSCAN ... backward` for the reverse of the key).
         let backward = sort
             .filter(|_| !collation_differs(&index, q.collation))
-            .and_then(|s| serves_sort(&index, &chosen.bounds, s));
+            .and_then(|s| serves_sort(&index, &chosen.bounds, s, q.collation));
         return Access {
             scan: Node::IxScan(IxScan {
                 no_bounds: true,
@@ -1924,9 +1960,10 @@ fn access_of(chosen: IndexUse, parts: &[Document], q: &Query) -> Access {
             subplan: false,
         };
     }
-    // An index keyed by another collation holds strings in another order.
-    if let Some(s) = sort.filter(|_| !collation_differs(&index, q.collation)) {
-        if let Some(backward) = serves_sort(&index, &chosen.bounds, s) {
+    // An index keyed by another collation holds strings in another order:
+    // only the fields whose bounds can hold one give up the sort.
+    if let Some(s) = sort {
+        if let Some(backward) = serves_sort(&index, &chosen.bounds, s, q.collation) {
             return Access {
                 scan: Node::IxScan(scan_of(&chosen, parts, backward)),
                 fetch_filter,
@@ -1936,7 +1973,7 @@ fn access_of(chosen: IndexUse, parts: &[Document], q: &Query) -> Access {
                 subplan: false,
             };
         }
-        if let Some(merge) = explode(&chosen, s, parts) {
+        if let Some(merge) = explode(&chosen, s, parts, q.collation) {
             return Access {
                 scan: merge,
                 fetch_filter,
@@ -2931,10 +2968,7 @@ fn merge_branches(inputs: &[Node], sort: &Document, q: &Query, may_explode: bool
             },
             _ => return None,
         };
-        if collation_differs(&ix.index, q.collation) {
-            return None;
-        }
-        if let Some(backward) = serves_sort(&ix.index, &ix.bounds, sort) {
+        if let Some(backward) = serves_sort(&ix.index, &ix.bounds, sort, q.collation) {
             ix.backward = backward;
             scans += 1;
             merged.push(input);
@@ -2947,7 +2981,13 @@ fn merge_branches(inputs: &[Node], sort: &Document, q: &Query, may_explode: bool
             return None;
         }
         let (combos, backward) =
-            explode_bounds(&ix.index, &ix.bounds, sort, 200usize.saturating_sub(scans))?;
+            explode_bounds(
+                &ix.index,
+                &ix.bounds,
+                sort,
+                200usize.saturating_sub(scans),
+                q.collation,
+            )?;
         scans += combos.len();
         for bounds in combos {
             let mut scan = input.clone();
@@ -3075,7 +3115,9 @@ fn access(q: &Query, catalog: &[Arc<IndexInfo>], cluster: Option<&Arc<IndexInfo>
                             _ => None,
                         };
                         if let Some(ix) = one {
-                            if let Some(backward) = serves_sort(&ix.index, &ix.bounds, sort) {
+                            if let Some(backward) =
+                                serves_sort(&ix.index, &ix.bounds, sort, q.collation)
+                            {
                                 ix.backward = backward;
                                 sorted = true;
                             }
@@ -3649,9 +3691,10 @@ fn sort_walks(
         .filter_map(|ix| {
             let usable = eligible(ix, q)
                 && ix.geo.is_none()
-                && !ix.sparse
-                && !collation_differs(ix, q.collation);
-            let backward = usable.then(|| serves_sort(ix, &full(ix), sort)).flatten()?;
+                && !ix.sparse;
+            let backward = usable
+                .then(|| serves_sort(ix, &full(ix), sort, q.collation))
+                .flatten()?;
             Some(Access {
                 scan: Node::IxScan(IxScan {
                     backward,
@@ -4114,10 +4157,8 @@ fn or_plans(parts: &[Document], q: &Query, catalog: &[Arc<IndexInfo>]) -> Vec<Ac
             // sort, which that scan may return (measured 8.2.11,
             // 2026-12-10, RM-1112).
             let scan = match (scan, sort_of(q)) {
-                (Node::IxScan(mut ix), Some(sort))
-                    if !collation_differs(&ix.index, q.collation) =>
-                {
-                    if let Some(backward) = serves_sort(&ix.index, &ix.bounds, sort) {
+                (Node::IxScan(mut ix), Some(sort)) => {
+                    if let Some(backward) = serves_sort(&ix.index, &ix.bounds, sort, q.collation) {
                         ix.backward = backward;
                     }
                     Node::IxScan(ix)
@@ -4126,8 +4167,7 @@ fn or_plans(parts: &[Document], q: &Query, catalog: &[Arc<IndexInfo>]) -> Vec<Ac
             };
             let sorted = matches!(scan, Node::SortMerge { .. })
                 || matches!((&scan, sort_of(q)), (Node::IxScan(ix), Some(sort))
-                    if !collation_differs(&ix.index, q.collation)
-                        && serves_sort(&ix.index, &ix.bounds, sort).is_some());
+                    if serves_sort(&ix.index, &ix.bounds, sort, q.collation).is_some());
             ors.push(Access {
                 scan,
                 fetch_filter: assemble(rest),
@@ -4482,9 +4522,23 @@ fn truthy(v: &Bson) -> bool {
     }
 }
 
-/// Whether the index holds every field an inclusion projection returns.
-fn covers(index: &IndexInfo, projection: &Document) -> bool {
-    covers_with(projection, &|field| index.holds_value(field))
+/// Whether a scan of `index` over `bounds` provides the value of `field`
+/// (`IndexScanNode::getFieldAvailability`, r8.2.11): the index holds it, and
+/// where the index has a collation, its bounds on the field hold no string,
+/// document or array, whose keys are the collator's (RM-10073).
+fn provides(index: &IndexInfo, bounds: &[Vec<Interval>], field: &str) -> bool {
+    index.holds_value(field)
+        && (index.collation.is_none()
+            || index
+                .position(field)
+                .and_then(|at| bounds.get(at))
+                .is_none_or(|list| !list.iter().any(can_hold_collatable)))
+}
+
+/// Whether the scan over `bounds` of `index` provides every field an
+/// inclusion projection returns.
+fn covers(index: &IndexInfo, bounds: &[Vec<Interval>], projection: &Document) -> bool {
+    covers_with(projection, &|field| provides(index, bounds, field))
 }
 
 /// mongod's `QuerySolutionNode::fetched` for the scan an access reads: a
@@ -4509,7 +4563,7 @@ fn fetched(node: &Node) -> bool {
 /// it).
 fn has_field(node: &Node, field: &str) -> bool {
     match node {
-        Node::IxScan(ix) => ix.index.holds_value(field),
+        Node::IxScan(ix) => provides(&ix.index, &ix.bounds, field),
         Node::Fetch { .. } => true,
         Node::Or(inputs) | Node::SortMerge { inputs, .. } => {
             !inputs.is_empty() && inputs.iter().all(|i| has_field(i, field))
@@ -6077,11 +6131,11 @@ fn wrap(a: Access, q: &Query) -> Node {
     // multikey: `IndexScanNode::computeProperties` asks each path, not the
     // index (measured 8.2.11, RM-477: `{y: 1, x: 1}`, `y` multikey, sorts
     // `{x: 1}` on the keys below the FETCH).
-    let in_key = |s: &Document, ix: &IndexInfo| {
+    let in_key = |s: &Document, ix: &IndexInfo, bounds: &[Vec<Interval>]| {
         s.keys().all(|f| {
             ix.position(f).is_some_and(|at| {
                 !ix.is_hashed(at) && ix.multikey_paths.get(at).is_none_or(Vec::is_empty)
-            })
+            }) && provides(ix, bounds, f)
         })
     };
     // A sort on fields the index holds runs on the keys, below the fetch;
@@ -6090,10 +6144,10 @@ fn wrap(a: Access, q: &Query) -> Node {
     fn keys_hold(
         node: &Node,
         s: &Document,
-        in_key: &dyn Fn(&Document, &IndexInfo) -> bool,
+        in_key: &dyn Fn(&Document, &IndexInfo, &[Vec<Interval>]) -> bool,
     ) -> bool {
         match node {
-            Node::IxScan(ix) => in_key(s, &ix.index),
+            Node::IxScan(ix) => in_key(s, &ix.index, &ix.bounds),
             // A fetched branch carries every field (mongod 8.2.11's
             // `hasField`): an OR of it and index scans that hold the sort's
             // fields sorts below the FETCH (RM-575).
@@ -6109,10 +6163,10 @@ fn wrap(a: Access, q: &Query) -> Node {
                 // intervals, planned with no `Access::index`: its keys sort
                 // below the FETCH all the same (mongod 8.2.11: `SUBPLAN <-
                 // FETCH <- SORT default <- IXSCAN`, RM-557).
-                Node::IxScan(ix) => a
-                    .index
-                    .as_ref()
-                    .map_or(in_key(s, &ix.index), |ix| in_key(s, ix)),
+                Node::IxScan(scan) => a.index.as_ref().map_or(
+                    in_key(s, &scan.index, &scan.bounds),
+                    |ix| in_key(s, ix, &scan.bounds),
+                ),
                 // An OR whose every branch fetched returns documents.
                 or @ Node::Or(_) => !fetched(or) && keys_hold(or, s, &in_key),
                 _ => false,
@@ -6125,7 +6179,13 @@ fn wrap(a: Access, q: &Query) -> Node {
     let covered = a.indexed
         && a.fetch_filter.is_none()
         && match (&a.index, q_projection) {
-            (Some(ix), Some(p)) => covers(ix, p) && blocking.is_none_or(|s| in_key(s, ix)),
+            (Some(ix), Some(p)) => {
+                let bounds: &[Vec<Interval>] = match &a.scan {
+                    Node::IxScan(scan) => &scan.bounds,
+                    _ => &[],
+                };
+                covers(ix, bounds, p) && blocking.is_none_or(|s| in_key(s, ix, bounds))
+            }
             (None, Some(p)) => {
                 !fetched(&a.scan)
                     && covers_with(p, &|f| has_field(&a.scan, f))

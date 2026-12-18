@@ -1956,51 +1956,6 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       have, mongod's `otherNss` order is its hash set's, and the rest is
       unmeasured: a probe must find a difference before a test can assert it
       Backlog-ID: RM-532
-- [ ] **An `$in` list under a collation is not sorted and de-duplicated by
-      the collator.** mongod 8.2.11 sorts the list of a query under a
-      collation by the collator and keeps the first of the members it calls
-      equal: `{s: {$in: ["x", "X"]}}` at strength 2 is `{s: {$eq: "x"}}` in
-      the `parsedQuery` and the plan's filter, `["b", "a", "A"]` is `["a",
-      "b"]`, and a list of documents or arrays holding strings is ordered
-      by the collator too. This server keeps the command's order and every
-      member, so a `find`'s `parsedQuery`, its query hashes and its
-      `$lookup` plan text differ; a `$lookup` under a collation behind such
-      a list is left classic (`filter.rs`'s `collatable`) rather than
-      built from a list mongod does not hold. Found 2026-12-17 working
-      RM-1087.
-      Verify: tests/backlog/test_rm_1087_collated_lookup.py::test_a_collated_in_list_is_sorted_and_deduplicated_by_the_collator, tests/backlog/test_rm_1087_collated_lookup.py::test_a_lookup_behind_a_collated_in_list_of_strings_is_explained_as_sbe
-      Backlog-ID: RM-10070
-- [ ] **A collated index serves no sort on numbers for a query with no
-      collation, and a `$lookup` behind one is explained as a classic stage.**
-      mongod 8.2.11 (`computeSortsForScan`, `getFieldsWithStringBounds`):
-      where the index's collation is not the query's, only the fields whose
-      bounds can hold a string provide no sort (a point on one is ignored and
-      the sort goes on past it). `{a: {$gt: 1}}` sorted by `{a: -1}` over a
-      collated `{a: 1}` is a backward `IXSCAN` under a `FETCH` with no
-      `SORT`; `{a: 1}` sorted by `{s: 1}` over a collated `{a: 1, s: 1}` is a
-      `SORT` (`simple`) over the `FETCH`. This server's planner treats any
-      collation that differs as serving no sort (`collation_differs` gates
-      `serves_sort` in `plan.rs`), so its plan for both is another one (a
-      `SORT` below the `FETCH`, forward), a `find`'s as well as a `$lookup`'s,
-      and the `$lookup` behind them is left classic. The planner would need
-      the field-by-field rule (and the matching `FieldAvailability` check
-      for a covered projection), then a sweep of `find_order.py`. Found
-      2026-12-17 working RM-1087.
-      Verify: tests/backlog/test_rm_1087_collated_lookup.py::test_a_collated_index_serves_a_sort_on_numbers_for_a_query_with_no_collation
-      Backlog-ID: RM-10073
-- [ ] **An `$expr` comparison of a string does not bound a collated index.**
-      mongod 8.2.11 plans `{$expr: {$gt: ["$s", "X1"]}}` under a collation
-      over an index of the same collation as a `FETCH` (filter: the `$expr`)
-      over an `IXSCAN` bounded by the `$_internalExprGt` twin
-      (`(CollationKey(0x57140106), MaxKey]`, and `$eq` the point
-      `[CollationKey(0x57140106), CollationKey(0x57140106)]`). This server
-      scans the collection, in a `find` and in the `$lookup` plan behind such
-      a `$match`. Not diagnosed beyond that: `internal_expr_bounds` in
-      `bounds.rs` is where the twin's bounds are built, and a collated
-      index is the case it was not measured for.
-      Found 2026-12-18 working RM-10072.
-      Verify: tests/backlog/test_rm_1087_collated_lookup.py::test_an_expr_comparison_of_a_string_bounds_a_collated_index
-      Backlog-ID: RM-10083
 - [ ] **A `$lookup` beside some other pushed stages is explained as a classic
       stage.** mongod 8.2.11 runs a `$lookup` in SBE beside stages this
       server still explains as a classic `$cursor` and `$lookup`. Built since
