@@ -1233,14 +1233,21 @@ one beside it.
       200 MB to about 400 MB and then rising and falling. psycopg's copy
       tests, looped 25 times on one server, went from 102 s a round to
       138 s, and a fresh server on the same store ran the round in 99 s. So
-      the cause is the running server's state, not the store. A dropped
-      table stays in WiredTiger until a checkpoint begun after its drop
-      completes (`DropPending`, mongod's drop-pending idents), and the
-      reaper's timer then takes about a minute. Meanwhile its pages hold
-      the cache. PostgreSQL truncates a dropped relation's file at commit.
-      The suspicion is cache pressure from those pages. Not yet confirmed:
-      the next step is a release build, measured beside the same loop on
-      Linux, with WiredTiger's cache statistics.
+      the cause is the running server's state, not the store. It is not
+      the dropped tables alone. Every statement slows, and most of all an
+      INSERT into a table created once and never dropped: 6.2 ms to 19 ms
+      over 800 create/drop cycles, and a second INSERT straight after it
+      slows as much. No catalog or statistics view grows: `pg_class`,
+      `pg_attribute`, `pg_depend`, `pg_type`, `pg_statistic`,
+      `pg_stat_all_tables` and eleven more held the same counts after 300
+      cycles. Idling 90 s, which lets the drop-pending reaper and a
+      checkpoint run, recovered only part of it (13.4 s a batch to 10.0 s).
+      The leading suspicion is WiredTiger's in-memory delete tombstones in
+      the catalog tables: a cursor steps over them until the page is
+      reconciled, and a fresh server reads clean checkpointed pages.
+      Not yet confirmed. The next step is a profile on Linux (`perf`) of a
+      release build running the same loop, with WiredTiger's cursor
+      statistics (entries skipped by next and prev).
       Verify: none -- a performance budget, not a wrong answer
       Backlog-ID: RP-2124
 
