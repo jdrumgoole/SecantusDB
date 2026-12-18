@@ -721,8 +721,8 @@ impl Filter {
     /// its key slot as it is, with no `traverseF` (an index key holds no
     /// array): `((mod(convert ( trunc(s2), int64), 2ll) == 1ll) ?: false)`
     /// for `{x: {$mod: [2, 1]}}` over `{x: 1}` (measured 8.2.11,
-    /// 2026-11-30). Built for one `$mod` on a top-level field, the one
-    /// key filter measured; `None` otherwise.
+    /// 2026-11-30). Built for one `$mod` or `$regex` on a top-level field, the
+    /// key filters measured; `None` otherwise.
     pub fn key_program(&self, slot_of: &dyn Fn(&str) -> Option<Slot>) -> Option<Expr> {
         let [l] = &self.leaves[..] else {
             return None;
@@ -730,6 +730,11 @@ impl Filter {
         match (&l.test, &l.path[..], l.negated) {
             (Test::Mod(divisor, remainder), [field], false) => {
                 Some(mod_test(Expr::Slot(slot_of(field)?), *divisor, *remainder))
+            }
+            // The same test of the key's own value (measured 8.2.11,
+            // 2026-12-18, RM-10079).
+            (Test::Regex(written, compiled), [field], false) => {
+                Some(regex_match(Expr::Slot(slot_of(field)?), written, compiled))
             }
             _ => None,
         }
@@ -930,10 +935,11 @@ fn mod_test(v: Expr, divisor: i64, remainder: i64) -> Expr {
 /// `(((l == /p/o) ?: false) || (regexMatch(PcreRegex(/p/f), l) ?: false))`:
 /// the lambda's local is read twice, so it is not moved.
 fn regex_match(v: Expr, written: &bson::Regex, compiled: &PcreRegex) -> Expr {
-    let Expr::Local { frame, .. } = v else {
-        unreachable!("a traversal's lambda reads its local")
+    // A traversal's lambda reads its local, a key filter its key's slot.
+    let read = || match &v {
+        Expr::Local { frame, .. } => Expr::local(*frame, false),
+        other => other.clone(),
     };
-    let read = || Expr::local(frame, false);
     let no = || Expr::Const(Some(Bson::Boolean(false)));
     let same = Expr::Const(Some(Bson::RegularExpression(written.clone())));
     let found = Expr::func("regexMatch", vec![Expr::Pcre(compiled.clone()), read()]);
