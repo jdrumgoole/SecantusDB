@@ -218,7 +218,7 @@ def test_filepath_of_a_relation_the_open_transaction_created(pg: Any) -> None:
         ) == ("ok", [(True, True)])
 
 
-@pytest.mark.backlog("RP-2125")
+@pytest.mark.backlog_fixed("RP-2125")
 def test_a_row_mongodb_wrote_before_a_crash_comes_back_without_its_header(
     tmp_path: Path,
 ) -> None:
@@ -228,11 +228,12 @@ def test_a_row_mongodb_wrote_before_a_crash_comes_back_without_its_header(
     describes, so SQL reads it with no `ctid` or `xmin`, and does after a
     clean stop. After a crash the next open rolls the store back to its
     stable timestamp, which restores the header, and then replays the oplog
-    entry. A replay writes the whole row with the header's fields in it,
-    because an entry does not say which server wrote it, and the row comes
-    back as the version it no longer is: `(1, 11, '(0,1)', '724')`
-    (Windows 11, 2026-12-18, where the slice test's `terminate()` was such
-    a kill)."""
+    entry. The replay applied the update to the row with that header merged
+    in, and the row came back as the version it no longer is:
+    `(1, 11, '(0,1)', '724')` (Windows 11, 2026-12-18, where the slice
+    test's `terminate()` was such a kill). An entry that writes no op on a
+    row's header is not the PostgreSQL server's, so the replay now applies
+    it to the record as stored."""
     import subprocess
 
     import pymongo

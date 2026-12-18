@@ -313,12 +313,19 @@ fn apply_entry_with(storage: &Storage, entry: &Document, strict: bool) -> Result
                 Some(id) => id.clone(),
                 None => return Ok(false),
             };
+            let keeps_header = crate::tuple_headers::entry_keeps_header(ns, &id);
             let filter = bson::doc! { "_id": id };
             let o = entry
                 .get_document("o")
                 .map_err(|_| StorageError::Internal("replay: update entry missing o".into()))?;
             let post: Document = if o.get_i32("$v").ok() == Some(2) && o.contains_key("diff") {
-                let existing = storage.find_matching(&db, &coll, &filter)?;
+                // An update whose entry does not write the row's header was
+                // not the PostgreSQL server's: applied to the record as
+                // stored, it leaves the header behind (RP-2125).
+                let existing = {
+                    let _stored = (!keeps_header).then(crate::tuple_headers::Unmerged::begin);
+                    storage.find_matching(&db, &coll, &filter)?
+                };
                 let Some(blob) = existing.into_iter().next() else {
                     // In-order replay should never reach an update for a missing
                     // doc; tolerate rather than corrupt the restore.
@@ -524,7 +531,9 @@ pub fn replay_entries(
         if carry {
             carried.push((*seq, entry.clone()));
         }
-        for op in crate::oplog_entry::unwind(entry) {
+        let ops = crate::oplog_entry::unwind(entry);
+        let _scope = crate::tuple_headers::EntryScope::begin(&ops);
+        for op in ops {
             if apply_entry(target, &op)? {
                 stats.ops_applied += 1;
             }

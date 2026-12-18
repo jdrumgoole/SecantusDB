@@ -1207,47 +1207,35 @@ one beside it.
 
 ## Found running the PostgreSQL server on Windows (2026-12-18, batch 3)
 
-- [ ] **A row `secantusd-mdb` wrote just before a crash comes back with the
-      tuple header it had lost.** RP-1074 keeps a SQL row's `xmin` and
-      `ctid` beside its record, and a row the MongoDB server writes loses
-      them, so SQL reads it with neither. If `secantusd-mdb` is killed after
-      an acknowledged (`j: true`) update, the next open rolls the store back
-      to its stable timestamp, which restores the header, and then replays
-      the oplog entry. The replay writes the whole row with the header's
-      four `__sys_*` fields in it, because an entry does not say which
-      server wrote it (`tuple_headers.rs`, `Replaying`). The row then reads
-      as `(1, 11, '(0,1)', '724')` where a clean stop gives
-      `(1, 11, NULL, NULL)`. The data is right; the header names a version
-      the row no longer is. Found on Windows, where the slice test stopped
-      `secantusd-mdb` with `terminate()`, which is a kill there; the test
-      now stops it gracefully, and this test kills it on purpose on every
-      platform.
-      Verify: tests/backlog/test_rp_storage_model.py::test_a_row_mongodb_wrote_before_a_crash_comes_back_without_its_header
-      Backlog-ID: RP-2125
-
-- [ ] **A server that creates and drops tables all day slows down until its
-      drop-pending tables go.** One long-running `secantusd-pg` (a debug
-      build, Windows 11, 2026-12-18) ran batches of 100 sessions, each
-      `create table` / `insert` / `drop table`. Batches took 7.7 s at first
-      and 12-18 s after about 800 cycles, with private memory rising from
-      200 MB to about 400 MB and then rising and falling. psycopg's copy
-      tests, looped 25 times on one server, went from 102 s a round to
-      138 s, and a fresh server on the same store ran the round in 99 s. So
-      the cause is the running server's state, not the store. It is not
-      the dropped tables alone. Every statement slows, and most of all an
-      INSERT into a table created once and never dropped: 6.2 ms to 19 ms
-      over 800 create/drop cycles, and a second INSERT straight after it
-      slows as much. No catalog or statistics view grows: `pg_class`,
-      `pg_attribute`, `pg_depend`, `pg_type`, `pg_statistic`,
-      `pg_stat_all_tables` and eleven more held the same counts after 300
-      cycles. Idling 90 s, which lets the drop-pending reaper and a
-      checkpoint run, recovered only part of it (13.4 s a batch to 10.0 s).
-      The leading suspicion is WiredTiger's in-memory delete tombstones in
-      the catalog tables: a cursor steps over them until the page is
-      reconciled, and a fresh server reads clean checkpointed pages.
-      Not yet confirmed. The next step is a profile on Linux (`perf`) of a
-      release build running the same loop, with WiredTiger's cursor
-      statistics (entries skipped by next and prev).
+- [ ] **A new session's first statement, and every session's first
+      statement after any DDL, costs time in proportion to the views and
+      defaults in the database.** Measured 2026-12-18 (debug `secantusd-pg`,
+      Windows 11), timing an INSERT into an unrelated one-row-key table:
+      - a new session's first such INSERT: 4.8 ms with no other relations,
+        32 ms with 600 `serial` tables; its second INSERT is 2.7 ms either
+        way. With 400 views it is 48 ms; with 400 plain `(a int)` tables
+        5.4 ms, and with 400 composite types 4.1 ms;
+      - in a long-lived session, the first statement after a DDL by anyone:
+        4.9 ms with none, 41 ms with 600 `serial` tables, then 2 ms again;
+      - a server running create/insert/drop cycles slowed from 7.7 s to
+        12-18 s per 100 cycles, and psycopg's copy tests, looped on one
+        server, from 102 s a round to 138 s. A fresh server on the same
+        store is fast, because the cost is per session and per catalog
+        version, not per store.
+      The cause is `publish_user_types` (`secantus-pg/src/lib.rs`), which on
+      each thread (one per connection), and again whenever
+      `CATALOG_VERSION` moves (any DDL, any transaction-control
+      statement), rebuilds every planner table from the whole catalog: all
+      views with a `relation_oid` lookup each, view column defaults, table
+      oids, namespaces, functions. PostgreSQL's catalog caches (`catcache`,
+      `relcache`) are keyed and filled one entry at a time on first use,
+      and a DDL invalidates only the entries it changed (`sinval`), so a
+      statement's cost does not grow with the catalog. The faithful fix is
+      that model: keyed, lazily filled entries behind targeted
+      invalidation, in place of the per-version publication. It is a
+      redesign of a hot path; size it before starting. (An earlier guess
+      here, WiredTiger delete tombstones, was measured and is not it: with
+      no DDL the same INSERT stays at 4.7 ms.)
       Verify: none -- a performance budget, not a wrong answer
       Backlog-ID: RP-2124
 

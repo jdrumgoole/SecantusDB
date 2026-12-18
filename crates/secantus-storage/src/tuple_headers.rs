@@ -21,8 +21,21 @@
 //! whole, because an entry does not say which server wrote it: four fields
 //! of these names may be a MongoDB client's own. A replayed row holds its
 //! header in the document until the PostgreSQL server next writes it.
+//!
+//! An entry does say, though, whose header it writes. The PostgreSQL server
+//! logs each statement as one transaction, and every row version it writes
+//! takes a header in it: an insert's document holds one, and an update is
+//! followed by an op that sets the new `xmin` and `ctid`. So an update in
+//! an entry with no op on that row's header was the MongoDB server's, and
+//! the row is no longer the version its header describes: the replay
+//! applies it to the record as stored ([`EntryScope`], [`Unmerged`]), and
+//! the header goes, as it does when that write is first made (RP-2125).
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+
+/// Rows of one oplog entry, as `(ns, _id)` with the `_id` encoded.
+type HeaderRows = HashSet<(String, Vec<u8>)>;
 
 use bson::raw::RawBsonRef;
 use secantus_wt::{Cursor, Session, WtError};
@@ -59,6 +72,96 @@ const FIELDS_LEN: usize =
 
 thread_local! {
     static REPLAYING: Cell<bool> = const { Cell::new(false) };
+    /// Rows are read as they are stored, with no header merged in.
+    static UNMERGED: Cell<bool> = const { Cell::new(false) };
+    /// The rows, as `(ns, _id)`, whose header the oplog entry being replayed
+    /// writes; `None` outside one.
+    static ENTRY_HEADERS: RefCell<Option<HeaderRows>> =
+        const { RefCell::new(None) };
+}
+
+/// While it lives, the ops of one oplog entry are being replayed: see the
+/// module.
+pub(crate) struct EntryScope(Option<HeaderRows>);
+
+impl EntryScope {
+    /// `ops`, one entry's operations as [`crate::oplog_entry::unwind`] gives
+    /// them.
+    pub(crate) fn begin(ops: &[bson::Document]) -> Self {
+        let mut rows = HashSet::new();
+        for op in ops {
+            let (Ok(ns), Ok(o)) = (op.get_str("ns"), op.get_document("o")) else {
+                continue;
+            };
+            let id = match op.get_str("op") {
+                Ok("i") => o.get("_id"),
+                Ok("u") => op.get_document("o2").ok().and_then(|o2| o2.get("_id")),
+                _ => None,
+            };
+            if let Some(id) = id.filter(|_| writes_header(o)) {
+                rows.insert((ns.to_string(), id_key(id)));
+            }
+        }
+        EntryScope(ENTRY_HEADERS.with(|e| e.borrow_mut().replace(rows)))
+    }
+}
+
+impl Drop for EntryScope {
+    fn drop(&mut self) {
+        let outer = self.0.take();
+        ENTRY_HEADERS.with(|e| *e.borrow_mut() = outer);
+    }
+}
+
+/// Whether an op's `o` -- a document, a replacement, or a `$v: 2` diff in
+/// either of the forms the oplog holds (mongod's `u` / `i` / `d`, or
+/// `updatedFields` / `removedFields` with `md`) -- names a header field
+/// anywhere in it. Naming one where it is not the header's only keeps the
+/// header as it was, which is what the replay did before.
+fn writes_header(o: &bson::Document) -> bool {
+    fn names(v: &bson::Bson) -> bool {
+        match v {
+            bson::Bson::Document(d) => d.iter().any(|(k, v)| k.starts_with(PREFIX) || names(v)),
+            bson::Bson::Array(a) => a.iter().any(names),
+            bson::Bson::String(s) => s.starts_with(PREFIX),
+            _ => false,
+        }
+    }
+    o.iter().any(|(k, v)| k.starts_with(PREFIX) || names(v))
+}
+
+fn id_key(id: &bson::Bson) -> Vec<u8> {
+    let mut d = bson::Document::new();
+    d.insert("", id.clone());
+    // An empty key, if one value could not be encoded, would only make
+    // every `_id` compare equal, which keeps every header, as before.
+    secantus_core::bsondoc::to_vec(&d).unwrap_or_default()
+}
+
+/// Whether the entry being replayed leaves the header of row `id` in `ns`
+/// as it was: true outside an entry, and when the entry writes it.
+pub(crate) fn entry_keeps_header(ns: &str, id: &bson::Bson) -> bool {
+    ENTRY_HEADERS.with(|e| {
+        e.borrow()
+            .as_ref()
+            .is_none_or(|rows| rows.contains(&(ns.to_string(), id_key(id))))
+    })
+}
+
+/// While it lives, this thread reads rows as they are stored: see the
+/// module.
+pub(crate) struct Unmerged(bool);
+
+impl Unmerged {
+    pub(crate) fn begin() -> Self {
+        Unmerged(UNMERGED.with(|u| u.replace(true)))
+    }
+}
+
+impl Drop for Unmerged {
+    fn drop(&mut self) {
+        UNMERGED.with(|u| u.set(self.0));
+    }
 }
 
 /// While it lives, this thread replays the oplog into the store: see the
@@ -221,7 +324,7 @@ impl Headers {
         Ok(Some(Headers {
             cur,
             prefix: key_prefix(ident),
-            merge: replaying || flags & SQL != 0,
+            merge: !UNMERGED.with(Cell::get) && (replaying || flags & SQL != 0),
             split: !replaying && flags & SQL != 0,
             placed: Cell::new(false),
             set: RefCell::new(None),
