@@ -3731,6 +3731,12 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 }
             });
             let is_sort_covered = sort_covered.is_some();
+            // A blocking sort of index keys below the `FETCH` (RM-10074).
+            let sort_below = sorted
+                .as_ref()
+                .filter(|_| own_read)
+                .and_then(|_| sort_below_fetch_seek(&plan));
+            let is_sort_below = sort_below.is_some();
             // A blocking sort the index gives over the points of an `$in`,
             // under a projection: an `smerge` of an `ixseek` per point.
             let merged = sorted
@@ -3738,11 +3744,12 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 .filter(|_| own_read && s.projection.is_some())
                 .and_then(|keys| merge_of(&plan, keys, s.skip, s.limit));
             let is_merged = merged.is_some();
-            let sort_scan = sort_scan || sort_seek.is_some() || is_sort_covered || is_merged;
+            let sort_scan =
+                sort_scan || sort_seek.is_some() || is_sort_covered || is_merged || is_sort_below;
             // One whose projection the index covers fetches nothing.
             let covered = own_read.then(|| find_covered_seek(&plan)).flatten();
             let is_covered = covered.is_some();
-            let seek = covered.or(sort_covered).or_else(|| {
+            let seek = covered.or(sort_covered).or(sort_below).or_else(|| {
                 own_read
                     .then(|| sort_seek.or_else(|| find_fetch_seek(&plan)))
                     .flatten()
@@ -3782,6 +3789,9 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             let built = |()| match added.as_slice() {
                 [] if is_merged => {
                     sbe::merged_plan(&uuid, merged.as_ref()?, s.projection.as_ref()?)
+                }
+                [] if is_sort_below => {
+                    sbe::sorted_below_plan(&uuid, &on, sorted.as_ref()?, s.projection.as_ref())
                 }
                 [] if is_sort_covered => {
                     sbe::sorted_covered_plan(&uuid, &on, sorted.as_ref()?, s.projection.as_ref()?)
@@ -4480,6 +4490,47 @@ fn find_fetch_seek(plan: &Node) -> Option<sbe::Seek> {
     let mut seek = index_seek(ix, described.clone(), filter.clone(), true)
         .or_else(|| generic_seek(ix, described, filter.clone(), true))?;
     seek.skip_under = Some(skip_under);
+    Some(seek)
+}
+
+/// The `IXSCAN` a blocking sort of its keys sits on, under a `FETCH` with no
+/// filter of its own, a skip over the sort, and a projection over the
+/// fetch (RM-10074): the keys the sort reads come from the entries and the
+/// `nlj` fetches the documents after the sort.
+fn sort_below_fetch_seek(plan: &Node) -> Option<sbe::Seek> {
+    let plan = match plan {
+        Node::Projection { input, .. } => input,
+        plan => plan,
+    };
+    let Node::Fetch {
+        filter: None,
+        input,
+    } = plan
+    else {
+        return None;
+    };
+    let (below, skipped) = match &**input {
+        Node::Skip(_, below) => (&**below, true),
+        below => (below, false),
+    };
+    let Node::Sort {
+        on_keys: true,
+        keeps_metadata: false,
+        input,
+        ..
+    } = below
+    else {
+        return None;
+    };
+    let Node::IxScan(ix) = &**input else {
+        return None;
+    };
+    if ix.filter.is_some() {
+        return None;
+    }
+    let mut seek = covered_ix_seek(ix)?;
+    seek.fetched = true;
+    seek.skip_under = Some(skipped);
     Some(seek)
 }
 

@@ -1669,6 +1669,210 @@ pub(super) fn build_sorted_covered(
     })
 }
 
+/// A blocking sort of index keys below the `FETCH` (RM-10074): mongod's
+/// planner puts the `SORT` under the fetch when the index holds every sort
+/// key, and `buildSort` over `buildIndexScan` reads the keys' fields from
+/// the entries (`ixseek`'s columns), sorts their `?: null` and carries the
+/// record id, the columns and the entry's ident, key and snapshot id into
+/// the `nlj` whose `limit 1` `seek` fetches the document. Slots in the
+/// builder's order (measured 8.2.11, 2026-12-18): the record id, the
+/// columns, the ident, the key, the snapshot id, the key pattern, the sort
+/// keys, the limit's or the skip's constant, the seek's record and record
+/// id, then the field a one-field projection reads and the projection's
+/// result. A skip with a limit takes its two slots in an order mongod
+/// numbers by platform, and is not built.
+pub(super) fn build_sorted_below(
+    uuid: &str,
+    front: &Front,
+    keys: &[(String, bool)],
+    spec: Option<&Document>,
+) -> Option<Plan> {
+    let seek = front.seek.as_ref()?;
+    let (skip, limit) = (front.skip.max(0), front.limit.max(0));
+    if !seek.fetched
+        || seek.fetch_filter.is_some()
+        || front.filter.is_some()
+        || seek.keys.multikey
+        || seek.collated
+        || keys.is_empty()
+        || (skip > 0 && limit > 0)
+        || front.spent
+        || keys
+            .iter()
+            .any(|(f, _)| f.is_empty() || f.contains('.') || f.starts_with('$'))
+    {
+        return None;
+    }
+    let distinct: BTreeSet<&str> = keys.iter().map(|(f, _)| f.as_str()).collect();
+    if distinct.len() != keys.len() {
+        return None;
+    }
+    let p = match spec.filter(|p| !p.is_empty()) {
+        Some(spec) => Some(projection(spec)?),
+        None => None,
+    };
+    if p.as_ref().is_some_and(Projection::nested) {
+        return None;
+    }
+    let mut slots = Slots(0);
+    let several = interval_slots(seek, &mut slots);
+    let record_id = slots.next();
+    let mut columns = Vec::new();
+    let mut by_key: Vec<(&str, Slot)> = Vec::new();
+    for (at, (name, _)) in seek.keys.fields.iter().enumerate() {
+        if keys.iter().any(|(f, _)| f == name) {
+            let s = slots.next();
+            columns.push((at, s));
+            by_key.push((name.as_str(), s));
+        }
+    }
+    if by_key.len() != keys.len() {
+        return None;
+    }
+    let ident = slots.next();
+    let key = slots.next();
+    let snapshot = slots.next();
+    let key_pattern = slots.next();
+    let mut env: Vec<(Slot, String)> = vec![(key_pattern, seek.key_pattern.clone())];
+    let mut binds = Vec::new();
+    let mut sort_keys = Vec::new();
+    for (field, desc) in keys {
+        let source = by_key.iter().find(|(n, _)| n == field)?.1;
+        let slot = slots.next();
+        binds.push((
+            slot,
+            Expr::fill_empty(Expr::Slot(source), Expr::Const(Some(Bson::Null))),
+        ));
+        sort_keys.push((slot, *desc));
+    }
+    let limit_at = (limit > 0).then(|| {
+        let s = slots.next();
+        env.push((s, limit.to_string()));
+        (s, limit)
+    });
+    let skip_at = (skip > 0).then(|| {
+        let s = slots.next();
+        env.push((s, skip.to_string()));
+        (s, skip)
+    });
+    let record = slots.next();
+    let fetched_id = slots.next();
+    let mut scan_fields = Vec::new();
+    if let Some(field) = p.as_ref().and_then(Projection::single) {
+        scan_fields.push((field.name.clone(), slots.next()));
+    }
+    let mut outputs: Vec<Slot> = vec![record_id, ident, key, snapshot];
+    outputs.extend(columns.iter().map(|(_, s)| *s));
+    outputs.sort_unstable();
+    let ixseek = index_seeks(
+        seek,
+        uuid,
+        several,
+        record_id,
+        Some((key, snapshot, ident)),
+        columns,
+        &mut env,
+    );
+    let projected = Stage::Project {
+        node: 2,
+        binds,
+        input: Box::new(ixseek),
+    };
+    let mut outer = Stage::Sort {
+        node: 2,
+        keys: sort_keys,
+        outputs,
+        limit: limit_at,
+        limit_expr: None,
+        input: Box::new(projected),
+    };
+    let mut pattern = Document::new();
+    for (field, desc) in keys {
+        pattern.insert(field.clone(), if *desc { -1 } else { 1 });
+    }
+    let mut ixscan = doc! { "stage": "IXSCAN", "planNodeId": 1 };
+    ixscan.extend(seek.described.clone());
+    let mut sort = doc! {
+        "stage": "SORT",
+        "planNodeId": 2,
+        "sortPattern": pattern,
+        "memLimit": 104_857_600_i32,
+    };
+    if let Some((_, n)) = limit_at {
+        sort.insert("limitAmount", super::number(n));
+    }
+    sort.insert("type", "default");
+    sort.insert("inputStage", ixscan);
+    let mut query_plan = sort;
+    let mut fetch_node = 3;
+    if let Some((s, n)) = skip_at {
+        outer = Stage::LimitSkip {
+            node: 3,
+            limit: None,
+            skip: Some((s, n)),
+            input: Box::new(outer),
+        };
+        query_plan = doc! {
+            "stage": "SKIP",
+            "planNodeId": 3,
+            "skipAmount": super::number(n),
+            "inputStage": query_plan,
+        };
+        fetch_node = 4;
+    }
+    let inner = Stage::LimitLit {
+        node: fetch_node,
+        limit: 1,
+        input: Box::new(Stage::Seek {
+            node: fetch_node,
+            seek_record_id: record_id,
+            record,
+            record_id: fetched_id,
+            snapshot,
+            ident,
+            key,
+            key_pattern,
+            fields: scan_fields.clone(),
+            uuid: uuid.to_string(),
+        }),
+    };
+    let mut root = Stage::Nlj {
+        node: fetch_node,
+        projects: vec![],
+        correlated: vec![record_id, snapshot, ident, key, key_pattern],
+        outer: Box::new(outer),
+        inner: Box::new(inner),
+    };
+    query_plan = doc! {
+        "stage": "FETCH",
+        "planNodeId": fetch_node as i32,
+        "inputStage": query_plan,
+    };
+    let mut result = record;
+    if let Some(p) = &p {
+        let (r, out, plan) = p.stage(
+            &scan_fields,
+            record,
+            fetch_node + 1,
+            &mut slots,
+            root,
+            query_plan,
+        )?;
+        root = r;
+        result = out;
+        query_plan = plan;
+    }
+    env.sort();
+    Some(Plan {
+        root,
+        result,
+        env,
+        query_plan,
+        eof: false,
+        collation: None,
+    })
+}
+
 /// A blocking sort the index gives over the points of an `$in` (RM-543):
 /// mongod's `SORT_MERGE` of an `IXSCAN` per point, which SBE builds as an
 /// `smerge` of `ixseek`s.
