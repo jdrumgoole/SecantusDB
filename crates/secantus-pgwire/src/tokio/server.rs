@@ -584,6 +584,33 @@ impl AsyncWrite for MaybeTls {
     }
 }
 
+/// Close a connection whose TLS handshake failed so the alert reaches the
+/// client: rustls has written it (`unknown ca`, `certificate expired`), and
+/// the client is usually still sending its own handshake. Closing over that
+/// unread data resets the connection, and Windows then discards what the
+/// client had not yet read, the alert with it: psycopg reported `SSL
+/// SYSCALL error: Software caused connection abort` where PostgreSQL's
+/// client sees the alert (2026-12-18). So end the sending side first, then
+/// read what the client still sends until it closes, for a short while.
+#[cfg(any(feature = "_ring", feature = "_aws-lc-rs"))]
+async fn linger_close(mut io: TcpStream) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // Best effort, on a connection already being refused: the handshake's
+    // own error is the one `negotiate_tls` reports.
+    let _ = io.shutdown().await;
+    let mut sink = [0u8; 16 * 1024];
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut left = 1024 * 1024usize;
+        while let Ok(n) = io.read(&mut sink).await {
+            if n == 0 || n >= left {
+                break;
+            }
+            left -= n;
+        }
+    })
+    .await;
+}
+
 /// Negotiate TLS with the given client stream.
 ///
 /// Returns `Ok(None)` if the client sent a direct TLS negotiation but
@@ -637,7 +664,13 @@ pub async fn negotiate_tls<S>(
         let mut client_info = DefaultClient::new(addr, true);
         client_info.local_addr = local;
 
-        let ssl_socket = Box::new(tls_acceptor.accept(old_parts.io).await?);
+        let ssl_socket = match tls_acceptor.accept(old_parts.io).into_fallible().await {
+            Ok(stream) => Box::new(stream),
+            Err((err, io)) => {
+                linger_close(io).await;
+                return Err(err);
+            }
+        };
 
         // check alpn for direct ssl connection
         if ssl == SslNegotiationType::Direct {

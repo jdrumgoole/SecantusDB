@@ -20,7 +20,6 @@ made and leaves the files as they were.
 
 from __future__ import annotations
 
-import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -492,7 +491,23 @@ EXPECTED: dict[str, Any] = {
 )
 def test_scenario(name: str, rust_pg: Any) -> None:
     got = run_scenario(_dsn(rust_pg) + " dbname=postgres", SCENARIOS[name][2])
-    assert got == EXPECTED[name]
+    expected = list(EXPECTED[name])
+    if sys.platform == "win32":
+        for at, answer in _WINDOWS_ANSWERS.get(name, {}).items():
+            expected[at] = answer
+    assert got == expected
+
+
+#: The answers PostgreSQL gives differently on Windows, by statement index:
+#: its data directory starts with a drive (`C:/Users/x/data`, 14.24 on
+#: Windows 11, 2026-12-18), so `like '/%'` is false there; the files in it
+#: are still `data_directory || '/postgresql.conf'`.
+_WINDOWS_ANSWERS: dict[str, dict[int, Any]] = {
+    "the server's own files and port": {
+        2: [("False", "True", "True", "True", "True")],
+        8: [("False", "True")],
+    },
+}
 
 
 @pytest.mark.backlog_fixed("RP-162")
@@ -521,7 +536,8 @@ def test_a_store_s_pg_hba_conf_decides_logins(tmp_path: Path) -> None:
             refused = None
         except psycopg.OperationalError as e:
             refused = str(e).splitlines()[-1].split("FATAL:  ", 1)[-1]
-    assert hba == os.path.join(data, "pg_hba.conf")
+    # PostgreSQL joins with `/` on every platform (`C:/x/data/pg_hba.conf`).
+    assert hba == data + "/pg_hba.conf"
     assert refused == (
         'pg_hba.conf rejects connection for host "127.0.0.1", user "rp35_no", '
         'database "postgres", no encryption'

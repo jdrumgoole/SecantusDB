@@ -8138,7 +8138,7 @@ fn plan_node(
             Ok(Statement::Fetch {
                 name: f.portalname.clone(),
                 direction,
-                count: f.how_many,
+                count: fetch_count(f.how_many),
                 is_move: f.ismove,
             })
         }
@@ -18163,6 +18163,38 @@ pub fn min_max_input_type(source: &str) -> Option<String> {
 /// as PostgreSQL's implicit cast does before the aggregate sees it.
 pub fn coerce_min_max_input(value: &Bson, target: &str) -> Result<Bson> {
     cast_value(value.clone(), target)
+}
+
+/// A FETCH / MOVE count, `ALL` as the executor's `i64::MAX`. The parser
+/// writes `ALL` as `FETCH_ALL`, which is C's `LONG_MAX`: 32 bits wide on
+/// Windows, so there it is 2147483647 and `FETCH 2147483647` is `FETCH ALL`
+/// too, as on PostgreSQL for Windows. A count is an `int` literal, so
+/// nothing else reaches `LONG_MAX`.
+fn fetch_count(how_many: i64) -> i64 {
+    if how_many == i64::from(std::os::raw::c_long::MAX) {
+        i64::MAX
+    } else {
+        how_many
+    }
+}
+
+#[cfg(test)]
+mod fetch_count_tests {
+    #[test]
+    fn all_is_the_executors_all_on_every_platform() {
+        let lookup = |_: &str| None;
+        for (sql, want) in [
+            ("fetch all from c", i64::MAX),
+            ("move backward all in c", i64::MAX),
+            ("fetch forward 5 from c", 5),
+            ("fetch absolute -1 from c", -1),
+        ] {
+            match super::plan(sql, &lookup) {
+                Ok(super::Statement::Fetch { count, .. }) => assert_eq!(count, want, "{sql}"),
+                other => panic!("{sql}: {other:?}"),
+            }
+        }
+    }
 }
 
 #[cfg(test)]

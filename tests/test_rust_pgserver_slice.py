@@ -21806,6 +21806,48 @@ def test_create_table_records_its_constraint_indexes_as_built(home: Path) -> Non
         ]
 
 
+def _working_set_kb(pid: int) -> int:
+    """A Windows process's resident memory, as `ps -o rss=` gives it
+    elsewhere: its working set (`GetProcessMemoryInfo`), in kilobytes."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Counters(ctypes.Structure):
+        _fields_ = [  # noqa: RUF012 - ctypes reads the class attribute
+            ("cb", wintypes.DWORD),
+            ("PageFaultCount", wintypes.DWORD),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    psapi = ctypes.WinDLL("psapi", use_last_error=True)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    psapi.GetProcessMemoryInfo.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(Counters),
+        wintypes.DWORD,
+    ]
+    process_query_limited_information = 0x1000
+    handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
+    assert handle, f"OpenProcess({pid}): {ctypes.get_last_error()}"
+    try:
+        counters = Counters()
+        counters.cb = ctypes.sizeof(Counters)
+        ok = psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb)
+        assert ok, f"GetProcessMemoryInfo({pid}): {ctypes.get_last_error()}"
+        return counters.WorkingSetSize // 1024
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def test_a_limit_over_a_join_with_a_joined_right_side_stops_early(tmp_path: Path) -> None:
     """A LIMIT over a nested loop whose inner side is itself a join stops
     after the rows it wants, as PostgreSQL's executor does. The join built a
@@ -21825,8 +21867,11 @@ def test_a_limit_over_a_join_with_a_joined_right_side_stops_early(tmp_path: Path
         assert server.proc is not None
 
         def rss_kb() -> int:
+            pid = server.proc.pid  # type: ignore[union-attr]
+            if _WINDOWS:
+                return _working_set_kb(pid)
             out = subprocess.run(
-                ["ps", "-o", "rss=", "-p", str(server.proc.pid)],  # type: ignore[union-attr]
+                ["ps", "-o", "rss=", "-p", str(pid)],
                 capture_output=True,
                 text=True,
                 check=True,
@@ -22055,13 +22100,15 @@ def test_a_wiredtiger_panic_names_its_cause(tmp_path: Path) -> None:
             server.proc.kill()
             server.proc.wait(timeout=10)
     report = str(crashed.value)
-    assert "died of SIGABRT" in report, report
+    # A Windows abort is a fail-fast, not a signal (`crash_name`).
+    abort = "STATUS_STACK_BUFFER_OVERRUN (abort)" if _WINDOWS else "SIGABRT"
+    assert f"died of {abort}" in report, report
     assert "WiredTiger panic, aborting" in report, report
     # The errors before the panic name the log file it could not open
     # (12.0 makes a new one as `WiredTigerTmplog.<n>`, then renames it), and
     # why.
     cause = re.compile(
-        r"journal/WiredTiger(?:Tmplog|Log)\.\d+.*No such file or directory", re.DOTALL
+        r"journal[/\\]WiredTiger(?:Tmplog|Log)\.\d+.*No such file or directory", re.DOTALL
     )
     assert cause.search(report), report
     assert "event handler failed" not in report, report

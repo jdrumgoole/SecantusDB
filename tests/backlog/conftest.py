@@ -32,6 +32,7 @@ import pathlib
 import platform
 import re
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -210,6 +211,19 @@ def stop_process(pid: int) -> None:
     while left := running():
         assert time.monotonic() < deadline, f"threads not stopped: {left}"
         time.sleep(0.001)
+
+
+@contextlib.contextmanager
+def borrowed_socket(conn: Any) -> Iterator[socket.socket]:
+    """A psycopg connection's own socket, to write a message psycopg has no
+    call for. Borrowed, never closed, so the connection keeps it: `os.dup`
+    of `conn.fileno()` does that on POSIX only, since a Windows socket is a
+    SOCKET handle, not a C runtime file descriptor (2026-12-18)."""
+    sock = socket.socket(fileno=conn.fileno())
+    try:
+        yield sock
+    finally:
+        sock.detach()
 
 
 def drain_output(proc: subprocess.Popen) -> None:

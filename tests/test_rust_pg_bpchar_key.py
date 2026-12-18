@@ -25,6 +25,7 @@ and names this file.
 from __future__ import annotations
 
 import re
+import signal
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -52,6 +53,18 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+#: A clean stop, as `tests/test_rust_pgserver_slice.py` makes one: on
+#: Windows `terminate()` is TerminateProcess, a crash, which in the suite's
+#: unsynced test storage loses the last commits a restart test reads back.
+#: The server takes CTRL_BREAK there (sent to its own process group, so it
+#: does not reach pytest) and SIGTERM elsewhere.
+_WINDOWS = sys.platform == "win32"
+_SPAWN_KWARGS: dict[str, object] = (
+    {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if _WINDOWS else {}
+)
+_STOP_SIGNAL = signal.CTRL_BREAK_EVENT if _WINDOWS else signal.SIGTERM
+
+
 class _Server:
     def __init__(self, home: Path) -> None:
         self.home = home
@@ -64,6 +77,7 @@ class _Server:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            **_SPAWN_KWARGS,
         )
         watch_server(self.proc, str(self.home))
         line = self.proc.stdout.readline() if self.proc.stdout else ""
@@ -82,7 +96,7 @@ class _Server:
     def stop(self) -> None:
         if self.proc is None:
             return
-        self.proc.terminate()
+        self.proc.send_signal(_STOP_SIGNAL)
         try:
             self.proc.wait(timeout=30)
         except subprocess.TimeoutExpired:

@@ -690,8 +690,10 @@ def rust_pgserver_test(c: Context) -> None:
     The pure-Rust halves (``secantus-pgcatalog`` / ``secantus-pgplan``) ARE in
     the clean workspace and are covered by ``rust-test``. The pgwire fork
     (``secantus-pgwire``) is not, and is gated here with it, as CI does.
+    WiredTiger is the one ``_build_wiredtiger`` keeps current, as for
+    ``rust-pgserver-build``.
     """
-    env = _rust_env()
+    env = _rust_env(_build_wiredtiger())
     for d in (_RUST_PGWIRE_DIR, _RUST_PGSERVER_DIR):
         c.run(f"cd {d} && cargo fmt --check", pty=PTY, env=env)
         c.run(f"cd {d} && cargo clippy --all-targets -- -D warnings", pty=PTY, env=env)
@@ -705,8 +707,15 @@ def rust_pgserver_build(c: Context, release: bool = False) -> None:
     ``tests/test_rust_pgserver_slice.py`` SKIPS unless this has been run — a
     green pytest run proves nothing about the PostgreSQL server until the binary
     exists, so check the skip count, not just the exit code.
+
+    It links the WiredTiger ``_build_wiredtiger`` keeps current, as
+    ``rust-binary-build`` does, never the first one ``_find_wt_build`` finds:
+    that is the wheel's ``build/cp312-*/wt-build`` wherever one was ever
+    built, and on a Windows box with a September wheel build it was a
+    WiredTiger without the snappy every new table asks for, so every server
+    refused to start (2026-12-18).
     """
-    env = _rust_env()
+    env = _rust_env(_build_wiredtiger())
     flag = " --release" if release else ""
     c.run(f"cd {_RUST_PGSERVER_DIR} && cargo build{flag}", pty=PTY, env=env)
 
