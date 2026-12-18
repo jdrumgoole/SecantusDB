@@ -7,9 +7,10 @@
 //! (`nodeAgg.c`). [`TransState`] is that state. Those of `array_agg`,
 //! `string_agg`, the `json` aggregates and `range_agg` are their values
 //! ([`TransState::Values`]), as PostgreSQL's are; every other one is of a
-//! fixed size. Only a `sum` or `avg` of a type with other arithmetic
-//! (`money`, or one the planner could not name) has none, and is computed
-//! from its group's rows by `compute_basic_aggregate`. A FILTER is tested
+//! fixed size. `sum(money)` keeps its cents, added as `cash_pl` adds them
+//! (22003 past `int8`). Only a `sum` or `avg` of a type the planner could
+//! not name has none, and is computed from its group's rows by
+//! `compute_basic_aggregate`. A FILTER is tested
 //! first, and an aggregate's arguments are evaluated only for a row it
 //! keeps ([`AggInput`], as `ExecBuildAggTrans` orders them).
 //!
@@ -187,6 +188,8 @@ pub(crate) enum TransState {
     Avg(Box<SumState>),
     /// `sum` / `avg` of intervals: how many, and their total.
     Interval(i64, Option<Bson>),
+    /// `sum(money)`: the cents, NULL until a value arrives (`cash_pl`).
+    Money(Option<i64>),
     /// The variance family over floats, and over integers and numerics.
     FloatVariance(aggregates::Variance),
     NumericVariance(Box<secantus_pgplan::numeric::NumericVariance>),
@@ -229,7 +232,6 @@ impl TransState {
         item.field.as_ref()?;
         let ty = item.source_type.as_deref();
         let float = matches!(ty, Some("float4" | "float8" | "real" | "double precision"));
-        // A `money` sum has other arithmetic.
         let number = float
             || matches!(
                 ty,
@@ -243,6 +245,8 @@ impl TransState {
             AggFunc::Sum | AggFunc::Avg if ty == Some("interval") => TransState::Interval(0, None),
             AggFunc::Sum if number => TransState::Sum(Box::default()),
             AggFunc::Avg if number => TransState::Avg(Box::default()),
+            // `cash_pl` over the cents; PostgreSQL has no `avg(money)`.
+            AggFunc::Sum if ty == Some("money") => TransState::Money(None),
             AggFunc::Sum | AggFunc::Avg => return None,
             AggFunc::VarSamp | AggFunc::VarPop | AggFunc::StddevSamp | AggFunc::StddevPop => {
                 if float {
@@ -366,6 +370,17 @@ impl TransState {
             }
             TransState::Sum(s) => s.add(false, value),
             TransState::Avg(s) => s.add(true, value),
+            TransState::Money(total) => {
+                let cents = secantus_pgplan::money::cents_of(value).ok_or_else(|| {
+                    PgHandler::err(&PlanError::Internal(format!("{value:?} is no money")))
+                })?;
+                *total = Some(match *total {
+                    None => cents,
+                    Some(t) => t.checked_add(cents).ok_or_else(|| {
+                        PgHandler::err(&PlanError::NumericOutOfRange("money out of range".into()))
+                    })?,
+                });
+            }
             TransState::Interval(count, total) => {
                 let added = match total.as_ref() {
                     None => secantus_pgplan::interval_aggregate(&[value], false),
@@ -462,6 +477,7 @@ impl TransState {
             }
             TransState::Sum(s) => s.sum(item)?,
             TransState::Avg(s) => s.avg()?,
+            TransState::Money(cents) => cents.map_or(Bson::Null, secantus_pgplan::money::to_bson),
             TransState::Interval(_, None) => Bson::Null,
             TransState::Interval(count, Some(total)) if item.func == AggFunc::Avg => {
                 secantus_pgplan::interval_mean(total, count).map_err(|e| PgHandler::err(&e))?
@@ -1213,7 +1229,11 @@ mod tests {
     /// only a state that sorts its input may not be hashed.
     #[test]
     fn which_aggregates_have_a_state_and_which_hash() {
-        assert!(TransState::new(&item(AggFunc::Sum, "money")).is_none());
+        assert!(matches!(
+            TransState::new(&item(AggFunc::Sum, "money")),
+            Some(TransState::Money(None))
+        ));
+        assert!(TransState::new(&item(AggFunc::Avg, "money")).is_none());
         for (func, ty) in [
             (AggFunc::ArrayAgg, "int4"),
             (AggFunc::StddevSamp, "int4"),
