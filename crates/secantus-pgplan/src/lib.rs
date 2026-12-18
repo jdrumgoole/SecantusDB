@@ -13527,9 +13527,9 @@ pub(crate) fn object_comment(oid: i64, subid: i32) -> Result<Option<String>> {
 }
 
 thread_local! {
-    /// `(index oid, pg_get_indexdef text)`, published with the catalog.
-    static INDEX_DEFS: std::cell::RefCell<Vec<(i64, String)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    /// `(index oid, pg_get_indexdef text)`, published with the catalog and
+    /// derived at the first lookup when deferred (RP-2124).
+    static INDEX_DEFS: deferred::Slot<Vec<(i64, String)>> = deferred::Slot::default();
 }
 
 /// `(statistics object oid, pg_get_statisticsobjdef text, its column and
@@ -13699,7 +13699,13 @@ pub fn set_trigger_defs(defs: Vec<(i64, String)>) {
 
 /// Install the index definitions `pg_get_indexdef` answers from.
 pub fn set_index_defs(defs: Vec<(i64, String)>) {
-    INDEX_DEFS.with(|d| *d.borrow_mut() = defs);
+    INDEX_DEFS.with(|d| d.set(defs));
+}
+
+/// The index definitions `build` lists, at the first lookup (see
+/// [`deferred`]).
+pub fn defer_index_defs(build: impl FnOnce() -> Vec<(i64, String)> + 'static) {
+    INDEX_DEFS.with(|d| d.defer(build));
 }
 
 /// `pg_get_viewdef(view [, pretty | wrap_column])`, which the executor
@@ -53290,11 +53296,8 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
                 f.args.get(2).map(|a| const_value(a, params)).transpose()?,
                 Some(Bson::Boolean(true))
             );
-            let Some(def) = INDEX_DEFS.with(|d| {
-                d.borrow()
-                    .iter()
-                    .find(|(o, _)| *o == oid)
-                    .map(|(_, t)| t.clone())
+            let Some(def) = deferred::read(&INDEX_DEFS, |d| {
+                d.iter().find(|(o, _)| *o == oid).map(|(_, t)| t.clone())
             }) else {
                 return Ok(Bson::Null);
             };
