@@ -1846,8 +1846,8 @@ fn explode_bounds(
 type Preference = (usize, bool, usize, bool, bool, usize);
 
 fn preference(u: &IndexUse, parts: &[Document], q: &Query) -> Preference {
-    let sorts = sort_of(q)
-        .is_some_and(|s| serves_sort(&u.index, &u.bounds, s, q.collation).is_some());
+    let sorts =
+        sort_of(q).is_some_and(|s| serves_sort(&u.index, &u.bounds, s, q.collation).is_some());
     let covers = q
         .projection
         .is_some_and(|p| residual(u, parts).is_none() && covers(&u.index, &u.bounds, p));
@@ -2980,14 +2980,13 @@ fn merge_branches(inputs: &[Node], sort: &Document, q: &Query, may_explode: bool
         if !may_explode {
             return None;
         }
-        let (combos, backward) =
-            explode_bounds(
-                &ix.index,
-                &ix.bounds,
-                sort,
-                200usize.saturating_sub(scans),
-                q.collation,
-            )?;
+        let (combos, backward) = explode_bounds(
+            &ix.index,
+            &ix.bounds,
+            sort,
+            200usize.saturating_sub(scans),
+            q.collation,
+        )?;
         scans += combos.len();
         for bounds in combos {
             let mut scan = input.clone();
@@ -3689,9 +3688,7 @@ fn sort_walks(
     catalog
         .iter()
         .filter_map(|ix| {
-            let usable = eligible(ix, q)
-                && ix.geo.is_none()
-                && !ix.sparse;
+            let usable = eligible(ix, q) && ix.geo.is_none() && !ix.sparse;
             let backward = usable
                 .then(|| serves_sort(ix, &full(ix), sort, q.collation))
                 .flatten()?;
@@ -6120,6 +6117,9 @@ fn runs_below_sort(projection: &Document, sort: &Document) -> bool {
     })
 }
 
+/// Whether a scan's keys hold a sort's fields: its index and bounds.
+type KeyHolds = dyn Fn(&Document, &IndexInfo, &[Vec<Interval>]) -> bool;
+
 /// Sort, paging and projection around the scan, in mongod's nesting.
 fn wrap(a: Access, q: &Query) -> Node {
     let sort = sort_of(q);
@@ -6144,7 +6144,7 @@ fn wrap(a: Access, q: &Query) -> Node {
     fn keys_hold(
         node: &Node,
         s: &Document,
-        in_key: &dyn Fn(&Document, &IndexInfo, &[Vec<Interval>]) -> bool,
+        in_key: &KeyHolds,
     ) -> bool {
         match node {
             Node::IxScan(ix) => in_key(s, &ix.index, &ix.bounds),
@@ -6163,10 +6163,12 @@ fn wrap(a: Access, q: &Query) -> Node {
                 // intervals, planned with no `Access::index`: its keys sort
                 // below the FETCH all the same (mongod 8.2.11: `SUBPLAN <-
                 // FETCH <- SORT default <- IXSCAN`, RM-557).
-                Node::IxScan(scan) => a.index.as_ref().map_or(
-                    in_key(s, &scan.index, &scan.bounds),
-                    |ix| in_key(s, ix, &scan.bounds),
-                ),
+                Node::IxScan(scan) => a
+                    .index
+                    .as_ref()
+                    .map_or(in_key(s, &scan.index, &scan.bounds), |ix| {
+                        in_key(s, ix, &scan.bounds)
+                    }),
                 // An OR whose every branch fetched returns documents.
                 or @ Node::Or(_) => !fetched(or) && keys_hold(or, s, &in_key),
                 _ => false,

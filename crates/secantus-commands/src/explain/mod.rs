@@ -3347,7 +3347,9 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                     .and_then(|f| sbe::Filter::parse_find(f, f, collation.as_ref())),
                 None => match &range {
                     Some((_, None)) => None,
-                    Some((_, Some(left))) => sbe::Filter::parse_find(&parsed, left, collation.as_ref()),
+                    Some((_, Some(left))) => {
+                        sbe::Filter::parse_find(&parsed, left, collation.as_ref())
+                    }
                     None => sbe::Filter::parse_find(&parsed, &s.filter, collation.as_ref()),
                 },
             };
