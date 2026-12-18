@@ -436,6 +436,28 @@ impl RelationSources {
     }
 }
 
+/// What printing a view's definition reads (`view_sources`).
+struct ViewSources {
+    /// Every view's `(name, definition)`, which a view naming another
+    /// reads through.
+    views: Vec<(String, String)>,
+    /// Every view and materialized view, in `pg_views` order.
+    entries: Vec<ViewSource>,
+    /// Each oid's place in `entries`, the first holding it.
+    by_oid: HashMap<i64, usize>,
+}
+
+/// A statement's [`ViewSources`], with the view and matview catalog
+/// documents they were read from.
+type ViewSourcesMemo = std::cell::RefCell<Option<(CatalogDocs, CatalogDocs, ViewSources)>>;
+
+struct ViewSource {
+    oid: i64,
+    name: String,
+    definition: String,
+    aliases: Option<Vec<bool>>,
+}
+
 /// One index relation as `pg_index` / `pg_class` report it.
 #[derive(Clone)]
 struct IndexRelation {
@@ -21130,36 +21152,48 @@ impl PgHandler {
 
     /// `oid`'s definition as `pg_get_viewdef` prints it in `mode` (see
     /// [`Self::view_defs_as`]), printed now: only the view asked for, as
-    /// PostgreSQL deparses one view's rule per call (RP-2124).
-    fn view_def_of(&self, oid: i64, mode: u8) -> Option<String> {
-        self.view_defs_printed(mode, Some(oid))
-            .into_iter()
-            .next()
-            .map(|(_, _, text)| text)
+    /// PostgreSQL deparses one view's rule per call (RP-2124). `memo` is
+    /// the statement's: what its first call read, kept while the view and
+    /// matview catalog documents are the ones it was read from, so a
+    /// statement calling it once per view (`pg_dump`, `\d+`) reads the
+    /// catalog once, and a view the statement itself makes is found.
+    fn view_def_of(&self, oid: i64, mode: u8, memo: &ViewSourcesMemo) -> Option<String> {
+        let views = self.type_catalog_docs(Self::VIEW_COLLECTION).ok()?;
+        let matviews = self.type_catalog_docs(Self::MATVIEW_COLLECTION).ok()?;
+        let mut memo = memo.borrow_mut();
+        let current = memo
+            .as_ref()
+            .is_some_and(|(v, m, _)| Arc::ptr_eq(v, &views) && Arc::ptr_eq(m, &matviews));
+        if !current {
+            *memo = Some((views, matviews, self.view_sources()));
+        }
+        let (_, _, sources) = memo.as_ref()?;
+        let &at = sources.by_oid.get(&oid)?;
+        Some(self.print_view(sources, at, mode))
     }
 
     /// `view_defs`, plain (`mode` 0), pretty (1, `pg_get_viewdef(view,
     /// true)`) or pretty with its line wraps left open (2, for the
     /// wrap-column form).
     fn view_defs_as(&self, mode: u8) -> Vec<(i64, String, String)> {
-        self.view_defs_printed(mode, None)
+        let sources = self.view_sources();
+        (0..sources.entries.len())
+            .map(|at| {
+                let e = &sources.entries[at];
+                (e.oid, e.name.clone(), self.print_view(&sources, at, mode))
+            })
+            .collect()
     }
 
-    /// [`Self::view_defs_as`], of the view whose oid is `only` when given:
-    /// the others are not printed.
-    fn view_defs_printed(&self, mode: u8, only: Option<i64>) -> Vec<(i64, String, String)> {
+    /// What printing a view's definition reads: every view and
+    /// materialized view, with its oid and its `written_aliases`.
+    fn view_sources(&self) -> ViewSources {
         let views = self.views().unwrap_or_default();
         let matviews = self
             .matviews()
             .unwrap_or_default()
             .into_iter()
             .map(|(n, d, _)| (n, d));
-        let lookup = |n: &str| self.lookup(n);
-        let view_sql = |n: &str| views.iter().find(|(v, _)| v == n).map(|(_, d)| d.clone());
-        let cat = secantus_pgplan::ruleutils::Catalog {
-            lookup: &lookup,
-            view_sql: &view_sql,
-        };
         // Each one's `written_aliases`, where its document keeps them.
         let mut written: HashMap<String, Vec<bool>> = HashMap::new();
         for (collection, key) in [
@@ -21177,29 +21211,54 @@ impl PgHandler {
                 }
             }
         }
-        views
+        let entries: Vec<ViewSource> = views
             .iter()
             .cloned()
             .chain(matviews)
-            .filter_map(|(name, definition)| {
-                let oid = self
+            .map(|(name, definition)| ViewSource {
+                oid: self
                     .relation_oid(&name)
-                    .unwrap_or_else(|| self.view_relid(&name));
-                if only.is_some_and(|o| o != oid) {
-                    return None;
-                }
-                let aliases = written.get(&name).map(Vec::as_slice);
-                // As ruleutils prints the analysed query; the definition as
-                // written for a shape the printer does not reproduce.
-                let text = match mode {
-                    1 => secantus_pgplan::ruleutils::viewdef_pretty(&definition, aliases, &cat),
-                    2 => secantus_pgplan::ruleutils::viewdef_marked(&definition, aliases, &cat),
-                    _ => secantus_pgplan::ruleutils::viewdef(&definition, aliases, &cat),
-                }
-                .unwrap_or_else(|| format!(" {definition};"));
-                Some((oid, name, text))
+                    .unwrap_or_else(|| self.view_relid(&name)),
+                aliases: written.get(&name).cloned(),
+                name,
+                definition,
             })
-            .collect()
+            .collect();
+        let mut by_oid = HashMap::new();
+        for (at, e) in entries.iter().enumerate() {
+            by_oid.entry(e.oid).or_insert(at);
+        }
+        ViewSources {
+            views,
+            entries,
+            by_oid,
+        }
+    }
+
+    /// The `at`th of `sources` printed in `mode`: as ruleutils prints the
+    /// analysed query; the definition as written for a shape the printer
+    /// does not reproduce.
+    fn print_view(&self, sources: &ViewSources, at: usize, mode: u8) -> String {
+        let lookup = |n: &str| self.lookup(n);
+        let view_sql = |n: &str| {
+            sources
+                .views
+                .iter()
+                .find(|(v, _)| v == n)
+                .map(|(_, d)| d.clone())
+        };
+        let cat = secantus_pgplan::ruleutils::Catalog {
+            lookup: &lookup,
+            view_sql: &view_sql,
+        };
+        let e = &sources.entries[at];
+        let aliases = e.aliases.as_deref();
+        match mode {
+            1 => secantus_pgplan::ruleutils::viewdef_pretty(&e.definition, aliases, &cat),
+            2 => secantus_pgplan::ruleutils::viewdef_marked(&e.definition, aliases, &cat),
+            _ => secantus_pgplan::ruleutils::viewdef(&e.definition, aliases, &cat),
+        }
+        .unwrap_or_else(|| format!(" {};", e.definition))
     }
 
     fn views(&self) -> PgWireResult<Vec<(String, String)>> {
@@ -40136,6 +40195,8 @@ impl PgHandler {
         // The catalog a system view's definition is printed over, read for
         // the statement's first such call.
         let printing = std::cell::OnceCell::new();
+        // A user view's, likewise (RP-2124).
+        let user_views: ViewSourcesMemo = std::cell::RefCell::new(None);
         let hook = |name: &str, args: &[Bson]| -> std::result::Result<Bson, PlanError> {
             // `nextval` / `setval` write the sequence, so a READ ONLY
             // transaction refuses them as it would an INSERT.
@@ -40149,7 +40210,7 @@ impl PgHandler {
                 return secantus_pgplan::viewdef_call(
                     args,
                     &|oid, style| self.system_viewdef(oid, style, &printing),
-                    &|oid, mode| self.view_def_of(oid, mode),
+                    &|oid, mode| self.view_def_of(oid, mode, &user_views),
                 );
             }
             self.sequence_call(name, args).map_err(Self::to_plan_error)
