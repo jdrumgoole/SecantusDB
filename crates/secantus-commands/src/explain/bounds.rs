@@ -813,38 +813,30 @@ fn render_f64(d: f64) -> String {
     }
 }
 
-fn render_string(s: &str) -> String {
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            '\r' => out.push_str("\\r"),
-            c => out.push(c),
-        }
+/// A string as `BSONElement::toString(false)` writes it (r8.2.11,
+/// `bsonelement.cpp`): the bytes between two quotes as they are, with no
+/// escape, and one whose `valuestrsize()` (its length and the NUL) is over
+/// 160 -- 160 bytes or more -- cut to its first 150 followed by `...` (RM-10080).
+fn render_string_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut out = vec![b'"'];
+    if bytes.len() + 1 > 160 {
+        out.extend_from_slice(&bytes[..150]);
+        out.extend_from_slice(b"...\"");
+    } else {
+        out.extend_from_slice(bytes);
+        out.push(b'"');
     }
-    out.push('"');
     out
 }
 
-/// A string that is not UTF-8 as mongod prints it in a bound: its own bytes,
-/// quoted and escaped as [`render_string`] escapes (RM-222).
+fn render_string(s: &str) -> String {
+    String::from_utf8_lossy(&render_string_bytes(s.as_bytes())).into_owned()
+}
+
+/// A string that is not UTF-8 as mongod prints it in a bound: its own bytes
+/// (RM-222), written as [`render_string_bytes`] writes them.
 fn render_invalid_utf8(bytes: &[u8]) -> Vec<u8> {
-    let mut out = vec![b'"'];
-    for b in bytes {
-        match b {
-            b'"' => out.extend_from_slice(b"\\\""),
-            b'\\' => out.extend_from_slice(b"\\\\"),
-            b'\n' => out.extend_from_slice(b"\\n"),
-            b'\t' => out.extend_from_slice(b"\\t"),
-            b'\r' => out.extend_from_slice(b"\\r"),
-            other => out.push(*other),
-        }
-    }
-    out.push(b'"');
-    out
+    render_string_bytes(bytes)
 }
 
 /// [`render`] as bytes, so a string that is not UTF-8 keeps them (RM-222).
@@ -877,6 +869,7 @@ fn render_bytes(v: &Bson) -> Vec<u8> {
             out.extend_from_slice(b" ]");
             out
         }
+        Bson::String(s) | Bson::Symbol(s) => render_string_bytes(s.as_bytes()),
         other => render(other).into_bytes(),
     }
 }

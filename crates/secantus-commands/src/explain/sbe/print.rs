@@ -335,17 +335,16 @@ fn expr(e: &Expr, out: &mut Out) {
             }
         }
         Expr::AddSpec { fields, added } => {
-            let names: Vec<String> = fields
+            let mut next = 0;
+            let names = add_spec_fields(fields, added, "", &mut next);
+            out.push(&format!("MakeObjSpec([{names}], Closed, NewObj, 0)"));
+        }
+        Expr::SortSpec(keys) => {
+            let parts: Vec<String> = keys
                 .iter()
-                .map(|f| match added.iter().position(|a| *a == f.name) {
-                    Some(i) => format!("{} = Add({i})", f.name),
-                    None => spec_field(f, false),
-                })
+                .map(|(f, desc)| format!("\"{f}\" : {}", if *desc { -1 } else { 1 }))
                 .collect();
-            out.push(&format!(
-                "MakeObjSpec([{}], Closed, NewObj, 0)",
-                names.join(", ")
-            ));
+            out.push(&format!("SortSpec({{{}}})", parts.join(", ")));
         }
         Expr::SetSpec(names) => {
             // A dotted name is an object per component (measured 8.2.11,
@@ -1337,6 +1336,47 @@ fn obj_spec(fields: &[super::expr::SpecField], open: bool) -> String {
     };
     let names: Vec<String> = fields.iter().map(|f| spec_field(f, open)).collect();
     format!("[{}], {shape}, {ret}", names.join(", "))
+}
+
+/// The fields of an `AddSpec` level as `MakeObjSpec::toString` prints them
+/// (r8.2.11, `makeobj_spec.cpp`): an added leaf `name = Add(n)`, a level
+/// below `name = MakeObj([...], Closed)` (its `NewObj` shows only on the
+/// top level, with the depth). `buildMakeObjSpecImpl` numbers the args of
+/// the levels below first, then this level's own, so a path's leaves come
+/// before the top-level fields printed ahead of it (RM-10076). `added` names
+/// the leaves by their dotted path.
+fn add_spec_fields(
+    fields: &[super::expr::SpecField],
+    added: &[String],
+    prefix: &str,
+    next: &mut usize,
+) -> String {
+    let path = |name: &str| format!("{prefix}{name}");
+    let mut text: Vec<Option<String>> = vec![None; fields.len()];
+    for (i, f) in fields.iter().enumerate() {
+        if let Some(sub) = &f.sub {
+            let below = format!("{}.", path(&f.name));
+            // A level that adds nothing is a kept path as `obj_spec` prints it.
+            if !added.iter().any(|a| a.starts_with(&below)) {
+                text[i] = Some(spec_field(f, false));
+                continue;
+            }
+            let inner = add_spec_fields(sub, added, &below, next);
+            text[i] = Some(format!("{} = MakeObj([{inner}], Closed)", f.name));
+        }
+    }
+    for (i, f) in fields.iter().enumerate() {
+        if f.sub.is_none() {
+            text[i] = Some(match added.iter().any(|a| *a == path(&f.name)) {
+                true => {
+                    *next += 1;
+                    format!("{} = Add({})", f.name, *next - 1)
+                }
+                false => f.name.clone(),
+            });
+        }
+    }
+    text.into_iter().flatten().collect::<Vec<_>>().join(", ")
 }
 
 /// One field of a spec: its name, with the next level's spec for a path.

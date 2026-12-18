@@ -34,6 +34,40 @@ use super::Plan;
 use bson::{doc, Bson, Document};
 use std::collections::BTreeSet;
 
+/// The dotted paths of the leaves of a spec tree, each level's own below
+/// the levels under it first, as `buildMakeObjSpecImpl` numbers a spec's
+/// args (RM-10076).
+fn numbered_leaves(fields: &[SpecField]) -> Vec<String> {
+    fn walk(fields: &[SpecField], prefix: &str, out: &mut Vec<String>) {
+        for f in fields {
+            if let Some(sub) = &f.sub {
+                walk(sub, &format!("{prefix}{}.", f.name), out);
+            }
+        }
+        for f in fields.iter().filter(|f| f.sub.is_none()) {
+            out.push(format!("{prefix}{}", f.name));
+        }
+    }
+    let mut out = Vec::new();
+    walk(fields, "", &mut out);
+    out
+}
+
+/// The dotted paths of the leaves of a spec tree, in the spec's order.
+fn leaf_paths(fields: &[SpecField]) -> Vec<String> {
+    fn walk(fields: &[SpecField], prefix: &str, out: &mut Vec<String>) {
+        for f in fields {
+            match &f.sub {
+                Some(sub) => walk(sub, &format!("{prefix}{}.", f.name), out),
+                None => out.push(format!("{prefix}{}", f.name)),
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(fields, "", &mut out);
+    out
+}
+
 /// A projection of fields and paths, as the planner keeps it.
 struct Projection {
     /// The top-level fields kept (an inclusion) or dropped (an exclusion),
@@ -175,8 +209,28 @@ impl Projection {
 
     /// Whether every one of `keys` survives the projection.
     fn keeps(&self, keys: &[(String, bool)]) -> bool {
+        // A path projection keeps a key exactly when one of its leaves is
+        // the key or a prefix of it: `{d.e: 1}` keeps `d.e`, not `d`
+        // (`isFieldRetainedExactly`, RM-10076).
+        if self.inclusion && self.nested() {
+            let leaves = leaf_paths(&self.fields);
+            return keys.iter().all(|(k, _)| {
+                leaves
+                    .iter()
+                    .any(|l| k == l || k.starts_with(&format!("{l}.")))
+            });
+        }
         keys.iter()
             .all(|(k, _)| self.fields.iter().any(|f| f.name == path_root(k)) == self.inclusion)
+    }
+
+    /// The top-level fields the projection builds a level for (`d = MakeObj`).
+    fn nested_roots(&self) -> BTreeSet<&str> {
+        self.fields
+            .iter()
+            .filter(|f| f.sub.is_some())
+            .map(|f| f.name.as_str())
+            .collect()
     }
 
     /// The `project` stage(s) of node `node` over `input` and the slot of
@@ -842,10 +896,12 @@ pub(super) fn build_covered(uuid: &str, front: &Front, spec: &Document) -> Optio
     // The projection: what it keeps (by name) and computes (name, field).
     let (kept, made, transform_by, plain) = match projection(spec) {
         Some(p) => {
-            if !p.inclusion || p.nested() {
+            if !p.inclusion {
                 return None;
             }
-            let names: Vec<String> = p.fields.iter().map(|f| f.name.clone()).collect();
+            // A path's leaves are the key fields it reads, by their dotted
+            // names (RM-10076).
+            let names = leaf_paths(&p.fields);
             (names, Vec::new(), p.transform_by, Some(p.fields))
         }
         None => {
@@ -867,24 +923,33 @@ pub(super) fn build_covered(uuid: &str, front: &Front, spec: &Document) -> Optio
     let mut slots = Slots(0);
     let several = interval_slots(seek, &mut slots);
     let record_id = slots.next();
-    let mut fields = Vec::new();
+    let mut fields: Vec<SpecField> = Vec::new();
     let mut columns = Vec::new();
     let mut by_key: Vec<(&str, Slot)> = Vec::new();
+    let mut kept_keys = 0;
+    // The fields the key filter reads: the `ixseek` reads their columns
+    // beside the projection's, in key order, though the projection keeps
+    // none of them (RM-10078).
+    let filtered: Vec<String> = match (&seek.fetch_filter, &front.filter) {
+        (Some(_), Some(filter)) => filter.fields().into_iter().collect(),
+        _ => Vec::new(),
+    };
     for (at, (name, _)) in seek.keys.fields.iter().enumerate() {
         let is_kept = kept.iter().any(|k| k == name);
-        if is_kept || made.iter().any(|(_, f)| f == name) {
+        if is_kept || made.iter().any(|(_, f)| f == name) || filtered.contains(name) {
             let s = slots.next();
             columns.push((at, s));
             by_key.push((name.as_str(), s));
             if is_kept {
-                fields.push(SpecField {
-                    name: name.clone(),
-                    sub: None,
-                });
+                // The spec's fields are in the index's key order, a path's
+                // levels under its first component.
+                let parts: Vec<&str> = name.split('.').collect();
+                insert(&mut fields, &parts)?;
+                kept_keys += 1;
             }
         }
     }
-    if fields.len() != kept.len() {
+    if kept_keys != kept.len() {
         return None;
     }
     let slot_of = |f: &str| by_key.iter().find(|(n, _)| *n == f).map(|(_, s)| *s);
@@ -892,7 +957,10 @@ pub(super) fn build_covered(uuid: &str, front: &Front, spec: &Document) -> Optio
     for (name, f) in &made {
         made_slots.push((name.clone(), slot_of(f)?));
     }
-    let values: Vec<Slot> = fields.iter().filter_map(|f| slot_of(&f.name)).collect();
+    // The values in the order `buildMakeObjSpecImpl` numbers them: a
+    // path's levels before the fields beside it.
+    let leaves = numbered_leaves(&fields);
+    let values: Vec<Slot> = leaves.iter().filter_map(|l| slot_of(l)).collect();
     // What the index left of the query is checked on the keys' slots, a
     // `filter` of the `IXSCAN`'s own node; one on a field the projection
     // does not read is unmeasured.
@@ -934,12 +1002,19 @@ pub(super) fn build_covered(uuid: &str, front: &Front, spec: &Document) -> Optio
     let result = slots.next();
     let (object, stage) = if plain.is_some() {
         let spec = Expr::AddSpec {
-            added: fields.iter().map(|f| f.name.clone()).collect(),
+            added: leaves,
             fields,
         };
         let mut args = vec![spec, Expr::Const(Some(Bson::Null))];
         args.extend(values.into_iter().map(Expr::Slot));
-        (Expr::func("makeBsonObj", args), "PROJECTION_COVERED")
+        (
+            Expr::func("makeBsonObj", args),
+            if kept.iter().any(|k| k.contains('.')) {
+                "PROJECTION_DEFAULT"
+            } else {
+                "PROJECTION_COVERED"
+            },
+        )
     } else {
         let named = fields
             .iter()
@@ -1048,10 +1123,18 @@ pub(super) fn sorted_for(
     slots: &mut Slots,
     group: Option<&BTreeSet<String>>,
 ) -> Option<(Under, Vec<(String, Slot)>)> {
-    let p = match spec.filter(|p| !p.is_empty()) {
-        Some(spec) => Some(projection(spec)?),
-        None => None,
+    // A projection that computes fields sits over the sort, which orders by
+    // the documents' own fields (RM-10077).
+    let (p, cp) = match spec.filter(|p| !p.is_empty()) {
+        Some(spec) => match projection(spec) {
+            Some(p) => (Some(p), None),
+            None => (None, Some(computed(spec)?)),
+        },
+        None => (None, None),
     };
+    if cp.is_some() && (collated || group.is_some() || (front.skip > 0 && front.limited())) {
+        return None;
+    }
     if front.seek.as_ref().is_some_and(|s| s.skip_under.is_none())
         || keys.is_empty()
         || keys
@@ -1075,18 +1158,38 @@ pub(super) fn sorted_for(
         seek: front.seek.clone(),
     };
     let mut read: BTreeSet<String> = keys.iter().map(|(f, _)| path_root(f).to_string()).collect();
-    if read.len() != keys.len() {
-        return None;
+    // Two keys under one root field (`d.e`, `d.f`): `makeSortKeysPlan`
+    // calls `generateSortKey` (or, under a limit, `generateCheapSortKey`)
+    // on the whole object instead of traversing the fields, and the scan
+    // reads none of the keys' fields (RM-10075).
+    let generated = read.len() != keys.len();
+    if generated {
+        if collated || group.is_some() || (front.skip > 0 && front.limited()) {
+            return None;
+        }
+        read.clear();
     }
     let before = p.as_ref().filter(|p| front.limit <= 0 && p.keeps(keys));
     let after = p.as_ref().filter(|_| before.is_none());
-    // A path's inclusion with a sort: measured only over the sort, keeping
-    // no key, and keeping more than one field. An exclusion of one is
-    // placed as any other (measured 8.2.11, 2026-11-30, RM-827).
-    if p.as_ref()
-        .is_some_and(|p| p.inclusion && p.nested() && (p.single().is_some() || p.keeps(keys)))
-    {
+    // Under the sort, a path projection builds the keys' first levels anew:
+    // a key under one of them is read back from the projection's object
+    // (`getField`), not from the scan, which then does not read it. A
+    // projection of one path under the sort is not measured.
+    let rebuilt: BTreeSet<&str> = match before {
+        Some(p) if p.nested() => p.nested_roots(),
+        _ => BTreeSet::new(),
+    };
+    if !rebuilt.is_empty() && (before.is_some_and(|p| p.single().is_some())) {
         return None;
+    }
+    for root in &rebuilt {
+        if keys.iter().all(|(k, _)| path_root(k) != *root) {
+            continue;
+        }
+        read.remove(*root);
+    }
+    if let Some(cp) = &cp {
+        read.extend(cp.reads());
     }
     if let Some(field) = p.as_ref().and_then(Projection::single) {
         read.insert(field.name.clone());
@@ -1109,10 +1212,6 @@ pub(super) fn sorted_for(
     // (measured 8.2.11, RM-1062: `[s3 = a, s4 = b]`, then `s5`).
     // A string comparison in the filter took it already (RM-1087).
     let collator = collated.then(|| filter_collator.unwrap_or_else(|| slots.next()));
-    let mut sources = Vec::new();
-    for (field, _) in keys {
-        sources.push(fields.iter().find(|(n, _)| n == path_root(field))?.1);
-    }
     let mut node = under.nodes() + 1;
     // A group's dependency projection under an unpaged sort that keeps the
     // sort's keys: a node of the plan, no stage of the slot plan (the scan
@@ -1152,6 +1251,44 @@ pub(super) fn sorted_for(
             (root, carried, query_plan)
         }
     };
+    let mut root = root;
+    let mut sources = Vec::new();
+    if !generated {
+        // The slot each key is read from: the scan's, or for a first level
+        // the projection rebuilt, a `getField` of its object, the
+        // projection's own node's `project` (measured 8.2.11, 2026-12-18).
+        let mut again: Vec<(&str, Slot)> = Vec::new();
+        let mut binds = Vec::new();
+        for (field, _) in keys {
+            let top = path_root(field);
+            if rebuilt.contains(top) {
+                if !again.iter().any(|(n, _)| *n == top) {
+                    let slot = slots.next();
+                    binds.push((
+                        slot,
+                        Expr::func(
+                            "getField",
+                            vec![
+                                Expr::Slot(carried),
+                                Expr::Const(Some(Bson::String(top.to_string()))),
+                            ],
+                        ),
+                    ));
+                    again.push((top, slot));
+                }
+                sources.push(again.iter().find(|(n, _)| *n == top)?.1);
+            } else {
+                sources.push(fields.iter().find(|(n, _)| n == top)?.1);
+            }
+        }
+        if !binds.is_empty() {
+            root = Stage::Project {
+                node: node - 1,
+                binds,
+                input: Box::new(root),
+            };
+        }
+    }
     // The frames after the filter's. mongod spends some on each path key
     // before the ones it prints: two per level below the root, and, with
     // two keys or more, two per path less one; and one after them
@@ -1169,6 +1306,43 @@ pub(super) fn sorted_for(
     }
     let mut binds = Vec::new();
     let mut sort_keys = Vec::new();
+    let mut root = root;
+    if generated {
+        // The object the key is read from: the projection's under the
+        // sort, else the record.
+        let object = if before.is_some() { carried } else { record };
+        let spec = || Expr::SortSpec(keys.to_vec());
+        let full = slots.next();
+        if front.limited() {
+            // The cheap key, an array, and a slot for each component.
+            root = Stage::Project {
+                node,
+                binds: vec![(
+                    full,
+                    Expr::func("generateCheapSortKey", vec![spec(), Expr::Slot(object)]),
+                )],
+                input: Box::new(root),
+            };
+            for (at, (_, desc)) in keys.iter().enumerate() {
+                let key = slots.next();
+                binds.push((
+                    key,
+                    Expr::func(
+                        "sortKeyComponentVectorGetElement",
+                        vec![Expr::Slot(full), Expr::Const(Some(Bson::Int32(at as i32)))],
+                    ),
+                ));
+                sort_keys.push((key, *desc));
+            }
+        } else {
+            // The whole key, a KeyString that carries the directions.
+            binds.push((
+                full,
+                Expr::func("generateSortKey", vec![spec(), Expr::Slot(object)]),
+            ));
+            sort_keys.push((full, false));
+        }
+    }
     for ((field, desc), source) in keys.iter().zip(&sources) {
         let key = slots.next();
         let get = if *desc {
@@ -1293,12 +1467,31 @@ pub(super) fn sorted_for(
         }
         (limit, _) => (limit, None),
     };
-    let outputs: Vec<Slot> = match group {
-        Some(reads) => reads
+    let outputs: Vec<Slot> = match (group, &cp) {
+        (Some(reads), _) => reads
             .iter()
             .map(|f| fields.iter().find(|(n, _)| n == f).map(|(_, s)| *s))
             .collect::<Option<_>>()?,
-        None => vec![carried],
+        // What the computing projection reads after the sort: the record,
+        // or the one field it keeps, and each field it computes from, in
+        // slot order (measured 8.2.11, 2026-12-18).
+        (None, Some(cp)) => {
+            let mut out = BTreeSet::new();
+            match (cp.kept.len(), cp.single()) {
+                (_, Some(field)) => {
+                    out.insert(fields.iter().find(|(n, _)| *n == field.name)?.1);
+                }
+                (0, None) => {}
+                _ => {
+                    out.insert(record);
+                }
+            }
+            for name in cp.reads() {
+                out.insert(fields.iter().find(|(n, _)| *n == name)?.1);
+            }
+            out.into_iter().collect()
+        }
+        (None, None) => vec![carried],
     };
     let root = Stage::Sort {
         node,
@@ -1341,11 +1534,12 @@ pub(super) fn sorted_for(
         (root, sort)
     };
     let top = node + u32::from(skip.is_some());
-    let (root, result, query_plan) = match after {
-        Some(p) => p.stage(&fields, record, top + 1, slots, root, query_plan)?,
-        None => (root, carried, query_plan),
+    let (root, result, query_plan) = match (after, &cp) {
+        (Some(p), _) => p.stage(&fields, record, top + 1, slots, root, query_plan)?,
+        (None, Some(cp)) => cp.stage(&fields, record, top + 1, slots, root, query_plan)?,
+        (None, None) => (root, carried, query_plan),
     };
-    let top = top + u32::from(after.is_some());
+    let top = top + u32::from(after.is_some() || cp.is_some());
     // `let_frame` is the second frame after those taken so far.
     let paged = front.skip > 0 && front.limited();
     Some((
@@ -1659,6 +1853,231 @@ pub(super) fn build_sorted_covered(
             "inputStage": query_plan,
         };
     }
+    Some(Plan {
+        root,
+        result,
+        env,
+        query_plan,
+        eof: false,
+        collation: None,
+    })
+}
+
+/// A blocking sort of index keys below the `FETCH` (RM-10074): mongod's
+/// planner puts the `SORT` under the fetch when the index holds every sort
+/// key, and `buildSort` over `buildIndexScan` reads the keys' fields from
+/// the entries (`ixseek`'s columns), sorts their `?: null` and carries the
+/// record id, the columns and the entry's ident, key and snapshot id into
+/// the `nlj` whose `limit 1` `seek` fetches the document. Slots in the
+/// builder's order (measured 8.2.11, 2026-12-18): the record id, the
+/// columns, the ident, the key, the snapshot id, the key pattern, the sort
+/// keys, the limit's or the skip's constant, the seek's record and record
+/// id, then the field a one-field projection reads and the projection's
+/// result. A skip with a limit takes its two slots in an order mongod
+/// numbers by platform, and is not built.
+pub(super) fn build_sorted_below(
+    uuid: &str,
+    front: &Front,
+    keys: &[(String, bool)],
+    spec: Option<&Document>,
+) -> Option<Plan> {
+    let seek = front.seek.as_ref()?;
+    let (skip, limit) = (front.skip.max(0), front.limit.max(0));
+    if !seek.fetched
+        || seek.fetch_filter.is_some()
+        || front.filter.is_some()
+        || seek.keys.multikey
+        || seek.collated
+        || keys.is_empty()
+        || (skip > 0 && limit > 0)
+        || front.spent
+        || keys
+            .iter()
+            .any(|(f, _)| f.is_empty() || f.contains('.') || f.starts_with('$'))
+    {
+        return None;
+    }
+    let distinct: BTreeSet<&str> = keys.iter().map(|(f, _)| f.as_str()).collect();
+    if distinct.len() != keys.len() {
+        return None;
+    }
+    let (p, cp) = match spec.filter(|p| !p.is_empty()) {
+        Some(spec) => match projection(spec) {
+            Some(p) => (Some(p), None),
+            None => (None, Some(computed(spec)?)),
+        },
+        None => (None, None),
+    };
+    if p.as_ref().is_some_and(Projection::nested) {
+        return None;
+    }
+    let mut slots = Slots(0);
+    let several = interval_slots(seek, &mut slots);
+    let record_id = slots.next();
+    let mut columns = Vec::new();
+    let mut by_key: Vec<(&str, Slot)> = Vec::new();
+    for (at, (name, _)) in seek.keys.fields.iter().enumerate() {
+        if keys.iter().any(|(f, _)| f == name) {
+            let s = slots.next();
+            columns.push((at, s));
+            by_key.push((name.as_str(), s));
+        }
+    }
+    if by_key.len() != keys.len() {
+        return None;
+    }
+    let ident = slots.next();
+    let key = slots.next();
+    let snapshot = slots.next();
+    let key_pattern = slots.next();
+    let mut env: Vec<(Slot, String)> = vec![(key_pattern, seek.key_pattern.clone())];
+    let mut binds = Vec::new();
+    let mut sort_keys = Vec::new();
+    for (field, desc) in keys {
+        let source = by_key.iter().find(|(n, _)| n == field)?.1;
+        let slot = slots.next();
+        binds.push((
+            slot,
+            Expr::fill_empty(Expr::Slot(source), Expr::Const(Some(Bson::Null))),
+        ));
+        sort_keys.push((slot, *desc));
+    }
+    let limit_at = (limit > 0).then(|| {
+        let s = slots.next();
+        env.push((s, limit.to_string()));
+        (s, limit)
+    });
+    let skip_at = (skip > 0).then(|| {
+        let s = slots.next();
+        env.push((s, skip.to_string()));
+        (s, skip)
+    });
+    let record = slots.next();
+    let fetched_id = slots.next();
+    let mut scan_fields = Vec::new();
+    if let Some(field) = p.as_ref().and_then(Projection::single) {
+        scan_fields.push((field.name.clone(), slots.next()));
+    }
+    if let Some(cp) = &cp {
+        for name in cp.reads() {
+            scan_fields.push((name, slots.next()));
+        }
+    }
+    let mut outputs: Vec<Slot> = vec![record_id, ident, key, snapshot];
+    outputs.extend(columns.iter().map(|(_, s)| *s));
+    outputs.sort_unstable();
+    let ixseek = index_seeks(
+        seek,
+        uuid,
+        several,
+        record_id,
+        Some((key, snapshot, ident)),
+        columns,
+        &mut env,
+    );
+    let projected = Stage::Project {
+        node: 2,
+        binds,
+        input: Box::new(ixseek),
+    };
+    let mut outer = Stage::Sort {
+        node: 2,
+        keys: sort_keys,
+        outputs,
+        limit: limit_at,
+        limit_expr: None,
+        input: Box::new(projected),
+    };
+    let mut pattern = Document::new();
+    for (field, desc) in keys {
+        pattern.insert(field.clone(), if *desc { -1 } else { 1 });
+    }
+    let mut ixscan = doc! { "stage": "IXSCAN", "planNodeId": 1 };
+    ixscan.extend(seek.described.clone());
+    let mut sort = doc! {
+        "stage": "SORT",
+        "planNodeId": 2,
+        "sortPattern": pattern,
+        "memLimit": 104_857_600_i32,
+    };
+    if let Some((_, n)) = limit_at {
+        sort.insert("limitAmount", super::number(n));
+    }
+    sort.insert("type", "default");
+    sort.insert("inputStage", ixscan);
+    let mut query_plan = sort;
+    let mut fetch_node = 3;
+    if let Some((s, n)) = skip_at {
+        outer = Stage::LimitSkip {
+            node: 3,
+            limit: None,
+            skip: Some((s, n)),
+            input: Box::new(outer),
+        };
+        query_plan = doc! {
+            "stage": "SKIP",
+            "planNodeId": 3,
+            "skipAmount": super::number(n),
+            "inputStage": query_plan,
+        };
+        fetch_node = 4;
+    }
+    let inner = Stage::LimitLit {
+        node: fetch_node,
+        limit: 1,
+        input: Box::new(Stage::Seek {
+            node: fetch_node,
+            seek_record_id: record_id,
+            record,
+            record_id: fetched_id,
+            snapshot,
+            ident,
+            key,
+            key_pattern,
+            fields: scan_fields.clone(),
+            uuid: uuid.to_string(),
+        }),
+    };
+    let mut root = Stage::Nlj {
+        node: fetch_node,
+        projects: vec![],
+        correlated: vec![record_id, snapshot, ident, key, key_pattern],
+        outer: Box::new(outer),
+        inner: Box::new(inner),
+    };
+    query_plan = doc! {
+        "stage": "FETCH",
+        "planNodeId": fetch_node as i32,
+        "inputStage": query_plan,
+    };
+    let mut result = record;
+    if let Some(p) = &p {
+        let (r, out, plan) = p.stage(
+            &scan_fields,
+            record,
+            fetch_node + 1,
+            &mut slots,
+            root,
+            query_plan,
+        )?;
+        root = r;
+        result = out;
+        query_plan = plan;
+    }
+    if let Some(cp) = &cp {
+        let (r, out, plan) = cp.stage(
+            &scan_fields,
+            record,
+            fetch_node + 1,
+            &mut slots,
+            root,
+            query_plan,
+        )?;
+        root = r;
+        result = out;
+        query_plan = plan;
+    }
+    env.sort();
     Some(Plan {
         root,
         result,

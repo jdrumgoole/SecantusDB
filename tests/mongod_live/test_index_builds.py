@@ -229,6 +229,24 @@ class _Build:
             assert now < deadline, "the build operation was never listed"
             time.sleep(0.02)
 
+    def aborted(self) -> None:
+        """Wait until an abort the command thread makes has reached the build.
+
+        `killOp` of the command, or `killAllSessions`, interrupts the thread
+        waiting on the build, which wakes after the reply and aborts the
+        build through a new operation (`createIndexes`'s catch, r8.2.11
+        `create_indexes_cmd.cpp`; `hangBeforeIndexBuildAbortOnInterrupt`
+        sits in that gap). The build's own operation is killed by it: no
+        longer listed, or `killPending`. A failpoint turned off before then
+        lets the scan end and the build vote (`commitReadyMembers`, an
+        oplog `u`) before it is aborted, as mongod did in CI run
+        50228416198 (the RM gate, 2026-12-18); held until then, the build
+        aborts from its scan as it does when this server aborts it."""
+        deadline = time.monotonic() + 30
+        while any(not o.get("killPending") for o in self.ops()):
+            assert time.monotonic() < deadline, "the abort never reached the build"
+            time.sleep(0.02)
+
     def finish(self) -> Any:
         self.client.admin.command("configureFailPoint", self.pause, mode="off")
         self.thread.join(timeout=120)
@@ -395,8 +413,10 @@ def _ended_by(client: Any, how: str) -> dict:
             and not str(o.get("desc", "")).startswith("IndexBuilds")
         )
         reply = _answer(lambda: client.admin.command("killOp", op=opid))
+        build.aborted()
     elif how == "killAllSessions":
         reply = _answer(lambda: client.admin.command("killAllSessions", []))
+        build.aborted()
     else:
         raise AssertionError(how)
     result = build.finish()
