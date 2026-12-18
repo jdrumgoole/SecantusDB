@@ -133,7 +133,9 @@ fn writes_header(o: &bson::Document) -> bool {
 fn id_key(id: &bson::Bson) -> Vec<u8> {
     let mut d = bson::Document::new();
     d.insert("", id.clone());
-    bson::to_vec(&d).unwrap_or_default()
+    // An empty key, if one value could not be encoded, would only make
+    // every `_id` compare equal, which keeps every header, as before.
+    secantus_core::bsondoc::to_vec(&d).unwrap_or_default()
 }
 
 /// Whether the entry being replayed leaves the header of row `id` in `ns`
