@@ -21809,6 +21809,17 @@ def test_create_table_records_its_constraint_indexes_as_built(home: Path) -> Non
 def _working_set_kb(pid: int) -> int:
     """A Windows process's resident memory, as `ps -o rss=` gives it
     elsewhere: its working set (`GetProcessMemoryInfo`), in kilobytes."""
+    return _memory_counters(pid)[0]
+
+
+def _private_kb(pid: int) -> int:
+    """A Windows process's private memory (`PagefileUsage`), in kilobytes:
+    what it has allocated, whether resident or not."""
+    return _memory_counters(pid)[1]
+
+
+def _memory_counters(pid: int) -> tuple[int, int]:
+    """A Windows process's working set and private memory, in kilobytes."""
     import ctypes
     from ctypes import wintypes
 
@@ -21843,7 +21854,7 @@ def _working_set_kb(pid: int) -> int:
         counters.cb = ctypes.sizeof(Counters)
         ok = psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb)
         assert ok, f"GetProcessMemoryInfo({pid}): {ctypes.get_last_error()}"
-        return counters.WorkingSetSize // 1024
+        return counters.WorkingSetSize // 1024, counters.PagefileUsage // 1024
     finally:
         kernel32.CloseHandle(handle)
 

@@ -16,6 +16,9 @@ everywhere; on Linux and macOS they guard against the same mistakes.
 - RP-2121: `data_directory`, `config_file`, `hba_file` and
   `ident_file` read `\\\\?\\C:\\...` with backslashes, where PostgreSQL for
   Windows reads `C:/...`.
+- RP-2123: libpg_query frees a thread's memory contexts at thread
+  exit through a pthread destructor, which a Windows build has not got, so
+  every connection that ran a statement left about 23 KB behind.
 - RP-2122: `MOVE BACKWARD ALL` stepped back over every row,
   evaluating each, where PostgreSQL rewinds: the parser's `ALL` is C's
   `LONG_MAX`, 32 bits on Windows, and was not taken for `ALL`.
@@ -133,3 +136,37 @@ def test_move_backward_all_rewinds_without_reading_a_row(rust_pg: Any) -> None:
         conn.execute("rollback")
     # `DoPortalRunFetch` counts `portalPos` less the row it is on: MOVE 2.
     assert (moved, drawn, first) == ("MOVE 2", (3,), [(4, 1)])
+
+
+def _memory_kb(pid: int) -> int:
+    """The server's memory: private bytes on Windows, RSS elsewhere."""
+    if sys.platform == "win32":
+        from tests.test_rust_pgserver_slice import _private_kb
+
+        return _private_kb(pid)
+    import subprocess
+
+    return int(
+        subprocess.run(
+            ["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True, check=True
+        ).stdout.strip()
+    )
+
+
+@pytest.mark.backlog_fixed("RP-2123")
+def test_a_finished_session_leaves_no_memory_behind(rust_pg: Any) -> None:
+    """A PostgreSQL backend's memory goes with its process. Here a session
+    is a thread, and on Windows libpg_query kept each parsing thread's
+    memory contexts, about 23 KB, after it ended: 1,500 sessions of one
+    `select 1` grew the server by 34 MB (2026-12-18)."""
+
+    def sessions(n: int) -> None:
+        for _ in range(n):
+            with rust_pg.connect() as conn:
+                conn.pgconn.exec_(b"select 1")
+
+    sessions(300)
+    before = _memory_kb(rust_pg.proc.pid)
+    sessions(1500)
+    grown = _memory_kb(rust_pg.proc.pid) - before
+    assert grown < 10 * 1024, f"the server grew {grown} KB over 1,500 finished sessions"

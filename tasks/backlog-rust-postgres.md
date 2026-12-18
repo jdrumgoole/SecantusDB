@@ -1194,8 +1194,37 @@ one beside it.
       The next step is the server's log from a failing Windows run: since
       batch 81 the gauge keeps it
       (`.validation/psycopg-raw-rust.server.log`, in the job's artifact).
+      It has not recurred since: the weekly Windows gauge passed on
+      2026-11-29 and 2026-12-13, and its two red runs between failed
+      building the wheel, before psycopg ran. Nor did it reproduce on
+      Windows 11 (2026-12-18): psycopg's `test_copy.py` and
+      `test_copy_async.py`, 224 tests a round, 25 rounds under 25
+      random orders against one debug `secantusd-pg` (5,600 tests, none
+      failed, no panic), and 500 rounds of the test's shape (two open
+      transactions, 20 random columns, COPY across) on a fresh store.
       Backlog-ID: RP-268
       Verify: none -- not reproduced outside one Windows CI run; no test fails on demand
+
+## Found running the PostgreSQL server on Windows (2026-12-18, batch 3)
+
+- [ ] **A server that creates and drops tables all day slows down until its
+      drop-pending tables go.** One long-running `secantusd-pg` (a debug
+      build, Windows 11, 2026-12-18) ran batches of 100 sessions, each
+      `create table` / `insert` / `drop table`. Batches took 7.7 s at first
+      and 12-18 s after about 800 cycles, with private memory rising from
+      200 MB to about 400 MB and then rising and falling. psycopg's copy
+      tests, looped 25 times on one server, went from 102 s a round to
+      138 s, and a fresh server on the same store ran the round in 99 s. So
+      the cause is the running server's state, not the store. A dropped
+      table stays in WiredTiger until a checkpoint begun after its drop
+      completes (`DropPending`, mongod's drop-pending idents), and the
+      reaper's timer then takes about a minute. Meanwhile its pages hold
+      the cache. PostgreSQL truncates a dropped relation's file at commit.
+      The suspicion is cache pressure from those pages. Not yet confirmed:
+      the next step is a release build, measured beside the same loop on
+      Linux, with WiredTiger's cache statistics.
+      Verify: none -- a performance budget, not a wrong answer
+      Backlog-ID: RP-2124
 
 ## Found by a CI run (2026-11-01)
 
