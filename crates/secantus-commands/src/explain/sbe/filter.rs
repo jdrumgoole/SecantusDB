@@ -37,6 +37,7 @@
 
 use super::expr::{code_mask, BinOp, Expr, PcreRegex, Slot};
 use bson::{Bson, Document};
+use secantus_core::collation::Collation;
 use std::collections::BTreeSet;
 
 /// `getBSONTypeMask(Undefined)`: the mask `typeMatch` folds to null in an
@@ -123,6 +124,17 @@ struct Leaf {
 }
 
 impl Leaf {
+    /// The last argument of the innermost `traverseF`: true when the
+    /// comparison is to an array, or an `$in` list holds one, which the
+    /// whole array may match (measured 8.2.11, RM-1087).
+    fn whole_array(&self) -> bool {
+        match &self.test {
+            Test::Compare(_, v) => matches!(v, Bson::Array(_)),
+            Test::In(values) => values.iter().any(|v| matches!(v, Bson::Array(_))),
+            _ => false,
+        }
+    }
+
     /// A null test on a dotted path, or an `$in` holding null on one:
     /// `null_traverse`'s shape (measured 2026-11-28).
     fn dotted_null(&self) -> bool {
@@ -350,6 +362,25 @@ fn comparable(v: &Bson) -> bool {
     }
 }
 
+/// Whether a comparison may take `v` as its constant: what `comparable`
+/// takes, and a document or an array of those, nested (null too), which
+/// the printer writes as `ValuePrinter` does (measured 8.2.11, RM-1087).
+fn comparable_const(v: &Bson) -> bool {
+    match v {
+        Bson::Document(d) => d.values().all(comparable_nested),
+        Bson::Array(a) => a.iter().all(comparable_nested),
+        other => comparable(other),
+    }
+}
+
+fn comparable_nested(v: &Bson) -> bool {
+    matches!(v, Bson::Null) || comparable_const(v)
+}
+
+fn is_container(v: &Bson) -> bool {
+    matches!(v, Bson::Document(_) | Bson::Array(_))
+}
+
 /// The test of a `$regex` with its `$options`, as the `parsedQuery` holds
 /// them; `None` for anything else.
 fn regex_test(cond: &Document) -> Option<Test> {
@@ -484,7 +515,15 @@ fn leaf(clause: &Document, raw: Option<&Document>) -> Option<Leaf> {
     if name == "$in" {
         // A `$nin` is `$not: {$in}`: the `$in`'s program negated
         // (measured 2026-11-28, one field and dotted).
-        let values = raw_in(raw?, path, value.as_array()?)?;
+        let sorted = value.as_array()?;
+        // A list holding a document or an array is searched by binary
+        // search, so it prints sorted and de-duplicated, as the
+        // `parsedQuery` holds it (measured 8.2.11, RM-1087).
+        let values = if sorted.iter().any(is_container) {
+            sorted.clone()
+        } else {
+            raw_in(raw?, path, sorted)?
+        };
         if negated && parts.len() > 1 && values.iter().any(|v| matches!(v, Bson::Null)) {
             // A dotted `$nin` holding null: unmeasured.
             return None;
@@ -492,7 +531,9 @@ fn leaf(clause: &Document, raw: Option<&Document>) -> Option<Leaf> {
         // A null member on a dotted path reads the levels above it as
         // well (`null_traverse`, measured 2026-11-28).
         let printable = values.iter().all(|v| {
-            matches!(v, Bson::Null) || (comparable(v) && super::print::list_value(v).is_some())
+            matches!(v, Bson::Null)
+                || ((comparable(v) || (is_container(v) && comparable_const(v)))
+                    && super::print::list_value(v).is_some())
         });
         return printable.then_some(Leaf {
             path: parts,
@@ -501,7 +542,7 @@ fn leaf(clause: &Document, raw: Option<&Document>) -> Option<Leaf> {
         });
     }
     let op = op_of(name)?;
-    comparable(value).then(|| Leaf {
+    comparable_const(value).then(|| Leaf {
         path: parts,
         test: Test::Compare(op, value.clone()),
         negated,
@@ -582,6 +623,56 @@ impl Filter {
             shape,
             collated: false,
         })
+    }
+
+    /// Whether the filter is measured under a collation: a comparison to a
+    /// string, a document or an array takes the collator, and so does an
+    /// `$in` list; an `$elemMatch` over strings, and a list of documents or
+    /// arrays that holds one (whose sort order is the collator's), are not
+    /// measured. Nor is an `$in` list holding a string that the collator
+    /// would sort or de-duplicate otherwise than the `parsedQuery` holds
+    /// it: mongod sorts it by the collator and keeps the first of equal
+    /// members, a list left with one a `$eq` (measured 8.2.11: `["x", "X"]`
+    /// under strength 2 is `{$eq: "x"}`), which this server's `parsedQuery`
+    /// does not do (tasks/backlog-rust-mongodb.md, RM-10070).
+    pub fn collatable(&self, collation: &Collation) -> bool {
+        let _active = secantus_core::collation::activate(Some(collation));
+        let strings = |v: &Bson| match v {
+            Bson::String(_) => true,
+            Bson::Document(d) => d
+                .values()
+                .any(|e| matches!(e, Bson::String(_)) || nested_string(e)),
+            Bson::Array(a) => a
+                .iter()
+                .any(|e| matches!(e, Bson::String(_)) || nested_string(e)),
+            _ => false,
+        };
+        fn nested_string(v: &Bson) -> bool {
+            match v {
+                Bson::String(_) => true,
+                Bson::Document(d) => d.values().any(nested_string),
+                Bson::Array(a) => a.iter().any(nested_string),
+                _ => false,
+            }
+        }
+        self.leaves.iter().all(|l| match &l.test {
+            Test::ElemMatch(tests) => !tests.iter().any(|(_, c)| strings(c)),
+            Test::In(values) if values.iter().any(|v| matches!(v, Bson::String(_))) => {
+                let mut sorted = values.clone();
+                sorted.sort_by(secantus_core::order::cmp);
+                sorted.dedup_by(|b, a| secantus_core::order::cmp(a, b).is_eq());
+                sorted == *values
+            }
+            Test::In(values) => {
+                !(values.iter().any(is_container) && values.iter().any(nested_string))
+            }
+            _ => true,
+        })
+    }
+
+    /// Whether the filter is under the query's collator.
+    pub fn is_collated(&self) -> bool {
+        self.collated
     }
 
     /// The filter with its string comparisons under the query's collator.
@@ -781,7 +872,7 @@ impl Filter {
                 Test::Compare(op, value) => {
                     let (op, value) = (*op, value.clone());
                     let coll = match value {
-                        Bson::String(_) if self.collated => {
+                        Bson::String(_) | Bson::Document(_) | Bson::Array(_) if self.collated => {
                             Some(*collator.get_or_insert_with(&mut *slots))
                         }
                         _ => None,
@@ -1024,7 +1115,9 @@ fn traverse(
                 frame: mine,
                 body: Box::new(body),
             },
-            Expr::Const(Some(Bson::Boolean(false))),
+            Expr::Const(Some(Bson::Boolean(
+                depth + 1 == leaf.path.len() && leaf.whole_array(),
+            ))),
         ],
     )
 }

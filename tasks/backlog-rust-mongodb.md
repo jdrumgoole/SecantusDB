@@ -1956,19 +1956,50 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       have, mongod's `otherNss` order is its hash set's, and the rest is
       unmeasured: a probe must find a difference before a test can assert it
       Backlog-ID: RM-532
-- [ ] **A `$lookup` behind an index seek, a projection or a dotted sort
-      under a collation is explained as a classic stage.** Since RM-1062
-      and RM-1087 (2026-12-06) a `$lookup` under the command's collation is
-      built in SBE behind a filter (a string comparison taking the
-      collator, `==[s4]`), a `$skip` / `$limit` and a sort on top-level
-      fields. An index seek, a `$project` in front, a dotted sort key (the
-      collator passed to `getNonLeafSortKey*` as well) and a filter on a
-      regex, an object or an array other than an `$in` list are still
-      declined (`lookup.rs`'s `collation_blind`, `find.rs`'s `sorted`), and
-      mongod's text for them is unmeasured. Found 2026-12-06 working RM-1062.
-      Verify: none -- unmeasured: a probe must find mongod's plan text for
-      each shape before a test can assert it
-      Backlog-ID: RM-1087
+- [ ] **An `$in` list under a collation is not sorted and de-duplicated by
+      the collator.** mongod 8.2.11 sorts the list of a query under a
+      collation by the collator and keeps the first of the members it calls
+      equal: `{s: {$in: ["x", "X"]}}` at strength 2 is `{s: {$eq: "x"}}` in
+      the `parsedQuery` and the plan's filter, `["b", "a", "A"]` is `["a",
+      "b"]`, and a list of documents or arrays holding strings is ordered
+      by the collator too. This server keeps the command's order and every
+      member, so a `find`'s `parsedQuery`, its query hashes and its
+      `$lookup` plan text differ; a `$lookup` under a collation behind such
+      a list is left classic (`filter.rs`'s `collatable`) rather than
+      built from a list mongod does not hold. Found 2026-12-17 working
+      RM-1087.
+      Verify: tests/backlog/test_rm_1087_collated_lookup.py::test_a_collated_in_list_is_sorted_and_deduplicated_by_the_collator, tests/backlog/test_rm_1087_collated_lookup.py::test_a_lookup_behind_a_collated_in_list_of_strings_is_explained_as_sbe
+      Backlog-ID: RM-10070
+- [ ] **A collated index's bounds for `$lt: ""` and `$lte: ""`.** mongod
+      8.2.11 scans `{s: {$lt: ""}}` over a collated index from the string
+      bracket's start, the empty collation key
+      (`[CollationKey(0x), CollationKey(0x01))`), and `$lte: ""` to the
+      key of the empty string, `0x01`; `$gte: ""` starts at `0x01`. This
+      server bounds `$lt: ""` by nothing and prints `$lte: ""` as the one
+      point, because a bound of the empty string does not say whether it is
+      the bracket's start or a value. Found 2026-12-17 working RM-1087.
+      Verify: tests/backlog/test_rm_1087_collated_lookup.py::test_a_collated_index_bounds_the_empty_string_as_the_empty_collation_key
+      Backlog-ID: RM-10071
+- [ ] **A `$lookup` behind an `$expr`, a merged `$or` or a quoted string is
+      explained as a classic stage.** mongod 8.2.11 runs a `$lookup` in
+      SBE behind a `$match` of an `$expr` (`{$eq: ["$s", "X1"]}`,
+      `{$gt: ["$a", 1]}`), of an `$or` its optimizer merges into one
+      field's `$in`, or of a string holding a quote or a backslash, which
+      the plan prints as written; this server's filter builder takes none of
+      them, with or without a collation. Found 2026-12-17 working RM-1087.
+      Verify: tests/backlog/test_rm_1087_collated_lookup.py::test_a_lookup_behind_an_expr_or_merged_or_quoted_match_is_explained_as_sbe
+      Backlog-ID: RM-10072
+- [ ] **A `$lookup` behind an index seek and a `$sort` is explained as a
+      classic stage.** mongod 8.2.11 runs a `$lookup` in SBE behind a query
+      an index serves and a sort on another key, on a dotted key, or on a
+      collated index's key when the query has no collation (and, under the
+      command's collation, a sort the collated index does not serve); this
+      server builds the sort over a collection scan and over an index scan
+      that serves it, and leaves these classic (`find.rs`'s `sorted_for`
+      declines a seek that does not carry the sort's fields). Found
+      2026-12-17 working RM-1087.
+      Verify: tests/backlog/test_rm_1087_collated_lookup.py::test_a_lookup_behind_an_index_seek_and_a_sort_is_explained_as_sbe
+      Backlog-ID: RM-10073
 - [ ] **A `$lookup` beside some other pushed stages is explained as a classic
       stage.** mongod 8.2.11 runs a `$lookup` in SBE beside stages this
       server still explains as a classic `$cursor` and `$lookup` (a `$sort` that reads the

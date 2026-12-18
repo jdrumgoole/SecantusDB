@@ -654,7 +654,7 @@ impl ComputedProjection {
 /// The plan for the `find` whose query is `front` and whose projection is
 /// `spec` (`None` or empty: none), over the collection whose UUID is `uuid`.
 pub(super) fn build(uuid: &str, front: &Front, spec: Option<&Document>) -> Option<Plan> {
-    unsorted(uuid, front, spec, None, false, &mut Slots(0)).map(|on| on.plan)
+    unsorted(uuid, front, spec, None, false, false, &mut Slots(0)).map(|on| on.plan)
 }
 
 /// A query's plan, as a `$lookup` builds on it (RM-827).
@@ -678,6 +678,7 @@ pub(super) fn unsorted(
     spec: Option<&Document>,
     reads: Option<&BTreeSet<String>>,
     nothing: bool,
+    collated: bool,
     slots: &mut Slots,
 ) -> Option<Under> {
     let filter_frames = front.filter.as_ref().map_or(0, |f| f.frames());
@@ -743,6 +744,9 @@ pub(super) fn unsorted(
         query_plan,
         collator,
     } = scan(&under, uuid, read, slots)?;
+    // Under a collation its slot is the first after the scan's and its
+    // paging's, ahead of the projection's (measured 8.2.11, RM-1087).
+    let collator = collator.or_else(|| collated.then(|| slots.next()));
     let node = under.nodes() + 1;
     // A field the parent asks of the projection that it does not keep (the
     // `as` field of a join a `$group` reads) is the plan's shared Nothing
@@ -1034,11 +1038,6 @@ pub(super) fn sorted_for(
         return None;
     }
     let paths = keys.iter().filter(|(f, _)| f.contains('.')).count() as u32;
-    // A path's key under a collation passes the collator to
-    // `getNonLeafSortKey*` too: not built (RM-1062).
-    if collated && paths > 0 {
-        return None;
-    }
     // A path's parallel-arrays check is measured only for two levels.
     if keys.len() > 1 && keys.iter().any(|(f, _)| f.split('.').count() > 2) {
         return None;
@@ -1155,25 +1154,33 @@ pub(super) fn sorted_for(
             "getSortKeyAsc"
         };
         let rest: Vec<&str> = field.split('.').skip(1).collect();
-        let value = if let Some(c) = collator {
-            // `collComparisonKey(getSortKeyDesc(s3, s4), s4)`.
-            Expr::func(
-                "collComparisonKey",
-                vec![
-                    Expr::func(get, vec![Expr::Slot(*source), Expr::Slot(c)]),
-                    Expr::Slot(c),
-                ],
-            )
-        } else if rest.is_empty() {
-            Expr::func(get, vec![Expr::Slot(*source)])
+        let value = if rest.is_empty() {
+            match collator {
+                // `collComparisonKey(getSortKeyDesc(s3, s4), s4)`.
+                Some(c) => Expr::func(
+                    "collComparisonKey",
+                    vec![
+                        Expr::func(get, vec![Expr::Slot(*source), Expr::Slot(c)]),
+                        Expr::Slot(c),
+                    ],
+                ),
+                None => Expr::func(get, vec![Expr::Slot(*source)]),
+            }
         } else {
-            path_key(
+            let key = path_key(
                 Expr::Slot(*source),
                 Expr::Slot(*source),
                 &rest,
                 *desc,
+                collator,
                 &mut frames,
-            )
+            );
+            match collator {
+                // The whole path key under `collComparisonKey` too
+                // (measured 8.2.11, RM-1087).
+                Some(c) => Expr::func("collComparisonKey", vec![key, Expr::Slot(c)]),
+                None => key,
+            }
         };
         binds.push((key, value));
         sort_keys.push((key, *desc));
@@ -1818,7 +1825,19 @@ fn path_root(path: &str) -> &str {
 /// `getNonLeafSortKey*` of what it gives when the input is an array. A
 /// level below the next is a `let` of its `getField` and the same again
 /// over it. Each `let` and lambda takes the next of `frames`.
-fn path_key(traverse: Expr, test: Expr, rest: &[&str], desc: bool, frames: &mut u32) -> Expr {
+fn path_key(
+    traverse: Expr,
+    test: Expr,
+    rest: &[&str],
+    desc: bool,
+    collator: Option<Slot>,
+    frames: &mut u32,
+) -> Expr {
+    // Under a collation the sort-key functions take the collator last.
+    let with = |mut args: Vec<Expr>| {
+        args.extend(collator.map(Expr::Slot));
+        args
+    };
     let mut next = || {
         let f = *frames;
         *frames += 1;
@@ -1841,7 +1860,7 @@ fn path_key(traverse: Expr, test: Expr, rest: &[&str], desc: bool, frames: &mut 
         } else {
             "getSortKeyAsc"
         };
-        Expr::func(get, vec![field(last)])
+        Expr::func(get, with(vec![field(last)]))
     } else {
         let level = next();
         let bind = field(rest[0]);
@@ -1850,6 +1869,7 @@ fn path_key(traverse: Expr, test: Expr, rest: &[&str], desc: bool, frames: &mut 
             Expr::local(level, true),
             &rest[1..],
             desc,
+            collator,
             frames,
         );
         Expr::let_(level, bind, inner)
@@ -1878,7 +1898,7 @@ fn path_key(traverse: Expr, test: Expr, rest: &[&str], desc: bool, frames: &mut 
                 Expr::func("isArray", vec![test]),
                 Expr::Const(Some(Bson::Boolean(false))),
             ),
-            Expr::func(non_leaf, vec![Expr::local(outer, true)]),
+            Expr::func(non_leaf, with(vec![Expr::local(outer, true)])),
             Expr::fill_empty(
                 Expr::func("makeOwn", vec![Expr::local(outer, true)]),
                 Expr::null(),
@@ -2048,6 +2068,7 @@ mod tests {
                 fetched: false,
                 skip_under: None,
                 generic: None,
+                collated: false,
                 intervals: vec![(low.clone(), high.clone())],
             });
             f
@@ -2109,6 +2130,7 @@ mod tests {
             fetched: false,
             skip_under: None,
             generic: None,
+            collated: false,
             intervals: vec![(low, high)],
         });
         let spec = doc! { "_id": 0, "y": 1, "x": 1 };

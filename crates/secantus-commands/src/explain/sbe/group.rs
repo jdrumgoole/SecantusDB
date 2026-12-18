@@ -396,6 +396,9 @@ pub(crate) struct Seek {
     /// (RM-861): `[MaxKey, 1), (1, MinKey]` of `$ne`, an `ixscan_generic`
     /// over them, as `IndexBounds::toString` prints them.
     pub generic: Option<(String, super::bounds_checker::GenericBounds)>,
+    /// The query has a collation, the index's (RM-1087): a seek of several
+    /// intervals takes the collator's slot with its interval slots.
+    pub collated: bool,
 }
 
 impl Front {
@@ -582,6 +585,12 @@ pub(super) fn scan(
             f.program(Some(record), &field_slot, &mut || slots.next())?
         };
         collator = predicate.collator();
+        // Under a collation the filter takes the collator's slot whatever
+        // it compares, after its own slots and before a skip's or a
+        // limit's constant (measured 8.2.11, RM-1087).
+        if f.is_collated() && collator.is_none() {
+            collator = Some(slots.next());
+        }
         for (slot, values) in predicate.in_lists() {
             env.push((slot, super::print::in_list(&values)?));
         }
@@ -731,10 +740,21 @@ pub(super) type IntervalSlots = (Slot, Slot, Slot, Slot, Slot);
 /// a time, the `ixseek` taking each one's ends from slots. The array and
 /// the unwind's slots come first; one interval takes none.
 pub(super) fn interval_slots(seek: &Seek, slots: &mut Slots) -> Option<IntervalSlots> {
+    interval_slots_with(seek, slots).map(|(several, _)| several)
+}
+
+/// [`interval_slots`], and the collator's slot when the query is collated:
+/// taken right after the unwind's, ahead of the two ends' (measured 8.2.11,
+/// RM-1087).
+pub(super) fn interval_slots_with(
+    seek: &Seek,
+    slots: &mut Slots,
+) -> Option<(IntervalSlots, Option<Slot>)> {
     (seek.intervals.len() > 1 && seek.generic.is_none()).then(|| {
         let (array, out, index) = (slots.next(), slots.next(), slots.next());
+        let collator = seek.collated.then(|| slots.next());
         let (low, high) = (slots.next(), slots.next());
-        (array, out, index, low, high)
+        ((array, out, index, low, high), collator)
     })
 }
 
@@ -872,7 +892,15 @@ fn fetch_scan(
         return None;
     }
     let merged_skip = merged.then(|| slots.next());
-    let several = interval_slots(seek, slots);
+    let (several, collator) = match interval_slots_with(seek, slots) {
+        Some((several, collator)) => (Some(several), collator),
+        None => (None, None),
+    };
+    // A seek of several intervals under a collation with a filter of its
+    // own is not measured.
+    if collator.is_some() && f.is_some() {
+        return None;
+    }
     let record_id = slots.next();
     let ident = slots.next();
     let key = slots.next();
@@ -893,6 +921,15 @@ fn fetch_scan(
         Some(f) => Some(f.program(None, &field_slot, &mut || slots.next())?),
         None => None,
     };
+    // Under a collation the filter's collator slot, or else one taken
+    // before the paging's constants (measured 8.2.11, RM-1087).
+    let mut collator = collator;
+    if let Some(p) = &predicate {
+        collator = collator.or_else(|| p.collator());
+        if f.is_some_and(Filter::is_collated) && collator.is_none() {
+            collator = Some(slots.next());
+        }
+    }
     let mut env: Vec<(Slot, String)> = vec![(key_pattern, seek.key_pattern.clone())];
     for (slot, values) in predicate.iter().flat_map(|p| p.in_lists()) {
         env.push((slot, super::print::in_list(&values)?));
@@ -954,6 +991,9 @@ fn fetch_scan(
         },
         None => nlj,
     };
+    if seek.collated && collator.is_none() && ((skip > 0 && !under) || limited) {
+        collator = Some(slots.next());
+    }
     let over_skip = (skip > 0 && !under).then(|| merged_skip.unwrap_or_else(|| slots.next()));
     let over_limit = limited.then(|| slots.next());
     let skip_at = over_skip.map(|s| (s, skip));
@@ -1006,7 +1046,7 @@ fn fetch_scan(
         fields: scan_fields,
         env,
         query_plan,
-        collator: None,
+        collator,
     })
 }
 

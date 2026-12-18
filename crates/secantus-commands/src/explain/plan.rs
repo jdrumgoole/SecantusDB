@@ -937,6 +937,9 @@ struct IndexUse {
 }
 
 fn use_index(index: &Arc<IndexInfo>, leaves: &[Leaf], parts: &[Document], q: &Query) -> IndexUse {
+    // A collated index orders a string bound by its collation's keys, a
+    // plain one by code point (RM-1087).
+    let _active = super::bounds::index_collation(index.collation.as_ref());
     let collated = collation_differs(index, q.collation);
     let mut bounds = Vec::new();
     let mut covered = BTreeSet::new();
