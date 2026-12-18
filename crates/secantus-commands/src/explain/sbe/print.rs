@@ -83,6 +83,17 @@ pub(super) fn prints_as_text(s: &str) -> bool {
 
 /// `s` as a constant prints it, and whether it was cut: its first 160 bytes
 /// (measured 8.2.11, 2026-11-30: 160 bytes print whole, 161 do not).
+/// The bounds an `ixscan_generic` prints: in quotes, and cut to 160
+/// characters followed by an ellipsis when longer (measured 8.2.11, RM-827:
+/// a bounds string of 160 is whole, of 161 is its first 160 and `"...`).
+fn shown_bounds(bounds: &str) -> String {
+    const SHOWN: usize = 160;
+    match bounds.char_indices().nth(SHOWN) {
+        Some((at, _)) => format!("\"{}\"...", &bounds[..at]),
+        None => format!("\"{bounds}\""),
+    }
+}
+
 fn cut(s: &str) -> (&str, bool) {
     if s.len() <= CONSTANT_BYTES || !prints_as_text(s) {
         return (s, false);
@@ -543,7 +554,8 @@ fn stage(st: &Stage, level: usize, lines: &mut Vec<String>) {
             lines,
             level,
             format!(
-                "[{node}] ixscan_generic IndexBounds(\"{bounds}\") {} @\"{uuid}\" @\"{index}\" {} ",
+                "[{node}] ixscan_generic IndexBounds({}) {} @\"{uuid}\" @\"{index}\" {} ",
+                shown_bounds(bounds),
                 entry_slots(*record_id, *fetch, columns),
                 !keys.backward,
             ),
@@ -1336,8 +1348,23 @@ fn spec_field(f: &super::expr::SpecField, open: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{constant, g17, list_value};
+    use super::{constant, g17, list_value, shown_bounds};
     use bson::{doc, Bson};
+
+    /// mongod 8.2.11 prints an `ixscan_generic`'s bounds whole up to 160
+    /// characters and cut to 160, then `"...`, past that (RM-827).
+    #[test]
+    fn long_bounds_are_cut_at_160_characters() {
+        assert_eq!(shown_bounds("b"), "\"b\"");
+        assert_eq!(
+            shown_bounds(&"x".repeat(160)),
+            format!("\"{}\"", "x".repeat(160))
+        );
+        assert_eq!(
+            shown_bounds(&"x".repeat(161)),
+            format!("\"{}\"...", "x".repeat(160))
+        );
+    }
 
     /// What mongod 8.2.11 prints for a document or an array constant
     /// (`ValuePrinter`, measured 2026-12-17, RM-1087): ten members and ten

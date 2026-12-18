@@ -4206,8 +4206,19 @@ pub(crate) fn run_segmented(
         .any(|s| stage_name(s) == "$unionWith")
         .then(secantus_core::aggregate::keep_left_stores);
     let mut buffer: Vec<Bson> = Vec::new();
+    // Whether the stage now at is one the slot-based engine runs, as the
+    // markers [`secantus_core::sbe::mark`] put in the pipeline say.
+    let mut in_sbe = false;
     for (at, stage) in pipeline.iter().enumerate() {
         let name = stage_name(stage);
+        if name == secantus_core::sbe::ENGINE_STAGE {
+            in_sbe = matches!(
+                stage
+                    .as_document()
+                    .and_then(|d| d.get(secantus_core::sbe::ENGINE_STAGE)),
+                Some(Bson::Boolean(true))
+            );
+        }
         if name == "$documents" {
             // `$documents: [<expr>, …]` is a source stage: it ignores its input
             // and emits the (evaluated) array as the new document stream. mongod
@@ -4328,6 +4339,59 @@ pub(crate) fn run_segmented(
                 {
                     ahead.extend(made);
                     Some(ahead)
+                }
+                // A `$lookup` the slot-based engine ran hands the classic
+                // stages after it each document as SBE built it (a `makeObj`
+                // of the record and the joined array), which a `$sort` or a
+                // window then counts: not as BSON read (RM-827).
+                ("$lookup", _, _)
+                    if in_sbe
+                        && pipeline[at + 1..].iter().any(|s| {
+                            matches!(
+                                stage_name(s),
+                                "$sort" | "$setWindowFields" | "$_internalSetWindowFields"
+                            )
+                        }) =>
+                {
+                    // The scan under it projects what the pipeline reads
+                    // and the joins' local fields, so only those are in the
+                    // record SBE builds the document over.
+                    let after: Vec<Bson> = pipeline[at + 1..]
+                        .iter()
+                        .filter(|s| stage_name(s) != secantus_core::sbe::ENGINE_STAGE)
+                        .cloned()
+                        .collect();
+                    let mut kept = secantus_core::downstream_fields(&after);
+                    if let Some(kept) = kept.as_mut() {
+                        for st in pipeline[..=at]
+                            .iter()
+                            .filter(|s| stage_name(s) == "$lookup")
+                        {
+                            if let Some(local) = st
+                                .as_document()
+                                .and_then(|d| d.get_document("$lookup").ok())
+                                .and_then(|l| l.get_str("localField").ok())
+                            {
+                                kept.insert(local.split('.').next().unwrap_or(local).to_string());
+                            }
+                        }
+                    }
+                    Some(
+                        docs.iter()
+                            .map(|d| {
+                                let d: Document = d
+                                    .iter()
+                                    .filter(|(k, _)| kept.as_ref().is_none_or(|f| f.contains(*k)))
+                                    .map(|(k, v)| (k.clone(), v.clone()))
+                                    .collect();
+                                let backed = d
+                                    .keys()
+                                    .map(|k| (k.clone(), secantus_core::docstore::Backed::Whole))
+                                    .collect();
+                                secantus_core::docstore::sbe_built_over(&d, &backed)
+                            })
+                            .collect(),
+                    )
                 }
                 _ => None,
             };

@@ -274,7 +274,17 @@ pub(super) fn build(
     }
     // A query an index serves is fetched under the first join as a `find`'s
     // is (measured 8.2.11, RM-827); a `COUNT_SCAN` has no record to join.
-    if joins.is_empty() || front.seek.as_ref().is_some_and(|s| !s.fetched) {
+    // A projection the index covers is the join's outer side as a `find`'s
+    // covered projection is built (`PROJECTION_COVERED`, measured 8.2.11,
+    // RM-827); a `COUNT_SCAN` has no record to join.
+    let covered = front.seek.as_ref().is_some_and(|s| !s.fetched)
+        && projection.is_some()
+        && sort.is_none()
+        && group.is_none()
+        && collation.is_none()
+        && reads.is_none()
+        && !nothing;
+    if joins.is_empty() || (front.seek.as_ref().is_some_and(|s| !s.fetched) && !covered) {
         return None;
     }
     // Under a collation a query is built with a filter, paging and a sort
@@ -319,6 +329,20 @@ pub(super) fn build(
         frames: mut frame_base,
         collator: under_collator,
     } = match (sort, group) {
+        (None, None) if covered => {
+            let under = super::find::covered_under(uuid, front, projection?)?;
+            slots = Slots(
+                under
+                    .plan
+                    .env
+                    .iter()
+                    .map(|(s, _)| *s)
+                    .chain([under.plan.result])
+                    .max()
+                    .unwrap_or(0),
+            );
+            under
+        }
         // A `$group` in front: the joins read its groups, `newObj`s, from
         // the node after it. Over a plain scan, nothing else in front.
         (None, Some(g)) => {
@@ -328,7 +352,7 @@ pub(super) fn build(
                 || front.seek.is_some()
                 || collation.is_some()
                 || projection.is_some()
-                || super::group::reads(g).is_none()
+                || (super::group::reads(g).is_none() && !super::group::reads_document(g))
             {
                 return None;
             }
