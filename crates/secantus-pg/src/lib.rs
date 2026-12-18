@@ -15961,14 +15961,7 @@ impl PgHandler {
             .collect();
         // A sequence is a relation too: `'s'::regclass` names it --
         // including one this open transaction created or dropped.
-        let sequences: Vec<(String, i64)> = self
-            .sequence_names()
-            .into_iter()
-            .map(|name| {
-                let oid = self.sequence_relid(&name);
-                (name, oid)
-            })
-            .collect();
+        let sequences: Vec<(String, i64)> = self.sequence_relids();
         let temp_prefix = format!("{}.", self.temp_schema_name());
         let temp_outside_keys = sequences.iter().any(|(n, _)| n.starts_with(&temp_prefix))
             || docs.as_ref().is_some_and(|docs| {
@@ -16004,23 +15997,50 @@ impl PgHandler {
     /// Every sequence's name, with this transaction's uncommitted creates and
     /// drops applied.
     fn sequence_names(&self) -> Vec<String> {
-        let mut names: std::collections::BTreeSet<String> = self
-            .all_sequence_docs()
+        self.sequence_relids().into_iter().map(|(n, _)| n).collect()
+    }
+
+    /// Every sequence's name and relation oid, in name order, including one
+    /// this open transaction created or dropped: from the sequences'
+    /// catalog rows alone, as PostgreSQL names a relation from its
+    /// `pg_class` row without opening it. Reading each sequence's state
+    /// relation as well, twice, made every new session's first statement
+    /// grow with the sequences (RP-2124). Each oid is
+    /// [`Self::sequence_relid`]'s.
+    fn sequence_relids(&self) -> Vec<(String, i64)> {
+        let mut relids: std::collections::BTreeMap<String, i64> = self
+            .sequence_catalog_docs()
             .unwrap_or_default()
             .iter()
-            .filter_map(|d| d.get_str("_id").ok().map(str::to_string))
+            .filter_map(|d| {
+                let name = d.get_str("_id").ok()?;
+                let oid = d
+                    .get("oid")
+                    .and_then(bson_i64)
+                    .unwrap_or_else(|| Self::sequence_oid(name));
+                Some((name.to_string(), oid))
+            })
             .collect();
         for ((coll, id), doc) in self.pending.types().iter() {
             if *coll != SEQUENCE_COLLECTION {
                 continue;
             }
-            if doc.is_some() {
-                names.insert(id.clone());
-            } else {
-                names.remove(id);
+            match doc {
+                Some(doc) => {
+                    let stored = relids.get(id).copied();
+                    let oid = doc
+                        .get("oid")
+                        .and_then(bson_i64)
+                        .or(stored)
+                        .unwrap_or_else(|| Self::sequence_oid(id));
+                    relids.insert(id.clone(), oid);
+                }
+                None => {
+                    relids.remove(id);
+                }
             }
         }
-        names.into_iter().collect()
+        relids.into_iter().collect()
     }
 
     /// A routine's identity for the session's compile cache: its oid and
@@ -39109,6 +39129,26 @@ impl PgHandler {
         } else {
             f()
         }
+    }
+
+    /// Every sequence's catalog row (`pg_sequence` and its `pg_class` name
+    /// and oid), without the fields of its own relation, which
+    /// [`Self::all_sequence_docs`] reads too.
+    fn sequence_catalog_docs(&self) -> PgWireResult<Vec<Document>> {
+        self.read_sequences(|| {
+            if !self
+                .storage
+                .collection_exists(self.db(), SEQUENCE_COLLECTION)
+                .unwrap_or(false)
+            {
+                return Ok(Vec::new());
+            }
+            let raw = self
+                .storage
+                .find_matching(self.db(), SEQUENCE_COLLECTION, &Document::new())
+                .map_err(|e| Self::storage_err("could not read the sequences", e))?;
+            Ok(raw.iter().filter_map(|b| decode_doc(b).ok()).collect())
+        })
     }
 
     /// Every sequence this database holds.

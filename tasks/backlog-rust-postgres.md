@@ -1237,9 +1237,17 @@ one beside it.
       INSERT); and `pg_get_indexdef`'s table is derived when a statement
       first looks one up, through a weak reference to the connection's
       handler (a fresh session's first INSERT at 400 `serial` tables,
-      46.5 ms to 32.0). What remains is the user relations block, and the
-      thread-local memos (`try_index_relations`, `views_shared`) that a
-      new session starts empty. PostgreSQL's catalog caches (`catcache`,
+      46.5 ms to 32.0); and listing the sequences as relations read each
+      one's catalog row again and its state relation twice, where their
+      catalog rows alone name them (the same INSERT, 18.0 ms to 6.6, with
+      3.6 for one table; a long-lived session's first INSERT after another
+      session's DDL, 21.1 ms to 10.3, with 4.4 for one table). What
+      remains (2026-12-18, the same measures): a fresh session's first
+      INSERT at 400 tables is 4.0 ms with no key, 5.7 with an `int`
+      primary key and 6.6 with a `serial` one, against 3.6 for one table;
+      the rest of the user relations block, and the thread-local memos
+      (`try_index_relations`, `views_shared`) that a new session starts
+      empty, are what grow with them. PostgreSQL's catalog caches (`catcache`,
       `relcache`) are keyed and filled one entry at a time on first use,
       and a DDL invalidates only the entries it changed (`sinval`), so a
       statement's cost does not grow with the catalog. The faithful fix is
