@@ -91,6 +91,17 @@ pub(crate) struct Layout {
     /// documents; Linux 8.2.12 128, from the least budget of a `[-3, 3]`
     /// window, 852).
     pub removable_min_max: usize,
+    /// `WindowFunctionState`, what every window function starts from: its
+    /// virtual table, expression context and memory tracker. The other
+    /// removable functions are that and their members (r8.2.11), each
+    /// checked on Linux and Windows mongod 8.2.11 over a window that stayed
+    /// empty (RM-10050): `$firstN` / `$lastN` a `std::vector` and `n`,
+    /// `$median` a `boost::container::flat_multiset<double>` and its method,
+    /// `$concatArrays` a `std::deque` and a count, `$top` / `$bottom` (N)
+    /// a whole `AccumulatorTopBottomN`.
+    pub window_function_state: usize,
+    /// `sizeof(std::deque<T>)`.
+    pub deque: usize,
     /// `WindowFunctionIntegral` (a removable `$integral`), before the points
     /// in its window, and `AccumulatorIntegral` (one with no lower end),
     /// which holds one: they differ by platform only in the `std::deque`
@@ -166,6 +177,8 @@ pub(crate) const LIBSTDCXX: Layout = Layout {
     removable_push: 160,
     removable_std_dev: 472,
     removable_min_max: 128,
+    window_function_state: 80,
+    deque: 80,
     removable_integral: 304,
     integral: 400,
     rank: 376,
@@ -206,6 +219,9 @@ pub(crate) const LIBCXX_ARM64: Layout = Layout {
     removable_push: 128,
     removable_std_dev: 488,
     removable_min_max: 112,
+    // Not measured: Linux's, as `$push` (state and deque) shows it to be.
+    window_function_state: 80,
+    deque: 48,
     removable_integral: 272,
     integral: 368,
     rank: 344,
@@ -246,6 +262,8 @@ pub(crate) const MSVC_X86_64: Layout = Layout {
     removable_push: 152,
     removable_std_dev: 568,
     removable_min_max: 136,
+    window_function_state: 112,
+    deque: 40,
     removable_integral: 328,
     integral: 456,
     rank: 376,
@@ -869,7 +887,19 @@ pub fn built_document_size(doc: &Document) -> usize {
 /// [`built_document_size`], `held` giving what each field's value holds
 /// beyond its `Value` -- for a value an expression built rather than read.
 pub fn built_document_size_with(doc: &Document, held: impl Fn(&str, &Bson) -> usize) -> usize {
-    let mut s = crate::docstore::Stored::reserved(doc.len());
+    built_document_size_reserved(doc, doc.len(), held)
+}
+
+/// [`built_document_size_with`] for a document built with room for
+/// `reserved` fields, of which those `doc` holds were set: an
+/// `ExpressionObject` reserves one for each of its expressions and leaves
+/// out one that evaluated to missing.
+pub fn built_document_size_reserved(
+    doc: &Document,
+    reserved: usize,
+    held: impl Fn(&str, &Bson) -> usize,
+) -> usize {
+    let mut s = crate::docstore::Stored::reserved(reserved);
     for (name, v) in doc {
         s.add_field(name, held(name, v));
     }

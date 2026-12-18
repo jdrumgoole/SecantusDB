@@ -300,7 +300,10 @@ fn sort_key_read() -> Bson {
 /// Whether `stage` reads a document's sort-key metadata: a `{$meta:
 /// "sortKey"}`, or a `$_internalSetWindowFields` whose `$rank` or
 /// `$denseRank` compares the key a `$sort` in front attached (mongod 8.2.1
-/// and 8.2.11, RM-410; `$setWindowFields` ranks behind its own `$sort`).
+/// and 8.2.11, RM-410; `$setWindowFields` ranks behind its own `$sort`),
+/// or whose `$documentNumber` asks for it as they do: the documents its
+/// partition cache holds carry it (8.2.11, RM-10051: twelve documents
+/// under a `[k, n]` key hold 1356 bytes on Windows, with none 1292).
 pub(crate) fn reads_sort_key(stage: &Bson) -> bool {
     if mentions(stage, "sortKey") {
         return true;
@@ -312,10 +315,11 @@ pub(crate) fn reads_sort_key(stage: &Bson) -> bool {
         return false;
     };
     spec.get_document("output").is_ok_and(|output| {
-        output
-            .values()
-            .filter_map(Bson::as_document)
-            .any(|f| f.contains_key("$rank") || f.contains_key("$denseRank"))
+        output.values().filter_map(Bson::as_document).any(|f| {
+            f.contains_key("$rank")
+                || f.contains_key("$denseRank")
+                || f.contains_key("$documentNumber")
+        })
     })
 }
 
@@ -1085,8 +1089,10 @@ mod tests {
 
     /// A `$_internalSetWindowFields` that ranks reads the sort key the
     /// `$sort` in front left, through stages that keep it and through
-    /// itself to a second window (RM-410); one that does not rank, and a
-    /// `$setWindowFields`, which ranks behind its own `$sort`, read none.
+    /// itself to a second window (RM-410), and so does one that numbers
+    /// documents, whose cache holds them with it (RM-10051); one that only
+    /// computes, and a `$setWindowFields`, which ranks behind its own
+    /// `$sort`, read none.
     #[test]
     fn an_internal_window_that_ranks_reads_the_sort_key() {
         let rank = doc! { "$_internalSetWindowFields": {
@@ -1094,7 +1100,10 @@ mod tests {
         let number = doc! { "$_internalSetWindowFields": {
         "sortBy": { "n": 1 }, "output": { "x": { "$documentNumber": {} } } } };
         assert!(reads_sort_key(&Bson::Document(rank.clone())));
-        assert!(!reads_sort_key(&Bson::Document(number.clone())));
+        assert!(reads_sort_key(&Bson::Document(number.clone())));
+        let sum = doc! { "$_internalSetWindowFields": {
+        "sortBy": { "n": 1 }, "output": { "x": { "$sum": "$n" } } } };
+        assert!(!reads_sort_key(&Bson::Document(sum)));
         let public = doc! { "$setWindowFields": {
         "sortBy": { "n": 1 }, "output": { "r": { "$rank": {} } } } };
         assert!(!reads_sort_key(&Bson::Document(public)));
