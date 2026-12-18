@@ -100,10 +100,11 @@ fn a_durable_logged_store_removes_log_files_while_it_is_open() {
 }
 
 #[test]
-fn a_fast_test_store_runs_no_checkpoint_thread() {
+fn a_fast_test_store_takes_no_checkpoint_for_its_log() {
     // `durable=false` is the test suite's mode: a store that lives for
     // seconds and skips its close checkpoint must not start syncing one a
-    // second either.
+    // second either. (Its thread checkpoints only for a table it dropped:
+    // `drop_chunk.rs`, `a_fast_mode_store_releases_the_tables_it_drops`.)
     let home = temp_home();
     let st = open(&home, false, 1);
     fill_log(&st, &home, 8);

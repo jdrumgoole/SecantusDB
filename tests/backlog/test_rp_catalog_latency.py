@@ -4,6 +4,10 @@ clients send (`tasks/backlog-rust-postgres.md`, "Found by the corpus test").
 Found on 2026-10-21, when `tests/test_rust_pg_corpora.py` first ran every
 corpus: `psql_describe` took 268 s, 263 of them in four runs of the column
 query psql sends for `\\d <table>`.
+
+Timed with `time.perf_counter()`: before Python 3.13, `time.monotonic()` on
+Windows ticks every 15.6 ms, so a query of a few milliseconds measured 0 or
+15.6 ms and a ratio of two of them was the clock's, not the server's.
 """
 
 from __future__ import annotations
@@ -51,9 +55,9 @@ def test_psql_describe_collation_subquery(pg: Any) -> None:
     subquery for every column."""
     pg.execute('CREATE TABLE rp_cx (v text COLLATE "C")')
     assert pg.execute(COLLATION_QUERY).fetchall() == [("v", "C")]
-    start = time.monotonic()
+    start = time.perf_counter()
     rows = pg.execute(COLLATION_QUERY).fetchall()
-    elapsed = time.monotonic() - start
+    elapsed = time.perf_counter() - start
     assert rows == [("v", "C")]
     assert elapsed < BUDGET_SECONDS, f"{elapsed:.1f} s for one column"
 
@@ -66,13 +70,13 @@ def _first_and_warm(pg: Any, prefix: str, rounds: int = 3) -> tuple[float, float
     for i in range(rounds):
         pg.execute(f'CREATE TABLE {prefix}_{i} (v text COLLATE "C")')
         query = COLLATION_QUERY.replace("'rp_cx'", f"'{prefix}_{i}'")
-        start = time.monotonic()
+        start = time.perf_counter()
         assert pg.execute(query).fetchall() == [("v", "C")]
-        firsts.append(time.monotonic() - start)
+        firsts.append(time.perf_counter() - start)
         for _ in range(2):
-            start = time.monotonic()
+            start = time.perf_counter()
             pg.execute(query).fetchall()
-            warms.append(time.monotonic() - start)
+            warms.append(time.perf_counter() - start)
     return min(firsts), min(warms)
 
 
@@ -187,9 +191,9 @@ def _first_collation(conn: Any, table: str) -> float:
     """The collation query's first run straight after a `CREATE TABLE`."""
     conn.execute(f'CREATE TABLE {table} (v text COLLATE "C")')
     query = COLLATION_QUERY.replace("'rp_cx'", f"'{table}'")
-    start = time.monotonic()
+    start = time.perf_counter()
     assert conn.execute(query).fetchall() == [("v", "C")]
-    return time.monotonic() - start
+    return time.perf_counter() - start
 
 
 def _grow(conn: Any, prefix: str, tables: int) -> None:
@@ -354,9 +358,9 @@ def test_the_first_catalog_query_after_ddl_costs_the_same_at_3200_tables_within_
 
 def _create(conn: Any, table: str) -> float:
     """One `CREATE TABLE`."""
-    start = time.monotonic()
+    start = time.perf_counter()
     conn.execute(f'CREATE TABLE {table} (v text COLLATE "C")')
-    return time.monotonic() - start
+    return time.perf_counter() - start
 
 
 @pytest.mark.backlog_fixed("RP-921")
@@ -397,9 +401,9 @@ def _first_over_columns(columns: str) -> Callable[[Any, str], float]:
     def run(conn: Any, table: str) -> float:
         conn.execute(f"CREATE TABLE {table} ({columns})")
         query = COLLATION_QUERY.replace("'rp_cx'", f"'{table}'")
-        start = time.monotonic()
+        start = time.perf_counter()
         assert conn.execute(query).fetchall() == [("a", None), ("b", None)]
-        return time.monotonic() - start
+        return time.perf_counter() - start
 
     return run
 
@@ -525,9 +529,9 @@ def _block_costs(conn: Any, prefix: str) -> list[float]:
     costs = []
     with conn.transaction():
         for i in range(BLOCK_STATEMENTS):
-            start = time.monotonic()
+            start = time.perf_counter()
             conn.execute(f"CREATE TABLE {prefix}_{i} (a int, b text)")
-            costs.append(time.monotonic() - start)
+            costs.append(time.perf_counter() - start)
     return costs
 
 
@@ -640,9 +644,9 @@ JOIN_BY_NAME_QUERY = (
 
 
 def _join_by_name(conn: Any, _: str) -> float:
-    start = time.monotonic()
+    start = time.perf_counter()
     assert conn.execute(JOIN_BY_NAME_QUERY).fetchall() == [("v", "C")]
-    return time.monotonic() - start
+    return time.perf_counter() - start
 
 
 @pytest.mark.backlog_fixed("RP-1768")

@@ -2,7 +2,8 @@
 //! comparison's, called by name -- `byteacmp`, `bitcmp`, `btnamecmp`,
 //! `network_cmp`, ... -- as PostgreSQL 15.19 computes them: a `memcmp` /
 //! `strncmp` over the bytes, the difference of the first two bytes that
-//! differ (what both macOS's and glibc's return), then a rule of the
+//! differ (what both macOS's and glibc's return; -1 / 1 on Windows, whose
+//! PostgreSQL links MSVC's C library), then a rule of the
 //! function's own for equal prefixes (`varlena.c`, `varbit.c`, `name.c`,
 //! `network.c`, `tsvector_op.c`, `jsonb_gin.c`).
 //!
@@ -27,12 +28,22 @@ fn sign(order: i32) -> i32 {
     order.signum()
 }
 
-/// `memcmp`: the difference of the first differing bytes, else 0.
+/// `memcmp`: the difference of the first differing bytes, else 0 -- what
+/// glibc's and macOS's return. PostgreSQL on Windows is built with MSVC,
+/// whose C library's `memcmp` and `strncmp` answer -1 / 0 / 1: PostgreSQL
+/// 15.20's Windows build answers `byteacmp('\x05', '\x01ff')` with 1 where
+/// Linux's answers 4. Each platform's PostgreSQL is the reference.
 fn memcmp(a: &[u8], b: &[u8]) -> i32 {
-    a.iter()
+    let order = a
+        .iter()
         .zip(b)
         .find(|(x, y)| x != y)
-        .map_or(0, |(x, y)| i32::from(*x) - i32::from(*y))
+        .map_or(0, |(x, y)| i32::from(*x) - i32::from(*y));
+    if cfg!(windows) {
+        order.signum()
+    } else {
+        order
+    }
 }
 
 /// A `memcmp` over the shorter length, then the shorter first (-1 / 1):

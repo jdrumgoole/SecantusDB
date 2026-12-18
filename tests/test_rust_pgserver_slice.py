@@ -21823,8 +21823,9 @@ def _private_kb(pid: int) -> int:
     return _memory_counters(pid)[1]
 
 
-def _memory_counters(pid: int) -> tuple[int, int]:
-    """A Windows process's working set and private memory, in kilobytes."""
+def _memory_counters(pid: int) -> tuple[int, int, int]:
+    """A Windows process's working set, private memory and peak working set
+    (the kernel's own high-water mark, as Linux's `VmHWM`), in kilobytes."""
     import ctypes
     from ctypes import wintypes
 
@@ -21859,7 +21860,11 @@ def _memory_counters(pid: int) -> tuple[int, int]:
         counters.cb = ctypes.sizeof(Counters)
         ok = psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb)
         assert ok, f"GetProcessMemoryInfo({pid}): {ctypes.get_last_error()}"
-        return counters.WorkingSetSize // 1024, counters.PagefileUsage // 1024
+        return (
+            counters.WorkingSetSize // 1024,
+            counters.PagefileUsage // 1024,
+            counters.PeakWorkingSetSize // 1024,
+        )
     finally:
         kernel32.CloseHandle(handle)
 
