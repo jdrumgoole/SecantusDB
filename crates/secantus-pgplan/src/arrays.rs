@@ -129,6 +129,16 @@ pub fn flatten(v: &Bson) -> Vec<Bson> {
     out
 }
 
+/// How many elements [`flatten`] would list, without copying them:
+/// `cardinality` of an `array_agg` of every input row reads only its shape.
+fn leaf_count(v: &Bson) -> usize {
+    match v {
+        Bson::Array(items) => items.iter().map(leaf_count).sum(),
+        bounded if is_bounded(bounded) => leaf_count(&strip(bounded)),
+        _ => 1,
+    }
+}
+
 /// The array an argument must be, or an error naming the function.
 fn need_array<'a>(name: &str, v: &'a Bson) -> Result<&'a Vec<Bson>> {
     match v {
@@ -519,18 +529,21 @@ pub fn dims_text(v: &Bson) -> Option<String> {
 
 fn call_plain(name: &str, args: &[Bson]) -> Result<Bson> {
     let arg = |i: usize| args.get(i).cloned().unwrap_or(Bson::Null);
+    // The functions that only read an array's shape borrow it: the array
+    // can be an `array_agg` of every input row (RP-1227).
+    let borrowed = |i: usize| args.get(i).unwrap_or(&Bson::Null);
     match name {
         "array_length" | "array_upper" | "array_lower" => {
             if args.len() != 2 {
                 return Err(wrong_args(name));
             }
-            let (a, d) = (arg(0), arg(1));
-            if a == Bson::Null || d == Bson::Null {
+            let (a, d) = (borrowed(0), borrowed(1));
+            if *a == Bson::Null || *d == Bson::Null {
                 return Ok(Bson::Null);
             }
-            need_array(name, &a)?;
-            let dims = dim_lengths(&a);
-            let Some(d) = as_i64(&d).filter(|d| *d >= 1 && (*d as usize) <= dims.len()) else {
+            need_array(name, a)?;
+            let dims = dim_lengths(a);
+            let Some(d) = as_i64(d).filter(|d| *d >= 1 && (*d as usize) <= dims.len()) else {
                 return Ok(Bson::Null);
             };
             Ok(Bson::Int32(if name == "array_lower" {
@@ -543,28 +556,28 @@ fn call_plain(name: &str, args: &[Bson]) -> Result<Bson> {
             if args.len() != 1 {
                 return Err(wrong_args(name));
             }
-            let a = arg(0);
-            if a == Bson::Null {
+            let a = borrowed(0);
+            if *a == Bson::Null {
                 return Ok(Bson::Null);
             }
-            need_array(name, &a)?;
+            need_array(name, a)?;
             Ok(Bson::Int32(
-                i32::try_from(flatten(&a).len()).unwrap_or(i32::MAX),
+                i32::try_from(leaf_count(a)).unwrap_or(i32::MAX),
             ))
         }
         "array_ndims" => {
             if args.len() != 1 {
                 return Err(wrong_args(name));
             }
-            let a = arg(0);
-            if a == Bson::Null {
+            let a = borrowed(0);
+            if *a == Bson::Null {
                 return Ok(Bson::Null);
             }
-            need_array(name, &a)?;
-            if is_one_dimensional_empty(&a) {
+            need_array(name, a)?;
+            if is_one_dimensional_empty(a) {
                 return Ok(Bson::Int32(1));
             }
-            let n = dim_lengths(&a).len();
+            let n = dim_lengths(a).len();
             // A zero-dimensional array (`ARRAY[]::int[]`) has no dimension
             // count to report: PostgreSQL answers NULL, not 0.
             Ok(if n == 0 {
@@ -577,12 +590,12 @@ fn call_plain(name: &str, args: &[Bson]) -> Result<Bson> {
             if args.len() != 1 {
                 return Err(wrong_args(name));
             }
-            let a = arg(0);
-            if a == Bson::Null {
+            let a = borrowed(0);
+            if *a == Bson::Null {
                 return Ok(Bson::Null);
             }
-            need_array(name, &a)?;
-            let dims = dim_lengths(&a);
+            need_array(name, a)?;
+            let dims = dim_lengths(a);
             Ok(if dims.is_empty() {
                 Bson::Null
             } else {

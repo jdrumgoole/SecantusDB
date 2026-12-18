@@ -5338,11 +5338,24 @@ fn array_subscript(
     indirection: &[pg_query::protobuf::Node],
     params: &[Bson],
 ) -> Result<Bson> {
-    let value = const_value(arg, params)?;
+    // A row's array is read where it lies, not copied: it can be an
+    // `array_agg` of every input row (RP-1227).
+    let lent = match arg.node.as_ref() {
+        Some(N::ParamRef(p)) => usize::try_from(p.number)
+            .ok()
+            .and_then(|i| i.checked_sub(1))
+            .and_then(|i| params.get(i))
+            .filter(|v| matches!(v, Bson::Array(_))),
+        _ => None,
+    };
+    let value: std::borrow::Cow<'_, Bson> = match lent {
+        Some(v) => std::borrow::Cow::Borrowed(v),
+        None => std::borrow::Cow::Owned(const_value(arg, params)?),
+    };
     if static_type(arg, &value) == "jsonb" {
-        return jsonb_subscript_fetch(value, indirection, params);
+        return jsonb_subscript_fetch(value.into_owned(), indirection, params);
     }
-    if value == Bson::Null {
+    if *value == Bson::Null {
         return Ok(Bson::Null);
     }
     // `point[0]`, `lseg[1]`, `box[0]`: a geometric value's coordinates or
@@ -5376,7 +5389,7 @@ fn array_subscript(
     // past the name's end, NULL outside the array. pg_dump writes
     // `typname[0] = '_'`.
     if static_type(arg, &value) == "name" {
-        if value == Bson::Null {
+        if *value == Bson::Null {
             return Ok(Bson::Null);
         }
         let [only] = indirection else {
@@ -5412,8 +5425,14 @@ fn array_subscript(
         return cast_value(Bson::String(literal), QUOTED_CHAR);
     }
     let lower = arrays::lower_bounds(&value);
-    let value = arrays::strip(&value);
-    if !matches!(value, Bson::Array(_)) {
+    // An array with no bounds to strip is used as it is, not copied: it can
+    // be an `array_agg` of every input row (RP-1227).
+    let value = if arrays::is_bounded(&value) {
+        std::borrow::Cow::Owned(arrays::strip(&value))
+    } else {
+        value
+    };
+    if !matches!(*value, Bson::Array(_)) {
         // `transformContainerSubscripts` reports it at the container.
         if let Some(loc) = expr_location(arg) {
             set_error_location(loc);
@@ -23250,6 +23269,65 @@ pub fn stored_bpchar_cell(v: Bson, column: &Column) -> Bson {
 
 /// Evaluate a `ColumnExpr::Row` over one row.
 pub fn apply_row_expr(expr: &ColumnExpr, row: &Document) -> Result<Bson> {
+    run_row_expr(expr, row, &mut |_| None, None)
+}
+
+/// [`apply_row_expr`] over a row it may borrow from: a field that needs no
+/// padding and no companion is moved out of `row` for the evaluation and
+/// back in after it, not copied. An aggregate's value -- an `array_agg` of
+/// every input row -- is then held once while an expression reads it
+/// (RP-1227).
+pub fn apply_row_expr_in_place(expr: &ColumnExpr, row: &mut Document) -> Result<Bson> {
+    let ColumnExpr::Row { fields, widths, .. } = expr else {
+        return Err(Error::Unsupported("not a row expression".into()));
+    };
+    let mut lent: Vec<Option<Bson>> = fields
+        .iter()
+        .enumerate()
+        .map(|(i, (_, f, _))| match row.get_mut(f) {
+            Some(v)
+                if widths.get(i).copied().flatten().is_none()
+                    && !matches!(v, Bson::DateTime(_)) =>
+            {
+                Some(std::mem::replace(v, Bson::Null))
+            }
+            _ => None,
+        })
+        .collect();
+    let is_lent: Vec<bool> = lent.iter().map(Option::is_some).collect();
+    let mut back: Vec<Option<Bson>> = vec![None; fields.len()];
+    let out = run_row_expr(
+        expr,
+        row,
+        &mut |i| lent[i].take(),
+        Some(&mut |slots: &mut [Bson]| {
+            for (i, slot) in slots.iter_mut().enumerate() {
+                if is_lent[i] {
+                    back[i] = Some(std::mem::replace(slot, Bson::Null));
+                }
+            }
+        }),
+    );
+    for (i, v) in back.into_iter().enumerate() {
+        if let (Some(v), Some(slot)) = (v, row.get_mut(&fields[i].1)) {
+            *slot = v;
+        }
+    }
+    out
+}
+
+/// What sees a row expression's field slots once it has run.
+type AfterRow<'a> = &'a mut dyn FnMut(&mut [Bson]);
+
+/// The body of [`apply_row_expr`]: `lent(i)` may give field `i`'s value
+/// itself, and `after`, when given, sees the fields' slots once the
+/// expression has run.
+fn run_row_expr(
+    expr: &ColumnExpr,
+    row: &Document,
+    lent: &mut dyn FnMut(usize) -> Option<Bson>,
+    after: Option<AfterRow<'_>>,
+) -> Result<Bson> {
     let ColumnExpr::Row {
         expr,
         fields,
@@ -23263,6 +23341,9 @@ pub fn apply_row_expr(expr: &ColumnExpr, row: &Document) -> Result<Bson> {
         return Err(Error::Unsupported("not a row expression".into()));
     };
     let field_values = fields.iter().enumerate().map(|(i, (_, f, _))| {
+        if let Some(v) = lent(i) {
+            return v;
+        }
         let v = row.get(f).cloned().unwrap_or(Bson::Null);
         // A stored timestamp keeps its sub-millisecond digits in a hidden
         // companion; an expression over the column must see them too.
@@ -23298,12 +23379,20 @@ pub fn apply_row_expr(expr: &ColumnExpr, row: &Document) -> Result<Bson> {
                     *slot = v;
                 }
             }
-            run(&all)
+            let out = run(&all);
+            if let Some(after) = after {
+                after(&mut all[n..]);
+            }
+            out
         }
         Err(_) => {
             let mut all = params.clone();
             all.extend(field_values);
-            run(&all)
+            let out = run(&all);
+            if let Some(after) = after {
+                after(&mut all[n..]);
+            }
+            out
         }
     };
     expr_memo::restore_declared(&scratch.1, previous);

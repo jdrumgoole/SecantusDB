@@ -201,7 +201,83 @@ pub(crate) enum TransState {
     User(Option<Box<secantus_pgplan::user_agg::Fold>>),
     /// The values themselves, and a second argument's.
     Values(Vec<Bson>, Vec<Bson>),
+    /// `array_agg` of a pass-by-value type: its Datums.
+    Datums(Datums),
+    /// `string_agg` of text: the text made so far, as
+    /// `string_agg_transfn` appends each value to its StringInfo, the
+    /// delimiter before every one but the first (RP-1227); and whether a
+    /// value of another form came, which joins as nothing.
+    Text(Option<String>, bool),
+    /// `json_agg`: the array's text so far, as `json_agg_transfn` keeps it.
+    JsonText(Option<String>),
+    /// `jsonb_agg`: its elements, as `jsonb_agg_transfn` keeps them parsed.
+    JsonbItems(Vec<secantus_pgplan::json::Json>),
     Sorted(Box<SortedInput>),
+}
+
+/// `array_agg`'s state over a pass-by-value type, as PostgreSQL's
+/// `ArrayBuildState` keeps it (`accumArrayResult`): each input as its
+/// Datum beside its NULL flag, a few bytes, not as a decoded value -- an
+/// `array_agg` of every row of a join holds no more than they take
+/// (RP-1227). A value of another form turns it into
+/// [`TransState::Values`].
+pub(crate) enum Datums {
+    Int32(Vec<Option<i32>>),
+    Int64(Vec<Option<i64>>),
+    Double(Vec<Option<f64>>),
+    Bool(Vec<Option<bool>>),
+}
+
+impl Datums {
+    /// The state for `array_agg` of `ty`, where it is pass-by-value.
+    fn for_type(ty: Option<&str>) -> Option<Datums> {
+        Some(match ty? {
+            "int2" | "int4" | "smallint" | "integer" => Datums::Int32(Vec::new()),
+            "int8" | "bigint" => Datums::Int64(Vec::new()),
+            "float4" | "float8" | "real" | "double precision" => Datums::Double(Vec::new()),
+            "bool" | "boolean" => Datums::Bool(Vec::new()),
+            _ => return None,
+        })
+    }
+
+    /// Keep `v`; false, keeping nothing, where it is not of this form.
+    fn push(&mut self, v: &Bson) -> bool {
+        match (self, v) {
+            (Datums::Int32(d), Bson::Null) => d.push(None),
+            (Datums::Int64(d), Bson::Null) => d.push(None),
+            (Datums::Double(d), Bson::Null) => d.push(None),
+            (Datums::Bool(d), Bson::Null) => d.push(None),
+            (Datums::Int32(d), Bson::Int32(i)) => d.push(Some(*i)),
+            (Datums::Int64(d), Bson::Int64(i)) => d.push(Some(*i)),
+            (Datums::Double(d), Bson::Double(f)) => d.push(Some(*f)),
+            (Datums::Bool(d), Bson::Boolean(b)) => d.push(Some(*b)),
+            _ => return false,
+        }
+        true
+    }
+
+    /// The bytes one value takes.
+    fn slot_bytes(&self) -> usize {
+        match self {
+            Datums::Int32(_) => std::mem::size_of::<Option<i32>>(),
+            Datums::Int64(_) => std::mem::size_of::<Option<i64>>(),
+            Datums::Double(_) => std::mem::size_of::<Option<f64>>(),
+            Datums::Bool(_) => std::mem::size_of::<Option<bool>>(),
+        }
+    }
+
+    /// The values, decoded.
+    fn into_values(self) -> Vec<Bson> {
+        fn all<T>(d: Vec<Option<T>>, f: impl Fn(T) -> Bson) -> Vec<Bson> {
+            d.into_iter().map(|v| v.map_or(Bson::Null, &f)).collect()
+        }
+        match self {
+            Datums::Int32(d) => all(d, Bson::Int32),
+            Datums::Int64(d) => all(d, Bson::Int64),
+            Datums::Double(d) => all(d, Bson::Double),
+            Datums::Bool(d) => all(d, Bson::Boolean),
+        }
+    }
 }
 
 /// Called now and then while a state's value is computed, which may read a
@@ -272,6 +348,17 @@ impl TransState {
                 item.user.as_ref()?;
                 TransState::User(None)
             }
+            AggFunc::ArrayAgg if item.field2.is_none() && Datums::for_type(ty).is_some() => {
+                TransState::Datums(Datums::for_type(ty)?)
+            }
+            AggFunc::StringAgg
+                if item.field2.is_none()
+                    && matches!(ty, Some("text" | "varchar" | "bpchar" | "name")) =>
+            {
+                TransState::Text(None, false)
+            }
+            AggFunc::JsonAgg if item.field2.is_none() => TransState::JsonText(None),
+            AggFunc::JsonbAgg if item.field2.is_none() => TransState::JsonbItems(Vec::new()),
             AggFunc::ArrayAgg
             | AggFunc::StringAgg
             | AggFunc::JsonAgg
@@ -297,6 +384,10 @@ impl TransState {
             TransState::CountStar(_)
                 | TransState::User(_)
                 | TransState::Values(..)
+                | TransState::Datums(_)
+                | TransState::Text(..)
+                | TransState::JsonText(_)
+                | TransState::JsonbItems(_)
                 | TransState::Sorted(_)
         )
     }
@@ -339,6 +430,74 @@ impl TransState {
                 }
                 return Ok(grew);
             }
+            TransState::Text(text, other) => {
+                // `string_agg(text, text)`: a `bpchar` argument reaches it
+                // through `rtrim1`, which drops its trailing blanks.
+                let v = secantus_pgplan::field_value(row, field);
+                let Bson::String(t) = &v else {
+                    *other |= v != Bson::Null;
+                    return Ok(0);
+                };
+                let t = if item.source_type.as_deref() == Some("bpchar") {
+                    t.trim_end_matches(' ')
+                } else {
+                    t.as_str()
+                };
+                let sep = match item.sep.as_ref() {
+                    Some(Bson::String(sep)) => sep.as_str(),
+                    _ => "",
+                };
+                return Ok(match text {
+                    None => {
+                        *text = Some(t.to_string());
+                        t.len()
+                    }
+                    Some(text) => {
+                        text.push_str(sep);
+                        text.push_str(t);
+                        sep.len() + t.len()
+                    }
+                });
+            }
+            TransState::JsonText(text) => {
+                let v = secantus_pgplan::field_value(row, field);
+                let ty = item.source_type.as_deref().unwrap_or("text");
+                let part = secantus_pgplan::jsonfn::datum_json_text(&v, ty);
+                return Ok(match text {
+                    None => {
+                        *text = Some(format!("[{part}"));
+                        part.len() + 1
+                    }
+                    Some(text) => {
+                        text.push_str(", ");
+                        text.push_str(&part);
+                        part.len() + 2
+                    }
+                });
+            }
+            TransState::JsonbItems(items) => {
+                let v = secantus_pgplan::field_value(row, field);
+                let ty = item.source_type.as_deref().unwrap_or("text");
+                let grew = std::mem::size_of::<secantus_pgplan::json::Json>()
+                    + stream_join::value_mem_bytes(&v);
+                items.push(secantus_pgplan::jsonfn::to_json_value(&v, ty));
+                return Ok(grew);
+            }
+            TransState::Datums(d) => {
+                let v = secantus_pgplan::field_value(row, field);
+                if d.push(&v) {
+                    return Ok(d.slot_bytes());
+                }
+                let grew = std::mem::size_of::<Bson>() + stream_join::value_mem_bytes(&v);
+                let TransState::Datums(d) = std::mem::replace(self, TransState::CountStar(0))
+                else {
+                    unreachable!("matched above")
+                };
+                let mut values = d.into_values();
+                values.push(v);
+                *self = TransState::Values(values, Vec::new());
+                return Ok(grew);
+            }
             TransState::User(fold) => {
                 let fold = user_fold(item, fold)?;
                 let before = stream_join::value_mem_bytes(fold.state());
@@ -360,6 +519,10 @@ impl TransState {
             TransState::CountStar(_)
             | TransState::Sorted(_)
             | TransState::Values(..)
+            | TransState::Datums(_)
+            | TransState::Text(..)
+            | TransState::JsonText(_)
+            | TransState::JsonbItems(_)
             | TransState::User(_) => {}
             TransState::Count(n) => *n += 1,
             TransState::BoolAnd(b) => {
@@ -500,6 +663,20 @@ impl TransState {
                 }
             }
             TransState::Values(first, second) => values_aggregate(item, first, second)?,
+            TransState::Datums(d) => values_aggregate(item, d.into_values(), Vec::new())?,
+            TransState::Text(text, other) => match text {
+                Some(text) => Bson::String(text),
+                None if other => Bson::String(String::new()),
+                None => Bson::Null,
+            },
+            TransState::JsonText(text) => text.map_or(Bson::Null, |mut text| {
+                text.push(']');
+                Bson::String(text)
+            }),
+            TransState::JsonbItems(items) if items.is_empty() => Bson::Null,
+            TransState::JsonbItems(items) => Bson::String(secantus_pgplan::json::render_jsonb(
+                &secantus_pgplan::json::Json::Array(items),
+            )),
             TransState::Sorted(input) => input.value(item, interrupts)?,
         })
     }
@@ -1189,6 +1366,24 @@ mod tests {
             item(AggFunc::Max, "bpchar"),
             item(AggFunc::BoolAnd, "bool"),
             item(AggFunc::BoolOr, "bool"),
+            // `array_agg`'s Datums, which a value of another form turns
+            // into the values themselves, in order.
+            item(AggFunc::ArrayAgg, "int4"),
+            item(AggFunc::ArrayAgg, "int8"),
+            item(AggFunc::ArrayAgg, "float8"),
+            item(AggFunc::ArrayAgg, "bool"),
+            item(AggFunc::ArrayAgg, "text"),
+            // The text states: `string_agg`'s and `json_agg`'s text,
+            // `jsonb_agg`'s elements.
+            AggItem {
+                sep: Some(Bson::String(", ".into())),
+                ..item(AggFunc::StringAgg, "text")
+            },
+            item(AggFunc::StringAgg, "bpchar"),
+            item(AggFunc::JsonAgg, "int4"),
+            item(AggFunc::JsonAgg, "text"),
+            item(AggFunc::JsonbAgg, "float8"),
+            item(AggFunc::JsonbAgg, "text"),
         ];
         for input in &inputs {
             let rows = rows(input);

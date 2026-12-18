@@ -1705,41 +1705,29 @@ PostgreSQL 15.20 cluster, each table `(a int, b text)` filled from
 `generate_series` and analysed; RSS sampled with `ps` on a fresh server
 per query.
 
-- [ ] **An aggregate's collected values, and a searched join's inputs,
-      still hold far more memory than PostgreSQL does.** No aggregate holds
-      an input row: each has a transition state (`agg_state.rs`;
-      `sum(money)`'s, its cents, since 2026-12-18), one with DISTINCT or an
-      ORDER BY sorts its arguments alone, on disk past 32 MB, and a join of
-      three to eight tables whose order is searched streams its last join to
-      a select with no LIMIT or ORDER BY and to an aggregate. A select's
-      ORDER BY over a join with no LIMIT is tuplesort's external sort
-      (2026-12-18, `RunBuilder::with_tuplesort`): each run holds the Sort's
-      tuple alone, as many as `work_mem` holds, and the merge leaves tied
-      rows where PostgreSQL's does (194,950 rows of `e.a > f.a`, +224 MB
-      to under 64; a searched three-table chain under `ORDER BY e.a`, 246
-      MB to 38). Still held, each measured on a fresh debug server
-      (2026-11-30):
-      - The values `array_agg`, `string_agg`, `json_agg` and the other
-        aggregates of `TransState::Values` collect, decoded, and copied by
-        the function over them (`array_length(array_agg(e.a), 1)` +110 MB,
-        `string_agg` +120 MB, `json_agg` +162 MB). PostgreSQL's
-        `array_agg` keeps a Datum of 8 bytes for each, and the other two
-        their text.
-      - A searched join's inputs: every join below its last is held, as is
-        all of a full merge or a merge right join, whose rows are placed
-        once all are made, and all of a nested loop over a parameterized
-        join. A narrow join hands on all the rows 256 left rows make at
-        once, so 400,000 rows of 200 matches each rose 47 MB.
-      Also slow, not only large: `count(*)` over that chain of 2,000 and 10
-      rows (4,994,835 joined) takes 48 s in a debug build, where PostgreSQL
-      takes 0.4 s.
-      The streamed four-table select's 64 to 72 MB on CI (PRs #3487,
-      #3494) was its plan's top join, a nested loop over a parameterized
-      inner side, collecting every joined row before handing any on;
-      PR #3494 hands them on as the loop makes them, and five runs on CI's
-      runner then rose 31 to 32 MB.
-      Verify: tests/backlog/test_rp_join_memory.py::test_array_agg_over_a_join_holds_only_its_values
-      Backlog-ID: RP-1227
+- [ ] **A join on an expression over two relations is a nested loop's
+      Join Filter, where PostgreSQL hashes on it.** `select count(*) from e
+      join g2 on e.b = g2.b join zs on zs.a = (e.a + g2.a) % 1000`, with
+      2,000 rows in `e` and `g2` and 10 in `zs`: PostgreSQL 15.20 joins `e`
+      and `g2`, then hashes `zs` on `(((e.a + g2.a) % 1000) = zs.a)`
+      (`hash_inner_and_outer` takes any clause whose sides reference
+      disjoint relation sets). This server keeps the clause as a Nested
+      Loop's Join Filter over the 400,000 rows of the lower join and every
+      row of `zs`: 212 s in a debug build. `zs.b = g2.b || 'x'` is the same
+      (206 s). Found 2026-12-18 while measuring RP-1227.
+      Verify: tests/backlog/test_rp_expression_join_keys.py::test_an_expression_over_two_relations_is_a_hash_clause
+      Backlog-ID: RP-2129
+- [ ] **A merge join on expression keys compares every pair of rows.** A
+      Merge Join (inner, left or full) on `s6.a % 200 = t6.a % 200` has
+      PostgreSQL 15.20's plan, two Sorts on the key expressions under a
+      Merge Join, but runs as a comparison of every pair: 500 by 500 rows
+      take 13.6 s in a debug build and 2,000 by 2,000 take 220 s, where a
+      merge on column keys (`e.a = g2.a`, 2,000 by 2,000) takes 0.1 s.
+      PostgreSQL computes each side's key once for each row
+      (`MJEvalOuterValues`, `MJEvalInnerValues`) and merges in one pass.
+      Found 2026-12-18 while measuring RP-1227.
+      Verify: tests/backlog/test_rp_expression_join_keys.py::test_a_merge_join_on_expression_keys_merges
+      Backlog-ID: RP-2130
 - [ ] **A sort past `work_mem`, other than an unbounded ORDER BY over a
       streamed join, leaves tied rows where one in-memory quicksort puts
       them, not where PostgreSQL's external merge does.** PostgreSQL 15.20

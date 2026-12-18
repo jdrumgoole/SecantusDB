@@ -47363,6 +47363,68 @@ impl PgHandler {
     /// expression reads them back from a row built here: each item's value
     /// under its `__aggval<i>` slot, each grouping column under its own
     /// field. That row is what the planner typed the expression against.
+    /// Every expression output of one group, in select-list order, over one
+    /// row the group's values are moved into and then back out of: an
+    /// aggregate's value -- an `array_agg`'s array of every input -- is not
+    /// copied for the expression over it (RP-1227), as PostgreSQL's target
+    /// list reads the Aggref's result in place. A numeric aggregate in its
+    /// text form is parsed into a copy, as [`Self::aggregate_expr_value`]
+    /// does.
+    fn aggregate_expr_outputs(
+        agg: &secantus_pgplan::Aggregate,
+        key: &[Option<Bson>],
+        vals: &mut [Bson],
+    ) -> PgWireResult<Vec<Bson>> {
+        let exprs: Vec<usize> = agg
+            .select
+            .iter()
+            .filter_map(|(_, col)| match col {
+                secantus_pgplan::OutputCol::Expr(i) => Some(*i),
+                _ => None,
+            })
+            .collect();
+        if exprs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut row = Document::new();
+        let mut moved = Vec::new();
+        for (i, v) in vals.iter_mut().enumerate() {
+            let value = match (&*v, agg.items.get(i)) {
+                (Bson::String(text), Some(item))
+                    if secantus_pgplan::aggregate_item_type(item) == "numeric" =>
+                {
+                    secantus_pgplan::numeric::parse_numeric(text).unwrap_or_else(|_| v.clone())
+                }
+                _ => {
+                    moved.push(i);
+                    std::mem::replace(v, Bson::Null)
+                }
+            };
+            row.insert(format!("__aggval{i}"), value);
+        }
+        for (i, k) in agg.group_by.iter().enumerate() {
+            if k.expr.is_none() {
+                row.insert(
+                    k.field.clone(),
+                    key.get(i).cloned().flatten().unwrap_or(Bson::Null),
+                );
+            }
+        }
+        let out = exprs
+            .iter()
+            .map(|i| {
+                secantus_pgplan::apply_row_expr_in_place(&agg.exprs[*i], &mut row)
+                    .map_err(|e| Self::err(&e))
+            })
+            .collect::<PgWireResult<Vec<Bson>>>();
+        for i in moved {
+            if let Some(v) = row.remove(format!("__aggval{i}")) {
+                vals[i] = v;
+            }
+        }
+        out
+    }
+
     fn aggregate_expr_value(
         agg: &secantus_pgplan::Aggregate,
         index: usize,
@@ -58317,48 +58379,46 @@ impl PgHandler {
                 let select = agg.select.clone();
                 // An expression over the aggregates that FAILS is the
                 // statement's error, as PostgreSQL's `5 / count(*)` over no
-                // rows is `22012` -- not a NULL. Evaluated here, before the
-                // first row goes out, so the client sees a clean error.
-                for (key, vals) in &groups {
-                    for (_, col) in &select {
-                        if let OutputCol::Expr(i) = col {
-                            Self::aggregate_expr_value(&agg, *i, key, vals)?;
-                        }
-                    }
+                // rows is `22012` -- not a NULL. Evaluated here, once for
+                // each group, before the first row goes out, so the client
+                // sees a clean error.
+                let mut groups = groups;
+                let mut expr_values: Vec<Vec<Bson>> = Vec::with_capacity(groups.len());
+                for (key, vals) in &mut groups {
+                    expr_values.push(Self::aggregate_expr_outputs(&agg, key, vals)?);
                 }
                 // The closure outlives this scope, so it takes its own copy of
-                // the plan -- the expression outputs read the items and keys
-                // back out of it per group.
+                // the plan -- the aggregate outputs read their items out of it.
                 let expr_agg = agg.clone();
                 let schema_ref = schema.clone();
-                let rows = stream::iter(groups).map(move |(key, vals)| {
-                    let mut enc = DataRowEncoder::new(schema_ref.clone());
-                    for (n, (_, col)) in select.iter().enumerate() {
-                        let v = match col {
-                            OutputCol::Group(i) => key[*i].clone().unwrap_or(Bson::Null),
-                            OutputCol::Agg(i) => {
-                                aggregate_result_value(&expr_agg.items[*i], vals[*i].clone())
-                            }
-                            OutputCol::Grouping(g) => vals
-                                .get(expr_agg.items.len() + *g)
-                                .cloned()
-                                .unwrap_or(Bson::Null),
-                            OutputCol::Expr(i) => {
-                                Self::aggregate_expr_value(&expr_agg, *i, &key, &vals)
-                                    .unwrap_or(Bson::Null)
-                            }
-                        };
-                        encode_field_value(
-                            &mut enc,
-                            &schema_ref[n],
-                            Some(&v),
-                            &row_tz,
-                            &row_ds,
-                            row_cenc,
-                        )?;
-                    }
-                    Ok(enc.take_row())
-                });
+                let rows = stream::iter(groups.into_iter().zip(expr_values)).map(
+                    move |((key, vals), exprs)| {
+                        let mut exprs = exprs.into_iter();
+                        let mut enc = DataRowEncoder::new(schema_ref.clone());
+                        for (n, (_, col)) in select.iter().enumerate() {
+                            let v = match col {
+                                OutputCol::Group(i) => key[*i].clone().unwrap_or(Bson::Null),
+                                OutputCol::Agg(i) => {
+                                    aggregate_result_value(&expr_agg.items[*i], vals[*i].clone())
+                                }
+                                OutputCol::Grouping(g) => vals
+                                    .get(expr_agg.items.len() + *g)
+                                    .cloned()
+                                    .unwrap_or(Bson::Null),
+                                OutputCol::Expr(_) => exprs.next().unwrap_or(Bson::Null),
+                            };
+                            encode_field_value(
+                                &mut enc,
+                                &schema_ref[n],
+                                Some(&v),
+                                &row_tz,
+                                &row_ds,
+                                row_cenc,
+                            )?;
+                        }
+                        Ok(enc.take_row())
+                    },
+                );
                 Ok(vec![Response::Query(QueryResponse::new(schema, rows))])
             }
 
