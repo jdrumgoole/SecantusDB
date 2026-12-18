@@ -67,6 +67,9 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
+# A command line longer than this goes through a pytest args file: Windows
+# refuses one over 32,767 characters (`CreateProcess`), with room to spare.
+_COMMAND_LINE_BUDGET = 30_000
 TASKS = REPO / "tasks"
 # The files whose items carry IDs and checks, and each one's ID prefix. The
 # Python servers' files are deprecated records and are not verified.
@@ -490,6 +493,13 @@ def verify(
                 "-n", os.environ.get("SECANTUS_BACKLOG_WORKERS", "auto"),
                 "-m", marks, *run_paths,
             ]  # fmt: skip
+            if len(subprocess.list2cmdline(cmd)) > _COMMAND_LINE_BUDGET:
+                # Windows refuses a command line over 32,767 characters
+                # (WinError 206), and every open item's node ids pass that:
+                # pytest (8.2+) reads them from a file instead.
+                args = pathlib.Path(tmp) / "args.txt"
+                args.write_text("\n".join(run_paths) + "\n", encoding="utf-8")
+                cmd = [*cmd[: len(cmd) - len(run_paths)], f"@{args}"]
             subprocess.run(cmd, cwd=REPO, env=env, check=False)
             text = report.read_text(encoding="utf-8") if report.exists() else ""
             results, incomplete = read_report(text)

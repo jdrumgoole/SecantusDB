@@ -145,3 +145,60 @@ fn a_kill_after_a_drop_commits_leaves_no_registry_row() {
     drop(st);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// The `collection-*` and `index-*` table files in `home`: what a drop
+/// releases once the reaper has dropped the tables.
+fn ident_files(home: &std::path::Path) -> usize {
+    std::fs::read_dir(home)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            (name.starts_with("collection-") || name.starts_with("index-")) && name.ends_with(".wt")
+        })
+        .count()
+}
+
+/// A store in fast test mode (`durable: false`) releases the tables it
+/// drops. A dropped table waits for a checkpoint taken after its drop, and
+/// a fast-mode store took none: a test server that lived for minutes kept
+/// every table it dropped, 9,600 to 17,600 of them in a PG backlog module's
+/// servers, and closing them took 20 to 30 s on Windows (2026-12-18). Its
+/// checkpoint thread now checkpoints, at the configured interval, while a
+/// dropped table waits for it (and only then: `log_trim.rs`).
+#[test]
+fn a_fast_mode_store_releases_the_tables_it_drops() {
+    let home = temp_home();
+    let st = Storage::open_with_options(
+        home.to_str().unwrap(),
+        &secantus_storage::StorageOptions {
+            durable: Some(false),
+            checkpoint_seconds: Some(1),
+            ..secantus_storage::StorageOptions::default()
+        },
+    )
+    .unwrap();
+    st.insert("app", "kept", vec![enc(&doc! {"_id": 1i64})], true)
+        .unwrap();
+    let before = ident_files(&home);
+    st.insert("app", "gone", vec![enc(&doc! {"_id": 1i64})], true)
+        .unwrap();
+    let with = ident_files(&home);
+    assert!(
+        with > before,
+        "the new collection made no table: {before} -> {with}"
+    );
+    assert!(st.drop_collection("app", "gone").unwrap());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while ident_files(&home) > before && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(
+        ident_files(&home),
+        before,
+        "the dropped collection's tables were not released within 30 s"
+    );
+    assert_eq!(st.count_matching("app", "kept", &doc! {}, None).unwrap(), 1);
+    drop(st);
+    let _ = std::fs::remove_dir_all(&home);
+}

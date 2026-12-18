@@ -9085,10 +9085,10 @@ impl Storage {
             let _ = h.join();
         }
         // Phase A': stop the periodic stable-checkpoint thread before any
-        // teardown (it holds no locks between ticks; a 250ms tick bounds the
-        // join). The close path below takes its own final checkpoint, and for
-        // a data-nonlogged store a stable checkpoint, so a clean close reopens
-        // with an empty replay gap.
+        // teardown (it holds no locks between ticks, and the unpark ends its
+        // 250ms tick at once). The close path below takes its own final
+        // checkpoint, and for a data-nonlogged store a stable checkpoint, so
+        // a clean close reopens with an empty replay gap.
         self.checkpoint_stop.store(true, Ordering::Release);
         if let Some(h) = self
             .checkpoint_join
@@ -9096,6 +9096,7 @@ impl Storage {
             .unwrap_or_else(|e| e.into_inner())
             .take()
         {
+            h.thread().unpark();
             let _ = h.join();
         }
         if let Some(h) = self
@@ -9661,10 +9662,16 @@ impl Storage {
             // close the gap is empty and this is a no-op.
             storage.recover_from_oplog()?;
             storage.spawn_checkpoint_thread(true);
-        } else if storage.durable && !storage.in_memory {
-            // A logged store's log is trimmed only by a checkpoint. Not in
-            // fast test mode (`durable=false`): those stores live for
-            // seconds and skip the close checkpoint for the same reason.
+        } else if !storage.in_memory {
+            // A logged store's log is trimmed only by a checkpoint, and a
+            // dropped table is released only by one taken after its drop
+            // (`DropPending`). In fast test mode (`durable=false`) the thread
+            // checkpoints only for a dropped table that waits for one: such a
+            // store skips its close checkpoint and must not sync for the
+            // log's sake, but a test server can live for minutes, and one
+            // that never checkpointed kept every table it dropped -- 9,600 to
+            // 17,600 in a PG backlog module's servers, which took 20 to 30 s
+            // to close on Windows (2026-12-18).
             storage.spawn_checkpoint_thread(false);
         }
         storage.find_truncate_point()?;
@@ -12784,6 +12791,8 @@ impl Storage {
         let stable_seq = self.stable_seq.clone();
         let gate = self.checkpoint_gate.clone();
         let timestamped = self.timestamped;
+        // Fast test mode: a checkpoint only for a dropped table (see open).
+        let fast = !self.durable;
         let drop_pending = self.drop_pending.clone();
         let member = self.member.clone();
         let point = self.truncate_point.clone();
@@ -12804,8 +12813,15 @@ impl Storage {
                     if stop.load(Ordering::Acquire) {
                         return;
                     }
-                    std::thread::sleep(tick);
-                    waited += tick;
+                    // Parked, not slept: `close` unparks it, so a store's
+                    // close does not wait out the tick. A wakeup before the
+                    // tick is counted as the time it took.
+                    let napped = std::time::Instant::now();
+                    std::thread::park_timeout(tick);
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    waited += napped.elapsed();
                     reap_drop_pending(&conn, &drop_pending);
                     if timestamped {
                         // Whether a configuration came (`replSetInitiate`).
@@ -12825,6 +12841,9 @@ impl Storage {
                     }
                     let demanded = requested.swap(false, Ordering::AcqRel);
                     if waited < interval && !demanded {
+                        continue;
+                    }
+                    if fast && !stable && !demanded && !drop_pending.waiting() {
                         continue;
                     }
                     waited = std::time::Duration::ZERO;
@@ -28391,6 +28410,15 @@ impl DropPending {
             .partition(|(_, at)| self.checkpointless || completed > *at);
         *list = wait;
         ready
+    }
+
+    /// Whether a dropped table still waits to be released.
+    fn waiting(&self) -> bool {
+        !self
+            .idents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
     }
 
     fn put_back(&self, idents: Vec<(String, u64)>) {
