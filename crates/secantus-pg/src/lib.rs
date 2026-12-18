@@ -5446,6 +5446,11 @@ impl PgHandler {
 /// One database's worth of SQL over a shared `Storage`.
 pub struct PgHandler {
     storage: Arc<Storage>,
+    /// The `Arc` the server holds this connection's handler in, when it
+    /// holds one ([`Self::remember_self`]): a planner table derived at its
+    /// first lookup reads the catalog through it (RP-2124). Weak, so a
+    /// derivation never outlives the connection or delays its `Drop`.
+    this: std::sync::OnceLock<std::sync::Weak<PgHandler>>,
     /// Whether the server was started with a certificate: what `SHOW ssl`
     /// answers. A server fact, not a session's, so it survives `RESET ALL`.
     ssl: bool,
@@ -6366,6 +6371,7 @@ impl PgHandler {
     pub fn new(storage: Arc<Storage>, databases: Arc<DatabaseRegistry>) -> Self {
         Self {
             storage,
+            this: std::sync::OnceLock::new(),
             ssl: false,
             tls: None,
             reloader: None,
@@ -7943,7 +7949,23 @@ impl PgHandler {
         // relabelled only when `domain_base` finds the domain), and by the
         // time a statement runs they are the ones published for its catalog
         // (RP-1231).
-        secantus_pgplan::set_index_defs(self.read_in_block(|| self.index_defs()));
+        // `pg_get_indexdef`'s texts, derived when a statement first asks
+        // for one, as PostgreSQL's backend loads a relation's relcache entry
+        // when a statement first names it: a new session's first statement
+        // listed every index of every table (RP-2124). The derivation runs
+        // inside that statement, so a block's own indexes are read through
+        // its transaction, as `read_in_block` reads them here.
+        match self.this.get() {
+            Some(this) => {
+                let this = this.clone();
+                secantus_pgplan::defer_index_defs(move || {
+                    this.upgrade()
+                        .map(|me| me.read_in_block(|| me.index_defs()))
+                        .unwrap_or_default()
+                });
+            }
+            None => secantus_pgplan::set_index_defs(self.read_in_block(|| self.index_defs())),
+        }
         secantus_pgplan::set_trigger_defs(self.trigger_defs());
         secantus_pgplan::set_statistics_defs(self.statistics_defs());
         complete.get()
@@ -40189,6 +40211,14 @@ impl PgHandler {
                 .then_some("canceling statement due to statement timeout")
         };
         secantus_pgplan::cancel::with_cancel_hook(&cancel, f)
+    }
+
+    /// Record the `Arc` the server holds this handler in, so the planner's
+    /// tables can be derived when a statement first looks one up rather
+    /// than for every new session (RP-2124). A handler that never learns
+    /// it publishes them as before.
+    pub fn remember_self(self: &Arc<Self>) {
+        let _ = self.this.set(Arc::downgrade(self));
     }
 
     pub(crate) fn with_executor_hooks<R>(&self, f: impl FnOnce() -> R) -> R {

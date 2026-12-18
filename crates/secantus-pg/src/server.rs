@@ -801,6 +801,7 @@ async fn accept_loop(
                 .with_reloader(Some(crate::live::Reloader(login.live.clone())))
                 .with_trust_unknown_users(login.trust_unknown_users),
         );
+        handler.remember_self();
         let active = active.clone();
         let mut conn_shutdown = shutdown.clone();
         // One OS thread per connection, running the connection on a runtime
