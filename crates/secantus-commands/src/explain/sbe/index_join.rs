@@ -507,6 +507,7 @@ pub(super) fn build(
             outputs: vec![out, out_id],
             then_: Box::new(source),
             else_: Box::new(Stage::Scan {
+                forward: true,
                 range: None,
                 node,
                 record: scanned,
@@ -668,6 +669,7 @@ pub(super) fn build_nested(i: Inputs<'_>, slots: &mut Slots) -> Joined {
     let first_frame = frame_base + local_frames + 2 * foreign.len() as u32 + 1;
     let filter = foreign_filter(foreign, record, set, first_frame);
     let scan = Stage::Scan {
+        forward: true,
         range: None,
         node,
         record,

@@ -565,6 +565,7 @@ pub(super) fn scan(
     let scan_fields: Vec<(String, Slot)> = names.into_iter().map(|f| (f, slots.next())).collect();
     let field_slot = |f: &str| scan_fields.iter().find(|(n, _)| n == f).map(|(_, s)| *s);
     let mut root = Stage::Scan {
+        forward: true,
         node: 1,
         record,
         record_id,

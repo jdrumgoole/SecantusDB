@@ -608,6 +608,7 @@ fn stage(st: &Stage, level: usize, lines: &mut Vec<String>) {
             fields,
             uuid,
             range,
+            forward,
         } => {
             let fields: Vec<String> = fields.iter().map(|(n, s)| format!("s{s} = {n}")).collect();
             let ends = match range {
@@ -615,7 +616,7 @@ fn stage(st: &Stage, level: usize, lines: &mut Vec<String>) {
                 None => "none none".to_string(),
             };
             push(lines, level, format!(
-                "[{node}] scan s{record} s{record_id} none none none none {ends} [{}] @\"{uuid}\" true false ",
+                "[{node}] scan s{record} s{record_id} none none none none {ends} [{}] @\"{uuid}\" {forward} false ",
                 fields.join(", ")
             ));
         }

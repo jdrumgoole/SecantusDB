@@ -1015,6 +1015,58 @@ pub(crate) fn render_bounds_under(
     out
 }
 
+/// [`render_bounds`] as an `ixscan_generic` of a plain index prints them
+/// in its `IndexBounds(...)`: a string bound is its key bytes, `CollationKey(0x61)`
+/// (lower case hex, the empty string `CollationKey(0x)` whichever end it is),
+/// while a string inside a document or an array stays quoted (measured
+/// 8.2.11, RM-543).
+pub(crate) fn render_bounds_keyed(list: &[Interval], reversed: bool) -> Vec<Bson> {
+    let keyed = |v: &Bson| -> Vec<u8> {
+        // `Interval::toString(true)`: a string bound is
+        // `hexblob::encodeLower` of its bytes, any other value as
+        // `BSONElement::toString` writes it (r8.2.11, `interval.h`).
+        let hex = |bytes: &[u8]| {
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            format!("CollationKey(0x{hex})").into_bytes()
+        };
+        match v {
+            Bson::String(s) => hex(s.as_bytes()),
+            other => match crate::bsondoc::as_invalid_utf8(other) {
+                Some(bytes) => hex(bytes),
+                None => render_bytes(other),
+            },
+        }
+    };
+    let one = |i: &Interval| {
+        let (open, a, b, close) = if reversed {
+            (
+                if i.hi_incl { b'[' } else { b'(' },
+                &i.hi,
+                &i.lo,
+                if i.lo_incl { b']' } else { b')' },
+            )
+        } else {
+            (
+                if i.lo_incl { b'[' } else { b'(' },
+                &i.lo,
+                &i.hi,
+                if i.hi_incl { b']' } else { b')' },
+            )
+        };
+        let mut s = vec![open];
+        s.extend(keyed(a));
+        s.extend_from_slice(b", ");
+        s.extend(keyed(b));
+        s.push(close);
+        crate::bsondoc::string_from_bytes(s)
+    };
+    let mut out: Vec<Bson> = list.iter().map(one).collect();
+    if reversed {
+        out.reverse();
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

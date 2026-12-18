@@ -2256,22 +2256,96 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       not a skip with a limit, whose two slots mongod numbers by platform).
       A sort over the points of an `$in` under a projection is built since
       2026-12-14 (an `smerge` of an `ixseek` per point); a hinted find is
-      built since 2026-12-14 (one with `$natural` or a sort over a fetch is
-      still classic). Also not built: a sort of index keys below the fetch (a `SORT` of type
-      `default`); an index on a path, alone or in a compound key; two
-      sort keys under one root field (mongod's
-      `generateSortKey(SortSpec(...))`); a computed field under or
-      over a sort (unmeasured), of a path's name (unmeasured), or of another
-      operator or a path, an `$add` with a null, a nested operator (a `let`
-      per operand, its frame 3) or constants alone (folded); a sorted projection of paths that keeps a sort key or
-      keeps one field (unmeasured). For an `aggregate` (RM-542) the `$addFields`
+      built since 2026-12-14, a `$natural: -1` hint or sort (the `scan`
+      read backward, its first flag `false`) since 2026-12-18; an index on
+      a path, alone or in a compound key, is fetched through since
+      2026-12-18 (`find_fetch_seek`: the keys of `d.e` are read as a
+      top-level field's); an `ixscan_generic` prints a plain index's string
+      bound as `CollationKey(0x<hex>)` since 2026-12-18. Still not built
+      (each filed with its own gap test where measured 2026-12-18 against
+      mongod 8.2.11 on macOS arm64): a sort of index keys below the fetch
+      (RM-10074), two sort keys under one root field (RM-10075), a covered
+      projection of a path (RM-10076), a computed field under a sort that
+      orders by it (RM-10077), a key filter on an unread key field
+      (RM-10078), a regex with no prefix or with options over an
+      `ixscan_generic` (RM-10079), a bound string written escaped and uncut (RM-10080); the skip-with-limit slot order mongod
+      numbers by platform stays declined (Linux x86-64 is the exemplar and
+      is not measurable here). For an `aggregate` (RM-542) the `$addFields`
       after its query are built when they set new top-level fields to
       constants or one field path; an `aggregate` whose query is sorted or
       `$project`ed, or whose `$addFields` compute, is explained classic
       (its `queryHash` and `planCacheKey` are mongod's). Found 2026-11-10
       (RM-418).
-      Verify: none -- what is left (the skip-with-limit slot order mongod numbers by platform, a `$natural` hint, a sort of keys below a fetch, paths in an index) is built and compared one shape at a time against Linux mongod in CI; the shapes this item named are fixed and pinned by `test_rm_found_2026_11_10_rm418.py`
+      Verify: none -- what is left is the platform-numbered skip-with-limit slot order and the items above; each shape is built and compared one at a time against Linux mongod in CI; the shapes this item named are fixed and pinned by `test_rm_found_2026_11_10_rm418.py`
       Backlog-ID: RM-543
+- [ ] **A `find` sorted on the keys of an index below its fetch is explained
+      in the classic shape.** Under `queryFramework: "sbe"` mongod 8.2.11
+      runs `find({x: {$gt: 1}}).sort({y: 1})` over an `x_1_y_1` index
+      whose projection it does not cover as an `nlj` whose outer is a
+      `sort` (`SORT` of type `default`) over an `ixseek` reading the sort
+      key's slot (`project [s7 = (s2 ?: null)]`, the sort carrying the
+      record id, the key slot and the scan's other slots), and whose inner
+      is the fetch's `limit 1` / `seek`; a limit adds the sort's limit
+      slot. This server builds the covered sort (`buildSortCovered`) and
+      the fetched `find`, not the two together.
+      Verify: tests/backlog/test_rm_sbe_find_shapes_2026_12_18.py::test_sort_of_keys_below_a_fetch
+      Backlog-ID: RM-10074
+- [ ] **A `find` sorted on two keys under one root field is explained in
+      the classic shape.** `sort({"d.e": 1, "d.f": 1})` is, in mongod
+      8.2.11's SBE plan, one `project [s3 = generateSortKey(SortSpec({"d.e"
+      : 1, "d.f" : 1}), s1)]` under the `sort` (no parallel-arrays check:
+      the function does it), the scan reading only the filter's fields; with
+      a limit it is `generateCheapSortKey` and a `sortKeyComponentVectorGetElement`
+      per key, the sort over those slots with the limit's slot after them;
+      a skip is a `limitskip none` over the sort and a projection a
+      `makeBsonObj` over it. Three keys, two of them under one root, are the
+      same form. This server declines two keys under one root.
+      Verify: tests/backlog/test_rm_sbe_find_shapes_2026_12_18.py::test_two_sort_keys_under_one_root
+      Backlog-ID: RM-10075
+- [ ] **A covered projection of a path, or a sorted projection of paths, is
+      explained in the classic shape.** An `{_id: 0, "d.e": 1}` projection
+      an index on `d.e` covers is a `PROJECTION_DEFAULT` over an `ixseek`
+      whose `makeBsonObj(MakeObjSpec([d = MakeObj([e = Add(0)], Closed)],
+      Closed, NewObj, 0), null, s2)` builds the nested object; a blocking
+      sort with a projection of paths keeping a sort key or one field is
+      likewise built by mongod 8.2.11. This server's covered and sorted
+      builders decline a nested projection.
+      Verify: tests/backlog/test_rm_sbe_find_shapes_2026_12_18.py::test_covered_and_sorted_projections_of_paths
+      Backlog-ID: RM-10076
+- [ ] **A computed field under a sort that orders by it is explained in
+      the classic shape.** `find({x: {$gt: 1}}, {w: {$add: ["$x", 1]}}).sort({w:
+      1})` runs in SBE on mongod 8.2.11 (the sort key is the projection's
+      computed field); this server builds the projection over a sort, not
+      one under a sort that reads its result.
+      Verify: tests/backlog/test_rm_sbe_find_shapes_2026_12_18.py::test_a_sort_on_a_computed_field
+      Backlog-ID: RM-10077
+- [ ] **A key filter on a key field the covering projection does not read
+      is explained in the classic shape.** `find({x: {$gt: 1}, y: {$mod:
+      [2, 0]}}, {_id: 0, x: 1})` over `x_1_y_1` is an `IXSCAN` mongod 8.2.11
+      runs in SBE with a `filter` over the `ixseek` on `y`'s slot, though
+      the projection reads `x` only; this server builds a key filter only
+      on the fields it keeps.
+      Verify: tests/backlog/test_rm_sbe_find_shapes_2026_12_18.py::test_a_key_filter_on_an_unread_field
+      Backlog-ID: RM-10078
+- [ ] **A regex with no literal prefix, or with options, over an index is
+      explained in the classic shape.** `{y: {$regex: "b$"}}`, `"^"` and
+      `{$regex: "^1", $options: "i"}` on the second field of an `x_1_y_1`
+      index are `ixscan_generic`s mongod 8.2.11 prints as `[CollationKey(0x),
+      {}), [/b$/, /b$/]` (an empty-prefix string bracket and the regex's
+      own interval, `/^1/i` for an option); this server declines them.
+      Verify: tests/backlog/test_rm_sbe_find_shapes_2026_12_18.py::test_a_regex_without_a_prefix_over_an_index
+      Backlog-ID: RM-10079
+- [ ] **A bound's string is written escaped, and is never cut short, in
+      `explain`'s `indexBounds`.** mongod 8.2.11 writes it as
+      `BSONElement::toString(false)` does (`Interval::toString`): the bytes
+      between two quotes as they are, so `y: 'a"b'` is `["a"b", "a"b"]`, and
+      one of 160 bytes or more is its first 150 followed by `...`; this
+      server escapes `"`, `\` and the control characters
+      (`bounds.rs::render_string`) and never cuts it. The same text is in
+      the classic `IXSCAN` and under an `ixscan_generic`'s non-string
+      bounds (a string inside an array or document).
+      Verify: tests/backlog/test_rm_sbe_find_shapes_2026_12_18.py::test_a_bounds_string_is_written_as_bson_element_to_string_writes_it
+      Backlog-ID: RM-10080
 
 ### 7.085 The shared Rust storage, audited -- 2026-10-20
 

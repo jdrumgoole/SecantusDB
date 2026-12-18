@@ -26,10 +26,11 @@ def _explained(
     settings: dict | None,
     index: bool | list = False,
     verbosity: str = "queryPlanner",
+    docs: list | None = None,
 ) -> dict:
     client.drop_database(DB)
     db = client[DB]
-    db.a.insert_many([{"x": i, "y": i % 2} for i in range(5)])
+    db.a.insert_many(docs or [{"x": i, "y": i % 2} for i in range(5)])
     if index:
         db.a.create_index("x" if index is True else index)
     _clear(client)
@@ -273,9 +274,11 @@ BUILT_FINDS = [
 ]
 
 
-def _built(client: Any, cmd: dict, index: bool | list = False) -> tuple:
+def _built(client: Any, cmd: dict, index: bool | list = False, docs: list | None = None) -> tuple:
     """The plan and its run, the collection's UUID taken out."""
-    e = _explained(client, cmd, {"queryFramework": "sbe"}, index, verbosity="executionStats")
+    e = _explained(
+        client, cmd, {"queryFramework": "sbe"}, index, verbosity="executionStats", docs=docs
+    )
     wp = e["queryPlanner"]["winningPlan"]
     sbp = {k: re.sub(r'@"[0-9a-f-]{36}"', '@"uuid"', v) for k, v in wp["slotBasedPlan"].items()}
     stats = e["executionStats"]
@@ -954,3 +957,135 @@ def test_a_sort_over_the_points_of_an_in_is_merged_only_when_it_is_the_fields_le
         return _stages(e["queryPlanner"]["winningPlan"])
 
     assert stages(rust_mongo) == stages(mongod_rs_no_yield)
+
+
+NATURAL_BACKWARD = [
+    _find(hint={"$natural": -1}),
+    _find(hint={"$natural": -1}, limit=2),
+    _find(hint={"$natural": -1}, skip=2),
+    _find(hint={"$natural": -1}, skip=1, limit=3),
+    _find(filter={"x": {"$gt": 1}}, hint={"$natural": -1}),
+    _find(filter={"x": {"$gt": 100}}, hint={"$natural": -1}),
+    _find(hint={"$natural": -1}, projection={"x": 1}),
+    _find(hint={"$natural": -1}, projection={"w": {"$add": ["$x", 1]}}),
+    _find(hint={"$natural": -1}, sort={"y": 1}),
+    _find(hint={"$natural": -1}, sort={"y": -1}, skip=1),
+    _find(hint={"$natural": -1}, sort={"y": 1}, limit=3),
+    _find(sort={"$natural": -1}),
+    _find(filter={"x": {"$gt": 1}}, sort={"$natural": -1}, limit=2),
+]
+
+
+@pytest.mark.backlog_fixed("RM-543")
+@pytest.mark.parametrize(
+    "cmd", NATURAL_BACKWARD, ids=lambda c: str({k: v for k, v in c.items() if k != "find"})
+)
+def test_a_backward_natural_scan_is_explained_and_run_in_sbe(
+    rust_mongo: Any,
+    mongod_rs_no_yield: Any,
+    cmd: dict,
+) -> None:
+    """A `$natural: -1` hint or sort reads the collection backward: the
+    plan of the forward scan under it, its `COLLSCAN` `backward` and the
+    `scan` stage's first flag `false` (`... @"uuid" false false`). This
+    server explained it in the classic shape. Fixed 2026-12-18."""
+    assert _built(rust_mongo, cmd) == _built(mongod_rs_no_yield, cmd)
+
+
+_PATHS = [{"x": i, "d": {"e": i, "f": i % 2}} for i in range(8)]
+_PATH_ARRAYS = [{"x": i, "d": {"e": [i, i + 1]} if i % 2 else {"e": i}} for i in range(6)]
+_DEEP = [{"x": i, "d": {"e": {"f": i}}} for i in range(6)]
+PATH_INDEX_FINDS = [
+    (_find(filter={"d.e": {"$gt": 2}}), [("d.e", 1)], _PATHS),
+    (_find(filter={"d.e": 2}), [("d.e", 1)], _PATHS),
+    (_find(filter={"d.e": {"$in": [1, 3]}}), [("d.e", 1)], _PATHS),
+    (_find(filter={"d.e": {"$gt": 1}}, skip=1, limit=2), [("d.e", 1)], _PATHS),
+    (_find(filter={"d.e": {"$gt": 1}}, projection={"x": 1}), [("d.e", 1)], _PATHS),
+    (_find(filter={"d.e": {"$gt": 1}}, hint={"d.e": 1}), [("d.e", 1)], _PATHS),
+    (_find(filter={"d.e": {"$gt": 1}}), [("d.e", 1)], _PATH_ARRAYS),
+    (_find(filter={"d.e.f": {"$gt": 1}}), [("d.e.f", 1)], _DEEP),
+    (_find(filter={"d.e": {"$gt": 1}}), [("d.e", -1)], _PATHS),
+    (_find(filter={"d.e": {"$gt": 1}, "x": {"$gt": 2}}), [("d.e", 1)], _PATHS),
+    (_find(filter={"d.e": {"$gt": 1}}, sort={"d.e": 1}), [("d.e", 1)], _PATHS),
+    (_find(filter={"d.e": {"$gt": 1}}, sort={"d.e": -1}), [("d.e", 1)], _PATHS),
+    (_find(filter={"d.e": {"$gt": 1}}, sort={"x": 1}), [("d.e", 1)], _PATHS),
+    (_find(filter={"d.e": {"$ne": 1}}), [("d.e", 1)], _PATHS),
+    (_find(filter={"x": {"$gt": 1}}), [("x", 1), ("d.e", 1)], _PATHS),
+    (_find(filter={"x": {"$gt": 1}, "d.e": {"$gt": 2}}), [("x", 1), ("d.e", 1)], _PATHS),
+    (_find(filter={"x": 1, "d.e": {"$gt": 1}}), [("x", 1), ("d.e", 1)], _PATHS),
+    (
+        _find(filter={"x": {"$in": [1, 2]}, "d.e": {"$gt": 1}}),
+        [("x", 1), ("d.e", 1)],
+        _PATHS,
+    ),
+]
+
+
+@pytest.mark.backlog_fixed("RM-543")
+@pytest.mark.parametrize(
+    "cmd,index,docs",
+    PATH_INDEX_FINDS,
+    ids=lambda c: str({k: v for k, v in c.items() if k != "find"}) if isinstance(c, dict) else "",
+)
+def test_a_find_fetches_through_an_index_on_a_path_in_sbe(
+    rust_mongo: Any,
+    mongod_rs_no_yield: Any,
+    cmd: dict,
+    index: list,
+    docs: list,
+) -> None:
+    """An index on a path, alone or in a compound key, is read by an
+    `ixseek` under the `nlj` of a fetch exactly as an index on a top-level
+    field is (`[1] ixseek ... @"d.e_1"`); this server explained it in the
+    classic shape. Fixed 2026-12-18."""
+    assert _built(rust_mongo, cmd, index, docs) == _built(mongod_rs_no_yield, cmd, index, docs)
+
+
+_STRINGS = [{"x": i, "y": str(i % 3) + "ab", "z": i} for i in range(8)]
+_XY_KEYS = {"_id": 0, "x": 1, "y": 1}
+STRING_BOUNDS = [
+    (_find(filter={"x": {"$gt": 1}, "y": {"$gt": "1"}}, projection=_XY_KEYS), _XY),
+    (_find(filter={"x": {"$gt": 1}, "y": "1ab"}, projection=_XY_KEYS), _XY),
+    (_find(filter={"x": {"$gt": 1}, "y": ""}, projection=_XY_KEYS), _XY),
+    (_find(filter={"x": {"$gt": 1}, "y": {"$gte": ""}}, projection=_XY_KEYS), _XY),
+    (_find(filter={"x": {"$gt": 1}, "y": {"$lt": "2"}}, projection=_XY_KEYS), _XY),
+    (_find(filter={"x": {"$gt": 1}, "y": {"$gt": "a", "$lt": "c"}}, projection=_XY_KEYS), _XY),
+    (_find(filter={"x": {"$gt": 1}, "y": {"$in": ["1ab", "2ab"]}}, projection=_XY_KEYS), _XY),
+    (_find(filter={"x": {"$gt": 1}, "y": {"$ne": "1ab"}}, projection=_XY_KEYS), _XY),
+    (_find(filter={"x": {"$gt": 1}, "y": {"$nin": ["a", "b"]}}, projection=_XY_KEYS), _XY),
+    (_find(filter={"x": {"$gt": 1}, "y": {"$regex": "^1"}}, projection=_XY_KEYS), _XY),
+    (_find(filter={"x": {"$gt": 1}, "y": {"$regex": "^1"}}), _XY),
+    (
+        _find(filter={"x": {"$gt": 1}, "y": {"$gt": "a"}}, projection=_XY_KEYS),
+        [("x", 1), ("y", -1)],
+    ),
+    (
+        _find(filter={"y": {"$gt": "1"}, "x": {"$gt": 1}}, projection=_XY_KEYS),
+        [("y", 1), ("x", 1)],
+    ),
+    (_find(filter={"y": {"$ne": "a"}, "x": {"$gt": 1}}, projection=_XY_KEYS), [("y", 1), ("x", 1)]),
+    (_find(filter={"x": {"$gt": 1}, "y": ["a", "b"]}, projection=_XY_KEYS), _XY),
+    (_find(filter={"x": {"$gt": 1}, "y": {"$in": ["a", 1, None]}}, projection=_XY_KEYS), _XY),
+]
+
+
+@pytest.mark.backlog_fixed("RM-543")
+@pytest.mark.parametrize(
+    "cmd,index",
+    STRING_BOUNDS,
+    ids=lambda c: str({k: v for k, v in c.items() if k != "find"}) if isinstance(c, dict) else "",
+)
+def test_an_ixscan_generic_prints_a_string_bound_as_its_key(
+    rust_mongo: Any,
+    mongod_rs_no_yield: Any,
+    cmd: dict,
+    index: list,
+) -> None:
+    """The `IndexBounds(...)` an `ixscan_generic` prints writes each string
+    bound of a plain index as `CollationKey(0x<its bytes in hex>)` (the
+    empty string `CollationKey(0x)`), and a string inside an array or
+    document as itself; this server printed the quoted string. Fixed
+    2026-12-18."""
+    assert _built(rust_mongo, cmd, index, _STRINGS) == _built(
+        mongod_rs_no_yield, cmd, index, _STRINGS
+    )

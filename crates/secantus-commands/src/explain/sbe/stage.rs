@@ -167,6 +167,9 @@ pub(crate) enum Stage {
         /// A clustered collection's scan between two `_id`s (RM-820): the
         /// slots of its min and max RecordIds, and the range they bound.
         range: Option<(Slot, Slot, crate::explain::node::RidRange)>,
+        /// Read in record order; a `$natural: -1` hint or sort reads the
+        /// collection backward (printed as the scan's first flag).
+        forward: bool,
     },
     /// `FilterStage`: the rows its predicate holds of.
     Filter {
@@ -482,6 +485,19 @@ fn in_range(d: &Document, r: &crate::explain::node::RidRange) -> bool {
 }
 
 impl Stage {
+    /// Read every collection scan under this stage backward: the plan of a
+    /// `$natural: -1` find, whose stages are a single chain.
+    pub fn read_backward(&mut self) {
+        match self {
+            Stage::Scan { forward, .. } => *forward = false,
+            Stage::Filter { input, .. }
+            | Stage::LimitSkip { input, .. }
+            | Stage::Project { input, .. }
+            | Stage::Sort { input, .. } => input.read_backward(),
+            _ => {}
+        }
+    }
+
     pub fn node(&self) -> u32 {
         match self {
             Stage::Scan { node, .. }
@@ -518,13 +534,17 @@ impl Stage {
                 record_id,
                 fields,
                 range,
+                forward,
                 ..
             } => {
                 // A ranged scan reads only the documents between its ends.
-                let held: Vec<&Document> = docs
+                let mut held: Vec<&Document> = docs
                     .iter()
                     .filter(|d| range.as_ref().is_none_or(|(_, _, r)| in_range(d, r)))
                     .collect();
+                if !forward {
+                    held.reverse();
+                }
                 let docs = &held[..];
                 let take = demand.map_or(docs.len(), |d| d.min(docs.len()));
                 let eof = demand.is_none_or(|d| docs.len() < d);
@@ -1496,6 +1516,7 @@ mod tests {
             record_id: 2,
             fields: vec![("a".into(), 3)],
             uuid: String::new(),
+            forward: true,
         };
         let predicate = Expr::fill_empty(
             Expr::bin(BinOp::Gt, Expr::Slot(3), Expr::Const(Some(Bson::Int32(1)))),
