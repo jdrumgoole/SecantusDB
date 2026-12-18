@@ -13527,20 +13527,6 @@ pub(crate) fn object_comment(oid: i64, subid: i32) -> Result<Option<String>> {
 }
 
 thread_local! {
-    /// `(relation oid, name, pg_get_viewdef text)` for every view and
-    /// materialized view, published with the rest of the catalog.
-    static VIEW_DEFS: std::cell::RefCell<Vec<(i64, String, String)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-    /// The same, as `pg_get_viewdef(view, true)` prints them.
-    static VIEW_DEFS_PRETTY: std::cell::RefCell<Vec<(i64, String, String)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-    /// As `VIEW_DEFS_PRETTY`, with each line wrap left open
-    /// (`ruleutils::viewdef_marked`) for the int wrap-column form.
-    static VIEW_DEFS_MARKED: std::cell::RefCell<Vec<(i64, String, String)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-thread_local! {
     /// `(index oid, pg_get_indexdef text)`, published with the catalog.
     static INDEX_DEFS: std::cell::RefCell<Vec<(i64, String)>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -13716,31 +13702,20 @@ pub fn set_index_defs(defs: Vec<(i64, String)>) {
     INDEX_DEFS.with(|d| *d.borrow_mut() = defs);
 }
 
-/// Install the view definitions `pg_get_viewdef` answers from.
-pub fn set_view_defs(defs: Vec<(i64, String, String)>) {
-    VIEW_DEFS.with(|d| *d.borrow_mut() = defs);
-}
-
-/// Install the wrap-column (`pg_get_viewdef(view, 80)`) view definitions,
-/// as `ruleutils::viewdef_marked` prints them.
-pub fn set_view_defs_marked(defs: Vec<(i64, String, String)>) {
-    VIEW_DEFS_MARKED.with(|d| *d.borrow_mut() = defs);
-}
-
-/// Install the pretty (`pg_get_viewdef(view, true)`) view definitions.
-pub fn set_view_defs_pretty(defs: Vec<(i64, String, String)>) {
-    VIEW_DEFS_PRETTY.with(|d| *d.borrow_mut() = defs);
-}
-
 /// `pg_get_viewdef(view [, pretty | wrap_column])`, which the executor
 /// answers: the definition of the view an oid, a regclass or a name gives,
-/// NULL for a relation that is no view. A user's view is published with
-/// the catalog. `system` prints a system view's from its rule's tree, which
-/// takes the whole catalog: the executor reads that by running queries, and
-/// cannot while it publishes the catalog they plan against (RP-798).
+/// NULL for a relation that is no view. `system` prints a system view's
+/// from its rule's tree, which takes the whole catalog: the executor reads
+/// that by running queries, and cannot while it publishes the catalog they
+/// plan against (RP-798). `user` prints a user's view, plain (0), pretty (1)
+/// or pretty with its line wraps left open (2, for a wrap column), when the
+/// call asks for it: PostgreSQL deparses a view's rule at each call, and
+/// printing every view's three ways for each publication of the catalog
+/// made a new connection's first statement grow with the views (RP-2124).
 pub fn viewdef_call(
     args: &[Bson],
     system: &dyn Fn(i64, nodetostring::deparse::Style) -> Result<Option<String>>,
+    user: &dyn Fn(i64, u8) -> Option<String>,
 ) -> Result<Bson> {
     let Some(view) = args.first().filter(|_| !args.contains(&Bson::Null)) else {
         return Ok(Bson::Null);
@@ -13764,18 +13739,12 @@ pub fn viewdef_call(
         let style = nodetostring::deparse::Style { pretty, wrap };
         return Ok(system(oid, style)?.map_or(Bson::Null, Bson::String));
     }
-    let table = match (pretty, wrap) {
-        (_, Some(_)) => &VIEW_DEFS_MARKED,
-        (true, None) => &VIEW_DEFS_PRETTY,
-        (false, None) => &VIEW_DEFS,
+    let mode = match (pretty, wrap) {
+        (_, Some(_)) => 2,
+        (true, None) => 1,
+        (false, None) => 0,
     };
-    let text = table.with(|d| {
-        let d = d.borrow();
-        d.iter()
-            .find(|(o, _, _)| *o == oid)
-            .map(|(_, _, t)| t.clone())
-    });
-    Ok(text.map_or(Bson::Null, |t| {
+    Ok(user(oid, mode).map_or(Bson::Null, |t| {
         Bson::String(wrap.map_or_else(|| t.clone(), |w| ruleutils::render_wrapped(&t, w)))
     }))
 }
